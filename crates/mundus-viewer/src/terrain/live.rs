@@ -153,7 +153,7 @@ impl LiveRoom {
     ) {
         for c in changes {
             let previous = *self.before.entry(c.coordinate).or_insert(c.before);
-            if previous == c.after {
+            if previous.same_source(c.after) {
                 self.before.remove(&c.coordinate);
             }
         }

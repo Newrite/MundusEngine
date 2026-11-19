@@ -464,7 +464,7 @@ impl TerrainLayout {
         for change in changes {
             let coord = change.coordinate;
             include_sample(coord);
-            if change.before.height != change.after.height {
+            if change.before.height.to_bits() != change.after.height.to_bits() {
                 // The centered normal stencil also makes these vertices depend on this height.
                 for neighbor in layout.normal_coordinates(coord) {
                     include_sample(neighbor);
