@@ -54,7 +54,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | STREAM | OPEN | `41f61aa8` прошёл 315,122 с подтверждённого движения за 6 кругов на 200k, 0 holds, 58 terrain columns на каждом плече. Near/far release и reload подтверждены на каждом круге. На `bd1826f` CPU streaming p95/p99 0,507/0,608 мс. Полный целевой exterior открыт. [Маршрут](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [CPU](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | `41f61aa8` дал p95/p99 таймера приложения 17,471/18,145 мс в подтверждённом движении. WDDM и логические резервы совпали на кругах 4–6. Медиана working set 690,832→693,234 МиБ. Более ранний `2a12e1d` дал GPU RenderGraph p95 3,927 мс на Vulkan и 5,196 мс на DX12. Порог frame-critical streaming, plateau RAM и фактический показ открыты. Счётчик Rust подтвердил +0,717/+0,989 МиБ в совпадающих поздних окнах. [Память](ROUTE_HEAP_EVIDENCE.md) · [Bind groups](SKINNED_BIND_GROUP_EVIDENCE.md) · [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [GPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
+| PERF | BLOCKED | `41f61aa8` дал p95/p99 таймера приложения 17,471/18,145 мс в подтверждённом движении. WDDM и логические резервы совпали на кругах 4–6. Медиана working set 690,832→693,234 МиБ. Более ранний `2a12e1d` дал GPU RenderGraph p95 3,927 мс на Vulkan и 5,196 мс на DX12. Порог frame-critical streaming, plateau RAM и фактический показ открыты. Счётчик Rust подтвердил +0,717/+0,989 МиБ в совпадающих поздних окнах. [Память](ROUTE_HEAP_EVIDENCE.md) · [Bind groups](SKINNED_BIND_GROUP_EVIDENCE.md) · [FIFO/Immediate](VULKAN_PRESENT_MODE_EVIDENCE.md) · [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [GPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
 | START | BLOCKED | `41f61aa8` на 3440/200k: первая сессия новой staged копии и повтор после чтения. Верхние границы process-to-full PNG 4,636 и 4,467 с, интервалы пересекаются. Полная геометрия и те же точные 96 target mips. Состояние OS/device/shader caches, cold I/O и целевой corpus открыты. [Готовность](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
 | EDITOR | OPEN | `41f61aa8` подтвердил реальный выбор, move/Undo/Redo, Height/Smooth/Paint через seam, Save, независимый процесс editor reopen и incremental cook. Packed runtime сохранил pose/base/Inspectable, ROI совпал. Повтор cook записал 0 B. Полный целевой мир открыт. [Round trip](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
@@ -2570,3 +2570,114 @@ Wall p95 Δ −0,006/+0,017 мс, устойчивый выигрыш по ка�
 Измерение текущего узкого участка использует фактический
 Bevy pipeline, меняется работа подготовки bind groups,
 алгоритм visibility buffer здесь не переносится.
+
+
+### 2026-11-20. Проверка режима предъявления на маршруте у горизонта
+
+План до запуска. Берём один замороженный обычный release
+`22399dd88db184bec87ad213745b93e503cd78aa`, SHA-256 `D178D028…AD80C7`,
+пакет 200k из staged-pack-startup/pair-1, 3440×1440 при 120 Гц,
+Vulkan, наклон 0°, скорость 60/75 м/с. Основной конфиг
+без поля `window.present_mode` запрашивает FIFO. Вторая
+конфигурация добавляет только `auto_no_vsync`. Bevy 0.20.1
+просматривает Immediate, Mailbox, FIFO по порядку. Один
+узкий DEBUG-фильтр в обоих случаях запишет конкретный режим
+в конфигурации поверхности wgpu. До запуска проверяем
+синтетическую отказную пробу неверного хеша или режима.
+Одинаковное чтение пакета перед каждым прогоном и порядок AB/BA.
+
+Самопроверка плана. Сравнение определено только при одинаковых
+pin бинарника и пакета, действительном FIFO и отличном режиме
+в контрольной переменной, подтверждённом разрешении, реальном
+движении, одинаковых обязательных PNG и завершённом texture,
+terrain и mesh lifecycle. Фиксируем startup до target и
+readback, интервал кадров приложения p50/p95/p99, оба
+направления и разворот, foreground, wall/streaming и sampled
+memory. Любой fallback в FIFO не даёт ответа о разнице
+режимов. Вывод о снижении интервала принимаем при одинаковом
+направлении обеих пар. Проверяем DEBUG во время движения.
+Физическое предъявление остаётся отдельной приёмкой. Критерии
+ACCEPTANCE и штатный FIFO сохраняются. Исходный фреймворк и
+целевой исполняемый файл остаются одной ревизии для обеих рук.
+
+Опция глубины очереди имеет прямую точку подключения в Bevy
+`Window.desired_maximum_frame_latency`. Изменение имеет смысл
+после проверки present mode. Значение относится к запрошенной
+глубине, wgpu ограничивает его данными поверхности, Vulkan
+запрашивает минимум изображений на единицу больше. У пользователя
+есть разрешение на форки, если пригодное исправление требует
+изменить библиотеку.
+
+
+
+План следующего дифференциального замера подготовлен после первого
+прогона с реальным Immediate. Текущий `wgpu-hal 30.0.2` создаёт
+Windows acquire fence независимо от режима. [Upstream #10714](https://github.com/gfx-rs/wgpu/pull/10714)
+ограничивает только создание fence режимами FIFO и FIFO Relaxed.
+Для проверки готовим вне отслеживаемого дерева две локальные
+копии закреплённого архива. В обеих одинаковые Tracy spans вокруг
+post-acquire wait и reset. В одной также условие upstream.
+Сохраняем исходный checksum, файлы патча и locked offline
+resolution. Готовим исходники без компиляции параллельно
+обычному A/B.
+
+Самопроверка. Контроль сохраняет отдельное ожидание prior submission
+для reuse acquire semaphore, binary semaphore первого image submit,
+сигнал render-complete на present, timeout/error, unconfigure,
+порядок и владение ресурсами. Сигналов на один frame меньше только
+у диагностического host fence, для Immediate/Mailbox, как в upstream.
+Компиляция и нативный запуск после завершения основной матрицы.
+Сначала проверяем на точных FIFO и Immediate, есть ли материальное
+ожидание в обоих путях. Сравнение бэкпорта при том же Immediate
+и FIFO-контроль полезны при ненулевом ожидании. Require actual
+mode, frame join, route/transition/world readiness, exact checkpoints,
+clean exit. Перед возможным включением в движок нужны ordinary
+замеры, resize/surface reconfigure и контроль FIFO.
+
+
+
+Первый AB/BA `artifacts/present-mode-route/matrix-01` закрыт
+с четырьмя точными режимами Vulkan при 3440×1440 и прежним
+requested latency 2. Независимая проверка `process.csv`
+обнаружила, что обратный Immediate был foreground лишь на
+9 из 50 sampled строк процесса. Первый FIFO и Immediate
+дали 59/60 и 60/61, обратный FIFO 57/61. Заранее проверенный
+артефакт сравнения сохраняет потерю фокуса. Отбраковываем
+обратную пару для inference о режиме и повторяем её целиком
+с теми же пинами. До вычисления эффекта ужесточаем gate
+до устойчивого foreground в окнах движения.
+
+В повторной обратной паре потеря foreground продолжилась.
+В обоих обратных порядках нет общей подходящей области X240–600
+даже отдельно по направлениям. Gate выполнен только первой
+парой. В подтверждённом движении p50/p95/p99 FIFO составили
+8,518/12,916/14,112 мс, Immediate 5,150/12,687/13,870 мс.
+Восточный X240–600 почти не выиграл, на западном p95
+8,817→5,137 мс. Окна старта перекрылись. Единичное наблюдение
+пиков working set/private и WDDM собрано с 54/55 точек движения.
+Все шесть запусков прошли проверки траектории, покрытий,
+точных 96 mips, 97 подтверждённых terrain owners и 2 mesh LOD. Четыре PNG
+по одному checkpoint в каждой позе совпали во всех запусках.
+Штатный FIFO сохранён. Физический показ не измерен.
+[Отчёт](VULKAN_PRESENT_MODE_EVIDENCE.md)
+
+Переиспользуем прежние Tracy join и launch closure механизмы
+на текущих пакетах, добавив прямое подтверждение режима и foreground
+по всему анализируемому окну. В контрольном HAL оба режима,
+а в бэкпорте FIFO требуют post-acquire wait/reset на том же потоке
+после raw acquire. Immediate с бэкпортом требует полный join
+parent, prior submission, raw acquire и present с отсутствием
+post-fence spans по условию исходника. Для устранения потери
+foreground начальный диагностический участок может быть короче
+полного круга. Обнаружение потери фокуса остаётся причиной
+исключить соответствующий участок из приёмочного PERF.
+
+Контрольный Tracy release из точного чистого `22399dd` собран
+locked/offline Rust 1.99.1 с локальным override. Cargo подтвердил
+420 одинаковых узлов и 1755 рёбер графа. Выпущенный PE содержит
+абсолютный путь контрольного `native.rs` и оба wait/reset spans.
+SHA-256 бинарника
+`8FDF2C31B37171880D3DF0F6403646A86A7D6243BEAD683DE5F5D3EF838A0090`.
+Чек `hal-prep/build-control/receipt.json` имеет SHA-256
+`91B0A23820F76F1465248673E61DC2230A612A08CD99740161D1845B7238B9C7`.
+Tracy запуск и сборка варианта с бэкпортом впереди.
