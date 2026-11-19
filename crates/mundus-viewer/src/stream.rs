@@ -244,28 +244,29 @@ pub struct SunReadiness<'w, 's> {
 }
 
 impl SunReadiness<'_, '_> {
-    fn ready(
+    fn ready_batches(
         &self,
         sun: Entity,
         camera: Entity,
         shadows: bool,
         pipelines: &PipelineCache,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<usize>, String> {
         let Some((_, light)) = self.lights.iter().find(|(id, _)| id.id() == sun) else {
-            return Ok(false);
+            return Ok(None);
         };
         if light.shadow_maps_enabled != shadows {
-            return Ok(false);
+            return Ok(None);
         }
+        let mut batch_count = 0;
         if shadows {
             for index in 0..light.cascade_shadow_config.bounds.len() {
                 let view = RetainedViewEntity::new(sun.into(), Some(camera.into()), index as u32);
                 let (Some(phase), Some(queue)) = (self.phases.get(&view), self.pending.get(&view))
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if !queue.current_frame.is_empty() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 // A legitimately empty cascade is ready. Check pipelines only for
                 // actual queued shadow draws, including the portal camera's cascades.
@@ -275,13 +276,14 @@ impl SunReadiness<'_, '_> {
                     .chain(phase.batchable_meshes.keys().map(|(batch, _)| batch))
                     .chain(phase.unbatchable_meshes.keys().map(|(batch, _)| batch));
                 for batch in batches {
+                    batch_count += 1;
                     if !pipeline_ready(pipelines, batch.pipeline)? {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
             }
         }
-        Ok(true)
+        Ok(Some(batch_count))
     }
 }
 
@@ -326,11 +328,11 @@ pub fn gpu_readiness(
                 let Some(view) = room.preparation.check() else {
                     continue;
                 };
-                let mut ready = if let Some(sun) = room.sun {
-                    sunlight.ready(sun, view.camera, view.shadows, &pipelines)?
-                } else {
-                    true
-                };
+                let shadow_batches = if let Some(sun) = room.sun {
+                    let Some(batches) = sunlight.ready_batches(sun, view.camera, view.shadows, &pipelines)? else { continue };
+                    batches
+                } else { 0 };
+                let mut ready = true;
                 for (entity, mesh, material) in &room.assets {
                     ready &= draw_ready(view.camera, *entity)?
                         && meshes.get(*mesh).is_some()
@@ -342,8 +344,8 @@ pub fn gpu_readiness(
                         world.entity_mut(*entity).remove::<NoFrustumCulling>();
                     }
                     info!(
-                        "GPU ready {name} camera={:?} shadows={}",
-                        view.camera, view.shadows
+                        "GPU ready {name} view={} shadows_enabled={} shadow_batches={shadow_batches}",
+                        if view.camera == main { "main" } else { "portal" }, view.shadows
                     );
                 }
             }
@@ -454,6 +456,12 @@ pub fn stream_spaces(
                             room.sun.is_some(),
                             room.sun.as_ref().is_some_and(|s| s.shadows),
                         );
+                        if room.grass.unrepresentable != 0 {
+                            warn!(
+                                "{}: skipped {} grass blades outside GPU coordinate precision",
+                                load.space, room.grass.unrepresentable
+                            );
+                        }
                         let room = Resident {
                             sun: sun_entity,
                             textures: subjects,
