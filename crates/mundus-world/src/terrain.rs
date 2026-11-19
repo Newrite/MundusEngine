@@ -21,6 +21,13 @@ pub struct TerrainSample {
     pub material: u16,
 }
 
+impl TerrainSample {
+    /// Identity of the source values encoded by terrain geometry and its dependency hashes.
+    pub fn same_source(self, other: Self) -> bool {
+        self.height.to_bits() == other.height.to_bits() && self.material == other.material
+    }
+}
+
 /// Effective values of one changed terrain sample in the current operation's direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainSampleChange {

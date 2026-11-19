@@ -24,6 +24,27 @@ fn terrain(dimensions: [u32; 2]) -> Terrain {
 
 type PerimeterEdge = ([[u32; 3]; 2], [[u32; 3]; 2], [u16; 2]);
 
+#[test]
+fn signed_zero_height_reaches_the_adjacent_normal_halo() {
+    let source = terrain([33, 33]);
+    let before = TerrainSample {
+        height: -0.0,
+        material: 7,
+    };
+    let change = TerrainSampleChange {
+        coordinate: [17, 8],
+        before,
+        after: TerrainSample {
+            height: 0.0,
+            ..before
+        },
+    };
+    assert_eq!(
+        TerrainLayout::affected_pages(&source, &[change]),
+        BTreeSet::from([[0, 0], [1, 0]])
+    );
+}
+
 fn perimeter(page: &TerrainPage, bounds: [[f32; 2]; 2]) -> BTreeSet<PerimeterEdge> {
     checked_perimeter(page, bounds, 0)
 }

@@ -418,7 +418,7 @@ impl WorldEditor {
             if let Some(terrain) = &scene.terrain {
                 for (&index, &original) in &originals.samples {
                     let sample = terrain.samples[index];
-                    if sample != original {
+                    if !sample.same_source(original) {
                         layer.terrain_samples.push(TerrainOverride {
                             space: space.clone(),
                             coordinate: terrain.coordinate(index),

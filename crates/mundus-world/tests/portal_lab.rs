@@ -657,6 +657,70 @@ fn brush_changes_report_pages_at_the_seam_and_height_halo() {
 }
 
 #[test]
+fn sparse_layer_round_trips_an_effective_signed_zero_height() {
+    let space = "courtyard";
+    let scene_key = authored_index().space(space).unwrap().scene.clone();
+    let mut scene = SpaceScene::from_bytes(&source(&scene_key).unwrap()).unwrap();
+    let terrain = scene.terrain.as_mut().unwrap();
+    let coordinate = [24, 15];
+    let idx = (coordinate[1] * terrain.dimensions[0] + coordinate[0]) as usize;
+    terrain.samples[idx].height = -0.0;
+    let base = terrain.samples[idx];
+    let [x, _, z] = terrain.sample_position(coordinate).unwrap();
+    let radius = terrain.spacing * 0.25;
+    let bytes = serde_json::to_vec(&scene).unwrap();
+    let read = |key: &str| {
+        if key == scene_key {
+            Ok(bytes.clone())
+        } else {
+            source(key)
+        }
+    };
+    let mut editor = WorldEditor::open(read).unwrap();
+    let sample = |world: &WorldEditor| {
+        world
+            .scene(space)
+            .unwrap()
+            .terrain
+            .as_ref()
+            .unwrap()
+            .sample(coordinate)
+            .unwrap()
+    };
+    for (delta, changed, expected) in [(0.0, false, -0.0f32), (1.0, true, 1.0), (-1.0, true, 0.0)] {
+        let brush = TerrainBrush {
+            center: [x, z],
+            radius,
+            edit: TerrainEdit::Height { delta },
+        };
+        assert_eq!(editor.apply_terrain_brush(space, brush).unwrap(), changed);
+        assert_eq!(sample(&editor).height.to_bits(), expected.to_bits());
+    }
+    let mut saved = Vec::new();
+    editor.write_user_layer(&mut saved).unwrap();
+    let layer: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        layer["terrain_samples"],
+        json!([{
+            "space":space, "coordinate":coordinate, "sample":{"height":0.0,"material":base.material}
+        }])
+    );
+    let reopened = WorldEditor::open(|key| {
+        if key == USER_LAYER_KEY {
+            Ok(saved.clone())
+        } else {
+            read(key)
+        }
+    })
+    .unwrap();
+    assert_eq!(sample(&reopened).height.to_bits(), 0.0f32.to_bits());
+    assert_eq!(sample(&reopened).material, base.material);
+    let mut resaved = Vec::new();
+    reopened.write_user_layer(&mut resaved).unwrap();
+    assert_eq!(saved, resaved);
+}
+
+#[test]
 fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
     let mut editor = WorldEditor::open(source).unwrap();
     assert_eq!(editor.take_last_change(), None);

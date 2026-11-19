@@ -262,6 +262,16 @@ impl Overview {
         })
     }
 
+    pub(super) fn settled(&self) -> bool {
+        self.jobs.is_empty()
+            && self.ledger.retired.is_empty()
+            && self.rooms.values().all(|(_, cut)| {
+                cut.proposal
+                    .as_ref()
+                    .is_none_or(|proposal| !proposal.admitted)
+            })
+    }
+
     pub(super) fn flush(&mut self) -> io::Result<()> {
         if let Some(out) = &mut self.ledger.trace {
             out.flush()?;

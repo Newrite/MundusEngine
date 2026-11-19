@@ -16,6 +16,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_height(0.0)
+    }
+
+    fn with_height(height: f32) -> Self {
         IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
         let mut f = Fixture::grid(8, 3, true);
         let room = f.terrain.rooms.get_mut("yard").unwrap();
@@ -51,7 +55,7 @@ impl Harness {
                 dimensions: layout.dimensions,
                 samples: vec![
                     TerrainSample {
-                        height: 0.,
+                        height,
                         material: 0
                     };
                     layout.dimensions.into_iter().map(|v| v as usize).product()
@@ -194,6 +198,59 @@ impl Harness {
     fn status(&self) -> crate::terrain::edit::TerrainEditStatus {
         self.f.terrain.edit_status("yard").unwrap()
     }
+}
+
+#[test]
+fn signed_zero_replacements_keep_original_bits_until_both_ledgers_publish() {
+    let mut h = Harness::with_height(-0.0);
+    let old = (h.near(), h.fallback());
+    let capture = |h: &Harness, committed| {
+        h.f.terrain.rooms["yard"]
+            .capture(
+                &h.editor,
+                "yard",
+                Product::Near([0, 0], mundus_world::TerrainLod::Coarse),
+                committed,
+            )
+            .unwrap()
+    };
+    let before = capture(&h, true).source_hash();
+    for delta in [1.0, -1.0] {
+        assert!(
+            h.editor
+                .world
+                .apply_terrain_brush(
+                    "yard",
+                    TerrainBrush {
+                        center: [8., 8.],
+                        radius: 0.25,
+                        edit: TerrainEdit::Height { delta },
+                    }
+                )
+                .unwrap()
+        );
+        h.notify();
+    }
+    let height_bits = |committed| {
+        capture(&h, committed)
+            .build(0)
+            .unwrap()
+            .vertices
+            .into_iter()
+            .find(|v| v.position[0] == 8.0 && v.position[2] == 8.0)
+            .unwrap()
+            .position[1]
+            .to_bits()
+    };
+    assert_eq!(height_bits(true), (-0.0f32).to_bits());
+    assert_eq!(height_bits(false), 0.0f32.to_bits());
+    let target = capture(&h, false).source_hash();
+    assert_ne!(target, before);
+    assert_eq!(capture(&h, true).source_hash(), before);
+    h.until(true, |s| s.status().published == 2);
+    assert_eq!(capture(&h, true).source_hash(), target);
+    assert_ne!(h.near(), old.0);
+    assert_ne!(h.fallback(), old.1);
 }
 
 #[test]

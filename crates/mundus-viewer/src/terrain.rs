@@ -523,6 +523,7 @@ impl TerrainStream {
     pub fn settled(&self) -> bool {
         self.job.is_none()
             && self.retired.is_empty()
+            && self.overview.settled()
             && !self.rooms.values().any(|r| {
                 r.edits.phase == EditPhase::Building || r.live.phase == EditPhase::Building
             })
