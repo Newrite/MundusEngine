@@ -18,7 +18,7 @@ pub(crate) use large_terrain_edit::{
 use terrain::{Terrain, TerrainProof, TerrainView};
 pub(crate) use terrain_edit::{TerrainEditRoute, record as record_terrain_edit};
 pub(crate) use terrain_flight::{
-    TerrainFlightRoute, drive as drive_terrain_flight, record as record_terrain_flight,
+    FlightPitch, TerrainFlightRoute, drive as drive_terrain_flight, record as record_terrain_flight,
 };
 
 use crate::{
