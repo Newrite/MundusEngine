@@ -1,5 +1,13 @@
 use super::*;
 
+fn capacity(transient_free: u64, steady_free: u64, other_can_downgrade: bool) -> GpuCapacity {
+    GpuCapacity {
+        transient_free,
+        steady_free,
+        other_can_downgrade,
+    }
+}
+
 #[test]
 fn admission_includes_old_allocations_integrity_reads_and_device_limit() {
     let layout = TextureLayout::new(256, 128).unwrap();
@@ -8,16 +16,55 @@ fn admission_includes_old_allocations_integrity_reads_and_device_limit() {
     let coarse_bytes = coarse.range.end - coarse.range.start;
     let retained = coarse_bytes;
     let budget = full + retained - 1;
-    let a = admit(layout, 0, budget - retained, u64::MAX, 8192).unwrap();
+    let a = admit(
+        layout,
+        0,
+        capacity(budget - retained, budget, false),
+        u64::MAX,
+        8192,
+    )
+    .unwrap();
     assert_eq!(a.mip, 1);
     assert_eq!(a.payload, coarse_bytes);
-    let smaller = admit(layout, 0, u64::MAX, u64::MAX, 32).unwrap();
+    let smaller = admit(layout, 0, capacity(u64::MAX, u64::MAX, false), u64::MAX, 32).unwrap();
     assert_eq!(smaller.mip, 3);
     let last = layout.tail(layout.mip_count() - 1).unwrap();
     let min_read = Vfs::range_read_bound(last.range, full).unwrap();
     assert!(min_read > 4);
-    assert!(admit(layout, 0, u64::MAX, min_read - 1, 8192).is_none());
-    assert!(admit(layout, 0, 3, u64::MAX, 8192).is_none());
+    assert!(
+        admit(
+            layout,
+            0,
+            capacity(u64::MAX, u64::MAX, false),
+            min_read - 1,
+            8192
+        )
+        .is_none()
+    );
+    assert!(admit(layout, 0, capacity(3, 3, false), u64::MAX, 8192).is_none());
+}
+
+#[test]
+fn a_saturated_budget_preserves_one_replacement_until_all_tiers_are_terminal() {
+    let layout = TextureLayout::new(256, 256).unwrap();
+    let full = layout.byte_len();
+    let last = layout.mip_count() - 1;
+    let select = |mip, gpu| admit(layout, mip, gpu, u64::MAX, 8192).map(|a| a.mip);
+
+    // At exactly the full chain size, mip 0 would leave no room to replace it.
+    assert_eq!(select(0, capacity(full, full, false)), Some(1));
+    let budget = full + TERMINAL_BYTES;
+    assert_eq!(select(0, capacity(budget, budget, false)), Some(0));
+    // The old full chain stays bound. Only the 4-byte terminal tier can start.
+    assert_eq!(
+        select(1, capacity(TERMINAL_BYTES, budget, false)),
+        Some(last)
+    );
+    // Another ID may not consume the only replacement space while mip 0 lives.
+    assert_eq!(select(last, capacity(4, 4, true)), None);
+    // All-terminal textures can fill the budget (including the last 4 bytes).
+    assert_eq!(select(0, capacity(4, 4, false)), Some(last));
+    assert_eq!(select(0, capacity(3, 3, false)), None);
 }
 
 #[test]

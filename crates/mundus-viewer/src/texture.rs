@@ -98,10 +98,35 @@ struct Admission {
     read_bound: u64,
 }
 
+// Every RGBA8 chain ends in a four-byte, 1×1 tail. With one upload at a
+// time, a single terminal replacement can make progress for any resident.
+const TERMINAL_BYTES: u64 = 4;
+
+struct GpuCapacity {
+    transient_free: u64,
+    steady_free: u64,
+    other_can_downgrade: bool,
+}
+
+impl GpuCapacity {
+    fn fits(&self, bytes: u64) -> bool {
+        let spare = if bytes > TERMINAL_BYTES || self.other_can_downgrade {
+            TERMINAL_BYTES
+        } else {
+            0
+        };
+        bytes <= self.transient_free
+            && self
+                .steady_free
+                .checked_sub(bytes)
+                .is_some_and(|remaining| remaining >= spare)
+    }
+}
+
 fn admit(
     layout: TextureLayout,
     desired: u32,
-    free_gpu: u64,
+    gpu: GpuCapacity,
     read_limit: u64,
     device_dimension: u32,
 ) -> Option<Admission> {
@@ -109,7 +134,7 @@ fn admit(
         let tail = layout.tail(mip)?;
         let payload = tail.range.end - tail.range.start;
         let read_bound = Vfs::range_read_bound(tail.range.clone(), layout.byte_len())?;
-        (payload <= free_gpu
+        (gpu.fits(payload)
             && read_bound <= read_limit
             && tail.width.max(tail.height) <= device_dimension)
             .then_some(Admission {
@@ -424,7 +449,13 @@ impl TextureStream {
         if self.job.is_some() || self.device_dimension == 0 {
             return;
         }
-        let available = self.budgets.gpu_bytes - self.reserved();
+        let transient_free = self.budgets.gpu_bytes - self.reserved();
+        let resident_bytes: u64 = self.resident.values().map(|a| a.tier.bytes).sum();
+        let can_downgrade = self
+            .resident
+            .values()
+            .filter(|a| a.tier.bytes > TERMINAL_BYTES)
+            .count();
         let mut order: Vec<_> = self.demands.iter().map(|(&slot, &d)| (slot, d)).collect();
         // Visible main before portal; within each class, largest screen extent first.
         order.sort_unstable_by_key(|(slot, d)| {
@@ -432,15 +463,24 @@ impl TextureStream {
         });
         for (slot, demand) in order {
             let desired = demand.requested().expect("active demand");
-            let current = self.resident.get(&slot).map(|a| a.tier.mip);
+            let previous = self.resident.get(&slot);
+            let current = previous.map(|a| a.tier.mip);
             if current == Some(desired) {
                 continue;
             }
             let meta = &self.metadata[slot];
+            // The old image and pending retirements occupy the transient budget.
+            // After the swap, this slot owns only the new allocation.
+            let old_bytes = previous.map_or(0, |a| a.tier.bytes);
+            let capacity = GpuCapacity {
+                transient_free,
+                steady_free: self.budgets.gpu_bytes - (resident_bytes - old_bytes),
+                other_can_downgrade: can_downgrade > usize::from(old_bytes > TERMINAL_BYTES),
+            };
             let selected = admit(
                 meta.layout,
                 desired,
-                available,
+                capacity,
                 self.budgets.read_bytes,
                 self.device_dimension,
             );
