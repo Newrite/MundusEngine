@@ -15,6 +15,7 @@ struct Panel {
 
 impl Panel {
     fn frame(&mut self, events: Vec<Event>) {
+        self.stream.service_save(&mut self.editor).unwrap();
         let input = RawInput {
             events,
             screen_rect: Some(egui::Rect::from_min_size(

@@ -626,11 +626,14 @@ fn record_frame(
                 if frame.heights != Some(expected) {
                     return Err("brush result disagrees with the authored sample heights".into());
                 }
-                resources
+                if !resources
                     .author
                     .as_deref_mut()
                     .ok_or("editor is unavailable")?
-                    .save()?;
+                    .poll_save()?
+                {
+                    return Ok(false);
+                }
                 route.event(&frame, "saved", None)?;
                 route.advance(if held { Step::Away } else { Step::LiveNear });
             }

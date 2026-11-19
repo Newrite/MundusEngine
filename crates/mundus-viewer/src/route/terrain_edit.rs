@@ -521,8 +521,7 @@ fn record_frame(
             } else {
                 route.handoff.is_some() && status.is_some_and(|status| status.discarded > 0)
             };
-            if applied {
-                editor.save().map_err(|error| error.to_string())?;
+            if applied && editor.poll_save()? {
                 route.step = Step::After;
             }
             return Ok(false);

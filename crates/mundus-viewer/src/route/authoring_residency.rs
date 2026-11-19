@@ -526,7 +526,9 @@ fn record_step(
         Step::Save if world.stream.ready(COURTYARD) => {
             world.require_absent(&annex)?;
             world.require_absent(&route.inherited)?;
-            world.editor.save()?;
+            if !world.editor.poll_save()? {
+                return Ok(false);
+            }
             let inherited = route.inherited.clone();
             route.log(world, "saved", &inherited, None)?;
             return Ok(true);
