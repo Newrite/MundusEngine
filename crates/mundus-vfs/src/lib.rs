@@ -1,0 +1,342 @@
+//! Layered logical resources and immutable on-disk pack snapshots.
+mod catalog;
+mod publish;
+
+pub use publish::{PublishStats, publish};
+
+use catalog::{Catalog, Entry};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, Metadata},
+    io::{self, Read, Seek, SeekFrom, Write},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const BLOCK: usize = 64 * 1024;
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+fn argument(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Validates one portable, canonical relative logical path.
+pub fn validate_key(key: &str) -> io::Result<()> {
+    if key.len() > u16::MAX.into() {
+        return Err(argument("logical key too long"));
+    }
+    for component in key.split('/') {
+        let stem = component.split('.').next().unwrap_or_default();
+        let device = matches!(stem, "aux" | "con" | "prn" | "nul")
+            || ["com", "lpt"].iter().any(|prefix| {
+                stem.strip_prefix(prefix)
+                    .is_some_and(|s| matches!(s.as_bytes(), [b'1'..=b'9']))
+            });
+        if component.is_empty()
+            || component.len() > 255
+            || component.ends_with('.')
+            || device
+            || !component
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        {
+            return Err(argument("invalid canonical resource name"));
+        }
+    }
+    Ok(())
+}
+
+fn check_node(meta: &Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid("reparse point in mount"));
+        }
+    }
+    if !(meta.is_file() || meta.is_dir()) {
+        return Err(invalid("link or special file in mount"));
+    }
+    Ok(())
+}
+
+fn root_dir(root: &Path) -> io::Result<PathBuf> {
+    let root = root.canonicalize()?;
+    if !root.is_dir() {
+        return Err(argument("mount root must be a directory"));
+    }
+    Ok(root)
+}
+
+#[derive(Clone)]
+enum Backend {
+    Loose,
+    Packed(Catalog),
+}
+
+#[derive(Clone)]
+pub struct Mount {
+    root: PathBuf,
+    backend: Arc<Backend>,
+}
+
+impl Mount {
+    pub fn loose(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            root: root_dir(root)?,
+            backend: Arc::new(Backend::Loose),
+        })
+    }
+    pub fn packed(root: &Path) -> io::Result<Self> {
+        let root = root_dir(root)?;
+        // Windows cannot replace an open destination on all supported volumes.
+        // This lock is held only while a mount copies the index into memory.
+        let gate = root.join(catalog::LOCK);
+        check_node(&fs::symlink_metadata(&gate)?)?;
+        let gate = File::open(gate)?;
+        gate.lock_shared()?;
+        let index = root.join(catalog::ACTIVE);
+        check_node(&fs::symlink_metadata(&index)?)?;
+        let entries = catalog::open(&index)?;
+        Ok(Self {
+            root,
+            backend: Arc::new(Backend::Packed(entries)),
+        })
+    }
+
+    fn locate(&self, key: &str) -> io::Result<Option<Resource<'_>>> {
+        match self.backend.as_ref() {
+            Backend::Packed(catalog) => {
+                let Some(entry) = catalog.get(key) else {
+                    let directory = format!("{key}/");
+                    let is_directory = catalog
+                        .range(directory.clone()..)
+                        .next()
+                        .is_some_and(|(first, _)| first.starts_with(&directory));
+                    let parent_is_file = key
+                        .match_indices('/')
+                        .any(|(i, _)| catalog.contains_key(&key[..i]));
+                    if is_directory || parent_is_file {
+                        return Err(invalid(&format!("file/directory conflict resolving {key}")));
+                    }
+                    return Ok(None);
+                };
+                Resource::packed(&self.root, key, entry).map(Some)
+            }
+            Backend::Loose => {
+                let mut path = self.root.clone();
+                let mut components = key.split('/').peekable();
+                while let Some(component) = components.next() {
+                    path.push(component);
+                    let meta = match fs::symlink_metadata(&path) {
+                        Ok(meta) => meta,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                        Err(err) => return Err(err),
+                    };
+                    check_node(&meta)?;
+                    if meta.is_dir() != components.peek().is_some() {
+                        return Err(invalid(&format!("file/directory conflict resolving {key}")));
+                    }
+                }
+                // NTFS may resolve a case-folded name or an 8.3 alias.
+                #[cfg(windows)]
+                if path.canonicalize()?.as_os_str() != path.as_os_str() {
+                    return Err(invalid("loose resource alias"));
+                }
+                let file = File::open(path)?;
+                let len = file.metadata()?.len();
+                Ok(Some(Resource {
+                    file,
+                    offset: 0,
+                    len,
+                    entry: None,
+                }))
+            }
+        }
+    }
+
+    fn keys(&self, keys: &mut BTreeSet<String>) -> io::Result<()> {
+        match self.backend.as_ref() {
+            Backend::Packed(catalog) => keys.extend(catalog.keys().cloned()),
+            Backend::Loose => {
+                let mut dirs = vec![String::new()];
+                while let Some(prefix) = dirs.pop() {
+                    for item in fs::read_dir(self.root.join(&prefix))? {
+                        let item = item?;
+                        let name = item
+                            .file_name()
+                            .into_string()
+                            .map_err(|_| invalid("non-UTF8 filename"))?;
+                        let key = if prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{prefix}/{name}")
+                        };
+                        validate_key(&key)?;
+                        let meta = fs::symlink_metadata(item.path())?;
+                        check_node(&meta)?;
+                        if meta.is_dir() {
+                            dirs.push(key);
+                        } else {
+                            keys.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct Vfs {
+    mounts: Vec<Mount>,
+}
+
+impl Vfs {
+    pub fn new(mounts: Vec<Mount>) -> Self {
+        Self { mounts }
+    }
+
+    fn locate(&self, key: &str) -> io::Result<Resource<'_>> {
+        validate_key(key)?;
+        for mount in self.mounts.iter().rev() {
+            if let Some(resource) = mount.locate(key)? {
+                return Ok(resource);
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, key.to_owned()))
+    }
+
+    /// Sorted, deduplicated logical keys visible across all mounts.
+    pub fn keys(&self) -> io::Result<Vec<String>> {
+        let mut keys = BTreeSet::new();
+        for mount in &self.mounts {
+            mount.keys(&mut keys)?;
+        }
+        Ok(keys.into_iter().collect())
+    }
+
+    pub fn read(&self, key: &str) -> io::Result<Vec<u8>> {
+        let mut resource = self.locate(key)?;
+        resource.bytes(0..resource.len)
+    }
+
+    /// Half-open range relative to the resource; out-of-bounds requests fail.
+    pub fn read_range(&self, key: &str, range: Range<u64>) -> io::Result<Vec<u8>> {
+        self.locate(key)?.bytes(range)
+    }
+
+    /// Streams and validates a complete resource, using bounded payload memory.
+    pub fn copy_to(&self, key: &str, output: &mut impl Write) -> io::Result<u64> {
+        let mut resource = self.locate(key)?;
+        resource.visit(0..resource.len, |bytes| output.write_all(bytes))?;
+        Ok(resource.len)
+    }
+}
+
+struct Resource<'a> {
+    file: File,
+    offset: u64,
+    len: u64,
+    entry: Option<&'a Entry>,
+}
+
+impl<'a> Resource<'a> {
+    fn packed(root: &Path, key: &str, entry: &'a Entry) -> io::Result<Self> {
+        let name = catalog::shard_name(entry.shard);
+        let path = root.join(&name);
+        let context = |err: io::Error| {
+            let kind = if err.kind() == io::ErrorKind::NotFound {
+                io::ErrorKind::InvalidData
+            } else {
+                err.kind()
+            };
+            io::Error::new(
+                kind,
+                format!("resource {key} refers to shard {name}: {err}"),
+            )
+        };
+        let meta = fs::symlink_metadata(&path).map_err(context)?;
+        check_node(&meta)?;
+        if !meta.is_file() {
+            return Err(invalid(&format!("shard for {key} must be a regular file")));
+        }
+        let file = File::open(path).map_err(context)?;
+        if entry.offset + entry.len > file.metadata()?.len() {
+            return Err(invalid(&format!("truncated shard for {key}")));
+        }
+        Ok(Self {
+            file,
+            offset: entry.offset,
+            len: entry.len,
+            entry: Some(entry),
+        })
+    }
+    fn bytes(&mut self, range: Range<u64>) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.visit(range, |chunk| {
+            bytes.try_reserve(chunk.len()).map_err(io::Error::other)?;
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(bytes)
+    }
+
+    fn visit(
+        &mut self,
+        range: Range<u64>,
+        mut accept: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if range.start > range.end || range.end > self.len {
+            return Err(argument("invalid resource range"));
+        }
+        if range.is_empty() {
+            return Ok(());
+        }
+        let block = BLOCK as u64;
+        let packed = self.entry.is_some();
+        let mut whole_hash =
+            (packed && self.len > block && range == (0..self.len)).then(blake3::Hasher::new);
+        let mut pos = if packed {
+            range.start / block * block
+        } else {
+            range.start
+        };
+        self.file.seek(SeekFrom::Start(self.offset + pos))?;
+        let limit = if packed { self.len } else { range.end };
+        let mut buf = vec![0; (limit - pos).min(block) as usize];
+        while pos < range.end {
+            let size = (limit - pos).min(block) as usize;
+            let bytes = &mut buf[..size];
+            self.file.read_exact(bytes)?;
+            if let Some(entry) = self.entry {
+                let expected = if entry.blocks.is_empty() {
+                    &entry.digest
+                } else {
+                    &entry.blocks[(pos / block) as usize]
+                };
+                if blake3::hash(bytes).as_bytes() != expected {
+                    return Err(invalid("resource digest mismatch"));
+                }
+                if let Some(hash) = &mut whole_hash {
+                    hash.update(bytes);
+                }
+            }
+            let start = range.start.saturating_sub(pos) as usize;
+            let end = (range.end - pos).min(size as u64) as usize;
+            accept(&bytes[start..end])?;
+            pos += size as u64;
+        }
+        if let (Some(hash), Some(entry)) = (whole_hash, self.entry)
+            && hash.finalize().as_bytes() != &entry.digest
+        {
+            return Err(invalid("whole resource digest mismatch"));
+        }
+        Ok(())
+    }
+}
