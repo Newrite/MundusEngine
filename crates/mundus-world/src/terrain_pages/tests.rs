@@ -259,3 +259,63 @@ fn source_hash_tracks_normal_halo_heights_and_only_retained_materials() {
     assert_ne!(layout.source_hash(&terrain, coord, lod).unwrap(), edited);
     assert_eq!(layout.source_hash(&terrain, far, lod).unwrap(), independent);
 }
+
+#[test]
+fn border_normals_use_global_neighbours_and_rounded_xz_spans() {
+    let mut terrain = Terrain {
+        origin: [16_777_216.0, 0.0],
+        spacing: 2.5,
+        dimensions: [18, 2],
+        samples: vec![
+            TerrainSample {
+                height: 0.0,
+                material: 0
+            };
+            36
+        ],
+    };
+    terrain.samples[15].height = 3.0;
+    terrain.samples[17].height = 7.0;
+    terrain.samples[18 + 16].height = 5.0;
+
+    let layout = TerrainLayout::from(&terrain);
+    let expected = [-1.0, 1.0, -2.0].map(|component| component / 6.0f32.sqrt());
+    for coord in [[0, 0], [1, 0]] {
+        let page = layout
+            .build_page(&terrain, coord, TerrainLod::Fine)
+            .unwrap();
+        let vertex = page
+            .vertices
+            .iter()
+            .find(|vertex| vertex.position == [16_777_256.0, 0.0, 0.0])
+            .unwrap();
+        for (actual, expected) in vertex.normal.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= f32::EPSILON,
+                "{actual} != {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn page_decode_rejects_intermediate_coordinate_collapse() {
+    let terrain = terrain([5, 2]);
+    let layout = TerrainLayout::from(&terrain);
+    let bytes = layout
+        .build_page(&terrain, [0, 0], TerrainLod::Fine)
+        .unwrap()
+        .encode();
+    let collapsed = TerrainLayout {
+        // Rounded X values relative to origin are [0, 2, 4, 4, 6].
+        origin: [16_777_216.0, 0.0],
+        spacing: 1.5,
+        ..layout
+    };
+    assert!(collapsed.page_bounds([0, 0]).is_none());
+    assert!(
+        collapsed
+            .decode_page([0, 0], TerrainLod::Fine, &bytes)
+            .is_err()
+    );
+}
