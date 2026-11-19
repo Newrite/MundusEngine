@@ -46,16 +46,23 @@ fn grouped_binding_skips_unchanged_handles_and_rebinds_reopened_entities() {
     );
     assert!(bind(app.world_mut(), &mut geometry));
     let identity = |w: &World| {
-        let (_, entity, mesh, material) = w
+        let binding = w
             .resource::<Stream>()
             .mesh_placement(main, "sculpture-west")
             .unwrap();
-        assert_eq!(w.get::<Mesh3d>(entity).unwrap().0.id(), mesh);
+        assert!(binding.member.is_none());
         assert_eq!(
-            w.get::<PlacementIdentity>(entity).unwrap().record.id,
+            w.get::<Mesh3d>(binding.entity).unwrap().0.id(),
+            binding.mesh
+        );
+        assert_eq!(
+            w.get::<PlacementIdentity>(binding.entity)
+                .unwrap()
+                .record
+                .id,
             "sculpture-west"
         );
-        (entity, mesh, material)
+        (binding.entity, binding.mesh, binding.material)
     };
     let (entity, original, material) = identity(app.world());
     assert!(!bind(app.world_mut(), &mut geometry));

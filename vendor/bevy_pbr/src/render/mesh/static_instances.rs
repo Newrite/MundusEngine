@@ -29,6 +29,11 @@ impl StaticMeshInstances {
         Some(Self(poses))
     }
 
+    /// Ordered local-space transforms represented by this draw.
+    pub fn transforms(&self) -> &[Affine3A] {
+        &self.0
+    }
+
     /// Encoded bytes per element of the standard PBR mesh storage array.
     pub fn instance_stride() -> u64 {
         MeshUniform::min_size().get()

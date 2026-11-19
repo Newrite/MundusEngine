@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use bevy::{
     core_pipeline::core_3d::Opaque3d,
+    pbr::StaticMeshInstanceBuffers,
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems, render_phase::ViewBinnedRenderPhases,
@@ -10,10 +11,16 @@ use bevy::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Draw {
+    Automatic([Entity; 2]),
+    Static { entity: Entity, visible: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Batch {
     camera: Entity,
     mesh: AssetId<Mesh>,
-    placements: [Entity; 2],
+    draw: Draw,
 }
 
 #[derive(Default)]
@@ -30,14 +37,10 @@ impl BatchProbe {
         &self,
         camera: Entity,
         mesh: AssetId<Mesh>,
-        placements: [Entity; 2],
+        draw: Draw,
     ) -> Option<usize> {
         let mut state = self.0.lock().ok()?;
-        let requested = Batch {
-            camera,
-            mesh,
-            placements,
-        };
+        let requested = Batch { camera, mesh, draw };
         if state.requested != Some(requested) {
             *state = Observation {
                 requested: Some(requested),
@@ -65,30 +68,47 @@ fn observe_opaque_batch(
     probe: Res<BatchProbe>,
     phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
     pipelines: Res<PipelineCache>,
+    buffers: Res<StaticMeshInstanceBuffers>,
 ) {
     let Ok(mut state) = probe.0.lock() else {
         return;
     };
-    let Some(request) = state
-        .requested
-        .filter(|_| state.observed_instances.is_none())
-    else {
+    let Some(request) = state.requested else {
         return;
     };
-    // The viewer cameras use direct drawing. Bevy places these instances in
-    // a single batchable bin keyed by pipeline, material binding and mesh.
+    if matches!(request.draw, Draw::Automatic(_)) && state.observed_instances.is_some() {
+        return;
+    }
     state.observed_instances = phases.iter().find_map(|(view, phase)| {
         if view.main_entity.id() != request.camera || view.auxiliary_entity.is_some() {
             return None;
         }
+        let placements = match request.draw {
+            Draw::Automatic(placements) => placements,
+            Draw::Static { entity, visible } => {
+                let entity = MainEntity::from(entity);
+                let count = buffers.instance_count(entity, request.mesh)?;
+                let mut matching = phase.unbatchable_meshes.iter().filter(|((_, bin), items)| {
+                    bin.asset_id == request.mesh.untyped() && items.entities.contains_key(&entity)
+                });
+                return match (visible, matching.next()) {
+                    (true, Some(((batch, _), _)))
+                        if pipelines.get_render_pipeline(batch.pipeline).is_some() =>
+                    {
+                        Some(count as usize)
+                    }
+                    (false, None) => Some(count as usize),
+                    _ => None,
+                };
+            }
+        };
         phase
             .batchable_meshes
             .iter()
             .find_map(|((batch, bin), items)| {
                 (bin.asset_id == request.mesh.untyped()
                     && pipelines.get_render_pipeline(batch.pipeline).is_some()
-                    && request
-                        .placements
+                    && placements
                         .iter()
                         .all(|entity| items.entities().contains_key(&MainEntity::from(*entity))))
                 .then_some(items.entities().len())

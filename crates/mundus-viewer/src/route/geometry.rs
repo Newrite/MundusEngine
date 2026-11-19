@@ -5,10 +5,13 @@ use std::{
     path::Path,
 };
 
-use bevy::{camera::visibility::VisibleEntities, ecs::system::SystemParam, prelude::*};
+use bevy::{
+    camera::visibility::VisibleEntities, ecs::system::SystemParam, pbr::StaticMeshInstances,
+    prelude::*,
+};
 use mundus_world::{BaseGeometry, PlacementMarker, Pose, WorldIndex};
 
-use super::batch::BatchProbe;
+use super::batch::{BatchProbe, Draw};
 use crate::{
     geometry::MeshStream,
     pose,
@@ -53,6 +56,7 @@ const OBSERVATORY: PlacementKey = PlacementKey {
 struct Binding {
     key: PlacementKey,
     entity: Entity,
+    member: Option<usize>,
     pose: Pose,
     mesh: AssetId<Mesh>,
     material: AssetId<StandardMaterial>,
@@ -64,7 +68,7 @@ struct Binding {
 
 impl Binding {
     fn same_record(self, other: Self) -> bool {
-        self.key == other.key && self.pose == other.pose
+        self.key == other.key && self.pose == other.pose && self.member == other.member
     }
 }
 
@@ -75,7 +79,9 @@ type Placements<'w, 's> = Query<
         &'static Mesh3d,
         &'static MeshMaterial3d<StandardMaterial>,
         &'static Transform,
-        &'static PlacementIdentity,
+        &'static GlobalTransform,
+        Option<&'static PlacementIdentity>,
+        Option<&'static StaticMeshInstances>,
     ),
 >;
 
@@ -121,25 +127,43 @@ impl Geometry<'_, '_> {
     }
 
     fn binding(&self, rooms: &Stream, key: PlacementKey) -> Result<Binding, String> {
-        let (base, entity, mesh, material) = rooms
+        let placement = rooms
             .mesh_placement(key.space, key.id)
             .ok_or_else(|| format!("missing bound placement {}/{}", key.space, key.id))?;
-        let (render_mesh, render_material, transform, identity) =
+        let crate::stream::BoundPlacement {
+            record,
+            entity,
+            mesh,
+            material,
+            member,
+        } = placement;
+        let (render_mesh, render_material, local, global, identity, group) =
             self.placements.get(entity).map_err(|error| {
                 format!(
                     "missing rendering components for {}/{}: {error}",
                     key.space, key.id
                 )
             })?;
-        let record = &identity.record;
-        if identity.space.as_ref() != key.space
-            || record.id != key.id
+        let correct_pose = match (member, identity, group) {
+            (None, Some(identity), None) => {
+                identity.space.as_ref() == key.space
+                    && identity.record.as_ref() == record
+                    && record.pose == pose(*local)
+            }
+            (Some(offset), None, Some(group)) => {
+                group.transforms().get(offset).is_some_and(|instance| {
+                    global.affine() * *instance == crate::transform(record.pose).compute_affine()
+                })
+            }
+            _ => false,
+        };
+        if record.id != key.id
             || record.base != key.base
             || record.marker != key.marker
-            || record.pose != pose(*transform)
+            || !correct_pose
         {
             return Err(format!(
-                "wrong placement record on {}/{}",
+                "wrong placement record or draw transform on {}/{}",
                 key.space, key.id
             ));
         }
@@ -147,8 +171,7 @@ impl Geometry<'_, '_> {
         let lod = stream
             .level(key.base)
             .ok_or_else(|| format!("missing GPU LOD for {}/{}", key.space, key.id))?;
-        if base != key.base
-            || mesh != render_mesh.id()
+        if mesh != render_mesh.id()
             || material != render_material.id()
             || stream.handle(key.base, lod) != Some(mesh)
         {
@@ -158,6 +181,7 @@ impl Geometry<'_, '_> {
         Ok(Binding {
             key,
             entity,
+            member,
             pose: record.pose,
             mesh,
             material,
@@ -168,12 +192,40 @@ impl Geometry<'_, '_> {
         })
     }
 
+    fn observed_instances(&self, west: Binding, draw: Draw) -> Result<Option<usize>, String> {
+        let probe = self.batch.as_ref().ok_or("missing render batch probe")?;
+        let count = probe.instances(self.surface()?.main_camera, west.mesh, draw);
+        if count.is_some_and(|n| n != 2) {
+            return Err(format!(
+                "expected exactly two courtyard sculpture instances, got {count:?}"
+            ));
+        }
+        Ok(count)
+    }
+
+    fn static_instances(&self, binding: Binding) -> Result<Option<usize>, String> {
+        if binding.member.is_none() {
+            return Ok(Some(0));
+        }
+        self.observed_instances(
+            binding,
+            Draw::Static {
+                entity: binding.entity,
+                visible: binding.main_visible,
+            },
+        )
+    }
+
     fn courtyard(&self, rooms: &Stream) -> Result<[Binding; 3], String> {
         let west = self.binding(rooms, WEST)?;
         let east = self.binding(rooms, EAST)?;
         if west.mesh != east.mesh
             || west.material != east.material
-            || west.entity == east.entity
+            || match (west.member, east.member) {
+                (None, None) => west.entity == east.entity,
+                (Some(a), Some(b)) => west.entity != east.entity || a == b,
+                _ => true,
+            }
             || west.pose == east.pose
         {
             return Err(
@@ -283,22 +335,17 @@ impl MeshProof {
         }
         let bindings @ [west, east, _] = geometry.courtyard(rooms)?;
         let coarse_mesh = self.coarse_mesh(geometry)?;
-        let batch = geometry
-            .batch
-            .as_ref()
-            .ok_or("missing render batch probe")?;
-        let Some(instances) = batch.instances(
-            geometry.surface()?.main_camera,
-            west.mesh,
-            [west.entity, east.entity],
-        ) else {
+        let draw = if west.member.is_some() {
+            Draw::Static {
+                entity: west.entity,
+                visible: true,
+            }
+        } else {
+            Draw::Automatic([west.entity, east.entity])
+        };
+        let Some(instances) = geometry.observed_instances(west, draw)? else {
             return Ok(false);
         };
-        if instances != 2 {
-            return Err(format!(
-                "expected both courtyard sculptures in one two-instance opaque bin, got {instances}"
-            ));
-        }
         for binding in bindings {
             self.write(
                 "spawn",
@@ -357,8 +404,15 @@ impl MeshProof {
                     .into(),
             );
         }
+        let Some(count) = geometry.static_instances(bindings[0])? else {
+            return Ok(false);
+        };
         for binding in bindings {
-            self.write("reload", binding, 0)?;
+            self.write(
+                "reload",
+                binding,
+                if binding.member.is_some() { count } else { 0 },
+            )?;
         }
         self.reloaded = Some(bindings[0]);
         Ok(true)
@@ -372,7 +426,10 @@ impl MeshProof {
                 "main and portal rooms must share a GPU mesh visible through the portal".into(),
             );
         }
-        self.write("open", west, 0)?;
+        let Some(count) = geometry.static_instances(west)? else {
+            return Ok(false);
+        };
+        self.write("open", west, count)?;
         self.write("open", observatory, 0)?;
         Ok(true)
     }
@@ -413,8 +470,11 @@ impl MeshProof {
                 binding.budget_hold,
             ));
         }
+        let Some(count) = geometry.static_instances(binding)? else {
+            return Ok(false);
+        };
         if captured {
-            self.write(view.event(), binding, 0)?;
+            self.write(view.event(), binding, count)?;
             if matches!(view, MeshView::Near) {
                 self.near = Some(binding);
             }
@@ -433,6 +493,7 @@ impl MeshProof {
         let Binding {
             key,
             entity,
+            member: _,
             pose,
             mesh,
             material,

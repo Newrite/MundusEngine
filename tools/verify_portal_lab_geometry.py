@@ -124,7 +124,7 @@ def verify(rows, ranges, loose, limited):
             max(int(row["gpu_reserved_bytes"]) for row in rows))
 
 
-def verify_checkpoints(folder, limited):
+def verify_checkpoints(folder, limited, grouped=False):
     rows = read_csv(folder / "mesh-route.csv")
     west, east = "sculpture-west", "sculpture-east"
     for name in ("18-mesh-near.png", "19-mesh-far.png"):
@@ -135,8 +135,26 @@ def verify_checkpoints(folder, limited):
         raise ValueError("shared placements were not observed in one opaque render bin")
     if ((batch[west]["mesh_handle"], batch[west]["material_handle"]) !=
             (batch[east]["mesh_handle"], batch[east]["material_handle"]) or
-            batch[west]["entity"] == batch[east]["entity"]):
+            (batch[west]["entity"] == batch[east]["entity"]) != grouped):
         raise ValueError("opaque bin evidence did not preserve two distinct placements")
+    if grouped:
+        sculptures = [r for r in rows if r["space"] == "courtyard" and r["base"] == SHARED_MESH]
+        if any(int(r["bin_instances"]) != 2 for r in sculptures):
+            raise ValueError("native group did not have exactly two GPU-ready members at each checkpoint")
+        reload = {r["placement"]: r for r in sculptures if r["event"] == "reload"}
+        if (reload.keys() != {west, east} or reload[west]["entity"] != reload[east]["entity"] or
+                reload[west]["entity"] == batch[west]["entity"]):
+            raise ValueError("reloaded sculptures did not share a fresh representative")
+        def pose(row):
+            return tuple(float(row[field]) for field in POSE_FIELDS)
+        if pose(batch[west]) == pose(batch[east]):
+            raise ValueError("grouped sculpture poses must be distinct")
+        for row in sculptures:
+            original = batch[row["placement"]]
+            entity = original["entity"] if row["event"] == "spawn" else reload[west]["entity"]
+            if (row["entity"] != entity or row["marker"] != original["marker"] or
+                    pose(row) != pose(original)):
+                raise ValueError("native member identity, representative or pose changed")
     opened = {row["space"]: row for row in rows if row["event"] == "open"}
     if opened["courtyard"]["mesh_handle"] != opened["observatory"]["mesh_handle"] or opened["observatory"]["portal_visible"] != "true":
         raise ValueError("portal and main render views did not share a visible mesh handle")
@@ -162,6 +180,7 @@ def main():
     parser.add_argument("trace", type=Path)
     parser.add_argument("--index", type=Path, default=Path("data/portal-lab/world/portal-lab/index.json"))
     parser.add_argument("--loose", action="store_true")
+    parser.add_argument("--grouped", action="store_true", help="require both courtyard sculptures in one native static draw")
     parser.add_argument("--limited", action="store_true")
     parser.add_argument("--compare-edited", type=Path)
     args = parser.parse_args()
@@ -169,11 +188,11 @@ def main():
         rows = read_csv(args.trace)
         ranges = authored_ranges(args.index)
         reads, logical, actual, peak = verify(rows, ranges, args.loose, args.limited)
-        verify_checkpoints(args.trace.parent, args.limited)
+        verify_checkpoints(args.trace.parent, args.limited, args.grouped)
         if args.compare_edited:
             edited = read_csv(args.compare_edited)
             verify(edited, ranges, False, False)
-            verify_checkpoints(args.compare_edited.parent, False)
+            verify_checkpoints(args.compare_edited.parent, False, args.grouped)
             old, new = placement_poses(rows), placement_poses(edited)
             if old.keys() != new.keys():
                 raise ValueError("cooked editor layer changed placement or base identity")

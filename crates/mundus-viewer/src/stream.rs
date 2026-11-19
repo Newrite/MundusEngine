@@ -233,6 +233,14 @@ struct MeshGroup {
     bound: Option<AssetId<Mesh>>,
 }
 
+pub(crate) struct BoundPlacement<'a> {
+    pub record: &'a Placement,
+    pub entity: Entity,
+    pub mesh: AssetId<Mesh>,
+    pub material: AssetId<StandardMaterial>,
+    pub member: Option<usize>,
+}
+
 struct MeshPlacement {
     record: Arc<Placement>,
     ordinal: usize,
@@ -395,15 +403,31 @@ impl Stream {
         Some(room.index.subject(p.ordinal).bounds)
     }
 
-    pub fn mesh_placement(
-        &self,
-        space: &str,
-        id: &str,
-    ) -> Option<(&str, Entity, AssetId<Mesh>, AssetId<StandardMaterial>)> {
+    pub(crate) fn mesh_placement(&self, space: &str, id: &str) -> Option<BoundPlacement<'_>> {
         let room = self.resident.get(space)?;
-        let placement = room.placements.iter().find(|p| p.record.id == id)?;
-        let (entity, mesh, material) = room.assets[placement.draw];
-        Some((&placement.record.base, entity, mesh?, material))
+        let index = room.placements.iter().position(|p| p.record.id == id)?;
+        let p = &room.placements[index];
+        let (entity, mesh, material) = room.assets[p.draw];
+        let batches = &room.static_draws;
+        let member = p
+            .draw
+            .checked_sub(batches.start)
+            .filter(|&i| i < batches.counts.len())
+            // The route probes only the three canonical courtyard mesh placements.
+            // The worker and this list both preserve authored order within each draw.
+            .map(|_| {
+                room.placements[..index]
+                    .iter()
+                    .filter(|other| other.draw == p.draw)
+                    .count()
+            });
+        Some(BoundPlacement {
+            record: &p.record,
+            entity,
+            mesh: mesh?,
+            material,
+            member,
+        })
     }
 
     pub fn bind_geometry(&mut self, geometry: &mut MeshStream, commands: &mut Commands) {
