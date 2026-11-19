@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "id": "portal-lab",
+  "spawn": {
+    "space": "courtyard",
+    "pose": {
+      "translation": [
+        0,
+        1.7,
+        8
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  },
+  "spaces": [
+    {
+      "id": "courtyard",
+      "scene": "world/portal-lab/spaces/courtyard.json",
+      "bounds": {
+        "min": [
+          -11,
+          -1,
+          -1
+        ],
+        "max": [
+          11,
+          7,
+          13
+        ]
+      }
+    },
+    {
+      "id": "observatory",
+      "scene": "world/portal-lab/spaces/observatory.json",
+      "bounds": {
+        "min": [
+          -7,
+          -1,
+          -9
+        ],
+        "max": [
+          14,
+          7,
+          9
+        ]
+      }
+    }
+  ],
+  "portals": [
+    {
+      "id": "courtyard-observatory",
+      "a": {
+        "space": "courtyard",
+        "pose": {
+          "translation": [
+            0,
+            1.65,
+            0
+          ],
+          "rotation": [
+            0,
+            0,
+            0,
+            1
+          ]
+        }
+      },
+      "b": {
+        "space": "observatory",
+        "pose": {
+          "translation": [
+            -6,
+            1.65,
+            0
+          ],
+          "rotation": [
+            0,
+            0.70710678,
+            0,
+            0.70710678
+          ]
+        }
+      },
+      "half_size": [
+        1.25,
+        1.65
+      ]
+    }
+  ]
+}
