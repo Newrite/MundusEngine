@@ -29,8 +29,9 @@ WATER_BACKGROUND = (0, 0, 960, 140)
 GARDEN = (230, 290, 790, 480)
 COLUMN_SHADOW = (300, 90, 441, 202)
 PUBLICATION = re.compile(
-    r"publish (\S+) water_surfaces=(\d+) grass_patches=(\d+) grass_candidates=(\d+) "
-    r"grass_blades=(\d+) grass_meshes=(\d+) sun=(true|false) authored_shadows=(true|false)"
+    r"publish (\S+) water_surfaces=(\d+) grass_patches=(\d+)"
+    r"(?: grass_candidates=(\d+) grass_blades=(\d+) grass_meshes=(\d+))?"
+    r" sun=(true|false) authored_shadows=(true|false)"
 )
 READY = re.compile(r"GPU ready (\S+) view=(main|portal) shadows_enabled=(true|false) shadow_batches=(\d+)")
 
@@ -110,12 +111,15 @@ def check_publication(root, label):
     )
     published = {}
     for room, water, patches, candidates, blades, meshes, sun, shadows in PUBLICATION.findall(log):
-        counts = (int(water), int(patches), int(candidates), int(blades), int(meshes))
+        counts = (int(water), int(patches), int(candidates or 0), int(blades or 0), int(meshes or 0))
         state = (*counts, sun == "true", shadows == "true")
         require(published.setdefault(room, state) == state, f"{label}: {room} changed on reload")
     require({"courtyard", "observatory"} <= published.keys(), f"{label}: missing room publication")
     water, patches, candidates, blades, meshes, sun, shadows = published["courtyard"]
     require(water == 2 and patches == 2, f"{label}: authored water and grass were not streamed")
+    terrain_trace = root / label / "terrain.csv"
+    if terrain_trace.is_file():
+        candidates, blades, meshes = peak_grass(terrain_trace)
     require(0 < meshes <= blades <= candidates and sun and shadows, f"{label}: no outdoor draw data")
     require(published["observatory"][-2:] == (True, False), f"{label}: indoor sun state differs")
     readiness = iter(READY.findall(log))
@@ -134,6 +138,27 @@ def check_publication(root, label):
         )
         require(found, f"{label}: missing {room} {view} readiness with shadows={shadows}")
     return blades
+
+
+def peak_grass(path):
+    active = {}
+    peak = (0, 0, 0)
+    fields = ("grass_candidates", "grass_blades", "grass_meshes")
+    with path.open(encoding="utf-8", newline="") as trace:
+        for row in csv.DictReader(trace):
+            if row["space"] != "courtyard":
+                continue
+            page = (row["page_x"], row["page_z"])
+            if row["event"] == "attach" and row["lod"] == "fine":
+                active[page] = tuple(int(row[field]) for field in fields)
+                counts = tuple(sum(parts) for parts in zip(*active.values()))
+                if counts[1] > peak[1]:
+                    peak = counts
+            elif row["event"] in {"retire", "downgrade"} or (
+                row["event"] == "attach" and row["lod"] == "coarse"
+            ):
+                active.pop(page, None)
+    return peak
 
 
 def readback_hashes(folder):

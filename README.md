@@ -23,13 +23,22 @@ cargo run --locked -p mundus-viewer -- --pack local-data/portal-lab
 
 Исходные текстуры Portal Lab находятся в `data/portal-lab-texture-sources/`.
 Команда `mundus-cook texture INPUT.png OUTPUT.rgba8` преобразует sRGB PNG
-в плотно упакованную цепочку mip. Запись текстуры в индексе V4 хранит
+в плотно упакованную цепочку mip. Запись текстуры в индексе V5 хранит
 относительный ключ ресурса и размеры исходного уровня.
 
 Записи пространств задают конечные поверхности воды, участки травы
 и направленный свет. Трава использует высоту и материал terrain после
-применения правок редактора. Индекс V4 хранит базовые объекты и диапазоны
+применения правок редактора. Индекс V5 хранит базовые объекты и диапазоны
 LOD мешей. Размещения ссылаются на базовые объекты по ID.
+
+Cook создаёт отдельные coarse и fine terrain pages из общей сетки
+редактора. Для проверки того же cooked snapshot через loose VFS
+выберите свежую папку назначения.
+
+```powershell
+cargo run --locked -p mundus-cook -- --loose data/portal-lab local-data/portal-lab-cooked-loose
+cargo run --locked -p mundus-viewer -- --loose local-data/portal-lab-cooked-loose
+```
 
 Исходники двух мешей Portal Lab находятся в `data/portal-lab-mesh-sources/`.
 Команда `mundus-cook mesh` публикует `mesh.json` и `payload/<VFS-key>`
@@ -45,7 +54,9 @@ cargo run --locked --release -p mundus-cook -- mesh data/portal-lab-mesh-sources
 `textures.csv` и `meshes.csv`. `mesh-route.csv` связывает выбранные
 размещения Portal Lab с их GPU-представлением. Каталог результата
 выбирается отдельно для каждого запуска. Лимиты мешей задают
-`--mesh-gpu-bytes` и `--mesh-read-bytes`.
+`--mesh-gpu-bytes` и `--mesh-read-bytes`. Страницы terrain записывают
+`terrain.csv` и `terrain-route.csv`. Их лимиты задают
+`--terrain-gpu-bytes` и `--terrain-read-bytes`.
 
 ```powershell
 cargo run --locked -p mundus-viewer -- --pack local-data/portal-lab --route artifacts/portal-lab --load-delay-ms 60

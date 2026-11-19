@@ -270,11 +270,6 @@ impl TerrainStream {
             TerrainLod::Coarse
         })
     }
-    pub fn held(&self, space: &str) -> bool {
-        self.rooms
-            .get(space)
-            .is_some_and(|r| r.pages.iter().any(|p| p.held))
-    }
     pub fn held_page(&self, space: &str, coord: [u32; 2]) -> bool {
         self.rooms
             .get(space)
