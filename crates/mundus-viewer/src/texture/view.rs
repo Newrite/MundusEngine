@@ -59,7 +59,7 @@ impl SubjectBounds {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct TextureView {
     eye: Transform,
     size: Vec2,

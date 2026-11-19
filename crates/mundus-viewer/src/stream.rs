@@ -241,6 +241,8 @@ pub struct Stream {
     delay: Duration,
     inflight: Option<Load>,
     resident: BTreeMap<String, Resident>,
+    /// Changes when the placement inputs visible to demand are published or removed.
+    placement_revision: u64,
     failed: HashMap<String, u64>,
     edit_epoch: u64,
     pub(crate) terrain_changes: BTreeMap<String, TerrainChanges>,
@@ -258,6 +260,7 @@ impl Stream {
             delay,
             inflight: None,
             resident: BTreeMap::new(),
+            placement_revision: 0,
             failed: HashMap::new(),
             edit_epoch: 0,
             terrain_changes: BTreeMap::new(),
@@ -694,6 +697,7 @@ pub fn stream_spaces(
         .collect();
     for name in gone {
         let room = stream.resident.remove(&name).unwrap();
+        stream.placement_revision += 1;
         commands.entity(room.root).despawn();
         if let Some(e) = editor.as_deref_mut() {
             e.world.evict_scene(&name);
@@ -745,6 +749,7 @@ pub fn stream_spaces(
                             .expect("current pose request");
                         authoring::apply_poses(room, &load.space, poses, &mut commands);
                         room.revision = load.revision;
+                        stream.placement_revision += 1;
                         event = "refresh";
                     }
                     Ok(LoadedRoom::Admission(room, authoring)) => {
@@ -908,6 +913,7 @@ pub fn stream_spaces(
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             commands.entity(previous.root).despawn();
                         }
+                        stream.placement_revision += 1;
                     }
                     Err(err) => {
                         event = "failure";

@@ -29,6 +29,47 @@ impl ViewPixels {
 pub(crate) struct PlacementDemand {
     pub textures: HashMap<usize, ViewPixels>,
     pub meshes: HashMap<usize, ViewPixels>,
+    previous: DemandInputs,
+}
+
+#[derive(Default)]
+struct DemandInputs {
+    placement_revision: u64,
+    main_space: String,
+    main: Option<TextureView>,
+    portal_space: String,
+    portal: Option<TextureView>,
+    active: bool,
+}
+
+impl DemandInputs {
+    fn update(
+        &mut self,
+        placement_revision: u64,
+        main_space: &str,
+        main: &TextureView,
+        portal: Option<(&str, &TextureView)>,
+        active: bool,
+    ) -> bool {
+        let (portal_space, portal_view) = portal.unzip();
+        let portal_space = portal_space.unwrap_or_default();
+        if self.placement_revision == placement_revision
+            && self.active == active
+            && self.main_space == main_space
+            && self.portal_space == portal_space
+            && self.main.as_ref() == Some(main)
+            && self.portal.as_ref() == portal_view
+        {
+            return false;
+        }
+        self.placement_revision = placement_revision;
+        self.active = active;
+        main_space.clone_into(&mut self.main_space);
+        portal_space.clone_into(&mut self.portal_space);
+        self.main = Some(main.clone());
+        self.portal = portal_view.cloned();
+        true
+    }
 }
 
 impl PlacementDemand {
@@ -63,7 +104,15 @@ impl PlacementDemand {
         main: &TextureView,
         portal: Option<(&str, &TextureView)>,
         active: bool,
-    ) {
+    ) -> bool {
+        if !self
+            .previous
+            .update(stream.placement_revision, main_space, main, portal, active)
+        {
+            return false;
+        }
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.update.placement_demand.rebuild").entered();
         self.textures.clear();
         self.meshes.clear();
         for (space, room) in &stream.resident {
@@ -86,6 +135,7 @@ impl PlacementDemand {
                 }
             }
         }
+        true
     }
 }
 
