@@ -1,6 +1,6 @@
 use crate::texture::{CullingVolume, SubjectBounds};
 use bevy::{math::DVec3, prelude::Vec3};
-use std::ops::Range;
+use std::{num::NonZeroUsize, ops::Range};
 
 pub(crate) struct PlacementSubject {
     pub bounds: SubjectBounds,
@@ -21,15 +21,15 @@ pub(super) struct PlacementGroup {
     pub texture: Option<usize>,
     pub mesh: Option<usize>,
     root: usize,
+    ordinals: Range<usize>,
 }
 
 struct Node {
     bounds: [Vec3; 2],
     max_diameter: f64,
     max_widths: Vec3,
-    leaf: Range<usize>,
-    // Left child immediately follows its parent.
-    right: usize,
+    // An internal node's left child immediately follows it.
+    right: Option<NonZeroUsize>,
 }
 
 impl PlacementIndex {
@@ -55,6 +55,7 @@ impl PlacementIndex {
                 texture,
                 mesh,
                 root: index.nodes.len(),
+                ordinals: start..start + len,
             });
             index.build(start..start + len);
             start += len;
@@ -71,12 +72,10 @@ impl PlacementIndex {
             bounds: empty,
             max_diameter: 0.0,
             max_widths: Vec3::ZERO,
-            leaf: 0..0,
-            right: 0,
+            right: None,
         });
         let ordinals = &mut self.ordinals[range.clone()];
         let (bounds, max_diameter, max_widths) = if ordinals.len() <= LEAF_SIZE {
-            self.nodes[node].leaf = range;
             let (bounds, diameter, widths) = ordinals.iter().fold(
                 (empty, 0.0_f64, DVec3::ZERO),
                 |(bounds, diameter, widths), &i| {
@@ -106,7 +105,7 @@ impl PlacementIndex {
             });
             let mid = range.start + half;
             let (left, left_diameter, left_widths) = self.build(range.start..mid);
-            self.nodes[node].right = self.nodes.len();
+            self.nodes[node].right = NonZeroUsize::new(self.nodes.len());
             let (right, right_diameter, right_widths) = self.build(mid..range.end);
             (
                 union(left, right),
@@ -138,7 +137,13 @@ impl PlacementIndex {
             })
         };
         if bound(group.root).1 > best {
-            self.search(group.root, &bound, &mut best, &mut pixels);
+            self.search(
+                group.root,
+                &self.ordinals[group.ordinals.clone()],
+                &bound,
+                &mut best,
+                &mut pixels,
+            );
         }
         best
     }
@@ -146,29 +151,34 @@ impl PlacementIndex {
     fn search(
         &self,
         i: usize,
+        ordinals: &[usize],
         bound: &impl Fn(usize) -> (f64, u32),
         best: &mut u32,
         pixels: &mut impl FnMut(&SubjectBounds) -> Option<u32>,
     ) {
         let node = &self.nodes[i];
-        if !node.leaf.is_empty() {
-            for &ordinal in &self.ordinals[node.leaf.clone()] {
+        let Some(right) = node.right else {
+            for &ordinal in ordinals {
                 if let Some(size) = pixels(&self.subject(ordinal).bounds) {
                     *best = (*best).max(size);
                 }
             }
             return;
-        }
+        };
+        let (left_ordinals, right_ordinals) = ordinals.split_at(ordinals.len() / 2);
         // Check the second child against the improved maximum after visiting the nearer one.
         let (left_depth, left_upper) = bound(i + 1);
-        let (right_depth, right_upper) = bound(node.right);
-        let mut children = [(i + 1, left_upper), (node.right, right_upper)];
+        let (right_depth, right_upper) = bound(right.get());
+        let mut children = [
+            (i + 1, left_upper, left_ordinals),
+            (right.get(), right_upper, right_ordinals),
+        ];
         if left_depth > right_depth {
             children.swap(0, 1);
         }
-        for (child, upper) in children {
+        for (child, upper, members) in children {
             if upper > *best {
-                self.search(child, bound, best, pixels);
+                self.search(child, members, bound, best, pixels);
             }
         }
     }

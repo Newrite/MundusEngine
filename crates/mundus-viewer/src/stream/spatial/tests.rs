@@ -263,12 +263,25 @@ fn many_visible_placements_with_shared_assets_skip_exact_projections() {
 
 #[test]
 fn every_subtree_bound_encloses_its_exact_maximum() {
-    fn check(index: &PlacementIndex, i: usize, view: &TextureView, volume: &CullingVolume) -> u32 {
+    fn check(
+        index: &PlacementIndex,
+        i: usize,
+        members: &[usize],
+        view: &TextureView,
+        volume: &CullingVolume,
+    ) -> u32 {
         let node = &index.nodes[i];
-        let exact = if node.leaf.is_empty() {
-            check(index, i + 1, view, volume).max(check(index, node.right, view, volume))
+        let exact = if let Some(right) = node.right {
+            let (left, other) = members.split_at(members.len() / 2);
+            check(index, i + 1, left, view, volume).max(check(
+                index,
+                right.get(),
+                other,
+                view,
+                volume,
+            ))
         } else {
-            index.ordinals[node.leaf.clone()]
+            members
                 .iter()
                 .filter_map(|&j| view.pixels(&index.subject(j).bounds))
                 .max()
@@ -318,6 +331,7 @@ fn every_subtree_bound_encloses_its_exact_maximum() {
             check(
                 &index,
                 index.groups[0].root,
+                &index.ordinals[index.groups[0].ordinals.clone()],
                 &view,
                 &view.culling_volume().unwrap(),
             );
