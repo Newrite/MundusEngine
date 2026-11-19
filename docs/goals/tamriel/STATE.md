@@ -50,9 +50,10 @@ packed, loose, edited и limited GPU-маршруты. Результаты, и�
 | Texture residency viewer | `texture_runtime` · Astra / high | Интегрированы `bd541ed` и `c6673b3`. Два источника спроса, замены и освобождение GPU-ресурсов под бюджетом. |
 | Горячий поиск областей и порталов | `view_index` · Sol / medium | Интегрирован `ca7c299`. Поиск по ID и смежность текущей области без полного прохода по массивам мира. |
 | Ревью texture streaming | `texture_review` · Astra / high | В `c6673b3` исправлен тупик downgrade. В `63cbd18` проверяются readback и полные цепочки событий. Отрицательные контроли для false eviction и незаконченного ограниченного запроса отклонены. |
-| Записи окружения | `environment_data` · Sol / high | Активная ветка `work/environment-data`. World V3, authored water, grass, sun и общая выборка terrain. |
-| Рендер окружения | `environment_render` · Astra / high | Активная ветка `work/environment-render`. Water normals, batched grass и directional shadows в слоях двух видов. |
-| Контрольные кадры окружения | `environment_route` · Sol / high | Активная ветка `work/environment-route`. Тот же маршрут, пары фаз воды и контроль теней. |
+| Записи окружения | `environment_data` · Sol / high | Интегрирован `b1e2cfb`. World V3, authored water, grass, sun и общая выборка terrain. |
+| Рендер окружения | `environment_render` · Astra / high | Интегрированы `047d540` и `b1f73ca`. Water normals, batched grass и готовность directional shadows при смене камеры. Проверяются численные крайние случаи и фактические очереди теневых команд. |
+| Контрольные кадры окружения | `environment_route` · Sol / high | Интегрированы `93890c3` и `4a5fa36`. Пары фаз воды и теней обязательны для Portal Lab. Добавлен тест отказа при отсутствии авторского света. |
+| Ревью окружения | `environment_review` · Astra / high | Найдены ошибки повторного использования GPU readiness и необязательного визуального контроля. Первые два packed-прогона проверили readbacks и обе камеры. Итоговая проверка заново собирает pack и повторяет packed, loose и editor round trip. |
 
 Git Worktree в Codex отказался открывать репозиторий из-за проверки владельца
 `.git`. Изолированные checkout созданы командами Git со scoped
