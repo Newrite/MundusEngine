@@ -240,7 +240,14 @@ impl MeshStream {
             let mut next = Demand::default();
             for (main, size) in [(true, pixels.main), (false, pixels.portal)] {
                 if let Some(size) = size {
-                    next.add(main, if size == 0 { self.coarse(slot) } else { projected_level(asset, size) });
+                    next.add(
+                        main,
+                        if size == 0 {
+                            self.coarse(slot)
+                        } else {
+                            projected_level(asset, size)
+                        },
+                    );
                 }
             }
             if self.demand.insert(slot, next) != Some(next) {
@@ -250,7 +257,9 @@ impl MeshStream {
         changes.sort_unstable_by_key(|&(slot, _)| slot);
         self.demand.retain(|slot, _| {
             let keep = projected.meshes.contains_key(slot);
-            if !keep { changes.push((*slot, self.index.meshes[*slot].lods.len() - 1)); }
+            if !keep {
+                changes.push((*slot, self.index.meshes[*slot].lods.len() - 1));
+            }
             keep
         });
         if changes.is_empty() {
@@ -562,15 +571,29 @@ impl MeshStream {
         self.note("request", tier, allocation.generation, None, 0, None);
     }
 
-    pub fn attachments<'a>(&mut self, tier: Tier, space: &str, members: impl Iterator<Item = (&'a MeshPlacement, AssetId<StandardMaterial>)>) {
-        if self.trace.is_none() { return }
+    pub fn attachments<'a>(
+        &mut self,
+        tier: Tier,
+        space: &str,
+        members: impl Iterator<Item = (&'a MeshPlacement, AssetId<StandardMaterial>)>,
+    ) {
+        if self.trace.is_none() {
+            return;
+        }
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.attachment_log").entered();
         let l = &self.live[&tier];
         let generation = l.allocation.generation;
         let id = l.mesh.id();
         for (p, mat) in members {
-            self.note("attach", tier, generation, Some(id), 0, Some((space, p, mat)));
+            self.note(
+                "attach",
+                tier,
+                generation,
+                Some(id),
+                0,
+                Some((space, p, mat)),
+            );
         }
     }
 
@@ -668,13 +691,10 @@ pub fn update(
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.geometry").entered();
     geometry.frame += 1;
-    if let Err(err) = geometry
-        .collect(&projected)
-        .and_then(|()| {
-            geometry.reconcile();
-            geometry.poll(&mut meshes)
-        })
-    {
+    if let Err(err) = geometry.collect(&projected).and_then(|()| {
+        geometry.reconcile();
+        geometry.poll(&mut meshes)
+    }) {
         error!("mesh streaming: {err}");
         exit.write(AppExit::error());
         return;

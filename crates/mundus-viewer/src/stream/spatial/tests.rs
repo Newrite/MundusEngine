@@ -12,7 +12,7 @@ fn subject(id: usize, pose: Transform, size: Vec3) -> PlacementSubject {
             },
         ),
         texture: Some(id),
-        mesh: (id % 2 == 0).then_some(id),
+        mesh: id.is_multiple_of(2).then_some(id),
     }
 }
 

@@ -66,7 +66,12 @@ impl SceneIndex {
             }
         }
         let slots = ModelSlots {
-            textures: index.textures.iter().enumerate().map(|(i,t)| (t.id.clone(),i)).collect(),
+            textures: index
+                .textures
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.id.clone(), i))
+                .collect(),
             bases: index
                 .base_objects
                 .iter()

@@ -2,9 +2,7 @@ use super::{Load, LoadedRoom, PlacementIdentity, PreparedPlacements, Resident, S
 use crate::{ModelSlots, editor::Editor, transform};
 use bevy::prelude::{AppExit, Commands, MessageWriter, error};
 use mundus_vfs::Vfs;
-use mundus_world::{
-    AuthoringSceneRequest, Bounds, Placement, SpaceScene, WorldIndex,
-};
+use mundus_world::{AuthoringSceneRequest, Bounds, Placement, SpaceScene, WorldIndex};
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
@@ -48,7 +46,9 @@ impl EditorInput {
                 let room = prepare(metadata(loaded.scene()), bounds, true, index, slots)?;
                 Ok(LoadedRoom::Admission(room, Some(Box::new(loaded))))
             }
-            Self::Resident(placements) => Ok(LoadedRoom::Refresh(PreparedPlacements::new(placements, index, slots))),
+            Self::Resident(placements) => Ok(LoadedRoom::Refresh(PreparedPlacements::new(
+                placements, index, slots,
+            ))),
         }
     }
 }
@@ -64,13 +64,21 @@ pub(super) fn apply_poses(
     let start = room.assets.len() - updates.records.len();
     let mut meshes = room.placements.iter_mut();
     let space: Arc<str> = space.into();
-    for (ordinal, ((entity, _, _), record)) in room.assets[start..].iter().zip(updates.records).enumerate() {
+    for (ordinal, ((entity, _, _), record)) in
+        room.assets[start..].iter().zip(updates.records).enumerate()
+    {
         let pose = transform(record.pose);
         let record = Arc::new(record);
         if updates.index.subject(ordinal).mesh.is_some() {
             meshes.next().expect("resident mesh placement").record = record.clone();
         }
-        commands.entity(*entity).insert((pose, PlacementIdentity { space: space.clone(), record }));
+        commands.entity(*entity).insert((
+            pose,
+            PlacementIdentity {
+                space: space.clone(),
+                record,
+            },
+        ));
     }
     room.index = updates.index;
 }

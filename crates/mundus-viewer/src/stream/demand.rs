@@ -12,7 +12,11 @@ pub(crate) struct ViewPixels {
 
 impl ViewPixels {
     fn add(&mut self, main: bool, pixels: u32) {
-        let field = if main { &mut self.main } else { &mut self.portal };
+        let field = if main {
+            &mut self.main
+        } else {
+            &mut self.portal
+        };
         *field = Some(field.unwrap_or_default().max(pixels));
     }
 }
@@ -35,7 +39,14 @@ impl PlacementDemand {
         });
     }
 
-    fn collect(&mut self, stream: &Stream, main_space: &str, main: &TextureView, portal: Option<(&str, &TextureView)>, active: bool) {
+    pub(super) fn collect(
+        &mut self,
+        stream: &Stream,
+        main_space: &str,
+        main: &TextureView,
+        portal: Option<(&str, &TextureView)>,
+        active: bool,
+    ) {
         self.textures.clear();
         self.meshes.clear();
         for (space, room) in &stream.resident {
@@ -46,7 +57,9 @@ impl PlacementDemand {
             if is_main {
                 self.project(&room.index, main, true, true);
             }
-            if let Some((target, view)) = portal && target == space {
+            if let Some((target, view)) = portal
+                && target == space
+            {
                 if view.prefetch {
                     for &slot in &room.texture_slots {
                         self.textures.entry(slot).or_default().add(false, 1);
@@ -60,12 +73,18 @@ impl PlacementDemand {
 }
 
 pub(crate) fn update_placement_demand(
-    stream: Res<Stream>, pilot: Res<Pilot>, surface: Res<Surface>,
-    window: Single<&Window, With<PrimaryWindow>>, mut demand: ResMut<PlacementDemand>,
+    stream: Res<Stream>,
+    pilot: Res<Pilot>,
+    surface: Res<Surface>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    mut demand: ResMut<PlacementDemand>,
 ) {
-    #[cfg(feature="tracy")]
+    #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.placement_demand").entered();
     let main = TextureView::main(transform(pilot.pose), window.physical_size());
-    let portal = surface.texture_view.as_ref().map(|(name, view)| (name.as_str(), view));
+    let portal = surface
+        .texture_view
+        .as_ref()
+        .map(|(name, view)| (name.as_str(), view));
     demand.collect(&stream, &pilot.space, &main, portal, surface.active);
 }

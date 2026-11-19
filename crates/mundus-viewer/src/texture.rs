@@ -28,7 +28,10 @@ use mundus_vfs::{RangeRead, Vfs};
 use mundus_world::{MipTail, TextureAsset, TextureLayout};
 
 pub use crate::residency::Budgets;
-use crate::{Pilot, stream::{PlacementDemand, Stream}};
+use crate::{
+    Pilot,
+    stream::{PlacementDemand, Stream},
+};
 pub use view::{SubjectBounds, TextureView};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +221,6 @@ impl TextureStream {
         })
     }
 
-
     pub fn settled(&self) -> bool {
         self.job.is_none() && self.retired.is_empty()
     }
@@ -306,7 +308,9 @@ impl TextureStream {
         changes.sort_unstable_by_key(|&(slot, _)| slot);
         self.demands.retain(|slot, _| {
             let keep = projected.textures.contains_key(slot);
-            if !keep { changes.push((*slot, None)); }
+            if !keep {
+                changes.push((*slot, None));
+            }
             keep
         });
         for (slot, mip) in changes {

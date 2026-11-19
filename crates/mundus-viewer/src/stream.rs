@@ -8,8 +8,6 @@ use std::{
 use crate::environment::{self, WaterFlow, WaterNormals};
 use crate::texture::SubjectBounds;
 mod demand;
-pub(crate) use demand::{PlacementDemand, update_placement_demand};
-use spatial::{PlacementIndex, PlacementSubject};
 use crate::{
     Pilot, SceneIndex, editor::Editor, geometry::MeshStream, portal, render::Surface, transform,
 };
@@ -38,8 +36,10 @@ use bevy::{
     tasks::{IoTaskPool, Task, block_on, poll_once},
     window::PrimaryWindow,
 };
+pub(crate) use demand::{PlacementDemand, update_placement_demand};
 use mundus_vfs::Vfs;
 use mundus_world::{BaseGeometry, LoadedAuthoringScene, Placement, Primitive, SpaceScene, Sun};
+use spatial::{PlacementIndex, PlacementSubject};
 
 mod authoring;
 mod spatial;
@@ -64,22 +64,44 @@ struct PreparedPlacements {
 }
 
 impl PreparedPlacements {
-    fn new(records: Vec<Placement>, world: &mundus_world::WorldIndex, slots: &crate::ModelSlots) -> Self {
+    fn new(
+        records: Vec<Placement>,
+        world: &mundus_world::WorldIndex,
+        slots: &crate::ModelSlots,
+    ) -> Self {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.placement_index").entered();
-        let subjects = records.iter().map(|p| {
-            let base = &world.base_objects[slots.bases[&p.base]];
-            let pose = transform(p.pose);
-            let (bounds, mesh) = match &base.geometry {
-                BaseGeometry::Primitive { primitive } => (SubjectBounds::new(pose, *primitive), None),
-                BaseGeometry::Mesh { mesh } => {
-                    let slot = slots.meshes[mesh];
-                    (SubjectBounds::mesh(pose, world.meshes[slot].bounds), Some(slot))
+        let subjects = records
+            .iter()
+            .map(|p| {
+                let base = &world.base_objects[slots.bases[&p.base]];
+                let pose = transform(p.pose);
+                let (bounds, mesh) = match &base.geometry {
+                    BaseGeometry::Primitive { primitive } => {
+                        (SubjectBounds::new(pose, *primitive), None)
+                    }
+                    BaseGeometry::Mesh { mesh } => {
+                        let slot = slots.meshes[mesh];
+                        (
+                            SubjectBounds::mesh(pose, world.meshes[slot].bounds),
+                            Some(slot),
+                        )
+                    }
+                };
+                PlacementSubject {
+                    bounds,
+                    texture: base
+                        .base_color_texture
+                        .as_ref()
+                        .map(|id| slots.textures[id]),
+                    mesh,
                 }
-            };
-            PlacementSubject { bounds, texture: base.base_color_texture.as_ref().map(|id| slots.textures[id]), mesh }
-        }).collect();
-        Self { records, index: PlacementIndex::new(subjects) }
+            })
+            .collect();
+        Self {
+            records,
+            index: PlacementIndex::new(subjects),
+        }
     }
 }
 
@@ -319,9 +341,14 @@ impl Stream {
         Some((first.slot, room.index.subject(first.ordinal).bounds))
     }
 
-    pub fn texture_bindings(&self) -> impl Iterator<Item = (&str, usize, AssetId<StandardMaterial>)> {
-        self.resident.iter().flat_map(|(name, room)| room.texture_bindings.iter()
-            .map(move |b| (name.as_str(), b.slot, b.material)))
+    pub fn texture_bindings(
+        &self,
+    ) -> impl Iterator<Item = (&str, usize, AssetId<StandardMaterial>)> {
+        self.resident.iter().flat_map(|(name, room)| {
+            room.texture_bindings
+                .iter()
+                .map(move |b| (name.as_str(), b.slot, b.material))
+        })
     }
 
     pub fn mesh_bounds(&self, space: &str, id: &str) -> Option<SubjectBounds> {
@@ -346,9 +373,13 @@ impl Stream {
         let _zone = info_span!("streaming.geometry.bind").entered();
         for (name, room) in &mut self.resident {
             for (&slot, group) in &mut room.mesh_groups {
-                let Some((tier, mesh)) = geometry.selected(slot) else { continue };
+                let Some((tier, mesh)) = geometry.selected(slot) else {
+                    continue;
+                };
                 let id = mesh.id();
-                if group.bound == Some(id) { continue }
+                if group.bound == Some(id) {
+                    continue;
+                }
                 if group.bound.is_none() {
                     room.preparation = Preparation::Unassigned;
                 }
@@ -359,10 +390,14 @@ impl Stream {
                     commands.entity(*entity).insert(Mesh3d(mesh.clone()));
                 }
                 group.bound = Some(id);
-                geometry.attachments(tier, name, group.members.iter().map(|&member| {
-                    let p = &room.placements[member];
-                    (p, room.assets[p.draw].2)
-                }));
+                geometry.attachments(
+                    tier,
+                    name,
+                    group.members.iter().map(|&member| {
+                        let p = &room.placements[member];
+                        (p, room.assets[p.draw].2)
+                    }),
+                );
             }
         }
     }
@@ -774,7 +809,8 @@ pub fn stream_spaces(
                                     }
                                     assets.push((entity.id(), Some(ids.0), ids.1));
                                 }
-                                for (ordinal, p) in room.placements.records.into_iter().enumerate() {
+                                for (ordinal, p) in room.placements.records.into_iter().enumerate()
+                                {
                                     let subject = room.placements.index.subject(ordinal);
                                     let p = Arc::new(p);
                                     let base_slot = index.2.bases[&p.base];
@@ -804,7 +840,8 @@ pub fn stream_spaces(
                                             Some(id)
                                         }
                                         BaseGeometry::Mesh { .. } => {
-                                            let slot = subject.mesh.expect("prepared mesh placement");
+                                            let slot =
+                                                subject.mesh.expect("prepared mesh placement");
                                             let local = index.0.meshes[slot].bounds;
                                             entity.insert(
                                                 bevy::camera::primitives::Aabb::from_min_max(
@@ -812,7 +849,11 @@ pub fn stream_spaces(
                                                     local.max.into(),
                                                 ),
                                             );
-                                            mesh_groups.entry(slot).or_default().members.push(placements.len());
+                                            mesh_groups
+                                                .entry(slot)
+                                                .or_default()
+                                                .members
+                                                .push(placements.len());
                                             placements.push(MeshPlacement {
                                                 record: p,
                                                 ordinal,
@@ -821,7 +862,9 @@ pub fn stream_spaces(
                                             None
                                         }
                                     };
-                                    if let Some(slot) = texture && material_pairs.insert((slot, material)) {
+                                    if let Some(slot) = texture
+                                        && material_pairs.insert((slot, material))
+                                    {
                                         texture_bindings.push(TextureBinding {
                                             slot,
                                             ordinal,
@@ -846,7 +889,12 @@ pub fn stream_spaces(
                             coverage_ready: false,
                             sun: sun_entity,
                             index: room.placements.index,
-                            texture_slots: texture_bindings.iter().map(|b| b.slot).collect::<BTreeSet<_>>().into_iter().collect(),
+                            texture_slots: texture_bindings
+                                .iter()
+                                .map(|b| b.slot)
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .collect(),
                             texture_bindings,
                             mesh_groups,
                             root,
@@ -1158,9 +1206,9 @@ mod tests {
                     terrain_draws: default(),
                     coverage_ready: false,
                     index: PlacementIndex::new(Vec::new()),
-                texture_slots: Vec::new(),
-                texture_bindings: Vec::new(),
-                mesh_groups: BTreeMap::new(),
+                    texture_slots: Vec::new(),
+                    texture_bindings: Vec::new(),
+                    mesh_groups: BTreeMap::new(),
                     root: Entity::PLACEHOLDER,
                     layer,
                     revision: 0,

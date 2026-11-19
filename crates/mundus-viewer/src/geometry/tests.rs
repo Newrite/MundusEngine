@@ -53,20 +53,31 @@ fn stream() -> MeshStream {
 }
 
 fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
-    let tier = Tier { slot: 0, level };
-    let (_, bytes, _) = stream.range_size(tier);
-    let mesh = assets.add(Mesh::from(Cuboid::default()));
-    stream.live.insert(
-        tier,
-        Loaded {
-            allocation: Reservation {
-                tier,
-                generation: level as u64 + 1,
-                bytes,
+    stream.publish_test_lod(assets, 0, level);
+}
+
+impl MeshStream {
+    pub(crate) fn publish_test_lod(
+        &mut self,
+        assets: &mut Assets<Mesh>,
+        slot: usize,
+        level: usize,
+    ) {
+        let tier = Tier { slot, level };
+        let (_, bytes, _) = self.range_size(tier);
+        let mesh = assets.add(Mesh::from(Cuboid::default()));
+        self.live.insert(
+            tier,
+            Loaded {
+                allocation: Reservation {
+                    tier,
+                    generation: level as u64 + 1,
+                    bytes,
+                },
+                mesh,
             },
-            mesh,
-        },
-    );
+        );
+    }
 }
 
 #[test]
