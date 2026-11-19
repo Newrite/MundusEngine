@@ -7,9 +7,9 @@ use crate::records::GeometryLookup;
 use crate::terrain::SampleChange;
 use crate::{
     BaseGeometry, Pose, Record, Space, SpaceScene, Terrain, TerrainBrush, TerrainLayout,
-    TerrainLod, TerrainSample, TextureLayout, USER_LAYER_KEY, WORLD_FORMAT_VERSION,
-    WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode, encode, invalid,
-    resource_io, resource_validation,
+    TerrainLod, TerrainSample, TerrainSampleChange, TextureLayout, USER_LAYER_KEY,
+    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode,
+    encode, invalid, resource_io, resource_validation,
 };
 
 /// Emit checked scenes, terrain pages and overview tiles, stage declared payloads,
@@ -202,7 +202,7 @@ fn scene_product_key(
 }
 
 /// World state affected by an editor command, including undo and redo.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum EditorChange {
     Portal,
     Placement {
@@ -211,6 +211,7 @@ pub enum EditorChange {
     Terrain {
         space: String,
         pages: BTreeSet<[u32; 2]>,
+        samples: Vec<TerrainSampleChange>,
     },
 }
 
@@ -470,9 +471,26 @@ impl WorldEditor {
                     }
                 } else {
                     let terrain = scene.terrain.as_ref().expect("edit references terrain");
+                    let samples: Vec<_> = changes
+                        .samples
+                        .iter()
+                        .map(|change| {
+                            let (before, after) = if forward {
+                                (change.before, change.after)
+                            } else {
+                                (change.after, change.before)
+                            };
+                            TerrainSampleChange {
+                                coordinate: terrain.coordinate(change.index),
+                                before,
+                                after,
+                            }
+                        })
+                        .collect();
                     EditorChange::Terrain {
                         space: space.clone(),
-                        pages: TerrainLayout::affected_pages(terrain, &changes.samples),
+                        pages: TerrainLayout::affected_pages(terrain, &samples),
+                        samples,
                     }
                 }
             }
