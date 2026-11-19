@@ -1,8 +1,10 @@
 mod batch;
 mod geometry;
+mod terrain;
 
 pub(crate) use batch::install_render_proof;
 use geometry::{Geometry, MeshProof, MeshView};
+use terrain::{Terrain, TerrainProof, TerrainView};
 
 use crate::{
     Pilot, SceneIndex,
@@ -30,6 +32,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Spawn,
+    TerrainStartup,
     Request,
     Cancel,
     LateApproach,
@@ -67,6 +70,9 @@ enum Step {
     MeshNear,
     MeshCulled,
     MeshFar,
+    TerrainMixed,
+    TerrainFine,
+    TerrainDowngrade,
     Finish,
 }
 
@@ -136,10 +142,11 @@ pub struct Route {
     trace: BufWriter<File>,
     diagnostics: BufWriter<File>,
     pending: usize,
-    checkpoint_captured: bool,
+    checkpoint_readback: Option<Duration>,
     before_hold: u32,
     failure: Option<String>,
     geometry: Option<MeshProof>,
+    terrain: Option<TerrainProof>,
 }
 
 impl Route {
@@ -163,16 +170,17 @@ impl Route {
             trace,
             diagnostics,
             pending: 0,
-            checkpoint_captured: false,
+            checkpoint_readback: None,
             before_hold: 0,
             failure: None,
             geometry: None,
+            terrain: None,
         })
     }
     fn next(&mut self, step: Step) {
         self.step = step;
         self.frames = 0;
-        self.checkpoint_captured = false;
+        self.checkpoint_readback = None;
     }
     fn geometry_progress(
         &mut self,
@@ -206,21 +214,60 @@ impl Route {
         self.next(next);
     }
     fn capture_checkpoint(&mut self, commands: &mut Commands, name: &str) -> bool {
-        if !self.checkpoint_captured && self.pending == 0 {
+        if self.checkpoint_readback.is_none() && self.pending == 0 {
             self.request_screenshot(commands, name, true);
         }
-        self.checkpoint_captured
+        self.checkpoint_readback.is_some()
+    }
+    fn terrain_checkpoint(
+        &mut self,
+        commands: &mut Commands,
+        terrain: &Terrain,
+        space: &str,
+        view: TerrainView,
+    ) -> bool {
+        let observed = match terrain.observe(space, view) {
+            Ok(Some(observed)) => observed,
+            Ok(None) => return false,
+            Err(error) => {
+                self.failure = Some(error);
+                return false;
+            }
+        };
+        if view
+            .screenshot(observed)
+            .is_some_and(|name| !self.capture_checkpoint(commands, name))
+        {
+            return false;
+        }
+        let elapsed = self
+            .checkpoint_readback
+            .unwrap_or_else(|| self.started.elapsed());
+        let result = self
+            .terrain
+            .as_mut()
+            .ok_or_else(|| "missing terrain route proof".to_owned())
+            .and_then(|proof| proof.record(view, observed, elapsed));
+        if let Err(error) = result {
+            self.failure = Some(error);
+            return false;
+        }
+        true
     }
     fn capture(&mut self, commands: &mut Commands, name: &str) {
         self.request_screenshot(commands, name, false);
     }
     fn request_screenshot(&mut self, commands: &mut Commands, name: &str, require_variation: bool) {
         let path = self.directory.join(format!("{name}.png"));
-        let spawn = self.step == Step::Spawn;
+        let event = match self.step {
+            Step::TerrainStartup => Some("instrumented coarse terrain readback"),
+            Step::Spawn => Some("authored spawn readback"),
+            _ => None,
+        };
         self.pending += 1;
         commands.spawn(Screenshot::primary_window()).observe(
             move |image: On<ScreenshotCaptured>, mut route: ResMut<Route>| {
-                let readback_ms = route.started.elapsed().as_secs_f64() * 1000.;
+                let elapsed = route.started.elapsed();
                 let result = image
                     .image
                     .clone()
@@ -235,10 +282,10 @@ impl Route {
                         }
                         rgb.save(&path).map_err(|e| e.to_string())?;
                         if require_variation {
-                            route.checkpoint_captured = true;
+                            route.checkpoint_readback = Some(elapsed);
                         }
-                        if spawn {
-                            info!("first non-clear route readback {readback_ms:.3} ms");
+                        if let Some(event) = event {
+                            info!("{event} {:.3} ms", elapsed.as_secs_f64() * 1000.);
                         }
                         Ok(())
                     });
@@ -270,6 +317,7 @@ pub fn drive(
     stream: Res<Stream>,
     mut textures: ResMut<crate::texture::TextureStream>,
     mut geometry: Geometry,
+    mut terrain: Terrain,
     mut motion: ResMut<Motion>,
     mut environment: ResMut<EnvironmentControls>,
     lights: Query<(&DirectionalLight, &RenderLayers), With<AuthoredShadows>>,
@@ -311,13 +359,49 @@ pub fn drive(
         });
     r.frames += 1;
     let portal_lab = index.0.id == "portal-lab";
-    if portal_lab && r.step == Step::Spawn && r.frames == 1 {
-        match MeshProof::new(&index.0, &r.directory) {
-            Ok(proof) => r.geometry = Some(proof),
+    if portal_lab && r.step == Step::Spawn && r.frames == 1 && r.terrain.is_none() {
+        // Leave fine disabled only until the early coarse readback has arrived.
+        if let Err(error) = terrain.set_view(Some(TerrainView::StartupReady)) {
+            r.failure = Some(error);
+            return;
+        }
+        let proofs = MeshProof::new(&index.0, &r.directory).and_then(|geometry| {
+            TerrainProof::new(&r.directory)
+                .map(|terrain| (geometry, terrain))
+                .map_err(|error| error.to_string())
+        });
+        match proofs {
+            Ok((geometry, terrain)) => {
+                r.geometry = Some(geometry);
+                r.terrain = Some(terrain);
+            }
             Err(error) => {
                 r.failure = Some(error);
                 return;
             }
+        }
+    }
+    if r.step == Step::Spawn && stream.ready(spawn) {
+        let elapsed = r.started.elapsed();
+        if let Some(proof) = r.terrain.as_mut()
+            && !proof.started
+        {
+            let view = TerrainView::StartupReady;
+            let result = terrain.observe(spawn, view).and_then(|observed| {
+                let observed = observed.ok_or("ready courtyard has incomplete coarse bindings")?;
+                proof.record(view, observed, elapsed)
+            });
+            if let Err(error) = result {
+                r.failure = Some(error);
+                return;
+            }
+            info!(
+                "first coarse terrain ready {:.3} ms",
+                elapsed.as_secs_f64() * 1000.
+            );
+            motion.0 = Some(TerrainView::camera());
+            r.next(Step::TerrainStartup);
+            return;
         }
     }
     let meshes_settled = !portal_lab || geometry.settled();
@@ -367,6 +451,16 @@ pub fn drive(
                 && r.capture_checkpoint(&mut commands, "01-spawn")
             {
                 r.next(Step::Request);
+            }
+        }
+        Step::TerrainStartup if r.frames >= 3 && stream.ready(spawn) => {
+            if r.terrain_checkpoint(&mut commands, &terrain, spawn, TerrainView::StartupReadback) {
+                if let Err(error) = terrain.set_view(None) {
+                    r.failure = Some(error);
+                    return;
+                }
+                motion.0 = Some(transform(index.0.spawn.pose));
+                r.next(Step::Spawn);
             }
         }
         Step::Request => {
@@ -601,7 +695,7 @@ pub fn drive(
             let (view, screenshot, next) = match r.step {
                 Step::MeshNear => (MeshView::Near, Some("18-mesh-near"), Step::MeshCulled),
                 Step::MeshCulled => (MeshView::Culled, None, Step::MeshFar),
-                Step::MeshFar => (MeshView::Far, Some("19-mesh-far"), Step::Finish),
+                Step::MeshFar => (MeshView::Far, Some("19-mesh-far"), Step::TerrainMixed),
                 _ => unreachable!(),
             };
             if r.frames == 1 {
@@ -619,6 +713,32 @@ pub fn drive(
                 r.next(next);
             }
         }
+        Step::TerrainMixed | Step::TerrainFine | Step::TerrainDowngrade => {
+            if !stream.ready(spawn) {
+                r.failure = Some("courtyard lost readiness while changing terrain LOD".into());
+                return;
+            }
+            let (view, next) = match r.step {
+                Step::TerrainMixed => (TerrainView::Mixed, Step::TerrainFine),
+                Step::TerrainFine => (TerrainView::Fine, Step::TerrainDowngrade),
+                Step::TerrainDowngrade => (TerrainView::Downgrade, Step::Finish),
+                _ => unreachable!(),
+            };
+            if r.frames == 1 {
+                if view == TerrainView::Mixed {
+                    motion.0 = Some(TerrainView::camera());
+                }
+                if let Err(error) = terrain.set_view(Some(view)) {
+                    r.failure = Some(error);
+                }
+            } else if r.frames >= 12
+                && textures.settled()
+                && meshes_settled
+                && r.terrain_checkpoint(&mut commands, &terrain, spawn, view)
+            {
+                r.next(next);
+            }
+        }
         Step::Finish if r.pending == 0 && r.frames >= 3 && textures.settled() => {
             if pilot.crossings != 2 || pilot.space != *spawn || stream.resident_names().count() != 1
             {
@@ -630,6 +750,8 @@ pub fn drive(
                 .and_then(|_| r.diagnostics.flush())
                 .and_then(|_| textures.flush())
                 .and_then(|_| geometry.flush())
+                .and_then(|_| terrain.flush())
+                .and_then(|_| r.terrain.as_mut().map_or(Ok(()), TerrainProof::flush))
             {
                 error!("route output: {err}");
                 exit.write(AppExit::error());
