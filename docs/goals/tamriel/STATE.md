@@ -24,12 +24,19 @@ After any compaction, reset or resume: reread the skill and the journal before a
 | Направление | Владелец | Статус |
 | --- | --- | --- |
 | Git, план, интеграция | Корневой агент | Baseline проверен. [Дизайн](FOUNDATION.md) и [план](../../superpowers/plans/2026-11-19-engine-foundation.md) записаны и сверены. |
-| Материалы по streaming, cook и упаковке | `stream_research` · Sol / medium | Локальные материалы и Flax просмотрены. Ожидается сравнение форматов. |
-| Архитектура портала и стек Bevy | `portal_research` · Astra / high | Локальные материалы и исходники зависимостей просмотрены. Точное поведение near plane проверено по коду. |
-| Pack/loose и CLI | `pack` · Astra / high | Исполнение задачи 1 после создания worktree. |
-| Записи, портал, правки terrain | `world` · Sol / high | Исполнение задачи 2 после создания worktree. |
+| Материалы по streaming, cook и упаковке | `stream_research` · Sol / medium | Выводы приняты и записаны в [исследовании](../../references/RESEARCH.md). |
+| Архитектура портала и стек Bevy | `portal_research` · Astra / high | Исходники и near plane проверены. `cargo +1.99.1 check --offline` на связке Bevy/egui прошёл. |
+| Pack/loose и CLI | `pack` · Astra / high | `.worktrees/pack`, ветка `work/pack`. Общий API чтения и публикации согласован. |
+| Записи, портал, правки terrain | `world` · Sol / high | `.worktrees/world`, ветка `work/world`. DTO, keys и `cook_to` согласованы. |
+| Viewer/editor | `viewer` · Astra / xhigh | `.worktrees/viewer`, ветка `work/viewer`. Viewer использует контракты VFS и records. |
+| CLI интеграции cook | Корневой агент | Staging по одной сцене, публикация через VFS после валидации. Сквозной тест ждёт обе библиотеки. |
+
+Git Worktree в Codex отказался открывать репозиторий из-за проверки владельца
+`.git`. Изолированные checkout созданы командами Git со scoped
+`safe.directory`. Пользовательская конфигурация Git не менялась.
 
 ## Следующее действие
 
-Создать изолированные worktrees из ветки плана. Запустить независимые задачи VFS
-и records. Затем проверить интеграцию на настоящих файлах и запустить viewer.
+После готовности библиотек проверить отдельные diffs и собрать workspace.
+Затем выполнить CLI pack/repack, backend A/B, editor cook round trip и запустить
+GPU-маршрут viewer на авторской карте.

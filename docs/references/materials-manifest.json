@@ -357,7 +357,7 @@
       "The Visibility Buffer A Cache-Friendly.pdf pp. 4–13 and GDCEU2016-Engel.pdf pp. 23–62 when profiling identifies a corresponding GPU cost"
     ]
   },
-  "examples_status": "The supplied archive contains no examples directory. The screenshot names candidates such as FlaxEngine, nifly, xEdit and BodySlide. List those as leads with no code, license, build, version or behavioral review claimed. Preserve local materials/ and examples/ as ignored reference inputs and keep the source index in tracked docs.",
+  "examples_status": "The supplied archive contained no examples directory. The project checkout has 17 local references. See docs/references/RESEARCH.md for observed revisions, license file names, and reviewed symbols. All eight local materials matched their SHA-256 values at bootstrap.",
   "cross_source_application": [
     "Instrument the prior failure points separately. Record startup index reads and first visible frame, cold and warm cook stage timings and files per second, traversal p95/p99 frame-thread I/O dispatch, publication and teardown, and CPU and GPU residency and upload counts.",
     "Preserve stable plugin/base/placement identities in the record layer, with cell and draw references to them. Run native editor selection and an authored override round trip against the same VFS and record resolver as runtime.",
