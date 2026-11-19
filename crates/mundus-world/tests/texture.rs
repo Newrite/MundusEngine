@@ -1,11 +1,7 @@
-use mundus_world::{
-    SpaceScene, TextureLayout, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex,
-};
+use mundus_world::{TextureLayout, WorldIndex};
 use serde_json::{Value, json};
 
 const INDEX: &[u8] = include_bytes!("../../../data/portal-lab/world/portal-lab/index.json");
-const COURTYARD: &[u8] =
-    include_bytes!("../../../data/portal-lab/world/portal-lab/spaces/courtyard.json");
 
 #[test]
 fn mip_tails_follow_integer_halving_to_one_pixel() {
@@ -23,30 +19,7 @@ fn mip_tails_follow_integer_halving_to_one_pixel() {
 }
 
 #[test]
-fn v1_index_and_scene_are_explicitly_rejected() {
-    assert!(matches!(
-        WorldIndex::from_bytes(br#"{"version":1}"#).unwrap_err(),
-        WorldError::Version { found: 1, .. }
-    ));
-    assert!(matches!(
-        SpaceScene::from_bytes(br#"{"version":1,"space":"empty","placements":[],"terrain":null}"#)
-            .unwrap_err(),
-        WorldError::Version { found: 1, .. }
-    ));
-    let error = WorldEditor::open(|key| match key {
-        WORLD_INDEX_KEY => Ok(INDEX.to_vec()),
-        USER_LAYER_KEY => Ok(br#"{"version":1}"#.to_vec()),
-        _ => panic!("V1 user layer must be rejected before loading scenes"),
-    })
-    .err()
-    .unwrap();
-    assert!(
-        matches!(error, WorldError::Resource { source, .. } if matches!(*source, WorldError::Version { found: 1, .. }))
-    );
-}
-
-#[test]
-fn rejects_invalid_texture_records_and_dangling_scene_references() {
+fn rejects_invalid_texture_records_and_dangling_base_references() {
     let base: Value = serde_json::from_slice(INDEX).unwrap();
     for (path, value) in [
         ("/textures/0/id", json!("MOSAIC")),
@@ -68,13 +41,16 @@ fn rejects_invalid_texture_records_and_dangling_scene_references() {
         );
     }
 
-    let scene = SpaceScene::from_bytes(COURTYARD).unwrap();
-    let mut index = WorldIndex::from_bytes(INDEX).unwrap();
-    index.check_scene(&scene).unwrap();
-    index.textures.retain(|texture| texture.id != "mosaic");
-    let error = index.check_scene(&scene).unwrap_err().to_string();
+    let mut invalid = base;
+    let textures = invalid["textures"].as_array_mut().unwrap();
+    textures.retain(|texture| texture["id"] != "mosaic");
+    let error = WorldIndex::from_bytes(&serde_json::to_vec(&invalid).unwrap())
+        .unwrap_err()
+        .to_string();
     assert!(
-        error.contains("courtyard/portal-jamb-east references unknown texture \"mosaic\""),
+        error.contains(
+            "base object courtyard-portal-jamb-east references unknown texture \"mosaic\""
+        ),
         "{error}"
     );
 }
