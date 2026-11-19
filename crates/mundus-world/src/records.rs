@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use glam::{Quat, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::terrain_pages::TERRAIN_PAGE_PREFIX;
 use crate::{
-    GrassPatch, MeshAsset, Portal, Pose, Record, Sun, Terrain, TextureAsset, TextureLayout,
-    USER_LAYER_KEY, WORLD_INDEX_KEY, WaterSurface, WorldError, decode, invalid, valid_color,
-    validate_id, validate_payload_key,
+    GrassPatch, MeshAsset, Portal, Pose, Record, Sun, Terrain, TerrainLayout, TerrainLod,
+    TextureAsset, TextureLayout, USER_LAYER_KEY, WORLD_INDEX_KEY, WaterSurface, WorldError, decode,
+    invalid, valid_color, validate_id, validate_payload_key,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -53,17 +54,64 @@ pub struct Bounds {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SceneRecord")]
 pub struct SpaceScene {
     pub version: u32,
     pub space: String,
     pub placements: Vec<Placement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub terrain: Option<Terrain>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain_pages: Option<TerrainLayout>,
     pub sun: Option<Sun>,
     pub water_surfaces: Vec<WaterSurface>,
     pub grass_patches: Vec<GrassPatch>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SceneRecord {
+    version: u32,
+    space: String,
+    placements: Vec<Placement>,
+    #[serde(default, deserialize_with = "present")]
+    terrain: Option<Option<Terrain>>,
+    #[serde(default, deserialize_with = "present")]
+    terrain_pages: Option<Option<TerrainLayout>>,
+    sun: Option<Sun>,
+    water_surfaces: Vec<WaterSurface>,
+    grass_patches: Vec<GrassPatch>,
+}
+
+// Distinguish an omitted optional field from one explicitly set to null.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<SceneRecord> for SpaceScene {
+    type Error = WorldError;
+
+    fn try_from(record: SceneRecord) -> Result<Self, WorldError> {
+        if record.terrain.is_some() && record.terrain_pages.is_some() {
+            return Err(invalid(format!(
+                "space {} contains both terrain and terrain_pages",
+                record.space
+            )));
+        }
+        Ok(Self {
+            version: record.version,
+            space: record.space,
+            placements: record.placements,
+            terrain: record.terrain.flatten(),
+            terrain_pages: record.terrain_pages.flatten(),
+            sun: record.sun,
+            water_surfaces: record.water_surfaces,
+            grass_patches: record.grass_patches,
+        })
+    }
+}
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
@@ -143,6 +191,7 @@ impl WorldIndex {
         let geometry = self.geometry_lookup();
         scene.check_in_space(
             self.require_space(&scene.space)?,
+            self.representation,
             |id| geometry.base(self, id),
             |id| geometry.mesh(self, id),
         )
@@ -293,6 +342,11 @@ impl WorldIndex {
             }
         }
         for key in &resource_keys {
+            if key.starts_with(TERRAIN_PAGE_PREFIX) {
+                return Err(invalid(format!(
+                    "resource {key:?} uses the reserved terrain page namespace"
+                )));
+            }
             for (slash, _) in key.match_indices('/') {
                 let prefix = &key[..slash];
                 if resource_keys.contains(prefix) {
@@ -387,6 +441,9 @@ impl SpaceScene {
         if let Some(terrain) = &self.terrain {
             terrain.validate()?;
         }
+        if let Some(layout) = &self.terrain_pages {
+            layout.validate()?;
+        }
         if let Some(sun) = self.sun {
             sun.validate(&self.space)?;
         }
@@ -419,6 +476,7 @@ impl SpaceScene {
     pub fn check_in_space<'a>(
         &self,
         space: &Space,
+        representation: WorldRepresentation,
         find_base: impl Fn(&str) -> Option<&'a BaseObject>,
         find_mesh: impl Fn(&str) -> Option<&'a MeshAsset>,
     ) -> Result<(), WorldError> {
@@ -428,11 +486,28 @@ impl SpaceScene {
                 space.scene, self.space, space.id
             )));
         }
+        let terrain_matches = match representation {
+            WorldRepresentation::Authoring => self.terrain_pages.is_none(),
+            WorldRepresentation::Cooked => self.terrain.is_none(),
+        };
+        if !terrain_matches {
+            return Err(invalid(format!(
+                "terrain representation for {} does not match its {:?} world index",
+                self.space, representation
+            )));
+        }
         for placement in &self.placements {
             placement.check_pose(placement.pose, space, &find_base, &find_mesh)?;
         }
+        if self.terrain.is_some() || self.terrain_pages.is_some() {
+            let key = TerrainLayout::key(&space.id, [0, 0], TerrainLod::Coarse);
+            validate_payload_key(&key, ".terrain")?;
+        }
         if let Some(terrain) = &self.terrain {
             terrain.check_bounds(space)?;
+        }
+        if let Some(layout) = &self.terrain_pages {
+            layout.check_bounds(space)?;
         }
         for water in &self.water_surfaces {
             water.check_bounds(space)?;

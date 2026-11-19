@@ -4,9 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use mundus_world::{
-    PlacementMarker, Pose, SpaceScene, TerrainBrush, TerrainEdit, TextureLayout, USER_LAYER_KEY,
-    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex,
-    WorldRepresentation, cook_cached_to, cook_to,
+    CookProduct, PlacementMarker, Pose, SpaceScene, TerrainBrush, TerrainEdit, TerrainLayout,
+    TerrainLod, TextureLayout, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor,
+    WorldError, WorldIndex, WorldRepresentation, cook_cached_to, cook_to,
 };
 use serde_json::{Value, json};
 
@@ -61,28 +61,74 @@ fn assert_rotation(got: [f32; 4], want: [f32; 4]) {
 }
 
 #[test]
-fn rejects_v3_index_scene_and_sparse_layer() {
+fn scene_terrain_matches_the_index_representation() {
+    let index = authored_index();
+    let space = index.space("courtyard").unwrap();
+    let authored = SpaceScene::from_bytes(&source(&space.scene).unwrap()).unwrap();
+    let mut cooked_index = index.clone();
+    cooked_index.representation = WorldRepresentation::Cooked;
+    assert!(cooked_index.check_scene(&authored).is_err());
+
+    let mut record = serde_json::to_value(&authored).unwrap();
+    let terrain = &record["terrain"];
+    record["terrain_pages"] = json!({
+        "origin": terrain["origin"],
+        "spacing": terrain["spacing"],
+        "dimensions": terrain["dimensions"],
+    });
+    let mixed = serde_json::to_vec(&record).unwrap();
+    assert!(SpaceScene::from_bytes(&mixed).is_err());
+    record["terrain"] = Value::Null;
+    let mixed_with_null = serde_json::to_vec(&record).unwrap();
+    assert!(SpaceScene::from_bytes(&mixed_with_null).is_err());
+    record.as_object_mut().unwrap().remove("terrain");
+    let runtime = serde_json::to_vec(&record).unwrap();
+    let decoded = SpaceScene::from_bytes(&runtime).unwrap();
+    cooked_index.check_scene(&decoded).unwrap();
+    assert!(index.check_scene(&decoded).is_err());
+    assert!(
+        WorldEditor::open(|key| {
+            if key == space.scene {
+                return Ok(runtime.clone());
+            }
+            source(key)
+        })
+        .is_err()
+    );
+    assert!(
+        cook(|key| {
+            if key == space.scene {
+                return Ok(runtime.clone());
+            }
+            source(key)
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn rejects_v4_index_scene_and_sparse_layer() {
     assert!(matches!(
-        WorldIndex::from_bytes(br#"{"version":3}"#).unwrap_err(),
-        WorldError::Version { found: 3, .. }
+        WorldIndex::from_bytes(br#"{"version":4}"#).unwrap_err(),
+        WorldError::Version { found: 4, .. }
     ));
     assert!(matches!(
-        SpaceScene::from_bytes(br#"{"version":3,"space":"empty","placements":[],"terrain":null,"sun":null,"water_surfaces":[],"grass_patches":[]}"#).unwrap_err(),
-        WorldError::Version { found: 3, .. }
+        SpaceScene::from_bytes(br#"{"version":4,"space":"empty","placements":[],"terrain":null,"sun":null,"water_surfaces":[],"grass_patches":[]}"#).unwrap_err(),
+        WorldError::Version { found: 4, .. }
     ));
     let layer =
-        br#"{"version":3,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
+        br#"{"version":4,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
     let error = WorldEditor::open(|key| match key {
         USER_LAYER_KEY => Ok(layer.to_vec()),
         WORLD_INDEX_KEY => source(key),
-        _ => panic!("V3 user layer must be rejected before loading scenes"),
+        _ => panic!("V4 user layer must be rejected before loading scenes"),
     })
     .err()
     .unwrap();
     assert!(matches!(
         error,
         WorldError::Resource { key, source }
-            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 3, .. })
+            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 4, .. })
     ));
 }
 
@@ -97,10 +143,7 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
     assert_eq!(index.representation, WorldRepresentation::Cooked);
     assert_eq!(index.spaces.len(), 2);
     assert_eq!(index.portals.len(), 1);
-    assert_eq!(
-        cooked.len(),
-        index.spaces.len() + index.textures.len() + index.meshes.len() + 1
-    );
+    let mut expected_keys = index.spaces.len() + index.textures.len() + index.meshes.len() + 1;
     for texture in &index.textures {
         let layout = TextureLayout::new(texture.width, texture.height).unwrap();
         assert_eq!(cooked[&texture.key].len() as u64, layout.byte_len());
@@ -113,6 +156,16 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
     for space in &index.spaces {
         let scene = SpaceScene::from_bytes(&cooked[&space.scene]).unwrap();
         index.check_scene(&scene).unwrap();
+        assert!(scene.terrain.is_none());
+        if let Some(layout) = scene.terrain_pages {
+            for coord in layout.pages() {
+                for lod in [TerrainLod::Coarse, TerrainLod::Fine] {
+                    let key = TerrainLayout::key(&space.id, coord, lod);
+                    layout.decode_page(coord, lod, &cooked[&key]).unwrap();
+                    expected_keys += 1;
+                }
+            }
+        }
         assert!(
             scene
                 .placements
@@ -120,6 +173,7 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
                 .any(|placement| placement.id == "floor")
         );
     }
+    assert_eq!(cooked.len(), expected_keys);
     let courtyard = SpaceScene::from_bytes(&cooked[&index.spaces[0].scene]).unwrap();
     let observatory = SpaceScene::from_bytes(&cooked[&index.spaces[1].scene]).unwrap();
     assert!(index.check_scene(&courtyard).is_ok());
@@ -161,11 +215,13 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
                 Ok(())
             },
             |key, len| stage_payload(&mut payloads, key, len),
-            |key, compile| {
+            |product, key, compile| {
                 if let Some(bytes) = cache.get(&key) {
                     return Ok(Vec::clone(bytes));
                 }
-                misses += 1;
+                if product == CookProduct::Scene {
+                    misses += 1;
+                }
                 let bytes = compile()?;
                 cache.insert(key, bytes.clone());
                 Ok(bytes)
@@ -208,8 +264,10 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
         serde_json::to_vec(&layer).unwrap(),
     );
     let (misses, terrain_only) = cook(&inputs);
-    assert_eq!(misses, 1);
-    assert_ne!(terrain_only[courtyard], baseline[courtyard]);
+    assert_eq!(misses, 0);
+    assert_eq!(terrain_only[courtyard], baseline[courtyard]);
+    let fine = TerrainLayout::key("courtyard", [0, 0], TerrainLod::Fine);
+    assert_ne!(terrain_only[&fine], baseline[&fine]);
     assert_eq!(terrain_only[observatory], baseline[observatory]);
 
     let mut edited_index = index.clone();
@@ -229,7 +287,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
     whitespace_edit.push(b'\n');
     inputs.insert(observatory.clone(), whitespace_edit);
     let (misses, changed_bytes) = cook(&inputs);
-    assert_eq!(misses, 1);
+    assert_eq!(misses, 0);
     assert_eq!(changed_bytes, changed_bounds);
 }
 
@@ -506,22 +564,22 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
             .sample(coordinate)
             .unwrap()
     };
-    let seam = [3, 2];
-    let left_cell = [2, 2];
-    let right_cell = [3, 2];
+    let seam = [24, 16];
+    let north_cell = [24, 15];
+    let south_cell = [24, 16];
     let before = sample(&editor, seam);
     let raise = TerrainBrush {
         center: [6.0, 5.0],
         radius: 1.5,
         edit: TerrainEdit::Height { delta: 1.0 },
     };
-    let left_before = sample(&editor, [2, 2]).height;
-    let right_before = sample(&editor, [4, 2]).height;
+    let north_before = sample(&editor, [24, 15]).height;
+    let south_before = sample(&editor, [24, 17]).height;
     assert!(editor.apply_terrain_brush("courtyard", raise).unwrap());
     let raised = sample(&editor, seam).height;
     assert!((raised - (before.height + 1.0)).abs() < 1e-4);
-    assert!(sample(&editor, [2, 2]).height > left_before);
-    assert!(sample(&editor, [4, 2]).height > right_before);
+    assert!(sample(&editor, [24, 15]).height > north_before);
+    assert!(sample(&editor, [24, 17]).height > south_before);
     assert!(
         editor
             .apply_terrain_brush(
@@ -547,15 +605,15 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
             .unwrap()
     );
     assert_eq!(sample(&editor, seam).material, 7);
-    assert_eq!(sample(&editor, [2, 2]).material, 7);
-    assert_eq!(sample(&editor, [4, 2]).material, 7);
+    assert_eq!(sample(&editor, [24, 15]).material, 7);
+    assert_eq!(sample(&editor, [24, 17]).material, 7);
     let terrain = editor.scene("courtyard").unwrap().terrain.as_ref().unwrap();
-    let east_of_left = terrain
-        .sample_position([left_cell[0] + 1, left_cell[1]])
+    let south_of_north = terrain
+        .sample_position([north_cell[0], north_cell[1] + 1])
         .unwrap();
-    let west_of_right = terrain.sample_position(right_cell).unwrap();
-    assert_eq!(east_of_left, west_of_right);
-    assert_eq!(east_of_left, [6.0, smoothed, 5.0]);
+    let north_of_south = terrain.sample_position(south_cell).unwrap();
+    assert_eq!(south_of_north, north_of_south);
+    assert_eq!(south_of_north, [6.0, smoothed, 5.0]);
     assert!(editor.undo());
     assert_eq!(sample(&editor, seam).material, before.material);
     assert!(editor.undo());
@@ -596,7 +654,13 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
     let mut expected = reloaded.index().clone();
     expected.representation = WorldRepresentation::Cooked;
     assert_eq!(expected, index);
-    assert_eq!(reloaded.scene("courtyard"), Some(&scene));
+    let mut expected_scene = reloaded.scene("courtyard").unwrap().clone();
+    expected_scene.terrain_pages = expected_scene
+        .terrain
+        .take()
+        .as_ref()
+        .map(TerrainLayout::from);
+    assert_eq!(expected_scene, scene);
     assert_eq!(index.portals[0].half_size, [1.1, 1.6]);
     assert_eq!(sample(&reloaded, seam), sample(&editor, seam));
     assert_eq!(
@@ -706,6 +770,10 @@ fn logical_payload_keys_cannot_be_both_files_and_directories() {
             format!("{USER_LAYER_KEY}/world.json"),
             "scenes/other.json".to_owned(),
         ),
+        (
+            "terrain/courtyard/0-0-fine.terrain/scene.json".to_owned(),
+            "scenes/other.json".to_owned(),
+        ),
     ] {
         let mut invalid = base.clone();
         invalid["spaces"][0]["scene"] = json!(first);
@@ -790,6 +858,11 @@ fn brush_hits_the_published_sample_position_at_large_origins() {
         } else {
             record["terrain"]["origin"][0] = json!(10_000_000.0);
             record["terrain"]["spacing"] = json!(1.25);
+            record["terrain"]["dimensions"] = json!([3, 2]);
+            record["terrain"]["samples"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(6);
         }
         Ok(serde_json::to_vec(&record).unwrap())
     })

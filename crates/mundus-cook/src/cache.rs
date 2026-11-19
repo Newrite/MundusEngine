@@ -2,37 +2,50 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-use mundus_world::WorldError;
+use mundus_world::{CookProduct, WorldError};
 
-pub struct SceneCache {
-    directory: PathBuf,
+#[derive(Default)]
+pub struct ProductStats {
     pub built: usize,
     pub reused: usize,
 }
 
-impl SceneCache {
+pub struct ProductCache {
+    directory: PathBuf,
+    pub scenes: ProductStats,
+    pub terrain_pages: ProductStats,
+}
+
+impl ProductCache {
     pub fn open(directory: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
         Ok(Self {
             directory,
-            built: 0,
-            reused: 0,
+            scenes: ProductStats::default(),
+            terrain_pages: ProductStats::default(),
         })
     }
 
     pub fn product(
         &mut self,
+        product: CookProduct,
         key: [u8; 32],
         build: &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
     ) -> Result<Vec<u8>, WorldError> {
+        let (stats, expected_len) = match product {
+            CookProduct::Scene => (&mut self.scenes, None),
+            CookProduct::TerrainPage { byte_len } => (&mut self.terrain_pages, Some(byte_len)),
+        };
         let hash = blake3::Hash::from_bytes(key);
         let path = self.directory.join(hash.to_hex().as_str());
         let with_path = |source| WorldError::Io {
             key: path.display().to_string(),
             source,
         };
-        if let Some(bytes) = read_product(File::open(&path), &key).map_err(with_path)? {
-            self.reused += 1;
+        if let Some(bytes) =
+            read_product(File::open(&path), &key, expected_len).map_err(with_path)?
+        {
+            stats.reused += 1;
             return Ok(bytes);
         }
 
@@ -44,12 +57,16 @@ impl SceneCache {
         temp.as_file().sync_all().map_err(with_path)?;
         temp.persist(&path)
             .map_err(|error| with_path(error.error))?;
-        self.built += 1;
+        stats.built += 1;
         Ok(bytes)
     }
 }
 
-fn read_product(file: io::Result<File>, key: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
+fn read_product(
+    file: io::Result<File>,
+    key: &[u8; 32],
+    expected_len: Option<u64>,
+) -> io::Result<Option<Vec<u8>>> {
     let mut file = match file {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -62,7 +79,13 @@ fn read_product(file: io::Result<File>, key: &[u8; 32]) -> io::Result<Option<Vec
         Err(error) => return Err(error),
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    if let Some(len) = expected_len {
+        if file.take(len + 1).read_to_end(&mut bytes)? as u64 != len {
+            return Ok(None);
+        }
+    } else {
+        file.read_to_end(&mut bytes)?;
+    }
     Ok((checksum(key, &bytes).as_bytes() == &stored).then_some(bytes))
 }
 

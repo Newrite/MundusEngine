@@ -14,7 +14,7 @@ mod terrain;
 mod terrain_pages;
 mod texture;
 
-pub use authoring::{WorldEditor, cook_cached_to, cook_to};
+pub use authoring::{CookProduct, WorldEditor, cook_cached_to, cook_to};
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
@@ -28,7 +28,7 @@ pub use texture::{MipTail, TextureAsset, TextureLayout};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
 pub const USER_LAYER_KEY: &str = "world/portal-lab/edits.json";
-pub const WORLD_FORMAT_VERSION: u32 = 4;
+pub const WORLD_FORMAT_VERSION: u32 = 5;
 
 #[derive(Debug, Error)]
 pub enum WorldError {
