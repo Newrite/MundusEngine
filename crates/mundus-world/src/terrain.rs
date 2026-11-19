@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Space, WorldError, invalid};
+use crate::{Space, TerrainLayout, WorldError, invalid};
 
 /// A uniform XZ grid. Cells on either side of any tile boundary use the same samples.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -62,46 +62,10 @@ impl Terrain {
     /// The vertex with the greatest barycentric weight supplies the material.
     /// On ties, the first vertex in winding order wins.
     pub fn surface_at(&self, [x, z]: [f32; 2]) -> Option<TerrainSurface> {
-        let (column, u) = self.surface_axis(0, x)?;
-        let (row, v) = self.surface_axis(1, z)?;
-        let north_east = [column + 1, row];
-        let south_west = [column, row + 1];
-        let sum = u + v;
-        let (triangle, weights) = if sum <= 1.0 {
-            ([[column, row], south_west, north_east], [1.0 - sum, v, u])
-        } else {
-            (
-                [north_east, south_west, [column + 1, row + 1]],
-                [1.0 - v, 1.0 - u, sum - 1.0],
-            )
-        };
-        let [a, b, c] = triangle.map(|sample| self.sample(sample));
-        let samples = [a?, b?, c?];
-        let mut dominant = 0;
-        let mut height = 0.0;
-        for (index, (sample, weight)) in samples.iter().zip(weights).enumerate() {
-            if weight > weights[dominant] {
-                dominant = index;
-            }
-            height += weight * f64::from(sample.height);
-        }
-        Some(TerrainSurface {
-            height: height as f32,
-            material: samples[dominant].material,
-        })
-    }
-
-    fn surface_axis(&self, axis: usize, position: f32) -> Option<(u32, f64)> {
-        let last = self.dimensions[axis].checked_sub(1)?;
-        if last == 0 || !(self.origin[axis]..=self.axis_position(axis, last)).contains(&position) {
-            return None;
-        }
-        let position = f64::from(position);
-        let after = self.partition_axis(axis, |sample| sample <= position);
-        let cell = after.checked_sub(1)?.min(last - 1);
-        let start = f64::from(self.axis_position(axis, cell));
-        let end = f64::from(self.axis_position(axis, cell + 1));
-        (end > start).then(|| (cell, (position - start) / (end - start)))
+        let [last_x, last_z] = self.dimensions.map(|count| count.saturating_sub(1));
+        let (column, u) = surface_axis(0, last_x, x, |index| self.axis_position(0, index))?;
+        let (row, v) = surface_axis(0, last_z, z, |index| self.axis_position(1, index))?;
+        sample_surface([column, row], [u, v], |coordinate| self.sample(coordinate))
     }
 
     pub(crate) fn sample_index(&self, [x, z]: [u32; 2]) -> Option<usize> {
@@ -143,17 +107,7 @@ impl Terrain {
     }
 
     pub(crate) fn check_bounds(&self, space: &Space) -> Result<(), WorldError> {
-        let [x, z] = self.origin;
-        let max_x = self.axis_position(0, self.dimensions[0] - 1);
-        let max_z = self.axis_position(1, self.dimensions[1] - 1);
-        let bounds = &space.bounds;
-        if x < bounds.min[0] || z < bounds.min[2] || max_x > bounds.max[0] || max_z > bounds.max[2]
-        {
-            return Err(invalid(format!(
-                "terrain extends outside space {}",
-                space.id
-            )));
-        }
+        TerrainLayout::from(self).check_bounds(space)?;
         for sample in &self.samples {
             Self::check_height(sample.height, space)?;
         }
@@ -171,22 +125,13 @@ impl Terrain {
     }
 
     fn axis_position(&self, axis: usize, index: u32) -> f32 {
-        (f64::from(self.origin[axis]) + f64::from(self.spacing) * f64::from(index)) as f32
+        grid_axis_position(self.origin[axis], self.spacing, index)
     }
 
-    // Find the end of the prefix matching the predicate among the published coordinates.
     fn partition_axis(&self, axis: usize, before: impl Fn(f64) -> bool) -> u32 {
-        let mut start = 0;
-        let mut end = self.dimensions[axis];
-        while start < end {
-            let middle = start + (end - start) / 2;
-            if before(f64::from(self.axis_position(axis, middle))) {
-                start = middle + 1;
-            } else {
-                end = middle;
-            }
-        }
-        start
+        partition_axis(0, self.dimensions[axis], |index| {
+            before(f64::from(self.axis_position(axis, index)))
+        })
     }
 
     pub(crate) fn brush_changes(
@@ -282,4 +227,72 @@ pub(crate) struct SampleChange {
     pub(crate) index: usize,
     pub(crate) before: TerrainSample,
     pub(crate) after: TerrainSample,
+}
+
+pub(crate) fn grid_axis_position(origin: f32, spacing: f32, index: u32) -> f32 {
+    (f64::from(origin) + f64::from(spacing) * f64::from(index)) as f32
+}
+
+pub(crate) fn surface_axis(
+    first: u32,
+    last: u32,
+    position: f32,
+    sample_position: impl Fn(u32) -> f32,
+) -> Option<(u32, f64)> {
+    if first == last || !(sample_position(first)..=sample_position(last)).contains(&position) {
+        return None;
+    }
+    let position = f64::from(position);
+    let after = partition_axis(first, last + 1, |index| {
+        f64::from(sample_position(index)) <= position
+    });
+    let cell = after.checked_sub(1)?.min(last - 1);
+    let start = f64::from(sample_position(cell));
+    let end = f64::from(sample_position(cell + 1));
+    (end > start).then(|| (cell, (position - start) / (end - start)))
+}
+
+// Find the end of the prefix matching the predicate among the published coordinates.
+fn partition_axis(mut start: u32, mut end: u32, before: impl Fn(u32) -> bool) -> u32 {
+    while start < end {
+        let middle = start + (end - start) / 2;
+        if before(middle) {
+            start = middle + 1;
+        } else {
+            end = middle;
+        }
+    }
+    start
+}
+
+pub(crate) fn sample_surface(
+    [column, row]: [u32; 2],
+    [u, v]: [f64; 2],
+    sample: impl Fn([u32; 2]) -> Option<TerrainSample>,
+) -> Option<TerrainSurface> {
+    let north_east = [column + 1, row];
+    let south_west = [column, row + 1];
+    let sum = u + v;
+    let (triangle, weights) = if sum <= 1.0 {
+        ([[column, row], south_west, north_east], [1.0 - sum, v, u])
+    } else {
+        (
+            [north_east, south_west, [column + 1, row + 1]],
+            [1.0 - v, 1.0 - u, sum - 1.0],
+        )
+    };
+    let [a, b, c] = triangle.map(sample);
+    let samples = [a?, b?, c?];
+    let mut dominant = 0;
+    let mut height = 0.0;
+    for (index, (sample, weight)) in samples.iter().zip(weights).enumerate() {
+        if weight > weights[dominant] {
+            dominant = index;
+        }
+        height += weight * f64::from(sample.height);
+    }
+    Some(TerrainSurface {
+        height: height as f32,
+        material: samples[dominant].material,
+    })
 }
