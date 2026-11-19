@@ -441,6 +441,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         vfs.clone(),
         &index.textures,
         settings.texture,
+        settings.texture_read_ahead,
         settings.load_delay,
         output,
     )?)

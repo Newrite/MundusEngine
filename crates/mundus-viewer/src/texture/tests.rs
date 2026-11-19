@@ -92,3 +92,219 @@ fn tail_image_owns_exact_non_square_mips_and_both_views_choose_finer_level() {
         (Some(3), Some(1), Some(1))
     );
 }
+
+fn scheduler(
+    read_ahead: bool,
+    gpu_bytes: u64,
+    required: &[u32],
+) -> (tempfile::TempDir, TextureStream) {
+    IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
+    let dir = tempfile::tempdir().unwrap();
+    let assets: Vec<_> = required
+        .iter()
+        .enumerate()
+        .map(|(slot, _)| {
+            let key = format!("texture-{slot}");
+            fs::write(dir.path().join(&key), [slot as u8; 84]).unwrap();
+            TextureAsset {
+                id: key.clone(),
+                key,
+                width: 4,
+                height: 4,
+            }
+        })
+        .collect();
+    let vfs = Vfs::new(vec![mundus_vfs::Mount::loose(dir.path()).unwrap()]);
+    let mut stream = TextureStream::new(
+        Arc::new(vfs),
+        &assets,
+        Budgets {
+            gpu_bytes,
+            read_bytes: 84,
+        },
+        read_ahead,
+        Duration::ZERO,
+        None,
+    )
+    .unwrap();
+    stream.device_dimension = 4096;
+    for (slot, &mip) in required.iter().enumerate() {
+        stream.demands.entry(slot).or_default().add(true, 4, mip);
+    }
+    (dir, stream)
+}
+
+fn await_read(stream: &TextureStream) {
+    let task = &stream.read.as_ref().unwrap().stage;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !task.is_finished() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn one_finished_read_waits_behind_one_upload_and_transfers_its_reservation() {
+    let (_dir, mut stream) = scheduler(true, 192, &[1, 0, 0]);
+    let mut images = Assets::default();
+    stream.schedule();
+    await_read(&stream);
+    stream.poll_jobs(&mut images).unwrap();
+    stream.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    stream.poll_jobs(&mut images).unwrap();
+    assert_eq!(stream.reserved(), 20);
+
+    stream.demands.get_mut(&0).unwrap().main = Some(0);
+    stream.schedule();
+    await_read(&stream);
+    stream.poll_jobs(&mut images).unwrap();
+    stream.schedule();
+    await_read(&stream);
+    // A completed VFS read holds its one CPU slot. Repeated Updates cannot
+    // submit a third request or publish the unconfirmed replacement.
+    for _ in 0..3 {
+        stream.poll_jobs(&mut images).unwrap();
+        stream.schedule();
+        assert_eq!(stream.upload.as_ref().unwrap().tier.slot, 0);
+        assert_eq!(stream.read.as_ref().unwrap().tier.slot, 1);
+        assert_eq!(stream.resident[&0].tier.mip, 1);
+        assert_eq!(stream.reserved(), 20 + 84 + 84);
+        assert!(!stream.settled());
+    }
+    stream.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    stream.poll_jobs(&mut images).unwrap();
+    assert_eq!(stream.resident[&0].tier.mip, 0);
+    assert!(!stream.resident.contains_key(&1));
+    assert!(stream.read.is_none());
+    assert_eq!(stream.upload.as_ref().unwrap().tier.slot, 1);
+    assert_eq!(stream.retired[0].tier.bytes, 20);
+    assert_eq!(stream.reserved(), 188);
+    stream.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    stream.poll_jobs(&mut images).unwrap();
+    assert!(!stream.settled());
+    stream.retired.clear(); // Simulate the retired GPU image disappearing.
+    assert!(stream.settled());
+    assert_eq!(stream.reserved(), 168);
+}
+
+#[test]
+fn speculation_never_skips_or_degrades_an_unfunded_first_candidate() {
+    let (_dir, mut stream) = scheduler(true, 120, &[0, 0, 2]);
+    let mut images = Assets::default();
+    stream.schedule();
+    await_read(&stream);
+    stream.poll_jobs(&mut images).unwrap();
+    stream.schedule();
+    assert!(stream.read.is_none());
+    assert!(stream.blocked.is_empty());
+    stream.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    stream.poll_jobs(&mut images).unwrap();
+    stream.schedule();
+    let next = &stream.read.as_ref().unwrap().tier;
+    assert_eq!((next.slot, next.mip), (1, 1)); // Normal saturated fallback.
+}
+
+#[test]
+fn speculative_terminal_cannot_consume_a_pending_full_textures_only_spare() {
+    let (_dir, mut stream) = scheduler(true, 88, &[0, 2]);
+    let mut images = Assets::default();
+    stream.schedule();
+    await_read(&stream);
+    stream.poll_jobs(&mut images).unwrap();
+    stream.schedule();
+    assert!(stream.read.is_none());
+    assert!(stream.blocked.is_empty());
+    assert_eq!(stream.reserved(), 84);
+}
+
+#[test]
+fn sequential_control_waits_for_ack_with_enough_headroom() {
+    let (_dir, mut stream) = scheduler(false, 512, &[0, 0]);
+    let mut images = Assets::default();
+    stream.schedule();
+    await_read(&stream);
+    stream.poll_jobs(&mut images).unwrap();
+    stream.schedule();
+    assert!(stream.read.is_none());
+    assert_eq!(stream.reserved(), 84);
+    stream.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    stream.poll_jobs(&mut images).unwrap();
+    stream.schedule();
+    assert_eq!(stream.read.as_ref().unwrap().tier.slot, 1);
+}
+
+#[test]
+fn both_jobs_remain_stale_after_request_returns_until_real_release() {
+    let (_dir, mut stream) = scheduler(true, 172, &[0, 0]);
+    let mut images = Assets::default();
+    stream.schedule();
+    await_read(&stream);
+    stream.poll_jobs(&mut images).unwrap();
+    stream.schedule();
+    let (unblock, wait) = std::sync::mpsc::channel();
+    stream.read.as_mut().unwrap().stage = IoTaskPool::get().spawn(async move {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(RangeRead {
+            bytes: vec![0; 84],
+            payload_bytes_read: 84,
+        })
+    });
+    let demands = std::mem::take(&mut stream.demands);
+    stream.poll_jobs(&mut images).unwrap();
+    for slot in 0..2 {
+        assert!(!stream.released(slot));
+    }
+    stream.demands = demands;
+    stream.poll_jobs(&mut images).unwrap();
+    assert!(stream.upload.as_ref().unwrap().stale);
+    assert!(stream.read.as_ref().unwrap().stale);
+    assert_eq!(stream.reserved(), 168);
+    unblock.send(()).unwrap();
+    await_read(&stream);
+    stream.poll_jobs(&mut images).unwrap();
+    assert!(stream.read.is_none());
+    assert_eq!(stream.reserved(), 84);
+    stream.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    stream.poll_jobs(&mut images).unwrap();
+    assert!(stream.resident.is_empty());
+    assert!(stream.upload.is_none());
+    assert_eq!(stream.reserved(), 84);
+    stream.demands.clear();
+    assert!(!stream.released(0));
+    assert!(stream.released(1));
+    assert!(!stream.settled());
+    stream.retired.clear();
+    assert!(stream.released(0));
+    assert!(stream.settled());
+    assert_eq!(stream.reserved(), 0);
+}
+
+#[test]
+fn stale_or_limited_main_upload_cannot_be_bypassed_by_portal_read_ahead() {
+    for (device_limit, change_demand) in [(4096, true), (2, false)] {
+        let (_dir, mut stream) = scheduler(true, 512, &[0, 2]);
+        stream.demands.insert(
+            1,
+            Demand {
+                portal: Some(2),
+                pixels: 1,
+                ..default()
+            },
+        );
+        stream.device_dimension = device_limit;
+        let mut images = Assets::default();
+        stream.schedule();
+        await_read(&stream);
+        stream.poll_jobs(&mut images).unwrap();
+        if change_demand {
+            stream.demands.get_mut(&0).unwrap().main = Some(1);
+            stream.poll_jobs(&mut images).unwrap();
+            assert!(stream.upload.as_ref().unwrap().stale);
+        } else {
+            assert_eq!(stream.upload.as_ref().unwrap().tier.mip, 1);
+        }
+        stream.schedule();
+        assert!(stream.read.is_none());
+        assert!(stream.blocked.is_empty());
+    }
+}

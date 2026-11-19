@@ -896,6 +896,7 @@ mod tests {
             vfs.clone(),
             &index.textures,
             Budgets::default(),
+            true,
             Duration::ZERO,
             None,
         )

@@ -17,6 +17,8 @@ pub struct Overrides {
     #[serde(deserialize_with = "object")]
     pub texture: BudgetOverrides,
     #[serde(deserialize_with = "specified")]
+    pub texture_read_ahead: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     pub static_mesh_batch_gpu_bytes: Option<u64>,
     #[serde(deserialize_with = "object")]
     pub mesh: BudgetOverrides,
@@ -109,6 +111,7 @@ pub struct Settings {
     pub mesh_attachments: MeshAttachments,
     pub static_mesh_batch_gpu_bytes: u64,
     pub texture: Budgets,
+    pub texture_read_ahead: bool,
     pub mesh: Budgets,
     pub terrain: Budgets,
     pub terrain_overview: Budgets,
@@ -157,6 +160,10 @@ impl Overrides {
                 .or(file.static_mesh_batch_gpu_bytes)
                 .unwrap_or_default(),
             texture: self.texture.resolve(file.texture),
+            texture_read_ahead: self
+                .texture_read_ahead
+                .or(file.texture_read_ahead)
+                .unwrap_or(true),
             mesh: self.mesh.resolve(file.mesh),
             terrain: self.terrain.resolve(file.terrain),
             terrain_overview: self.terrain_overview.with_defaults(
@@ -309,6 +316,7 @@ mod tests {
             &path,
             r#"{
                 "static_mesh_batch_gpu_bytes": 67108864,
+                "texture_read_ahead": false,
                 "texture": {"gpu_bytes": 10, "read_bytes": 11},
                 "mesh": {"gpu_bytes": 20, "read_bytes": 21},
                 "terrain": {"gpu_bytes": 30},
@@ -336,6 +344,7 @@ mod tests {
         .map(OsString::from);
 
         let file_only = resolve_args(config.clone().into_iter());
+        assert!(!file_only.texture_read_ahead);
         assert_eq!(file_only.static_mesh_batch_gpu_bytes, 64 << 20);
         assert_eq!(file_only.resolution.physical_size().to_array(), [800, 450]);
         assert_eq!(file_only.resolution.scale_factor_override(), Some(1.0));
@@ -409,6 +418,7 @@ mod tests {
     #[test]
     fn omitted_fields_keep_previous_startup_defaults() {
         let settings = resolve_args(std::iter::empty());
+        assert!(settings.texture_read_ahead);
         assert_eq!(settings.static_mesh_batch_gpu_bytes, 0);
         assert_eq!(
             (
