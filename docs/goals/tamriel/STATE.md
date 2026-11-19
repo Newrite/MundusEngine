@@ -54,7 +54,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | STREAM | OPEN | `bd1826f` подтвердил 200k V6 coverage/trajectory, 5k/200k exact карты LOD/mip и профиль p95/p99 0,507/0,608 мс, 0/3288 moving >2 мс. Ранее `59ec9fa` подтвердил тесный terrain budget, release и reload. Точный целевой exterior открыт. [Замеры](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | `2a12e1d`, обычный release 3440/200k/горизонт. Измеренная очередь RenderGraph в движении p95/p99 3,927/4,174 мс, все 3179 интервалов ≤8,33 мс. CPU recorder p95 около 17,5 мс. Ранее `bd1826f` дал CPU streaming p95/p99 0,507/0,608 мс, порог p95 0,5 мс открыт. PresentMon пуст, нативный Vulkan first-pixel-out вернул нули. Последние подтверждённые 111,10 FPS относятся к `5c00ea4`. [GPU и CPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Профиль](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
+| PERF | BLOCKED | `2a12e1d`, 3440/200k/горизонт. Vulkan/DX12 recorder p95 17,487/17,481 мс, GPU RenderGraph p95 3,927/5,196 мс. Прямой Tracy контроль обнаружил Windows post-acquire wait 13,428 мс p95 на Vulkan. Ранее `bd1826f` дал CPU streaming p95/p99 0,507/0,608 мс, порог p95 0,5 мс открыт. PresentMon пуст, Vulkan first-pixel-out вернул нули. Последние подтверждённые 111,10 FPS относятся к `5c00ea4`. [Acquisition и DX12](VULKAN_ACQUIRE_TIMING_EVIDENCE.md) · [GPU и CPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
 | START | BLOCKED | `d154071`→`bd1826f` при 3440/200k/64 MiB. От процесса до GPU-ready 1,505→1,429 с, первый route readback 1,538→1,456 с. Один warm-intent наблюдаемый запуск на вариант. Предыдущий WPR вернул `0x80070005`. По пяти архивным Tracy один texture startup выброс 113,972 мс, не разделённый на write/cache/scheduler. Cold I/O, shader miss и целевой корпус открыты. [Замеры](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | EDITOR | OPEN | `bd1826f` подтвердил кисть, Undo/Redo, Save/cook и exact live/cooked loose PNG, две страницы, 13 точек шва, семь границ. V7 endpoint прошёл Save/reopen/repack, 22 PNG совпали в pack/loose. `6c7b917` ранее подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
@@ -1608,3 +1608,122 @@ Peak WS по ОС 719,496 и 725,820 MiB. PresentMon в этой паре
 не запускался. 173 обычных workspace/all-targets теста на
 том же `2a12e1d` прошли, все процессы закрыты.
 [Отчёт RenderGraph](GPU_RENDER_TIMING_EVIDENCE.md)
+
+## Время ожидания Vulkan acquisition
+
+Предыдущий этап — прогресс. На `7211b46` осталась точная
+реализация `2a12e1d`, GPU p95 3,927 мс на 3179 moving кадрах,
+CPU recorder p95 около 17,5 мс. Архив Tracy указывает на
+две непересекающиеся части Render: `prepare_windows` и
+параллельный finish буферов команд. Показ и причина ожидания
+всё ещё открыты.
+
+1. В `wgpu-hal` 30.0.2 `Device::wait` уже покрывает
+   защиту повторного использования acquire semaphore перед
+   `vkAcquireNextImageKHR`. `wgpu-core` оборачивает путь
+   в `Surface::get_current_texture`. Bevy включает
+   `profiling/profile-with-tracing`, макрос создаёт INFO span.
+   Прежний launcher подавлял эти уровни у wgpu. Первая проба
+   использует тот же route, включённый Tracy и только нужные
+   target-фильтры в окружении дочернего процесса.
+2. У Windows есть отдельное `vkWaitForFences` после
+   `vkAcquireNextImageKHR`. Существующий acquire span это
+   ожидание не покрывает. Сумма двух известных дочерних
+   интервалов и остаток проверяются внутри одного surface
+   acquire на том же потоке. Если значительный остаток
+   стабилен, следующий пробный бинарник добавит именно
+   wait/reset timestamps в локальном `wgpu-hal` 30.0.2.
+   Такой патч временный и меняет только наблюдение.
+   Старое управление fence, semaphore, очередь и present mode
+   сохраняются. [Причина Windows fence](https://github.com/gfx-rs/wgpu/issues/8310)
+3. Нужны source/binary/pack, штатное закрытие, прежние
+   coverage и GPU readbacks, на moving frames — однозначное
+   сопоставление с recorder и конкретными render scopes.
+   Публикуем распределения по отдельным wait/acquire/остатку
+   и корректные счётчики пропусков. Произвольное вычитание
+   перцентилей и вывод о FPS по длительности ожидания
+   исключены. События вне `prepare_windows` считаются отдельно.
+
+Самопроверка. Этот контроль воспроизводит штатный FIFO
+на текущем дисплее и не затрагивает настройки ОС или
+пресет. Сначала пробуем готовую инструментовку. Если
+какой-либо Vulkan этап остаётся ненаблюдаемым, в отчёте
+он остаётся отдельным неизвестным. Полнота мира и физический
+показ остаются исходными критериями.
+
+Независимый расчёт по прежнему clear-only `standalone-fifo-01`
+на 115 интервалах ID 60–174 (3408×1355) даёт медиану
+16,992 мс между началами `vkQueuePresentKHR` и 0,079 мс
+в самом вызове. Типичный промежуток от возврата до отметки
+следующего submit 16,877 мс включает ожидания и подготовку.
+Это QPC на другом swapchain. Он не локализует стоимость внутри
+acquire и не связывается с FPS Mundus.
+
+`terrain_tiles` · Astra / high собирает точный Tracy release
+`7211b46` в `.worktrees/streaming-tracy`, сессия 77648.
+`release_flight` · Sol / high готовит захват и независимый join.
+`front_projection_review` · Sol / high проверяет исходник Vulkan
+и допустимую границу временного instrumentation patch.
+
+Обычный pinned HAL, точный Tracy `7211b46` с бинарником
+`61246ee58492af46e0b74cf2d78dc591432e4c882b9ef7cd2110fab177507bb0`.
+Сессия 21046, stage A закрыт 18:50:29.919Z, viewer и collector
+exit 0, 57,164 с. Фильтр дочернего процесса показал 3335 состояний
+`Surface::get_current_texture` и 3335 raw acquire. Независимый
+просмотр 3120 same-thread вложений в 2–54 с даёт медианы
+9,400322 мс снаружи, 0,008450 мс submission wait и 0,002190 мс
+raw acquire. Медиана остатка на тех же кадрах 9,388522 мс.
+Порог 2 мс для диагностического stage B подтверждён. Причина
+остатка появится в журнале после прямого измерения, если оно
+успешно подтверждено строгим join.
+
+Временный `artifacts/acquire-timing/local-hal` проверен против
+85 файлов закреплённого архива. Изменяется только `native.rs`,
+патч `f29e36f29029b6cdec788b300d3793f64464d2cf2ba2722976e3afca88f2b78e`.
+Новые spans ограничены Windows `vkWaitForFences` и `vkResetFences`
+после acquire, код ожидания прежний. Cargo `paths` override
+не попадает в production. 420 package/version/feature/edge
+на Windows совпали, заменён только source ID `wgpu-hal`.
+Stage B разрешён на сборку после закрытия stage A.
+
+При подтверждении долгого post-acquire wait полезен один
+диагностический DX12 проход. Он использует тот же обычный
+проверенный `2a12e1d`, 200k, 3440×1440, FIFO, camera path,
+параметры GPU timing и memory capture, что уже вылетали на Vulkan.
+Меняется только backend в окружении дочернего viewer. Проверяем
+реальный adapter/backend, world topology, readback poses и видимый
+RGB delta, который заранее не считаем нулевым для двух API.
+Цель — увидеть, воспроизводится ли cadence вне Vulkan path,
+без вывода о причинности на одном прогоне или о физическом FPS.
+
+Stage B с `46666e9c…f14f43c`, сессия 86387, закрыт
+18:57:45.438Z. Пины и post-hashes прошли. На 3168/3172
+steady rows четыре дочерних span строго вложены. Windows
+`vkWaitForFences` 9,640/13,428/14,082 мс p50/p95/p99 и
+99,74% суммарного wall времени surface acquire. Остаток
+0,0124/0,0137/0,0155 мс. Reset около 0,0011 мс по медиане.
+Три контрольных PNG обоих Vulkan прогонов совпали побайтно.
+Причина задержки внутри драйвера/композитора не измерена.
+[Отчёт Vulkan acquisition](VULKAN_ACQUIRE_TIMING_EVIDENCE.md)
+
+DX12 контроль передан `front_projection_review` · Sol / high,
+сессия 20901, исходный бинарник `2a12e1d`. GPU слот только у
+этого прогона, stock и patched Tracy полностью закрыты.
+
+DX12 в сессии 20901 закрыт 19:00:40.711Z, exit 0, wall
+59,525 с. Exact `2a12e1d` и исходный Vulkan timing-on preset,
+child WGPU_BACKEND=dx12. Все 3517 GPU-records сопоставлены,
+3170/3170 steady. CPU recorder p95 17,481 мс, против 17,487
+на Vulkan. GPU p95 5,196 против 3,927 мс, обе steady выборки
+целиком ≤8,33 мс. Main startup ready 4,416 с вместо 1,452,
+peak WS 1243,281 вместо 725,820 MiB. Ровно один прогон для
+каждого состояния, кэши не измерялись. Движущиеся readback
+почти совпали. Startup 157 120 пикселей с Δ≥4 из 4 953 600,
+поза и 9/9 ближних terrain подтверждены. `terrain_flight` ставит
+первый readback сразу при этих условиях. У callback остались
+разные резервы terrain и разное число `material_main` событий.
+Они не определяют причину визуальной разницы и не подтверждают
+полностью устоявшееся состояние стартового кадра.
+Переход на DX12 по этой паре не обоснован. Показ отсутствует,
+локальный диагностический override не вошёл в runtime.
+[Отчёт и provenance](VULKAN_ACQUIRE_TIMING_EVIDENCE.md)
