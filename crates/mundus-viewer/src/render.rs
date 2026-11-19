@@ -287,20 +287,19 @@ pub fn update_views(
         }
         surface.size = size;
     }
-    surface.terrain_eye = candidate.as_ref().filter(|c| c.demand).and_then(|c| {
-        let mapped = c.portal.map_pose(&pilot.space, pilot.pose)?;
-        Some((c.target.space.clone(), Vec3::from_array(mapped.translation)))
-    });
-    surface.texture_view = candidate.as_ref().filter(|c| c.demand).and_then(|c| {
-        let mapped = c.portal.map_pose(&pilot.space, pilot.pose)?;
+    let mapped = candidate
+        .as_ref()
+        .filter(|c| c.demand)
+        .and_then(|c| Some((c, transform(c.portal.map_pose(&pilot.space, pilot.pose)?))));
+    surface.terrain_eye = mapped.map(|(c, eye)| (c.target.space.clone(), eye.translation));
+    surface.texture_view = mapped.and_then(|(c, eye)| {
         let main = crate::texture::TextureView::main(transform(pilot.pose), size);
-        Some((c.target.space.clone(), main.portal(c, transform(mapped))?))
+        Some((c.target.space.clone(), main.portal(c, eye)?))
     });
-    let Some(c) = candidate else {
+    let Some(c) = candidate.as_ref() else {
         return;
     };
-    if active && let Some(mapped) = c.portal.map_pose(&pilot.space, pilot.pose) {
-        let dest_eye = transform(mapped);
+    if active && let Some((_, dest_eye)) = mapped {
         rtt_transform.set_if_neq(dest_eye);
         rtt_layers.set_if_neq(stream.layers(&c.target.space));
         let clipped = if c.visible {

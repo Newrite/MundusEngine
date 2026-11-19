@@ -62,6 +62,12 @@ impl Fixture {
                 edits: default(),
                 bootstrap: editor.then(Bootstrap::default),
                 pages: default(),
+                failed_coarse: default(),
+                target: None,
+                cores: Cores {
+                    first: Some([0, 0]),
+                    second: None,
+                },
                 detail_visible: true,
             },
         );
@@ -111,6 +117,32 @@ impl Fixture {
         });
     }
 
+    // Keep real admission/eviction and substitute a deterministic successful worker and upload.
+    fn service_coarse(&mut self) -> bool {
+        IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(1).build());
+        self.terrain
+            .schedule(&mut self.rooms, &mut self.world.commands(), None)
+            .unwrap();
+        if let Some(job) = &mut self.terrain.job {
+            assert_eq!(job.request.lod, TerrainLod::Coarse);
+            job.stage = Stage::Uploading {
+                buffers: Uploaded {
+                    surface: Buffer::new(Mesh::from(Cuboid::default()), &mut self.meshes),
+                    grass: vec![],
+                    counts: default(),
+                },
+                ready: true,
+            };
+            self.poll();
+            return true;
+        }
+        if self.terrain.retired.is_empty() {
+            return false;
+        }
+        self.release();
+        true
+    }
+
     fn confirm(&mut self) {
         let Stage::Uploading { ready, .. } = &mut self.terrain.job.as_mut().unwrap().stage else {
             unreachable!()
@@ -143,10 +175,13 @@ fn read_or_gpu_pressure_holds_the_confirmed_coarse_handle_without_a_job() {
         let draw = &f.terrain.rooms["yard"].pages[&0];
         let coarse = f.terrain.binding("yard", [0, 0]);
         let pinned = draw.coarse.request.cost.gpu;
+        let fine_cost = f.terrain.rooms["yard"]
+            .source
+            .cost([0, 0], TerrainLod::Fine);
         if constrain_read {
-            f.terrain.budgets.read_bytes = draw.fine_cost.read - 1;
+            f.terrain.budgets.read_bytes = fine_cost.read - 1;
         } else {
-            f.terrain.budgets.gpu_bytes = pinned + draw.fine_cost.gpu - 1;
+            f.terrain.budgets.gpu_bytes = pinned + fine_cost.gpu - 1;
         }
         f.terrain
             .schedule(&mut f.rooms, &mut f.world.commands(), None)
@@ -167,7 +202,9 @@ fn canceled_upload_stays_stale_if_the_eye_returns_before_gpu_confirmation() {
     let request = Request {
         generation: 2,
         lod: TerrainLod::Fine,
-        cost: draw.fine_cost,
+        cost: f.terrain.rooms["yard"]
+            .source
+            .cost([0, 0], TerrainLod::Fine),
         ..draw.coarse.request.clone()
     };
     let pinned = f.terrain.reserved;
@@ -206,7 +243,7 @@ fn canceled_upload_stays_stale_if_the_eye_returns_before_gpu_confirmation() {
 #[test]
 fn bootstrap_edit_releases_staged_and_inflight_pages_before_readmission_at_coarse_budget() {
     let mut f = Fixture::new(3, true);
-    let budget = f.terrain.rooms["yard"].source.coverage_gpu as u64;
+    let budget = f.terrain.rooms["yard"].source.full_coarse_gpu as u64;
     f.terrain.budgets.gpu_bytes = budget;
     f.upload(0, 0, true);
     f.poll();
@@ -254,7 +291,7 @@ fn failing_last_group_upload_keeps_both_draws_and_releases_both_replacements() {
     let mut f = editing_two_pages();
     let old = [0, 1].map(|x| f.terrain.binding("yard", [x, 0]).unwrap());
     f.terrain
-        .reject_edit_upload("invalid vertex allocation")
+        .reject_upload("invalid vertex allocation")
         .unwrap();
     assert_eq!(f.terrain.edit_status("yard").unwrap().phase, "failed");
     assert_eq!(f.terrain.edit_status("yard").unwrap().published, 0);
@@ -266,7 +303,7 @@ fn failing_last_group_upload_keeps_both_draws_and_releases_both_replacements() {
     f.release();
     assert_eq!(
         f.terrain.reserved,
-        f.terrain.rooms["yard"].source.coverage_gpu as u64
+        f.terrain.rooms["yard"].source.full_coarse_gpu as u64
     );
     // A subsequent edit must retry the complete unpublished group.
     f.terrain.changed("yard", 2, [[0, 0]].into()).unwrap();
@@ -354,12 +391,13 @@ fn repeated_window_traversal_keeps_page_and_draw_records_bounded_at_the_window_b
     let source = f.terrain.rooms["yard"].source.clone();
     let page_bytes = source.cost([0, 0], TerrainLod::Coarse).gpu;
     assert_eq!(source.page_count(), 4096);
-    assert_eq!(source.coverage_gpu, u128::from(25 * page_bytes));
-    f.terrain.budgets.gpu_bytes = source.coverage_gpu as u64;
+    assert_eq!(source.full_coarse_gpu, u128::from(4096 * page_bytes));
+    f.terrain.budgets.gpu_bytes = 25 * page_bytes;
     // Hold the current 3x3 while the shifted window drops its trailing edge.
     for x in (2..12).chain((2..12).rev()).cycle().take(60) {
         let eye = Vec2::new(x as f32 * 16. + 1., 33.);
         f.terrain.rooms.get_mut("yard").unwrap().eye = Some(eye);
+        f.terrain.admit_views("yard", 0).unwrap();
         for _ in 0..26 {
             let before = f.terrain.counts("yard").0;
             f.terrain
@@ -373,7 +411,10 @@ fn repeated_window_traversal_keeps_page_and_draw_records_bounded_at_the_window_b
                 f.release();
             }
             let room = &f.terrain.rooms["yard"];
-            let Some(coord) = room.next_coarse(false).or_else(|| room.next_coarse(true)) else {
+            let Some(coord) = room
+                .next_coarse(false, u64::MAX)
+                .or_else(|| room.next_coarse(true, u64::MAX))
+            else {
                 break;
             };
             f.upload_at(coord, 0, true);
@@ -443,4 +484,233 @@ fn movement_waits_for_the_diagonal_edge_core_and_keeps_rotation_when_held() {
         f.world.resource::<Pilot>().pose.translation,
         proposed.to_array()
     );
+}
+
+#[test]
+fn failed_edge_upload_preserves_confirmed_camera_and_other_directions() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.terrain.rooms.get_mut("yard").unwrap().eye = Some(Vec2::splat(33.));
+    f.terrain.admit_views("yard", 0).unwrap();
+    let source = f.terrain.rooms["yard"].source.clone();
+    for coord in source.window([2, 2], 1) {
+        f.upload_at(coord, 0, true);
+        f.poll();
+    }
+    f.upload_at([4, 2], 0, false);
+    f.terrain
+        .reject_upload("unexpected vertex allocation")
+        .unwrap();
+    assert_eq!(
+        f.terrain.flight_coverage("yard", Vec3::splat(33.)),
+        Some((9, 9))
+    );
+    assert_eq!(
+        f.terrain.flight_coverage("yard", Vec3::new(49., 1., 33.)),
+        Some((9, 6))
+    );
+    assert_eq!(f.terrain.retired.len(), 1);
+    let old = f.terrain.reserved;
+    f.release();
+    assert!(f.terrain.reserved < old);
+    while let Some(coord) = f.terrain.rooms["yard"].next_coarse(true, u64::MAX) {
+        assert_ne!(coord, [4, 2]);
+        f.upload_at(coord, 0, true);
+        f.poll();
+    }
+    assert_eq!(
+        f.terrain.flight_coverage("yard", Vec3::new(49., 1., 33.)),
+        Some((9, 8))
+    );
+    assert_eq!(
+        f.terrain.flight_coverage("yard", Vec3::new(17., 1., 33.)),
+        Some((9, 9))
+    );
+}
+
+#[test]
+fn admission_covers_partial_edges_with_more_vertices_than_a_full_coarse_page() {
+    let source = PageSource::new(
+        TerrainLayout {
+            dimensions: [16 * 6 + 5, 16 * 8 + 1],
+            spacing: 1.,
+            origin: [-8.; 2],
+        },
+        PageData::Cooked,
+        vec![],
+        Bounds {
+            min: [-1024.; 3],
+            max: [1024.; 3],
+        },
+    );
+    let full = source.cost([0, 0], TerrainLod::Coarse).gpu;
+    let edge = source.cost([6, 3], TerrainLod::Coarse).gpu;
+    assert!(edge > full);
+    let edge_core = Cores {
+        first: Some([5, 3]),
+        second: None,
+    };
+    assert_eq!(edge_core.bytes(&source), u128::from(6 * full + 3 * edge));
+}
+
+#[test]
+fn adjacent_handoffs_reclaim_the_wrong_edge_and_keep_the_current_core_under_pressure() {
+    for (next, slots, can_move) in [([4, 3], 12, true), ([4, 4], 14, true), ([4, 4], 13, false)] {
+        let mut f = Fixture::grid(64, 64, false);
+        let from = Vec3::splat(49.);
+        let to = Vec3::new((next[0] * 16 + 1) as f32, 1., (next[1] * 16 + 1) as f32);
+        f.terrain.rooms.get_mut("yard").unwrap().eye = Some(from.xz());
+        let source = f.terrain.rooms["yard"].source.clone();
+        let bytes = source.coarse_cost([0, 0]).gpu;
+        f.terrain.budgets.gpu_bytes = bytes * slots;
+        f.terrain.radius_override = Some(-1.);
+        f.terrain.admit_views("yard", 0).unwrap();
+        for _ in 0..slots {
+            assert!(f.service_coarse());
+        }
+        assert!(!f.service_coarse());
+        assert_eq!(f.terrain.reserved, slots * bytes);
+        let saturated = f.terrain.rooms["yard"]
+            .pages
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_ne!(f.terrain.flight_coverage("yard", to), Some((9, 9)));
+        f.terrain.request_steps(("yard", to), None);
+        f.terrain.admit_views("yard", 0).unwrap();
+        for _ in 0..35 {
+            assert_eq!(f.terrain.flight_coverage("yard", from), Some((9, 9)));
+            assert!(f.terrain.reserved <= slots * bytes);
+            if !f.service_coarse() {
+                break;
+            }
+        }
+        assert!(!f.service_coarse());
+        assert_eq!(
+            f.terrain.flight_coverage("yard", to) == Some((9, 9)),
+            can_move
+        );
+        if !can_move {
+            assert_eq!(
+                saturated,
+                f.terrain.rooms["yard"]
+                    .pages
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn limit_step_respects_actual_representable_cell_boundaries() {
+    let mut f = Fixture::grid(64, 64, false);
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    let layout = TerrainLayout {
+        origin: [100000., 0.],
+        spacing: 0.015,
+        dimensions: [1025; 2],
+    };
+    room.source = Arc::new(PageSource::new(
+        layout,
+        PageData::Cooked,
+        vec![],
+        room.source.bounds,
+    ));
+    let source = room.source.clone();
+    let from = Vec3::new(100_000.72, 0., 0.);
+    let to = Vec3::new(100_001.57, 0., 0.);
+    let clipped = f.terrain.limit_step("yard", from, to);
+    assert_eq!(source.center(from.xz()), [2, 0]);
+    assert_eq!(source.center(clipped.xz()), [3, 0]);
+}
+
+#[test]
+fn held_portal_requests_the_actual_exit_when_its_mapped_eye_is_many_cells_away() {
+    use crate::{
+        SceneIndex,
+        portal::{HOLD_DISTANCE, Motion, advance},
+    };
+    use bevy::ecs::system::RunSystemOnce;
+    let mut f = Fixture::covered();
+    let source_room = f.terrain.rooms.remove("yard").unwrap();
+    f.rooms
+        .register_test_terrain("courtyard", source_room.root, source_room.source.clone());
+    f.terrain.rooms.insert("courtyard".into(), source_room);
+    f.rooms.mark_test_view_ready("courtyard");
+    let mut second = Fixture::grid(64, 64, false)
+        .terrain
+        .rooms
+        .remove("yard")
+        .unwrap();
+    second.root = f.world.spawn_empty().id();
+    second.main = false;
+    let source = Arc::new(PageSource::new(
+        TerrainLayout {
+            dimensions: [1025; 2],
+            origin: [-0.05; 2],
+            spacing: 0.0001,
+        },
+        PageData::Cooked,
+        vec![],
+        second.source.bounds,
+    ));
+    second.source = source.clone();
+    let entry = Vec3::new(0., 0., HOLD_DISTANCE);
+    let mapped_eye = Vec3::new(0., 0., -HOLD_DISTANCE);
+    second.eye = Some(mapped_eye.xz());
+    f.rooms
+        .register_test_terrain("observatory", second.root, source.clone());
+    f.terrain.rooms.insert("observatory".into(), second);
+    let bytes = source.coarse_cost([0, 0]).gpu;
+    f.terrain.budgets.gpu_bytes = f.terrain.reserved + 9 * bytes;
+    f.terrain.radius_override = Some(-1.);
+    f.terrain.admit_views("courtyard", 0).unwrap();
+    for _ in 0..9 {
+        assert!(f.service_coarse());
+    }
+    f.rooms.mark_test_view_ready("observatory");
+    let mut index = mundus_world::WorldIndex::from_bytes(include_bytes!(
+        "../../../../data/portal-lab/world/portal-lab/index.json"
+    ))
+    .unwrap();
+    let frame = crate::pose(Transform::IDENTITY);
+    index.portals[0].a.pose = frame;
+    index.portals[0].b.pose = frame;
+    f.world.insert_resource(SceneIndex::new(Arc::new(index)));
+    f.world.insert_resource(Pilot {
+        space: "courtyard".into(),
+        pose: crate::pose(Transform::from_translation(entry)),
+        open: true,
+        crossings: 0,
+        blocked: 0,
+    });
+    let target = Transform::from_xyz(0., 0., -0.001);
+    f.world.insert_resource(Motion(Some(target)));
+    f.world.insert_resource(f.terrain);
+    f.world.insert_resource(f.rooms);
+    f.world.run_system_once(advance).unwrap();
+    assert_eq!(f.world.resource::<Pilot>().space, "courtyard");
+    f.terrain = f.world.remove_resource().unwrap();
+    f.rooms = f.world.remove_resource().unwrap();
+    f.terrain.admit_views("courtyard", 0).unwrap();
+    let dest = &f.terrain.rooms["observatory"];
+    assert_ne!(dest.cores.first, Some(source.center(mapped_eye.xz())));
+    assert!(dest.cores.first.is_some());
+    assert_eq!(dest.cores.second, None);
+    for _ in 0..30 {
+        if !f.service_coarse() {
+            break;
+        }
+    }
+    assert!(!f.service_coarse());
+    assert_eq!(
+        f.terrain.flight_coverage("observatory", mapped_eye),
+        Some((9, 0))
+    );
+    f.world.insert_resource(f.terrain);
+    f.world.insert_resource(f.rooms);
+    f.world.resource_mut::<Motion>().0 = Some(target);
+    f.world.run_system_once(advance).unwrap();
+    assert_eq!(f.world.resource::<Pilot>().space, "observatory");
 }

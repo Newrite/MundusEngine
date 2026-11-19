@@ -23,11 +23,12 @@ pub(crate) struct PageSource {
     data: PageData,
     patches: Vec<GrassPatch>,
     pub bounds: Bounds,
-    pub coverage_gpu: u128,
+    pub full_coarse_gpu: u128,
+    coarse: [[Cost; 2]; 2],
     pub coarse_read: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Cost {
     pub logical: u64,
     pub read: u64,
@@ -49,29 +50,30 @@ impl PageSource {
             data,
             patches,
             bounds,
-            coverage_gpu: 0,
+            full_coarse_gpu: 0,
+            coarse: default(),
             coarse_read: 0,
         };
-        // Every full page has the same dimensions. Size for the most expensive
-        // window anywhere in the room, including a partial final row or column.
+        // The four possible shapes include thin partial pages, which can
+        // cost more than a full page because of their different triangulation.
         let [nx, nz] = layout.page_counts();
-        let spans = |n: u32| {
-            let width = if source.local() { n.min(5) } else { n };
-            let full = width.min(n - 1);
-            [(0, full), (n - 1, width - full)]
-        };
-        let columns = spans(nx);
-        let rows = spans(nz);
-        for (x, columns) in columns {
-            for (z, rows) in rows {
-                let cost = source.cost([x, z], TerrainLod::Coarse);
-                source.coverage_gpu +=
-                    u128::from(columns) * u128::from(rows) * u128::from(cost.gpu);
+        source.coarse =
+            [0, nx - 1].map(|x| [0, nz - 1].map(|z| source.cost([x, z], TerrainLod::Coarse)));
+        for (x, cols) in [nx - 1, 1].into_iter().enumerate() {
+            for (z, rows) in [nz - 1, 1].into_iter().enumerate() {
+                let cost = source.coarse[x][z];
                 source.coarse_read = source.coarse_read.max(cost.read);
+                source.full_coarse_gpu +=
+                    u128::from(cols) * u128::from(rows) * u128::from(cost.gpu);
             }
         }
         source
     }
+    pub(super) fn coarse_cost(&self, coord: [u32; 2]) -> Cost {
+        let [nx, nz] = self.layout.page_counts();
+        self.coarse[usize::from(coord[0] == nx - 1)][usize::from(coord[1] == nz - 1)]
+    }
+
     pub(super) fn local(&self) -> bool {
         !self.is_editor() && self.layout.page_counts().into_iter().any(|n| n > 5)
     }
