@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use mundus_world::{
     Pose, SpaceScene, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor,
-    WorldError, WorldIndex, cook_to,
+    WorldError, WorldIndex, cook_cached_to, cook_to,
 };
 use serde_json::{Value, json};
 
@@ -69,6 +69,89 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
     assert!(index.check_scene(&observatory).is_ok());
     assert_ne!(courtyard.placements, observatory.placements);
     assert_eq!(cooked, cook(source).unwrap());
+}
+
+#[test]
+fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
+    let mut cache = BTreeMap::new();
+    let mut cook = |overrides: &BTreeMap<String, Vec<u8>>| {
+        let mut output = BTreeMap::new();
+        let mut misses = 0;
+        cook_cached_to(
+            |key| overrides.get(key).cloned().map_or_else(|| source(key), Ok),
+            |key, bytes| {
+                output.insert(key.to_owned(), bytes.to_vec());
+                Ok(())
+            },
+            |key, compile| {
+                if let Some(bytes) = cache.get(&key) {
+                    return Ok(Vec::clone(bytes));
+                }
+                misses += 1;
+                let bytes = compile()?;
+                cache.insert(key, bytes.clone());
+                Ok(bytes)
+            },
+        )
+        .unwrap();
+        (misses, output)
+    };
+
+    let index = authored_index();
+    let courtyard = &index.spaces[0].scene;
+    let observatory = &index.spaces[1].scene;
+    let mut inputs = BTreeMap::new();
+    let (misses, baseline) = cook(&inputs);
+    assert_eq!(misses, 2);
+    assert_eq!(baseline, crate::cook(source).unwrap());
+    assert_eq!(cook(&inputs), (0, baseline.clone()));
+
+    let mut layer = json!({
+        "version": 1, "world": &index.id,
+        "portals": [{ "id": &index.portals[0].id, "half_size": [1.1, 1.6] }],
+        "placements": [], "terrain_samples": []
+    });
+    inputs.insert(
+        USER_LAYER_KEY.to_owned(),
+        serde_json::to_vec(&layer).unwrap(),
+    );
+    let (misses, portal_only) = cook(&inputs);
+    assert_eq!(misses, 0);
+    assert_ne!(portal_only[WORLD_INDEX_KEY], baseline[WORLD_INDEX_KEY]);
+    assert_eq!(portal_only[courtyard], baseline[courtyard]);
+    assert_eq!(portal_only[observatory], baseline[observatory]);
+
+    layer["terrain_samples"] = json!([{
+        "space": "courtyard", "coordinate": [3, 2], "sample": { "height": 1.0, "material": 7 }
+    }]);
+    inputs.insert(
+        USER_LAYER_KEY.to_owned(),
+        serde_json::to_vec(&layer).unwrap(),
+    );
+    let (misses, terrain_only) = cook(&inputs);
+    assert_eq!(misses, 1);
+    assert_ne!(terrain_only[courtyard], baseline[courtyard]);
+    assert_eq!(terrain_only[observatory], baseline[observatory]);
+
+    let mut edited_index = index.clone();
+    edited_index.spaces[1].bounds.max[0] += 1.0;
+    inputs.insert(
+        WORLD_INDEX_KEY.to_owned(),
+        serde_json::to_vec(&edited_index).unwrap(),
+    );
+    let (misses, changed_bounds) = cook(&inputs);
+    assert_eq!(misses, 1);
+    assert_ne!(
+        changed_bounds[WORLD_INDEX_KEY],
+        terrain_only[WORLD_INDEX_KEY]
+    );
+
+    let mut whitespace_edit = source(observatory).unwrap();
+    whitespace_edit.push(b'\n');
+    inputs.insert(observatory.clone(), whitespace_edit);
+    let (misses, changed_bytes) = cook(&inputs);
+    assert_eq!(misses, 1);
+    assert_eq!(changed_bytes, changed_bounds);
 }
 
 #[test]
