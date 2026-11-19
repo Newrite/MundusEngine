@@ -7,12 +7,20 @@ use bevy::{
     asset::RenderAssetUsages, mesh::Indices, prelude::*, render::render_resource::PrimitiveTopology,
 };
 use mundus_vfs::Vfs;
-use mundus_world::{Bounds, GrassPatch, Terrain, TerrainLayout, TerrainLod, TerrainPage};
+use mundus_world::{
+    Bounds, GrassPatch, Terrain, TerrainLayout, TerrainLod, TerrainPage, TerrainPageSnapshot,
+};
 use std::sync::Arc;
+
+pub(crate) enum PageData {
+    Cooked,
+    Authoring(Terrain),
+    Editor,
+}
 
 pub(crate) struct PageSource {
     pub layout: TerrainLayout,
-    canonical: Option<Terrain>,
+    data: PageData,
     patches: Vec<GrassPatch>,
     pub bounds: Bounds,
     pub coarse_gpu: u128,
@@ -28,18 +36,17 @@ pub(super) struct Cost {
 
 impl PageSource {
     pub(crate) fn new(
-        layout: Option<TerrainLayout>,
-        canonical: Option<Terrain>,
+        layout: TerrainLayout,
+        data: PageData,
         mut patches: Vec<GrassPatch>,
         bounds: Bounds,
-    ) -> Option<Self> {
-        let layout = layout.or_else(|| canonical.as_ref().map(TerrainLayout::from))?;
+    ) -> Self {
         for patch in &mut patches {
             patch.terrain_materials.sort_unstable();
         }
         let mut source = Self {
             layout,
-            canonical,
+            data,
             patches,
             bounds,
             coarse_gpu: 0,
@@ -55,7 +62,15 @@ impl PageSource {
                 source.coarse_read = source.coarse_read.max(cost.read);
             }
         }
-        Some(source)
+        source
+    }
+    pub(super) fn index(&self, coord: [u32; 2]) -> Option<usize> {
+        let [w, h] = self.layout.page_counts();
+        (coord[0] < w && coord[1] < h)
+            .then(|| (u64::from(coord[1]) * u64::from(w) + u64::from(coord[0])) as usize)
+    }
+    pub(super) fn is_editor(&self) -> bool {
+        matches!(self.data, PageData::Editor)
     }
     pub fn page_count(&self) -> u64 {
         let [x, z] = self.layout.page_counts();
@@ -66,7 +81,7 @@ impl PageSource {
             .layout
             .byte_len(coord, lod)
             .expect("valid page address");
-        let read = if self.canonical.is_some() {
+        let read = if !matches!(self.data, PageData::Cooked) {
             0
         } else {
             Vfs::range_read_bound(0..logical, logical).expect("whole page range")
@@ -89,25 +104,37 @@ impl PageSource {
             gpu: vertices * 40 + triangles * 12 + grass * 72,
         }
     }
-    pub(super) fn build(&self, vfs: Arc<Vfs>, r: &Request) -> (Result<Built, String>, u64) {
-        let page = if let Some(terrain) = &self.canonical {
-            (
+    pub(super) fn build(
+        &self,
+        vfs: Arc<Vfs>,
+        r: &Request,
+        snapshot: Option<Result<TerrainPageSnapshot, String>>,
+    ) -> (Result<Built, String>, u64) {
+        let page = match &self.data {
+            PageData::Editor => (
+                snapshot
+                    .expect("editor page admitted with live snapshot")
+                    .and_then(|p| p.build(r.lod).map_err(|e| e.to_string())),
+                0,
+            ),
+            PageData::Authoring(terrain) => (
                 self.layout
                     .build_page(terrain, r.coord, r.lod)
                     .map_err(|e| e.to_string()),
                 0,
-            )
-        } else {
-            let key = TerrainLayout::key(&r.space, r.coord, r.lod);
-            let len = r.cost.logical;
-            match residency::read_range(&vfs, &key, 0..len, len, r.cost.read) {
-                Ok(read) => (
-                    self.layout
-                        .decode_page(r.coord, r.lod, &read.bytes)
-                        .map_err(|e| format!("{key}: {e}")),
-                    read.payload_bytes_read,
-                ),
-                Err(e) => return (Err(format!("{key}: {e}")), 0),
+            ),
+            PageData::Cooked => {
+                let key = TerrainLayout::key(&r.space, r.coord, r.lod);
+                let len = r.cost.logical;
+                match residency::read_range(&vfs, &key, 0..len, len, r.cost.read) {
+                    Ok(read) => (
+                        self.layout
+                            .decode_page(r.coord, r.lod, &read.bytes)
+                            .map_err(|e| format!("{key}: {e}")),
+                        read.payload_bytes_read,
+                    ),
+                    Err(e) => return (Err(format!("{key}: {e}")), 0),
+                }
             }
         };
         (page.0.and_then(|page| self.build_meshes(page, r)), page.1)
