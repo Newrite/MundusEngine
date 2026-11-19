@@ -1,12 +1,14 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
 
 use crate::environment::{self, GrassCounts, WaterFlow, WaterNormals};
 use crate::texture::{Subject, SubjectBounds, TextureStream};
-use crate::{Pilot, SceneIndex, editor::Editor, portal, render::Surface, transform};
+use crate::{
+    Pilot, SceneIndex, editor::Editor, geometry::MeshStream, portal, render::Surface, transform,
+};
 use bevy::{
     app::AppExit,
     asset::RenderAssetUsages,
@@ -36,19 +38,19 @@ use bevy::{
     window::PrimaryWindow,
 };
 use mundus_vfs::Vfs;
-use mundus_world::{Primitive, SpaceScene, Sun, Terrain};
+use mundus_world::{BaseGeometry, Placement, Primitive, SpaceScene, Sun, Terrain};
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
 
 struct Object {
     mesh: Mesh,
-    texture: Option<(String, SubjectBounds)>,
     material: StandardMaterial,
     water: Option<WaterFlow>,
     transform: Transform,
 }
 
 struct PreparedRoom {
+    placements: Vec<Placement>,
     objects: Vec<Object>,
     sun: Option<Sun>,
     water_count: usize,
@@ -107,19 +109,24 @@ struct Resident {
     root: Entity,
     layer: usize,
     revision: u64,
-    assets: Vec<(Entity, AssetId<Mesh>, AssetId<StandardMaterial>)>,
+    assets: Vec<(Entity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>)>,
+    placements: Vec<MeshPlacement>,
     preparation: Preparation,
 }
 
-impl Resident {
-    fn release(&self, commands: &mut Commands, materials: &mut Assets<StandardMaterial>) {
-        commands.entity(self.root).despawn();
-        // A per-placement material exclusively belongs to this room. Drop its
-        // image handle together with the room, including during editor republish.
-        for subject in &self.textures {
-            materials.remove(subject.material);
-        }
-    }
+pub struct MeshPlacement {
+    pub record: Arc<Placement>,
+    pub slot: usize,
+    pub bounds: SubjectBounds,
+    draw: usize,
+}
+
+/// Authored identity survives visual handle swaps and is recovered from
+/// the same records after a room unload, edit, or process restart.
+#[derive(Component)]
+pub struct PlacementIdentity {
+    pub space: Arc<str>,
+    pub record: Arc<Placement>,
 }
 
 struct Load {
@@ -202,6 +209,57 @@ impl Stream {
         self.resident
             .iter()
             .flat_map(|(name, room)| room.textures.iter().map(move |s| (name.as_str(), s)))
+    }
+
+    pub fn mesh_subjects(&self) -> impl Iterator<Item = (&str, &MeshPlacement)> {
+        self.resident
+            .iter()
+            .flat_map(|(name, room)| room.placements.iter().map(move |p| (name.as_str(), p)))
+    }
+
+    pub fn mesh_bounds(&self, space: &str, id: &str) -> Option<SubjectBounds> {
+        Some(
+            self.resident
+                .get(space)?
+                .placements
+                .iter()
+                .find(|p| p.record.id == id)?
+                .bounds,
+        )
+    }
+
+    pub fn mesh_placement(
+        &self,
+        space: &str,
+        id: &str,
+    ) -> Option<(&str, Entity, AssetId<Mesh>, AssetId<StandardMaterial>)> {
+        let room = self.resident.get(space)?;
+        let placement = room.placements.iter().find(|p| p.record.id == id)?;
+        let (entity, mesh, material) = room.assets[placement.draw];
+        Some((&placement.record.base, entity, mesh?, material))
+    }
+
+    pub fn bind_geometry(&mut self, geometry: &mut MeshStream, commands: &mut Commands) {
+        for (name, room) in &mut self.resident {
+            for placement in &room.placements {
+                let Some((tier, mesh)) = geometry.selected(placement.slot) else {
+                    continue;
+                };
+                let (entity, current, material) = &mut room.assets[placement.draw];
+                if *current == Some(mesh.id()) {
+                    continue;
+                }
+                // Streamed tiers have the same topology, attributes, material
+                // and shadow pipeline. A confirmed replacement can reuse its
+                // entity's prepared view while the first binding must warm it.
+                if current.is_none() {
+                    room.preparation = Preparation::Unassigned;
+                }
+                *current = Some(mesh.id());
+                commands.entity(*entity).insert(Mesh3d(mesh.clone()));
+                geometry.attached(tier, name, placement, *material);
+            }
+        }
     }
 
     pub fn loading(&self) -> Option<&str> {
@@ -334,8 +392,8 @@ pub fn gpu_readiness(
                 } else { 0 };
                 let mut ready = true;
                 for (entity, mesh, material) in &room.assets {
-                    ready &= draw_ready(view.camera, *entity)?
-                        && meshes.get(*mesh).is_some()
+                    ready &= mesh.is_some_and(|id| meshes.get(id).is_some())
+                        && draw_ready(view.camera, *entity)?
                         && materials.get(*material).is_some();
                 }
                 if ready {
@@ -372,6 +430,7 @@ pub fn stream_spaces(
     water_normals: Res<WaterNormals>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut shared: Local<PlacementAssets>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let target = portal::candidate(&index, &pilot, portal::aspect(&window))
@@ -382,7 +441,7 @@ pub fn stream_spaces(
         if wanted(name) {
             return true;
         }
-        room.release(&mut commands, &mut materials);
+        commands.entity(room.root).despawn();
         info!("release {name}");
         false
     });
@@ -406,6 +465,8 @@ pub fn stream_spaces(
                         let layers = RenderLayers::layer(layer);
                         let mut assets = Vec::with_capacity(room.objects.len());
                         let mut subjects = Vec::new();
+                        let mut placements = Vec::new();
+                        let space_id: Arc<str> = load.space.as_str().into();
                         let mut sun_entity = None;
                         let root = commands
                             .spawn((Transform::default(), Visibility::default()))
@@ -424,13 +485,6 @@ pub fn stream_spaces(
                                             Some(water_normals.0.clone());
                                     }
                                     let mat = materials.add(obj.material);
-                                    if let Some((id, bounds)) = obj.texture {
-                                        subjects.push(Subject {
-                                            slot: textures.slot(&id),
-                                            bounds,
-                                            material: mat.id(),
-                                        });
-                                    }
                                     let ids = (mesh.id(), mat.id());
                                     let mut entity = parent.spawn((
                                         Mesh3d(mesh),
@@ -441,7 +495,66 @@ pub fn stream_spaces(
                                     if let Some(flow) = obj.water {
                                         entity.insert((NotShadowCaster, flow));
                                     }
-                                    assets.push((entity.id(), ids.0, ids.1));
+                                    assets.push((entity.id(), Some(ids.0), ids.1));
+                                }
+                                for p in room.placements {
+                                    let p = Arc::new(p);
+                                    let base_slot = index.2.bases[&p.base];
+                                    let base = &index.0.base_objects[base_slot];
+                                    let pose = transform(p.pose);
+                                    let texture = base
+                                        .base_color_texture
+                                        .as_ref()
+                                        .map(|id| textures.slot(id));
+                                    let mat = shared.material(base.color, texture, &mut materials);
+                                    let material = mat.id();
+                                    let mut entity = parent.spawn((
+                                        MeshMaterial3d(mat),
+                                        pose,
+                                        layers.clone(),
+                                        PlacementIdentity {
+                                            space: space_id.clone(),
+                                            record: p.clone(),
+                                        },
+                                    ));
+                                    let (mesh, bounds) = match &base.geometry {
+                                        BaseGeometry::Primitive { primitive } => {
+                                            let mesh = shared.primitive(
+                                                base_slot,
+                                                *primitive,
+                                                &mut meshes,
+                                            );
+                                            let id = mesh.id();
+                                            entity.insert(Mesh3d(mesh));
+                                            (Some(id), SubjectBounds::new(pose, *primitive))
+                                        }
+                                        BaseGeometry::Mesh { mesh } => {
+                                            let slot = index.2.meshes[mesh];
+                                            let local = index.0.meshes[slot].bounds;
+                                            let bounds = SubjectBounds::mesh(pose, local);
+                                            entity.insert(
+                                                bevy::camera::primitives::Aabb::from_min_max(
+                                                    local.min.into(),
+                                                    local.max.into(),
+                                                ),
+                                            );
+                                            placements.push(MeshPlacement {
+                                                record: p,
+                                                slot,
+                                                bounds,
+                                                draw: assets.len(),
+                                            });
+                                            (None, bounds)
+                                        }
+                                    };
+                                    if let Some(slot) = texture {
+                                        subjects.push(Subject {
+                                            slot,
+                                            bounds,
+                                            material,
+                                        });
+                                    }
+                                    assets.push((entity.id(), mesh, material));
                                 }
                             })
                             .id();
@@ -469,10 +582,11 @@ pub fn stream_spaces(
                             layer,
                             revision,
                             assets,
+                            placements,
                             preparation: Preparation::default(),
                         };
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
-                            previous.release(&mut commands, &mut materials);
+                            commands.entity(previous.root).despawn();
                         }
                     }
                     Err(err) => {
@@ -502,11 +616,12 @@ pub fn stream_spaces(
     let Some(space) = index.space(name) else {
         return;
     };
+    let space = space.clone();
     let key = space.scene.clone();
     let snapshot = editor.and_then(|e| e.world.scene(name).cloned());
     let vfs = Arc::clone(&stream.vfs);
+    let slots = Arc::clone(&index.2);
     let index = Arc::clone(&index.0);
-    let texture_slots = textures.slots();
     let expected = name.to_owned();
     let delay = stream.delay;
     info!("request {name}");
@@ -526,8 +641,12 @@ pub fn stream_spaces(
                     SpaceScene::from_bytes(&bytes).map_err(|e| format!("{key}: {e}"))?
                 }
             };
-            index
-                .check_scene_with_textures(&scene, |id| texture_slots.contains_key(id))
+            scene
+                .check_in_space(
+                    &space,
+                    |id| slots.bases.get(id).map(|&i| &index.base_objects[i]),
+                    |id| slots.meshes.get(id).map(|&i| &index.meshes[i]),
+                )
                 .map_err(|e| e.to_string())?;
             if scene.space != expected {
                 return Err(format!("{key}: expected {expected}, got {}", scene.space));
@@ -538,35 +657,7 @@ pub fn stream_spaces(
 }
 
 fn prepare(scene: SpaceScene) -> Result<PreparedRoom, String> {
-    let mut objects: Vec<_> = scene
-        .placements
-        .into_iter()
-        .map(|p| {
-            let mesh = match p.primitive {
-                Primitive::Box { size: [x, y, z] } => Mesh::from(Cuboid::new(x, y, z)),
-                Primitive::Sphere { radius } => Mesh::from(Sphere::new(radius)),
-                Primitive::Cylinder { radius, height } => Mesh::from(Cylinder::new(radius, height)),
-            };
-            let [r, g, b] = p.color;
-            Object {
-                mesh,
-                material: StandardMaterial {
-                    base_color: Color::srgb(r, g, b),
-                    base_color_texture: p
-                        .base_color_texture
-                        .as_ref()
-                        .map(|_| Handle::<Image>::default()),
-                    perceptual_roughness: 0.85,
-                    ..default()
-                },
-                water: None,
-                texture: p
-                    .base_color_texture
-                    .map(|id| (id, SubjectBounds::new(transform(p.pose), p.primitive))),
-                transform: transform(p.pose),
-            }
-        })
-        .collect();
+    let mut objects = Vec::new();
     let water_count = scene.water_surfaces.len();
     for surface in scene.water_surfaces {
         let (mesh, material, flow) = environment::water(surface)?;
@@ -574,7 +665,6 @@ fn prepare(scene: SpaceScene) -> Result<PreparedRoom, String> {
             mesh,
             material,
             water: Some(flow),
-            texture: None,
             transform: Transform::IDENTITY,
         });
     }
@@ -586,13 +676,11 @@ fn prepare(scene: SpaceScene) -> Result<PreparedRoom, String> {
                 mesh,
                 material,
                 water: None,
-                texture: None,
                 transform: Transform::IDENTITY,
             });
         });
         objects.push(Object {
             mesh: terrain_mesh(terrain)?,
-            texture: None,
             water: None,
             material: StandardMaterial {
                 perceptual_roughness: 0.85,
@@ -602,12 +690,71 @@ fn prepare(scene: SpaceScene) -> Result<PreparedRoom, String> {
         });
     }
     Ok(PreparedRoom {
+        placements: scene.placements,
         objects,
         sun: scene.sun,
         water_count,
         grass_patch_count,
         grass,
     })
+}
+
+// Non-owning indices let room/entity handles control asset lifetime. A new
+// room can acquire a live shared asset or recreate one after the last unload.
+#[derive(Default)]
+pub struct PlacementAssets {
+    primitives: HashMap<usize, AssetId<Mesh>>,
+    materials: HashMap<([u32; 3], Option<usize>), AssetId<StandardMaterial>>,
+}
+
+impl PlacementAssets {
+    fn primitive(
+        &mut self,
+        slot: usize,
+        primitive: Primitive,
+        assets: &mut Assets<Mesh>,
+    ) -> Handle<Mesh> {
+        if let Some(h) = self
+            .primitives
+            .get(&slot)
+            .and_then(|&id| assets.get_strong_handle(id))
+        {
+            return h;
+        }
+        let mesh = match primitive {
+            Primitive::Box { size: [x, y, z] } => Mesh::from(Cuboid::new(x, y, z)),
+            Primitive::Cylinder { radius, height } => Mesh::from(Cylinder::new(radius, height)),
+            Primitive::Sphere { radius } => Mesh::from(Sphere::new(radius)),
+        };
+        let handle = assets.add(mesh);
+        self.primitives.insert(slot, handle.id());
+        handle
+    }
+
+    fn material(
+        &mut self,
+        color: [f32; 3],
+        texture: Option<usize>,
+        assets: &mut Assets<StandardMaterial>,
+    ) -> Handle<StandardMaterial> {
+        let key = (color.map(f32::to_bits), texture);
+        if let Some(h) = self
+            .materials
+            .get(&key)
+            .and_then(|&id| assets.get_strong_handle(id))
+        {
+            return h;
+        }
+        let [r, g, b] = color;
+        let handle = assets.add(StandardMaterial {
+            base_color: Color::srgb(r, g, b),
+            base_color_texture: texture.map(|_| Handle::default()),
+            perceptual_roughness: 0.85,
+            ..default()
+        });
+        self.materials.insert(key, handle.id());
+        handle
+    }
 }
 
 fn terrain_mesh(t: Terrain) -> Result<Mesh, String> {
@@ -693,6 +840,7 @@ mod tests {
                     layer,
                     revision: 0,
                     assets: Vec::new(),
+                    placements: Vec::new(),
                     preparation: Preparation::default(),
                 },
             );

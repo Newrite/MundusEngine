@@ -1,7 +1,9 @@
 mod editor;
 mod environment;
+mod geometry;
 mod portal;
 mod render;
+mod residency;
 mod route;
 mod stream;
 mod texture;
@@ -20,7 +22,16 @@ use std::{
 };
 
 #[derive(Resource)]
-struct SceneIndex(Arc<WorldIndex>, HashMap<String, IndexedSpace>);
+struct SceneIndex(
+    Arc<WorldIndex>,
+    HashMap<String, IndexedSpace>,
+    Arc<ModelSlots>,
+);
+
+struct ModelSlots {
+    bases: HashMap<String, usize>,
+    meshes: HashMap<String, usize>,
+}
 
 struct IndexedSpace {
     position: usize,
@@ -49,7 +60,21 @@ impl SceneIndex {
                     .push(position);
             }
         }
-        Self(index, spaces)
+        let slots = ModelSlots {
+            bases: index
+                .base_objects
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.id.clone(), i))
+                .collect(),
+            meshes: index
+                .meshes
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.id.clone(), i))
+                .collect(),
+        };
+        Self(index, spaces, Arc::new(slots))
     }
 
     fn space(&self, id: &str) -> Option<&Space> {
@@ -86,7 +111,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N] [--texture-gpu-bytes N] [--texture-read-bytes N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR] [--load-delay-ms N] [--texture-gpu-bytes N] [--texture-read-bytes N]\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR] [--load-delay-ms N]\nBoth modes accept --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N and --mesh-read-bytes N.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -151,6 +176,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     let mut evidence = None;
     let mut delay = Duration::ZERO;
     let mut budgets = texture::Budgets::default();
+    let mut mesh_budgets = texture::Budgets::default();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or(USAGE)?;
         if matches!(flag, "--help" | "-h") {
@@ -163,6 +189,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             "--pack" => sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => user_dir = Some(PathBuf::from(value)),
             "--route" => evidence = Some(PathBuf::from(value)),
+            "--mesh-gpu-bytes" => mesh_budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?,
+            "--mesh-read-bytes" => {
+                mesh_budgets.read_bytes = value.to_str().ok_or(USAGE)?.parse()?
+            }
             "--texture-gpu-bytes" => budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?,
             "--texture-read-bytes" => budgets.read_bytes = value.to_str().ok_or(USAGE)?.parse()?,
             "--load-delay-ms" => {
@@ -188,6 +218,13 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         vfs.clone(),
         &index.textures,
         budgets,
+        delay,
+        evidence.as_deref(),
+    )?)
+    .insert_resource(geometry::MeshStream::new(
+        vfs.clone(),
+        index.clone(),
+        mesh_budgets,
         delay,
         evidence.as_deref(),
     )?)
@@ -224,6 +261,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             environment::update,
             render::update_views,
             texture::update,
+            geometry::update,
             route::record,
         )
             .chain(),
