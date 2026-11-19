@@ -108,28 +108,39 @@ fn scene_terrain_matches_the_index_representation() {
 }
 
 #[test]
-fn rejects_v4_index_scene_and_sparse_layer() {
-    assert!(matches!(
-        WorldIndex::from_bytes(br#"{"version":4}"#).unwrap_err(),
-        WorldError::Version { found: 4, .. }
-    ));
-    assert!(matches!(
-        SpaceScene::from_bytes(br#"{"version":4,"space":"empty","placements":[],"terrain":null,"sun":null,"water_surfaces":[],"grass_patches":[]}"#).unwrap_err(),
-        WorldError::Version { found: 4, .. }
-    ));
+fn rejects_v5_authoring_and_cooked_records_and_sparse_layer() {
+    let scene_key = authored_index().spaces[0].scene.clone();
+    let cooked = cook(source).unwrap();
+    let with_previous_version = |bytes: &[u8]| {
+        let mut record: Value = serde_json::from_slice(bytes).unwrap();
+        record["version"] = json!(5);
+        serde_json::to_vec(&record).unwrap()
+    };
+    for bytes in [&source(WORLD_INDEX_KEY).unwrap(), &cooked[WORLD_INDEX_KEY]] {
+        assert!(matches!(
+            WorldIndex::from_bytes(&with_previous_version(bytes)).unwrap_err(),
+            WorldError::Version { found: 5, .. }
+        ));
+    }
+    for bytes in [&source(&scene_key).unwrap(), &cooked[&scene_key]] {
+        assert!(matches!(
+            SpaceScene::from_bytes(&with_previous_version(bytes)).unwrap_err(),
+            WorldError::Version { found: 5, .. }
+        ));
+    }
     let layer =
-        br#"{"version":4,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
+        br#"{"version":5,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
     let error = WorldEditor::open(|key| match key {
         USER_LAYER_KEY => Ok(layer.to_vec()),
         WORLD_INDEX_KEY => source(key),
-        _ => panic!("V4 user layer must be rejected before loading scenes"),
+        _ => panic!("V5 user layer must be rejected before loading scenes"),
     })
     .err()
     .unwrap();
     assert!(matches!(
         error,
         WorldError::Resource { key, source }
-            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 4, .. })
+            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 5, .. })
     ));
 }
 

@@ -12,7 +12,8 @@ use crate::{
     resource_io, resource_validation,
 };
 
-/// Emit checked scenes and terrain pages, stage declared payloads, and emit the index last.
+/// Emit checked scenes, terrain pages and overview tiles, stage declared payloads,
+/// and emit the index last.
 ///
 /// Stage writes and publish them after this function returns success. Source read
 /// errors are fatal except for an absent optional user layer. The payload staging
@@ -29,6 +30,7 @@ pub fn cook_to(
 pub enum CookProduct {
     Scene,
     TerrainPage { byte_len: u64 },
+    TerrainTile { byte_len: u64 },
 }
 
 type ProductCache<'a> = dyn FnMut(
@@ -38,7 +40,7 @@ type ProductCache<'a> = dyn FnMut(
     ) -> Result<Vec<u8>, WorldError>
     + 'a;
 
-/// Cook with caller-managed reuse of previously checked scene and terrain page products.
+/// Cook with caller-managed reuse of previously checked products.
 ///
 /// Return the verified product for a content key or invoke its compilation
 /// callback on a miss. Continue to stage writes as in [`cook_to`].
@@ -111,6 +113,27 @@ fn cook(
                     .map_err(|error| resource_validation(&key, error))?;
                     write(&key, &bytes).map_err(|error| resource_io(&key, error))?;
                 }
+            }
+            for tile in layout.overview_tiles() {
+                let key = TerrainLayout::tile_key(&space.id, tile);
+                let mut compile = || {
+                    layout
+                        .build_tile(terrain, tile, 0)
+                        .map(|tile| tile.encode())
+                };
+                let bytes = if let Some(cache) = cache.as_deref_mut() {
+                    let hash = layout
+                        .tile_source_hash(terrain, tile)
+                        .map_err(|error| resource_validation(&key, error))?;
+                    let byte_len = layout
+                        .tile_byte_len(tile)
+                        .expect("tile layout was checked by the source hash");
+                    cache(CookProduct::TerrainTile { byte_len }, hash, &mut compile)
+                } else {
+                    compile()
+                }
+                .map_err(|error| resource_validation(&key, error))?;
+                write(&key, &bytes).map_err(|error| resource_io(&key, error))?;
             }
         }
     }

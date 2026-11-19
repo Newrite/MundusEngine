@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-use mundus_world::{CookProduct, WorldError};
+use mundus_world::{CookProduct, WORLD_FORMAT_VERSION, WorldError};
 
 #[derive(Default)]
 pub struct ProductStats {
@@ -14,6 +14,7 @@ pub struct ProductCache {
     directory: PathBuf,
     pub scenes: ProductStats,
     pub terrain_pages: ProductStats,
+    pub terrain_tiles: ProductStats,
 }
 
 impl ProductCache {
@@ -23,6 +24,7 @@ impl ProductCache {
             directory,
             scenes: ProductStats::default(),
             terrain_pages: ProductStats::default(),
+            terrain_tiles: ProductStats::default(),
         })
     }
 
@@ -35,15 +37,21 @@ impl ProductCache {
         let (stats, expected_len) = match product {
             CookProduct::Scene => (&mut self.scenes, None),
             CookProduct::TerrainPage { byte_len } => (&mut self.terrain_pages, Some(byte_len)),
+            CookProduct::TerrainTile { byte_len } => (&mut self.terrain_tiles, Some(byte_len)),
         };
-        let hash = blake3::Hash::from_bytes(key);
+        let hash = blake3::Hasher::new()
+            .update(b"mundus-cook:world-product\0")
+            .update(&WORLD_FORMAT_VERSION.to_le_bytes())
+            .update(&key)
+            .finalize();
+        let key = hash.as_bytes();
         let path = self.directory.join(hash.to_hex().as_str());
         let with_path = |source| WorldError::Io {
             key: path.display().to_string(),
             source,
         };
         if let Some(bytes) =
-            read_product(File::open(&path), &key, expected_len).map_err(with_path)?
+            read_product(File::open(&path), key, expected_len).map_err(with_path)?
         {
             stats.reused += 1;
             return Ok(bytes);
@@ -51,7 +59,7 @@ impl ProductCache {
 
         let bytes = build()?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.directory).map_err(with_path)?;
-        temp.write_all(checksum(&key, &bytes).as_bytes())
+        temp.write_all(checksum(key, &bytes).as_bytes())
             .and_then(|()| temp.write_all(&bytes))
             .map_err(with_path)?;
         temp.as_file().sync_all().map_err(with_path)?;
