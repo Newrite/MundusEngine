@@ -1,4 +1,6 @@
 mod page;
+#[cfg(test)]
+mod tests;
 pub(crate) use page::PageSource;
 use page::{Built, Cost};
 use std::{
