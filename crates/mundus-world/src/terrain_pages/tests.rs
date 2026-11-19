@@ -319,3 +319,40 @@ fn page_decode_rejects_intermediate_coordinate_collapse() {
             .is_err()
     );
 }
+
+#[test]
+fn bounded_snapshots_build_both_lods_after_the_source_grid_changes() {
+    let mut terrain = terrain([74, 60]);
+    let layout = TerrainLayout::from(&terrain);
+    assert!(layout.snapshot_page(&terrain, [5, 0]).is_err());
+    assert!(
+        TerrainLayout {
+            spacing: 0.25,
+            ..layout
+        }
+        .snapshot_page(&terrain, [0, 0])
+        .is_err()
+    );
+
+    let lods = [TerrainLod::Coarse, TerrainLod::Fine];
+    let snapshots: Vec<_> = layout
+        .pages()
+        .map(|coord| {
+            let snapshot = layout.snapshot_page(&terrain, coord).unwrap();
+            let max_side = TerrainLayout::PAGE_CELLS as usize + 3;
+            assert!(snapshot.samples.len() <= max_side * max_side);
+            let expected = lods.map(|lod| layout.build_page(&terrain, coord, lod).unwrap());
+            (snapshot, expected)
+        })
+        .collect();
+
+    terrain.samples.clear();
+    assert!(layout.snapshot_page(&terrain, [0, 0]).is_err());
+    for (snapshot, expected) in snapshots {
+        for (lod, page) in lods.into_iter().zip(expected) {
+            let actual = snapshot.build(lod).unwrap();
+            assert_eq!(actual.encode(), page.encode());
+            assert_eq!(actual, page);
+        }
+    }
+}

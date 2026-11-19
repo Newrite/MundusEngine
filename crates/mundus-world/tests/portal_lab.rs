@@ -1,12 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use mundus_world::{
-    CookProduct, PlacementMarker, Pose, SpaceScene, TerrainBrush, TerrainEdit, TerrainLayout,
-    TerrainLod, TextureLayout, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor,
-    WorldError, WorldIndex, WorldRepresentation, cook_cached_to, cook_to,
+    CookProduct, EditorChange, PlacementMarker, Pose, SpaceScene, TerrainBrush, TerrainEdit,
+    TerrainLayout, TerrainLod, TextureLayout, USER_LAYER_KEY, WORLD_FORMAT_VERSION,
+    WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex, WorldRepresentation, cook_cached_to,
+    cook_to,
 };
 use serde_json::{Value, json};
 
@@ -552,8 +553,73 @@ fn editor_and_sparse_layer_use_rotated_noncentered_planar_mesh_bounds() {
 }
 
 #[test]
+fn brush_changes_report_pages_at_the_seam_and_height_halo() {
+    let space = "courtyard";
+    let mut editor = WorldEditor::open(source).unwrap();
+    let paint = TerrainEdit::Paint { material: 42 };
+    let raise = TerrainEdit::Height { delta: 0.5 };
+    for (coordinate, edit, pages) in [
+        ([24, 15], paint, &[[1, 0]][..]),
+        ([24, 16], paint, &[[1, 0], [1, 1]][..]),
+        ([24, 17], paint, &[[1, 1]][..]),
+        ([24, 14], raise, &[[1, 0]][..]),
+        ([24, 15], raise, &[[1, 0], [1, 1]][..]),
+        ([24, 16], raise, &[[1, 0], [1, 1]][..]),
+        ([24, 17], raise, &[[1, 0], [1, 1]][..]),
+        ([24, 18], raise, &[[1, 1]][..]),
+        ([15, 15], raise, &[[0, 0], [0, 1], [1, 0]][..]),
+        ([16, 16], paint, &[[0, 0], [0, 1], [1, 0], [1, 1]][..]),
+        ([48, 32], raise, &[[2, 1]][..]),
+    ] {
+        let terrain = editor.scene(space).unwrap().terrain.as_ref().unwrap();
+        let layout = TerrainLayout::from(terrain);
+        let [x, _, z] = terrain.sample_position(coordinate).unwrap();
+        let brush = TerrainBrush {
+            center: [x, z],
+            radius: terrain.spacing * 0.5,
+            edit,
+        };
+        let page_hashes = |editor: &WorldEditor| {
+            let terrain = editor.scene(space).unwrap().terrain.as_ref().unwrap();
+            layout
+                .pages()
+                .map(|coord| {
+                    layout
+                        .source_hash(terrain, coord, TerrainLod::Fine)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = page_hashes(&editor);
+        let expect = Some(EditorChange::Terrain {
+            space: space.to_owned(),
+            pages: BTreeSet::from_iter(pages.iter().copied()),
+        });
+        assert!(editor.apply_terrain_brush(space, brush).unwrap());
+        assert_eq!(editor.take_last_change(), expect, "{coordinate:?} {edit:?}");
+        assert_eq!(editor.take_last_change(), None);
+        let after = page_hashes(&editor);
+        let changed: BTreeSet<_> = layout
+            .pages()
+            .zip(before.iter().zip(&after))
+            .filter_map(|(coord, (a, b))| (a != b).then_some(coord))
+            .collect();
+        assert_eq!(changed, BTreeSet::from_iter(pages.iter().copied()));
+        assert!(editor.undo());
+        assert_eq!(editor.take_last_change(), expect);
+        assert_eq!(page_hashes(&editor), before);
+        assert!(editor.redo());
+        assert_eq!(editor.take_last_change(), expect);
+        assert_eq!(page_hashes(&editor), after);
+        assert!(editor.undo());
+        assert_eq!(editor.take_last_change(), expect);
+    }
+}
+
+#[test]
 fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
     let mut editor = WorldEditor::open(source).unwrap();
+    assert_eq!(editor.take_last_change(), None);
     let sample = |editor: &WorldEditor, coordinate| {
         editor
             .scene("courtyard")
@@ -628,6 +694,7 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
 
     let portal_id = editor.index().portals[0].id.clone();
     assert!(editor.set_portal_half_size(&portal_id, [1.1, 1.6]).unwrap());
+    assert_eq!(editor.take_last_change(), Some(EditorChange::Portal));
     let pose = Pose {
         translation: [0.0, -0.3, 6.0],
         rotation: [0.0, 0.0, 0.0, 1.0],
@@ -637,6 +704,23 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
             .set_placement_pose("courtyard", "floor", pose)
             .unwrap()
     );
+    assert!(
+        !editor
+            .set_placement_pose("courtyard", "floor", pose)
+            .unwrap()
+    );
+    assert!(editor.set_portal_half_size("unknown", [1.0, 1.0]).is_err());
+    let placement_change = Some(EditorChange::Placement {
+        space: "courtyard".to_owned(),
+    });
+    assert_eq!(editor.take_last_change(), placement_change);
+    assert_eq!(editor.take_last_change(), None);
+    assert!(editor.undo());
+    assert!(editor.undo());
+    assert_eq!(editor.take_last_change(), Some(EditorChange::Portal));
+    assert!(editor.redo());
+    assert!(editor.redo());
+    assert_eq!(editor.take_last_change(), placement_change);
     let layer = tempfile::tempdir().unwrap();
     let layer_path = layer.path().join(USER_LAYER_KEY);
     fs::create_dir_all(layer_path.parent().unwrap()).unwrap();
@@ -647,7 +731,11 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => source(key),
         result => result,
     };
-    let reloaded = WorldEditor::open(read).unwrap();
+    let mut reloaded = WorldEditor::open(read).unwrap();
+    assert_eq!(reloaded.take_last_change(), None);
+    assert!(!reloaded.undo());
+    assert!(!reloaded.redo());
+    assert_eq!(reloaded.take_last_change(), None);
     let cooked = cook(read).unwrap();
     let index = WorldIndex::from_bytes(&cooked[WORLD_INDEX_KEY]).unwrap();
     let scene = SpaceScene::from_bytes(&cooked[&index.spaces[0].scene]).unwrap();
@@ -663,6 +751,20 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
     assert_eq!(expected_scene, scene);
     assert_eq!(index.portals[0].half_size, [1.1, 1.6]);
     assert_eq!(sample(&reloaded, seam), sample(&editor, seam));
+    let terrain = reloaded
+        .scene("courtyard")
+        .unwrap()
+        .terrain
+        .as_ref()
+        .unwrap();
+    let layout = TerrainLayout::from(terrain);
+    for coord in layout.pages() {
+        let snapshot = layout.snapshot_page(terrain, coord).unwrap();
+        for lod in [TerrainLod::Coarse, TerrainLod::Fine] {
+            let key = TerrainLayout::key("courtyard", coord, lod);
+            assert_eq!(snapshot.build(lod).unwrap().encode(), cooked[&key]);
+        }
+    }
     assert_eq!(
         scene
             .placements

@@ -178,6 +178,19 @@ fn scene_product_key(
     Ok(*hash.finalize().as_bytes())
 }
 
+/// World state affected by an editor command, including undo and redo.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditorChange {
+    Portal,
+    Placement {
+        space: String,
+    },
+    Terrain {
+        space: String,
+        pages: BTreeSet<[u32; 2]>,
+    },
+}
+
 /// Editable world records with sparse overrides and in-session undo and redo.
 pub struct WorldEditor {
     index: WorldIndex,
@@ -187,6 +200,7 @@ pub struct WorldEditor {
     scene_originals: BTreeMap<String, SceneOriginals>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
+    last_change: Option<EditorChange>,
 }
 
 impl WorldEditor {
@@ -203,9 +217,11 @@ impl WorldEditor {
             scene_originals: BTreeMap::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            last_change: None,
         };
         for change in portal_changes {
-            editor.remember_and_apply(&Edit::Portal(change));
+            editor.portal_originals.insert(change.index, change.before);
+            editor.index.portals[change.index].half_size = change.after;
         }
         for space in &editor.index.spaces {
             let source = read(&space.scene).map_err(|error| resource_io(&space.scene, error))?;
@@ -235,6 +251,11 @@ impl WorldEditor {
 
     pub fn scene(&self, space: &str) -> Option<&SpaceScene> {
         self.scenes.get(space)
+    }
+
+    /// Consume the latest successful edit, undo, or redo.
+    pub fn take_last_change(&mut self) -> Option<EditorChange> {
+        self.last_change.take()
     }
 
     /// Return whether an edit changed the world and created an undo entry.
@@ -390,13 +411,7 @@ impl WorldEditor {
     }
 
     fn record(&mut self, edit: Edit) {
-        self.remember_and_apply(&edit);
-        self.undo.push(edit);
-        self.redo.clear();
-    }
-
-    fn remember_and_apply(&mut self, edit: &Edit) {
-        match edit {
+        match &edit {
             Edit::Portal(change) => {
                 self.portal_originals
                     .entry(change.index)
@@ -409,13 +424,16 @@ impl WorldEditor {
                     .remember(changes);
             }
         }
-        self.apply(edit, true);
+        self.apply(&edit, true);
+        self.undo.push(edit);
+        self.redo.clear();
     }
 
     fn apply(&mut self, edit: &Edit, forward: bool) {
-        match edit {
+        self.last_change = Some(match edit {
             Edit::Portal(change) => {
                 self.index.portals[change.index].half_size = change.value(forward);
+                EditorChange::Portal
             }
             Edit::Scene { space, changes } => {
                 let scene = self
@@ -423,8 +441,19 @@ impl WorldEditor {
                     .get_mut(space)
                     .expect("edit references loaded scene");
                 changes.apply(scene, forward);
+                if changes.samples.is_empty() {
+                    EditorChange::Placement {
+                        space: space.clone(),
+                    }
+                } else {
+                    let terrain = scene.terrain.as_ref().expect("edit references terrain");
+                    EditorChange::Terrain {
+                        space: space.clone(),
+                        pages: TerrainLayout::affected_pages(terrain, &changes.samples),
+                    }
+                }
             }
-        }
+        });
     }
 }
 
