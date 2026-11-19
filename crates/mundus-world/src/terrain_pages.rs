@@ -7,6 +7,7 @@ use crate::{
     terrain::{SampleChange, grid_axis_position, sample_surface, surface_axis},
 };
 
+mod overview;
 mod tiles;
 mod topology;
 
