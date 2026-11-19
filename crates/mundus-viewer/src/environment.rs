@@ -7,7 +7,7 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
 };
-use mundus_world::{GrassPatch, Sun, TerrainSurface, WaterSurface};
+use mundus_world::{GrassPatchIndex, GrassPatchOverlap, Sun, TerrainSurface, WaterSurface};
 
 #[derive(Resource, Default)]
 pub struct EnvironmentControls {
@@ -219,53 +219,40 @@ pub struct GrassCounts {
     pub unrepresentable: usize,
 }
 
-fn clipped(
-    patches: &[GrassPatch],
-    bounds: [[f32; 2]; 2],
-) -> impl Iterator<Item = (&GrassPatch, [f32; 2], [f32; 2], f64)> {
-    patches.iter().filter_map(move |patch| {
-        let min = std::array::from_fn(|a| patch.min[a].max(bounds[0][a]));
-        let max = std::array::from_fn(|a| patch.max[a].min(bounds[1][a]));
-        if (0..2).any(|a| min[a] >= max[a]) {
-            return None;
-        }
-        let extent = |a: usize| f64::from(max[a]) - f64::from(min[a]);
-        Some((
-            patch,
-            min,
-            max,
-            extent(0) * extent(1) * f64::from(patch.density),
-        ))
-    })
-}
-
-pub fn grass_candidates(patches: &[GrassPatch], bounds: [[f32; 2]; 2]) -> usize {
-    (clipped(patches, bounds)
-        .map(|(_, _, _, n)| n)
-        .sum::<f64>()
+pub fn grass_candidates(patches: &GrassPatchIndex, bounds: [[f32; 2]; 2]) -> usize {
+    (patches
+        .clipped(bounds)
+        .population_up_to(GRASS_CANDIDATES_PER_PAGE as f64)
         .round() as usize)
         .min(GRASS_CANDIDATES_PER_PAGE)
 }
 
 pub fn grass(
-    patches: &[GrassPatch],
+    patches: &GrassPatchIndex,
     bounds: [[f32; 2]; 2],
     coord: [u32; 2],
     surface_at: impl Fn([f32; 2]) -> Option<TerrainSurface>,
     mut publish: impl FnMut(Mesh, StandardMaterial),
 ) -> GrassCounts {
-    let total: f64 = clipped(patches, bounds).map(|(_, _, _, n)| n).sum();
+    let overlaps = patches.clipped(bounds);
+    let total = overlaps.total_population();
     let fraction = (GRASS_CANDIDATES_PER_PAGE as f64 / total).min(1.0);
     let mut cumulative = 0.0;
     let mut counts = GrassCounts::default();
-    for (patch, min, max, population) in clipped(patches, bounds) {
+    overlaps.for_each(|overlap| {
+        let GrassPatchOverlap {
+            patch,
+            min,
+            max,
+            population,
+        } = overlap;
         cumulative += population;
         let through_patch =
             ((cumulative * fraction).round() as usize).min(GRASS_CANDIDATES_PER_PAGE);
         let count = through_patch - counts.candidates;
         counts.candidates = through_patch;
         if count == 0 {
-            continue;
+            return;
         }
         let mut positions = Vec::with_capacity(count * 3);
         let mut normals = Vec::with_capacity(count * 3);
@@ -309,7 +296,7 @@ pub fn grass(
             normals.extend([normal.as_vec3().to_array(); 3]);
         }
         if positions.is_empty() {
-            continue;
+            return;
         }
         counts.blades += positions.len() / 3;
         counts.meshes += 1;
@@ -330,7 +317,7 @@ pub fn grass(
                 ..default()
             },
         );
-    }
+    });
     counts
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use mundus_world::{Terrain, TerrainSample};
+use mundus_world::{GrassPatch, Terrain, TerrainSample};
 
 fn grass(
     patches: Vec<GrassPatch>,
@@ -7,7 +7,7 @@ fn grass(
     publish: impl FnMut(Mesh, StandardMaterial),
 ) -> GrassCounts {
     super::grass(
-        &patches,
+        &GrassPatchIndex::new(patches),
         [[0.; 2], [1.; 2]],
         [0; 2],
         |xz| terrain.surface_at(xz),

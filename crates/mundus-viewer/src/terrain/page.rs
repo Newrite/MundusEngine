@@ -9,7 +9,8 @@ use bevy::{
 };
 use mundus_vfs::Vfs;
 use mundus_world::{
-    Bounds, GrassPatch, Terrain, TerrainLayout, TerrainLod, TerrainPage, TerrainPageSnapshot,
+    Bounds, GrassPatch, GrassPatchIndex, Terrain, TerrainLayout, TerrainLod, TerrainPage,
+    TerrainPageSnapshot,
 };
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ pub(crate) enum PageData {
 pub(crate) struct PageSource {
     pub layout: TerrainLayout,
     data: PageData,
-    patches: Vec<GrassPatch>,
+    patches: GrassPatchIndex,
     pub bounds: Bounds,
     pub full_coarse_gpu: u128,
     coarse: [[Cost; 2]; 2],
@@ -47,16 +48,13 @@ impl PageSource {
     pub(crate) fn new(
         layout: TerrainLayout,
         data: PageData,
-        mut patches: Vec<GrassPatch>,
+        patches: Vec<GrassPatch>,
         bounds: Bounds,
     ) -> Self {
-        for patch in &mut patches {
-            patch.terrain_materials.sort_unstable();
-        }
         let mut source = Self {
             layout,
             data,
-            patches,
+            patches: GrassPatchIndex::new(patches),
             bounds,
             full_coarse_gpu: 0,
             coarse: default(),
