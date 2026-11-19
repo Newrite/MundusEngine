@@ -236,6 +236,7 @@ pub(crate) struct TerrainFlightRoute {
     speed: f32,
     started: Instant,
     last_frame: Option<Instant>,
+    recorded_rows: u64,
     last_progress: Instant,
     startup_ready: bool,
     capture_pending: bool,
@@ -317,6 +318,7 @@ impl TerrainFlightRoute {
             speed,
             started,
             last_frame: None,
+            recorded_rows: 0,
             last_progress: Instant::now(),
             startup_ready: false,
             capture_pending: false,
@@ -324,6 +326,10 @@ impl TerrainFlightRoute {
             sample: None,
             failure: None,
         })
+    }
+
+    pub(crate) fn recorded_rows(&self) -> u64 {
+        self.recorded_rows
     }
 
     pub(crate) fn camera(&self) -> Pose {
@@ -479,6 +485,7 @@ impl TerrainFlightRoute {
             coverage.confirmed,
             ms(terrain.update_duration()),
         )?;
+        self.recorded_rows += 1;
         Ok((coverage, outcome))
     }
 

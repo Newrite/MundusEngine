@@ -3918,6 +3918,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracy-client",
+ "wgpu",
 ]
 
 [[package]]

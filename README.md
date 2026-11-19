@@ -178,6 +178,18 @@ python tools/verify_terrain_flight.py artifacts/terrain-flight --laps 3 --resolu
 ID и поз каждого экземпляра. По умолчанию terrain flight использует
 сводку, а Portal Lab пишет подробные записи.
 
+Для маршрута `--terrain-flight-route` JSON-флаг `profiling.gpu_frame_timing`
+(по умолчанию `false`) записывает `gpu_frame_timing.csv` и
+`gpu_frame_timing_summary.json` рядом с `flight.csv`. Поле `flight_row`
+содержит номер строки данных маршрута, начиная с 1. Два GPU timestamp
+охватывают команды RenderGraph между Begin и концом Render на одной очереди.
+Копии загрузок, автоматически добавленные перед командами submit, отдельный
+submit для screenshot/readback и показ изображения на мониторе лежат вне
+измерения. Для строк `status=ok` длительность в миллисекундах равна
+`(end_tick - begin_tick) * period_ns / 1e6`. Остальные статусы объясняют
+пропущенные данные. Итог содержит число извлечённых и отправленных кадров,
+пропуски очереди записи и состояние поддержки timestamps.
+
 ## Упаковка файлов
 
 `mundus-pack` публикует готовые файлы с каноническими логическими именами.

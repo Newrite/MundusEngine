@@ -1,3 +1,4 @@
+pub(crate) mod gpu_frame_timing;
 #[cfg(feature = "tracy")]
 pub(crate) mod turn_probe;
 

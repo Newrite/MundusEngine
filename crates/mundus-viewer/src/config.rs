@@ -92,6 +92,8 @@ pub struct ProfilingOverrides {
     mesh_attachments: Option<MeshAttachments>,
     #[serde(deserialize_with = "specified")]
     pub tracy: Option<bool>,
+    #[serde(deserialize_with = "specified")]
+    gpu_frame_timing: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -112,6 +114,7 @@ pub struct Settings {
     pub present_mode: PresentMode,
     pub load_delay: Duration,
     pub tracy: bool,
+    pub gpu_frame_timing: bool,
 }
 
 impl Overrides {
@@ -181,12 +184,20 @@ impl Overrides {
                     .or(file.load_delay_ms)
                     .unwrap_or(if terrain_edit_route { 80 } else { 0 }),
             ),
+            gpu_frame_timing: self
+                .profiling
+                .gpu_frame_timing
+                .or(file.profiling.gpu_frame_timing)
+                .unwrap_or(false),
             tracy: self
                 .profiling
                 .tracy
                 .or(file.profiling.tracy)
                 .unwrap_or(false),
         };
+        if settings.gpu_frame_timing && !terrain_flight_route {
+            return Err("profiling.gpu_frame_timing requires --terrain-flight-route".into());
+        }
         if settings.tracy && !cfg!(feature = "tracy") {
             return Err("Tracy profiling requires a viewer built with `cargo build --locked -p mundus-viewer --features tracy`".into());
         }
@@ -249,6 +260,20 @@ mod tests {
                 options.flight_evidence.is_some(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn gpu_frame_timing_requires_a_flight_route_and_defaults_off() {
+        let on = || Overrides::from_json(br#"{"profiling":{"gpu_frame_timing":true}}"#).unwrap();
+        assert!(
+            !Overrides::default()
+                .resolve(None, false, true)
+                .unwrap()
+                .gpu_frame_timing
+        );
+        assert!(on().resolve(None, false, true).unwrap().gpu_frame_timing);
+        assert!(on().resolve(None, false, false).is_err());
+        assert!(Overrides::from_json(br#"{"profiling":{"gpu_frame_timing":null}}"#).is_err());
     }
 
     #[test]

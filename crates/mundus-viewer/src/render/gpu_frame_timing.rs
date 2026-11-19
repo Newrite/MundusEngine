@@ -1,0 +1,316 @@
+//! GPU queue timestamps bracketing the terrain-flight RenderGraph command stream.
+use crate::route::TerrainFlightRoute;
+use bevy::{
+    prelude::*,
+    render::{
+        Extract, ExtractSchedule, RenderApp, RenderStartup,
+        renderer::{
+            PendingCommandBuffers, RenderAdapterInfo, RenderDevice, RenderGraph,
+            RenderGraphSystems, RenderQueue,
+        },
+    },
+};
+use std::{
+    fs::File,
+    io::{self, BufWriter},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread::{self, JoinHandle},
+};
+
+mod writer;
+use writer::Job;
+
+const RING_SLOTS: usize = 8;
+const FREE: u8 = 0;
+const ENCODING: u8 = 1;
+const SUBMITTED: u8 = 2;
+const MAPPED: u8 = 3;
+const MAP_ERROR: u8 = 4;
+
+#[derive(Clone)]
+struct Slot {
+    status: Arc<AtomicU8>,
+    buffer: wgpu::Buffer,
+}
+
+struct Queries {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    slots: [Slot; RING_SLOTS],
+    active: Option<usize>,
+}
+
+#[derive(Resource)]
+struct Timing {
+    queries: Option<Queries>,
+    period_ns: f32,
+    device_status: &'static str,
+    backend: String,
+    last_row: u64,
+    next_row: Option<u64>,
+    extracted: u64,
+    submitted: u64,
+    writer_full: u64,
+    jobs: SyncSender<Job>,
+}
+
+impl Timing {
+    fn observe_row(&mut self, row: u64) {
+        if row == self.last_row {
+            return;
+        }
+        if let Some(previous) = self.next_row.replace(row) {
+            self.skipped(previous, "not_submitted");
+        }
+        self.last_row = row;
+        self.extracted += 1;
+    }
+
+    fn offer(&mut self, job: Job) -> bool {
+        if self.jobs.try_send(job).is_err() {
+            self.writer_full += 1;
+            return false;
+        }
+        true
+    }
+
+    fn skipped(&mut self, row: u64, reason: &'static str) {
+        self.offer(Job::Skipped(row, reason, self.period_ns));
+    }
+}
+
+impl Drop for Timing {
+    fn drop(&mut self) {
+        if let Some(row) = self.next_row.take() {
+            self.skipped(row, "not_submitted");
+        }
+        // Teardown only. The consumer never waits for a GPU callback.
+        let _ = self.jobs.send(Job::Finish(serde_json::json!({
+            "scope": "render_graph_queue",
+            "ring_slots": RING_SLOTS,
+            "device_status": self.device_status,
+            "backend": self.backend,
+            "period_ns": self.period_ns,
+            "extracted": self.extracted,
+            "submitted": self.submitted,
+            "writer_full": self.writer_full,
+        })));
+    }
+}
+
+pub(crate) fn install(app: &mut App, directory: &Path) -> io::Result<JoinHandle<io::Result<()>>> {
+    let csv = BufWriter::new(File::create(directory.join("gpu_frame_timing.csv"))?);
+    let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
+    let (jobs, receiver) = sync_channel(128);
+    let writer = thread::Builder::new()
+        .name("gpu-timing-writer".into())
+        .spawn(move || writer::run(receiver, csv, summary))?;
+    app.sub_app_mut(RenderApp)
+        .insert_resource(Timing {
+            queries: None,
+            period_ns: 0.,
+            device_status: "not_initialized",
+            backend: String::new(),
+            last_row: 0,
+            next_row: None,
+            extracted: 0,
+            submitted: 0,
+            writer_full: 0,
+            jobs,
+        })
+        .add_systems(RenderStartup, initialize)
+        .add_systems(ExtractSchedule, extract_row)
+        .add_systems(
+            RenderGraph,
+            (
+                begin.before(RenderGraphSystems::Begin),
+                end.after(RenderGraphSystems::Render)
+                    .before(RenderGraphSystems::Submit),
+                acknowledge_submission.after(RenderGraphSystems::Submit),
+            ),
+        );
+    Ok(writer)
+}
+
+fn initialize(
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    adapter: Res<RenderAdapterInfo>,
+    mut timing: ResMut<Timing>,
+) {
+    timing.backend = format!("{:?}", adapter.backend);
+    timing.period_ns = queue.get_timestamp_period();
+    if !device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    {
+        timing.device_status = "unsupported_features";
+        return;
+    }
+    if !timing.period_ns.is_finite() || timing.period_ns <= 0. {
+        timing.device_status = "invalid_period";
+        return;
+    }
+    let raw = device.wgpu_device();
+    let buffer = |label, usage| {
+        raw.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: 16,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    // Queue order protects the shared queries and resolve buffer. Only the copied
+    // staging buffer can still be owned by a CPU mapping when the next frame begins.
+    timing.queries = Some(Queries {
+        set: raw.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("flight graph timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        }),
+        resolve: buffer(
+            "flight timestamps resolve",
+            wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        ),
+        slots: std::array::from_fn(|_| Slot {
+            status: Arc::new(AtomicU8::new(FREE)),
+            buffer: buffer(
+                "flight timestamp readback",
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            ),
+        }),
+        active: None,
+    });
+    timing.device_status = "ready";
+}
+
+fn extract_row(route: Extract<Res<TerrainFlightRoute>>, mut timing: ResMut<Timing>) {
+    timing.observe_row(route.recorded_rows());
+}
+
+fn begin(
+    mut timing: ResMut<Timing>,
+    device: Res<RenderDevice>,
+    mut pending: ResMut<PendingCommandBuffers>,
+) {
+    let Some(row) = timing.next_row.take() else {
+        return;
+    };
+    let Some(queries) = &timing.queries else {
+        let reason = timing.device_status;
+        timing.skipped(row, reason);
+        return;
+    };
+    let Some(index) = queries
+        .slots
+        .iter()
+        .position(|s| s.status.load(Ordering::Acquire) == FREE)
+    else {
+        timing.skipped(row, "ring_full");
+        return;
+    };
+    let slot = queries.slots[index].clone();
+    slot.status.store(ENCODING, Ordering::Release);
+    let period = timing.period_ns;
+    if !timing.offer(Job::Pending(row, slot.clone(), period)) {
+        slot.status.store(FREE, Ordering::Release);
+        return;
+    }
+    let queries = timing.queries.as_mut().unwrap();
+    queries.active = Some(index);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("flight graph begin"),
+    });
+    encoder.write_timestamp(&queries.set, 0);
+    pending.push_encoder(encoder, "flight graph begin");
+}
+
+fn end(timing: Res<Timing>, device: Res<RenderDevice>, mut pending: ResMut<PendingCommandBuffers>) {
+    let Some(queries) = &timing.queries else {
+        return;
+    };
+    let Some(index) = queries.active else { return };
+    let slot = &queries.slots[index];
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("flight graph end"),
+    });
+    encoder.write_timestamp(&queries.set, 1);
+    encoder.resolve_query_set(&queries.set, 0..2, &queries.resolve, 0);
+    encoder.copy_buffer_to_buffer(&queries.resolve, 0, &slot.buffer, 0, 16);
+    let status = slot.status.clone();
+    encoder.map_buffer_on_submit(&slot.buffer, wgpu::MapMode::Read, .., move |result| {
+        status.store(
+            if result.is_ok() { MAPPED } else { MAP_ERROR },
+            Ordering::Release,
+        );
+    });
+    pending.push_encoder(encoder, "flight graph end");
+}
+
+fn acknowledge_submission(mut timing: ResMut<Timing>) {
+    let Some(queries) = &mut timing.queries else {
+        return;
+    };
+    let Some(index) = queries.active.take() else {
+        return;
+    };
+    // A callback may already have run during submit and been consumed by the writer.
+    let _ = queries.slots[index].status.compare_exchange(
+        ENCODING,
+        SUBMITTED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    timing.submitted += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_frame_timing_accounts_for_extracted_rows_without_a_render_or_writer_slot() {
+        let (jobs, receiver) = sync_channel(1);
+        let mut timing = Timing {
+            queries: None,
+            period_ns: 0.,
+            device_status: "not_initialized",
+            backend: String::new(),
+            last_row: 0,
+            next_row: None,
+            extracted: 0,
+            submitted: 0,
+            writer_full: 0,
+            jobs,
+        };
+        for row in [0, 1, 1, 2, 3] {
+            timing.observe_row(row);
+        }
+        assert_eq!(timing.extracted, 3);
+        assert_eq!(timing.writer_full, 1);
+        assert!(matches!(
+            receiver.recv().unwrap(),
+            Job::Skipped(1, "not_submitted", _)
+        ));
+        // Drop forwards the final extracted row and summary. Drain on a separate thread.
+        let consumer = thread::spawn(move || {
+            assert!(matches!(
+                receiver.recv().unwrap(),
+                Job::Skipped(3, "not_submitted", _)
+            ));
+            let Job::Finish(counts) = receiver.recv().unwrap() else {
+                panic!("missing summary")
+            };
+            assert_eq!(counts["extracted"], 3);
+            assert_eq!(counts["submitted"], 0);
+            assert_eq!(counts["writer_full"], 1);
+        });
+        drop(timing);
+        consumer.join().unwrap();
+    }
+}

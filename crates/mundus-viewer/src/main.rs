@@ -543,7 +543,19 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         }
     }
     app.init_resource::<portal::Motion>();
-    Ok(app.run())
+    let gpu_writer = if settings.gpu_frame_timing {
+        let directory = flight_evidence
+            .as_deref()
+            .ok_or("missing GPU timing flight directory")?;
+        Some(render::gpu_frame_timing::install(&mut app, directory)?)
+    } else {
+        None
+    };
+    let exit = app.run();
+    if let Some(writer) = gpu_writer {
+        writer.join().map_err(|_| "GPU timing writer panicked")??;
+    }
+    Ok(exit)
 }
 
 #[cfg(test)]
