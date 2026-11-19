@@ -9,8 +9,8 @@ use bevy::{
 };
 use mundus_vfs::Vfs;
 use mundus_world::{
-    Bounds, GrassPatch, GrassPatchIndex, Terrain, TerrainLayout, TerrainLod, TerrainPage,
-    TerrainPageSnapshot,
+    Bounds, GrassPatch, GrassPatchIndex, Terrain, TerrainGeometrySnapshot, TerrainLayout,
+    TerrainLod, TerrainPage,
 };
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ pub(crate) struct PageSource {
     pub coarse_read: u64,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Cost {
     pub logical: u64,
     pub read: u64,
@@ -81,7 +81,7 @@ impl PageSource {
     }
 
     pub(super) fn local(&self) -> bool {
-        !self.is_editor() && self.layout.requires_overview()
+        self.layout.requires_overview()
     }
 
     fn page_width(&self) -> f64 {
@@ -151,13 +151,13 @@ impl PageSource {
         &self,
         vfs: Arc<Vfs>,
         r: &Request,
-        snapshot: Option<Result<TerrainPageSnapshot, String>>,
+        snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
     ) -> (Result<Built, String>, u64) {
         let page = match &self.data {
             PageData::Editor => (
                 snapshot
                     .expect("editor page admitted with live snapshot")
-                    .and_then(|p| p.build(r.lod).map_err(|e| e.to_string())),
+                    .and_then(|p| p.build(0).map_err(|e| e.to_string())),
                 0,
             ),
             PageData::Authoring(terrain) => (
@@ -248,6 +248,7 @@ impl PageSource {
         space: &str,
         key: super::cover::CoverTile,
         cost: Cost,
+        snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
     ) -> OverviewRead {
         let tile = key.tile;
         let mut read_bytes = Some(0);
@@ -274,7 +275,10 @@ impl PageSource {
                     self.layout.build_tile(t, tile, key.stitch_mask)
                 }
                 .map_err(|e| e.to_string())?,
-                PageData::Editor => return Err("editor does not request overview products".into()),
+                PageData::Editor => snapshot
+                    .expect("editor overview admitted with snapshot")?
+                    .build(key.stitch_mask)
+                    .map_err(|e| e.to_string())?,
             };
             if page
                 .vertices

@@ -50,6 +50,13 @@ pub(crate) struct TerrainEditStatus {
 impl TerrainStream {
     pub fn edit_status(&self, space: &str) -> Option<TerrainEditStatus> {
         let room = self.rooms.get(space)?;
+        if room.source.local() && room.source.is_editor() {
+            return Some(room.live.status(
+                self.job.as_ref().is_some_and(|j| {
+                    !j.stale && j.request.root == room.root && j.request.edit_epoch != 0
+                }) || self.overview.edit_inflight(room.root),
+            ));
+        }
         let e = &room.edits;
         Some(TerrainEditStatus {
             epoch: e.epoch,

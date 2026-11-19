@@ -75,7 +75,10 @@ impl Panel {
     }
     fn expect_seam_change(&mut self, epoch: u64) {
         assert_eq!(
-            self.stream.terrain_changes.remove(self.space),
+            self.stream
+                .terrain_changes
+                .remove(self.space)
+                .map(|(epoch, pages, _)| (epoch, pages)),
             Some((epoch, [[1, 0], [1, 1]].into()))
         );
     }

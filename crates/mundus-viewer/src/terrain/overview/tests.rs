@@ -44,6 +44,7 @@ fn tick(f: &mut Fixture) {
             &mut f.rooms,
             &mut f.meshes,
             &mut f.world.commands(),
+            None,
         )
         .unwrap();
     f.world.flush();

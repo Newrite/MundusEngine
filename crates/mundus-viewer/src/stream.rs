@@ -38,6 +38,11 @@ use mundus_vfs::Vfs;
 use mundus_world::{BaseGeometry, Placement, Primitive, SpaceScene, Sun};
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
+type TerrainChanges = (
+    u64,
+    BTreeSet<[u32; 2]>,
+    Vec<mundus_world::TerrainSampleChange>,
+);
 
 struct Object {
     mesh: Mesh,
@@ -155,7 +160,7 @@ pub struct Stream {
     resident: BTreeMap<String, Resident>,
     failed: HashSet<String>,
     edit_epoch: u64,
-    pub(crate) terrain_changes: BTreeMap<String, (u64, BTreeSet<[u32; 2]>)>,
+    pub(crate) terrain_changes: BTreeMap<String, TerrainChanges>,
     pub revision: u64,
     pub aperture_ready: bool,
     pub discarded: u32,
@@ -178,11 +183,17 @@ impl Stream {
             requested: 0,
         }
     }
-    pub fn terrain_changed(&mut self, space: String, pages: BTreeSet<[u32; 2]>) {
+    pub fn terrain_changed(
+        &mut self,
+        space: String,
+        pages: BTreeSet<[u32; 2]>,
+        samples: Vec<mundus_world::TerrainSampleChange>,
+    ) {
         self.edit_epoch += 1;
-        let (epoch, dirty) = self.terrain_changes.entry(space).or_default();
+        let (epoch, dirty, changes) = self.terrain_changes.entry(space).or_default();
         *epoch = self.edit_epoch;
         dirty.extend(pages);
+        changes.extend(samples);
     }
 
     pub fn ready(&self, space: &str) -> bool {
