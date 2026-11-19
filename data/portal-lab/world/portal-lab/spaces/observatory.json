@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "space": "observatory",
   "placements": [
     {"id":"floor","pose":{"translation":[3.4,-0.2,0],"rotation":[0,0,0,1]},"base":"observatory-floor","origin":"world/portal-lab/spaces/observatory.json#floor"},
@@ -36,7 +36,6 @@
     {"id":"alcove-south","pose":{"translation":[12.69,2.45,3.4],"rotation":[0,0,0,1]},"base":"observatory-alcove-south","origin":"world/portal-lab/spaces/observatory.json#alcove-south"},
     {"id":"sculpture","pose":{"translation":[-1.0,0.9,-2.1],"rotation":[0,0,0,1]},"base":"sculpture","origin":"world/portal-lab/spaces/observatory.json#sculpture"}
   ],
-  "terrain": null,
   "sun": {
     "direction": [0.62, -0.72, -0.34],
     "color": [1.0, 0.94, 0.84],

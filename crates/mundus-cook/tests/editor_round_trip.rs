@@ -4,9 +4,231 @@ use std::process::{Command, Output};
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    PlacementMarker, SpaceScene, TerrainBrush, TerrainEdit, TextureLayout, USER_LAYER_KEY,
-    WORLD_INDEX_KEY, WorldEditor, WorldIndex,
+    PlacementMarker, SpaceScene, TerrainBrush, TerrainEdit, TerrainLayout, TerrainLod, TerrainPage,
+    TerrainVertex, TextureLayout, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
 };
+
+#[test]
+fn cooks_identical_packed_and_loose_snapshots() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    copy_fixture(&source);
+    let pack = scratch.path().join("pack");
+    let loose = scratch.path().join("loose");
+    assert!(cook(&source, &pack, None).status.success());
+
+    let result = cook_loose(&source, &loose, None);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let packed = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let cooked_loose = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
+    assert!(
+        packed
+            .keys()
+            .unwrap()
+            .iter()
+            .any(|key| key.starts_with("terrain/"))
+    );
+    assert_snapshot_eq(&packed, &cooked_loose);
+
+    assert!(!cook_loose(&source, &loose, None).status.success());
+    let failed = scratch.path().join("failed");
+    fs::write(source.join(WORLD_INDEX_KEY), b"bad input").unwrap();
+    assert!(!cook_loose(&source, &failed, None).status.success());
+    assert!(!failed.exists());
+}
+
+fn assert_snapshot_eq(packed: &Vfs, loose: &Vfs) {
+    let keys = packed.keys().unwrap();
+    assert_eq!(keys, loose.keys().unwrap());
+    for key in &keys {
+        assert_eq!(packed.read(key).unwrap(), loose.read(key).unwrap(), "{key}");
+    }
+}
+fn cook_loose(source: &Path, destination: &Path, layers: Option<&Path>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mundus-cook"));
+    command.arg("--loose").arg(source).arg(destination);
+    if let Some(layers) = layers {
+        command.arg(layers);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn boundary_edits_rebuild_only_dependent_pages() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = scratch.path().join("layer");
+    let overlay = layer.join(USER_LAYER_KEY);
+    fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+    let pack = scratch.path().join("pack");
+    let first = successful_stdout(cook(&source, &pack, None));
+    assert!(
+        first.contains("Terrain page products built=12 reused=0."),
+        "{first}"
+    );
+    let original = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let index = read_index(&original);
+    let scene_key = &index.space("courtyard").unwrap().scene;
+    let scene_bytes = original.read(scene_key).unwrap();
+    let cooked = SpaceScene::from_bytes(&scene_bytes).unwrap();
+    assert!(
+        !serde_json::from_slice::<serde_json::Value>(&scene_bytes)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("terrain")
+    );
+    let layout = cooked.terrain_pages.unwrap();
+
+    let source = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+    let mut editor = WorldEditor::open(|key| source.read(key)).unwrap();
+    let center = [6.0, 5.0];
+    for edit in [
+        TerrainEdit::Height { delta: 0.25 },
+        TerrainEdit::Paint { material: 4 },
+    ] {
+        assert!(
+            editor
+                .apply_terrain_brush(
+                    "courtyard",
+                    TerrainBrush {
+                        center,
+                        radius: 0.6,
+                        edit,
+                    }
+                )
+                .unwrap()
+        );
+    }
+    editor
+        .write_user_layer(fs::File::create(&overlay).unwrap())
+        .unwrap();
+    let authored = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layered = Vfs::new(vec![
+        Mount::loose(&authored).unwrap(),
+        Mount::loose(&layer).unwrap(),
+    ]);
+    let mut reopened = WorldEditor::open(|key| layered.read(key)).unwrap();
+    assert_eq!(editor.scene("courtyard"), reopened.scene("courtyard"));
+    let stdout = successful_stdout(cook(&authored, &pack, Some(&layer)));
+    assert!(
+        stdout.contains("Scene products built=0 reused=2."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Terrain page products built=4 reused=8."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("reused_entries: 15, written_entries: 4,"),
+        "{stdout}"
+    );
+    let edited = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    assert_eq!(edited.read(scene_key).unwrap(), scene_bytes);
+
+    let affected = [[1, 0], [1, 1]];
+    let mut shared_edges = Vec::new();
+    for coord in layout.pages() {
+        for lod in [TerrainLod::Coarse, TerrainLod::Fine] {
+            let key = TerrainLayout::key("courtyard", coord, lod);
+            let previous = original.read(&key).unwrap();
+            let bytes = edited.read(&key).unwrap();
+            if !affected.contains(&coord) {
+                assert_eq!(previous, bytes, "{key}");
+                continue;
+            }
+            assert_ne!(previous, bytes, "{key}");
+            let edge = shared_edge(&layout.decode_page(coord, lod, &bytes).unwrap(), center[1]);
+            let old_edge = shared_edge(
+                &layout.decode_page(coord, lod, &previous).unwrap(),
+                center[1],
+            );
+            let vertex =
+                |edge: &[TerrainVertex]| *edge.iter().find(|v| v.position[0] == center[0]).unwrap();
+            assert_eq!(vertex(&edge).material, 4);
+            assert!(vertex(&edge).position[1] > vertex(&old_edge).position[1]);
+            shared_edges.push(edge);
+        }
+    }
+    assert!(shared_edges.iter().all(|edge| edge == &shared_edges[0]));
+
+    // The edited sample lies only in the north page. The boundary normal of
+    // the south page still depends on that outside height.
+    assert!(
+        reopened
+            .apply_terrain_brush(
+                "courtyard",
+                TerrainBrush {
+                    center: [center[0], center[1] - layout.spacing],
+                    radius: layout.spacing * 0.5,
+                    edit: TerrainEdit::Height { delta: 0.1 },
+                }
+            )
+            .unwrap()
+    );
+    reopened
+        .write_user_layer(fs::File::create(&overlay).unwrap())
+        .unwrap();
+    let stdout = successful_stdout(cook(&authored, &pack, Some(&layer)));
+    assert!(
+        stdout.contains("Terrain page products built=4 reused=8."),
+        "{stdout}"
+    );
+    let halo_edit = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let loose = scratch.path().join("edited-loose");
+    successful_stdout(cook_loose(&authored, &loose, Some(&layer)));
+    assert_snapshot_eq(&halo_edit, &Vfs::new(vec![Mount::loose(&loose).unwrap()]));
+    for lod in [TerrainLod::Coarse, TerrainLod::Fine] {
+        let [north, south] = affected.map(|coord| {
+            let page = read_page(&halo_edit, &layout, coord, lod);
+            shared_edge(&page, center[1])
+        });
+        assert_eq!(north, south);
+        let before = shared_edges[0]
+            .iter()
+            .find(|v| v.position[0] == center[0])
+            .unwrap();
+        let after = south.iter().find(|v| v.position[0] == center[0]).unwrap();
+        assert_eq!(before.position, after.position);
+        assert_eq!(before.material, after.material);
+        assert_ne!(before.normal, after.normal);
+    }
+
+    let catalog = fs::read(pack.join("active.idx")).unwrap();
+    let stdout = successful_stdout(cook(&authored, &pack, Some(&layer)));
+    assert!(
+        stdout.contains("Terrain page products built=0 reused=12."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("written_entries: 0, written_bytes: 0,"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
+}
+
+fn shared_edge(page: &TerrainPage, z: f32) -> Vec<TerrainVertex> {
+    let mut edge: Vec<_> = page
+        .vertices
+        .iter()
+        .copied()
+        .filter(|v| v.position[2] == z)
+        .collect();
+    edge.sort_by(|a, b| a.position[0].total_cmp(&b.position[0]));
+    assert_eq!(edge.len(), 17);
+    edge
+}
+
+fn read_page(vfs: &Vfs, layout: &TerrainLayout, coord: [u32; 2], lod: TerrainLod) -> TerrainPage {
+    let key = TerrainLayout::key("courtyard", coord, lod);
+    layout
+        .decode_page(coord, lod, &vfs.read(&key).unwrap())
+        .unwrap()
+}
 
 #[test]
 fn editor_layer_reaches_runtime_only_after_successful_cook() {
@@ -21,8 +243,11 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
     let product = fs::read_dir(pack.join(".cook-cache"))
         .unwrap()
-        .next()
-        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            let bytes = fs::read(entry.path()).unwrap();
+            SpaceScene::from_bytes(&bytes[32..]).is_ok()
+        })
         .unwrap();
     fs::write(product.path(), b"interrupted product").unwrap();
     assert_products(cook(&source, &pack, None), 1, 1);
@@ -177,13 +402,17 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
         .find(|entry| entry.id == other_sculpture.id)
         .unwrap();
     assert_eq!(unedited, other_sculpture);
-    let old_terrain = old_scene.terrain.unwrap();
-    let new_terrain = new_scene.terrain.unwrap();
-    for index in [16, 17, 18] {
-        assert!(new_terrain.samples[index].height > old_terrain.samples[index].height);
-    }
-    let before = old_terrain.surface_at([6.0, 5.0]).unwrap();
-    let after = new_terrain.surface_at([6.0, 5.0]).unwrap();
+    assert_eq!(old_scene.terrain_pages, new_scene.terrain_pages);
+    let layout = new_scene.terrain_pages.unwrap();
+    let coord = [1, 0];
+    let before_page = read_page(&old, &layout, coord, TerrainLod::Fine);
+    let after_page = read_page(&new, &layout, coord, TerrainLod::Fine);
+    let before = layout
+        .fine_surface_at(coord, &before_page, [6.0, 5.0])
+        .unwrap();
+    let after = layout
+        .fine_surface_at(coord, &after_page, [6.0, 5.0])
+        .unwrap();
     assert_eq!(before.material, 2);
     assert_eq!(after.material, 4);
     assert!(after.height > before.height);
@@ -366,13 +595,17 @@ fn cook(source: &Path, pack: &Path, layers: Option<&Path>) -> Output {
     command.output().unwrap()
 }
 
-fn assert_products(output: Output, built: usize, reused: usize) {
+fn successful_stdout(output: Output) -> String {
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr),
     );
-    let output = String::from_utf8_lossy(&output.stdout);
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn assert_products(output: Output, built: usize, reused: usize) {
+    let output = successful_stdout(output);
     let expected = format!("Scene products built={built} reused={reused}.");
     assert!(output.contains(&expected), "{output}");
 }
