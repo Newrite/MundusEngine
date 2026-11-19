@@ -2,11 +2,15 @@ mod batch;
 mod geometry;
 mod terrain;
 mod terrain_edit;
+mod terrain_flight;
 
 pub(crate) use batch::install_render_proof;
 use geometry::{Geometry, MeshProof, MeshView};
 use terrain::{Terrain, TerrainProof, TerrainView};
 pub(crate) use terrain_edit::{TerrainEditRoute, record as record_terrain_edit};
+pub(crate) use terrain_flight::{
+    TerrainFlightRoute, drive as drive_terrain_flight, record as record_terrain_flight,
+};
 
 use crate::{
     Pilot, SceneIndex,

@@ -1,0 +1,659 @@
+use std::{
+    error::Error,
+    fs::{self, File},
+    io::{self, BufWriter, Write},
+    num::NonZeroU16,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use bevy::{
+    app::AppExit,
+    prelude::*,
+    render::{
+        render_resource::TextureFormat,
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+    },
+    tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
+    time::Real,
+};
+use mundus_vfs::Vfs;
+use mundus_world::{Pose, Space, SpaceScene, TerrainLayout, WorldIndex, WorldRepresentation};
+
+use crate::{Pilot, portal::Motion, pose, render::MainEye, stream::Stream, terrain::TerrainStream};
+
+const DEFAULT_LAPS: NonZeroU16 = NonZeroU16::new(2).unwrap();
+const DEFAULT_SPEED: f32 = 8.0;
+const RETURN_SPEED_MULTIPLIER: f32 = 1.25;
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug)]
+struct Leg(u32);
+
+impl Leg {
+    fn east(self) -> bool {
+        self.0 % 2 == 1
+    }
+
+    fn direction(self) -> &'static str {
+        if self.east() { "east" } else { "west" }
+    }
+
+    fn sign(self) -> f32 {
+        if self.east() { 1.0 } else { -1.0 }
+    }
+
+    fn speed(self, outbound: f32) -> f32 {
+        if self.east() {
+            outbound
+        } else {
+            outbound * RETURN_SPEED_MULTIPLIER
+        }
+    }
+}
+
+struct FlightPath {
+    west: Vec3,
+    east: f32,
+    max_step: f32,
+}
+
+impl FlightPath {
+    fn new(space: &Space, layout: TerrainLayout) -> Option<Self> {
+        let [columns, rows] = layout.page_counts();
+        if columns < 8 || rows < 5 {
+            return None;
+        }
+        let page_center = |column| {
+            let [min, max] = layout.page_bounds([column, rows / 2])?;
+            Some(Vec2::from_array(min).midpoint(Vec2::from_array(max)))
+        };
+        let first = page_center(3)?;
+        let last = page_center(columns - 4)?;
+        let page_width = layout.spacing * TerrainLayout::PAGE_CELLS as f32;
+        let y = f32::midpoint(space.bounds.min[1], space.bounds.max[1]) + page_width * 1.75;
+        let y = y.min(space.bounds.max[1]);
+        let west = Vec3::new(first.x, y, first.y);
+        let east = Vec3::new(last.x, y, last.y);
+        if !space.bounds.contains(west.to_array())
+            || !space.bounds.contains(east.to_array())
+            || west.x >= east.x
+        {
+            return None;
+        }
+
+        Some(Self {
+            west,
+            east: east.x,
+            // Leave room for rounding near the edge of a large coordinate system.
+            max_step: page_width * 0.45,
+        })
+    }
+
+    fn eye(&self, x: f32, leg: Leg) -> Transform {
+        let eye = Vec3::new(x, self.west.y, self.west.z);
+        Transform::from_translation(eye).looking_to(Vec3::new(leg.sign(), -1.6, 0.0), Vec3::Y)
+    }
+
+    fn midpoint(&self) -> f32 {
+        f32::midpoint(self.west.x, self.east)
+    }
+
+    fn endpoint(&self, leg: Leg) -> f32 {
+        if leg.east() { self.east } else { self.west.x }
+    }
+
+    fn step(&self, x: f32, leg: Leg, captured: bool, distance: f32) -> Transform {
+        let target = if captured {
+            self.endpoint(leg)
+        } else {
+            self.midpoint()
+        };
+        let step = distance.min(self.max_step) * leg.sign();
+        self.eye((x + step).clamp(x.min(target), x.max(target)), leg)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Startup,
+    Flying { leg: Leg, captured: bool },
+}
+
+impl Phase {
+    fn leg(self) -> Option<Leg> {
+        match self {
+            Self::Startup => None,
+            Self::Flying { leg, .. } => Some(leg),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Coverage {
+    required: usize,
+    confirmed: usize,
+}
+
+impl Coverage {
+    fn at(terrain: &TerrainStream, space: &str, eye: Vec3) -> Self {
+        let (required, confirmed) = terrain.flight_coverage(space, eye).unwrap_or_default();
+        Self {
+            required,
+            confirmed,
+        }
+    }
+
+    fn ready(self) -> bool {
+        self.required != 0 && self.required == self.confirmed
+    }
+}
+
+struct MotionSample {
+    before: Pose,
+    proposed: Pose,
+    coverage: Coverage,
+    room_ready: bool,
+    delta: Duration,
+    speed: f32,
+}
+
+impl MotionSample {
+    fn outcome(&self, phase: Phase, actual: Pose) -> &'static str {
+        if matches!(phase, Phase::Startup) {
+            "startup"
+        } else if actual == self.proposed && actual != self.before {
+            "accepted"
+        } else if self.before == self.proposed && actual == self.before {
+            "stationary"
+        } else if actual.translation == self.before.translation
+            && actual.rotation == self.proposed.rotation
+            && self.proposed.translation != self.before.translation
+        {
+            "held"
+        } else {
+            "unexpected"
+        }
+    }
+}
+
+#[derive(Resource)]
+pub(crate) struct TerrainFlightRoute {
+    path: FlightPath,
+    directory: PathBuf,
+    trace: BufWriter<File>,
+    events: BufWriter<File>,
+    space: String,
+    phase: Phase,
+    legs: u32,
+    speed: f32,
+    started: Instant,
+    last_frame: Option<Instant>,
+    last_progress: Instant,
+    startup_ready: bool,
+    capture_pending: bool,
+    screenshot_save: Option<Task<Result<(), String>>>,
+    sample: Option<MotionSample>,
+    failure: Option<String>,
+}
+
+impl TerrainFlightRoute {
+    pub(crate) fn new(
+        directory: &Path,
+        vfs: &Vfs,
+        index: &WorldIndex,
+        laps: Option<NonZeroU16>,
+        speed: Option<f32>,
+        started: Instant,
+    ) -> Result<Self, Box<dyn Error>> {
+        let speed = speed.unwrap_or(DEFAULT_SPEED);
+        if speed <= 0.0 || !(speed * RETURN_SPEED_MULTIPLIER).is_finite() {
+            return Err("--flight-speed must be positive and finite in both directions".into());
+        }
+        if index.representation != WorldRepresentation::Cooked {
+            return Err("--terrain-flight-route requires a compiled world".into());
+        }
+        let space = index
+            .space(&index.spawn.space)
+            .ok_or("terrain flight spawn space is missing")?;
+        let scene = SpaceScene::from_bytes(&vfs.read(&space.scene)?)?;
+        let layout = scene
+            .terrain_pages
+            .ok_or("terrain flight spawn space needs a compiled terrain layout")?;
+        let path = FlightPath::new(space, layout)
+            .ok_or("terrain flight needs at least eight terrain columns and five rows inside the spawn space")?;
+        fs::create_dir_all(directory)?;
+        let mut trace = BufWriter::new(File::create(directory.join("flight.csv"))?);
+        writeln!(
+            trace,
+            "elapsed_ms,frame_interval_ms,delta_ms,leg,direction,speed,space,guard,room_ready_before,room_ready,\
+             before_x,before_y,before_z,before_qx,before_qy,before_qz,before_qw,\
+             proposed_x,proposed_y,proposed_z,proposed_qx,proposed_qy,proposed_qz,proposed_qw,\
+             actual_x,actual_y,actual_z,actual_qx,actual_qy,actual_qz,actual_qw,\
+             proposed_required,proposed_confirmed,required,confirmed,coarse,fine,reserved_bytes,gpu_budget,terrain_update_ms"
+        )?;
+        let mut events = BufWriter::new(File::create(directory.join("flight_events.csv"))?);
+        writeln!(events, "elapsed_ms,event,leg,direction,x,y,z,width,height")?;
+        info!(
+            "terrain flight world={} space={} samples={:?} origin={:?} spacing={} x={}..{} y={} z={} laps={} speed={speed}",
+            index.id,
+            space.id,
+            layout.dimensions,
+            layout.origin,
+            layout.spacing,
+            path.west.x,
+            path.east,
+            path.west.y,
+            path.west.z,
+            laps.unwrap_or(DEFAULT_LAPS),
+        );
+        Ok(Self {
+            path,
+            directory: directory.to_owned(),
+            trace,
+            events,
+            space: space.id.clone(),
+            phase: Phase::Startup,
+            legs: u32::from(laps.unwrap_or(DEFAULT_LAPS).get()) * 2,
+            speed,
+            started,
+            last_frame: None,
+            last_progress: Instant::now(),
+            startup_ready: false,
+            capture_pending: false,
+            screenshot_save: None,
+            sample: None,
+            failure: None,
+        })
+    }
+
+    pub(crate) fn camera(&self) -> Pose {
+        pose(self.path.eye(self.path.west.x, Leg(1)))
+    }
+
+    fn event(
+        &mut self,
+        event: &str,
+        elapsed: Duration,
+        leg: Option<Leg>,
+        at: Vec3,
+        size: UVec2,
+    ) -> io::Result<()> {
+        let [x, y, z] = at.to_array();
+        let (number, direction) = leg_fields(leg);
+        let elapsed_ms = ms(elapsed);
+        writeln!(
+            self.events,
+            "{elapsed_ms:.3},{event},{number},{direction},{x},{y},{z},{},{}",
+            size.x, size.y
+        )?;
+        self.events.flush()?;
+        info!("terrain flight {event} at {elapsed_ms:.3} ms leg={number} {direction} eye={at}");
+        Ok(())
+    }
+
+    fn request_capture(&mut self, commands: &mut Commands, at: Vec3) {
+        if self.capture_pending || self.screenshot_save.is_some() {
+            return;
+        }
+        let leg = self.phase.leg();
+        let name = leg.map_or_else(
+            || "startup.png".to_owned(),
+            |leg| format!("leg-{:02}-{}.png", leg.0, leg.direction()),
+        );
+        let path = self.directory.join(name);
+        self.capture_pending = true;
+        commands.spawn(Screenshot::primary_window()).observe(
+            move |mut capture: On<ScreenshotCaptured>, mut route: ResMut<TerrainFlightRoute>| {
+                route.capture_pending = false;
+                let result = route.capture(&mut capture.event_mut().image, &path, leg, at);
+                if let Err(error) = result {
+                    route.failure = Some(format!("{}: {error}", path.display()));
+                }
+            },
+        );
+    }
+
+    fn capture(
+        &mut self,
+        image: &mut Image,
+        path: &Path,
+        leg: Option<Leg>,
+        at: Vec3,
+    ) -> Result<(), Box<dyn Error>> {
+        let elapsed = self.started.elapsed();
+        // A prepared draw can reach the render world a frame before the window shows it.
+        if !window_pixel_variation(image)? {
+            return Ok(());
+        }
+        let size = image.size();
+        let image = std::mem::take(image);
+        let path = path.to_owned();
+        self.screenshot_save = Some(AsyncComputeTaskPool::get().spawn(async move {
+            image
+                .try_into_dynamic()
+                .map_err(|error| error.to_string())
+                .and_then(|image| {
+                    image
+                        .into_rgb8()
+                        .save(&path)
+                        .map_err(|error| error.to_string())
+                })
+                .map_err(|error| format!("{}: {error}", path.display()))
+        }));
+        self.event("readback", elapsed, leg, at, size)?;
+        self.last_progress = Instant::now();
+        if let Some(leg) = leg {
+            self.phase = Phase::Flying {
+                leg,
+                captured: true,
+            };
+        } else {
+            self.start_leg(Leg(1), at)?;
+        }
+        Ok(())
+    }
+
+    fn start_leg(&mut self, leg: Leg, at: Vec3) -> io::Result<()> {
+        self.phase = Phase::Flying {
+            leg,
+            captured: false,
+        };
+        self.event(
+            "leg_started",
+            self.started.elapsed(),
+            Some(leg),
+            at,
+            UVec2::ZERO,
+        )
+    }
+
+    fn flush(
+        &mut self,
+        terrain: &mut TerrainStream,
+        meshes: &mut crate::geometry::MeshStream,
+        textures: &mut crate::texture::TextureStream,
+    ) -> io::Result<()> {
+        self.trace.flush()?;
+        self.events.flush()?;
+        terrain.flush()?;
+        meshes.flush()?;
+        textures.flush()
+    }
+
+    fn record_frame(
+        &mut self,
+        sample: &MotionSample,
+        actual: Pose,
+        room_ready: bool,
+        terrain: &TerrainStream,
+    ) -> Result<(Coverage, &'static str), Box<dyn Error>> {
+        let now = Instant::now();
+        let interval = self
+            .last_frame
+            .replace(now)
+            .map_or(0., |last| ms(now - last));
+        let elapsed = ms(now - self.started);
+        let delta = ms(sample.delta);
+        let speed = sample.speed;
+        let (leg, direction) = leg_fields(self.phase.leg());
+        let outcome = sample.outcome(self.phase, actual);
+        let coverage = Coverage::at(terrain, &self.space, Vec3::from_array(actual.translation));
+        let (coarse, fine) = terrain.counts(&self.space);
+        let (reserved, budget) = terrain.reservation();
+        write!(
+            self.trace,
+            "{elapsed:.3},{interval:.3},{delta:.3},{leg},{direction},{speed},{},{outcome},{},{room_ready}",
+            self.space, sample.room_ready,
+        )?;
+        for pose in [sample.before, sample.proposed, actual] {
+            let [x, y, z] = pose.translation;
+            let [qx, qy, qz, qw] = pose.rotation;
+            write!(self.trace, ",{x},{y},{z},{qx},{qy},{qz},{qw}")?;
+        }
+        writeln!(
+            self.trace,
+            ",{},{},{},{},{coarse},{fine},{reserved},{budget},{:.6}",
+            sample.coverage.required,
+            sample.coverage.confirmed,
+            coverage.required,
+            coverage.confirmed,
+            ms(terrain.update_duration()),
+        )?;
+        Ok((coverage, outcome))
+    }
+
+    fn update(
+        &mut self,
+        commands: &mut Commands,
+        camera: Transform,
+        room_ready: bool,
+        terrain: &TerrainStream,
+    ) -> Result<bool, Box<dyn Error>> {
+        let sample = self.sample.take().ok_or("missing flight motion sample")?;
+        let actual = pose(camera);
+        let (coverage, outcome) = self.record_frame(&sample, actual, room_ready, terrain)?;
+        if let Some(task) = &mut self.screenshot_save
+            && let Some(result) = block_on(poll_once(task))
+        {
+            self.screenshot_save = None;
+            result?;
+        }
+        if let Some(error) = self.failure.take() {
+            return Err(error.into());
+        }
+        if self.last_progress.elapsed() > STALL_TIMEOUT {
+            return Err(format!(
+                "terrain flight stalled for {STALL_TIMEOUT:?} at {}",
+                camera.translation
+            )
+            .into());
+        }
+        let x = camera.translation.x;
+        match self.phase {
+            Phase::Startup if room_ready && coverage.ready() => {
+                if !self.startup_ready {
+                    self.startup_ready = true;
+                    self.event(
+                        "startup_ready",
+                        self.started.elapsed(),
+                        None,
+                        camera.translation,
+                        UVec2::ZERO,
+                    )?;
+                }
+                self.request_capture(commands, camera.translation);
+            }
+            Phase::Startup => {}
+            Phase::Flying { leg, captured } => {
+                if !room_ready || !coverage.ready() {
+                    return Err("rendered camera lost its confirmed terrain coverage".into());
+                }
+                let allowed = sample.room_ready && sample.coverage.ready();
+                match outcome {
+                    "accepted" if allowed => self.last_progress = Instant::now(),
+                    "held" if !allowed => {}
+                    "stationary" => {}
+                    _ => return Err(format!("terrain motion guard disagreed with coverage ({outcome}, allowed={allowed})").into()),
+                }
+                if !captured && x == self.path.midpoint() {
+                    self.request_capture(commands, camera.translation);
+                }
+                if captured && x == self.path.endpoint(leg) {
+                    if leg.0 == self.legs && self.screenshot_save.is_some() {
+                        return Ok(false);
+                    }
+                    let elapsed = self.started.elapsed();
+                    self.event(
+                        "leg_finished",
+                        elapsed,
+                        Some(leg),
+                        camera.translation,
+                        UVec2::ZERO,
+                    )?;
+                    if leg.0 == self.legs {
+                        self.event(
+                            "completed",
+                            elapsed,
+                            Some(leg),
+                            camera.translation,
+                            UVec2::ZERO,
+                        )?;
+                        return Ok(true);
+                    }
+                    self.start_leg(Leg(leg.0 + 1), camera.translation)?;
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn window_pixel_variation(image: &Image) -> Result<bool, Box<dyn Error>> {
+    let format = image.texture_descriptor.format;
+    if !matches!(
+        format,
+        TextureFormat::Rgba8Unorm
+            | TextureFormat::Rgba8UnormSrgb
+            | TextureFormat::Bgra8Unorm
+            | TextureFormat::Bgra8UnormSrgb
+    ) {
+        return Err(format!("unsupported flight readback format: {format:?}").into());
+    }
+    let bytes = image
+        .data
+        .as_deref()
+        .ok_or("flight readback had no pixels")?;
+    let Some((first, rest)) = bytes.as_chunks::<4>().0.split_first() else {
+        return Ok(false);
+    };
+    Ok(rest.iter().any(|pixel| pixel[..3] != first[..3]))
+}
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.
+}
+
+fn leg_fields(leg: Option<Leg>) -> (u32, &'static str) {
+    leg.map_or((0, ""), |leg| (leg.0, leg.direction()))
+}
+
+pub(crate) fn drive(
+    mut route: ResMut<TerrainFlightRoute>,
+    time: Res<Time<Real>>,
+    pilot: Res<Pilot>,
+    stream: Res<Stream>,
+    terrain: Res<TerrainStream>,
+    mut motion: ResMut<Motion>,
+) {
+    let before = pilot.pose;
+    let (eye, speed) = match route.phase {
+        Phase::Startup => (crate::transform(before), 0.0),
+        Phase::Flying { leg, captured } => {
+            let speed = leg.speed(route.speed);
+            let eye = route.path.step(
+                before.translation[0],
+                leg,
+                captured,
+                time.delta_secs() * speed,
+            );
+            (eye, speed)
+        }
+    };
+    let proposed = pose(eye);
+    if proposed != before {
+        motion.0 = Some(eye);
+    }
+    route.sample = Some(MotionSample {
+        before,
+        proposed,
+        coverage: Coverage::at(&terrain, &pilot.space, eye.translation),
+        room_ready: stream.ready(&pilot.space),
+        delta: time.delta(),
+        speed,
+    });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The flight periodically reads the actual camera and flushes its streaming evidence"
+)]
+pub(crate) fn record(
+    mut commands: Commands,
+    mut route: ResMut<TerrainFlightRoute>,
+    pilot: Res<Pilot>,
+    camera: Single<&Transform, With<MainEye>>,
+    stream: Res<Stream>,
+    mut terrain: ResMut<TerrainStream>,
+    mut meshes: ResMut<crate::geometry::MeshStream>,
+    mut textures: ResMut<crate::texture::TextureStream>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let result = if route.space == pilot.space {
+        route.update(
+            &mut commands,
+            **camera,
+            stream.ready(&pilot.space),
+            &terrain,
+        )
+    } else {
+        Err("terrain flight unexpectedly changed space".into())
+    };
+    if matches!(result, Ok(false)) {
+        return;
+    }
+    let flushed = route.flush(&mut terrain, &mut meshes, &mut textures);
+    match result.and_then(|_| Ok(flushed?)) {
+        Ok(()) => {
+            exit.write(AppExit::Success);
+        }
+        Err(error) => {
+            error!("terrain flight: {error}");
+            exit.write(AppExit::error());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mundus_world::Bounds;
+
+    use super::*;
+
+    #[test]
+    fn corpus_path_crosses_58_columns_away_from_the_edges() {
+        let space = Space {
+            id: "terrain-corpus".into(),
+            scene: "world/terrain-corpus.json".into(),
+            bounds: Bounds {
+                min: [0., -32., 0.],
+                max: [512., 32., 512.],
+            },
+        };
+        let layout = TerrainLayout {
+            origin: [0.; 2],
+            spacing: 0.5,
+            dimensions: [1025; 2],
+        };
+        let path = FlightPath::new(&space, layout).expect("valid corpus path");
+        assert_eq!(path.west, Vec3::new(28., 14., 260.));
+        assert_eq!(path.east, 484.);
+        assert_eq!(path.midpoint(), 256.);
+    }
+
+    #[test]
+    fn flight_steps_are_capped_and_stop_at_the_readback_and_leg_end() {
+        let path = FlightPath {
+            west: Vec3::ZERO,
+            east: 80.,
+            max_step: 3.6,
+        };
+        assert_eq!(path.step(0., Leg(1), false, 80.).translation.x, 3.6);
+        assert_eq!(path.step(39., Leg(1), false, 80.).translation.x, 40.);
+        assert_eq!(path.step(40., Leg(1), false, 80.).translation.x, 40.);
+        assert_eq!(path.step(79., Leg(1), true, 80.).translation.x, 80.);
+        assert_eq!(path.step(41., Leg(2), false, 80.).translation.x, 40.);
+        assert_eq!(path.step(1., Leg(2), true, 80.).translation.x, 0.);
+        assert!(path.eye(80., Leg(2)).forward().x < 0.);
+    }
+}
