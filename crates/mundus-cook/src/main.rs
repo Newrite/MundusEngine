@@ -105,13 +105,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         let start = Instant::now();
         let stats = publish(&staged, destination)?;
         println!(
-            "Prepared records in {:.3} s and published in {:.3} s. Scene products built={} reused={}. Terrain page products built={} reused={}. {stats:?}",
+            "Prepared records in {:.3} s and published in {:.3} s. Scene products built={} reused={}. Terrain page products built={} reused={}. Terrain tile products built={} reused={}. {stats:?}",
             cook_time.as_secs_f64(),
             start.elapsed().as_secs_f64(),
             cache.scenes.built,
             cache.scenes.reused,
             cache.terrain_pages.built,
             cache.terrain_pages.reused,
+            cache.terrain_tiles.built,
+            cache.terrain_tiles.reused,
         );
     }
     Ok(())
