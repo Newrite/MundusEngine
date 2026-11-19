@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -11,7 +11,7 @@ use crate::{
 };
 use bevy::{
     app::AppExit,
-    asset::RenderAssetUsages,
+    asset::{RenderAssetUsages, StrongHandle},
     camera::visibility::{NoFrustumCulling, RenderLayers},
     ecs::system::SystemParam,
     light::NotShadowCaster,
@@ -703,8 +703,28 @@ fn prepare(scene: SpaceScene) -> Result<PreparedRoom, String> {
 // room can acquire a live shared asset or recreate one after the last unload.
 #[derive(Default)]
 pub struct PlacementAssets {
-    primitives: HashMap<usize, AssetId<Mesh>>,
-    materials: HashMap<([u32; 3], Option<usize>), AssetId<StandardMaterial>>,
+    primitives: HashMap<usize, Weak<StrongHandle>>,
+    materials: HashMap<([u32; 3], Option<usize>), Weak<StrongHandle>>,
+}
+
+/// All placements clone the same Bevy strong handle. Reacquiring an
+/// independent handle from Assets for each placement uses a u16 counter.
+fn shared_asset<K: Eq + std::hash::Hash, A: Asset>(
+    cache: &mut HashMap<K, Weak<StrongHandle>>,
+    key: K,
+    assets: &mut Assets<A>,
+    create: impl FnOnce() -> A,
+) -> Handle<A> {
+    let weak = cache.entry(key).or_default();
+    if let Some(handle) = weak.upgrade() {
+        return Handle::Strong(handle);
+    }
+    let handle = assets.add(create());
+    let Handle::Strong(strong) = &handle else {
+        unreachable!("Assets::add returns a strong handle")
+    };
+    *weak = Arc::downgrade(strong);
+    handle
 }
 
 impl PlacementAssets {
@@ -714,21 +734,11 @@ impl PlacementAssets {
         primitive: Primitive,
         assets: &mut Assets<Mesh>,
     ) -> Handle<Mesh> {
-        if let Some(h) = self
-            .primitives
-            .get(&slot)
-            .and_then(|&id| assets.get_strong_handle(id))
-        {
-            return h;
-        }
-        let mesh = match primitive {
+        shared_asset(&mut self.primitives, slot, assets, || match primitive {
             Primitive::Box { size: [x, y, z] } => Mesh::from(Cuboid::new(x, y, z)),
             Primitive::Cylinder { radius, height } => Mesh::from(Cylinder::new(radius, height)),
             Primitive::Sphere { radius } => Mesh::from(Sphere::new(radius)),
-        };
-        let handle = assets.add(mesh);
-        self.primitives.insert(slot, handle.id());
-        handle
+        })
     }
 
     fn material(
@@ -738,22 +748,13 @@ impl PlacementAssets {
         assets: &mut Assets<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
         let key = (color.map(f32::to_bits), texture);
-        if let Some(h) = self
-            .materials
-            .get(&key)
-            .and_then(|&id| assets.get_strong_handle(id))
-        {
-            return h;
-        }
         let [r, g, b] = color;
-        let handle = assets.add(StandardMaterial {
+        shared_asset(&mut self.materials, key, assets, || StandardMaterial {
             base_color: Color::srgb(r, g, b),
             base_color_texture: texture.map(|_| Handle::default()),
             perceptual_roughness: 0.85,
             ..default()
-        });
-        self.materials.insert(key, handle.id());
-        handle
+        })
     }
 }
 
@@ -795,6 +796,20 @@ fn terrain_mesh(t: Terrain) -> Result<Mesh, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_placements_share_one_handle_and_release_it_together() {
+        let mut shared = PlacementAssets::default();
+        let mut assets = Assets::<StandardMaterial>::default();
+        let handles: Vec<_> = (0..=u16::MAX)
+            .map(|_| shared.material([1.; 3], None, &mut assets))
+            .collect();
+        let id = handles[0].id();
+        assert!(handles.iter().all(|h| h.id() == id));
+        assert_eq!(assets.len(), 1);
+        drop(handles);
+        assert_ne!(shared.material([1.; 3], None, &mut assets).id(), id);
+    }
 
     #[test]
     fn changing_camera_shadow_mode_or_reactivating_rtt_requires_a_fresh_render() {
