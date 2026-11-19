@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use mundus_world::{
     Pose, SpaceScene, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor,
-    WorldError, WorldIndex, cook_cached_to, cook_to,
+    WorldError, WorldIndex, WorldRepresentation, cook_cached_to, cook_to,
 };
 use serde_json::{Value, json};
 
@@ -50,6 +50,11 @@ fn assert_rotation(got: [f32; 4], want: [f32; 4]) {
 fn cooks_a_minimal_index_with_separate_scene_payloads() {
     let cooked = cook(source).unwrap();
     let index = WorldIndex::from_bytes(&cooked[WORLD_INDEX_KEY]).unwrap();
+    assert_eq!(
+        authored_index().representation,
+        WorldRepresentation::Authoring
+    );
+    assert_eq!(index.representation, WorldRepresentation::Cooked);
     assert_eq!(index.spaces.len(), 2);
     assert_eq!(index.portals.len(), 1);
     assert_eq!(cooked.len(), index.spaces.len() + 1);
@@ -155,6 +160,43 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
 }
 
 #[test]
+fn authoring_rejects_a_cooked_baseline_before_reading_the_user_layer() {
+    let mut editor = WorldEditor::open(source).unwrap();
+    let portal_id = editor.index().portals[0].id.clone();
+    assert!(editor.set_portal_half_size(&portal_id, [1.1, 1.6]).unwrap());
+    let mut saved = Vec::new();
+    editor.write_user_layer(&mut saved).unwrap();
+    let authoring = |key: &str| {
+        if key == USER_LAYER_KEY {
+            return Ok(saved.clone());
+        }
+        source(key)
+    };
+    let published = cook(authoring).unwrap();
+    let cooked = |key: &str| {
+        assert_ne!(key, USER_LAYER_KEY);
+        published
+            .get(key)
+            .cloned()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    };
+    assert!(
+        WorldEditor::open(cooked)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("cooked")
+    );
+    assert!(cook(cooked).unwrap_err().to_string().contains("cooked"));
+
+    let original = WorldEditor::open(authoring).unwrap();
+    assert_eq!(original.index().portals[0].half_size, [1.1, 1.6]);
+    let mut recovered = Vec::new();
+    original.write_user_layer(&mut recovered).unwrap();
+    assert_eq!(recovered, saved);
+}
+
+#[test]
 fn traversal_rotates_pose_and_keeps_motion_beyond_the_plane() {
     let index = authored_index();
     let portal = &index.portals[0];
@@ -219,8 +261,15 @@ fn rejects_bad_versions_paths_spaces_and_placement_identities() {
         WorldError::Version { found: 12, .. }
     ));
     let base: Value = serde_json::from_slice(&source(WORLD_INDEX_KEY).unwrap()).unwrap();
+    let mut missing_representation = base.clone();
+    missing_representation
+        .as_object_mut()
+        .unwrap()
+        .remove("representation");
+    assert!(WorldIndex::from_bytes(&serde_json::to_vec(&missing_representation).unwrap()).is_err());
     for (path, value) in [
         ("/version", json!(0)),
+        ("/representation", json!("unknown")),
         ("/spaces/0/scene", json!("../courtyard.json")),
         ("/portals/0/b/space", json!("missing")),
         ("/portals/0/frame_half_size", json!([0.0, 1.65])),
@@ -351,7 +400,9 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
     let cooked = cook(read).unwrap();
     let index = WorldIndex::from_bytes(&cooked[WORLD_INDEX_KEY]).unwrap();
     let scene = SpaceScene::from_bytes(&cooked[&index.spaces[0].scene]).unwrap();
-    assert_eq!(reloaded.index(), &index);
+    let mut expected = reloaded.index().clone();
+    expected.representation = WorldRepresentation::Cooked;
+    assert_eq!(expected, index);
     assert_eq!(reloaded.scene("courtyard"), Some(&scene));
     assert_eq!(index.portals[0].half_size, [1.1, 1.6]);
     assert_eq!(sample(&reloaded, seam), sample(&editor, seam));

@@ -12,7 +12,9 @@ mod terrain;
 
 pub use authoring::{WorldEditor, cook_cached_to, cook_to};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
-pub use records::{Bounds, Placement, Primitive, Space, SpaceScene, SpawnPoint, WorldIndex};
+pub use records::{
+    Bounds, Placement, Primitive, Space, SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,
+};
 pub use terrain::{Terrain, TerrainBrush, TerrainEdit, TerrainSample};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
