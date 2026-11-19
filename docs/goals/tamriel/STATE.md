@@ -53,12 +53,12 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | VISUAL | OPEN | V6 заменил границу ближнего окна полным дальним покрытием на исходной сетке. Во всех шести midpoint readbacks 0 фоновых пикселей внутри проекции. Portal Lab повторно подтвердил воду, траву, PBR и тени. Полный exterior открыт. |
 | STREAM | OPEN | `59ec9fa` подтвердил 176 атомарных публикаций и 606 повторных появлений дальних вариантов после GPU release. Пик overview 1 781 952 B при лимите 2 097 152 B. При лимите 12 000 B старый полноценный корень выдержал 115 удержанных замен. Точный целевой спрос остаётся открытым. |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
-| PORTAL | OPEN | `2f785bd` подтвердил edit обеих сторон и проёма, V7 Save/reopen, cook/repack, раннюю подгрузку, удержание и оба прохода после смещения на +0,125 м. Packed и loose совпали по 22 GPU readback. Прежняя парная оценка дала GPU Busy +0,15–0,16 мс и +166 324 B логического резерва активов. Точная дельта физической памяти и отдельные затраты камер остаются открытыми. [Стороны портала](PORTAL_ENDPOINTS_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | `f76a462` на оригинальном 200k pack при 3440×1440 и взгляде в горизонт повысил FPS 60,04 → 93,52 и снизил p95 показа 41,66 → 24,99 мс. Разворот дал 356,72 мс. Tracy суммарный streaming p95 2,867 мс. Пороги 120 FPS и 0,5 мс пока открыты. [Замер горизонта](HORIZON_DEMAND_EVIDENCE.md) · [Длинный тест terrain](LARGE_TERRAIN_EDITOR_EVIDENCE.md) |
-| START | BLOCKED | `f76a462` на 200k pack дал готовность до первого main GPU за 3,361–3,438 с при движущемся горизонтальном ракурсе. Включено чтение layout маршрута. V6 `5ed3795` дал ближнее покрытие за 0,986 с и readback за 1,019 с в отдельном сценарии. DiskIO/FileIO WPR ранее вернул `0x80070005`. Cold I/O, shader miss и целевой корпус остаются открыты. [Старт горизонта](HORIZON_DEMAND_EVIDENCE.md) |
-| EDITOR | OPEN | `2f785bd` через обычную панель сохранил обе стороны и проём, пережил reopen/cook/repack. `f76a462` подтвердил кисть, Undo/Redo и cook на двух terrain pages и 13 точках шва. `6c7b917` подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Стороны](PORTAL_ENDPOINTS_EVIDENCE.md) · [Кисть](HORIZON_DEMAND_EVIDENCE.md) |
+| PORTAL | OPEN | `d822ebd` подтвердил packed baseline, две стороны и 22 исходных кадра. Слой V7 с B.x +0,125 м прошёл Save/reopen/cook/repack и оба перехода. Все 22 edited PNG совпали в pack и loose. Прежняя парная оценка дала GPU Busy +0,15–0,16 мс и +166 324 B логического резерва. Точная дельта физической памяти и отдельной работы камер открыта. [Срез](BEVY_STATIONARY_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
+| PERF | BLOCKED | `d822ebd` на оригинальном 200k pack при 3440×1440 с видом в горизонт дал 102,33 FPS и p95 / p99 показа 16,68 / 25,01 мс. Пик разворота 237,47 мс. Неподвижный placement demand p95 1,644 мс → 0,59 мкс, пересчётов 0/959. Основа `f76a462` имела p95 всего moving streaming 2,867 мс. Пороги 120 FPS и 0,5 мс moving streaming остаются открытыми. [Новые проверки](BEVY_STATIONARY_EVIDENCE.md) |
+| START | BLOCKED | `d822ebd` на 200k pack при горизонтальном 3440×1440 дал main GPU-ready за 3,006 с от запуска, включая layout. Первый readback за 3,178 с от часов маршрута. Покоящийся viewer дал 3,651 с. Предыдущая именованная проба DiskIO/FileIO WPR вернула `0x80070005`. Cold I/O, shader miss и целевой корпус остаются открытыми. [Измерения](BEVY_STATIONARY_EVIDENCE.md) |
+| EDITOR | OPEN | `d822ebd` подтвердил widget edit сторон, V7 и обычный runtime после repack, отдельную кисть, Undo/Redo и cook на двух terrain pages и 13 точках шва. `6c7b917` подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](BEVY_STATIONARY_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
-| QUALITY | OPEN | `715cb95` прошёл 168 workspace тестов с Tracy, fmt, оба строгих Clippy и GPU-пролёт с наблюдением главного вида. `2f785bd` прошёл 168 workspace тестов в обычной конфигурации и editor/cook в двух backend. Полный целевой набор открыт. [Трасса](RENDER_TURN_EVIDENCE.md) · [Редактор](PORTAL_ENDPOINTS_EVIDENCE.md) |
+| QUALITY | OPEN | `d822ebd` прошёл 168 workspace тестов, пять focused authoring проверок, fmt, строгий Clippy с обычными и Tracy features, оба locked release и весь интеграционный GPU/editor срез. `715cb95` ранее прошёл GPU трассу с наблюдением Render. Полный целевой набор открыт. [Интеграция](BEVY_STATIONARY_EVIDENCE.md) |
 
 ## Работа и исполнители
 
@@ -717,3 +717,24 @@ stationary commit `4afa186` объединены в
 focused/общие Cargo проверки и release через `terrain_tiles`.
 `authoring_residency_proof` готовит один сериализованный сценарий
 полного 3440×1440 маршрута, покоя и Portal Lab на точном release.
+
+## Проверенная общая production сборка
+
+`d822ebde4297ea9a67288dbcf54ae662ab0ef418` прошёл 168 workspace
+тестов, 5 focused, fmt, строгие ordinary/Tracy Clippy и обе
+offline locked сборки. При неподвижной камере p95 placement
+1,643940 мс → 0,000590 мс, два startup rebuild и ни одного
+за 959 устойчивых Update. Полный 3440 горизонт дал 102,33 FPS,
+p95 / p99 показа 16,677 / 25,005 мс, west peak 237,470 мс,
+готовность main GPU 3,006 с, рабочий пик 1434,309 MiB.
+Packed Portal Lab, обычная кисть и точный V7 endpoint edit
+прошли на том же SHA. Два новых edited backend дали 22 пары
+одинаковых GPU PNG. Все процессы закрыты. [Отчёт](BEVY_STATIONARY_EVIDENCE.md).
+
+Измеренное ускорение опирается на общий PBR cache. Наблюдение
+и обычный production патч используют только полный ключ/layout.
+Остаются per-entity mesh collection, очередь, подготовка теней
+и steady CPU. Следующий масштабный выбор требует сравнить
+пространственные партии с текущими Mesh3d при той же геометрии,
+тенях, видимости и authoring IDs. Полная приёмка Tamriel остаётся
+открытой.
