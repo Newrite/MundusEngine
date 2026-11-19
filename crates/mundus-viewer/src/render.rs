@@ -59,8 +59,10 @@ impl Plugin for PortalRenderer {
         embedded_asset!(app, "aperture.wesl");
         app.add_plugins(MaterialPlugin::<Aperture>::default())
             .add_systems(Startup, setup);
-        app.sub_app_mut(RenderApp)
-            .add_systems(ExtractSchedule, stream::gpu_readiness);
+        app.sub_app_mut(RenderApp).add_systems(
+            ExtractSchedule,
+            (stream::gpu_readiness, crate::texture::observe_gpu),
+        );
     }
 }
 
@@ -77,6 +79,7 @@ pub struct Surface {
     pub main_camera: Entity,
     pub portal_camera: Entity,
     pub active: bool,
+    pub texture_view: Option<(String, crate::texture::TextureView)>,
 }
 
 fn target(size: UVec2) -> Image {
@@ -168,6 +171,7 @@ fn setup(
         main_camera,
         portal_camera,
         active: false,
+        texture_view: None,
     });
     commands.spawn((
         DirectionalLight {
@@ -263,6 +267,11 @@ pub fn update_views(
         }
         surface.size = size;
     }
+    surface.texture_view = candidate.as_ref().filter(|c| c.demand).and_then(|c| {
+        let mapped = c.portal.map_pose(&pilot.space, pilot.pose)?;
+        let main = crate::texture::TextureView::main(transform(pilot.pose), size);
+        Some((c.target.space.clone(), main.portal(c, transform(mapped))?))
+    });
     let Some(c) = candidate else {
         return;
     };
