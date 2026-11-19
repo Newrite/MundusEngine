@@ -63,7 +63,7 @@ impl PlacementIndex {
     }
 
     fn build(&mut self, range: Range<usize>) -> ([Vec3; 2], f64, Vec3) {
-        const LEAF_SIZE: usize = 16;
+        const LEAF_SIZE: usize = 8;
         let empty = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
         let union = |a: [Vec3; 2], b: [Vec3; 2]| [a[0].min(b[0]), a[1].max(b[1])];
         let node = self.nodes.len();
