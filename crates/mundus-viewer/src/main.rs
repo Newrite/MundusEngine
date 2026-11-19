@@ -487,6 +487,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         )
             .chain(),
     );
+    #[cfg(feature = "tracy")]
+    if settings.tracy {
+        render::turn_probe::install(&mut app);
+    }
     if let Some(editor) = author {
         app.insert_resource(editor);
         if edit_route.is_none() && large_edit_route.is_none() && authoring_route.is_none() {
