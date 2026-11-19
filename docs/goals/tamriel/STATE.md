@@ -51,14 +51,14 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | COOK | OPEN | V6 release `5ed3795` собрал 8192 базовых и 1365 дальних payload за 23,597 с. Правка на 14 518 семплах перестроила 164 базовых и 43 overview продукта. Повтор записал 0 B. Целевой full-world cook открыт. |
 | PACK | OPEN | Raw pack V1 через общий VFS. На `5ed3795` после больших правок 9559 ключей и все 31 038 965 B совпали между repack и cooked loose. Оба режима проверены на GPU. Cold I/O и полный целевой corpus открыты. |
 | VISUAL | OPEN | V6 заменил границу ближнего окна полным дальним покрытием на исходной сетке. Во всех шести midpoint readbacks 0 фоновых пикселей внутри проекции. Portal Lab повторно подтвердил воду, траву, PBR и тени. Полный exterior открыт. |
-| STREAM | OPEN | `59ec9fa` подтвердил 176 атомарных публикаций и 606 повторных появлений дальних вариантов после GPU release. Пик overview 1 781 952 B при лимите 2 097 152 B. При лимите 12 000 B старый полноценный корень выдержал 115 удержанных замен. Точный целевой спрос остаётся открытым. |
+| STREAM | OPEN | `19dd1c1` с 200k V6 pack подтвердил coverage/trajectory и exact per-slot demand в 216 позах. На полном горизонтальном проходе суммарная CPU-работа p95/p99 0,703/0,882 мс, 0/3286 кадров >2 мс. `59ec9fa` ранее подтвердил сдерживание тесного terrain budget, release и reload. Точный целевой exterior открыт. [Замеры](PLACEMENT_PROJECTION_EVIDENCE.md) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
-| PORTAL | OPEN | `5c00ea4` подтвердил 13 одинаковых кадров и реальные группы в обоих пространствах, рендер через проёмы, cast shadows, unload/reload. V7 endpoint B.x +0,125 м повторно прошёл обе стороны после editor/cook/repack, 22 edited PNG совпали в pack и loose. Изолированная стоимость новых групп пиково 704 B native buffers. Канонический `66853e4` подтвердил обе стороны при 0/64 MiB, 22 точных кадра и стабильные authored members при unload/reload. Физическая дельта памяти и отдельная работа portal cameras остаются открытыми. [Новый срез](STATIC_MESH_BATCHES_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | `5c00ea4`, оригинальный 200k pack, горизонтальный 3440×1440, один обычный A/B 0 → 64 MiB. 100,19 → 111,10 FPS, p95 / p99 показа 16,68 / 25,00 → 16,66 / 16,67 мс. Пик разворота 240,09 → 21,21 мс. Peak working set 1441 → 724 MiB. Tracy moving streaming p95/p99 5,208/6,418 мс, placement demand доминирует. Шесть кругов и 328,690 с движения подтвердили стабильный logical резерв и WDDM. RAM росла на 8,94 MiB по медианам полного круга. Открыты 120 FPS, CPU p95 8,33 мс, streaming p95 0,5 мс и окончательное плато RAM. [Замеры](STATIC_MESH_BATCHES_EVIDENCE.md) |
-| START | BLOCKED | `5c00ea4` на 200k pack, горизонтальный 3440×1440, 0 → 64 MiB. От создания процесса до main GPU-ready 3,189 → 1,350 с, первый readback по часам маршрута 3,375 → 1,378 с. Предыдущая именованная проба DiskIO/FileIO WPR вернула `0x80070005`. Cold I/O, shader miss и целевой корпус остаются открытыми. [Измерения](STATIC_MESH_BATCHES_EVIDENCE.md) |
-| EDITOR | OPEN | `5c00ea4` подтвердил кисть, Undo/Redo, save/cook с точным live-to-cooked PNG, две terrain pages, 13 seam samples и семь границ. Виджет V7 изменил endpoint B, запись пережила reopen/cook/repack, 22 кадра совпали в pack и loose. `6c7b917` подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](STATIC_MESH_BATCHES_EVIDENCE.md) |
+| PORTAL | OPEN | `19dd1c1` на 0/64 MiB подтвердил два фактических перехода в каждом режиме, 22 исходных PNG и 22 exact main/portal mip states, тени, RTT, unload/reload. V7 B.x +0,125 м повторился после редактора и repack, 22 edited PNG совпали в pack и loose. Физическая дельта памяти и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_PROJECTION_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
+| PERF | BLOCKED | Свежий `f39faed`→`19dd1c1` Tracy 3440, 200k, горизонт и 64 MiB. CPU стриминга p95/p99 5,114/6,054 → 0,703/0,882 мс, кадры >2 мс 998 → 0. Порог p95 0,5 мс открыт. PresentMon без CSV в обеих свежих парах. Последний измеренный показ 111,10 FPS относится к `5c00ea4`. Шесть кругов того commit дали 328,690 с и стабильные logical/WDDM peaks с небольшим продолжающимся ростом RAM. 120 FPS и окончательное плато RAM открыты. [Новый профиль](PLACEMENT_PROJECTION_EVIDENCE.md) · [Предыдущий показ](STATIC_MESH_BATCHES_EVIDENCE.md) |
+| START | BLOCKED | `66853e4`→`19dd1c1` на 200k, горизонтальный 3440, 64 MiB. От создания процесса до main GPU-ready 1,648 → 1,439 с, первый GPU readback от часов маршрута 1,683 → 1,466 с. По одному тёплому по намерению прогону. Именованная проба DiskIO/FileIO WPR раньше вернула `0x80070005`. Cold I/O, shader miss и целевой корпус открыты. [Замеры](PLACEMENT_PROJECTION_EVIDENCE.md) |
+| EDITOR | OPEN | `19dd1c1` подтвердил кисть, Undo/Redo, save/cook с точным live-to-cooked loose PNG, две terrain pages, 13 seam samples и семь границ. V7 widget сменил endpoint B, запись пережила reopen/cook/repack, 22 кадра совпали в pack и loose. `6c7b917` ранее подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](PLACEMENT_PROJECTION_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
-| QUALITY | OPEN | `5c00ea4` прошёл 169 workspace тестов, focused partition и пять authoring проверок, четыре теста форка, fmt, строгий ordinary/Tracy Clippy и оба locked release. Тем же кодом выполнены реальные A/B, PBR portal, editor и cook. Полный целевой набор открыт. [Интеграция](STATIC_MESH_BATCHES_EVIDENCE.md) |
+| QUALITY | OPEN | `19dd1c1` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, locked release, независимые ревью CPU проекции и BVH, 216 exact replay, 36 полных сканов, реальные horizon, Portal Lab, editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_PROJECTION_EVIDENCE.md) |
 
 ## Работа и исполнители
 
@@ -970,3 +970,149 @@ near-window bounds. Тот же набор ordinals потребовал
 консервативная граница. Профиль не измерял объём
 аллокаций в этой системе. Протокол и файлы сохранены
 в [отчёте](STATIC_MESH_BATCHES_EVIDENCE.md).
+## Ускорение точной экранной проекции
+
+Предыдущий проход классифицирован как прогресс. Ветка
+`f39faed` чиста, принята нативная группировка `66853e4`,
+записаны шесть кругов и измерен остаток профиля. Наиболее
+дорогой разворот требует 72 583 точных проекции, 71 220
+из них целиком перед near. В Ghost p.94 отдельно показаны
+неподвижные данные и выбор SIMD после измерения накладных
+расходов. Horizon p.36–42 рассматривает этот выбор как
+политику demand поверх общего I/O. Применяем к тому же exact
+projector, а влияние проверяем отдельно по путям кадра.
+
+1. Проекция всех восьми углов перед near получает общий
+   быстрый проход без проверки рёбер. Порядок прежнего f32
+   преобразования, деления, min/max, aperture и ceil входит
+   в контракт. Строго смешанная near-plane геометрия и
+   необычные координаты проходят существующее clip поведение.
+   Изменение принимается только после exact независимого oracle.
+2. Независимый эксперимент проверяет более узкую верхнюю
+   границу в BVH на тех же rounded corners. Для каждого узла
+   оцениваем максимальные разности углов по мировым осям
+   в f64. Их абсолютная проекция ограничивает числитель
+   и глубину одной фигуры. Сохраняем прежнюю верхнюю границу
+   и округление с допуском, затем берём проверенный минимум.
+   Дополнительная память индекса и цена оценки узла входят
+   в замер. Эксперименты используют отдельные worktrees.
+3. Оракул сравнивает исходную и новую проекцию для 216 поз
+   и 36 полных сканов по 200 000 размещений, выборку границ
+   обоих типов и фиксированные portal/near/extreme cases.
+   Эквивалентность проверяется до таймеров. Замеры в release
+   на тех же ordinals, бюджетах, пресете и фактических позах.
+   Решение о слиянии учитывает p95/p99, плохие полосы обеих
+   сторон, накладные расходы и корректность.
+4. Ветка-кандидат проходит review, ordinary/Tracy и обычную
+   физическую пару 3440 горизонта, две стороны Portal Lab,
+   editor/loose/cook regression. Сравниваем p95/p99 streaming,
+   прежде измеренные кадры, startup/память, GPU LOD/mip
+   lifecycle и траекторию. Статусы исходной приёмки сохраняются
+   до наблюдения на точном коде.
+
+Самопроверка. Порог prune не меняет результат при равенстве
+верхней оценки и уже достигнутого максимума. Округление,
+пересечения near и входной плоскости портала проверяются
+отдельным oracle. Портальная маска и префетч обрабатываются в
+обычном проекторе. В профиле отдельно считаются work внутри
+и вне GPU schedule согласно текущему протоколу.
+
+
+Исполнители `authoring_residency_world` · Sol / high
+для ядра проекции и `terrain_tiles` · Astra / high для
+границ BVH используют `.worktrees/geometry-runtime` и
+`.worktrees/texture-runtime` соответственно. Первый
+владеет слотом Cargo. `release_flight` · Sol / high
+готовит пару обычных запусков на тех же 64 MiB при
+3440×1440. GPU слот ожидает прохождения точного oracle.
+Scalar `2977e07` прошёл 216 exact per-slot сравнений,
+36 полных сканов по 200 000 размещений и 6 362 024
+посещённых ordinals с побитовым сравнением прямоугольников
+и точными optional pixels. Отдельно пройдены near ±1 ULP,
+portal crop/entrance, prefetch и нечисловые координаты.
+87 optimized viewer тестов. Парный CPU replay с обоими
+ядрами в одной сборке дал запад p95 5,299 → 4,482 мс,
+восток 1,184 → 1,009 мс. На развороте медиана 5,134 →
+4,323 мс. Это replay, цена на frame-critical thread ещё
+не измерена. Сырьё и frozen oracle `d0b2734` в
+`artifacts/placement-demand-replay/scalar-d0b2734`.
+Слот CPU у `terrain_tiles` для `ec3fd91`. Независимый
+`front_projection_review` · Sol / high проверяет scalar.
+
+Независимое ревью `2977e07` проверило неизменность
+порядка f32, первые условия near и fallback для NaN,
+апертуру портала и prefetch. По raw CSV воспроизведены
+все агрегаты 864 строк. Axis-only `ec3fd91`: 216
+exact slot maps, 62 208 выходов пар, 36 полных сканов и
+1 182 024 проверки `old bound ≥ new bound ≥ oracle`.
+Западный разворот 72 583 → 7 113 точных проекций,
+5,137 → 0,568 мс median. На тех же XYZ при обратном
+взгляде 0,180 → 0,180 мс. По 108 записанным позам в
+фактическом направлении p95 5,257 → 0,646 мс, p99
+5,341 → 0,667 мс. Узел вырос 56 → 72 B, в измеренном
+корпусе +1 MiB capacity. Медиана построения индекса
+24,45 → 24,27 мс за шесть пар. Архив в
+`artifacts/placement-demand-replay/axis-e9a986f`.
+
+Точный combined oracle и обе release сборки у
+`authoring_residency_world`. Независимое ревью extents
+у `terrain_overview_runtime` · Astra / high.
+`release_flight` подготовил exact grouped 3440 A/B,
+`authoring_residency_proof` готовит 0/64 MiB portal
+и editor/cook на общем замороженном релизе. Tracy пара
+готова к отдельному аппаратному слоту после ordinary.
+
+Combined `19dd1c1` чистый, отдельно от test-only
+`8303179`. Ревью зафиксировало побайтовое совпадение
+обеих функций с проверенными родителями. 216 exact
+карт, 36 независимых сканов, byte-identical
+`slots.csv`, `bounds.csv`, `groups.csv` и near/crop
+проверки прошли. С новым ядром оба дерева дают
+сопоставимый p95 4,457 → 0,572 мс, p99 4,546 → 0,602.
+Открытый process 21575 собирает frozen релизы.
+[Отчёт](PLACEMENT_PROJECTION_EVIDENCE.md)
+
+Кандидат `19dd1c1`: fmt, 171 workspace tests, строгий
+ordinary/Tracy Clippy и точный widget smoke прошли.
+Ordinary viewer SHA-256
+`9D980495A0934A8D17DFF3D24BEC1B8D44C1E5472C02247C024EF917BE240031`.
+Обычные viewer/cooker и widget runner уже заморожены.
+Собираются кандидат Tracy и свежая база в том же worktree.
+Логи и exact source archive в
+`artifacts/placement-demand-optimization/build`.
+
+Обычный `66853e4`→`19dd1c1` 3440 с одинаковым бюджетом
+GPU-групп 64 MiB завершился. Три пары PNG точные,
+полное покрытие/траектория и native ready прошли.
+Main GPU-ready 1,648→1,439 с, working set kernel peak
+730,000→720,359 MiB. PresentMon exit 0 без CSV у обоих.
+Два коротких контрольных захвата (PID file/stdout и временный display
+request) не вернули sample. Причина ещё открыта.
+Физические процессы закрылись, строгий route-only
+отдельно подтверждён. Слот у `authoring_residency_proof`
+для exact portal/editor/cook. Tracy готов мерить CPU
+в паре и явно отмечать отсутствие display samples.
+
+
+Portal/editor `19dd1c1` все фазы exit 0. В 0/64 MiB
+подтверждены две стороны, архивация 22 PNG и 22 exact
+main/portal/resident mip checkpoints. Native group
+выгрузилась и вернулась без смены logical ID. Кисть
+изменила 13 440 px, две страницы, 13 seam samples;
+семь границ точны. Live совпал с cooked loose.
+V7 endpoint B.X +0,125 м через Save/reopen/repack,
+pack и loose подтвердили 22 одинаковых edited PNG,
+прежняя точка приземления отвергнута. Слот закрыт
+16:52:35Z и передан `terrain_overview_runtime` для свежей
+Tracy пары `f39faed`→`19dd1c1`. [Отчёт](PLACEMENT_PROJECTION_EVIDENCE.md)
+
+Tracy exact-19dd1c1-run1 завершил обе камеры и строгий
+join за 3287/3286 принятых движущихся Update. P95/p99
+стриминга 5,114/6,054 → 0,703/0,882 мс, max 10,601
+→ 1,456 мс. На повороте, X1936–1905, p95 9,818 →
+0,961 мс. Из 998 исходных кадров >2 мс все упирались
+в placement demand rebuild. В новом захвате таких
+кадров ноль. p95 demand нового 0,654 мс, остаётся
+крупнейшей стадией. Критерий p95 0,5 мс, фактический
+показ и холодный запуск остаются открытыми. Полные
+точные программы и ссылки в [отчёте](PLACEMENT_PROJECTION_EVIDENCE.md).
