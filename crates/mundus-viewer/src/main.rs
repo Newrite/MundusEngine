@@ -222,6 +222,12 @@ fn parse_args(
             }
             "--terrain-gpu-bytes" => options.overrides.terrain.gpu_bytes = Some(text()?.parse()?),
             "--terrain-read-bytes" => options.overrides.terrain.read_bytes = Some(text()?.parse()?),
+            "--terrain-overview-gpu-bytes" => {
+                options.overrides.terrain_overview.gpu_bytes = Some(text()?.parse()?)
+            }
+            "--terrain-overview-read-bytes" => {
+                options.overrides.terrain_overview.read_bytes = Some(text()?.parse()?)
+            }
             "--mesh-gpu-bytes" => options.overrides.mesh.gpu_bytes = Some(text()?.parse()?),
             "--mesh-read-bytes" => options.overrides.mesh.read_bytes = Some(text()?.parse()?),
             "--texture-gpu-bytes" => options.overrides.texture.gpu_bytes = Some(text()?.parse()?),
@@ -343,6 +349,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     .insert_resource(terrain::TerrainStream::new(
         vfs.clone(),
         settings.terrain,
+        settings.terrain_overview,
         settings.load_delay,
         output,
     )?)

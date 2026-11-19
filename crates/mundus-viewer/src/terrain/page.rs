@@ -75,7 +75,7 @@ impl PageSource {
     }
 
     pub(super) fn local(&self) -> bool {
-        !self.is_editor() && self.layout.page_counts().into_iter().any(|n| n > 5)
+        !self.is_editor() && self.layout.requires_overview()
     }
 
     fn page_width(&self) -> f64 {
@@ -208,28 +208,11 @@ impl PageSource {
         } else {
             GrassCounts::default()
         };
-        let mut positions = Vec::with_capacity(page.vertices.len());
-        let mut normals = Vec::with_capacity(page.vertices.len());
-        let mut colors = Vec::with_capacity(page.vertices.len());
-        for v in page.vertices {
-            positions.push(v.position);
-            normals.push(v.normal);
-            let hue = (f32::from(v.material) * 137.508 + 107.) % 360.;
-            colors.push(Color::hsl(hue, 0.42, 0.43).to_linear().to_f32_array());
-        }
-        let bytes =
-            positions.len() as u64 * 40 + page.indices.len() as u64 * 4 + counts.blades as u64 * 72;
+        let (mesh, surface_bytes) = surface_mesh(page);
+        let bytes = surface_bytes + counts.blades as u64 * 72;
         if bytes > r.cost.gpu {
             return Err("terrain page exceeded its GPU reservation".into());
         }
-        let mesh = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::RENDER_WORLD,
-        )
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-        .with_inserted_indices(Indices::U32(page.indices));
         Ok(Built {
             mesh,
             grass,
@@ -237,6 +220,92 @@ impl PageSource {
             bytes,
         })
     }
+
+    pub(super) fn overview_cost(&self, tile: mundus_world::TerrainTile) -> Option<Cost> {
+        if tile.level == 0 {
+            return Some(self.coarse_cost(tile.coord));
+        }
+        let logical = self.layout.tile_byte_len(tile)?;
+        let read = if matches!(self.data, PageData::Cooked) {
+            Vfs::range_read_bound(0..logical, logical)?
+        } else {
+            0
+        };
+        // A triangulated disk has fewer than two triangles per vertex.
+        let gpu = logical / 18 * (40 + 2 * 12);
+        Some(Cost { logical, read, gpu })
+    }
+
+    pub(super) fn build_overview(
+        &self,
+        vfs: &Vfs,
+        space: &str,
+        key: super::cover::CoverTile,
+        cost: Cost,
+    ) -> (Result<(Mesh, u64), String>, u64) {
+        let tile = key.tile;
+        let mut read_bytes = 0;
+        let result = (|| {
+            let page = match &self.data {
+                PageData::Cooked => {
+                    let path = TerrainLayout::tile_key(space, tile);
+                    let read =
+                        residency::read_range(vfs, &path, 0..cost.logical, cost.logical, cost.read)
+                            .map_err(|e| format!("{path}: {e}"))?;
+                    read_bytes = read.payload_bytes_read;
+                    if tile.level == 0 {
+                        self.layout
+                            .decode_page(tile.coord, TerrainLod::Coarse, &read.bytes)
+                    } else {
+                        self.layout.decode_tile(tile, key.stitch_mask, &read.bytes)
+                    }
+                    .map_err(|e| format!("{path}: {e}"))?
+                }
+                PageData::Authoring(t) => if tile.level == 0 {
+                    self.layout.build_page(t, tile.coord, TerrainLod::Coarse)
+                } else {
+                    self.layout.build_tile(t, tile, key.stitch_mask)
+                }
+                .map_err(|e| e.to_string())?,
+                PageData::Editor => return Err("editor does not request overview products".into()),
+            };
+            if page
+                .vertices
+                .iter()
+                .any(|v| !self.bounds.contains(v.position))
+            {
+                return Err(format!("terrain tile {tile:?} is outside space {space}"));
+            }
+            let (mesh, bytes) = surface_mesh(page);
+            if bytes > cost.gpu {
+                return Err("overview exceeded its GPU reservation".into());
+            }
+            Ok((mesh, bytes))
+        })();
+        (result, read_bytes)
+    }
+}
+
+fn surface_mesh(page: TerrainPage) -> (Mesh, u64) {
+    let mut positions = Vec::with_capacity(page.vertices.len());
+    let mut normals = Vec::with_capacity(page.vertices.len());
+    let mut colors = Vec::with_capacity(page.vertices.len());
+    for v in page.vertices {
+        positions.push(v.position);
+        normals.push(v.normal);
+        let hue = (f32::from(v.material) * 137.508 + 107.) % 360.;
+        colors.push(Color::hsl(hue, 0.42, 0.43).to_linear().to_f32_array());
+    }
+    let bytes = positions.len() as u64 * 40 + page.indices.len() as u64 * 4;
+    let mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+    .with_inserted_indices(Indices::U32(page.indices));
+    (mesh, bytes)
 }
 
 pub(super) struct Built {

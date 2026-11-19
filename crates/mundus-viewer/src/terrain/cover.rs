@@ -1,6 +1,6 @@
 use mundus_world::{TerrainLayout, TerrainTile};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct CoverTile {
     pub tile: TerrainTile,
     pub stitch_mask: u8,

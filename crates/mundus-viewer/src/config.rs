@@ -21,6 +21,8 @@ pub struct Overrides {
     #[serde(deserialize_with = "object")]
     pub terrain: BudgetOverrides,
     #[serde(deserialize_with = "object")]
+    pub terrain_overview: BudgetOverrides,
+    #[serde(deserialize_with = "object")]
     pub window: WindowOverrides,
     #[serde(deserialize_with = "specified")]
     pub load_delay_ms: Option<u64>,
@@ -39,7 +41,10 @@ pub struct BudgetOverrides {
 
 impl BudgetOverrides {
     fn resolve(self, file: Self) -> Budgets {
-        let defaults = Budgets::default();
+        self.with_defaults(file, Budgets::default())
+    }
+
+    fn with_defaults(self, file: Self, defaults: Budgets) -> Budgets {
         Budgets {
             gpu_bytes: self
                 .gpu_bytes
@@ -89,6 +94,7 @@ pub struct Settings {
     pub texture: Budgets,
     pub mesh: Budgets,
     pub terrain: Budgets,
+    pub terrain_overview: Budgets,
     pub resolution: WindowResolution,
     pub present_mode: PresentMode,
     pub load_delay: Duration,
@@ -120,6 +126,13 @@ impl Overrides {
             texture: self.texture.resolve(file.texture),
             mesh: self.mesh.resolve(file.mesh),
             terrain: self.terrain.resolve(file.terrain),
+            terrain_overview: self.terrain_overview.with_defaults(
+                file.terrain_overview,
+                Budgets {
+                    gpu_bytes: 8 << 20,
+                    read_bytes: 1 << 20,
+                },
+            ),
             resolution: self
                 .window
                 .resolution

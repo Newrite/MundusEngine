@@ -22,8 +22,14 @@ impl Fixture {
 
     fn grid(columns: u32, rows: u32, editor: bool) -> Self {
         let vfs = Arc::new(Vfs::new(vec![]));
-        let mut terrain =
-            TerrainStream::new(vfs.clone(), Budgets::default(), Duration::ZERO, None).unwrap();
+        let mut terrain = TerrainStream::new(
+            vfs.clone(),
+            Budgets::default(),
+            Budgets::default(),
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
         terrain.device_limit = 1 << 24;
         let mut world = World::new();
         let root = world.spawn_empty().id();
@@ -50,6 +56,7 @@ impl Fixture {
         terrain.rooms.insert(
             "yard".into(),
             Room {
+                near_changed: true,
                 root,
                 revision: 0,
                 source,

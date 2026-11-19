@@ -11,6 +11,10 @@
     "gpu_bytes": 67108864,
     "read_bytes": 16777216
   },
+  "terrain_overview": {
+    "gpu_bytes": 8388608,
+    "read_bytes": 1048576
+  },
   "window": {
     "resolution": [960, 600],
     "present_mode": "auto_vsync"
