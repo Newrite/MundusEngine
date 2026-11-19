@@ -171,13 +171,16 @@ def readback_hashes(folder):
     return hashes
 
 
-def verify(root):
+def verify(root, height_edit=False):
     blades = {}
     for label in ("packed", "loose", "edited"):
         blades[label] = check_publication(root, label)
         print(f"{label}: blades={blades[label]} {check_frames(root / label)}")
     require(blades["packed"] == blades["loose"], "pack/loose grass counts differ")
-    require(blades["edited"] < blades["packed"], "terrain paint did not reduce masked grass")
+    if height_edit:
+        require(blades["edited"] == blades["packed"], "height-only edit changed the masked grass count")
+    else:
+        require(blades["edited"] < blades["packed"], "terrain paint did not reduce masked grass")
     packed, loose = (readback_hashes(root / label) for label in ("packed", "loose"))
     differing = {name for name in packed.keys() | loose.keys() if packed.get(name) != loose.get(name)}
     require(not differing, f"packed/loose readbacks differ: {sorted(differing)}")
@@ -192,4 +195,6 @@ def verify(root):
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("root", type=Path)
-    verify(args.parse_args().root)
+    args.add_argument("--height-edit", action="store_true", help="expect a height-only editor layer")
+    options = args.parse_args()
+    verify(options.root, options.height_edit)
