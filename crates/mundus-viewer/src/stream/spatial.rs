@@ -160,3 +160,6 @@ impl PlacementIndex {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod replay;
