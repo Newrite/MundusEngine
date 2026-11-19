@@ -15,6 +15,7 @@ INDEX = Path("world/portal-lab/index.json")
 LAYER = Path("world/portal-lab/edits.json")
 PROOF = "authoring-residency-proof.csv"
 LEDGER = "authoring_residency.csv"
+SAVE_LEDGER = "authoring_save.csv"
 SEAM = ((0, 0), (1, 0), (0, 1), (1, 1))
 SAMPLE = (16, 16)
 FINE_VERTEX = struct.Struct("<IfffH")
@@ -93,6 +94,8 @@ def check_ledger(folder, source, scene_paths, admitted, cancel):
             require(event in {"open", "evict"} and number == raw == worker == 0,
                     f"unexpected residency event {event}")
     require(active is None and installed == admitted, "wrong scene admission sequence")
+    require(ledger[-1]["event"] == "install" and ledger[-1]["space"] == admitted[-1],
+            f"{folder.name}: the last installed scene did not remain resident")
     require(discarded == ([annex(0)] if cancel else []), "wrong cancelled admission sequence")
     expected = admitted[:1] + ([annex(0)] if cancel else []) + admitted[1:]
     require(requested == expected, "wrong authoring demand sequence")
@@ -164,6 +167,28 @@ def check_proof(folder, expected, requested, reopened, inherited, inherited_samp
                         f"{space}: not all four GPU-confirmed seam meshes were replaced")
     print(f"{folder.name}: startup ready/readback at {trace[1]['elapsed_ms']}/"
           f"{trace[2]['elapsed_ms']} ms")
+    return trace[-1]
+
+
+def save_events(folder):
+    with (folder / SAVE_LEDGER).open(newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file)
+        require(reader.fieldnames == ["save", "event", "after_request", "key", "raw_bytes"],
+                f"{folder.name}: missing or invalid Save ledger header")
+        return [tuple(row.values()) for row in reader]
+
+
+def check_save_reads(folder, source, inherited_key, after_request):
+    raw = (source / inherited_key).stat().st_size
+    expected = [
+        ("1", "begin", after_request, "", ""),
+        ("1", "read", after_request, inherited_key, str(raw)),
+        ("1", "published", after_request, "", ""),
+    ]
+    require(save_events(folder) == expected,
+            f"{folder.name}: Save must read just {inherited_key} ({raw} bytes) and publish "
+            f"at the final courtyard request {after_request}")
+    print(f"{folder.name}: one inherited Save read of {raw} bytes after request {after_request}")
 
 
 def check_saved(initial, saved, expected, inherited):
@@ -273,7 +298,11 @@ def main():
                 ["courtyard", "courtyard"] + edited + ["courtyard", edited[-1]] * 2 + ["courtyard"]
             )
             requested = check_ledger(folder, args.source, scene_paths, admitted, cancel=not reopened)
-            check_proof(folder, expected, requested, reopened, inherited, inherited_sample)
+            terminal = check_proof(folder, expected, requested, reopened, inherited, inherited_sample)
+            if reopened:
+                require(save_events(folder) == [], "reopen issued an unexpected Save")
+            else:
+                check_save_reads(folder, args.source, scene_paths[inherited], terminal["requests"])
         check_readbacks(args.live, args.reopen)
     except (OSError, ValueError, KeyError, StopIteration, TypeError, csv.Error, struct.error) as error:
         parser.exit(1, f"authoring residency proof failed: {error}\n")
