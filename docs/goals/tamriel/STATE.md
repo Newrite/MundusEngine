@@ -53,12 +53,12 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | VISUAL | OPEN | V6 заменил границу ближнего окна полным дальним покрытием на исходной сетке. Во всех шести midpoint readbacks 0 фоновых пикселей внутри проекции. Portal Lab повторно подтвердил воду, траву, PBR и тени. Полный exterior открыт. |
 | STREAM | OPEN | `59ec9fa` подтвердил 176 атомарных публикаций и 606 повторных появлений дальних вариантов после GPU release. Пик overview 1 781 952 B при лимите 2 097 152 B. При лимите 12 000 B старый полноценный корень выдержал 115 удержанных замен. Точный целевой спрос остаётся открытым. |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
-| PORTAL | OPEN | `d822ebd` подтвердил packed baseline, две стороны и 22 исходных кадра. Слой V7 с B.x +0,125 м прошёл Save/reopen/cook/repack и оба перехода. Все 22 edited PNG совпали в pack и loose. Прежняя парная оценка дала GPU Busy +0,15–0,16 мс и +166 324 B логического резерва. Точная дельта физической памяти и отдельной работы камер открыта. [Срез](BEVY_STATIONARY_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | `d822ebd` на оригинальном 200k pack при 3440×1440 с видом в горизонт дал 102,33 FPS и p95 / p99 показа 16,68 / 25,01 мс. Пик разворота 237,47 мс. Неподвижный placement demand p95 1,644 мс → 0,59 мкс, пересчётов 0/959. Основа `f76a462` имела p95 всего moving streaming 2,867 мс. Пороги 120 FPS и 0,5 мс moving streaming остаются открытыми. [Новые проверки](BEVY_STATIONARY_EVIDENCE.md) |
-| START | BLOCKED | `d822ebd` на 200k pack при горизонтальном 3440×1440 дал main GPU-ready за 3,006 с от запуска, включая layout. Первый readback за 3,178 с от часов маршрута. Покоящийся viewer дал 3,651 с. Предыдущая именованная проба DiskIO/FileIO WPR вернула `0x80070005`. Cold I/O, shader miss и целевой корпус остаются открытыми. [Измерения](BEVY_STATIONARY_EVIDENCE.md) |
-| EDITOR | OPEN | `d822ebd` подтвердил widget edit сторон, V7 и обычный runtime после repack, отдельную кисть, Undo/Redo и cook на двух terrain pages и 13 точках шва. `6c7b917` подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](BEVY_STATIONARY_EVIDENCE.md) |
+| PORTAL | OPEN | `5c00ea4` подтвердил 13 одинаковых кадров и реальные группы в обоих пространствах, рендер через проёмы, cast shadows, unload/reload. V7 endpoint B.x +0,125 м повторно прошёл обе стороны после editor/cook/repack, 22 edited PNG совпали в pack и loose. Изолированная стоимость новых групп пиково 704 B native buffers. Канонический `66853e4` подтвердил обе стороны при 0/64 MiB, 22 точных кадра и стабильные authored members при unload/reload. Физическая дельта памяти и отдельная работа portal cameras остаются открытыми. [Новый срез](STATIC_MESH_BATCHES_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
+| PERF | BLOCKED | `5c00ea4`, оригинальный 200k pack, горизонтальный 3440×1440, один обычный A/B 0 → 64 MiB. 100,19 → 111,10 FPS, p95 / p99 показа 16,68 / 25,00 → 16,66 / 16,67 мс. Пик разворота 240,09 → 21,21 мс. Peak working set 1441 → 724 MiB. Tracy moving streaming p95/p99 5,208/6,418 мс, placement demand доминирует. Шесть кругов и 328,690 с движения подтвердили стабильный logical резерв и WDDM. RAM росла на 8,94 MiB по медианам полного круга. Открыты 120 FPS, CPU p95 8,33 мс, streaming p95 0,5 мс и окончательное плато RAM. [Замеры](STATIC_MESH_BATCHES_EVIDENCE.md) |
+| START | BLOCKED | `5c00ea4` на 200k pack, горизонтальный 3440×1440, 0 → 64 MiB. От создания процесса до main GPU-ready 3,189 → 1,350 с, первый readback по часам маршрута 3,375 → 1,378 с. Предыдущая именованная проба DiskIO/FileIO WPR вернула `0x80070005`. Cold I/O, shader miss и целевой корпус остаются открытыми. [Измерения](STATIC_MESH_BATCHES_EVIDENCE.md) |
+| EDITOR | OPEN | `5c00ea4` подтвердил кисть, Undo/Redo, save/cook с точным live-to-cooked PNG, две terrain pages, 13 seam samples и семь границ. Виджет V7 изменил endpoint B, запись пережила reopen/cook/repack, 22 кадра совпали в pack и loose. `6c7b917` подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](STATIC_MESH_BATCHES_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
-| QUALITY | OPEN | `d822ebd` прошёл 168 workspace тестов, пять focused authoring проверок, fmt, строгий Clippy с обычными и Tracy features, оба locked release и весь интеграционный GPU/editor срез. `715cb95` ранее прошёл GPU трассу с наблюдением Render. Полный целевой набор открыт. [Интеграция](BEVY_STATIONARY_EVIDENCE.md) |
+| QUALITY | OPEN | `5c00ea4` прошёл 169 workspace тестов, focused partition и пять authoring проверок, четыре теста форка, fmt, строгий ordinary/Tracy Clippy и оба locked release. Тем же кодом выполнены реальные A/B, PBR portal, editor и cook. Полный целевой набор открыт. [Интеграция](STATIC_MESH_BATCHES_EVIDENCE.md) |
 
 ## Работа и исполнители
 
@@ -738,3 +738,235 @@ Packed Portal Lab, обычная кисть и точный V7 endpoint edit
 пространственные партии с текущими Mesh3d при той же геометрии,
 тенях, видимости и authoring IDs. Полная приёмка Tamriel остаётся
 открытой.
+
+## Нативные статические mesh batches
+
+Предыдущий turn — progress. Чистая цель `eb9f3f4`, точный release
+`d822ebd`. Западный пик 237,470 мс после общего lookup. Остаток
+обрабатывает множество per-entity draw/transform/cull записей.
+Переиспользовать PBR native direct draw, один физический entity
+на группу и один storage buffer штатных `MeshUniform`. Обычные
+PBR и shadow prepass уже используют общие SetMeshBindGroup и
+DrawMesh. Привязать group buffer к тому же `model_only` layout
+с текущим mesh metadata slab. Draw range 0..count, прежние
+vertex/index slabs и материал. Shader и визуальный preset
+остаются штатными. Главный вид и RTT уже direct, этот режим
+передаётся теневым видам. Нет световых карт, skin/morph и
+прозрачных материалов в первой группе. Поддержку storage и
+лимиты binding/bytes проверить до группировки.
+
+Ключ runtime группы — space, mesh slot, точный material key
+и трёхмерная ячейка 128 м от origin bounds. Разбить заполнение на
+группы до 256 экземпляров, singleton остаётся обычным mesh.
+Ячейка и sub-batch ограничивают cull/upload, а логические IDs
+сохраняются. Точный origin bounds [0,−96,0] даёт 5682 mesh draws
+включая 382 singleton и 5300 групп для 199522 членов. Сами 200k placement
+records и PlacementIndex сохраняют дельты и собственную логику
+спроса. Mesh lod и mip публикуются существующими потоками. Draw
+назначается нескольким логическим ordinals с точным material
+slot и консервативным union bounds; `NoAutoAabb` сохраняет их при
+LOD swap. Оригинальные cooked V6 records и V7 user layer неизменны.
+Первый A/B включает группы явно в JSON и использует cooked opaque
+mesh placements. Авторский runtime использует индивидуальные draws,
+сохраняет edit/undo/cook; cooked переоткрытие допускает группу.
+Runtime budget измеряет фактические bytes штатной раскладки. При
+недоступном storage или исчерпанном отдельном лимите должна
+сохраниться геометрия через штатный индивидуальный path.
+
+Отдельные исполнители владеют vendor renderer и Mundus stream.
+API re-export `bevy::pbr::StaticMeshInstances` из `Arc<[Affine3A]>`,
+`StaticMeshInstanceBuffers` с проверкой `MainEntity` и точного
+готового mesh id. Связь group source → uploaded buffer → draw
+не допускает одиночный представитель при upload. Подготовленный
+буфер кэшируется по poses, bindings, LOD/slab и владельцу, снимается
+после удаления. Перебиндинг Mesh3d работает по физическим draws,
+trace attachments сообщает логические placement ID и число членов.
+
+Проверка. Независимый полный partition scan проверяет отсутствие
+дубликатов/пропусков, объём и union каждой группы. Снять real GPU
+A/B одного файла по JSON на 200k, 960×600 для первой проверки,
+разворот, p95/p99, startup, peak WS, WDDM, тени и снимки маршрута.
+Сравнить фиксированный PBR/shadow/RTT readback на малой авторской
+сцене с настоящей группой. Отдельно проверить отсутствие draw до
+buffer-ready, смену LOD и активного material binding, unload и
+возврат. Сохранить наклон и настройки качества. Обычный Portal Lab
+и authoring→edit→cook roundtrip остаются отдельным контролем.
+Прототип измеряемой ветки принимается по фактическому rendering,
+production включение по умолчанию требует подтверждения parity.
+
+Прочитаны Ghost с. 69, 73, 74, 94, Sunset с. 56, 61, 74, 127 и
+GPU-driven instancing, строки 127–181. Независимые авторские
+идентификаторы и flat GPU model records применимы. Другой API,
+GPU-driven compaction, гранулярность shadow и лимиты платформы
+не заимствуются. Локальный пример Bevy 0.20.1
+`examples/shader_advanced/custom_shader_instancing.rs` рисует
+Transparent3d своими шейдерами. Native mesh bind оставляет
+реальные PBR и shadow модули. Самопроверка. Модель сохраняет
+каждый transform, readiness и логику residency. Ключ меша и
+state материала остаются оригинальными. Пользовательский
+переключатель изолирует эксперимент до A/B на том же preset.
+
+Native bridge у `terrain_overview_runtime` · Astra / high в
+`.worktrees/terrain-overview-runtime` с первым Cargo слотом.
+Runtime группы у `terrain_tiles` · Astra / high в
+`.worktrees/texture-runtime`. `release_flight` · Sol / high готовит
+новый A/B. `authoring_residency_proof` · Sol / high копирует
+малый двухсторонний fixture с положительной группой в обеих
+комнатах, используя существующий generic `--route`.
+Разделение per-view видимости и теней сверено с GDC Engel
+с. 36, 46, 49. Геометрия и дальность освещения остаются штатными.
+
+Candidate bridge `4c742857523826a6dee98d39765bce795a8a6144` прошёл
+четыре vendor-теста и строгий Tracy viewer Clippy. Контракт
+`NoAutoAabb` сохраняет union bounds при LOD swap. Driver-native
+model-only layout и direct shadow slices проверены по исходнику.
+App `030402dfbc7c4ab5c4ee9624df1798c13775e563` кодирует отдельный
+бюджет, exact ordinal→draw, материал и физическую готовность.
+Объединение `5c00ea4b66b3c0d77b896825969aedee06e20217` в
+`.worktrees/terrain-overview-runtime`. `terrain_tiles` собирает
+точный рабочий source. `release_flight` подготовил сравнение 960
+и независимый full pack count. `authoring_residency_proof` проверил
+копию Portal Lab, добавлен второй sculpture в observatory. Эталон
+для группы — 13 настоящих generic readbacks, положение обеих камер,
+два RTT объекта и shadow crop. Проверка отказа для одной фигуры уже
+сработала на старом изображении. Код пока в изолированной ветке.
+
+Точный кандидат `5c00ea4` прошёл 169 workspace тестов, fmt,
+строгий ordinary/Tracy Clippy и обе locked offline сборки.
+Положительная копия Portal Lab дала обе стороны, все 13
+побайтово совпавших кадров, пять authored IDs, две формы через
+forward RTT и cast shadows. Вид подтверждён точными native
+буферами 352 B × 2 в двух комнатах с unload/reload. Полный
+обычный 960 A/B на одном frozen файле запущен последовательно
+у `release_flight`, сеанс 90862.
+
+Обычный 960 A/B на `5c00ea4` прошёл все guards. При бюджете
+64 MiB самый длинный кадр возле разворота 226,794 → 20,321 мс,
+пик рабочего набора 1350,523 → 611,699 MiB, GPU-ready
+2,993 → 1,321 с, 102,78 → 116,98 FPS. Все три PNG совпали
+побайтно. Занято 35 115 872 B для 199 522 grouped members.
+Канонический editor с параметром по умолчанию подтвердил
+кисть, Undo/Redo, save/cook, две страницы, 13 seam samples и
+семь общих границ. V7 widget B.x +0,125 м прошёл обе стороны
+и 22 точных edited PNG в pack/loose. Физический слот освобождён.
+На 3440 тот же A/B начат последовательным shell 99726 после
+того, как editor закрылся. [Доказательства](STATIC_MESH_BATCHES_EVIDENCE.md)
+
+Тот же обычный 3440 A/B закончил обе стороны. При 64 MiB
+темп 111,10 FPS, кадр разворота 21,209 мс, GPU-ready 1,350 с,
+peak working set 724,168 MiB. Начальный и западный PNG
+совпали побайтно. На восточном отличается один RGB пиксель.
+Все matched camera/terrain/mip/LOD guards прошли. Физические
+процессы закрылись 15:49:16 UTC. Slot у Tracy, shell 75132.
+`authoring_residency_world` независимо читает candidate diff.
+
+Независимое review нашло несовместимость диагностического
+`--route` канонического Portal Lab при ненулевом бюджете.
+Проверка ожидает два ECS entity и автоинстансный bin, тогда
+как west и east попадают в один native draw. `terrain_tiles`
+получил узкое продолжение в отдельном worktree. Оракул должен
+проверить экземпляры и готовность реального буфера, сохранив
+строгую исходную проверку. Tracy процессы закрылись успешно,
+остался CPU reducer. Зафиксирован exact diff кандидата.
+
+Tracy той же группировки прошёл обе ноги. Привязка каждого
+из 5994 row к пяти неперекрывающимся Update spans проверена.
+5947 accepted moving Updates дают p95 / p99 5,208 / 6,418 мс.
+Placement demand доминирует в 1684 кадрах >2 мс, 1641 на
+западном ходе. X240–600 в обе стороны дают около 1,5 мс p95.
+Надо сначала локализовать посещённые BVH nodes и точные
+проекции на отрезке X1936–1905 относительно того же маршрута.
+Пересмотрены Horizon p.36–42, Ghost p.69/73/74/94 и
+Sunset p.128–129. Применимо отделение policy и runtime work,
+работа с компактными массивами и измерение на полном потоке.
+Новая форма размещения памяти обсуждается после измерения
+структуры запросов. `authoring_residency_world` анализирует
+контракт exact pixel oracle без изменений. Слот сборки у
+`terrain_tiles`. `authoring_residency_proof` готовит
+положительный канонический A/B для route patch.
+## Следующая гипотеза по CPU demand
+
+Нагрузка demand измерялась отдельно от FPS. Tracy показывает
+дорогой exact максимум per texture/mesh pair. На первом
+западном кадре камера X1935,37 смотрит на плотную полосу
+с краем X1908,74. Сравним направления на тех же позициях
+и сохраним текущую дискретизацию mip/LOD.
+
+Минимальный эксперимент в существующем worktree воспроизводит
+actual poses и размер окна из зафиксированного 3440 Tracy на
+точном V6 room. Сначала по кадрам считаем посещения bounds и
+листьев, near-plane escape, точные вызовы оракула и ответы по
+asset pair. Сравниваем X1936–1905, X240–600 в обе стороны,
+точки X1024 и несколько плотных полос. Отдельный прогон
+замеряет время без счётчиков, полный скан подтверждает
+выбранные предельные poses. Один предыдущий ordinal можно
+использовать как стартовую гипотезу при пересчёте его
+пикселей на текущей камере. Старый размер не переиспользуется.
+Смена index generation сбрасывает ordinal. Если он даёт
+лучший видимый размер, exact ответ публикуется даже после
+отсечения всех веток. До изменения production проверяем
+полные exact per-slot результаты и снижение времени.
+Состояния main/portal, pose/quality и бюджеты одинаковые.
+
+`release_flight` готовит отдельный 6-lap GPU soak на frozen
+`5c00ea4`, 3440×1440 и 64 MiB, ≥300 с движения после старта.
+Сравниваются память и logical residency в одинаковых окнах
+X240–600 первой и последних ходок, а также загрузка/выгрузка.
+Запуск только после текущей сборки и канонического GPU оракула.
+
+
+Узкое исправление диагностического оракула `66853e4` готово.
+Для групп проверяются native count, точный authored member,
+его аффинное преобразование и наличие draw в кадре. Осталась
+независимая проверка и пара обычных канонических запусков.
+Рантайм admission, подготовка групп, рендер и бюджеты
+измеренной сборки не меняются в этом follow-up.
+
+Канонический `66853e4` принят независимым ревью и живой
+парой. В обоих режимах прошли два настоящих перехода,
+все 22 кадра совпали с архивом. Группа courtyard из двух
+сохранённых authored members подтвердила GPU count,
+main-view visibility и cull, освободилась и вернулась
+с новым draw ID. Пик 352 B. Тени прошли в обе стороны,
+портальный вид подтверждён actual GPU readbacks. Два
+зеркальных отрицательных вызова verifier прошли.
+91 viewer тест, fmt и строгий Clippy. Слот освобождён
+16:05:23 UTC и передан `release_flight` на шесть кругов.
+`authoring_residency_world` готовит отдельный офлайн
+replay в `.worktrees/geometry-runtime` без Cargo до слота.
+
+`goal/engine-foundation` fast-forward до review и GPU
+проверенного `66853e4`. Шесть кругов той же measured
+сборки `5c00ea4` прошли за 328,690 с чистого движения.
+58 columns на каждом из 12 отрезков, 13 GPU frames,
+310 near reloads, 606 far re-shows и неизменные logical
+peaks. WDDM dedicated/shared 592,816/235,082 → 591,688/235,082
+MiB по медианам кругов 1→6. WS 695,855 → 704,795 и private
+1215,000 → 1224,805 MiB. Peak WS 738,145 MiB по счётчику ОС.
+Небольшой рост RAM сохраняется. Collector пропустил первую
+восточную aperture X240–600. Это отмечено как непокрытое
+окно и сохранён исходный failure log. Восток 2→6 и запад
+1→6 имеют исходный уровень coverage, все шесть полных
+кругов сравнимы по медианам.
+
+Тест replay `82be3ba` готов в `work/placement-demand-replay`.
+216 поз, 36 независимых полных сканов, пары направлений
+при тех же XYZ, отдельная проверка всех subtree bounds.
+Эта работа живёт в тестовом worktree. Слот без GPU передан
+`authoring_residency_world` для locked release replay.
+
+CPU replay `82be3ba` на реальном pack прошёл все 216
+эквивалентностей, 36 independent flat scans и upper
+bounds. Первое дорогое западное положение повторено
+в обе стороны на одних XYZ. 72 583 точных проекции
+на запад, из них 71 220 целиком перед near, против
+2892 на восток. Обе ориентации дали одинаковые 903
+near-window bounds. Тот же набор ordinals потребовал
+4,347 мс только на проекцию на запад и 0,139 мс
+на восток. Повторная оценка прошлого победителя
+дала −0,10% вызовов и отношение времени 0,999. Этот
+вариант отклонён. Следующий замер — точная быстрая
+проекция целиком перед near или более строгая
+консервативная граница. Профиль не измерял объём
+аллокаций в этой системе. Протокол и файлы сохранены
+в [отчёте](STATIC_MESH_BATCHES_EVIDENCE.md).

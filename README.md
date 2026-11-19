@@ -27,6 +27,13 @@ streaming. [Пример JSON](config/viewer.json) содержит бюджет
 ```powershell
 cargo run --locked -p mundus-viewer -- --config config/viewer.json --pack local-data/portal-lab
 ```
+Для объединения повторяемых непрозрачных mesh placements в cooked мире
+задайте верхнеуровневый ключ `static_mesh_batch_gpu_bytes` в JSON.
+Бюджет отдельный от `mesh.gpu_bytes` и измеряется в байтах.
+Значение по умолчанию 0. На маршруте с 200 тысячами размещений измерен
+пресет 67108864. Одиночные размещения, группы за пределами бюджета и
+authoring используют обычные draws. Если GPU не поддерживает требуемые
+storage buffers, применяется тот же маршрут.
 
 ## Профилирование
 
