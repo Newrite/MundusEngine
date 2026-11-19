@@ -231,7 +231,9 @@ def changed_pixels(left, right):
     delta = ImageChops.difference(left.crop(crop), right.crop(crop))
     red, green, blue = delta.split()
     strongest = ImageChops.lighter(ImageChops.lighter(red, green), blue)
-    return sum(strongest.histogram()[9:])
+    # These annexes have no authored sun. A real seam change can move an
+    # 8-bit channel by just one code value, so require exact revisit parity.
+    return sum(strongest.histogram()[1:])
 
 
 def check_readbacks(live, reopened):
@@ -245,7 +247,7 @@ def check_readbacks(live, reopened):
     reopen = image(reopened / "reopened-edit.png")
     changed = changed_pixels(baseline, edited)
     drift = (changed_pixels(baseline, undo), changed_pixels(edited, redo), changed_pixels(edited, reopen))
-    require(changed >= 40 and max(drift) <= max(8, changed // 10),
+    require(changed >= 40 and drift == (0, 0, 0),
             f"seam crop edit changed {changed} pixels, but undo/redo/reopen drift was {drift}")
     print(f"seam readback changed {changed} pixels, undo/redo/reopen drift {drift}")
 
