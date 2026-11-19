@@ -216,6 +216,7 @@ impl TerrainLayout {
         })
     }
 
+    // Check the layout envelope here. Interior coordinates are checked when addressing a page.
     pub(crate) fn validate(&self) -> Result<(), WorldError> {
         if self.dimensions.into_iter().any(|count| count < 2)
             || !(self.spacing.is_finite() && self.spacing > 0.0)
@@ -331,6 +332,7 @@ impl TerrainLayout {
 }
 
 impl TerrainPage {
+    /// Encode heights, normals and materials in topology order. XZ and indices are implicit.
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.vertices.len() * VERTEX_BYTES);
         for vertex in &self.vertices {
