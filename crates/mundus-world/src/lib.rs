@@ -30,7 +30,7 @@ pub use texture::{MipTail, TextureAsset, TextureLayout};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
 pub const USER_LAYER_KEY: &str = "world/portal-lab/edits.json";
-pub const WORLD_FORMAT_VERSION: u32 = 5;
+pub const WORLD_FORMAT_VERSION: u32 = 6;
 
 #[derive(Debug, Error)]
 pub enum WorldError {

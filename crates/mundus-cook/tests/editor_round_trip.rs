@@ -4,8 +4,10 @@ use std::process::{Command, Output};
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    PlacementMarker, SpaceScene, TerrainBrush, TerrainEdit, TerrainLayout, TerrainLod, TerrainPage,
-    TerrainVertex, TextureLayout, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
+    Bounds, PlacementMarker, Pose, Space, SpaceScene, SpawnPoint, Terrain, TerrainBrush,
+    TerrainEdit, TerrainLayout, TerrainLod, TerrainPage, TerrainSample, TerrainTile, TerrainVertex,
+    TextureLayout, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
+    WorldRepresentation,
 };
 
 #[test]
@@ -55,6 +57,190 @@ fn cook_loose(source: &Path, destination: &Path, layers: Option<&Path>) -> Outpu
         command.arg(layers);
     }
     command.output().unwrap()
+}
+
+#[test]
+fn overview_tiles_match_in_packed_and_loose_snapshots_and_rebuild_by_sample_dependency() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    let pack = scratch.path().join("pack");
+    let loose = scratch.path().join("loose");
+    let layer = scratch.path().join("layer");
+    let (layout, terrain) = write_overview_source(&source);
+
+    let tile = |level, x, z| TerrainTile {
+        level,
+        coord: [x, z],
+    };
+    let tiles = [
+        tile(1, 0, 0),
+        tile(1, 1, 0),
+        tile(1, 2, 0),
+        tile(1, 0, 1),
+        tile(1, 1, 1),
+        tile(1, 2, 1),
+        tile(2, 0, 0),
+        tile(2, 1, 0),
+        tile(3, 0, 0),
+    ];
+    let first = successful_stdout(cook(&source, &pack, None));
+    let packed = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let mut expected_keys = tiles.map(|tile| TerrainLayout::tile_key("overview", tile));
+    expected_keys.sort();
+    let actual_keys: Vec<_> = packed
+        .keys()
+        .unwrap()
+        .into_iter()
+        .filter(|key| key.starts_with("terrain/overview/overview/"))
+        .collect();
+    assert_eq!(actual_keys, expected_keys);
+    assert!(
+        first.contains("Terrain tile products built=9 reused=0."),
+        "{first}"
+    );
+    successful_stdout(cook_loose(&source, &loose, None));
+    let cooked_loose = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
+    assert_snapshot_eq(&packed, &cooked_loose);
+    for tile in tiles {
+        let key = TerrainLayout::tile_key("overview", tile);
+        let payload = packed.read(&key).unwrap();
+        assert_eq!(payload.len() as u64, layout.tile_byte_len(tile).unwrap());
+        assert_eq!(
+            layout.decode_tile(tile, 0, &payload).unwrap(),
+            layout.build_tile(&terrain, tile, 0).unwrap()
+        );
+    }
+
+    let warm = successful_stdout(cook(&source, &pack, None));
+    assert!(
+        warm.contains("Terrain tile products built=0 reused=9."),
+        "{warm}"
+    );
+    assert!(warm.contains("written_entries: 0"), "{warm}");
+
+    // At the clipped corner, material is retained at every level. The height
+    // change is outside the first level-1 tile but changes its edge normal.
+    let mut edited = terrain.clone();
+    let clipped_corner = [82, 34];
+    let halo = [33, 0];
+    edited.samples[(clipped_corner[1] * 83 + clipped_corner[0]) as usize].material = 7;
+    edited.samples[(halo[1] * 83 + halo[0]) as usize].height += 1.5;
+    let changes = [clipped_corner, halo].map(|coordinate| {
+        serde_json::json!({
+            "space": "overview",
+            "coordinate": coordinate,
+            "sample": edited.sample(coordinate).unwrap(),
+        })
+    });
+    write_json(
+        &layer,
+        USER_LAYER_KEY,
+        &serde_json::json!({
+            "version": WORLD_FORMAT_VERSION,
+            "world": "overview",
+            "portals": [],
+            "placements": [],
+            "terrain_samples": changes,
+        }),
+    );
+    let incremental = successful_stdout(cook(&source, &pack, Some(&layer)));
+    assert!(
+        incremental.contains("Terrain tile products built=6 reused=3."),
+        "{incremental}"
+    );
+    let revised = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    for tile_address in tiles {
+        let key = TerrainLayout::tile_key("overview", tile_address);
+        let before = packed.read(&key).unwrap();
+        let after = revised.read(&key).unwrap();
+        let changed = [
+            tile(1, 0, 0),
+            tile(1, 1, 0),
+            tile(1, 2, 1),
+            tile(2, 0, 0),
+            tile(2, 1, 0),
+            tile(3, 0, 0),
+        ]
+        .contains(&tile_address);
+        assert_eq!(before != after, changed, "{key}");
+        assert_eq!(
+            after,
+            layout
+                .build_tile(&edited, tile_address, 0)
+                .unwrap()
+                .encode(),
+            "{key}"
+        );
+    }
+    let edited_loose = scratch.path().join("edited-loose");
+    successful_stdout(cook_loose(&source, &edited_loose, Some(&layer)));
+    let edited_loose = Vfs::new(vec![Mount::loose(&edited_loose).unwrap()]);
+    assert_snapshot_eq(&revised, &edited_loose);
+}
+
+fn write_overview_source(source: &Path) -> (TerrainLayout, Terrain) {
+    let [width, depth] = [83, 35];
+    let terrain = Terrain {
+        origin: [0.0; 2],
+        spacing: 1.0,
+        dimensions: [width, depth],
+        samples: (0..depth)
+            .flat_map(|z| {
+                (0..width).map(move |x| TerrainSample {
+                    height: (x % 5) as f32 / 4.0 + (z % 7) as f32 / 8.0,
+                    material: ((x + z) % 3) as u16,
+                })
+            })
+            .collect(),
+    };
+    let layout = TerrainLayout::from(&terrain);
+    let scene_key = "world/portal-lab/overview.json";
+    write_json(
+        source,
+        WORLD_INDEX_KEY,
+        &WorldIndex {
+            version: WORLD_FORMAT_VERSION,
+            representation: WorldRepresentation::Authoring,
+            id: "overview".into(),
+            spawn: SpawnPoint {
+                space: "overview".into(),
+                pose: Pose::IDENTITY,
+            },
+            spaces: vec![Space {
+                id: "overview".into(),
+                scene: scene_key.into(),
+                bounds: Bounds {
+                    min: [0.0, -4.0, 0.0],
+                    max: [(width - 1) as f32, 4.0, (depth - 1) as f32],
+                },
+            }],
+            portals: Vec::new(),
+            textures: Vec::new(),
+            base_objects: Vec::new(),
+            meshes: Vec::new(),
+        },
+    );
+    write_json(
+        source,
+        scene_key,
+        &SpaceScene {
+            version: WORLD_FORMAT_VERSION,
+            space: "overview".into(),
+            placements: Vec::new(),
+            terrain: Some(terrain.clone()),
+            terrain_pages: None,
+            sun: None,
+            water_surfaces: Vec::new(),
+            grass_patches: Vec::new(),
+        },
+    );
+    (layout, terrain)
+}
+
+fn write_json(root: &Path, key: &str, record: &impl serde::Serialize) {
+    let path = root.join(key);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    serde_json::to_writer(fs::File::create(path).unwrap(), record).unwrap();
 }
 
 #[test]
