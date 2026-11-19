@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::terrain::SampleChange;
 use crate::{
@@ -15,18 +15,35 @@ use crate::{
 /// Stage writes and publish them after this function returns success. Source read
 /// errors are fatal except for an absent optional user layer.
 pub fn cook_to(
+    read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+    write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+) -> Result<(), WorldError> {
+    cook_with_scene_compiler(read, write, compile_scene)
+}
+
+/// Cook with caller-managed reuse of previously validated scene products.
+///
+/// Return the verified product for a content key or invoke its compilation
+/// callback on a miss. Continue to stage writes as in [`cook_to`].
+pub fn cook_cached_to(
+    read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+    write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+    mut cache: impl FnMut(
+        [u8; 32],
+        &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
+    ) -> Result<Vec<u8>, WorldError>,
+) -> Result<(), WorldError> {
+    cook_with_scene_compiler(read, write, |space, source, edits| {
+        let key = scene_product_key(space, source, edits)?;
+        cache(key, &mut || compile_scene(space, source, edits))
+    })
+}
+
+fn cook_with_scene_compiler(
     mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     mut write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+    mut compile: impl FnMut(&Space, &[u8], &SceneEdits) -> Result<Vec<u8>, WorldError>,
 ) -> Result<(), WorldError> {
-    fn emit(
-        key: &str,
-        record: &impl Record,
-        write: &mut impl FnMut(&str, &[u8]) -> io::Result<()>,
-    ) -> Result<(), WorldError> {
-        let bytes = encode(record).map_err(|error| resource_validation(key, error))?;
-        write(key, &bytes).map_err(|error| resource_io(key, error))
-    }
-
     let (mut index, mut edits) = read_header(&mut read)?;
     let portal_changes = edits
         .take_portals(&index)
@@ -35,11 +52,41 @@ pub fn cook_to(
         index.portals[change.index].half_size = change.after;
     }
     for space in &index.spaces {
+        let key = &space.scene;
+        let source = read(key).map_err(|error| resource_io(key, error))?;
         let scene_edits = edits.take_scene(&space.id);
-        let (scene, _) = read_scene(&mut read, space, scene_edits)?;
-        emit(&space.scene, &scene, &mut write)?;
+        let product = compile(space, &source, &scene_edits)?;
+        drop(source);
+        write(key, &product).map_err(|error| resource_io(key, error))?;
     }
-    emit(WORLD_INDEX_KEY, &index, &mut write)
+    let key = WORLD_INDEX_KEY;
+    let bytes = encode(&index).map_err(|error| resource_validation(key, error))?;
+    write(key, &bytes).map_err(|error| resource_io(key, error))
+}
+
+fn compile_scene(space: &Space, bytes: &[u8], edits: &SceneEdits) -> Result<Vec<u8>, WorldError> {
+    let (scene, _) = decode_scene(bytes, space, edits)?;
+    encode(&scene).map_err(|error| resource_validation(&space.scene, error))
+}
+
+fn scene_product_key(
+    space: &Space,
+    source: &[u8],
+    edits: &SceneEdits,
+) -> Result<[u8; 32], WorldError> {
+    // Increment when scene validation or conversion changes independently of the record version.
+    const SCENE_PRODUCT_REVISION: u32 = 1;
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"mundus-world:scene-product\0");
+    hash.update(&SCENE_PRODUCT_REVISION.to_le_bytes());
+    hash.update(&WORLD_FORMAT_VERSION.to_le_bytes());
+    hash.update(&(source.len() as u64).to_le_bytes());
+    hash.update(source);
+    serde_json::to_writer(&mut hash, &(space, edits)).map_err(|source| WorldError::Json {
+        record: "scene product inputs",
+        source,
+    })?;
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// Editable world records with sparse overrides and in-session undo and redo.
@@ -70,8 +117,9 @@ impl WorldEditor {
             editor.remember_and_apply(&Edit::Portal(change));
         }
         for space in &editor.index.spaces {
+            let source = read(&space.scene).map_err(|error| resource_io(&space.scene, error))?;
             let scene_edits = edits.take_scene(&space.id);
-            let (scene, changes) = read_scene(&mut read, space, scene_edits)?;
+            let (scene, changes) = decode_scene(&source, space, &scene_edits)?;
             if !changes.is_empty() {
                 editor
                     .scene_originals
@@ -463,22 +511,26 @@ impl LayerEdits {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 struct SceneEdits {
     placements: BTreeMap<String, Pose>,
+    #[serde(serialize_with = "serialize_sample_edits")]
     samples: BTreeMap<[u32; 2], TerrainSample>,
 }
 
+fn serialize_sample_edits<S: Serializer>(
+    samples: &BTreeMap<[u32; 2], TerrainSample>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(samples)
+}
+
 impl SceneEdits {
-    fn into_changes(
-        mut self,
-        scene: &SpaceScene,
-        space: &Space,
-    ) -> Result<SceneChanges, WorldError> {
+    fn changes(&self, scene: &SpaceScene, space: &Space) -> Result<SceneChanges, WorldError> {
         let mut changes = SceneChanges::default();
         if !self.placements.is_empty() {
             for (index, placement) in scene.placements.iter().enumerate() {
-                if let Some(after) = self.placements.remove(&placement.id) {
+                if let Some(&after) = self.placements.get(&placement.id) {
                     placement.check_pose(after, space)?;
                     changes.placements.push(ValueChange {
                         index,
@@ -488,13 +540,23 @@ impl SceneEdits {
                 }
             }
         }
-        if let Some(id) = self.placements.keys().next() {
+        if changes.placements.len() != self.placements.len() {
+            let known: BTreeSet<_> = scene
+                .placements
+                .iter()
+                .map(|placement| placement.id.as_str())
+                .collect();
+            let id = self
+                .placements
+                .keys()
+                .find(|id| !known.contains(id.as_str()))
+                .expect("scene placement IDs are unique");
             return Err(invalid(format!(
                 "override for unknown placement {}/{id}",
                 space.id
             )));
         }
-        for (coordinate, after) in self.samples {
+        for (&coordinate, &after) in &self.samples {
             let terrain = scene
                 .terrain
                 .as_ref()
@@ -534,21 +596,19 @@ fn read_header(
     Ok((index, edits))
 }
 
-fn read_scene(
-    read: &mut impl FnMut(&str) -> io::Result<Vec<u8>>,
+fn decode_scene(
+    bytes: &[u8],
     space: &Space,
-    edits: SceneEdits,
+    edits: &SceneEdits,
 ) -> Result<(SpaceScene, SceneChanges), WorldError> {
     let key = &space.scene;
-    let bytes = read(key).map_err(|error| resource_io(key, error))?;
     let mut scene =
-        SpaceScene::from_bytes(&bytes).map_err(|error| resource_validation(key, error))?;
-    drop(bytes);
+        SpaceScene::from_bytes(bytes).map_err(|error| resource_validation(key, error))?;
     scene
         .check_bounds(space)
         .map_err(|error| resource_validation(key, error))?;
     let changes = edits
-        .into_changes(&scene, space)
+        .changes(&scene, space)
         .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
     changes.apply(&mut scene, true);
     Ok((scene, changes))
