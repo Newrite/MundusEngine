@@ -84,6 +84,7 @@ pub struct Surface {
     pub main_camera: Entity,
     pub portal_camera: Entity,
     pub active: bool,
+    pub terrain_eye: Option<(String, Vec3)>,
     pub texture_view: Option<(String, crate::texture::TextureView)>,
 }
 
@@ -176,6 +177,7 @@ fn setup(
         main_camera,
         portal_camera,
         active: false,
+        terrain_eye: None,
         texture_view: None,
     });
 }
@@ -215,6 +217,7 @@ pub fn update_views(
     index: Res<SceneIndex>,
     pilot: Res<Pilot>,
     mut stream: ResMut<Stream>,
+    terrain: Res<crate::terrain::TerrainStream>,
     lights: Query<&DirectionalLight>,
     mut commands: Commands,
     window: Single<&Window, With<PrimaryWindow>>,
@@ -284,6 +287,10 @@ pub fn update_views(
         }
         surface.size = size;
     }
+    surface.terrain_eye = candidate.as_ref().filter(|c| c.demand).and_then(|c| {
+        let mapped = c.portal.map_pose(&pilot.space, pilot.pose)?;
+        Some((c.target.space.clone(), Vec3::from_array(mapped.translation)))
+    });
     surface.texture_view = candidate.as_ref().filter(|c| c.demand).and_then(|c| {
         let mapped = c.portal.map_pose(&pilot.space, pilot.pose)?;
         let main = crate::texture::TextureView::main(transform(pilot.pose), size);
@@ -310,13 +317,19 @@ pub fn update_views(
         }
     }
     let frame = transform(c.source.pose);
-    let origin = frame
-        .translation
-        .extend(if active && stream.ready(&c.target.space) {
+    let origin = frame.translation.extend(
+        if active
+            && stream.ready(&c.target.space)
+            && surface
+                .terrain_eye
+                .as_ref()
+                .is_some_and(|(space, eye)| stream.covered_at(&terrain, space, *eye))
+        {
             1.
         } else {
             0.
-        });
+        },
+    );
     let right = (frame.rotation * Vec3::X).extend(c.portal.frame_half_size[0]);
     let up = (frame.rotation * Vec3::Y).extend(c.portal.frame_half_size[1]);
     let opening = Vec2::from_array(c.portal.half_size);

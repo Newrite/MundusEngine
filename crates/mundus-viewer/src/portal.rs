@@ -222,15 +222,20 @@ pub fn fly(
 pub fn advance(
     index: Res<SceneIndex>,
     stream: Res<Stream>,
+    terrain: Res<crate::terrain::TerrainStream>,
     mut pilot: ResMut<Pilot>,
     mut motion: ResMut<Motion>,
 ) {
-    let Some(eye) = motion.0.take() else { return };
+    let Some(mut eye) = motion.0.take() else {
+        return;
+    };
+    pilot.pose.rotation = eye.rotation.to_array();
     if !stream.ready(&pilot.space) {
         return;
     }
-    let proposed = pose(eye);
     let previous = pilot.pose.translation;
+    eye.translation = terrain.limit_step(&pilot.space, previous.into(), eye.translation);
+    let proposed = pose(eye);
     let first = index
         .portals(&pilot.space)
         .filter_map(|portal| {
@@ -247,24 +252,50 @@ pub fn advance(
         })
         .min_by(|a, b| a.0.total_cmp(&b.0));
     if let Some((_, portal, hit, inside_opening)) = first {
-        if inside_opening && pilot.open && stream.ready(hit.destination_space) {
+        let intersection = Vec3::from_array(hit.intersection);
+        if !stream.covered_at(&terrain, &pilot.space, intersection) {
+            return;
+        }
+        let mut destination = hit.pose;
+        let mut at_frame = proposed;
+        at_frame.translation = hit.intersection;
+        if let Some(mapped_frame) = portal.map_pose(&pilot.space, at_frame) {
+            destination.translation = terrain
+                .limit_step(
+                    hit.destination_space,
+                    mapped_frame.translation.into(),
+                    destination.translation.into(),
+                )
+                .to_array();
+        }
+        if inside_opening
+            && pilot.open
+            && stream.ready(hit.destination_space)
+            && stream.covered_at(
+                &terrain,
+                hit.destination_space,
+                destination.translation.into(),
+            )
+        {
             info!(
                 "cross {} -> {} via {}",
                 pilot.space, hit.destination_space, portal.id
             );
             pilot.space = hit.destination_space.to_owned();
-            pilot.pose = hit.pose;
+            pilot.pose = destination;
             pilot.crossings += 1;
         } else if let Some((endpoint, _)) = portal.endpoints(&pilot.space) {
             let inward = Quat::from_array(endpoint.pose.rotation) * Vec3::Z;
-            pilot.pose = Pose {
-                translation: (Vec3::from_array(hit.intersection) + HOLD_DISTANCE * inward)
-                    .to_array(),
-                ..proposed
-            };
+            let held = intersection + HOLD_DISTANCE * inward;
+            if stream.covered_at(&terrain, &pilot.space, held) {
+                pilot.pose = Pose {
+                    translation: held.to_array(),
+                    ..proposed
+                };
+            }
             pilot.blocked += 1;
         }
-    } else {
+    } else if stream.covered_at(&terrain, &pilot.space, eye.translation) {
         pilot.pose = proposed;
     }
 }

@@ -100,17 +100,29 @@ impl Preparation {
     }
 }
 
+type DrawAsset = (Entity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>);
+
 struct Resident {
     terrain: Option<Arc<crate::terrain::PageSource>>,
-    coarse_count: usize,
+    terrain_draws: BTreeMap<Entity, DrawAsset>,
+    coverage_ready: bool,
     sun: Option<Entity>,
     textures: Vec<Subject>,
     root: Entity,
     layer: usize,
     revision: u64,
-    assets: Vec<(Entity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>)>,
+    assets: Vec<DrawAsset>,
     placements: Vec<MeshPlacement>,
     preparation: Preparation,
+}
+
+impl Resident {
+    fn covered(&self) -> bool {
+        self.terrain.is_none() || self.coverage_ready
+    }
+    fn draws(&self) -> impl Iterator<Item = &DrawAsset> {
+        self.assets.iter().chain(self.terrain_draws.values())
+    }
 }
 
 pub struct MeshPlacement {
@@ -175,10 +187,9 @@ impl Stream {
 
     pub fn ready(&self, space: &str) -> bool {
         self.aperture_ready
-            && self
-                .resident
-                .get(space)
-                .is_some_and(|r| r.preparation.ready() && r.revision == self.revision)
+            && self.resident.get(space).is_some_and(|r| {
+                r.preparation.ready() && r.covered() && r.revision == self.revision
+            })
     }
     pub fn prepare_view(
         &mut self,
@@ -202,7 +213,7 @@ impl Stream {
             .assign(RoomView { camera, shadows }, reactivated)
         {
             // Warm all layouts even if the current pose faces away from them.
-            for (entity, _, _) in &room.assets {
+            for (entity, _, _) in room.draws() {
                 commands.entity(*entity).insert(NoFrustumCulling);
             }
         }
@@ -291,28 +302,61 @@ impl Stream {
         entity: Entity,
         mesh: AssetId<Mesh>,
         material: AssetId<StandardMaterial>,
-    ) -> usize {
+    ) -> bool {
         let room = self.resident.get_mut(space).expect("current terrain room");
-        let draw = room.assets.len();
-        room.assets.push((entity, Some(mesh), material));
-        room.coarse_count += 1;
-        draw
+        room.terrain_draws
+            .insert(entity, (entity, Some(mesh), material));
+        !room.preparation.ready()
     }
 
-    pub(crate) fn unbind_coarse(&mut self, space: &str, draw: usize) {
+    pub(crate) fn unbind_coarse(&mut self, space: &str, entity: Entity) {
         let room = self.resident.get_mut(space).expect("current terrain room");
-        debug_assert_eq!(draw + 1, room.assets.len());
-        room.assets.pop();
-        room.coarse_count -= 1;
-        room.preparation = Preparation::Unassigned;
+        room.terrain_draws.remove(&entity);
     }
 
-    pub(crate) fn bind_terrain_lod(&mut self, space: &str, draw: usize, mesh: AssetId<Mesh>) {
+    pub(crate) fn bind_terrain_lod(&mut self, space: &str, entity: Entity, mesh: AssetId<Mesh>) {
         self.resident
             .get_mut(space)
             .expect("current terrain room")
-            .assets[draw]
+            .terrain_draws
+            .get_mut(&entity)
+            .expect("bound terrain page")
             .1 = Some(mesh);
+    }
+
+    pub(crate) fn set_coverage(&mut self, space: &str, covered: bool) {
+        self.resident
+            .get_mut(space)
+            .expect("current terrain room")
+            .coverage_ready = covered;
+    }
+
+    pub(crate) fn covered_at(
+        &self,
+        terrain: &crate::terrain::TerrainStream,
+        space: &str,
+        eye: Vec3,
+    ) -> bool {
+        self.resident.get(space).is_some_and(|r| {
+            r.revision == self.revision
+                && (r.terrain.is_none() || terrain.covered_at(space, r.root, eye))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_test_view_ready(&mut self, space: &str) {
+        self.aperture_ready = true;
+        let room = self.resident.get_mut(space).unwrap();
+        room.coverage_ready = true;
+        room.preparation = Preparation::Ready(RoomView {
+            camera: Entity::PLACEHOLDER,
+            shadows: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terrain_draw_count(&self, space: &str) -> usize {
+        self.resident[space].terrain_draws.len()
     }
 
     #[cfg(test)]
@@ -326,7 +370,8 @@ impl Stream {
             name.to_owned(),
             Resident {
                 terrain: Some(source),
-                coarse_count: 0,
+                terrain_draws: default(),
+                coverage_ready: false,
                 sun: None,
                 textures: Vec::new(),
                 root,
@@ -467,15 +512,16 @@ pub fn gpu_readiness(
                     let Some(batches) = sunlight.ready_batches(sun, view.camera, view.shadows, &pipelines)? else { continue };
                     batches
                 } else { 0 };
-                let mut ready = room.terrain.as_ref().is_none_or(|source| room.coarse_count as u64 == source.page_count());
-                for (entity, mesh, material) in &room.assets {
+                if !room.covered() { continue; }
+                let mut ready = true;
+                for (entity, mesh, material) in room.draws() {
                     ready &= mesh.is_some_and(|id| meshes.get(id).is_some())
                         && draw_ready(view.camera, *entity)?
                         && materials.get(*material).is_some();
                 }
                 if ready {
                     room.preparation = Preparation::Ready(view);
-                    for (entity, _, _) in &room.assets {
+                    for (entity, _, _) in room.draws() {
                         world.entity_mut(*entity).remove::<NoFrustumCulling>();
                     }
                     info!(
@@ -645,7 +691,8 @@ pub fn stream_spaces(
                         );
                         let room = Resident {
                             terrain: room.terrain,
-                            coarse_count: 0,
+                            terrain_draws: default(),
+                            coverage_ready: false,
                             sun: sun_entity,
                             textures: subjects,
                             root,
@@ -901,7 +948,8 @@ mod tests {
                 Resident {
                     sun: None,
                     terrain: None,
-                    coarse_count: 0,
+                    terrain_draws: default(),
+                    coverage_ready: false,
                     textures: Vec::new(),
                     root: Entity::PLACEHOLDER,
                     layer,

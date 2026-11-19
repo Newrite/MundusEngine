@@ -276,7 +276,7 @@ impl TerrainStream {
                 let mut victim = None;
                 for &coord in e.remaining.iter().chain(e.staged.keys()) {
                     let i = room.source.index(coord).expect("dirty coordinate");
-                    if let Some(fine) = &room.pages[i].fine {
+                    if let Some(fine) = &room.pages[&i].fine {
                         reclaim += fine.allocation.request.cost.gpu;
                         victim = Some(i);
                         if e.remaining_gpu <= free + retiring + reclaim {
@@ -333,11 +333,11 @@ impl TerrainStream {
         for (coord, a) in staged {
             let room = self.rooms.get_mut(&r.space).expect("editing room");
             let i = room.source.index(coord).expect("dirty coordinate");
-            let p = &mut room.pages[i];
+            let p = room.pages.get_mut(&i).expect("resident edited page");
             let mesh = &a.buffers.surface.mesh;
             let id = mesh.id();
             commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
-            stream.bind_terrain_lod(&r.space, p.slot, id);
+            stream.bind_terrain_lod(&r.space, p.entity, id);
             p.held = false;
             p.failed = false;
             let fine = p.fine.take();
