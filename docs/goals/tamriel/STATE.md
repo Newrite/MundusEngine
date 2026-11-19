@@ -55,7 +55,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
 | PERF | BLOCKED | `2a12e1d`, 3440/200k/горизонт. Vulkan/DX12 recorder p95 17,487/17,481 мс, GPU RenderGraph p95 3,927/5,196 мс. Прямой Tracy контроль обнаружил Windows post-acquire wait 13,428 мс p95 на Vulkan. Ранее `bd1826f` дал CPU streaming p95/p99 0,507/0,608 мс, порог p95 0,5 мс открыт. PresentMon пуст, Vulkan first-pixel-out вернул нули. Последние подтверждённые 111,10 FPS относятся к `5c00ea4`. [Acquisition и DX12](VULKAN_ACQUIRE_TIMING_EVIDENCE.md) · [GPU и CPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
-| START | BLOCKED | `d154071`→`bd1826f` при 3440/200k/64 MiB. От процесса до GPU-ready 1,505→1,429 с, первый route readback 1,538→1,456 с. Один warm-intent наблюдаемый запуск на вариант. Предыдущий WPR вернул `0x80070005`. По пяти архивным Tracy один texture startup выброс 113,972 мс, не разделённый на write/cache/scheduler. Cold I/O, shader miss и целевой корпус открыты. [Замеры](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
+| START | BLOCKED | `2a67855` при 3440/200k/64 MiB: coarse readback 1,462 с, target ready 5,737 с, подтверждённый target readback 5,804 с. Точные 97 overview owners, 9 near, 2 mesh LOD, 5300 групп и 96 material/mip привязок. Последняя текстура привязана к 5,705 с. Наблюдаемый запуск выше численного порога 5 с, кэши не измерялись. Cold I/O и целевой корпус открыты. [Покрытие старта](STARTUP_COVERAGE_EVIDENCE.md) |
 | EDITOR | OPEN | `bd1826f` подтвердил кисть, Undo/Redo, Save/cook и exact live/cooked loose PNG, две страницы, 13 точек шва, семь границ. V7 endpoint прошёл Save/reopen/repack, 22 PNG совпали в pack/loose. `6c7b917` ранее подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
 | QUALITY | OPEN | `bd1826f` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, обе locked release, 2×2 exact replay на 5k/200k, независимое ревью, реальный horizon/Tracy, Portal Lab и editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
@@ -1727,3 +1727,108 @@ peak WS 1243,281 вместо 725,820 MiB. Ровно один прогон дл
 Переход на DX12 по этой паре не обоснован. Показ отсутствует,
 локальный диагностический override не вошёл в runtime.
 [Отчёт и provenance](VULKAN_ACQUIRE_TIMING_EVIDENCE.md)
+
+## Полное покрытие стартовой камеры
+
+Предыдущий этап — прогресс. `e3615e2` локализовал wait Vulkan
+и подтвердил похожий recorder cadence на DX12. Стартовая
+разница выявила конкретный пробел START: `startup_ready`
+сегодня означает первый готовый room и ближний terrain.
+В Vulkan архиве `2a12e1d` первая сетка overview из одной
+плитки опубликована в frame 37. Точный cut неподвижной
+камеры требует 97 ключей начиная с 38 и до движения не
+публикуется. На первом readback требуются 96 texture IDs,
+а до callback привязано 11. Эта точка измеряет coarse start.
+
+В `profiling.startup_coverage` добавляется диагностический режим
+terrain-flight. Он сохраняет время первого coarse readback и
+удерживает камеру перед первым leg. Одна и та же текущая проекция
+задаёт конечный набор обязательных ресурсов. Переход к движению
+разрешён после отдельного подтверждения target и его readback.
+Существующие скрипты и CSV обычного режима продолжают работать.
+
+1. Terrain: готовые near core страницы и опубликованный точный
+   cut существующей LOD-политики для позиции, включая stitch keys
+   и владение level-0 видимыми страницами. Первый bootstrap root
+   сам по себе недостаточен. Компенсирующий GPU limit и deliberate
+   disabled overview описываются в отчёте по их действительному
+   режиму. Мелкая трава и opportunistic near fine вне обязательного cut.
+2. Geometry: все current main mesh demands имеют GPU-confirmed
+   выбранный LOD не грубее требуемого, physical draws используют
+   тот же идентификатор. Для native grouping проверяются
+   instance buffer и число инстансов текущей геометрии. Назначение
+   грубого fallback и прошлое `Stream::ready` не заменяют этот факт.
+3. Materials: точные main mip demands из существующего планировщика,
+   актуальный GPU image и реальные основные material handles для
+   каждого такого слота. Более детальный резидент подходит.
+   В render мире подтверждаем точную extracted пару material/image
+   после подготовки актуального поколения, без принятия старого
+   записи по одному material ID. Это состояние подготовки, оно
+   сверяется с последующим readback удержанной камеры.
+4. Диагностический output хранит coarse/target этапы, список или
+   счётчики обязательных и подтверждённых ресурсов и явную причину
+   ограниченной готовности/тайм-аута. Budget hold, пустая обязательная
+   привязка и старая generation не проходят. Не удерживаем стримеры
+   в ожидании проверки, они обновляются обычным путём.
+
+Проверка. Негативы: bootstrap без target overview, грубый
+mesh/mip, забытая привязка или старое render-поколение при готовом
+GPU image. Positive: staged оригинальный 200k pack, 3440×1440
+Vulkan FIFO и те же бюджеты. Сверить точную projection и terrain
+keys, признаки late загрузки, обе startup картинки, после release
+позу и полный исходный route. Если текущий preset не достигает
+целевого состояния, это результат измерения. Порог 5/15 с и
+cache qualifiers остаются исходными.
+
+Самопроверка. Проекция и mip/LOD вычисляются существующим runtime,
+новая метрика downstream. Бюджеты остаются ограничителями
+admission. Счётчики работают только до начала движения в режиме
+замера. Отдельно проверяется target относительно конкретного
+prepared frame. Это локальная camera coverage на авторском pack.
+
+Из материалов использованы Horizon Zero Dawn, PDF стр. 19, 29,
+33 (отдельные граф и асинхронная активация), и Ghost of Tsushima,
+стр. 89–93 (явные mip ranges и manifests). Числа из докладов
+не задают требования Mundus.
+
+Два прежних snapshot имеют один набор из 96 main texture
+requests. Распределение mip 1/2/3/4/5 равно 7/7/19/47/16,
+суммарный логический tail 3 751 808 B против GPU лимита
+12 MiB, верхняя граница одного read 349 524 B. По старому
+CSV до первого callback наблюдаются 11/96 Vulkan и 69/96 DX12
+достаточных текущих привязок. Эти строки не заменяют новый
+proof точных material/image ID. См.
+`artifacts/startup-readiness/TEXTURE_AUDIT.md` и `GEOMETRY_AUDIT.md`.
+
+`terrain_tiles` · Astra / high пишет typed geometry/terrain
+наблюдения в `.worktrees/release-flight`.
+`terrain_overview_runtime` · Astra / high ведёт route, texture
+и render acknowledgement в `.worktrees/streaming-tracy`.
+Две ветки от `e3615e2`, метрика opt-in. `release_flight` · Sol / high
+готовит независимое вычисление 97 ключей и оракул из pack и трассы.
+Native слоты пока не заняты.
+
+Geometry `4251749` прошла два focused теста actual fixture:
+LOD fallback/неверный draw handle и bootstrap → held → refined
+→ пропавший owner. В diagnostic worktree она собрана как `26f340a`.
+Ревью route draft выявило необходимость подтверждать именно
+кадр `ScreenshotCaptured`. В текущем плане у Screenshot entity
+есть одноразовый ticket на реально извлечённом `Add<Capturing>`.
+Receipt из Render после PrepareBindGroups и до RenderGraph
+проверяет эту же generation и `FrameCount`. Callback и следующий
+Update удерживают exact позу. Таймер первого ready отделён
+от планирования target screenshot и записи coarse PNG.
+
+Чистый релиз `2a67855`, SHA `182E1A3B…388CD8A0`, 179
+workspace tests, fmt, strict ordinary и Tracy Clippy. Нативная
+пара сессии 87993 закрыта 19:28:31.245Z, оба viewer exit 0.
+Обычный route ничего не добавил к старым файлам. Включённый
+режим удержал позу до target, потом обе руки закончили 58
+колонок в каждом направлении. Три общих PNG побайтно совпали.
+Эксперимент подтвердил 97/97 exact terrain owners и 96/96 mip с
+полными текущими привязками. Target ready 5,737 с, pixels 5,804 с.
+Последним событием обязательного набора был bind `paint-000095`
+на 291 строке, после terrain cut 2,330 с и нужных LOD 1,061 с.
+Кэши остаются без подтверждения. Принятый readback frame 293,
+generation 101. Никакие пресеты и критерии не менялись.
+[Доказательство startup](STARTUP_COVERAGE_EVIDENCE.md)
