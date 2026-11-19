@@ -1,3 +1,4 @@
+mod authoring_residency;
 mod batch;
 mod geometry;
 mod large_terrain_edit;
@@ -5,6 +6,9 @@ mod terrain;
 mod terrain_edit;
 mod terrain_flight;
 
+pub(crate) use authoring_residency::{
+    AuthoringResidencyRoute, record as record_authoring_residency,
+};
 pub(crate) use batch::install_render_proof;
 use geometry::{Geometry, MeshProof, MeshView};
 pub(crate) use large_terrain_edit::{
