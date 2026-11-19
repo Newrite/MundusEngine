@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use mundus_world::{
-    Pose, SpaceScene, TerrainBrush, TerrainEdit, TextureLayout, USER_LAYER_KEY,
+    PlacementMarker, Pose, SpaceScene, TerrainBrush, TerrainEdit, TextureLayout, USER_LAYER_KEY,
     WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex,
     WorldRepresentation, cook_cached_to, cook_to,
 };
@@ -22,7 +22,7 @@ fn cook(
     read: impl FnMut(&str) -> io::Result<Vec<u8>>,
 ) -> Result<BTreeMap<String, Vec<u8>>, WorldError> {
     let mut output = BTreeMap::new();
-    let mut textures = BTreeMap::new();
+    let mut payloads = BTreeMap::new();
     let mut last_key = None;
     cook_to(
         read,
@@ -31,14 +31,14 @@ fn cook(
             last_key = Some(key.to_owned());
             Ok(())
         },
-        |key, len| stage_texture(&mut textures, key, len),
+        |key, len| stage_payload(&mut payloads, key, len),
     )?;
     assert_eq!(last_key.as_deref(), Some(WORLD_INDEX_KEY));
-    output.extend(textures);
+    output.extend(payloads);
     Ok(output)
 }
 
-fn stage_texture(output: &mut BTreeMap<String, Vec<u8>>, key: &str, len: u64) -> io::Result<()> {
+fn stage_payload(output: &mut BTreeMap<String, Vec<u8>>, key: &str, len: u64) -> io::Result<()> {
     let bytes = source(key)?;
     assert_eq!(bytes.len() as u64, len);
     assert!(output.insert(key.to_owned(), bytes).is_none());
@@ -61,6 +61,32 @@ fn assert_rotation(got: [f32; 4], want: [f32; 4]) {
 }
 
 #[test]
+fn rejects_v3_index_scene_and_sparse_layer() {
+    assert!(matches!(
+        WorldIndex::from_bytes(br#"{"version":3}"#).unwrap_err(),
+        WorldError::Version { found: 3, .. }
+    ));
+    assert!(matches!(
+        SpaceScene::from_bytes(br#"{"version":3,"space":"empty","placements":[],"terrain":null,"sun":null,"water_surfaces":[],"grass_patches":[]}"#).unwrap_err(),
+        WorldError::Version { found: 3, .. }
+    ));
+    let layer =
+        br#"{"version":3,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
+    let error = WorldEditor::open(|key| match key {
+        USER_LAYER_KEY => Ok(layer.to_vec()),
+        WORLD_INDEX_KEY => source(key),
+        _ => panic!("V3 user layer must be rejected before loading scenes"),
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(
+        error,
+        WorldError::Resource { key, source }
+            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 3, .. })
+    ));
+}
+
+#[test]
 fn cooks_a_minimal_index_with_separate_scene_payloads() {
     let cooked = cook(source).unwrap();
     let index = WorldIndex::from_bytes(&cooked[WORLD_INDEX_KEY]).unwrap();
@@ -71,11 +97,18 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
     assert_eq!(index.representation, WorldRepresentation::Cooked);
     assert_eq!(index.spaces.len(), 2);
     assert_eq!(index.portals.len(), 1);
-    assert_eq!(cooked.len(), index.spaces.len() + index.textures.len() + 1);
+    assert_eq!(
+        cooked.len(),
+        index.spaces.len() + index.textures.len() + index.meshes.len() + 1
+    );
     for texture in &index.textures {
         let layout = TextureLayout::new(texture.width, texture.height).unwrap();
         assert_eq!(cooked[&texture.key].len() as u64, layout.byte_len());
         assert_eq!(cooked[&texture.key], source(&texture.key).unwrap());
+    }
+    for mesh in &index.meshes {
+        assert_eq!(cooked[&mesh.key].len() as u64, mesh.byte_len().unwrap());
+        assert_eq!(cooked[&mesh.key], source(&mesh.key).unwrap());
     }
     for space in &index.spaces {
         let scene = SpaceScene::from_bytes(&cooked[&space.scene]).unwrap();
@@ -91,7 +124,26 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
     let observatory = SpaceScene::from_bytes(&cooked[&index.spaces[1].scene]).unwrap();
     assert!(index.check_scene(&courtyard).is_ok());
     assert!(index.check_scene(&observatory).is_ok());
-    assert_ne!(courtyard.placements, observatory.placements);
+    let west = courtyard
+        .placements
+        .iter()
+        .find(|p| p.id == "sculpture-west")
+        .unwrap();
+    let east = courtyard
+        .placements
+        .iter()
+        .find(|p| p.id == "sculpture-east")
+        .unwrap();
+    let inside = observatory
+        .placements
+        .iter()
+        .find(|p| p.id == "sculpture")
+        .unwrap();
+    assert_eq!(west.base, east.base);
+    assert_eq!(west.base, inside.base);
+    assert_ne!(west.pose, east.pose);
+    assert_eq!(west.marker, Some(PlacementMarker::Inspectable));
+    assert_eq!(east.marker, None);
     assert_eq!(cooked, cook(source).unwrap());
 }
 
@@ -100,7 +152,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
     let mut cache = BTreeMap::new();
     let mut cook = |overrides: &BTreeMap<String, Vec<u8>>| {
         let mut output = BTreeMap::new();
-        let mut textures = BTreeMap::new();
+        let mut payloads = BTreeMap::new();
         let mut misses = 0;
         cook_cached_to(
             |key| overrides.get(key).cloned().map_or_else(|| source(key), Ok),
@@ -108,7 +160,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
                 output.insert(key.to_owned(), bytes.to_vec());
                 Ok(())
             },
-            |key, len| stage_texture(&mut textures, key, len),
+            |key, len| stage_payload(&mut payloads, key, len),
             |key, compile| {
                 if let Some(bytes) = cache.get(&key) {
                     return Ok(Vec::clone(bytes));
@@ -120,7 +172,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
             },
         )
         .unwrap();
-        output.extend(textures);
+        output.extend(payloads);
         (misses, output)
     };
 
@@ -320,6 +372,125 @@ fn rejects_bad_versions_paths_spaces_and_placement_identities() {
         source(key)
     });
     assert!(error.is_err());
+}
+
+#[test]
+fn rejects_duplicate_geometry_and_dangling_references() {
+    let original: Value = serde_json::from_slice(&source(WORLD_INDEX_KEY).unwrap()).unwrap();
+    for (path, value, message) in [
+        (
+            "/base_objects/1/id",
+            original["base_objects"][0]["id"].clone(),
+            "duplicate base object ID",
+        ),
+        (
+            "/base_objects/0/geometry/primitive/size/0",
+            json!(-1.0),
+            "invalid primitive",
+        ),
+        (
+            "/base_objects/0/geometry",
+            json!({"kind":"mesh","mesh":"missing"}),
+            "references unknown mesh",
+        ),
+        (
+            "/meshes/1/id",
+            original["meshes"][0]["id"].clone(),
+            "duplicate mesh ID",
+        ),
+        (
+            "/meshes/1/key",
+            original["meshes"][0]["key"].clone(),
+            "duplicate mesh ID",
+        ),
+        (
+            "/meshes/0/key",
+            json!("world/portal-lab/spaces/courtyard.json/child.mesh"),
+            "both a file and a directory",
+        ),
+    ] {
+        let mut invalid = original.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        let error = WorldIndex::from_bytes(&serde_json::to_vec(&invalid).unwrap()).unwrap_err();
+        assert!(error.to_string().contains(message), "{path}: {error}");
+    }
+    let index = authored_index();
+    let mut scene = SpaceScene::from_bytes(&source(&index.spaces[0].scene).unwrap()).unwrap();
+    scene.placements[0].base = "missing".into();
+    let error = index.check_scene(&scene).unwrap_err().to_string();
+    assert!(
+        error.contains("placement courtyard/floor references unknown base object"),
+        "{error}"
+    );
+}
+
+#[test]
+fn editor_and_sparse_layer_use_rotated_noncentered_planar_mesh_bounds() {
+    let mut index = authored_index();
+    let mesh = index
+        .meshes
+        .iter_mut()
+        .find(|mesh| mesh.id == "obelisk")
+        .unwrap();
+    mesh.bounds.min = [0.25, 0.0, -1.5];
+    mesh.bounds.max = [2.0, 0.0, 0.2];
+    let index_bytes = serde_json::to_vec(&index).unwrap();
+    let read = |key: &str| {
+        if key == WORLD_INDEX_KEY {
+            return Ok(index_bytes.clone());
+        }
+        source(key)
+    };
+    let rotated = Pose {
+        translation: [9.8, 0.65, 8.2],
+        rotation: [
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ],
+    };
+    let unrotated = Pose {
+        rotation: Pose::IDENTITY.rotation,
+        ..rotated
+    };
+    let mut editor = WorldEditor::open(read).unwrap();
+    let error = editor
+        .set_placement_pose("courtyard", "obelisk", unrotated)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("courtyard/obelisk extends outside its space")
+    );
+    assert!(
+        editor
+            .set_placement_pose("courtyard", "obelisk", rotated)
+            .unwrap()
+    );
+    let mut layer = Vec::new();
+    editor.write_user_layer(&mut layer).unwrap();
+    let reopened = WorldEditor::open(|key| {
+        if key == USER_LAYER_KEY {
+            return Ok(layer.clone());
+        }
+        read(key)
+    })
+    .unwrap();
+    assert_eq!(reopened.scene("courtyard"), editor.scene("courtyard"));
+
+    let mut invalid: Value = serde_json::from_slice(&layer).unwrap();
+    invalid["placements"][0]["pose"] = json!(unrotated);
+    let error = WorldEditor::open(|key| {
+        if key == USER_LAYER_KEY {
+            return Ok(serde_json::to_vec(&invalid).unwrap());
+        }
+        read(key)
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(error, WorldError::Resource { key, source }
+        if key == USER_LAYER_KEY && source.to_string().contains("courtyard/obelisk extends outside its space")));
 }
 
 #[test]

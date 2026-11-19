@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    GrassPatch, Portal, Pose, Record, Sun, Terrain, TextureAsset, TextureLayout, USER_LAYER_KEY,
-    WORLD_INDEX_KEY, WaterSurface, WorldError, decode, invalid, valid_color, validate_id,
-    validate_payload_key,
+    GrassPatch, MeshAsset, Portal, Pose, Record, Sun, Terrain, TextureAsset, TextureLayout,
+    USER_LAYER_KEY, WORLD_INDEX_KEY, WaterSurface, WorldError, decode, invalid, valid_color,
+    validate_id, validate_payload_key,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -19,6 +19,8 @@ pub struct WorldIndex {
     pub spaces: Vec<Space>,
     pub portals: Vec<Portal>,
     pub textures: Vec<TextureAsset>,
+    pub base_objects: Vec<BaseObject>,
+    pub meshes: Vec<MeshAsset>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -67,10 +69,38 @@ pub struct SpaceScene {
 pub struct Placement {
     pub id: String,
     pub pose: Pose,
-    pub primitive: Primitive,
+    pub base: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<PlacementMarker>,
+    /// Optional provenance for this instance, independent of its base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementMarker {
+    Inspectable,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseObject {
+    pub id: String,
+    pub geometry: BaseGeometry,
     pub color: [f32; 3],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_color_texture: Option<String>,
+    /// Optional provenance for the shared definition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BaseGeometry {
+    Primitive { primitive: Primitive },
+    Mesh { mesh: String },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -108,27 +138,31 @@ impl WorldIndex {
         self.spaces.iter().find(|space| space.id == id)
     }
 
-    /// Check references and geometry bounds for a decoded scene.
+    /// Check references and geometry bounds for a scene against this validated index.
     pub fn check_scene(&self, scene: &SpaceScene) -> Result<(), WorldError> {
-        let texture_ids = self.texture_ids();
-        self.check_scene_with_textures(scene, |id| texture_ids.contains(id))
+        let geometry = self.geometry_lookup();
+        scene.check_in_space(
+            self.require_space(&scene.space)?,
+            |id| geometry.base(self, id),
+            |id| geometry.mesh(self, id),
+        )
     }
 
-    /// Check a scene using a caller-provided lookup built from this index's textures.
-    pub fn check_scene_with_textures(
-        &self,
-        scene: &SpaceScene,
-        has_texture: impl Fn(&str) -> bool,
-    ) -> Result<(), WorldError> {
-        scene.check_bounds(self.require_space(&scene.space)?)?;
-        scene.check_texture_references(has_texture)
-    }
-
-    pub(crate) fn texture_ids(&self) -> BTreeSet<&str> {
-        self.textures
-            .iter()
-            .map(|texture| texture.id.as_str())
-            .collect()
+    pub(crate) fn geometry_lookup(&self) -> GeometryLookup {
+        GeometryLookup {
+            bases: self
+                .base_objects
+                .iter()
+                .enumerate()
+                .map(|(slot, base)| (base.id.clone(), slot))
+                .collect(),
+            meshes: self
+                .meshes
+                .iter()
+                .enumerate()
+                .map(|(slot, mesh)| (mesh.id.clone(), slot))
+                .collect(),
+        }
     }
 
     pub(crate) fn require_space(&self, id: &str) -> Result<&Space, WorldError> {
@@ -195,11 +229,13 @@ impl WorldIndex {
                 return Err(invalid(format!("invalid bounds in {}", space.id)));
             }
         }
-        let mut texture_ids = BTreeSet::new();
+        let mut texture_ids = HashSet::new();
         for texture in &self.textures {
             validate_id(&texture.id)?;
             validate_payload_key(&texture.key, ".rgba8")?;
-            if !texture_ids.insert(texture.id.as_str()) || !resource_keys.insert(&texture.key) {
+            if !texture_ids.insert(texture.id.as_str())
+                || !resource_keys.insert(texture.key.as_str())
+            {
                 return Err(invalid(format!(
                     "duplicate texture ID {} or payload {}",
                     texture.id, texture.key
@@ -210,6 +246,50 @@ impl WorldIndex {
                     "invalid dimensions for texture {}: {}×{}",
                     texture.id, texture.width, texture.height
                 )));
+            }
+        }
+        let mut mesh_ids = HashSet::new();
+        for mesh in &self.meshes {
+            mesh.validate()?;
+            if !mesh_ids.insert(mesh.id.as_str()) || !resource_keys.insert(mesh.key.as_str()) {
+                return Err(invalid(format!(
+                    "duplicate mesh ID {} or payload {}",
+                    mesh.id, mesh.key
+                )));
+            }
+        }
+        let mut base_ids = HashSet::new();
+        for base in &self.base_objects {
+            validate_id(&base.id)?;
+            if !base_ids.insert(base.id.as_str()) {
+                return Err(invalid(format!("duplicate base object ID {}", base.id)));
+            }
+            if !valid_color(base.color) {
+                return Err(invalid(format!(
+                    "invalid color for base object {}",
+                    base.id
+                )));
+            }
+            if let Some(texture) = &base.base_color_texture {
+                validate_id(texture)?;
+                if !texture_ids.contains(texture.as_str()) {
+                    return Err(invalid(format!(
+                        "base object {} references unknown texture {texture:?}",
+                        base.id
+                    )));
+                }
+            }
+            match &base.geometry {
+                BaseGeometry::Primitive { primitive } if !primitive.is_valid() => {
+                    return Err(invalid(format!(
+                        "invalid primitive for base object {}",
+                        base.id
+                    )));
+                }
+                BaseGeometry::Mesh { mesh } if !mesh_ids.contains(mesh.as_str()) => {
+                    return Err(unknown_mesh(base, mesh));
+                }
+                _ => {}
             }
         }
         for key in &resource_keys {
@@ -239,6 +319,28 @@ impl WorldIndex {
     }
 }
 
+pub(crate) struct GeometryLookup {
+    bases: HashMap<String, usize>,
+    meshes: HashMap<String, usize>,
+}
+
+impl GeometryLookup {
+    pub(crate) fn base<'a>(&self, index: &'a WorldIndex, id: &str) -> Option<&'a BaseObject> {
+        self.bases.get(id).map(|&slot| &index.base_objects[slot])
+    }
+
+    pub(crate) fn mesh<'a>(&self, index: &'a WorldIndex, id: &str) -> Option<&'a MeshAsset> {
+        self.meshes.get(id).map(|&slot| &index.meshes[slot])
+    }
+}
+
+fn unknown_mesh(base: &BaseObject, mesh: &str) -> WorldError {
+    invalid(format!(
+        "base object {} references unknown mesh {mesh:?}",
+        base.id
+    ))
+}
+
 impl Bounds {
     fn is_valid(&self) -> bool {
         self.min
@@ -265,22 +367,17 @@ impl SpaceScene {
 
     fn validate(&self) -> Result<(), WorldError> {
         validate_id(&self.space)?;
-        let mut placement_ids = BTreeSet::new();
+        let mut placement_ids = HashSet::new();
         for placement in &self.placements {
             validate_id(&placement.id)?;
-            if let Some(texture_id) = &placement.base_color_texture {
-                validate_id(texture_id)?;
-            }
-            if !placement_ids.insert(&placement.id) {
+            validate_id(&placement.base)?;
+            if !placement_ids.insert(placement.id.as_str()) {
                 return Err(invalid(format!(
                     "duplicate placement ID {}/{}",
                     self.space, placement.id
                 )));
             }
-            if !placement.pose.is_valid()
-                || !placement.primitive.is_valid()
-                || !valid_color(placement.color)
-            {
+            if !placement.pose.is_valid() {
                 return Err(invalid(format!(
                     "invalid placement {}/{}",
                     self.space, placement.id
@@ -318,7 +415,13 @@ impl SpaceScene {
         Ok(())
     }
 
-    pub(crate) fn check_bounds(&self, space: &Space) -> Result<(), WorldError> {
+    /// Check a decoded scene against the requested space and lookups from its validated index.
+    pub fn check_in_space<'a>(
+        &self,
+        space: &Space,
+        find_base: impl Fn(&str) -> Option<&'a BaseObject>,
+        find_mesh: impl Fn(&str) -> Option<&'a MeshAsset>,
+    ) -> Result<(), WorldError> {
         if self.space != space.id {
             return Err(invalid(format!(
                 "scene payload {} belongs to {}, expected {}",
@@ -326,7 +429,7 @@ impl SpaceScene {
             )));
         }
         for placement in &self.placements {
-            placement.check_pose(placement.pose, space)?;
+            placement.check_pose(placement.pose, space, &find_base, &find_mesh)?;
         }
         if let Some(terrain) = &self.terrain {
             terrain.check_bounds(space)?;
@@ -339,37 +442,54 @@ impl SpaceScene {
         }
         Ok(())
     }
-
-    pub(crate) fn check_texture_references(
-        &self,
-        has_texture: impl Fn(&str) -> bool,
-    ) -> Result<(), WorldError> {
-        for placement in &self.placements {
-            if let Some(id) = &placement.base_color_texture
-                && !has_texture(id)
-            {
-                return Err(invalid(format!(
-                    "placement {}/{} references unknown texture {id:?}",
-                    self.space, placement.id
-                )));
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Placement {
-    pub(crate) fn check_pose(&self, pose: Pose, space: &Space) -> Result<(), WorldError> {
+    pub(crate) fn check_pose<'a>(
+        &self,
+        pose: Pose,
+        space: &Space,
+        find_base: impl Fn(&str) -> Option<&'a BaseObject>,
+        find_mesh: impl Fn(&str) -> Option<&'a MeshAsset>,
+    ) -> Result<(), WorldError> {
         if !pose.is_valid() {
             return Err(invalid(format!(
                 "invalid pose for {}/{}",
                 space.id, self.id
             )));
         }
-        let half_extents = self.primitive.half_extents(pose.orientation());
-        let min = pose.position() - half_extents;
-        let max = pose.position() + half_extents;
-        if !space.bounds.contains(min.to_array()) || !space.bounds.contains(max.to_array()) {
+        let base = find_base(&self.base).ok_or_else(|| {
+            invalid(format!(
+                "placement {}/{} references unknown base object {:?}",
+                space.id, self.id, self.base
+            ))
+        })?;
+        let rotation = pose.orientation();
+        let position = pose.position();
+        let fits = match &base.geometry {
+            BaseGeometry::Primitive { primitive } => {
+                let half_extents = primitive.half_extents(rotation);
+                let min = position - half_extents;
+                let max = position + half_extents;
+                space.bounds.contains(min.to_array()) && space.bounds.contains(max.to_array())
+            }
+            BaseGeometry::Mesh { mesh } => {
+                let bounds = find_mesh(mesh)
+                    .ok_or_else(|| unknown_mesh(base, mesh))?
+                    .bounds;
+                let [min_x, min_y, min_z] = bounds.min;
+                let [max_x, max_y, max_z] = bounds.max;
+                [min_x, max_x].into_iter().all(|x| {
+                    [min_y, max_y].into_iter().all(|y| {
+                        [min_z, max_z].into_iter().all(|z| {
+                            let corner = position + rotation * Vec3::new(x, y, z);
+                            space.bounds.contains(corner.to_array())
+                        })
+                    })
+                })
+            }
+        };
+        if !fits {
             return Err(invalid(format!(
                 "placement {}/{} extends outside its space",
                 space.id, self.id
