@@ -14,6 +14,44 @@ cargo build --locked --workspace
 cargo test --locked --workspace
 ```
 
+## Настройки viewer
+
+Укажите `--config PATH`, чтобы запускать viewer с одним пресетом окна и
+streaming. [Пример JSON](config/viewer.json) содержит бюджеты текстур,
+мешей и terrain в байтах, размер окна, режим показа, имитацию задержки
+чтения и переключатель Tracy. Можно сохранить только меняемые поля.
+Соответствующие аргументы CLI имеют приоритет независимо от порядка.
+Без файла остаются встроенные значения. Несуществующий файл, неизвестный
+ключ или значение неправильного типа останавливают запуск до открытия мира.
+
+```powershell
+cargo run --locked -p mundus-viewer -- --config config/viewer.json --pack local-data/portal-lab
+```
+
+## Профилирование
+
+Для анализа streaming соберите viewer с feature `tracy`. Включение в
+файле `"profiling": { "tracy": true }` и флаг `--tracy` равнозначны.
+Для обычного запуска переключатель можно опустить. Сборщик подключается
+по `127.0.0.1`. Запустите его в отдельном терминале до запуска viewer.
+Версия инструмента должна совпадать с Tracy, встроенным в сборку Rust.
+Для зависимостей в текущем `Cargo.lock` используется 0.14.1.
+[Руководство Bevy](https://github.com/bevyengine/bevy/blob/v0.20.1/docs/profiling.md) · [Сборки Tracy](https://github.com/wolfpld/tracy/releases/tag/v0.14.1)
+
+```powershell
+tracy-capture -a 127.0.0.1 -o artifacts/streaming.tracy -s 15
+cargo run --release --locked -p mundus-viewer --features tracy -- --config config/viewer.json --tracy --pack local-data/portal-lab
+tracy-csvexport -f streaming. artifacts/streaming.tracy
+```
+
+Зоны `streaming.update.*` показывают работу стадий streaming на
+пути кадра. `streaming.ack.*` измеряют CPU проверок GPU-готовности в
+render world, `streaming.worker.*` показывают чтение и декодирование
+на фоновых потоках. При агрегации берите верхние зоны выбранной
+стадии и учитывайте перекрытие потоков. Интервалы фактического показа
+снимайте PresentMon. Для базового замера используйте обычную сборку.
+[Метрики PresentMon](https://github.com/GameTechDev/PresentMon/blob/v2.6.0/README-ConsoleApplication.md)
+
 ## Portal Lab
 
 ```powershell
