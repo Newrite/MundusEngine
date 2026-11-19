@@ -91,6 +91,24 @@ cargo run --locked -p mundus-cook -- data/portal-lab local-data/portal-lab local
 cargo run --locked -p mundus-viewer -- --pack local-data/portal-lab
 ```
 
+## Потоковое покрытие terrain
+
+В больших пространствах viewer удерживает coarse вокруг текущей камеры
+и подгружает соседние страницы. Следующий шаг ждёт подтверждённого
+покрытия. При давлении на бюджет обязательные страницы вытесняют дальние
+страницы и fine. Редактор атомарно публикует исходную coarse-сетку
+комнаты при открытии. Правка заменяет только группу затронутых страниц.
+
+Для повторяемого GPU-пролёта по авторскому корпусу 1025×1025 используйте
+свежие папки. Опция `--resolution` задаёт физический размер окна.
+
+```powershell
+cargo run --locked --release -p mundus-world --example terrain_corpus -- local-data/terrain-corpus 1025 1025
+cargo run --locked --release -p mundus-cook -- local-data/terrain-corpus/source local-data/terrain-corpus/pack
+cargo run --locked -p mundus-viewer -- --pack local-data/terrain-corpus/pack --terrain-flight-route artifacts/terrain-flight --resolution 3440x1440 --terrain-gpu-bytes 262144 --flight-laps 3
+python tools/verify_terrain_flight.py artifacts/terrain-flight --laps 3 --resolution 3440x1440 --gpu-budget 262144 --minimum-seconds 300
+```
+
 ## Упаковка файлов
 
 `mundus-pack` публикует готовые файлы с каноническими логическими именами.

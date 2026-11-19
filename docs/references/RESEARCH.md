@@ -57,6 +57,12 @@
   `bevy_render/src/texture/gpu_image.rs` передаёт descriptor и порядок
   уровней в `create_texture_with_data`. За этими границами учитываем
   промежуточные объёмы чтения и сосуществующие изображения.
+- **Стыки terrain LOD.** В локальном Flax `TerrainChunk::Draw` передаёт
+  уровни соседних чанков, а `TerrainPatch.cpp` выравнивает семплы по
+  общему краю mip-уровней. Связь уровней пригодна как контроль для
+  следующего дальнего покрытия Mundus. Это рендер текстурного heightmap
+  со своим morphing, тогда как текущий V5 использует готовые mesh pages
+  с точным периметром.
 - **Overrides.** Mutagen
   `Mutagen.Bethesda.Core/Extensions/OverrideMixIns.cs`,
   `WinningOverrides<TMajor>`, отмечает обработанный FormKey до фильтрации
