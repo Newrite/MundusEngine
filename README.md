@@ -21,6 +21,11 @@ cargo run --locked -p mundus-cook -- data/portal-lab local-data/portal-lab
 cargo run --locked -p mundus-viewer -- --pack local-data/portal-lab
 ```
 
+Исходные текстуры Portal Lab находятся в `data/portal-lab-texture-sources/`.
+Команда `mundus-cook texture INPUT.png OUTPUT.rgba8` преобразует sRGB PNG
+в плотно упакованную цепочку mip. Запись текстуры в индексе V2 хранит
+относительный ключ ресурса и размеры исходного уровня.
+
 Автоматический маршрут сохраняет PNG, состояния и интервалы кадров
 в `frames.csv`, а также render spans в `render.csv`. Каталог результата
 выбирается отдельно для каждого запуска.

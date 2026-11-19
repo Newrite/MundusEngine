@@ -47,6 +47,7 @@ After any compaction, reset or resume: reread the skill and the journal before a
 | Общий аудит | `integration_audit` · Astra / xhigh | Проверка показала ошибку выбора слоя на 64-м пространстве. Исправление `28ce900` назначает слои резидентным пространствам и проверено после 257 смен. Итоговый GPU-маршрут повторён на этой ревизии. |
 | Texture data, VFS, cook | `texture_data` · Sol / high | Активная ветка `work/texture-data`. World V2, независимое чтение диапазона и авторские текстуры для проверки. |
 | Texture residency viewer | `texture_runtime` · Astra / high | Активная ветка `work/texture-runtime`. Два источника спроса, замены и освобождение GPU-ресурсов под бюджетом. |
+| Горячий поиск областей и порталов | `view_index` · Sol / medium | Активная ветка `work/view-index`. Поиск по ID и смежность текущей области без полного прохода по массивам мира. |
 
 Git Worktree в Codex отказался открывать репозиторий из-за проверки владельца
 `.git`. Изолированные checkout созданы командами Git со scoped

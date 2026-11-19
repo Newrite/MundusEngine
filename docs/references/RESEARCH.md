@@ -49,6 +49,14 @@
   смещения. `Content/Assets/ModelBase.cpp` выделяет отдельные запросы LOD,
   `SkinnedModel.cpp` разделяет skeletal metadata и начало streaming.
   Локальная LICENSE.md описывает Flax Engine EULA.
+- **Физические mip allocations.** При `UpdateAllocation` Flax создаёт
+  ресурс с уменьшенными размерами и меньшим числом уровней. GPU-задача
+  копирует общие уровни, затем `OnSync` публикует замену. В Mundus
+  собственный диапазон tail читается из VFS целиком для каждой смены tier.
+  В Bevy 0.20.1 `GpuImage::prepare_asset` в
+  `bevy_render/src/texture/gpu_image.rs` передаёт descriptor и порядок
+  уровней в `create_texture_with_data`. За этими границами учитываем
+  промежуточные объёмы чтения и сосуществующие изображения.
 - **Overrides.** Mutagen
   `Mutagen.Bethesda.Core/Extensions/OverrideMixIns.cs`,
   `WinningOverrides<TMajor>`, отмечает обработанный FormKey до фильтрации
