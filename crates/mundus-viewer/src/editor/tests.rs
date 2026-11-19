@@ -73,6 +73,13 @@ impl Panel {
     fn click(&mut self, label: &str) {
         self.gesture(label, 0.);
     }
+    fn expect_seam_change(&mut self, epoch: u64) {
+        assert_eq!(
+            self.stream.terrain_changes.remove(self.space),
+            Some((epoch, [[1, 0], [1, 1]].into()))
+        );
+    }
+
     fn select_mesh(&mut self, current: &str, placement: &str) {
         self.click(current);
         if !self.labels.iter().any(|(label, _)| label == placement) {
@@ -162,7 +169,13 @@ fn editor_widgets_save_reopen() {
     let revision = panel.stream.revision;
     panel.click("Resize opening");
     assert_eq!(panel.stream.revision, revision);
-    assert!(panel.index.0.portals[0].half_size[0] < start_width);
+    let resized_width = panel.index.0.portals[0].half_size[0];
+    assert!(resized_width < start_width);
+    panel.click("Undo");
+    assert_eq!(panel.index.0.portals[0].half_size[0], start_width);
+    panel.click("Redo");
+    assert_eq!(panel.index.0.portals[0].half_size[0], resized_width);
+    assert_eq!(panel.stream.revision, revision);
     // The center is [6, 5], on the seam between pages [1, 0] and [1, 1].
     // The smaller radius keeps both outer page columns and their normal halos reusable.
     assert_eq!(panel.editor.center, [6.0, 5.0]);
@@ -174,6 +187,7 @@ fn editor_widgets_save_reopen() {
     );
     let baseline = start_scene.terrain.as_ref().unwrap();
     panel.click("Height");
+    panel.expect_seam_change(1);
     assert_eq!(panel.stream.revision, revision);
     let raised = panel
         .editor
@@ -187,15 +201,19 @@ fn editor_widgets_save_reopen() {
         assert!(raised.sample([24, z]).unwrap().height > baseline.sample([24, z]).unwrap().height);
     }
     panel.click("Smooth");
+    panel.expect_seam_change(2);
     panel.gesture("Material ", 10.);
     panel.click("Paint");
+    panel.expect_seam_change(3);
     let courtyard_before = panel.editor.world.scene("courtyard").unwrap().clone();
     panel.click("Undo");
+    panel.expect_seam_change(4);
     assert_ne!(
         panel.editor.world.scene("courtyard"),
         Some(&courtyard_before)
     );
     panel.click("Redo");
+    panel.expect_seam_change(5);
     assert_eq!(
         panel.editor.world.scene("courtyard"),
         Some(&courtyard_before)
