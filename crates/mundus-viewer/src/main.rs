@@ -154,14 +154,15 @@ fn open_inputs(
             );
         }
         let user = Vfs::new(vec![Mount::loose(directory)?]);
-        let world = WorldEditor::open(|key| {
+        let world = WorldEditor::open_index(|key| {
             if key == USER_LAYER_KEY {
                 user.read(key)
             } else {
                 base.read(key)
             }
         })?;
-        return Ok((base, Some(editor::Editor::new(world, directory.to_owned()))));
+        let editor = editor::Editor::new(world, directory.to_owned(), base.clone());
+        return Ok((base, Some(editor)));
     }
     let mut mounts = sources
         .iter()
@@ -364,6 +365,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         ..default()
     });
     let mut app = App::new();
+    let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
+    if let (Some(dir), Some(editor)) = (output, &author) {
+        std::fs::create_dir_all(dir)?;
+        stream.trace_authoring(dir, editor)?;
+    }
     app.insert_resource(Pilot {
         space: index.spawn.space.clone(),
         pose: edit_route
@@ -402,7 +408,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         output,
     )?)
     .insert_resource(SceneIndex::new(index))
-    .insert_resource(stream::Stream::new(vfs, settings.load_delay))
+    .insert_resource(stream)
     .add_plugins(plugins)
     .insert_resource(environment::EnvironmentControls {
         scripted_seconds: output.is_some().then_some(0.0),

@@ -541,6 +541,11 @@ fn record_frame(
         heights: resources
             .author
             .as_deref()
+            .filter(|editor| {
+                editor.world.scene(SPACE).is_some()
+                    || resources.stream.ready(SPACE)
+                    || route.baseline_heights.is_some()
+            })
             .map(authored_heights)
             .transpose()?,
         seam: SEAM.map(|coord| {
