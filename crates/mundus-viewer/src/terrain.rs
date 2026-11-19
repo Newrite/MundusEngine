@@ -1,5 +1,7 @@
 mod bootstrap;
+mod cover;
 pub(crate) mod edit;
+mod overview;
 mod page;
 use bootstrap::Bootstrap;
 use edit::{EditPhase, Edits};
@@ -123,6 +125,7 @@ struct Fine {
     grass_entities: Vec<Entity>,
 }
 struct Draw {
+    visible: bool,
     coarse: Allocation,
     fine: Option<Fine>,
     entity: Entity,
@@ -174,6 +177,7 @@ impl Cores {
 }
 
 struct Room {
+    near_changed: bool,
     root: Entity,
     revision: u64,
     source: Arc<PageSource>,
@@ -358,6 +362,7 @@ struct Retired {
 
 #[derive(Resource)]
 pub(crate) struct TerrainStream {
+    overview: overview::Overview,
     vfs: Arc<Vfs>,
     budgets: Budgets,
     delay: Duration,
@@ -381,6 +386,7 @@ impl TerrainStream {
     pub fn new(
         vfs: Arc<Vfs>,
         budgets: Budgets,
+        overview_budgets: Budgets,
         delay: Duration,
         evidence: Option<&Path>,
     ) -> io::Result<Self> {
@@ -391,6 +397,7 @@ impl TerrainStream {
             Ok(out)
         }).transpose()?;
         Ok(Self {
+            overview: overview::Overview::new(overview_budgets, evidence)?,
             vfs,
             budgets,
             delay,
@@ -525,6 +532,7 @@ impl TerrainStream {
             })
     }
     pub fn flush(&mut self) -> io::Result<()> {
+        self.overview.flush()?;
         if let Some(trace) = &mut self.trace {
             trace.flush()?
         }
@@ -633,6 +641,7 @@ impl TerrainStream {
                 self.rooms.insert(
                     Arc::from(name),
                     Room {
+                        near_changed: true,
                         root,
                         revision,
                         source: source.clone(),
@@ -753,7 +762,9 @@ impl TerrainStream {
         }
         let mesh = &page.coarse.buffers.surface.mesh;
         commands.entity(page.entity).insert(Mesh3d(mesh.clone()));
-        stream.bind_terrain_lod(space, page.entity, mesh.id());
+        if page.visible {
+            stream.bind_terrain_lod(space, page.entity, mesh.id());
+        }
         let r = page.coarse.request.clone();
         let id = mesh.id();
         self.retire(detail.allocation, "retire")?;
@@ -847,6 +858,10 @@ impl TerrainStream {
         commands: &mut Commands,
     ) -> io::Result<()> {
         self.forget_edit_page(name, page.coarse.request.coord)?;
+        self.rooms
+            .get_mut(name)
+            .expect("evicting room")
+            .near_changed = true;
         stream.unbind_coarse(name, page.entity);
         commands.entity(page.entity).despawn();
         if let Some(f) = page.fine {
@@ -869,6 +884,7 @@ impl TerrainStream {
         let counts = a.buffers.counts;
         match r.lod {
             TerrainLod::Coarse => {
+                room.near_changed = true;
                 let [min, max] = room.source.layout.page_bounds(r.coord).expect("valid page");
                 let aabb = Aabb::from_min_max(
                     Vec3::new(min[0], room.source.bounds.min[1], min[1]),
@@ -890,6 +906,7 @@ impl TerrainStream {
                 room.pages.insert(
                     room.source.index(r.coord).expect("valid page"),
                     Draw {
+                        visible: true,
                         coarse: a,
                         fine: None,
                         entity,
@@ -904,7 +921,9 @@ impl TerrainStream {
                 let i = room.source.index(r.coord).expect("valid page");
                 let p = room.pages.get_mut(&i).expect("resident page");
                 commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
-                stream.bind_terrain_lod(&r.space, p.entity, id);
+                if p.visible {
+                    stream.bind_terrain_lod(&r.space, p.entity, id);
+                }
                 let grass_entities = a
                     .buffers
                     .grass
@@ -1251,18 +1270,27 @@ pub(crate) fn update(
         for (space, (epoch, dirty)) in std::mem::take(&mut stream.terrain_changes) {
             terrain.changed(&space, epoch, dirty)?;
         }
-        if !terrain.needs_work && terrain.job.is_none() {
-            return Ok(());
+        if terrain.needs_work || terrain.job.is_some() {
+            if std::mem::take(&mut terrain.needs_work) {
+                terrain.reconcile(&mut stream, &mut commands)?;
+            }
+            terrain.poll(&mut stream, &mut meshes, &mut materials, &mut commands)?;
+            for (space, room) in &terrain.rooms {
+                stream.set_coverage(space, room.covered());
+            }
+            terrain.schedule(&mut stream, &mut commands, editor.as_deref())?;
         }
-        let changed = std::mem::take(&mut terrain.needs_work);
-        if changed {
-            terrain.reconcile(&mut stream, &mut commands)?;
-        }
-        terrain.poll(&mut stream, &mut meshes, &mut materials, &mut commands)?;
-        for (space, room) in &terrain.rooms {
-            stream.set_coverage(space, room.covered());
-        }
-        terrain.schedule(&mut stream, &mut commands, editor.as_deref())
+        let terrain = &mut *terrain;
+        terrain.overview.update(
+            terrain.frame,
+            &terrain.vfs,
+            terrain.delay,
+            terrain.device_limit,
+            &mut terrain.rooms,
+            &mut stream,
+            &mut meshes,
+            &mut commands,
+        )
     })();
     if let Some(start) = start {
         terrain.update_duration = start.elapsed();
@@ -1286,6 +1314,7 @@ pub(crate) fn observe_gpu(
     stream.needs_work |= stream.device_limit != limit;
     stream.device_limit = limit;
     let result = (|| -> io::Result<()> {
+        stream.overview.observe(&meshes, &allocator)?;
         if let Some(Job {
             request,
             stage: Stage::Uploading { buffers, ready },
