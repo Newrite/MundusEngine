@@ -6,3 +6,6 @@ members = [
     "crates/mundus-world",
 ]
 resolver = "3"
+
+[patch.crates-io]
+bevy_pbr = { path = "../../artifacts/bevy-specialization/bevy_pbr-0.20.1" }
