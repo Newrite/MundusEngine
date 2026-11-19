@@ -120,3 +120,14 @@ Dedicated 591,66, 591,66 и 590,53 MiB. Shared 202,58 MiB во всех
 `03-disabled/summary.txt`, `04-enabled/summary.txt`,
 `long-cadence.json`, `long-overview-verified.txt`, `long-run-console.log`
 в `artifacts/frame-pacing-release`.
+
+## Доступ к трассе холодного старта
+
+В подготовительной проверке System32 WPR вернул `0x80070005` при
+запуске `DiskIO.Light` и `FileIO.Light` в отдельном именованном
+сеансе. Повторный запрос статуса подтвердил, что сеанс не запущен.
+Лог находится в `artifacts/frame-pacing-release/cold-preflight`.
+Для доказательства cold I/O нужна трасса физических чтений `.raw`
+в отдельной копии pack до первого GPU readback и сопоставимый
+тёплый запуск той же копии. Штатные прогретые прогоны выше измеряют
+другую фазу старта. [Команды WPR](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options)
