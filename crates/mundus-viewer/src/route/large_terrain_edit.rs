@@ -630,7 +630,7 @@ fn record_frame(
                     .author
                     .as_deref_mut()
                     .ok_or("editor is unavailable")?
-                    .poll_save()?
+                    .request_or_poll_save()?
                 {
                     return Ok(false);
                 }

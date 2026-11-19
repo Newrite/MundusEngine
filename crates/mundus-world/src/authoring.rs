@@ -571,15 +571,15 @@ impl WorldEditor {
     }
 
     /// Check inherited entries in unopened rooms, releasing each temporary scene before the next.
-    /// Cache the sparse results only after every scene validates and the layer serializes.
-    /// Scene validation errors leave the writer untouched.
-    pub fn write_validated_user_layer(
+    /// Cache sparse validation results after the caller successfully publishes the canonical layer.
+    /// Validation errors skip publication. A publication error leaves all pending rooms unchecked.
+    pub fn publish_validated_user_layer<E: From<WorldError>>(
         &mut self,
         mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
-        writer: impl io::Write,
-    ) -> Result<(), WorldError> {
+        publish: impl FnOnce(&UserLayer) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.pending.is_empty() {
-            return self.write_journals(&self.journals, writer);
+            return publish(&self.user_layer(&self.journals));
         }
 
         let mut staged = BTreeMap::new();
@@ -592,7 +592,7 @@ impl WorldEditor {
         }
         // Previously checked and pending rooms are disjoint. Merge references for canonical space order.
         let ordered: BTreeMap<_, _> = self.journals.iter().chain(&staged).collect();
-        self.write_journals(ordered, writer)?;
+        publish(&self.user_layer(ordered))?;
         self.journals.append(&mut staged);
         self.pending.clear();
         Ok(())
@@ -604,18 +604,17 @@ impl WorldEditor {
             return Err(resource_validation(
                 USER_LAYER_KEY,
                 invalid(format!(
-                    "unchecked overrides for {space}; use write_validated_user_layer"
+                    "unchecked overrides for {space}; use publish_validated_user_layer"
                 )),
             ));
         }
-        self.write_journals(&self.journals, writer)
+        self.user_layer(&self.journals).write(writer)
     }
 
-    fn write_journals<'a>(
+    fn user_layer<'a>(
         &self,
         journals: impl IntoIterator<Item = (&'a String, &'a SceneJournal)>,
-        writer: impl io::Write,
-    ) -> Result<(), WorldError> {
+    ) -> UserLayer {
         let mut layer = UserLayer {
             version: WORLD_FORMAT_VERSION,
             world: self.index.id.clone(),
@@ -662,10 +661,7 @@ impl WorldEditor {
                     sample: v.current,
                 }));
         }
-        serde_json::to_writer_pretty(writer, &layer).map_err(|source| WorldError::Json {
-            record: UserLayer::NAME,
-            source,
-        })
+        layer
     }
 
     fn record(&mut self, edit: Edit) {
@@ -894,12 +890,22 @@ impl SceneChanges {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct UserLayer {
+pub struct UserLayer {
     version: u32,
     world: String,
     portals: Vec<PortalOverride>,
     placements: Vec<PlacementOverride>,
     terrain_samples: Vec<TerrainOverride>,
+}
+
+impl UserLayer {
+    /// Serialize the V6 sparse layer in canonical authoring order.
+    pub fn write(&self, writer: impl io::Write) -> Result<(), WorldError> {
+        serde_json::to_writer_pretty(writer, self).map_err(|source| WorldError::Json {
+            record: Self::NAME,
+            source,
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]

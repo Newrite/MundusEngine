@@ -1211,12 +1211,12 @@ fn lazy_save_preserves_unvisited_entries_and_offscreen_history() {
     let mut reads = Vec::new();
     let mut saved = Vec::new();
     editor
-        .write_validated_user_layer(
+        .publish_validated_user_layer(
             |key| {
                 reads.push(key.to_owned());
                 source(key)
             },
-            &mut saved,
+            |layer| layer.write(&mut saved),
         )
         .unwrap();
     assert_eq!(
@@ -1226,7 +1226,10 @@ fn lazy_save_preserves_unvisited_entries_and_offscreen_history() {
     assert_eq!(editor.resident_scene_count(), 0);
     let mut again = Vec::new();
     editor
-        .write_validated_user_layer(|key| panic!("repeated read of {key}"), &mut again)
+        .publish_validated_user_layer(
+            |key| panic!("repeated read of {key}"),
+            |layer| layer.write(&mut again),
+        )
         .unwrap();
     assert_eq!(again, saved);
     let layer: Value = serde_json::from_slice(&saved).unwrap();
@@ -1264,7 +1267,7 @@ fn invalid_unvisited_overrides_leave_save_destination_untouched() {
     let previous = b"previous layer".to_vec();
     let mut output = previous.clone();
     let error = editor
-        .write_validated_user_layer(source, &mut output)
+        .publish_validated_user_layer(source, |layer| layer.write(&mut output))
         .unwrap_err()
         .to_string();
     assert!(
@@ -1344,7 +1347,7 @@ fn an_older_request_cannot_reinstate_a_canonicalized_inherited_patch() {
         if validate_with_save {
             let mut saved = Vec::new();
             editor
-                .write_validated_user_layer(source, &mut saved)
+                .publish_validated_user_layer(source, |layer| layer.write(&mut saved))
                 .unwrap();
             let layer: Value = serde_json::from_slice(&saved).unwrap();
             assert_eq!(layer["placements"], json!([]));
@@ -1380,6 +1383,22 @@ fn failed_multi_scene_save_revalidates_every_inherited_room_on_retry() {
     let mut editor = open_with_layer(&inherited);
     let courtyard = editor.index().space("courtyard").unwrap().scene.clone();
     let observatory = editor.index().space("observatory").unwrap().scene.clone();
+    let mut serialized = Vec::new();
+    let failure = editor
+        .publish_validated_user_layer(source, |layer| -> Result<(), Box<dyn std::error::Error>> {
+            layer.write(&mut serialized)?;
+            Err(io::Error::other("failed to publish serialized layer").into())
+        })
+        .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("failed to publish serialized layer")
+    );
+    let proposed: Value = serde_json::from_slice(&serialized).unwrap();
+    assert_eq!(proposed["placements"].as_array().unwrap().len(), 2);
+    assert_eq!(editor.scene_revision("courtyard"), 0);
+    assert_eq!(editor.scene_revision("observatory"), 0);
     for (replaced, missing, expected_reads) in [
         (
             &observatory,
@@ -1391,7 +1410,7 @@ fn failed_multi_scene_save_revalidates_every_inherited_room_on_retry() {
         let mut reads = Vec::new();
         let mut output = Vec::new();
         let error = editor
-            .write_validated_user_layer(
+            .publish_validated_user_layer(
                 |key| {
                     reads.push(key.to_owned());
                     let bytes = source(key)?;
@@ -1403,7 +1422,7 @@ fn failed_multi_scene_save_revalidates_every_inherited_room_on_retry() {
                         Ok(bytes)
                     }
                 },
-                &mut output,
+                |layer| layer.write(&mut output),
             )
             .unwrap_err();
         assert!(error.to_string().contains(missing), "{error}");
@@ -1425,7 +1444,7 @@ fn failed_multi_scene_save_revalidates_every_inherited_room_on_retry() {
     }
     assert!(
         editor
-            .write_validated_user_layer(source, FailedWriter)
+            .publish_validated_user_layer(source, |layer| layer.write(FailedWriter))
             .unwrap_err()
             .to_string()
             .contains("destination full")
@@ -1435,12 +1454,12 @@ fn failed_multi_scene_save_revalidates_every_inherited_room_on_retry() {
     let mut reads = Vec::new();
     let mut saved = Vec::new();
     editor
-        .write_validated_user_layer(
+        .publish_validated_user_layer(
             |key| {
                 reads.push(key.to_owned());
                 source(key)
             },
-            &mut saved,
+            |layer| layer.write(&mut saved),
         )
         .unwrap();
     assert_eq!(reads, [courtyard, observatory]);
@@ -1449,7 +1468,10 @@ fn failed_multi_scene_save_revalidates_every_inherited_room_on_retry() {
     assert_eq!(editor.resident_scene_count(), 0);
     let mut again = Vec::new();
     editor
-        .write_validated_user_layer(|key| panic!("unexpected read of {key}"), &mut again)
+        .publish_validated_user_layer(
+            |key| panic!("unexpected read of {key}"),
+            |layer| layer.write(&mut again),
+        )
         .unwrap();
     assert_eq!(again, saved);
 }

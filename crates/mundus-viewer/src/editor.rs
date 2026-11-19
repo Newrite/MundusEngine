@@ -73,8 +73,8 @@ impl Editor {
         matches!(self.save, Save::Queued)
     }
 
-    /// Routes poll their request until the streamer has finished saving.
-    pub(crate) fn poll_save(&mut self) -> Result<bool, String> {
+    /// The first call queues a save. Later calls consume its result once publication finishes.
+    pub(crate) fn request_or_poll_save(&mut self) -> Result<bool, String> {
         if let Save::Finished(result) = std::mem::replace(&mut self.save, Save::Queued) {
             self.save = Save::Idle;
             return result.map(|()| true);
@@ -99,16 +99,18 @@ impl Editor {
     ) -> Result<(), Box<dyn Error>> {
         let output = self.directory.join(USER_LAYER_KEY);
         let parent = output.parent().ok_or("missing edit layer directory")?;
-        fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        {
-            let mut writer = BufWriter::new(temp.as_file_mut());
-            self.world.write_validated_user_layer(read, &mut writer)?;
-            writer.flush()?;
-        }
-        temp.as_file().sync_all()?;
-        temp.persist(output)?;
-        Ok(())
+        self.world.publish_validated_user_layer(read, |layer| {
+            fs::create_dir_all(parent)?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            {
+                let mut writer = BufWriter::new(temp.as_file_mut());
+                layer.write(&mut writer)?;
+                writer.flush()?;
+            }
+            temp.as_file().sync_all()?;
+            temp.persist(&output)?;
+            Ok(())
+        })
     }
 
     fn placement(&mut self, ui: &mut egui::Ui, space: &str) -> Result<bool, WorldError> {
