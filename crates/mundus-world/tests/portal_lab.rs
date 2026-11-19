@@ -1369,3 +1369,87 @@ fn an_older_request_cannot_reinstate_a_canonicalized_inherited_patch() {
         assert_eq!(editor.scene("observatory"), Some(&scene));
     }
 }
+
+#[test]
+fn failed_multi_scene_save_revalidates_every_inherited_room_on_retry() {
+    let mut inherited = inherited_placement("sculpture");
+    inherited["placements"].as_array_mut().unwrap().push(json!({
+        "space": "courtyard", "id": "obelisk",
+        "pose": { "translation": [-2.0, 0.8, 8.2], "rotation": [0.0,0.0,0.0,1.0] }
+    }));
+    let mut editor = open_with_layer(&inherited);
+    let courtyard = editor.index().space("courtyard").unwrap().scene.clone();
+    let observatory = editor.index().space("observatory").unwrap().scene.clone();
+    for (replaced, missing, expected_reads) in [
+        (
+            &observatory,
+            "sculpture",
+            vec![courtyard.as_str(), observatory.as_str()],
+        ),
+        (&courtyard, "obelisk", vec![courtyard.as_str()]),
+    ] {
+        let mut reads = Vec::new();
+        let mut output = Vec::new();
+        let error = editor
+            .write_validated_user_layer(
+                |key| {
+                    reads.push(key.to_owned());
+                    let bytes = source(key)?;
+                    if key == replaced {
+                        let mut scene = SpaceScene::from_bytes(&bytes).unwrap();
+                        scene.placements.retain(|placement| placement.id != missing);
+                        Ok(serde_json::to_vec(&scene).unwrap())
+                    } else {
+                        Ok(bytes)
+                    }
+                },
+                &mut output,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(missing), "{error}");
+        assert_eq!(reads, expected_reads);
+        assert!(output.is_empty());
+        assert_eq!(editor.scene_revision("courtyard"), 0);
+        assert_eq!(editor.scene_revision("observatory"), 0);
+        assert_eq!(editor.resident_scene_count(), 0);
+    }
+
+    struct FailedWriter;
+    impl io::Write for FailedWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("destination full"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    assert!(
+        editor
+            .write_validated_user_layer(source, FailedWriter)
+            .unwrap_err()
+            .to_string()
+            .contains("destination full")
+    );
+    assert_eq!(editor.scene_revision("courtyard"), 0);
+    assert_eq!(editor.scene_revision("observatory"), 0);
+    let mut reads = Vec::new();
+    let mut saved = Vec::new();
+    editor
+        .write_validated_user_layer(
+            |key| {
+                reads.push(key.to_owned());
+                source(key)
+            },
+            &mut saved,
+        )
+        .unwrap();
+    assert_eq!(reads, [courtyard, observatory]);
+    assert_eq!(editor.scene_revision("courtyard"), 1);
+    assert_eq!(editor.scene_revision("observatory"), 1);
+    assert_eq!(editor.resident_scene_count(), 0);
+    let mut again = Vec::new();
+    editor
+        .write_validated_user_layer(|key| panic!("unexpected read of {key}"), &mut again)
+        .unwrap();
+    assert_eq!(again, saved);
+}

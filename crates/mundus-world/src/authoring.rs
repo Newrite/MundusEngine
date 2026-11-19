@@ -260,6 +260,32 @@ impl LoadedAuthoringScene {
     pub fn raw_bytes(&self) -> usize {
         self.raw_bytes
     }
+
+    fn inherited_journal(&self) -> SceneJournal {
+        let mut journal = SceneJournal {
+            revision: self.revision,
+            ..SceneJournal::default()
+        };
+        for change in &self.changes.placements {
+            if !same_pose(change.before, change.after) {
+                let id = &self.scene().placements[change.index].id;
+                journal.placements.insert(
+                    id.clone(),
+                    (change.index, SparseValue::new(change.before, change.after)),
+                );
+            }
+        }
+        for change in &self.changes.samples {
+            if !change.before.same_source(change.after) {
+                journal.samples.insert(
+                    change.coordinate,
+                    SparseValue::new(change.before, change.after),
+                );
+            }
+        }
+        journal.update_baseline(self.resident.digest);
+        journal
+    }
 }
 
 impl AuthoringSceneRequest {
@@ -381,36 +407,13 @@ impl WorldEditor {
             // entries as redundant. The superseded overlay cannot win.
             return false;
         }
-        self.accept_pending(&loaded);
+        if self.pending.remove(space).is_some() {
+            self.journals
+                .insert(space.clone(), loaded.inherited_journal());
+        }
         self.scenes
             .insert(loaded.scene().space.clone(), loaded.resident);
         true
-    }
-
-    fn accept_pending(&mut self, loaded: &LoadedAuthoringScene) {
-        let scene = loaded.scene();
-        if self.pending.remove(&scene.space).is_none() {
-            return;
-        }
-        let journal = self.journals.entry(scene.space.clone()).or_default();
-        for change in &loaded.changes.placements {
-            if !same_pose(change.before, change.after) {
-                let id = &scene.placements[change.index].id;
-                journal.placements.insert(
-                    id.clone(),
-                    (change.index, SparseValue::new(change.before, change.after)),
-                );
-            }
-        }
-        for change in &loaded.changes.samples {
-            if !change.before.same_source(change.after) {
-                journal.samples.insert(
-                    change.coordinate,
-                    SparseValue::new(change.before, change.after),
-                );
-            }
-        }
-        journal.update_baseline(loaded.resident.digest);
     }
 
     pub fn evict_scene(&mut self, space: &str) {
@@ -568,22 +571,31 @@ impl WorldEditor {
     }
 
     /// Check inherited entries in unopened rooms, releasing each temporary scene before the next.
-    /// Validation is cached in the journal. No writes occur until all entries are checked.
+    /// Cache the sparse results only after every scene validates and the layer serializes.
+    /// Scene validation errors leave the writer untouched.
     pub fn write_validated_user_layer(
         &mut self,
         mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         writer: impl io::Write,
     ) -> Result<(), WorldError> {
-        while let Some((space, _)) = self.pending.first_key_value() {
-            let loaded = self.begin_scene_load(space)?.load(&mut read)?;
-            self.accept_pending(&loaded);
-            // An in-flight scene request still holds the pre-validation override set.
-            self.journals
-                .get_mut(&loaded.scene().space)
-                .expect("validated inherited overrides have a journal")
-                .revision += 1;
+        if self.pending.is_empty() {
+            return self.write_journals(&self.journals, writer);
         }
-        self.write_user_layer(writer)
+
+        let mut staged = BTreeMap::new();
+        for space in self.pending.keys() {
+            let loaded = self.begin_scene_load(space)?.load(&mut read)?;
+            let mut journal = loaded.inherited_journal();
+            // An in-flight scene request still holds the pre-validation override set.
+            journal.revision += 1;
+            staged.insert(space.clone(), journal);
+        }
+        // Previously checked and pending rooms are disjoint. Merge references for canonical space order.
+        let ordered: BTreeMap<_, _> = self.journals.iter().chain(&staged).collect();
+        self.write_journals(ordered, writer)?;
+        self.journals.append(&mut staged);
+        self.pending.clear();
+        Ok(())
     }
 
     /// Write an already validated journal, preserving V6 source ordering.
@@ -596,6 +608,14 @@ impl WorldEditor {
                 )),
             ));
         }
+        self.write_journals(&self.journals, writer)
+    }
+
+    fn write_journals<'a>(
+        &self,
+        journals: impl IntoIterator<Item = (&'a String, &'a SceneJournal)>,
+        writer: impl io::Write,
+    ) -> Result<(), WorldError> {
         let mut layer = UserLayer {
             version: WORLD_FORMAT_VERSION,
             world: self.index.id.clone(),
@@ -612,7 +632,7 @@ impl WorldEditor {
                 });
             }
         }
-        for (space, journal) in &self.journals {
+        for (space, journal) in journals {
             let mut placements: Vec<_> = journal
                 .placements
                 .iter()
