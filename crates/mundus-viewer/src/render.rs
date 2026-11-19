@@ -11,7 +11,7 @@ use bevy::{
     prelude::*,
     render::{
         ExtractSchedule, RenderApp,
-        render_resource::{AsBindGroup, TextureFormat},
+        render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat, TextureUsages},
         view::{DebandDither, NoIndirectDrawing, Tonemapping},
     },
     shader::ShaderRef,
@@ -93,7 +93,19 @@ pub struct Surface {
 }
 
 fn target(size: UVec2) -> Image {
-    Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None)
+    let mut image = Image::new_uninit(
+        Extent3d {
+            width: size.x,
+            height: size.y,
+            ..default()
+        },
+        TextureDimension::D2,
+        TextureFormat::Bgra8UnormSrgb,
+        default(),
+    );
+    image.texture_descriptor.usage =
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+    image
 }
 
 #[expect(
@@ -356,6 +368,21 @@ pub fn update_views(
 mod tests {
     use super::*;
     use bevy::camera::CameraProjection;
+
+    #[test]
+    fn portal_target_preserves_the_render_descriptor_without_host_pixels() {
+        let size = UVec2::new(23, 11);
+        let target = target(size);
+        let reference =
+            Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None);
+        assert_eq!(target.texture_descriptor, reference.texture_descriptor);
+        assert_eq!(target.asset_usage, reference.asset_usage);
+        assert!(matches!(target.sampler, bevy::image::ImageSampler::Default));
+        assert!(target.texture_view_descriptor.is_none());
+        assert!(target.data.is_none());
+        assert!(!target.copy_on_resize);
+    }
+
     #[test]
     fn near_plane_retains_only_destination_side_at_head_on_and_oblique_angles() {
         let dest = Transform::from_xyz(3., 0., 0.).with_rotation(Quat::from_rotation_y(1.1));
