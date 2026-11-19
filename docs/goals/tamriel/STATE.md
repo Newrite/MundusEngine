@@ -142,5 +142,15 @@ midpoint readback. Исторические трассы со скачком ф�
 `.worktrees/terrain-overview-runtime`, ветка `work/large-terrain-editor`.
 Промежуточный `a33f8af` на этой ветке даёт snapshot с каноническими
 байтами и digest, подтверждён 43 тестами world и строгим Clippy.
-Следом его потребляет транзакция live editor. Runtime main пока
-использует прежнюю схему редактора.
+
+Атомарная публикация большой комнаты начата с `da9a8fe`.
+Канонический снимок перенесён в worktree `.worktrees/terrain-overview-runtime`,
+ветка `work/large-terrain-publication`, commit `1428496`.
+`terrain_overview_runtime` · Astra / high ведёт runtime и обе GPU аренды.
+`terrain_sample_deltas` · Sol / high ведёт уведомление WorldEditor
+в `.worktrees/terrain-edit-world`, ветка `work/terrain-sample-deltas`.
+`large_editor_proof` · Sol / high ведёт сценарий и GPU oracle
+в `.worktrees/terrain-overview-proof`, ветка `work/large-terrain-edit-proof`.
+В план добавлены контракты источников, точка общей публикации и
+идентичные позиции readback. Доказательство потребует полного
+локального editor/cook/restart на конкретном кодовом commit.
