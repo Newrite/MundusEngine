@@ -1,16 +1,21 @@
-use std::{error::Error, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, error::Error, fs, path::PathBuf, sync::Arc};
 
 use crate::{Pilot, SceneIndex, stream::Stream};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use mundus_world::{Pose, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError};
 
+struct PlacementSelection {
+    id: String,
+    recorded_position: [f32; 3],
+    position: [f32; 3],
+}
+
 #[derive(Resource)]
 pub struct Editor {
     pub world: WorldEditor,
     directory: PathBuf,
-    selection: Option<(String, String)>,
-    placement_position: [f32; 3],
+    selections: HashMap<String, PlacementSelection>,
     portal: Option<String>,
     half_size: [f32; 2],
     brush_space: String,
@@ -27,8 +32,7 @@ impl Editor {
         Self {
             world,
             directory,
-            selection: None,
-            placement_position: [0.; 3],
+            selections: HashMap::new(),
             portal: None,
             half_size: [0.; 2],
             brush_space: String::new(),
@@ -57,33 +61,37 @@ impl Editor {
             return Ok(false);
         };
         let mut choice = self
-            .selection
-            .as_ref()
-            .filter(|(s, _)| s == space)
-            .map(|(_, id)| id.clone());
+            .selections
+            .get(space)
+            .map(|selection| selection.id.as_str());
         egui::ComboBox::from_label("Placement")
-            .selected_text(choice.as_deref().unwrap_or("Select object"))
+            .selected_text(choice.unwrap_or("Select object"))
             .show_ui(ui, |ui| {
                 for p in &scene.placements {
-                    ui.selectable_value(&mut choice, Some(p.id.clone()), &p.id);
+                    ui.selectable_value(&mut choice, Some(p.id.as_str()), &p.id);
                 }
             });
         let Some(p) = choice.and_then(|id| scene.placements.iter().find(|p| p.id == id)) else {
             return Ok(false);
         };
-        if self
-            .selection
-            .as_ref()
-            .is_none_or(|(s, id)| s != space || *id != p.id)
-        {
-            self.placement_position = p.pose.translation;
-            self.selection = Some((space.to_owned(), p.id.clone()));
+        let selection =
+            self.selections
+                .entry(space.to_owned())
+                .or_insert_with(|| PlacementSelection {
+                    id: p.id.clone(),
+                    recorded_position: p.pose.translation,
+                    position: p.pose.translation,
+                });
+        if selection.id != p.id || selection.recorded_position != p.pose.translation {
+            selection.id.clone_from(&p.id);
+            selection.recorded_position = p.pose.translation;
+            selection.position = p.pose.translation;
         }
-        coordinates(ui, &mut self.placement_position, &["X", "Y", "Z"]);
+        coordinates(ui, &mut selection.position, &["X", "Y", "Z"]);
         if ui.button("Apply position").clicked() {
             let id = p.id.clone();
             let pose = Pose {
-                translation: self.placement_position,
+                translation: selection.position,
                 ..p.pose
             };
             return self.world.set_placement_pose(space, &id, pose);
@@ -253,7 +261,6 @@ fn show_panel(
                 if (undo && editor.world.undo()) || (redo && editor.world.redo()) {
                     scene_changed = true;
                     index_changed = true;
-                    editor.selection = None;
                     editor.portal = None;
                     editor.message = "Unsaved changes".into();
                 }
