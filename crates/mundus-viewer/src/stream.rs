@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use crate::texture::{Subject, SubjectBounds, TextureStream};
 use crate::{Pilot, SceneIndex, editor::Editor, portal, render::Surface, transform};
 use bevy::{
     app::AppExit,
@@ -31,16 +32,29 @@ pub const ROOM_LAYERS: [usize; 2] = [1, 2];
 
 struct Object {
     mesh: Mesh,
+    texture: Option<(String, SubjectBounds)>,
     color: Color,
     transform: Transform,
 }
 
 struct Resident {
+    textures: Vec<Subject>,
     root: Entity,
     layer: usize,
     revision: u64,
     assets: Vec<(Entity, AssetId<Mesh>, AssetId<StandardMaterial>)>,
     ready: bool,
+}
+
+impl Resident {
+    fn release(&self, commands: &mut Commands, materials: &mut Assets<StandardMaterial>) {
+        commands.entity(self.root).despawn();
+        // A per-placement material exclusively belongs to this room. Drop its
+        // image handle together with the room, including during editor republish.
+        for subject in &self.textures {
+            materials.remove(subject.material);
+        }
+    }
 }
 
 struct Load {
@@ -87,6 +101,16 @@ impl Stream {
     pub fn resident_names(&self) -> impl Iterator<Item = &str> {
         self.resident.keys().map(String::as_str)
     }
+    pub fn subjects(&self, space: &str) -> &[Subject] {
+        self.resident.get(space).map_or(&[], |room| &room.textures)
+    }
+
+    pub fn subjects_in_rooms(&self) -> impl Iterator<Item = (&str, &Subject)> {
+        self.resident
+            .iter()
+            .flat_map(|(name, room)| room.textures.iter().map(move |s| (name.as_str(), s)))
+    }
+
     pub fn loading(&self) -> Option<&str> {
         self.inflight.as_ref().map(|l| l.space.as_str())
     }
@@ -195,6 +219,7 @@ pub fn stream_spaces(
     window: Single<&Window, With<PrimaryWindow>>,
     editor: Option<Res<Editor>>,
     mut stream: ResMut<Stream>,
+    textures: Res<TextureStream>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut exit: MessageWriter<AppExit>,
@@ -207,7 +232,7 @@ pub fn stream_spaces(
         if wanted(name) {
             return true;
         }
-        commands.entity(room.root).despawn();
+        room.release(&mut commands, &mut materials);
         info!("release {name}");
         false
     });
@@ -230,6 +255,7 @@ pub fn stream_spaces(
                         };
                         let layers = RenderLayers::layer(layer);
                         let mut assets = Vec::with_capacity(objects.len());
+                        let mut subjects = Vec::new();
                         let root = commands
                             .spawn((Transform::default(), Visibility::default()))
                             .with_children(|parent| {
@@ -237,9 +263,20 @@ pub fn stream_spaces(
                                     let mesh = meshes.add(obj.mesh);
                                     let mat = materials.add(StandardMaterial {
                                         base_color: obj.color,
+                                        base_color_texture: obj
+                                            .texture
+                                            .as_ref()
+                                            .map(|_| Handle::<Image>::default()),
                                         perceptual_roughness: 0.85,
                                         ..default()
                                     });
+                                    if let Some((id, bounds)) = obj.texture {
+                                        subjects.push(Subject {
+                                            slot: textures.slot(&id),
+                                            bounds,
+                                            material: mat.id(),
+                                        });
+                                    }
                                     let ids = (mesh.id(), mat.id());
                                     let entity = parent
                                         .spawn((
@@ -255,6 +292,7 @@ pub fn stream_spaces(
                             })
                             .id();
                         let room = Resident {
+                            textures: subjects,
                             root,
                             layer,
                             revision,
@@ -262,7 +300,7 @@ pub fn stream_spaces(
                             ready: false,
                         };
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
-                            commands.entity(previous.root).despawn();
+                            previous.release(&mut commands, &mut materials);
                         }
                         info!("publish {}", load.space);
                     }
@@ -297,6 +335,7 @@ pub fn stream_spaces(
     let snapshot = editor.and_then(|e| e.world.scene(name).cloned());
     let vfs = Arc::clone(&stream.vfs);
     let index = Arc::clone(&index.0);
+    let texture_slots = textures.slots();
     let expected = name.to_owned();
     let delay = stream.delay;
     info!("request {name}");
@@ -316,7 +355,9 @@ pub fn stream_spaces(
                     SpaceScene::from_bytes(&bytes).map_err(|e| format!("{key}: {e}"))?
                 }
             };
-            index.check_scene(&scene).map_err(|e| e.to_string())?;
+            index
+                .check_scene_with_textures(&scene, |id| texture_slots.contains_key(id))
+                .map_err(|e| e.to_string())?;
             if scene.space != expected {
                 return Err(format!("{key}: expected {expected}, got {}", scene.space));
             }
@@ -338,6 +379,9 @@ fn prepare(scene: SpaceScene) -> Result<Vec<Object>, String> {
             let [r, g, b] = p.color;
             Object {
                 mesh,
+                texture: p
+                    .base_color_texture
+                    .map(|id| (id, SubjectBounds::new(transform(p.pose), p.primitive))),
                 color: Color::srgb(r, g, b),
                 transform: transform(p.pose),
             }
@@ -346,6 +390,7 @@ fn prepare(scene: SpaceScene) -> Result<Vec<Object>, String> {
     if let Some(terrain) = scene.terrain {
         objects.push(Object {
             mesh: terrain_mesh(terrain)?,
+            texture: None,
             color: Color::WHITE,
             transform: Transform::IDENTITY,
         });
@@ -402,6 +447,7 @@ mod tests {
             stream.resident.insert(
                 next.clone(),
                 Resident {
+                    textures: Vec::new(),
                     root: Entity::PLACEHOLDER,
                     layer,
                     revision: 0,

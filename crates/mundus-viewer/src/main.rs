@@ -3,6 +3,7 @@ mod portal;
 mod render;
 mod route;
 mod stream;
+mod texture;
 
 use bevy::{app::AppExit, prelude::*};
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
@@ -84,7 +85,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR] [--load-delay-ms N]\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N] [--texture-gpu-bytes N] [--texture-read-bytes N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR] [--load-delay-ms N] [--texture-gpu-bytes N] [--texture-read-bytes N]\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -148,6 +149,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     let mut user_dir = None;
     let mut evidence = None;
     let mut delay = Duration::ZERO;
+    let mut budgets = texture::Budgets::default();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or(USAGE)?;
         if matches!(flag, "--help" | "-h") {
@@ -160,6 +162,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             "--pack" => sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => user_dir = Some(PathBuf::from(value)),
             "--route" => evidence = Some(PathBuf::from(value)),
+            "--texture-gpu-bytes" => budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?,
+            "--texture-read-bytes" => budgets.read_bytes = value.to_str().ok_or(USAGE)?.parse()?,
             "--load-delay-ms" => {
                 delay = Duration::from_millis(value.to_str().ok_or(USAGE)?.parse()?)
             }
@@ -179,6 +183,13 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         crossings: 0,
         blocked: 0,
     })
+    .insert_resource(texture::TextureStream::new(
+        vfs.clone(),
+        &index.textures,
+        budgets,
+        delay,
+        evidence.as_deref(),
+    )?)
     .insert_resource(SceneIndex::new(index))
     .insert_resource(stream::Stream::new(vfs, delay))
     .add_plugins(
@@ -205,6 +216,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             portal::advance,
             stream::stream_spaces,
             render::update_views,
+            texture::update,
             route::record,
         )
             .chain(),

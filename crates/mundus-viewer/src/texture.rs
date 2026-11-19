@@ -1,0 +1,651 @@
+#[cfg(test)]
+mod tests;
+mod view;
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, File},
+    io::{self, BufWriter, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use bevy::{
+    app::AppExit,
+    asset::RenderAssetUsages,
+    prelude::*,
+    render::{
+        MainWorld,
+        render_asset::RenderAssets,
+        render_resource::{Extent3d, TextureDimension, TextureFormat, TextureId},
+        renderer::RenderDevice,
+        texture::GpuImage,
+    },
+    tasks::{IoTaskPool, Task, block_on, poll_once},
+    window::PrimaryWindow,
+};
+use mundus_vfs::{RangeRead, Vfs};
+use mundus_world::{MipTail, TextureAsset, TextureLayout};
+
+use crate::{Pilot, render::Surface, stream::Stream, transform};
+pub use view::{SubjectBounds, TextureView};
+
+pub struct Subject {
+    pub slot: usize,
+    pub bounds: SubjectBounds,
+    pub material: AssetId<StandardMaterial>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Budgets {
+    pub gpu_bytes: u64,
+    pub read_bytes: u64,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Self {
+            gpu_bytes: 64 << 20,
+            read_bytes: 16 << 20,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Demand {
+    main: Option<u32>,
+    portal: Option<u32>,
+    pixels: u32,
+}
+
+impl Demand {
+    fn requested(self) -> Option<u32> {
+        self.main.into_iter().chain(self.portal).min()
+    }
+
+    fn add(&mut self, main: bool, pixels: u32, mip: u32) {
+        let field = if main {
+            &mut self.main
+        } else {
+            &mut self.portal
+        };
+        *field = Some(field.map_or(mip, |old| old.min(mip)));
+        self.pixels = self.pixels.max(pixels);
+    }
+}
+
+struct Metadata {
+    asset: TextureAsset,
+    layout: TextureLayout,
+}
+
+impl Metadata {
+    fn mip(&self, pixels: u32) -> u32 {
+        let longest = self.asset.width.max(self.asset.height);
+        (longest / pixels.max(1))
+            .max(1)
+            .ilog2()
+            .min(self.layout.mip_count() - 1)
+    }
+}
+
+/// One request reserves both a complete replacement GPU texture and a single read.
+struct Admission {
+    mip: u32,
+    tail: MipTail,
+    payload: u64,
+    read_bound: u64,
+}
+
+fn admit(
+    layout: TextureLayout,
+    desired: u32,
+    free_gpu: u64,
+    read_limit: u64,
+    device_dimension: u32,
+) -> Option<Admission> {
+    (desired..layout.mip_count()).find_map(|mip| {
+        let tail = layout.tail(mip)?;
+        let payload = tail.range.end - tail.range.start;
+        let read_bound = Vfs::range_read_bound(tail.range.clone(), layout.byte_len())?;
+        (payload <= free_gpu
+            && read_bound <= read_limit
+            && tail.width.max(tail.height) <= device_dimension)
+            .then_some(Admission {
+                mip,
+                tail,
+                payload,
+                read_bound,
+            })
+    })
+}
+
+struct Tier {
+    slot: usize,
+    mip: u32,
+    bytes: u64,
+}
+
+enum Stage {
+    Reading(Task<io::Result<RangeRead>>),
+    Uploading {
+        image: Handle<Image>,
+        confirmed: Option<TextureId>,
+    },
+}
+
+struct Job {
+    tier: Tier,
+    requested: u32,
+    stale: bool,
+    stage: Stage,
+}
+
+struct Allocation {
+    tier: Tier,
+    image: Handle<Image>,
+    gpu: TextureId,
+}
+
+struct Retired {
+    tier: Tier,
+    image: AssetId<Image>,
+    gpu: TextureId,
+}
+
+#[derive(Resource)]
+pub struct TextureStream {
+    vfs: Arc<Vfs>,
+    metadata: Vec<Metadata>,
+    slots: Arc<HashMap<String, usize>>,
+    demands: BTreeMap<usize, Demand>,
+    resident: BTreeMap<usize, Allocation>,
+    retired: Vec<Retired>,
+    job: Option<Job>,
+    budgets: Budgets,
+    device_dimension: u32,
+    delay: Duration,
+    frame: u64,
+    trace: Option<BufWriter<File>>,
+    trace_error: Option<io::Error>,
+    blocked: BTreeMap<usize, u32>,
+}
+
+impl TextureStream {
+    pub fn new(
+        vfs: Arc<Vfs>,
+        assets: &[TextureAsset],
+        budgets: Budgets,
+        delay: Duration,
+        evidence: Option<&Path>,
+    ) -> io::Result<Self> {
+        let trace = evidence.map(|dir| -> io::Result<_> {
+            fs::create_dir_all(dir)?;
+            let mut writer = BufWriter::new(File::create(dir.join("textures.csv"))?);
+            writeln!(writer, "frame,event,texture,main_mip,portal_mip,mip,width,height,mip_count,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_texture,gpu_reserved_bytes,gpu_budget,read_budget")?;
+            Ok(writer)
+        }).transpose()?;
+        let slots = assets
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.id.clone(), i))
+            .collect();
+        let metadata = assets
+            .iter()
+            .map(|asset| {
+                let layout = TextureLayout::new(asset.width, asset.height).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid texture dimensions")
+                })?;
+                Ok(Metadata {
+                    asset: asset.clone(),
+                    layout,
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            vfs,
+            metadata,
+            slots: Arc::new(slots),
+            demands: default(),
+            resident: default(),
+            retired: default(),
+            job: None,
+            budgets,
+            delay,
+            device_dimension: 0,
+            frame: 0,
+            trace,
+            trace_error: None,
+            blocked: default(),
+        })
+    }
+
+    pub fn slots(&self) -> Arc<HashMap<String, usize>> {
+        self.slots.clone()
+    }
+
+    pub fn slot(&self, id: &str) -> usize {
+        self.slots[id]
+    }
+
+    pub fn settled(&self) -> bool {
+        self.job.is_none() && self.retired.is_empty()
+    }
+
+    pub fn released(&self, slot: usize) -> bool {
+        !self.demands.contains_key(&slot)
+            && !self.resident.contains_key(&slot)
+            && !self.retired.iter().any(|a| a.tier.slot == slot)
+            && !self.job.as_ref().is_some_and(|j| j.tier.slot == slot)
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        if let Some(writer) = &mut self.trace {
+            writer.flush()?;
+        }
+        Ok(())
+    }
+
+    fn reserved(&self) -> u64 {
+        self.resident
+            .values()
+            .map(|a| a.tier.bytes)
+            .chain(self.retired.iter().map(|a| a.tier.bytes))
+            .chain(self.job.iter().map(|j| j.tier.bytes))
+            .sum()
+    }
+
+    fn note(
+        &mut self,
+        event: &str,
+        slot: usize,
+        mip: Option<u32>,
+        payload: u64,
+        gpu: Option<TextureId>,
+    ) {
+        if self.trace.is_none() {
+            return;
+        }
+        let reserved = self.reserved();
+        let meta = &self.metadata[slot];
+        let demand = self.demands.get(&slot).copied().unwrap_or_default();
+        let text = |n: Option<u32>| n.map(|x| x.to_string()).unwrap_or_default();
+        let (w, h, count, start, end) = mip
+            .and_then(|m| meta.layout.tail(m))
+            .map_or((0, 0, 0, 0, 0), |t| {
+                (t.width, t.height, t.mip_count, t.range.start, t.range.end)
+            });
+        let read_bound =
+            Vfs::range_read_bound(start..end, meta.layout.byte_len()).unwrap_or_default();
+        let gpu = gpu.map(|g| format!("{g:?}")).unwrap_or_default();
+        let writer = self.trace.as_mut().expect("checked trace");
+        if let Err(e) = writeln!(
+            writer,
+            "{},{},{},{},{},{},{w},{h},{count},{start},{end},{},{read_bound},{payload},{gpu},{reserved},{},{}",
+            self.frame,
+            event,
+            meta.asset.id,
+            text(demand.main),
+            text(demand.portal),
+            text(mip),
+            end - start,
+            self.budgets.gpu_bytes,
+            self.budgets.read_bytes
+        ) {
+            self.trace_error = Some(e);
+        }
+    }
+
+    fn update_demand(&mut self, stream: &Stream, pilot: &Pilot, surface: &Surface, size: UVec2) {
+        let main = TextureView::main(transform(pilot.pose), size);
+        let mut next = BTreeMap::<usize, Demand>::new();
+        let mut collect = |room: &str, view: &TextureView, main: bool| {
+            for subject in stream.subjects(room) {
+                if let Some(pixels) = view.pixels(&subject.bounds) {
+                    let mip = self.metadata[subject.slot].mip(pixels);
+                    next.entry(subject.slot).or_default().add(main, pixels, mip);
+                }
+            }
+        };
+        collect(&pilot.space, &main, true);
+        if let Some((room, view)) = &surface.texture_view {
+            collect(room, view, false);
+        }
+        let previous = std::mem::replace(&mut self.demands, next);
+        let changes: Vec<_> = self
+            .demands
+            .iter()
+            .filter(|(slot, d)| {
+                previous
+                    .get(slot)
+                    .is_none_or(|p| (p.main, p.portal) != (d.main, d.portal))
+            })
+            .map(|(&slot, d)| (slot, d.requested()))
+            .chain(
+                previous
+                    .keys()
+                    .filter(|s| !self.demands.contains_key(s))
+                    .map(|&slot| (slot, None)),
+            )
+            .collect();
+        for (slot, mip) in changes {
+            self.blocked.remove(&slot);
+            let gpu = self.resident.get(&slot).map(|a| a.gpu);
+            self.note("demand", slot, mip, 0, gpu);
+        }
+    }
+
+    fn retire(&mut self, old: Allocation, event: &str) {
+        let Allocation { tier, image, gpu } = old;
+        let (slot, mip) = (tier.slot, tier.mip);
+        self.retired.push(Retired {
+            tier,
+            image: image.id(),
+            gpu,
+        });
+        self.note(event, slot, Some(mip), 0, Some(gpu));
+    }
+
+    fn poll_job(&mut self, images: &mut Assets<Image>) -> io::Result<()> {
+        let Some(mut job) = self.job.take() else {
+            return Ok(());
+        };
+        let Tier { slot, mip, .. } = job.tier;
+        job.stale |= self.demands.get(&slot).and_then(|d| d.requested()) != Some(job.requested);
+        match &mut job.stage {
+            Stage::Reading(task) => {
+                if let Some(result) = block_on(poll_once(task)) {
+                    if job.stale {
+                        match result {
+                            Ok(read) => self.note(
+                                "discard_read",
+                                slot,
+                                Some(mip),
+                                read.payload_bytes_read,
+                                None,
+                            ),
+                            Err(error) => {
+                                debug!(
+                                    "discard stale texture {}: {error}",
+                                    self.metadata[slot].asset.id
+                                );
+                                self.note("discard_read_error", slot, Some(mip), 0, None);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    let read = result?;
+                    let payload = read.payload_bytes_read;
+                    let tail = self.metadata[slot].layout.tail(mip).expect("scheduled mip");
+                    let image = images.add(image_from_tail(tail, read.bytes));
+                    job.stage = Stage::Uploading {
+                        image,
+                        confirmed: None,
+                    };
+                    self.job = Some(job);
+                    self.note("read", slot, Some(mip), payload, None);
+                    return Ok(());
+                }
+            }
+            Stage::Uploading {
+                image,
+                confirmed: Some(gpu),
+            } => {
+                let gpu = *gpu;
+                let next = Allocation {
+                    tier: job.tier,
+                    image: image.clone(),
+                    gpu,
+                };
+                if job.stale {
+                    self.retire(next, "discard_gpu");
+                } else {
+                    let old = self.resident.insert(slot, next);
+                    let event = match &old {
+                        Some(a) if a.tier.mip > mip => "upgrade",
+                        Some(_) => "downgrade",
+                        None => "bind",
+                    };
+                    if let Some(old) = old {
+                        self.retire(old, "retire");
+                    }
+                    self.note(event, slot, Some(mip), 0, Some(gpu));
+                }
+                return Ok(());
+            }
+            Stage::Uploading { .. } => {}
+        }
+        self.job = Some(job);
+        Ok(())
+    }
+
+    fn schedule(&mut self) {
+        if self.job.is_some() || self.device_dimension == 0 {
+            return;
+        }
+        let available = self.budgets.gpu_bytes - self.reserved();
+        let mut order: Vec<_> = self.demands.iter().map(|(&slot, &d)| (slot, d)).collect();
+        // Visible main before portal; within each class, largest screen extent first.
+        order.sort_unstable_by_key(|(slot, d)| {
+            (d.main.is_none(), std::cmp::Reverse(d.pixels), *slot)
+        });
+        for (slot, demand) in order {
+            let desired = demand.requested().expect("active demand");
+            let current = self.resident.get(&slot).map(|a| a.tier.mip);
+            if current == Some(desired) {
+                continue;
+            }
+            let meta = &self.metadata[slot];
+            let selected = admit(
+                meta.layout,
+                desired,
+                available,
+                self.budgets.read_bytes,
+                self.device_dimension,
+            );
+            // Keep an adequate current tier when an upgrade cannot fit beside it.
+            if selected
+                .as_ref()
+                .is_none_or(|a| current.is_some_and(|old| old >= desired && old <= a.mip))
+            {
+                if self.blocked.insert(slot, desired) != Some(desired) {
+                    self.note("budget_hold", slot, Some(desired), 0, None);
+                }
+                continue;
+            }
+            let Admission {
+                mip,
+                tail,
+                payload: bytes,
+                read_bound,
+            } = selected.expect("admissible tier");
+            let key = meta.asset.key.clone();
+            let len = meta.layout.byte_len();
+            let vfs = self.vfs.clone();
+            let delay = self.delay;
+            let task = IoTaskPool::get().spawn(async move {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                if vfs.resource_len(&key)? != len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{key}: unexpected mip chain length"),
+                    ));
+                }
+                let read = vfs.read_range_measured(&key, tail.range)?;
+                if read.bytes.len() as u64 != bytes || read.payload_bytes_read > read_bound {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{key}: invalid range accounting"),
+                    ));
+                }
+                Ok(read)
+            });
+            self.blocked.remove(&slot);
+            self.job = Some(Job {
+                tier: Tier { slot, mip, bytes },
+                requested: desired,
+                stale: false,
+                stage: Stage::Reading(task),
+            });
+            self.note(
+                if desired == mip {
+                    "request"
+                } else {
+                    "request_limited"
+                },
+                slot,
+                Some(mip),
+                0,
+                None,
+            );
+            break;
+        }
+    }
+
+    fn bind(&mut self, stream: &Stream, main_room: &str, materials: &mut Assets<StandardMaterial>) {
+        for (room, subject) in stream.subjects_in_rooms() {
+            let image = self.resident.get(&subject.slot).map(|a| &a.image);
+            let wanted = image.map_or(AssetId::default(), Handle::id);
+            if materials
+                .get(subject.material)
+                .and_then(|m| m.base_color_texture.as_ref())
+                .map(Handle::id)
+                != Some(wanted)
+                && let Some(mut mat) = materials.get_mut(subject.material)
+            {
+                mat.base_color_texture = Some(image.cloned().unwrap_or_default());
+                let allocation = self.resident.get(&subject.slot);
+                let event = match (allocation.is_some(), room == main_room) {
+                    (true, true) => "material_main",
+                    (true, false) => "material_portal",
+                    (false, true) => "fallback_main",
+                    (false, false) => "fallback_portal",
+                };
+                self.note(
+                    event,
+                    subject.slot,
+                    allocation.map(|a| a.tier.mip),
+                    0,
+                    allocation.map(|a| a.gpu),
+                );
+            }
+        }
+    }
+}
+
+fn image_from_tail(tail: MipTail, data: Vec<u8>) -> Image {
+    let mut image = Image::new_uninit(
+        Extent3d {
+            width: tail.width,
+            height: tail.height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.mip_level_count = tail.mip_count;
+    image.data = Some(data);
+    image
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Texture residency owns asset upload and material binding in the main world"
+)]
+pub fn update(
+    stream: Res<Stream>,
+    pilot: Res<Pilot>,
+    surface: Res<Surface>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    mut textures: ResMut<TextureStream>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    textures.frame += 1;
+    textures.update_demand(&stream, &pilot, &surface, window.physical_size());
+    let gone: Vec<_> = textures
+        .resident
+        .keys()
+        .filter(|s| !textures.demands.contains_key(s))
+        .copied()
+        .collect();
+    for slot in gone {
+        let old = textures.resident.remove(&slot).expect("resident slot");
+        textures.retire(old, "evict");
+    }
+    if let Err(error) = textures.poll_job(&mut images) {
+        error!("texture streaming: {error}");
+        exit.write(AppExit::error());
+        return;
+    }
+    textures.bind(&stream, &pilot.space, &mut materials);
+    textures.schedule();
+    if let Some(error) = textures.trace_error.take() {
+        error!("texture trace: {error}");
+        exit.write(AppExit::error());
+    }
+}
+
+pub fn observe_gpu(
+    mut world: ResMut<MainWorld>,
+    images: Res<RenderAssets<GpuImage>>,
+    device: Res<RenderDevice>,
+) {
+    let mut textures = world.resource_mut::<TextureStream>();
+    textures.device_dimension = device.limits().max_texture_dimension_2d;
+    let uploaded = textures.job.as_ref().and_then(|job| {
+        let Stage::Uploading {
+            image,
+            confirmed: None,
+        } = &job.stage
+        else {
+            return None;
+        };
+        let gpu = images.get(image.id())?;
+        let tail = textures.metadata[job.tier.slot].layout.tail(job.tier.mip)?;
+        let texture = &gpu.texture;
+        Some((
+            job.tier.slot,
+            job.tier.mip,
+            texture.id(),
+            gpu.had_data
+                && texture.width() == tail.width
+                && texture.height() == tail.height
+                && texture.mip_level_count() == tail.mip_count
+                && texture.format() == TextureFormat::Rgba8UnormSrgb,
+        ))
+    });
+    if let Some((slot, mip, id, valid)) = uploaded {
+        if !valid {
+            error!("GPU texture descriptor differs from requested mip tail");
+            world.write_message(AppExit::error());
+            return;
+        }
+        if let Some(Job {
+            stage: Stage::Uploading { confirmed, .. },
+            ..
+        }) = &mut textures.job
+        {
+            *confirmed = Some(id);
+        }
+        textures.note("gpu_ready", slot, Some(mip), 0, Some(id));
+    }
+    // Retired IDs have all been observed as live GpuImages before entering this list.
+    for i in (0..textures.retired.len()).rev() {
+        if images.get(textures.retired[i].image).is_none() {
+            let old = textures.retired.swap_remove(i);
+            textures.note(
+                "gpu_release",
+                old.tier.slot,
+                Some(old.tier.mip),
+                0,
+                Some(old.gpu),
+            );
+        }
+    }
+}

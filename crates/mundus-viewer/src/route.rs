@@ -41,6 +41,14 @@ enum Step {
     ReturnCross,
     CompareOpen,
     Closed,
+    TextureNear,
+    TextureFar,
+    TextureApproach,
+    TextureHide,
+    TextureRequest,
+    TextureCancel,
+    TextureRetry,
+    TextureRestore,
     ClosedCross,
     Finish,
 }
@@ -109,12 +117,17 @@ impl Route {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Route observes the scene and texture stream independently"
+)]
 pub fn drive(
     mut commands: Commands,
     route: Option<ResMut<Route>>,
     index: Res<SceneIndex>,
     mut pilot: ResMut<Pilot>,
     stream: Res<Stream>,
+    mut textures: ResMut<crate::texture::TextureStream>,
     mut motion: ResMut<Motion>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -309,8 +322,70 @@ pub fn drive(
             motion.0 = Some(local(src, 0., 3., 0.));
             if r.frames >= 125 && !stream.resident_names().any(|s| s == target) {
                 r.capture(&mut commands, "11-closed");
-                r.next(Step::ClosedCross);
+                r.next(if stream.subjects(spawn).is_empty() {
+                    Step::ClosedCross
+                } else {
+                    Step::TextureNear
+                });
             }
+        }
+        Step::TextureNear
+        | Step::TextureFar
+        | Step::TextureApproach
+        | Step::TextureHide
+        | Step::TextureRequest
+        | Step::TextureCancel
+        | Step::TextureRetry => {
+            let Some(subject) = stream.subjects(spawn).first() else {
+                r.failure = Some("texture probe lost its active placement".into());
+                return;
+            };
+            // Use the actual bounds of a textured placement in the closed room.
+            // Keep both probes on the source side of the portal.
+            let axis = src.rotation * Vec3::Z;
+            let far = matches!(r.step, Step::TextureFar | Step::TextureHide);
+            let away = matches!(r.step, Step::TextureHide | Step::TextureCancel);
+            let up = src.rotation * Vec3::Y;
+            // Raise the distant eye above the room perimeter so it still sees the placement.
+            let axis = if far {
+                (axis + up * 0.65).normalize()
+            } else {
+                axis
+            };
+            let distance = subject.bounds.radius.max(0.1) * if far { 45. } else { 2.5 };
+            let position = subject.bounds.center + axis * distance;
+            motion.0 = Some(
+                Transform::from_translation(position)
+                    .looking_to(if away { axis } else { -axis }, up),
+            );
+            match r.step {
+                Step::TextureNear if r.frames >= 8 && textures.settled() => {
+                    r.capture(&mut commands, "12-texture-near");
+                    r.next(Step::TextureFar);
+                }
+                Step::TextureFar if r.frames >= 8 && textures.settled() => {
+                    r.capture(&mut commands, "13-texture-far");
+                    r.next(Step::TextureApproach);
+                }
+                Step::TextureApproach if r.frames >= 8 && textures.settled() => {
+                    r.next(Step::TextureHide);
+                }
+                Step::TextureHide if r.frames >= 2 && textures.released(subject.slot) => {
+                    r.next(Step::TextureRequest)
+                }
+                Step::TextureRequest => r.next(Step::TextureCancel),
+                Step::TextureCancel if r.frames >= 2 && textures.settled() => {
+                    r.next(Step::TextureRetry)
+                }
+                Step::TextureRetry if r.frames >= 8 && textures.settled() => {
+                    r.next(Step::TextureRestore)
+                }
+                _ => {}
+            }
+        }
+        Step::TextureRestore => {
+            motion.0 = Some(local(src, 0., 3., 0.));
+            r.next(Step::ClosedCross);
         }
         Step::ClosedCross => {
             r.before_hold = pilot.blocked;
@@ -322,7 +397,12 @@ pub fn drive(
             {
                 error!("route invariants failed");
                 exit.write(AppExit::error());
-            } else if let Err(err) = r.trace.flush().and_then(|_| r.diagnostics.flush()) {
+            } else if let Err(err) = r
+                .trace
+                .flush()
+                .and_then(|_| r.diagnostics.flush())
+                .and_then(|_| textures.flush())
+            {
                 error!("route output: {err}");
                 exit.write(AppExit::error());
             } else {
