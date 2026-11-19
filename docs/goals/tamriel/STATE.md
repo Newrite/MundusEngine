@@ -51,14 +51,14 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | COOK | OPEN | V6 release `5ed3795` собрал 8192 базовых и 1365 дальних payload за 23,597 с. Правка на 14 518 семплах перестроила 164 базовых и 43 overview продукта. Повтор записал 0 B. Целевой full-world cook открыт. |
 | PACK | OPEN | Raw pack V1 через общий VFS. На `5ed3795` после больших правок 9559 ключей и все 31 038 965 B совпали между repack и cooked loose. Оба режима проверены на GPU. Cold I/O и полный целевой corpus открыты. |
 | VISUAL | OPEN | V6 заменил границу ближнего окна полным дальним покрытием на исходной сетке. Во всех шести midpoint readbacks 0 фоновых пикселей внутри проекции. Portal Lab повторно подтвердил воду, траву, PBR и тени. Полный exterior открыт. |
-| STREAM | OPEN | `d154071` подтвердил 200k V6 coverage/trajectory, две exact матрицы LOD/mip и полный профиль p95/p99 0,559/0,654 мс, 0/3287 moving кадров >2 мс. Ранее `59ec9fa` подтвердил тесный terrain budget, release и reload. Точный целевой exterior открыт. [Замеры](PLACEMENT_INDEX_TUNING_EVIDENCE.md) |
+| STREAM | OPEN | `bd1826f` подтвердил 200k V6 coverage/trajectory, 5k/200k exact карты LOD/mip и профиль p95/p99 0,507/0,608 мс, 0/3288 moving >2 мс. Ранее `59ec9fa` подтвердил тесный terrain budget, release и reload. Точный целевой exterior открыт. [Замеры](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
-| PORTAL | OPEN | `d154071` на 0/64 MiB подтвердил два перехода в каждом режиме, 22 исходных PNG и 22 exact main/portal mip states, тени, RTT, unload/reload. V7 B.x +0,125 м пережил редактор и repack, 22 edited PNG совпали в pack и loose. Физическая дельта памяти и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_INDEX_TUNING_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | Точный `19dd1c1`→`d154071` свежий Tracy 3440/200k/горизонт/64 MiB. CPU стриминга p95/p99 0,746/1,011 → 0,559/0,654 мс, в каждой сборке 0 кадров >2 мс. P95 0,5 мс открыт. PresentMon без CSV в свежих Vulkan и DX12 пробах. Последний измеренный показ 111,10 FPS относится к `5c00ea4`. Шесть кругов того commit дали стабильные logical/WDDM peaks и небольшой рост RAM. 120 FPS и полное плато RAM открыты. [Новый профиль](PLACEMENT_INDEX_TUNING_EVIDENCE.md) · [Показ](STATIC_MESH_BATCHES_EVIDENCE.md) |
-| START | BLOCKED | `19dd1c1`→`d154071` на 200k, горизонтальный 3440, 64 MiB. От создания процесса до main GPU-ready 1,447 → 1,435 с, первый GPU readback 1,487 → 1,461 с по часам маршрута. По одному warm-intent запуску. Именованная проба WPR ранее вернула `0x80070005`. Cold I/O, shader miss и целевой корпус открыты. [Замеры](PLACEMENT_INDEX_TUNING_EVIDENCE.md) |
-| EDITOR | OPEN | `d154071` подтвердил кисть, Undo/Redo, save/cook с точным live-to-cooked loose PNG, две страницы, 13 точек шва и семь границ. V7 endpoint edit пережил reopen/cook/repack, 22 кадра совпали в pack и loose. `6c7b917` ранее подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверка](PLACEMENT_INDEX_TUNING_EVIDENCE.md) |
+| PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
+| PERF | BLOCKED | Свежий `d154071`→`bd1826f` Tracy 3440/200k/горизонт/64 MiB. CPU streaming p95/p99 0,542/0,632→0,507/0,608 мс, 0 кадров >2 мс в обоих. Западный p99 0,651→0,695 мс. Порог p95 0,5 мс открыт. PresentMon по-прежнему пуст. Скрытый Win32 FIFO подтверждает capability первого пикселя на выходе, без замера actual viewer или visibility. Последние подтверждённые 111,10 FPS и шесть кругов с небольшим ростом RAM относятся к `5c00ea4`. [Профиль](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Показ](STATIC_MESH_BATCHES_EVIDENCE.md) |
+| START | BLOCKED | `d154071`→`bd1826f` при 3440/200k/64 MiB. От процесса до GPU-ready 1,505→1,429 с, первый route readback 1,538→1,456 с. Один warm-intent наблюдаемый запуск на вариант. Предыдущий WPR вернул `0x80070005`. По пяти архивным Tracy один texture startup выброс 113,972 мс, не разделённый на write/cache/scheduler. Cold I/O, shader miss и целевой корпус открыты. [Замеры](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
+| EDITOR | OPEN | `bd1826f` подтвердил кисть, Undo/Redo, Save/cook и exact live/cooked loose PNG, две страницы, 13 точек шва, семь границ. V7 endpoint прошёл Save/reopen/repack, 22 PNG совпали в pack/loose. `6c7b917` ранее подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
-| QUALITY | OPEN | `d154071` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, locked release, два CPU replay 5k/200k, независимое ревью, реальный horizon/Tracy, Portal Lab, editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_INDEX_TUNING_EVIDENCE.md) |
+| QUALITY | OPEN | `bd1826f` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, обе locked release, 2×2 exact replay на 5k/200k, независимое ревью, реальный horizon/Tracy, Portal Lab и editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 
 ## Работа и исполнители
 
@@ -1253,3 +1253,127 @@ Tracy `leaf-d154071-run1` из 3338 Update нашёл по 3287
 выборке с +4,5 MiB node capacity. Это точка для
 изучения плотности узлов, ещё без физического замера.
 Полный импорт Tamriel остаётся заблокированным.
+## Компактное хранение узлов размещений
+
+Предыдущий проход — прогресс. `0be03b9` содержит
+проверенный лист 8 с p95/p99 0,559/0,654 мс по полному
+маршруту. Запад ещё 0,599 мс. Лист 4 снижал CPU replay
+ещё примерно на 0,06 мс, но поднимал ёмкость узлов с
+4,5 до 9 MiB. Причина удорожания — почти вдвое больше
+узлов, в каждом дублируется диапазон листа. В Ghost
+(с.94, 102) повторно сверены плотность структуры,
+гранулярность bounds и проверка цены копирования.
+Visibility Buffer (с.4–5) показывает аналогичную цену
+представления данных при большом числе выборок, но
+GPU алгоритм оттуда к CPU BVH не переносится.
+
+1. На отдельном worktree проверить узел без диапазона
+   ordinal. Диапазон хранится у группы и передаётся в
+   рекурсию. При совпадающем медианном разбиении он
+   восстанавливается тем же start + len/2. В каждом
+   узле `Option<NonZeroUsize>` хранит позицию правого
+   ребёнка. `None` означает лист. Левый узел сразу
+   за родителем. Размеры и индекс остаются usize.
+   Сохраняются раннее отсечение, порядок ближнего
+   ребёнка и вся арифметика границ. Целевой layout
+   проверяется фактически, ожидание 72 → 56 B.
+2. Матрица same-binary old/compact × leaf 8/4 на 5k
+   и 200k. Два сбалансированных порядка, 216 exact
+   карт на корпус, 36 независимых сканов, exact
+   последовательности узлов при совпадающем размере
+   листа и conservative upper bound для обеих форм.
+   Отдельно timer, счётчики, live nodes/capacity,
+   построение и весь pre-read. GUID pack, позиции
+   камеры и runtime texture/geometry policies прежние.
+3. Выбранный кандидат проходит независимую проверку,
+   строгие обе сборки, свежий ordinary + Tracy на 3440
+   и текущий exact portal/editor/cook. P95 ≤0,5 мс и
+   p99 ≤1 мс сравниваются только по полному принятому
+   движению. Сравнить с `d154071` как реальным baseline.
+   Реальный показ и cold startup остаются независимыми.
+4. Отдельно разобрать уже имеющиеся трассы startup.
+   Из них можно установить источник разовых этапов
+   без нового запуска и проверить, где нужны холодные
+   наблюдения. PresentMon Vulkan/DX12 уже проверен.
+   Без нового диагностического признака пробы не
+   повторяются сверх сопутствующей записи обычной пары.
+
+Самопроверка. Каждая группа несёт собственный начальный
+ordinal range. Медиана вычисляется над числом ordinals,
+левая и правая части строятся и обходятся одинаково.
+Точность проверяется по каждому слоту и по всем leaf
+спанам. Проверка пика памяти различает узлы, capacity
+всего дерева и рабочий набор процесса. Промежуточный
+ускоренный режим не закрывает весь критерий Tamriel.
+
+Компактное хранение `f7fc06e` прошло независимое
+ревью. Scratch `b382d2b` 216 поз/36 плоских сканов
+на каждом из 5k/200k, exact hash, leaf span, group
+и первый/последний ordinal. Оба timed процесса
+закрыты. Compact4 vs текущий 8 CPU replay p95
+0,451→0,387 / 0,459→0,398 мс. Узел 72→56 B.
+На 200k shape4 9→7 MiB от уплотнения. Относительно
+текущего shape8 ёмкость узлов и групп +2568 KiB,
+build median +3,35–4,06 мс. Compact8 экономит
+1016 KiB и даёт почти те же speed p95. Для native
+выбран `bd1826f`, слот сборки у `authoring_residency_world`.
+
+Probe без surface подтвердил точный RTX 4070/NVIDIA
+621.14: `VK_EXT_present_timing` rev3, `present_id2`,
+`present_wait2`, без GOOGLE. Подготавливается
+ограниченный Win32 FIFO capabilities контроль.
+В пяти стартах room стабильные 28,5–32,6 мс,
+texture один выброс 113,972 мс при той же сборке,
+что ранее дала 0,184. First request buffer burst
+8506 B. Отдельная трассировка writes нужна для
+атрибуции, cold доказательства нет.
+[Отчёт](PLACEMENT_BVH_LAYOUT_EVIDENCE.md)
+
+Сборка `bd1826f` чиста, fmt, 171 workspace tests,
+strict ordinary/Tracy Clippy, widget smoke прошли.
+Обычный viewer SHA `26552B9A7BE65EBA43FC7DA22CE6C730F8F470AB243C59101FA1919797FC244A`,
+Tracy SHA `62DA188A5EB1991E9399865ED9F620E719BDA378C48EF399A7763C56EEB829D9`.
+Оба ordinary `d154071`→`bd1826f` закрылись 17:41:03Z.
+Три пары PNG точны, ресурсный оракул пройден,
+GPU-ready 1,505→1,429 с, kernel WS 735,305→741,738 MiB.
+Выборки Display нет. Слот у `authoring_residency_proof`.
+
+Первая скрытая попытка HWND остановлена локальной
+проверкой client size / output до vkCreateWin32SurfaceKHR.
+Это не вывод о поддержке Vulkan. Корректируем
+диагностику отдельно: валидный малый HWND на DISPLAY1,
+фактический client rect, без рендера и без влияния
+на рабочий пресет. Слот после физической пары.
+
+
+Portal/editor `bd1826f` закрыт 17:43:08Z. Оба
+варианта бюджета, две стороны, 22 PNG и 22 exact
+mip states на режим. Brush live/cooked loose,
+2 страницы, 13 seam samples и 7 точных границ.
+V7 +0,125 м через Save/reopen/repack, 22 PNG в
+pack/loose точны, старое приземление отвергнуто.
+Слот у `terrain_overview_runtime`; fresh pair
+`compact-bd1826f-run1` live 46896.
+Откорректированная HWND диагностика подготовлена
+обособленно, ожидает закрытия трассы и reducer.
+
+Exact Tracy `compact-bd1826f-run1` закрыт 17:45:33Z,
+reducer exit 0. 3339/3341 join, 3287/3288 moving.
+P95/p99 0,542/0,632→0,507/0,608 мс, максимум
+0,924→0,831. Западный directional p99 0,651→0,695.
+До порога p95 не хватает 6,85 мкс. Ноль >2 мс
+на движении. Все resource topology/pose gates.
+PresentMon пуст. Core candidate принят за
+replay exact и измеримый p95, +2568 KiB ёмкости
+и +6,433 MiB kernel WS в обычной паре описаны.
+
+Исправленный `hidden-fifo-surface-02` прошёл с
+client 640×360 на DISPLAY1, driver PCI прежний.
+Default и FIFO вернули timing true, stage mask 0x5.
+Это queue-operations-end и first-pixel-out. Visible
+0x8 отсутствует на этой поверхности. Уничтожены
+instance, surface и скрытый HWND. Свойства реального
+swapchain и собственно timestamps ещё не измерены.
+Следующий полезный контроль presentation — реальные
+отметки одного swapchain с отделением output stage от
+visibility. Исходная приёмка остаётся прежней.
