@@ -1,7 +1,7 @@
-use super::{TerrainLayout, TerrainLod, VERTEX_BYTES};
+use super::{TerrainLayout, TerrainLod, TerrainTile, VERTEX_BYTES};
 
 const COARSE_STRIDE: u32 = 4;
-const PAGE_SAMPLES: usize = (TerrainLayout::PAGE_CELLS + 1) as usize;
+const MAX_SAMPLES: usize = (2 * TerrainLayout::PAGE_CELLS + 1) as usize;
 
 pub(super) struct Topology {
     cells: [u32; 2],
@@ -56,7 +56,7 @@ impl Topology {
         })
     }
 
-    pub(super) fn indices(&self) -> Vec<u32> {
+    pub(super) fn indices(&self, stitch_mask: u8) -> Vec<u32> {
         let [width, depth] = self.cells;
         let perimeter = (2 * (width + depth)) as usize;
         // A triangulated disc with V vertices and B boundary edges has 2V - B - 2 faces.
@@ -66,8 +66,24 @@ impl Topology {
             step: [1; 2],
             cells: self.cells,
         };
-        if let Some(inner) = self.interior {
-            let mut lookup = [[u32::MAX; PAGE_SAMPLES]; PAGE_SAMPLES];
+        let outer_corners = outer.corners();
+        let inner = self.interior.or_else(|| {
+            // A stitched dense grid keeps its ordinary interior. At width or depth two
+            // this shrinks to a line or point, still leaving one strip on each side.
+            (stitch_mask != 0 && width >= 2 && depth >= 2).then(|| Grid {
+                start: [1; 2],
+                step: [1; 2],
+                cells: [width - 2, depth - 2],
+            })
+        });
+        let sides = [
+            TerrainTile::X_MIN,
+            TerrainTile::Z_MAX,
+            TerrainTile::X_MAX,
+            TerrainTile::Z_MIN,
+        ];
+        if let Some(inner) = inner {
+            let mut lookup = [[u32::MAX; MAX_SAMPLES]; MAX_SAMPLES];
             for (index, [x, z]) in self.samples().enumerate() {
                 lookup[z as usize][x as usize] = index as u32;
             }
@@ -77,7 +93,6 @@ impl Topology {
                 index
             };
             inner.append_indices(&mut indices, index);
-            let outer_corners = outer.corners();
             let inner_corners = inner.corners();
             // Joining corresponding corners divides the ring into four convex strips.
             for (side, axis) in [1, 0, 1, 0].into_iter().enumerate() {
@@ -86,13 +101,39 @@ impl Topology {
                 let inner_edge = [inner_corners[side], inner_corners[next]];
                 stitch_strip(
                     &mut indices,
-                    outer_edge,
-                    inner_edge,
+                    Edge {
+                        endpoints: outer_edge,
+                        step: 1,
+                        stitched: stitch_mask & sides[side] != 0,
+                    },
+                    Edge {
+                        endpoints: inner_edge,
+                        step: inner.step[axis],
+                        stitched: false,
+                    },
                     axis,
-                    inner.step[axis],
                     index,
                 );
             }
+        } else if stitch_mask != 0 {
+            // A one-cell-wide tile has only the two parallel boundary chains.
+            let side = usize::from(width != 1);
+            let corner = |offset| outer_corners[(side + offset) % 4];
+            stitch_strip(
+                &mut indices,
+                Edge {
+                    endpoints: [corner(0), corner(1)],
+                    step: 1,
+                    stitched: stitch_mask & sides[side] != 0,
+                },
+                Edge {
+                    endpoints: [corner(3), corner(2)],
+                    step: 1,
+                    stitched: stitch_mask & sides[side + 2] != 0,
+                },
+                1 - side,
+                |[x, z]| z * (width + 1) + x,
+            );
         } else {
             outer.append_indices(&mut indices, |[x, z]| z * (width + 1) + x);
         }
@@ -158,26 +199,38 @@ impl Grid {
     }
 }
 
+struct Edge {
+    endpoints: [[u32; 2]; 2],
+    step: u32,
+    stitched: bool,
+}
+
 fn stitch_strip(
     indices: &mut Vec<u32>,
-    [outer_start, outer_end]: [[u32; 2]; 2],
-    [inner_start, inner_end]: [[u32; 2]; 2],
+    outer_edge: Edge,
+    inner_edge: Edge,
     axis: usize,
-    inner_step: u32,
     index: impl Fn([u32; 2]) -> u32,
 ) {
+    let [outer_start, outer_end] = outer_edge.endpoints;
+    let inner_start = inner_edge.endpoints[0];
     let direction = (outer_end[axis] as i32 - outer_start[axis] as i32).signum();
     let distance = |coordinate: [u32; 2]| direction * coordinate[axis] as i32;
-    let edge = |start, end, step: u32| {
+    let edge = |Edge {
+                    endpoints: [start, end],
+                    step,
+                    stitched,
+                }: Edge| {
         let length = (distance(end) - distance(start)) as u32;
-        (1..=length / step).map(move |offset| {
+        (1..=length / step).filter_map(move |offset| {
             let mut coordinate = start;
             coordinate[axis] = (start[axis] as i32 + direction * (offset * step) as i32) as u32;
-            coordinate
+            (!stitched || coordinate == end || coordinate[axis].is_multiple_of(2))
+                .then_some(coordinate)
         })
     };
-    let mut outer = edge(outer_start, outer_end, 1).peekable();
-    let mut inner = edge(inner_start, inner_end, inner_step).peekable();
+    let mut outer = edge(outer_edge).peekable();
+    let mut inner = edge(inner_edge).peekable();
     let mut outside = index(outer_start);
     let mut inside = index(inner_start);
     // Advance one edge at a time, maintaining an increasing chord through the strip.
