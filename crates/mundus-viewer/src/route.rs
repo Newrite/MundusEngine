@@ -1,5 +1,6 @@
 use crate::{
     Pilot, SceneIndex,
+    environment::{AuthoredShadows, EnvironmentControls},
     portal::{HOLD_DISTANCE, Motion, PREFETCH_DISTANCE},
     render::Surface,
     stream::Stream,
@@ -7,6 +8,7 @@ use crate::{
 };
 use bevy::{
     app::AppExit,
+    camera::visibility::RenderLayers,
     diagnostic::{DiagnosticPath, DiagnosticsStore},
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
@@ -50,7 +52,68 @@ enum Step {
     TextureRetry,
     TextureRestore,
     ClosedCross,
+    ClosedHold,
+    WaterPhaseZero,
+    WaterPhaseShifted,
+    GardenShadows,
+    GardenShadowsOff,
+    RestoreShadows,
     Finish,
+}
+
+struct EnvironmentCheckpoint {
+    eye: Vec3,
+    target: Vec3,
+    scripted_seconds: f32,
+    shadow_override: Option<bool>,
+    screenshot: &'static str,
+    next: Step,
+}
+
+impl Step {
+    fn environment_checkpoint(self) -> Option<EnvironmentCheckpoint> {
+        let water = (Vec3::new(-3.5, 3.5, 8.5), Vec3::new(-6.6, 0.5, 5.05));
+        let garden = (Vec3::new(4.8, 3.4, 10.8), Vec3::new(5.55, 0.5, 4.8));
+        let ((eye, target), scripted_seconds, shadow_override, screenshot, next) = match self {
+            Self::WaterPhaseZero => (
+                water,
+                0.0,
+                None,
+                "14-water-phase-zero",
+                Self::WaterPhaseShifted,
+            ),
+            Self::WaterPhaseShifted => (
+                water,
+                1.75,
+                None,
+                "15-water-phase-shifted",
+                Self::GardenShadows,
+            ),
+            Self::GardenShadows => (
+                garden,
+                0.0,
+                None,
+                "16-garden-shadows",
+                Self::GardenShadowsOff,
+            ),
+            Self::GardenShadowsOff => (
+                garden,
+                0.0,
+                Some(false),
+                "17-garden-shadows-off",
+                Self::RestoreShadows,
+            ),
+            _ => return None,
+        };
+        Some(EnvironmentCheckpoint {
+            eye,
+            target,
+            scripted_seconds,
+            shadow_override,
+            screenshot,
+            next,
+        })
+    }
 }
 
 #[derive(Resource)]
@@ -64,7 +127,7 @@ pub struct Route {
     trace: BufWriter<File>,
     diagnostics: BufWriter<File>,
     pending: usize,
-    spawn_captured: bool,
+    checkpoint_captured: bool,
     before_hold: u32,
     failure: Option<String>,
 }
@@ -90,7 +153,7 @@ impl Route {
             trace,
             diagnostics,
             pending: 0,
-            spawn_captured: false,
+            checkpoint_captured: false,
             before_hold: 0,
             failure: None,
         })
@@ -98,10 +161,38 @@ impl Route {
     fn next(&mut self, step: Step) {
         self.step = step;
         self.frames = 0;
+        self.checkpoint_captured = false;
+    }
+    fn next_environment(
+        &mut self,
+        next: Step,
+        motion: &mut Motion,
+        controls: &mut EnvironmentControls,
+    ) {
+        if let Some(checkpoint) = next.environment_checkpoint() {
+            motion.0 = Some(
+                Transform::from_translation(checkpoint.eye).looking_at(checkpoint.target, Vec3::Y),
+            );
+            controls.scripted_seconds = Some(checkpoint.scripted_seconds);
+            controls.shadow_override = checkpoint.shadow_override;
+        } else {
+            controls.scripted_seconds = Some(0.0);
+            controls.shadow_override = None;
+        }
+        self.next(next);
+    }
+    fn capture_checkpoint(&mut self, commands: &mut Commands, name: &str) -> bool {
+        if !self.checkpoint_captured && self.pending == 0 {
+            self.request_screenshot(commands, name, true);
+        }
+        self.checkpoint_captured
     }
     fn capture(&mut self, commands: &mut Commands, name: &str) {
+        self.request_screenshot(commands, name, false);
+    }
+    fn request_screenshot(&mut self, commands: &mut Commands, name: &str, require_variation: bool) {
         let path = self.directory.join(format!("{name}.png"));
-        let spawn = name == "01-spawn";
+        let spawn = self.step == Step::Spawn;
         self.pending += 1;
         commands.spawn(Screenshot::primary_window()).observe(
             move |image: On<ScreenshotCaptured>, mut route: ResMut<Route>| {
@@ -113,14 +204,16 @@ impl Route {
                     .map_err(|e| e.to_string())
                     .and_then(|image| {
                         let rgb = image.to_rgb8();
-                        if spawn && !contains_pixel_variation(rgb.as_raw()) {
+                        if require_variation && !contains_pixel_variation(rgb.as_raw()) {
                             // The render target may still contain only the clear color
                             // after meshes and their draw pipelines have been prepared.
                             return Ok(());
                         }
                         rgb.save(&path).map_err(|e| e.to_string())?;
+                        if require_variation {
+                            route.checkpoint_captured = true;
+                        }
                         if spawn {
-                            route.spawn_captured = true;
                             info!("first non-clear route readback {readback_ms:.3} ms");
                         }
                         Ok(())
@@ -143,7 +236,7 @@ fn contains_pixel_variation(rgb: &[u8]) -> bool {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Route observes the scene and texture stream independently"
+    reason = "Route drives motion and environment independently of streaming"
 )]
 pub fn drive(
     mut commands: Commands,
@@ -153,6 +246,8 @@ pub fn drive(
     stream: Res<Stream>,
     mut textures: ResMut<crate::texture::TextureStream>,
     mut motion: ResMut<Motion>,
+    mut environment: ResMut<EnvironmentControls>,
+    lights: Query<(&DirectionalLight, &RenderLayers), With<AuthoredShadows>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let Some(mut r) = route else { return };
@@ -192,7 +287,7 @@ pub fn drive(
     r.frames += 1;
     // Each attempt must independently stop on the source side at the clamp,
     // even if an earlier attempt already incremented the blocked counter.
-    if r.frames == 1 && matches!(r.step, Step::Warm | Step::FrameHold | Step::Finish) {
+    if r.frames == 1 && matches!(r.step, Step::Warm | Step::FrameHold | Step::ClosedHold) {
         let signed_distance = (src.rotation * Vec3::Z)
             .dot(Vec3::from_array(pilot.pose.translation) - src.translation);
         if pilot.space != *spawn
@@ -206,14 +301,31 @@ pub fn drive(
             return;
         }
     }
+    let has_shadow_state = |enabled| {
+        let room = stream.layers(spawn);
+        lights
+            .iter()
+            .any(|(light, layers)| layers.intersects(&room) && light.shadow_maps_enabled == enabled)
+    };
+    if let Some(checkpoint) = r.step.environment_checkpoint() {
+        // Keep controls and the camera fixed through the readback. A light flag
+        // update in the main world precedes the corresponding GPU frame.
+        if r.frames >= 35
+            && stream.ready(spawn)
+            && textures.settled()
+            && has_shadow_state(checkpoint.shadow_override.unwrap_or(true))
+            && r.capture_checkpoint(&mut commands, checkpoint.screenshot)
+        {
+            r.next_environment(checkpoint.next, &mut motion, &mut environment);
+        }
+        return;
+    }
     // Poses are deterministic. Waits use observed residency, publication and
     // GPU readback. Each screenshot follows several presented frames at rest.
     match r.step {
         Step::Spawn if stream.ready(spawn) && textures.settled() && r.frames >= 35 => {
-            if r.spawn_captured {
+            if r.capture_checkpoint(&mut commands, "01-spawn") {
                 r.next(Step::Request);
-            } else if r.pending == 0 {
-                r.capture(&mut commands, "01-spawn");
             }
         }
         Step::Request => {
@@ -415,9 +527,18 @@ pub fn drive(
         Step::ClosedCross => {
             r.before_hold = pilot.blocked;
             motion.0 = Some(local(src, 0., -0.3, 0.));
-            r.next(Step::Finish);
+            r.next(Step::ClosedHold);
         }
-        Step::Finish if r.pending == 0 && r.frames >= 3 => {
+        Step::ClosedHold => {
+            // The proof cameras are authored for the Portal Lab courtyard.
+            if index.0.id == "portal-lab" && has_shadow_state(true) {
+                r.next_environment(Step::WaterPhaseZero, &mut motion, &mut environment);
+            } else {
+                r.next(Step::Finish);
+            }
+        }
+        Step::RestoreShadows if has_shadow_state(true) => r.next(Step::Finish),
+        Step::Finish if r.pending == 0 && r.frames >= 3 && textures.settled() => {
             if pilot.crossings != 2 || pilot.space != *spawn || stream.resident_names().count() != 1
             {
                 error!("route invariants failed");
@@ -490,12 +611,34 @@ pub fn record(
 
 #[cfg(test)]
 mod tests {
-    use super::contains_pixel_variation;
+    use super::{Step, contains_pixel_variation};
 
     #[test]
     fn route_startup_proof_rejects_a_clear_only_frame() {
         assert!(!contains_pixel_variation(&[]));
         assert!(!contains_pixel_variation(&[17, 32, 55, 17, 32, 55]));
         assert!(contains_pixel_variation(&[17, 32, 55, 17, 33, 55]));
+    }
+
+    #[test]
+    fn environment_route_changes_one_control_per_capture_pair() {
+        let water_zero = Step::WaterPhaseZero.environment_checkpoint().unwrap();
+        let water_shifted = water_zero.next.environment_checkpoint().unwrap();
+        assert_eq!(water_zero.eye, water_shifted.eye);
+        assert_eq!(water_zero.target, water_shifted.target);
+        assert_eq!(water_zero.scripted_seconds, 0.0);
+        assert_ne!(water_zero.scripted_seconds, water_shifted.scripted_seconds);
+        assert_eq!(water_zero.shadow_override, None);
+        assert_eq!(water_shifted.shadow_override, None);
+
+        let garden_shadows = water_shifted.next.environment_checkpoint().unwrap();
+        let garden_no_shadows = garden_shadows.next.environment_checkpoint().unwrap();
+        assert_eq!(garden_shadows.eye, garden_no_shadows.eye);
+        assert_eq!(garden_shadows.target, garden_no_shadows.target);
+        assert_eq!(garden_shadows.scripted_seconds, 0.0);
+        assert_eq!(garden_no_shadows.scripted_seconds, 0.0);
+        assert_eq!(garden_shadows.shadow_override, None);
+        assert_eq!(garden_no_shadows.shadow_override, Some(false));
+        assert_eq!(garden_no_shadows.next, Step::RestoreShadows);
     }
 }
