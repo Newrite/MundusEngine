@@ -9,6 +9,7 @@ struct Panel {
     editor: Editor,
     index: SceneIndex,
     stream: Stream,
+    space: &'static str,
     labels: Vec<(String, Pos2)>,
 }
 
@@ -26,7 +27,7 @@ impl Panel {
             show_panel(
                 ui.ctx(),
                 &mut self.editor,
-                "courtyard",
+                self.space,
                 &mut self.index,
                 &mut self.stream,
             )
@@ -100,6 +101,7 @@ fn editor_widgets_save_reopen() {
         editor,
         index,
         stream: Stream::new(Arc::clone(&vfs), Duration::ZERO),
+        space: "courtyard",
         labels: vec![],
     };
     for _ in 0..12 {
@@ -119,6 +121,13 @@ fn editor_widgets_save_reopen() {
     };
     let changed = placement(panel.editor.world.scene("courtyard").unwrap());
     assert_ne!(changed, placement(&start_scene));
+    panel.space = "observatory";
+    panel.frame(vec![]);
+    panel.click("Select object");
+    panel.click("floor");
+    panel.space = "courtyard";
+    panel.frame(vec![]);
+    panel.point("portal-jamb-west");
     panel.click("Undo");
     assert_eq!(
         placement(panel.editor.world.scene("courtyard").unwrap()),
