@@ -135,6 +135,14 @@ fn admit(
     })
 }
 
+pub(crate) struct StartupMip<'a> {
+    pub slot: usize,
+    pub id: &'a str,
+    pub required: u32,
+    pub allocation: Option<(u32, AssetId<Image>, TextureId)>,
+    pub budget_hold: bool,
+}
+
 struct Tier {
     slot: usize,
     mip: u32,
@@ -244,6 +252,23 @@ impl TextureStream {
             writer.flush()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn startup_main_targets(&self) -> impl Iterator<Item = StartupMip<'_>> {
+        self.demands.iter().filter_map(|(&slot, demand)| {
+            let required = demand.main?;
+            let allocation = self
+                .resident
+                .get(&slot)
+                .map(|a| (a.tier.mip, a.image.id(), a.gpu));
+            Some(StartupMip {
+                slot,
+                id: &self.metadata[slot].asset.id,
+                required,
+                allocation,
+                budget_hold: self.blocked.contains_key(&slot),
+            })
+        })
     }
 
     fn reserved(&self) -> u64 {

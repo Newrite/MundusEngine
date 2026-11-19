@@ -5,6 +5,7 @@ use std::{
     num::NonZeroU16,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -13,7 +14,7 @@ use bevy::{
     prelude::*,
     render::{
         render_resource::TextureFormat,
-        view::screenshot::{Screenshot, ScreenshotCaptured},
+        view::screenshot::{Capturing, Screenshot, ScreenshotCaptured},
     },
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
     time::Real,
@@ -243,6 +244,13 @@ pub(crate) struct TerrainFlightRoute {
     screenshot_save: Option<Task<Result<(), String>>>,
     sample: Option<MotionSample>,
     failure: Option<String>,
+    target_image: Option<(
+        Arc<crate::startup_coverage::ShotTicket>,
+        Entity,
+        Image,
+        Duration,
+    )>,
+    coarse_save: Option<Task<Result<(), String>>>,
 }
 
 impl TerrainFlightRoute {
@@ -325,7 +333,13 @@ impl TerrainFlightRoute {
             screenshot_save: None,
             sample: None,
             failure: None,
+            target_image: None,
+            coarse_save: None,
         })
+    }
+
+    pub(crate) fn startup_coverage_path(&self) -> PathBuf {
+        self.directory.join("startup_coverage.json")
     }
 
     pub(crate) fn recorded_rows(&self) -> u64 {
@@ -357,26 +371,57 @@ impl TerrainFlightRoute {
         Ok(())
     }
 
-    fn request_capture(&mut self, commands: &mut Commands, at: Vec3) {
+    fn request_capture(
+        &mut self,
+        commands: &mut Commands,
+        at: Vec3,
+        target: Option<&mut crate::startup_coverage::StartupCoverage>,
+    ) -> io::Result<()> {
         if self.capture_pending || self.screenshot_save.is_some() {
-            return;
+            return Ok(());
         }
         let leg = self.phase.leg();
         let name = leg.map_or_else(
-            || "startup.png".to_owned(),
+            || {
+                if target.is_some() {
+                    "startup-target.png"
+                } else {
+                    "startup.png"
+                }
+                .to_owned()
+            },
             |leg| format!("leg-{:02}-{}.png", leg.0, leg.direction()),
         );
         let path = self.directory.join(name);
         self.capture_pending = true;
-        commands.spawn(Screenshot::primary_window()).observe(
-            move |mut capture: On<ScreenshotCaptured>, mut route: ResMut<TerrainFlightRoute>| {
+        let mut entity = commands.spawn(Screenshot::primary_window());
+        let ticket = if let Some(probe) = target {
+            let ticket = probe.request_target(
+                entity.id(),
+                ms(self.started.elapsed()),
+                self.recorded_rows,
+            )?;
+            let marker = ticket.clone();
+            entity.observe(
+                move |_: On<Add<Capturing>>, frame: Res<bevy::diagnostic::FrameCount>| {
+                    marker.extracted(frame.0)
+                },
+            );
+            Some(ticket)
+        } else {
+            None
+        };
+        entity.observe(
+            move |mut capture: On<ScreenshotCaptured>, mut route: ResMut<TerrainFlightRoute>, mut coverage: Option<ResMut<crate::startup_coverage::StartupCoverage>>| {
                 route.capture_pending = false;
-                let result = route.capture(&mut capture.event_mut().image, &path, leg, at);
+                let entity=capture.event().entity;
+                let result = route.capture(&mut capture.event_mut().image, &path, leg, at, ticket.clone().map(|t|(t,entity)), coverage.as_deref_mut());
                 if let Err(error) = result {
                     route.failure = Some(format!("{}: {error}", path.display()));
                 }
             },
         );
+        Ok(())
     }
 
     fn capture(
@@ -385,14 +430,44 @@ impl TerrainFlightRoute {
         path: &Path,
         leg: Option<Leg>,
         at: Vec3,
+        target: Option<(Arc<crate::startup_coverage::ShotTicket>, Entity)>,
+        coverage: Option<&mut crate::startup_coverage::StartupCoverage>,
     ) -> Result<(), Box<dyn Error>> {
         let elapsed = self.started.elapsed();
         // A prepared draw can reach the render world a frame before the window shows it.
         if !window_pixel_variation(image)? {
+            if target.is_some()
+                && let Some(probe) = coverage
+            {
+                probe.invalidated()?;
+            }
             return Ok(());
         }
         let size = image.size();
         let image = std::mem::take(image);
+        if let Some((ticket, entity)) = target {
+            // The next Update rechecks current demands after streaming before accepting the pixels.
+            self.target_image = Some((ticket, entity, image, elapsed));
+            return Ok(());
+        }
+        self.save_image(image, path);
+        self.event("readback", elapsed, leg, at, size)?;
+        self.last_progress = Instant::now();
+        if let Some(leg) = leg {
+            self.phase = Phase::Flying {
+                leg,
+                captured: true,
+            };
+        } else if let Some(coverage) = coverage {
+            self.coarse_save = self.screenshot_save.take();
+            coverage.coarse_readback(ms(elapsed))?;
+        } else {
+            self.start_leg(Leg(1), at)?;
+        }
+        Ok(())
+    }
+
+    fn save_image(&mut self, image: Image, path: &Path) {
         let path = path.to_owned();
         self.screenshot_save = Some(AsyncComputeTaskPool::get().spawn(async move {
             image
@@ -406,17 +481,6 @@ impl TerrainFlightRoute {
                 })
                 .map_err(|error| format!("{}: {error}", path.display()))
         }));
-        self.event("readback", elapsed, leg, at, size)?;
-        self.last_progress = Instant::now();
-        if let Some(leg) = leg {
-            self.phase = Phase::Flying {
-                leg,
-                captured: true,
-            };
-        } else {
-            self.start_leg(Leg(1), at)?;
-        }
-        Ok(())
     }
 
     fn start_leg(&mut self, leg: Leg, at: Vec3) -> io::Result<()> {
@@ -495,6 +559,7 @@ impl TerrainFlightRoute {
         camera: Transform,
         room_ready: bool,
         terrain: &TerrainStream,
+        mut probe: Option<&mut crate::startup_coverage::StartupCoverage>,
     ) -> Result<bool, Box<dyn Error>> {
         let sample = self.sample.take().ok_or("missing flight motion sample")?;
         let actual = pose(camera);
@@ -505,10 +570,21 @@ impl TerrainFlightRoute {
             self.screenshot_save = None;
             result?;
         }
+        if let Some(task) = &mut self.coarse_save
+            && let Some(result) = block_on(poll_once(task))
+        {
+            self.coarse_save = None;
+            result?;
+        }
         if let Some(error) = self.failure.take() {
             return Err(error.into());
         }
         if self.last_progress.elapsed() > STALL_TIMEOUT {
+            if matches!(self.phase, Phase::Startup)
+                && let Some(probe) = probe.as_deref_mut()
+            {
+                probe.timeout()?;
+            }
             return Err(format!(
                 "terrain flight stalled for {STALL_TIMEOUT:?} at {}",
                 camera.translation
@@ -516,10 +592,50 @@ impl TerrainFlightRoute {
             .into());
         }
         let x = camera.translation.x;
+        if matches!(self.phase, Phase::Startup)
+            && let Some(probe) = probe.as_deref_mut()
+        {
+            if actual != self.camera() {
+                return Err("startup coverage camera moved before target readback".into());
+            }
+            let now = self.started.elapsed();
+            if room_ready && coverage.ready() && probe.first_target_ready(ms(now))? {
+                self.event("target_ready", now, None, camera.translation, UVec2::ZERO)?;
+            }
+            if let Some((ticket, entity, image, elapsed)) = self.target_image.take() {
+                if room_ready
+                    && coverage.ready()
+                    && let Some(receipt) =
+                        ticket.accepted(entity, probe.target_generation(), image.size())
+                {
+                    let size = image.size();
+                    self.save_image(image, &self.directory.join("startup-target.png"));
+                    probe.target_readback(ms(elapsed), receipt.clone())?;
+                    self.event("target_readback", elapsed, None, camera.translation, size)?;
+                    self.start_leg(Leg(1), camera.translation)?;
+                    return Ok(false);
+                }
+                probe.invalidated()?;
+            }
+            if probe.coarse_captured() {
+                if room_ready
+                    && coverage.ready()
+                    && !self.capture_pending
+                    && self.screenshot_save.is_none()
+                    && probe.target_generation().is_some()
+                {
+                    self.request_capture(commands, camera.translation, Some(probe))?;
+                }
+                return Ok(false);
+            }
+        }
         match self.phase {
             Phase::Startup if room_ready && coverage.ready() => {
                 if !self.startup_ready {
                     self.startup_ready = true;
+                    if let Some(probe) = probe {
+                        probe.coarse_ready(ms(self.started.elapsed()))?;
+                    }
                     self.event(
                         "startup_ready",
                         self.started.elapsed(),
@@ -528,7 +644,7 @@ impl TerrainFlightRoute {
                         UVec2::ZERO,
                     )?;
                 }
-                self.request_capture(commands, camera.translation);
+                self.request_capture(commands, camera.translation, None)?;
             }
             Phase::Startup => {}
             Phase::Flying { leg, captured } => {
@@ -543,10 +659,12 @@ impl TerrainFlightRoute {
                     _ => return Err(format!("terrain motion guard disagreed with coverage ({outcome}, allowed={allowed})").into()),
                 }
                 if !captured && x == self.path.midpoint() {
-                    self.request_capture(commands, camera.translation);
+                    self.request_capture(commands, camera.translation, None)?;
                 }
                 if captured && x == self.path.endpoint(leg) {
-                    if leg.0 == self.legs && self.screenshot_save.is_some() {
+                    if leg.0 == self.legs
+                        && (self.screenshot_save.is_some() || self.coarse_save.is_some())
+                    {
                         return Ok(false);
                     }
                     let elapsed = self.started.elapsed();
@@ -655,6 +773,7 @@ pub(crate) fn record(
     mut meshes: ResMut<crate::geometry::MeshStream>,
     mut textures: ResMut<crate::texture::TextureStream>,
     mut exit: MessageWriter<AppExit>,
+    mut probe: Option<ResMut<crate::startup_coverage::StartupCoverage>>,
 ) {
     let result = if route.space == pilot.space {
         route.update(
@@ -662,6 +781,7 @@ pub(crate) fn record(
             **camera,
             stream.ready(&pilot.space),
             &terrain,
+            probe.as_deref_mut(),
         )
     } else {
         Err("terrain flight unexpectedly changed space".into())

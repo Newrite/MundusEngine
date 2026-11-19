@@ -1,0 +1,629 @@
+use std::{
+    any::TypeId,
+    collections::{BTreeMap, HashMap},
+    fs, io,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+
+use crate::{
+    Pilot,
+    geometry::MeshStream,
+    stream::{PlacementDemand, StartupMeshCoverage, Stream},
+    terrain::{StartupTerrainCoverage, TerrainStream},
+    texture::TextureStream,
+};
+use bevy::{
+    diagnostic::FrameCount,
+    pbr::{PreparedMaterial, StaticMeshInstanceBuffers},
+    prelude::*,
+    render::{
+        ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
+        erased_render_asset::{ErasedRenderAssets, ExtractedAssets, prepare_erased_assets},
+        material_bind_groups::MaterialBindGroupAllocators,
+        render_asset::RenderAssets,
+        render_resource::TextureId,
+        texture::GpuImage,
+    },
+    window::PrimaryWindow,
+};
+use mundus_world::Pose;
+use serde::Serialize;
+
+type MaterialId = AssetId<StandardMaterial>;
+type StaticGroup = (Entity, Option<AssetId<Mesh>>, u32);
+
+#[derive(Clone, PartialEq)]
+struct Binding {
+    material: MaterialId,
+    image: AssetId<Image>,
+    gpu: TextureId,
+}
+
+impl Binding {
+    fn matches(&self, image: AssetId<Image>, gpu: TextureId) -> bool {
+        self.image == image && self.gpu == gpu
+    }
+}
+
+struct Request {
+    generation: u64,
+    bindings: Vec<Binding>,
+    groups: Arc<[StaticGroup]>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct CaptureReceipt {
+    entity: u64,
+    generation: u64,
+    route_frame: u64,
+    render_frame: u32,
+    resolution: [u32; 2],
+    ready: bool,
+}
+
+pub(crate) struct ShotTicket {
+    entity: Entity,
+    generation: u64,
+    route_frame: u64,
+    resolution: [u32; 2],
+    extracted: OnceLock<u32>,
+    receipt: OnceLock<CaptureReceipt>,
+}
+
+impl ShotTicket {
+    fn new(entity: Entity, generation: u64, route_frame: u64, resolution: [u32; 2]) -> Self {
+        Self {
+            entity,
+            generation,
+            route_frame,
+            resolution,
+            extracted: OnceLock::new(),
+            receipt: OnceLock::new(),
+        }
+    }
+    pub(crate) fn extracted(&self, frame: u32) {
+        let _ = self.extracted.set(frame);
+    }
+    fn attest(&self, render_frame: u32, generation: u64, ready: bool) {
+        if self.extracted.get() != Some(&render_frame) {
+            return;
+        }
+        let _ = self.receipt.set(CaptureReceipt {
+            entity: self.entity.to_bits(),
+            generation: self.generation,
+            route_frame: self.route_frame,
+            render_frame,
+            resolution: self.resolution,
+            ready: ready && generation == self.generation,
+        });
+    }
+    pub(crate) fn accepted(
+        &self,
+        entity: Entity,
+        generation: Option<u64>,
+        size: UVec2,
+    ) -> Option<&CaptureReceipt> {
+        self.receipt.get().filter(|r| {
+            r.ready
+                && self.entity == entity
+                && generation == Some(r.generation)
+                && size.to_array() == r.resolution
+        })
+    }
+}
+
+struct Acknowledgement {
+    generation: u64,
+    render_frame: u32,
+    materials: HashMap<MaterialId, (AssetId<Image>, TextureId)>,
+    groups: usize,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct TextureSlot {
+    id: String,
+    required_mip: u32,
+    resident_mip: Option<u32>,
+    budget_hold: bool,
+    resident_image: Option<String>,
+    resident_gpu: Option<String>,
+    render_image: Option<String>,
+    render_gpu: Option<String>,
+    bindings: usize,
+    cpu_confirmed: usize,
+    render_confirmed: usize,
+}
+
+impl TextureSlot {
+    fn ready(&self) -> bool {
+        self.resident_mip
+            .is_some_and(|mip| mip <= self.required_mip)
+            && self.bindings != 0
+            && self.cpu_confirmed == self.bindings
+            && self.render_confirmed == self.bindings
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Sample {
+    frame: u32,
+    route_frame: u64,
+    render_generation: Option<u64>,
+    render_frame: Option<u32>,
+    generation: u64,
+    space: String,
+    pose: Pose,
+    resolution: [u32; 2],
+    evaluated: bool,
+    terrain: StartupTerrainCoverage,
+    meshes: StartupMeshCoverage,
+    textures_required: usize,
+    textures_confirmed: usize,
+    textures: Vec<TextureSlot>,
+    native_groups_required: usize,
+    native_groups_confirmed: usize,
+    reason: &'static str,
+}
+
+#[derive(Default, Serialize)]
+struct Report {
+    status: &'static str,
+    coarse_ready_ms: Option<f64>,
+    coarse_readback_ms: Option<f64>,
+    target_ready_ms: Option<f64>,
+    target_readback_ms: Option<f64>,
+    target_ready_generation: Option<u64>,
+    target_ready_render_frame: Option<u32>,
+    target_capture_requested_ms: Option<f64>,
+    target_capture: Option<CaptureReceipt>,
+    rejected_target_readbacks: usize,
+    current: Option<Sample>,
+    coarse: Option<Sample>,
+}
+
+#[derive(Resource)]
+pub(crate) struct StartupCoverage {
+    path: PathBuf,
+    report: Report,
+    query: Option<Arc<Request>>,
+    ack: Option<Acknowledgement>,
+    done: bool,
+    shot: Option<Arc<ShotTicket>>,
+}
+
+impl StartupCoverage {
+    pub(crate) fn target_generation(&self) -> Option<u64> {
+        self.report
+            .current
+            .as_ref()
+            .filter(|s| s.reason == "ready")
+            .map(|s| s.generation)
+    }
+
+    pub(crate) fn coarse_captured(&self) -> bool {
+        self.report.coarse_readback_ms.is_some()
+    }
+
+    fn save(&self) -> io::Result<()> {
+        fs::write(&self.path, serde_json::to_vec_pretty(&self.report)?)
+    }
+    pub(crate) fn coarse_ready(&mut self, ms: f64) -> io::Result<()> {
+        self.report.status = "coarse_ready";
+        self.report.coarse_ready_ms = Some(ms);
+        self.save()
+    }
+    pub(crate) fn coarse_readback(&mut self, ms: f64) -> io::Result<()> {
+        self.report.status = "awaiting_target";
+        self.report.coarse_readback_ms = Some(ms);
+        self.report.coarse.clone_from(&self.report.current);
+        self.save()
+    }
+    pub(crate) fn first_target_ready(&mut self, ms: f64) -> io::Result<bool> {
+        if self.report.target_ready_ms.is_some() || self.target_generation().is_none() {
+            return Ok(false);
+        }
+        self.report.target_ready_ms = Some(ms);
+        self.report.target_ready_generation = self.target_generation();
+        self.report.target_ready_render_frame =
+            self.report.current.as_ref().and_then(|s| s.render_frame);
+        self.save()?;
+        Ok(true)
+    }
+    pub(crate) fn request_target(
+        &mut self,
+        entity: Entity,
+        ms: f64,
+        route_frame: u64,
+    ) -> io::Result<Arc<ShotTicket>> {
+        let current = self.report.current.as_ref().expect("target evaluated");
+        let ticket = Arc::new(ShotTicket::new(
+            entity,
+            current.generation,
+            route_frame,
+            current.resolution,
+        ));
+        self.shot = Some(ticket.clone());
+        self.report.status = "awaiting_target_readback";
+        self.report.target_capture_requested_ms = Some(ms);
+        self.save()?;
+        Ok(ticket)
+    }
+    pub(crate) fn invalidated(&mut self) -> io::Result<()> {
+        self.report.status = "awaiting_target";
+        self.report.rejected_target_readbacks += 1;
+        self.shot = None;
+        self.save()
+    }
+    pub(crate) fn target_readback(&mut self, ms: f64, receipt: CaptureReceipt) -> io::Result<()> {
+        self.report.status = "complete";
+        self.report.target_capture = Some(receipt);
+        self.shot = None;
+        self.report.target_readback_ms = Some(ms);
+        self.done = true;
+        self.query = None;
+        self.ack = None;
+        self.save()
+    }
+    pub(crate) fn timeout(&mut self) -> io::Result<()> {
+        self.report.status = "timeout";
+        self.save()
+    }
+}
+
+pub(crate) fn install(app: &mut App, path: PathBuf) {
+    app.insert_resource(StartupCoverage {
+        path,
+        report: Report::default(),
+        query: None,
+        ack: None,
+        done: false,
+        shot: None,
+    })
+    .add_systems(
+        Update,
+        sample
+            .after(crate::terrain::update)
+            .before(crate::route::record_terrain_flight)
+            .run_if(|p: Res<StartupCoverage>| !p.done),
+    );
+    let render = app.sub_app_mut(RenderApp);
+    render
+        .init_resource::<RenderProof>()
+        .add_systems(ExtractSchedule, transfer)
+        .add_systems(
+            Render,
+            (
+                observe_extracted
+                    .after(RenderSystems::ExtractCommands)
+                    .before(prepare_erased_assets::<MeshMaterial3d<StandardMaterial>>),
+                confirm
+                    .after(RenderSystems::PrepareBindGroups)
+                    .before(RenderSystems::Render),
+            ),
+        );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "This opt-in startup sample joins the actual streaming owners at the held main view"
+)]
+fn sample(
+    mut probe: ResMut<StartupCoverage>,
+    pilot: Res<Pilot>,
+    stream: Res<Stream>,
+    projected: Res<PlacementDemand>,
+    terrain: Res<TerrainStream>,
+    meshes: Res<MeshStream>,
+    textures: Res<TextureStream>,
+    materials: Res<Assets<StandardMaterial>>,
+    frame: Res<FrameCount>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    route: Res<crate::route::TerrainFlightRoute>,
+    physical_meshes: Query<&Mesh3d>,
+) {
+    let space = &pilot.space;
+    let evaluated = projected.evaluated_for(&stream, space);
+    let terrain = terrain.startup_coverage(space, Vec3::from_array(pilot.pose.translation));
+    let meshes = stream.startup_mesh_coverage(space, &meshes, &physical_meshes);
+    let mut by_slot = BTreeMap::<_, Vec<MaterialId>>::new();
+    for (room, slot, material) in stream.texture_bindings() {
+        if room == space {
+            by_slot.entry(slot).or_default().push(material);
+        }
+    }
+    let mut slots = Vec::new();
+    let mut bindings = Vec::new();
+    for target in textures.startup_main_targets() {
+        let crate::texture::StartupMip {
+            slot,
+            id,
+            required: required_mip,
+            allocation: resident,
+            budget_hold,
+        } = target;
+        let mut cpu_confirmed = 0;
+        let handles = by_slot.get(&slot).map(Vec::as_slice).unwrap_or_default();
+        if let Some((mip, image, gpu)) = resident
+            && mip <= required_mip
+        {
+            for &material in handles {
+                if materials
+                    .get(material)
+                    .and_then(|m| m.base_color_texture.as_ref())
+                    .map(Handle::id)
+                    == Some(image)
+                {
+                    cpu_confirmed += 1;
+                    bindings.push(Binding {
+                        material,
+                        image,
+                        gpu,
+                    });
+                }
+            }
+        }
+        slots.push(TextureSlot {
+            id: id.to_owned(),
+            resident_image: resident.map(|r| crate::geometry::handle_text(r.1)),
+            resident_gpu: resident.map(|r| format!("{:?}", r.2)),
+            render_image: None,
+            render_gpu: None,
+            required_mip,
+            resident_mip: resident.map(|r| r.0),
+            budget_hold,
+            bindings: handles.len(),
+            cpu_confirmed,
+            render_confirmed: 0,
+        });
+    }
+    let groups = || stream.startup_static_groups(space);
+    let previous = probe.query.as_deref();
+    let same_groups = previous.is_some_and(|p| groups().eq(p.groups.iter().copied()));
+    let resolution = window.physical_size().to_array();
+    let same_sample = probe.report.current.as_ref().is_some_and(|s| {
+        s.evaluated == evaluated
+            && s.pose == pilot.pose
+            && s.resolution == resolution
+            && s.space == *space
+            && s.terrain == terrain
+            && s.meshes == meshes
+            && s.textures.len() == slots.len()
+            && s.textures.iter().zip(&slots).all(|(a, b)| {
+                a.id == b.id && a.required_mip == b.required_mip && a.bindings == b.bindings
+            })
+    });
+    if !(same_sample && same_groups && previous.is_some_and(|p| p.bindings == bindings)) {
+        let generation = previous.map_or(1, |p| p.generation + 1);
+        let groups = if same_groups {
+            Arc::clone(&previous.unwrap().groups)
+        } else {
+            groups().collect()
+        };
+        probe.query = Some(Arc::new(Request {
+            generation,
+            groups,
+            bindings,
+        }));
+    }
+    let query = probe
+        .query
+        .as_deref()
+        .expect("sample always issues a request");
+    let ack = probe
+        .ack
+        .as_ref()
+        .filter(|a| a.generation == query.generation);
+    let mut offset = 0;
+    for slot in &mut slots {
+        let bound = &query.bindings[offset..offset + slot.cpu_confirmed];
+        if let Some(ack) = ack {
+            for b in bound {
+                if let Some(&(image, gpu)) = ack.materials.get(&b.material)
+                    && image == b.image
+                    && gpu == b.gpu
+                {
+                    slot.render_confirmed += 1;
+                    if slot.render_image.is_none() {
+                        slot.render_image = Some(crate::geometry::handle_text(image));
+                        slot.render_gpu = Some(format!("{gpu:?}"));
+                    }
+                }
+            }
+        }
+        offset += slot.cpu_confirmed;
+    }
+    let textures_confirmed = slots.iter().filter(|s| s.ready()).count();
+    let native_groups_required = query.groups.len();
+    let native_groups_confirmed = ack.map_or(0, |a| a.groups);
+    let reason = if !evaluated {
+        "projection_pending"
+    } else if !terrain.ready {
+        "terrain_pending"
+    } else if !meshes.ready {
+        "mesh_pending"
+    } else if slots.iter().any(|s| s.bindings == 0) {
+        "texture_missing_binding"
+    } else if textures_confirmed != slots.len() {
+        "texture_pending"
+    } else if ack.is_none() || native_groups_confirmed != native_groups_required {
+        "render_pending"
+    } else {
+        "ready"
+    };
+    probe.report.current = Some(Sample {
+        frame: frame.0,
+        route_frame: route.recorded_rows() + 1,
+        render_generation: ack.map(|a| a.generation),
+        render_frame: ack.map(|a| a.render_frame),
+        generation: query.generation,
+        space: space.clone(),
+        pose: pilot.pose,
+        resolution,
+        evaluated,
+        terrain,
+        meshes,
+        textures_required: slots.len(),
+        textures_confirmed,
+        textures: slots,
+        native_groups_required,
+        native_groups_confirmed,
+        reason,
+    });
+}
+
+#[derive(Resource, Default)]
+struct RenderProof {
+    query: Option<Arc<Request>>,
+    images: HashMap<MaterialId, AssetId<Image>>,
+    ack: Option<Acknowledgement>,
+    finished: bool,
+    shot: Option<Arc<ShotTicket>>,
+}
+
+fn transfer(mut main: ResMut<MainWorld>, mut proof: ResMut<RenderProof>) {
+    if proof.finished {
+        return;
+    }
+    let mut probe = main.resource_mut::<StartupCoverage>();
+    probe.ack = proof.ack.take();
+    proof.query = probe.query.clone();
+    proof.shot = probe.shot.clone();
+    if probe.done {
+        proof.images.clear();
+        proof.finished = true;
+    }
+}
+
+fn observe_extracted(
+    mut proof: ResMut<RenderProof>,
+    extracted: Res<ExtractedAssets<MeshMaterial3d<StandardMaterial>>>,
+) {
+    if proof.query.is_none() {
+        return;
+    }
+    for id in &extracted.removed {
+        proof.images.remove(id);
+    }
+    for (id, m) in &extracted.extracted {
+        if let Some(image) = &m.base_color_texture {
+            proof.images.insert(*id, image.id());
+        } else {
+            proof.images.remove(id);
+        }
+    }
+}
+
+fn confirm(
+    mut proof: ResMut<RenderProof>,
+    prepared: Res<ErasedRenderAssets<PreparedMaterial>>,
+    allocators: Res<MaterialBindGroupAllocators>,
+    images: Res<RenderAssets<GpuImage>>,
+    buffers: Option<Res<StaticMeshInstanceBuffers>>,
+    frame: Res<FrameCount>,
+) {
+    let Some(q) = &proof.query else {
+        return;
+    };
+    let allocator = allocators.get(&TypeId::of::<StandardMaterial>());
+    let materials: HashMap<_, _> = q
+        .bindings
+        .iter()
+        .filter_map(|b| {
+            // Bevy removes the previous prepared asset upon fresh extraction, including retries.
+            let image = *proof.images.get(&b.material)?;
+            let gpu = images.get(image)?.texture.id();
+            let material = prepared.get(b.material)?;
+            let slab = allocator?.get(material.binding.group)?;
+            let _group = slab.bind_group()?;
+            (b.matches(image, gpu)).then_some((b.material, (image, gpu)))
+        })
+        .collect();
+    let groups = q
+        .groups
+        .iter()
+        .filter(|&&(entity, mesh, count)| {
+            mesh.and_then(|id| buffers.as_ref()?.instance_count(entity.into(), id)) == Some(count)
+        })
+        .count();
+    if let Some(shot) = &proof.shot {
+        let ready = groups == q.groups.len()
+            && q.bindings
+                .iter()
+                .all(|b| materials.get(&b.material) == Some(&(b.image, b.gpu)));
+        shot.attest(frame.0, q.generation, ready);
+    }
+    proof.ack = Some(Acknowledgement {
+        generation: q.generation,
+        render_frame: frame.0,
+        materials,
+        groups,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_texture_requires_the_requested_mip_and_actual_bindings() {
+        let mut slot = TextureSlot {
+            required_mip: 2,
+            ..default()
+        };
+        assert!(!slot.ready());
+        slot.resident_mip = Some(1);
+        assert!(!slot.ready());
+        slot.bindings = 2;
+        slot.cpu_confirmed = 2;
+        slot.render_confirmed = 1;
+        assert!(!slot.ready());
+        slot.render_confirmed = 2;
+        assert!(slot.ready());
+        slot.resident_mip = Some(3);
+        assert!(!slot.ready());
+        slot.resident_mip = None;
+        assert!(!slot.ready());
+    }
+
+    #[test]
+    fn same_material_id_requires_the_current_extracted_image_and_gpu() {
+        let mut images = Assets::<Image>::default();
+        let old = images.add(Image::default());
+        let current = images.add(Image::default());
+        let expected = Binding {
+            material: AssetId::default(),
+            image: current.id(),
+            gpu: TextureId::new(),
+        };
+        assert!(!expected.matches(old.id(), expected.gpu));
+        assert!(!expected.matches(current.id(), TextureId::new()));
+        assert!(expected.matches(current.id(), expected.gpu));
+    }
+
+    #[test]
+    fn screenshot_receipt_only_accepts_its_first_extracted_frame_and_generation() {
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let size = UVec2::new(3440, 1440);
+        let missed = ShotTicket::new(entity, 9, 17, size.to_array());
+        missed.attest(17, 9, true);
+        missed.extracted(18);
+        missed.attest(18, 8, true);
+        missed.extracted(19);
+        missed.attest(19, 9, true);
+        assert!(missed.accepted(entity, Some(9), size).is_none());
+        let exact = ShotTicket::new(entity, 9, 17, size.to_array());
+        exact.extracted(18);
+        exact.attest(18, 9, true);
+        exact.attest(19, 8, false);
+        assert!(exact.accepted(other, Some(9), size).is_none());
+        assert!(exact.accepted(entity, Some(8), size).is_none());
+        assert!(exact.accepted(entity, Some(9), UVec2::ONE).is_none());
+        assert_eq!(
+            exact.accepted(entity, Some(9), size).unwrap().render_frame,
+            18
+        );
+    }
+}

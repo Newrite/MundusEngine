@@ -363,6 +363,7 @@ impl Stream {
         &self,
         space: &str,
         meshes: &MeshStream,
+        physical_meshes: &Query<&Mesh3d>,
     ) -> StartupMeshCoverage {
         let room = self.resident.get(space);
         let mut slots = Vec::new();
@@ -371,7 +372,11 @@ impl Stream {
                 slots.push(meshes.startup_slot(
                     slot,
                     group.bound,
-                    group.draws.iter().map(|&d| room.assets[d].1),
+                    group.draws.iter().map(|&d| {
+                        let (entity, cached, _) = room.assets[d];
+                        let physical = physical_meshes.get(entity).ok()?.id();
+                        (cached == Some(physical)).then_some(physical)
+                    }),
                 ));
             }
         }

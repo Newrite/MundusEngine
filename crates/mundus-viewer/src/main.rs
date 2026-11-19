@@ -6,6 +6,7 @@ mod portal;
 mod render;
 mod residency;
 mod route;
+mod startup_coverage;
 mod stream;
 mod terrain;
 mod texture;
@@ -510,6 +511,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         );
     }
     if let Some(route) = flight_route {
+        if settings.startup_coverage {
+            startup_coverage::install(&mut app, route.startup_coverage_path());
+        }
         app.insert_resource(route).add_systems(
             Update,
             (

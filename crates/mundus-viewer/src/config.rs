@@ -94,6 +94,8 @@ pub struct ProfilingOverrides {
     pub tracy: Option<bool>,
     #[serde(deserialize_with = "specified")]
     gpu_frame_timing: Option<bool>,
+    #[serde(deserialize_with = "specified")]
+    startup_coverage: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -115,6 +117,7 @@ pub struct Settings {
     pub load_delay: Duration,
     pub tracy: bool,
     pub gpu_frame_timing: bool,
+    pub startup_coverage: bool,
 }
 
 impl Overrides {
@@ -184,6 +187,11 @@ impl Overrides {
                     .or(file.load_delay_ms)
                     .unwrap_or(if terrain_edit_route { 80 } else { 0 }),
             ),
+            startup_coverage: self
+                .profiling
+                .startup_coverage
+                .or(file.profiling.startup_coverage)
+                .unwrap_or(false),
             gpu_frame_timing: self
                 .profiling
                 .gpu_frame_timing
@@ -195,6 +203,9 @@ impl Overrides {
                 .or(file.profiling.tracy)
                 .unwrap_or(false),
         };
+        if settings.startup_coverage && !terrain_flight_route {
+            return Err("profiling.startup_coverage requires --terrain-flight-route".into());
+        }
         if settings.gpu_frame_timing && !terrain_flight_route {
             return Err("profiling.gpu_frame_timing requires --terrain-flight-route".into());
         }
@@ -260,6 +271,20 @@ mod tests {
                 options.flight_evidence.is_some(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn startup_coverage_is_an_explicit_flight_only_measurement() {
+        let on = || Overrides::from_json(br#"{"profiling":{"startup_coverage":true}}"#).unwrap();
+        assert!(
+            !Overrides::default()
+                .resolve(None, false, true)
+                .unwrap()
+                .startup_coverage
+        );
+        assert!(on().resolve(None, false, true).unwrap().startup_coverage);
+        assert!(on().resolve(None, false, false).is_err());
+        assert!(Overrides::from_json(br#"{"profiling":{"startup_coverage":null}}"#).is_err());
     }
 
     #[test]

@@ -73,6 +73,13 @@ impl DemandInputs {
 }
 
 impl PlacementDemand {
+    pub(crate) fn evaluated_for(&self, stream: &Stream, space: &str) -> bool {
+        self.previous.main.is_some()
+            && self.previous.main_space == space
+            && self.previous.placement_revision == stream.placement_revision
+            && stream.resident.contains_key(space)
+    }
+
     fn project(&mut self, index: &PlacementIndex, view: &TextureView, main: bool, meshes: bool) {
         let volume = view.culling_volume();
         for group in &index.groups {
