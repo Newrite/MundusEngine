@@ -1240,6 +1240,8 @@ pub(crate) fn update(
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.update.terrain").entered();
     let start = terrain.trace.is_some().then(std::time::Instant::now);
     terrain.frame += 1;
     let result = (|| -> io::Result<()> {
@@ -1277,6 +1279,8 @@ pub(crate) fn observe_gpu(
     materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     device: Res<RenderDevice>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.ack.terrain").entered();
     let mut stream = world.resource_mut::<TerrainStream>();
     let limit = device.limits().max_buffer_size;
     stream.needs_work |= stream.device_limit != limit;

@@ -490,6 +490,8 @@ impl TextureStream {
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
+                #[cfg(feature = "tracy")]
+                let _zone = info_span!("streaming.worker.texture.read").entered();
                 crate::residency::read_range(&vfs, &key, tail.range, len, read_bound)
             });
             self.blocked.remove(&slot);
@@ -575,6 +577,8 @@ pub fn update(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.update.texture").entered();
     textures.frame += 1;
     textures.update_demand(&stream, &pilot, &surface, window.physical_size());
     let gone: Vec<_> = textures
@@ -605,6 +609,8 @@ pub fn observe_gpu(
     images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.ack.texture").entered();
     let mut textures = world.resource_mut::<TextureStream>();
     textures.device_dimension = device.limits().max_texture_dimension_2d;
     let uploaded = textures.job.as_ref().and_then(|job| {

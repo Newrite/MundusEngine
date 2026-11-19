@@ -163,20 +163,29 @@ impl PageSource {
             PageData::Cooked => {
                 let key = TerrainLayout::key(&r.space, r.coord, r.lod);
                 let len = r.cost.logical;
-                match residency::read_range(&vfs, &key, 0..len, len, r.cost.read) {
-                    Ok(read) => (
-                        self.layout
-                            .decode_page(r.coord, r.lod, &read.bytes)
-                            .map_err(|e| format!("{key}: {e}")),
-                        read.payload_bytes_read,
-                    ),
-                    Err(e) => return (Err(format!("{key}: {e}")), 0),
-                }
+                let read = {
+                    #[cfg(feature = "tracy")]
+                    let _zone = info_span!("streaming.worker.terrain.read").entered();
+                    match residency::read_range(&vfs, &key, 0..len, len, r.cost.read) {
+                        Ok(read) => read,
+                        Err(e) => return (Err(format!("{key}: {e}")), 0),
+                    }
+                };
+                #[cfg(feature = "tracy")]
+                let _zone = info_span!("streaming.worker.terrain.decode").entered();
+                (
+                    self.layout
+                        .decode_page(r.coord, r.lod, &read.bytes)
+                        .map_err(|e| format!("{key}: {e}")),
+                    read.payload_bytes_read,
+                )
             }
         };
         (page.0.and_then(|page| self.build_meshes(page, r)), page.1)
     }
     fn build_meshes(&self, page: TerrainPage, r: &Request) -> Result<Built, String> {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.worker.terrain.mesh").entered();
         if page
             .vertices
             .iter()
