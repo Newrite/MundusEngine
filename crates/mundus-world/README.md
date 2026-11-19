@@ -2,7 +2,7 @@
 
 Mount `data/portal-lab` as the loose authoring root. Portal Lab is an original two-space map with a cool stone courtyard, a warm observatory, and a single bidirectional opening at `courtyard-observatory`. From the spawn, move along −Z through the courtyard opening. The observatory opens toward +X. Its near column partly occludes the orrery as the view moves laterally.
 
-## Version 5 resources
+## Version 6 resources
 
 | Logical key | Record fields |
 | --- | --- |
@@ -13,8 +13,9 @@ Mount `data/portal-lab` as the loose authoring root. Portal Lab is an original t
 | `*.rgba8` | Tight RGBA8 sRGB mip chain |
 | `*.mesh` | Contiguous indexed mesh LOD ranges |
 | `terrain/{space}/{x}-{z}-{coarse|fine}.terrain` | Derived terrain page payload |
+| `terrain/{space}/overview/{level}/{x}-{z}.terrain` | Derived medium- and far-terrain tile payload |
 
-Every record root declares `version: 5`. Readers reject other versions and unknown fields. Resource names are canonical relative paths with lowercase ASCII components. A space has its own `id`, `scene` payload path, and axis-aligned `bounds` with finite, strictly increasing XYZ `min` and `max`. Space IDs and resource paths are each unique within the world. Resource paths cannot conflict as files and directories. Use record IDs matching `[a-z0-9][a-z0-9_-]*`.
+Every record root declares `version: 6`. Readers reject other versions and unknown fields. Resource names are canonical relative paths with lowercase ASCII components. A space has its own `id`, `scene` payload path, and axis-aligned `bounds` with finite, strictly increasing XYZ `min` and `max`. Space IDs and resource paths are each unique within the world. Resource paths cannot conflict as files and directories. Use record IDs matching `[a-z0-9][a-z0-9_-]*`.
 
 A pose has finite XYZ `translation` and XYZW `rotation` in the space's local coordinates. Quaternion length squared must be within 0.0001 of one. A placement has an `id` unique inside its space, a `pose`, and a `base` referencing a world-unique base object ID. It may carry the typed `marker` value `inspectable`. Placements and base objects can carry independent `origin` strings for provenance. The cooker preserves those strings as authored.
 
@@ -34,6 +35,16 @@ A cooked scene with terrain carries `terrain_pages` with the same `origin`, `spa
 
 `TerrainLayout` derives pages of 16×16 cells with partial edge pages where needed. Fine pages reproduce the authored triangles. Coarse pages retain the fine perimeter and reduce the interior to a lattice with a stride of four cells. Both levels compute normals from the canonical neighboring samples across page boundaries. Each level's payload stores a little-endian `f32` height, three little-endian `f32` normal components, and a `u16` material for each vertex. The descriptor and level reconstruct XZ positions and indices.
 
+A layout wider than five base pages on either axis requires overview
+products. A level k tile covers up to 2^k base pages per axis. The
+layout clips tiles at the sample rectangle and enumerates them through
+one root. Each overview payload uses the same 18-byte vertex layout.
+The canonical boundary takes a sample every 2^(k−1) grid cells and
+retains both endpoints. A stitch mask changes the reconstructed
+indices on the finer side where the neighbor is one overview level
+coarser. A level 1 edge and a base page already share the same sample
+step. All variants of a tile share one VFS key and payload.
+
 A scene may contain one `sun`. Its finite, nonzero XYZ `direction` describes the direction the light travels in space-local coordinates. `color` has RGB components in `[0, 1]`. `illuminance` in lux and `shadow_distance` in world units are positive and finite. `shadows` enables shadow maps. Portal Lab uses a shadow-casting outdoor sun and a warm directional light in the observatory.
 
 Each `water_surfaces` entry has an `id`, finite space-local XYZ `vertices`, and one or more upward-facing triangles of zero-based vertex indices. Each triangle must have a positive Y component of its geometric normal. All vertices fit in the space bounds. Water also carries RGB `color` and `opacity` in `[0, 1]`, a finite XZ `flow` vector, and positive finite `wave_scale`. Portal Lab includes an octagonal basin surface and a finite spillway that descends along +Z.
@@ -48,9 +59,9 @@ Open only the index at runtime with `WorldIndex::from_bytes`. The index requires
 
 Each brush stroke visits the grid samples whose published `sample_position` lies within its radius. Height and smooth edits use linear radial falloff. Smooth computes a 3×3 average from the samples before the stroke. Paint assigns the material for the closed disk. Changes outside validated bounds reject the entire stroke. Undo and redo retain in-session changes, and `write_user_layer` writes sparse overrides relative to the original authoring records. The caller owns publication of that file.
 
-`cook_to` accepts a logical-key reader, a staging writer for derived products, and a staging callback for declared binary payloads. It validates the authoring index and optional layer, then applies overrides and emits each cooked scene as compact JSON at its original payload key. It emits terrain pages individually from the edited source grid. The cooker streams each texture and mesh through the VFS and verifies the declared length. It stages the cooked index last. The cooker holds one decoded scene and builds one page at a time. The editor holds the current map and its in-session history.
+`cook_to` accepts a logical-key reader, a staging writer for derived products, and a staging callback for declared binary payloads. It validates the authoring index and optional layer, then applies overrides and emits each cooked scene as compact JSON at its original payload key. It emits terrain pages and required overview tiles individually from the edited source grid. The cooker streams each texture and mesh through the VFS and verifies the declared length. It stages the cooked index last. The cooker holds one decoded scene and builds one page at a time. The editor holds the current map and its in-session history.
 
-`cook_cached_to` passes the product kind, content hash, and compile callback to its cache. Scene hashes cover cooked metadata, the containing space, and the referenced base records and their mesh bounds. Terrain page hashes cover the layout, coordinates, LOD, and only the sample data used by the page, including the height halo for normals. A verified page cache hit skips tessellation. The packed cooker reports scene and terrain page reuse independently. Both entry points validate source data and stage every declared payload.
+`cook_cached_to` passes the product kind, content hash, and compile callback to its cache. Scene hashes cover cooked metadata, the containing space, and the referenced base records and their mesh bounds. Terrain page hashes cover the layout, coordinates, LOD, and only the sample data used by the page, including the height halo for normals. A verified page cache hit skips tessellation. The packed cooker reports reuse separately for scenes, terrain pages, and overview tiles. Both entry points validate source data and stage every declared payload.
 
 `mundus-cook --loose SOURCE DEST [USER_LAYER]` publishes the same logical resources and bytes to a fresh loose VFS root. It builds the snapshot in a sibling staging directory and renames it into place after a successful cook.
 
