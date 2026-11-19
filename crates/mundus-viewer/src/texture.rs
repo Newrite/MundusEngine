@@ -1,10 +1,14 @@
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "tracy")]
+mod trace_file;
 mod view;
 
+#[cfg(not(feature = "tracy"))]
+use std::fs::File as TraceFile;
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::{self, BufWriter, Write},
     path::Path,
     sync::Arc,
@@ -32,6 +36,8 @@ use crate::{
     Pilot,
     stream::{PlacementDemand, Stream},
 };
+#[cfg(feature = "tracy")]
+use trace_file::TraceFile;
 pub(crate) use view::CullingVolume;
 pub use view::{SubjectBounds, TextureView};
 
@@ -174,7 +180,7 @@ pub struct TextureStream {
     device_dimension: u32,
     delay: Duration,
     frame: u64,
-    trace: Option<BufWriter<File>>,
+    trace: Option<BufWriter<TraceFile>>,
     trace_error: Option<io::Error>,
     blocked: BTreeMap<usize, u32>,
 }
@@ -189,7 +195,7 @@ impl TextureStream {
     ) -> io::Result<Self> {
         let trace = evidence.map(|dir| -> io::Result<_> {
             fs::create_dir_all(dir)?;
-            let mut writer = BufWriter::new(File::create(dir.join("textures.csv"))?);
+            let mut writer = BufWriter::new(TraceFile::create(dir.join("textures.csv"))?);
             writeln!(writer, "frame,event,texture,main_mip,portal_mip,mip,width,height,mip_count,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_texture,gpu_reserved_bytes,gpu_budget,read_budget")?;
             Ok(writer)
         }).transpose()?;
@@ -291,6 +297,8 @@ impl TextureStream {
     }
 
     fn update_demand(&mut self, projected: &PlacementDemand) {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.update.texture.demand").entered();
         let mut changes = Vec::new();
         for (&slot, pixels) in &projected.textures {
             let meta = &self.metadata[slot];
@@ -333,6 +341,8 @@ impl TextureStream {
     }
 
     fn poll_job(&mut self, images: &mut Assets<Image>) -> io::Result<()> {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.update.texture.poll").entered();
         let Some(mut job) = self.job.take() else {
             return Ok(());
         };
@@ -406,6 +416,8 @@ impl TextureStream {
     }
 
     fn schedule(&mut self) {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.update.texture.schedule").entered();
         if self.job.is_some() || self.device_dimension == 0 {
             return;
         }
@@ -495,6 +507,8 @@ impl TextureStream {
     }
 
     fn bind(&mut self, stream: &Stream, main_room: &str, materials: &mut Assets<StandardMaterial>) {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.update.texture.bind").entered();
         for (room, slot, material) in stream.texture_bindings() {
             let image = self.resident.get(&slot).map(|a| &a.image);
             let wanted = image.map_or(AssetId::default(), Handle::id);
