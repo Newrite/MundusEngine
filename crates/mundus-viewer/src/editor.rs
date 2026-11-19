@@ -1,4 +1,11 @@
-use std::{collections::HashMap, error::Error, fs, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fs,
+    io::{BufWriter, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use crate::{Pilot, SceneIndex, stream::Stream, terrain::TerrainStream};
 use bevy::prelude::*;
@@ -62,7 +69,11 @@ impl Editor {
         let parent = output.parent().ok_or("missing edit layer directory")?;
         fs::create_dir_all(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        self.world.write_user_layer(temp.as_file_mut())?;
+        {
+            let mut writer = BufWriter::new(temp.as_file_mut());
+            self.world.write_user_layer(&mut writer)?;
+            writer.flush()?;
+        }
         temp.as_file().sync_all()?;
         temp.persist(output)?;
         Ok(())
@@ -237,7 +248,11 @@ impl Editor {
                         *index = SceneIndex::new(Arc::new(self.world.index().clone()));
                     }
                     EditorChange::Placement { .. } => stream.revision += 1,
-                    EditorChange::Terrain { space, pages } => stream.terrain_changed(space, pages),
+                    EditorChange::Terrain {
+                        space,
+                        pages,
+                        samples,
+                    } => stream.terrain_changed(space, pages, samples),
                 }
                 self.message = "Unsaved changes".into();
                 true

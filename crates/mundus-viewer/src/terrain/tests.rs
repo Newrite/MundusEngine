@@ -56,6 +56,7 @@ impl Fixture {
         terrain.rooms.insert(
             "yard".into(),
             Room {
+                live: default(),
                 near_changed: true,
                 root,
                 revision: 0,
@@ -100,6 +101,7 @@ impl Fixture {
         assert!(self.terrain.reserved <= self.terrain.budgets.gpu_bytes);
         assert!(self.terrain.job.is_none());
         let request = Request {
+            digest: None,
             space: "yard".into(),
             root: room.root,
             revision: room.revision,
@@ -352,9 +354,11 @@ fn replacement_requires_room_for_the_whole_group_even_if_one_page_fits() {
     let old = [0, 1].map(|x| f.terrain.coarse_binding("yard", [x, 0]));
     let budget = f.terrain.reserved + f.terrain.reserved / 2;
     f.terrain.budgets.gpu_bytes = budget;
-    f.rooms.terrain_changed("yard".into(), [[0, 0]].into());
-    f.rooms.terrain_changed("yard".into(), [[1, 0]].into());
-    let (epoch, dirty) = f.rooms.terrain_changes.remove("yard").unwrap();
+    f.rooms
+        .terrain_changed("yard".into(), [[0, 0]].into(), vec![]);
+    f.rooms
+        .terrain_changed("yard".into(), [[1, 0]].into(), vec![]);
+    let (epoch, dirty, _) = f.rooms.terrain_changes.remove("yard").unwrap();
     assert_eq!(epoch, 2);
     f.terrain.changed("yard", epoch, dirty).unwrap();
     f.terrain
@@ -777,6 +781,7 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
     let source = PageSource::new(layout, PageData::Authoring(terrain), patches, bounds);
     let request = Request {
         space: "yard".into(),
+        digest: None,
         root: Entity::PLACEHOLDER,
         revision: 0,
         generation: 1,

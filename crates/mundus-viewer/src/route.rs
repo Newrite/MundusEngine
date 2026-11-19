@@ -1,11 +1,16 @@
 mod batch;
 mod geometry;
+mod large_terrain_edit;
 mod terrain;
 mod terrain_edit;
 mod terrain_flight;
 
 pub(crate) use batch::install_render_proof;
 use geometry::{Geometry, MeshProof, MeshView};
+pub(crate) use large_terrain_edit::{
+    LargeTerrainEditInput, LargeTerrainEditMode, LargeTerrainEditRoute,
+    drive as drive_large_terrain_edit, record as record_large_terrain_edit,
+};
 use terrain::{Terrain, TerrainProof, TerrainView};
 pub(crate) use terrain_edit::{TerrainEditRoute, record as record_terrain_edit};
 pub(crate) use terrain_flight::{

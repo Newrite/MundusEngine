@@ -1,0 +1,482 @@
+use super::*;
+use crate::{
+    editor::Editor,
+    terrain::{Stage as NearStage, live::Product},
+};
+use mundus_world::{
+    EditorChange, Pose, Space, SpaceScene, SpawnPoint, TerrainBrush, TerrainEdit,
+    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor, WorldIndex, WorldRepresentation,
+};
+
+struct Harness {
+    f: Fixture,
+    editor: Editor,
+    epoch: u64,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with_height(0.0)
+    }
+
+    fn with_height(height: f32) -> Self {
+        IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
+        let mut f = Fixture::grid(8, 3, true);
+        let room = f.terrain.rooms.get_mut("yard").unwrap();
+        room.bootstrap = None;
+        let layout = room.source.layout;
+        const SCENE: &str = "world/portal-lab/yard.json";
+        let index = WorldIndex {
+            version: WORLD_FORMAT_VERSION,
+            representation: WorldRepresentation::Authoring,
+            id: "yard".into(),
+            spawn: SpawnPoint {
+                space: "yard".into(),
+                pose: Pose::IDENTITY,
+            },
+            spaces: vec![Space {
+                id: "yard".into(),
+                scene: SCENE.into(),
+                bounds: room.source.bounds,
+            }],
+            portals: vec![],
+            textures: vec![],
+            meshes: vec![],
+            base_objects: vec![],
+        };
+        let scene = SpaceScene {
+            version: WORLD_FORMAT_VERSION,
+            space: "yard".into(),
+            placements: vec![],
+            terrain_pages: None,
+            terrain: Some(Terrain {
+                origin: layout.origin,
+                spacing: layout.spacing,
+                dimensions: layout.dimensions,
+                samples: vec![
+                    TerrainSample {
+                        height,
+                        material: 0
+                    };
+                    layout.dimensions.into_iter().map(|v| v as usize).product()
+                ],
+            }),
+            sun: None,
+            grass_patches: vec![],
+            water_surfaces: vec![],
+        };
+        let world = WorldEditor::open(|key| match key {
+            WORLD_INDEX_KEY => Ok(serde_json::to_vec(&index).unwrap()),
+            SCENE => Ok(serde_json::to_vec(&scene).unwrap()),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        })
+        .unwrap();
+        let editor = Editor::new(world, default());
+        let digest = room
+            .capture(
+                &editor,
+                "yard",
+                Product::Near([0, 0], mundus_world::TerrainLod::Coarse),
+                true,
+            )
+            .unwrap()
+            .source_hash();
+        f.upload(0, 0, true);
+        f.terrain.job.as_mut().unwrap().request.digest = Some(digest);
+        f.poll();
+        f.world.flush();
+        let mut h = Self {
+            f,
+            editor,
+            epoch: 0,
+        };
+        h.until(true, |s| {
+            s.f.terrain.overview.rooms["yard"].1.active.len() > 1
+        });
+        h
+    }
+
+    fn tick(&mut self, confirm: bool) {
+        if confirm {
+            acknowledge(&mut self.f);
+            if let Some(job) = &mut self.f.terrain.job
+                && let NearStage::Uploading { ready, .. } = &mut job.stage
+            {
+                *ready = true;
+            }
+        }
+        self.f.poll();
+        let t = &mut self.f.terrain;
+        t.frame += 1;
+        t.overview
+            .update(
+                t.frame,
+                &t.vfs,
+                t.delay,
+                t.device_limit,
+                &mut t.rooms,
+                &mut self.f.rooms,
+                &mut self.f.meshes,
+                &mut self.f.world.commands(),
+                Some(&self.editor),
+            )
+            .unwrap();
+        t.advance_live(
+            &self.editor,
+            &mut self.f.rooms,
+            &mut self.f.world.commands(),
+        )
+        .unwrap();
+        self.f.world.flush();
+        assert!(t.reserved <= t.budgets.gpu_bytes);
+        let (far, limit) = t.overview_reservation();
+        assert!(far <= limit);
+    }
+
+    fn until(&mut self, confirm: bool, done: impl Fn(&Self) -> bool) {
+        let start = std::time::Instant::now();
+        loop {
+            self.tick(confirm);
+            if done(self) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "editor did not reach requested state"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn notify(&mut self) {
+        let Some(EditorChange::Terrain {
+            space,
+            pages,
+            samples,
+        }) = self.editor.world.take_last_change()
+        else {
+            panic!("expected successful brush")
+        };
+        self.epoch += 1;
+        self.f
+            .terrain
+            .change_live(&space, self.epoch, pages, samples)
+            .unwrap();
+    }
+
+    fn paint(&mut self, coord: Cell, value: u16) {
+        assert!(
+            self.editor
+                .world
+                .apply_terrain_brush(
+                    "yard",
+                    TerrainBrush {
+                        center: coord.map(|c| c as f32),
+                        radius: 0.25,
+                        edit: TerrainEdit::Paint { material: value }
+                    }
+                )
+                .unwrap()
+        );
+        self.notify();
+    }
+    fn near(&self) -> AssetId<Mesh> {
+        self.f.terrain.coarse_binding("yard", [0, 0]).unwrap()
+    }
+    fn fallback(&self) -> AssetId<Mesh> {
+        self.f.terrain.overview.rooms["yard"].1.assets[&CoverTile {
+            tile: TerrainTile {
+                level: 0,
+                coord: [0, 0],
+            },
+            stitch_mask: 0,
+        }]
+            .buffer
+            .mesh
+            .id()
+    }
+    fn status(&self) -> crate::terrain::edit::TerrainEditStatus {
+        self.f.terrain.edit_status("yard").unwrap()
+    }
+}
+
+#[test]
+fn signed_zero_replacements_keep_original_bits_until_both_ledgers_publish() {
+    let mut h = Harness::with_height(-0.0);
+    let old = (h.near(), h.fallback());
+    let capture = |h: &Harness, committed| {
+        h.f.terrain.rooms["yard"]
+            .capture(
+                &h.editor,
+                "yard",
+                Product::Near([0, 0], mundus_world::TerrainLod::Coarse),
+                committed,
+            )
+            .unwrap()
+    };
+    let before = capture(&h, true).source_hash();
+    for delta in [1.0, -1.0] {
+        assert!(
+            h.editor
+                .world
+                .apply_terrain_brush(
+                    "yard",
+                    TerrainBrush {
+                        center: [8., 8.],
+                        radius: 0.25,
+                        edit: TerrainEdit::Height { delta },
+                    }
+                )
+                .unwrap()
+        );
+        h.notify();
+    }
+    let height_bits = |committed| {
+        capture(&h, committed)
+            .build(0)
+            .unwrap()
+            .vertices
+            .into_iter()
+            .find(|v| v.position[0] == 8.0 && v.position[2] == 8.0)
+            .unwrap()
+            .position[1]
+            .to_bits()
+    };
+    assert_eq!(height_bits(true), (-0.0f32).to_bits());
+    assert_eq!(height_bits(false), 0.0f32.to_bits());
+    let target = capture(&h, false).source_hash();
+    assert_ne!(target, before);
+    assert_eq!(capture(&h, true).source_hash(), before);
+    h.until(true, |s| s.status().published == 2);
+    assert_eq!(capture(&h, true).source_hash(), target);
+    assert_ne!(h.near(), old.0);
+    assert_ne!(h.fallback(), old.1);
+}
+
+#[test]
+fn either_budget_holds_both_bindings_and_returning_demand_reads_the_committed_source() {
+    for constrain_near in [true, false] {
+        let mut h = Harness::new();
+        let old = (h.near(), h.fallback());
+        let near_limit = h.f.terrain.budgets.gpu_bytes;
+        let far_limit = h.f.terrain.overview.ledger.budget.gpu_bytes;
+        let digest = h.f.terrain.rooms["yard"]
+            .page([0, 0])
+            .unwrap()
+            .coarse
+            .request
+            .digest
+            .unwrap();
+        let (near_reserved, far_reserved) =
+            (h.f.terrain.reserved, h.f.terrain.overview.ledger.reserved);
+        if constrain_near {
+            h.f.terrain.budgets.gpu_bytes = near_reserved;
+        } else {
+            h.f.terrain.overview.ledger.budget.gpu_bytes = far_reserved;
+        }
+        h.paint([8, 8], 3);
+        h.until(true, |s| s.status().phase == "held");
+        assert_eq!(h.status().published, 0);
+        assert_eq!((h.near(), h.fallback()), old);
+        assert_eq!(
+            (h.f.terrain.reserved, h.f.terrain.overview.ledger.reserved),
+            (near_reserved, far_reserved)
+        );
+        let room = &h.f.terrain.rooms["yard"];
+        let returning = room
+            .capture(
+                &h.editor,
+                "yard",
+                Product::Near([0, 0], mundus_world::TerrainLod::Coarse),
+                true,
+            )
+            .unwrap();
+        assert_eq!(returning.source_hash(), digest);
+        assert_ne!(
+            room.capture(
+                &h.editor,
+                "yard",
+                Product::Near([0, 0], mundus_world::TerrainLod::Coarse),
+                false
+            )
+            .unwrap()
+            .source_hash(),
+            digest
+        );
+        h.f.terrain.budgets.gpu_bytes = near_limit;
+        h.f.terrain.overview.ledger.budget.gpu_bytes = far_limit;
+        h.until(false, |s| {
+            s.f.terrain.job.is_some()
+                && s.f
+                    .terrain
+                    .overview
+                    .edit_inflight(s.f.terrain.rooms["yard"].root)
+        });
+        assert_eq!((h.near(), h.fallback()), old);
+        let mut observed = false;
+        for _ in 0..10000 {
+            h.tick(true);
+            let bindings = (h.near(), h.fallback());
+            assert_eq!(bindings.0 == old.0, bindings.1 == old.1);
+            if h.status().published == 1 {
+                assert_ne!(bindings.0, old.0);
+                observed = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(observed);
+        assert!(h.f.terrain.retired.iter().any(|r| r.ids.contains(&old.0)));
+        assert!(
+            h.f.terrain
+                .overview
+                .ledger
+                .retired
+                .iter()
+                .any(|r| r.id == old.1)
+        );
+    }
+}
+
+#[test]
+fn undo_and_redo_during_upload_cannot_publish_the_superseded_pair() {
+    let mut h = Harness::new();
+    let old = (h.near(), h.fallback());
+    h.paint([8, 8], 5);
+    h.until(false, |s| {
+        s.f.terrain
+            .job
+            .as_ref()
+            .is_some_and(|j| matches!(j.stage, NearStage::Uploading { .. }))
+            && s.f
+                .terrain
+                .overview
+                .jobs
+                .iter()
+                .any(|j| j.ticket.edit_epoch == 1 && matches!(j.stage, Stage::Uploading { .. }))
+    });
+    assert!(h.editor.world.undo());
+    h.notify();
+    h.tick(false);
+    assert_eq!(h.status().published, 2);
+    assert_eq!((h.near(), h.fallback()), old);
+    assert!(h.editor.world.redo());
+    h.notify();
+    h.until(true, |s| s.status().published == 3);
+    assert_ne!(h.near(), old.0);
+    assert_ne!(h.fallback(), old.1);
+    assert!(h.status().discarded >= 2);
+}
+
+#[test]
+fn eviction_shrinks_unfunded_seam_and_relocation_uses_current_after_commit() {
+    let mut h = Harness::new();
+    let t = &mut h.f.terrain;
+    t.budgets.gpu_bytes = t.reserved;
+    h.paint([8, 8], 2);
+    h.until(true, |s| s.status().phase == "held");
+    let p =
+        h.f.terrain
+            .rooms
+            .get_mut("yard")
+            .unwrap()
+            .pages
+            .remove(&0)
+            .unwrap();
+    h.f.terrain
+        .evict("yard", p, &mut h.f.rooms, &mut h.f.world.commands())
+        .unwrap();
+    h.until(true, |s| s.status().published == 1);
+    let room = &h.f.terrain.rooms["yard"];
+    let key = Product::Near([0, 0], mundus_world::TerrainLod::Coarse);
+    assert_eq!(
+        room.capture(&h.editor, "yard", key, true)
+            .unwrap()
+            .source_hash(),
+        room.capture(&h.editor, "yard", key, false)
+            .unwrap()
+            .source_hash()
+    );
+    assert_eq!(
+        h.f.terrain
+            .overview_binding(
+                "yard",
+                TerrainTile {
+                    level: 0,
+                    coord: [0, 0]
+                }
+            )
+            .unwrap()
+            .1,
+        h.fallback()
+    );
+}
+
+fn request_page(h: &mut Harness, coord: Cell, lod: mundus_world::TerrainLod) {
+    let t = &mut h.f.terrain;
+    let room = &t.rooms["yard"];
+    let request = crate::terrain::Request {
+        coord,
+        lod,
+        cost: room.source.cost(coord, lod),
+        edit_epoch: 0,
+        ..room.page([0, 0]).unwrap().coarse.request.clone()
+    };
+    t.start(request, Some(&h.editor)).unwrap();
+}
+
+#[test]
+fn fine_only_paint_downgrades_in_the_same_commit_and_keeps_coarse_fallback_handles() {
+    let mut h = Harness::new();
+    request_page(&mut h, [0, 0], mundus_world::TerrainLod::Fine);
+    h.until(true, |s| {
+        s.f.terrain.rooms["yard"]
+            .page([0, 0])
+            .unwrap()
+            .fine
+            .is_some()
+    });
+    let old = (h.near(), h.fallback());
+    let fine = h.f.terrain.binding("yard", [0, 0]).unwrap().1;
+    h.paint([3, 3], 4);
+    h.until(true, |s| s.status().published == 1);
+    assert_eq!((h.near(), h.fallback()), old);
+    assert_eq!(h.f.terrain.binding("yard", [0, 0]).unwrap().1, old.0);
+    assert!(h.f.terrain.retired.iter().any(|r| r.ids.contains(&fine)));
+}
+
+#[test]
+fn a_delayed_nonresident_page_survives_publication_only_if_its_source_digest_matches() {
+    for retained in [false, true] {
+        let mut h = Harness::new();
+        request_page(&mut h, [1, 0], mundus_world::TerrainLod::Coarse);
+        h.until(false, |s| {
+            s.f.terrain
+                .job
+                .as_ref()
+                .is_some_and(|j| matches!(j.stage, NearStage::Uploading { .. }))
+        });
+        let Some(crate::terrain::Job {
+            stage: NearStage::Uploading { buffers, .. },
+            ..
+        }) = &h.f.terrain.job
+        else {
+            unreachable!()
+        };
+        let id = buffers.surface.mesh.id();
+        h.paint(if retained { [24, 8] } else { [19, 3] }, 6);
+        let start = std::time::Instant::now();
+        while h.status().published != 1 {
+            acknowledge(&mut h.f);
+            h.tick(false);
+            assert!(start.elapsed() < Duration::from_secs(6));
+            std::thread::yield_now();
+        }
+        assert_eq!(h.f.terrain.job.as_ref().unwrap().stale, retained);
+        h.tick(true);
+        assert_eq!(
+            h.f.terrain.coarse_binding("yard", [1, 0]),
+            (!retained).then_some(id)
+        );
+    }
+}

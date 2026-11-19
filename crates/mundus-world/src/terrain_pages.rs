@@ -3,14 +3,16 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Space, Terrain, TerrainSample, TerrainSurface, WorldError, invalid,
-    terrain::{SampleChange, grid_axis_position, sample_surface, surface_axis},
+    Space, Terrain, TerrainSample, TerrainSampleChange, TerrainSurface, WorldError, invalid,
+    terrain::{grid_axis_position, sample_surface, surface_axis},
 };
 
 mod overview;
+mod snapshot;
 mod tiles;
 mod topology;
 
+pub use snapshot::TerrainGeometrySnapshot;
 pub use tiles::TerrainTile;
 
 #[cfg(test)]
@@ -192,12 +194,7 @@ impl TerrainLayout {
         let mut vertices = Vec::with_capacity(topology.vertex_count());
         for coordinate in topology.samples().map(coordinate) {
             let source = self.source_vertex(coordinate, &sample)?;
-            let [x, z] = self.xz(coordinate);
-            vertices.push(TerrainVertex {
-                position: [x, source.sample.height, z],
-                normal: source.normal(),
-                material: source.sample.material,
-            });
+            vertices.push(source.to_vertex(self.xz(coordinate)));
         }
         Ok(TerrainPage {
             vertices,
@@ -214,17 +211,21 @@ impl TerrainLayout {
     ) -> Result<[u8; 32], WorldError> {
         let (start, cells) = self.checked_source_page(terrain, coord)?;
         let topology = Topology::new(cells, lod);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"mundus.terrain-page/v1\0")
-            .update(lod.label().as_bytes());
-        self.hash_layout_and_address(&mut hash, coord);
         self.hash_samples(
-            hash,
+            self.page_hasher(coord, lod),
             terrain,
             topology
                 .samples()
                 .map(|[x, z]| [start[0] + x, start[1] + z]),
         )
+    }
+
+    fn page_hasher(&self, coord: [u32; 2], lod: TerrainLod) -> blake3::Hasher {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"mundus.terrain-page/v1\0")
+            .update(lod.label().as_bytes());
+        self.hash_layout_and_address(&mut hash, coord);
+        hash
     }
 
     fn hash_layout_and_address(&self, hash: &mut blake3::Hasher, coord: [u32; 2]) {
@@ -244,10 +245,7 @@ impl TerrainLayout {
     ) -> Result<[u8; 32], WorldError> {
         for coordinate in coordinates {
             let source = self.source_vertex(coordinate, |coordinate| terrain.sample(coordinate))?;
-            hash.update(&source.sample.material.to_le_bytes());
-            for height in [source.sample.height].into_iter().chain(source.heights) {
-                hash.update(&height.to_le_bytes());
-            }
+            source.hash_into(&mut hash);
         }
         Ok(*hash.finalize().as_bytes())
     }
@@ -415,9 +413,9 @@ impl TerrainLayout {
     fn source_vertex(
         &self,
         coord: [u32; 2],
-        sample: impl Fn([u32; 2]) -> Option<TerrainSample>,
+        mut sample: impl FnMut([u32; 2]) -> Option<TerrainSample>,
     ) -> Result<SourceVertex, WorldError> {
-        let checked_sample = |coord| {
+        let mut checked_sample = |coord| {
             sample(coord)
                 .filter(|sample| sample.height.is_finite())
                 .ok_or_else(|| invalid(format!("invalid terrain sample at {coord:?}")))
@@ -446,7 +444,7 @@ impl TerrainLayout {
 
     pub(crate) fn affected_pages(
         terrain: &Terrain,
-        changes: &[SampleChange],
+        changes: &[TerrainSampleChange],
     ) -> BTreeSet<[u32; 2]> {
         let layout = Self::from(terrain);
         let [columns, rows] = layout.page_counts();
@@ -464,9 +462,9 @@ impl TerrainLayout {
             }
         };
         for change in changes {
-            let coord = terrain.coordinate(change.index);
+            let coord = change.coordinate;
             include_sample(coord);
-            if change.before.height != change.after.height {
+            if change.before.height.to_bits() != change.after.height.to_bits() {
                 // The centered normal stencil also makes these vertices depend on this height.
                 for neighbor in layout.normal_coordinates(coord) {
                     include_sample(neighbor);
@@ -531,6 +529,21 @@ struct SourceVertex {
 }
 
 impl SourceVertex {
+    fn to_vertex(&self, [x, z]: [f32; 2]) -> TerrainVertex {
+        TerrainVertex {
+            position: [x, self.sample.height, z],
+            normal: self.normal(),
+            material: self.sample.material,
+        }
+    }
+
+    fn hash_into(&self, hash: &mut blake3::Hasher) {
+        hash.update(&self.sample.material.to_le_bytes());
+        for height in [self.sample.height].into_iter().chain(self.heights) {
+            hash.update(&height.to_le_bytes());
+        }
+    }
+
     fn normal(&self) -> [f32; 3] {
         let [west, east, north, south] = self.heights.map(f64::from);
         let dx = (east - west) / self.spans[0];

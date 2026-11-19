@@ -1,6 +1,7 @@
 mod bootstrap;
 mod cover;
 pub(crate) mod edit;
+mod live;
 mod overview;
 mod page;
 use bootstrap::Bootstrap;
@@ -43,6 +44,7 @@ use mundus_world::TerrainLod;
 
 #[derive(Clone)]
 struct Request {
+    digest: Option<[u8; 32]>,
     space: Arc<str>,
     root: Entity,
     revision: u64,
@@ -177,6 +179,7 @@ impl Cores {
 }
 
 struct Room {
+    live: live::LiveRoom,
     near_changed: bool,
     root: Entity,
     revision: u64,
@@ -335,6 +338,14 @@ impl Room {
     }
 
     fn wants(&self, r: &Request, radius: f32) -> bool {
+        if r.edit_epoch != 0 && self.source.local() {
+            // The transaction follows its resident owner through admission and camera changes.
+            // Reconciliation cancels it when that owner's actual binding changes.
+            return self.root == r.root
+                && self.revision == r.revision
+                && self.live.accepts(r)
+                && self.page(r.coord).is_some();
+        }
         self.allowed
             && !self.failed
             && self.root == r.root
@@ -362,6 +373,7 @@ struct Retired {
 
 #[derive(Resource)]
 pub(crate) struct TerrainStream {
+    live_trace: Option<BufWriter<File>>,
     overview: overview::Overview,
     vfs: Arc<Vfs>,
     budgets: Budgets,
@@ -397,6 +409,7 @@ impl TerrainStream {
             Ok(out)
         }).transpose()?;
         Ok(Self {
+            live_trace: live::open_trace(evidence)?,
             overview: overview::Overview::new(overview_budgets, evidence)?,
             vfs,
             budgets,
@@ -510,10 +523,10 @@ impl TerrainStream {
     pub fn settled(&self) -> bool {
         self.job.is_none()
             && self.retired.is_empty()
-            && !self
-                .rooms
-                .values()
-                .any(|r| r.edits.phase == EditPhase::Building)
+            && self.overview.settled()
+            && !self.rooms.values().any(|r| {
+                r.edits.phase == EditPhase::Building || r.live.phase == EditPhase::Building
+            })
     }
     pub fn binding(&self, space: &str, coord: [u32; 2]) -> Option<(Entity, AssetId<Mesh>)> {
         let p = self.rooms.get(space)?.page(coord)?;
@@ -532,6 +545,9 @@ impl TerrainStream {
             })
     }
     pub fn flush(&mut self) -> io::Result<()> {
+        if let Some(trace) = &mut self.live_trace {
+            trace.flush()?;
+        }
         self.overview.flush()?;
         if let Some(trace) = &mut self.trace {
             trace.flush()?
@@ -618,6 +634,7 @@ impl TerrainStream {
                 .retain(|_, handle| handle.strong_count() > 0);
         }
         for name in gone {
+            self.cancel_live(&name)?;
             let room = self.rooms.remove(&name).expect("removed room");
             if let Some(bootstrap) = room.bootstrap {
                 for a in bootstrap.into_allocations() {
@@ -641,6 +658,7 @@ impl TerrainStream {
                 self.rooms.insert(
                     Arc::from(name),
                     Room {
+                        live: default(),
                         near_changed: true,
                         root,
                         revision,
@@ -660,7 +678,7 @@ impl TerrainStream {
                         failed: false,
                         ready: false,
                         edits: default(),
-                        bootstrap: source.is_editor().then(Bootstrap::default),
+                        bootstrap: (source.is_editor() && !source.local()).then(Bootstrap::default),
                     },
                 );
             }
@@ -830,7 +848,7 @@ impl TerrainStream {
             Some((name.clone(), key))
         });
         if let Some((name, key)) = evict {
-            if self.rooms[&name].source.is_editor() {
+            if self.rooms[&name].source.is_editor() && !self.rooms[&name].source.local() {
                 self.rooms.get_mut(&name).unwrap().bootstrap = Some(default());
                 while let Some((_, page)) = self.rooms.get_mut(&name).unwrap().pages.pop_last() {
                     self.evict(&name, page, stream, commands)?;
@@ -952,6 +970,10 @@ impl TerrainStream {
     fn fail_request(&mut self, r: &Request, error: &str) -> io::Result<()> {
         warn!("terrain {} {:?} {:?}: {error}", r.space, r.coord, r.lod);
         if r.edit_epoch != 0 {
+            if self.rooms[&r.space].source.local() {
+                self.rooms.get_mut(&r.space).unwrap().live.phase = EditPhase::Failed;
+                return Ok(());
+            }
             return self.fail_edit(&r.space);
         }
         let room = self.rooms.get_mut(&r.space).expect("admitted room");
@@ -1077,6 +1099,10 @@ impl TerrainStream {
                 return if job.stale {
                     self.record_discard(&a.request);
                     self.retire(a, "discard")
+                } else if a.request.edit_epoch != 0 && self.rooms[&a.request.space].source.local() {
+                    let room = self.rooms.get_mut(&a.request.space).unwrap();
+                    room.live.staged.insert(a.request.coord, a);
+                    Ok(())
                 } else if a.request.edit_epoch != 0 {
                     self.stage_edit(a, stream, commands)
                 } else if self.rooms[&a.request.space].bootstrap.is_some() {
@@ -1090,22 +1116,26 @@ impl TerrainStream {
         self.job = Some(job);
         Ok(())
     }
-    fn start(&mut self, mut r: Request, editor: Option<&Editor>) -> io::Result<()> {
+    fn start(&mut self, r: Request, editor: Option<&Editor>) -> io::Result<()> {
+        self.reserved += r.cost.gpu;
+        let room = &self.rooms[&r.space];
+        let snapshot = editor.map(|editor| {
+            room.capture(editor, &r.space, live::Product::Near(r.coord, r.lod), true)
+        });
+        self.start_snapshot(r, snapshot)
+    }
+    fn start_snapshot(
+        &mut self,
+        mut r: Request,
+        snapshot: Option<Result<Arc<mundus_world::TerrainGeometrySnapshot>, String>>,
+    ) -> io::Result<()> {
         self.generation += 1;
         r.generation = self.generation;
-        self.reserved += r.cost.gpu;
+        r.digest = snapshot
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .map(|s| s.source_hash());
         let source = self.rooms[&r.space].source.clone();
-        let snapshot = editor.map(|editor| {
-            let terrain = editor
-                .world
-                .scene(&r.space)
-                .and_then(|s| s.terrain.as_ref())
-                .ok_or_else(|| format!("editor terrain missing for {}", r.space))?;
-            source
-                .layout
-                .snapshot_page(terrain, r.coord)
-                .map_err(|e| e.to_string())
-        });
         let (vfs, delay, request) = (self.vfs.clone(), self.delay, r.clone());
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
@@ -1132,6 +1162,9 @@ impl TerrainStream {
         const RETIREMENT_BACKLOG: usize = 2 * 5 * 5;
         if self.job.is_some() || self.device_limit == 0 || self.retired.len() >= RETIREMENT_BACKLOG
         {
+            return Ok(());
+        }
+        if self.rooms.values().any(|r| r.live.waiting_near()) {
             return Ok(());
         }
         let radius = self.radius();
@@ -1163,6 +1196,7 @@ impl TerrainStream {
                 continue;
             };
             let r = Request {
+                digest: None,
                 space: name.clone(),
                 root: room.root,
                 revision: room.revision,
@@ -1217,6 +1251,7 @@ impl TerrainStream {
                 let room = self.rooms.get_mut(&name).expect("admitted room");
                 let page = room.pages.get_mut(&i).expect("resident page");
                 let r = Request {
+                    digest: None,
                     generation: 0,
                     edit_epoch: 0,
                     lod: TerrainLod::Fine,
@@ -1267,8 +1302,16 @@ pub(crate) fn update(
         let radius = terrain.radius();
         terrain.needs_work |= terrain.evaluated_radius.replace(radius) != Some(radius);
         terrain.sync_rooms(&stream, &pilot, &surface, &mut materials)?;
-        for (space, (epoch, dirty)) in std::mem::take(&mut stream.terrain_changes) {
-            terrain.changed(&space, epoch, dirty)?;
+        for (space, (epoch, dirty, samples)) in std::mem::take(&mut stream.terrain_changes) {
+            if terrain
+                .rooms
+                .get(space.as_str())
+                .is_some_and(|r| r.source.local() && r.source.is_editor())
+            {
+                terrain.change_live(&space, epoch, dirty, samples)?;
+            } else {
+                terrain.changed(&space, epoch, dirty)?;
+            }
         }
         if terrain.needs_work || terrain.job.is_some() {
             if std::mem::take(&mut terrain.needs_work) {
@@ -1290,7 +1333,12 @@ pub(crate) fn update(
             &mut stream,
             &mut meshes,
             &mut commands,
-        )
+            editor.as_deref(),
+        )?;
+        if let Some(editor) = &editor {
+            terrain.advance_live(editor, &mut stream, &mut commands)?;
+        }
+        Ok(())
     })();
     if let Some(start) = start {
         terrain.update_duration = start.elapsed();

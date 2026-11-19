@@ -1,6 +1,7 @@
 use super::*;
 use crate::terrain::{PageData, PageSource, tests::Fixture};
 use mundus_world::{Terrain, TerrainSample};
+mod editor;
 
 fn fixture() -> Fixture {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
@@ -44,6 +45,7 @@ fn tick(f: &mut Fixture) {
             &mut f.rooms,
             &mut f.meshes,
             &mut f.world.commands(),
+            None,
         )
         .unwrap();
     f.world.flush();
@@ -107,6 +109,7 @@ fn pending_refinement_exchanges_owners_atomically_and_eviction_restores_its_own_
             .iter()
             .any(|j| matches!(j.stage, Stage::Uploading { result: None, .. }))
     });
+    assert!(!f.terrain.settled());
     let cut = &f.terrain.overview.rooms["yard"].1;
     assert_eq!(cut.active.len(), 1);
     assert_eq!(
@@ -116,6 +119,9 @@ fn pending_refinement_exchanges_owners_atomically_and_eviction_restores_its_own_
     assert_eq!(f.rooms.terrain_draw_count("yard"), 1);
 
     until(&mut f, true, |o| o.rooms["yard"].1.active.len() > 1);
+    assert!(f.terrain.overview.jobs.is_empty());
+    assert!(!f.terrain.overview.ledger.retired.is_empty());
+    assert!(!f.terrain.settled());
     let cut = &f.terrain.overview.rooms["yard"].1;
     let key = CoverTile {
         tile: TerrainTile {
@@ -225,6 +231,7 @@ fn failed_or_over_budget_target_leaves_the_root_gpu_binding_in_place() {
                     .is_some()
             );
             assert!(o.jobs.is_empty());
+            assert!(f.terrain.settled());
         }
         assert_eq!(f.terrain.overview.rooms["yard"].1.active.len(), 1);
         assert_eq!(f.terrain.overview.ledger.reserved, reserved);
