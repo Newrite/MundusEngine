@@ -194,62 +194,129 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
             expected_material_bindings
         );
     }
+    let mut check = |stream: &Stream,
+                     main_space: &str,
+                     main: &TextureView,
+                     portal: Option<(&str, &TextureView)>,
+                     active: bool| {
+        assert!(projected.collect(stream, main_space, main, portal, active));
+        assert!(!projected.collect(stream, main_space, main, portal, active));
+        let mut textures = BTreeMap::<(usize, bool), u32>::new();
+        let mut meshes = BTreeMap::<(usize, bool), u32>::new();
+        for &(room, ref bounds, texture, mesh) in &subjects {
+            if !stream.resident.contains_key(room) {
+                continue;
+            }
+            let is_main = room == main_space;
+            let portal_view = portal
+                .filter(|(target, _)| room.as_str() == *target)
+                .map(|(_, view)| view);
+            if let Some(slot) = texture {
+                for (primary, view) in [(true, is_main.then_some(main)), (false, portal_view)] {
+                    if let Some(pixels) = view.and_then(|v| v.pixels(bounds)) {
+                        let max = textures.entry((slot, primary)).or_default();
+                        *max = (*max).max(pixels);
+                    }
+                }
+            }
+            if let Some(slot) = mesh {
+                let view = if is_main {
+                    Some(main)
+                } else {
+                    portal_view.filter(|view| active && !view.prefetch)
+                };
+                let max = meshes.entry((slot, is_main)).or_default();
+                *max = (*max).max(view.and_then(|v| v.pixels(bounds)).unwrap_or(0));
+            }
+        }
+        for (expected, actual) in [
+            (&textures, &projected.textures),
+            (&meshes, &projected.meshes),
+        ] {
+            let actual: BTreeMap<_, _> = actual
+                .iter()
+                .flat_map(|(&slot, v)| {
+                    [(true, v.main), (false, v.portal)]
+                        .into_iter()
+                        .filter_map(move |(main, p)| Some(((slot, main), p?)))
+                })
+                .collect();
+            assert_eq!(&actual, expected);
+        }
+    };
+    let mapped = Transform::from_xyz(0., 5., 12.).looking_at(Vec3::ZERO, Vec3::Y);
     for target in [other, main_space] {
         for prefetch in [true, false] {
             for active in [true, false] {
-                let mut portal = TextureView::main(
-                    Transform::from_xyz(0., 5., 12.).looking_at(Vec3::ZERO, Vec3::Y),
-                    UVec2::new(960, 600),
-                );
+                let mut portal = TextureView::main(mapped, UVec2::new(960, 600));
                 portal.prefetch = prefetch;
-                projected.collect(stream, main_space, &main, Some((target, &portal)), active);
-
-                let mut textures = BTreeMap::<(usize, bool), u32>::new();
-                let mut meshes = BTreeMap::<(usize, bool), u32>::new();
-                for &(room, ref bounds, texture, mesh) in &subjects {
-                    let is_main = room == main_space;
-                    if let Some(slot) = texture {
-                        for (matches, primary, view) in
-                            [(is_main, true, &main), (room == target, false, &portal)]
-                        {
-                            if matches && let Some(pixels) = view.pixels(bounds) {
-                                let max = textures.entry((slot, primary)).or_default();
-                                *max = (*max).max(pixels);
-                            }
-                        }
-                    }
-                    if let Some(slot) = mesh {
-                        let view = if is_main {
-                            Some(&main)
-                        } else if room == target && active && !prefetch {
-                            Some(&portal)
-                        } else {
-                            None
-                        };
-                        let max = meshes.entry((slot, is_main)).or_default();
-                        *max = (*max).max(view.and_then(|v| v.pixels(bounds)).unwrap_or(0));
-                    }
-                }
-                for (expected, actual) in [
-                    (&textures, &projected.textures),
-                    (&meshes, &projected.meshes),
-                ] {
-                    let actual: BTreeMap<_, _> = actual
-                        .iter()
-                        .flat_map(|(&slot, v)| {
-                            [(true, v.main), (false, v.portal)]
-                                .into_iter()
-                                .filter_map(move |(main, p)| Some(((slot, main), p?)))
-                        })
-                        .collect();
-                    assert_eq!(
-                        &actual, expected,
-                        "target={target} prefetch={prefetch} active={active}"
-                    );
-                }
+                check(stream, main_space, &main, Some((target, &portal)), active);
             }
         }
     }
+    check(stream, main_space, &main, None, false);
+    let resized = TextureView::main(transform(index.spawn.pose), UVec2::new(1280, 720));
+    check(stream, main_space, &resized, None, false);
+    let moved = TextureView::main(Transform::from_xyz(1., 2., 7.), UVec2::new(1280, 720));
+    check(stream, main_space, &moved, None, false);
+    check(stream, other, &moved, None, false);
+    check(stream, main_space, &moved, None, false);
+
+    let through = |gate: &mundus_world::Portal, eye| {
+        let (source, target) = gate.endpoints(main_space).unwrap();
+        main.portal(
+            &crate::portal::Candidate {
+                portal: gate,
+                source,
+                target,
+                visible: true,
+                demand: true,
+            },
+            eye,
+        )
+        .unwrap()
+    };
+    let mut gate = index.portals[0].clone();
+    let wide = through(&gate, mapped);
+    check(stream, main_space, &main, Some((main_space, &wide)), true);
+    check(stream, main_space, &main, Some((other, &wide)), true);
+    let mut prefetch = wide.clone();
+    prefetch.prefetch = true;
+    check(stream, main_space, &main, Some((other, &prefetch)), true);
+    check(stream, main_space, &main, Some((other, &wide)), true);
+    gate.half_size[0] *= 0.5;
+    let narrow = through(&gate, mapped);
+    check(stream, main_space, &main, Some((other, &narrow)), true);
+    gate.b.pose.translation[2] += 1.0;
+    let shifted_plane = through(&gate, mapped);
+    check(
+        stream,
+        main_space,
+        &main,
+        Some((other, &shifted_plane)),
+        true,
+    );
+    let turned = through(&gate, mapped.with_rotation(Quat::from_rotation_y(0.1)));
+    let portal = Some((other.as_str(), &turned));
+    check(stream, main_space, &main, portal, true);
+    app.world_mut().resource_mut::<Pilot>().open = false;
+    until(&mut app, &|s| !s.resident.contains_key(other));
+    check(
+        app.world().resource::<Stream>(),
+        main_space,
+        &main,
+        portal,
+        true,
+    );
+    app.world_mut().resource_mut::<Pilot>().open = true;
+    until(&mut app, &|s| s.resident.contains_key(other));
+    check(
+        app.world().resource::<Stream>(),
+        main_space,
+        &main,
+        portal,
+        true,
+    );
 }
 
 fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App {
@@ -508,7 +575,32 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
         .resource::<Stream>()
         .mesh_bounds(main, "sculpture-west")
         .unwrap();
-    let (entity, id, changed) = {
+    let view = crate::texture::TextureView::main(
+        Transform::from_translation(original_bounds.center + Vec3::Z * 0.5),
+        UVec2::new(960, 600),
+    );
+    let slot = app.world().resource::<SceneIndex>().2.meshes["sculpture"];
+    let mut demand = PlacementDemand::default();
+    let mut check = |app: &App, rebuilt| {
+        let stream = app.world().resource::<Stream>();
+        assert_eq!(demand.collect(stream, main, &view, None, false), rebuilt);
+        let pixels = stream.resident[main]
+            .placements
+            .iter()
+            .filter(|p| p.record.base == "sculpture")
+            .filter_map(|p| {
+                view.pixels(&SubjectBounds::mesh(
+                    transform(p.record.pose),
+                    index.meshes[slot].bounds,
+                ))
+            })
+            .max()
+            .unwrap_or_default();
+        assert_eq!(demand.meshes[&slot].main, Some(pixels));
+        pixels
+    };
+    let before = check(&app, true);
+    let (entity, id, mut changed) = {
         let mut query = app.world_mut().query::<(Entity, &PlacementIdentity)>();
         let (entity, identity) = query
             .iter(app.world())
@@ -518,25 +610,40 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
         pose.translation[0] += 0.0625;
         (entity, identity.record.id.clone(), pose)
     };
-    assert!(
+    let edit = |app: &mut App, pose| {
+        assert!(
+            app.world_mut()
+                .resource_mut::<Editor>()
+                .world
+                .set_placement_pose(main, &id, pose)
+                .unwrap()
+        );
         app.world_mut()
-            .resource_mut::<Editor>()
-            .world
-            .set_placement_pose(main, &id, changed)
-            .unwrap()
+            .resource_mut::<Stream>()
+            .placement_changed(main);
+    };
+    edit(&mut app, changed);
+    app.update();
+    assert_eq!(
+        app.world().resource::<Stream>().loading(),
+        Some(main.as_str())
     );
-    app.world_mut()
-        .resource_mut::<Stream>()
-        .placement_changed(main);
+    assert_eq!(check(&app, false), before);
+    changed.translation[0] += 4.0 - 0.0625;
+    edit(&mut app, changed);
+    until(&mut app, &|s| s.discarded == 2);
+    assert_eq!(check(&app, false), before);
     until(&mut app, &|s| {
         s.resident[main].revision == s.room_revision(main)
     });
+    assert!(check(&app, true) < before);
+    check(&app, false);
     let refreshed = app
         .world()
         .resource::<Stream>()
         .mesh_bounds(main, &id)
         .unwrap();
-    assert_eq!(refreshed.center - original_bounds.center, Vec3::X * 0.0625);
+    assert!((refreshed.center - original_bounds.center).abs_diff_eq(Vec3::X * 4.0, 1e-6));
     let r = &app.world().resource::<Stream>().resident[main];
     assert_eq!(r.root, root);
     assert!(r.coverage_ready && r.terrain_draws.contains_key(&draw));
@@ -569,6 +676,6 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
     assert!(
         trace
             .lines()
-            .any(|l| l.starts_with(&format!("refresh,5,{main},")) && l.contains(",resident,0,0,"))
+            .any(|l| l.starts_with(&format!("refresh,6,{main},")) && l.contains(",resident,0,0,"))
     );
 }
