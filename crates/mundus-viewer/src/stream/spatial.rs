@@ -15,6 +15,7 @@ pub(crate) struct PlacementIndex {
     ordinals: Vec<usize>,
     nodes: Vec<Node>,
     pub(super) groups: Vec<PlacementGroup>,
+    growths: usize,
 }
 
 pub(super) struct PlacementGroup {
@@ -34,7 +35,12 @@ struct Node {
 
 impl PlacementIndex {
     pub(crate) fn new(subjects: Vec<PlacementSubject>) -> Self {
+        Self::new_at::<false>(subjects, 16)
+    }
+
+    fn new_at<const TRACK: bool>(subjects: Vec<PlacementSubject>, leaf_size: usize) -> Self {
         let mut index = Self {
+            growths: 0,
             ordinals: (0..subjects.len())
                 .filter(|&i| subjects[i].texture.is_some() || subjects[i].mesh.is_some())
                 .collect(),
@@ -56,14 +62,20 @@ impl PlacementIndex {
                 mesh,
                 root: index.nodes.len(),
             });
-            index.build(start..start + len);
+            index.build::<TRACK>(start..start + len, leaf_size);
             start += len;
         }
         index
     }
 
-    fn build(&mut self, range: Range<usize>) -> ([Vec3; 2], f64, Vec3) {
-        const LEAF_SIZE: usize = 16;
+    fn build<const TRACK: bool>(
+        &mut self,
+        range: Range<usize>,
+        leaf_size: usize,
+    ) -> ([Vec3; 2], f64, Vec3) {
+        if TRACK && self.nodes.len() == self.nodes.capacity() {
+            self.growths += 1;
+        }
         let empty = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
         let union = |a: [Vec3; 2], b: [Vec3; 2]| [a[0].min(b[0]), a[1].max(b[1])];
         let node = self.nodes.len();
@@ -75,7 +87,7 @@ impl PlacementIndex {
             right: 0,
         });
         let ordinals = &mut self.ordinals[range.clone()];
-        let (bounds, max_diameter, max_widths) = if ordinals.len() <= LEAF_SIZE {
+        let (bounds, max_diameter, max_widths) = if ordinals.len() <= leaf_size {
             self.nodes[node].leaf = range;
             let (bounds, diameter, widths) = ordinals.iter().fold(
                 (empty, 0.0_f64, DVec3::ZERO),
@@ -105,9 +117,11 @@ impl PlacementIndex {
                     .total_cmp(&self.subjects[b].bounds.center[axis])
             });
             let mid = range.start + half;
-            let (left, left_diameter, left_widths) = self.build(range.start..mid);
+            let (left, left_diameter, left_widths) =
+                self.build::<TRACK>(range.start..mid, leaf_size);
             self.nodes[node].right = self.nodes.len();
-            let (right, right_diameter, right_widths) = self.build(mid..range.end);
+            let (right, right_diameter, right_widths) =
+                self.build::<TRACK>(mid..range.end, leaf_size);
             (
                 union(left, right),
                 left_diameter.max(right_diameter),
@@ -128,6 +142,15 @@ impl PlacementIndex {
         &self,
         group: &PlacementGroup,
         volume: Option<&CullingVolume>,
+        best: u32,
+        pixels: impl FnMut(&SubjectBounds) -> Option<u32>,
+    ) -> u32 {
+        self.maximum_order::<false>(group, volume, best, pixels)
+    }
+    pub(super) fn maximum_order<const UPPER: bool>(
+        &self,
+        group: &PlacementGroup,
+        volume: Option<&CullingVolume>,
         mut best: u32,
         mut pixels: impl FnMut(&SubjectBounds) -> Option<u32>,
     ) -> u32 {
@@ -138,12 +161,12 @@ impl PlacementIndex {
             })
         };
         if bound(group.root).1 > best {
-            self.search(group.root, &bound, &mut best, &mut pixels);
+            self.search::<UPPER>(group.root, &bound, &mut best, &mut pixels);
         }
         best
     }
 
-    fn search(
+    fn search<const UPPER: bool>(
         &self,
         i: usize,
         bound: &impl Fn(usize) -> (f64, u32),
@@ -163,12 +186,14 @@ impl PlacementIndex {
         let (left_depth, left_upper) = bound(i + 1);
         let (right_depth, right_upper) = bound(node.right);
         let mut children = [(i + 1, left_upper), (node.right, right_upper)];
-        if left_depth > right_depth {
+        if (UPPER && right_upper > left_upper)
+            || ((!UPPER || left_upper == right_upper) && left_depth > right_depth)
+        {
             children.swap(0, 1);
         }
         for (child, upper) in children {
             if upper > *best {
-                self.search(child, bound, best, pixels);
+                self.search::<UPPER>(child, bound, best, pixels);
             }
         }
     }
