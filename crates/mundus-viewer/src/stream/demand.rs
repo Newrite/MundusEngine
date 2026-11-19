@@ -11,6 +11,10 @@ pub(crate) struct ViewPixels {
 }
 
 impl ViewPixels {
+    fn get(&self, main: bool) -> u32 {
+        (if main { self.main } else { self.portal }).unwrap_or_default()
+    }
+
     fn add(&mut self, main: bool, pixels: u32) {
         let field = if main {
             &mut self.main
@@ -29,14 +33,27 @@ pub(crate) struct PlacementDemand {
 
 impl PlacementDemand {
     fn project(&mut self, index: &PlacementIndex, view: &TextureView, main: bool, meshes: bool) {
-        index.for_each_projected(view, |subject, pixels| {
-            if let Some(slot) = subject.texture {
+        let volume = view.culling_volume();
+        for group in &index.groups {
+            let mesh = group.mesh.filter(|_| meshes);
+            let texture_floor = group
+                .texture
+                .map(|s| self.textures.get(&s).map_or(0, |p| p.get(main)));
+            let mesh_floor = mesh.map(|s| self.meshes.get(&s).map_or(0, |p| p.get(main)));
+            let Some(floor) = texture_floor.into_iter().chain(mesh_floor).min() else {
+                continue;
+            };
+            let pixels = index.maximum(group, volume.as_ref(), floor, |bounds| view.pixels(bounds));
+            if pixels == floor {
+                continue;
+            }
+            if let Some(slot) = group.texture {
                 self.textures.entry(slot).or_default().add(main, pixels);
             }
-            if meshes && let Some(slot) = subject.mesh {
+            if let Some(slot) = mesh {
                 self.meshes.entry(slot).or_default().add(main, pixels);
             }
-        });
+        }
     }
 
     pub(super) fn collect(
@@ -87,4 +104,100 @@ pub(crate) fn update_placement_demand(
         .as_ref()
         .map(|(name, view)| (name.as_str(), view));
     demand.collect(&stream, &pilot.space, &main, portal, surface.active);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{portal::Candidate, stream::PlacementSubject, texture::SubjectBounds};
+    use mundus_world::{Portal, PortalEndpoint, Pose, Primitive};
+
+    #[test]
+    fn repeated_and_optional_slots_match_independent_per_view_maxima() {
+        let mut subjects = Vec::new();
+        for i in 0..4096usize {
+            let texture = [None, Some(1), Some(1), Some(2), None][i % 5];
+            let mesh = [Some(3), Some(3), None, Some(4), None, Some(4), Some(5)][i % 7];
+            let x = (i * 17 % 83) as f32 - 41.0;
+            let z = (i * 11 % 103) as f32 - 75.0;
+            let pose = Transform::from_xyz(x, (i % 23) as f32 - 12.0, z)
+                .with_rotation(Quat::from_rotation_y(z * 0.13));
+            let size = if i % 7 == 0 {
+                [0.01, 0.04, 18.0]
+            } else {
+                [2.0, 1.0, 2.2]
+            };
+            let bounds = SubjectBounds::new(pose, Primitive::Box { size });
+            subjects.push(PlacementSubject {
+                texture,
+                mesh,
+                bounds,
+            });
+        }
+        let original: Vec<_> = subjects
+            .iter()
+            .map(|s| (s.texture, s.mesh, s.bounds))
+            .collect();
+        let index = PlacementIndex::new(subjects);
+        let main = TextureView::main(Transform::from_xyz(1., 1., 1.), UVec2::new(900, 600));
+        let endpoint = |name: &str, translation, angle| PortalEndpoint {
+            space: name.into(),
+            pose: Pose {
+                translation,
+                rotation: Quat::from_rotation_y(angle).to_array(),
+            },
+        };
+        let gate = Portal {
+            id: "window".into(),
+            a: endpoint("a", [0., 0., -3.], 0.4),
+            b: endpoint("b", [0., -0.8, -10.], 0.9),
+            half_size: [0.9, 0.6],
+            frame_half_size: [1.0, 1.0],
+        };
+        let portal = main
+            .portal(
+                &Candidate {
+                    portal: &gate,
+                    source: &gate.a,
+                    target: &gate.b,
+                    visible: true,
+                    demand: true,
+                },
+                Transform::from_xyz(0.5, 1.5, 0.0).with_rotation(Quat::from_rotation_y(-0.3)),
+            )
+            .unwrap();
+        for portal_meshes in [false, true] {
+            let mut demand = PlacementDemand::default();
+            let mut textures = HashMap::new();
+            let mut meshes = HashMap::new();
+            for (view, is_main, include_mesh) in
+                [(&main, true, true), (&portal, false, portal_meshes)]
+            {
+                demand.project(&index, view, is_main, include_mesh);
+                for &(texture, mesh, ref bounds) in &original {
+                    if let Some(pixels) = view.pixels(bounds) {
+                        if let Some(t) = texture {
+                            let value = textures.entry((t, is_main)).or_insert(0u32);
+                            *value = (*value).max(pixels);
+                        }
+                        if include_mesh && let Some(m) = mesh {
+                            let value = meshes.entry((m, is_main)).or_insert(0u32);
+                            *value = (*value).max(pixels);
+                        }
+                    }
+                }
+            }
+            for (actual, expected) in [(&demand.textures, textures), (&demand.meshes, meshes)] {
+                let pairs: HashMap<_, _> = actual
+                    .iter()
+                    .flat_map(|(&slot, value)| {
+                        [(true, value.main), (false, value.portal)]
+                            .into_iter()
+                            .filter_map(move |(main, pixels)| Some(((slot, main), pixels?)))
+                    })
+                    .collect();
+                assert_eq!(pairs, expected);
+            }
+        }
+    }
 }

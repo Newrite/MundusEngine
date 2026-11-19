@@ -1,4 +1,4 @@
-use crate::texture::{SubjectBounds, TextureView};
+use crate::texture::{CullingVolume, SubjectBounds};
 use bevy::prelude::Vec3;
 use std::ops::Range;
 
@@ -8,50 +8,80 @@ pub(crate) struct PlacementSubject {
     pub mesh: Option<usize>,
 }
 
-/// Median-split BVH. Only the ordinal array is reordered, so render metadata can keep
+/// One median-split BVH for each texture/mesh pair. Only the ordinal array is reordered, so render metadata can keep
 /// indexing subjects by their original placement ordinal.
 pub(crate) struct PlacementIndex {
     subjects: Vec<PlacementSubject>,
     ordinals: Vec<usize>,
     nodes: Vec<Node>,
+    pub(super) groups: Vec<PlacementGroup>,
+}
+
+pub(super) struct PlacementGroup {
+    pub texture: Option<usize>,
+    pub mesh: Option<usize>,
+    root: usize,
 }
 
 struct Node {
     bounds: [Vec3; 2],
+    max_diameter: f64,
     leaf: Range<usize>,
-    // Nodes are in preorder. This skips the complete subtree with no traversal stack.
-    after: usize,
+    // Left child immediately follows its parent.
+    right: usize,
 }
 
 impl PlacementIndex {
     pub(crate) fn new(subjects: Vec<PlacementSubject>) -> Self {
         let mut index = Self {
-            ordinals: (0..subjects.len()).collect(),
+            ordinals: (0..subjects.len())
+                .filter(|&i| subjects[i].texture.is_some() || subjects[i].mesh.is_some())
+                .collect(),
             subjects,
             nodes: Vec::new(),
+            groups: Vec::new(),
         };
-        if !index.subjects.is_empty() {
-            index.build(0..index.subjects.len());
+        let slots = |s: &PlacementSubject| (s.texture, s.mesh);
+        index
+            .ordinals
+            .sort_unstable_by_key(|&i| slots(&index.subjects[i]));
+        let mut start = 0;
+        while start < index.ordinals.len() {
+            let (texture, mesh) = slots(&index.subjects[index.ordinals[start]]);
+            let len = index.ordinals[start..]
+                .partition_point(|&i| slots(&index.subjects[i]) == (texture, mesh));
+            index.groups.push(PlacementGroup {
+                texture,
+                mesh,
+                root: index.nodes.len(),
+            });
+            index.build(start..start + len);
+            start += len;
         }
         index
     }
 
-    fn build(&mut self, range: Range<usize>) -> [Vec3; 2] {
+    fn build(&mut self, range: Range<usize>) -> ([Vec3; 2], f64) {
         const LEAF_SIZE: usize = 16;
         let empty = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
         let union = |a: [Vec3; 2], b: [Vec3; 2]| [a[0].min(b[0]), a[1].max(b[1])];
         let node = self.nodes.len();
         self.nodes.push(Node {
             bounds: empty,
+            max_diameter: 0.0,
             leaf: 0..0,
-            after: 0,
+            right: 0,
         });
         let ordinals = &mut self.ordinals[range.clone()];
-        let bounds = if ordinals.len() <= LEAF_SIZE {
+        let (bounds, max_diameter) = if ordinals.len() <= LEAF_SIZE {
             self.nodes[node].leaf = range;
-            ordinals.iter().fold(empty, |bounds, &i| {
-                union(bounds, self.subjects[i].bounds.world_bounds())
-            })
+            ordinals
+                .iter()
+                .fold((empty, 0.0_f64), |(bounds, diameter), &i| {
+                    let limits = self.subjects[i].bounds.world_bounds();
+                    let diagonal = limits[1].as_dvec3().distance(limits[0].as_dvec3());
+                    (union(bounds, limits), diameter.max(diagonal))
+                })
         } else {
             let [min, max] = ordinals.iter().fold(empty, |bounds, &i| {
                 let center = self.subjects[i].bounds.center;
@@ -64,47 +94,67 @@ impl PlacementIndex {
                     .total_cmp(&self.subjects[b].bounds.center[axis])
             });
             let mid = range.start + half;
-            let left = self.build(range.start..mid);
-            let right = self.build(mid..range.end);
-            union(left, right)
+            let (left, left_diameter) = self.build(range.start..mid);
+            self.nodes[node].right = self.nodes.len();
+            let (right, right_diameter) = self.build(mid..range.end);
+            (union(left, right), left_diameter.max(right_diameter))
         };
         self.nodes[node].bounds = bounds;
-        self.nodes[node].after = self.nodes.len();
-        bounds
+        self.nodes[node].max_diameter = max_diameter;
+        (bounds, max_diameter)
     }
 
     pub(crate) fn subject(&self, ordinal: usize) -> &PlacementSubject {
         &self.subjects[ordinal]
     }
 
-    fn for_each_candidate(&self, view: &TextureView, mut visit: impl FnMut(&PlacementSubject)) {
-        let Some(volume) = view.culling_volume() else {
-            self.subjects.iter().for_each(visit);
-            return;
+    pub(super) fn maximum(
+        &self,
+        group: &PlacementGroup,
+        volume: Option<&CullingVolume>,
+        mut best: u32,
+        mut pixels: impl FnMut(&SubjectBounds) -> Option<u32>,
+    ) -> u32 {
+        let bound = |i: usize| {
+            let node = &self.nodes[i];
+            volume.map_or((0.0, u32::MAX), |v| {
+                v.pixel_bound(node.bounds, node.max_diameter)
+            })
         };
-        let mut cursor = 0;
-        while let Some(node) = self.nodes.get(cursor) {
-            if !volume.may_intersect(node.bounds) {
-                cursor = node.after;
-                continue;
-            }
-            for &ordinal in &self.ordinals[node.leaf.clone()] {
-                visit(self.subject(ordinal));
-            }
-            cursor += 1;
+        if bound(group.root).1 > best {
+            self.search(group.root, &bound, &mut best, &mut pixels);
         }
+        best
     }
 
-    pub(crate) fn for_each_projected(
+    fn search(
         &self,
-        view: &TextureView,
-        mut visitor: impl FnMut(&PlacementSubject, u32),
+        i: usize,
+        bound: &impl Fn(usize) -> (f64, u32),
+        best: &mut u32,
+        pixels: &mut impl FnMut(&SubjectBounds) -> Option<u32>,
     ) {
-        self.for_each_candidate(view, |subject| {
-            if let Some(pixels) = view.pixels(&subject.bounds) {
-                visitor(subject, pixels);
+        let node = &self.nodes[i];
+        if !node.leaf.is_empty() {
+            for &ordinal in &self.ordinals[node.leaf.clone()] {
+                if let Some(size) = pixels(&self.subject(ordinal).bounds) {
+                    *best = (*best).max(size);
+                }
             }
-        });
+            return;
+        }
+        // Check the second child against the improved maximum after visiting the nearer one.
+        let (left_depth, left_upper) = bound(i + 1);
+        let (right_depth, right_upper) = bound(node.right);
+        let mut children = [(i + 1, left_upper), (node.right, right_upper)];
+        if left_depth > right_depth {
+            children.swap(0, 1);
+        }
+        for (child, upper) in children {
+            if upper > *best {
+                self.search(child, bound, best, pixels);
+            }
+        }
     }
 }
 

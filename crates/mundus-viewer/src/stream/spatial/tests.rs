@@ -1,5 +1,6 @@
 use super::*;
 use crate::portal::Candidate;
+use crate::texture::TextureView;
 use bevy::prelude::*;
 use mundus_world::{Portal, PortalEndpoint, Pose, Primitive};
 
@@ -27,7 +28,13 @@ fn assert_brute_force(
         .filter_map(|(id, s)| view.pixels(&s.bounds).map(|pixels| (id, pixels)))
         .collect();
     let mut actual = Vec::new();
-    index.for_each_projected(view, |s, pixels| actual.push((s.texture.unwrap(), pixels)));
+    let volume = view.culling_volume();
+    for group in &index.groups {
+        let pixels = index.maximum(group, volume.as_ref(), 0, |s| view.pixels(s));
+        if pixels > 0 {
+            actual.push((group.texture.unwrap(), pixels));
+        }
+    }
     actual.sort_unstable();
     assert_eq!(actual, expected);
     actual
@@ -128,18 +135,22 @@ fn distant_offscreen_clusters_skip_exact_subject_tests() {
         (0..50_000)
             .map(|i| {
                 let x = if i == 0 { 0.0 } else { 50_000.0 + i as f32 };
-                subject(i, Transform::from_xyz(x, 0.0, -50.0), Vec3::ONE)
+                let mut s = subject(i, Transform::from_xyz(x, 0.0, -50.0), Vec3::ONE);
+                s.texture = Some(0);
+                s.mesh = None;
+                s
             })
             .collect(),
     );
     let mut candidates = 0;
-    index.for_each_candidate(&view, |_| candidates += 1);
+    let volume = view.culling_volume();
+    let maximum = index.maximum(&index.groups[0], volume.as_ref(), 0, |s| {
+        candidates += 1;
+        view.pixels(s)
+    });
     assert!((1..=16).contains(&candidates), "{candidates} candidates");
-    let mut accepted = Vec::new();
-    index.for_each_projected(&view, |s, pixels| accepted.push((s.texture, pixels)));
-    assert_eq!(accepted.len(), 1);
-    assert_eq!(accepted[0].0, Some(0));
-    assert!(accepted[0].1 > 0);
+    assert_eq!(Some(maximum), view.pixels(&index.subject(0).bounds));
+    assert!(maximum > 0);
 }
 
 #[test]
@@ -174,7 +185,110 @@ fn extreme_bounds_and_rounding_at_the_camera_and_crop_fall_back_conservatively()
         let view = TextureView::main(camera, UVec2::new(400, 1100));
         assert_brute_force(&original, &index, &view);
     }
-    let mut visited = false;
-    PlacementIndex::new(vec![]).for_each_projected(&portal_view(false), |_, _| visited = true);
-    assert!(!visited);
+    assert!(PlacementIndex::new(vec![]).groups.is_empty());
+}
+
+#[test]
+fn many_visible_placements_with_shared_assets_skip_exact_projections() {
+    let view = TextureView::main(Transform::from_xyz(0.0, 56.0, 0.0), UVec2::new(960, 600));
+    let subjects = (0..100_000)
+        .map(|i| {
+            let depth = 200.0 + 8.0 * (i / 400) as f32;
+            let x = (i % 400) as f32 / 400.0 * depth - 0.5 * depth;
+            let mut s = subject(i, Transform::from_xyz(x, 0.0, -depth), Vec3::splat(1.5));
+            s.texture = Some(i % 32);
+            s.mesh = Some(i % 2);
+            s
+        })
+        .collect();
+    let index = PlacementIndex::new(subjects);
+    let volume = view.culling_volume();
+    let mut calls = 0;
+    for group in &index.groups {
+        let expected = index
+            .subjects
+            .iter()
+            .filter(|s| s.texture == group.texture && s.mesh == group.mesh)
+            .map(|s| {
+                view.pixels(&s.bounds)
+                    .expect("deliberately visible placement")
+            })
+            .max()
+            .unwrap();
+        let actual = index.maximum(group, volume.as_ref(), 0, |s| {
+            calls += 1;
+            view.pixels(s)
+        });
+        assert_eq!(expected, actual);
+    }
+    eprintln!("{calls} exact projections of {}", index.subjects.len());
+    assert!(
+        calls < index.subjects.len() / 8,
+        "{calls} exact projections of {}",
+        index.subjects.len()
+    );
+}
+
+#[test]
+fn every_subtree_bound_encloses_its_exact_maximum() {
+    fn check(index: &PlacementIndex, i: usize, view: &TextureView, volume: &CullingVolume) -> u32 {
+        let node = &index.nodes[i];
+        let exact = if node.leaf.is_empty() {
+            check(index, i + 1, view, volume).max(check(index, node.right, view, volume))
+        } else {
+            index.ordinals[node.leaf.clone()]
+                .iter()
+                .filter_map(|&j| view.pixels(&index.subject(j).bounds))
+                .max()
+                .unwrap_or(0)
+        };
+        let (_, upper) = volume.pixel_bound(node.bounds, node.max_diameter);
+        assert!(
+            upper >= exact,
+            "subtree {i}: {upper} < {exact}, bounds {:?}",
+            node.bounds
+        );
+        exact
+    }
+    for scale in [1e-3, 1.0, 1e8, 1e27, 1e35] {
+        let origin = Vec3::new(45.0, -32.0, 7.0) * scale;
+        let mut subjects = Vec::new();
+        for i in 0..1024 {
+            let p = Vec3::new(
+                (i * 19 % 127) as f32 - 63.0,
+                (i * 37 % 57) as f32 - 28.0,
+                1.0 - (i * 13 % 130) as f32,
+            );
+            let pose = Transform::from_translation(origin + p * scale)
+                .with_rotation(Quat::from_rotation_y(p.x));
+            let size = if i % 11 == 0 {
+                Vec3::ZERO
+            } else {
+                Vec3::new(1.01, 0.07, 4.94) * scale
+            };
+            let mut s = subject(i, pose, size);
+            s.texture = Some(0);
+            s.mesh = None;
+            subjects.push(s);
+        }
+        let index = PlacementIndex::new(subjects);
+        let eye = Transform::from_translation(origin).with_rotation(Quat::from_euler(
+            EulerRot::YXZ,
+            0.11,
+            -0.23,
+            0.031,
+        ));
+        for view in [
+            TextureView::main(eye, UVec2::new(801, 601)),
+            TextureView::main(eye, UVec2::splat(u32::MAX)),
+            portal_view(true),
+        ] {
+            check(
+                &index,
+                index.groups[0].root,
+                &view,
+                &view.culling_volume().unwrap(),
+            );
+        }
+    }
 }

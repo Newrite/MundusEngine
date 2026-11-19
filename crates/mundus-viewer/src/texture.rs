@@ -32,6 +32,7 @@ use crate::{
     Pilot,
     stream::{PlacementDemand, Stream},
 };
+pub(crate) use view::CullingVolume;
 pub use view::{SubjectBounds, TextureView};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]

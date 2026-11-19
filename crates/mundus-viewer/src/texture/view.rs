@@ -86,19 +86,16 @@ impl TextureView {
         let depth = axis(Vec3::NEG_Z);
         let right = axis(Vec3::X);
         let up = axis(Vec3::Y);
-        let min = self.crop.min.as_dvec2() / f64::from(self.focal);
-        let max = self.crop.max.as_dvec2() / f64::from(self.focal);
         Some(CullingVolume {
             eye: self.eye.translation.as_dvec3(),
             near: self.near.into(),
             depth,
-            sides: [
-                right - min.x * depth,
-                max.x * depth - right,
-                up - min.y * depth,
-                max.y * depth - up,
-            ],
-            crop_scale: 1.0 + min.abs().max(max.abs()).max_element(),
+            right,
+            up,
+            max_axis_length: right.length().max(up.length()).max(depth.length()),
+            focal: self.focal.into(),
+            crop: self.crop,
+            window: self.size.max_element().ceil() as u32,
             entrance: self
                 .plane
                 .map(|(origin, normal)| (origin.as_dvec3(), normal.as_dvec3())),
@@ -181,15 +178,20 @@ pub(crate) struct CullingVolume {
     eye: DVec3,
     near: f64,
     depth: DVec3,
-    sides: [DVec3; 4],
-    crop_scale: f64,
+    right: DVec3,
+    up: DVec3,
+    max_axis_length: f64,
+    focal: f64,
+    crop: Rect,
+    window: u32,
     entrance: Option<(DVec3, DVec3)>,
 }
 
 impl CullingVolume {
-    pub(crate) fn may_intersect(&self, [min, max]: [Vec3; 2]) -> bool {
+    /// Lower camera depth for traversal order and an inclusive upper bound on leaf pixels.
+    pub(crate) fn pixel_bound(&self, [min, max]: [Vec3; 2], max_diameter: f64) -> (f64, u32) {
         if !min.is_finite() || !max.is_finite() {
-            return true;
+            return (0.0, self.window);
         }
         let min = min.as_dvec3();
         let max = max.as_dvec3();
@@ -203,7 +205,7 @@ impl CullingVolume {
         // At extreme magnitudes the oracle can overflow intermediate f32 products or
         // underflow its reciprocal depth. Let it decide those cases individually.
         if scale > 1e30 {
-            return true;
+            return (0.0, self.window);
         }
         if let Some((origin, normal)) = self.entrance {
             let delta = center - origin;
@@ -211,23 +213,59 @@ impl CullingVolume {
             if (delta.abs() + half).max_element() < 1e30
                 && normal.dot(delta) + normal.abs().dot(half) < -ROUNDING * magnitude.max(1.0)
             {
-                return false;
+                return (0.0, 0);
             }
         }
         let depth = self.depth.dot(offset);
         let radius = self.depth.abs().dot(half);
         let pad = ROUNDING * scale;
-        if depth + radius < self.near - pad {
-            return false;
+        let closest = depth - radius - pad;
+        let farthest = depth + radius + pad;
+        if farthest < self.near {
+            return (closest, 0);
         }
-        if depth - radius <= self.near + pad {
+        if closest <= self.near {
             // Intersecting edges are clipped by f32 lerp before perspective division.
             // Keep this node rather than approximating the rounded near-plane intersection.
-            return true;
+            return (closest, self.window);
         }
-        self.sides
-            .iter()
-            .all(|side| side.dot(offset) + side.abs().dot(half) >= -pad * self.crop_scale)
+        // Every corner is in front of near, so pixels() projects corners without lerping.
+        // Bound the numerator on each camera axis and divide by the positive depth interval.
+        let subject_span = self.max_axis_length * max_diameter + 2.0 * pad;
+        let extent = |axis: DVec3, crop_min: f32, crop_max: f32| {
+            let center = axis.dot(offset);
+            let radius = axis.abs().dot(half) + pad;
+            let lo = center - radius;
+            let hi = center + radius;
+            let lo = self.focal * lo / if lo < 0.0 { closest } else { farthest };
+            let hi = self.focal * hi / if hi < 0.0 { farthest } else { closest };
+            let max_screen = lo.abs().max(hi.abs());
+            if max_screen >= f64::from(f32::MAX) * 0.5 {
+                return self.window as f32;
+            }
+            // Cover the oracle's f32 perspective division and multiplication. Narrowing
+            // enclosing endpoints to f32 and clipping/subtracting as in pixels() is monotone.
+            let error = 4.0 * f64::from(f32::EPSILON) * max_screen.max(1.0);
+            let clipped = ((hi + error) as f32).min(crop_max) - ((lo - error) as f32).max(crop_min);
+            // For two corners of ONE subject, q=x/z gives
+            // |q1-q2| <= (|x1-x2| + |q2|*|z2-z1|) / z1.
+            // Both coordinate differences fit subject_span (world diameter rotated onto
+            // a camera axis, plus an error pad for each f32 endpoint). Clipping can only
+            // shrink that span. Round the bound to f32 as the oracle rounds subtraction.
+            let subject = (self.focal + max_screen) * subject_span / closest + 2.0 * error;
+            clipped.min(subject as f32)
+        };
+        let width = extent(self.right, self.crop.min.x, self.crop.max.x);
+        if width <= 0.0 {
+            return (closest, 0);
+        }
+        let height = extent(self.up, self.crop.min.y, self.crop.max.y);
+        let upper = if height <= 0.0 {
+            0
+        } else {
+            (width.max(height).ceil() as u32).min(self.window)
+        };
+        (closest, upper)
     }
 }
 
