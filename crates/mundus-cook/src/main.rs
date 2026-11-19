@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use mundus_vfs::{Mount, Vfs, publish, validate_key};
-use mundus_world::cook_cached_to;
+use mundus_world::{USER_LAYER_KEY, cook_cached_to};
 
 mod cache;
 use cache::SceneCache;
@@ -32,11 +32,17 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     };
 
-    let mut mounts = vec![Mount::loose(source)?];
-    if let Some(layer) = user_layer {
-        mounts.push(Mount::loose(layer)?);
+    let base = Vfs::new(vec![Mount::loose(source)?]);
+    match base.read(USER_LAYER_KEY) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err("the authoring source must keep edits in a separate user layer".into());
+        }
     }
-    let source = Vfs::new(mounts);
+    let user = user_layer
+        .map(|layer| Mount::loose(layer).map(|mount| Vfs::new(vec![mount])))
+        .transpose()?;
     fs::create_dir_all(destination)?;
     let stage = tempfile::Builder::new()
         .prefix(".cook-")
@@ -45,7 +51,10 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let start = Instant::now();
     cook_cached_to(
-        |key| source.read(key),
+        |key| match (key, &user) {
+            (USER_LAYER_KEY, Some(user)) => user.read(key),
+            _ => base.read(key),
+        },
         |key, bytes| stage_record(stage.path(), key, bytes),
         |key, compile| cache.product(key, compile),
     )?;

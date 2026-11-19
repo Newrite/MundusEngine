@@ -176,6 +176,10 @@ pub fn layer(index: &mundus_world::WorldIndex, space: &str) -> RenderLayers {
     RenderLayers::layer(number + 1)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Scene streaming declares its ECS resource access"
+)]
 pub fn stream_spaces(
     mut commands: Commands,
     index: Res<SceneIndex>,

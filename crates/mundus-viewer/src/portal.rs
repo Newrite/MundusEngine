@@ -109,6 +109,10 @@ mod tests {
 #[derive(Resource, Default)]
 pub struct Motion(pub Option<Transform>);
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Input and motion are separate ECS resources"
+)]
 pub fn fly(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,

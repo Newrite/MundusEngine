@@ -92,6 +92,9 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
             .half_size,
         new_size,
     );
+    let competing_scene = layers.join(&courtyard.scene);
+    fs::create_dir_all(competing_scene.parent().unwrap()).unwrap();
+    fs::write(competing_scene, b"{}").unwrap();
     assert_products(cook(&source, &pack, Some(&layers)), 1, 1);
     assert_products(cook(&source, &pack, Some(&layers)), 0, 2);
     let new = Vfs::new(vec![Mount::packed(&pack).unwrap()]);

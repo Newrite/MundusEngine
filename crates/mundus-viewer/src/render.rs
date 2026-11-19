@@ -83,6 +83,10 @@ fn target(size: UVec2) -> Image {
     Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Startup declares its asset and camera resources"
+)]
 fn setup(
     mut commands: Commands,
     pilot: Res<Pilot>,
@@ -206,6 +210,11 @@ fn clipped_projection(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "Bevy uses explicit parameters and disjoint filters for the two camera queries"
+)]
 pub fn update_views(
     index: Res<SceneIndex>,
     pilot: Res<Pilot>,
