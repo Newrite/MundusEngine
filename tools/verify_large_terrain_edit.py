@@ -516,7 +516,7 @@ class Ledgers:
                 require(("edit_retire", kind, x, z, old) in near_events,
                         f"frame {frame}: near ledger missed replacement at {(x, z)}")
             else:
-                require({("retire", kind, x, z, old), ("downgrade", kind, x, z, new)} <= near_events,
+                require({("retire", kind, x, z, old), ("downgrade", "coarse", x, z, new)} <= near_events,
                         f"frame {frame}: stale fine mesh at {(x, z)}")
 
     def verify_admission(self, rows, inspected):
