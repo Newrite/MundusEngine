@@ -14,5 +14,5 @@ mundus-world = { path = "../mundus-world" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-# Apply transport settings to the same Tracy client as the Bevy tracing layer.
-tracy-client = { version = "0.19", optional = true, default-features = false, features = ["only-localhost", "ondemand"] }
+# Let the Bevy Tracy layer start the native client on demand, on loopback only.
+tracy-client = { version = "0.19", optional = true, default-features = false, features = ["manual-lifetime", "only-localhost", "ondemand"] }
