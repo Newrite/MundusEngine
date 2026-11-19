@@ -6,7 +6,13 @@ use crate::{Pilot, SceneIndex, pose, route::Route, stream::Stream, transform};
 
 pub const PREFETCH_DISTANCE: f32 = 7.0;
 pub const MAIN_NEAR: f32 = 0.08;
-const HOLD_DISTANCE: f32 = 0.015;
+pub const HOLD_DISTANCE: f32 = 0.015;
+
+fn distance_to_frame(eye: Vec3, frame: Transform, half_size: [f32; 2]) -> f32 {
+    let local = frame.rotation.inverse() * (eye - frame.translation);
+    let offset = (local.truncate().abs() - Vec2::from_array(half_size)).max(Vec2::ZERO);
+    offset.extend(local.z).length()
+}
 
 // Keep near portals warm for backward or sideways movement. Beyond arm's reach,
 // cull using the projected rectangle, including off-axis and partially visible openings.
@@ -56,9 +62,11 @@ pub fn candidate<'a>(index: &'a WorldIndex, pilot: &Pilot, aspect: f32) -> Optio
         .iter()
         .filter_map(|portal| {
             let (source, target) = portal.endpoints(&pilot.space)?;
-            let distance = eye
-                .translation
-                .distance(Vec3::from_array(source.pose.translation));
+            let distance = distance_to_frame(
+                eye.translation,
+                transform(source.pose),
+                portal.frame_half_size,
+            );
             let visible = in_view(portal, source, eye, aspect);
             let demand = pilot.open && distance <= PREFETCH_DISTANCE && (visible || distance < 2.0);
             Some((
@@ -79,6 +87,23 @@ pub fn candidate<'a>(index: &'a WorldIndex, pilot: &Pilot, aspect: f32) -> Optio
 
 pub fn aspect(window: &Window) -> f32 {
     window.physical_width().max(1) as f32 / window.physical_height().max(1) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_measures_distance_to_the_transformed_opening() {
+        let frame = Transform::from_xyz(0., 2., -10.).with_rotation(Quat::from_rotation_y(1.));
+        let size = [40., 5.];
+        for (point, expected) in [(Vec3::new(39., 4., 0.1), 0.1), (Vec3::new(43., 9., 0.), 5.)] {
+            assert!(
+                (distance_to_frame(frame.transform_point(point), frame, size) - expected).abs()
+                    < 1e-4
+            );
+        }
+    }
 }
 
 #[derive(Resource, Default)]

@@ -4,21 +4,23 @@ use std::{
     time::Duration,
 };
 
-use crate::{Pilot, SceneIndex, editor::Editor, portal, transform};
+use crate::{Pilot, SceneIndex, editor::Editor, portal, render::Surface, transform};
 use bevy::{
     app::AppExit,
     asset::RenderAssetUsages,
-    camera::visibility::RenderLayers,
+    camera::visibility::{NoFrustumCulling, RenderLayers},
     mesh::Indices,
-    pbr::PreparedMaterial,
+    pbr::{PreparedMaterial, SpecializedMaterialPipelineCache},
     prelude::*,
     render::{
         MainWorld,
         erased_render_asset::ErasedRenderAssets,
         mesh::RenderMesh,
         render_asset::RenderAssets,
-        render_resource::{PipelineCache, PrimitiveTopology},
+        render_resource::{CachedPipelineState, PipelineCache, PrimitiveTopology},
+        view::RetainedViewEntity,
     },
+    shader::ShaderCacheError,
     tasks::{IoTaskPool, Task, block_on, poll_once},
     window::PrimaryWindow,
 };
@@ -34,7 +36,7 @@ struct Object {
 struct Resident {
     root: Entity,
     revision: u64,
-    assets: Vec<(AssetId<Mesh>, AssetId<StandardMaterial>)>,
+    assets: Vec<(Entity, AssetId<Mesh>, AssetId<StandardMaterial>)>,
     ready: bool,
 }
 
@@ -53,6 +55,7 @@ pub struct Stream {
     resident: BTreeMap<String, Resident>,
     failed: HashSet<String>,
     pub revision: u64,
+    pub aperture_ready: bool,
     pub discarded: u32,
     pub requested: u32,
 }
@@ -66,14 +69,17 @@ impl Stream {
             resident: BTreeMap::new(),
             failed: HashSet::new(),
             revision: 0,
+            aperture_ready: false,
             discarded: 0,
             requested: 0,
         }
     }
     pub fn ready(&self, space: &str) -> bool {
-        self.resident
-            .get(space)
-            .is_some_and(|r| r.ready && r.revision == self.revision)
+        self.aperture_ready
+            && self
+                .resident
+                .get(space)
+                .is_some_and(|r| r.ready && r.revision == self.revision)
     }
     pub fn resident_names(&self) -> impl Iterator<Item = &str> {
         self.resident.keys().map(String::as_str)
@@ -88,23 +94,75 @@ pub fn gpu_readiness(
     meshes: Res<RenderAssets<RenderMesh>>,
     materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     pipelines: Res<PipelineCache>,
+    specialized: Res<SpecializedMaterialPipelineCache>,
 ) {
-    let Some(mut stream) = main_world.get_resource_mut::<Stream>() else {
-        return;
-    };
-    if pipelines.waiting_pipelines().next().is_some() {
+    let stream = main_world.resource::<Stream>();
+    if stream.aperture_ready && stream.resident.values().all(|room| room.ready) {
         return;
     }
-    for (name, room) in &mut stream.resident {
-        if !room.ready
-            && room
-                .assets
-                .iter()
-                .all(|(m, s)| meshes.get(*m).is_some() && materials.get(*s).is_some())
-        {
-            room.ready = true;
-            info!("GPU ready {name}");
+    let Some(surface) = main_world.get_resource::<Surface>() else {
+        return;
+    };
+    let (main, portal, aperture) = (surface.main_camera, surface.portal_camera, surface.entity);
+    let draw_ready = |camera: Entity, mesh: Entity| -> Result<bool, String> {
+        let view = RetainedViewEntity::new(camera.into(), None, 0);
+        let Some(id) = specialized
+            .get(&view)
+            .and_then(|draws| draws.get(&bevy::render::sync_world::MainEntity::from(mesh)))
+        else {
+            return Ok(false);
+        };
+        match pipelines.get_render_pipeline_state(*id) {
+            CachedPipelineState::Ok(_) => Ok(true),
+            CachedPipelineState::Err(
+                ShaderCacheError::ShaderNotLoaded(_)
+                | ShaderCacheError::ShaderImportNotYetAvailable,
+            )
+            | CachedPipelineState::Queued
+            | CachedPipelineState::Creating(_) => Ok(false),
+            CachedPipelineState::Err(err) => Err(format!(
+                "pipeline {id:?} for view {camera:?}, mesh {mesh:?}: {err}"
+            )),
         }
+    };
+    let result =
+        main_world.resource_scope(|world, mut stream: Mut<Stream>| -> Result<(), String> {
+            if !stream.aperture_ready {
+                stream.aperture_ready = draw_ready(main, aperture)?;
+            }
+            let current = &world.resource::<Pilot>().space;
+            for (name, room) in &mut stream.resident {
+                if room.ready {
+                    continue;
+                }
+                let camera = if name == current { main } else { portal };
+                let mut ready = true;
+                for (entity, mesh, material) in &room.assets {
+                    ready &= draw_ready(camera, *entity)?
+                        && meshes.get(*mesh).is_some()
+                        && materials.get(*material).is_some();
+                }
+                if ready {
+                    room.ready = true;
+                    info!("GPU ready {name}");
+                }
+            }
+            // Bootstrap even offscreen meshes once so every concrete material/layout
+            // specializes. Restore normal frustum culling as soon as its GPU draw exists.
+            for room in stream
+                .resident
+                .values_mut()
+                .filter(|r| r.ready && !r.assets.is_empty())
+            {
+                for (entity, _, _) in std::mem::take(&mut room.assets) {
+                    world.entity_mut(entity).remove::<NoFrustumCulling>();
+                }
+            }
+            Ok(())
+        });
+    if let Err(err) = result {
+        error!("scene draw preparation failed: {err}");
+        main_world.write_message(AppExit::error());
     }
 }
 
@@ -165,13 +223,17 @@ pub fn stream_spaces(
                                         perceptual_roughness: 0.85,
                                         ..default()
                                     });
-                                    assets.push((mesh.id(), mat.id()));
-                                    parent.spawn((
-                                        Mesh3d(mesh),
-                                        MeshMaterial3d(mat),
-                                        obj.transform,
-                                        layers.clone(),
-                                    ));
+                                    let ids = (mesh.id(), mat.id());
+                                    let entity = parent
+                                        .spawn((
+                                            Mesh3d(mesh),
+                                            MeshMaterial3d(mat),
+                                            obj.transform,
+                                            layers.clone(),
+                                            NoFrustumCulling,
+                                        ))
+                                        .id();
+                                    assets.push((entity, ids.0, ids.1));
                                 }
                             })
                             .id();

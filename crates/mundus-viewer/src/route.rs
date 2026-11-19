@@ -1,6 +1,6 @@
 use crate::{
     Pilot, SceneIndex,
-    portal::{Motion, PREFETCH_DISTANCE},
+    portal::{HOLD_DISTANCE, Motion, PREFETCH_DISTANCE},
     render::Surface,
     stream::Stream,
     transform,
@@ -56,6 +56,7 @@ pub struct Route {
     trace: BufWriter<File>,
     diagnostics: BufWriter<File>,
     pending: usize,
+    before_hold: u32,
     failure: Option<String>,
 }
 
@@ -80,6 +81,7 @@ impl Route {
             trace,
             diagnostics,
             pending: 0,
+            before_hold: 0,
             failure: None,
         })
     }
@@ -153,6 +155,22 @@ pub fn drive(
             local
         });
     r.frames += 1;
+    // Each attempt must independently stop on the source side at the clamp,
+    // even if an earlier attempt already incremented the blocked counter.
+    if r.frames == 1 && matches!(r.step, Step::Warm | Step::FrameHold | Step::Finish) {
+        let signed_distance = (src.rotation * Vec3::Z)
+            .dot(Vec3::from_array(pilot.pose.translation) - src.translation);
+        if pilot.space != *spawn
+            || pilot.blocked != r.before_hold + 1
+            || (signed_distance - HOLD_DISTANCE).abs() > 1e-4
+        {
+            r.failure = Some(format!(
+                "{:?}: expected one hold in {spawn} at {HOLD_DISTANCE} m, got space={} blocked={} previous={} distance={signed_distance}",
+                r.step, pilot.space, pilot.blocked, r.before_hold
+            ));
+            return;
+        }
+    }
     // Poses are deterministic. Waits use observed residency, publication and
     // GPU readback. Each screenshot follows several presented frames at rest.
     match r.step {
@@ -176,11 +194,12 @@ pub fn drive(
             r.next(Step::LateCross);
         }
         Step::LateCross => {
+            r.before_hold = pilot.blocked;
             // advance() runs before collection of the outstanding destination job.
             motion.0 = Some(local(src, 0., -0.2, 0.));
             r.next(Step::Warm);
         }
-        Step::Warm if stream.ready(target) && pilot.blocked > 0 => {
+        Step::Warm if stream.ready(target) => {
             if let Some(point) = solid_frame_point {
                 motion.0 = Some(
                     Transform::from_translation(src.transform_point(point + Vec3::Z * 0.04))
@@ -193,6 +212,7 @@ pub fn drive(
             }
         }
         Step::FrameCross => {
+            r.before_hold = pilot.blocked;
             let Some(point) = solid_frame_point else {
                 r.failure = Some("frame changed during route".into());
                 return;
@@ -204,13 +224,8 @@ pub fn drive(
             r.next(Step::FrameHold);
         }
         Step::FrameHold => {
-            if pilot.space != *spawn || pilot.blocked < 2 {
-                r.failure =
-                    Some("camera passed through the solid part of the resized frame".into());
-            } else {
-                motion.0 = Some(local(src, -0.65, 3.2, 0.));
-                r.next(Step::Left);
-            }
+            motion.0 = Some(local(src, -0.65, 3.2, 0.));
+            r.next(Step::Left);
         }
         Step::Left if r.frames >= 50 => {
             r.capture(&mut commands, "02-left");
@@ -298,14 +313,12 @@ pub fn drive(
             }
         }
         Step::ClosedCross => {
+            r.before_hold = pilot.blocked;
             motion.0 = Some(local(src, 0., -0.3, 0.));
             r.next(Step::Finish);
         }
         Step::Finish if r.pending == 0 && r.frames >= 3 => {
-            if pilot.crossings != 2
-                || pilot.blocked < 2
-                || pilot.space != *spawn
-                || stream.resident_names().count() != 1
+            if pilot.crossings != 2 || pilot.space != *spawn || stream.resident_names().count() != 1
             {
                 error!("route invariants failed");
                 exit.write(AppExit::error());
