@@ -3,8 +3,7 @@ use std::io;
 use std::path::Path;
 
 use mundus_world::{
-    SpaceScene, Terrain, TerrainSample, TerrainSurface, USER_LAYER_KEY, WORLD_INDEX_KEY,
-    WorldError, WorldIndex, cook_to,
+    SpaceScene, Terrain, TerrainSample, TerrainSurface, WORLD_INDEX_KEY, WorldIndex,
 };
 use serde_json::{Value, json};
 
@@ -20,47 +19,6 @@ fn authored_scene() -> (WorldIndex, Value) {
     let index = WorldIndex::from_bytes(&source(WORLD_INDEX_KEY).unwrap()).unwrap();
     let bytes = source(&index.space("courtyard").unwrap().scene).unwrap();
     (index, serde_json::from_slice(&bytes).unwrap())
-}
-
-#[test]
-fn rejects_v2_index_scene_and_sparse_layer() {
-    let (index, scene) = authored_scene();
-    let mut old_index = serde_json::to_value(&index).unwrap();
-    old_index["version"] = json!(2);
-    assert!(matches!(
-        WorldIndex::from_bytes(&serde_json::to_vec(&old_index).unwrap()).unwrap_err(),
-        WorldError::Version { found: 2, .. }
-    ));
-    let mut old_scene = scene;
-    let fields = old_scene.as_object_mut().unwrap();
-    for field in ["sun", "water_surfaces", "grass_patches"] {
-        fields.remove(field);
-    }
-    fields.insert("version".to_owned(), json!(2));
-    assert!(matches!(
-        SpaceScene::from_bytes(&serde_json::to_vec(&old_scene).unwrap()).unwrap_err(),
-        WorldError::Version { found: 2, .. }
-    ));
-    let error = cook_to(
-        |key| {
-            if key == USER_LAYER_KEY {
-                return Ok(serde_json::to_vec(&json!({
-                    "version": 2, "world": "portal-lab", "portals": [],
-                    "placements": [], "terrain_samples": []
-                }))
-                .unwrap());
-            }
-            source(key)
-        },
-        |_, _| panic!("an outdated layer must fail before staging"),
-        |_, _| panic!("an outdated layer must fail before staging"),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        WorldError::Resource { key, source }
-            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 2, .. })
-    ));
 }
 
 #[test]

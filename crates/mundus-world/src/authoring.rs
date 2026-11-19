@@ -1,26 +1,28 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::records::GeometryLookup;
 use crate::terrain::SampleChange;
 use crate::{
-    Pose, Record, Space, SpaceScene, Terrain, TerrainBrush, TerrainSample, TextureLayout,
-    USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    BaseGeometry, Pose, Record, Space, SpaceScene, Terrain, TerrainBrush, TerrainSample,
+    TextureLayout, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex,
     WorldRepresentation, decode, encode, invalid, resource_io, resource_validation,
 };
 
-/// Emit scenes and texture payloads individually, followed by the minimal index.
+/// Emit scenes and binary payloads individually, followed by the index.
 ///
 /// Stage writes and publish them after this function returns success. Source read
-/// errors are fatal except for an absent optional user layer. The texture staging
+/// errors are fatal except for an absent optional user layer. The payload staging
 /// callback must stream each complete resource and reject a mismatched length.
 pub fn cook_to(
     read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     write: impl FnMut(&str, &[u8]) -> io::Result<()>,
-    stage_texture: impl FnMut(&str, u64) -> io::Result<()>,
+    stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
 ) -> Result<(), WorldError> {
-    cook_with_scene_compiler(read, write, stage_texture, |scene, bytes| {
+    cook_with_scene_compiler(read, write, stage_payload, |scene, bytes| {
         scene.compile(bytes)
     })
 }
@@ -32,14 +34,19 @@ pub fn cook_to(
 pub fn cook_cached_to(
     read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     write: impl FnMut(&str, &[u8]) -> io::Result<()>,
-    stage_texture: impl FnMut(&str, u64) -> io::Result<()>,
+    stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
     mut cache: impl FnMut(
         [u8; 32],
         &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
     ) -> Result<Vec<u8>, WorldError>,
 ) -> Result<(), WorldError> {
-    cook_with_scene_compiler(read, write, stage_texture, |scene, source| {
-        let key = scene.product_key(source)?;
+    let mut base_hashes = HashMap::new();
+    cook_with_scene_compiler(read, write, stage_payload, |scene, source| {
+        let Ok(dependencies) = serde_json::from_slice(source) else {
+            // Use the full decoder's version and syntax diagnostics on malformed input.
+            return scene.compile(source);
+        };
+        let key = scene.product_key(source, &dependencies, &mut base_hashes)?;
         cache(key, &mut || scene.compile(source))
     })
 }
@@ -47,7 +54,7 @@ pub fn cook_cached_to(
 fn cook_with_scene_compiler(
     mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     mut write: impl FnMut(&str, &[u8]) -> io::Result<()>,
-    mut stage_texture: impl FnMut(&str, u64) -> io::Result<()>,
+    mut stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
     mut compile: impl FnMut(SceneSource<'_>, &[u8]) -> Result<Vec<u8>, WorldError>,
 ) -> Result<(), WorldError> {
     let (mut index, mut edits) = read_header(&mut read)?;
@@ -57,12 +64,7 @@ fn cook_with_scene_compiler(
     for change in portal_changes {
         index.portals[change.index].half_size = change.after;
     }
-    let texture_ids = index.texture_ids();
-    let mut texture_ids_hash = blake3::Hasher::new();
-    for id in &texture_ids {
-        texture_ids_hash.update(id.as_bytes()).update(b"\0");
-    }
-    let texture_ids_hash = texture_ids_hash.finalize();
+    let geometry = index.geometry_lookup();
     for space in &index.spaces {
         let key = &space.scene;
         let source = read(key).map_err(|error| resource_io(key, error))?;
@@ -70,8 +72,8 @@ fn cook_with_scene_compiler(
         let scene = SceneSource {
             space,
             edits: &scene_edits,
-            texture_ids: &texture_ids,
-            texture_ids_hash,
+            index: &index,
+            geometry: &geometry,
         };
         let product = compile(scene, &source)?;
         drop(source);
@@ -80,8 +82,12 @@ fn cook_with_scene_compiler(
     for texture in &index.textures {
         let layout =
             TextureLayout::new(texture.width, texture.height).expect("validated texture layout");
-        stage_texture(&texture.key, layout.byte_len())
+        stage_payload(&texture.key, layout.byte_len())
             .map_err(|error| resource_io(&texture.key, error))?;
+    }
+    for mesh in &index.meshes {
+        let len = mesh.byte_len().expect("validated mesh layout");
+        stage_payload(&mesh.key, len).map_err(|error| resource_io(&mesh.key, error))?;
     }
     let key = WORLD_INDEX_KEY;
     index.representation = WorldRepresentation::Cooked;
@@ -92,24 +98,28 @@ fn cook_with_scene_compiler(
 struct SceneSource<'a> {
     space: &'a Space,
     edits: &'a SceneEdits,
-    texture_ids: &'a BTreeSet<&'a str>,
-    texture_ids_hash: blake3::Hash,
+    index: &'a WorldIndex,
+    geometry: &'a GeometryLookup,
 }
 
 impl SceneSource<'_> {
     fn compile(&self, bytes: &[u8]) -> Result<Vec<u8>, WorldError> {
-        let (scene, _) = decode_scene(bytes, self.space, self.edits, self.texture_ids)?;
+        let (scene, _) = decode_scene(bytes, self.space, self.edits, self.index, self.geometry)?;
         encode(&scene).map_err(|error| resource_validation(&self.space.scene, error))
     }
 
-    fn product_key(&self, source: &[u8]) -> Result<[u8; 32], WorldError> {
+    fn product_key(
+        &self,
+        source: &[u8],
+        dependencies: &SceneDependencies<'_>,
+        base_hashes: &mut HashMap<String, blake3::Hash>,
+    ) -> Result<[u8; 32], WorldError> {
         // Increment when scene validation or conversion changes independently of the record version.
         const SCENE_PRODUCT_REVISION: u32 = 1;
         let mut hash = blake3::Hasher::new();
         hash.update(b"mundus-world:scene-product\0");
         hash.update(&SCENE_PRODUCT_REVISION.to_le_bytes());
         hash.update(&WORLD_FORMAT_VERSION.to_le_bytes());
-        hash.update(self.texture_ids_hash.as_bytes());
         hash.update(&(source.len() as u64).to_le_bytes());
         hash.update(source);
         serde_json::to_writer(&mut hash, &(self.space, self.edits)).map_err(|source| {
@@ -118,13 +128,60 @@ impl SceneSource<'_> {
                 source,
             }
         })?;
+        let mut seen = HashSet::new();
+        for placement in &dependencies.placements {
+            let id = placement.base.as_ref();
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(base) = self.geometry.base(self.index, id) else {
+                // Validated products always had this base. A miss will diagnose the reference.
+                hash.update(b"\0");
+                continue;
+            };
+            let base_hash = if let Some(cached) = base_hashes.get(id) {
+                *cached
+            } else {
+                let bounds = match &base.geometry {
+                    BaseGeometry::Primitive { .. } => None,
+                    BaseGeometry::Mesh { mesh } => {
+                        self.geometry.mesh(self.index, mesh).map(|mesh| mesh.bounds)
+                    }
+                };
+                let mut hasher = blake3::Hasher::new();
+                serde_json::to_writer(&mut hasher, &(base, bounds)).map_err(|source| {
+                    WorldError::Json {
+                        record: "scene base object inputs",
+                        source,
+                    }
+                })?;
+                let base_hash = hasher.finalize();
+                base_hashes.insert(id.to_owned(), base_hash);
+                base_hash
+            };
+            hash.update(b"\x01").update(base_hash.as_bytes());
+        }
         Ok(*hash.finalize().as_bytes())
     }
+}
+
+// Ignore environment data on a cache hit and borrow unescaped placement base IDs.
+#[derive(Deserialize)]
+struct SceneDependencies<'a> {
+    #[serde(borrow)]
+    placements: Vec<PlacementDependency<'a>>,
+}
+
+#[derive(Deserialize)]
+struct PlacementDependency<'a> {
+    #[serde(borrow)]
+    base: Cow<'a, str>,
 }
 
 /// Editable world records with sparse overrides and in-session undo and redo.
 pub struct WorldEditor {
     index: WorldIndex,
+    geometry: GeometryLookup,
     scenes: BTreeMap<String, SpaceScene>,
     portal_originals: BTreeMap<usize, [f32; 2]>,
     scene_originals: BTreeMap<String, SceneOriginals>,
@@ -139,6 +196,7 @@ impl WorldEditor {
             .take_portals(&index)
             .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
         let mut editor = Self {
+            geometry: index.geometry_lookup(),
             index,
             scenes: BTreeMap::new(),
             portal_originals: BTreeMap::new(),
@@ -149,11 +207,16 @@ impl WorldEditor {
         for change in portal_changes {
             editor.remember_and_apply(&Edit::Portal(change));
         }
-        let texture_ids = editor.index.texture_ids();
         for space in &editor.index.spaces {
             let source = read(&space.scene).map_err(|error| resource_io(&space.scene, error))?;
             let scene_edits = edits.take_scene(&space.id);
-            let (scene, changes) = decode_scene(&source, space, &scene_edits, &texture_ids)?;
+            let (scene, changes) = decode_scene(
+                &source,
+                space,
+                &scene_edits,
+                &editor.index,
+                &editor.geometry,
+            )?;
             if !changes.is_empty() {
                 editor
                     .scene_originals
@@ -212,7 +275,12 @@ impl WorldEditor {
             .enumerate()
             .find(|(_, placement)| placement.id == id)
             .ok_or_else(|| invalid(format!("unknown placement {space}/{id}")))?;
-        placement.check_pose(pose, bounds)?;
+        placement.check_pose(
+            pose,
+            bounds,
+            |id| self.geometry.base(&self.index, id),
+            |id| self.geometry.mesh(&self.index, id),
+        )?;
         if placement.pose == pose {
             return Ok(false);
         }
@@ -560,14 +628,25 @@ fn serialize_sample_edits<S: Serializer>(
 }
 
 impl SceneEdits {
-    fn changes(&self, scene: &SpaceScene, space: &Space) -> Result<SceneChanges, WorldError> {
+    fn changes(
+        &self,
+        scene: &SpaceScene,
+        space: &Space,
+        index: &WorldIndex,
+        geometry: &GeometryLookup,
+    ) -> Result<SceneChanges, WorldError> {
         let mut changes = SceneChanges::default();
         if !self.placements.is_empty() {
-            for (index, placement) in scene.placements.iter().enumerate() {
+            for (slot, placement) in scene.placements.iter().enumerate() {
                 if let Some(&after) = self.placements.get(&placement.id) {
-                    placement.check_pose(after, space)?;
+                    placement.check_pose(
+                        after,
+                        space,
+                        |id| geometry.base(index, id),
+                        |id| geometry.mesh(index, id),
+                    )?;
                     changes.placements.push(ValueChange {
-                        index,
+                        index: slot,
                         before: placement.pose,
                         after,
                     });
@@ -640,17 +719,21 @@ fn decode_scene(
     bytes: &[u8],
     space: &Space,
     edits: &SceneEdits,
-    texture_ids: &BTreeSet<&str>,
+    index: &WorldIndex,
+    geometry: &GeometryLookup,
 ) -> Result<(SpaceScene, SceneChanges), WorldError> {
     let key = &space.scene;
     let mut scene =
         SpaceScene::from_bytes(bytes).map_err(|error| resource_validation(key, error))?;
     scene
-        .check_bounds(space)
-        .and_then(|()| scene.check_texture_references(|id| texture_ids.contains(id)))
+        .check_in_space(
+            space,
+            |id| geometry.base(index, id),
+            |id| geometry.mesh(index, id),
+        )
         .map_err(|error| resource_validation(key, error))?;
     let changes = edits
-        .changes(&scene, space)
+        .changes(&scene, space, index, geometry)
         .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
     changes.apply(&mut scene, true);
     Ok((scene, changes))
