@@ -160,15 +160,41 @@ fn editor_widgets_save_reopen() {
     panel.gesture("Half width ", -8.);
     panel.click("Resize opening");
     assert!(panel.index.0.portals[0].half_size[0] < start_width);
+    // The center is [6, 5], on the seam between pages [1, 0] and [1, 1].
+    // The smaller radius keeps both outer page columns and their normal halos reusable.
+    assert_eq!(panel.editor.center, [6.0, 5.0]);
+    panel.gesture("Radius ", -7.);
+    assert!(
+        (0.125..0.875).contains(&panel.editor.radius),
+        "unexpected radius: {}",
+        panel.editor.radius
+    );
+    let baseline = start_scene.terrain.as_ref().unwrap();
     panel.click("Height");
+    let raised = panel
+        .editor
+        .world
+        .scene("courtyard")
+        .unwrap()
+        .terrain
+        .as_ref()
+        .unwrap();
+    for z in [15, 16, 17] {
+        assert!(raised.sample([24, z]).unwrap().height > baseline.sample([24, z]).unwrap().height);
+    }
     panel.click("Smooth");
     panel.gesture("Material ", 10.);
     panel.click("Paint");
-    assert_ne!(
-        panel.editor.world.scene("courtyard").unwrap().terrain,
-        start_scene.terrain
-    );
     let courtyard_before = panel.editor.world.scene("courtyard").unwrap().clone();
+    let edited = courtyard_before.terrain.as_ref().unwrap();
+    for z in [15, 16, 17] {
+        assert_ne!(edited.sample([24, z]), baseline.sample([24, z]));
+    }
+    for z in 0..baseline.dimensions[1] {
+        for x in (0..=17).chain(31..baseline.dimensions[0]) {
+            assert_eq!(edited.sample([x, z]), baseline.sample([x, z]));
+        }
+    }
     let observatory_before = panel.editor.world.scene("observatory").unwrap().clone();
     let mut expected = courtyard_before.clone();
     let west = expected
