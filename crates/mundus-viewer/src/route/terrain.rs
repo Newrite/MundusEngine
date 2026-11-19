@@ -90,6 +90,10 @@ pub(crate) struct Terrain<'w, 's> {
 }
 
 impl Terrain<'_, '_> {
+    pub(super) fn settled(&self) -> bool {
+        self.stream.as_deref().is_some_and(TerrainStream::settled)
+    }
+
     pub(super) fn set_view(&mut self, view: Option<TerrainView>) -> Result<(), String> {
         let stream = self
             .stream
