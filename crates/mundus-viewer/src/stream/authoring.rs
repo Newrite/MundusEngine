@@ -1,9 +1,9 @@
-use super::{Load, LoadedRoom, PlacementIdentity, Resident, Stream, prepare};
-use crate::{ModelSlots, editor::Editor, texture::SubjectBounds, transform};
-use bevy::prelude::{AppExit, Commands, MessageWriter, Transform, error};
+use super::{Load, LoadedRoom, PlacementIdentity, PreparedPlacements, Resident, Stream, prepare};
+use crate::{ModelSlots, editor::Editor, transform};
+use bevy::prelude::{AppExit, Commands, MessageWriter, error};
 use mundus_vfs::Vfs;
 use mundus_world::{
-    AuthoringSceneRequest, BaseGeometry, Bounds, Placement, SpaceScene, WorldIndex,
+    AuthoringSceneRequest, Bounds, Placement, SpaceScene, WorldIndex,
 };
 use std::{
     fs::File,
@@ -45,75 +45,34 @@ impl EditorInput {
                         Ok(bytes)
                     })
                     .map_err(|e| e.to_string())?;
-                let room = prepare(metadata(loaded.scene()), bounds, true)?;
+                let room = prepare(metadata(loaded.scene()), bounds, true, index, slots)?;
                 Ok(LoadedRoom::Admission(room, Some(Box::new(loaded))))
             }
-            Self::Resident(placements) => {
-                let updates = placements
-                    .into_iter()
-                    .map(|record| {
-                        let base = &index.base_objects[slots.bases[&record.base]];
-                        let pose = transform(record.pose);
-                        let (mesh, bounds) = match &base.geometry {
-                            BaseGeometry::Primitive { primitive } => {
-                                (false, SubjectBounds::new(pose, *primitive))
-                            }
-                            BaseGeometry::Mesh { mesh } => (
-                                true,
-                                SubjectBounds::mesh(pose, index.meshes[slots.meshes[mesh]].bounds),
-                            ),
-                        };
-                        PoseUpdate {
-                            record: Arc::new(record),
-                            pose,
-                            bounds,
-                            mesh,
-                            textured: base.base_color_texture.is_some(),
-                        }
-                    })
-                    .collect();
-                Ok(LoadedRoom::Refresh(updates))
-            }
+            Self::Resident(placements) => Ok(LoadedRoom::Refresh(PreparedPlacements::new(placements, index, slots))),
         }
     }
 }
 
-pub(super) struct PoseUpdate {
-    record: Arc<Placement>,
-    pose: Transform,
-    bounds: SubjectBounds,
-    mesh: bool,
-    textured: bool,
-}
-
-// These arrays are built in authored placement order. Only poses can change during the session.
+// Only poses can change in the current authoring model. Keep the live root,
+// draw bindings and terrain leases, and publish the matching index in this Update.
 pub(super) fn apply_poses(
     room: &mut Resident,
     space: &str,
-    updates: Vec<PoseUpdate>,
+    updates: PreparedPlacements,
     commands: &mut Commands,
 ) {
-    let start = room.assets.len() - updates.len();
+    let start = room.assets.len() - updates.records.len();
     let mut meshes = room.placements.iter_mut();
-    let mut textures = room.textures.iter_mut();
     let space: Arc<str> = space.into();
-    for ((entity, _, _), u) in room.assets[start..].iter().zip(updates) {
-        if u.mesh {
-            let p = meshes.next().expect("resident mesh placement");
-            p.record = u.record.clone();
-            p.bounds = u.bounds;
+    for (ordinal, ((entity, _, _), record)) in room.assets[start..].iter().zip(updates.records).enumerate() {
+        let pose = transform(record.pose);
+        let record = Arc::new(record);
+        if updates.index.subject(ordinal).mesh.is_some() {
+            meshes.next().expect("resident mesh placement").record = record.clone();
         }
-        if u.textured {
-            textures.next().expect("resident texture placement").bounds = u.bounds;
-        }
-        commands.entity(*entity).insert((
-            u.pose,
-            PlacementIdentity {
-                space: space.clone(),
-                record: u.record,
-            },
-        ));
+        commands.entity(*entity).insert((pose, PlacementIdentity { space: space.clone(), record }));
     }
+    room.index = updates.index;
 }
 
 // Terrain stays owned by the editable scene. Terrain jobs snapshot only admitted samples.

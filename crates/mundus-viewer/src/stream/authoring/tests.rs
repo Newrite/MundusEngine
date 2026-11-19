@@ -2,15 +2,100 @@ use super::super::*;
 use crate::{Source, open_inputs};
 use std::{fs, path::Path, time::Instant};
 
+#[test]
+fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
+    use crate::texture::TextureView;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = tempfile::tempdir().unwrap();
+    let index = mundus_world::WorldIndex::from_bytes(
+        &fs::read(fixture.join(mundus_world::WORLD_INDEX_KEY)).unwrap()
+    ).unwrap();
+    let mut app = test_app(&fixture, layer.path(), &index);
+    app.world_mut().resource_mut::<Pilot>().open = true;
+    until(&mut app, &|s| s.resident.len() == 2);
+    let stream = app.world().resource::<Stream>();
+    let main_space = &index.spawn.space;
+    let other = &index.portals[0].endpoints(main_space).unwrap().1.space;
+    let mut projected = PlacementDemand::default();
+    let main = TextureView::main(transform(index.spawn.pose), UVec2::new(960,600));
+
+    let mut subjects = Vec::new();
+    let model = &app.world().resource::<SceneIndex>().2;
+    for space in &index.spaces {
+        let raw = fs::read(fixture.join(&space.scene)).unwrap();
+        let scene = SpaceScene::from_bytes(&raw).unwrap();
+        let room = &stream.resident[&space.id];
+        let mut expected_material_bindings = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let start = room.assets.len() - scene.placements.len();
+        for (ordinal, p) in scene.placements.iter().enumerate() {
+            let base = &index.base_objects[model.bases[&p.base]];
+            let pose = transform(p.pose);
+            let (bounds, mesh) = match &base.geometry {
+                BaseGeometry::Primitive { primitive } => (SubjectBounds::new(pose, *primitive), None),
+                BaseGeometry::Mesh { mesh } => {
+                    let slot = model.meshes[mesh];
+                    (SubjectBounds::mesh(pose, index.meshes[slot].bounds), Some(slot))
+                }
+            };
+            let texture = base.base_color_texture.as_ref().map(|id| model.textures[id]);
+            if let Some(slot) = texture {
+                let material = room.assets[start+ordinal].2;
+                if seen.insert((slot, material)) {
+                    expected_material_bindings.push((ordinal, slot, material));
+                }
+            }
+            subjects.push((&space.id, bounds, texture, mesh));
+        }
+        assert_eq!(room.texture_bindings.iter().map(|b| (b.ordinal,b.slot,b.material)).collect::<Vec<_>>(), expected_material_bindings);
+    }
+    for target in [other, main_space] {
+        for prefetch in [true,false] {
+            for active in [true,false] {
+                let mut portal = TextureView::main(
+                    Transform::from_xyz(0.,5.,12.).looking_at(Vec3::ZERO, Vec3::Y),
+                    UVec2::new(960,600)
+                );
+                portal.prefetch = prefetch;
+                projected.collect(stream, main_space, &main, Some((target, &portal)), active);
+
+                let mut textures = BTreeMap::<(usize,bool),u32>::new();
+                let mut meshes = BTreeMap::<(usize,bool),u32>::new();
+                for &(room, ref bounds, texture, mesh) in &subjects {
+                    let is_main = room == main_space;
+                    if let Some(slot) = texture {
+                        for (matches, primary, view) in [(is_main,true,&main), (room==target,false,&portal)] {
+                            if matches && let Some(pixels) = view.pixels(bounds) {
+                                let max = textures.entry((slot,primary)).or_default();
+                                *max = (*max).max(pixels);
+                            }
+                        }
+                    }
+                    if let Some(slot) = mesh {
+                        let view = if is_main {Some(&main)} else if room==target && active && !prefetch {Some(&portal)} else {None};
+                        let max = meshes.entry((slot,is_main)).or_default();
+                        *max = (*max).max(view.and_then(|v| v.pixels(bounds)).unwrap_or(0));
+                    }
+                }
+                for (expected, actual) in [(&textures,&projected.textures), (&meshes,&projected.meshes)] {
+                    let actual: BTreeMap<_,_> = actual.iter().flat_map(|(&slot,v)| {
+                        [(true,v.main),(false,v.portal)].into_iter().filter_map(move |(main,p)| Some(((slot,main),p?)))
+                    }).collect();
+                    assert_eq!(&actual,expected, "target={target} prefetch={prefetch} active={active}");
+                }
+            }
+        }
+    }
+}
+
 fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
     let (vfs, editor) = open_inputs(&[Source::Loose(base.to_owned())], Some(layer)).unwrap();
     let editor = editor.unwrap();
     assert_eq!(editor.world.resident_scene_count(), 0);
-    let mut stream = Stream::new(vfs.clone(), Duration::from_millis(12));
+    let mut stream = Stream::new(vfs, Duration::from_millis(12));
     stream.trace_authoring(layer, &editor).unwrap();
-    let textures =
-        TextureStream::new(vfs, &index.textures, default(), Duration::ZERO, None).unwrap();
     let mut app = App::new();
     app.insert_resource(Pilot {
         space: index.spawn.space.clone(),
@@ -26,7 +111,6 @@ fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App 
     .insert_resource(SceneIndex::new(Arc::new(index.clone())))
     .insert_resource(editor)
     .insert_resource(stream)
-    .insert_resource(textures)
     .insert_resource(WaterNormals(default()))
     .init_resource::<Assets<Mesh>>()
     .init_resource::<Assets<StandardMaterial>>()
@@ -256,6 +340,7 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
         stream.bind_coarse(main, draw, AssetId::default(), AssetId::default());
         stream.set_coverage(main, true);
     }
+    let original_bounds = app.world().resource::<Stream>().mesh_bounds(main, "sculpture-west").unwrap();
     let (entity, id, changed) = {
         let mut query = app.world_mut().query::<(Entity, &PlacementIdentity)>();
         let (entity, identity) = query
@@ -279,6 +364,8 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
     until(&mut app, &|s| {
         s.resident[main].revision == s.room_revision(main)
     });
+    let refreshed = app.world().resource::<Stream>().mesh_bounds(main, &id).unwrap();
+    assert_eq!(refreshed.center - original_bounds.center, Vec3::X * 0.0625);
     let r = &app.world().resource::<Stream>().resident[main];
     assert_eq!(r.root, root);
     assert!(r.coverage_ready && r.terrain_draws.contains_key(&draw));

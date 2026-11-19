@@ -11,11 +11,8 @@ use std::{
 };
 
 use crate::{
-    Pilot,
-    render::Surface,
-    stream::{MeshPlacement, Stream},
-    texture::{Budgets, TextureView},
-    transform,
+    stream::{MeshPlacement, PlacementDemand, Stream},
+    texture::Budgets,
 };
 use bevy::{
     app::AppExit,
@@ -30,7 +27,6 @@ use bevy::{
         renderer::RenderDevice,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
-    window::PrimaryWindow,
 };
 use mundus_vfs::Vfs;
 use mundus_world::{MeshAsset, MeshGeometry, WorldIndex};
@@ -237,44 +233,26 @@ impl MeshStream {
         (range, bytes, read_bound)
     }
 
-    fn collect(
-        &mut self,
-        stream: &Stream,
-        pilot: &Pilot,
-        surface: &Surface,
-        size: UVec2,
-    ) -> io::Result<()> {
-        let main = TextureView::main(transform(pilot.pose), size);
-        let mut next = BTreeMap::<usize, Demand>::new();
-        for (name, p) in stream.mesh_subjects() {
-            let main_room = name == pilot.space;
-            let view = if main_room {
-                Some(&main)
-            } else {
-                surface
-                    .texture_view
-                    .as_ref()
-                    .filter(|(space, v)| space == name && !v.prefetch && surface.active)
-                    .map(|(_, view)| view)
-            };
-            let asset = &self.index.meshes[p.slot];
-            let level = view
-                .and_then(|v| v.pixels(&p.bounds))
-                .map_or(self.coarse(p.slot), |pixels| projected_level(asset, pixels));
-            next.entry(p.slot).or_default().add(main_room, level);
+    fn collect(&mut self, projected: &PlacementDemand) -> io::Result<()> {
+        let mut changes = Vec::new();
+        for (&slot, pixels) in &projected.meshes {
+            let asset = &self.index.meshes[slot];
+            let mut next = Demand::default();
+            for (main, size) in [(true, pixels.main), (false, pixels.portal)] {
+                if let Some(size) = size {
+                    next.add(main, if size == 0 { self.coarse(slot) } else { projected_level(asset, size) });
+                }
+            }
+            if self.demand.insert(slot, next) != Some(next) {
+                changes.push((slot, next.level()));
+            }
         }
-        let old = std::mem::replace(&mut self.demand, next);
-        let changes: Vec<_> = self
-            .demand
-            .iter()
-            .filter(|(s, d)| old.get(*s) != Some(*d))
-            .map(|(&s, d)| (s, d.level()))
-            .chain(
-                old.keys()
-                    .filter(|s| !self.demand.contains_key(s))
-                    .map(|&s| (s, self.coarse(s))),
-            )
-            .collect();
+        changes.sort_unstable_by_key(|&(slot, _)| slot);
+        self.demand.retain(|slot, _| {
+            let keep = projected.meshes.contains_key(slot);
+            if !keep { changes.push((*slot, self.index.meshes[*slot].lods.len() - 1)); }
+            keep
+        });
         if changes.is_empty() {
             return Ok(());
         }
@@ -584,22 +562,16 @@ impl MeshStream {
         self.note("request", tier, allocation.generation, None, 0, None);
     }
 
-    pub fn attached(
-        &mut self,
-        tier: Tier,
-        space: &str,
-        p: &MeshPlacement,
-        mat: AssetId<StandardMaterial>,
-    ) {
+    pub fn attachments<'a>(&mut self, tier: Tier, space: &str, members: impl Iterator<Item = (&'a MeshPlacement, AssetId<StandardMaterial>)>) {
+        if self.trace.is_none() { return }
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.geometry.attachment_log").entered();
         let l = &self.live[&tier];
-        self.note(
-            "attach",
-            tier,
-            l.allocation.generation,
-            Some(l.mesh.id()),
-            0,
-            Some((space, p, mat)),
-        );
+        let generation = l.allocation.generation;
+        let id = l.mesh.id();
+        for (p, mat) in members {
+            self.note("attach", tier, generation, Some(id), 0, Some((space, p, mat)));
+        }
     }
 
     fn note(
@@ -685,15 +657,9 @@ fn render_mesh(geometry: MeshGeometry) -> Mesh {
     .with_inserted_indices(Indices::U32(geometry.indices))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Mesh residency schedules VFS work and updates Bevy render handles"
-)]
 pub fn update(
     mut stream: ResMut<Stream>,
-    pilot: Res<Pilot>,
-    surface: Res<Surface>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    projected: Res<PlacementDemand>,
     mut geometry: ResMut<MeshStream>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut commands: Commands,
@@ -703,7 +669,7 @@ pub fn update(
     let _zone = info_span!("streaming.update.geometry").entered();
     geometry.frame += 1;
     if let Err(err) = geometry
-        .collect(&stream, &pilot, &surface, window.physical_size())
+        .collect(&projected)
         .and_then(|()| {
             geometry.reconcile();
             geometry.poll(&mut meshes)

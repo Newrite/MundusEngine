@@ -3,7 +3,7 @@ mod tests;
 mod view;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, BufWriter, Write},
     path::Path,
@@ -23,20 +23,13 @@ use bevy::{
         texture::GpuImage,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
-    window::PrimaryWindow,
 };
 use mundus_vfs::{RangeRead, Vfs};
 use mundus_world::{MipTail, TextureAsset, TextureLayout};
 
 pub use crate::residency::Budgets;
-use crate::{Pilot, render::Surface, stream::Stream, transform};
+use crate::{Pilot, stream::{PlacementDemand, Stream}};
 pub use view::{SubjectBounds, TextureView};
-
-pub struct Subject {
-    pub slot: usize,
-    pub bounds: SubjectBounds,
-    pub material: AssetId<StandardMaterial>,
-}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Demand {
@@ -169,7 +162,6 @@ struct Retired {
 pub struct TextureStream {
     vfs: Arc<Vfs>,
     metadata: Vec<Metadata>,
-    slots: HashMap<String, usize>,
     demands: BTreeMap<usize, Demand>,
     resident: BTreeMap<usize, Allocation>,
     retired: Vec<Retired>,
@@ -197,11 +189,6 @@ impl TextureStream {
             writeln!(writer, "frame,event,texture,main_mip,portal_mip,mip,width,height,mip_count,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_texture,gpu_reserved_bytes,gpu_budget,read_budget")?;
             Ok(writer)
         }).transpose()?;
-        let slots = assets
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.id.clone(), i))
-            .collect();
         let metadata = assets
             .iter()
             .map(|asset| {
@@ -217,7 +204,6 @@ impl TextureStream {
         Ok(Self {
             vfs,
             metadata,
-            slots,
             demands: default(),
             resident: default(),
             retired: default(),
@@ -232,9 +218,6 @@ impl TextureStream {
         })
     }
 
-    pub fn slot(&self, id: &str) -> usize {
-        self.slots[id]
-    }
 
     pub fn settled(&self) -> bool {
         self.job.is_none() && self.retired.is_empty()
@@ -304,38 +287,28 @@ impl TextureStream {
         }
     }
 
-    fn update_demand(&mut self, stream: &Stream, pilot: &Pilot, surface: &Surface, size: UVec2) {
-        let main = TextureView::main(transform(pilot.pose), size);
-        let mut next = BTreeMap::<usize, Demand>::new();
-        let mut collect = |room: &str, view: &TextureView, main: bool| {
-            for subject in stream.subjects(room) {
-                if let Some(pixels) = view.pixels(&subject.bounds) {
-                    let mip = self.metadata[subject.slot].mip(pixels);
-                    next.entry(subject.slot).or_default().add(main, pixels, mip);
+    fn update_demand(&mut self, projected: &PlacementDemand) {
+        let mut changes = Vec::new();
+        for (&slot, pixels) in &projected.textures {
+            let meta = &self.metadata[slot];
+            let mut next = Demand::default();
+            for (main, size) in [(true, pixels.main), (false, pixels.portal)] {
+                if let Some(size) = size {
+                    next.add(main, size, meta.mip(size));
                 }
             }
-        };
-        collect(&pilot.space, &main, true);
-        if let Some((room, view)) = &surface.texture_view {
-            collect(room, view, false);
+            let old = self.demands.insert(slot, next);
+            if old.is_none_or(|p| (p.main, p.portal) != (next.main, next.portal)) {
+                changes.push((slot, next.requested()));
+            }
         }
-        let previous = std::mem::replace(&mut self.demands, next);
-        let changes: Vec<_> = self
-            .demands
-            .iter()
-            .filter(|(slot, d)| {
-                previous
-                    .get(slot)
-                    .is_none_or(|p| (p.main, p.portal) != (d.main, d.portal))
-            })
-            .map(|(&slot, d)| (slot, d.requested()))
-            .chain(
-                previous
-                    .keys()
-                    .filter(|s| !self.demands.contains_key(s))
-                    .map(|&slot| (slot, None)),
-            )
-            .collect();
+        // Keep the previous deterministic trace order: changed slots, then removed slots.
+        changes.sort_unstable_by_key(|&(slot, _)| slot);
+        self.demands.retain(|slot, _| {
+            let keep = projected.textures.contains_key(slot);
+            if !keep { changes.push((*slot, None)); }
+            keep
+        });
         for (slot, mip) in changes {
             self.blocked.remove(&slot);
             let gpu = self.resident.get(&slot).map(|a| a.gpu);
@@ -517,18 +490,18 @@ impl TextureStream {
     }
 
     fn bind(&mut self, stream: &Stream, main_room: &str, materials: &mut Assets<StandardMaterial>) {
-        for (room, subject) in stream.subjects_in_rooms() {
-            let image = self.resident.get(&subject.slot).map(|a| &a.image);
+        for (room, slot, material) in stream.texture_bindings() {
+            let image = self.resident.get(&slot).map(|a| &a.image);
             let wanted = image.map_or(AssetId::default(), Handle::id);
             if materials
-                .get(subject.material)
+                .get(material)
                 .and_then(|m| m.base_color_texture.as_ref())
                 .map(Handle::id)
                 != Some(wanted)
-                && let Some(mut mat) = materials.get_mut(subject.material)
+                && let Some(mut mat) = materials.get_mut(material)
             {
                 mat.base_color_texture = Some(image.cloned().unwrap_or_default());
-                let allocation = self.resident.get(&subject.slot);
+                let allocation = self.resident.get(&slot);
                 let event = match (allocation.is_some(), room == main_room) {
                     (true, true) => "material_main",
                     (true, false) => "material_portal",
@@ -537,7 +510,7 @@ impl TextureStream {
                 };
                 self.note(
                     event,
-                    subject.slot,
+                    slot,
                     allocation.map(|a| a.tier.mip),
                     0,
                     allocation.map(|a| a.gpu),
@@ -563,15 +536,10 @@ fn image_from_tail(tail: MipTail, data: Vec<u8>) -> Image {
     image
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Texture residency owns asset upload and material binding in the main world"
-)]
 pub fn update(
     stream: Res<Stream>,
     pilot: Res<Pilot>,
-    surface: Res<Surface>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    projected: Res<PlacementDemand>,
     mut textures: ResMut<TextureStream>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -580,7 +548,7 @@ pub fn update(
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.texture").entered();
     textures.frame += 1;
-    textures.update_demand(&stream, &pilot, &surface, window.physical_size());
+    textures.update_demand(&projected);
     let gone: Vec<_> = textures
         .resident
         .keys()

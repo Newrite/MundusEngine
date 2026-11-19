@@ -6,7 +6,10 @@ use std::{
 };
 
 use crate::environment::{self, WaterFlow, WaterNormals};
-use crate::texture::{Subject, SubjectBounds, TextureStream};
+use crate::texture::SubjectBounds;
+mod demand;
+pub(crate) use demand::{PlacementDemand, update_placement_demand};
+use spatial::{PlacementIndex, PlacementSubject};
 use crate::{
     Pilot, SceneIndex, editor::Editor, geometry::MeshStream, portal, render::Surface, transform,
 };
@@ -54,8 +57,33 @@ struct Object {
     transform: Transform,
 }
 
+struct PreparedPlacements {
+    records: Vec<Placement>,
+    index: PlacementIndex,
+}
+
+impl PreparedPlacements {
+    fn new(records: Vec<Placement>, world: &mundus_world::WorldIndex, slots: &crate::ModelSlots) -> Self {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.worker.placement_index").entered();
+        let subjects = records.iter().map(|p| {
+            let base = &world.base_objects[slots.bases[&p.base]];
+            let pose = transform(p.pose);
+            let (bounds, mesh) = match &base.geometry {
+                BaseGeometry::Primitive { primitive } => (SubjectBounds::new(pose, *primitive), None),
+                BaseGeometry::Mesh { mesh } => {
+                    let slot = slots.meshes[mesh];
+                    (SubjectBounds::mesh(pose, world.meshes[slot].bounds), Some(slot))
+                }
+            };
+            PlacementSubject { bounds, texture: base.base_color_texture.as_ref().map(|id| slots.textures[id]), mesh }
+        }).collect();
+        Self { records, index: PlacementIndex::new(subjects) }
+    }
+}
+
 struct PreparedRoom {
-    placements: Vec<Placement>,
+    placements: PreparedPlacements,
     objects: Vec<Object>,
     sun: Option<Sun>,
     water_count: usize,
@@ -115,7 +143,10 @@ struct Resident {
     terrain_draws: BTreeMap<Entity, DrawAsset>,
     coverage_ready: bool,
     sun: Option<Entity>,
-    textures: Vec<Subject>,
+    index: PlacementIndex,
+    texture_bindings: Vec<TextureBinding>,
+    texture_slots: Vec<usize>,
+    mesh_groups: BTreeMap<usize, MeshGroup>,
     root: Entity,
     layer: usize,
     revision: u64,
@@ -134,10 +165,21 @@ impl Resident {
     }
 }
 
+struct TextureBinding {
+    slot: usize,
+    material: AssetId<StandardMaterial>,
+    ordinal: usize,
+}
+
+#[derive(Default)]
+struct MeshGroup {
+    members: Vec<usize>,
+    bound: Option<AssetId<Mesh>>,
+}
+
 pub struct MeshPlacement {
     pub record: Arc<Placement>,
-    pub slot: usize,
-    pub bounds: SubjectBounds,
+    ordinal: usize,
     draw: usize,
 }
 
@@ -166,7 +208,7 @@ struct LoadResult {
 
 enum LoadedRoom {
     Admission(PreparedRoom, Option<Box<LoadedAuthoringScene>>),
-    Refresh(Vec<authoring::PoseUpdate>),
+    Refresh(PreparedPlacements),
 }
 
 #[derive(Resource)]
@@ -270,31 +312,21 @@ impl Stream {
     pub fn resident_names(&self) -> impl Iterator<Item = &str> {
         self.resident.keys().map(String::as_str)
     }
-    pub fn subjects(&self, space: &str) -> &[Subject] {
-        self.resident.get(space).map_or(&[], |room| &room.textures)
+    pub fn first_texture(&self, space: &str) -> Option<(usize, SubjectBounds)> {
+        let room = self.resident.get(space)?;
+        let first = room.texture_bindings.first()?;
+        Some((first.slot, room.index.subject(first.ordinal).bounds))
     }
 
-    pub fn subjects_in_rooms(&self) -> impl Iterator<Item = (&str, &Subject)> {
-        self.resident
-            .iter()
-            .flat_map(|(name, room)| room.textures.iter().map(move |s| (name.as_str(), s)))
-    }
-
-    pub fn mesh_subjects(&self) -> impl Iterator<Item = (&str, &MeshPlacement)> {
-        self.resident
-            .iter()
-            .flat_map(|(name, room)| room.placements.iter().map(move |p| (name.as_str(), p)))
+    pub fn texture_bindings(&self) -> impl Iterator<Item = (&str, usize, AssetId<StandardMaterial>)> {
+        self.resident.iter().flat_map(|(name, room)| room.texture_bindings.iter()
+            .map(move |b| (name.as_str(), b.slot, b.material)))
     }
 
     pub fn mesh_bounds(&self, space: &str, id: &str) -> Option<SubjectBounds> {
-        Some(
-            self.resident
-                .get(space)?
-                .placements
-                .iter()
-                .find(|p| p.record.id == id)?
-                .bounds,
-        )
+        let room = self.resident.get(space)?;
+        let p = room.placements.iter().find(|p| p.record.id == id)?;
+        Some(room.index.subject(p.ordinal).bounds)
     }
 
     pub fn mesh_placement(
@@ -309,24 +341,27 @@ impl Stream {
     }
 
     pub fn bind_geometry(&mut self, geometry: &mut MeshStream, commands: &mut Commands) {
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.geometry.bind").entered();
         for (name, room) in &mut self.resident {
-            for placement in &room.placements {
-                let Some((tier, mesh)) = geometry.selected(placement.slot) else {
-                    continue;
-                };
-                let (entity, current, material) = &mut room.assets[placement.draw];
-                if *current == Some(mesh.id()) {
-                    continue;
-                }
-                // Streamed tiers have the same topology, attributes, material
-                // and shadow pipeline. A confirmed replacement can reuse its
-                // entity's prepared view while the first binding must warm it.
-                if current.is_none() {
+            for (&slot, group) in &mut room.mesh_groups {
+                let Some((tier, mesh)) = geometry.selected(slot) else { continue };
+                let id = mesh.id();
+                if group.bound == Some(id) { continue }
+                if group.bound.is_none() {
                     room.preparation = Preparation::Unassigned;
                 }
-                *current = Some(mesh.id());
-                commands.entity(*entity).insert(Mesh3d(mesh.clone()));
-                geometry.attached(tier, name, placement, *material);
+                for &member in &group.members {
+                    let draw = room.placements[member].draw;
+                    let (entity, current, _) = &mut room.assets[draw];
+                    *current = Some(id);
+                    commands.entity(*entity).insert(Mesh3d(mesh.clone()));
+                }
+                group.bound = Some(id);
+                geometry.attachments(tier, name, group.members.iter().map(|&member| {
+                    let p = &room.placements[member];
+                    (p, room.assets[p.draw].2)
+                }));
             }
         }
     }
@@ -421,7 +456,10 @@ impl Stream {
                 terrain_draws: default(),
                 coverage_ready: false,
                 sun: None,
-                textures: Vec::new(),
+                index: PlacementIndex::new(Vec::new()),
+                texture_slots: Vec::new(),
+                texture_bindings: Vec::new(),
+                mesh_groups: BTreeMap::new(),
                 root,
                 layer: 1,
                 revision: self.revision,
@@ -600,7 +638,6 @@ pub fn stream_spaces(
     window: Single<&Window, With<PrimaryWindow>>,
     mut editor: Option<ResMut<Editor>>,
     mut stream: ResMut<Stream>,
-    textures: Res<TextureStream>,
     water_normals: Res<WaterNormals>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -701,7 +738,9 @@ pub fn stream_spaces(
                         }
                         event = "install";
                         let mut assets = Vec::with_capacity(room.objects.len());
-                        let mut subjects = Vec::new();
+                        let mut texture_bindings = Vec::new();
+                        let mut material_pairs = std::collections::HashSet::new();
+                        let mut mesh_groups = BTreeMap::<usize, MeshGroup>::new();
                         let mut placements = Vec::new();
                         let space_id: Arc<str> = load.space.as_str().into();
                         let mut sun_entity = None;
@@ -734,15 +773,13 @@ pub fn stream_spaces(
                                     }
                                     assets.push((entity.id(), Some(ids.0), ids.1));
                                 }
-                                for p in room.placements {
+                                for (ordinal, p) in room.placements.records.into_iter().enumerate() {
+                                    let subject = room.placements.index.subject(ordinal);
                                     let p = Arc::new(p);
                                     let base_slot = index.2.bases[&p.base];
                                     let base = &index.0.base_objects[base_slot];
                                     let pose = transform(p.pose);
-                                    let texture = base
-                                        .base_color_texture
-                                        .as_ref()
-                                        .map(|id| textures.slot(id));
+                                    let texture = subject.texture;
                                     let mat = shared.material(base.color, texture, &mut materials);
                                     let material = mat.id();
                                     let mut entity = parent.spawn((
@@ -754,7 +791,7 @@ pub fn stream_spaces(
                                             record: p.clone(),
                                         },
                                     ));
-                                    let (mesh, bounds) = match &base.geometry {
+                                    let mesh = match &base.geometry {
                                         BaseGeometry::Primitive { primitive } => {
                                             let mesh = shared.primitive(
                                                 base_slot,
@@ -763,31 +800,30 @@ pub fn stream_spaces(
                                             );
                                             let id = mesh.id();
                                             entity.insert(Mesh3d(mesh));
-                                            (Some(id), SubjectBounds::new(pose, *primitive))
+                                            Some(id)
                                         }
-                                        BaseGeometry::Mesh { mesh } => {
-                                            let slot = index.2.meshes[mesh];
+                                        BaseGeometry::Mesh { .. } => {
+                                            let slot = subject.mesh.expect("prepared mesh placement");
                                             let local = index.0.meshes[slot].bounds;
-                                            let bounds = SubjectBounds::mesh(pose, local);
                                             entity.insert(
                                                 bevy::camera::primitives::Aabb::from_min_max(
                                                     local.min.into(),
                                                     local.max.into(),
                                                 ),
                                             );
+                                            mesh_groups.entry(slot).or_default().members.push(placements.len());
                                             placements.push(MeshPlacement {
                                                 record: p,
-                                                slot,
-                                                bounds,
+                                                ordinal,
                                                 draw: assets.len(),
                                             });
-                                            (None, bounds)
+                                            None
                                         }
                                     };
-                                    if let Some(slot) = texture {
-                                        subjects.push(Subject {
+                                    if let Some(slot) = texture && material_pairs.insert((slot, material)) {
+                                        texture_bindings.push(TextureBinding {
                                             slot,
-                                            bounds,
+                                            ordinal,
                                             material,
                                         });
                                     }
@@ -808,7 +844,10 @@ pub fn stream_spaces(
                             terrain_draws: default(),
                             coverage_ready: false,
                             sun: sun_entity,
-                            textures: subjects,
+                            index: room.placements.index,
+                            texture_slots: texture_bindings.iter().map(|b| b.slot).collect::<BTreeSet<_>>().into_iter().collect(),
+                            texture_bindings,
+                            mesh_groups,
                             root,
                             layer,
                             revision: load.revision,
@@ -949,13 +988,15 @@ fn read_runtime(
             |id| slots.meshes.get(id).map(|&i| &index.meshes[i]),
         )
         .map_err(|e| format!("{key}: {e}"))?;
-    prepare(scene, space.bounds, false)
+    prepare(scene, space.bounds, false, index, slots)
 }
 
 fn prepare(
     scene: SpaceScene,
     bounds: mundus_world::Bounds,
     editor: bool,
+    index: &mundus_world::WorldIndex,
+    slots: &crate::ModelSlots,
 ) -> Result<PreparedRoom, String> {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.worker.room.prepare").entered();
@@ -987,7 +1028,7 @@ fn prepare(
     }
     .map(|(layout, data)| Arc::new(PageSource::new(layout, data, scene.grass_patches, bounds)));
     Ok(PreparedRoom {
-        placements: scene.placements,
+        placements: PreparedPlacements::new(scene.placements, index, slots),
         objects,
         sun: scene.sun,
         water_count,
@@ -1115,7 +1156,10 @@ mod tests {
                     terrain: None,
                     terrain_draws: default(),
                     coverage_ready: false,
-                    textures: Vec::new(),
+                    index: PlacementIndex::new(Vec::new()),
+                texture_slots: Vec::new(),
+                texture_bindings: Vec::new(),
+                mesh_groups: BTreeMap::new(),
                     root: Entity::PLACEHOLDER,
                     layer,
                     revision: 0,
