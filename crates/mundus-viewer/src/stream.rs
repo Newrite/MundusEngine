@@ -294,6 +294,15 @@ pub struct Stream {
     pub requested: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct StartupMeshCoverage {
+    pub ready: bool,
+    pub room_ready: bool,
+    pub required: usize,
+    pub confirmed: usize,
+    pub slots: Vec<crate::geometry::StartupMeshSlot>,
+}
+
 impl Stream {
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
@@ -350,6 +359,56 @@ impl Stream {
                 r.preparation.ready() && r.covered() && r.revision == r.requested_revision
             })
     }
+    pub(crate) fn startup_mesh_coverage(
+        &self,
+        space: &str,
+        meshes: &MeshStream,
+    ) -> StartupMeshCoverage {
+        let room = self.resident.get(space);
+        let mut slots = Vec::new();
+        if let Some(room) = room {
+            for (&slot, group) in &room.mesh_groups {
+                slots.push(meshes.startup_slot(
+                    slot,
+                    group.bound,
+                    group.draws.iter().map(|&d| room.assets[d].1),
+                ));
+            }
+        }
+        // A stale projection or missing physical group cannot make a required slot disappear.
+        for slot in meshes
+            .main_slots()
+            .filter(|s| room.is_none_or(|r| !r.mesh_groups.contains_key(s)))
+        {
+            slots.push(meshes.startup_slot(slot, None, std::iter::empty()));
+        }
+        let confirmed = slots.iter().filter(|s| s.ready()).count();
+        let room_ready = self.ready(space);
+        StartupMeshCoverage {
+            ready: room_ready && confirmed == slots.len(),
+            room_ready,
+            required: slots.len(),
+            confirmed,
+            slots,
+        }
+    }
+
+    pub(crate) fn startup_static_groups(
+        &self,
+        space: &str,
+    ) -> impl Iterator<Item = (Entity, Option<AssetId<Mesh>>, u32)> + '_ {
+        self.resident.get(space).into_iter().flat_map(|room| {
+            room.static_draws
+                .counts
+                .iter()
+                .enumerate()
+                .map(|(i, &count)| {
+                    let (entity, mesh, _) = room.assets[room.static_draws.start + i];
+                    (entity, mesh, count)
+                })
+        })
+    }
+
     pub fn prepare_view(
         &mut self,
         space: &str,

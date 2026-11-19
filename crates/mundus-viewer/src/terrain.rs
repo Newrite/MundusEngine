@@ -371,6 +371,18 @@ struct Retired {
     counts: GrassCounts,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct StartupTerrainCoverage {
+    pub ready: bool,
+    pub main_room: bool,
+    pub near_allowed: bool,
+    pub near_failed: bool,
+    pub near_required: usize,
+    pub near_confirmed: usize,
+    #[serde(flatten)]
+    pub overview: overview::StartupOverview,
+}
+
 #[derive(Resource)]
 pub(crate) struct TerrainStream {
     live_trace: Option<BufWriter<File>>,
@@ -444,6 +456,36 @@ impl TerrainStream {
                 0
             },
         ))
+    }
+
+    pub(crate) fn startup_coverage(&self, space: &str, held_eye: Vec3) -> StartupTerrainCoverage {
+        let Some(room) = self.rooms.get(space) else {
+            return StartupTerrainCoverage::default();
+        };
+        let eye = held_eye.xz();
+        let (near_required, near_confirmed) = room.coverage(eye);
+        let center = room.source.center(eye);
+        let near_failed = room.failed
+            || room
+                .failed_coarse
+                .iter()
+                .any(|&p| !room.source.local() || in_radius(p, center, 1));
+        let main_room = room.main && room.eye.is_some_and(|p| room.source.center(p) == center);
+        let overview = self.overview.startup_coverage(space, room, center);
+        StartupTerrainCoverage {
+            ready: main_room
+                && room.allowed
+                && !near_failed
+                && near_required != 0
+                && near_confirmed == near_required
+                && overview.ready(),
+            main_room,
+            near_allowed: room.allowed,
+            near_failed,
+            near_required,
+            near_confirmed,
+            overview,
+        }
     }
 
     pub(crate) fn covered_at(&self, space: &str, root: Entity, position: Vec3) -> bool {

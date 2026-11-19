@@ -77,6 +77,7 @@ struct Cut {
     proposal: Option<Proposal>,
     driver: Option<(Cell, bool)>,
     generation: u64,
+    published_generation: Option<u64>,
 }
 
 struct Proposal {
@@ -238,7 +239,125 @@ fn write_tile_keys<'a>(
     Ok(())
 }
 
+fn refined_keys(layout: &mundus_world::TerrainLayout, center: Cell) -> Vec<CoverTile> {
+    select_cover(layout, center.map(|v| f64::from(v) + 0.5), 0)
+}
+
+fn tile_fields(key: &CoverTile) -> [u32; 4] {
+    let [x, z] = key.tile.coord;
+    [key.tile.level.into(), x, z, key.stitch_mask.into()]
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StartupOverviewState {
+    #[default]
+    MissingRoom,
+    NotApplicable,
+    Disabled,
+    Pending,
+    BudgetHold,
+    Unpublished,
+    Published,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct StartupOverview {
+    pub overview_state: StartupOverviewState,
+    pub generation: Option<u64>,
+    pub target: Vec<[u32; 4]>,
+    pub active: Vec<[u32; 4]>,
+    pub confirmed_owners: usize,
+    pub misplaced_near: usize,
+    pub overview_gpu_budget: u64,
+    pub overview_read_budget: u64,
+    pub held_available_bytes: Option<u64>,
+    pub held_required_bytes: Option<u64>,
+    pub oversize: bool,
+}
+
+impl StartupOverview {
+    pub(super) fn ready(&self) -> bool {
+        match self.overview_state {
+            StartupOverviewState::NotApplicable => true,
+            StartupOverviewState::Published => {
+                self.generation.is_some()
+                    && !self.target.is_empty()
+                    && self.active == self.target
+                    && self.confirmed_owners == self.target.len()
+                    && self.misplaced_near == 0
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Overview {
+    pub(super) fn startup_coverage(
+        &self,
+        space: &str,
+        room: &Room,
+        center: Cell,
+    ) -> StartupOverview {
+        let mut status = StartupOverview {
+            overview_gpu_budget: self.ledger.budget.gpu_bytes,
+            overview_read_budget: self.ledger.budget.read_bytes,
+            ..default()
+        };
+        if !room.source.local() {
+            status.overview_state = StartupOverviewState::NotApplicable;
+            return status;
+        }
+        status.target = refined_keys(&room.source.layout, center)
+            .iter()
+            .map(tile_fields)
+            .collect();
+        status.target.sort_unstable();
+        if self.ledger.budget.gpu_bytes == 0 {
+            status.overview_state = StartupOverviewState::Disabled;
+            return status;
+        }
+        let Some((_, cut)) = self.rooms.get(space).filter(|(root, _)| *root == room.root) else {
+            status.overview_state = StartupOverviewState::Pending;
+            return status;
+        };
+        status.generation = cut.published_generation;
+        status.active = cut.active.iter().map(tile_fields).collect();
+        status.misplaced_near = room
+            .pages
+            .values()
+            .filter(|p| p.visible != cut.near_owns(p.coarse.request.coord))
+            .count();
+        status.confirmed_owners = cut
+            .active
+            .iter()
+            .filter(|&key| {
+                let near = (key.tile.level == 0)
+                    .then(|| room.page(key.tile.coord))
+                    .flatten();
+                cut.assets.get(key).is_some_and(|a| match near {
+                    Some(draw) => draw.visible && a.entity.is_none(),
+                    None => a.entity.is_some(),
+                })
+            })
+            .count();
+        status.overview_state = if let Some(p) = &cut.proposal {
+            status.held_available_bytes = p.held_at.filter(|_| !p.admitted);
+            status.held_required_bytes = status.held_available_bytes.map(|_| p.queued_bytes);
+            status.oversize = p.oversize;
+            if status.held_available_bytes.is_some() {
+                StartupOverviewState::BudgetHold
+            } else {
+                StartupOverviewState::Pending
+            }
+        } else if status.target == status.active && status.generation.is_some() {
+            StartupOverviewState::Published
+        } else {
+            StartupOverviewState::Unpublished
+        };
+        status
+    }
+
     pub(super) fn new(budget: Budgets, dir: Option<&Path>) -> io::Result<Self> {
         let trace = dir.map(|dir| -> io::Result<_> {
             let mut out = BufWriter::new(File::create(dir.join("terrain_overview.csv"))?);
@@ -358,7 +477,7 @@ impl Overview {
                         cut.driver = Some(driver);
                         let layout = &room.source.layout;
                         let keys = if refined {
-                            select_cover(layout, center.map(|v| f64::from(v) + 0.5), 0)
+                            refined_keys(layout, center)
                         } else {
                             vec![CoverTile {
                                 tile: layout.overview_root().expect("local layout"),
@@ -382,6 +501,7 @@ impl Overview {
                         room.near_changed = true;
                     }
                     cut.active.clear();
+                    cut.published_generation = None;
                     cut.driver = None;
                 }
                 if room.ready {
@@ -400,6 +520,7 @@ impl Overview {
                         self.ledger.retire(a)?;
                     }
                     cut.active = proposal.keys;
+                    cut.published_generation = Some(cut.generation);
                     self.bind_draws(space, room, &mut cut, stream, commands)?;
                     self.ledger.cut_event("publish", space, room, &cut)?;
                 } else if room.near_changed && (!cut.active.is_empty() || center.is_none()) {

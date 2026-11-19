@@ -4,8 +4,12 @@ use mundus_world::{Terrain, TerrainSample};
 mod editor;
 
 fn fixture() -> Fixture {
+    fixture_grid(8, 3)
+}
+
+fn fixture_grid(columns: u32, rows: u32) -> Fixture {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
-    let mut f = Fixture::grid(8, 3, false);
+    let mut f = Fixture::grid(columns, rows, false);
     let room = f.terrain.rooms.get_mut("yard").unwrap();
     let layout = room.source.layout;
     let terrain = Terrain {
@@ -84,6 +88,61 @@ fn until(f: &mut Fixture, confirm: bool, done: impl Fn(&Overview) -> bool) {
         );
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn startup_requires_the_held_eye_cut_and_its_confirmed_exclusive_draw_owners() {
+    let mut f = fixture_grid(8, 1);
+    f.upload(1, 0, true);
+    f.poll();
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);
+    let startup = |f: &Fixture| f.terrain.startup_coverage("yard", Vec3::ZERO);
+    let bootstrap = startup(&f);
+    assert_eq!((bootstrap.near_required, bootstrap.near_confirmed), (2, 2));
+    assert_ne!(bootstrap.overview.active, bootstrap.overview.target);
+    assert_eq!(bootstrap.overview.generation, Some(1));
+    assert!(!bootstrap.ready);
+
+    let budget = f.terrain.overview.ledger.budget.gpu_bytes;
+    f.terrain.overview.ledger.budget.gpu_bytes = f.terrain.overview.ledger.reserved;
+    tick(&mut f);
+    let held = startup(&f);
+    assert_eq!(
+        held.overview.overview_state,
+        StartupOverviewState::BudgetHold
+    );
+    assert_eq!(held.overview.held_available_bytes, Some(0));
+    assert_eq!(held.overview.generation, Some(1));
+    assert!(!held.ready);
+
+    f.terrain.overview.ledger.budget.gpu_bytes = budget;
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() > 1);
+    let complete = startup(&f);
+    assert!(complete.ready);
+    assert_eq!(complete.overview.generation, Some(2));
+    assert_eq!(complete.overview.active, complete.overview.target);
+    f.terrain
+        .rooms
+        .get_mut("yard")
+        .unwrap()
+        .pages
+        .get_mut(&0)
+        .unwrap()
+        .visible = false;
+    let missing_owner = startup(&f);
+    assert_eq!(missing_owner.overview.misplaced_near, 1);
+    assert_eq!(
+        missing_owner.overview.confirmed_owners + 1,
+        complete.overview.target.len()
+    );
+    assert!(!missing_owner.ready);
+
+    f.terrain.overview.ledger.budget.gpu_bytes = 0;
+    assert_eq!(
+        startup(&f).overview.overview_state,
+        StartupOverviewState::Disabled
+    );
+    assert!(!startup(&f).ready);
 }
 
 #[test]
