@@ -4,6 +4,8 @@ The workspace selects `vendor/bevy_pbr` through its Cargo registry patch. This i
 
 `base_specialize` first looks up the complete material pipeline key and canonical vertex layout in Bevy's shared pipeline cache. Hits return the existing pipeline ID. Misses continue into the upstream specialization path. The neighboring `prepass_specialize` uses the same lookup pattern for its own cache.
 
+`StaticMeshInstances` opts one opaque, rigid standard-material mesh into multiple native PBR instances. Its transforms are local to the entity. Callers provide enclosing bounds, check device capacity and select direct drawing on each camera and shadow view. The component requires `NoAutoAabb` and `NoAutomaticBatching`. Extraction keeps the full main-entity generation, and render preparation encodes standard mesh uniforms with the current material slot and mesh metadata. The regular main, portal and shadow draw commands bind this model buffer and draw its instance count when ready. The render-world `StaticMeshInstanceBuffers` reports prepared counts for exact meshes and total instance storage bytes. Validate both indexed and non-indexed meshes, room retirement, LOD replacement and portal/shadow readbacks when updating these hooks.
+
 To inspect the local source delta, compare against the pristine source tree from the registry import.
 
 ```sh

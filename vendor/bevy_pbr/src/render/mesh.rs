@@ -1,3 +1,6 @@
+mod static_instances;
+pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances};
+
 use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
 use alloc::sync::Arc;
@@ -195,6 +198,7 @@ impl Plugin for MeshRenderPlugin {
             render_app
                 .init_gpu_resource::<MeshCullingDataBuffer>()
                 .init_resource::<RenderMaterialInstances>()
+                .init_resource::<StaticMeshInstanceBuffers>()
                 .configure_sets(
                     ExtractSchedule,
                     MeshExtractionSystems.after_weak(view::extract_visibility_ranges),
@@ -204,6 +208,7 @@ impl Plugin for MeshRenderPlugin {
                     (
                         extract_skins,
                         extract_morphs,
+                        static_instances::extract,
                         gpu_preprocessing::clear_batched_gpu_instance_buffers::<MeshPipeline>
                             .before(MeshExtractionSystems),
                     ),
@@ -215,6 +220,7 @@ impl Plugin for MeshRenderPlugin {
                         prepare_skins.in_set(RenderSystems::PrepareResources),
                         write_morph_buffers.in_set(RenderSystems::PrepareResourcesFlush),
                         prepare_mesh_bind_groups.in_set(RenderSystems::PrepareBindGroups),
+                        static_instances::prepare.in_set(RenderSystems::PrepareBindGroups),
                         prepare_mesh_view_bind_groups
                             .in_set(RenderSystems::PrepareBindGroups)
                             .after(prepare_oit_buffers)
@@ -4504,6 +4510,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
         SRes<MeshAllocator>,
         SRes<RenderLightmaps>,
         SRes<MeshMetadataFallbackBuffer>,
+        SRes<StaticMeshInstanceBuffers>,
     );
     type ViewQuery = Has<MotionVectorPrepass>;
     type ItemQuery = ();
@@ -4522,6 +4529,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
             mesh_allocator,
             lightmaps,
             metadata_fallback_buffer,
+            static_instances,
         ): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
@@ -4532,7 +4540,19 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
 
         let entity = &item.main_entity();
 
-        let Some(mesh_asset_id) = mesh_instances.mesh_asset_id(*entity) else {
+        let mesh_asset_id = mesh_instances.mesh_asset_id(*entity);
+        match static_instances
+            .into_inner()
+            .draw(item, mesh_asset_id)
+        {
+            static_instances::Draw::Ordinary => {}
+            static_instances::Draw::Pending => return RenderCommandResult::Skip,
+            static_instances::Draw::Ready(binding, _) => {
+                pass.set_bind_group(I, binding, &[]);
+                return RenderCommandResult::Success;
+            }
+        }
+        let Some(mesh_asset_id) = mesh_asset_id else {
             return RenderCommandResult::Success;
         };
 
@@ -4664,6 +4684,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         SRes<MeshAllocator>,
         Option<SRes<PreprocessPipelines>>,
         SRes<GpuPreprocessingSupport>,
+        SRes<StaticMeshInstanceBuffers>,
     );
     type ViewQuery = Has<PreprocessBindGroups>;
     type ItemQuery = ();
@@ -4680,6 +4701,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
             mesh_allocator,
             preprocess_pipelines,
             preprocessing_support,
+            static_instances,
         ): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
@@ -4711,7 +4733,11 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 
         pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(..));
 
-        let batch_range = item.batch_range();
+        let batch_range = match static_instances.into_inner().draw(item, Some(mesh_asset_id)) {
+            static_instances::Draw::Ordinary => item.batch_range().clone(),
+            static_instances::Draw::Pending => return RenderCommandResult::Skip,
+            static_instances::Draw::Ready(_, count) => 0..count,
+        };
 
         // Draw either directly or indirectly, as appropriate. If we're in
         // indirect mode, we can additionally multi-draw. (We can't multi-draw
