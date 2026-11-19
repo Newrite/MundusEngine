@@ -1,0 +1,300 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use glam::{Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Portal, Pose, Record, Terrain, WorldError, decode, invalid, validate_id, validate_scene_key,
+};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldIndex {
+    pub version: u32,
+    pub id: String,
+    pub spawn: SpawnPoint,
+    pub spaces: Vec<Space>,
+    pub portals: Vec<Portal>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnPoint {
+    pub space: String,
+    pub pose: Pose,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Space {
+    pub id: String,
+    pub scene: String,
+    pub bounds: Bounds,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bounds {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceScene {
+    pub version: u32,
+    pub space: String,
+    pub placements: Vec<Placement>,
+    pub terrain: Option<Terrain>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    pub id: String,
+    pub pose: Pose,
+    pub primitive: Primitive,
+    pub color: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "shape", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Primitive {
+    Box { size: [f32; 3] },
+    Sphere { radius: f32 },
+    Cylinder { radius: f32, height: f32 },
+}
+
+impl Record for WorldIndex {
+    const NAME: &'static str = "world index";
+
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+impl Record for SpaceScene {
+    const NAME: &'static str = "space scene";
+
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+impl WorldIndex {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WorldError> {
+        let index: Self = decode(bytes)?;
+        index.validate()?;
+        Ok(index)
+    }
+
+    pub fn space(&self, id: &str) -> Option<&Space> {
+        self.spaces.iter().find(|space| space.id == id)
+    }
+
+    /// Check references and geometry bounds for a decoded scene.
+    pub fn check_scene(&self, scene: &SpaceScene) -> Result<(), WorldError> {
+        scene.check_bounds(self.require_space(&scene.space)?)
+    }
+
+    pub(crate) fn require_space(&self, id: &str) -> Result<&Space, WorldError> {
+        self.space(id)
+            .ok_or_else(|| invalid(format!("unknown space {id:?}")))
+    }
+
+    pub(crate) fn check_portal<'a>(
+        portal: &Portal,
+        half_size: [f32; 2],
+        find_space: impl Fn(&str) -> Option<&'a Space>,
+    ) -> Result<(), WorldError> {
+        portal.validate_half_size(half_size)?;
+        if portal.a.space == portal.b.space {
+            return Err(invalid(format!(
+                "portal {} must connect two different spaces",
+                portal.id
+            )));
+        }
+        for endpoint in [&portal.a, &portal.b] {
+            let space = find_space(&endpoint.space)
+                .ok_or_else(|| invalid(format!("unknown space {:?}", endpoint.space)))?;
+            if !endpoint.pose.is_valid() || !space.bounds.contains(endpoint.pose.translation) {
+                return Err(invalid(format!(
+                    "portal {} has an invalid pose in {}",
+                    portal.id, space.id
+                )));
+            }
+            let [width, height] = half_size;
+            for (x, y) in [
+                (-width, -height),
+                (width, -height),
+                (width, height),
+                (-width, height),
+            ] {
+                let corner = endpoint.pose.space_position(Vec3::new(x, y, 0.0));
+                if !space.bounds.contains(corner.to_array()) {
+                    return Err(invalid(format!(
+                        "portal {} aperture extends outside space {}",
+                        portal.id, space.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), WorldError> {
+        validate_id(&self.id)?;
+        let mut spaces_by_id = BTreeMap::new();
+        let mut scene_keys = BTreeSet::new();
+        for space in &self.spaces {
+            validate_id(&space.id)?;
+            validate_scene_key(&space.scene)?;
+            if spaces_by_id.insert(space.id.as_str(), space).is_some()
+                || !scene_keys.insert(&space.scene)
+            {
+                return Err(invalid(format!(
+                    "duplicate space ID {} or scene payload {}",
+                    space.id, space.scene
+                )));
+            }
+            if !space.bounds.is_valid() {
+                return Err(invalid(format!("invalid bounds in {}", space.id)));
+            }
+        }
+        let spawn_space = self.require_space(&self.spawn.space)?;
+        if !self.spawn.pose.is_valid() || !spawn_space.bounds.contains(self.spawn.pose.translation)
+        {
+            return Err(invalid(format!("invalid spawn pose in {}", spawn_space.id)));
+        }
+        let mut portal_ids = BTreeSet::new();
+        for portal in &self.portals {
+            validate_id(&portal.id)?;
+            if !portal_ids.insert(&portal.id) {
+                return Err(invalid(format!("duplicate portal ID {}", portal.id)));
+            }
+            Self::check_portal(portal, portal.half_size, |id| spaces_by_id.get(id).copied())?;
+        }
+        Ok(())
+    }
+}
+
+impl Bounds {
+    fn is_valid(&self) -> bool {
+        self.min
+            .into_iter()
+            .zip(self.max)
+            .all(|(min, max)| min.is_finite() && max.is_finite() && min < max)
+    }
+
+    pub fn contains(&self, point: [f32; 3]) -> bool {
+        point
+            .into_iter()
+            .zip(self.min)
+            .zip(self.max)
+            .all(|((value, min), max)| value >= min && value <= max)
+    }
+}
+
+impl SpaceScene {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WorldError> {
+        let scene: Self = decode(bytes)?;
+        scene.validate()?;
+        Ok(scene)
+    }
+
+    fn validate(&self) -> Result<(), WorldError> {
+        validate_id(&self.space)?;
+        let mut placement_ids = BTreeSet::new();
+        for placement in &self.placements {
+            validate_id(&placement.id)?;
+            if !placement_ids.insert(&placement.id) {
+                return Err(invalid(format!(
+                    "duplicate placement ID {}/{}",
+                    self.space, placement.id
+                )));
+            }
+            if !placement.pose.is_valid()
+                || !placement.primitive.is_valid()
+                || !placement
+                    .color
+                    .iter()
+                    .all(|value| (0.0..=1.0).contains(value))
+            {
+                return Err(invalid(format!(
+                    "invalid placement {}/{}",
+                    self.space, placement.id
+                )));
+            }
+        }
+        if let Some(terrain) = &self.terrain {
+            terrain.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_bounds(&self, space: &Space) -> Result<(), WorldError> {
+        if self.space != space.id {
+            return Err(invalid(format!(
+                "scene payload {} belongs to {}, expected {}",
+                space.scene, self.space, space.id
+            )));
+        }
+        for placement in &self.placements {
+            placement.check_pose(placement.pose, space)?;
+        }
+        if let Some(terrain) = &self.terrain {
+            terrain.check_bounds(space)?;
+        }
+        Ok(())
+    }
+}
+
+impl Placement {
+    pub(crate) fn check_pose(&self, pose: Pose, space: &Space) -> Result<(), WorldError> {
+        if !pose.is_valid() {
+            return Err(invalid(format!(
+                "invalid pose for {}/{}",
+                space.id, self.id
+            )));
+        }
+        let half_extents = self.primitive.half_extents(pose.orientation());
+        let min = pose.position() - half_extents;
+        let max = pose.position() + half_extents;
+        if !space.bounds.contains(min.to_array()) || !space.bounds.contains(max.to_array()) {
+            return Err(invalid(format!(
+                "placement {}/{} extends outside its space",
+                space.id, self.id
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Primitive {
+    fn is_valid(self) -> bool {
+        let positive = |value: f32| value.is_finite() && value > 0.0;
+        match self {
+            Self::Box { size } => size.into_iter().all(positive),
+            Self::Sphere { radius } => positive(radius),
+            Self::Cylinder { radius, height } => positive(radius) && positive(height),
+        }
+    }
+
+    fn half_extents(self, rotation: Quat) -> Vec3 {
+        match self {
+            Self::Box { size } => {
+                let [width, height, depth] = size.map(|extent| extent * 0.5);
+                (rotation * Vec3::X).abs() * width
+                    + (rotation * Vec3::Y).abs() * height
+                    + (rotation * Vec3::Z).abs() * depth
+            }
+            Self::Sphere { radius } => Vec3::splat(radius),
+            Self::Cylinder { radius, height } => {
+                let axis = (rotation * Vec3::Y).abs();
+                let radial = (Vec3::ONE - axis * axis).max(Vec3::ZERO);
+                let radial_extent = radial.to_array().map(|component| component.sqrt() * radius);
+                axis * (height * 0.5) + Vec3::from_array(radial_extent)
+            }
+        }
+    }
+}
