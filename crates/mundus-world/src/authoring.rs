@@ -4,13 +4,13 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use crate::records::GeometryLookup;
-use crate::terrain::SampleChange;
 use crate::{
     BaseGeometry, Pose, Record, Space, SpaceScene, Terrain, TerrainBrush, TerrainLayout,
     TerrainLod, TerrainSample, TerrainSampleChange, TextureLayout, USER_LAYER_KEY,
     WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode,
     encode, invalid, resource_io, resource_validation,
 };
+use std::sync::Arc;
 
 /// Emit checked scenes, terrain pages and overview tiles, stage declared payloads,
 /// and emit the index last.
@@ -215,58 +215,215 @@ pub enum EditorChange {
     },
 }
 
-/// Editable world records with sparse overrides and in-session undo and redo.
+/// A checked index and sparse command journal. Only admitted scenes own full authoring arrays.
 pub struct WorldEditor {
-    index: WorldIndex,
-    geometry: GeometryLookup,
-    scenes: BTreeMap<String, SpaceScene>,
+    index: Arc<WorldIndex>,
+    geometry: Arc<GeometryLookup>,
+    space_slots: HashMap<String, usize>,
+    scenes: BTreeMap<String, ResidentScene>,
     portal_originals: BTreeMap<usize, [f32; 2]>,
-    scene_originals: BTreeMap<String, SceneOriginals>,
+    pending: BTreeMap<String, Arc<SceneEdits>>,
+    journals: BTreeMap<String, SceneJournal>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     last_change: Option<EditorChange>,
 }
 
+struct ResidentScene {
+    scene: SpaceScene,
+    digest: blake3::Hash,
+}
+
+/// A snapshot of one room's overrides and the shared validation dependencies.
+pub struct AuthoringSceneRequest {
+    index: Arc<WorldIndex>,
+    geometry: Arc<GeometryLookup>,
+    space: usize,
+    edits: Arc<SceneEdits>,
+    revision: u64,
+    baseline: Option<blake3::Hash>,
+}
+
+pub struct LoadedAuthoringScene {
+    geometry: Arc<GeometryLookup>,
+    revision: u64,
+    resident: ResidentScene,
+    changes: SceneChanges,
+    raw_bytes: usize,
+}
+
+impl LoadedAuthoringScene {
+    pub fn scene(&self) -> &SpaceScene {
+        &self.resident.scene
+    }
+
+    pub fn raw_bytes(&self) -> usize {
+        self.raw_bytes
+    }
+}
+
+impl AuthoringSceneRequest {
+    pub fn load(
+        self,
+        read: impl FnOnce(&str) -> io::Result<Vec<u8>>,
+    ) -> Result<LoadedAuthoringScene, WorldError> {
+        let space = &self.index.spaces[self.space];
+        let key = &space.scene;
+        let bytes = read(key).map_err(|error| resource_io(key, error))?;
+        let digest = blake3::hash(&bytes);
+        if self.baseline.is_some_and(|base| base != digest) {
+            return Err(resource_validation(
+                key,
+                invalid(format!(
+                    "authoring baseline changed for edited space {}",
+                    space.id
+                )),
+            ));
+        }
+        let (scene, changes) =
+            decode_scene(&bytes, space, &self.edits, &self.index, &self.geometry)?;
+        Ok(LoadedAuthoringScene {
+            geometry: self.geometry,
+            revision: self.revision,
+            resident: ResidentScene { scene, digest },
+            changes,
+            raw_bytes: bytes.len(),
+        })
+    }
+}
+
 impl WorldEditor {
+    /// Offline convenience that validates and retains every scene.
     pub fn open(mut read: impl FnMut(&str) -> io::Result<Vec<u8>>) -> Result<Self, WorldError> {
-        let (index, mut edits) = read_header(&mut read)?;
-        let portal_changes = edits
+        let mut editor = Self::open_index(&mut read)?;
+        for space in &Arc::clone(&editor.index).spaces {
+            let loaded = editor.begin_scene_load(&space.id)?.load(&mut read)?;
+            editor.install_scene(loaded);
+        }
+        Ok(editor)
+    }
+
+    /// Read just the two header resources. Scene-local override validation is deferred.
+    pub fn open_index(
+        mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+    ) -> Result<Self, WorldError> {
+        let (mut index, mut edits) = read_header(&mut read)?;
+        let changes = edits
             .take_portals(&index)
             .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
-        let mut editor = Self {
-            geometry: index.geometry_lookup(),
-            index,
+        let mut portal_originals = BTreeMap::new();
+        for change in changes {
+            portal_originals.insert(change.index, change.before);
+            index.portals[change.index].half_size = change.after;
+        }
+        Ok(Self {
+            space_slots: index
+                .spaces
+                .iter()
+                .enumerate()
+                .map(|(slot, space)| (space.id.clone(), slot))
+                .collect(),
+            geometry: Arc::new(index.geometry_lookup()),
+            index: Arc::new(index),
             scenes: BTreeMap::new(),
-            portal_originals: BTreeMap::new(),
-            scene_originals: BTreeMap::new(),
+            portal_originals,
+            pending: edits
+                .scenes
+                .into_iter()
+                .map(|(space, edits)| (space, Arc::new(edits)))
+                .collect(),
+            journals: BTreeMap::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             last_change: None,
-        };
-        for change in portal_changes {
-            editor.portal_originals.insert(change.index, change.before);
-            editor.index.portals[change.index].half_size = change.after;
+        })
+    }
+
+    pub fn begin_scene_load(&self, space: &str) -> Result<AuthoringSceneRequest, WorldError> {
+        let &slot = self
+            .space_slots
+            .get(space)
+            .ok_or_else(|| invalid(format!("unknown space {space:?}")))?;
+        let journal = self.journals.get(space);
+        let edits = self
+            .pending
+            .get(space)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(journal.map(SceneJournal::edits).unwrap_or_default()));
+        Ok(AuthoringSceneRequest {
+            index: Arc::clone(&self.index),
+            geometry: Arc::clone(&self.geometry),
+            space: slot,
+            edits,
+            revision: self.scene_revision(space),
+            baseline: journal.and_then(|j| j.baseline),
+        })
+    }
+
+    pub fn scene_revision(&self, space: &str) -> u64 {
+        self.journals.get(space).map_or(0, |j| j.revision)
+    }
+
+    /// The caller additionally checks whether its streaming demand is still current.
+    pub fn install_scene(&mut self, loaded: LoadedAuthoringScene) -> bool {
+        let space = &loaded.scene().space;
+        if !Arc::ptr_eq(&loaded.geometry, &self.geometry)
+            || loaded.revision != self.scene_revision(space)
+            || self
+                .journals
+                .get(space)
+                .and_then(|j| j.baseline)
+                .is_some_and(|digest| digest != loaded.resident.digest)
+        {
+            return false;
         }
-        for space in &editor.index.spaces {
-            let source = read(&space.scene).map_err(|error| resource_io(&space.scene, error))?;
-            let scene_edits = edits.take_scene(&space.id);
-            let (scene, changes) = decode_scene(
-                &source,
-                space,
-                &scene_edits,
-                &editor.index,
-                &editor.geometry,
-            )?;
-            if !changes.is_empty() {
-                editor
-                    .scene_originals
-                    .entry(space.id.clone())
-                    .or_default()
-                    .remember(&changes);
+        self.accept_pending(&loaded);
+        self.scenes
+            .insert(loaded.scene().space.clone(), loaded.resident);
+        true
+    }
+
+    fn accept_pending(&mut self, loaded: &LoadedAuthoringScene) {
+        let scene = loaded.scene();
+        if self.pending.remove(&scene.space).is_none() {
+            return;
+        }
+        let journal = self.journals.entry(scene.space.clone()).or_default();
+        for change in &loaded.changes.placements {
+            if !same_pose(change.before, change.after) {
+                let id = &scene.placements[change.index].id;
+                journal.placements.insert(
+                    id.clone(),
+                    (change.index, SparseValue::new(change.before, change.after)),
+                );
             }
-            editor.scenes.insert(space.id.clone(), scene);
         }
-        Ok(editor)
+        for change in &loaded.changes.samples {
+            if !change.before.same_source(change.after) {
+                journal.samples.insert(
+                    change.coordinate,
+                    SparseValue::new(change.before, change.after),
+                );
+            }
+        }
+        journal.update_baseline(loaded.resident.digest);
+    }
+
+    pub fn evict_scene(&mut self, space: &str) {
+        self.scenes.remove(space);
+    }
+
+    pub fn resident_scene_count(&self) -> usize {
+        self.scenes.len()
+    }
+
+    /// Heap capacity of the retained authoring terrain sample vectors.
+    pub fn resident_terrain_sample_bytes(&self) -> usize {
+        self.scenes
+            .values()
+            .filter_map(|entry| entry.scene.terrain.as_ref())
+            .map(|terrain| terrain.samples.capacity() * size_of::<TerrainSample>())
+            .sum()
     }
 
     pub fn index(&self) -> &WorldIndex {
@@ -274,15 +431,21 @@ impl WorldEditor {
     }
 
     pub fn scene(&self, space: &str) -> Option<&SpaceScene> {
-        self.scenes.get(space)
+        self.scenes.get(space).map(|r| &r.scene)
     }
 
-    /// Consume the latest successful edit, undo, or redo.
+    fn require_resident(&self, space: &str) -> Result<&SpaceScene, WorldError> {
+        self.scene(space).ok_or_else(|| {
+            invalid(format!(
+                "authoring scene for space {space:?} is not resident"
+            ))
+        })
+    }
+
     pub fn take_last_change(&mut self) -> Option<EditorChange> {
         self.last_change.take()
     }
 
-    /// Return whether an edit changed the world and created an undo entry.
     pub fn set_portal_half_size(
         &mut self,
         id: &str,
@@ -293,15 +456,17 @@ impl WorldEditor {
             .portals
             .iter()
             .enumerate()
-            .find(|(_, portal)| portal.id == id)
+            .find(|(_, p)| p.id == id)
             .ok_or_else(|| invalid(format!("unknown portal {id:?}")))?;
         WorldIndex::check_portal(portal, half_size, |id| self.index.space(id))?;
         if portal.half_size == half_size {
             return Ok(false);
         }
+        let before = portal.half_size;
+        self.portal_originals.entry(index).or_insert(before);
         self.record(Edit::Portal(ValueChange {
             index,
-            before: portal.half_size,
+            before,
             after: half_size,
         }));
         Ok(true)
@@ -314,7 +479,8 @@ impl WorldEditor {
         pose: Pose,
     ) -> Result<bool, WorldError> {
         let bounds = self.index.require_space(space)?;
-        let (index, placement) = self.scenes[space]
+        let (slot, placement) = self
+            .require_resident(space)?
             .placements
             .iter()
             .enumerate()
@@ -326,19 +492,22 @@ impl WorldEditor {
             |id| self.geometry.base(&self.index, id),
             |id| self.geometry.mesh(&self.index, id),
         )?;
-        if placement.pose == pose {
+        let before = placement.pose;
+        if same_pose(before, pose) {
             return Ok(false);
         }
-        self.record(Edit::Scene {
+        let journal = self.journals.entry(space.to_owned()).or_default();
+        let (_, value) = journal
+            .placements
+            .entry(id.to_owned())
+            .or_insert_with(|| (slot, SparseValue::new(before, before)));
+        value.history += 1;
+        journal.baseline = Some(self.scenes[space].digest);
+        self.record(Edit::Placement {
             space: space.to_owned(),
-            changes: SceneChanges {
-                placements: vec![ValueChange {
-                    index,
-                    before: placement.pose,
-                    after: pose,
-                }],
-                samples: Vec::new(),
-            },
+            id: id.to_owned(),
+            before,
+            after: pose,
         });
         Ok(true)
     }
@@ -349,7 +518,8 @@ impl WorldEditor {
         brush: TerrainBrush,
     ) -> Result<bool, WorldError> {
         let bounds = self.index.require_space(space)?;
-        let terrain = self.scenes[space]
+        let terrain = self
+            .require_resident(space)?
             .terrain
             .as_ref()
             .ok_or_else(|| invalid(format!("space {space} has no terrain")))?;
@@ -357,12 +527,20 @@ impl WorldEditor {
         if samples.is_empty() {
             return Ok(false);
         }
-        self.record(Edit::Scene {
+        let pages = TerrainLayout::affected_pages(terrain, &samples);
+        let journal = self.journals.entry(space.to_owned()).or_default();
+        for change in &samples {
+            journal
+                .samples
+                .entry(change.coordinate)
+                .or_insert_with(|| SparseValue::new(change.before, change.before))
+                .history += 1;
+        }
+        journal.baseline = Some(self.scenes[space].digest);
+        self.record(Edit::Terrain {
             space: space.to_owned(),
-            changes: SceneChanges {
-                placements: Vec::new(),
-                samples,
-            },
+            pages,
+            samples,
         });
         Ok(true)
     }
@@ -385,8 +563,30 @@ impl WorldEditor {
         true
     }
 
-    /// Write current overrides relative to the original authoring records.
+    /// Check inherited entries in unopened rooms, releasing each temporary scene before the next.
+    /// Validation is cached in the journal. No writes occur until all entries are checked.
+    pub fn write_validated_user_layer(
+        &mut self,
+        mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+        writer: impl io::Write,
+    ) -> Result<(), WorldError> {
+        while let Some((space, _)) = self.pending.first_key_value() {
+            let loaded = self.begin_scene_load(space)?.load(&mut read)?;
+            self.accept_pending(&loaded);
+        }
+        self.write_user_layer(writer)
+    }
+
+    /// Write an already validated journal, preserving V6 source ordering.
     pub fn write_user_layer(&self, writer: impl io::Write) -> Result<(), WorldError> {
+        if let Some((space, _)) = self.pending.first_key_value() {
+            return Err(resource_validation(
+                USER_LAYER_KEY,
+                invalid(format!(
+                    "unchecked overrides for {space}; use write_validated_user_layer"
+                )),
+            ));
+        }
         let mut layer = UserLayer {
             version: WORLD_FORMAT_VERSION,
             world: self.index.id.clone(),
@@ -403,30 +603,35 @@ impl WorldEditor {
                 });
             }
         }
-        for (space, originals) in &self.scene_originals {
-            let scene = &self.scenes[space];
-            for (&index, &original) in &originals.placements {
-                let placement = &scene.placements[index];
-                if placement.pose != original {
-                    layer.placements.push(PlacementOverride {
+        for (space, journal) in &self.journals {
+            let mut placements: Vec<_> = journal
+                .placements
+                .iter()
+                .filter(|(_, (_, v))| !same_pose(v.current, v.original))
+                .collect();
+            placements.sort_unstable_by_key(|(_, (slot, _))| *slot);
+            layer.placements.extend(
+                placements
+                    .into_iter()
+                    .map(|(id, (_, v))| PlacementOverride {
                         space: space.clone(),
-                        id: placement.id.clone(),
-                        pose: placement.pose,
-                    });
-                }
-            }
-            if let Some(terrain) = &scene.terrain {
-                for (&index, &original) in &originals.samples {
-                    let sample = terrain.samples[index];
-                    if !sample.same_source(original) {
-                        layer.terrain_samples.push(TerrainOverride {
-                            space: space.clone(),
-                            coordinate: terrain.coordinate(index),
-                            sample,
-                        });
-                    }
-                }
-            }
+                        id: id.clone(),
+                        pose: v.current,
+                    }),
+            );
+            let mut samples: Vec<_> = journal
+                .samples
+                .iter()
+                .filter(|(_, v)| !v.current.same_source(v.original))
+                .collect();
+            samples.sort_unstable_by_key(|&(&[x, z], _)| [z, x]);
+            layer
+                .terrain_samples
+                .extend(samples.into_iter().map(|(&coordinate, v)| TerrainOverride {
+                    space: space.clone(),
+                    coordinate,
+                    sample: v.current,
+                }));
         }
         serde_json::to_writer_pretty(writer, &layer).map_err(|source| WorldError::Json {
             record: UserLayer::NAME,
@@ -435,63 +640,104 @@ impl WorldEditor {
     }
 
     fn record(&mut self, edit: Edit) {
-        match &edit {
-            Edit::Portal(change) => {
-                self.portal_originals
-                    .entry(change.index)
-                    .or_insert(change.before);
-            }
-            Edit::Scene { space, changes } => {
-                self.scene_originals
-                    .entry(space.clone())
-                    .or_default()
-                    .remember(changes);
-            }
-        }
         self.apply(&edit, true);
         self.undo.push(edit);
-        self.redo.clear();
+        for dropped in self.redo.drain(..) {
+            match dropped {
+                Edit::Portal(_) => {}
+                Edit::Placement { space, id, .. } => {
+                    let journal = self
+                        .journals
+                        .get_mut(&space)
+                        .expect("journal for discarded command");
+                    let (_, value) = journal.placements.get_mut(&id).expect("placement history");
+                    value.history -= 1;
+                    if value.history == 0 && same_pose(value.original, value.current) {
+                        journal.placements.remove(&id);
+                    }
+                    journal.release_unused_baseline();
+                }
+                Edit::Terrain { space, samples, .. } => {
+                    let journal = self
+                        .journals
+                        .get_mut(&space)
+                        .expect("journal for discarded command");
+                    for change in samples {
+                        let value = journal
+                            .samples
+                            .get_mut(&change.coordinate)
+                            .expect("terrain history");
+                        value.history -= 1;
+                        if value.history == 0 && value.original.same_source(value.current) {
+                            journal.samples.remove(&change.coordinate);
+                        }
+                    }
+                    journal.release_unused_baseline();
+                }
+            }
+        }
     }
 
     fn apply(&mut self, edit: &Edit, forward: bool) {
         self.last_change = Some(match edit {
             Edit::Portal(change) => {
-                self.index.portals[change.index].half_size = change.value(forward);
+                Arc::make_mut(&mut self.index).portals[change.index].half_size =
+                    change.value(forward);
                 EditorChange::Portal
             }
-            Edit::Scene { space, changes } => {
-                let scene = self
+            Edit::Placement {
+                space,
+                id,
+                before,
+                after,
+            } => {
+                let journal = self.journals.get_mut(space).expect("placement history");
+                let (slot, value) = journal.placements.get_mut(id).expect("placement history");
+                value.current = if forward { *after } else { *before };
+                if let Some(resident) = self.scenes.get_mut(space) {
+                    resident.scene.placements[*slot].pose = value.current;
+                }
+                journal.revision += 1;
+                EditorChange::Placement {
+                    space: space.clone(),
+                }
+            }
+            Edit::Terrain {
+                space,
+                pages,
+                samples,
+            } => {
+                let journal = self.journals.get_mut(space).expect("terrain history");
+                let mut terrain = self
                     .scenes
                     .get_mut(space)
-                    .expect("edit references loaded scene");
-                changes.apply(scene, forward);
-                if changes.samples.is_empty() {
-                    EditorChange::Placement {
-                        space: space.clone(),
-                    }
-                } else {
-                    let terrain = scene.terrain.as_ref().expect("edit references terrain");
-                    let samples: Vec<_> = changes
-                        .samples
-                        .iter()
-                        .map(|change| {
-                            let (before, after) = if forward {
-                                (change.before, change.after)
-                            } else {
-                                (change.after, change.before)
-                            };
-                            TerrainSampleChange {
-                                coordinate: terrain.coordinate(change.index),
-                                before,
-                                after,
-                            }
-                        })
-                        .collect();
-                    EditorChange::Terrain {
-                        space: space.clone(),
-                        pages: TerrainLayout::affected_pages(terrain, &samples),
-                        samples,
-                    }
+                    .and_then(|r| r.scene.terrain.as_mut());
+                let samples = samples
+                    .iter()
+                    .copied()
+                    .map(|mut change| {
+                        if !forward {
+                            std::mem::swap(&mut change.before, &mut change.after);
+                        }
+                        journal
+                            .samples
+                            .get_mut(&change.coordinate)
+                            .expect("terrain history")
+                            .current = change.after;
+                        if let Some(terrain) = terrain.as_deref_mut() {
+                            let slot = terrain
+                                .sample_index(change.coordinate)
+                                .expect("checked sample");
+                            terrain.samples[slot] = change.after;
+                        }
+                        change
+                    })
+                    .collect();
+                journal.revision += 1;
+                EditorChange::Terrain {
+                    space: space.clone(),
+                    pages: pages.clone(),
+                    samples,
                 }
             }
         });
@@ -500,10 +746,77 @@ impl WorldEditor {
 
 enum Edit {
     Portal(ValueChange<[f32; 2]>),
-    Scene {
+    Placement {
         space: String,
-        changes: SceneChanges,
+        id: String,
+        before: Pose,
+        after: Pose,
     },
+    Terrain {
+        space: String,
+        pages: BTreeSet<[u32; 2]>,
+        samples: Vec<TerrainSampleChange>,
+    },
+}
+
+fn same_pose(a: Pose, b: Pose) -> bool {
+    a.translation.map(f32::to_bits) == b.translation.map(f32::to_bits)
+        && a.rotation.map(f32::to_bits) == b.rotation.map(f32::to_bits)
+}
+
+struct SparseValue<T> {
+    original: T,
+    current: T,
+    // A reverted key still binds its source while undo or redo can reference it.
+    history: usize,
+}
+
+impl<T> SparseValue<T> {
+    fn new(original: T, current: T) -> Self {
+        Self {
+            original,
+            current,
+            history: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SceneJournal {
+    revision: u64,
+    baseline: Option<blake3::Hash>,
+    placements: BTreeMap<String, (usize, SparseValue<Pose>)>,
+    samples: BTreeMap<[u32; 2], SparseValue<TerrainSample>>,
+}
+
+impl SceneJournal {
+    fn update_baseline(&mut self, digest: blake3::Hash) {
+        self.baseline = Some(digest);
+        self.release_unused_baseline();
+    }
+
+    fn release_unused_baseline(&mut self) {
+        if self.placements.is_empty() && self.samples.is_empty() {
+            self.baseline = None;
+        }
+    }
+
+    fn edits(&self) -> SceneEdits {
+        SceneEdits {
+            placements: self
+                .placements
+                .iter()
+                .filter(|(_, (_, v))| !same_pose(v.current, v.original))
+                .map(|(id, (_, v))| (id.clone(), v.current))
+                .collect(),
+            samples: self
+                .samples
+                .iter()
+                .filter(|(_, v)| !v.current.same_source(v.original))
+                .map(|(&coord, v)| (coord, v.current))
+                .collect(),
+        }
+    }
 }
 
 struct ValueChange<T> {
@@ -521,39 +834,21 @@ impl<T: Copy> ValueChange<T> {
 #[derive(Default)]
 struct SceneChanges {
     placements: Vec<ValueChange<Pose>>,
-    samples: Vec<SampleChange>,
+    samples: Vec<TerrainSampleChange>,
 }
 
 impl SceneChanges {
-    fn is_empty(&self) -> bool {
-        self.placements.is_empty() && self.samples.is_empty()
-    }
-
-    fn apply(&self, scene: &mut SpaceScene, forward: bool) {
+    fn apply(&self, scene: &mut SpaceScene) {
         for change in &self.placements {
-            scene.placements[change.index].pose = change.value(forward);
+            scene.placements[change.index].pose = change.after;
         }
         if let Some(terrain) = &mut scene.terrain {
             for change in &self.samples {
-                terrain.samples[change.index] = if forward { change.after } else { change.before };
+                let index = terrain
+                    .sample_index(change.coordinate)
+                    .expect("checked sample");
+                terrain.samples[index] = change.after;
             }
-        }
-    }
-}
-
-#[derive(Default)]
-struct SceneOriginals {
-    placements: BTreeMap<usize, Pose>,
-    samples: BTreeMap<usize, TerrainSample>,
-}
-
-impl SceneOriginals {
-    fn remember(&mut self, changes: &SceneChanges) {
-        for change in &changes.placements {
-            self.placements.entry(change.index).or_insert(change.before);
-        }
-        for change in &changes.samples {
-            self.samples.entry(change.index).or_insert(change.before);
         }
     }
 }
@@ -743,8 +1038,8 @@ impl SceneEdits {
                 ))
             })?;
             Terrain::check_height(after.height, space)?;
-            changes.samples.push(SampleChange {
-                index,
+            changes.samples.push(TerrainSampleChange {
+                coordinate,
                 before: terrain.samples[index],
                 after,
             });
@@ -798,6 +1093,6 @@ fn decode_scene(
     let changes = edits
         .changes(&scene, space, index, geometry)
         .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
-    changes.apply(&mut scene, true);
+    changes.apply(&mut scene);
     Ok((scene, changes))
 }
