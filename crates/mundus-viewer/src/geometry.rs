@@ -548,16 +548,22 @@ impl MeshStream {
                 std::thread::sleep(delay);
             }
             let asset = &index.meshes[tier.slot];
-            let read = match crate::residency::read_range(
-                &vfs,
-                &asset.key,
-                range,
-                asset.byte_len().expect("validated mesh size"),
-                bound,
-            ) {
-                Ok(read) => read,
-                Err(e) => return (Err(e), 0),
+            let read = {
+                #[cfg(feature = "tracy")]
+                let _zone = info_span!("streaming.worker.geometry.read").entered();
+                match crate::residency::read_range(
+                    &vfs,
+                    &asset.key,
+                    range,
+                    asset.byte_len().expect("validated mesh size"),
+                    bound,
+                ) {
+                    Ok(read) => read,
+                    Err(e) => return (Err(e), 0),
+                }
             };
+            #[cfg(feature = "tracy")]
+            let _zone = info_span!("streaming.worker.geometry.decode_mesh").entered();
             let geometry = asset
                 .decode_lod(tier.level, &read.bytes)
                 .map_err(io::Error::other);
@@ -693,6 +699,8 @@ pub fn update(
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.update.geometry").entered();
     geometry.frame += 1;
     if let Err(err) = geometry
         .collect(&stream, &pilot, &surface, window.physical_size())
@@ -719,6 +727,8 @@ pub fn observe_gpu(
     allocator: Res<MeshAllocator>,
     device: Res<RenderDevice>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.ack.geometry").entered();
     let mut stream = world.resource_mut::<MeshStream>();
     let limit = device.limits().max_buffer_size;
     if stream.max_buffer_size.replace(limit) != Some(limit)

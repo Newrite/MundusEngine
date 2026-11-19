@@ -475,6 +475,8 @@ pub fn gpu_readiness(
     specialized: Res<SpecializedMaterialPipelineCache>,
     sunlight: SunReadiness,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.ack.room").entered();
     let stream = main_world.resource::<Stream>();
     if stream.aperture_ready
         && stream
@@ -556,6 +558,8 @@ pub fn stream_spaces(
     mut shared: Local<PlacementAssets>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.update.room").entered();
     let target = portal::candidate(&index, &pilot, portal::aspect(&window))
         .filter(|c| c.demand)
         .map(|c| c.target.space.as_str());
@@ -770,7 +774,13 @@ pub fn stream_spaces(
                 return prepare(scene, space.bounds, true);
             }
             let scene = {
-                let bytes = vfs.read(&key).map_err(|e| format!("{key}: {e}"))?;
+                let bytes = {
+                    #[cfg(feature = "tracy")]
+                    let _zone = info_span!("streaming.worker.room.read").entered();
+                    vfs.read(&key).map_err(|e| format!("{key}: {e}"))?
+                };
+                #[cfg(feature = "tracy")]
+                let _zone = info_span!("streaming.worker.room.decode").entered();
                 SpaceScene::from_bytes(&bytes).map_err(|e| format!("{key}: {e}"))?
             };
             scene
@@ -794,6 +804,8 @@ fn prepare(
     bounds: mundus_world::Bounds,
     editor: bool,
 ) -> Result<PreparedRoom, String> {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.worker.room.prepare").entered();
     let mut objects = Vec::new();
     let water_count = scene.water_surfaces.len();
     for surface in scene.water_surfaces {
