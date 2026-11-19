@@ -643,7 +643,7 @@ impl MeshStream {
     }
 }
 
-fn handle_text<A: Asset>(id: AssetId<A>) -> String {
+pub(crate) fn handle_text<A: Asset>(id: AssetId<A>) -> String {
     match id {
         AssetId::Index { index, .. } => index.to_bits().to_string(),
         AssetId::Uuid { uuid } => uuid.to_string(),

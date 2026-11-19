@@ -65,6 +65,7 @@ impl Plugin for PortalRenderer {
                 stream::gpu_readiness,
                 crate::texture::observe_gpu,
                 crate::geometry::observe_gpu,
+                crate::terrain::observe_gpu,
             ),
         );
     }

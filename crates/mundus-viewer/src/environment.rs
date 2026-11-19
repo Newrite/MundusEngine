@@ -7,7 +7,7 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
 };
-use mundus_world::{GrassPatch, Sun, Terrain, WaterSurface};
+use mundus_world::{GrassPatch, Sun, TerrainSurface, WaterSurface};
 
 #[derive(Resource, Default)]
 pub struct EnvironmentControls {
@@ -207,11 +207,11 @@ pub fn water(surface: WaterSurface) -> Result<(Mesh, StandardMaterial, WaterFlow
     ))
 }
 
-// Per-resident-room CPU and geometry admission. Allocate the budget proportionally
-// before drawing any samples, even if the authored population exceeds usize::MAX.
-const GRASS_CANDIDATES_PER_ROOM: usize = 32_768;
+// A page is one admission and sampling unit. Its worst-case grass buffers are
+// charged to the same GPU budget as its terrain mesh before either is built.
+pub const GRASS_CANDIDATES_PER_PAGE: usize = 32_768;
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct GrassCounts {
     pub candidates: usize,
     pub blades: usize,
@@ -219,53 +219,69 @@ pub struct GrassCounts {
     pub unrepresentable: usize,
 }
 
-fn population(patch: &GrassPatch) -> f64 {
-    let width = f64::from(patch.max[0]) - f64::from(patch.min[0]);
-    let depth = f64::from(patch.max[1]) - f64::from(patch.min[1]);
-    width * depth * f64::from(patch.density)
+fn clipped(
+    patches: &[GrassPatch],
+    bounds: [[f32; 2]; 2],
+) -> impl Iterator<Item = (&GrassPatch, [f32; 2], [f32; 2], f64)> {
+    patches.iter().filter_map(move |patch| {
+        let min = std::array::from_fn(|a| patch.min[a].max(bounds[0][a]));
+        let max = std::array::from_fn(|a| patch.max[a].min(bounds[1][a]));
+        if (0..2).any(|a| min[a] >= max[a]) {
+            return None;
+        }
+        let extent = |a: usize| f64::from(max[a]) - f64::from(min[a]);
+        Some((
+            patch,
+            min,
+            max,
+            extent(0) * extent(1) * f64::from(patch.density),
+        ))
+    })
+}
+
+pub fn grass_candidates(patches: &[GrassPatch], bounds: [[f32; 2]; 2]) -> usize {
+    (clipped(patches, bounds)
+        .map(|(_, _, _, n)| n)
+        .sum::<f64>()
+        .round() as usize)
+        .min(GRASS_CANDIDATES_PER_PAGE)
 }
 
 pub fn grass(
-    mut patches: Vec<GrassPatch>,
-    terrain: &Terrain,
+    patches: &[GrassPatch],
+    bounds: [[f32; 2]; 2],
+    coord: [u32; 2],
+    surface_at: impl Fn([f32; 2]) -> Option<TerrainSurface>,
     mut publish: impl FnMut(Mesh, StandardMaterial),
 ) -> GrassCounts {
-    let [last_x, last_z] = terrain.dimensions.map(|n| n - 1);
-    let [end_x, _, end_z] = terrain
-        .sample_position([last_x, last_z])
-        .expect("validated terrain extent");
-    patches.retain_mut(|patch| {
-        for (axis, end) in [end_x, end_z].into_iter().enumerate() {
-            patch.min[axis] = patch.min[axis].max(terrain.origin[axis]);
-            patch.max[axis] = patch.max[axis].min(end);
-        }
-        patch.min[0] < patch.max[0] && patch.min[1] < patch.max[1]
-    });
-    let total: f64 = patches.iter().map(population).sum();
-    let fraction = (GRASS_CANDIDATES_PER_ROOM as f64 / total).min(1.0);
+    let total: f64 = clipped(patches, bounds).map(|(_, _, _, n)| n).sum();
+    let fraction = (GRASS_CANDIDATES_PER_PAGE as f64 / total).min(1.0);
     let mut cumulative = 0.0;
     let mut counts = GrassCounts::default();
-    for mut patch in patches {
-        cumulative += population(&patch);
+    for (patch, min, max, population) in clipped(patches, bounds) {
+        cumulative += population;
         let through_patch =
-            ((cumulative * fraction).round() as usize).min(GRASS_CANDIDATES_PER_ROOM);
+            ((cumulative * fraction).round() as usize).min(GRASS_CANDIDATES_PER_PAGE);
         let count = through_patch - counts.candidates;
         counts.candidates = through_patch;
         if count == 0 {
             continue;
         }
-        patch.terrain_materials.sort_unstable();
         let mut positions = Vec::with_capacity(count * 3);
         let mut normals = Vec::with_capacity(count * 3);
-        let mut random = BladeRandom(patch.seed);
+        let mut random = BladeRandom(
+            patch.seed
+                ^ (u64::from(coord[0]) << 32 | u64::from(coord[1]))
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
         for _ in 0..count {
-            let x = random.between(patch.min[0], patch.max[0]);
-            let z = random.between(patch.min[1], patch.max[1]);
+            let x = random.between(min[0], max[0]);
+            let z = random.between(min[1], max[1]);
             // Consume the whole candidate before masking so editing the terrain does
             // not shift the sequence of subsequent roots, sizes or orientations.
             let height = random.between(patch.blade_height[0], patch.blade_height[1]);
             let angle = random.between(0.0, std::f32::consts::TAU);
-            let Some(surface) = terrain.surface_at([x, z]) else {
+            let Some(surface) = surface_at([x, z]) else {
                 continue;
             };
             if !patch.terrain_materials.is_empty()
