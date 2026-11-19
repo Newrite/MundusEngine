@@ -1,0 +1,379 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Space, Terrain, TerrainSample, TerrainSurface, WorldError, invalid,
+    terrain::{grid_axis_position, sample_surface, surface_axis},
+};
+
+mod topology;
+
+#[cfg(test)]
+mod tests;
+
+use topology::Topology;
+
+pub(crate) const TERRAIN_PAGE_PREFIX: &str = "terrain/";
+const VERTEX_BYTES: usize = 18;
+
+/// Addressing for a canonical terrain sample grid shared by all LODs.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerrainLayout {
+    pub origin: [f32; 2],
+    pub spacing: f32,
+    pub dimensions: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum TerrainLod {
+    Coarse,
+    Fine,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainPage {
+    pub vertices: Vec<TerrainVertex>,
+    pub indices: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub material: u16,
+}
+
+impl From<&Terrain> for TerrainLayout {
+    fn from(terrain: &Terrain) -> Self {
+        Self {
+            origin: terrain.origin,
+            spacing: terrain.spacing,
+            dimensions: terrain.dimensions,
+        }
+    }
+}
+
+impl TerrainLod {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Coarse => "coarse",
+            Self::Fine => "fine",
+        }
+    }
+}
+
+impl TerrainLayout {
+    pub const PAGE_CELLS: u32 = 16;
+
+    pub fn page_counts(&self) -> [u32; 2] {
+        if self.dimensions.into_iter().any(|count| count < 2) {
+            return [0; 2];
+        }
+        self.dimensions
+            .map(|count| (count - 1).div_ceil(Self::PAGE_CELLS))
+    }
+
+    pub fn pages(&self) -> impl Iterator<Item = [u32; 2]> {
+        let [columns, rows] = self.page_counts();
+        (0..rows).flat_map(move |row| (0..columns).map(move |column| [column, row]))
+    }
+
+    /// Global start sample and cell count on each axis.
+    pub fn page_cells(&self, coord: [u32; 2]) -> Option<([u32; 2], [u32; 2])> {
+        let [columns, rows] = self.page_counts();
+        if coord[0] >= columns || coord[1] >= rows {
+            return None;
+        }
+        let start = coord.map(|coord| coord * Self::PAGE_CELLS);
+        let cells = std::array::from_fn(|axis| {
+            (self.dimensions[axis] - 1 - start[axis]).min(Self::PAGE_CELLS)
+        });
+        Some((start, cells))
+    }
+
+    pub fn page_bounds(&self, coord: [u32; 2]) -> Option<[[f32; 2]; 2]> {
+        let (start, cells) = self.checked_page(coord).ok()?;
+        let end = std::array::from_fn(|axis| start[axis] + cells[axis]);
+        Some([self.xz(start), self.xz(end)])
+    }
+
+    pub fn key(space: &str, [x, z]: [u32; 2], lod: TerrainLod) -> String {
+        format!(
+            "{TERRAIN_PAGE_PREFIX}{space}/{x}-{z}-{}.terrain",
+            lod.label()
+        )
+    }
+
+    pub fn byte_len(&self, coord: [u32; 2], lod: TerrainLod) -> Option<u64> {
+        self.validate().ok()?;
+        let (_, cells) = self.page_cells(coord)?;
+        Some(Topology::new(cells, lod).byte_len() as u64)
+    }
+
+    pub fn build_page(
+        &self,
+        terrain: &Terrain,
+        coord: [u32; 2],
+        lod: TerrainLod,
+    ) -> Result<TerrainPage, WorldError> {
+        let (start, topology) = self.source_page(terrain, coord, lod)?;
+        let mut vertices = Vec::with_capacity(topology.vertex_count());
+        for [x, z] in topology.samples() {
+            let coordinate = [start[0] + x, start[1] + z];
+            let source = self.source_vertex(terrain, coordinate)?;
+            let [x, z] = self.xz(coordinate);
+            vertices.push(TerrainVertex {
+                position: [x, source.sample.height, z],
+                normal: source.normal(),
+                material: source.sample.material,
+            });
+        }
+        Ok(TerrainPage {
+            vertices,
+            indices: topology.indices(),
+        })
+    }
+
+    /// Cache identity of the retained heights/materials and the heights used by their normals.
+    pub fn source_hash(
+        &self,
+        terrain: &Terrain,
+        coord: [u32; 2],
+        lod: TerrainLod,
+    ) -> Result<[u8; 32], WorldError> {
+        let (start, topology) = self.source_page(terrain, coord, lod)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"mundus.terrain-page/v1\0")
+            .update(lod.label().as_bytes());
+        for value in self.origin.into_iter().chain([self.spacing]) {
+            hash.update(&value.to_le_bytes());
+        }
+        for value in self.dimensions.into_iter().chain(coord) {
+            hash.update(&value.to_le_bytes());
+        }
+        for [x, z] in topology.samples() {
+            let source = self.source_vertex(terrain, [start[0] + x, start[1] + z])?;
+            hash.update(&source.sample.material.to_le_bytes());
+            for height in [source.sample.height].into_iter().chain(source.heights) {
+                hash.update(&height.to_le_bytes());
+            }
+        }
+        Ok(*hash.finalize().as_bytes())
+    }
+
+    pub fn decode_page(
+        &self,
+        coord: [u32; 2],
+        lod: TerrainLod,
+        bytes: &[u8],
+    ) -> Result<TerrainPage, WorldError> {
+        let (start, cells) = self.checked_page(coord)?;
+        let topology = Topology::new(cells, lod);
+        let expected = topology.byte_len();
+        if bytes.len() != expected {
+            return Err(invalid(format!(
+                "terrain page {coord:?} has {} bytes, expected {expected}",
+                bytes.len()
+            )));
+        }
+
+        let mut vertices = Vec::with_capacity(topology.vertex_count());
+        for ([x, z], encoded) in topology.samples().zip(bytes.as_chunks::<VERTEX_BYTES>().0) {
+            let [x, z] = self.xz([start[0] + x, start[1] + z]);
+            vertices.push(TerrainVertex::decode([x, z], encoded)?);
+        }
+        Ok(TerrainPage {
+            vertices,
+            indices: topology.indices(),
+        })
+    }
+
+    /// Sample a fine page whose vertices are in canonical row-major order.
+    pub fn fine_surface_at(
+        &self,
+        coord: [u32; 2],
+        page: &TerrainPage,
+        [x, z]: [f32; 2],
+    ) -> Option<TerrainSurface> {
+        let (start, [width, depth]) = self.page_cells(coord)?;
+        if page.vertices.len() != ((width + 1) * (depth + 1)) as usize {
+            return None;
+        }
+        let (column, u) = surface_axis(start[0], start[0] + width, x, |index| {
+            self.axis_position(0, index)
+        })?;
+        let (row, v) = surface_axis(start[1], start[1] + depth, z, |index| {
+            self.axis_position(1, index)
+        })?;
+        sample_surface([column, row], [u, v], |[x, z]| {
+            let index = (z - start[1]) * (width + 1) + x - start[0];
+            let vertex = page.vertices.get(index as usize)?;
+            let [px, height, pz] = vertex.position;
+            ([px, pz] == self.xz([x, z]) && height.is_finite()).then_some(TerrainSample {
+                height,
+                material: vertex.material,
+            })
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), WorldError> {
+        if self.dimensions.into_iter().any(|count| count < 2)
+            || !(self.spacing.is_finite() && self.spacing > 0.0)
+            || !self.origin.into_iter().all(f32::is_finite)
+        {
+            return Err(invalid("invalid terrain layout"));
+        }
+        for (axis, count) in self.dimensions.into_iter().enumerate() {
+            let end = self.axis_position(axis, count - 1);
+            if !end.is_finite()
+                || self.axis_position(axis, 1) <= self.origin[axis]
+                || end <= self.axis_position(axis, count - 2)
+            {
+                return Err(invalid("terrain grid coordinates cannot be represented"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_bounds(&self, space: &Space) -> Result<(), WorldError> {
+        self.validate()?;
+        let [x, z] = self.origin;
+        let [max_x, max_z] = self.xz(self.dimensions.map(|count| count - 1));
+        let bounds = &space.bounds;
+        if x < bounds.min[0] || z < bounds.min[2] || max_x > bounds.max[0] || max_z > bounds.max[2]
+        {
+            return Err(invalid(format!(
+                "terrain extends outside space {}",
+                space.id
+            )));
+        }
+        Ok(())
+    }
+
+    fn xz(&self, [x, z]: [u32; 2]) -> [f32; 2] {
+        [self.axis_position(0, x), self.axis_position(1, z)]
+    }
+
+    fn axis_position(&self, axis: usize, index: u32) -> f32 {
+        grid_axis_position(self.origin[axis], self.spacing, index)
+    }
+
+    fn checked_page(&self, coord: [u32; 2]) -> Result<([u32; 2], [u32; 2]), WorldError> {
+        self.validate()?;
+        let (start, cells) = self
+            .page_cells(coord)
+            .ok_or_else(|| invalid(format!("terrain page {coord:?} is outside the layout")))?;
+        for axis in 0..2 {
+            let first = start[axis];
+            let mut previous = self.axis_position(axis, first);
+            for index in first + 1..=first + cells[axis] {
+                let position = self.axis_position(axis, index);
+                if !position.is_finite() || position <= previous {
+                    return Err(invalid(format!(
+                        "terrain page {coord:?} has unrepresentable grid coordinates"
+                    )));
+                }
+                previous = position;
+            }
+        }
+        Ok((start, cells))
+    }
+
+    fn source_page(
+        &self,
+        terrain: &Terrain,
+        coord: [u32; 2],
+        lod: TerrainLod,
+    ) -> Result<([u32; 2], Topology), WorldError> {
+        let [width, depth] = self.dimensions;
+        let sample_count = usize::try_from(u64::from(width) * u64::from(depth));
+        if *self != Self::from(terrain) || sample_count != Ok(terrain.samples.len()) {
+            return Err(invalid("terrain source does not match page layout"));
+        }
+        let (start, cells) = self.checked_page(coord)?;
+        Ok((start, Topology::new(cells, lod)))
+    }
+
+    fn source_vertex(
+        &self,
+        terrain: &Terrain,
+        [x, z]: [u32; 2],
+    ) -> Result<SourceVertex, WorldError> {
+        let [width, depth] = self.dimensions;
+        let [west, east] = [x.saturating_sub(1), (x + 1).min(width - 1)];
+        let [north, south] = [z.saturating_sub(1), (z + 1).min(depth - 1)];
+        let sample = |coord| {
+            terrain
+                .sample(coord)
+                .filter(|sample| sample.height.is_finite())
+                .ok_or_else(|| invalid(format!("invalid terrain sample at {coord:?}")))
+        };
+        let span = |axis, first, last| {
+            f64::from(self.axis_position(axis, last)) - f64::from(self.axis_position(axis, first))
+        };
+        let spans = [span(0, west, east), span(1, north, south)];
+        if !spans.into_iter().all(|span| span.is_finite() && span > 0.0) {
+            return Err(invalid(
+                "terrain normal uses unrepresentable grid coordinates",
+            ));
+        }
+        Ok(SourceVertex {
+            sample: sample([x, z])?,
+            heights: [
+                sample([west, z])?.height,
+                sample([east, z])?.height,
+                sample([x, north])?.height,
+                sample([x, south])?.height,
+            ],
+            spans,
+        })
+    }
+}
+
+impl TerrainPage {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.vertices.len() * VERTEX_BYTES);
+        for vertex in &self.vertices {
+            for value in [vertex.position[1]].into_iter().chain(vertex.normal) {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(vertex.material.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+impl TerrainVertex {
+    fn decode([x, z]: [f32; 2], encoded: &[u8; VERTEX_BYTES]) -> Result<Self, WorldError> {
+        let (fields, material) = encoded.as_chunks::<4>();
+        let [height, nx, ny, nz] = std::array::from_fn(|index| f32::from_le_bytes(fields[index]));
+        let normal = [nx, ny, nz];
+        let length_squared: f32 = normal.into_iter().map(|value| value * value).sum();
+        if !height.is_finite() || !(0.9999..=1.0001).contains(&length_squared) || ny < 0.0 {
+            return Err(invalid(
+                "terrain vertex has an invalid height or unit normal",
+            ));
+        }
+        Ok(Self {
+            position: [x, height, z],
+            normal,
+            material: u16::from_le_bytes([material[0], material[1]]),
+        })
+    }
+}
+
+struct SourceVertex {
+    sample: TerrainSample,
+    heights: [f32; 4],
+    spans: [f64; 2],
+}
+
+impl SourceVertex {
+    fn normal(&self) -> [f32; 3] {
+        let [west, east, north, south] = self.heights.map(f64::from);
+        let dx = (east - west) / self.spans[0];
+        let dz = (south - north) / self.spans[1];
+        let inverse_length = 1.0 / (dx * dx + dz * dz + 1.0).sqrt();
+        [-dx * inverse_length, inverse_length, -dz * inverse_length].map(|value| value as f32)
+    }
+}
