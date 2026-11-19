@@ -6,7 +6,7 @@ import unittest
 from PIL import Image
 
 from verify_large_terrain_edit import (
-    FAR, OWNER_FIELDS, camera_axes, open_patch, require_visible_edit, target_crop,
+    FAR, OWNER_FIELDS, Ledgers, camera_axes, open_patch, require_visible_edit, target_crop,
     verify_capture_window, verify_retained_interior, verify_transaction,
 )
 
@@ -100,6 +100,26 @@ class LargeTerrainEditControls(unittest.TestCase):
         frames[4]["east_coarse"] = "new-1"
         with self.assertRaisesRegex(ValueError, "disagrees with atomic commit"):
             verify_transaction(*args, events, *budgets)
+
+    def test_independent_draw_ledger_rejects_partial_replacement(self):
+        ledger = object.__new__(Ledgers)
+        ledger.far = {FAR: "far-old"}
+        replacements = {
+            ("fine", 0, 31, 32, 0): {"old_handle": "fine-old", "new_handle": "coarse-new"},
+            ("overview", *FAR): {"old_handle": "far-old", "new_handle": "far-new"},
+        }
+        near = [
+            dict(event="retire", lod="fine", page_x="31", page_z="32", mesh_handle="fine-old"),
+            dict(event="downgrade", lod="coarse", page_x="31", page_z="32", mesh_handle="coarse-new"),
+        ]
+        overview = [dict(event=event, mesh_handle=mesh, level="1", tile_x="17", tile_z="18",
+                         stitch_mask="2") for event, mesh in (
+                            ("retire", "far-old"), ("hide", "far-old"), ("show", "far-new"))]
+        ledger.verify_replacement_frame(90, near, overview, replacements)
+        with self.assertRaisesRegex(ValueError, "far ledger missed an atomic switch"):
+            ledger.verify_replacement_frame(90, near, overview[:-1], replacements)
+        with self.assertRaisesRegex(ValueError, "stale fine mesh"):
+            ledger.verify_replacement_frame(90, near[:-1], overview, replacements)
 
     def test_far_sample_is_inside_the_retained_grid(self):
         verify_retained_interior()
