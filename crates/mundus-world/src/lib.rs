@@ -16,7 +16,7 @@ mod terrain_pages;
 mod texture;
 
 pub use authoring::{
-    AuthoringSceneRequest, CookProduct, EditorChange, LoadedAuthoringScene, WorldEditor,
+    AuthoringSceneRequest, CookProduct, EditorChange, LoadedAuthoringScene, UserLayer, WorldEditor,
     cook_cached_to, cook_to,
 };
 pub use environment::{GrassPatch, Sun, WaterSurface};

@@ -86,7 +86,7 @@ fn save_waits_for_delayed_admission_and_validates_before_the_next_request() {
     assert!(
         app.world_mut()
             .resource_mut::<Editor>()
-            .poll_save()
+            .request_or_poll_save()
             .unwrap()
     );
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -101,6 +101,73 @@ fn save_waits_for_delayed_admission_and_validates_before_the_next_request() {
             "1,published,1,\"\","
         ]
     );
+}
+
+#[test]
+fn failed_file_replacement_keeps_inherited_overlay_pending_and_rechecks_the_source() {
+    use mundus_world::{SpaceScene, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldIndex};
+    use serde_json::json;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let base = tempfile::tempdir().unwrap();
+    let layer = tempfile::tempdir().unwrap();
+    let index_bytes = fs::read(fixture.join(WORLD_INDEX_KEY)).unwrap();
+    let index = WorldIndex::from_bytes(&index_bytes).unwrap();
+    let space = index.space("observatory").unwrap();
+    let scene_path = base.path().join(&space.scene);
+    fs::create_dir_all(scene_path.parent().unwrap()).unwrap();
+    fs::write(base.path().join(WORLD_INDEX_KEY), index_bytes).unwrap();
+    let base_scene = fs::read(fixture.join(&space.scene)).unwrap();
+    fs::write(&scene_path, &base_scene).unwrap();
+    let mut scene = SpaceScene::from_bytes(&base_scene).unwrap();
+    let placement = scene.placements.remove(0);
+    let original = serde_json::to_vec(&json!({
+        "version": index.version, "world": index.id, "portals": [], "terrain_samples": [],
+        "placements": [{"space": space.id, "id": placement.id, "pose": placement.pose}]
+    }))
+    .unwrap();
+    let output = layer.path().join(USER_LAYER_KEY);
+    fs::create_dir_all(output.parent().unwrap()).unwrap();
+    fs::write(&output, &original).unwrap();
+    let (vfs, editor) =
+        open_inputs(&[Source::Loose(base.path().to_owned())], Some(layer.path())).unwrap();
+    let mut editor = editor.unwrap();
+    let mut stream = Stream::new(vfs, Duration::ZERO);
+
+    // A nonempty directory reliably prevents rename/replacement on Windows and Unix
+    // after the temporary file was written, flushed and synced.
+    let previous = output.with_extension("previous");
+    fs::rename(&output, &previous).unwrap();
+    fs::create_dir(&output).unwrap();
+    let retained = output.join("previous");
+    fs::rename(&previous, &retained).unwrap();
+    editor.request_save();
+    stream.service_save(&mut editor).unwrap();
+    assert!(editor.request_or_poll_save().is_err());
+    assert_eq!(editor.world.scene_revision(&space.id), 0);
+    assert_eq!(fs::read(&retained).unwrap(), original);
+    fs::rename(&retained, &previous).unwrap();
+    fs::remove_dir(&output).unwrap();
+    fs::rename(&previous, &output).unwrap();
+
+    fs::write(&scene_path, serde_json::to_vec(&scene).unwrap()).unwrap();
+    editor.request_save();
+    stream.service_save(&mut editor).unwrap();
+    let error = editor.request_or_poll_save().unwrap_err();
+    assert!(
+        error.contains("unknown placement") && error.contains(&placement.id),
+        "{error}"
+    );
+    assert_eq!(editor.world.scene_revision(&space.id), 0);
+    assert_eq!(fs::read(&output).unwrap(), original);
+
+    fs::write(scene_path, base_scene).unwrap();
+    editor.request_save();
+    stream.service_save(&mut editor).unwrap();
+    assert!(editor.request_or_poll_save().unwrap());
+    assert_eq!(editor.world.scene_revision(&space.id), 1);
+    let published: serde_json::Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+    assert_eq!(published["placements"], json!([]));
 }
 
 #[test]
