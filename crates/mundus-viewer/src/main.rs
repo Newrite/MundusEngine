@@ -161,7 +161,7 @@ fn open_inputs(
                 base.read(key)
             }
         })?;
-        let editor = editor::Editor::new(world, directory.to_owned(), base.clone());
+        let editor = editor::Editor::new(world, directory.to_owned());
         return Ok((base, Some(editor)));
     }
     let mut mounts = sources
@@ -289,7 +289,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     .count()
         > 1
     {
-        return Err("choose one viewer evidence route per run".into());
+        return Err("choose one route per viewer run".into());
     }
     if authoring_evidence.is_some() && user_dir.is_none() {
         return Err("--authoring-residency-route requires --editor".into());

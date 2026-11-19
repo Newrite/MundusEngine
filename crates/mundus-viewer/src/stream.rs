@@ -846,6 +846,15 @@ pub fn stream_spaces(
     if stream.inflight.is_some() {
         return;
     }
+    // All result payloads have been published or dropped. Save validation and room reads share
+    // this admission point so the next room cannot overlap a temporary validation scene.
+    if let Some(e) = editor.as_deref_mut()
+        && let Err(err) = stream.service_save(e)
+    {
+        error!("authoring save evidence: {err}");
+        exit.write(AppExit::error());
+        return;
+    }
     let next = std::iter::once(pilot.space.as_str())
         .chain(target)
         .find(|s| {

@@ -130,7 +130,11 @@ fn metadata(scene: &SpaceScene) -> SpaceScene {
     }
 }
 
-pub(super) struct Trace(BufWriter<File>);
+pub(super) struct Trace {
+    rooms: BufWriter<File>,
+    saves: BufWriter<File>,
+    save_id: u64,
+}
 
 impl Trace {
     pub(super) fn open(dir: &Path) -> io::Result<Self> {
@@ -139,7 +143,31 @@ impl Trace {
             out,
             "event,request,space,revision,source,raw_bytes,worker_terrain_bytes,resident_scenes,resident_terrain_bytes"
         )?;
-        Ok(Self(out))
+        let mut saves = BufWriter::new(File::create(dir.join("authoring_save.csv"))?);
+        writeln!(saves, "save,event,after_request,key,raw_bytes")?;
+        Ok(Self {
+            rooms: out,
+            saves,
+            save_id: 0,
+        })
+    }
+
+    fn save_event(
+        &mut self,
+        event: &str,
+        request: u32,
+        key: &str,
+        raw_bytes: Option<usize>,
+    ) -> io::Result<()> {
+        let bytes = raw_bytes.map(|n| n.to_string()).unwrap_or_default();
+        // VFS keys may contain commas or quotes.
+        writeln!(
+            self.saves,
+            "{},{event},{request},\"{}\",{bytes}",
+            self.save_id,
+            key.replace('"', "\"\"")
+        )?;
+        self.saves.flush()
     }
 
     pub(super) fn event(
@@ -156,16 +184,49 @@ impl Trace {
             });
         let (bytes, worker_terrain) = work;
         writeln!(
-            self.0,
+            self.rooms,
             "{event},{request},{space},{revision},{source},{bytes},{worker_terrain},{},{}",
             editor.world.resident_scene_count(),
             editor.world.resident_terrain_sample_bytes()
         )?;
-        self.0.flush()
+        self.rooms.flush()
     }
 }
 
 impl Stream {
+    pub(crate) fn service_save(&mut self, editor: &mut Editor) -> io::Result<()> {
+        if !editor.save_queued() || self.inflight.is_some() {
+            return Ok(());
+        }
+        let trace = &mut self.author_trace;
+        if let Some(trace) = trace {
+            trace.save_id += 1;
+            trace.save_event("begin", self.requested, "", None)?;
+        }
+        let published = editor.finish_save(|key| {
+            let result = self.vfs.read(key);
+            if let Some(trace) = trace {
+                let event = if result.is_ok() { "read" } else { "read_error" };
+                trace.save_event(
+                    event,
+                    self.requested,
+                    key,
+                    result.as_ref().ok().map(Vec::len),
+                )?;
+            }
+            result
+        });
+        if let Some(trace) = trace {
+            trace.save_event(
+                if published { "published" } else { "failed" },
+                self.requested,
+                "",
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn note_authoring(
         &mut self,
         event: &str,
