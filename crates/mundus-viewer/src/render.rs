@@ -1,3 +1,6 @@
+#[cfg(feature = "tracy")]
+pub(crate) mod turn_probe;
+
 use bevy::{
     asset::embedded_asset,
     camera::{
