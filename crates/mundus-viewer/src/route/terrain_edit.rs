@@ -2,7 +2,6 @@ use std::{
     any::TypeId,
     collections::BTreeMap,
     fs::{self, File},
-    hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -40,6 +39,12 @@ const BRUSH: TerrainBrush = TerrainBrush {
 };
 const SEAM_SAMPLE: [u32; 2] = [24, 16];
 const COMMANDS: u64 = 4;
+
+struct Readback {
+    size: (u32, u32),
+    garden: Vec<[u8; 3]>,
+    elapsed: Duration,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -165,8 +170,8 @@ pub(crate) struct TerrainEditRoute {
     issued: u64,
     handoff: Option<[AssetId<Mesh>; SHARED_EDGE.len()]>,
     capture_pending: bool,
-    readback: Option<Result<(u64, Duration), String>>,
-    before: Option<u64>,
+    readback: Option<Result<Readback, String>>,
+    before: Option<Readback>,
 }
 
 impl TerrainEditRoute {
@@ -205,11 +210,7 @@ impl TerrainEditRoute {
         pose(TerrainView::camera())
     }
 
-    fn capture(
-        &mut self,
-        commands: &mut Commands,
-        name: &str,
-    ) -> Result<Option<(u64, Duration)>, String> {
+    fn capture(&mut self, commands: &mut Commands, name: &str) -> Result<Option<Readback>, String> {
         if let Some(readback) = self.readback.take() {
             return readback.map(Some);
         }
@@ -232,9 +233,19 @@ impl TerrainEditRoute {
                         return Ok(None);
                     }
                     rgb.save(&path).map_err(|error| error.to_string())?;
-                    let mut hash = DefaultHasher::new();
-                    rgb.as_raw().hash(&mut hash);
-                    Ok(Some((hash.finish(), route.started.elapsed())))
+                    let (width, height) = rgb.dimensions();
+                    // Crop the garden at this fixed camera, scaled to the physical render size.
+                    let x = (340 * width / 960)..(790 * width / 960);
+                    let y = (285 * height / 600)..(475 * height / 600);
+                    let garden = y
+                        .flat_map(|row| x.clone().map(move |column| (column, row)))
+                        .map(|(column, row)| rgb.get_pixel(column, row).0)
+                        .collect();
+                    Ok(Some(Readback {
+                        size: (width, height),
+                        garden,
+                        elapsed: route.started.elapsed(),
+                    }))
                 })();
                 match result {
                     Ok(value) => route.readback = value.map(Ok),
@@ -428,10 +439,7 @@ fn record_frame(
             "terrain reservation exceeds GPU budget: {reservation:?}"
         ));
     }
-    let editor = resources
-        .editor
-        .as_deref_mut()
-        .ok_or("missing world editor")?;
+    let editor = &mut resources.editor;
     let height = editor
         .world
         .scene(SPACE)
@@ -484,14 +492,14 @@ fn record_frame(
 
     let changed = match route.step {
         Step::Before => {
-            let Some((hash, elapsed)) = route.capture(commands, "terrain-edit-before.png")? else {
+            let Some(readback) = route.capture(commands, "terrain-edit-before.png")? else {
                 return Ok(false);
             };
-            route.before = Some(hash);
             info!(
                 "terrain edit before readback {:.3} ms",
-                elapsed.as_secs_f64() * 1000.
+                readback.elapsed.as_secs_f64() * 1000.
             );
+            route.before = Some(readback);
             route.step = Step::WaitForFirst;
             editor.apply_terrain(SPACE, BRUSH, &mut resources.index, &mut resources.stream)
         }
@@ -522,15 +530,27 @@ fn record_frame(
             return Ok(false);
         }
         Step::After if settled => {
-            let Some((hash, elapsed)) = route.capture(commands, "terrain-edit-after.png")? else {
+            let Some(readback) = route.capture(commands, "terrain-edit-after.png")? else {
                 return Ok(false);
             };
-            if !route.expect_hold && route.before == Some(hash) {
-                return Err("modified terrain did not change the rendered readback".into());
+            let before = route.before.as_ref().ok_or("missing before readback")?;
+            if before.size != readback.size {
+                return Err("window size changed during terrain edit".into());
+            }
+            let changed = before
+                .garden
+                .iter()
+                .zip(&readback.garden)
+                .filter(|(old, new)| old != new)
+                .count();
+            if (route.expect_hold && changed != 0) || (!route.expect_hold && changed < 100) {
+                return Err(format!(
+                    "unexpected garden readback change: {changed} pixels"
+                ));
             }
             info!(
-                "terrain edit after readback {:.3} ms",
-                elapsed.as_secs_f64() * 1000.
+                "terrain edit after readback {:.3} ms ({changed} garden pixels changed)",
+                readback.elapsed.as_secs_f64() * 1000.
             );
             route
                 .trace
