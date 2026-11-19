@@ -56,11 +56,12 @@ loose и edited GPU-маршруты World V3 с водой, травой и т�
 | Рендер окружения | `environment_render` · Astra / high | Интегрированы `047d540`, `b1f73ca` и `a23f7ca`. Water normals, batched grass, готовность directional shadows при смене камеры и очередь теневых команд. Проверены численные крайние случаи. |
 | Контрольные кадры окружения | `environment_route` · Sol / high | Интегрированы `93890c3` и `4a5fa36`. Пары фаз воды и теней обязательны для Portal Lab. Добавлен тест отказа при отсутствии авторского света. |
 | Ревью окружения | `environment_review` · Astra / high | Исправлены повторное использование GPU readiness, необязательный визуальный контроль, численные крайние случаи воды и расход кандидатов травы вне terrain. Итоговые GPU-проверки и замеры на `c854c34`. |
-| Формат мешей и offline LOD | `geometry_payload` · Sol / high | Worktree `work/geometry-payload`. Native preflight `meshopt` 0.6.2 с vendored meshoptimizer 0.25 прошёл. |
-| Базы и World V4 | `geometry_world` · Sol / high | Worktree `work/geometry-world`. Отдельные base/placement и привязка cache к фактическим зависимостям сцены. |
-| Резидентность мешей | `geometry_runtime` · Astra / high | Worktree `work/geometry-runtime`. Coarse, detail и подтверждение `RenderAssets`, общий меш для двух видов. |
-| Editor и маршрут геометрии | `geometry_proof` · Sol / high | Worktree `work/geometry-proof`. Round trip двух размещений одной базы и доступные в маршруте LOD. |
-| Воспроизводимый VFS range probe | `geometry_range_probe` · Sol / medium | Worktree `work/geometry-range-probe`. Адресные чтения и ограничения integrity blocks на большем авторском корпусе. |
+| Формат мешей и offline LOD | `geometry_payload` · Sol / high | Интегрирован `00f0078`. Meshopt 0.6.2 с vendored meshoptimizer 0.25, адресация и декодер, два оригинальных assets. |
+| Базы и World V4 | `geometry_world` · Sol / high | Интегрирован `f1ce4cc`. Base/placement, метаданные происхождения, строгое обновление формата и cache по зависимостям сцены. |
+| Резидентность мешей | `geometry_runtime` · Astra / high | Интегрированы `d463b65`, `eab812f`, `351b899`. Coarse, detail, лимит буфера устройства, общий GPU-меш и автоматический batching. |
+| Editor и маршрут геометрии | `geometry_proof` · Sol / high | Интегрированы `cc29499`, `4d23063`, `4a4e3d4`. Выбор по комнате, sparse edit одного placement, culling, LOD и наблюдение opaque bin. |
+| Воспроизводимый VFS range probe | `geometry_range_probe` · Sol / medium | Интегрирован `cdd3ceb`. 4 096 ресурсов, 768 MiB, 12 измерений warm packed/loose, incremental repack. [Протокол](../../../crates/mundus-vfs/README.md) |
+| Ревью геометрии | `geometry_review` · Astra / high | Сверены все исходные размещения и четыре диапазона мешей. Исправлены fallback, handoff без сброса готовности портала, обязательный low-budget отказ, метаданные примитивов и предел устройства. |
 
 Git Worktree в Codex отказался открывать репозиторий из-за проверки владельца
 `.git`. Изолированные checkout созданы командами Git со scoped

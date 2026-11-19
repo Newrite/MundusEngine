@@ -23,16 +23,29 @@ cargo run --locked -p mundus-viewer -- --pack local-data/portal-lab
 
 Исходные текстуры Portal Lab находятся в `data/portal-lab-texture-sources/`.
 Команда `mundus-cook texture INPUT.png OUTPUT.rgba8` преобразует sRGB PNG
-в плотно упакованную цепочку mip. Запись текстуры в индексе V3 хранит
+в плотно упакованную цепочку mip. Запись текстуры в индексе V4 хранит
 относительный ключ ресурса и размеры исходного уровня.
 
-Записи пространств V3 задают конечные поверхности воды, участки травы
+Записи пространств задают конечные поверхности воды, участки травы
 и направленный свет. Трава использует высоту и материал terrain после
-применения правок редактора.
+применения правок редактора. Индекс V4 хранит базовые объекты и диапазоны
+LOD мешей. Размещения ссылаются на базовые объекты по ID.
+
+Исходники двух мешей Portal Lab находятся в `data/portal-lab-mesh-sources/`.
+Команда `mundus-cook mesh` публикует `mesh.json` и `payload/<VFS-key>`
+в новую папку. Запись `mesh.json` добавляется в `meshes` индекса,
+а payload монтируется по тому же ключу через loose или pack.
+
+```powershell
+cargo run --locked --release -p mundus-cook -- mesh data/portal-lab-mesh-sources/sculpture.json local-data/sculpture-build
+```
 
 Автоматический маршрут сохраняет PNG, состояния и интервалы кадров
-в `frames.csv`, а также render spans в `render.csv`. Каталог результата
-выбирается отдельно для каждого запуска.
+в `frames.csv`, render spans в `render.csv` и события резидентности в
+`textures.csv` и `meshes.csv`. `mesh-route.csv` связывает выбранные
+размещения Portal Lab с их GPU-представлением. Каталог результата
+выбирается отдельно для каждого запуска. Лимиты мешей задают
+`--mesh-gpu-bytes` и `--mesh-read-bytes`.
 
 ```powershell
 cargo run --locked -p mundus-viewer -- --pack local-data/portal-lab --route artifacts/portal-lab --load-delay-ms 60
