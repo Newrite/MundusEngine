@@ -163,6 +163,14 @@ cargo run --locked -p mundus-viewer -- --pack local-data/terrain-corpus/pack --t
 python tools/verify_terrain_flight.py artifacts/terrain-flight --laps 3 --resolution 3440x1440 --gpu-budget 262144 --minimum-seconds 300
 ```
 
+Для вида вдоль горизонта добавьте `--flight-pitch 0` в viewer и
+`--pitch 0` в валидатор. Без флагов сохраняется прежний вид вниз
+примерно на 58°. `flight_setup.json` содержит угол и время
+подготовки маршрута. `profiling.mesh_attachments` в JSON выбирает
+`summary` для счётчиков привязок по группам или `placements` для
+ID и поз каждого экземпляра. По умолчанию terrain flight использует
+сводку, а Portal Lab пишет подробные записи.
+
 ## Упаковка файлов
 
 `mundus-pack` публикует готовые файлы с каноническими логическими именами.
