@@ -237,7 +237,11 @@ impl Editor {
                         *index = SceneIndex::new(Arc::new(self.world.index().clone()));
                     }
                     EditorChange::Placement { .. } => stream.revision += 1,
-                    EditorChange::Terrain { space, pages } => stream.terrain_changed(space, pages),
+                    EditorChange::Terrain {
+                        space,
+                        pages,
+                        samples,
+                    } => stream.terrain_changed(space, pages, samples),
                 }
                 self.message = "Unsaved changes".into();
                 true

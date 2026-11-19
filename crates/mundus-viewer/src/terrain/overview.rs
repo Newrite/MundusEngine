@@ -24,12 +24,15 @@ use std::{
 };
 
 const MAX_JOBS: usize = 8;
+mod edit;
 
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone)]
 struct Ticket {
+    edit_epoch: u64,
+    digest: Option<[u8; 32]>,
     space: Arc<str>,
     root: Entity,
     generation: u64,
@@ -212,6 +215,8 @@ impl Ledger {
 }
 
 pub(super) struct Overview {
+    edit_ready: BTreeMap<(Entity, CoverTile), Allocation>,
+    edit_failed: BTreeSet<Entity>,
     ledger: Ledger,
     rooms: BTreeMap<Arc<str>, (Entity, Cut)>,
     jobs: Vec<Job>,
@@ -241,6 +246,8 @@ impl Overview {
             Ok(out)
         }).transpose()?;
         Ok(Self {
+            edit_ready: default(),
+            edit_failed: default(),
             ledger: Ledger {
                 budget,
                 reserved: 0,
@@ -276,6 +283,7 @@ impl Overview {
         stream: &mut Stream,
         meshes: &mut Assets<Mesh>,
         commands: &mut Commands,
+        editor: Option<&crate::editor::Editor>,
     ) -> io::Result<()> {
         if self.ledger.budget.gpu_bytes == 0 {
             return Ok(());
@@ -367,7 +375,7 @@ impl Overview {
                     cut.driver = None;
                 }
                 if room.ready {
-                    self.advance(space, room, &mut cut, vfs, delay)?;
+                    self.advance(space, room, &mut cut, vfs, delay, editor)?;
                 }
                 if room.ready && cut.complete() {
                     let proposal = cut.proposal.take().unwrap();
@@ -406,7 +414,7 @@ impl Overview {
     fn abandon(&mut self, root: Entity, cut: &mut Cut) -> io::Result<()> {
         self.cancel_queue(cut);
         for job in &mut self.jobs {
-            job.stale |= job.ticket.root == root;
+            job.stale |= job.ticket.root == root && job.ticket.edit_epoch == 0;
         }
         self.trim_staged(cut, &BTreeSet::new())
     }
@@ -437,7 +445,10 @@ impl Overview {
         self.trim_staged(cut, &keys)?;
         cut.generation += 1;
         for job in &mut self.jobs {
-            if job.ticket.root == room.root && !keys.contains(&job.ticket.key) {
+            if job.ticket.edit_epoch == 0
+                && job.ticket.root == room.root
+                && !keys.contains(&job.ticket.key)
+            {
                 job.stale = true;
             }
         }
@@ -449,10 +460,12 @@ impl Overview {
         let mut oversize = false;
         for &key in &keys {
             if cut.assets.contains_key(&key)
-                || self
-                    .jobs
-                    .iter()
-                    .any(|j| !j.stale && j.ticket.root == room.root && j.ticket.key == key)
+                || self.jobs.iter().any(|j| {
+                    !j.stale
+                        && j.ticket.edit_epoch == 0
+                        && j.ticket.root == room.root
+                        && j.ticket.key == key
+                })
             {
                 continue;
             }
@@ -484,6 +497,7 @@ impl Overview {
         cut: &mut Cut,
         vfs: &Arc<Vfs>,
         delay: Duration,
+        editor: Option<&crate::editor::Editor>,
     ) -> io::Result<()> {
         let Some(p) = &mut cut.proposal else {
             return Ok(());
@@ -507,7 +521,14 @@ impl Overview {
             }
             p.waiting.pop_front();
             p.queued_bytes -= cost.gpu;
+            let snapshot = editor
+                .map(|editor| room.capture(editor, space, super::live::Product::Far(key), true));
             let ticket = Ticket {
+                digest: snapshot
+                    .as_ref()
+                    .and_then(|s| s.as_ref().ok())
+                    .map(|s| s.source_hash()),
+                edit_epoch: 0,
                 space: space.clone(),
                 root: room.root,
                 generation: cut.generation,
@@ -515,23 +536,41 @@ impl Overview {
                 cost,
                 view: if room.main { "main" } else { "portal" },
             };
-            self.ledger.reading += cost.read;
-            self.ledger.note("request", &ticket, None, 0)?;
-            let (source, space, vfs) = (room.source.clone(), space.clone(), vfs.clone());
-            let task = IoTaskPool::get().spawn(async move {
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
-                }
-                #[cfg(feature = "tracy")]
-                let _zone = info_span!("streaming.worker.terrain_overview").entered();
-                source.build_overview(&vfs, &space, key, cost)
-            });
-            self.jobs.push(Job {
-                ticket,
-                stage: Stage::Reading(task),
-                stale: false,
-            });
+            self.spawn(ticket, room, vfs, delay, snapshot)?;
         }
+        Ok(())
+    }
+
+    fn spawn(
+        &mut self,
+        ticket: Ticket,
+        room: &Room,
+        vfs: &Arc<Vfs>,
+        delay: Duration,
+        snapshot: Option<Result<Arc<mundus_world::TerrainGeometrySnapshot>, String>>,
+    ) -> io::Result<()> {
+        self.ledger.reading += ticket.cost.read;
+        self.ledger.note("request", &ticket, None, 0)?;
+        let (source, space, vfs, key, cost) = (
+            room.source.clone(),
+            ticket.space.clone(),
+            vfs.clone(),
+            ticket.key,
+            ticket.cost,
+        );
+        let task = IoTaskPool::get().spawn(async move {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            #[cfg(feature = "tracy")]
+            let _zone = info_span!("streaming.worker.terrain_overview").entered();
+            source.build_overview(&vfs, &space, key, cost, snapshot)
+        });
+        self.jobs.push(Job {
+            ticket,
+            stage: Stage::Reading(task),
+            stale: false,
+        });
         Ok(())
     }
 
@@ -608,6 +647,9 @@ impl Overview {
                     };
                     if job.stale {
                         self.ledger.retire(allocation)?;
+                    } else if allocation.ticket.edit_epoch != 0 {
+                        self.edit_ready
+                            .insert((allocation.ticket.root, allocation.ticket.key), allocation);
                     } else {
                         let cut = &mut self
                             .rooms
@@ -625,6 +667,10 @@ impl Overview {
     fn fail(&mut self, ticket: &Ticket, error: &str) -> io::Result<()> {
         warn!("overview {} {:?}: {error}", ticket.space, ticket.key);
         self.ledger.note("failed", ticket, None, 0)?;
+        if ticket.edit_epoch != 0 {
+            self.edit_failed.insert(ticket.root);
+            return Ok(());
+        }
         if let Some((root, mut cut)) = self.rooms.remove(&ticket.space) {
             if root == ticket.root {
                 self.abandon(root, &mut cut)?;
