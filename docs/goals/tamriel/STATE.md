@@ -118,8 +118,10 @@ Git Worktree в Codex отказался открывать репозитори
 [Проверка editor и cook](AUTHORING_RESIDENCY_EVIDENCE.md) выполнена
 на `6c7b917` и принята в `a0014f7`. Первый нагрузочный exterior
 показал рост CPU-времени с количеством размещений. [Трасса Tracy](EXTERIOR_STRESS_EVIDENCE.md)
-указала на обходы texture и geometry. Остаются ограничение числа
-кандидатов и ECS-сущностей, cold I/O и смена концов связи портала в UI.
+указала на обходы texture и geometry. `80a9d4f` объединил спрос и
+добавил пространственный индекс. [Текущая проверка](PLACEMENT_RUNTIME_EVIDENCE.md).
+Остаются количество ECS-сущностей, подробный per-placement logging,
+cold I/O и смена концов связи портала в UI.
 
 Исходная Goal остаётся открытой. Для полномасштабной приёмки требуется
 согласованный целевой мир с допустимым содержимым.
@@ -254,10 +256,48 @@ release для 8 и 128 комнат. Оба V6 loose cook и независим
 `TextureView`, coarse/prefetch, edit/undo и GPU readiness. Оригинальные
 страницы Sunset Overdrive, Horizon Zero Dawn и Ghost of Tsushima
 перечитаны для границ времени жизни и стоимости активации. Rust
-1.99.1 принял `GlobalAlloc`; `Vec::new_in` вернул E0658. У Bevy
+1.99.1 принял `GlobalAlloc`. `Vec::new_in` вернул E0658. У Bevy
 0.20.1 доступен отдельный профиль heap `trace_tracy_memory`.
 `terrain_tiles` · Astra / high ведёт точный spatial query в
 `.worktrees/texture-runtime`. `terrain_overview_runtime` · Astra / high
 ведёт единый спрос и привязки в `.worktrees/geometry-runtime`.
 `release_flight` · Sol / high готовит повтор сцены и allocator trace.
 Общая сборка и GPU измерения проходят через корневого координатора.
+`b2b5d37` готов в изолированном дереве. Три теста подтвердили прямую
+эквивалентность точной проекции для главного вида, портала, prefetch
+и экстремальных координат. В контрольном наборе из 50 000 объектов
+проверено максимум 16 точных кандидатов. Интеграция в
+`.worktrees/geometry-runtime` строит индекс в worker, сохраняет
+coarse floors и публикует заменённые позы вместе с индексом.
+Для измерений baseline `6c7b917` побайтово совпадает по исходникам
+Rust с `609e98f`. Обычные трассы и heap-профиль запускаются отдельно.
+Кандидат `80a9d4f73505438f590c39a936a670a3c2c809d0` прошёл 80
+viewer тестов и два строгих Clippy. Независимая проверка подтвердила
+coarse, prefetch, приоритет main и время жизни handles. Добавлена
+проверка одинаковых material bindings и двух разных материалов на
+одном texture slot. Точный общий release собирается в `.worktrees/geometry-runtime`
+(сеанс 24159). Сборки и хеши `artifacts/placement-runtime/build-80a9d4f`,
+скрипты A/B и отдельного heap capture в `artifacts/placement-runtime`.
+Сборка 24159 завершилась с кодом 0. Прошли 156 workspace тестов,
+fmt и строгий Clippy. Frozen ordinary SHA начинается `CB47ECA2`,
+Tracy `90F2D91F`, cooker `F41601D1`. Точный обычный A/B на обеих
+нагрузках запущен `release_flight` (сеанс 29127). Далее зарезервированы
+Portal Lab packed/loose и editor round trip у `authoring_residency_proof`,
+потом инструментированный 200k маршрут у `terrain_overview_runtime`.
+Общий source commit остаётся `80a9d4f` во всех кандидатах.
+Обычный A/B 29127 завершён с кодом 0. На 200 000 размещений
+p95 показа 41,669 → 8,353 мс, p99 149,999 → 16,657 мс.
+p95 Update без attach 32,566 → 11,037 мс. Редкие массовые
+привязки ещё дают p95 82,536 мс. Все четыре pack-прогона
+подтвердили покрытие, текстуры, диапазоны и полное множество
+mesh ID с исходными позами. [Доказательства](PLACEMENT_RUNTIME_EVIDENCE.md).
+Завершены четыре Portal Lab маршрута packed/loose до и после
+правки. Они подтвердили обе стороны портала и равенство всех 22
+PNG по backend для каждого слоя. `sculpture-west` сохранил ID,
+base и marker после live egui undo/redo, Save, reopen, cook и repack.
+В Tracy 200k p95 внешних зон 26,164 → 1,948 мс. Выбросы attach
+разложены на лог поз p50 71,313 мс и команды привязки p50 0,889 мс.
+Bevy PostUpdate остался около 9 мс. Два обычных старта 200k в
+каждой сборке дали медиану 3,643 → 3,253 с. Все процессы закрылись.
+Heap-профиль подготовлен как независимый режим. Исходные аллокации
+в этом этапе ещё не захватывались. [Контракт памяти](PLACEMENT_RUNTIME_PLAN.md).
