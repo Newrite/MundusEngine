@@ -106,13 +106,23 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
     let out = temp.path().join("pack");
     publish(&loose(&src)?, &out)?;
     let vfs = Vfs::new(vec![Mount::loose(&src)?, Mount::packed(&out)?]);
+    let loose_mount = loose(&src)?;
     for (range, packed_bytes) in [
         (65_534..65_539, 131_072),
         (139_999..140_000, 8_928),
         (140_000..140_000, 0),
     ] {
-        let loose = loose(&src)?.read_range_measured("a", range.clone())?;
+        let loose = loose_mount.read_range_measured("a", range.clone())?;
         let packed = vfs.read_range_measured("a", range.clone())?;
+        let checked_loose = loose_mount.read_range_exact_measured("a", range.clone(), 140_000)?;
+        let checked_pack = vfs.read_range_exact_measured("a", range.clone(), 140_000)?;
+        assert_eq!(
+            checked_loose.bytes,
+            bytes[range.start as usize..range.end as usize]
+        );
+        assert_eq!(checked_pack.bytes, checked_loose.bytes);
+        assert_eq!(checked_loose.payload_bytes_read, loose.payload_bytes_read);
+        assert_eq!(checked_pack.payload_bytes_read, packed.payload_bytes_read);
         assert_eq!(loose.bytes, packed.bytes);
         assert_eq!(loose.payload_bytes_read, range.end - range.start);
         assert_eq!(packed.payload_bytes_read, packed_bytes);
@@ -133,6 +143,15 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
         std::ops::Range { start: 3, end: 2 },
         u64::MAX..u64::MAX,
     ] {
+        for mount in [&vfs, &loose_mount] {
+            assert_eq!(
+                mount
+                    .read_range_exact_measured("a", range.clone(), 140_000)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
         assert_eq!(
             vfs.read_range("a", range).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
@@ -144,6 +163,12 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
     file.write_all(&[42])?;
     assert_eq!(vfs.read_range("a", 123..124)?, bytes[123..124]);
     assert!(vfs.read_range("a", 65539..65540).is_err());
+    assert_eq!(
+        vfs.read_range_exact_measured("a", 65539..65540, 140_000)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
     assert!(vfs.read("a").is_err());
     assert_eq!(vfs.read("z")?, b"independent");
     file.set_len(0)?;
@@ -154,6 +179,36 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
         vfs.read("a").unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
+    Ok(())
+}
+
+#[test]
+fn exact_range_validates_the_winning_resources_full_length() -> io::Result<()> {
+    let temp = tempdir()?;
+    let src = temp.path().join("source");
+    fs::create_dir(&src)?;
+    fs::write(src.join("a"), b"archive")?;
+    let out = temp.path().join("pack");
+    publish(&loose(&src)?, &out)?;
+    fs::write(src.join("a"), b"live")?;
+    let pack = Mount::packed(&out)?;
+    let live = Mount::loose(&src)?;
+    for (vfs, lower_len, winner_len, expected) in [
+        (Vfs::new(vec![pack.clone(), live.clone()]), 7, 4, &b"li"[..]),
+        (Vfs::new(vec![live, pack]), 4, 7, &b"ar"[..]),
+    ] {
+        // Both files contain the requested range. Only the winning length is valid.
+        assert_eq!(
+            vfs.read_range_exact_measured("a", 0..2, lower_len)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            vfs.read_range_exact_measured("a", 0..2, winner_len)?.bytes,
+            expected
+        );
+    }
     Ok(())
 }
 

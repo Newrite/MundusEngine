@@ -274,6 +274,17 @@ impl Vfs {
         self.locate(key)?.bytes(range)
     }
 
+    /// Check the full resource length and read the range from that same open resource.
+    /// The returned count measures VFS payload bytes, including packed integrity blocks.
+    pub fn read_range_exact_measured(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        expected_len: u64,
+    ) -> io::Result<RangeRead> {
+        self.locate_exact(key, expected_len)?.bytes(range)
+    }
+
     /// Get the visible resource's length without reading its payload.
     pub fn resource_len(&self, key: &str) -> io::Result<u64> {
         Ok(self.locate(key)?.len)
@@ -301,15 +312,20 @@ impl Vfs {
         expected_len: u64,
         output: &mut impl Write,
     ) -> io::Result<()> {
-        let mut resource = self.locate(key)?;
+        self.locate_exact(key, expected_len)?
+            .visit(0..expected_len, |bytes| output.write_all(bytes))?;
+        Ok(())
+    }
+
+    fn locate_exact(&self, key: &str, expected_len: u64) -> io::Result<Resource<'_>> {
+        let resource = self.locate(key)?;
         if resource.len != expected_len {
             return Err(invalid(&format!(
-                "expected {expected_len} payload bytes, found {}",
+                "{key}: expected {expected_len} payload bytes, found {}",
                 resource.len
             )));
         }
-        resource.visit(0..expected_len, |bytes| output.write_all(bytes))?;
-        Ok(())
+        Ok(resource)
     }
 }
 

@@ -15,8 +15,8 @@ impl Default for Budgets {
     }
 }
 
-/// Execute only the admitted logical range, measuring all physical VFS
-/// integrity reads against the reservation made before the task was started.
+/// Read the admitted logical range and check VFS payload bytes, including packed
+/// integrity blocks, against the reservation made before starting the task.
 pub fn read_range(
     vfs: &Vfs,
     key: &str,
@@ -24,14 +24,8 @@ pub fn read_range(
     len: u64,
     read_bound: u64,
 ) -> io::Result<RangeRead> {
-    if vfs.resource_len(key)? != len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{key}: unexpected payload size"),
-        ));
-    }
+    let read = vfs.read_range_exact_measured(key, range.clone(), len)?;
     let bytes = range.end - range.start;
-    let read = vfs.read_range_measured(key, range)?;
     if read.bytes.len() as u64 != bytes || read.payload_bytes_read > read_bound {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
