@@ -115,7 +115,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -154,14 +154,15 @@ fn open_inputs(
             );
         }
         let user = Vfs::new(vec![Mount::loose(directory)?]);
-        let world = WorldEditor::open(|key| {
+        let world = WorldEditor::open_index(|key| {
             if key == USER_LAYER_KEY {
                 user.read(key)
             } else {
                 base.read(key)
             }
         })?;
-        return Ok((base, Some(editor::Editor::new(world, directory.to_owned()))));
+        let editor = editor::Editor::new(world, directory.to_owned(), base.clone());
+        return Ok((base, Some(editor)));
     }
     let mut mounts = sources
         .iter()
@@ -181,6 +182,8 @@ struct LaunchOptions {
     edit_evidence: Option<PathBuf>,
     flight_evidence: Option<PathBuf>,
     large_edit_evidence: Option<PathBuf>,
+    authoring_evidence: Option<PathBuf>,
+    authoring_reopen: bool,
     large_edit_mode: Option<route::LargeTerrainEditMode>,
     flight_laps: Option<NonZeroU16>,
     flight_speed: Option<f32>,
@@ -197,6 +200,10 @@ fn parse_args(
         let flag = flag.to_str().ok_or(USAGE)?;
         match flag {
             "--help" | "-h" => return Ok(None),
+            "--authoring-residency-reopen" => {
+                options.authoring_reopen = true;
+                continue;
+            }
             "--expect-terrain-edit-hold" => {
                 options.expect_terrain_edit_hold = true;
                 continue;
@@ -214,6 +221,9 @@ fn parse_args(
             "--pack" => options.sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => options.user_dir = Some(PathBuf::from(value)),
             "--route" => options.evidence = Some(PathBuf::from(value)),
+            "--authoring-residency-route" => {
+                options.authoring_evidence = Some(PathBuf::from(value))
+            }
             "--terrain-edit-route" => options.edit_evidence = Some(PathBuf::from(value)),
             "--terrain-flight-route" => options.flight_evidence = Some(PathBuf::from(value)),
             "--large-terrain-edit-route" => {
@@ -254,6 +264,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         edit_evidence,
         flight_evidence,
         large_edit_evidence,
+        authoring_evidence,
+        authoring_reopen,
         large_edit_mode,
         flight_laps,
         flight_speed,
@@ -270,15 +282,20 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         &edit_evidence,
         &flight_evidence,
         &large_edit_evidence,
+        &authoring_evidence,
     ]
     .into_iter()
     .filter(|route| route.is_some())
     .count()
         > 1
     {
-        return Err(
-            "choose one route: --route, --terrain-edit-route, --terrain-flight-route, or --large-terrain-edit-route".into(),
-        );
+        return Err("choose one viewer evidence route per run".into());
+    }
+    if authoring_evidence.is_some() && user_dir.is_none() {
+        return Err("--authoring-residency-route requires --editor".into());
+    }
+    if authoring_reopen && authoring_evidence.is_none() {
+        return Err("--authoring-residency-reopen requires --authoring-residency-route".into());
     }
     if edit_evidence.is_some() && user_dir.is_none() {
         return Err("--terrain-edit-route requires --editor".into());
@@ -316,7 +333,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .as_deref()
         .or(edit_evidence.as_deref())
         .or(flight_evidence.as_deref())
-        .or(large_edit_evidence.as_deref());
+        .or(large_edit_evidence.as_deref())
+        .or(authoring_evidence.as_deref());
     let settings = overrides.resolve(config_path.as_deref(), edit_evidence.is_some())?;
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
     let index = Arc::new(match &author {
@@ -326,6 +344,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     let edit_route = edit_evidence
         .as_deref()
         .map(|dir| route::TerrainEditRoute::new(dir, &index, expect_terrain_edit_hold))
+        .transpose()?;
+    let authoring_route = authoring_evidence
+        .as_deref()
+        .map(|dir| route::AuthoringResidencyRoute::new(dir, &index, started, authoring_reopen))
         .transpose()?;
     let flight_route = flight_evidence
         .as_deref()
@@ -364,6 +386,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         ..default()
     });
     let mut app = App::new();
+    let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
+    if let (Some(dir), Some(editor)) = (output, &author) {
+        std::fs::create_dir_all(dir)?;
+        stream.trace_authoring(dir, editor)?;
+    }
     app.insert_resource(Pilot {
         space: index.spawn.space.clone(),
         pose: edit_route
@@ -376,7 +403,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
                     .map(route::LargeTerrainEditRoute::camera)
             })
             .unwrap_or(index.spawn.pose),
-        open: edit_route.is_none() && flight_route.is_none() && large_edit_route.is_none(),
+        open: edit_route.is_none()
+            && flight_route.is_none()
+            && large_edit_route.is_none()
+            && authoring_route.is_none(),
         crossings: 0,
         blocked: 0,
     })
@@ -402,7 +432,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         output,
     )?)
     .insert_resource(SceneIndex::new(index))
-    .insert_resource(stream::Stream::new(vfs, settings.load_delay))
+    .insert_resource(stream)
     .add_plugins(plugins)
     .insert_resource(environment::EnvironmentControls {
         scripted_seconds: output.is_some().then_some(0.0),
@@ -416,6 +446,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             route::drive,
             portal::fly
                 .run_if(not(resource_exists::<route::TerrainEditRoute>))
+                .run_if(not(resource_exists::<route::AuthoringResidencyRoute>))
                 .run_if(not(resource_exists::<route::TerrainFlightRoute>))
                 .run_if(not(resource_exists::<route::LargeTerrainEditRoute>)),
             portal::advance,
@@ -431,7 +462,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     );
     if let Some(editor) = author {
         app.insert_resource(editor);
-        if edit_route.is_none() && large_edit_route.is_none() {
+        if edit_route.is_none() && large_edit_route.is_none() && authoring_route.is_none() {
             app.add_plugins(EguiPlugin::default())
                 .add_systems(EguiPrimaryContextPass, editor::panel);
         }
@@ -439,6 +470,12 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if let Some(route) = edit_route {
         app.insert_resource(route)
             .add_systems(Update, route::record_terrain_edit.after(route::record));
+    }
+    if let Some(route) = authoring_route {
+        app.insert_resource(route).add_systems(
+            Update,
+            route::record_authoring_residency.after(route::record),
+        );
     }
     if let Some(route) = flight_route {
         app.insert_resource(route).add_systems(

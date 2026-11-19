@@ -389,7 +389,6 @@ pub(crate) struct TerrainStream {
     evaluated_radius: Option<f32>,
     needs_work: bool,
     admission_dirty: bool,
-    evaluated_revision: Option<u64>,
     update_duration: Duration,
     grass_materials: HashMap<[u32; 4], Weak<StrongHandle>>,
     trace: Option<BufWriter<File>>,
@@ -425,7 +424,6 @@ impl TerrainStream {
             evaluated_radius: None,
             needs_work: true,
             admission_dirty: true,
-            evaluated_revision: None,
             update_duration: Duration::ZERO,
             grass_materials: default(),
             trace,
@@ -716,15 +714,13 @@ impl TerrainStream {
             room.ready = stream.ready(name);
             self.needs_work |= before != (room.main, room.eye, room.ready, room.detail_visible);
         }
-        self.admission_dirty |=
-            self.evaluated_revision.replace(stream.revision) != Some(stream.revision);
         if std::mem::take(&mut self.admission_dirty) {
-            self.admit_views(&pilot.space, stream.revision)?;
+            self.admit_views(&pilot.space)?;
         }
         Ok(())
     }
 
-    fn admit_views(&mut self, main: &str, revision: u64) -> io::Result<()> {
+    fn admit_views(&mut self, main: &str) -> io::Result<()> {
         let budget = u128::from(self.budgets.gpu_bytes);
         let main_bytes = self
             .rooms
@@ -738,9 +734,7 @@ impl TerrainStream {
             };
             let cores = room.requested_cores(available);
             let bytes = cores.bytes(&room.source);
-            let allowed = room.revision == revision
-                && bytes <= available
-                && room.source.coarse_read <= self.budgets.read_bytes;
+            let allowed = bytes <= available && room.source.coarse_read <= self.budgets.read_bytes;
             if (cores, allowed) != (room.cores, room.allowed) {
                 room.cores = cores;
                 room.allowed = allowed;
@@ -751,7 +745,7 @@ impl TerrainStream {
                 failed.retain(|coord| room.wants_coarse(*coord));
                 room.failed_coarse = failed;
             }
-            if room.main && room.revision == revision && !allowed {
+            if room.main && !allowed {
                 return Err(io::Error::other(format!(
                     "terrain {name} coarse coverage requires {bytes} GPU bytes and a {} byte read; budgets {} and {}",
                     room.source.coarse_read, self.budgets.gpu_bytes, self.budgets.read_bytes
@@ -838,9 +832,6 @@ impl TerrainStream {
         }
         // Retire one obsolete surface per update. Editor withdrawal stays atomic.
         let evict = self.rooms.iter().find_map(|(name, room)| {
-            if room.revision != stream.revision {
-                return None;
-            }
             let key = room.pages.iter().rev().find_map(|(&i, p)| {
                 ((!room.main && !room.allowed) || !room.wants_coarse(p.coarse.request.coord))
                     .then_some(i)

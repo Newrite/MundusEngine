@@ -25,6 +25,7 @@ struct PlacementSelection {
 pub struct Editor {
     pub world: WorldEditor,
     directory: PathBuf,
+    baseline: Arc<mundus_vfs::Vfs>,
     selections: HashMap<String, PlacementSelection>,
     portal: Option<String>,
     half_size: [f32; 2],
@@ -38,10 +39,11 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(world: WorldEditor, directory: PathBuf) -> Self {
+    pub fn new(world: WorldEditor, directory: PathBuf, baseline: Arc<mundus_vfs::Vfs>) -> Self {
         Self {
             world,
             directory,
+            baseline,
             selections: HashMap::new(),
             portal: None,
             half_size: [0.; 2],
@@ -64,14 +66,15 @@ impl Editor {
         result
     }
 
-    fn write_layer(&self) -> Result<(), Box<dyn Error>> {
+    fn write_layer(&mut self) -> Result<(), Box<dyn Error>> {
         let output = self.directory.join(USER_LAYER_KEY);
         let parent = output.parent().ok_or("missing edit layer directory")?;
         fs::create_dir_all(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         {
             let mut writer = BufWriter::new(temp.as_file_mut());
-            self.world.write_user_layer(&mut writer)?;
+            self.world
+                .write_validated_user_layer(|key| self.baseline.read(key), &mut writer)?;
             writer.flush()?;
         }
         temp.as_file().sync_all()?;
@@ -247,7 +250,7 @@ impl Editor {
                         self.portal = None;
                         *index = SceneIndex::new(Arc::new(self.world.index().clone()));
                     }
-                    EditorChange::Placement { .. } => stream.revision += 1,
+                    EditorChange::Placement { space } => stream.placement_changed(&space),
                     EditorChange::Terrain {
                         space,
                         pages,
@@ -315,6 +318,9 @@ fn show_panel(
         .default_width(280.)
         .show(ctx, |ui| {
             ui.heading(space);
+            if editor.world.scene(space).is_none() {
+                ui.label("Loading authoring scene");
+            }
             ui.label("WASD move · Q/E lift · right drag look · O open/close");
             ui.separator();
             let result = editor.placement(ui, space);

@@ -71,7 +71,7 @@ impl Harness {
             _ => Err(io::ErrorKind::NotFound.into()),
         })
         .unwrap();
-        let editor = Editor::new(world, default());
+        let editor = Editor::new(world, default(), f.terrain.vfs.clone());
         let digest = room
             .capture(
                 &editor,

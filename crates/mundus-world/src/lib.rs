@@ -15,7 +15,10 @@ mod terrain;
 mod terrain_pages;
 mod texture;
 
-pub use authoring::{CookProduct, EditorChange, WorldEditor, cook_cached_to, cook_to};
+pub use authoring::{
+    AuthoringSceneRequest, CookProduct, EditorChange, LoadedAuthoringScene, WorldEditor,
+    cook_cached_to, cook_to,
+};
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};

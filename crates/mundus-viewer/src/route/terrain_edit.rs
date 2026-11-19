@@ -105,7 +105,7 @@ impl Observation<'_, '_> {
         }
         let (_, root, revision, _) = stream.terrain_rooms().find(|(name, ..)| *name == SPACE)?;
         let visible = self.visible.get(self.surface.main_camera).ok()?;
-        if terrain.counts(SPACE).0 != PAGES.len() || revision != stream.revision {
+        if terrain.counts(SPACE).0 != PAGES.len() || revision != stream.room_revision(SPACE) {
             return None;
         }
         let mut pages = Vec::with_capacity(PAGES.len());

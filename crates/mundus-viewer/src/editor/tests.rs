@@ -120,9 +120,23 @@ fn editor_widgets_save_reopen() {
         }
         None => tempfile::tempdir().unwrap(),
     };
-    let open = || open_inputs(&[Source::Loose(fixture.clone())], Some(dir.path())).unwrap();
+    let open = || {
+        let (vfs, editor) =
+            open_inputs(&[Source::Loose(fixture.clone())], Some(dir.path())).unwrap();
+        let mut editor = editor.unwrap();
+        assert_eq!(editor.world.resident_scene_count(), 0);
+        for space in ["courtyard", "observatory"] {
+            let scene = editor
+                .world
+                .begin_scene_load(space)
+                .unwrap()
+                .load(|key| vfs.read(key))
+                .unwrap();
+            assert!(editor.world.install_scene(scene));
+        }
+        (vfs, editor)
+    };
     let (vfs, editor) = open();
-    let editor = editor.unwrap();
     let start_scene = editor.world.scene("courtyard").unwrap().clone();
     let start_width = editor.world.index().portals[0].half_size[0];
     let index = SceneIndex::new(Arc::new(editor.world.index().clone()));
@@ -293,7 +307,7 @@ fn editor_widgets_save_reopen() {
         "{}",
         panel.editor.message
     );
-    let reopened = open().1.unwrap().world;
+    let reopened = open().1.world;
     assert_eq!(reopened.index(), panel.editor.world.index());
     assert_eq!(reopened.scene("courtyard"), Some(&expected));
     assert_eq!(reopened.scene("observatory"), Some(&observatory_before));
