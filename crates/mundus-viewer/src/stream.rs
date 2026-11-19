@@ -14,21 +14,23 @@ use crate::{
 use bevy::{
     app::AppExit,
     asset::StrongHandle,
-    camera::visibility::{NoFrustumCulling, RenderLayers},
+    camera::visibility::{NoAutoAabb, NoFrustumCulling, RenderLayers},
     ecs::system::SystemParam,
     light::NotShadowCaster,
     pbr::{
         ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, Shadow,
-        SpecializedMaterialPipelineCache,
+        SpecializedMaterialPipelineCache, StaticMeshInstanceBuffers, StaticMeshInstances,
     },
     prelude::*,
     render::{
         MainWorld,
+        batching::NoAutomaticBatching,
         erased_render_asset::ErasedRenderAssets,
         mesh::RenderMesh,
         render_asset::RenderAssets,
         render_phase::ViewBinnedRenderPhases,
         render_resource::{CachedPipelineState, CachedRenderPipelineId, PipelineCache},
+        renderer::RenderDevice,
         sync_world::MainEntity,
         view::RetainedViewEntity,
     },
@@ -42,6 +44,7 @@ use mundus_world::{BaseGeometry, LoadedAuthoringScene, Placement, Primitive, Spa
 use spatial::{PlacementIndex, PlacementSubject};
 
 mod authoring;
+mod batches;
 mod spatial;
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
@@ -106,6 +109,7 @@ impl PreparedPlacements {
 }
 
 struct PreparedRoom {
+    static_batches: batches::BatchPlan,
     placements: PreparedPlacements,
     objects: Vec<Object>,
     sun: Option<Sun>,
@@ -162,6 +166,7 @@ impl Preparation {
 type DrawAsset = (Entity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>);
 
 struct Resident {
+    static_draws: StaticDraws,
     terrain: Option<Arc<crate::terrain::PageSource>>,
     terrain_draws: BTreeMap<Entity, DrawAsset>,
     coverage_ready: bool,
@@ -179,7 +184,34 @@ struct Resident {
     preparation: Preparation,
 }
 
+#[derive(Default)]
+struct StaticDraws {
+    // The grouped entities occupy a contiguous slice of the room's physical draws.
+    start: usize,
+    counts: Vec<u32>,
+    reserved_bytes: u64,
+}
+
 impl Resident {
+    fn log_batches(&self, event: &str, space: &str) {
+        info!(
+            "static_mesh_batches event={event} space={space} batches={} instances={} mesh_draws={} mesh_placements={} reserved_bytes={}",
+            self.static_draws.counts.len(),
+            self.static_draws
+                .counts
+                .iter()
+                .copied()
+                .map(u64::from)
+                .sum::<u64>(),
+            self.mesh_groups
+                .values()
+                .map(|g| g.draws.len())
+                .sum::<usize>(),
+            self.placements.len(),
+            self.static_draws.reserved_bytes,
+        );
+    }
+
     fn covered(&self) -> bool {
         self.terrain.is_none() || self.coverage_ready
     }
@@ -196,6 +228,7 @@ struct TextureBinding {
 
 #[derive(Default)]
 struct MeshGroup {
+    draws: Vec<usize>,
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
 }
@@ -241,6 +274,7 @@ pub struct Stream {
     delay: Duration,
     inflight: Option<Load>,
     resident: BTreeMap<String, Resident>,
+    pub(crate) static_mesh_batch_gpu_bytes: u64,
     /// Changes when the placement inputs visible to demand are published or removed.
     placement_revision: u64,
     failed: HashMap<String, u64>,
@@ -260,6 +294,7 @@ impl Stream {
             delay,
             inflight: None,
             resident: BTreeMap::new(),
+            static_mesh_batch_gpu_bytes: 0,
             placement_revision: 0,
             failed: HashMap::new(),
             edit_epoch: 0,
@@ -386,8 +421,7 @@ impl Stream {
                 if group.bound.is_none() {
                     room.preparation = Preparation::Unassigned;
                 }
-                for &member in &group.members {
-                    let draw = room.placements[member].draw;
+                for &draw in &group.draws {
                     let (entity, current, _) = &mut room.assets[draw];
                     *current = Some(id);
                     commands.entity(*entity).insert(Mesh3d(mesh.clone()));
@@ -491,6 +525,7 @@ impl Stream {
         self.resident.insert(
             name.to_owned(),
             Resident {
+                static_draws: StaticDraws::default(),
                 terrain: Some(source),
                 terrain_draws: default(),
                 coverage_ready: false,
@@ -600,6 +635,7 @@ pub fn gpu_readiness(
     pipelines: Res<PipelineCache>,
     specialized: Res<SpecializedMaterialPipelineCache>,
     sunlight: SunReadiness,
+    buffers: Option<Res<StaticMeshInstanceBuffers>>,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.ack.room").entered();
@@ -647,7 +683,12 @@ pub fn gpu_readiness(
                         && draw_ready(view.camera, *entity)?
                         && materials.get(*material).is_some();
                 }
+                for (i, &count) in room.static_draws.counts.iter().enumerate() {
+                    let (entity, mesh, _) = room.assets[room.static_draws.start + i];
+                    ready &= mesh.and_then(|mesh| buffers.as_ref()?.instance_count(entity.into(), mesh)) == Some(count);
+                }
                 if ready {
+                    room.log_batches("gpu_ready", name);
                     room.preparation = Preparation::Ready(view);
                     for (entity, _, _) in room.draws() {
                         world.entity_mut(*entity).remove::<NoFrustumCulling>();
@@ -681,6 +722,7 @@ pub fn stream_spaces(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shared: Local<PlacementAssets>,
+    device: Option<Res<RenderDevice>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     #[cfg(feature = "tracy")]
@@ -697,6 +739,7 @@ pub fn stream_spaces(
         .collect();
     for name in gone {
         let room = stream.resident.remove(&name).unwrap();
+        room.log_batches("release", &name);
         stream.placement_revision += 1;
         commands.entity(room.root).despawn();
         if let Some(e) = editor.as_deref_mut() {
@@ -783,6 +826,10 @@ pub fn stream_spaces(
                         let mut material_pairs = std::collections::HashSet::new();
                         let mut mesh_groups = BTreeMap::<usize, MeshGroup>::new();
                         let mut placements = Vec::new();
+                        let mut static_draws = StaticDraws {
+                            reserved_bytes: room.static_batches.reserved_bytes,
+                            ..default()
+                        };
                         let space_id: Arc<str> = load.space.as_str().into();
                         let mut sun_entity = None;
                         let root = commands
@@ -814,60 +861,108 @@ pub fn stream_spaces(
                                     }
                                     assets.push((entity.id(), Some(ids.0), ids.1));
                                 }
+                                static_draws.start = assets.len();
+                                for batch in room.static_batches.groups {
+                                    let p = &room.placements.records[batch.first];
+                                    let base = &index.0.base_objects[index.2.bases[&p.base]];
+                                    let subject = room.placements.index.subject(batch.first);
+                                    let mat = shared.material(
+                                        base.color,
+                                        subject.texture,
+                                        &mut materials,
+                                    );
+                                    let material = mat.id();
+                                    let entity = parent
+                                        .spawn((
+                                            Transform::IDENTITY,
+                                            MeshMaterial3d(mat),
+                                            layers.clone(),
+                                            batch.instances,
+                                            batch.bounds,
+                                            NoAutoAabb,
+                                            NoAutomaticBatching,
+                                        ))
+                                        .id();
+                                    let group = mesh_groups
+                                        .entry(subject.mesh.expect("prepared static mesh"))
+                                        .or_default();
+                                    group.draws.push(assets.len());
+                                    assets.push((entity, None, material));
+                                    static_draws.counts.push(batch.count);
+                                }
                                 for (ordinal, p) in room.placements.records.into_iter().enumerate()
                                 {
                                     let subject = room.placements.index.subject(ordinal);
                                     let p = Arc::new(p);
-                                    let base_slot = index.2.bases[&p.base];
-                                    let base = &index.0.base_objects[base_slot];
-                                    let pose = transform(p.pose);
-                                    let texture = subject.texture;
-                                    let mat = shared.material(base.color, texture, &mut materials);
-                                    let material = mat.id();
-                                    let mut entity = parent.spawn((
-                                        MeshMaterial3d(mat),
-                                        pose,
-                                        layers.clone(),
-                                        PlacementIdentity {
-                                            space: space_id.clone(),
-                                            record: p.clone(),
-                                        },
-                                    ));
-                                    let mesh = match &base.geometry {
-                                        BaseGeometry::Primitive { primitive } => {
-                                            let mesh = shared.primitive(
-                                                base_slot,
-                                                *primitive,
-                                                &mut meshes,
-                                            );
-                                            let id = mesh.id();
-                                            entity.insert(Mesh3d(mesh));
-                                            Some(id)
-                                        }
-                                        BaseGeometry::Mesh { .. } => {
-                                            let slot =
-                                                subject.mesh.expect("prepared mesh placement");
-                                            let local = index.0.meshes[slot].bounds;
-                                            entity.insert(
-                                                bevy::camera::primitives::Aabb::from_min_max(
-                                                    local.min.into(),
-                                                    local.max.into(),
-                                                ),
-                                            );
-                                            mesh_groups
-                                                .entry(slot)
-                                                .or_default()
-                                                .members
-                                                .push(placements.len());
-                                            placements.push(MeshPlacement {
-                                                record: p,
-                                                ordinal,
-                                                draw: assets.len(),
-                                            });
-                                            None
-                                        }
+                                    let draw = if let Some(&Some(batch)) =
+                                        room.static_batches.by_ordinal.get(ordinal)
+                                    {
+                                        static_draws.start + batch
+                                    } else {
+                                        let base_slot = index.2.bases[&p.base];
+                                        let base = &index.0.base_objects[base_slot];
+                                        let mat = shared.material(
+                                            base.color,
+                                            subject.texture,
+                                            &mut materials,
+                                        );
+                                        let material = mat.id();
+                                        let mut entity = parent.spawn((
+                                            MeshMaterial3d(mat),
+                                            transform(p.pose),
+                                            layers.clone(),
+                                            PlacementIdentity {
+                                                space: space_id.clone(),
+                                                record: p.clone(),
+                                            },
+                                        ));
+                                        let draw = assets.len();
+                                        let mesh = match &base.geometry {
+                                            BaseGeometry::Primitive { primitive } => {
+                                                let mesh = shared.primitive(
+                                                    base_slot,
+                                                    *primitive,
+                                                    &mut meshes,
+                                                );
+                                                let id = mesh.id();
+                                                entity.insert(Mesh3d(mesh));
+                                                Some(id)
+                                            }
+                                            BaseGeometry::Mesh { .. } => {
+                                                let slot =
+                                                    subject.mesh.expect("prepared mesh placement");
+                                                let local = index.0.meshes[slot].bounds;
+                                                entity.insert(
+                                                    bevy::camera::primitives::Aabb::from_min_max(
+                                                        local.min.into(),
+                                                        local.max.into(),
+                                                    ),
+                                                );
+                                                mesh_groups
+                                                    .entry(slot)
+                                                    .or_default()
+                                                    .draws
+                                                    .push(draw);
+                                                None
+                                            }
+                                        };
+                                        assets.push((entity.id(), mesh, material));
+                                        draw
                                     };
-                                    if let Some(slot) = texture
+                                    let material = assets[draw].2;
+                                    if let Some(slot) = subject.mesh {
+                                        mesh_groups
+                                            .get_mut(&slot)
+                                            .expect("published mesh draw")
+                                            .members
+                                            .push(placements.len());
+                                        placements.push(MeshPlacement {
+                                            record: p,
+                                            ordinal,
+                                            draw,
+                                        });
+                                    }
+                                    if let Some(slot) = subject.texture
                                         && material_pairs.insert((slot, material))
                                     {
                                         texture_bindings.push(TextureBinding {
@@ -876,7 +971,6 @@ pub fn stream_spaces(
                                             material,
                                         });
                                     }
-                                    assets.push((entity.id(), mesh, material));
                                 }
                             })
                             .id();
@@ -889,6 +983,7 @@ pub fn stream_spaces(
                             room.sun.as_ref().is_some_and(|s| s.shadows)
                         );
                         let room = Resident {
+                            static_draws,
                             terrain: room.terrain,
                             terrain_draws: default(),
                             coverage_ready: false,
@@ -911,8 +1006,10 @@ pub fn stream_spaces(
                             preparation: Preparation::default(),
                         };
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
+                            previous.log_batches("release", &load.space);
                             commands.entity(previous.root).despawn();
                         }
+                        stream.resident[&load.space].log_batches("install", &load.space);
                         stream.placement_revision += 1;
                     }
                     Err(err) => {
@@ -983,6 +1080,24 @@ pub fn stream_spaces(
     let vfs = Arc::clone(&stream.vfs);
     let slots = Arc::clone(&index.2);
     let index = Arc::clone(&index.0);
+    // There is a single room admission worker. Its budget cannot shrink before
+    // publication: other rooms may only leave while this request is in flight.
+    let bytes =
+        if input.is_none() && index.representation == mundus_world::WorldRepresentation::Cooked {
+            stream
+                .resident
+                .values()
+                .fold(stream.static_mesh_batch_gpu_bytes, |left, room| {
+                    left.saturating_sub(room.static_draws.reserved_bytes)
+                })
+        } else {
+            0
+        };
+    let capacity = if bytes > 0 {
+        device.as_deref().map_or(0, StaticMeshInstances::capacity)
+    } else {
+        0
+    };
     let delay = stream.delay;
     info!("request {name}");
     stream.requested += 1;
@@ -1001,8 +1116,17 @@ pub fn stream_spaces(
             let result = if let Some(input) = input {
                 input.prepare(&vfs, space.bounds, &index, &slots, &mut raw_bytes)
             } else {
-                read_runtime(&vfs, &space, &index, &slots)
-                    .map(|room| LoadedRoom::Admission(room, None))
+                read_runtime(&vfs, &space, &index, &slots).map(|mut room| {
+                    room.static_batches = batches::BatchPlan::build(
+                        &room.placements,
+                        &index,
+                        &slots,
+                        space.bounds.min,
+                        capacity,
+                        bytes,
+                    );
+                    LoadedRoom::Admission(room, None)
+                })
             };
             LoadResult { raw_bytes, result }
         }),
@@ -1083,6 +1207,7 @@ fn prepare(
     }
     .map(|(layout, data)| Arc::new(PageSource::new(layout, data, scene.grass_patches, bounds)));
     Ok(PreparedRoom {
+        static_batches: batches::BatchPlan::default(),
         placements: PreparedPlacements::new(scene.placements, index, slots),
         objects,
         sun: scene.sun,
@@ -1207,6 +1332,7 @@ mod tests {
             stream.resident.insert(
                 next.clone(),
                 Resident {
+                    static_draws: StaticDraws::default(),
                     sun: None,
                     terrain: None,
                     terrain_draws: default(),
