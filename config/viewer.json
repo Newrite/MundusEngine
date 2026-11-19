@@ -1,0 +1,22 @@
+{
+  "texture": {
+    "gpu_bytes": 67108864,
+    "read_bytes": 16777216
+  },
+  "mesh": {
+    "gpu_bytes": 67108864,
+    "read_bytes": 16777216
+  },
+  "terrain": {
+    "gpu_bytes": 67108864,
+    "read_bytes": 16777216
+  },
+  "window": {
+    "resolution": [960, 600],
+    "present_mode": "auto_vsync"
+  },
+  "load_delay_ms": 0,
+  "profiling": {
+    "tracy": false
+  }
+}

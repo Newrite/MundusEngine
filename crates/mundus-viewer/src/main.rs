@@ -1,3 +1,4 @@
+mod config;
 mod editor;
 mod environment;
 mod geometry;
@@ -16,10 +17,12 @@ use mundus_world::{Portal, Pose, Space, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEd
 use std::{
     collections::HashMap,
     error::Error,
+    ffi::OsString,
     fs, io,
+    num::NonZeroU16,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Resource)]
@@ -112,17 +115,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR] [--load-delay-ms N]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nAll modes accept --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N and --terrain-read-bytes N.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
-
-fn resolution(value: &str) -> Result<(u32, u32), Box<dyn Error>> {
-    let (width, height) = value
-        .split_once('x')
-        .ok_or("--resolution expects WxH in pixels")?;
-    Ok((
-        width.parse::<std::num::NonZeroU32>()?.get(),
-        height.parse::<std::num::NonZeroU32>()?.get(),
-    ))
-}
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N and --terrain-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -180,61 +173,84 @@ fn open_inputs(
     Ok((Arc::new(Vfs::new(mounts)), None))
 }
 
-fn main() -> Result<AppExit, Box<dyn Error>> {
-    let started = Instant::now();
-    let mut args = std::env::args_os().skip(1);
-    let mut sources = Vec::new();
-    let mut user_dir = None;
-    let mut evidence = None;
-    let mut edit_evidence = None;
-    let mut flight_evidence = None;
-    let mut flight_laps = None;
-    let mut flight_speed = None;
-    let mut window_resolution = None;
-    let mut expect_terrain_edit_hold = false;
-    let mut delay = None;
-    let mut budgets = texture::Budgets::default();
-    let mut mesh_budgets = texture::Budgets::default();
-    let mut terrain_budgets = residency::Budgets::default();
+#[derive(Default)]
+struct LaunchOptions {
+    sources: Vec<Source>,
+    user_dir: Option<PathBuf>,
+    evidence: Option<PathBuf>,
+    edit_evidence: Option<PathBuf>,
+    flight_evidence: Option<PathBuf>,
+    flight_laps: Option<NonZeroU16>,
+    flight_speed: Option<f32>,
+    expect_terrain_edit_hold: bool,
+    config_path: Option<PathBuf>,
+    overrides: config::Overrides,
+}
+
+fn parse_args(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<Option<LaunchOptions>, Box<dyn Error>> {
+    let mut options = LaunchOptions::default();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or(USAGE)?;
-        if matches!(flag, "--help" | "-h") {
-            println!("{USAGE}");
-            return Ok(AppExit::Success);
-        }
-        if flag == "--expect-terrain-edit-hold" {
-            expect_terrain_edit_hold = true;
-            continue;
+        match flag {
+            "--help" | "-h" => return Ok(None),
+            "--expect-terrain-edit-hold" => {
+                options.expect_terrain_edit_hold = true;
+                continue;
+            }
+            "--tracy" => {
+                options.overrides.profiling.tracy = Some(true);
+                continue;
+            }
+            _ => {}
         }
         let value = args.next().ok_or(USAGE)?;
+        let text = || value.to_str().ok_or(USAGE);
         match flag {
-            "--loose" => sources.push(Source::Loose(PathBuf::from(value))),
-            "--pack" => sources.push(Source::Packed(PathBuf::from(value))),
-            "--editor" => user_dir = Some(PathBuf::from(value)),
-            "--route" => evidence = Some(PathBuf::from(value)),
-            "--terrain-edit-route" => edit_evidence = Some(PathBuf::from(value)),
-            "--terrain-flight-route" => flight_evidence = Some(PathBuf::from(value)),
-            "--flight-laps" => flight_laps = Some(value.to_str().ok_or(USAGE)?.parse()?),
-            "--flight-speed" => flight_speed = Some(value.to_str().ok_or(USAGE)?.parse()?),
-            "--resolution" => window_resolution = Some(resolution(value.to_str().ok_or(USAGE)?)?),
-            "--terrain-gpu-bytes" => {
-                terrain_budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?
+            "--loose" => options.sources.push(Source::Loose(PathBuf::from(value))),
+            "--pack" => options.sources.push(Source::Packed(PathBuf::from(value))),
+            "--editor" => options.user_dir = Some(PathBuf::from(value)),
+            "--route" => options.evidence = Some(PathBuf::from(value)),
+            "--terrain-edit-route" => options.edit_evidence = Some(PathBuf::from(value)),
+            "--terrain-flight-route" => options.flight_evidence = Some(PathBuf::from(value)),
+            "--flight-laps" => options.flight_laps = Some(text()?.parse()?),
+            "--flight-speed" => options.flight_speed = Some(text()?.parse()?),
+            "--config" => options.config_path = Some(PathBuf::from(value)),
+            "--resolution" => {
+                options.overrides.window.resolution = Some(config::parse_resolution(text()?)?)
             }
-            "--terrain-read-bytes" => {
-                terrain_budgets.read_bytes = value.to_str().ok_or(USAGE)?.parse()?
-            }
-            "--mesh-gpu-bytes" => mesh_budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?,
-            "--mesh-read-bytes" => {
-                mesh_budgets.read_bytes = value.to_str().ok_or(USAGE)?.parse()?
-            }
-            "--texture-gpu-bytes" => budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?,
-            "--texture-read-bytes" => budgets.read_bytes = value.to_str().ok_or(USAGE)?.parse()?,
-            "--load-delay-ms" => {
-                delay = Some(Duration::from_millis(value.to_str().ok_or(USAGE)?.parse()?))
-            }
+            "--terrain-gpu-bytes" => options.overrides.terrain.gpu_bytes = Some(text()?.parse()?),
+            "--terrain-read-bytes" => options.overrides.terrain.read_bytes = Some(text()?.parse()?),
+            "--mesh-gpu-bytes" => options.overrides.mesh.gpu_bytes = Some(text()?.parse()?),
+            "--mesh-read-bytes" => options.overrides.mesh.read_bytes = Some(text()?.parse()?),
+            "--texture-gpu-bytes" => options.overrides.texture.gpu_bytes = Some(text()?.parse()?),
+            "--texture-read-bytes" => options.overrides.texture.read_bytes = Some(text()?.parse()?),
+            "--load-delay-ms" => options.overrides.load_delay_ms = Some(text()?.parse()?),
             _ => return Err(USAGE.into()),
         }
     }
+    Ok(Some(options))
+}
+
+fn main() -> Result<AppExit, Box<dyn Error>> {
+    let started = Instant::now();
+    let Some(LaunchOptions {
+        sources,
+        user_dir,
+        evidence,
+        edit_evidence,
+        flight_evidence,
+        flight_laps,
+        flight_speed,
+        expect_terrain_edit_hold,
+        config_path,
+        overrides,
+    }) = parse_args(std::env::args_os().skip(1))?
+    else {
+        println!("{USAGE}");
+        return Ok(AppExit::Success);
+    };
     if [&evidence, &edit_evidence, &flight_evidence]
         .into_iter()
         .filter(|route| route.is_some())
@@ -261,13 +277,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .as_deref()
         .or(edit_evidence.as_deref())
         .or(flight_evidence.as_deref());
-    let delay = delay.unwrap_or_else(|| {
-        if edit_evidence.is_some() {
-            Duration::from_millis(80)
-        } else {
-            Duration::ZERO
-        }
-    });
+    let settings = overrides.resolve(config_path.as_deref(), edit_evidence.is_some())?;
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
     let index = Arc::new(match &author {
         Some(editor) => editor.world.index().clone(),
@@ -283,6 +293,27 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             route::TerrainFlightRoute::new(dir, &vfs, &index, flight_laps, flight_speed, started)
         })
         .transpose()?;
+    let plugins = DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(Window {
+            title: if author.is_some() {
+                "Mundus · World editor"
+            } else if flight_route.is_some() {
+                "Mundus · Terrain flight"
+            } else {
+                "Mundus · Portal lab"
+            }
+            .into(),
+            resolution: settings.resolution,
+            present_mode: settings.present_mode,
+            ..default()
+        }),
+        ..default()
+    });
+    #[cfg(feature = "tracy")]
+    let plugins = plugins.set(bevy::log::LogPlugin {
+        enable_tracy: settings.tracy,
+        ..default()
+    });
     let mut app = App::new();
     app.insert_resource(Pilot {
         space: index.spawn.space.clone(),
@@ -298,48 +329,26 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     .insert_resource(texture::TextureStream::new(
         vfs.clone(),
         &index.textures,
-        budgets,
-        delay,
+        settings.texture,
+        settings.load_delay,
         output,
     )?)
     .insert_resource(geometry::MeshStream::new(
         vfs.clone(),
         index.clone(),
-        mesh_budgets,
-        delay,
+        settings.mesh,
+        settings.load_delay,
         output,
     )?)
     .insert_resource(terrain::TerrainStream::new(
         vfs.clone(),
-        terrain_budgets,
-        delay,
+        settings.terrain,
+        settings.load_delay,
         output,
     )?)
     .insert_resource(SceneIndex::new(index))
-    .insert_resource(stream::Stream::new(vfs, delay))
-    .add_plugins(
-        DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: if author.is_some() {
-                    "Mundus · World editor"
-                } else if flight_route.is_some() {
-                    "Mundus · Terrain flight"
-                } else {
-                    "Mundus · Portal lab"
-                }
-                .into(),
-                resolution: window_resolution.map_or_else(
-                    || (960, 600).into(),
-                    |(width, height)| {
-                        bevy::window::WindowResolution::new(width, height)
-                            .with_scale_factor_override(1.0)
-                    },
-                ),
-                ..default()
-            }),
-            ..default()
-        }),
-    )
+    .insert_resource(stream::Stream::new(vfs, settings.load_delay))
+    .add_plugins(plugins)
     .insert_resource(environment::EnvironmentControls {
         scripted_seconds: output.is_some().then_some(0.0),
         ..default()
