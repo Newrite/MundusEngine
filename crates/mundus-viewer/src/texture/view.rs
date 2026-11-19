@@ -57,10 +57,6 @@ pub struct TextureView {
 }
 
 impl TextureView {
-    pub fn eye(&self) -> Vec3 {
-        self.eye.translation
-    }
-
     pub fn main(eye: Transform, size: UVec2) -> Self {
         let size = size.max(UVec2::ONE).as_vec2();
         Self {

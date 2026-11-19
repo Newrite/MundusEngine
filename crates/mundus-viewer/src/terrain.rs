@@ -126,7 +126,6 @@ struct Draw {
     coarse: Allocation,
     fine: Option<Fine>,
     entity: Entity,
-    slot: usize,
     fine_cost: Cost,
     bounds: [Vec2; 2],
     held: bool,
@@ -137,7 +136,8 @@ struct Room {
     revision: u64,
     source: Arc<PageSource>,
     material: Handle<StandardMaterial>,
-    pages: Vec<Draw>, // Coarse is admitted in deterministic row-major order.
+    pages: BTreeMap<usize, Draw>,
+    detail_visible: bool,
     eye: Option<Vec2>,
     main: bool,
     allowed: bool,
@@ -148,10 +148,63 @@ struct Room {
 }
 impl Room {
     fn page(&self, coord: [u32; 2]) -> Option<&Draw> {
-        self.pages.get(self.source.index(coord)?)
+        self.pages.get(&self.source.index(coord)?)
     }
+    fn coverage(&self, eye: Vec2) -> (usize, usize) {
+        if !self.source.local() {
+            return (self.source.page_count() as usize, self.pages.len());
+        }
+        self.source.window(self.source.center(eye), 1).fold(
+            (0, 0),
+            |(required, confirmed), coord| {
+                (
+                    required + 1,
+                    confirmed + usize::from(self.page(coord).is_some()),
+                )
+            },
+        )
+    }
+
+    fn covered(&self) -> bool {
+        if !self.allowed || self.failed {
+            return false;
+        }
+        if !self.source.local() {
+            return self.pages.len() as u64 == self.source.page_count();
+        }
+        self.eye.is_some_and(|eye| {
+            let (required, confirmed) = self.coverage(eye);
+            required == confirmed
+        })
+    }
+
+    fn in_window(&self, coord: [u32; 2]) -> bool {
+        !self.source.local()
+            || self.eye.is_some_and(|eye| {
+                let [x, z] = self.source.center(eye);
+                x.abs_diff(coord[0]).max(z.abs_diff(coord[1])) <= 2
+            })
+    }
+
+    fn next_coarse(&self, prefetch: bool) -> Option<[u32; 2]> {
+        if self.source.local() {
+            let center = self.source.center(self.eye?);
+            return self
+                .source
+                .window(center, if prefetch { 2 } else { 1 })
+                .find(|&coord| self.page(coord).is_none());
+        }
+        let next = self
+            .bootstrap
+            .as_ref()
+            .map_or(self.pages.len(), Bootstrap::next) as u64;
+        let width = u64::from(self.source.layout.page_counts()[0]);
+        (!prefetch && next < self.source.page_count())
+            .then(|| [(next % width) as u32, (next / width) as u32])
+    }
+
     fn distance(&self, coord: [u32; 2]) -> f32 {
-        let Some(eye) = self.eye else {
+        let Some(eye) = self.eye.filter(|_| self.detail_visible) else {
             return f32::INFINITY;
         };
         let [min, max] = self
@@ -161,7 +214,7 @@ impl Room {
         eye.distance(eye.clamp(min, max))
     }
     fn detail_candidates(&self, radius: f32) -> Vec<(f32, usize)> {
-        let Some(eye) = self.eye.filter(|_| radius >= 0.) else {
+        let Some(eye) = self.eye.filter(|_| self.detail_visible && radius >= 0.) else {
             return Vec::new();
         };
         let layout = &self.source.layout;
@@ -179,15 +232,24 @@ impl Room {
             start..end
         };
         let mut candidates = Vec::new();
-        let columns = range(0, nx);
-        for z in range(1, nz) {
+        let center = self.source.center(eye);
+        let fine_range = |axis: usize, count| {
+            let mut span = range(axis, count);
+            if self.source.local() {
+                span.start = span.start.max(center[axis].saturating_sub(2));
+                span.end = span.end.min(center[axis].saturating_add(3));
+            }
+            span
+        };
+        let columns = fine_range(0, nx);
+        for z in fine_range(1, nz) {
             for x in columns.clone() {
                 let coord = [x, z];
                 let i = self
                     .source
                     .index(coord)
                     .expect("clamped terrain coordinate");
-                let Some(draw) = self.pages.get(i) else {
+                let Some(draw) = self.pages.get(&i) else {
                     continue;
                 };
                 if draw.fine.is_none() && !draw.failed && !self.edits.contains(coord) {
@@ -208,6 +270,7 @@ impl Room {
             && self.root == r.root
             && self.revision == r.revision
             && (r.edit_epoch == 0 || self.edits.accepts(r))
+            && self.in_window(r.coord)
             && (r.lod == TerrainLod::Coarse
                 || (self.page(r.coord).is_some() && self.distance(r.coord) <= radius))
     }
@@ -242,6 +305,7 @@ pub(crate) struct TerrainStream {
     pub radius_override: Option<f32>,
     evaluated_radius: Option<f32>,
     needs_work: bool,
+    update_duration: Duration,
     grass_materials: HashMap<[u32; 4], Weak<StrongHandle>>,
     trace: Option<BufWriter<File>>,
 }
@@ -272,15 +336,55 @@ impl TerrainStream {
             radius_override: None,
             evaluated_radius: None,
             needs_work: true,
+            update_duration: Duration::ZERO,
             grass_materials: default(),
             trace,
         })
     }
+    pub(crate) fn update_duration(&self) -> Duration {
+        self.update_duration
+    }
+
+    pub(crate) fn flight_coverage(&self, space: &str, position: Vec3) -> Option<(usize, usize)> {
+        let room = self.rooms.get(space)?;
+        let (required, confirmed) = room.coverage(position.xz());
+        Some((
+            required,
+            if room.allowed && !room.failed {
+                confirmed
+            } else {
+                0
+            },
+        ))
+    }
+
+    pub(crate) fn covered_at(&self, space: &str, root: Entity, position: Vec3) -> bool {
+        self.rooms.get(space).is_some_and(|r| r.root == root)
+            && self
+                .flight_coverage(space, position)
+                .is_some_and(|(need, have)| need == have)
+    }
+
+    /// Keep the next core inside the current prefetch window even after a long frame.
+    pub(crate) fn limit_step(&self, space: &str, from: Vec3, to: Vec3) -> Vec3 {
+        let Some(room) = self.rooms.get(space).filter(|r| r.source.local()) else {
+            return to;
+        };
+        let from_cell = room.source.center(from.xz());
+        let to_cell = room.source.center(to.xz());
+        if (0..2).all(|i| from_cell[i].abs_diff(to_cell[i]) <= 1) {
+            return to;
+        }
+        let delta = to - from;
+        let width = room.source.layout.spacing * mundus_world::TerrainLayout::PAGE_CELLS as f32;
+        from + delta * (width / delta.xz().abs().max_element()).min(1.)
+    }
+
     pub fn counts(&self, space: &str) -> (usize, usize) {
         self.rooms.get(space).map_or((0, 0), |r| {
             (
                 r.pages.len(),
-                r.pages.iter().filter(|p| p.fine.is_some()).count(),
+                r.pages.values().filter(|p| p.fine.is_some()).count(),
             )
         })
     }
@@ -314,7 +418,7 @@ impl TerrainStream {
         self.rooms
             .get(space)
             .into_iter()
-            .flat_map(|r| &r.pages)
+            .flat_map(|r| r.pages.values())
             .filter_map(|p| p.fine.as_ref())
             .map(|f| f.allocation.buffers.counts)
             .fold((0, 0, 0), |(c, b, m), n| {
@@ -415,7 +519,7 @@ impl TerrainStream {
             for (_, a) in room.edits.staged {
                 self.retire(a, "discard")?;
             }
-            for page in room.pages {
+            for page in room.pages.into_values() {
                 self.retire(page.coarse, "retire")?;
                 if let Some(f) = page.fine {
                     self.retire(f.allocation, "retire")?
@@ -435,7 +539,8 @@ impl TerrainStream {
                             perceptual_roughness: 0.85,
                             ..default()
                         }),
-                        pages: Vec::new(),
+                        pages: BTreeMap::new(),
+                        detail_visible: false,
                         eye: None,
                         main: false,
                         allowed: false,
@@ -447,27 +552,33 @@ impl TerrainStream {
                 );
             }
             let room = self.rooms.get_mut(name).expect("registered room");
-            let before = (room.main, room.eye, room.ready);
+            let before = (room.main, room.eye, room.ready, room.detail_visible);
             room.main = name == pilot.space;
             let view = if room.main {
                 Some(Vec3::from_array(pilot.pose.translation))
             } else {
                 surface
-                    .texture_view
+                    .terrain_eye
                     .as_ref()
-                    .filter(|(s, v)| s == name && surface.active && !v.prefetch)
-                    .map(|(_, v)| v.eye())
+                    .filter(|(s, _)| s == name)
+                    .map(|(_, eye)| *eye)
             };
-            room.eye = view.map(|v| Vec2::new(v.x, v.z));
+            room.eye = view.map(|v| v.xz());
+            room.detail_visible = room.main
+                || (surface.active
+                    && surface
+                        .texture_view
+                        .as_ref()
+                        .is_some_and(|(s, v)| s == name && !v.prefetch));
             room.ready = stream.ready(name);
-            self.needs_work |= before != (room.main, room.eye, room.ready);
+            self.needs_work |= before != (room.main, room.eye, room.ready, room.detail_visible);
         }
         let main_bytes = self
             .rooms
             .get(pilot.space.as_str())
-            .map_or(0, |r| r.source.coarse_gpu);
+            .map_or(0, |r| r.source.coverage_gpu);
         for (name, r) in &mut self.rooms {
-            let need = r.source.coarse_gpu + if r.main { 0 } else { main_bytes };
+            let need = r.source.coverage_gpu + if r.main { 0 } else { main_bytes };
             let was_allowed = r.allowed;
             r.allowed = r.revision == stream.revision
                 && need <= u128::from(self.budgets.gpu_bytes)
@@ -476,7 +587,7 @@ impl TerrainStream {
             if r.main && r.revision == stream.revision && !r.allowed {
                 return Err(io::Error::other(format!(
                     "terrain {name} coarse coverage requires {} GPU bytes and a {} byte read; budgets {} and {}",
-                    r.source.coarse_gpu,
+                    r.source.coverage_gpu,
                     r.source.coarse_read,
                     self.budgets.gpu_bytes,
                     self.budgets.read_bytes
@@ -492,14 +603,20 @@ impl TerrainStream {
         stream: &mut Stream,
         commands: &mut Commands,
     ) -> io::Result<()> {
-        let page = &mut self.rooms.get_mut(space).expect("current room").pages[index];
+        let page = self
+            .rooms
+            .get_mut(space)
+            .expect("current room")
+            .pages
+            .get_mut(&index)
+            .expect("resident page");
         let detail = page.fine.take().expect("active detail");
         for entity in detail.grass_entities {
             commands.entity(entity).despawn();
         }
         let mesh = &page.coarse.buffers.surface.mesh;
         commands.entity(page.entity).insert(Mesh3d(mesh.clone()));
-        stream.bind_terrain_lod(space, page.slot, mesh.id());
+        stream.bind_terrain_lod(space, page.entity, mesh.id());
         let r = page.coarse.request.clone();
         let id = mesh.id();
         self.retire(detail.allocation, "retire")?;
@@ -509,17 +626,21 @@ impl TerrainStream {
         let radius = self.radius();
         let mut downgrade = None;
         for (name, room) in &mut self.rooms {
-            for i in 0..room.pages.len() {
-                let p = &room.pages[i];
-                if (p.fine.is_some() || p.held || p.failed)
-                    && (!room.allowed || room.distance(p.coarse.request.coord) > radius)
-                {
+            for (&i, p) in &mut room.pages {
+                let distance =
+                    room.eye
+                        .filter(|_| room.detail_visible)
+                        .map_or(f32::INFINITY, |eye| {
+                            let [min, max] = p.bounds;
+                            eye.distance(eye.clamp(min, max))
+                        });
+                if !room.allowed || distance > radius {
                     if p.fine.is_some() {
                         downgrade = Some((name.clone(), i));
                         break;
                     }
-                    room.pages[i].held = false;
-                    room.pages[i].failed = false;
+                    p.held = false;
+                    p.failed = false;
                 }
             }
             if downgrade.is_some() {
@@ -549,42 +670,52 @@ impl TerrainStream {
         for a in abandoned {
             self.retire(a, "discard")?;
         }
-        // A newly published, larger main room takes precedence over a secondary
-        // room whose coarse set no longer fits. Withdraw one tail page per update.
-        let evict = self
-            .rooms
-            .iter()
-            .find(|(_, r)| {
-                !r.main && !r.allowed && r.revision == stream.revision && !r.pages.is_empty()
-            })
-            .map(|(name, _)| name.clone());
-        if let Some(name) = evict {
-            // Editor rooms publish a consistent baseline together, including
-            // when subsequently re-admitted after losing their coverage budget.
-            let count = if self.rooms[&name].source.is_editor() {
+        // Retire one obsolete surface per update. Editor withdrawal stays atomic.
+        let evict = self.rooms.iter().find_map(|(name, room)| {
+            if room.revision != stream.revision {
+                return None;
+            }
+            let key = room.pages.iter().rev().find_map(|(&i, p)| {
+                ((!room.main && !room.allowed) || !room.in_window(p.coarse.request.coord))
+                    .then_some(i)
+            })?;
+            Some((name.clone(), key))
+        });
+        if let Some((name, key)) = evict {
+            if self.rooms[&name].source.is_editor() {
                 self.rooms.get_mut(&name).unwrap().bootstrap = Some(default());
-                self.rooms[&name].pages.len()
+                while let Some((_, page)) = self.rooms.get_mut(&name).unwrap().pages.pop_last() {
+                    self.evict(&name, page, stream, commands)?;
+                }
             } else {
-                1
-            };
-            for _ in 0..count {
                 let page = self
                     .rooms
                     .get_mut(&name)
-                    .expect("current room")
+                    .unwrap()
                     .pages
-                    .pop()
-                    .expect("resident page");
-                self.forget_edit_page(&name, page.coarse.request.coord)?;
-                stream.unbind_coarse(&name, page.slot);
-                commands.entity(page.entity).despawn();
-                if let Some(f) = page.fine {
-                    self.retire(f.allocation, "retire")?;
-                }
-                self.retire(page.coarse, "retire")?;
+                    .remove(&key)
+                    .unwrap();
+                self.evict(&name, page, stream, commands)?;
             }
             self.needs_work = true;
         }
+        Ok(())
+    }
+
+    fn evict(
+        &mut self,
+        name: &str,
+        page: Draw,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<()> {
+        self.forget_edit_page(name, page.coarse.request.coord)?;
+        stream.unbind_coarse(name, page.entity);
+        commands.entity(page.entity).despawn();
+        if let Some(f) = page.fine {
+            self.retire(f.allocation, "retire")?;
+        }
+        self.retire(page.coarse, "retire")?;
         Ok(())
     }
     fn attach(
@@ -614,27 +745,30 @@ impl TerrainStream {
                         Transform::IDENTITY,
                         layers,
                         aabb,
-                        NoFrustumCulling,
                     ))
                     .id();
-                let slot = stream.bind_coarse(&r.space, entity, id, room.material.id());
+                if stream.bind_coarse(&r.space, entity, id, room.material.id()) {
+                    commands.entity(entity).insert(NoFrustumCulling);
+                }
                 let fine_cost = room.source.cost(r.coord, TerrainLod::Fine);
-                room.pages.push(Draw {
-                    coarse: a,
-                    fine: None,
-                    entity,
-                    slot,
-                    fine_cost,
-                    bounds: [min.into(), max.into()],
-                    held: false,
-                    failed: false,
-                });
+                room.pages.insert(
+                    room.source.index(r.coord).expect("valid page"),
+                    Draw {
+                        coarse: a,
+                        fine: None,
+                        entity,
+                        fine_cost,
+                        bounds: [min.into(), max.into()],
+                        held: false,
+                        failed: false,
+                    },
+                );
             }
             TerrainLod::Fine => {
                 let i = room.source.index(r.coord).expect("valid page");
-                let p = &mut room.pages[i];
+                let p = room.pages.get_mut(&i).expect("resident page");
                 commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
-                stream.bind_terrain_lod(&r.space, p.slot, id);
+                stream.bind_terrain_lod(&r.space, p.entity, id);
                 let grass_entities = a
                     .buffers
                     .grass
@@ -701,7 +835,7 @@ impl TerrainStream {
                                 }
                             } else {
                                 let i = room.source.index(r.coord).expect("current page");
-                                room.pages[i].failed = true;
+                                room.pages.get_mut(&i).expect("resident page").failed = true;
                             }
                             warn!("terrain {} {:?}: {e}", r.space, r.coord);
                             return self.note("failed", r, None, 0, GrassCounts::default());
@@ -820,21 +954,17 @@ impl TerrainStream {
         }
         let free = self.budgets.gpu_bytes - self.reserved;
         // Complete the mandatory coverage of admitted views before admitting detail.
-        for name in &order {
+        for (prefetch, name) in [false, true]
+            .into_iter()
+            .flat_map(|prefetch| order.iter().map(move |name| (prefetch, name)))
+        {
             let room = &self.rooms[name];
-            let next = room
-                .bootstrap
-                .as_ref()
-                .map_or(room.pages.len(), Bootstrap::next) as u64;
-            if !room.allowed
-                || room.failed
-                || room.edits.pending()
-                || next == room.source.page_count()
-            {
+            if !room.allowed || room.failed || room.edits.pending() {
                 continue;
             }
-            let width = u64::from(room.source.layout.page_counts()[0]);
-            let coord = [(next % width) as u32, (next / width) as u32];
+            let Some(coord) = room.next_coarse(prefetch) else {
+                continue;
+            };
             let r = Request {
                 space: name.clone(),
                 root: room.root,
@@ -856,7 +986,10 @@ impl TerrainStream {
             }
             // New coverage may displace optional pages, one confirmed retirement per update.
             let victim = self.rooms.iter().find_map(|(n, r)| {
-                Some((n.clone(), r.pages.iter().position(|p| p.fine.is_some())?))
+                Some((
+                    n.clone(),
+                    *r.pages.iter().find(|(_, p)| p.fine.is_some())?.0,
+                ))
             });
             if let Some((n, i)) = victim {
                 self.downgrade(&n, i, stream, commands)?;
@@ -870,7 +1003,7 @@ impl TerrainStream {
             }
             for (_, i) in room.detail_candidates(radius) {
                 let room = self.rooms.get_mut(&name).expect("admitted room");
-                let page = &mut room.pages[i];
+                let page = room.pages.get_mut(&i).expect("resident page");
                 let r = Request {
                     generation: 0,
                     edit_epoch: 0,
@@ -911,6 +1044,7 @@ pub(crate) fn update(
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
+    let start = terrain.trace.is_some().then(std::time::Instant::now);
     terrain.frame += 1;
     let result = (|| -> io::Result<()> {
         let radius = terrain.radius();
@@ -927,8 +1061,14 @@ pub(crate) fn update(
             terrain.reconcile(&mut stream, &mut commands)?;
         }
         terrain.poll(&mut stream, &mut meshes, &mut materials, &mut commands)?;
+        for (space, room) in &terrain.rooms {
+            stream.set_coverage(space, room.covered());
+        }
         terrain.schedule(&mut stream, &mut commands, editor.as_deref())
     })();
+    if let Some(start) = start {
+        terrain.update_duration = start.elapsed();
+    }
     if let Err(e) = result {
         error!("terrain streaming: {e}");
         exit.write(AppExit::error());
