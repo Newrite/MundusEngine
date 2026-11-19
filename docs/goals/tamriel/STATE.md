@@ -54,7 +54,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | STREAM | OPEN | `41f61aa8` прошёл 315,122 с подтверждённого движения за 6 кругов на 200k, 0 holds, 58 terrain columns на каждом плече. Near/far release и reload подтверждены на каждом круге. На `bd1826f` CPU streaming p95/p99 0,507/0,608 мс. Полный целевой exterior открыт. [Маршрут](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [CPU](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | `41f61aa8` дал p95/p99 таймера приложения 17,471/18,145 мс в подтверждённом движении. WDDM и логические резервы совпали на кругах 4–6. Медиана working set 690,832→693,234 МиБ. Более ранний `2a12e1d` дал GPU RenderGraph p95 3,927 мс на Vulkan и 5,196 мс на DX12. Порог frame-critical streaming, plateau RAM и фактический показ открыты. Счётчик Rust подтвердил +0,717/+0,989 МиБ в совпадающих поздних окнах. [Память](ROUTE_HEAP_EVIDENCE.md) · [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [GPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
+| PERF | BLOCKED | `41f61aa8` дал p95/p99 таймера приложения 17,471/18,145 мс в подтверждённом движении. WDDM и логические резервы совпали на кругах 4–6. Медиана working set 690,832→693,234 МиБ. Более ранний `2a12e1d` дал GPU RenderGraph p95 3,927 мс на Vulkan и 5,196 мс на DX12. Порог frame-critical streaming, plateau RAM и фактический показ открыты. Счётчик Rust подтвердил +0,717/+0,989 МиБ в совпадающих поздних окнах. [Память](ROUTE_HEAP_EVIDENCE.md) · [Bind groups](SKINNED_BIND_GROUP_EVIDENCE.md) · [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [GPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
 | START | BLOCKED | `41f61aa8` на 3440/200k: первая сессия новой staged копии и повтор после чтения. Верхние границы process-to-full PNG 4,636 и 4,467 с, интервалы пересекаются. Полная геометрия и те же точные 96 target mips. Состояние OS/device/shader caches, cold I/O и целевой corpus открыты. [Готовность](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
 | EDITOR | OPEN | `41f61aa8` подтвердил реальный выбор, move/Undo/Redo, Height/Smooth/Paint через seam, Save, независимый процесс editor reopen и incremental cook. Packed runtime сохранил pose/base/Inspectable, ROI совпал. Повтор cook записал 0 B. Полный целевой мир открыт. [Round trip](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
@@ -2506,3 +2506,67 @@ PE с точным runtime image base подтвердили
 источники роста и актуальная эффективность оптимизации
 остаются открытыми. Прямых изменений runtime в этом turn нет.
 [Отчёт позднего профиля](ROUTE_HEAP_EVIDENCE.md)
+
+
+## Bind groups без зарегистрированных skins
+
+Предыдущий turn дал продвижение. `968a0cf` установил
+`Vulkan CommandEncoder.temp.buffer_barriers` для повторившихся
+~100 KB. Этот scratch в текущем профиле даёт только часть роста.
+Отдельно late-01 подтвердил повторяемую ненужную работу:
+на 200k без skin два пути `MeshLayouts::skinned/skinned_motion`
+создали 16 470 и 16 326 аллокаций, 5 006 880 и 4 963 104 B
+суммарного трафика за соседние круги. Первый cohort целиком
+вышел к следующему срезу. Уменьшение этого трафика не считаем
+объяснением plateau.
+
+В локальном Bevy 0.20.1 добавляем один marker Resource
+`SkipUnusedSkinnedMeshBindGroups`. Default PbrPlugin его не
+устанавливает. Mundus вставляет marker в RenderApp. Каждый кадр
+`prepare_mesh_bind_groups` один раз проверяет ту же карту,
+из которой `SetMeshBindGroup` получает skin offset. Если
+marker задан и карта пуста, пропускается только пара обычных
+skinned bind groups. При хотя бы одном skin доступны сразу обе
+motion-версии для всех фаз. Shader layout, custom getter без marker,
+morph, lightmaps, static instances и подготовка skin buffers
+сохраняют прежний контракт. Долгоживущая кэшизация bind groups
+требовала бы версии всех model/skin buffer bindings и здесь лишняя.
+
+Самопроверка: локальный процедурный skin fixture с реальными GPU
+draws и MotionVectorPrepass подтверждает штатную библиотеку при
+пустой карте, opt-in при пустой карте, первый skin, удаление
+последнего и reappearance. Проверяем реально подготовленные
+группы и пиксели. Положительную геометрию строим по pinned Bevy
+`examples/animation/custom_skinned_mesh.rs` без внешних моделей.
+Штатный Portal Lab 44 PNG и 200k horizon 3440×1440 должны
+совпасть по обязательным pixels и readiness. Измеряем обычные
+pre/post release в обоих порядках, без Tracy. Для отчёта об эффекте
+отдельно различаем выполнение ветки и шум общего wall interval.
+Решение обратимо, исходный pack и authoring не меняются.
+
+
+Готов точный `22399dd`. Обычный и Tracy strict Clippy, fmt,
+187 workspace тестов, locked release прошли. Независимое
+ревью подтвердило тот же skin map, расписание extraction/prepare,
+оба preprocessing пути и консервативный default PbrPlugin.
+При включении marker в viewer GPU/CPU fixture подтвердили
+4→0 и 2→0 подготовленных групп при пустой карте. При наличии
+skin обе motion-версии доступны. Все 28 RGB пар совпали,
+включая реальную деформацию, удаление последнего и reattach.
+Четырёхкадровое окно проверяет установившееся состояние.
+Граница первого кадра опирается на расписание в исходнике.
+
+Portal Lab прошёл 44/44. Обе 200k пары при 3440/120 Hz
+закрылись с exact PNG, startup, texture/terrain/mesh lifecycle.
+Wall p95 Δ −0,006/+0,017 мс, устойчивый выигрыш по кадру,
+старту или sampled RAM не обнаружен. В overhead-reducer
+сохранён первый schema KeyError, уточнённая adaptation
+проверила отсутствие collector по independent raw. Native
+повтор не требовался. 44/16 checkpoints и raw evidence закрыты.
+[Отчёт](SKINNED_BIND_GROUP_EVIDENCE.md)
+
+Локальный *The Visibility Buffer*, стр. 2–5, подтверждает
+полезность раздельного измерения видимости и shading.
+Измерение текущего узкого участка использует фактический
+Bevy pipeline, меняется работа подготовки bind groups,
+алгоритм visibility buffer здесь не переносится.
