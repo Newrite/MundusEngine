@@ -73,7 +73,9 @@ pub struct PortalEye;
 pub struct Surface {
     material: Handle<Aperture>,
     size: UVec2,
-    entity: Entity,
+    pub entity: Entity,
+    pub main_camera: Entity,
+    pub portal_camera: Entity,
     pub active: bool,
 }
 
@@ -110,12 +112,6 @@ fn setup(
             Visibility::Hidden,
         ))
         .id();
-    commands.insert_resource(Surface {
-        material,
-        size,
-        entity,
-        active: false,
-    });
     let color = Color::srgb(0.10, 0.16, 0.23);
     let projection = Projection::Perspective(PerspectiveProjection {
         near: MAIN_NEAR,
@@ -142,23 +138,34 @@ fn setup(
     if editor.is_some() {
         main_eye.insert(PrimaryEguiContext);
     }
-    commands.spawn((
-        PortalEye,
-        Camera3d::default(),
-        Camera {
-            order: -1,
-            is_active: false,
-            clear_color: color.into(),
-            ..default()
-        },
-        projection,
-        RenderTarget::Image(image.into()),
-        RenderLayers::none(),
-        Msaa::Off,
-        Tonemapping::None,
-        DebandDither::Disabled,
-        NoIndirectDrawing,
-    ));
+    let main_camera = main_eye.id();
+    let portal_camera = commands
+        .spawn((
+            PortalEye,
+            Camera3d::default(),
+            Camera {
+                order: -1,
+                is_active: false,
+                clear_color: color.into(),
+                ..default()
+            },
+            projection,
+            RenderTarget::Image(image.into()),
+            RenderLayers::none(),
+            Msaa::Off,
+            Tonemapping::None,
+            DebandDither::Disabled,
+            NoIndirectDrawing,
+        ))
+        .id();
+    commands.insert_resource(Surface {
+        material,
+        size,
+        entity,
+        main_camera,
+        portal_camera,
+        active: false,
+    });
     let mut layers = RenderLayers::none();
     for i in 1..=index.0.spaces.len() {
         layers = layers.with(i);
@@ -227,13 +234,15 @@ pub fn update_views(
     let (camera, rtt_transform, projection, rtt_layers, render_target) = &mut *rtt;
     let candidate = portal::candidate(&index.0, &pilot, aspect);
     let active = candidate.as_ref().is_some_and(|c| {
-        c.visible && c.demand && stream.resident_names().any(|s| s == c.target.space)
+        c.demand
+            && (c.visible || !stream.ready(&c.target.space))
+            && stream.resident_names().any(|s| s == c.target.space)
     });
     if camera.is_active != active {
         camera.is_active = active;
     }
     surface.active = active;
-    let show = candidate.as_ref().is_some_and(|c| c.visible);
+    let show = !stream.aperture_ready || candidate.as_ref().is_some_and(|c| c.visible);
     if let Ok(mut vis) = visibility.get_mut(surface.entity) {
         vis.set_if_neq(if show {
             Visibility::Visible
@@ -257,7 +266,14 @@ pub fn update_views(
         let dest_eye = transform(mapped);
         rtt_transform.set_if_neq(dest_eye);
         rtt_layers.set_if_neq(stream::layer(&index.0, &c.target.space));
-        let clipped = clipped_projection(dest_eye, transform(c.target.pose), aspect);
+        let clipped = if c.visible {
+            clipped_projection(dest_eye, transform(c.target.pose), aspect)
+        } else {
+            PerspectiveProjection {
+                aspect_ratio: aspect,
+                ..default()
+            }
+        };
         if !matches!(&**projection,Projection::Perspective(p) if p.near == clipped.near && p.near_clip_plane == clipped.near_clip_plane && p.aspect_ratio == clipped.aspect_ratio)
         {
             **projection = Projection::Perspective(clipped);
