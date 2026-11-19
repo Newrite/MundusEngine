@@ -7,7 +7,10 @@ use crate::{
     terrain::{SampleChange, grid_axis_position, sample_surface, surface_axis},
 };
 
+mod tiles;
 mod topology;
+
+pub use tiles::TerrainTile;
 
 #[cfg(test)]
 mod tests;
@@ -170,10 +173,23 @@ impl TerrainLayout {
         lod: TerrainLod,
         sample: impl Fn([u32; 2]) -> Option<TerrainSample>,
     ) -> Result<TerrainPage, WorldError> {
-        let topology = Topology::new(cells, lod);
+        self.build_geometry(
+            &Topology::new(cells, lod),
+            |[x, z]| [start[0] + x, start[1] + z],
+            0,
+            sample,
+        )
+    }
+
+    fn build_geometry(
+        &self,
+        topology: &Topology,
+        coordinate: impl Fn([u32; 2]) -> [u32; 2],
+        stitch_mask: u8,
+        sample: impl Fn([u32; 2]) -> Option<TerrainSample>,
+    ) -> Result<TerrainPage, WorldError> {
         let mut vertices = Vec::with_capacity(topology.vertex_count());
-        for [x, z] in topology.samples() {
-            let coordinate = [start[0] + x, start[1] + z];
+        for coordinate in topology.samples().map(coordinate) {
             let source = self.source_vertex(coordinate, &sample)?;
             let [x, z] = self.xz(coordinate);
             vertices.push(TerrainVertex {
@@ -184,7 +200,7 @@ impl TerrainLayout {
         }
         Ok(TerrainPage {
             vertices,
-            indices: topology.indices(),
+            indices: topology.indices(stitch_mask),
         })
     }
 
@@ -200,16 +216,33 @@ impl TerrainLayout {
         let mut hash = blake3::Hasher::new();
         hash.update(b"mundus.terrain-page/v1\0")
             .update(lod.label().as_bytes());
+        self.hash_layout_and_address(&mut hash, coord);
+        self.hash_samples(
+            hash,
+            terrain,
+            topology
+                .samples()
+                .map(|[x, z]| [start[0] + x, start[1] + z]),
+        )
+    }
+
+    fn hash_layout_and_address(&self, hash: &mut blake3::Hasher, coord: [u32; 2]) {
         for value in self.origin.into_iter().chain([self.spacing]) {
             hash.update(&value.to_le_bytes());
         }
         for value in self.dimensions.into_iter().chain(coord) {
             hash.update(&value.to_le_bytes());
         }
-        for [x, z] in topology.samples() {
-            let source = self.source_vertex([start[0] + x, start[1] + z], |coordinate| {
-                terrain.sample(coordinate)
-            })?;
+    }
+
+    fn hash_samples(
+        &self,
+        mut hash: blake3::Hasher,
+        terrain: &Terrain,
+        coordinates: impl Iterator<Item = [u32; 2]>,
+    ) -> Result<[u8; 32], WorldError> {
+        for coordinate in coordinates {
+            let source = self.source_vertex(coordinate, |coordinate| terrain.sample(coordinate))?;
             hash.update(&source.sample.material.to_le_bytes());
             for height in [source.sample.height].into_iter().chain(source.heights) {
                 hash.update(&height.to_le_bytes());
@@ -225,23 +258,36 @@ impl TerrainLayout {
         bytes: &[u8],
     ) -> Result<TerrainPage, WorldError> {
         let (start, cells) = self.checked_page(coord)?;
-        let topology = Topology::new(cells, lod);
+        self.decode_geometry(
+            &Topology::new(cells, lod),
+            |[x, z]| [start[0] + x, start[1] + z],
+            0,
+            bytes,
+        )
+    }
+
+    fn decode_geometry(
+        &self,
+        topology: &Topology,
+        coordinate: impl Fn([u32; 2]) -> [u32; 2],
+        stitch_mask: u8,
+        bytes: &[u8],
+    ) -> Result<TerrainPage, WorldError> {
         let expected = topology.byte_len();
         if bytes.len() != expected {
             return Err(invalid(format!(
-                "terrain page {coord:?} has {} bytes, expected {expected}",
+                "terrain geometry has {} bytes, expected {expected}",
                 bytes.len()
             )));
         }
 
         let mut vertices = Vec::with_capacity(topology.vertex_count());
-        for ([x, z], encoded) in topology.samples().zip(bytes.as_chunks::<VERTEX_BYTES>().0) {
-            let [x, z] = self.xz([start[0] + x, start[1] + z]);
-            vertices.push(TerrainVertex::decode([x, z], encoded)?);
+        for (sample, encoded) in topology.samples().zip(bytes.as_chunks::<VERTEX_BYTES>().0) {
+            vertices.push(TerrainVertex::decode(self.xz(coordinate(sample)), encoded)?);
         }
         Ok(TerrainPage {
             vertices,
-            indices: topology.indices(),
+            indices: topology.indices(stitch_mask),
         })
     }
 
@@ -342,12 +388,17 @@ impl TerrainLayout {
         terrain: &Terrain,
         coord: [u32; 2],
     ) -> Result<([u32; 2], [u32; 2]), WorldError> {
+        self.check_source(terrain)?;
+        self.checked_page(coord)
+    }
+
+    fn check_source(&self, terrain: &Terrain) -> Result<(), WorldError> {
         let [width, depth] = self.dimensions;
         let sample_count = usize::try_from(u64::from(width) * u64::from(depth));
         if *self != Self::from(terrain) || sample_count != Ok(terrain.samples.len()) {
             return Err(invalid("terrain source does not match page layout"));
         }
-        self.checked_page(coord)
+        Ok(())
     }
 
     fn normal_coordinates(&self, [x, z]: [u32; 2]) -> [[u32; 2]; 4] {
