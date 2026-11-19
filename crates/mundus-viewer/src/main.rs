@@ -1,3 +1,5 @@
+#[cfg(feature = "allocator-metrics")]
+mod allocator_metrics;
 mod config;
 mod editor;
 mod environment;
