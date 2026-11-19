@@ -1,5 +1,7 @@
-use super::{TERRAIN_PAGE_PREFIX, TerrainLayout, TerrainLod, TerrainPage, Topology};
-use crate::{Terrain, WorldError, invalid};
+use super::{
+    TERRAIN_PAGE_PREFIX, TerrainGeometrySnapshot, TerrainLayout, TerrainLod, TerrainPage, Topology,
+};
+use crate::{Terrain, TerrainSample, WorldError, invalid};
 
 /// A node spanning up to 2^level existing terrain pages along each axis.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -13,6 +15,7 @@ impl TerrainTile {
     pub const X_MAX: u8 = 2;
     pub const Z_MIN: u8 = 4;
     pub const Z_MAX: u8 = 8;
+    const ALL_SIDES: u8 = Self::X_MIN | Self::X_MAX | Self::Z_MIN | Self::Z_MAX;
 }
 
 struct TileGrid {
@@ -118,20 +121,41 @@ impl TerrainLayout {
         self.check_source(terrain)?;
         let grid = self.checked_tile(tile, 0)?;
         let topology = Topology::new(grid.cells(), TerrainLod::Coarse);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"mundus.terrain-tile/v1\0")
-            .update(&[tile.level]);
-        self.hash_layout_and_address(&mut hash, tile.coord);
         self.hash_samples(
-            hash,
+            self.tile_hasher(tile),
             terrain,
             topology.samples().map(|coord| grid.sample(coord)),
         )
     }
 
+    /// Capture a level-one or coarser tile from the retained source samples and their normals' inputs.
+    /// All stitch masks share this snapshot and its V6 source digest.
+    pub fn capture_tile(
+        &self,
+        tile: TerrainTile,
+        sample: impl FnMut([u32; 2]) -> Option<TerrainSample>,
+    ) -> Result<TerrainGeometrySnapshot, WorldError> {
+        let grid = self.checked_tile(tile, 0)?;
+        self.capture_geometry(
+            Topology::new(grid.cells(), TerrainLod::Coarse),
+            |coord| grid.sample(coord),
+            self.tile_hasher(tile),
+            TerrainTile::ALL_SIDES,
+            sample,
+        )
+    }
+
+    fn tile_hasher(&self, tile: TerrainTile) -> blake3::Hasher {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"mundus.terrain-tile/v1\0")
+            .update(&[tile.level]);
+        self.hash_layout_and_address(&mut hash, tile.coord);
+        hash
+    }
+
     fn checked_tile(&self, tile: TerrainTile, stitch_mask: u8) -> Result<TileGrid, WorldError> {
         self.validate()?;
-        if tile.level == 0 || stitch_mask & !0x0f != 0 {
+        if tile.level == 0 || stitch_mask & !TerrainTile::ALL_SIDES != 0 {
             return Err(invalid(format!(
                 "invalid overview tile level or stitch mask for {tile:?}"
             )));

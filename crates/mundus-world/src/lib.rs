@@ -26,7 +26,8 @@ pub use records::{
 };
 pub use terrain::{Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSurface};
 pub use terrain_pages::{
-    TerrainLayout, TerrainLod, TerrainPage, TerrainPageSnapshot, TerrainTile, TerrainVertex,
+    TerrainGeometrySnapshot, TerrainLayout, TerrainLod, TerrainPage, TerrainPageSnapshot,
+    TerrainTile, TerrainVertex,
 };
 pub use texture::{MipTail, TextureAsset, TextureLayout};
 
