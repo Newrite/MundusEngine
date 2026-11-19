@@ -290,6 +290,11 @@ impl TerrainFlightRoute {
             directory.join("flight_setup.json"),
             serde_json::to_vec_pretty(&setup)?,
         )?;
+        let allocator_column = if cfg!(feature = "allocator-metrics") {
+            ",rust_live_requested_bytes"
+        } else {
+            ""
+        };
         let mut trace = BufWriter::new(File::create(directory.join("flight.csv"))?);
         writeln!(
             trace,
@@ -297,10 +302,13 @@ impl TerrainFlightRoute {
              before_x,before_y,before_z,before_qx,before_qy,before_qz,before_qw,\
              proposed_x,proposed_y,proposed_z,proposed_qx,proposed_qy,proposed_qz,proposed_qw,\
              actual_x,actual_y,actual_z,actual_qx,actual_qy,actual_qz,actual_qw,\
-             proposed_required,proposed_confirmed,required,confirmed,coarse,fine,reserved_bytes,gpu_budget,terrain_update_ms"
+             proposed_required,proposed_confirmed,required,confirmed,coarse,fine,reserved_bytes,gpu_budget,terrain_update_ms{allocator_column}"
         )?;
         let mut events = BufWriter::new(File::create(directory.join("flight_events.csv"))?);
-        writeln!(events, "elapsed_ms,event,leg,direction,x,y,z,width,height")?;
+        writeln!(
+            events,
+            "elapsed_ms,event,leg,direction,x,y,z,width,height{allocator_column}"
+        )?;
         info!(
             "terrain flight world={} space={} samples={:?} origin={:?} spacing={} x={}..{} y={} z={} laps={} speed={speed}",
             index.id,
@@ -361,11 +369,12 @@ impl TerrainFlightRoute {
         let [x, y, z] = at.to_array();
         let (number, direction) = leg_fields(leg);
         let elapsed_ms = ms(elapsed);
-        writeln!(
+        write!(
             self.events,
             "{elapsed_ms:.3},{event},{number},{direction},{x},{y},{z},{},{}",
             size.x, size.y
         )?;
+        finish_sample_row(&mut self.events)?;
         self.events.flush()?;
         info!("terrain flight {event} at {elapsed_ms:.3} ms leg={number} {direction} eye={at}");
         Ok(())
@@ -540,7 +549,7 @@ impl TerrainFlightRoute {
             let [qx, qy, qz, qw] = pose.rotation;
             write!(self.trace, ",{x},{y},{z},{qx},{qy},{qz},{qw}")?;
         }
-        writeln!(
+        write!(
             self.trace,
             ",{},{},{},{},{coarse},{fine},{reserved},{budget},{:.6}",
             sample.coverage.required,
@@ -549,6 +558,7 @@ impl TerrainFlightRoute {
             coverage.confirmed,
             ms(terrain.update_duration()),
         )?;
+        finish_sample_row(&mut self.trace)?;
         self.recorded_rows += 1;
         Ok((coverage, outcome))
     }
@@ -712,6 +722,16 @@ fn window_pixel_variation(image: &Image) -> Result<bool, Box<dyn Error>> {
         return Ok(false);
     };
     Ok(rest.iter().any(|pixel| pixel[..3] != first[..3]))
+}
+
+fn finish_sample_row(writer: &mut impl Write) -> io::Result<()> {
+    #[cfg(feature = "allocator-metrics")]
+    write!(
+        writer,
+        ",{}",
+        crate::allocator_metrics::live_requested_bytes()
+    )?;
+    writeln!(writer)
 }
 
 fn ms(duration: Duration) -> f64 {
