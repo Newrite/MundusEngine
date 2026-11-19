@@ -51,12 +51,12 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | COOK | OPEN | V6 release `5ed3795` собрал 8192 базовых и 1365 дальних payload за 23,597 с. Правка на 14 518 семплах перестроила 164 базовых и 43 overview продукта. Повтор записал 0 B. Целевой full-world cook открыт. |
 | PACK | OPEN | Raw pack V1 через общий VFS. На `e39e8d7` все 9 657 ключей (193 453 324 B) совпали в pack и cooked loose. В обоих порядках на 200k совпали полный стартовый PNG и оба PNG у горизонта. Pack прочитал на 29,26% больше VFS payload bytes для ровно тех же 96 стартовых mip. Ранее `5ed3795` подтвердил repack после массовой правки. Cold I/O и полный целевой corpus открыты. [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
 | VISUAL | OPEN | V6 заменил границу ближнего окна полным дальним покрытием на исходной сетке. Во всех шести midpoint readbacks 0 фоновых пикселей внутри проекции. Portal Lab повторно подтвердил воду, траву, PBR и тени. Полный exterior открыт. |
-| STREAM | OPEN | `bd1826f` подтвердил 200k V6 coverage/trajectory, 5k/200k exact карты LOD/mip и профиль p95/p99 0,507/0,608 мс, 0/3288 moving >2 мс. Ранее `59ec9fa` подтвердил тесный terrain budget, release и reload. Точный целевой exterior открыт. [Замеры](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
+| STREAM | OPEN | `41f61aa8` прошёл 315,122 с подтверждённого движения за 6 кругов на 200k, 0 holds, 58 terrain columns на каждом плече. Near/far release и reload подтверждены на каждом круге. На `bd1826f` CPU streaming p95/p99 0,507/0,608 мс. Полный целевой exterior открыт. [Маршрут](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [CPU](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | `2a12e1d`, 3440/200k/горизонт. Vulkan/DX12 recorder p95 17,487/17,481 мс, GPU RenderGraph p95 3,927/5,196 мс. Прямой Tracy контроль обнаружил Windows post-acquire wait 13,428 мс p95 на Vulkan. Ранее `bd1826f` дал CPU streaming p95/p99 0,507/0,608 мс, порог p95 0,5 мс открыт. PresentMon пуст, Vulkan first-pixel-out вернул нули. Последние подтверждённые 111,10 FPS относятся к `5c00ea4`. [Acquisition и DX12](VULKAN_ACQUIRE_TIMING_EVIDENCE.md) · [GPU и CPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
-| START | BLOCKED | `e39e8d7` на 3440/200k/64 MiB: два порядка pack/loose после явного buffered pre-read. Верхняя граница от создания процесса до полного PNG 4,431–4,498 с. Проверены те же точные 96 material/mip, 97 terrain owners, 2 mesh LOD. На pack read-ahead ранее дал 4,212–4,338 с по route clock против 5,810–5,824 с без него. Резидентность OS и shader caches, cold I/O и целевой corpus открыты. [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) · [Read-ahead](TEXTURE_READ_AHEAD_EVIDENCE.md) |
-| EDITOR | OPEN | `bd1826f` подтвердил кисть, Undo/Redo, Save/cook и exact live/cooked loose PNG, две страницы, 13 точек шва, семь границ. V7 endpoint прошёл Save/reopen/repack, 22 PNG совпали в pack/loose. `6c7b917` ранее подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
+| PERF | BLOCKED | `41f61aa8` дал p95/p99 таймера приложения 17,471/18,145 мс в подтверждённом движении. WDDM и логические резервы совпали на кругах 4–6. Медиана working set 690,832→693,234 МиБ. Более ранний `2a12e1d` дал GPU RenderGraph p95 3,927 мс на Vulkan и 5,196 мс на DX12. Порог frame-critical streaming и фактический показ открыты. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [GPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
+| START | BLOCKED | `41f61aa8` на 3440/200k: первая сессия новой staged копии и повтор после чтения. Верхние границы process-to-full PNG 4,636 и 4,467 с, интервалы пересекаются. Полная геометрия и те же точные 96 target mips. Состояние OS/device/shader caches, cold I/O и целевой corpus открыты. [Готовность](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
+| EDITOR | OPEN | `41f61aa8` подтвердил реальный выбор, move/Undo/Redo, Height/Smooth/Paint через seam, Save, независимый процесс editor reopen и incremental cook. Packed runtime сохранил pose/base/Inspectable, ROI совпал. Повтор cook записал 0 B. Полный целевой мир открыт. [Round trip](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
 | QUALITY | OPEN | `bd1826f` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, обе locked release, 2×2 exact replay на 5k/200k, независимое ревью, реальный horizon/Tracy, Portal Lab и editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 
@@ -2087,3 +2087,139 @@ SHA-256 viewer
 Логи и receipts в `artifacts/checked-range-open`. Код интегрирован
 fast-forward. Измерения pack/loose принадлежат `e39e8d7`. Влияние
 однократного открытия файла на время работы отдельно не измерялось.
+
+
+## Первый запуск отдельной копии и длительный маршрут на текущем release
+
+Предыдущий turn дал наблюдаемое продвижение: `fdc6a90` содержит A/B
+pack и loose со сверкой всех ключей, `41f61aa8` устраняет двойное
+открытие и прошёл Portal Lab. Проверяем актуальные viewer и cooker
+`41f61aa8b23cfd5bd8ceb03876e074d0bc4da8af` из frozen receipt.
+
+Обычный Vulkan FIFO, 3440×1440, 120 Hz, настройки покрытия и 200k
+авторский мир как в закрытом A/B. Сделать одну новую копию pack на
+том же томе через обычный `robocopy /J /NOOFFLOAD`, без перезаписи
+активного набора. Включить `active.idx`, 12 sealed shards и требуемый
+`catalog.lock`. Файловые имена, размеры, режим тома и copy command
+фиксируются до viewer без чтения payload новой копии. Первый процесс
+открывает копию обычным способом. Следующий процесс использует ровно
+тот же путь после явного buffered read/hash всех index/shards.
+Записать время между копированием и запуском, между pre-read и запуском,
+оба process-to-coarse и process-to-target brackets, память и route.
+Перед вторым arm и после последнего проверяем целостность целевого
+дерева по независимым SHA. Для первой сессии доказуемо отсутствие
+предварительного чтения файла самим harness. Реальная резидентность
+Windows, дисковые чтения, shader cache остаются отдельными вопросами.
+Старое ограничение WPR и план подтверждения physical file/disk
+correlation сохранены. [Robocopy](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy)
+
+Длительный прогон на том же frozen binary после явной подготовки:
+6 кругов, 12 плеч, 60/75 м/с, >300 с движения после полного readback.
+Обычное окно и штатные бюджеты. Сверить карту через строгий startup
+oracle для начального состояния, все границы и checkpoint poses,
+траекторию, texture/mesh/terrain lifetimes и резервы, memory samples
+и frame wall за всё движение и по кругу. Отдельно проверить тренд
+working set после первых кругов и отсутствие роста живых резервов.
+Старый one-lap oracle нельзя выдать за проверку всего многокругового
+маршрута. Сравнение первого старта и прогретого делается на двух
+однокруговых arms. Снимки полного старта и первого круга везде exact.
+
+Самопроверка: у пары одинаковый бинарник и путь; нужна post-hash и
+независимая проверка полного target, startup clock включает VFS mount.
+Fresh copy не переименовывается в cold. Длительность
+меряется от первого движения, не от создания процесса. Для кадров
+требуется actual output measurement, recorder wall помечается отдельно.
+
+## Диагностика обновления итогового изображения
+
+Текущие Vulkan first-pixel timestamps равны нулю, а PresentMon ранее
+не вернул строки. Рассматриваем внешний малый Windows monitor probe
+через Desktop Duplication. `LastPresentTime` является QPC отметкой
+изменения desktop image. `AccumulatedFrames` помечает пропуски доступа
+между sample, mouse-only update имеет нулевую отметку изображения.
+Для атрибуции нужен точный foreground PID/HWND, участок внутри его
+client area на том же физическом output и проверка реально меняющихся
+пикселей при движении. Никаких сохранённых скриншотов рабочего стола,
+изменения настроек или прав. Малый независимый positive control
+должен давать известные изменения; статический клиент и потеря
+foreground обязаны исключить ложные samples. Отдельный отчёт
+о sample loss, QPC и влиянии collector. Эти данные характеризуют
+обновление desktop image, физический scanout требует другого источника.
+DXGI swapchain statistics на DirectX проверяем отдельно, если
+external probe не даёт пригодных данных.
+[DXGI frame info](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_outdupl_frame_info)
+· [Swapchain statistics](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-getframestatistics)
+
+
+## Editor round trip на актуальном release
+
+Использовать `41f61aa8` frozen ordinary viewer/cooker и точный
+test executable из его workspace receipt. На реальном egui
+panel проверить выбор и move/undo/redo у `portal-jamb-west`,
+отдельный выбор и сохранённый перенос `sculpture-west` на 0,5 м,
+Height/Smooth/Paint по обе стороны terrain seam, Save и reopen.
+Слой экспортируется из теста отдельно, исходные файлы неизменны.
+На свежем приватном pack сначала обычный baseline cook с product
+cache, затем incremental cook этого же pack со слоем и повтор
+без изменений. Сохранить статистику rebuilt/reused и published payload.
+
+Для нового процесса editor/reopen проверить тот же файл слоя и
+реальное содержимое pose/terrain. Затем обычный viewer из
+incremental pack подтверждает placement identity/transform через
+mesh lifecycle и readback, terrain seam через независимый verifier,
+и ожидаемое изменение изображения. Авторская копия, слой и pack
+разделены. При недоступности полного Portal Lab route в authoring
+режиме используем короткую предусмотренную live route с
+соответствующим oracle, явно фиксируем достигнутую границу.
+Старый endpoint harness теряет product cache при копировании
+published snapshot, поэтому сам по себе не доказывает incremental cook.
+
+Первый staged pack `41f61aa8` скопирован за 757 мс.
+Исходный авторский pack на 200 000 размещений остался неизменённым. Первый
+viewer запущен через 124,108 мс после copy, без payload read
+со стороны harness. Второй через 66,066 мс после buffered
+read/hash 194 745 559 B (262,648 мс). Оба code 0, оба post-hash
+прошли. Верхние границы process-to-full PNG 4,636 и 4,467 с,
+интервалы пересекаются. Тот же полный PNG и первые две
+движущиеся позы. Coarse PNG различался. Оба состояния OS/driver
+cache неизвестны. Данные в `artifacts/staged-pack-startup/pair-1`.
+
+Six-lap viewer PID 26280 и PTY 92748 закрылись с code 0.
+Независимая редукция насчитала 315,122 с движения по принятым
+соседним позам с проверкой скорости, 0 coverage holds и все
+14 PNG. Таймер приложения p95/p99 17,471/18,145 мс в движении.
+Логические резервы и выборки WDDM стабильны в кругах 4–6.
+Медиана working set в тех же кругах выросла на 2,402 МиБ,
+причина пока открыта. Проверены release и повторная загрузка
+обоих terrain срезов, завершающее освобождение stale textures.
+Вход и отчёт `artifacts/staged-pack-startup/soak-1`.
+
+Тот же `41f61aa8` подтвердил editor V7 на Portal Lab. Реальный
+panel выполнил move/Undo/Redo стойки. Скульптура при отдельном
+выборе и Save перенесена на 0,5 м. Новый editor PID 20548
+и обычный packed viewer показали сохранённые base, pose и marker.
+Кисти высоты, сглаживания и материала прошли общую границу.
+1 734 height/material checks, 13 точек шва, две изменённые
+страницы и семь точных рёбер. Reopen и cook совпали в заданной
+области 310×190, где исходный вид отличается на 10 225 пикселей.
+Инкрементальный cook перестроил 1 сцену и 4 страницы, переиспользовал
+1 сцену и 8 страниц, записал 35 199 B. Повтор без изменения
+записал 0 B. Исходные SHA сохранены. Нативный слот закрыт
+в 20:34:06.528Z. [Отчёт](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md)
+
+Desktop Duplication control 01 с собственным окном GDI подтвердил
+положение на DISPLAY1 и отфильтровал 144 события потери foreground.
+277 AcquireNextFrame завершились timeout, ни одного desktop image.
+GDI fixture не даёт независимый compositor present ID. Сохраняем
+исходный отрицательный контроль. Следующая гипотеза проверяется
+маленьким D3D11 flip swapchain с receipt успешного Present и
+DXGI stats. Viewer с capture пока не запущен.
+
+
+D3D11 контроль 02 на DISPLAY1 подтвердил 111 последовательных
+успешных submitted Present IDs. После первого DISJOINT все
+110 успешных GetFrameStatistics содержали нулевые показания.
+Observer снова записал 277 timeout и 144 отклонения из-за
+foreground. Оба PID завершились с кодом 0, capture к viewer
+не подключали. Эти API на стенде не дали показаний, пригодных
+для сравнения кадров. [Контроли показа](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md)
