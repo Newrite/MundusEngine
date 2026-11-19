@@ -251,3 +251,17 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+impl PlacementDemand {
+    pub(super) fn replay_main(&mut self, index: &PlacementIndex, view: &TextureView) {
+        self.meshes.clear();
+        self.textures.clear();
+        for g in &index.groups {
+            if let Some(slot) = g.mesh {
+                self.meshes.entry(slot).or_default().add(true, 0);
+            }
+        }
+        self.project(index, view, true, true);
+    }
+}
