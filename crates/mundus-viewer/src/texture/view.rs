@@ -138,7 +138,8 @@ impl TextureView {
     // Clip box edges to the near plane before projecting. Clamping the depth
     // of a corner behind the eye would artificially enlarge narrow objects.
     fn screen_bounds(&self, corners: &[Vec3; 8], near: f32) -> Option<Rect> {
-        let eye = corners.map(|p| self.eye.rotation.inverse() * (p - self.eye.translation));
+        let rotation = self.eye.rotation.inverse();
+        let eye = corners.map(|p| rotation * (p - self.eye.translation));
         let mut low = Vec2::splat(f32::INFINITY);
         let mut high = -low;
         let mut include = |p: Vec3| {
@@ -146,12 +147,18 @@ impl TextureView {
             low = low.min(xy);
             high = high.max(xy);
         };
-        for (i, &p) in eye.iter().enumerate().filter(|(_, p)| p.z <= -near) {
-            include(p);
-            for bit in [1, 2, 4] {
-                let q = eye[i ^ bit];
-                if q.z > -near {
-                    include(p.lerp(q, (-near - p.z) / (q.z - p.z)));
+        if eye.iter().all(|p| p.z <= -near) {
+            for p in eye {
+                include(p);
+            }
+        } else {
+            for (i, &p) in eye.iter().enumerate().filter(|(_, p)| p.z <= -near) {
+                include(p);
+                for bit in [1, 2, 4] {
+                    let q = eye[i ^ bit];
+                    if q.z > -near {
+                        include(p.lerp(q, (-near - p.z) / (q.z - p.z)));
+                    }
                 }
             }
         }
@@ -282,5 +289,36 @@ mod tests {
         assert_eq!(pixels(0., 2.), None);
         assert_eq!(pixels(10., -2.), None);
         assert!(pixels(0., 0.).is_some());
+    }
+    #[test]
+    fn projected_boxes_preserve_near_edges_and_portal_crop() {
+        let view = TextureView {
+            eye: Transform::IDENTITY,
+            focal: 8.0,
+            size: Vec2::splat(128.0),
+            crop: Rect::from_corners(Vec2::splat(-64.0), Vec2::splat(64.0)),
+            near: 1.0,
+            plane: None,
+            prefetch: false,
+        };
+        let box_at = |z, half_depth| {
+            SubjectBounds::from_half_extent(
+                Transform::from_xyz(0.0, 0.0, z),
+                Vec3::new(1.0, 2.0, half_depth),
+            )
+        };
+        // Perspective scale is 8/depth. The nearest retained face, or its
+        // intersection with the near plane, sets the projected height.
+        assert_eq!(view.pixels(&box_at(-3.0, 1.0)), Some(16));
+        assert_eq!(view.pixels(&box_at(-2.0, 1.0)), Some(32));
+        assert_eq!(view.pixels(&box_at(-1.0, 1.0)), Some(32));
+        assert_eq!(view.pixels(&box_at(2.0, 0.5)), None);
+        let portal = TextureView {
+            crop: Rect::from_corners(Vec2::new(-3.0, -5.0), Vec2::new(2.0, 3.0)),
+            plane: Some((Vec3::new(0.0, 0.0, -2.0), Vec3::Z)),
+            ..view
+        };
+        assert_eq!(portal.pixels(&box_at(-2.0, 1.0)), Some(8));
+        assert_eq!(portal.pixels(&box_at(-5.0, 1.0)), None);
     }
 }
