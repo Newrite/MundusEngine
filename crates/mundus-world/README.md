@@ -2,7 +2,7 @@
 
 Mount `data/portal-lab` as the loose authoring root. Portal Lab is an original two-space map with a cool stone courtyard, a warm observatory, and a single bidirectional opening at `courtyard-observatory`. From the spawn, move along −Z through the courtyard opening. The observatory opens toward +X. Its near column partly occludes the orrery as the view moves laterally.
 
-## Version 6 resources
+## World and user-layer resources
 
 | Logical key | Record fields |
 | --- | --- |
@@ -15,7 +15,7 @@ Mount `data/portal-lab` as the loose authoring root. Portal Lab is an original t
 | `terrain/{space}/{x}-{z}-{coarse|fine}.terrain` | Derived terrain page payload |
 | `terrain/{space}/overview/{level}/{x}-{z}.terrain` | Derived medium- and far-terrain tile payload |
 
-Every record root declares `version: 6`. Readers reject other versions and unknown fields. Resource names are canonical relative paths with lowercase ASCII components. A space has its own `id`, `scene` payload path, and axis-aligned `bounds` with finite, strictly increasing XYZ `min` and `max`. Space IDs and resource paths are each unique within the world. Resource paths cannot conflict as files and directories. Use record IDs matching `[a-z0-9][a-z0-9_-]*`.
+The world index and scene records declare `version: 6`. The sparse user layer declares `version: 7`. Readers validate the version for each record type and reject unknown fields. Resource names are canonical relative paths with lowercase ASCII components. A space has its own `id`, `scene` payload path, and axis-aligned `bounds` with finite, strictly increasing XYZ `min` and `max`. Space IDs and resource paths are each unique within the world. Resource paths cannot conflict as files and directories. Use record IDs matching `[a-z0-9][a-z0-9_-]*`.
 
 A pose has finite XYZ `translation` and XYZW `rotation` in the space's local coordinates. Quaternion length squared must be within 0.0001 of one. A placement has an `id` unique inside its space, a `pose`, and a `base` referencing a world-unique base object ID. It may carry the typed `marker` value `inspectable`. Placements and base objects can carry independent `origin` strings for provenance. The cooker preserves those strings as authored.
 
@@ -55,7 +55,7 @@ Each `grass_patches` entry has an `id`, finite XZ `min` and `max` ordered strict
 
 Open only the index at runtime with `WorldIndex::from_bytes`. The index requires a `representation` of `authoring` or `cooked`. Runtime accepts either representation. Read a scene on demand at its declared payload key. Decode it with `SpaceScene::from_bytes`, then call `WorldIndex::check_scene` to validate its terrain representation, references, and bounds. Call `SpaceScene::check_in_space` when the caller already has the requested space, index representation, and prepared base and mesh lookups.
 
-`WorldEditor::open` requires an `authoring` index, then loads the editable scenes from a logical-key reader. It applies an optional user layer named by `USER_LAYER_KEY`. The layer's `world` matches the index ID. Its `portals` entries use `id` and `half_size`, `placements` use `space`, `id`, and `pose`, and `terrain_samples` use `space`, integer XZ `coordinate`, and `sample`. Duplicate targets, dangling references, invalid values, and read errors other than absence are errors. Aperture edits adjust the traversable rectangle within the authored structural frame.
+`WorldEditor::open` requires an `authoring` index, then loads the editable scenes from a logical-key reader. It applies an optional user layer named by `USER_LAYER_KEY`. The layer's `world` matches the index ID. Each `portals` entry identifies a link by its immutable `id` and includes at least one changed field from `a`, `b` and `half_size`. A changed endpoint contains its `space` and full `pose`. Omitted fields inherit the source index. The editor and cooker validate the merged endpoints and aperture together against the authored `frame_half_size` and both endpoint spaces before reading scenes. The layer�s `placements` use `space`, `id`, and `pose`, and `terrain_samples` use `space`, integer XZ `coordinate`, and `sample`. Duplicate targets, dangling references, invalid values, and read errors other than absence are errors. Both endpoint poses, their space IDs and the aperture can be applied, undone and redone as one command.
 
 Each brush stroke visits the grid samples whose published `sample_position` lies within its radius. Height and smooth edits use linear radial falloff. Smooth computes a 3×3 average from the samples before the stroke. Paint assigns the material for the closed disk. Changes outside validated bounds reject the entire stroke. Undo and redo retain in-session changes, and `write_user_layer` writes sparse overrides relative to the original authoring records. The caller owns publication of that file.
 

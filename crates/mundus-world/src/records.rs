@@ -84,10 +84,10 @@ struct SceneRecord {
 }
 
 // Distinguish an omitted optional field from one explicitly set to null.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<Option<T>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl TryFrom<SceneRecord> for SpaceScene {
@@ -221,10 +221,9 @@ impl WorldIndex {
 
     pub(crate) fn check_portal<'a>(
         portal: &Portal,
-        half_size: [f32; 2],
         find_space: impl Fn(&str) -> Option<&'a Space>,
     ) -> Result<(), WorldError> {
-        portal.validate_half_size(half_size)?;
+        portal.validate_half_size(portal.half_size)?;
         if portal.a.space == portal.b.space {
             return Err(invalid(format!(
                 "portal {} must connect two different spaces",
@@ -367,7 +366,7 @@ impl WorldIndex {
             if !portal_ids.insert(&portal.id) {
                 return Err(invalid(format!("duplicate portal ID {}", portal.id)));
             }
-            Self::check_portal(portal, portal.half_size, |id| spaces_by_id.get(id).copied())?;
+            Self::check_portal(portal, |id| spaces_by_id.get(id).copied())?;
         }
         Ok(())
     }

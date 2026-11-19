@@ -3,12 +3,12 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
-use crate::records::GeometryLookup;
+use crate::records::{GeometryLookup, present};
 use crate::{
-    BaseGeometry, Pose, Record, Space, SpaceScene, Terrain, TerrainBrush, TerrainLayout,
-    TerrainLod, TerrainSample, TerrainSampleChange, TextureLayout, USER_LAYER_KEY,
-    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode,
-    encode, invalid, resource_io, resource_validation,
+    BaseGeometry, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Terrain, TerrainBrush,
+    TerrainLayout, TerrainLod, TerrainSample, TerrainSampleChange, TextureLayout,
+    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError,
+    WorldIndex, WorldRepresentation, decode, encode, invalid, resource_io, resource_validation,
 };
 use std::sync::Arc;
 
@@ -64,12 +64,9 @@ fn cook(
     mut cache: Option<&mut ProductCache<'_>>,
 ) -> Result<(), WorldError> {
     let (mut index, mut edits) = read_header(&mut read)?;
-    let portal_changes = edits
-        .take_portals(&index)
+    edits
+        .apply_portals(&mut index)
         .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
-    for change in portal_changes {
-        index.portals[change.index].half_size = change.after;
-    }
     let geometry = index.geometry_lookup();
     let mut base_hashes = HashMap::new();
     for space in &index.spaces {
@@ -221,7 +218,7 @@ pub struct WorldEditor {
     geometry: Arc<GeometryLookup>,
     space_slots: HashMap<String, usize>,
     scenes: BTreeMap<String, ResidentScene>,
-    portal_originals: BTreeMap<usize, [f32; 2]>,
+    portal_originals: BTreeMap<usize, Portal>,
     pending: BTreeMap<String, Arc<SceneEdits>>,
     journals: BTreeMap<String, SceneJournal>,
     undo: Vec<Edit>,
@@ -334,14 +331,9 @@ impl WorldEditor {
         mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     ) -> Result<Self, WorldError> {
         let (mut index, mut edits) = read_header(&mut read)?;
-        let changes = edits
-            .take_portals(&index)
+        let portal_originals = edits
+            .apply_portals(&mut index)
             .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
-        let mut portal_originals = BTreeMap::new();
-        for change in changes {
-            portal_originals.insert(change.index, change.before);
-            index.portals[change.index].half_size = change.after;
-        }
         Ok(Self {
             space_slots: index
                 .spaces
@@ -458,6 +450,29 @@ impl WorldEditor {
         id: &str,
         half_size: [f32; 2],
     ) -> Result<bool, WorldError> {
+        self.update_portal(id, |portal| portal.half_size = half_size)
+    }
+
+    /// Apply both sides and the aperture as one validated undoable change.
+    pub fn set_portal(
+        &mut self,
+        id: &str,
+        a: PortalEndpoint,
+        b: PortalEndpoint,
+        half_size: [f32; 2],
+    ) -> Result<bool, WorldError> {
+        self.update_portal(id, |portal| {
+            portal.a = a;
+            portal.b = b;
+            portal.half_size = half_size;
+        })
+    }
+
+    fn update_portal(
+        &mut self,
+        id: &str,
+        update: impl FnOnce(&mut Portal),
+    ) -> Result<bool, WorldError> {
         let (index, portal) = self
             .index
             .portals
@@ -465,17 +480,23 @@ impl WorldEditor {
             .enumerate()
             .find(|(_, p)| p.id == id)
             .ok_or_else(|| invalid(format!("unknown portal {id:?}")))?;
-        WorldIndex::check_portal(portal, half_size, |id| self.index.space(id))?;
-        if portal.half_size == half_size {
+        let mut after = portal.clone();
+        update(&mut after);
+        WorldIndex::check_portal(&after, |id| self.index.space(id))?;
+        if same_endpoint(&portal.a, &after.a)
+            && same_endpoint(&portal.b, &after.b)
+            && portal.half_size == after.half_size
+        {
             return Ok(false);
         }
-        let before = portal.half_size;
-        self.portal_originals.entry(index).or_insert(before);
-        self.record(Edit::Portal(ValueChange {
+        self.portal_originals
+            .entry(index)
+            .or_insert_with(|| portal.clone());
+        self.record(Edit::Portal(Box::new(ValueChange {
             index,
-            before,
-            after: half_size,
-        }));
+            before: portal.clone(),
+            after,
+        })));
         Ok(true)
     }
 
@@ -598,7 +619,7 @@ impl WorldEditor {
         Ok(())
     }
 
-    /// Write an already validated journal, preserving V6 source ordering.
+    /// Write an already validated journal, preserving canonical source ordering.
     pub fn write_user_layer(&self, writer: impl io::Write) -> Result<(), WorldError> {
         if let Some((space, _)) = self.pending.first_key_value() {
             return Err(resource_validation(
@@ -616,21 +637,19 @@ impl WorldEditor {
         journals: impl IntoIterator<Item = (&'a String, &'a SceneJournal)>,
     ) -> UserLayer {
         let mut layer = UserLayer {
-            version: WORLD_FORMAT_VERSION,
+            version: USER_LAYER_FORMAT_VERSION,
             world: self.index.id.clone(),
             portals: Vec::new(),
             placements: Vec::new(),
             terrain_samples: Vec::new(),
         };
-        for (&index, &original) in &self.portal_originals {
-            let portal = &self.index.portals[index];
-            if portal.half_size != original {
-                layer.portals.push(PortalOverride {
-                    id: portal.id.clone(),
-                    half_size: portal.half_size,
-                });
-            }
-        }
+        layer.portals.extend(
+            self.portal_originals
+                .iter()
+                .filter_map(|(&index, original)| {
+                    PortalOverride::between(original, &self.index.portals[index])
+                }),
+        );
         for (space, journal) in journals {
             let mut placements: Vec<_> = journal
                 .placements
@@ -706,8 +725,11 @@ impl WorldEditor {
     fn apply(&mut self, edit: &Edit, forward: bool) {
         self.last_change = Some(match edit {
             Edit::Portal(change) => {
-                Arc::make_mut(&mut self.index).portals[change.index].half_size =
-                    change.value(forward);
+                Arc::make_mut(&mut self.index).portals[change.index].clone_from(if forward {
+                    &change.after
+                } else {
+                    &change.before
+                });
                 EditorChange::Portal
             }
             Edit::Placement {
@@ -770,7 +792,7 @@ impl WorldEditor {
 }
 
 enum Edit {
-    Portal(ValueChange<[f32; 2]>),
+    Portal(Box<ValueChange<Portal>>),
     Placement {
         space: String,
         id: String,
@@ -782,6 +804,10 @@ enum Edit {
         pages: BTreeSet<[u32; 2]>,
         samples: Vec<TerrainSampleChange>,
     },
+}
+
+fn same_endpoint(a: &PortalEndpoint, b: &PortalEndpoint) -> bool {
+    a.space == b.space && same_pose(a.pose, b.pose)
 }
 
 fn same_pose(a: Pose, b: Pose) -> bool {
@@ -850,12 +876,6 @@ struct ValueChange<T> {
     after: T,
 }
 
-impl<T: Copy> ValueChange<T> {
-    fn value(&self, forward: bool) -> T {
-        if forward { self.after } else { self.before }
-    }
-}
-
 #[derive(Default)]
 struct SceneChanges {
     placements: Vec<ValueChange<Pose>>,
@@ -899,7 +919,7 @@ pub struct UserLayer {
 }
 
 impl UserLayer {
-    /// Serialize the V6 sparse layer in canonical authoring order.
+    /// Serialize the V7 sparse layer in canonical authoring order.
     pub fn write(&self, writer: impl io::Write) -> Result<(), WorldError> {
         serde_json::to_writer_pretty(writer, self).map_err(|source| WorldError::Json {
             record: Self::NAME,
@@ -912,7 +932,51 @@ impl UserLayer {
 #[serde(deny_unknown_fields)]
 struct PortalOverride {
     id: String,
-    half_size: [f32; 2],
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    a: Option<PortalEndpoint>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    b: Option<PortalEndpoint>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    half_size: Option<[f32; 2]>,
+}
+
+impl PortalOverride {
+    fn between(original: &Portal, current: &Portal) -> Option<Self> {
+        let a = (!same_endpoint(&original.a, &current.a)).then(|| current.a.clone());
+        let b = (!same_endpoint(&original.b, &current.b)).then(|| current.b.clone());
+        let half_size = (original.half_size != current.half_size).then_some(current.half_size);
+        (a.is_some() || b.is_some() || half_size.is_some()).then(|| Self {
+            id: current.id.clone(),
+            a,
+            b,
+            half_size,
+        })
+    }
+
+    fn merged(self, base: &Portal) -> Result<Portal, WorldError> {
+        if self.a.is_none() && self.b.is_none() && self.half_size.is_none() {
+            return Err(invalid(format!("empty portal override {}", self.id)));
+        }
+        Ok(Portal {
+            id: self.id,
+            a: self.a.unwrap_or_else(|| base.a.clone()),
+            b: self.b.unwrap_or_else(|| base.b.clone()),
+            frame_half_size: base.frame_half_size,
+            half_size: self.half_size.unwrap_or(base.half_size),
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -932,6 +996,7 @@ struct TerrainOverride {
 }
 
 impl Record for UserLayer {
+    const CURRENT_VERSION: u32 = USER_LAYER_FORMAT_VERSION;
     const NAME: &'static str = "user layer";
 
     fn version(&self) -> u32 {
@@ -941,7 +1006,7 @@ impl Record for UserLayer {
 
 #[derive(Default)]
 struct LayerEdits {
-    portals: BTreeMap<String, [f32; 2]>,
+    portals: BTreeMap<String, PortalOverride>,
     scenes: BTreeMap<String, SceneEdits>,
 }
 
@@ -954,8 +1019,9 @@ impl LayerEdits {
             )));
         }
         let mut edits = Self::default();
-        for PortalOverride { id, half_size } in layer.portals {
-            if edits.portals.insert(id.clone(), half_size).is_some() {
+        for change in layer.portals {
+            if let Some(duplicate) = edits.portals.insert(change.id.clone(), change) {
+                let id = duplicate.id;
                 return Err(invalid(format!("duplicate portal override {id}")));
             }
         }
@@ -989,33 +1055,30 @@ impl LayerEdits {
         Ok(edits)
     }
 
-    fn take_portals(
+    fn apply_portals(
         &mut self,
-        world: &WorldIndex,
-    ) -> Result<Vec<ValueChange<[f32; 2]>>, WorldError> {
-        let mut changes = Vec::new();
+        world: &mut WorldIndex,
+    ) -> Result<BTreeMap<usize, Portal>, WorldError> {
+        let mut originals = BTreeMap::new();
         if self.portals.is_empty() {
-            return Ok(changes);
+            return Ok(originals);
         }
         let spaces: BTreeMap<_, _> = world
             .spaces
             .iter()
             .map(|space| (space.id.as_str(), space))
             .collect();
-        for (index, portal) in world.portals.iter().enumerate() {
-            if let Some(after) = self.portals.remove(&portal.id) {
-                WorldIndex::check_portal(portal, after, |id| spaces.get(id).copied())?;
-                changes.push(ValueChange {
-                    index,
-                    before: portal.half_size,
-                    after,
-                });
+        for (index, portal) in world.portals.iter_mut().enumerate() {
+            if let Some(change) = self.portals.remove(&portal.id) {
+                let after = change.merged(portal)?;
+                WorldIndex::check_portal(&after, |id| spaces.get(id).copied())?;
+                originals.insert(index, std::mem::replace(portal, after));
             }
         }
         if let Some(id) = self.portals.keys().next() {
             return Err(invalid(format!("override for unknown portal {id}")));
         }
-        Ok(changes)
+        Ok(originals)
     }
 
     fn take_scene(&mut self, space: &str) -> SceneEdits {

@@ -12,7 +12,8 @@ use std::path::Path;
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
     Bounds, Placement, PlacementMarker, Pose, Space, SpaceScene, TerrainLayout, TerrainSample,
-    USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
+    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldIndex,
+    WorldRepresentation,
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
@@ -175,7 +176,7 @@ fn prepare(root: &Path, space_count: usize) -> Result<(), Box<dyn Error>> {
     let mut inherited_sample = sample(annex_count - 1, SIGNED_ZERO_SAMPLE);
     inherited_sample.height = -0.0;
     let user_layer = json!({
-        "version": WORLD_FORMAT_VERSION,
+        "version": USER_LAYER_FORMAT_VERSION,
         "world": index.id,
         "portals": [],
         "placements": [{ "space": final_space, "id": MARKER, "pose": INHERITED_MARKER_POSE }],
