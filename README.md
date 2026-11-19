@@ -70,6 +70,18 @@ cargo run --locked -p mundus-viewer -- --pack local-data/portal-lab --route arti
 cargo run --locked -p mundus-viewer -- --loose data/portal-lab --editor local-data/portal-lab-edits
 ```
 
+При работе кистью прежнее покрытие остаётся видимым до подготовки всей
+группы изменённых страниц. Редактор показывает состояние обновления
+terrain и ожидание бюджета. Save записывает каноническое состояние слоя
+сразу, включая правку, ожидающую публикации в viewport.
+
+Скриптовый GPU-маршрут live edit использует авторский Portal Lab и тот же
+путь brush/undo/redo/save. Укажите свежие каталоги слоя и доказательств.
+
+```powershell
+cargo run --locked -p mundus-viewer -- --loose data/portal-lab --editor local-data/portal-lab-live-edit --terrain-edit-route artifacts/portal-lab-live-edit
+```
+
 После сохранения повторный cook включает слой редактора в pack.
 Cooker проверяет входные данные и переиспользует готовые продукты
 неизменившихся пространств. Вывод показывает `built` и `reused`.

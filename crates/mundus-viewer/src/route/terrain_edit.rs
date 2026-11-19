@@ -78,21 +78,19 @@ struct Coverage {
     placements: BTreeMap<Entity, Draw>,
 }
 
+type DrawQuery = (
+    Entity,
+    &'static Mesh3d,
+    &'static MeshMaterial3d<StandardMaterial>,
+    &'static ChildOf,
+    Option<&'static PlacementIdentity>,
+);
+
 #[derive(SystemParam)]
 pub(crate) struct Observation<'w, 's> {
     surface: Res<'w, Surface>,
     visible: Query<'w, 's, &'static VisibleEntities>,
-    draws: Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static Mesh3d,
-            &'static MeshMaterial3d<StandardMaterial>,
-            &'static ChildOf,
-            Option<&'static PlacementIdentity>,
-        ),
-    >,
+    draws: Query<'w, 's, DrawQuery>,
 }
 
 impl Observation<'_, '_> {
