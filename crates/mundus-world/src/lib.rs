@@ -14,7 +14,7 @@ mod terrain;
 mod terrain_pages;
 mod texture;
 
-pub use authoring::{CookProduct, WorldEditor, cook_cached_to, cook_to};
+pub use authoring::{CookProduct, EditorChange, WorldEditor, cook_cached_to, cook_to};
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
@@ -23,7 +23,9 @@ pub use records::{
     SpawnPoint, WorldIndex, WorldRepresentation,
 };
 pub use terrain::{Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSurface};
-pub use terrain_pages::{TerrainLayout, TerrainLod, TerrainPage, TerrainVertex};
+pub use terrain_pages::{
+    TerrainLayout, TerrainLod, TerrainPage, TerrainPageSnapshot, TerrainVertex,
+};
 pub use texture::{MipTail, TextureAsset, TextureLayout};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
