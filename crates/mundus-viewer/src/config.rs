@@ -16,6 +16,8 @@ type Resolution = [NonZeroU32; 2];
 pub struct Overrides {
     #[serde(deserialize_with = "object")]
     pub texture: BudgetOverrides,
+    #[serde(deserialize_with = "specified")]
+    pub static_mesh_batch_gpu_bytes: Option<u64>,
     #[serde(deserialize_with = "object")]
     pub mesh: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -101,6 +103,7 @@ pub enum MeshAttachments {
 
 pub struct Settings {
     pub mesh_attachments: MeshAttachments,
+    pub static_mesh_batch_gpu_bytes: u64,
     pub texture: Budgets,
     pub mesh: Budgets,
     pub terrain: Budgets,
@@ -143,6 +146,10 @@ impl Overrides {
                 } else {
                     MeshAttachments::Placements
                 }),
+            static_mesh_batch_gpu_bytes: self
+                .static_mesh_batch_gpu_bytes
+                .or(file.static_mesh_batch_gpu_bytes)
+                .unwrap_or_default(),
             texture: self.texture.resolve(file.texture),
             mesh: self.mesh.resolve(file.mesh),
             terrain: self.terrain.resolve(file.terrain),
@@ -251,6 +258,7 @@ mod tests {
         fs::write(
             &path,
             r#"{
+                "static_mesh_batch_gpu_bytes": 67108864,
                 "texture": {"gpu_bytes": 10, "read_bytes": 11},
                 "mesh": {"gpu_bytes": 20, "read_bytes": 21},
                 "terrain": {"gpu_bytes": 30},
@@ -278,6 +286,7 @@ mod tests {
         .map(OsString::from);
 
         let file_only = resolve_args(config.clone().into_iter());
+        assert_eq!(file_only.static_mesh_batch_gpu_bytes, 64 << 20);
         assert_eq!(file_only.resolution.physical_size().to_array(), [800, 450]);
         assert_eq!(file_only.resolution.scale_factor_override(), Some(1.0));
         assert_eq!(file_only.load_delay, Duration::from_millis(45));
@@ -350,6 +359,7 @@ mod tests {
     #[test]
     fn omitted_fields_keep_previous_startup_defaults() {
         let settings = resolve_args(std::iter::empty());
+        assert_eq!(settings.static_mesh_batch_gpu_bytes, 0);
         assert_eq!(
             (
                 settings.terrain_overview.gpu_bytes,

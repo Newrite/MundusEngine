@@ -61,6 +61,8 @@ pub(super) fn apply_poses(
     updates: PreparedPlacements,
     commands: &mut Commands,
 ) {
+    // Authoring rooms publish one direct draw per ordinal after their non-placement draws.
+    debug_assert!(room.static_draws.counts.is_empty());
     let start = room.assets.len() - updates.records.len();
     let mut meshes = room.placements.iter_mut();
     let space: Arc<str> = space.into();

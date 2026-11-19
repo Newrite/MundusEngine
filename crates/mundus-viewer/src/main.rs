@@ -412,6 +412,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     });
     let mut app = App::new();
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
+    stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
     if let (Some(dir), Some(editor)) = (output, &author) {
         std::fs::create_dir_all(dir)?;
         stream.trace_authoring(dir, editor)?;
