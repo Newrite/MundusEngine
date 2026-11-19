@@ -1,0 +1,240 @@
+"""Verify the bounded production-viewer flight over the original 1025x1025 corpus."""
+
+import argparse
+import csv
+import math
+from pathlib import Path
+
+from PIL import Image
+
+
+SPACE = "terrain-corpus"
+FIRST_X, LAST_X, FLIGHT_Y, FLIGHT_Z = 28, 484, 14, 260
+PAGE_WIDTH = 8
+WINDOW_PAGES = 25
+FULL_COARSE_BYTES = 15_892_480
+POSE = ("x", "y", "z", "qx", "qy", "qz", "qw")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read_rows(path):
+    with path.open(newline="", encoding="utf-8") as file:
+        yield from csv.DictReader(file)
+
+
+def direction(leg):
+    return "east" if leg % 2 else "west"
+
+
+def readback(folder, point, size):
+    leg = int(point["leg"])
+    name = "startup.png" if leg == 0 else f"leg-{leg:02}-{direction(leg)}.png"
+    require((int(point["width"]), int(point["height"])) == size, f"{name}: wrong readback size")
+    with Image.open(folder / name) as image:
+        require(image.size == size, f"{name}: wrong PNG size")
+        extrema = image.convert("RGB").getextrema()
+        require(any(low != high for low, high in extrema), f"{name}: clear-only readback")
+
+
+def verify_events(folder, laps, size, minimum_seconds):
+    events = list(read_rows(folder / "flight_events.csv"))
+    completed_leg = 2 * laps
+    path = [("startup_ready", 0, FIRST_X), ("readback", 0, FIRST_X)]
+    for leg in range(1, completed_leg + 1):
+        start, end = (FIRST_X, LAST_X) if leg % 2 else (LAST_X, FIRST_X)
+        path.extend(
+            [("leg_started", leg, start), ("readback", leg, 256), ("leg_finished", leg, end)]
+        )
+    path.append(("completed", completed_leg, FIRST_X))
+    require(len(events) == len(path), "missing route milestones or incomplete flight")
+    elapsed = 0.0
+    for row, (event, leg, x) in zip(events, path, strict=True):
+        require(
+            (row["event"], int(row["leg"]), float(row["x"])) == (event, leg, x)
+            and (float(row["y"]), float(row["z"])) == (FLIGHT_Y, FLIGHT_Z),
+            f"unexpected event at leg {leg}: {row}",
+        )
+        require(row["direction"] == (direction(leg) if leg else ""), f"{event}: wrong direction")
+        now = float(row["elapsed_ms"])
+        require(math.isfinite(now) and now >= elapsed, f"{event}: nonmonotonic event timestamp")
+        elapsed = now
+        if event == "readback":
+            readback(folder, row, size)
+    rolling_seconds = (elapsed - float(events[2]["elapsed_ms"])) / 1000
+    require(rolling_seconds >= minimum_seconds, f"flight lasted just {rolling_seconds:.3f}s")
+    return float(events[0]["elapsed_ms"]), float(events[1]["elapsed_ms"]), rolling_seconds
+
+
+class Residency:
+    def __init__(self, rows, gpu_budget):
+        self.rows = iter(rows)
+        self.next = next(self.rows, None)
+        self.gpu_budget = gpu_budget
+        self.live = {}
+        self.ready = set()
+        self.retired = set()
+        self.released_coordinates = set()
+        self.reloaded = set()
+
+    def advance(self, frame):
+        while self.next is not None and int(self.next["frame"]) <= frame:
+            self.apply(self.next)
+            self.next = next(self.rows, None)
+
+    def apply(self, row):
+        budget = int(row["gpu_budget"])
+        require(budget < FULL_COARSE_BYTES, "GPU budget permits fully resident terrain")
+        require(self.gpu_budget is None or budget == self.gpu_budget, "unexpected terrain GPU budget")
+        require(0 <= int(row["gpu_reserved_bytes"]) <= budget, "terrain reservation exceeded its budget")
+        if row["lod"] != "coarse" or row["space"] != SPACE:
+            return
+        coord = int(row["page_x"]), int(row["page_z"])
+        allocation = coord, row["generation"], row["mesh_handle"]
+        event = row["event"]
+        if event == "gpu_ready":
+            self.ready.add(allocation)
+        elif event == "attach":
+            require(coord not in self.live, f"{coord}: coarse attach while already resident")
+            require(allocation in self.ready and row["mesh_handle"], f"{coord}: attach lacked GPU confirmation")
+            self.live[coord] = allocation
+            self.ready.remove(allocation)
+            if coord in self.released_coordinates:
+                self.reloaded.add(coord)
+            require(len(self.live) <= WINDOW_PAGES, "coarse allocations exceeded the 5x5 window")
+        elif event == "retire":
+            require(self.live.pop(coord, None) == allocation, f"{coord}: retired the wrong coarse mesh")
+            self.retired.add(allocation)
+        elif event == "gpu_release":
+            self.ready.discard(allocation)
+            if allocation in self.retired:
+                self.retired.remove(allocation)
+                self.released_coordinates.add(coord)
+
+
+def pose(row, key):
+    return tuple(float(row[f"{key}_{field}"]) for field in POSE)
+
+
+def verify_frames(folder, laps, gpu_budget, expect_holds):
+    columns = [set() for _ in range(2 * laps + 1)]
+    frame_times, terrain_times = [], []
+    residency = Residency(read_rows(folder / "terrain.csv"), gpu_budget)
+    previous_pose, previous_time, last_leg = None, 0., 0
+    holds = accepted = peak_reservation = peak_coarse = peak_fine = 0
+    for frame, row in enumerate(read_rows(folder / "flight.csv"), 1):
+        elapsed = float(row["elapsed_ms"])
+        require(math.isfinite(elapsed) and elapsed >= previous_time, f"frame {frame}: invalid timestamp")
+        previous_time = elapsed
+        require(row["space"] == SPACE, f"frame {frame}: wrong flight space")
+        reservation, budget = int(row["reserved_bytes"]), int(row["gpu_budget"])
+        require(0 <= reservation <= budget < FULL_COARSE_BYTES, f"frame {frame}: invalid reservation")
+        require(gpu_budget is None or budget == gpu_budget, f"frame {frame}: wrong budget")
+        peak_reservation = max(peak_reservation, reservation)
+        coarse, fine = int(row["coarse"]), int(row["fine"])
+        require(0 <= fine <= coarse <= WINDOW_PAGES, f"frame {frame}: escaped residency window")
+        peak_coarse, peak_fine = max(peak_coarse, coarse), max(peak_fine, fine)
+        before, proposed, actual = (pose(row, key) for key in ("before", "proposed", "actual"))
+        require(previous_pose is None or before == previous_pose, f"frame {frame}: camera jumped without motion")
+        previous_pose = actual
+        for value in (before, proposed, actual):
+            require(
+                all(map(math.isfinite, value)) and FIRST_X <= value[0] <= LAST_X
+                and value[1:3] == (FLIGHT_Y, FLIGHT_Z),
+                f"frame {frame}: pose left the terrain flight path",
+            )
+        leg = int(row["leg"])
+        require(last_leg <= leg <= min(last_leg + 1, 2 * laps), f"frame {frame}: leg skipped")
+        last_leg = leg
+        residency.advance(frame)
+        require(coarse == len(residency.live), f"frame {frame}: unaccounted coarse allocation")
+        if leg == 0:
+            require(actual[0] == FIRST_X and row["guard"] == "startup", "flight moved before startup")
+            continue
+        column = math.floor(actual[0] / PAGE_WIDTH)
+        core = {(x, z) for x in range(column - 1, column + 2) for z in range(31, 34)}
+        require(core <= residency.live.keys(), f"frame {frame}: GPU trace lacks the actual 3x3 core")
+        require(
+            row["room_ready"] == "true" and int(row["required"]) == int(row["confirmed"]) == len(core),
+            f"frame {frame}: actual camera lacked confirmed coverage",
+        )
+        x_step = (proposed[0] - before[0]) * (1 if leg % 2 else -1)
+        require(0 <= x_step <= PAGE_WIDTH / 2, f"frame {frame}: movement exceeded half a page")
+        require(row["direction"] == direction(leg), f"frame {frame}: wrong flight direction")
+        qx, qy, qz, qw = actual[3:]
+        forward_x, forward_y = -2 * (qx * qz + qw * qy), -2 * (qy * qz - qw * qx)
+        require(forward_x * (1 if leg % 2 else -1) > 0.2 and forward_y < -0.5,
+                f"frame {frame}: camera did not face obliquely down along its leg")
+        ready = (
+            row["room_ready_before"] == "true"
+            and int(row["proposed_required"]) == int(row["proposed_confirmed"]) == len(core)
+        )
+        outcome = row["guard"]
+        if outcome == "accepted":
+            require(ready and actual == proposed and actual != before, f"frame {frame}: unsafe motion accepted")
+            accepted += 1
+        elif outcome == "held":
+            require(not ready and actual[:3] == before[:3] and proposed[:3] != before[:3]
+                    and actual[3:] == proposed[3:],
+                    f"frame {frame}: incorrect motion hold")
+            holds += 1
+        elif outcome == "stationary":
+            require(actual == before == proposed, f"frame {frame}: stationary camera moved")
+        else:
+            raise ValueError(f"frame {frame}: unexpected guard outcome {outcome}")
+        columns[leg].add(column)
+        interval, terrain_update = float(row["frame_interval_ms"]), float(row["terrain_update_ms"])
+        require(
+            math.isfinite(interval) and math.isfinite(terrain_update)
+            and interval >= 0 and terrain_update >= 0,
+            f"frame {frame}: invalid timing sample",
+        )
+        frame_times.append(interval)
+        terrain_times.append(terrain_update)
+
+    expected_columns = set(range(FIRST_X // PAGE_WIDTH, LAST_X // PAGE_WIDTH + 1))
+    residency.advance(math.inf)
+    require(all(leg == expected_columns for leg in columns[1:]), "flight skipped terrain columns")
+    require(previous_pose is not None and previous_pose[0] == FIRST_X, "flight did not return to start")
+    require(not expect_holds or holds, "flight never observed a coverage hold")
+    require(residency.reloaded, "no coordinate completed coarse attach, retire, GPU release, and reattach")
+    require(any(terrain_times), "missing terrain update timings")
+    print(f"{accepted} accepted steps, {holds} coverage holds, {len(expected_columns)} columns per leg")
+    print(f"peak {peak_coarse} coarse, {peak_fine} fine, {peak_reservation} reserved bytes")
+    print(f"{len(residency.reloaded)} coordinates retired, GPU-released, and reattached")
+    print(f"frame interval (ms) {percentiles(frame_times)}")
+    print(f"terrain update CPU (ms) {percentiles(terrain_times)}")
+
+
+def percentiles(samples):
+    ordered = sorted(samples)
+    values = (ordered[math.ceil(len(ordered) * p) - 1] for p in (0.50, 0.95, 0.99, 1.00))
+    return ", ".join(f"{name}={value:.3f}" for name, value in zip(("p50", "p95", "p99", "max"), values))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--laps", type=int, default=2)
+    parser.add_argument("--resolution", default="960x600")
+    parser.add_argument("--gpu-budget", type=int)
+    parser.add_argument("--minimum-seconds", type=float, default=0)
+    parser.add_argument("--expect-holds", action="store_true")
+    args = parser.parse_args()
+    if args.laps < 1:
+        parser.error("--laps must be positive")
+    try:
+        size = tuple(map(int, args.resolution.split("x")))
+        require(len(size) == 2 and all(value > 0 for value in size), "expected a positive WxH resolution")
+        ready, capture, rolling = verify_events(args.folder, args.laps, size, args.minimum_seconds)
+        verify_frames(args.folder, args.laps, args.gpu_budget, args.expect_holds)
+    except (OSError, ValueError, KeyError) as error:
+        parser.exit(1, f"terrain flight verification failed: {error}\n")
+    print(f"startup confirmed at {ready:.3f} ms, first readback at {capture:.3f} ms, flight {rolling:.3f} s")
+
+
+if __name__ == "__main__":
+    main()

@@ -19,7 +19,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Resource)]
@@ -112,7 +112,17 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR] [--load-delay-ms N]\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nBoth modes accept --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N and --terrain-read-bytes N.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR] [--load-delay-ms N]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nAll modes accept --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N and --terrain-read-bytes N.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+
+fn resolution(value: &str) -> Result<(u32, u32), Box<dyn Error>> {
+    let (width, height) = value
+        .split_once('x')
+        .ok_or("--resolution expects WxH in pixels")?;
+    Ok((
+        width.parse::<std::num::NonZeroU32>()?.get(),
+        height.parse::<std::num::NonZeroU32>()?.get(),
+    ))
+}
 
 enum Source {
     Loose(PathBuf),
@@ -171,11 +181,16 @@ fn open_inputs(
 }
 
 fn main() -> Result<AppExit, Box<dyn Error>> {
+    let started = Instant::now();
     let mut args = std::env::args_os().skip(1);
     let mut sources = Vec::new();
     let mut user_dir = None;
     let mut evidence = None;
     let mut edit_evidence = None;
+    let mut flight_evidence = None;
+    let mut flight_laps = None;
+    let mut flight_speed = None;
+    let mut window_resolution = None;
     let mut expect_terrain_edit_hold = false;
     let mut delay = None;
     let mut budgets = texture::Budgets::default();
@@ -198,6 +213,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             "--editor" => user_dir = Some(PathBuf::from(value)),
             "--route" => evidence = Some(PathBuf::from(value)),
             "--terrain-edit-route" => edit_evidence = Some(PathBuf::from(value)),
+            "--terrain-flight-route" => flight_evidence = Some(PathBuf::from(value)),
+            "--flight-laps" => flight_laps = Some(value.to_str().ok_or(USAGE)?.parse()?),
+            "--flight-speed" => flight_speed = Some(value.to_str().ok_or(USAGE)?.parse()?),
+            "--resolution" => window_resolution = Some(resolution(value.to_str().ok_or(USAGE)?)?),
             "--terrain-gpu-bytes" => {
                 terrain_budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?
             }
@@ -216,8 +235,15 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             _ => return Err(USAGE.into()),
         }
     }
-    if evidence.is_some() && edit_evidence.is_some() {
-        return Err("choose one route: --route or --terrain-edit-route".into());
+    if [&evidence, &edit_evidence, &flight_evidence]
+        .into_iter()
+        .filter(|route| route.is_some())
+        .count()
+        > 1
+    {
+        return Err(
+            "choose one route: --route, --terrain-edit-route, or --terrain-flight-route".into(),
+        );
     }
     if edit_evidence.is_some() && user_dir.is_none() {
         return Err("--terrain-edit-route requires --editor".into());
@@ -225,7 +251,16 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if expect_terrain_edit_hold && edit_evidence.is_none() {
         return Err("--expect-terrain-edit-hold requires --terrain-edit-route".into());
     }
-    let output = evidence.as_deref().or(edit_evidence.as_deref());
+    if flight_evidence.is_some() && user_dir.is_some() {
+        return Err("--terrain-flight-route requires a compiled world without --editor".into());
+    }
+    if flight_evidence.is_none() && (flight_laps.is_some() || flight_speed.is_some()) {
+        return Err("--flight-laps and --flight-speed require --terrain-flight-route".into());
+    }
+    let output = evidence
+        .as_deref()
+        .or(edit_evidence.as_deref())
+        .or(flight_evidence.as_deref());
     let delay = delay.unwrap_or_else(|| {
         if edit_evidence.is_some() {
             Duration::from_millis(80)
@@ -242,13 +277,21 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .as_deref()
         .map(|dir| route::TerrainEditRoute::new(dir, &index, expect_terrain_edit_hold))
         .transpose()?;
+    let flight_route = flight_evidence
+        .as_deref()
+        .map(|dir| {
+            route::TerrainFlightRoute::new(dir, &vfs, &index, flight_laps, flight_speed, started)
+        })
+        .transpose()?;
     let mut app = App::new();
     app.insert_resource(Pilot {
         space: index.spawn.space.clone(),
         pose: edit_route
             .as_ref()
-            .map_or(index.spawn.pose, route::TerrainEditRoute::camera),
-        open: edit_route.is_none(),
+            .map(route::TerrainEditRoute::camera)
+            .or_else(|| flight_route.as_ref().map(route::TerrainFlightRoute::camera))
+            .unwrap_or(index.spawn.pose),
+        open: edit_route.is_none() && flight_route.is_none(),
         crossings: 0,
         blocked: 0,
     })
@@ -279,11 +322,19 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             primary_window: Some(Window {
                 title: if author.is_some() {
                     "Mundus · World editor"
+                } else if flight_route.is_some() {
+                    "Mundus · Terrain flight"
                 } else {
                     "Mundus · Portal lab"
                 }
                 .into(),
-                resolution: (960, 600).into(),
+                resolution: window_resolution.map_or_else(
+                    || (960, 600).into(),
+                    |(width, height)| {
+                        bevy::window::WindowResolution::new(width, height)
+                            .with_scale_factor_override(1.0)
+                    },
+                ),
                 ..default()
             }),
             ..default()
@@ -299,7 +350,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         Update,
         (
             route::drive,
-            portal::fly.run_if(|route: Option<Res<route::TerrainEditRoute>>| route.is_none()),
+            portal::fly
+                .run_if(not(resource_exists::<route::TerrainEditRoute>))
+                .run_if(not(resource_exists::<route::TerrainFlightRoute>)),
             portal::advance,
             stream::stream_spaces,
             environment::update,
@@ -321,6 +374,17 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if let Some(route) = edit_route {
         app.insert_resource(route)
             .add_systems(Update, route::record_terrain_edit.after(route::record));
+    }
+    if let Some(route) = flight_route {
+        app.insert_resource(route).add_systems(
+            Update,
+            (
+                route::drive_terrain_flight
+                    .after(route::drive)
+                    .before(portal::advance),
+                route::record_terrain_flight.after(terrain::update),
+            ),
+        );
     }
     if let Some(dir) = evidence {
         app.insert_resource(route::Route::new(dir)?)
