@@ -27,6 +27,7 @@ use bevy::{
         mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
         render_asset::RenderAssets,
         render_resource::{IndexFormat, PrimitiveTopology},
+        renderer::RenderDevice,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
     window::PrimaryWindow,
@@ -103,6 +104,7 @@ pub struct MeshStream {
     held: BTreeMap<usize, usize>,
     failed_detail: BTreeMap<usize, usize>,
     budgets: Budgets,
+    max_buffer_size: Option<u64>,
     delay: Duration,
     frame: u64,
     generation: u64,
@@ -141,6 +143,7 @@ impl MeshStream {
             held: default(),
             failed_detail: default(),
             budgets,
+            max_buffer_size: None,
             delay,
             frame: 0,
             generation: 0,
@@ -205,6 +208,16 @@ impl MeshStream {
     }
     fn coarse(&self, slot: usize) -> usize {
         self.index.meshes[slot].lods.len() - 1
+    }
+
+    // Bevy allocates distinct vertex and index buffers for large meshes.
+    // Each buffer must fit the adapter independently of the total byte budget.
+    fn device_fits(&self, tier: Tier) -> bool {
+        let lod = &self.index.meshes[tier.slot].lods[tier.level];
+        let vertices = u64::from(lod.vertices) * size_of::<mundus_world::MeshVertex>() as u64;
+        let indices = u64::from(lod.indices) * size_of::<u32>() as u64;
+        self.max_buffer_size
+            .is_some_and(|limit| vertices.max(indices) <= limit)
     }
     fn reserved(&self) -> u64 {
         self.live
@@ -278,6 +291,18 @@ impl MeshStream {
         for (&slot, demand) in &self.demand {
             if demand.main.is_none() {
                 continue;
+            }
+            let coarse = Tier {
+                slot,
+                level: self.coarse(slot),
+            };
+            if let Some(limit) = self.max_buffer_size
+                && !self.device_fits(coarse)
+            {
+                return Err(io::Error::other(format!(
+                    "main room mesh {} coarse vertex or index buffer exceeds device max_buffer_size {limit}",
+                    self.index.meshes[slot].id
+                )));
             }
             let (_, bytes, read) = self.range_size(Tier {
                 slot,
@@ -413,7 +438,7 @@ impl MeshStream {
     }
 
     fn schedule(&mut self) {
-        if self.job.is_some() || !self.retired.is_empty() {
+        if self.max_buffer_size.is_none() || self.job.is_some() || !self.retired.is_empty() {
             return;
         }
         let free = self.budgets.gpu_bytes - self.reserved();
@@ -444,7 +469,10 @@ impl MeshStream {
                 .map(|level| Tier { slot, level })
                 .find(|t| {
                     let (_, bytes, read) = self.range_size(*t);
-                    bytes <= free && read <= self.budgets.read_bytes && !self.live.contains_key(t)
+                    bytes <= free
+                        && read <= self.budgets.read_bytes
+                        && self.device_fits(*t)
+                        && !self.live.contains_key(t)
                 });
             if current.is_none() && best.is_none() {
                 // A new room's coarse takes priority over optional detail. The
@@ -453,7 +481,13 @@ impl MeshStream {
                     slot,
                     level: coarse,
                 });
-                if bytes <= self.budgets.gpu_bytes && read <= self.budgets.read_bytes {
+                if bytes <= self.budgets.gpu_bytes
+                    && read <= self.budgets.read_bytes
+                    && self.device_fits(Tier {
+                        slot,
+                        level: coarse,
+                    })
+                {
                     waiting_for_coarse = true;
                     if let Some(t) = self
                         .live
@@ -477,7 +511,9 @@ impl MeshStream {
                     if t.level < wanted
                         || (wanted..t.level).any(|level| {
                             let (_, bytes, read) = self.range_size(Tier { slot, level });
-                            bytes <= free + reclaimed && read <= self.budgets.read_bytes
+                            bytes <= free + reclaimed
+                                && read <= self.budgets.read_bytes
+                                && self.device_fits(Tier { slot, level })
                         })
                     {
                         self.fall_back(t);
@@ -681,8 +717,17 @@ pub fn observe_gpu(
     mut world: ResMut<MainWorld>,
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
+    device: Res<RenderDevice>,
 ) {
     let mut stream = world.resource_mut::<MeshStream>();
+    let limit = device.limits().max_buffer_size;
+    if stream.max_buffer_size.replace(limit) != Some(limit)
+        && let Err(error) = stream.check_main_budget()
+    {
+        error!("mesh streaming: {error}");
+        world.write_message(AppExit::error());
+        return;
+    }
     if let Some(Job {
         allocation,
         stage: Stage::Uploading { mesh, ready: false },

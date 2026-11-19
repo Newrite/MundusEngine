@@ -41,6 +41,7 @@ fn stream() -> MeshStream {
         None,
     )
     .unwrap();
+    stream.max_buffer_size = Some(u64::MAX);
     stream.demand.insert(
         0,
         Demand {
@@ -136,6 +137,30 @@ fn main_room_reports_insufficient_coarse_budget_before_reading() {
             .to_string()
             .contains("coarse read")
     );
+}
+
+#[test]
+fn device_caps_apply_to_individual_buffers_and_keep_the_pinned_mesh() {
+    let mut s = stream();
+    let coarse = Tier { slot: 0, level: 2 };
+    let vertices = u64::from(s.index.meshes[0].lods[2].vertices) * 32;
+    s.max_buffer_size = Some(vertices - 1);
+    assert!(
+        s.check_main_budget()
+            .unwrap_err()
+            .to_string()
+            .contains("max_buffer_size")
+    );
+    s.max_buffer_size = Some(vertices);
+    assert!(s.device_fits(coarse));
+    assert!(s.range_size(coarse).1 > vertices);
+    s.check_main_budget().unwrap();
+    let mut assets = Assets::<Mesh>::default();
+    publish(&mut s, &mut assets, 2);
+    s.schedule();
+    assert!(s.job.is_none());
+    assert_eq!(s.level("test"), Some(2));
+    assert!(s.budget_held("test"));
 }
 
 #[test]
