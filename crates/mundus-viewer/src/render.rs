@@ -61,7 +61,11 @@ impl Plugin for PortalRenderer {
             .add_systems(Startup, setup);
         app.sub_app_mut(RenderApp).add_systems(
             ExtractSchedule,
-            (stream::gpu_readiness, crate::texture::observe_gpu),
+            (
+                stream::gpu_readiness,
+                crate::texture::observe_gpu,
+                crate::geometry::observe_gpu,
+            ),
         );
     }
 }
