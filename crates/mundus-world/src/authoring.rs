@@ -369,12 +369,16 @@ impl WorldEditor {
         let space = &loaded.scene().space;
         if !Arc::ptr_eq(&loaded.geometry, &self.geometry)
             || loaded.revision != self.scene_revision(space)
-            || self
-                .journals
-                .get(space)
-                .and_then(|j| j.baseline)
-                .is_some_and(|digest| digest != loaded.resident.digest)
         {
+            return false;
+        }
+        if let Some(digest) = self.journals.get(space).and_then(|j| j.baseline) {
+            if loaded.resident.digest != digest {
+                return false;
+            }
+        } else if !self.pending.contains_key(space) && loaded.changes.changes_source() {
+            // A concurrent load installed another base and canonicalized all inherited
+            // entries as redundant. The superseded overlay cannot win.
             return false;
         }
         self.accept_pending(&loaded);
@@ -573,6 +577,11 @@ impl WorldEditor {
         while let Some((space, _)) = self.pending.first_key_value() {
             let loaded = self.begin_scene_load(space)?.load(&mut read)?;
             self.accept_pending(&loaded);
+            // An in-flight scene request still holds the pre-validation override set.
+            self.journals
+                .get_mut(&loaded.scene().space)
+                .expect("validated inherited overrides have a journal")
+                .revision += 1;
         }
         self.write_user_layer(writer)
     }
@@ -838,6 +847,16 @@ struct SceneChanges {
 }
 
 impl SceneChanges {
+    fn changes_source(&self) -> bool {
+        self.placements
+            .iter()
+            .any(|change| !same_pose(change.before, change.after))
+            || self
+                .samples
+                .iter()
+                .any(|change| !change.before.same_source(change.after))
+    }
+
     fn apply(&self, scene: &mut SpaceScene) {
         for change in &self.placements {
             scene.placements[change.index].pose = change.after;

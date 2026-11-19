@@ -1323,3 +1323,49 @@ fn baseline_stays_bound_while_an_evicted_room_has_redo() {
     assert!(!editor.redo());
     assert!(editor.install_scene(load(&editor).unwrap()));
 }
+
+#[test]
+fn an_older_request_cannot_reinstate_a_canonicalized_inherited_patch() {
+    let mut inherited = inherited_placement("sculpture");
+    let key = authored_index().space("observatory").unwrap().scene.clone();
+    let mut scene = SpaceScene::from_bytes(&source(&key).unwrap()).unwrap();
+    let sculpture = scene
+        .placements
+        .iter_mut()
+        .find(|p| p.id == "sculpture")
+        .unwrap();
+    inherited["placements"][0]["pose"] = json!(sculpture.pose);
+    sculpture.pose.translation[0] += 0.25;
+    let replacement = serde_json::to_vec(&scene).unwrap();
+    for validate_with_save in [true, false] {
+        let mut editor = open_with_layer(&inherited);
+        let delayed = editor.begin_scene_load("observatory").unwrap();
+        let revision = editor.scene_revision("observatory");
+        if validate_with_save {
+            let mut saved = Vec::new();
+            editor
+                .write_validated_user_layer(source, &mut saved)
+                .unwrap();
+            let layer: Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(layer["placements"], json!([]));
+            assert!(editor.scene_revision("observatory") > revision);
+        } else {
+            let current = editor
+                .begin_scene_load("observatory")
+                .unwrap()
+                .load(source)
+                .unwrap();
+            assert!(editor.install_scene(current));
+            assert_eq!(editor.scene_revision("observatory"), revision);
+        }
+        let stale = delayed.load(|_| Ok(replacement.clone())).unwrap();
+        assert!(!editor.install_scene(stale));
+        let fresh = editor
+            .begin_scene_load("observatory")
+            .unwrap()
+            .load(|_| Ok(replacement.clone()))
+            .unwrap();
+        assert!(editor.install_scene(fresh));
+        assert_eq!(editor.scene("observatory"), Some(&scene));
+    }
+}
