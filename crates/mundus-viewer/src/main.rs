@@ -6,6 +6,7 @@ mod render;
 mod residency;
 mod route;
 mod stream;
+mod terrain;
 mod texture;
 
 use bevy::{app::AppExit, prelude::*};
@@ -111,7 +112,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR] [--load-delay-ms N]\nBoth modes accept --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N and --mesh-read-bytes N.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR] [--load-delay-ms N]\nBoth modes accept --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N and --terrain-read-bytes N.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -177,6 +178,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     let mut delay = Duration::ZERO;
     let mut budgets = texture::Budgets::default();
     let mut mesh_budgets = texture::Budgets::default();
+    let mut terrain_budgets = residency::Budgets::default();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or(USAGE)?;
         if matches!(flag, "--help" | "-h") {
@@ -189,6 +191,12 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             "--pack" => sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => user_dir = Some(PathBuf::from(value)),
             "--route" => evidence = Some(PathBuf::from(value)),
+            "--terrain-gpu-bytes" => {
+                terrain_budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?
+            }
+            "--terrain-read-bytes" => {
+                terrain_budgets.read_bytes = value.to_str().ok_or(USAGE)?.parse()?
+            }
             "--mesh-gpu-bytes" => mesh_budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?,
             "--mesh-read-bytes" => {
                 mesh_budgets.read_bytes = value.to_str().ok_or(USAGE)?.parse()?
@@ -228,6 +236,12 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         delay,
         evidence.as_deref(),
     )?)
+    .insert_resource(terrain::TerrainStream::new(
+        vfs.clone(),
+        terrain_budgets,
+        delay,
+        evidence.as_deref(),
+    )?)
     .insert_resource(SceneIndex::new(index))
     .insert_resource(stream::Stream::new(vfs, delay))
     .add_plugins(
@@ -262,6 +276,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             render::update_views,
             texture::update,
             geometry::update,
+            terrain::update,
             route::record,
         )
             .chain(),

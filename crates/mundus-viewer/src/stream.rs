@@ -4,18 +4,17 @@ use std::{
     time::Duration,
 };
 
-use crate::environment::{self, GrassCounts, WaterFlow, WaterNormals};
+use crate::environment::{self, WaterFlow, WaterNormals};
 use crate::texture::{Subject, SubjectBounds, TextureStream};
 use crate::{
     Pilot, SceneIndex, editor::Editor, geometry::MeshStream, portal, render::Surface, transform,
 };
 use bevy::{
     app::AppExit,
-    asset::{RenderAssetUsages, StrongHandle},
+    asset::StrongHandle,
     camera::visibility::{NoFrustumCulling, RenderLayers},
     ecs::system::SystemParam,
     light::NotShadowCaster,
-    mesh::Indices,
     pbr::{
         ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, Shadow,
         SpecializedMaterialPipelineCache,
@@ -27,9 +26,7 @@ use bevy::{
         mesh::RenderMesh,
         render_asset::RenderAssets,
         render_phase::ViewBinnedRenderPhases,
-        render_resource::{
-            CachedPipelineState, CachedRenderPipelineId, PipelineCache, PrimitiveTopology,
-        },
+        render_resource::{CachedPipelineState, CachedRenderPipelineId, PipelineCache},
         sync_world::MainEntity,
         view::RetainedViewEntity,
     },
@@ -38,7 +35,7 @@ use bevy::{
     window::PrimaryWindow,
 };
 use mundus_vfs::Vfs;
-use mundus_world::{BaseGeometry, Placement, Primitive, SpaceScene, Sun, Terrain};
+use mundus_world::{BaseGeometry, Placement, Primitive, SpaceScene, Sun};
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
 
@@ -55,7 +52,7 @@ struct PreparedRoom {
     sun: Option<Sun>,
     water_count: usize,
     grass_patch_count: usize,
-    grass: GrassCounts,
+    terrain: Option<Arc<crate::terrain::PageSource>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,6 +101,8 @@ impl Preparation {
 }
 
 struct Resident {
+    terrain: Option<Arc<crate::terrain::PageSource>>,
+    coarse_count: usize,
     sun: Option<Entity>,
     textures: Vec<Subject>,
     root: Entity,
@@ -262,6 +261,49 @@ impl Stream {
         }
     }
 
+    pub(crate) fn terrain_rooms(
+        &self,
+    ) -> impl Iterator<Item = (&str, Entity, u64, &Arc<crate::terrain::PageSource>)> {
+        self.resident.iter().filter_map(|(name, room)| {
+            Some((
+                name.as_str(),
+                room.root,
+                room.revision,
+                room.terrain.as_ref()?,
+            ))
+        })
+    }
+
+    pub(crate) fn bind_coarse(
+        &mut self,
+        space: &str,
+        entity: Entity,
+        mesh: AssetId<Mesh>,
+        material: AssetId<StandardMaterial>,
+    ) -> usize {
+        let room = self.resident.get_mut(space).expect("current terrain room");
+        let draw = room.assets.len();
+        room.assets.push((entity, Some(mesh), material));
+        room.coarse_count += 1;
+        draw
+    }
+
+    pub(crate) fn unbind_coarse(&mut self, space: &str, draw: usize) {
+        let room = self.resident.get_mut(space).expect("current terrain room");
+        debug_assert_eq!(draw + 1, room.assets.len());
+        room.assets.pop();
+        room.coarse_count -= 1;
+        room.preparation = Preparation::Unassigned;
+    }
+
+    pub(crate) fn bind_terrain_lod(&mut self, space: &str, draw: usize, mesh: AssetId<Mesh>) {
+        self.resident
+            .get_mut(space)
+            .expect("current terrain room")
+            .assets[draw]
+            .1 = Some(mesh);
+    }
+
     pub fn loading(&self) -> Option<&str> {
         self.inflight.as_ref().map(|l| l.space.as_str())
     }
@@ -390,7 +432,7 @@ pub fn gpu_readiness(
                     let Some(batches) = sunlight.ready_batches(sun, view.camera, view.shadows, &pipelines)? else { continue };
                     batches
                 } else { 0 };
-                let mut ready = true;
+                let mut ready = room.terrain.as_ref().is_none_or(|source| room.coarse_count as u64 == source.page_count());
                 for (entity, mesh, material) in &room.assets {
                     ready &= mesh.is_some_and(|id| meshes.get(id).is_some())
                         && draw_ready(view.camera, *entity)?
@@ -559,23 +601,16 @@ pub fn stream_spaces(
                             })
                             .id();
                         info!(
-                            "publish {} water_surfaces={} grass_patches={} grass_candidates={} grass_blades={} grass_meshes={} sun={} authored_shadows={}",
+                            "publish {} water_surfaces={} grass_patches={} sun={} authored_shadows={}",
                             load.space,
                             room.water_count,
                             room.grass_patch_count,
-                            room.grass.candidates,
-                            room.grass.blades,
-                            room.grass.meshes,
                             room.sun.is_some(),
-                            room.sun.as_ref().is_some_and(|s| s.shadows),
+                            room.sun.as_ref().is_some_and(|s| s.shadows)
                         );
-                        if room.grass.unrepresentable != 0 {
-                            warn!(
-                                "{}: skipped {} grass blades outside GPU coordinate precision",
-                                load.space, room.grass.unrepresentable
-                            );
-                        }
                         let room = Resident {
+                            terrain: room.terrain,
+                            coarse_count: 0,
                             sun: sun_entity,
                             textures: subjects,
                             root,
@@ -644,6 +679,7 @@ pub fn stream_spaces(
             scene
                 .check_in_space(
                     &space,
+                    index.representation,
                     |id| slots.bases.get(id).map(|&i| &index.base_objects[i]),
                     |id| slots.meshes.get(id).map(|&i| &index.meshes[i]),
                 )
@@ -651,12 +687,12 @@ pub fn stream_spaces(
             if scene.space != expected {
                 return Err(format!("{key}: expected {expected}, got {}", scene.space));
             }
-            prepare(scene)
+            prepare(scene, space.bounds)
         }),
     });
 }
 
-fn prepare(scene: SpaceScene) -> Result<PreparedRoom, String> {
+fn prepare(scene: SpaceScene, bounds: mundus_world::Bounds) -> Result<PreparedRoom, String> {
     let mut objects = Vec::new();
     let water_count = scene.water_surfaces.len();
     for surface in scene.water_surfaces {
@@ -669,33 +705,20 @@ fn prepare(scene: SpaceScene) -> Result<PreparedRoom, String> {
         });
     }
     let grass_patch_count = scene.grass_patches.len();
-    let mut grass = GrassCounts::default();
-    if let Some(terrain) = scene.terrain {
-        grass = environment::grass(scene.grass_patches, &terrain, |mesh, material| {
-            objects.push(Object {
-                mesh,
-                material,
-                water: None,
-                transform: Transform::IDENTITY,
-            });
-        });
-        objects.push(Object {
-            mesh: terrain_mesh(terrain)?,
-            water: None,
-            material: StandardMaterial {
-                perceptual_roughness: 0.85,
-                ..default()
-            },
-            transform: Transform::IDENTITY,
-        });
-    }
+    let terrain = crate::terrain::PageSource::new(
+        scene.terrain_pages,
+        scene.terrain,
+        scene.grass_patches,
+        bounds,
+    )
+    .map(Arc::new);
     Ok(PreparedRoom {
         placements: scene.placements,
         objects,
         sun: scene.sun,
         water_count,
         grass_patch_count,
-        grass,
+        terrain,
     })
 }
 
@@ -709,7 +732,7 @@ pub struct PlacementAssets {
 
 /// All placements clone the same Bevy strong handle. Reacquiring an
 /// independent handle from Assets for each placement uses a u16 counter.
-fn shared_asset<K: Eq + std::hash::Hash, A: Asset>(
+pub(crate) fn shared_asset<K: Eq + std::hash::Hash, A: Asset>(
     cache: &mut HashMap<K, Weak<StrongHandle>>,
     key: K,
     assets: &mut Assets<A>,
@@ -756,41 +779,6 @@ impl PlacementAssets {
             ..default()
         })
     }
-}
-
-fn terrain_mesh(t: Terrain) -> Result<Mesh, String> {
-    let [w, h] = t.dimensions;
-    let last =
-        u32::try_from(t.samples.len() - 1).map_err(|_| "terrain exceeds u32 mesh indexing")?;
-    debug_assert_eq!(u64::from(last) + 1, u64::from(w) * u64::from(h));
-    let mut positions = Vec::with_capacity(t.samples.len());
-    let mut colors = Vec::with_capacity(t.samples.len());
-    for (i, sample) in t.samples.iter().enumerate() {
-        let i = i as u32;
-        positions.push(
-            t.sample_position([i % w, i / w])
-                .ok_or("invalid terrain sample coordinate")?,
-        );
-        // A deterministic false-color material display makes all authorable u16 IDs inspectable.
-        let hue = (sample.material as f32 * 137.508 + 107.) % 360.;
-        colors.push(Color::hsl(hue, 0.42, 0.43).to_linear().to_f32_array());
-    }
-    let mut indices = Vec::new();
-    for z in 0..h - 1 {
-        for x in 0..w - 1 {
-            let i = z * w + x;
-            indices.extend_from_slice(&[i, i + w, i + 1, i + 1, i + w, i + w + 1]);
-        }
-    }
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-    .with_inserted_indices(Indices::U32(indices));
-    mesh.compute_smooth_normals();
-    Ok(mesh)
 }
 
 #[cfg(test)]
@@ -850,6 +838,8 @@ mod tests {
                 next.clone(),
                 Resident {
                     sun: None,
+                    terrain: None,
+                    coarse_count: 0,
                     textures: Vec::new(),
                     root: Entity::PLACEHOLDER,
                     layer,

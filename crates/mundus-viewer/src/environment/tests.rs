@@ -1,5 +1,19 @@
 use super::*;
-use mundus_world::TerrainSample;
+use mundus_world::{Terrain, TerrainSample};
+
+fn grass(
+    patches: Vec<GrassPatch>,
+    terrain: &Terrain,
+    publish: impl FnMut(Mesh, StandardMaterial),
+) -> GrassCounts {
+    super::grass(
+        &patches,
+        [[0.; 2], [1.; 2]],
+        [0; 2],
+        |xz| terrain.surface_at(xz),
+        publish,
+    )
+}
 
 fn patch() -> GrassPatch {
     GrassPatch {
@@ -80,17 +94,17 @@ fn deterministic_grass_follows_surface_and_material_edits() {
 }
 
 #[test]
-fn extreme_densities_share_the_room_candidate_budget_before_sampling() {
+fn extreme_densities_share_the_page_candidate_budget_before_sampling() {
     let mut dense = patch();
     dense.density = f32::MAX;
     let mut sizes = vec![];
     let counts = grass(vec![dense.clone(), dense], &terrain(), |mesh, _| {
         sizes.push(mesh.count_vertices());
     });
-    assert_eq!(counts.candidates, GRASS_CANDIDATES_PER_ROOM);
+    assert_eq!(counts.candidates, GRASS_CANDIDATES_PER_PAGE);
     assert_eq!(counts.blades, counts.candidates);
     assert_eq!(counts.meshes, 2);
-    assert_eq!(sizes, [GRASS_CANDIDATES_PER_ROOM * 3 / 2; 2]);
+    assert_eq!(sizes, [GRASS_CANDIDATES_PER_PAGE * 3 / 2; 2]);
 }
 
 #[test]
