@@ -55,7 +55,9 @@ impl Panel {
             .1
     }
     fn gesture(&mut self, label: &str, dx: f32) {
-        let at = self.point(label);
+        self.gesture_at(self.point(label), dx);
+    }
+    fn gesture_at(&mut self, at: Pos2, dx: f32) {
         let button = |pos, pressed| Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -315,4 +317,138 @@ fn editor_widgets_save_reopen() {
     if artifacts.is_some() {
         println!("editor widget user layer: {}", dir.keep().display());
     }
+}
+
+#[test]
+fn editor_widgets_apply_portal_sides_and_opening_as_one_edit() {
+    use mundus_world::{WORLD_INDEX_KEY, WorldIndex};
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let mut authored =
+        WorldIndex::from_bytes(&fs::read(fixture.join(WORLD_INDEX_KEY)).unwrap()).unwrap();
+    let mut annex = authored.space("courtyard").unwrap().clone();
+    annex.id = "annex".into();
+    annex.scene = "world/portal-lab/spaces/annex.json".into();
+    authored.spaces.push(annex);
+    // Valid source coefficients need not match the normalized Euler round trip.
+    let original_b = &mut authored.portals[0].b.pose.rotation;
+    *original_b = original_b.map(|component| component * 0.99998);
+    original_b[0] = -0.0;
+    let original = authored.portals[0].clone();
+    let source = tempfile::tempdir().unwrap();
+    let index_path = source.path().join(WORLD_INDEX_KEY);
+    fs::create_dir_all(index_path.parent().unwrap()).unwrap();
+    fs::write(index_path, serde_json::to_vec(&authored).unwrap()).unwrap();
+    let layer = tempfile::tempdir().unwrap();
+    let open = || {
+        let (vfs, editor) = open_inputs(
+            &[Source::Loose(source.path().to_owned())],
+            Some(layer.path()),
+        )
+        .unwrap();
+        (vfs, editor.unwrap())
+    };
+    let (vfs, editor) = open();
+    let mut panel = Panel {
+        ctx: egui::Context::default(),
+        index: SceneIndex::new(Arc::new(editor.world.index().clone())),
+        editor,
+        stream: Stream::new(vfs, Duration::ZERO),
+        space: "courtyard",
+        labels: vec![],
+    };
+    for _ in 0..12 {
+        panel.frame(vec![]);
+    }
+    let control = |panel: &Panel, heading: &str, label: &str| {
+        let top = panel.point(heading).y;
+        panel
+            .labels
+            .iter()
+            .filter(|(text, pos)| pos.y > top && text.starts_with(label))
+            .min_by(|a, b| a.1.y.total_cmp(&b.1.y))
+            .unwrap_or_else(|| panic!("missing {label:?} below {heading:?} in {:?}", panel.labels))
+            .1
+    };
+    panel.click("Link sides");
+    for _ in 0..12 {
+        panel.frame(vec![]);
+    }
+    panel.gesture_at(control(&panel, "Side A", "courtyard"), 0.);
+    panel.click("annex");
+    panel.gesture_at(control(&panel, "Side A", "Y "), 8.);
+    panel.gesture_at(control(&panel, "Side A", "Yaw "), 12.);
+    panel.gesture_at(control(&panel, "Side A", "Pitch "), 8.);
+    panel.gesture_at(control(&panel, "Side A", "Roll "), -8.);
+    panel.gesture_at(control(&panel, "Side B", "X "), 8.);
+    panel.gesture("Half width ", -8.);
+    assert_eq!(panel.index.0.portals[0], original);
+    let angles = panel.editor.portal_draft.as_ref().unwrap().sides[0].angles;
+    assert!(angles[0] > 0.0 && angles[1] > 0.0 && angles[2] < 0.0);
+    let [yaw, pitch, roll] = angles.map(f32::to_radians);
+    let revision = panel.stream.revision;
+    panel.click("Apply link");
+
+    let applied = panel.index.0.portals[0].clone();
+    assert_eq!(applied.id, original.id);
+    assert_eq!(applied.frame_half_size, original.frame_half_size);
+    assert!(applied.half_size[0] < original.half_size[0]);
+    assert_eq!(applied.a.space, "annex");
+    assert!(applied.a.pose.translation[1] > original.a.pose.translation[1]);
+    assert_eq!(
+        applied.a.pose.rotation,
+        Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll).to_array()
+    );
+    assert_eq!(applied.b.space, original.b.space);
+    assert!(applied.b.pose.translation[0] > original.b.pose.translation[0]);
+    assert_eq!(
+        applied.b.pose.rotation.map(f32::to_bits),
+        original.b.pose.rotation.map(f32::to_bits)
+    );
+    assert_eq!(panel.index.portals("courtyard").count(), 0);
+    assert_eq!(panel.index.portals("annex").next(), Some(&applied));
+    panel.point(&original.id);
+    panel.point("Apply link");
+
+    panel.gesture_at(control(&panel, "Side A", "Y "), 8.);
+    panel.click("Undo");
+    assert_eq!(panel.index.0.portals[0], original);
+    let restored = panel.editor.portal_draft.as_ref().unwrap();
+    assert_eq!(restored.sides[0].endpoint(), original.a);
+    assert_eq!(restored.half_size, original.half_size);
+    panel.gesture_at(control(&panel, "Side B", "X "), -8.);
+    panel.click("Redo");
+    assert_eq!(panel.index.0.portals[0], applied);
+    let restored = panel.editor.portal_draft.as_ref().unwrap();
+    assert_eq!(restored.sides[1].endpoint(), applied.b);
+    assert_eq!(restored.half_size, applied.half_size);
+    assert_eq!(panel.editor.portal.as_deref(), Some(original.id.as_str()));
+    assert_eq!(panel.stream.revision, revision);
+    assert!(panel.stream.terrain_changes.is_empty());
+    assert_eq!(panel.editor.world.resident_scene_count(), 0);
+
+    panel.click("Save edits");
+    let saved = fs::read(layer.path().join(USER_LAYER_KEY)).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["version"], 7);
+    assert_eq!(saved["portals"].as_array().unwrap().len(), 1);
+    let saved = &saved["portals"][0];
+    assert_eq!(saved["id"], original.id);
+    let saved_a: PortalEndpoint = serde_json::from_value(saved["a"].clone()).unwrap();
+    let saved_b: PortalEndpoint = serde_json::from_value(saved["b"].clone()).unwrap();
+    let saved_size: [f32; 2] = serde_json::from_value(saved["half_size"].clone()).unwrap();
+    assert_eq!(saved_a, applied.a);
+    assert_eq!(saved_b, applied.b);
+    assert_eq!(saved_size, applied.half_size);
+    let reopened = open().1.world;
+    assert_eq!(reopened.index().portals[0], applied);
+    assert_eq!(
+        reopened.index().portals[0]
+            .b
+            .pose
+            .rotation
+            .map(f32::to_bits),
+        original.b.pose.rotation.map(f32::to_bits)
+    );
+    assert_eq!(reopened.resident_scene_count(), 0);
 }
