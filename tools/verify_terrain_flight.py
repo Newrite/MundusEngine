@@ -137,7 +137,7 @@ def verify_heading(rotation, forward, frame):
             f"frame {frame}: expected camera forward {forward}, got {actual} from {rotation}")
 
 
-def verify_frames(folder, laps, gpu_budget, expect_holds, pitch):
+def verify_frames(folder, laps, gpu_budget, expect_holds, pitch=DEFAULT_PITCH):
     radians = math.radians(pitch)
     east = (math.cos(radians), math.sin(radians), 0.0)
     west = (-east[0], east[1], 0.0)
