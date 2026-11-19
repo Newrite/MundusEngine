@@ -1,0 +1,498 @@
+use std::{
+    any::TypeId,
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
+
+use bevy::{camera::visibility::VisibleEntities, ecs::system::SystemParam, prelude::*};
+use mundus_world::{BaseGeometry, PlacementMarker, Pose, WorldIndex};
+
+use super::batch::BatchProbe;
+use crate::{
+    geometry::MeshStream,
+    pose,
+    render::Surface,
+    stream::{PlacementIdentity, Stream},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlacementKey {
+    space: &'static str,
+    id: &'static str,
+    base: &'static str,
+    marker: Option<PlacementMarker>,
+}
+
+const WEST: PlacementKey = PlacementKey {
+    space: "courtyard",
+    id: "sculpture-west",
+    base: "sculpture",
+    marker: Some(PlacementMarker::Inspectable),
+};
+const EAST: PlacementKey = PlacementKey {
+    space: "courtyard",
+    id: "sculpture-east",
+    base: "sculpture",
+    marker: None,
+};
+const OBELISK: PlacementKey = PlacementKey {
+    space: "courtyard",
+    id: "obelisk",
+    base: "obelisk",
+    marker: None,
+};
+const OBSERVATORY: PlacementKey = PlacementKey {
+    space: "observatory",
+    id: "sculpture",
+    base: "sculpture",
+    marker: None,
+};
+
+#[derive(Clone, Copy)]
+struct Binding {
+    key: PlacementKey,
+    entity: Entity,
+    pose: Pose,
+    mesh: AssetId<Mesh>,
+    material: AssetId<StandardMaterial>,
+    lod: usize,
+    main_visible: bool,
+    portal_visible: bool,
+    budget_hold: bool,
+}
+
+impl Binding {
+    fn same_record(self, other: Self) -> bool {
+        self.key == other.key && self.pose == other.pose
+    }
+}
+
+type Placements<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Mesh3d,
+        &'static MeshMaterial3d<StandardMaterial>,
+        &'static Transform,
+        &'static PlacementIdentity,
+    ),
+>;
+
+#[derive(SystemParam)]
+pub(crate) struct Geometry<'w, 's> {
+    stream: Option<ResMut<'w, MeshStream>>,
+    surface: Option<Res<'w, Surface>>,
+    batch: Option<Res<'w, BatchProbe>>,
+    visibility: Query<'w, 's, &'static VisibleEntities>,
+    placements: Placements<'w, 's>,
+    entities: Query<'w, 's, Entity>,
+}
+
+impl Geometry<'_, '_> {
+    fn runtime(&self) -> Result<&MeshStream, String> {
+        self.stream
+            .as_deref()
+            .ok_or_else(|| "missing mesh streaming resource".into())
+    }
+
+    pub(super) fn settled(&self) -> bool {
+        self.stream.as_ref().is_some_and(|stream| stream.settled())
+    }
+
+    pub(super) fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(stream) = self.stream.as_deref_mut() {
+            stream.flush()?;
+        }
+        Ok(())
+    }
+
+    fn surface(&self) -> Result<&Surface, String> {
+        self.surface
+            .as_deref()
+            .ok_or_else(|| "missing camera surface".into())
+    }
+
+    fn visible(&self, camera: Entity, entity: Entity) -> Result<bool, String> {
+        self.visibility
+            .get(camera)
+            .map(|visible| visible.get(TypeId::of::<Mesh3d>()).contains(&entity))
+            .map_err(|error| format!("missing visibility for camera {camera}: {error}"))
+    }
+
+    fn binding(&self, rooms: &Stream, key: PlacementKey) -> Result<Binding, String> {
+        let (base, entity, mesh, material) = rooms
+            .mesh_placement(key.space, key.id)
+            .ok_or_else(|| format!("missing bound placement {}/{}", key.space, key.id))?;
+        let (render_mesh, render_material, transform, identity) =
+            self.placements.get(entity).map_err(|error| {
+                format!(
+                    "missing rendering components for {}/{}: {error}",
+                    key.space, key.id
+                )
+            })?;
+        let record = &identity.record;
+        if identity.space.as_ref() != key.space
+            || record.id != key.id
+            || record.base != key.base
+            || record.marker != key.marker
+            || record.pose != pose(*transform)
+        {
+            return Err(format!(
+                "wrong placement record on {}/{}",
+                key.space, key.id
+            ));
+        }
+        let stream = self.runtime()?;
+        let lod = stream
+            .level(key.base)
+            .ok_or_else(|| format!("missing GPU LOD for {}/{}", key.space, key.id))?;
+        if base != key.base
+            || mesh != render_mesh.id()
+            || material != render_material.id()
+            || stream.handle(key.base, lod) != Some(mesh)
+        {
+            return Err(format!("wrong GPU binding for {}/{}", key.space, key.id));
+        }
+        let surface = self.surface()?;
+        Ok(Binding {
+            key,
+            entity,
+            pose: record.pose,
+            mesh,
+            material,
+            lod,
+            main_visible: self.visible(surface.main_camera, entity)?,
+            portal_visible: surface.active && self.visible(surface.portal_camera, entity)?,
+            budget_hold: stream.budget_held(key.base),
+        })
+    }
+
+    fn courtyard(&self, rooms: &Stream) -> Result<[Binding; 3], String> {
+        let west = self.binding(rooms, WEST)?;
+        let east = self.binding(rooms, EAST)?;
+        if west.mesh != east.mesh
+            || west.material != east.material
+            || west.entity == east.entity
+            || west.pose == east.pose
+        {
+            return Err(
+                "courtyard sculptures must share render assets and have distinct placements".into(),
+            );
+        }
+        Ok([west, east, self.binding(rooms, OBELISK)?])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MeshView {
+    Near,
+    Culled,
+    Far,
+}
+
+impl MeshView {
+    fn event(self) -> &'static str {
+        match self {
+            Self::Near => "near",
+            Self::Culled => "culled",
+            Self::Far => "far",
+        }
+    }
+
+    pub(super) fn camera(self, rooms: &Stream) -> Result<Transform, String> {
+        let center = rooms
+            .mesh_bounds(WEST.space, WEST.id)
+            .ok_or("cannot position the geometry camera without the west sculpture bounds")?
+            .center;
+        Ok(self.camera_at(center))
+    }
+
+    fn camera_at(self, center: Vec3) -> Transform {
+        // The distant view rises above the courtyard wall and keeps the same FOV.
+        let offset = match self {
+            Self::Near | Self::Culled => Vec3::new(0.0, 0.25, 2.4),
+            Self::Far => Vec3::new(0.0, 0.50, 1.0).normalize() * 37.0,
+        };
+        let direction = match self {
+            Self::Culled => offset,
+            Self::Near | Self::Far => -offset,
+        };
+        Transform::from_translation(center + offset).looking_to(direction, Vec3::Y)
+    }
+}
+
+struct InitialRoom {
+    bindings: [Binding; 3],
+    coarse_mesh: AssetId<Mesh>,
+}
+
+pub(super) struct MeshProof {
+    coarse_lod: usize,
+    trace: BufWriter<File>,
+    initial: Option<InitialRoom>,
+    reloaded: Option<Binding>,
+    near: Option<Binding>,
+}
+
+impl MeshProof {
+    pub(super) fn new(index: &WorldIndex, directory: &Path) -> Result<Self, String> {
+        if index.spawn.space != WEST.space
+            || ![WEST, OBELISK].iter().all(|key| {
+                index.base_objects.iter().any(|base| {
+                    base.id == key.base
+                        && matches!(&base.geometry, BaseGeometry::Mesh { mesh } if mesh == key.base)
+                })
+            })
+            || !index
+                .meshes
+                .iter()
+                .any(|mesh| mesh.id == OBELISK.base && mesh.lods.len() == 1)
+        {
+            return Err(
+                "Portal Lab requires its courtyard sculpture and obelisk mesh bases".into(),
+            );
+        }
+        let coarse_lod = index
+            .meshes
+            .iter()
+            .find(|mesh| mesh.id == WEST.base && mesh.lods.len() >= 2)
+            .ok_or("Portal Lab requires a sculpture mesh with multiple LODs")?
+            .lods
+            .len()
+            - 1;
+        let mut trace = BufWriter::new(
+            File::create(directory.join("mesh-route.csv")).map_err(|e| e.to_string())?,
+        );
+        writeln!(
+            trace,
+            "event,space,placement,base,entity,mesh_handle,material_handle,lod,marker,main_visible,portal_visible,budget_hold,bin_instances,x,y,z,qx,qy,qz,qw"
+        ).map_err(|error| error.to_string())?;
+        Ok(Self {
+            coarse_lod,
+            trace,
+            initial: None,
+            reloaded: None,
+            near: None,
+        })
+    }
+
+    pub(super) fn start(&mut self, rooms: &Stream, geometry: &Geometry) -> Result<bool, String> {
+        if self.initial.is_some() {
+            return Ok(true);
+        }
+        let bindings @ [west, east, _] = geometry.courtyard(rooms)?;
+        let coarse_mesh = self.coarse_mesh(geometry)?;
+        let batch = geometry
+            .batch
+            .as_ref()
+            .ok_or("missing render batch probe")?;
+        let Some(instances) = batch.instances(
+            geometry.surface()?.main_camera,
+            west.mesh,
+            [west.entity, east.entity],
+        ) else {
+            return Ok(false);
+        };
+        if instances != 2 {
+            return Err(format!(
+                "expected both courtyard sculptures in one two-instance opaque bin, got {instances}"
+            ));
+        }
+        for binding in bindings {
+            self.write(
+                "spawn",
+                binding,
+                if binding.key.base == WEST.base {
+                    instances
+                } else {
+                    0
+                },
+            )?;
+        }
+        self.initial = Some(InitialRoom {
+            bindings,
+            coarse_mesh,
+        });
+        Ok(true)
+    }
+
+    pub(super) fn released(&mut self, rooms: &Stream, geometry: &Geometry) -> Result<bool, String> {
+        let initial = self
+            .initial
+            .as_ref()
+            .ok_or("missing initial courtyard bindings")?;
+        if self.coarse_mesh(geometry)? != initial.coarse_mesh {
+            return Err("courtyard eviction changed the pinned sculpture mesh".into());
+        }
+        if initial
+            .bindings
+            .iter()
+            .any(|binding| geometry.entities.contains(binding.entity))
+        {
+            return Err("courtyard eviction left a former placement entity alive".into());
+        }
+        if !geometry.runtime()?.released(OBELISK.base) {
+            return Ok(false);
+        }
+        self.write("released", geometry.binding(rooms, OBSERVATORY)?, 0)?;
+        Ok(true)
+    }
+
+    pub(super) fn reload(&mut self, rooms: &Stream, geometry: &Geometry) -> Result<bool, String> {
+        let initial = self
+            .initial
+            .as_ref()
+            .ok_or("missing initial courtyard bindings")?;
+        let bindings = geometry.courtyard(rooms)?;
+        if self.coarse_mesh(geometry)? != initial.coarse_mesh
+            || bindings
+                .iter()
+                .zip(initial.bindings)
+                .any(|(after, before)| !after.same_record(before) || after.entity == before.entity)
+            || bindings[2].mesh == initial.bindings[2].mesh
+        {
+            return Err(
+                "courtyard reload changed a record or reused an evicted render entity or mesh"
+                    .into(),
+            );
+        }
+        for binding in bindings {
+            self.write("reload", binding, 0)?;
+        }
+        self.reloaded = Some(bindings[0]);
+        Ok(true)
+    }
+
+    pub(super) fn open(&mut self, rooms: &Stream, geometry: &Geometry) -> Result<bool, String> {
+        let west = geometry.binding(rooms, WEST)?;
+        let observatory = geometry.binding(rooms, OBSERVATORY)?;
+        if west.mesh != observatory.mesh || !observatory.portal_visible {
+            return Err(
+                "main and portal rooms must share a GPU mesh visible through the portal".into(),
+            );
+        }
+        self.write("open", west, 0)?;
+        self.write("open", observatory, 0)?;
+        Ok(true)
+    }
+
+    pub(super) fn checkpoint(
+        &mut self,
+        rooms: &Stream,
+        geometry: &Geometry,
+        view: MeshView,
+        captured: bool,
+    ) -> Result<bool, String> {
+        let binding = geometry.binding(rooms, WEST)?;
+        let reloaded = self.reloaded.ok_or("missing reloaded west sculpture")?;
+        if !binding.same_record(reloaded)
+            || binding.entity != reloaded.entity
+            || binding.material != reloaded.material
+        {
+            return Err("the selected sculpture changed while switching visibility or LOD".into());
+        }
+        let valid = match view {
+            MeshView::Near => binding.main_visible && (binding.lod == 0 || binding.budget_hold),
+            MeshView::Culled => !binding.main_visible && binding.lod == self.coarse_lod,
+            MeshView::Far => {
+                let near = self.near.ok_or("missing near sculpture checkpoint")?;
+                binding.main_visible
+                    && binding.lod > 0
+                    && (near.lod != 0 || near.mesh != binding.mesh)
+            }
+        };
+        if !valid {
+            return Err(format!(
+                "mesh {}: unexpected visibility or LOD for {}/{} (visible={}, level={}, budget_hold={})",
+                view.event(),
+                binding.key.space,
+                binding.key.id,
+                binding.main_visible,
+                binding.lod,
+                binding.budget_hold,
+            ));
+        }
+        if captured {
+            self.write(view.event(), binding, 0)?;
+            if matches!(view, MeshView::Near) {
+                self.near = Some(binding);
+            }
+        }
+        Ok(true)
+    }
+
+    fn coarse_mesh(&self, geometry: &Geometry) -> Result<AssetId<Mesh>, String> {
+        geometry
+            .runtime()?
+            .handle(WEST.base, self.coarse_lod)
+            .ok_or_else(|| "missing pinned sculpture mesh".into())
+    }
+
+    fn write(&mut self, event: &str, binding: Binding, bin_instances: usize) -> Result<(), String> {
+        let Binding {
+            key,
+            entity,
+            pose,
+            mesh,
+            material,
+            lod,
+            main_visible,
+            portal_visible,
+            budget_hold,
+        } = binding;
+        let (
+            AssetId::Index { index: mesh, .. },
+            AssetId::Index {
+                index: material, ..
+            },
+        ) = (mesh, material)
+        else {
+            return Err("Portal Lab expects streamed asset handles with runtime indices".into());
+        };
+        let marker = match key.marker {
+            Some(PlacementMarker::Inspectable) => "inspectable",
+            None => "",
+        };
+        let [x, y, z] = pose.translation;
+        let [qx, qy, qz, qw] = pose.rotation;
+        writeln!(self.trace, "{event},{},{},{},{},{},{},{lod},{marker},{main_visible},{portal_visible},{budget_hold},{bin_instances},{x},{y},{z},{qx},{qy},{qz},{qw}",
+            key.space, key.id, key.base, entity.to_bits(), mesh.to_bits(), material.to_bits())
+            .and_then(|_| self.trace.flush())
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_proof_rejects_a_missing_fixture_mesh() {
+        let mut index = WorldIndex::from_bytes(include_bytes!(
+            "../../../../data/portal-lab/world/portal-lab/index.json"
+        ))
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        assert!(MeshProof::new(&index, directory.path()).is_ok());
+        index.meshes.retain(|mesh| mesh.id != OBELISK.base);
+        assert!(matches!(
+            MeshProof::new(&index, directory.path()),
+            Err(error) if error.contains("obelisk")
+        ));
+    }
+
+    #[test]
+    fn mesh_probe_moves_at_fixed_projection_and_culls_by_turning() {
+        let center = Vec3::new(-2.2, 0.9, 2.7);
+        let near = MeshView::Near.camera_at(center);
+        let culled = MeshView::Culled.camera_at(center);
+        let far = MeshView::Far.camera_at(center);
+        assert_eq!(near.translation, culled.translation);
+        assert!(near.forward().dot(*culled.forward()) < -0.999);
+        for eye in [near, far] {
+            assert!(eye.forward().dot((center - eye.translation).normalize()) > 0.999);
+        }
+        assert!(far.translation.distance(center) > 10.0 * near.translation.distance(center));
+    }
+}

@@ -274,6 +274,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if let Some(dir) = evidence {
         app.insert_resource(route::Route::new(dir)?)
             .add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+        if app.world().resource::<SceneIndex>().0.id == "portal-lab" {
+            route::install_render_proof(&mut app);
+        }
     }
     app.init_resource::<portal::Motion>();
     Ok(app.run())

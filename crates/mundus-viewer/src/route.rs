@@ -1,3 +1,9 @@
+mod batch;
+mod geometry;
+
+pub(crate) use batch::install_render_proof;
+use geometry::{Geometry, MeshProof, MeshView};
+
 use crate::{
     Pilot, SceneIndex,
     environment::{AuthoredShadows, EnvironmentControls},
@@ -58,6 +64,9 @@ enum Step {
     GardenShadows,
     GardenShadowsOff,
     RestoreShadows,
+    MeshNear,
+    MeshCulled,
+    MeshFar,
     Finish,
 }
 
@@ -130,6 +139,7 @@ pub struct Route {
     checkpoint_captured: bool,
     before_hold: u32,
     failure: Option<String>,
+    geometry: Option<MeshProof>,
 }
 
 impl Route {
@@ -156,12 +166,26 @@ impl Route {
             checkpoint_captured: false,
             before_hold: 0,
             failure: None,
+            geometry: None,
         })
     }
     fn next(&mut self, step: Step) {
         self.step = step;
         self.frames = 0;
         self.checkpoint_captured = false;
+    }
+    fn geometry_progress(
+        &mut self,
+        check: impl FnOnce(&mut MeshProof) -> Result<bool, String>,
+    ) -> bool {
+        match self.geometry.as_mut().map(check) {
+            None => true,
+            Some(Ok(ready)) => ready,
+            Some(Err(error)) => {
+                self.failure = Some(error);
+                false
+            }
+        }
     }
     fn next_environment(
         &mut self,
@@ -245,6 +269,7 @@ pub fn drive(
     mut pilot: ResMut<Pilot>,
     stream: Res<Stream>,
     mut textures: ResMut<crate::texture::TextureStream>,
+    mut geometry: Geometry,
     mut motion: ResMut<Motion>,
     mut environment: ResMut<EnvironmentControls>,
     lights: Query<(&DirectionalLight, &RenderLayers), With<AuthoredShadows>>,
@@ -285,6 +310,17 @@ pub fn drive(
             local
         });
     r.frames += 1;
+    let portal_lab = index.0.id == "portal-lab";
+    if portal_lab && r.step == Step::Spawn && r.frames == 1 {
+        match MeshProof::new(&index.0, &r.directory) {
+            Ok(proof) => r.geometry = Some(proof),
+            Err(error) => {
+                r.failure = Some(error);
+                return;
+            }
+        }
+    }
+    let meshes_settled = !portal_lab || geometry.settled();
     // Each attempt must independently stop on the source side at the clamp,
     // even if an earlier attempt already incremented the blocked counter.
     if r.frames == 1 && matches!(r.step, Step::Warm | Step::FrameHold | Step::ClosedHold) {
@@ -313,6 +349,7 @@ pub fn drive(
         if r.frames >= 35
             && stream.ready(spawn)
             && textures.settled()
+            && meshes_settled
             && has_shadow_state(checkpoint.shadow_override.unwrap_or(true))
             && r.capture_checkpoint(&mut commands, checkpoint.screenshot)
         {
@@ -323,8 +360,12 @@ pub fn drive(
     // Poses are deterministic. Waits use observed residency, publication and
     // GPU readback. Each screenshot follows several presented frames at rest.
     match r.step {
-        Step::Spawn if stream.ready(spawn) && textures.settled() && r.frames >= 35 => {
-            if r.capture_checkpoint(&mut commands, "01-spawn") {
+        Step::Spawn
+            if stream.ready(spawn) && textures.settled() && meshes_settled && r.frames >= 35 =>
+        {
+            if r.geometry_progress(|proof| proof.start(&stream, &geometry))
+                && r.capture_checkpoint(&mut commands, "01-spawn")
+            {
                 r.next(Step::Request);
             }
         }
@@ -377,7 +418,7 @@ pub fn drive(
             motion.0 = Some(local(src, -0.65, 3.2, 0.));
             r.next(Step::Left);
         }
-        Step::Left if r.frames >= 50 => {
+        Step::Left if r.frames >= 50 && meshes_settled => {
             r.capture(&mut commands, "02-left");
             r.next(Step::Right);
         }
@@ -385,7 +426,7 @@ pub fn drive(
             if r.frames > 1 {
                 motion.0 = Some(local(src, 0.65, 3.2, 0.));
             }
-            if r.frames >= 45 {
+            if r.frames >= 45 && meshes_settled {
                 r.capture(&mut commands, "03-right");
                 r.next(Step::Oblique);
             }
@@ -394,7 +435,7 @@ pub fn drive(
             if r.frames > 1 {
                 motion.0 = Some(local(src, 1.3, 2.4, 0.48));
             }
-            if r.frames >= 20 {
+            if r.frames >= 20 && meshes_settled {
                 r.capture(&mut commands, "04-oblique");
                 r.next(Step::Near);
             }
@@ -403,7 +444,7 @@ pub fn drive(
             if r.frames > 1 {
                 motion.0 = Some(local(src, 0., 0.015, 0.));
             }
-            if r.frames >= 20 {
+            if r.frames >= 20 && meshes_settled {
                 r.capture(&mut commands, "05-inside-main-near");
                 r.next(Step::NearOblique);
             }
@@ -412,7 +453,7 @@ pub fn drive(
             if r.frames > 1 {
                 motion.0 = Some(local(src, 0.3, 0.015, 0.35));
             }
-            if r.frames >= 20 {
+            if r.frames >= 20 && meshes_settled {
                 r.capture(&mut commands, "06-near-oblique");
                 r.next(Step::Cross);
             }
@@ -421,7 +462,7 @@ pub fn drive(
             motion.0 = Some(local(src, 0.3, -0.32, 0.35));
             r.next(Step::Inside);
         }
-        Step::Inside if pilot.space == *target && r.frames >= 25 => {
+        Step::Inside if pilot.space == *target && r.frames >= 25 && meshes_settled => {
             r.capture(&mut commands, "07-crossed");
             r.next(Step::Far);
         }
@@ -429,7 +470,11 @@ pub fn drive(
             if r.frames > 1 {
                 motion.0 = Some(local(dst, 0., PREFETCH_DISTANCE + 1., 0.));
             }
-            if r.frames >= 35 && !stream.resident_names().any(|s| s == spawn) {
+            if r.frames >= 35
+                && !stream.resident_names().any(|s| s == spawn)
+                && meshes_settled
+                && r.geometry_progress(|proof| proof.released(&stream, &geometry))
+            {
                 r.capture(&mut commands, "08-released");
                 r.next(Step::ReturnApproach);
             }
@@ -438,7 +483,11 @@ pub fn drive(
             if r.frames > 1 {
                 motion.0 = Some(local(dst, 0., 2.0, 0.));
             }
-            if r.frames >= 35 && stream.ready(spawn) {
+            if r.frames >= 35
+                && stream.ready(spawn)
+                && meshes_settled
+                && r.geometry_progress(|proof| proof.reload(&stream, &geometry))
+            {
                 r.capture(&mut commands, "09-reverse");
                 r.next(Step::ReturnCross);
             }
@@ -449,7 +498,11 @@ pub fn drive(
         }
         Step::CompareOpen if pilot.space == *spawn => {
             motion.0 = Some(local(src, 0., 3., 0.));
-            if r.frames >= 125 && stream.ready(target) {
+            if r.frames >= 125
+                && stream.ready(target)
+                && meshes_settled
+                && r.geometry_progress(|proof| proof.open(&stream, &geometry))
+            {
                 r.capture(&mut commands, "10-open");
                 r.next(Step::Closed);
             }
@@ -457,7 +510,7 @@ pub fn drive(
         Step::Closed if pilot.space == *spawn => {
             pilot.open = false;
             motion.0 = Some(local(src, 0., 3., 0.));
-            if r.frames >= 125 && !stream.resident_names().any(|s| s == target) {
+            if r.frames >= 125 && !stream.resident_names().any(|s| s == target) && meshes_settled {
                 r.capture(&mut commands, "11-closed");
                 r.next(if stream.subjects(spawn).is_empty() {
                     Step::ClosedCross
@@ -496,11 +549,11 @@ pub fn drive(
                     .looking_to(if away { axis } else { -axis }, up),
             );
             match r.step {
-                Step::TextureNear if r.frames >= 8 && textures.settled() => {
+                Step::TextureNear if r.frames >= 8 && textures.settled() && meshes_settled => {
                     r.capture(&mut commands, "12-texture-near");
                     r.next(Step::TextureFar);
                 }
-                Step::TextureFar if r.frames >= 8 && textures.settled() => {
+                Step::TextureFar if r.frames >= 8 && textures.settled() && meshes_settled => {
                     r.capture(&mut commands, "13-texture-far");
                     r.next(Step::TextureApproach);
                 }
@@ -531,14 +584,40 @@ pub fn drive(
         }
         Step::ClosedHold => {
             // Portal Lab requires these proof cameras even if its light fails to publish.
-            if index.0.id == "portal-lab" {
+            if portal_lab {
                 r.next_environment(Step::WaterPhaseZero, &mut motion, &mut environment);
             } else {
                 r.next(Step::Finish);
             }
         }
         Step::RestoreShadows if stream.ready(spawn) && has_shadow_state(true) => {
-            r.next(Step::Finish);
+            r.next(Step::MeshNear);
+        }
+        Step::MeshNear | Step::MeshCulled | Step::MeshFar => {
+            if !stream.ready(spawn) {
+                r.failure = Some("courtyard lost readiness while changing mesh LOD".into());
+                return;
+            }
+            let (view, screenshot, next) = match r.step {
+                Step::MeshNear => (MeshView::Near, Some("18-mesh-near"), Step::MeshCulled),
+                Step::MeshCulled => (MeshView::Culled, None, Step::MeshFar),
+                Step::MeshFar => (MeshView::Far, Some("19-mesh-far"), Step::Finish),
+                _ => unreachable!(),
+            };
+            if r.frames == 1 {
+                match view.camera(&stream) {
+                    Ok(eye) => motion.0 = Some(eye),
+                    Err(error) => r.failure = Some(error),
+                }
+            } else if r.frames >= 12
+                && textures.settled()
+                && meshes_settled
+                && r.geometry_progress(|proof| proof.checkpoint(&stream, &geometry, view, false))
+                && screenshot.is_none_or(|name| r.capture_checkpoint(&mut commands, name))
+                && r.geometry_progress(|proof| proof.checkpoint(&stream, &geometry, view, true))
+            {
+                r.next(next);
+            }
         }
         Step::Finish if r.pending == 0 && r.frames >= 3 && textures.settled() => {
             if pilot.crossings != 2 || pilot.space != *spawn || stream.resident_names().count() != 1
@@ -550,6 +629,7 @@ pub fn drive(
                 .flush()
                 .and_then(|_| r.diagnostics.flush())
                 .and_then(|_| textures.flush())
+                .and_then(|_| geometry.flush())
             {
                 error!("route output: {err}");
                 exit.write(AppExit::error());
