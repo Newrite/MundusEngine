@@ -17,6 +17,8 @@ def verify(path, limited):
     live = {}
     material_views = {}
     pending = None
+    pending_coarser = False
+    evicted = set()
     released = set()
     mosaic_events = set()
     stale_mosaic = False
@@ -41,8 +43,8 @@ def verify(path, limited):
         if event in {"request", "request_limited"}:
             require(pending is None, f"line {line}: overlapping texture requests")
             pending = (texture, mip, "read")
-            if texture == "mosaic" and event == "request_limited":
-                limited_mosaic = True
+            demands = [int(row[k]) for k in ("main_mip", "portal_mip") if row[k]]
+            pending_coarser = event == "request_limited" and bool(demands) and mip > min(demands)
         if event in {"read", "discard_read", "discard_read_error"}:
             require(pending == (texture, mip, "read"), f"line {line}: unexpected read completion")
             pending = (texture, mip, "upload") if event == "read" else None
@@ -75,6 +77,7 @@ def verify(path, limited):
             if texture == "mosaic" and event != "discard_gpu":
                 mosaic_events.add(event)
                 retried_mosaic |= stale_mosaic
+                limited_mosaic |= pending_coarser
         if event in {"material_main", "material_portal"} and texture == "mosaic":
             require(gpu in live, f"line {line}: material names an unavailable GPU image")
             material_views.setdefault(gpu, set()).add(event)
@@ -85,19 +88,28 @@ def verify(path, limited):
                 not row["main_mip"] and not row["portal_mip"],
                 f"line {line}: evicted a texture while a view still wanted it",
             )
+            require(live.get(gpu) == (texture, mip, logical), f"line {line}: no image to evict")
+            evicted.add(gpu)
         if event == "gpu_release":
             allocation = live.pop(gpu, None)
             require(
                 allocation == (texture, mip, logical), f"line {line}: release lacks a live GPU image"
             )
-            released.add(texture)
+            if gpu in evicted:
+                evicted.remove(gpu)
+                released.add(texture)
         require(
             sum(allocation[2] for allocation in live.values()) <= reservation,
             f"line {line}: live GPU images exceed the reservation",
         )
 
     require(read_bytes > 0, "no measured texture reads")
+    require(pending is None, "unfinished texture job at route exit")
     require("solar" in released, "the observatory-only texture did not release")
+    require(
+        all(allocation[0] != "solar" for allocation in live.values()),
+        "an observatory-only image was still live at route exit",
+    )
     if limited:
         require(limited_mosaic, "the budget did not select a coarser mosaic allocation")
     else:

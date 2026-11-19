@@ -64,6 +64,7 @@ pub struct Route {
     trace: BufWriter<File>,
     diagnostics: BufWriter<File>,
     pending: usize,
+    spawn_captured: bool,
     before_hold: u32,
     failure: Option<String>,
 }
@@ -89,6 +90,7 @@ impl Route {
             trace,
             diagnostics,
             pending: 0,
+            spawn_captured: false,
             before_hold: 0,
             failure: None,
         })
@@ -99,15 +101,30 @@ impl Route {
     }
     fn capture(&mut self, commands: &mut Commands, name: &str) {
         let path = self.directory.join(format!("{name}.png"));
+        let spawn = name == "01-spawn";
         self.pending += 1;
         commands.spawn(Screenshot::primary_window()).observe(
             move |image: On<ScreenshotCaptured>, mut route: ResMut<Route>| {
+                let readback_ms = route.started.elapsed().as_secs_f64() * 1000.;
                 let result = image
                     .image
                     .clone()
                     .try_into_dynamic()
                     .map_err(|e| e.to_string())
-                    .and_then(|i| i.to_rgb8().save(&path).map_err(|e| e.to_string()));
+                    .and_then(|image| {
+                        let rgb = image.to_rgb8();
+                        if spawn && !contains_pixel_variation(rgb.as_raw()) {
+                            // The render target may still contain only the clear color
+                            // after meshes and their draw pipelines have been prepared.
+                            return Ok(());
+                        }
+                        rgb.save(&path).map_err(|e| e.to_string())?;
+                        if spawn {
+                            route.spawn_captured = true;
+                            info!("first non-clear route readback {readback_ms:.3} ms");
+                        }
+                        Ok(())
+                    });
                 if let Err(e) = result {
                     route.failure = Some(format!("{}: {e}", path.display()));
                 }
@@ -115,6 +132,13 @@ impl Route {
             },
         );
     }
+}
+
+fn contains_pixel_variation(rgb: &[u8]) -> bool {
+    let Some((first, rest)) = rgb.as_chunks::<3>().0.split_first() else {
+        return false;
+    };
+    rest.iter().any(|pixel| pixel != first)
 }
 
 #[expect(
@@ -144,9 +168,7 @@ pub fn drive(
     }
     let spawn = &index.0.spawn.space;
     let Some((portal, (source, destination))) = index
-        .0
-        .portals
-        .iter()
+        .portals(spawn)
         .find_map(|p| p.endpoints(spawn).map(|ends| (p, ends)))
     else {
         error!("route needs a portal in the spawn space");
@@ -187,9 +209,12 @@ pub fn drive(
     // Poses are deterministic. Waits use observed residency, publication and
     // GPU readback. Each screenshot follows several presented frames at rest.
     match r.step {
-        Step::Spawn if stream.ready(spawn) && r.frames >= 35 => {
-            r.capture(&mut commands, "01-spawn");
-            r.next(Step::Request);
+        Step::Spawn if stream.ready(spawn) && textures.settled() && r.frames >= 35 => {
+            if r.spawn_captured {
+                r.next(Step::Request);
+            } else if r.pending == 0 {
+                r.capture(&mut commands, "01-spawn");
+            }
         }
         Step::Request => {
             motion.0 = Some(local(src, 0., 4., 0.));
@@ -460,5 +485,17 @@ pub fn record(
                 r.failure = Some(e.to_string());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_pixel_variation;
+
+    #[test]
+    fn route_startup_proof_rejects_a_clear_only_frame() {
+        assert!(!contains_pixel_variation(&[]));
+        assert!(!contains_pixel_variation(&[17, 32, 55, 17, 32, 55]));
+        assert!(contains_pixel_variation(&[17, 32, 55, 17, 33, 55]));
     }
 }
