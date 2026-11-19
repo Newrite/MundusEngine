@@ -155,3 +155,16 @@ Sol / high вёл `EditorChange` в `.worktrees/terrain-edit-world`.
 PresentMon и память подтверждены на том же бинаре, что и большой
 editor round trip. Измерено изменение интервалов после потери
 foreground. Численный кадр и полнота Tamriel остаются открытыми.
+
+Резидентность авторинга начата от `67dd38c`. Контракты интерфейсов,
+Save и измерения записаны в [плане](AUTHORING_RESIDENCY_PLAN.md).
+`authoring_residency_world` · Astra / high ведёт sparse journal и
+VFS decode в `.worktrees/terrain-edit-world`.
+`terrain_overview_runtime` · Astra / high ведёт интеграцию в Stream
+в `.worktrees/terrain-overview-runtime`.
+`authoring_residency_corpus` · Sol / high ведёт исходные корпуса в
+`.worktrees/terrain-scale`. `authoring_residency_proof` · Sol / high
+ведёт последовательный сценарий в `.worktrees/terrain-overview-proof`.
+`release_flight` · Sol / high готовит A/B на известном eager release
+`5ed3795` и будущем кандидате. Измерения идут последовательно,
+после генерации данных и выпуска сборок.
