@@ -141,7 +141,8 @@ fn editor_widgets_save_reopen() {
     };
     let (vfs, editor) = open();
     let start_scene = editor.world.scene("courtyard").unwrap().clone();
-    let start_width = editor.world.index().portals[0].half_size[0];
+    let original_portal = editor.world.index().portals[0].clone();
+    let start_width = original_portal.half_size[0];
     let index = SceneIndex::new(Arc::new(editor.world.index().clone()));
     let mut panel = Panel {
         ctx: egui::Context::default(),
@@ -304,14 +305,62 @@ fn editor_widgets_save_reopen() {
         panel.editor.world.scene("observatory"),
         Some(&observatory_before)
     );
+
+    // Move the Observatory plane along its normal within the existing frame depth.
+    let mut expected_portal = original_portal.clone();
+    expected_portal.half_size[0] = resized_width;
+    expected_portal.b.pose.translation[0] += 0.125;
+    panel.click("Link sides");
+    for _ in 0..12 {
+        panel.frame(vec![]);
+    }
+    let side_b = panel.point("Side B");
+    let side_b_x = panel
+        .labels
+        .iter()
+        .find(|(text, pos)| pos.y > side_b.y && text.starts_with("X "))
+        .expect("observatory endpoint X control")
+        .1;
+    panel.gesture_at(side_b_x, 0.);
+    panel.frame(vec![Event::Text(
+        expected_portal.b.pose.translation[0].to_string(),
+    )]);
+    panel.click("Apply link");
+    panel.click("Link sides");
+
+    let check_portal = |portal: &Portal| {
+        assert_eq!(portal, &expected_portal);
+        for (applied, original) in [
+            (&portal.a, &original_portal.a),
+            (&portal.b, &original_portal.b),
+        ] {
+            assert_eq!(
+                applied.pose.rotation.map(f32::to_bits),
+                original.pose.rotation.map(f32::to_bits)
+            );
+        }
+    };
+    check_portal(&panel.index.0.portals[0]);
+    check_portal(&panel.editor.world.index().portals[0]);
+    assert_eq!(panel.stream.revision, revision);
+
     panel.click("Save edits");
-    assert!(
-        dir.path().join(USER_LAYER_KEY).is_file(),
-        "{}",
-        panel.editor.message
-    );
+    let layer_path = dir.path().join(USER_LAYER_KEY);
+    assert!(layer_path.is_file(), "{}", panel.editor.message);
+    let layer: serde_json::Value = serde_json::from_slice(&fs::read(layer_path).unwrap()).unwrap();
+    assert_eq!(layer["version"], 7);
+    let portals = layer["portals"].as_array().unwrap();
+    assert_eq!(portals.len(), 1);
+    assert_eq!(portals[0]["id"], expected_portal.id);
+    assert!(portals[0].get("a").is_none());
+    let saved_b: PortalEndpoint = serde_json::from_value(portals[0]["b"].clone()).unwrap();
+    assert_eq!(saved_b, expected_portal.b);
+    let saved_size: [f32; 2] = serde_json::from_value(portals[0]["half_size"].clone()).unwrap();
+    assert_eq!(saved_size, expected_portal.half_size);
+
     let reopened = open().1.world;
     assert_eq!(reopened.index(), panel.editor.world.index());
+    check_portal(&reopened.index().portals[0]);
     assert_eq!(reopened.scene("courtyard"), Some(&expected));
     assert_eq!(reopened.scene("observatory"), Some(&observatory_before));
     if artifacts.is_some() {
