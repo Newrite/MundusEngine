@@ -25,6 +25,9 @@ use std::{
 
 const MAX_JOBS: usize = 8;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone)]
 struct Ticket {
     space: Arc<str>,
@@ -38,6 +41,7 @@ struct Ticket {
 struct Allocation {
     ticket: Ticket,
     buffer: Buffer,
+    bounds: Aabb,
     entity: Option<Entity>,
 }
 
@@ -48,8 +52,12 @@ struct Retired {
 }
 
 enum Stage {
-    Reading(Task<(Result<(Mesh, u64), String>, u64)>),
-    Uploading(Buffer, Option<Result<(), String>>),
+    Reading(Task<super::page::OverviewRead>),
+    Uploading {
+        buffer: Buffer,
+        bounds: Aabb,
+        result: Option<Result<(), String>>,
+    },
 }
 
 struct Job {
@@ -115,9 +123,14 @@ impl Ledger {
     ) -> io::Result<()> {
         if let Some(out) = &mut self.trace {
             let tile = t.key.tile;
+            let read = if event == "read_unmeasured" {
+                String::new()
+            } else {
+                read.to_string()
+            };
             writeln!(
                 out,
-                "{},{event},{},{},{},{},{},{},{},{},{},{},{read},{},{},{},{},{},,,,,",
+                "{},{event},{},{},{},{},{},{},{},{},{},{},{read},{},{},{},{},{},,,,,,,,",
                 self.frame,
                 t.space,
                 t.view,
@@ -148,7 +161,7 @@ impl Ledger {
                 .proposal
                 .as_ref()
                 .map_or(cut.active.len(), |p| p.keys.len());
-            writeln!(
+            write!(
                 out,
                 "{},{event},{space},{view},{},,,,,,,,,{},{},{},{},{},{},{desired},{visible_near},{visible_overview},{}",
                 self.frame,
@@ -161,6 +174,27 @@ impl Ledger {
                 cut.active.len(),
                 room.pages.len()
             )?;
+            write!(out, ",")?;
+            if matches!(event, "publish" | "ownership") {
+                write_tile_keys(out, cut.active.iter())?;
+                write!(out, ",")?;
+                for (i, page) in room.pages.values().filter(|p| p.visible).enumerate() {
+                    let [x, z] = page.coarse.request.coord;
+                    let separator = if i == 0 { "" } else { "|" };
+                    write!(out, "{separator}{x}:{z}")?;
+                }
+                write!(out, ",")?;
+                write_tile_keys(
+                    out,
+                    cut.assets
+                        .iter()
+                        .filter(|(_, a)| a.entity.is_some())
+                        .map(|(k, _)| k),
+                )?;
+            } else {
+                write!(out, ",,")?;
+            }
+            writeln!(out)?;
         }
         Ok(())
     }
@@ -183,11 +217,27 @@ pub(super) struct Overview {
     jobs: Vec<Job>,
 }
 
+fn write_tile_keys<'a>(
+    out: &mut impl Write,
+    keys: impl Iterator<Item = &'a CoverTile>,
+) -> io::Result<()> {
+    for (i, key) in keys.enumerate() {
+        let [x, z] = key.tile.coord;
+        let separator = if i == 0 { "" } else { "|" };
+        write!(
+            out,
+            "{separator}{}:{x}:{z}:{}",
+            key.tile.level, key.stitch_mask
+        )?;
+    }
+    Ok(())
+}
+
 impl Overview {
     pub(super) fn new(budget: Budgets, dir: Option<&Path>) -> io::Result<Self> {
         let trace = dir.map(|dir| -> io::Result<_> {
             let mut out = BufWriter::new(File::create(dir.join("terrain_overview.csv"))?);
-            writeln!(out, "frame,event,space,view,generation,level,tile_x,tile_z,stitch_mask,mesh_handle,tile_gpu_bytes,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_confirmed_bytes,read_reserved_bytes,gpu_budget,read_budget,active_tiles,target_tiles,visible_near,visible_overview,resident_near")?;
+            writeln!(out, "frame,event,space,view,generation,level,tile_x,tile_z,stitch_mask,mesh_handle,tile_gpu_bytes,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_confirmed_bytes,read_reserved_bytes,gpu_budget,read_budget,active_tiles,target_tiles,visible_near,visible_overview,resident_near,active_keys,near_keys,overview_keys")?;
             Ok(out)
         }).transpose()?;
         Ok(Self {
@@ -244,6 +294,14 @@ impl Overview {
             let (root, mut cut) = self.rooms.remove(&space).unwrap();
             self.cancel_queue(&mut cut);
             for allocation in cut.assets.into_values() {
+                if allocation.entity.is_some() {
+                    self.ledger.note(
+                        "hide",
+                        &allocation.ticket,
+                        Some(allocation.buffer.mesh.id()),
+                        0,
+                    )?;
+                }
                 self.ledger.retire(allocation)?;
             }
             for job in &mut self.jobs {
@@ -265,7 +323,7 @@ impl Overview {
                 }
                 if let Some((_, cut)) = self.rooms.get(space) {
                     let refined = !cut.active.is_empty();
-                    let driver = center.map(|c| (if refined { c } else { [0, 0] }, refined));
+                    let driver = center.map(|c| (c, refined));
                     if cut.proposal.is_none() && !room.near_changed && cut.driver == driver {
                         continue;
                     }
@@ -277,9 +335,8 @@ impl Overview {
                     .unwrap_or_default();
                 if let Some(center) = center {
                     let refined = !cut.active.is_empty();
-                    // Root does not depend on the driver's position.
-                    let driver = (if refined { center } else { [0, 0] }, refined);
-                    if room.ready && cut.driver != Some(driver) {
+                    let driver = (center, refined);
+                    if cut.driver != Some(driver) {
                         cut.driver = Some(driver);
                         let layout = &room.source.layout;
                         let keys = if refined {
@@ -309,8 +366,10 @@ impl Overview {
                     cut.active.clear();
                     cut.driver = None;
                 }
-                self.advance(space, room, &mut cut, vfs, delay)?;
-                if cut.complete() {
+                if room.ready {
+                    self.advance(space, room, &mut cut, vfs, delay)?;
+                }
+                if room.ready && cut.complete() {
                     let proposal = cut.proposal.take().unwrap();
                     for key in cut.active.difference(&proposal.keys) {
                         let mut a = cut.assets.remove(key).unwrap();
@@ -487,13 +546,23 @@ impl Overview {
                         continue;
                     };
                     self.ledger.reading -= job.ticket.cost.read;
-                    self.ledger.note("read", &job.ticket, None, read)?;
+                    let event = if read.is_some() {
+                        "read"
+                    } else {
+                        "read_unmeasured"
+                    };
+                    self.ledger
+                        .note(event, &job.ticket, None, read.unwrap_or_default())?;
                     if !job.stale {
                         match result {
-                            Ok((mesh, bytes)) => {
-                                self.ledger.reserved -= job.ticket.cost.gpu - bytes;
-                                job.ticket.cost.gpu = bytes;
-                                job.stage = Stage::Uploading(Buffer::new(mesh, meshes), None);
+                            Ok(built) => {
+                                self.ledger.reserved -= job.ticket.cost.gpu - built.bytes;
+                                job.ticket.cost.gpu = built.bytes;
+                                job.stage = Stage::Uploading {
+                                    buffer: Buffer::new(built.mesh, meshes),
+                                    bounds: built.bounds,
+                                    result: None,
+                                };
                                 i += 1;
                                 continue;
                             }
@@ -507,10 +576,17 @@ impl Overview {
                     self.ledger.reserved -= job.ticket.cost.gpu;
                     self.ledger.note("discard", &job.ticket, None, 0)?;
                 }
-                Stage::Uploading(_, None) => i += 1,
-                Stage::Uploading(_, Some(_)) => {
+                Stage::Uploading { result: None, .. } => i += 1,
+                Stage::Uploading {
+                    result: Some(_), ..
+                } => {
                     let job = self.jobs.swap_remove(i);
-                    let Stage::Uploading(buffer, Some(result)) = job.stage else {
+                    let Stage::Uploading {
+                        buffer,
+                        bounds,
+                        result: Some(result),
+                    } = job.stage
+                    else {
                         unreachable!()
                     };
                     if let Err(error) = result {
@@ -527,6 +603,7 @@ impl Overview {
                     let allocation = Allocation {
                         ticket: job.ticket,
                         buffer,
+                        bounds,
                         entity: None,
                     };
                     if job.stale {
@@ -597,25 +674,6 @@ impl Overview {
             let a = cut.assets.get_mut(key).expect("complete GPU cut");
             match (visible, a.entity) {
                 (true, None) => {
-                    let [first, end] = room
-                        .source
-                        .layout
-                        .tile_page_rect(key.tile)
-                        .expect("admitted tile");
-                    let [min, _] = room
-                        .source
-                        .layout
-                        .page_bounds(first)
-                        .expect("first base page");
-                    let [_, max] = room
-                        .source
-                        .layout
-                        .page_bounds(end.map(|x| x - 1))
-                        .expect("last base page");
-                    let aabb = Aabb::from_min_max(
-                        Vec3::new(min[0], room.source.bounds.min[1], min[1]),
-                        Vec3::new(max[0], room.source.bounds.max[1], max[1]),
-                    );
                     let entity = commands
                         .spawn((
                             ChildOf(room.root),
@@ -623,7 +681,7 @@ impl Overview {
                             MeshMaterial3d(room.material.clone()),
                             Transform::IDENTITY,
                             stream.layers(space),
-                            aabb,
+                            a.bounds,
                         ))
                         .id();
                     if stream.bind_coarse(space, entity, a.buffer.mesh.id(), room.material.id()) {
@@ -652,7 +710,7 @@ impl Overview {
         allocator: &MeshAllocator,
     ) -> io::Result<()> {
         for job in &mut self.jobs {
-            let Stage::Uploading(buffer, result) = &mut job.stage else {
+            let Stage::Uploading { buffer, result, .. } = &mut job.stage else {
                 continue;
             };
             if result.is_some() {

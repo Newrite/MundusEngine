@@ -57,6 +57,16 @@ cargo run --locked --release -p mundus-cook -- mesh data/portal-lab-mesh-sources
 `--mesh-gpu-bytes` и `--mesh-read-bytes`. Страницы terrain записывают
 `terrain.csv` и `terrain-route.csv`. Их лимиты задают
 `--terrain-gpu-bytes` и `--terrain-read-bytes`.
+Дальний рельеф получает независимые лимиты `terrain_overview.gpu_bytes`
+и `terrain_overview.read_bytes` в JSON-конфигурации (по умолчанию 8 МиБ
+и 1 МиБ). Флаги `--terrain-overview-gpu-bytes` и
+`--terrain-overview-read-bytes` переопределяют эти значения. Нулевой
+GPU-бюджет отключает дальний рельеф. В `terrain_overview.csv` события
+`publish` и `ownership` содержат подтверждённый срез и координаты
+видимых ближних страниц и дальних узлов.
+Если VFS завершил чтение ошибкой до возврата счётчика I/O, событие
+`read_unmeasured` оставляет `payload_bytes_read` пустым. Работа получает
+верхнюю границу чтения до запуска.
 
 ```powershell
 cargo run --locked -p mundus-viewer -- --pack local-data/portal-lab --route artifacts/portal-lab --load-delay-ms 60
