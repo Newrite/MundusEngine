@@ -94,7 +94,7 @@ fn editor_widgets_save_reopen() {
     let editor = editor.unwrap();
     let start_scene = editor.world.scene("courtyard").unwrap().clone();
     let start_width = editor.world.index().portals[0].half_size[0];
-    let index = SceneIndex(Arc::new(editor.world.index().clone()));
+    let index = SceneIndex::new(Arc::new(editor.world.index().clone()));
     let mut panel = Panel {
         ctx: egui::Context::default(),
         editor,

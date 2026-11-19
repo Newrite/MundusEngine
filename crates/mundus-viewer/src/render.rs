@@ -236,7 +236,7 @@ pub fn update_views(
     main_layers.set_if_neq(stream.layers(&pilot.space).with(0));
     let aspect = portal::aspect(&window);
     let (camera, rtt_transform, projection, rtt_layers, render_target) = &mut *rtt;
-    let candidate = portal::candidate(&index.0, &pilot, aspect);
+    let candidate = portal::candidate(&index, &pilot, aspect);
     let active = candidate.as_ref().is_some_and(|c| {
         c.demand
             && (c.visible || !stream.ready(&c.target.space))

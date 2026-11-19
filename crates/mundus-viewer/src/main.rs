@@ -7,8 +7,9 @@ mod stream;
 use bevy::{app::AppExit, prelude::*};
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{Pose, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex};
+use mundus_world::{Portal, Pose, Space, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex};
 use std::{
+    collections::HashMap,
     error::Error,
     fs, io,
     path::{Path, PathBuf},
@@ -17,7 +18,50 @@ use std::{
 };
 
 #[derive(Resource)]
-struct SceneIndex(Arc<WorldIndex>);
+struct SceneIndex(Arc<WorldIndex>, HashMap<String, IndexedSpace>);
+
+struct IndexedSpace {
+    position: usize,
+    portals: Vec<usize>,
+}
+
+impl SceneIndex {
+    fn new(index: Arc<WorldIndex>) -> Self {
+        let mut spaces = HashMap::with_capacity(index.spaces.len());
+        for (position, space) in index.spaces.iter().enumerate() {
+            spaces.insert(
+                space.id.clone(),
+                IndexedSpace {
+                    position,
+                    portals: Vec::new(),
+                },
+            );
+        }
+        // Append in world order so candidate and crossing ties keep their original priority.
+        for (position, portal) in index.portals.iter().enumerate() {
+            for endpoint in [&portal.a, &portal.b] {
+                spaces
+                    .get_mut(&endpoint.space)
+                    .expect("validated portal endpoint")
+                    .portals
+                    .push(position);
+            }
+        }
+        Self(index, spaces)
+    }
+
+    fn space(&self, id: &str) -> Option<&Space> {
+        self.1.get(id).map(|space| &self.0.spaces[space.position])
+    }
+
+    fn portals(&self, space: &str) -> impl Iterator<Item = &Portal> {
+        self.1
+            .get(space)
+            .into_iter()
+            .flat_map(|space| &space.portals)
+            .map(|&position| &self.0.portals[position])
+    }
+}
 
 #[derive(Resource)]
 struct Pilot {
@@ -135,7 +179,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         crossings: 0,
         blocked: 0,
     })
-    .insert_resource(SceneIndex(index))
+    .insert_resource(SceneIndex::new(index))
     .insert_resource(stream::Stream::new(vfs, delay))
     .add_plugins(
         DefaultPlugins.set(WindowPlugin {

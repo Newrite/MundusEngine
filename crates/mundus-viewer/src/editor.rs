@@ -268,7 +268,7 @@ fn show_panel(
                 stream.revision += 1;
             }
             if index_changed {
-                *index = SceneIndex(Arc::new(editor.world.index().clone()));
+                *index = SceneIndex::new(Arc::new(editor.world.index().clone()));
             }
             if !editor.message.is_empty() {
                 ui.label(&editor.message);

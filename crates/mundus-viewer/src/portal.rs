@@ -1,6 +1,6 @@
 use bevy::{input::mouse::AccumulatedMouseMotion, prelude::*};
 use bevy_egui::input::EguiWantsInput;
-use mundus_world::{Portal, PortalEndpoint, Pose, WorldIndex};
+use mundus_world::{Portal, PortalEndpoint, Pose};
 
 use crate::{Pilot, SceneIndex, pose, route::Route, stream::Stream, transform};
 
@@ -55,11 +55,10 @@ pub struct Candidate<'a> {
     pub demand: bool,
 }
 
-pub fn candidate<'a>(index: &'a WorldIndex, pilot: &Pilot, aspect: f32) -> Option<Candidate<'a>> {
+pub fn candidate<'a>(index: &'a SceneIndex, pilot: &Pilot, aspect: f32) -> Option<Candidate<'a>> {
     let eye = transform(pilot.pose);
     index
-        .portals
-        .iter()
+        .portals(&pilot.space)
         .filter_map(|portal| {
             let (source, target) = portal.endpoints(&pilot.space)?;
             let distance = distance_to_frame(
@@ -91,7 +90,61 @@ pub fn aspect(window: &Window) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use mundus_world::WorldIndex;
+
     use super::*;
+
+    #[test]
+    fn scene_index_keeps_incident_portals_in_world_order() {
+        let mut world = WorldIndex::from_bytes(include_bytes!(
+            "../../../data/portal-lab/world/portal-lab/index.json"
+        ))
+        .unwrap();
+        let first = world.portals[0].clone();
+        let mut second = first.clone();
+        second.id = "second".into();
+        std::mem::swap(&mut second.a, &mut second.b);
+        for number in 0..1024 {
+            let mut unrelated = first.clone();
+            unrelated.id = format!("unrelated-{number}");
+            for endpoint in [&mut unrelated.a, &mut unrelated.b] {
+                let mut space = world.space(&endpoint.space).unwrap().clone();
+                space.id = format!("{}-{number}", space.id);
+                space.scene = format!("world/portal-lab/spaces/{}.json", space.id);
+                endpoint.space.clone_from(&space.id);
+                world.spaces.push(space);
+            }
+            world.portals.push(unrelated);
+        }
+        world.portals.push(second);
+        let index = SceneIndex::new(Arc::new(world));
+        let pilot = Pilot {
+            space: first.a.space.clone(),
+            pose: first.a.pose,
+            open: true,
+            crossings: 0,
+            blocked: 0,
+        };
+
+        for space in [&first.a.space, &first.b.space] {
+            assert_eq!(
+                index
+                    .portals(space)
+                    .map(|portal| portal.id.as_str())
+                    .collect::<Vec<_>>(),
+                [first.id.as_str(), "second"]
+            );
+        }
+        assert_eq!(candidate(&index, &pilot, 1.).unwrap().portal.id, first.id);
+        assert_eq!(
+            index.space("courtyard-1023").unwrap().scene,
+            "world/portal-lab/spaces/courtyard-1023.json"
+        );
+        assert!(index.space("missing").is_none());
+        assert!(index.portals("missing").next().is_none());
+    }
 
     #[test]
     fn prefetch_measures_distance_to_the_transformed_opening() {
@@ -179,9 +232,7 @@ pub fn advance(
     let proposed = pose(eye);
     let previous = pilot.pose.translation;
     let first = index
-        .0
-        .portals
-        .iter()
+        .portals(&pilot.space)
         .filter_map(|portal| {
             let (hit, inside_opening) = match portal.crossing(&pilot.space, previous, proposed) {
                 Some(hit) => (hit, true),
