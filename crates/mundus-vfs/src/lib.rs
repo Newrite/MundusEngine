@@ -218,6 +218,13 @@ pub struct Vfs {
     mounts: Vec<Mount>,
 }
 
+#[derive(Debug)]
+pub struct RangeRead {
+    pub bytes: Vec<u8>,
+    /// Payload bytes read, including whole intersecting pack integrity blocks.
+    pub payload_bytes_read: u64,
+}
+
 impl Vfs {
     pub fn new(mounts: Vec<Mount>) -> Self {
         Self { mounts }
@@ -254,20 +261,66 @@ impl Vfs {
 
     pub fn read(&self, key: &str) -> io::Result<Vec<u8>> {
         let mut resource = self.locate(key)?;
-        resource.bytes(0..resource.len)
+        Ok(resource.bytes(0..resource.len)?.bytes)
     }
 
     /// Half-open range relative to the resource; out-of-bounds requests fail.
     pub fn read_range(&self, key: &str, range: Range<u64>) -> io::Result<Vec<u8>> {
+        Ok(self.read_range_measured(key, range)?.bytes)
+    }
+
+    /// Read a resource-relative range and report how many payload bytes were read.
+    pub fn read_range_measured(&self, key: &str, range: Range<u64>) -> io::Result<RangeRead> {
         self.locate(key)?.bytes(range)
+    }
+
+    /// Get the visible resource's length without reading its payload.
+    pub fn resource_len(&self, key: &str) -> io::Result<u64> {
+        Ok(self.locate(key)?.len)
+    }
+
+    /// Maximum payload bytes read from either mount type, without performing I/O.
+    pub fn range_read_bound(range: Range<u64>, resource_len: u64) -> Option<u64> {
+        if range.start > range.end || range.end > resource_len {
+            return None;
+        }
+        let span = packed_read_span(range, resource_len);
+        Some(span.end - span.start)
     }
 
     /// Streams and validates a complete resource, using bounded payload memory.
     pub fn copy_to(&self, key: &str, output: &mut impl Write) -> io::Result<u64> {
         let mut resource = self.locate(key)?;
-        resource.visit(0..resource.len, |bytes| output.write_all(bytes))?;
-        Ok(resource.len)
+        resource.visit(0..resource.len, |bytes| output.write_all(bytes))
     }
+
+    /// Stream a complete resource only when its length matches the format metadata.
+    pub fn copy_exact_to(
+        &self,
+        key: &str,
+        expected_len: u64,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let mut resource = self.locate(key)?;
+        if resource.len != expected_len {
+            return Err(invalid(&format!(
+                "expected {expected_len} payload bytes, found {}",
+                resource.len
+            )));
+        }
+        resource.visit(0..expected_len, |bytes| output.write_all(bytes))?;
+        Ok(())
+    }
+}
+
+fn packed_read_span(range: Range<u64>, resource_len: u64) -> Range<u64> {
+    if range.is_empty() {
+        return range;
+    }
+    let block = BLOCK as u64;
+    let first = range.start / block * block;
+    let last = (range.end - 1) / block * block;
+    first..last.saturating_add(block).min(resource_len)
 }
 
 struct Resource<'a> {
@@ -308,41 +361,44 @@ impl<'a> Resource<'a> {
             entry: Some(entry),
         })
     }
-    fn bytes(&mut self, range: Range<u64>) -> io::Result<Vec<u8>> {
+    fn bytes(&mut self, range: Range<u64>) -> io::Result<RangeRead> {
         let mut bytes = Vec::new();
-        self.visit(range, |chunk| {
+        let payload_bytes_read = self.visit(range, |chunk| {
             bytes.try_reserve(chunk.len()).map_err(io::Error::other)?;
             bytes.extend_from_slice(chunk);
             Ok(())
         })?;
-        Ok(bytes)
+        Ok(RangeRead {
+            bytes,
+            payload_bytes_read,
+        })
     }
 
     fn visit(
         &mut self,
         range: Range<u64>,
         mut accept: impl FnMut(&[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         if range.start > range.end || range.end > self.len {
             return Err(argument("invalid resource range"));
         }
         if range.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let block = BLOCK as u64;
         let packed = self.entry.is_some();
         let mut whole_hash =
             (packed && self.len > block && range == (0..self.len)).then(blake3::Hasher::new);
-        let mut pos = if packed {
-            range.start / block * block
+        let span = if packed {
+            packed_read_span(range.clone(), self.len)
         } else {
-            range.start
+            range.clone()
         };
+        let mut pos = span.start;
         self.file.seek(SeekFrom::Start(self.offset + pos))?;
-        let limit = if packed { self.len } else { range.end };
-        let mut buf = vec![0; (limit - pos).min(block) as usize];
-        while pos < range.end {
-            let size = (limit - pos).min(block) as usize;
+        let mut buf = vec![0; (span.end - pos).min(block) as usize];
+        while pos < span.end {
+            let size = (span.end - pos).min(block) as usize;
             let bytes = &mut buf[..size];
             self.file.read_exact(bytes)?;
             if let Some(entry) = self.entry {
@@ -368,6 +424,6 @@ impl<'a> Resource<'a> {
         {
             return Err(invalid("whole resource digest mismatch"));
         }
-        Ok(())
+        Ok(pos - span.start)
     }
 }

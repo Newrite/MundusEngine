@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "representation": "authoring",
   "id": "portal-lab",
   "spawn": {
@@ -50,6 +50,20 @@
           9
         ]
       }
+    }
+  ],
+  "textures": [
+    {
+      "id": "mosaic",
+      "key": "world/portal-lab/textures/mosaic.rgba8",
+      "width": 256,
+      "height": 256
+    },
+    {
+      "id": "solar",
+      "key": "world/portal-lab/textures/solar.rgba8",
+      "width": 128,
+      "height": 128
     }
   ],
   "portals": [

@@ -106,6 +106,25 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
     let out = temp.path().join("pack");
     publish(&loose(&src)?, &out)?;
     let vfs = Vfs::new(vec![Mount::loose(&src)?, Mount::packed(&out)?]);
+    for (range, packed_bytes) in [
+        (65_534..65_539, 131_072),
+        (139_999..140_000, 8_928),
+        (140_000..140_000, 0),
+    ] {
+        let loose = loose(&src)?.read_range_measured("a", range.clone())?;
+        let packed = vfs.read_range_measured("a", range.clone())?;
+        assert_eq!(loose.bytes, packed.bytes);
+        assert_eq!(loose.payload_bytes_read, range.end - range.start);
+        assert_eq!(packed.payload_bytes_read, packed_bytes);
+        assert_eq!(Vfs::range_read_bound(range, 140_000), Some(packed_bytes));
+    }
+    assert_eq!(Vfs::range_read_bound(139_999..140_001, 140_000), None);
+    assert_eq!(vfs.resource_len("a")?, 140_000);
+    let mut sink = Vec::new();
+    assert!(vfs.copy_exact_to("a", 139_999, &mut sink).is_err());
+    assert!(sink.is_empty());
+    vfs.copy_exact_to("a", 140_000, &mut sink)?;
+    assert_eq!(sink, bytes);
     assert_eq!(vfs.read("empty")?, b"");
     assert_eq!(vfs.read_range("a", 65534..65539)?, bytes[65534..65539]);
     assert_eq!(vfs.read_range("a", 140000..140000)?, b"");

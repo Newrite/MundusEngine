@@ -4,7 +4,8 @@ use std::process::{Command, Output};
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    SpaceScene, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
+    SpaceScene, TerrainBrush, TerrainEdit, TextureLayout, USER_LAYER_KEY, WORLD_INDEX_KEY,
+    WorldEditor, WorldIndex,
 };
 
 #[test]
@@ -15,7 +16,9 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     let pack = scratch.path().join("pack");
 
     assert_products(cook(&source, &pack, None), 2, 0);
+    let catalog = fs::read(pack.join("active.idx")).unwrap();
     assert_products(cook(&source, &pack, None), 0, 2);
+    assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
     let product = fs::read_dir(pack.join(".cook-cache"))
         .unwrap()
         .next()
@@ -45,6 +48,7 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     ];
 
     let authoring = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+    assert_texture_payloads(&original, &authoring, &old);
     let mut editor = WorldEditor::open(|key| authoring.read(key)).unwrap();
     assert!(editor.set_portal_half_size(portal_id, new_size).unwrap());
     assert!(editor.undo());
@@ -98,7 +102,10 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     assert_products(cook(&source, &pack, Some(&layers)), 1, 1);
     assert_products(cook(&source, &pack, Some(&layers)), 0, 2);
     let new = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
-    assert_eq!(read_index(&new).portals[0].half_size, new_size);
+    let new_index = read_index(&new);
+    assert_eq!(new_index.portals[0].half_size, new_size);
+    assert_eq!(new_index.textures, original.textures);
+    assert_texture_payloads(&new_index, &authoring, &new);
     let new_scene = read_scene(&new, &courtyard.scene);
     let edited = new_scene
         .placements
@@ -121,6 +128,92 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     assert!(!failure.status.success());
     let still_current = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
     assert_eq!(read_index(&still_current).portals[0].half_size, new_size);
+}
+
+#[test]
+fn warmed_scene_cache_keeps_valid_textures_and_rejects_invalid_payloads_or_references() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let source = scratch.path().join("source");
+    let pack = scratch.path().join("pack");
+    let authoring = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
+    for key in authoring.keys().unwrap() {
+        let path = source.join(&key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, authoring.read(&key).unwrap()).unwrap();
+    }
+    let index_path = source.join(WORLD_INDEX_KEY);
+    let mut index = read_index(&authoring);
+    let texture_key = index.textures[0].key.clone();
+    let texture_path = source.join(&texture_key);
+
+    assert_products(cook(&source, &pack, None), 2, 0);
+    index.textures[0].width = 32;
+    index.textures[0].height = 12;
+    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    let bytes = vec![127; TextureLayout::new(32, 12).unwrap().byte_len() as usize];
+    fs::write(&texture_path, &bytes).unwrap();
+    let result = cook(&source, &pack, None);
+    assert_products(result, 0, 2);
+    let catalog = fs::read(pack.join("active.idx")).unwrap();
+    let updated = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    assert_eq!(read_index(&updated).textures, index.textures);
+    assert_eq!(updated.read(&texture_key).unwrap(), bytes);
+
+    for invalid_length in [bytes.len() - 1, bytes.len() + 1] {
+        fs::write(&texture_path, vec![0; invalid_length]).unwrap();
+        let result = cook(&source, &pack, None);
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(&texture_key), "{error}");
+        assert!(error.contains("payload bytes"), "{error}");
+        assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
+    }
+
+    fs::remove_file(&texture_path).unwrap();
+    let result = cook(&source, &pack, None);
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains(&texture_key), "{error}");
+    assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
+
+    fs::write(&texture_path, bytes).unwrap();
+    index.textures[0].id = "renamed".to_owned();
+    fs::write(index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    let result = cook(&source, &pack, None);
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("references unknown texture \"mosaic\""),
+        "{error}"
+    );
+    assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
+}
+
+fn assert_texture_payloads(index: &WorldIndex, loose: &Vfs, packed: &Vfs) {
+    assert_eq!(index.textures.len(), 2);
+    for texture in &index.textures {
+        let layout = TextureLayout::new(texture.width, texture.height).unwrap();
+        assert_eq!(
+            packed.resource_len(&texture.key).unwrap(),
+            layout.byte_len()
+        );
+        for first_mip in 0..layout.mip_count() {
+            let range = layout.tail(first_mip).unwrap().range;
+            let source = loose
+                .read_range_measured(&texture.key, range.clone())
+                .unwrap();
+            let cooked = packed
+                .read_range_measured(&texture.key, range.clone())
+                .unwrap();
+            assert_eq!(source.bytes, cooked.bytes);
+            assert_eq!(source.payload_bytes_read, range.end - range.start);
+            assert_eq!(
+                Some(cooked.payload_bytes_read),
+                Vfs::range_read_bound(range, layout.byte_len())
+            );
+        }
+    }
 }
 
 fn cook(source: &Path, pack: &Path, layers: Option<&Path>) -> Output {

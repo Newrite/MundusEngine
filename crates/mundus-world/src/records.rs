@@ -4,8 +4,8 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Portal, Pose, Record, Terrain, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldError, decode, invalid,
-    validate_id, validate_scene_key,
+    Portal, Pose, Record, Terrain, TextureAsset, TextureLayout, USER_LAYER_KEY, WORLD_INDEX_KEY,
+    WorldError, decode, invalid, validate_id, validate_payload_key,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -17,6 +17,7 @@ pub struct WorldIndex {
     pub spawn: SpawnPoint,
     pub spaces: Vec<Space>,
     pub portals: Vec<Portal>,
+    pub textures: Vec<TextureAsset>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -64,6 +65,8 @@ pub struct Placement {
     pub pose: Pose,
     pub primitive: Primitive,
     pub color: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_color_texture: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -103,7 +106,25 @@ impl WorldIndex {
 
     /// Check references and geometry bounds for a decoded scene.
     pub fn check_scene(&self, scene: &SpaceScene) -> Result<(), WorldError> {
-        scene.check_bounds(self.require_space(&scene.space)?)
+        let texture_ids = self.texture_ids();
+        self.check_scene_with_textures(scene, |id| texture_ids.contains(id))
+    }
+
+    /// Check a scene using a caller-provided lookup built from this index's textures.
+    pub fn check_scene_with_textures(
+        &self,
+        scene: &SpaceScene,
+        has_texture: impl Fn(&str) -> bool,
+    ) -> Result<(), WorldError> {
+        scene.check_bounds(self.require_space(&scene.space)?)?;
+        scene.check_texture_references(has_texture)
+    }
+
+    pub(crate) fn texture_ids(&self) -> BTreeSet<&str> {
+        self.textures
+            .iter()
+            .map(|texture| texture.id.as_str())
+            .collect()
     }
 
     pub(crate) fn require_space(&self, id: &str) -> Result<&Space, WorldError> {
@@ -157,7 +178,7 @@ impl WorldIndex {
         let mut resource_keys = BTreeSet::from([WORLD_INDEX_KEY, USER_LAYER_KEY]);
         for space in &self.spaces {
             validate_id(&space.id)?;
-            validate_scene_key(&space.scene)?;
+            validate_payload_key(&space.scene, ".json")?;
             if spaces_by_id.insert(space.id.as_str(), space).is_some()
                 || !resource_keys.insert(space.scene.as_str())
             {
@@ -168,6 +189,23 @@ impl WorldIndex {
             }
             if !space.bounds.is_valid() {
                 return Err(invalid(format!("invalid bounds in {}", space.id)));
+            }
+        }
+        let mut texture_ids = BTreeSet::new();
+        for texture in &self.textures {
+            validate_id(&texture.id)?;
+            validate_payload_key(&texture.key, ".rgba8")?;
+            if !texture_ids.insert(texture.id.as_str()) || !resource_keys.insert(&texture.key) {
+                return Err(invalid(format!(
+                    "duplicate texture ID {} or payload {}",
+                    texture.id, texture.key
+                )));
+            }
+            if TextureLayout::new(texture.width, texture.height).is_none() {
+                return Err(invalid(format!(
+                    "invalid dimensions for texture {}: {}×{}",
+                    texture.id, texture.width, texture.height
+                )));
             }
         }
         for key in &resource_keys {
@@ -226,6 +264,9 @@ impl SpaceScene {
         let mut placement_ids = BTreeSet::new();
         for placement in &self.placements {
             validate_id(&placement.id)?;
+            if let Some(texture_id) = &placement.base_color_texture {
+                validate_id(texture_id)?;
+            }
             if !placement_ids.insert(&placement.id) {
                 return Err(invalid(format!(
                     "duplicate placement ID {}/{}",
@@ -263,6 +304,23 @@ impl SpaceScene {
         }
         if let Some(terrain) = &self.terrain {
             terrain.check_bounds(space)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_texture_references(
+        &self,
+        has_texture: impl Fn(&str) -> bool,
+    ) -> Result<(), WorldError> {
+        for placement in &self.placements {
+            if let Some(id) = &placement.base_color_texture
+                && !has_texture(id)
+            {
+                return Err(invalid(format!(
+                    "placement {}/{} references unknown texture {id:?}",
+                    self.space, placement.id
+                )));
+            }
         }
         Ok(())
     }

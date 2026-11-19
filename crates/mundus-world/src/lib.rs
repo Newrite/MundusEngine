@@ -9,6 +9,7 @@ mod authoring;
 mod portal;
 mod records;
 mod terrain;
+mod texture;
 
 pub use authoring::{WorldEditor, cook_cached_to, cook_to};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
@@ -16,10 +17,11 @@ pub use records::{
     Bounds, Placement, Primitive, Space, SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,
 };
 pub use terrain::{Terrain, TerrainBrush, TerrainEdit, TerrainSample};
+pub use texture::{MipTail, TextureAsset, TextureLayout};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
 pub const USER_LAYER_KEY: &str = "world/portal-lab/edits.json";
-pub const WORLD_FORMAT_VERSION: u32 = 1;
+pub const WORLD_FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum WorldError {
@@ -124,27 +126,10 @@ fn is_lower_alphanumeric(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit()
 }
 
-fn validate_scene_key(key: &str) -> Result<(), WorldError> {
-    // Logical names are also used as relative paths by loose mounts.
-    let valid_component = |component: &str| {
-        if component.is_empty()
-            || component.len() > 255
-            || component.ends_with('.')
-            || !component
-                .bytes()
-                .all(|byte| is_lower_alphanumeric(byte) || matches!(byte, b'.' | b'-' | b'_'))
-        {
-            return false;
-        }
-        let stem = component.split('.').next().unwrap_or_default();
-        !matches!(stem, "aux" | "con" | "nul" | "prn")
-            && !matches!(
-                stem.as_bytes(),
-                [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
-            )
-    };
-    if key.len() <= 65535 && key.ends_with(".json") && key.split('/').all(valid_component) {
-        return Ok(());
+fn validate_payload_key(key: &str, extension: &str) -> Result<(), WorldError> {
+    if key.ends_with(extension) && mundus_vfs::validate_key(key).is_ok() {
+        Ok(())
+    } else {
+        Err(invalid(format!("invalid {extension} payload key {key:?}")))
     }
-    Err(invalid(format!("invalid scene payload key {key:?}")))
 }
