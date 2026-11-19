@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import json
 import math
 from pathlib import Path
 
@@ -14,6 +15,7 @@ PAGE_WIDTH = 8
 WINDOW_PAGES = 25
 FULL_COARSE_BYTES = 15_892_480
 POSE = ("x", "y", "z", "qx", "qy", "qz", "qw")
+DEFAULT_PITCH = math.degrees(math.atan(-1.6))
 
 
 def require(condition, message):
@@ -119,7 +121,26 @@ def pose(row, key):
     return tuple(float(row[f"{key}_{field}"]) for field in POSE)
 
 
-def verify_frames(folder, laps, gpu_budget, expect_holds):
+def verify_heading(rotation, forward, frame):
+    """Check the camera's local -Z axis in world space.
+
+    A level camera pointing east or west is a quarter turn around world Y.
+
+    >>> h = math.sqrt(0.5)
+    >>> verify_heading((0, -h, 0, h), (1, 0, 0), 1)
+    >>> verify_heading((0, h, 0, h), (-1, 0, 0), 2)
+    """
+    qx, qy, qz, qw = rotation
+    actual = (-2 * (qx * qz + qw * qy), -2 * (qy * qz - qw * qx), 2 * (qx * qx + qy * qy) - 1)
+    # The viewer writes f32 transforms. Compare unit vectors to avoid singular Euler angles.
+    require(abs(sum(q * q for q in rotation) - 1) <= 1e-5 and math.dist(actual, forward) <= 1e-5,
+            f"frame {frame}: expected camera forward {forward}, got {actual} from {rotation}")
+
+
+def verify_frames(folder, laps, gpu_budget, expect_holds, pitch):
+    radians = math.radians(pitch)
+    east = (math.cos(radians), math.sin(radians), 0.0)
+    west = (-east[0], east[1], 0.0)
     columns = [set() for _ in range(2 * laps + 1)]
     frame_times, terrain_times = [], []
     residency = Residency(read_rows(folder / "terrain.csv"), gpu_budget)
@@ -148,10 +169,14 @@ def verify_frames(folder, laps, gpu_budget, expect_holds):
             )
         leg = int(row["leg"])
         require(last_leg <= leg <= min(last_leg + 1, 2 * laps), f"frame {frame}: leg skipped")
+        forward = east if leg == 0 or leg % 2 else west
+        verify_heading(actual[3:], forward, frame)
         last_leg = leg
         residency.advance(frame)
         require(coarse == len(residency.live), f"frame {frame}: unaccounted coarse allocation")
         if leg == 0:
+            verify_heading(before[3:], east, frame)
+            verify_heading(proposed[3:], east, frame)
             require(actual[0] == FIRST_X and row["guard"] == "startup", "flight moved before startup")
             continue
         column = math.floor(actual[0] / PAGE_WIDTH)
@@ -164,10 +189,6 @@ def verify_frames(folder, laps, gpu_budget, expect_holds):
         x_step = (proposed[0] - before[0]) * (1 if leg % 2 else -1)
         require(0 <= x_step <= PAGE_WIDTH / 2, f"frame {frame}: movement exceeded half a page")
         require(row["direction"] == direction(leg), f"frame {frame}: wrong flight direction")
-        qx, qy, qz, qw = actual[3:]
-        forward_x, forward_y = -2 * (qx * qz + qw * qy), -2 * (qy * qz - qw * qx)
-        require(forward_x * (1 if leg % 2 else -1) > 0.2 and forward_y < -0.5,
-                f"frame {frame}: camera did not face obliquely down along its leg")
         ready = (
             row["room_ready_before"] == "true"
             and int(row["proposed_required"]) == int(row["proposed_confirmed"]) == len(core)
@@ -221,16 +242,27 @@ def main():
     parser.add_argument("--laps", type=int, default=2)
     parser.add_argument("--resolution", default="960x600")
     parser.add_argument("--gpu-budget", type=int)
+    parser.add_argument("--pitch", type=float, default=DEFAULT_PITCH, metavar="DEGREES",
+                        help="expected camera pitch above horizontal (default: historical atan(-1.6))")
     parser.add_argument("--minimum-seconds", type=float, default=0)
     parser.add_argument("--expect-holds", action="store_true")
     args = parser.parse_args()
     if args.laps < 1:
         parser.error("--laps must be positive")
+    if not -90 < args.pitch < 90:
+        parser.error("--pitch must be finite and strictly between -90 and 90 degrees")
     try:
+        setup = args.folder / "flight_setup.json"
+        if setup.exists():
+            metadata = json.loads(setup.read_text(encoding="utf-8"))
+            recorded = metadata.get("pitch_degrees") if isinstance(metadata, dict) else None
+            require(type(recorded) in (int, float) and -90 < recorded < 90
+                    and math.isclose(recorded, args.pitch, rel_tol=0, abs_tol=1e-6),
+                    f"flight_setup.json: expected pitch {args.pitch}, got {recorded}")
         size = tuple(map(int, args.resolution.split("x")))
         require(len(size) == 2 and all(value > 0 for value in size), "expected a positive WxH resolution")
         ready, capture, rolling = verify_events(args.folder, args.laps, size, args.minimum_seconds)
-        verify_frames(args.folder, args.laps, args.gpu_budget, args.expect_holds)
+        verify_frames(args.folder, args.laps, args.gpu_budget, args.expect_holds, args.pitch)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"terrain flight verification failed: {error}\n")
     print(f"startup confirmed at {ready:.3f} ms, first readback at {capture:.3f} ms, flight {rolling:.3f} s")
