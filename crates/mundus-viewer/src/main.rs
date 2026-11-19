@@ -396,8 +396,12 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         );
     }
     if let Some(dir) = evidence {
-        app.insert_resource(route::Route::new(dir)?)
-            .add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+        use bevy::render::diagnostic::RenderDiagnosticsPlugin;
+
+        app.insert_resource(route::Route::new(dir)?);
+        if !app.is_plugin_added::<RenderDiagnosticsPlugin>() {
+            app.add_plugins(RenderDiagnosticsPlugin);
+        }
         if app.world().resource::<SceneIndex>().0.id == "portal-lab" {
             route::install_render_proof(&mut app);
         }
