@@ -1112,3 +1112,214 @@ fn brush_hits_the_published_sample_position_at_large_origins() {
     assert_eq!(terrain.sample(marked).unwrap().material, 42);
     assert_ne!(terrain.sample([2, 0]).unwrap().material, 42);
 }
+fn open_with_layer(layer: &Value) -> WorldEditor {
+    let mut keys = Vec::new();
+    let editor = WorldEditor::open_index(|key| {
+        keys.push(key.to_owned());
+        if key == USER_LAYER_KEY {
+            Ok(serde_json::to_vec(layer).unwrap())
+        } else {
+            source(key)
+        }
+    })
+    .unwrap();
+    assert_eq!(keys, [WORLD_INDEX_KEY, USER_LAYER_KEY]);
+    assert_eq!(editor.resident_scene_count(), 0);
+    assert_eq!(editor.resident_terrain_sample_bytes(), 0);
+    editor
+}
+
+fn inherited_placement(id: &str) -> Value {
+    json!({
+        "version": WORLD_FORMAT_VERSION, "world": "portal-lab", "portals": [], "terrain_samples": [],
+        "placements": [{ "space": "observatory", "id": id,
+            "pose": { "translation": [-1.25, 0.9, -2.1], "rotation": [0.0,0.0,0.0,1.0] } }]
+    })
+}
+
+#[test]
+fn lazy_save_preserves_unvisited_entries_and_offscreen_history() {
+    let inherited = inherited_placement("sculpture");
+    let mut editor = open_with_layer(&inherited);
+    let load = |editor: &WorldEditor| {
+        editor
+            .begin_scene_load("courtyard")
+            .unwrap()
+            .load(source)
+            .unwrap()
+    };
+    let loaded = load(&editor);
+    let key = &editor.index().space("courtyard").unwrap().scene;
+    assert_eq!(loaded.raw_bytes(), source(key).unwrap().len());
+    let terrain = loaded.scene().terrain.as_ref().unwrap();
+    let coord = [15, 16];
+    let [x, _, z] = terrain.sample_position(coord).unwrap();
+    let before = terrain.sample(coord).unwrap();
+    let brush = TerrainBrush {
+        center: [x, z],
+        radius: terrain.spacing * 0.25,
+        edit: TerrainEdit::Height { delta: 0.25 },
+    };
+    let pose = Pose {
+        translation: [-2.0, 0.8, 8.2],
+        ..Pose::IDENTITY
+    };
+    assert!(editor.apply_terrain_brush("courtyard", brush).is_err());
+    assert!(
+        editor
+            .set_placement_pose("courtyard", "obelisk", pose)
+            .is_err()
+    );
+    assert!(editor.install_scene(loaded));
+    assert!(editor.resident_terrain_sample_bytes() > 0);
+    assert!(
+        editor
+            .set_placement_pose("courtyard", "obelisk", pose)
+            .unwrap()
+    );
+    assert!(editor.apply_terrain_brush("courtyard", brush).unwrap());
+    let Some(EditorChange::Terrain {
+        pages: dirty,
+        samples: forward,
+        ..
+    }) = editor.take_last_change()
+    else {
+        panic!("terrain edit")
+    };
+    let revision = editor.scene_revision("courtyard");
+    let stale = editor.begin_scene_load("courtyard").unwrap();
+    editor.evict_scene("courtyard");
+    assert_eq!(editor.resident_terrain_sample_bytes(), 0);
+    assert!(editor.undo());
+    assert!(editor.scene_revision("courtyard") > revision);
+    let Some(EditorChange::Terrain { pages, samples, .. }) = editor.take_last_change() else {
+        panic!("offscreen terrain undo")
+    };
+    assert_eq!(pages, dirty);
+    assert_eq!(
+        samples,
+        [TerrainSampleChange {
+            coordinate: coord,
+            before: forward[0].after,
+            after: before
+        }]
+    );
+    assert!(!editor.install_scene(stale.load(source).unwrap()));
+    assert!(editor.undo());
+    assert!(editor.redo());
+    assert!(editor.redo());
+    let mut reads = Vec::new();
+    let mut saved = Vec::new();
+    editor
+        .write_validated_user_layer(
+            |key| {
+                reads.push(key.to_owned());
+                source(key)
+            },
+            &mut saved,
+        )
+        .unwrap();
+    assert_eq!(
+        reads,
+        [editor.index().space("observatory").unwrap().scene.as_str()]
+    );
+    assert_eq!(editor.resident_scene_count(), 0);
+    let mut again = Vec::new();
+    editor
+        .write_validated_user_layer(|key| panic!("repeated read of {key}"), &mut again)
+        .unwrap();
+    assert_eq!(again, saved);
+    let layer: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(layer["placements"][1], inherited["placements"][0]);
+    assert_eq!(layer["terrain_samples"][0]["coordinate"], json!(coord));
+    let reopened = WorldEditor::open(|key| {
+        if key == USER_LAYER_KEY {
+            Ok(saved.clone())
+        } else {
+            source(key)
+        }
+    })
+    .unwrap();
+    assert!(editor.install_scene(load(&editor)));
+    assert_eq!(editor.scene("courtyard"), reopened.scene("courtyard"));
+    let courtyard = editor.scene("courtyard").unwrap();
+    assert_eq!(
+        courtyard.terrain.as_ref().unwrap().sample(coord),
+        Some(forward[0].after)
+    );
+    assert_eq!(
+        courtyard
+            .placements
+            .iter()
+            .find(|p| p.id == "obelisk")
+            .unwrap()
+            .pose,
+        pose
+    );
+}
+
+#[test]
+fn invalid_unvisited_overrides_leave_save_destination_untouched() {
+    let mut editor = open_with_layer(&inherited_placement("missing-placement"));
+    let previous = b"previous layer".to_vec();
+    let mut output = previous.clone();
+    let error = editor
+        .write_validated_user_layer(source, &mut output)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(USER_LAYER_KEY) && error.contains("missing-placement"),
+        "{error}"
+    );
+    assert_eq!(output, previous);
+    assert_eq!(editor.resident_scene_count(), 0);
+    assert!(editor.write_user_layer(&mut output).is_err());
+    assert_eq!(output, previous);
+}
+
+#[test]
+fn baseline_stays_bound_while_an_evicted_room_has_redo() {
+    let mut editor = WorldEditor::open_index(source).unwrap();
+    let load = |editor: &WorldEditor| {
+        editor.begin_scene_load("courtyard").unwrap().load(|key| {
+            let mut changed = source(key)?;
+            changed.push(b' ');
+            Ok(changed)
+        })
+    };
+    let first = editor
+        .begin_scene_load("courtyard")
+        .unwrap()
+        .load(source)
+        .unwrap();
+    assert!(editor.install_scene(first));
+    let pose = Pose {
+        translation: [-2.0, 0.8, 8.2],
+        ..Pose::IDENTITY
+    };
+    assert!(
+        editor
+            .set_placement_pose("courtyard", "obelisk", pose)
+            .unwrap()
+    );
+    editor.evict_scene("courtyard");
+    assert!(
+        load(&editor)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("baseline changed")
+    );
+    assert!(editor.undo());
+    assert!(
+        load(&editor)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("baseline changed")
+    );
+    let portal = editor.index().portals[0].id.clone();
+    assert!(editor.set_portal_half_size(&portal, [1.1, 1.6]).unwrap());
+    assert!(!editor.redo());
+    assert!(editor.install_scene(load(&editor).unwrap()));
+}
