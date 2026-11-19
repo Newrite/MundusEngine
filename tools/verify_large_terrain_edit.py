@@ -595,16 +595,37 @@ class Ledgers:
 
 
 def verify_authored_heights(frames, heights, mode, input_type, edited):
-    for row in frames.values():
+    awaiting_admission = True
+    for number, row in frames.items():
+        samples = {view: row[view + "_height"] for view in heights}
+        if input_type != "authoring":
+            require(not any(samples.values()), "cooked proof reported an authored sample")
+            continue
+
+        # Lazy authoring has no samples until the room is admitted. The first
+        # sample or terrain activity ends that prefix for the rest of the route.
+        if awaiting_admission and not (
+            any(samples.values())
+            or row["room_ready"] != "false"
+            or phase(row) != (0, 0, "idle")
+            or any(int(row[field]) for field in (
+                "required", "confirmed", "coarse", "fine", "near_reserved", "overview_reserved"
+            ))
+            or any(row[field] for field in (
+                "west_coarse", "east_coarse", "west_fine", "east_fine", "far_mesh"
+            ))
+            or any(row[field] != "false" for field in ("west_visible", "east_visible", "far_visible"))
+        ):
+            continue
+        awaiting_admission = False
+
+        changed = edited if mode == "capture" else int(row["epoch"]) == EPOCH
         for view, expected in heights.items():
-            actual = row[view + "_height"]
-            if input_type != "authoring":
-                require(not actual, "cooked proof reported an authored sample")
-                continue
-            changed = edited if mode == "capture" else int(row["epoch"]) == EPOCH
             if changed:
                 expected = f32(expected + BRUSHES[view][3])
-            require(actual and f32(float(actual)) == expected, "wrong authored height for capture epoch")
+            actual = samples[view]
+            require(actual and f32(float(actual)) == expected,
+                    f"frame {number}: wrong authored height for capture epoch ({view})")
 
 
 def verify_run(folder, mode, input_type, edited, size, near_budget, overview_budget, heights):
