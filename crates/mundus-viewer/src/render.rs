@@ -209,7 +209,9 @@ fn clipped_projection(
 pub fn update_views(
     index: Res<SceneIndex>,
     pilot: Res<Pilot>,
-    stream: Res<Stream>,
+    mut stream: ResMut<Stream>,
+    lights: Query<&DirectionalLight>,
+    mut commands: Commands,
     window: Single<&Window, With<PrimaryWindow>>,
     mut surface: ResMut<Surface>,
     mut materials: ResMut<Assets<Aperture>>,
@@ -233,6 +235,24 @@ pub fn update_views(
     let aspect = portal::aspect(&window);
     let (camera, rtt_transform, projection, rtt_layers, render_target) = &mut *rtt;
     let candidate = portal::candidate(&index, &pilot, aspect);
+    stream.prepare_view(
+        &pilot.space,
+        surface.main_camera,
+        false,
+        &lights,
+        &mut commands,
+    );
+    if let Some(c) = candidate.as_ref().filter(|c| c.demand) {
+        // A hidden prefetch may park a ready RTT until the opening comes back
+        // into view. Its shadow maps must be prepared again on reactivation.
+        stream.prepare_view(
+            &c.target.space,
+            surface.portal_camera,
+            !surface.active && c.visible,
+            &lights,
+            &mut commands,
+        );
+    }
     let active = candidate.as_ref().is_some_and(|c| {
         c.demand
             && (c.visible || !stream.ready(&c.target.space))

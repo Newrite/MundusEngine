@@ -56,6 +56,51 @@ struct PreparedRoom {
     grass: GrassCounts,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RoomView {
+    camera: Entity,
+    shadows: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Preparation {
+    #[default]
+    Unassigned,
+    AwaitExtraction(RoomView),
+    Checking(RoomView),
+    Ready(RoomView),
+}
+
+impl Preparation {
+    fn assign(&mut self, view: RoomView, reactivated: bool) -> bool {
+        if let Self::AwaitExtraction(old) | Self::Checking(old) | Self::Ready(old) = *self
+            && old == view
+            && !reactivated
+        {
+            return false;
+        }
+        *self = Self::AwaitExtraction(view);
+        true
+    }
+
+    fn check(&mut self) -> Option<RoomView> {
+        match *self {
+            // ExtractSchedule sees the pipelines queued by the previous render.
+            // Wait for this assignment to run through extraction and queuing.
+            Self::AwaitExtraction(view) => {
+                *self = Self::Checking(view);
+                None
+            }
+            Self::Checking(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn ready(self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+}
+
 struct Resident {
     sun: Option<Entity>,
     textures: Vec<Subject>,
@@ -63,7 +108,7 @@ struct Resident {
     layer: usize,
     revision: u64,
     assets: Vec<(Entity, AssetId<Mesh>, AssetId<StandardMaterial>)>,
-    ready: bool,
+    preparation: Preparation,
 }
 
 impl Resident {
@@ -116,8 +161,36 @@ impl Stream {
             && self
                 .resident
                 .get(space)
-                .is_some_and(|r| r.ready && r.revision == self.revision)
+                .is_some_and(|r| r.preparation.ready() && r.revision == self.revision)
     }
+    pub fn prepare_view(
+        &mut self,
+        space: &str,
+        camera: Entity,
+        reactivated: bool,
+        lights: &Query<&DirectionalLight>,
+        commands: &mut Commands,
+    ) {
+        let Some(room) = self.resident.get_mut(space) else {
+            return;
+        };
+        let shadows = room.sun.is_some_and(|sun| {
+            lights
+                .get(sun)
+                .expect("published room sun")
+                .shadow_maps_enabled
+        });
+        if room
+            .preparation
+            .assign(RoomView { camera, shadows }, reactivated)
+        {
+            // Warm all layouts even if the current pose faces away from them.
+            for (entity, _, _) in &room.assets {
+                commands.entity(*entity).insert(NoFrustumCulling);
+            }
+        }
+    }
+
     pub fn resident_names(&self) -> impl Iterator<Item = &str> {
         self.resident.keys().map(String::as_str)
     }
@@ -221,13 +294,18 @@ pub fn gpu_readiness(
     sunlight: SunReadiness,
 ) {
     let stream = main_world.resource::<Stream>();
-    if stream.aperture_ready && stream.resident.values().all(|room| room.ready) {
+    if stream.aperture_ready
+        && stream
+            .resident
+            .values()
+            .all(|room| room.preparation.ready())
+    {
         return;
     }
     let Some(surface) = main_world.get_resource::<Surface>() else {
         return;
     };
-    let (main, portal, aperture) = (surface.main_camera, surface.portal_camera, surface.entity);
+    let (main, aperture) = (surface.main_camera, surface.entity);
     let draw_ready = |camera: Entity, mesh: Entity| -> Result<bool, String> {
         let view = RetainedViewEntity::new(camera.into(), None, 0);
         let Some(id) = specialized
@@ -244,40 +322,29 @@ pub fn gpu_readiness(
             if !stream.aperture_ready {
                 stream.aperture_ready = draw_ready(main, aperture)?;
             }
-            let current = &world.resource::<Pilot>().space;
             for (name, room) in &mut stream.resident {
-                if room.ready {
+                let Some(view) = room.preparation.check() else {
                     continue;
-                }
-                let camera = if name == current { main } else { portal };
+                };
                 let mut ready = if let Some(sun) = room.sun {
-                    let enabled = world
-                        .get::<DirectionalLight>(sun)
-                        .expect("published room sun")
-                        .shadow_maps_enabled;
-                    sunlight.ready(sun, camera, enabled, &pipelines)?
+                    sunlight.ready(sun, view.camera, view.shadows, &pipelines)?
                 } else {
                     true
                 };
                 for (entity, mesh, material) in &room.assets {
-                    ready &= draw_ready(camera, *entity)?
+                    ready &= draw_ready(view.camera, *entity)?
                         && meshes.get(*mesh).is_some()
                         && materials.get(*material).is_some();
                 }
                 if ready {
-                    room.ready = true;
-                    info!("GPU ready {name}");
-                }
-            }
-            // Bootstrap even offscreen meshes once so every concrete material/layout
-            // specializes. Restore normal frustum culling as soon as its GPU draw exists.
-            for room in stream
-                .resident
-                .values_mut()
-                .filter(|r| r.ready && !r.assets.is_empty())
-            {
-                for (entity, _, _) in std::mem::take(&mut room.assets) {
-                    world.entity_mut(entity).remove::<NoFrustumCulling>();
+                    room.preparation = Preparation::Ready(view);
+                    for (entity, _, _) in &room.assets {
+                        world.entity_mut(*entity).remove::<NoFrustumCulling>();
+                    }
+                    info!(
+                        "GPU ready {name} camera={:?} shadows={}",
+                        view.camera, view.shadows
+                    );
                 }
             }
             Ok(())
@@ -368,7 +435,6 @@ pub fn stream_spaces(
                                         MeshMaterial3d(mat),
                                         obj.transform,
                                         layers.clone(),
-                                        NoFrustumCulling,
                                     ));
                                     if let Some(flow) = obj.water {
                                         entity.insert((NotShadowCaster, flow));
@@ -395,7 +461,7 @@ pub fn stream_spaces(
                             layer,
                             revision,
                             assets,
-                            ready: false,
+                            preparation: Preparation::default(),
                         };
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             previous.release(&mut commands, &mut materials);
@@ -576,6 +642,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changing_camera_shadow_mode_or_reactivating_rtt_requires_a_fresh_render() {
+        let mut world = World::new();
+        let main = world.spawn_empty().id();
+        let portal = world.spawn_empty().id();
+        let mut preparation = Preparation::default();
+        for (camera, shadows, reactivated) in [
+            (main, true, false),
+            (portal, true, false),
+            (portal, true, true),
+            (portal, false, false),
+            (portal, true, false),
+            (main, true, false),
+        ] {
+            let view = RoomView { camera, shadows };
+            assert!(preparation.assign(view, reactivated));
+            assert!(!preparation.ready());
+            assert_eq!(preparation.check(), None);
+            assert!(!preparation.assign(view, false));
+            assert_eq!(preparation.check(), Some(view));
+            assert_eq!(preparation.check(), Some(view));
+            preparation = Preparation::Ready(view);
+            assert!(!preparation.assign(view, false));
+            assert!(preparation.ready());
+            assert_eq!(preparation.check(), None);
+        }
+    }
+
+    #[test]
     fn render_layers_follow_residency_past_sixty_four_world_spaces() {
         let mut stream = Stream::new(Arc::new(Vfs::new(vec![])), Duration::ZERO);
         let mut current = String::from("space-0");
@@ -591,7 +685,7 @@ mod tests {
                     layer,
                     revision: 0,
                     assets: Vec::new(),
-                    ready: true,
+                    preparation: Preparation::default(),
                 },
             );
             assert!(!stream.layers(&current).intersects(&stream.layers(&next)));
