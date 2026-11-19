@@ -306,7 +306,7 @@ fn save_waits_for_delayed_admission_and_validates_before_the_next_request() {
     let raw = fs::read(fixture.join(&target.scene)).unwrap();
     let p = SpaceScene::from_bytes(&raw).unwrap().placements.remove(0);
     let record = json!({
-        "version": index.version, "world": index.id, "portals": [],
+        "version": mundus_world::USER_LAYER_FORMAT_VERSION, "world": index.id, "portals": [],
         "placements": [{"space": target.id, "id": p.id, "pose": p.pose}],
         "terrain_samples": [{"space": "courtyard", "coordinate": [1,1], "sample": {"height": 0., "material": 17}}]
     });
@@ -369,7 +369,7 @@ fn failed_file_replacement_keeps_inherited_overlay_pending_and_rechecks_the_sour
     let mut scene = SpaceScene::from_bytes(&base_scene).unwrap();
     let placement = scene.placements.remove(0);
     let original = serde_json::to_vec(&json!({
-        "version": index.version, "world": index.id, "portals": [], "terrain_samples": [],
+        "version": mundus_world::USER_LAYER_FORMAT_VERSION, "world": index.id, "portals": [], "terrain_samples": [],
         "placements": [{"space": space.id, "id": placement.id, "pose": placement.pose}]
     }))
     .unwrap();

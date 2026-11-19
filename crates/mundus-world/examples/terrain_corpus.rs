@@ -7,8 +7,9 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use mundus_world::{
-    Bounds, Pose, Space, SpaceScene, SpawnPoint, TerrainLayout, TerrainSample, USER_LAYER_KEY,
-    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
+    Bounds, Pose, Space, SpaceScene, SpawnPoint, TerrainLayout, TerrainSample,
+    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldIndex,
+    WorldRepresentation,
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
@@ -139,7 +140,7 @@ fn prepare(root: &Path, dimensions: [u32; 2]) -> Result<(), Box<dyn Error>> {
         material: 7,
     };
     let user_layer = json!({
-        "version": WORLD_FORMAT_VERSION,
+        "version": USER_LAYER_FORMAT_VERSION,
         "world": SPACE,
         "portals": [],
         "placements": [],

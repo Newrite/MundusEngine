@@ -94,7 +94,7 @@ def verify_layer(live_path, held_path, updates):
     require(saved == (held_path / USER_LAYER).read_bytes(), "held and live saves differ")
     layer = json.loads(saved)
     require((layer["version"], layer["world"], layer["placements"], layer["portals"])
-            == (6, SPACE, [], []), "wrong authoring save")
+            == (7, SPACE, [], []), "wrong authoring save")
     samples = {}
     for entry in layer["terrain_samples"]:
         coordinate = tuple(entry["coordinate"])
