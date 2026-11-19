@@ -112,7 +112,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR] [--load-delay-ms N]\nBoth modes accept --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N and --terrain-read-bytes N.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR] [--load-delay-ms N]\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nBoth modes accept --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N and --terrain-read-bytes N.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -175,7 +175,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     let mut sources = Vec::new();
     let mut user_dir = None;
     let mut evidence = None;
-    let mut delay = Duration::ZERO;
+    let mut edit_evidence = None;
+    let mut expect_terrain_edit_hold = false;
+    let mut delay = None;
     let mut budgets = texture::Budgets::default();
     let mut mesh_budgets = texture::Budgets::default();
     let mut terrain_budgets = residency::Budgets::default();
@@ -185,12 +187,17 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             println!("{USAGE}");
             return Ok(AppExit::Success);
         }
+        if flag == "--expect-terrain-edit-hold" {
+            expect_terrain_edit_hold = true;
+            continue;
+        }
         let value = args.next().ok_or(USAGE)?;
         match flag {
             "--loose" => sources.push(Source::Loose(PathBuf::from(value))),
             "--pack" => sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => user_dir = Some(PathBuf::from(value)),
             "--route" => evidence = Some(PathBuf::from(value)),
+            "--terrain-edit-route" => edit_evidence = Some(PathBuf::from(value)),
             "--terrain-gpu-bytes" => {
                 terrain_budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?
             }
@@ -204,21 +211,44 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             "--texture-gpu-bytes" => budgets.gpu_bytes = value.to_str().ok_or(USAGE)?.parse()?,
             "--texture-read-bytes" => budgets.read_bytes = value.to_str().ok_or(USAGE)?.parse()?,
             "--load-delay-ms" => {
-                delay = Duration::from_millis(value.to_str().ok_or(USAGE)?.parse()?)
+                delay = Some(Duration::from_millis(value.to_str().ok_or(USAGE)?.parse()?))
             }
             _ => return Err(USAGE.into()),
         }
     }
+    if evidence.is_some() && edit_evidence.is_some() {
+        return Err("choose one route: --route or --terrain-edit-route".into());
+    }
+    if edit_evidence.is_some() && user_dir.is_none() {
+        return Err("--terrain-edit-route requires --editor".into());
+    }
+    if expect_terrain_edit_hold && edit_evidence.is_none() {
+        return Err("--expect-terrain-edit-hold requires --terrain-edit-route".into());
+    }
+    let output = evidence.as_deref().or(edit_evidence.as_deref());
+    let delay = delay.unwrap_or_else(|| {
+        if edit_evidence.is_some() {
+            Duration::from_millis(80)
+        } else {
+            Duration::ZERO
+        }
+    });
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
     let index = Arc::new(match &author {
         Some(editor) => editor.world.index().clone(),
         None => WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?,
     });
+    let edit_route = edit_evidence
+        .as_deref()
+        .map(|dir| route::TerrainEditRoute::new(dir, &index, expect_terrain_edit_hold))
+        .transpose()?;
     let mut app = App::new();
     app.insert_resource(Pilot {
         space: index.spawn.space.clone(),
-        pose: index.spawn.pose,
-        open: true,
+        pose: edit_route
+            .as_ref()
+            .map_or(index.spawn.pose, route::TerrainEditRoute::camera),
+        open: edit_route.is_none(),
         crossings: 0,
         blocked: 0,
     })
@@ -227,20 +257,20 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         &index.textures,
         budgets,
         delay,
-        evidence.as_deref(),
+        output,
     )?)
     .insert_resource(geometry::MeshStream::new(
         vfs.clone(),
         index.clone(),
         mesh_budgets,
         delay,
-        evidence.as_deref(),
+        output,
     )?)
     .insert_resource(terrain::TerrainStream::new(
         vfs.clone(),
         terrain_budgets,
         delay,
-        evidence.as_deref(),
+        output,
     )?)
     .insert_resource(SceneIndex::new(index))
     .insert_resource(stream::Stream::new(vfs, delay))
@@ -260,7 +290,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         }),
     )
     .insert_resource(environment::EnvironmentControls {
-        scripted_seconds: evidence.is_some().then_some(0.0),
+        scripted_seconds: output.is_some().then_some(0.0),
         ..default()
     })
     .init_resource::<environment::WaterNormals>()
@@ -269,7 +299,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         Update,
         (
             route::drive,
-            portal::fly,
+            portal::fly.run_if(|route: Option<Res<route::TerrainEditRoute>>| route.is_none()),
             portal::advance,
             stream::stream_spaces,
             environment::update,
@@ -282,9 +312,15 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             .chain(),
     );
     if let Some(editor) = author {
-        app.insert_resource(editor)
-            .add_plugins(EguiPlugin::default())
-            .add_systems(EguiPrimaryContextPass, editor::panel);
+        app.insert_resource(editor);
+        if edit_route.is_none() {
+            app.add_plugins(EguiPlugin::default())
+                .add_systems(EguiPrimaryContextPass, editor::panel);
+        }
+    }
+    if let Some(route) = edit_route {
+        app.insert_resource(route)
+            .add_systems(Update, route::record_terrain_edit.after(route::record));
     }
     if let Some(dir) = evidence {
         app.insert_resource(route::Route::new(dir)?)
