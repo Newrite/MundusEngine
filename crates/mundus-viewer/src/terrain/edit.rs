@@ -1,0 +1,362 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+pub(super) enum EditPhase {
+    #[default]
+    Idle,
+    Building,
+    Held,
+    Failed,
+}
+
+#[derive(Default)]
+pub(super) struct Edits {
+    epoch: u64,
+    published: u64,
+    discarded: u64,
+    pub(super) phase: EditPhase,
+    // A page moves to staged only after render-world confirmation.
+    remaining: BTreeSet<[u32; 2]>,
+    remaining_gpu: u64,
+    pub(super) staged: BTreeMap<[u32; 2], Allocation>,
+}
+
+impl Edits {
+    pub(super) fn contains(&self, coord: [u32; 2]) -> bool {
+        self.remaining.contains(&coord) || self.staged.contains_key(&coord)
+    }
+
+    pub(super) fn accepts(&self, r: &Request) -> bool {
+        self.epoch == r.edit_epoch
+            && self.phase == EditPhase::Building
+            && self.remaining.contains(&r.coord)
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.phase != EditPhase::Idle
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TerrainEditStatus {
+    pub epoch: u64,
+    pub published: u64,
+    pub phase: &'static str,
+    pub discarded: u64,
+    pub in_flight: bool,
+}
+
+impl TerrainStream {
+    pub fn edit_status(&self, space: &str) -> Option<TerrainEditStatus> {
+        let room = self.rooms.get(space)?;
+        let e = &room.edits;
+        Some(TerrainEditStatus {
+            epoch: e.epoch,
+            published: e.published,
+            discarded: e.discarded,
+            phase: match e.phase {
+                EditPhase::Idle => "idle",
+                EditPhase::Building => "building",
+                EditPhase::Held => "held",
+                EditPhase::Failed => "failed",
+            },
+            in_flight: self.job.as_ref().is_some_and(|j| {
+                !j.stale
+                    && j.request.root == room.root
+                    && j.request.edit_epoch != 0
+                    && e.accepts(&j.request)
+            }),
+        })
+    }
+
+    pub fn coarse_binding(&self, space: &str, coord: [u32; 2]) -> Option<AssetId<Mesh>> {
+        Some(
+            self.rooms
+                .get(space)?
+                .page(coord)?
+                .coarse
+                .buffers
+                .surface
+                .mesh
+                .id(),
+        )
+    }
+
+    pub fn reservation(&self) -> (u64, u64) {
+        (self.reserved, self.budgets.gpu_bytes)
+    }
+
+    pub(super) fn changed(
+        &mut self,
+        name: &str,
+        epoch: u64,
+        mut dirty: BTreeSet<[u32; 2]>,
+    ) -> io::Result<()> {
+        let Some(room) = self.rooms.get_mut(name) else {
+            return Ok(());
+        };
+        if let Some(job) = &mut self.job
+            && job.request.root == room.root
+            && (job.request.edit_epoch != 0 || dirty.contains(&job.request.coord))
+        {
+            job.stale = true;
+        }
+        if let Some(bootstrap) = &mut room.bootstrap {
+            let stale = dirty
+                .into_iter()
+                .filter_map(|coord| room.source.index(coord))
+                .filter_map(|i| bootstrap.invalidate(i))
+                .collect::<Vec<_>>();
+            room.edits.discarded += stale.len() as u64;
+            room.edits.epoch = epoch;
+            self.needs_work = true;
+            for a in stale {
+                self.retire(a, "discard")?;
+            }
+            return Ok(());
+        }
+        dirty.retain(|coord| room.page(*coord).is_some());
+        dirty.append(&mut room.edits.remaining);
+        let staged = std::mem::take(&mut room.edits.staged);
+        dirty.extend(staged.keys().copied());
+        room.edits.discarded += staged.len() as u64;
+        room.edits.epoch = epoch;
+        room.edits.phase = if dirty.is_empty() {
+            EditPhase::Idle
+        } else {
+            EditPhase::Building
+        };
+        room.edits.remaining_gpu = dirty
+            .iter()
+            .map(|coord| room.source.cost(*coord, TerrainLod::Coarse).gpu)
+            .sum();
+        room.edits.remaining = dirty;
+        self.needs_work = true;
+        for a in staged.into_values() {
+            self.retire(a, "discard")?;
+        }
+        self.trace_edit_group(name, "edit_dirty")
+    }
+
+    fn trace_edit_group(&mut self, name: &str, event: &str) -> io::Result<()> {
+        if self.trace.is_none() {
+            return Ok(());
+        }
+        let room = &self.rooms[name];
+        let rows: Vec<_> = room
+            .edits
+            .remaining
+            .iter()
+            .chain(room.edits.staged.keys())
+            .map(|coord| {
+                let coarse = &room.page(*coord).expect("dirty resident page").coarse;
+                let mut r = coarse.request.clone();
+                r.edit_epoch = room.edits.epoch;
+                (r, coarse.buffers.surface.mesh.id())
+            })
+            .collect();
+        for (r, id) in rows {
+            self.note(event, &r, Some(id), 0, default())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn published_bootstrap(&mut self, name: &str) {
+        let e = &mut self.rooms.get_mut(name).expect("editing room").edits;
+        e.published = e.epoch;
+    }
+
+    pub(super) fn record_discard(&mut self, r: &Request) {
+        if let Some(room) = self.rooms.get_mut(&r.space)
+            && room.root == r.root
+            && (r.edit_epoch != 0 || room.edits.contains(r.coord) || room.bootstrap.is_some())
+        {
+            room.edits.discarded += 1;
+        }
+    }
+
+    // All these pages are still bound to their previous confirmed allocation.
+    pub(super) fn release_staged(&mut self, name: &str) -> io::Result<()> {
+        let room = self.rooms.get_mut(name).expect("editing room");
+        let staged = std::mem::take(&mut room.edits.staged);
+        for (&coord, a) in &staged {
+            room.edits.remaining.insert(coord);
+            room.edits.remaining_gpu += a.request.cost.gpu;
+        }
+        room.edits.discarded += staged.len() as u64;
+        for a in staged.into_values() {
+            self.retire(a, "discard")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail_edit(&mut self, name: &str) -> io::Result<()> {
+        self.rooms.get_mut(name).expect("editing room").edits.phase = EditPhase::Failed;
+        self.release_staged(name)
+    }
+
+    pub(super) fn reject_edit_upload(&mut self, reason: &str) -> io::Result<()> {
+        let job = self.job.take().expect("observed upload");
+        let r = job.request;
+        let Stage::Uploading { buffers, .. } = job.stage else {
+            unreachable!()
+        };
+        let active = !job.stale
+            && self
+                .rooms
+                .get(&r.space)
+                .is_some_and(|room| room.root == r.root && room.edits.accepts(&r));
+        if active {
+            warn!("terrain edit {} {:?}: {reason}", r.space, r.coord);
+            self.fail_edit(&r.space)?;
+        } else {
+            self.record_discard(&r);
+        }
+        self.needs_work = true;
+        self.retire(
+            Allocation {
+                request: r,
+                buffers,
+            },
+            if active { "failed" } else { "discard" },
+        )
+    }
+
+    pub(super) fn forget_edit_page(&mut self, name: &str, coord: [u32; 2]) -> io::Result<()> {
+        let room = self.rooms.get_mut(name).expect("editing room");
+        let e = &mut room.edits;
+        if e.remaining.remove(&coord) {
+            e.remaining_gpu -= room.source.cost(coord, TerrainLod::Coarse).gpu;
+        }
+        let staged = e.staged.remove(&coord);
+        if e.remaining.is_empty() && e.staged.is_empty() {
+            e.phase = EditPhase::Idle;
+        }
+        if let Some(a) = staged {
+            self.retire(a, "discard")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn schedule_edits(
+        &mut self,
+        order: &[Arc<str>],
+        stream: &mut Stream,
+        commands: &mut Commands,
+        editor: Option<&Editor>,
+    ) -> io::Result<bool> {
+        for name in order {
+            let room = &self.rooms[name];
+            if !room.allowed || room.edits.phase == EditPhase::Failed {
+                continue;
+            }
+            let e = &room.edits;
+            let Some(&coord) = e.remaining.first() else {
+                continue;
+            };
+            let mut r = room
+                .page(coord)
+                .expect("dirty resident page")
+                .coarse
+                .request
+                .clone();
+            r.edit_epoch = e.epoch;
+            r.view = if room.main { "main" } else { "portal" };
+
+            // Reserve space for the entire seam before starting its next page.
+            // The single worker gives an admitted group priority until publication.
+            let free = self.budgets.gpu_bytes - self.reserved;
+            if e.remaining_gpu > free {
+                let retiring: u64 = self.retired.iter().map(|a| a.request.cost.gpu).sum();
+                if e.remaining_gpu <= free + retiring {
+                    return Ok(true);
+                }
+                let mut reclaim = 0;
+                let mut victim = None;
+                for &coord in e.remaining.iter().chain(e.staged.keys()) {
+                    let i = room.source.index(coord).expect("dirty coordinate");
+                    if let Some(fine) = &room.pages[i].fine {
+                        reclaim += fine.allocation.request.cost.gpu;
+                        victim = Some(i);
+                        if e.remaining_gpu <= free + retiring + reclaim {
+                            break;
+                        }
+                    }
+                }
+                if e.remaining_gpu <= free + retiring + reclaim {
+                    self.downgrade(
+                        name,
+                        victim.expect("reclaimable fine allocation"),
+                        stream,
+                        commands,
+                    )?;
+                    return Ok(true);
+                }
+                if e.phase != EditPhase::Held {
+                    self.rooms.get_mut(name).unwrap().edits.phase = EditPhase::Held;
+                    info!(
+                        "terrain edit {} in {} waiting for GPU budget",
+                        r.edit_epoch, name
+                    );
+                    self.trace_edit_group(name, "edit_hold")?;
+                }
+                continue;
+            }
+            self.rooms.get_mut(name).unwrap().edits.phase = EditPhase::Building;
+            self.start(r, editor)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn stage_edit(
+        &mut self,
+        a: Allocation,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<()> {
+        let r = a.request.clone();
+        let id = a.buffers.surface.mesh.id();
+        self.note("edit_staged", &r, Some(id), 0, a.buffers.counts)?;
+        let e = &mut self.rooms.get_mut(&r.space).expect("editing room").edits;
+        let removed = e.remaining.remove(&r.coord);
+        debug_assert!(removed);
+        e.remaining_gpu -= r.cost.gpu;
+        e.staged.insert(r.coord, a);
+        if !e.remaining.is_empty() {
+            return Ok(());
+        }
+        let staged = std::mem::take(&mut e.staged);
+        // All buffers have passed RenderMesh and allocator checks. ECS commands
+        // for every draw in the group are applied before the next extraction.
+        for (coord, a) in staged {
+            let room = self.rooms.get_mut(&r.space).expect("editing room");
+            let i = room.source.index(coord).expect("dirty coordinate");
+            let p = &mut room.pages[i];
+            let mesh = &a.buffers.surface.mesh;
+            let id = mesh.id();
+            commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
+            stream.bind_terrain_lod(&r.space, p.slot, id);
+            p.held = false;
+            p.failed = false;
+            let fine = p.fine.take();
+            let mut old = std::mem::replace(&mut p.coarse, a);
+            let published = p.coarse.request.clone();
+            if let Some(f) = fine {
+                for entity in f.grass_entities {
+                    commands.entity(entity).despawn();
+                }
+                self.retire(f.allocation, "retire")?;
+            }
+            old.request.edit_epoch = r.edit_epoch;
+            self.retire(old, "edit_retire")?;
+            self.note("edit_publish", &published, Some(id), 0, default())?;
+        }
+        let e = &mut self.rooms.get_mut(&r.space).expect("editing room").edits;
+        e.phase = EditPhase::Idle;
+        e.published = r.edit_epoch;
+        self.needs_work = true;
+        Ok(())
+    }
+}

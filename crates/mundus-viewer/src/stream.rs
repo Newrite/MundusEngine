@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -142,6 +142,8 @@ pub struct Stream {
     inflight: Option<Load>,
     resident: BTreeMap<String, Resident>,
     failed: HashSet<String>,
+    edit_epoch: u64,
+    pub(crate) terrain_changes: BTreeMap<String, (u64, BTreeSet<[u32; 2]>)>,
     pub revision: u64,
     pub aperture_ready: bool,
     pub discarded: u32,
@@ -156,12 +158,21 @@ impl Stream {
             inflight: None,
             resident: BTreeMap::new(),
             failed: HashSet::new(),
+            edit_epoch: 0,
+            terrain_changes: BTreeMap::new(),
             revision: 0,
             aperture_ready: false,
             discarded: 0,
             requested: 0,
         }
     }
+    pub fn terrain_changed(&mut self, space: String, pages: BTreeSet<[u32; 2]>) {
+        self.edit_epoch += 1;
+        let (epoch, dirty) = self.terrain_changes.entry(space).or_default();
+        *epoch = self.edit_epoch;
+        dirty.extend(pages);
+    }
+
     pub fn ready(&self, space: &str) -> bool {
         self.aperture_ready
             && self
@@ -302,6 +313,30 @@ impl Stream {
             .expect("current terrain room")
             .assets[draw]
             .1 = Some(mesh);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_terrain(
+        &mut self,
+        name: &str,
+        root: Entity,
+        source: Arc<crate::terrain::PageSource>,
+    ) {
+        self.resident.insert(
+            name.to_owned(),
+            Resident {
+                terrain: Some(source),
+                coarse_count: 0,
+                sun: None,
+                textures: Vec::new(),
+                root,
+                layer: 1,
+                revision: self.revision,
+                assets: Vec::new(),
+                placements: Vec::new(),
+                preparation: Preparation::default(),
+            },
+        );
     }
 
     pub fn loading(&self) -> Option<&str> {
@@ -653,7 +688,22 @@ pub fn stream_spaces(
     };
     let space = space.clone();
     let key = space.scene.clone();
-    let snapshot = editor.and_then(|e| e.world.scene(name).cloned());
+    // WorldEditor validates records when opening a layer and before each edit.
+    // Freeze room metadata for publication. Terrain workers snapshot samples
+    // separately, only once a page is admitted to the streaming budget.
+    let snapshot = editor.as_ref().map(|e| {
+        let scene = e.world.scene(name).expect("editor owns indexed scene");
+        SpaceScene {
+            terrain: None,
+            terrain_pages: scene.terrain.as_ref().map(Into::into),
+            placements: scene.placements.clone(),
+            sun: scene.sun,
+            water_surfaces: scene.water_surfaces.clone(),
+            grass_patches: scene.grass_patches.clone(),
+            version: scene.version,
+            space: scene.space.clone(),
+        }
+    });
     let vfs = Arc::clone(&stream.vfs);
     let slots = Arc::clone(&index.2);
     let index = Arc::clone(&index.0);
@@ -669,12 +719,12 @@ pub fn stream_spaces(
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            let scene = match snapshot {
-                Some(scene) => scene,
-                None => {
-                    let bytes = vfs.read(&key).map_err(|e| format!("{key}: {e}"))?;
-                    SpaceScene::from_bytes(&bytes).map_err(|e| format!("{key}: {e}"))?
-                }
+            if let Some(scene) = snapshot {
+                return prepare(scene, space.bounds, true);
+            }
+            let scene = {
+                let bytes = vfs.read(&key).map_err(|e| format!("{key}: {e}"))?;
+                SpaceScene::from_bytes(&bytes).map_err(|e| format!("{key}: {e}"))?
             };
             scene
                 .check_in_space(
@@ -687,12 +737,16 @@ pub fn stream_spaces(
             if scene.space != expected {
                 return Err(format!("{key}: expected {expected}, got {}", scene.space));
             }
-            prepare(scene, space.bounds)
+            prepare(scene, space.bounds, false)
         }),
     });
 }
 
-fn prepare(scene: SpaceScene, bounds: mundus_world::Bounds) -> Result<PreparedRoom, String> {
+fn prepare(
+    scene: SpaceScene,
+    bounds: mundus_world::Bounds,
+    editor: bool,
+) -> Result<PreparedRoom, String> {
     let mut objects = Vec::new();
     let water_count = scene.water_surfaces.len();
     for surface in scene.water_surfaces {
@@ -705,13 +759,21 @@ fn prepare(scene: SpaceScene, bounds: mundus_world::Bounds) -> Result<PreparedRo
         });
     }
     let grass_patch_count = scene.grass_patches.len();
-    let terrain = crate::terrain::PageSource::new(
-        scene.terrain_pages,
-        scene.terrain,
-        scene.grass_patches,
-        bounds,
-    )
-    .map(Arc::new);
+    use crate::terrain::{PageData, PageSource};
+    let terrain = match (scene.terrain_pages, scene.terrain) {
+        (Some(layout), None) => Some((
+            layout,
+            if editor {
+                PageData::Editor
+            } else {
+                PageData::Cooked
+            },
+        )),
+        (None, Some(terrain)) => Some(((&terrain).into(), PageData::Authoring(terrain))),
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err("conflicting terrain representations".into()),
+    }
+    .map(|(layout, data)| Arc::new(PageSource::new(layout, data, scene.grass_patches, bounds)));
     Ok(PreparedRoom {
         placements: scene.placements,
         objects,

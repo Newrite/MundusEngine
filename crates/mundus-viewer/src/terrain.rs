@@ -1,8 +1,12 @@
+mod bootstrap;
+pub(crate) mod edit;
 mod page;
+use bootstrap::Bootstrap;
+use edit::{EditPhase, Edits};
 #[cfg(test)]
 mod tests;
-pub(crate) use page::PageSource;
 use page::{Built, Cost};
+pub(crate) use page::{PageData, PageSource};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
@@ -13,8 +17,8 @@ use std::{
 };
 
 use crate::{
-    Pilot, environment::GrassCounts, geometry::handle_text, render::Surface, residency::Budgets,
-    stream::Stream,
+    Pilot, editor::Editor, environment::GrassCounts, geometry::handle_text, render::Surface,
+    residency::Budgets, stream::Stream,
 };
 use bevy::{
     app::AppExit,
@@ -41,6 +45,7 @@ struct Request {
     root: Entity,
     revision: u64,
     generation: u64,
+    edit_epoch: u64,
     coord: [u32; 2],
     lod: TerrainLod,
     view: &'static str,
@@ -94,6 +99,21 @@ struct Uploaded {
     grass: Vec<(Buffer, Handle<StandardMaterial>)>,
     counts: GrassCounts,
 }
+impl Uploaded {
+    fn confirmed(
+        &self,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+        materials: &ErasedRenderAssets<PreparedMaterial>,
+    ) -> Result<bool, String> {
+        let mut ready = self.surface.uploaded(meshes, allocator)?;
+        for (grass, material) in &self.grass {
+            ready &= materials.get(material.id()).is_some();
+            ready &= grass.uploaded(meshes, allocator)?;
+        }
+        Ok(ready)
+    }
+}
 struct Allocation {
     request: Request,
     buffers: Uploaded,
@@ -123,15 +143,12 @@ struct Room {
     allowed: bool,
     failed: bool,
     ready: bool,
+    edits: Edits,
+    bootstrap: Option<Bootstrap>,
 }
 impl Room {
-    fn index(&self, coord: [u32; 2]) -> Option<usize> {
-        let [w, h] = self.source.layout.page_counts();
-        (coord[0] < w && coord[1] < h)
-            .then(|| (u64::from(coord[1]) * u64::from(w) + u64::from(coord[0])) as usize)
-    }
     fn page(&self, coord: [u32; 2]) -> Option<&Draw> {
-        self.pages.get(self.index(coord)?)
+        self.pages.get(self.source.index(coord)?)
     }
     fn distance(&self, coord: [u32; 2]) -> f32 {
         let Some(eye) = self.eye else {
@@ -166,11 +183,14 @@ impl Room {
         for z in range(1, nz) {
             for x in columns.clone() {
                 let coord = [x, z];
-                let i = self.index(coord).expect("clamped terrain coordinate");
+                let i = self
+                    .source
+                    .index(coord)
+                    .expect("clamped terrain coordinate");
                 let Some(draw) = self.pages.get(i) else {
                     continue;
                 };
-                if draw.fine.is_none() && !draw.failed {
+                if draw.fine.is_none() && !draw.failed && !self.edits.contains(coord) {
                     let distance = self.distance(coord);
                     if distance <= radius {
                         candidates.push((distance, i));
@@ -187,6 +207,7 @@ impl Room {
             && !self.failed
             && self.root == r.root
             && self.revision == r.revision
+            && (r.edit_epoch == 0 || self.edits.accepts(r))
             && (r.lod == TerrainLod::Coarse
                 || (self.page(r.coord).is_some() && self.distance(r.coord) <= radius))
     }
@@ -234,7 +255,7 @@ impl TerrainStream {
         let trace = evidence.map(|dir| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("terrain.csv"))?);
-            writeln!(out, "frame,event,space,page_x,page_z,lod,revision,generation,view,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,grass_blades,start,end,read_bound,page_gpu_bytes,grass_candidates,grass_meshes")?;
+            writeln!(out, "frame,event,space,page_x,page_z,lod,revision,generation,view,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,grass_blades,start,end,read_bound,page_gpu_bytes,grass_candidates,grass_meshes,edit_epoch")?;
             Ok(out)
         }).transpose()?;
         Ok(Self {
@@ -277,7 +298,12 @@ impl TerrainStream {
             .is_some_and(|p| p.held)
     }
     pub fn settled(&self) -> bool {
-        self.job.is_none() && self.retired.is_empty()
+        self.job.is_none()
+            && self.retired.is_empty()
+            && !self
+                .rooms
+                .values()
+                .any(|r| r.edits.phase == EditPhase::Building)
     }
     pub fn binding(&self, space: &str, coord: [u32; 2]) -> Option<(Entity, AssetId<Mesh>)> {
         let p = self.rooms.get(space)?.page(coord)?;
@@ -319,7 +345,7 @@ impl TerrainStream {
             };
             writeln!(
                 out,
-                "{},{event},{},{},{},{lod},{},{},{},{},{read},{},{},{},{},{},0,{},{},{},{},{}",
+                "{},{event},{},{},{},{lod},{},{},{},{},{read},{},{},{},{},{},0,{},{},{},{},{},{}",
                 self.frame,
                 r.space,
                 r.coord[0],
@@ -337,7 +363,8 @@ impl TerrainStream {
                 r.cost.read,
                 r.cost.gpu,
                 counts.candidates,
-                counts.meshes
+                counts.meshes,
+                r.edit_epoch
             )?;
         }
         Ok(())
@@ -380,6 +407,14 @@ impl TerrainStream {
         }
         for name in gone {
             let room = self.rooms.remove(&name).expect("removed room");
+            if let Some(bootstrap) = room.bootstrap {
+                for a in bootstrap.into_allocations() {
+                    self.retire(a, "discard")?;
+                }
+            }
+            for (_, a) in room.edits.staged {
+                self.retire(a, "discard")?;
+            }
             for page in room.pages {
                 self.retire(page.coarse, "retire")?;
                 if let Some(f) = page.fine {
@@ -406,6 +441,8 @@ impl TerrainStream {
                         allowed: false,
                         failed: false,
                         ready: false,
+                        edits: default(),
+                        bootstrap: source.is_editor().then(Bootstrap::default),
                     },
                 );
             }
@@ -493,6 +530,25 @@ impl TerrainStream {
             self.downgrade(&name, i, stream, commands)?;
             self.needs_work = true;
         }
+        let suspended: Vec<_> = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| !r.allowed && !r.edits.staged.is_empty())
+            .map(|(space, _)| space.clone())
+            .collect();
+        for space in suspended {
+            self.release_staged(&space)?;
+        }
+        let abandoned: Vec<_> = self
+            .rooms
+            .values_mut()
+            .filter(|r| !r.allowed)
+            .filter_map(|r| r.bootstrap.as_mut())
+            .flat_map(|bootstrap| std::mem::take(bootstrap).into_allocations())
+            .collect();
+        for a in abandoned {
+            self.retire(a, "discard")?;
+        }
         // A newly published, larger main room takes precedence over a secondary
         // room whose coarse set no longer fits. Withdraw one tail page per update.
         let evict = self
@@ -503,19 +559,30 @@ impl TerrainStream {
             })
             .map(|(name, _)| name.clone());
         if let Some(name) = evict {
-            let page = self
-                .rooms
-                .get_mut(&name)
-                .expect("current room")
-                .pages
-                .pop()
-                .expect("resident page");
-            stream.unbind_coarse(&name, page.slot);
-            commands.entity(page.entity).despawn();
-            if let Some(f) = page.fine {
-                self.retire(f.allocation, "retire")?;
+            // Editor rooms publish a consistent baseline together, including
+            // when subsequently re-admitted after losing their coverage budget.
+            let count = if self.rooms[&name].source.is_editor() {
+                self.rooms.get_mut(&name).unwrap().bootstrap = Some(default());
+                self.rooms[&name].pages.len()
+            } else {
+                1
+            };
+            for _ in 0..count {
+                let page = self
+                    .rooms
+                    .get_mut(&name)
+                    .expect("current room")
+                    .pages
+                    .pop()
+                    .expect("resident page");
+                self.forget_edit_page(&name, page.coarse.request.coord)?;
+                stream.unbind_coarse(&name, page.slot);
+                commands.entity(page.entity).despawn();
+                if let Some(f) = page.fine {
+                    self.retire(f.allocation, "retire")?;
+                }
+                self.retire(page.coarse, "retire")?;
             }
-            self.retire(page.coarse, "retire")?;
             self.needs_work = true;
         }
         Ok(())
@@ -564,7 +631,7 @@ impl TerrainStream {
                 });
             }
             TerrainLod::Fine => {
-                let i = room.index(r.coord).expect("valid page");
+                let i = room.source.index(r.coord).expect("valid page");
                 let p = &mut room.pages[i];
                 commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
                 stream.bind_terrain_lod(&r.space, p.slot, id);
@@ -613,6 +680,7 @@ impl TerrainStream {
                 if let Some((result, read)) = block_on(poll_once(task)) {
                     self.note("read", r, None, read, GrassCounts::default())?;
                     if job.stale {
+                        self.record_discard(r);
                         self.reserved -= r.cost.gpu;
                         return self.note("discard", r, None, 0, GrassCounts::default());
                     }
@@ -620,6 +688,11 @@ impl TerrainStream {
                         Ok(b) => b,
                         Err(e) => {
                             self.reserved -= r.cost.gpu;
+                            if r.edit_epoch != 0 {
+                                warn!("terrain edit {} {:?}: {e}", r.space, r.coord);
+                                self.fail_edit(&r.space)?;
+                                return self.note("failed", r, None, 0, GrassCounts::default());
+                            }
                             let room = self.rooms.get_mut(&r.space).expect("current room");
                             if r.lod == TerrainLod::Coarse {
                                 room.failed = true;
@@ -627,7 +700,7 @@ impl TerrainStream {
                                     return Err(io::Error::other(e));
                                 }
                             } else {
-                                let i = room.index(r.coord).expect("current page");
+                                let i = room.source.index(r.coord).expect("current page");
                                 room.pages[i].failed = true;
                             }
                             warn!("terrain {} {:?}: {e}", r.space, r.coord);
@@ -675,7 +748,12 @@ impl TerrainStream {
                     buffers,
                 };
                 return if job.stale {
+                    self.record_discard(&a.request);
                     self.retire(a, "discard")
+                } else if a.request.edit_epoch != 0 {
+                    self.stage_edit(a, stream, commands)
+                } else if self.rooms[&a.request.space].bootstrap.is_some() {
+                    self.stage_bootstrap(a, stream, commands)
                 } else {
                     self.attach(a, stream, commands)
                 };
@@ -685,17 +763,28 @@ impl TerrainStream {
         self.job = Some(job);
         Ok(())
     }
-    fn start(&mut self, mut r: Request) -> io::Result<()> {
+    fn start(&mut self, mut r: Request, editor: Option<&Editor>) -> io::Result<()> {
         self.generation += 1;
         r.generation = self.generation;
         self.reserved += r.cost.gpu;
         let source = self.rooms[&r.space].source.clone();
+        let snapshot = editor.map(|editor| {
+            let terrain = editor
+                .world
+                .scene(&r.space)
+                .and_then(|s| s.terrain.as_ref())
+                .ok_or_else(|| format!("editor terrain missing for {}", r.space))?;
+            source
+                .layout
+                .snapshot_page(terrain, r.coord)
+                .map_err(|e| e.to_string())
+        });
         let (vfs, delay, request) = (self.vfs.clone(), self.delay, r.clone());
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            source.build(vfs, &request)
+            source.build(vfs, &request, snapshot)
         });
         self.note("request", &r, None, 0, GrassCounts::default())?;
         self.job = Some(Job {
@@ -705,19 +794,43 @@ impl TerrainStream {
         });
         Ok(())
     }
-    fn schedule(&mut self, stream: &mut Stream, commands: &mut Commands) -> io::Result<()> {
+    fn schedule(
+        &mut self,
+        stream: &mut Stream,
+        commands: &mut Commands,
+        editor: Option<&Editor>,
+    ) -> io::Result<()> {
         if self.job.is_some() || self.device_limit == 0 {
             return Ok(());
         }
         let radius = self.radius();
         let mut order: Vec<_> = self.rooms.keys().cloned().collect();
         order.sort_by_key(|name| !self.rooms[name].main);
+        if self.rooms.values().any(|room| room.edits.pending()) {
+            order.sort_by_key(|name| {
+                (
+                    self.rooms[name].edits.staged.is_empty(),
+                    !self.rooms[name].main,
+                )
+            });
+            if self.schedule_edits(&order, stream, commands, editor)? {
+                return Ok(());
+            }
+            order.sort_by_key(|name| !self.rooms[name].main);
+        }
         let free = self.budgets.gpu_bytes - self.reserved;
         // Complete the mandatory coverage of admitted views before admitting detail.
         for name in &order {
             let room = &self.rooms[name];
-            let next = room.pages.len() as u64;
-            if !room.allowed || room.failed || next == room.source.page_count() {
+            let next = room
+                .bootstrap
+                .as_ref()
+                .map_or(room.pages.len(), Bootstrap::next) as u64;
+            if !room.allowed
+                || room.failed
+                || room.edits.pending()
+                || next == room.source.page_count()
+            {
                 continue;
             }
             let width = u64::from(room.source.layout.page_counts()[0]);
@@ -727,6 +840,7 @@ impl TerrainStream {
                 root: room.root,
                 revision: room.revision,
                 generation: 0,
+                edit_epoch: 0,
                 coord,
                 lod: TerrainLod::Coarse,
                 view: if room.main { "main" } else { "portal" },
@@ -738,7 +852,7 @@ impl TerrainStream {
                 ));
             }
             if r.cost.gpu <= free {
-                return self.start(r);
+                return self.start(r, editor);
             }
             // New coverage may displace optional pages, one confirmed retirement per update.
             let victim = self.rooms.iter().find_map(|(n, r)| {
@@ -759,6 +873,7 @@ impl TerrainStream {
                 let page = &mut room.pages[i];
                 let r = Request {
                     generation: 0,
+                    edit_epoch: 0,
                     lod: TerrainLod::Fine,
                     view: if room.main { "main" } else { "portal" },
                     cost: page.fine_cost,
@@ -769,7 +884,7 @@ impl TerrainStream {
                     && r.cost.gpu <= self.device_limit
                 {
                     page.held = false;
-                    return self.start(r);
+                    return self.start(r, editor);
                 }
                 if !page.held {
                     page.held = true;
@@ -790,6 +905,7 @@ pub(crate) fn update(
     mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
     surface: Res<Surface>,
+    editor: Option<Res<Editor>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut commands: Commands,
@@ -800,6 +916,9 @@ pub(crate) fn update(
         let radius = terrain.radius();
         terrain.needs_work |= terrain.evaluated_radius.replace(radius) != Some(radius);
         terrain.sync_rooms(&stream, &pilot, &surface, &mut materials)?;
+        for (space, (epoch, dirty)) in std::mem::take(&mut stream.terrain_changes) {
+            terrain.changed(&space, epoch, dirty)?;
+        }
         if !terrain.needs_work && terrain.job.is_none() {
             return Ok(());
         }
@@ -808,7 +927,7 @@ pub(crate) fn update(
             terrain.reconcile(&mut stream, &mut commands)?;
         }
         terrain.poll(&mut stream, &mut meshes, &mut materials, &mut commands)?;
-        terrain.schedule(&mut stream, &mut commands)
+        terrain.schedule(&mut stream, &mut commands, editor.as_deref())
     })();
     if let Err(e) = result {
         error!("terrain streaming: {e}");
@@ -829,34 +948,21 @@ pub(crate) fn observe_gpu(
     let result = (|| -> io::Result<()> {
         if let Some(Job {
             request,
-            stage:
-                Stage::Uploading {
-                    buffers,
-                    ready: false,
-                },
+            stage: Stage::Uploading { buffers, ready },
             ..
-        }) = &stream.job
+        }) = &mut stream.job
+            && !*ready
         {
-            let mut ready = buffers
-                .surface
-                .uploaded(&meshes, &allocator)
-                .map_err(io::Error::other)?;
-            for (grass, mat) in &buffers.grass {
-                ready &= materials.get(mat.id()).is_some();
-                ready &= grass
-                    .uploaded(&meshes, &allocator)
-                    .map_err(io::Error::other)?;
-            }
-            if ready {
-                let (r, id, counts) = (request.clone(), buffers.surface.mesh.id(), buffers.counts);
-                if let Some(Job {
-                    stage: Stage::Uploading { ready, .. },
-                    ..
-                }) = &mut stream.job
-                {
+            match buffers.confirmed(&meshes, &allocator, &materials) {
+                Ok(true) => {
                     *ready = true;
+                    let (r, id, counts) =
+                        (request.clone(), buffers.surface.mesh.id(), buffers.counts);
+                    stream.note("gpu_ready", &r, Some(id), 0, counts)?;
                 }
-                stream.note("gpu_ready", &r, Some(id), 0, counts)?;
+                Ok(false) => {}
+                Err(error) if request.edit_epoch != 0 => stream.reject_edit_upload(&error)?,
+                Err(error) => return Err(io::Error::other(error)),
             }
         }
         for i in (0..stream.retired.len()).rev() {
