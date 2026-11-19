@@ -258,34 +258,56 @@ fn addresses_beyond_four_gibibytes() -> io::Result<()> {
 #[test]
 fn conflicting_override_shape_is_an_error_on_both_backends() -> io::Result<()> {
     let temp = tempdir()?;
-    let low = temp.path().join("low");
-    let high = temp.path().join("high");
+    let tree = temp.path().join("tree");
+    let file = temp.path().join("file");
     let out = temp.path().join("pack");
-    fs::create_dir_all(low.join("mesh"))?;
-    fs::create_dir_all(high.join("texture"))?;
-    fs::write(low.join("mesh/0"), b"base")?;
-    fs::write(low.join("texture"), b"base")?;
-    fs::write(high.join("mesh"), b"override")?;
-    fs::write(high.join("texture/0"), b"override")?;
-    publish(&loose(&high)?, &out)?;
-    for top in [Mount::packed(&out)?, Mount::loose(&high)?] {
-        let vfs = Vfs::new(vec![Mount::loose(&low)?, top]);
-        for key in ["mesh/0", "texture"] {
+    fs::create_dir_all(tree.join("mesh"))?;
+    fs::create_dir(&file)?;
+    fs::write(tree.join("mesh/0"), b"nested")?;
+    fs::write(file.join("mesh"), b"file")?;
+    for (low, high, key) in [(&tree, &file, "mesh/0"), (&file, &tree, "mesh")] {
+        publish(&loose(high)?, &out)?;
+        for top in [Mount::packed(&out)?, Mount::loose(high)?] {
+            let vfs = Vfs::new(vec![Mount::loose(low)?, top]);
+            assert_eq!(vfs.keys().unwrap_err().kind(), io::ErrorKind::InvalidData);
             assert_eq!(
                 vfs.read(key).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
+            assert_eq!(
+                vfs.read("absent").unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
         }
-        assert_eq!(
-            vfs.read("absent").unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
     }
     #[cfg(windows)]
     {
-        fs::write(high.join("UPPER"), b"unrepresentable")?;
-        assert!(loose(&high)?.keys().is_err());
-        assert!(loose(&high)?.read("upper").is_err());
+        fs::write(file.join("UPPER"), b"unrepresentable")?;
+        assert!(loose(&file)?.keys().is_err());
+        assert!(loose(&file)?.read("upper").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_subtrees_are_absent_for_loose_and_packed_overlays() -> io::Result<()> {
+    let temp = tempdir()?;
+    let low = temp.path().join("low");
+    let high = temp.path().join("high");
+    let out = temp.path().join("pack");
+    fs::create_dir(&low)?;
+    fs::write(low.join("mesh"), b"lower file")?;
+    fs::create_dir_all(high.join("mesh/nested/empty"))?;
+    fs::create_dir_all(high.join("invisible/also-empty"))?;
+    publish(&loose(&high)?, &out)?;
+    for top in [Mount::loose(&high)?, Mount::packed(&out)?] {
+        let vfs = Vfs::new(vec![Mount::loose(&low)?, top]);
+        assert_eq!(vfs.read("mesh")?, b"lower file");
+        assert_eq!(vfs.keys()?, ["mesh"]);
+        assert_eq!(
+            vfs.read("invisible").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
     Ok(())
 }
@@ -359,8 +381,30 @@ fn rejects_symlink_or_junction_and_loose_output_overlap() -> io::Result<()> {
     assert!(source.read("escape/secret").is_err());
     assert!(source.keys().is_err());
     assert_eq!(
-        publish(&source, &src.join("output")).unwrap_err().kind(),
+        publish(&source, &src.join("output/deep"))
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidInput
     );
+    assert!(!src.join("output").exists());
+    let indirect = temp
+        .path()
+        .join("new")
+        .join("..")
+        .join("source")
+        .join("output");
+    assert_eq!(
+        publish(&source, &indirect).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!src.join("output").exists());
+    assert!(!temp.path().join("new").exists());
+    assert_eq!(
+        publish(&loose(&foreign)?, &src.join("escape/new/output"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!foreign.join("new").exists());
     Ok(())
 }

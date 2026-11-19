@@ -9,7 +9,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom, Write},
-    ops::Range,
+    ops::{ControlFlow, Range},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -139,6 +139,15 @@ impl Mount {
                     };
                     check_node(&meta)?;
                     if meta.is_dir() != components.peek().is_some() {
+                        // Only files occupy the namespace. Check descendants only
+                        // for an exact directory match, stopping at the first file.
+                        if meta.is_dir()
+                            && self
+                                .walk_loose(key, |_| ControlFlow::Break(()))?
+                                .is_continue()
+                        {
+                            return Ok(None);
+                        }
                         return Err(invalid(&format!("file/directory conflict resolving {key}")));
                     }
                 }
@@ -163,32 +172,44 @@ impl Mount {
         match self.backend.as_ref() {
             Backend::Packed(catalog) => keys.extend(catalog.keys().cloned()),
             Backend::Loose => {
-                let mut dirs = vec![String::new()];
-                while let Some(prefix) = dirs.pop() {
-                    for item in fs::read_dir(self.root.join(&prefix))? {
-                        let item = item?;
-                        let name = item
-                            .file_name()
-                            .into_string()
-                            .map_err(|_| invalid("non-UTF8 filename"))?;
-                        let key = if prefix.is_empty() {
-                            name
-                        } else {
-                            format!("{prefix}/{name}")
-                        };
-                        validate_key(&key)?;
-                        let meta = fs::symlink_metadata(item.path())?;
-                        check_node(&meta)?;
-                        if meta.is_dir() {
-                            dirs.push(key);
-                        } else {
-                            keys.insert(key);
-                        }
-                    }
-                }
+                let _ = self.walk_loose("", |key| {
+                    keys.insert(key);
+                    ControlFlow::Continue(())
+                })?;
             }
         }
         Ok(())
+    }
+
+    fn walk_loose(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(String) -> ControlFlow<()>,
+    ) -> io::Result<ControlFlow<()>> {
+        let mut dirs = vec![prefix.to_owned()];
+        while let Some(prefix) = dirs.pop() {
+            for item in fs::read_dir(self.root.join(&prefix))? {
+                let item = item?;
+                let name = item
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| invalid("non-UTF8 filename"))?;
+                let key = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                validate_key(&key)?;
+                let meta = fs::symlink_metadata(item.path())?;
+                check_node(&meta)?;
+                if meta.is_dir() {
+                    dirs.push(key);
+                } else if visit(key).is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
 }
 
@@ -217,6 +238,16 @@ impl Vfs {
         let mut keys = BTreeSet::new();
         for mount in &self.mounts {
             mount.keys(&mut keys)?;
+        }
+        if self.mounts.len() > 1 {
+            for key in &keys {
+                if key
+                    .match_indices('/')
+                    .any(|(i, _)| keys.contains(&key[..i]))
+                {
+                    return Err(invalid(&format!("file/directory conflict resolving {key}")));
+                }
+            }
         }
         Ok(keys.into_iter().collect())
     }
