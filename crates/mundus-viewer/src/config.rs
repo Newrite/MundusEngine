@@ -87,10 +87,20 @@ impl From<ViewerPresentMode> for PresentMode {
 #[serde(default, deny_unknown_fields)]
 pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
+    mesh_attachments: Option<MeshAttachments>,
+    #[serde(deserialize_with = "specified")]
     pub tracy: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshAttachments {
+    Summary,
+    Placements,
+}
+
 pub struct Settings {
+    pub mesh_attachments: MeshAttachments,
     pub texture: Budgets,
     pub mesh: Budgets,
     pub terrain: Budgets,
@@ -120,9 +130,19 @@ impl Overrides {
         self,
         path: Option<&Path>,
         terrain_edit_route: bool,
+        terrain_flight_route: bool,
     ) -> Result<Settings, Box<dyn Error>> {
         let file = path.map(Self::read).transpose()?.unwrap_or_default();
         let settings = Settings {
+            mesh_attachments: self
+                .profiling
+                .mesh_attachments
+                .or(file.profiling.mesh_attachments)
+                .unwrap_or(if terrain_flight_route {
+                    MeshAttachments::Summary
+                } else {
+                    MeshAttachments::Placements
+                }),
             texture: self.texture.resolve(file.texture),
             mesh: self.mesh.resolve(file.mesh),
             terrain: self.terrain.resolve(file.terrain),
@@ -219,6 +239,7 @@ mod tests {
             .resolve(
                 options.config_path.as_deref(),
                 options.edit_evidence.is_some(),
+                options.flight_evidence.is_some(),
             )
             .unwrap()
     }
@@ -289,6 +310,41 @@ mod tests {
             assert_eq!(settings.load_delay, Duration::ZERO);
             assert!(!settings.tracy);
         }
+    }
+
+    #[test]
+    fn mesh_attachment_detail_defaults_to_placements_except_on_terrain_flights() {
+        let flight = ["--terrain-flight-route", "out"].map(OsString::from);
+        let lab = ["--route", "out"].map(OsString::from);
+        assert_eq!(
+            resolve_args(flight.clone().into_iter()).mesh_attachments,
+            MeshAttachments::Summary
+        );
+        assert_eq!(
+            resolve_args(lab.clone().into_iter()).mesh_attachments,
+            MeshAttachments::Placements
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("viewer.json");
+        let config = [OsString::from("--config"), path.clone().into_os_string()];
+        for (value, expected) in [
+            ("placements", MeshAttachments::Placements),
+            ("summary", MeshAttachments::Summary),
+        ] {
+            fs::write(
+                &path,
+                serde_json::json!({"profiling":{"mesh_attachments":value}}).to_string(),
+            )
+            .unwrap();
+            for route in [flight.clone(), lab.clone()] {
+                assert_eq!(
+                    resolve_args(config.clone().into_iter().chain(route)).mesh_attachments,
+                    expected
+                );
+            }
+        }
+        assert!(Overrides::from_json(br#"{"profiling":{"mesh_attachments":"all"}}"#).is_err());
+        assert!(Overrides::from_json(br#"{"profiling":{"mesh_attachments":null}}"#).is_err());
     }
 
     #[test]

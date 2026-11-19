@@ -3,6 +3,10 @@ use bevy::tasks::TaskPool;
 use mundus_world::{Bounds, MeshLod, Pose, SpawnPoint, WORLD_FORMAT_VERSION, WorldRepresentation};
 
 fn stream() -> MeshStream {
+    stream_with_evidence(None)
+}
+
+fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments)>) -> MeshStream {
     let mesh = MeshAsset {
         id: "test".into(),
         key: "test.mesh".into(),
@@ -38,7 +42,7 @@ fn stream() -> MeshStream {
         Arc::new(index),
         Budgets::default(),
         Duration::ZERO,
-        None,
+        evidence,
     )
     .unwrap();
     stream.max_buffer_size = Some(u64::MAX);
@@ -77,6 +81,96 @@ impl MeshStream {
                 mesh,
             },
         );
+    }
+}
+
+#[test]
+fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_poses() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = mundus_world::Placement {
+        id: "west".into(),
+        base: "stone".into(),
+        pose: Pose::IDENTITY,
+        origin: None,
+        marker: None,
+    };
+    let mut q = p.clone();
+    q.id = "east".into();
+    q.pose.translation = [1., 2., 3.];
+    for mode in [
+        None,
+        Some(MeshAttachments::Summary),
+        Some(MeshAttachments::Placements),
+    ] {
+        let directory = temp.path().join(format!("{mode:?}"));
+        let mut s = stream_with_evidence(mode.map(|v| (directory.as_path(), v)));
+        let mut assets = Assets::<Mesh>::default();
+        publish(&mut s, &mut assets, 0);
+        let (tier, handle) = s.selected(0).unwrap();
+        let mesh = handle_text(handle.id());
+        let material = AssetId::<StandardMaterial>::default();
+        let visited = std::cell::Cell::new(0);
+        s.attachments(
+            tier,
+            "outdoor",
+            [&p, &q].into_iter().map(|p| {
+                visited.set(visited.get() + 1);
+                (p, material)
+            }),
+        );
+        s.note("gpu_release", tier, 1, None, 0, None);
+        s.flush().unwrap();
+        let path = directory.join("meshes.csv");
+        assert_eq!(
+            visited.get(),
+            if mode == Some(MeshAttachments::Placements) {
+                2
+            } else {
+                0
+            }
+        );
+        let Some(mode) = mode else {
+            assert!(!path.exists());
+            continue;
+        };
+        let csv = fs::read_to_string(path).unwrap();
+        let lines: Vec<_> = csv
+            .lines()
+            .map(|r| r.split(',').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(lines[0].last(), Some(&"instances"));
+        assert!(lines.iter().all(|row| row.len() == 28));
+        let last = lines.last().unwrap();
+        assert_eq!(last[1], "gpu_release");
+        assert!(last[16..].iter().all(|field| field.is_empty()));
+        for row in &lines[1..lines.len() - 1] {
+            assert_eq!(
+                (row[2], row[3], row[6], row[15], row[16]),
+                ("test", "1", "0", mesh.as_str(), "outdoor")
+            );
+        }
+        match mode {
+            MeshAttachments::Summary => {
+                assert_eq!(lines.len(), 3);
+                assert_eq!((lines[1][1], lines[1][27]), ("attach_group", "2"));
+                assert!(lines[1][17..27].iter().all(|field| field.is_empty()));
+            }
+            MeshAttachments::Placements => {
+                assert_eq!(lines.len(), 4);
+                let mat = handle_text(material);
+                for (row, id, translation) in [
+                    (&lines[1], "west", ["0", "0", "0"]),
+                    (&lines[2], "east", ["1", "2", "3"]),
+                ] {
+                    assert_eq!(
+                        (row[1], row[17], row[18], row[19]),
+                        ("attach", id, "stone", mat.as_str())
+                    );
+                    assert_eq!(&row[20..23], &translation);
+                    assert_eq!(&row[23..], &["0", "0", "0", "1", "1"]);
+                }
+            }
+        }
     }
 }
 
