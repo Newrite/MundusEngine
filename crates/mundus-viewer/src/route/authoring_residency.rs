@@ -323,7 +323,10 @@ fn record_step(
             route.log(world, "startup-ready", COURTYARD, None)?;
             route.step = Step::StartupReadback;
         }
-        Step::StartupReadback if route.capture(commands, "startup")? => {
+        Step::StartupReadback => {
+            if !route.capture(commands, "startup")? {
+                return Ok(false);
+            }
             route.log(world, "startup-readback", COURTYARD, None)?;
             world.travel(&annex, annex_pose());
             route.step = if route.reopen {
