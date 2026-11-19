@@ -1,0 +1,313 @@
+use bevy::window::{PresentMode, WindowResolution};
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
+use std::{
+    error::Error, fmt, fs, marker::PhantomData, num::NonZeroU32, path::Path, time::Duration,
+};
+
+use crate::residency::Budgets;
+
+type Resolution = [NonZeroU32; 2];
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Overrides {
+    #[serde(deserialize_with = "object")]
+    pub texture: BudgetOverrides,
+    #[serde(deserialize_with = "object")]
+    pub mesh: BudgetOverrides,
+    #[serde(deserialize_with = "object")]
+    pub terrain: BudgetOverrides,
+    #[serde(deserialize_with = "object")]
+    pub window: WindowOverrides,
+    #[serde(deserialize_with = "specified")]
+    pub load_delay_ms: Option<u64>,
+    #[serde(deserialize_with = "object")]
+    pub profiling: ProfilingOverrides,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetOverrides {
+    #[serde(deserialize_with = "specified")]
+    pub gpu_bytes: Option<u64>,
+    #[serde(deserialize_with = "specified")]
+    pub read_bytes: Option<u64>,
+}
+
+impl BudgetOverrides {
+    fn resolve(self, file: Self) -> Budgets {
+        let defaults = Budgets::default();
+        Budgets {
+            gpu_bytes: self
+                .gpu_bytes
+                .or(file.gpu_bytes)
+                .unwrap_or(defaults.gpu_bytes),
+            read_bytes: self
+                .read_bytes
+                .or(file.read_bytes)
+                .unwrap_or(defaults.read_bytes),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowOverrides {
+    #[serde(deserialize_with = "specified")]
+    pub resolution: Option<Resolution>,
+    #[serde(deserialize_with = "specified")]
+    present_mode: Option<ViewerPresentMode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ViewerPresentMode {
+    AutoVsync,
+    AutoNoVsync,
+}
+
+impl From<ViewerPresentMode> for PresentMode {
+    fn from(mode: ViewerPresentMode) -> Self {
+        match mode {
+            ViewerPresentMode::AutoVsync => Self::AutoVsync,
+            ViewerPresentMode::AutoNoVsync => Self::AutoNoVsync,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProfilingOverrides {
+    #[serde(deserialize_with = "specified")]
+    pub tracy: Option<bool>,
+}
+
+pub struct Settings {
+    pub texture: Budgets,
+    pub mesh: Budgets,
+    pub terrain: Budgets,
+    pub resolution: WindowResolution,
+    pub present_mode: PresentMode,
+    pub load_delay: Duration,
+    pub tracy: bool,
+}
+
+impl Overrides {
+    fn from_json(bytes: &[u8]) -> serde_json::Result<Self> {
+        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+        let config = object(&mut deserializer)?;
+        deserializer.end()?;
+        Ok(config)
+    }
+
+    fn read(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let bytes = fs::read(path)
+            .map_err(|error| format!("could not read viewer config {}: {error}", path.display()))?;
+        Self::from_json(&bytes)
+            .map_err(|error| format!("invalid viewer config {}: {error}", path.display()).into())
+    }
+
+    pub fn resolve(
+        self,
+        path: Option<&Path>,
+        terrain_edit_route: bool,
+    ) -> Result<Settings, Box<dyn Error>> {
+        let file = path.map(Self::read).transpose()?.unwrap_or_default();
+        let settings = Settings {
+            texture: self.texture.resolve(file.texture),
+            mesh: self.mesh.resolve(file.mesh),
+            terrain: self.terrain.resolve(file.terrain),
+            resolution: self
+                .window
+                .resolution
+                .or(file.window.resolution)
+                .map_or_else(
+                    || (960, 600).into(),
+                    |[width, height]| {
+                        WindowResolution::new(width.get(), height.get())
+                            .with_scale_factor_override(1.0)
+                    },
+                ),
+            present_mode: file
+                .window
+                .present_mode
+                .map(PresentMode::from)
+                .unwrap_or_default(),
+            load_delay: Duration::from_millis(
+                self.load_delay_ms
+                    .or(file.load_delay_ms)
+                    .unwrap_or(if terrain_edit_route { 80 } else { 0 }),
+            ),
+            tracy: self
+                .profiling
+                .tracy
+                .or(file.profiling.tracy)
+                .unwrap_or(false),
+        };
+        if settings.tracy && !cfg!(feature = "tracy") {
+            return Err("Tracy profiling requires a viewer built with `cargo build --locked -p mundus-viewer --features tracy`".into());
+        }
+        Ok(settings)
+    }
+}
+
+pub fn parse_resolution(value: &str) -> Result<Resolution, Box<dyn Error>> {
+    let (width, height) = value
+        .split_once('x')
+        .ok_or("--resolution expects WxH in pixels")?;
+    Ok([width.parse()?, height.parse()?])
+}
+
+// A property can be omitted, but an explicit null is not a value of the field's type.
+fn specified<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+// Serde's derived struct deserializers also accept positional arrays.
+fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_args;
+    use std::ffi::OsString;
+
+    fn resolve_args(args: impl Iterator<Item = OsString>) -> Settings {
+        let options = parse_args(args).unwrap().unwrap();
+        options
+            .overrides
+            .resolve(
+                options.config_path.as_deref(),
+                options.edit_evidence.is_some(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn cli_overrides_individual_fields_in_either_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("viewer settings.json");
+        fs::write(
+            &path,
+            r#"{
+                "texture": {"gpu_bytes": 10, "read_bytes": 11},
+                "mesh": {"gpu_bytes": 20, "read_bytes": 21},
+                "terrain": {"gpu_bytes": 30},
+                "window": {"resolution": [800, 450], "present_mode": "auto_no_vsync"},
+                "load_delay_ms": 45
+            }"#,
+        )
+        .unwrap();
+        let config = [OsString::from("--config"), path.into_os_string()];
+        let cli = [
+            "--texture-gpu-bytes",
+            "0",
+            "--mesh-read-bytes",
+            "22",
+            "--terrain-read-bytes",
+            "32",
+            "--resolution",
+            "1280x720",
+            "--load-delay-ms",
+            "0",
+        ]
+        .map(OsString::from);
+
+        let file_only = resolve_args(config.clone().into_iter());
+        assert_eq!(file_only.resolution.physical_size().to_array(), [800, 450]);
+        assert_eq!(file_only.resolution.scale_factor_override(), Some(1.0));
+        assert_eq!(file_only.load_delay, Duration::from_millis(45));
+        assert_eq!(file_only.terrain.read_bytes, 16 << 20);
+
+        for args in [[&config[..], &cli[..]], [&cli[..], &config[..]]] {
+            let settings = resolve_args(args.into_iter().flatten().cloned());
+            assert_eq!(
+                (settings.texture.gpu_bytes, settings.texture.read_bytes),
+                (0, 11)
+            );
+            assert_eq!(
+                (settings.mesh.gpu_bytes, settings.mesh.read_bytes),
+                (20, 22)
+            );
+            assert_eq!(
+                (settings.terrain.gpu_bytes, settings.terrain.read_bytes),
+                (30, 32)
+            );
+            assert_eq!(settings.resolution.physical_size().to_array(), [1280, 720]);
+            assert_eq!(settings.resolution.scale_factor_override(), Some(1.0));
+            assert_eq!(settings.present_mode, PresentMode::AutoNoVsync);
+            assert_eq!(settings.load_delay, Duration::ZERO);
+            assert!(!settings.tracy);
+        }
+    }
+
+    #[test]
+    fn omitted_fields_keep_previous_startup_defaults() {
+        let settings = resolve_args(std::iter::empty());
+        for budgets in [settings.texture, settings.mesh, settings.terrain] {
+            assert_eq!(
+                (budgets.gpu_bytes, budgets.read_bytes),
+                (64 << 20, 16 << 20)
+            );
+        }
+        assert_eq!(settings.resolution.physical_size().to_array(), [960, 600]);
+        assert_eq!(settings.resolution.scale_factor_override(), None);
+        assert_eq!(settings.present_mode, PresentMode::Fifo);
+        assert_eq!(settings.load_delay, Duration::ZERO);
+        assert!(!settings.tracy);
+
+        let editor = resolve_args(
+            ["--editor", "layer", "--terrain-edit-route", "output"]
+                .into_iter()
+                .map(OsString::from),
+        );
+        assert_eq!(editor.load_delay, Duration::from_millis(80));
+    }
+
+    #[test]
+    fn example_config_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/viewer.json");
+        let settings =
+            resolve_args([OsString::from("--config"), path.into_os_string()].into_iter());
+        assert_eq!(settings.present_mode, PresentMode::AutoVsync);
+        assert!(!settings.tracy);
+    }
+
+    #[cfg(feature = "tracy")]
+    #[test]
+    fn tracy_flag_enables_profiling_with_a_disabled_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("viewer.json");
+        fs::write(&path, r#"{"profiling":{"tracy":false}}"#).unwrap();
+        let config = [OsString::from("--config"), path.into_os_string()];
+        assert!(!resolve_args(config.clone().into_iter()).tracy);
+        assert!(resolve_args(config.into_iter().chain([OsString::from("--tracy")])).tracy);
+    }
+}
