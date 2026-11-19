@@ -92,6 +92,9 @@ impl TextureView {
             depth,
             right,
             up,
+            abs_depth: depth.abs(),
+            abs_right: right.abs(),
+            abs_up: up.abs(),
             max_axis_length: right.length().max(up.length()).max(depth.length()),
             focal: self.focal.into(),
             crop: self.crop,
@@ -187,6 +190,9 @@ pub(crate) struct CullingVolume {
     depth: DVec3,
     right: DVec3,
     up: DVec3,
+    abs_depth: DVec3,
+    abs_right: DVec3,
+    abs_up: DVec3,
     max_axis_length: f64,
     focal: f64,
     crop: Rect,
@@ -229,8 +235,7 @@ impl CullingVolume {
             }
         }
         let depth = self.depth.dot(offset);
-        let abs_depth = self.depth.abs();
-        let radius = abs_depth.dot(half);
+        let radius = self.abs_depth.dot(half);
         let pad = ROUNDING * scale;
         let closest = depth - radius - pad;
         let farthest = depth + radius + pad;
@@ -246,10 +251,9 @@ impl CullingVolume {
         // Bound the numerator on each camera axis and divide by the positive depth interval.
         let subject_span = self.max_axis_length * max_diameter + 2.0 * pad;
         let widths = max_widths.as_dvec3();
-        let depth_span = (abs_depth.dot(widths) + 2.0 * pad).min(subject_span);
-        let extent = |axis: DVec3, crop_min: f32, crop_max: f32| {
+        let depth_span = (self.abs_depth.dot(widths) + 2.0 * pad).min(subject_span);
+        let extent = |axis: DVec3, abs_axis: DVec3, crop_min: f32, crop_max: f32| {
             let center = axis.dot(offset);
-            let abs_axis = axis.abs();
             let radius = abs_axis.dot(half) + pad;
             let lo = center - radius;
             let hi = center + radius;
@@ -274,11 +278,11 @@ impl CullingVolume {
             let subject = span / closest + 2.0 * error;
             clipped.min(subject as f32)
         };
-        let width = extent(self.right, self.crop.min.x, self.crop.max.x);
+        let width = extent(self.right, self.abs_right, self.crop.min.x, self.crop.max.x);
         if width <= 0.0 {
             return (closest, 0);
         }
-        let height = extent(self.up, self.crop.min.y, self.crop.max.y);
+        let height = extent(self.up, self.abs_up, self.crop.min.y, self.crop.max.y);
         let upper = if height <= 0.0 {
             0
         } else {
