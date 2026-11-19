@@ -1,0 +1,24 @@
+# Local reference repositories and supplied reading material.
+# Tracked index: docs/references/INDEX.md
+/examples/
+/materials/
+
+# Build outputs and isolated worker worktrees.
+/target/
+/.worktrees/
+/.superpowers/sdd/
+**/node_modules/
+
+# Local game-derived data, caches and raw captures.
+# Keep authored records, schemas and compact verification reports tracked.
+/local-data/
+/.local/
+/artifacts/
+/captures/
+
+# External Bethesda inputs may also be copied next to local tools.
+*.[eE][sS][mM]
+*.[eE][sS][pP]
+*.[eE][sS][lL]
+*.[bB][sS][aA]
+*.[bB][aA]2

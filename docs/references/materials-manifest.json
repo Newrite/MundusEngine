@@ -1,0 +1,367 @@
+{
+  "scope": "Index of the eight materials supplied for Mundus Engine. Paths are relative to the project root; originals remain in Git-ignored materials/.",
+  "range_convention": "PDF ranges are one-based PDF leaf positions. The plain-text reference uses one-based line numbers. Notes inside some slide decks use a different numbering scheme.",
+  "materials": [
+    {
+      "filename": "Streaming the world of Horizon Zero Dawn.pdf",
+      "sha256": "e7865c1c3f2ac165a745156406f42f5a5eb38c15b9f1b8b51aea0b0b17e18647",
+      "page_count": 107,
+      "title": "Streaming the World of Horizon Zero Dawn",
+      "authors": [
+        "Jan-Jaap Fahner"
+      ],
+      "attribution_evidence": "The cover reads ‘Streaming the world of Horizon’ with subtitle ‘Decima Asset Streaming System.’ Guerrilla’s publication and the PDF author email establish the published title and attribution.",
+      "attribution_url": "https://www.guerrilla-games.com/read/Streaming-the-World-of-Horizon-Zero-Dawn",
+      "ranges": [
+        "5–14 asset graphs and conversion",
+        "15–33 residency, asynchronous loading, prefetch indices",
+        "34–43 streaming strategies",
+        "44–57 pack files and development loading",
+        "96–104 job scheduling"
+      ],
+      "lessons": [
+        {
+          "range": "5–14, 28–33",
+          "source": "Linked source objects form content graphs. Conversion optimizes binaries and emits a runtime prefetch description of dependencies.",
+          "mundus": "Have the cooker emit dependency edges, lookup tables, and compact startup/world indices. Read them before opening payloads and measure startup index bytes and opens."
+        },
+        {
+          "range": "15–27",
+          "source": "The phase model separates deserialization, link resolving, initialization, and activation. Already resident dependencies are shared and released on the last reference.",
+          "mundus": "Track I/O, decode, publication and activation separately. Maintain asset residency by stable identity across cells with explicit owners and lifecycle events."
+        },
+        {
+          "range": "34–43",
+          "source": "Streaming strategy chooses roots through always-loaded, tile, area or program policies, with multiple tile resolutions.",
+          "mundus": "Keep demand policy above asset loading. Use coarse world coverage as a bootstrap option and allow camera, teleport and editor pin requests to use one dependency/residency path."
+        },
+        {
+          "range": "44–57",
+          "source": "Shipping bundles aggregate logical files, keep pack directories in memory, read by indexed offsets and order neighboring dependencies together. Development keeps finer-grained assets for iteration.",
+          "mundus": "Keep the mod/VFS namespace logical, let the cooker choose internal physical shards, and require chunk counts above 64 through the same mod identity. Measure contiguous reads and keep a fine-grained cache behind the VFS."
+        },
+        {
+          "range": "96–104",
+          "source": "Decima separates frame jobs from longer-running work, with priority and affinity controls.",
+          "mundus": "Bound I/O/decode/cook work and frame-thread commits separately. Capture queue age, cancellation and p95/p99 time across sustained traversal."
+        }
+      ],
+      "limitations": "PS4 HDD, GNM memory layout, block sizes, and reported throughput describe one implementation. Modern Windows storage and Bevy/wgpu contracts require experiments. This deck contains no Skyrim format or plugin-limit specification."
+    },
+    {
+      "filename": "Ruskin_Elan_SunsetOverdriveStreaming.pdf",
+      "sha256": "c540fa24a96c5ef2f5945acf9de483d6d9d212d5030fc9d3de4ddbb9a197f175",
+      "page_count": 185,
+      "title": "Streaming Sunset Overdrive’s Open World",
+      "authors": [
+        "Elan Ruskin"
+      ],
+      "attribution_evidence": "Rendered cover p. 1 identifies the displayed title and Elan Ruskin, Insomniac Games. PDF metadata uses a different short title.",
+      "ranges": [
+        "43–76 zones, scene objects, links and stand-ins",
+        "100–123 development VFS, packages and texture mips",
+        "124–140 runtime initialization and unload costs",
+        "150–166 teleport, boundaries and diagnostic views",
+        "167–181 soak and early scale tests"
+      ],
+      "lessons": [
+        {
+          "range": "56–74",
+          "source": "Zones contain placed instance data and assets are reached through consistent links. The authoring hexes are editor constructs. Visible low-detail stand-ins can persist independently.",
+          "mundus": "Keep cell/render instance organization independent of stable placed-reference identity and base-record identity. Retain enough identity to resolve editor selection and subsequent behavior promotion."
+        },
+        {
+          "range": "100–123",
+          "source": "The development filesystem supports hot reload and cached targets. Packaged delivery groups assets around dependencies, with on-demand reads for high mips.",
+          "mundus": "Expose each VFS lookup independent of backing placement, keep indexed range reads in cooker output, and make mesh and texture requests measurable by bytes read and uploaded."
+        },
+        {
+          "range": "124–134",
+          "source": "Runtime asset fixup and entity initialization were the streaming bottleneck despite I/O work. Initialization ordering limited slicing, and destroying a zone still purged all objects in the same frame.",
+          "mundus": "Cook deterministic fixups and static batches ahead of time. Queue both activation and teardown under a frame-thread budget, with counters for record materialization and render uploads."
+        },
+        {
+          "range": "150–166",
+          "source": "Teleports burst-load multiple zones. Playing close to a boundary can churn residency. In-world streaming boundaries and isolated zone loading helped debug problems.",
+          "mundus": "Add repeatable flythrough, boundary oscillation and teleport runs. Display residency state, queued work and camera pinning in the egui cell/streaming debug views."
+        },
+        {
+          "range": "167–175",
+          "source": "A slow allocation leak fragmented the heap during a soak. The talk recommends stress-testing a representative dense region early.",
+          "mundus": "Collect memory high-water marks and queue backlog over a repeated dense-world traversal. Include a whole-world cook and a realistic density profile in evidence."
+        }
+      ],
+      "limitations": "The Xbox One game’s hex grid, preloaded stand-in footprint, chosen asset duplication and zone sizes are project decisions. The initialization result is a diagnostic lead to validate on Mundus."
+    },
+    {
+      "filename": "ghost_streaming_gdc2021.pdf",
+      "sha256": "ff1eaa0370fc73b14c11824f7d78286a31c2b8bcd4fa086ca1a37f3555d8c8a6",
+      "page_count": 117,
+      "title": "Zen of Streaming: Building and Loading Ghost of Tsushima",
+      "authors": [
+        "Adrian Bentley"
+      ],
+      "attribution_evidence": "Rendered pp. 1–2 give the title and Adrian Bentley, Sucker Punch Productions. PDF author and title metadata refer to the slide template.",
+      "ranges": [
+        "19–34 scale estimates and production constraints",
+        "36–63 terrain, merge, packs and sparse updates",
+        "68–87 terrain, indirect draws, grass and shadows",
+        "89–104 texture and mesh streaming",
+        "105–110 load timings and conclusions"
+      ],
+      "lessons": [
+        {
+          "range": "41–49, 55–63",
+          "source": "Compile-time merging only rebuilds changed inputs and flattens content into arrays or BVHs. Packs expose cached headers and tables of contents. Sparse proximity updates avoid touching distant components.",
+          "mundus": "Cache intermediate cooker outputs by input identity. Generate cell spatial data and static render batches ahead of time and report cache hits by stage. Keep saveable/editor identities in the record model."
+        },
+        {
+          "range": "72–76",
+          "source": "Terrain uses height/normal maps and a neighbor-fixed quadtree. Dense foliage uses compact GPU instances and indirect draws. Tiled grass maps drive placement, with a terrain blend fallback at distance.",
+          "mundus": "Profile shared grid LOD and compact placement data on the imported terrain. Preserve authored layer and water metadata and demonstrate controllable grass and shadow density on actual terrain."
+        },
+        {
+          "range": "89–93, 103–104",
+          "source": "A boot manifest describes textures, includes low mips and maps binary payload offsets. The layout supports a single read for a desired mip range, with a similar design for mesh LOD ranges.",
+          "mundus": "Define indexed, independently requestable low/high mip and mesh/LOD payload ranges. Verify actual file byte ranges, GPU upload bytes and mip/LOD residency transitions across distance and eviction."
+        },
+        {
+          "range": "94–102",
+          "source": "The talk measures texture demand and scoring separately, describes compact data and SIMD distance heuristics, and adjusts quality when wanted bytes exceed the texture budget.",
+          "mundus": "Track CPU selection, scoring and copy costs separately from storage and upload. Keep a bounded texture budget, camera-based demand and hysteresis so eligibility work cannot recreate the prior CPU spikes."
+        },
+        {
+          "range": "105–109",
+          "source": "Cold boot, death and fast travel have different timings and demand policies. Warps reduce the texture working set.",
+          "mundus": "Benchmark cold and warm startup, first visible frame, near-detail settling, and camera jumps as distinct events with trace counters."
+        }
+      ],
+      "limitations": "Console timings, binary layouts, budgets, and terrain precision observations reflect one shipped game. Full-chart profiling and behavior on Mundus require its own route, machine, graphics settings and snapshot."
+    },
+    {
+      "filename": "Scaling+Tools+for_Marcelis_David.pdf",
+      "sha256": "7c4ba126a98945af73b3095278ef87ee4a7ba693da0198cbac998ff1567a89f1",
+      "page_count": 89,
+      "title": "Scaling Tools for Millions of Assets for Horizon Forbidden West",
+      "authors": [
+        "David Marcelis"
+      ],
+      "attribution_evidence": "Rendered cover p. 1 gives ‘Scaling Tools for Millions of Assets.’ The PDF author metadata and Guerrilla and GDC listings confirm David Marcelis and the expanded title.",
+      "attribution_url": "https://www.guerrilla-games.com/read/scaling-tools-for-millions-of-assets-for-horizon-forbidden-west",
+      "ranges": [
+        "10–24 shared Asset Indexer and asset browser",
+        "25–32 explicit dependencies, validation and map queries",
+        "36–52 fine-grained conversion and caches",
+        "59–71 metadata extracts and dependency lookup",
+        "75–85 editor, VFS, conversion and streaming cycle"
+      ],
+      "lessons": [
+        {
+          "range": "10–24",
+          "source": "A common Asset Indexer supports asset browsing, reference queries and editor tools through pre-extracted type, object and link metadata.",
+          "mundus": "Ship a projected metadata index for egui browser and inspector queries, record/placement and asset references, plugin provenance, and cooked status. Make reference/asset/cell selection resolve through shared IDs."
+        },
+        {
+          "range": "25–32",
+          "source": "Explicit content links expose dependencies to validation and tools. Indexed reverse relationships support reliable missing-file checks and world map analysis.",
+          "mundus": "Carry base-record, placement, material and texture links in import/cook products. Expose unresolved edges with source attribution and query inverse links without scanning loose files."
+        },
+        {
+          "range": "36–50",
+          "source": "Fine-grained conversion makes small edits cheap. Cached conversion work reused CPU results, while fetching thousands of small cached files still incurred filesystem overhead.",
+          "mundus": "Separate import, conversion and pack stages. Cache results by source/dependency/options/tool/schema identity, use bounded workers, and measure invalidation, throughput and small-file opens. Keep physical pack grouping independent of logical mods."
+        },
+        {
+          "range": "59–71",
+          "source": "Cached metadata extracts plus a memory-mapped, batched index reduce repeated source opens and dependency/hash lookup overhead.",
+          "mundus": "Persist source fingerprints and graph metadata and reuse unchanged index entries across runs. Benchmark one-worker and multiworker performance and compare deterministic output hashes."
+        },
+        {
+          "range": "75–85",
+          "source": "The editor, VFS, conversion and runtime consume the same asset metadata and defer reading actual asset bytes until needed.",
+          "mundus": "Build record inspection and a first authoring edit alongside the runtime. Make saving an explicit mod-layer override trigger a small invalidation and validate the result by reopening it through normal runtime lookup."
+        }
+      ],
+      "limitations": "The custom database, Perforce VFS, large GlobalStore and stated throughput address a sizable studio installation. The transferable mechanisms are metadata extraction, explicit dependencies, cache locality and bounded parallel work."
+    },
+    {
+      "filename": "gpugcm.pdf",
+      "sha256": "c9dc3eb32aa69e91b341f28b486b7d1f27c6bf0446a675c6fc075a86bb32af74",
+      "page_count": 19,
+      "title": "Terrain Rendering Using GPU-Based Geometry Clipmaps",
+      "authors": [
+        "Arul Asirvatham",
+        "Hugues Hoppe"
+      ],
+      "attribution_evidence": "Rendered cover and title text, GPU Gems 2 chapter 2. PDF positions 1–19 correspond to printed pp. 27–45.",
+      "ranges": [
+        "1–3 nested elevation caches and visual continuity",
+        "4–9 elevation textures, reusable grid blocks and culling",
+        "10–13 edge morph and normal blend",
+        "13–17 incremental toroidal updates, residuals and measurements"
+      ],
+      "lessons": [
+        {
+          "range": "1–6",
+          "source": "A prefiltered height pyramid is cached in nested viewer-centered grid rings, with a constant XY mesh and per-level elevations sampled in a vertex shader.",
+          "mundus": "Keep source heights and derived terrain LOD data independently addressable. Compare reusable grids and heightfield tiles against clipmaps on measured Tamriel traversal."
+        },
+        {
+          "range": "6–13",
+          "source": "Coincident boundary vertices and height/normal transitions avoid cracks and hard shading seams between elevations and LODs.",
+          "mundus": "Include terrain tests across native cell and render LOD borders, measuring continuity under camera motion. Preserve border provenance and deterministic shared samples."
+        },
+        {
+          "range": "13–17",
+          "source": "Toroidal windows update exposed strips after movement, and compressed terrain adds CPU residual decoding as a potential bottleneck.",
+          "mundus": "Track changed elevation bytes and upload only needed tile/strip data. Perform decompression away from frame work and profile worst-case refresh after large jumps."
+        }
+      ],
+      "limitations": "The example uses elevation data and DX9-era APIs. The technique does not supply Skyrim landscape decode, texture blending, water topology, grass, collision or shadow policies. Preserve authored height values when evaluating lossy or synthesized data."
+    },
+    {
+      "filename": "GPU-dirven-instancing.txt",
+      "sha256": "51337dcba73e0e45b70aa80334e667ab3aa81a2641e34febf5932f5219346fe9",
+      "page_count": null,
+      "line_count": 211,
+      "title": "GPU-driven instancing",
+      "authors": [
+        "Dmytro Pustovoitov"
+      ],
+      "attribution_evidence": "Heading and byline on lines 1–4 identify the title and author, Lead Render Programmer.",
+      "ranges": [
+        "7–29 streamability, hardware baseline and bindless",
+        "30–126 retained and flattened render items and materials",
+        "127–187 static/dynamic buffers, entity field and indirect pipeline",
+        "188–202 result and future capabilities"
+      ],
+      "lessons": [
+        {
+          "range": "30–126",
+          "source": "The GPU retains model and material data. Mesh hierarchy and LOD nodes become flat items with bounds, screen-coverage rules and material/geometry handles.",
+          "mundus": "Cook flat draw-friendly data per mesh/LOD while preserving an authoritative record graph. Keep renderer-specific handles distinct from durable placed record IDs."
+        },
+        {
+          "range": "127–147",
+          "source": "Static instances update on demand and dynamic instances can update each frame. A per-instance entity field supports selection.",
+          "mundus": "Use compact static placement batches with a stable identity/pick mapping. Test editor selection after culling, regrouping, eviction and reload and leave a future dynamic promotion path."
+        },
+        {
+          "range": "148–185",
+          "source": "GPU dispatches clear counters, count visible instances, compute offsets and compact output. Atomic scatter can reorder draws, while per-instance fields retain identity.",
+          "mundus": "Benchmark CPU submission and GPU work. If dense placements require indirect computation, retain explicit IDs through compaction and verify device features and pipeline grouping."
+        },
+        {
+          "range": "16–27, 181–202",
+          "source": "The example uses DX12-level bindless resources and indirect execution. Multi-view work still repeats the pipeline, with further improvements proposed.",
+          "mundus": "Account separately for the camera and shadow cascades. Treat GPU-driven instancing as a profiled refinement, with a working Bevy-supported baseline and adapter capability evidence."
+        }
+      ],
+      "limitations": "This engineering article provides pipeline pseudocode and qualitative results. The DX12 interface, shader model, and claims about available draw commands need validation on the project’s Bevy/wgpu renderer and required hardware."
+    },
+    {
+      "filename": "The Visibility Buffer A Cache-Friendly.pdf",
+      "sha256": "95399037fe9fa65ea0fbcbf2b92dfed5f338fcaf1a89f94aff4939ae58b8225e",
+      "page_count": 15,
+      "title": "The Visibility Buffer: A Cache-Friendly Approach to Deferred Shading",
+      "authors": [
+        "Christopher A. Burns",
+        "Warren A. Hunt"
+      ],
+      "attribution_evidence": "Rendered p. 1 and PDF metadata, both authors at Intel Labs. JCGT 2(2), 2013, printed pp. 55–69.",
+      "ranges": [
+        "1–4 bandwidth motivation",
+        "4–8 visibility representation, shading pass, derivatives and worklists",
+        "9–13 results, tradeoffs, tessellation and conclusions"
+      ],
+      "lessons": [
+        {
+          "range": "1–5",
+          "source": "The visibility pass stores compact triangle/instance information and deferred shading reconstructs attributes. The paper frames the benefit as lowering the bandwidth and working-set cost of a traditional G-buffer.",
+          "mundus": "Keep mesh, material and instance data identifiable across renderer stages so alternative rendering paths remain possible if profiling confirms a fill or bandwidth bottleneck."
+        },
+        {
+          "range": "5–8",
+          "source": "Attribute reconstruction needs triangle access, perspective-correct interpolation, and gradients/texture derivative handling. Material tile worklists add nonzero work.",
+          "mundus": "Include per-pass GPU timings, material representation, alpha-mask correctness and sampling/LOD validation when comparing a custom visibility path."
+        },
+        {
+          "range": "9–13",
+          "source": "Performance depends on scene geometry locality, hardware cache and sample rate. Tessellation requires care because shading later needs access to the triangles.",
+          "mundus": "Treat the method as an experiment gated by current Bevy GPU traces. Use comparable dense foliage, structures and terrain captures at the same settings."
+        }
+      ],
+      "limitations": "The study implements DirectX 11 test pipelines with limited transparency/lighting scope. It tests rendering choices and cannot substantiate cooker, startup or streaming claims."
+    },
+    {
+      "filename": "GDCEU2016-Engel.pdf",
+      "sha256": "f72fbd8c6287d5bdf075a3c1e26081f60c8e084a8673b4c19296244038010807",
+      "page_count": 68,
+      "title": "The filtered and culled Visibility Buffer",
+      "authors": [
+        "Wolfgang Engel"
+      ],
+      "attribution_evidence": "Rendered p. 1 credits Wolfgang Engel of Confetti at GDC Europe 2016. PDF metadata names Jesús Gumbau, who is specifically credited for triangle filtering and multi-view reuse on p. 65.",
+      "ranges": [
+        "5–22 packed visibility and material use",
+        "23–45 cluster/triangle filtering and indirect compaction",
+        "46–50 shared filtering for main and shadow views",
+        "51–62 test results and design summary",
+        "65 credits"
+      ],
+      "lessons": [
+        {
+          "range": "9–22",
+          "source": "The renderer packs a draw/primitive identifier and alpha-mask bit, reconstructs triangle attributes, and treats transparent geometry as forward work.",
+          "mundus": "Keep durable content IDs distinct from packed render identifiers and track opaque, masked and transparent geometry requirements if a custom renderer becomes justified."
+        },
+        {
+          "range": "25–45",
+          "source": "Clusters use conservative visibility tests, GPU triangle filtering discards unsuitable triangles, and compacting batches removes empty indirect commands. Invalid cone clusters are passed through.",
+          "mundus": "Profile coarse cell, batch and instance culling first. If triangle work dominates, trial conservative mesh clusters with explicit fallback and compare added compute against saved rasterizer time."
+        },
+        {
+          "range": "46–50",
+          "source": "The example reuses index/vertex fetch work across main and shadow view filters while emitting per-view filtered indices.",
+          "mundus": "Measure main-view and cascade shadow work independently and test multi-view reuse where supported. Preserve per-view visibility rules."
+        },
+        {
+          "range": "51–62",
+          "source": "The San Miguel comparisons report stage costs for varying GPUs, resolution, MSAA and culling settings.",
+          "mundus": "Require A/B frame and per-pass GPU captures on representative dense imported exteriors before committing to a visibility-buffer rewrite."
+        }
+      ],
+      "limitations": "This presentation benchmarks a scene and hardware from 2016. Demonstration pack widths and API support depend on the specific renderer. It provides no implementation contract for Bevy or terrain/texture residency."
+    }
+  ],
+  "reading_priority": {
+    "streaming": [
+      "Streaming the world of Horizon Zero Dawn.pdf pp. 15–57, 96–104",
+      "Ruskin_Elan_SunsetOverdriveStreaming.pdf pp. 124–134, 150–175",
+      "ghost_streaming_gdc2021.pdf pp. 89–109"
+    ],
+    "cooker": [
+      "Scaling+Tools+for_Marcelis_David.pdf pp. 24–32, 36–50, 59–71",
+      "Streaming the world of Horizon Zero Dawn.pdf pp. 5–14, 28–33, 44–57",
+      "ghost_streaming_gdc2021.pdf pp. 45–49 and 89–104"
+    ],
+    "editor": [
+      "Scaling+Tools+for_Marcelis_David.pdf pp. 10–32, 75–85",
+      "Ruskin_Elan_SunsetOverdriveStreaming.pdf pp. 56–74, 164–166",
+      "GPU-dirven-instancing.txt lines 127–147, 158–185"
+    ],
+    "terrain_and_rendering": [
+      "ghost_streaming_gdc2021.pdf pp. 41–44, 68–87",
+      "gpugcm.pdf pp. 1–17",
+      "GPU-dirven-instancing.txt lines 30–185",
+      "The Visibility Buffer A Cache-Friendly.pdf pp. 4–13 and GDCEU2016-Engel.pdf pp. 23–62 when profiling identifies a corresponding GPU cost"
+    ]
+  },
+  "examples_status": "The supplied archive contains no examples directory. The screenshot names candidates such as FlaxEngine, nifly, xEdit and BodySlide. List those as leads with no code, license, build, version or behavioral review claimed. Preserve local materials/ and examples/ as ignored reference inputs and keep the source index in tracked docs.",
+  "cross_source_application": [
+    "Instrument the prior failure points separately. Record startup index reads and first visible frame, cold and warm cook stage timings and files per second, traversal p95/p99 frame-thread I/O dispatch, publication and teardown, and CPU and GPU residency and upload counts.",
+    "Preserve stable plugin/base/placement identities in the record layer, with cell and draw references to them. Run native editor selection and an authored override round trip against the same VFS and record resolver as runtime.",
+    "Keep logical mod identity independent of physical pack/shard count, exercise over 64 chunks under the same logical mod, and compare deterministic package digests across worker counts. This is a project regression test informed by general packaging patterns.",
+    "Use Windows installed data and a full exterior cook as the acceptance corpus. Small generated inputs and representative dense routes can expose failures early and make local iteration cheaper."
+  ]
+}

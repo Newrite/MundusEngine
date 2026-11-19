@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rust KDL Records"
+  short_description: "Read, write and benchmark typed KDL records"
+  default_prompt: "Use $rust-kdl-records to implement and verify typed KDL reading and writing for this project."

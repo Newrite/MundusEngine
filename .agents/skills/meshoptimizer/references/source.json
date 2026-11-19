@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "package": "meshoptimizer",
+  "kind": "adapted-community-agent-skill",
+  "adapted_on": "2026-11-19",
+  "official": false,
+  "community_source": {
+    "repository": "akillness/jeo-skills",
+    "commit": "f2ce858a53ec21d7df42745878589898280634f9",
+    "path": ".agent-skills/meshoptimizer",
+    "url": "https://github.com/akillness/jeo-skills/tree/f2ce858a53ec21d7df42745878589898280634f9/.agent-skills/meshoptimizer",
+    "license": "MIT",
+    "bundled_license_from_archive_root": "agent-skills-licenses/jeo-skills.txt"
+  },
+  "reference_snapshots": [
+    {
+      "repository": "zeux/meshoptimizer",
+      "commit": "f0a684f11ead064e176775c9b796f82a55910e92",
+      "purpose": "Native documentation snapshot, not a forced dependency version"
+    },
+    {
+      "repository": "gwihlidal/meshopt-rs",
+      "commit": "67c589e166a41be6f7e1e41360ecd7cb02f0b9c9",
+      "manifest_version": "0.7.0",
+      "purpose": "Verified Rust API names; the project lockfile determines the real version"
+    }
+  ],
+  "changes": [
+    "Rewrote SKILL.md as concise project-local guidance; kept technical optimization, simplification, codec and preservation concerns.",
+    "Replaced references/upstream.md with an abridged Rust-oriented reference and primary source links.",
+    "Removed skill-specific approval gates for builds, downloads, edits and conversion; ordinary task authorization and environment permissions apply.",
+    "Removed required POSIX preflight and allowed-tools assumptions.",
+    "Added independently verified Rust meshopt API mapping, initialized/plain-data layout concerns, all-stream remapping, unused-vertex/count checks and deformation preservation.",
+    "Made meshlet processing optional and avoided selecting an engine, renderer, streaming architecture or content format.",
+    "Treated documentation pins as references; explicitly deferred dependency selection to Cargo.lock and the actual project.",
+    "Separated third-party codec interoperability from the project's own schema compatibility policy.",
+    "Retained the full community MIT license verbatim."
+  ],
+  "omitted_files": [
+    {
+      "path": ".agent-skills/meshoptimizer/scripts/preflight.py",
+      "reason": "POSIX-only file preflight was not needed for a portable documentation skill; inspected, never executed."
+    },
+    {
+      "path": ".agent-skills/meshoptimizer/evals/evals.json",
+      "reason": "Original skill evaluation cases target the omitted preflight/approval workflow; not required to use the adapted skill; not fetched."
+    }
+  ],
+  "fetched_source_inventory": [
+    {
+      "repository": "akillness/jeo-skills",
+      "commit": "f2ce858a53ec21d7df42745878589898280634f9",
+      "path": ".agent-skills/meshoptimizer/SKILL.md",
+      "bytes": 12102,
+      "sha256_utf8": "8213f4f5555aa74ce9c6e2f3dd73a33367c0dd140fb8654d706024f0be2438d2",
+      "git_blob_sha1": "14c9ff00bd3206a2bfb6827626fcd3e072168bf7",
+      "git_blob_recomputed_matches": true,
+      "url": "https://github.com/akillness/jeo-skills/blob/f2ce858a53ec21d7df42745878589898280634f9/.agent-skills/meshoptimizer/SKILL.md"
+    },
+    {
+      "repository": "akillness/jeo-skills",
+      "commit": "f2ce858a53ec21d7df42745878589898280634f9",
+      "path": ".agent-skills/meshoptimizer/references/source.json",
+      "bytes": 1910,
+      "sha256_utf8": "58e0f66df2b4f0f715959c7737c66845cb98ee88676ada5971ec5324f7869064",
+      "git_blob_sha1": "ad6cb1e0892f1c02af679fadfc98f4a74d689c28",
+      "git_blob_recomputed_matches": true,
+      "url": "https://github.com/akillness/jeo-skills/blob/f2ce858a53ec21d7df42745878589898280634f9/.agent-skills/meshoptimizer/references/source.json"
+    },
+    {
+      "repository": "akillness/jeo-skills",
+      "commit": "f2ce858a53ec21d7df42745878589898280634f9",
+      "path": ".agent-skills/meshoptimizer/references/upstream.md",
+      "bytes": 10752,
+      "sha256_utf8": "481be848f7a6a0be3e7d27ccd8da51c0e6277279e2d24a926fa4a221a6a96e5d",
+      "git_blob_sha1": "05b2d7da30b5c9b1a0c66375fc7d3e84ecd6740f",
+      "git_blob_recomputed_matches": true,
+      "url": "https://github.com/akillness/jeo-skills/blob/f2ce858a53ec21d7df42745878589898280634f9/.agent-skills/meshoptimizer/references/upstream.md"
+    },
+    {
+      "repository": "akillness/jeo-skills",
+      "commit": "f2ce858a53ec21d7df42745878589898280634f9",
+      "path": ".agent-skills/meshoptimizer/scripts/preflight.py",
+      "bytes": 10311,
+      "sha256_utf8": "ddf0bc5f5f98b75842faf46deacb464bc217d76695954196f14686f92f279263",
+      "git_blob_sha1": "fbbd2a328900029abbb8193ecf071abd037b38bc",
+      "git_blob_recomputed_matches": true,
+      "url": "https://github.com/akillness/jeo-skills/blob/f2ce858a53ec21d7df42745878589898280634f9/.agent-skills/meshoptimizer/scripts/preflight.py"
+    },
+    {
+      "repository": "akillness/jeo-skills",
+      "commit": "f2ce858a53ec21d7df42745878589898280634f9",
+      "path": "LICENSE",
+      "bytes": 1094,
+      "sha256_utf8": "47091b5c73b24c40b00ae38833281300f29d9c2cd1cf07e60f5fac6d8af8dd26",
+      "git_blob_sha1": "fca129582e50b11c97284b2ef917fe451ec1950a",
+      "git_blob_recomputed_matches": true,
+      "url": "https://github.com/akillness/jeo-skills/blob/f2ce858a53ec21d7df42745878589898280634f9/LICENSE"
+    },
+    {
+      "repository": "gwihlidal/meshopt-rs",
+      "commit": "67c589e166a41be6f7e1e41360ecd7cb02f0b9c9",
+      "path": "src/lib.rs",
+      "bytes": 4766,
+      "sha256_utf8": "a91364da917c5e5919333aa3fb93962628f85e8e57d2d81f2a11c202b61088c6",
+      "git_blob_sha1": "0ab06bd915b04bb552b7bd10ddb583114db1bc65",
+      "git_blob_recomputed_matches": true,
+      "url": "https://github.com/gwihlidal/meshopt-rs/blob/67c589e166a41be6f7e1e41360ecd7cb02f0b9c9/src/lib.rs"
+    },
+    {
+      "repository": "gwihlidal/meshopt-rs",
+      "commit": "67c589e166a41be6f7e1e41360ecd7cb02f0b9c9",
+      "path": "src/remap.rs",
+      "bytes": 20821,
+      "sha256_utf8": "66159631bb5d279276b1479978c96cf64a4ca77ea841732dc4261787815b7fe3",
+      "git_blob_sha1": "accc04302226ee50a86d2aa71d3611d9a3ca2495",
+      "git_blob_recomputed_matches": true,
+      "url": "https://github.com/gwihlidal/meshopt-rs/blob/67c589e166a41be6f7e1e41360ecd7cb02f0b9c9/src/remap.rs"
+    },
+    {
+      "repository": "gwihlidal/meshopt-rs",
+      "commit": "67c589e166a41be6f7e1e41360ecd7cb02f0b9c9",
+      "path": "src/optimize.rs",
+      "bytes": 8875,
+      "sha256_utf8": "51ac037611ce94dfd4a680728136b89f2de093a2e2da9b5f0e25bba210ae0f8d",
+      "git_blob_sha1": "a15e2d8b04768276143857b11b463439d9c58b95",
+      "git_blob_recomputed_matches": true,
+      "url": "https://github.com/gwihlidal/meshopt-rs/blob/67c589e166a41be6f7e1e41360ecd7cb02f0b9c9/src/optimize.rs"
+    },
+    {
+      "repository": "gwihlidal/meshopt-rs",
+      "commit": "67c589e166a41be6f7e1e41360ecd7cb02f0b9c9",
+      "path": "Cargo.toml",
+      "bytes": 1968,
+      "sha256_utf8": "487a09e2892e494941e43636e0b6df1fa836618ef56f7ba447ed6132a244c2ea",
+      "git_blob_sha1": "4c739083ec3cf4d28029b782196ca97fe06456b3",
+      "git_blob_recomputed_matches": true,
+      "url": "https://github.com/gwihlidal/meshopt-rs/blob/67c589e166a41be6f7e1e41360ecd7cb02f0b9c9/Cargo.toml"
+    }
+  ],
+  "verification_scope": "Fetched text was UTF-8 encoded and hashed locally; every computed Git blob SHA matched the provider blob SHA. No native library, script, build, conversion, codec round trip, rendering or benchmark was run."
+}
