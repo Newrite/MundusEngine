@@ -248,3 +248,16 @@ release для 8 и 128 комнат. Оба V6 loose cook и независим
 5k маршрут с 512 KiB. Резерв достиг ровно 524 288 B. Подтверждены
 398 ограниченных mip запросов, 204 вытеснения с GPU release и
 непрерывное покрытие terrain. [Отчёт](EXTERIOR_STRESS_EVIDENCE.md).
+
+От `609e98f` начато устранение полных texture/geometry обходов.
+[План и контракт размещений](PLACEMENT_RUNTIME_PLAN.md) сверены с
+`TextureView`, coarse/prefetch, edit/undo и GPU readiness. Оригинальные
+страницы Sunset Overdrive, Horizon Zero Dawn и Ghost of Tsushima
+перечитаны для границ времени жизни и стоимости активации. Rust
+1.99.1 принял `GlobalAlloc`; `Vec::new_in` вернул E0658. У Bevy
+0.20.1 доступен отдельный профиль heap `trace_tracy_memory`.
+`terrain_tiles` · Astra / high ведёт точный spatial query в
+`.worktrees/texture-runtime`. `terrain_overview_runtime` · Astra / high
+ведёт единый спрос и привязки в `.worktrees/geometry-runtime`.
+`release_flight` · Sol / high готовит повтор сцены и allocator trace.
+Общая сборка и GPU измерения проходят через корневого координатора.
