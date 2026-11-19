@@ -27,6 +27,8 @@ use bevy::{
 use mundus_vfs::Vfs;
 use mundus_world::{Primitive, SpaceScene, Terrain};
 
+pub const ROOM_LAYERS: [usize; 2] = [1, 2];
+
 struct Object {
     mesh: Mesh,
     color: Color,
@@ -35,6 +37,7 @@ struct Object {
 
 struct Resident {
     root: Entity,
+    layer: usize,
     revision: u64,
     assets: Vec<(Entity, AssetId<Mesh>, AssetId<StandardMaterial>)>,
     ready: bool,
@@ -86,6 +89,21 @@ impl Stream {
     }
     pub fn loading(&self) -> Option<&str> {
         self.inflight.as_ref().map(|l| l.space.as_str())
+    }
+
+    pub fn layers(&self, space: &str) -> RenderLayers {
+        self.resident
+            .get(space)
+            .map_or_else(RenderLayers::none, |room| RenderLayers::layer(room.layer))
+    }
+
+    fn layer_for_publish(&self, space: &str) -> Option<usize> {
+        if let Some(room) = self.resident.get(space) {
+            return Some(room.layer);
+        }
+        ROOM_LAYERS
+            .into_iter()
+            .find(|layer| self.resident.values().all(|room| room.layer != *layer))
     }
 }
 
@@ -166,16 +184,6 @@ pub fn gpu_readiness(
     }
 }
 
-pub fn layer(index: &mundus_world::WorldIndex, space: &str) -> RenderLayers {
-    // Layer zero is reserved for the main view's aperture.
-    let number = index
-        .spaces
-        .iter()
-        .position(|s| s.id == space)
-        .expect("validated space");
-    RenderLayers::layer(number + 1)
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "Scene streaming declares its ECS resource access"
@@ -215,7 +223,12 @@ pub fn stream_spaces(
             } else {
                 match result {
                     Ok(objects) => {
-                        let layers = layer(&index.0, &load.space);
+                        let Some(layer) = stream.layer_for_publish(&load.space) else {
+                            error!("no render layer available for {}", load.space);
+                            exit.write(AppExit::error());
+                            return;
+                        };
+                        let layers = RenderLayers::layer(layer);
                         let mut assets = Vec::with_capacity(objects.len());
                         let root = commands
                             .spawn((Transform::default(), Visibility::default()))
@@ -243,6 +256,7 @@ pub fn stream_spaces(
                             .id();
                         let room = Resident {
                             root,
+                            layer,
                             revision,
                             assets,
                             ready: false,
@@ -372,4 +386,34 @@ fn terrain_mesh(t: Terrain) -> Result<Mesh, String> {
     .with_inserted_indices(Indices::U32(indices));
     mesh.compute_smooth_normals();
     Ok(mesh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_layers_follow_residency_past_sixty_four_world_spaces() {
+        let mut stream = Stream::new(Arc::new(Vfs::new(vec![])), Duration::ZERO);
+        let mut current = String::from("space-0");
+        for number in 1..=257 {
+            let next = format!("space-{number}");
+            let layer = stream.layer_for_publish(&next).unwrap();
+            stream.resident.insert(
+                next.clone(),
+                Resident {
+                    root: Entity::PLACEHOLDER,
+                    layer,
+                    revision: 0,
+                    assets: Vec::new(),
+                    ready: true,
+                },
+            );
+            assert!(!stream.layers(&current).intersects(&stream.layers(&next)));
+            assert_eq!(stream.layer_for_publish(&next), Some(layer));
+            stream.resident.remove(&current);
+            current = next;
+        }
+        assert_eq!(stream.resident_names().count(), 1);
+    }
 }

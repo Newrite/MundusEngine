@@ -19,7 +19,7 @@ use crate::{
     Pilot, SceneIndex,
     editor::Editor,
     portal::{self, MAIN_NEAR},
-    stream::{self, Stream},
+    stream::{self, ROOM_LAYERS, Stream},
     transform,
 };
 
@@ -90,7 +90,6 @@ fn target(size: UVec2) -> Image {
 fn setup(
     mut commands: Commands,
     pilot: Res<Pilot>,
-    index: Res<SceneIndex>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
@@ -130,7 +129,7 @@ fn setup(
         },
         projection.clone(),
         transform(pilot.pose),
-        stream::layer(&index.0, &pilot.space).with(0),
+        RenderLayers::layer(0),
         Msaa::Off,
         Tonemapping::None,
         DebandDither::Disabled,
@@ -170,17 +169,13 @@ fn setup(
         portal_camera,
         active: false,
     });
-    let mut layers = RenderLayers::none();
-    for i in 1..=index.0.spaces.len() {
-        layers = layers.with(i);
-    }
     commands.spawn((
         DirectionalLight {
             illuminance: 5400.,
             ..default()
         },
         Transform::from_xyz(-4., 8., 5.).looking_at(Vec3::ZERO, Vec3::Y),
-        layers,
+        RenderLayers::layer(ROOM_LAYERS[0]).with(ROOM_LAYERS[1]),
     ));
 }
 
@@ -238,7 +233,7 @@ pub fn update_views(
 ) {
     let (main_transform, main_layers) = &mut *main;
     main_transform.set_if_neq(transform(pilot.pose));
-    main_layers.set_if_neq(stream::layer(&index.0, &pilot.space).with(0));
+    main_layers.set_if_neq(stream.layers(&pilot.space).with(0));
     let aspect = portal::aspect(&window);
     let (camera, rtt_transform, projection, rtt_layers, render_target) = &mut *rtt;
     let candidate = portal::candidate(&index.0, &pilot, aspect);
@@ -274,7 +269,7 @@ pub fn update_views(
     if active && let Some(mapped) = c.portal.map_pose(&pilot.space, pilot.pose) {
         let dest_eye = transform(mapped);
         rtt_transform.set_if_neq(dest_eye);
-        rtt_layers.set_if_neq(stream::layer(&index.0, &c.target.space));
+        rtt_layers.set_if_neq(stream.layers(&c.target.space));
         let clipped = if c.visible {
             clipped_projection(dest_eye, transform(c.target.pose), aspect)
         } else {
