@@ -261,10 +261,16 @@ fn tile_source_hash_tracks_only_retained_samples_and_normal_heights() {
     let layout = TerrainLayout::from(&terrain);
     let node = tile(2, [0, 0]);
     let identity = |terrain: &Terrain| {
-        (
+        let direct = (
             layout.tile_source_hash(terrain, node).unwrap(),
             layout.build_tile(terrain, node, 0).unwrap().encode(),
-        )
+        );
+        let captured = layout
+            .capture_tile(node, |coord| terrain.sample(coord))
+            .unwrap();
+        assert_eq!(captured.source_hash(), direct.0);
+        assert_eq!(captured.build(0).unwrap().encode(), direct.1);
+        direct
     };
     let initial = identity(&terrain);
     let index = |x: usize, z: usize| z * 81 + x;
@@ -286,4 +292,96 @@ fn tile_source_hash_tracks_only_retained_samples_and_normal_heights() {
     terrain.samples[index(65, 16)].height = f32::NAN;
     assert!(layout.tile_source_hash(&terrain, node).is_err());
     assert!(layout.build_tile(&terrain, node, 0).is_err());
+    assert!(
+        layout
+            .capture_tile(node, |coord| terrain.sample(coord))
+            .is_err()
+    );
+}
+
+#[test]
+fn bounded_snapshots_match_partial_pages_and_all_tile_stitch_masks() {
+    let mut live = terrain([81, 72]);
+    let layout = TerrainLayout::from(&live);
+    let base_coord = [64, 64];
+    let previous = live.sample(base_coord).unwrap();
+    let mut memo = BTreeMap::new();
+    let mut sample = |coord| {
+        Some(
+            *memo
+                .entry(coord)
+                .or_insert_with(|| live.sample(coord).unwrap()),
+        )
+    };
+    let page = [4, 4];
+    for lod in [TerrainLod::Coarse, TerrainLod::Fine] {
+        let snapshot = layout.capture_page(page, lod, &mut sample).unwrap();
+        let built = snapshot.build(0).unwrap();
+        let direct = layout.build_page(&live, page, lod).unwrap();
+        assert_eq!(built.encode(), direct.encode());
+        assert_eq!(built.indices, direct.indices);
+        assert_eq!(
+            snapshot.source_hash(),
+            layout.source_hash(&live, page, lod).unwrap()
+        );
+        assert!(snapshot.build(1).is_err());
+    }
+    let node = tile(2, [1, 1]);
+    let original = layout.capture_tile(node, &mut sample).unwrap();
+    assert_eq!(
+        original.source_hash(),
+        layout.tile_source_hash(&live, node).unwrap()
+    );
+    for mask in 0..16 {
+        let captured = original.build(mask).unwrap();
+        let direct = layout.build_tile(&live, node, mask).unwrap();
+        assert_eq!(captured.encode(), direct.encode());
+        assert_eq!(captured.indices, direct.indices);
+    }
+    assert!(original.build(16).is_err());
+    let changed = live.sample_index(base_coord).unwrap();
+    live.samples[changed].height += 2.;
+    assert_ne!(
+        layout.build_tile(&live, node, 0).unwrap().encode(),
+        original.build(0).unwrap().encode()
+    );
+    // A pending-before lookup can reconstruct the visible revision after eviction.
+    let restored = layout
+        .capture_tile(node, |coord| {
+            if coord == base_coord {
+                Some(previous)
+            } else {
+                live.sample(coord)
+            }
+        })
+        .unwrap();
+    assert_eq!(restored.source_hash(), original.source_hash());
+    assert_eq!(restored.build(15).unwrap(), original.build(15).unwrap());
+}
+
+#[test]
+fn virtual_roots_sample_fixed_geometry_independently_of_their_covered_area() {
+    let expected_vertices = Topology::new([32, 32], TerrainLod::Coarse).vertex_count();
+    for cells in [32, 1024, 1 << 20] {
+        let layout = TerrainLayout {
+            origin: [0.; 2],
+            spacing: 1.,
+            dimensions: [cells + 1; 2],
+        };
+        let mut reads = 0;
+        let snapshot = layout
+            .capture_tile(layout.overview_root().unwrap(), |coord| {
+                reads += 1;
+                assert!(reads <= 5 * expected_vertices);
+                assert!(coord.into_iter().all(|c| c <= cells));
+                Some(TerrainSample {
+                    height: 0.,
+                    material: 0,
+                })
+            })
+            .unwrap();
+        let vertices = snapshot.build(0).unwrap().vertices.len();
+        assert_eq!(vertices, expected_vertices);
+        assert!((vertices..=5 * vertices).contains(&reads));
+    }
 }
