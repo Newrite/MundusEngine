@@ -2,7 +2,7 @@ use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     light::CascadeShadowConfigBuilder,
-    math::Affine2,
+    math::{Affine2, DVec3},
     mesh::Indices,
     prelude::*,
     render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
@@ -20,10 +20,16 @@ pub struct AuthoredShadows(bool);
 
 pub fn sunlight(sun: &Sun) -> impl Bundle {
     let [r, g, b] = sun.color;
+    // Both viewer cameras share the perspective culling far plane. Keep a
+    // sub-near authored range representable in Bevy's f32 cascade projection.
+    let distance = sun.shadow_distance.clamp(
+        crate::portal::MAIN_NEAR,
+        PerspectiveProjection::default().far,
+    );
     let cascades = CascadeShadowConfigBuilder {
-        num_cascades: if sun.shadow_distance > 10.0 { 2 } else { 1 },
+        num_cascades: if distance > 10.0 { 2 } else { 1 },
         minimum_distance: 0.0,
-        maximum_distance: sun.shadow_distance,
+        maximum_distance: distance,
         first_cascade_far_bound: 10.0,
         ..default()
     };
@@ -56,7 +62,8 @@ pub struct WaterFlow {
 impl WaterFlow {
     fn uv_transform(&self, seconds: f64) -> Affine2 {
         let phase = self.velocity.map(|velocity| {
-            (-f64::from(velocity) * seconds / f64::from(self.tile_size)).rem_euclid(1.0) as f32
+            let tile = f64::from(self.tile_size);
+            ((-f64::from(velocity) * seconds).rem_euclid(tile) / tile) as f32
         });
         Affine2::from_translation(Vec2::from_array(phase))
     }
@@ -149,18 +156,37 @@ pub fn water(surface: WaterSurface) -> Result<(Mesh, StandardMaterial, WaterFlow
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut mesh = Mesh::new(
+    // The mesh shares vertices between sloped faces. Accumulate area-weighted
+    // face normals in f64, including for triangles much smaller than one metre.
+    let mut sums = vec![DVec3::ZERO; surface.vertices.len()];
+    for triangle in &surface.triangles {
+        let [a, b, c] = triangle.map(|i| Vec3::from(surface.vertices[i as usize]).as_dvec3());
+        let normal = (b - a).cross(c - a);
+        for &index in triangle {
+            sums[index as usize] += normal;
+        }
+    }
+    let mut normals = Vec::with_capacity(sums.len());
+    let mut tangents = Vec::with_capacity(sums.len());
+    for sum in sums {
+        // An unreferenced vertex has no incident face and does not draw.
+        let normal = sum.try_normalize().unwrap_or(DVec3::Y);
+        // U follows +X at constant Z. The bitangent along +Z is left-handed.
+        let tangent = DVec3::new(normal.y, -normal.x, 0.0) / normal.y.hypot(normal.x);
+        normals.push(normal.as_vec3().to_array());
+        tangents.push(tangent.as_vec3().extend(-1.0).to_array());
+    }
+    let mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
     )
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, surface.vertices)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
     .with_inserted_indices(Indices::U32(
         surface.triangles.into_iter().flatten().collect(),
     ));
-    mesh.compute_smooth_normals();
-    mesh.generate_tangents()
-        .map_err(|e| format!("water {}: {e}", surface.id))?;
     let [r, g, b] = surface.color;
     let material = StandardMaterial {
         base_color: Color::srgba(r, g, b, surface.opacity),
@@ -190,6 +216,7 @@ pub struct GrassCounts {
     pub candidates: usize,
     pub blades: usize,
     pub meshes: usize,
+    pub unrepresentable: usize,
 }
 
 fn population(patch: &GrassPatch) -> f64 {
@@ -199,10 +226,21 @@ fn population(patch: &GrassPatch) -> f64 {
 }
 
 pub fn grass(
-    patches: Vec<GrassPatch>,
+    mut patches: Vec<GrassPatch>,
     terrain: &Terrain,
     mut publish: impl FnMut(Mesh, StandardMaterial),
 ) -> GrassCounts {
+    let [last_x, last_z] = terrain.dimensions.map(|n| n - 1);
+    let [end_x, _, end_z] = terrain
+        .sample_position([last_x, last_z])
+        .expect("validated terrain extent");
+    patches.retain_mut(|patch| {
+        for (axis, end) in [end_x, end_z].into_iter().enumerate() {
+            patch.min[axis] = patch.min[axis].max(terrain.origin[axis]);
+            patch.max[axis] = patch.max[axis].min(end);
+        }
+        patch.min[0] < patch.max[0] && patch.min[1] < patch.max[1]
+    });
     let total: f64 = patches.iter().map(population).sum();
     let fraction = (GRASS_CANDIDATES_PER_ROOM as f64 / total).min(1.0);
     let mut cumulative = 0.0;
@@ -218,6 +256,7 @@ pub fn grass(
         }
         patch.terrain_materials.sort_unstable();
         let mut positions = Vec::with_capacity(count * 3);
+        let mut normals = Vec::with_capacity(count * 3);
         let mut random = BladeRandom(patch.seed);
         for _ in 0..count {
             let x = random.between(patch.min[0], patch.max[0]);
@@ -237,27 +276,33 @@ pub fn grass(
             {
                 continue;
             }
-            let root = Vec3::new(x, surface.height, z);
-            let (sin, cos) = angle.sin_cos();
-            let half_width = Vec3::new(cos, 0.0, sin) * (0.5 * patch.blade_width);
-            let tip = root + Vec3::new(-0.16 * sin, 1.0, 0.16 * cos) * height;
-            positions.extend([
-                (root - half_width).to_array(),
-                (root + half_width).to_array(),
-                tip.to_array(),
-            ]);
+            let root = Vec3::new(x, surface.height, z).as_dvec3();
+            let (sin, cos) = f64::from(angle).sin_cos();
+            let half_width = DVec3::new(cos, 0.0, sin) * (0.5 * f64::from(patch.blade_width));
+            let tip = root + DVec3::new(-0.16 * sin, 1.0, 0.16 * cos) * f64::from(height);
+            let vertices = [root - half_width, root + half_width, tip].map(|p| p.as_vec3());
+            // Measure the face after rounding to the actual GPU positions. A
+            // blade too small to resolve here may collapse even with finite inputs.
+            let [a, b, c] = vertices.map(|p| p.as_dvec3());
+            let normal = (b - a).cross(c - a).try_normalize();
+            let Some(normal) = normal.filter(|n| n.is_finite() && c.y > a.y) else {
+                counts.unrepresentable += 1;
+                continue;
+            };
+            positions.extend(vertices.map(|p| p.to_array()));
+            normals.extend([normal.as_vec3().to_array(); 3]);
         }
         if positions.is_empty() {
             continue;
         }
         counts.blades += positions.len() / 3;
         counts.meshes += 1;
-        let mut mesh = Mesh::new(
+        let mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
         )
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-        mesh.compute_flat_normals();
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
         let [r, g, b] = patch.color;
         publish(
             mesh,

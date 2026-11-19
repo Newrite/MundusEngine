@@ -121,3 +121,103 @@ fn sloped_water_keeps_authored_triangles_and_wraps_uv_motion() {
     unrepresentable.wave_scale = f32::from_bits(1);
     assert!(matches!(water(unrepresentable), Err(e) if e.contains("GPU UV range")));
 }
+
+#[test]
+fn only_terrain_overlap_spends_the_grass_budget() {
+    let mut outside = patch();
+    outside.min = [2.0, 0.0];
+    outside.max = [f32::MAX, f32::MAX];
+    outside.density = f32::MAX;
+    let mut partial = patch();
+    partial.min[0] = -1.0e20;
+    partial.max[0] = 0.5;
+    let counts = grass(vec![outside, partial], &terrain(), |mesh, _| {
+        assert_eq!(mesh.count_vertices(), 150);
+    });
+    assert_eq!(
+        (counts.candidates, counts.blades, counts.meshes),
+        (50, 50, 1)
+    );
+}
+
+#[test]
+fn unrepresentable_grass_is_counted_and_never_uploaded() {
+    let mut terrain = terrain();
+    let mut patch = patch();
+    for sample in &mut terrain.samples {
+        sample.height = f32::MAX;
+    }
+    for height in [1.0, f32::MAX] {
+        patch.blade_height = [height; 2];
+        let counts = grass(vec![patch.clone()], &terrain, |_, _| {
+            panic!("invalid blade uploaded")
+        });
+        assert_eq!(counts.unrepresentable, 100);
+        assert_eq!(counts.meshes, 0);
+    }
+    for sample in &mut terrain.samples {
+        sample.height = 0.0;
+    }
+    patch.blade_width = f32::from_bits(1);
+    let counts = grass(vec![patch], &terrain, |_, _| {
+        panic!("collapsed blade uploaded")
+    });
+    assert_eq!(counts.unrepresentable, 100);
+}
+
+#[test]
+fn centimetre_water_faces_have_a_unit_orthogonal_basis_and_large_flow_preserves_phase() {
+    use bevy::mesh::VertexAttributeValues;
+    let surface = WaterSurface {
+        id: "ripple".into(),
+        vertices: vec![[1.0, 0.0, 1.0], [1.0, 0.004, 1.01], [1.01, 0.001, 1.0]],
+        triangles: vec![[0, 1, 2]],
+        color: [1.0; 3],
+        opacity: 0.5,
+        wave_scale: 3.0,
+        flow: [2.0_f32.powi(64), 0.0],
+    };
+    let (mesh, _, flow) = water(surface).unwrap();
+    let normals = mesh
+        .attribute(Mesh::ATTRIBUTE_NORMAL)
+        .unwrap()
+        .as_float3()
+        .unwrap();
+    let VertexAttributeValues::Float32x4(tangents) =
+        mesh.attribute(Mesh::ATTRIBUTE_TANGENT).unwrap()
+    else {
+        panic!("invalid tangent format")
+    };
+    for (normal, tangent) in normals.iter().zip(tangents) {
+        let n = Vec3::from(*normal);
+        let t = Vec4::from(*tangent);
+        assert!(n.is_normalized() && n.y > 0.0 && n.z < -0.1);
+        assert!(t.truncate().is_normalized() && n.dot(t.truncate()).abs() < 1e-6);
+        assert_eq!(t.w, -1.0);
+    }
+    assert_eq!(flow.uv_transform(1.0).translation.x, 2.0 / 3.0);
+}
+
+#[test]
+fn cascade_bounds_remain_within_the_viewer_projection_range() {
+    use bevy::light::CascadeShadowConfig;
+    let mut world = World::new();
+    for (authored, expected) in [
+        (f32::from_bits(1), crate::portal::MAIN_NEAR),
+        (40.0, 40.0),
+        (f32::MAX, PerspectiveProjection::default().far),
+    ] {
+        let sun = Sun {
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0; 3],
+            illuminance: 100.0,
+            shadows: true,
+            shadow_distance: authored,
+        };
+        let entity = world.spawn(sunlight(&sun));
+        assert_eq!(
+            entity.get::<CascadeShadowConfig>().unwrap().bounds.last(),
+            Some(&expected)
+        );
+    }
+}
