@@ -1,0 +1,13 @@
+# Bevy PBR
+
+The workspace selects `vendor/bevy_pbr` through its Cargo registry patch. This is Bevy PBR 0.20.1 from upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e472a97`. The registry archive SHA-256 is `1138d6ed9bbcc43a4d83878062869c20d4292f1112b177acfc1a20cf6ae14f3e`. The import includes the published source, normalized manifest, upstream README, VCS provenance and both upstream licenses. [Upstream repository](https://github.com/bevyengine/bevy/tree/a0577b5c6a7b208719dd761c5c6a7a539e472a97/crates/bevy_pbr)
+
+`base_specialize` first looks up the complete material pipeline key and canonical vertex layout in Bevy's shared pipeline cache. Hits return the existing pipeline ID. Misses continue into the upstream specialization path. The neighboring `prepass_specialize` uses the same lookup pattern for its own cache.
+
+To inspect the local source delta, compare against the pristine source tree from the registry import.
+
+```sh
+git diff 50090c3101580e6b644b57e98f4ec006faa45a90 HEAD:vendor/bevy_pbr/src
+```
+
+When upgrading Bevy, verify the new published archive against its registry checksum, import the upstream files as a separate commit, and check whether upstream already performs this lookup. If the local change is still needed, reapply it to the verified source and record the new upstream revision, checksum and pristine tree here. Validate the locked ordinary and Tracy builds, then repeat the horizon flight and portal readbacks.

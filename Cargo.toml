@@ -5,4 +5,8 @@ members = [
     "crates/mundus-viewer",
     "crates/mundus-world",
 ]
+exclude = ["vendor/bevy_pbr"]
 resolver = "3"
+
+[patch.crates-io]
+bevy_pbr = { path = "vendor/bevy_pbr" }
