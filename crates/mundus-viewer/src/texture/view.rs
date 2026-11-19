@@ -31,6 +31,18 @@ impl SubjectBounds {
             corners,
         }
     }
+
+    pub fn mesh(pose: Transform, bounds: mundus_world::Bounds) -> Self {
+        let min = Vec3::from_array(bounds.min);
+        let max = Vec3::from_array(bounds.max);
+        Self::from_half_extent(
+            Transform {
+                translation: pose.transform_point(min.midpoint(max)),
+                ..pose
+            },
+            (max - min) * 0.5,
+        )
+    }
 }
 
 #[derive(Clone)]

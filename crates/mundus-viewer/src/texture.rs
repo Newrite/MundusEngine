@@ -28,6 +28,7 @@ use bevy::{
 use mundus_vfs::{RangeRead, Vfs};
 use mundus_world::{MipTail, TextureAsset, TextureLayout};
 
+pub use crate::residency::Budgets;
 use crate::{Pilot, render::Surface, stream::Stream, transform};
 pub use view::{SubjectBounds, TextureView};
 
@@ -35,21 +36,6 @@ pub struct Subject {
     pub slot: usize,
     pub bounds: SubjectBounds,
     pub material: AssetId<StandardMaterial>,
-}
-
-#[derive(Clone, Copy)]
-pub struct Budgets {
-    pub gpu_bytes: u64,
-    pub read_bytes: u64,
-}
-
-impl Default for Budgets {
-    fn default() -> Self {
-        Self {
-            gpu_bytes: 64 << 20,
-            read_bytes: 16 << 20,
-        }
-    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +169,7 @@ struct Retired {
 pub struct TextureStream {
     vfs: Arc<Vfs>,
     metadata: Vec<Metadata>,
-    slots: Arc<HashMap<String, usize>>,
+    slots: HashMap<String, usize>,
     demands: BTreeMap<usize, Demand>,
     resident: BTreeMap<usize, Allocation>,
     retired: Vec<Retired>,
@@ -231,7 +217,7 @@ impl TextureStream {
         Ok(Self {
             vfs,
             metadata,
-            slots: Arc::new(slots),
+            slots,
             demands: default(),
             resident: default(),
             retired: default(),
@@ -244,10 +230,6 @@ impl TextureStream {
             trace_error: None,
             blocked: default(),
         })
-    }
-
-    pub fn slots(&self) -> Arc<HashMap<String, usize>> {
-        self.slots.clone()
     }
 
     pub fn slot(&self, id: &str) -> usize {
@@ -508,20 +490,7 @@ impl TextureStream {
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
-                if vfs.resource_len(&key)? != len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{key}: unexpected mip chain length"),
-                    ));
-                }
-                let read = vfs.read_range_measured(&key, tail.range)?;
-                if read.bytes.len() as u64 != bytes || read.payload_bytes_read > read_bound {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{key}: invalid range accounting"),
-                    ));
-                }
-                Ok(read)
+                crate::residency::read_range(&vfs, &key, tail.range, len, read_bound)
             });
             self.blocked.remove(&slot);
             self.job = Some(Job {
