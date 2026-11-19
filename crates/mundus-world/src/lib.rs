@@ -7,6 +7,7 @@ use thiserror::Error;
 
 mod authoring;
 mod environment;
+mod mesh;
 mod portal;
 mod records;
 mod terrain;
@@ -14,6 +15,7 @@ mod texture;
 
 pub use authoring::{WorldEditor, cook_cached_to, cook_to};
 pub use environment::{GrassPatch, Sun, WaterSurface};
+pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{
     Bounds, Placement, Primitive, Space, SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,

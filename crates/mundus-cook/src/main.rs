@@ -10,6 +10,7 @@ use mundus_vfs::{Mount, Vfs, publish, validate_key};
 use mundus_world::{USER_LAYER_KEY, cook_cached_to};
 
 mod cache;
+mod mesh;
 mod texture;
 use cache::SceneCache;
 
@@ -30,13 +31,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     {
         return texture::convert_png(source, destination);
     }
+    if let [command, source, destination] = args.as_slice()
+        && command == Path::new("mesh")
+    {
+        return mesh::convert_mesh(source, destination);
+    }
     let (source, destination, user_layer) = match args.as_slice() {
         [source, destination] => (source, destination, None),
         [source, destination, user_layer] => (source, destination, Some(user_layer)),
         _ => {
             return Err(concat!(
                 "usage: mundus-cook <source-loose> <destination-pack> [user-layer]\n",
-                "       mundus-cook texture <source.png> <destination.rgba8>",
+                "       mundus-cook texture <source.png> <destination.rgba8>\n",
+                "       mundus-cook mesh <source.json> <new-output-directory>",
             )
             .into());
         }
