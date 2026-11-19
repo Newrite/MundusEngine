@@ -72,6 +72,25 @@ impl Panel {
     fn click(&mut self, label: &str) {
         self.gesture(label, 0.);
     }
+    fn select_mesh(&mut self, current: &str, placement: &str) {
+        self.click(current);
+        if !self.labels.iter().any(|(label, _)| label == placement) {
+            let popup = self.labels.last().unwrap().1;
+            self.frame(vec![
+                Event::PointerMoved(popup),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -1000.),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                },
+            ]);
+            for _ in 0..20 {
+                self.frame(vec![]);
+            }
+        }
+        self.click(placement);
+    }
 }
 
 /// Drives the same egui panel used by the Bevy editor. Set MUNDUS_EDITOR_EVIDENCE
@@ -149,6 +168,63 @@ fn editor_widgets_save_reopen() {
         panel.editor.world.scene("courtyard").unwrap().terrain,
         start_scene.terrain
     );
+    let courtyard_before = panel.editor.world.scene("courtyard").unwrap().clone();
+    let observatory_before = panel.editor.world.scene("observatory").unwrap().clone();
+    let mut expected = courtyard_before.clone();
+    let west = expected
+        .placements
+        .iter()
+        .position(|p| p.id == "sculpture-west")
+        .unwrap();
+    let east = expected
+        .placements
+        .iter()
+        .position(|p| p.id == "sculpture-east")
+        .unwrap();
+    assert_eq!(
+        expected.placements[west].base,
+        expected.placements[east].base
+    );
+    assert_eq!(
+        expected.placements[west].marker,
+        Some(PlacementMarker::Inspectable)
+    );
+    assert_eq!(expected.placements[east].marker, None);
+
+    panel.select_mesh("portal-jamb-west", "sculpture-west");
+    panel.point("Base sculpture");
+    panel.point("Marker Inspectable");
+    panel.space = "observatory";
+    panel.frame(vec![]);
+    panel.select_mesh("floor", "sculpture");
+    panel.gesture("X ", -10.);
+    panel.space = "courtyard";
+    panel.frame(vec![]);
+    panel.point("sculpture-west");
+    panel.gesture("X ", 10.);
+    panel.click("Apply position");
+
+    let courtyard = panel.editor.world.scene("courtyard").unwrap();
+    let moved = courtyard.placements[west].pose;
+    let before = expected.placements[west].pose;
+    assert!(moved.translation[0] > before.translation[0]);
+    assert_eq!(
+        moved,
+        Pose {
+            translation: [
+                moved.translation[0],
+                before.translation[1],
+                before.translation[2]
+            ],
+            ..before
+        }
+    );
+    expected.placements[west].pose = moved;
+    assert_eq!(courtyard, &expected);
+    assert_eq!(
+        panel.editor.world.scene("observatory"),
+        Some(&observatory_before)
+    );
     panel.click("Save edits");
     assert!(
         dir.path().join(USER_LAYER_KEY).is_file(),
@@ -157,10 +233,8 @@ fn editor_widgets_save_reopen() {
     );
     let reopened = open().1.unwrap().world;
     assert_eq!(reopened.index(), panel.editor.world.index());
-    assert_eq!(
-        reopened.scene("courtyard"),
-        panel.editor.world.scene("courtyard")
-    );
+    assert_eq!(reopened.scene("courtyard"), Some(&expected));
+    assert_eq!(reopened.scene("observatory"), Some(&observatory_before));
     if artifacts.is_some() {
         println!("editor widget user layer: {}", dir.keep().display());
     }
