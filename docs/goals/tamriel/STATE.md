@@ -49,13 +49,13 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | INPUT | BLOCKED | Для локальной 1.6.1170.0 зафиксированы версии, SHA-256 и MAST всех десяти plugins, порядок пяти базовых masters и версии 24 BSA. Полное разрешение worldspaces и override-состояний остаётся открытым. [Инвентаризация заголовков](INPUT_INVENTORY.md) |
 | WORLD | BLOCKED | Полнота существующего Tamriel недоступна для реализации в заданном объёме. Авторский срез содержит два собственных пространства. |
 | COOK | OPEN | V6 release `5ed3795` собрал 8192 базовых и 1365 дальних payload за 23,597 с. Правка на 14 518 семплах перестроила 164 базовых и 43 overview продукта. Повтор записал 0 B. Целевой full-world cook открыт. |
-| PACK | OPEN | Raw pack V1 через общий VFS. На `5ed3795` после больших правок 9559 ключей и все 31 038 965 B совпали между repack и cooked loose. Оба режима проверены на GPU. Cold I/O и полный целевой corpus открыты. |
+| PACK | OPEN | Raw pack V1 через общий VFS. На `e39e8d7` все 9 657 ключей (193 453 324 B) совпали в pack и cooked loose. В обоих порядках на 200k совпали полный стартовый PNG и оба PNG у горизонта. Pack прочитал на 29,26% больше VFS payload bytes для ровно тех же 96 стартовых mip. Ранее `5ed3795` подтвердил repack после массовой правки. Cold I/O и полный целевой corpus открыты. [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
 | VISUAL | OPEN | V6 заменил границу ближнего окна полным дальним покрытием на исходной сетке. Во всех шести midpoint readbacks 0 фоновых пикселей внутри проекции. Portal Lab повторно подтвердил воду, траву, PBR и тени. Полный exterior открыт. |
 | STREAM | OPEN | `bd1826f` подтвердил 200k V6 coverage/trajectory, 5k/200k exact карты LOD/mip и профиль p95/p99 0,507/0,608 мс, 0/3288 moving >2 мс. Ранее `59ec9fa` подтвердил тесный terrain budget, release и reload. Точный целевой exterior открыт. [Замеры](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
 | PERF | BLOCKED | `2a12e1d`, 3440/200k/горизонт. Vulkan/DX12 recorder p95 17,487/17,481 мс, GPU RenderGraph p95 3,927/5,196 мс. Прямой Tracy контроль обнаружил Windows post-acquire wait 13,428 мс p95 на Vulkan. Ранее `bd1826f` дал CPU streaming p95/p99 0,507/0,608 мс, порог p95 0,5 мс открыт. PresentMon пуст, Vulkan first-pixel-out вернул нули. Последние подтверждённые 111,10 FPS относятся к `5c00ea4`. [Acquisition и DX12](VULKAN_ACQUIRE_TIMING_EVIDENCE.md) · [GPU и CPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
-| START | BLOCKED | `e39e8d7` на 3440/200k/64 MiB: два противоположных порядка, target readback 4,212–4,338 с с read-ahead и 5,810–5,824 с без него. Верхняя граница от создания процесса до target pixels 4,448–4,577 с on. Те же точные 96 material/mip, 97 terrain owners, 2 mesh LOD. Кэши не измерялись. Cold I/O и целевой корпус открыты. [Read-ahead](TEXTURE_READ_AHEAD_EVIDENCE.md) · [Проверка покрытия](STARTUP_COVERAGE_EVIDENCE.md) |
+| START | BLOCKED | `e39e8d7` на 3440/200k/64 MiB: два порядка pack/loose после явного buffered pre-read. Верхняя граница от создания процесса до полного PNG 4,431–4,498 с. Проверены те же точные 96 material/mip, 97 terrain owners, 2 mesh LOD. На pack read-ahead ранее дал 4,212–4,338 с по route clock против 5,810–5,824 с без него. Резидентность OS и shader caches, cold I/O и целевой corpus открыты. [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) · [Read-ahead](TEXTURE_READ_AHEAD_EVIDENCE.md) |
 | EDITOR | OPEN | `bd1826f` подтвердил кисть, Undo/Redo, Save/cook и exact live/cooked loose PNG, две страницы, 13 точек шва, семь границ. V7 endpoint прошёл Save/reopen/repack, 22 PNG совпали в pack/loose. `6c7b917` ранее подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
 | QUALITY | OPEN | `bd1826f` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, обе locked release, 2×2 exact replay на 5k/200k, независимое ревью, реальный horizon/Tracy, Portal Lab и editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
@@ -1956,3 +1956,134 @@ edited cooked совпал с live-after побайтно. Проверены д
 записи совпали с preflight. `texture_read_ahead` принят включённым
 по умолчанию с измеренным увеличением VFS traffic около 4,7 MB
 на полный 200k маршрут и явным контролем отключения.
+
+### Pack и loose на одном 200k корпусе
+
+Цель — проверить PACK и измерить пользовательский старт и движение для двух
+backend общего VFS на `e39e8d7`. Обычный release и сценарий у горизонта из
+предыдущего доказательства, одинаковые JSON, route, вид, лимиты и texture
+read-ahead. Меняется единственный вход VFS. Стенд сохраняет действующие
+Vulkan, FIFO, 3440×1440, 120 Hz и 60/75 м/с.
+
+Перед viewer независимый потоковый сверщик сравнивает весь namespace loose
+с ключами опубликованного индекса, длины и фактические payload bytes
+(включая файлы за маршрутом). При расхождении работаем в отдельном временном
+каталоге, с повторной проверкой producer и схемы. Исходный корпус сохраняется.
+
+Пары pack → loose и loose → pack. Перед каждым viewer отдельный явный
+буферизированный проход по всем файлам только этого backend с записью
+размеров, времени и числа файлов. Фиксируем размер свободной памяти, исходные
+хеши либо проверяем их после последнего запуска, и интервал от прогрева до
+launch. У каждого renderer свой чистый процесс. Резидентность отдельных
+страниц OS, физическое чтение устройства и состояние shader cache остаются
+неизмеренными. Порог cold сохраняет статус OPEN до отдельного доказательства.
+Никакой массовой очистки файлового кеша, смены системных настроек или прав.
+
+Приёмка прогона: exact binary SHA, один конфиг, обе стороны VFS подтверждены
+входным путём, независимый pose oracle и полный target startup oracle проходят
+в каждой из четырёх сессий, PNG startup-target и обеих legs совпадают
+побайтно. Собрать время от Process.Start, первое coarse и полный target,
+p50/p95/p99 wall frame на движении и working set/commit memory. Из aligned
+range ledger по доступным подсистемам вывести logical и VFS payload bytes
+и повторные запросы. Для одного и того же запроса сравниваем усиление
+у loose и pack. Суммы по маршруту могут отражать разные решения
+асинхронного планировщика. Отдельно записать объём индекса, число файлов,
+покрытие счётчиков и доступные характеристики декодирования. p95 wall
+помечать как наблюдаемое приложение. При сбое сохраняем логи и причину.
+
+Самопроверка перед запуском: парный дизайн разворачивает порядок, равенство
+данных проверяется вне runtime и охватывает все ключи, проверка пикселей
+не зависит от timing, а измерители не подменяют cold, physical I/O или
+displayed FPS. Стартовый критерий не сокращается до coarse. Сценарий
+проверяет renderer и VFS на авторском масштабе, полная импортная приёмка открыта.
+
+
+### Открытие одного ресурса для проверки размера и чтения диапазона
+
+В `residency::read_range` один job проходит два независимых VFS lookup:
+`resource_len` открывает файл и возвращает размер, затем
+`read_range_measured` открывает его повторно. Между операциями live loose
+может представить другой файл. Обычный cooked pack тоже платит за два
+открытия shard. Слайды 45–49, 55–57 локального доклада *Streaming the world
+of Horizon Zero Dawn* описывают постоянные handles для shipped pack
+и отдельную loose загрузку для итераций. Сейчас устраняем гарантированный
+дубликат. Срок жизни открытых shard handles стоит проверять отдельно.
+
+Вариант с публичным дескриптором расширяет поверхность VFS без другого
+потребителя. Выбран метод VFS для выдачи range и счётчиков при известной
+полной длине ресурса. Один private `Resource` одного winning mount
+применяет проверку длины и VFS range/checksum. Переиспользовать существующую
+проверку длины для `copy_exact_to` при простом локальном контракте.
+Текущие публичные операции и pack format сохраняются. Проверка
+зарезервированных байтов остаётся в общем viewer helper.
+
+Самопроверка: layer precedence и ошибка проверки длины не ведут к
+fallback. При длине, не равной записанной в product index, диапазон,
+который иначе можно прочитать, отклоняется. При точной длине сохраняются
+точные байты, accounting для packed и loose и существующие ошибки диапазона.
+Тесты фиксируют оба backend и wrong-length на winning override. Число
+lookup видно в диффе. Отдельная установка эксперимента нужна для любой
+оценки ускорения. Эту ветку не смешиваем с A/B backend на `e39e8d7`.
+
+
+Отдельный аудит cold-mode подтвердил, что QueryWorkingSetEx описывает
+виртуальные страницы процесса, а VFS сейчас читает обычными файловыми
+дескрипторами. Данные Cache Manager по запросам pack из него не получить.
+WPR уже вернул `0x80070005` для DiskIO.Light и FileIO.Light, нового
+системного сеанса не запускали.
+[Working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingsetex)
+· [Правила ETW](https://learn.microsoft.com/en-us/windows/win32/etw/configuring-and-starting-a-systemtraceprovider-session)
+
+FILE_FLAG_NO_BUFFERING применим для отдельного воспроизведения shard
+reads. Диагностика меняет I/O-путь: выравниваются абсолютные offsets,
+размеры и буфер, последняя sector read может закончиться у EOF.
+Состояние metadata, shader cache и device cache из такого эксперимента
+неизвестно. Для реального первого запуска нужен loss-checked File I/O
+и Disk I/O с корреляцией pack-file lifetime через readback. Для оценки
+эффекта явной подготовки пригоден отдельный эксперимент с новой копией
+после `robocopy /J /NOOFFLOAD` и с повторным buffered pre-read той же копии.
+Новая копия сама по себе не подтверждает фактические cache misses.
+[File buffering](https://learn.microsoft.com/en-us/windows/win32/fileio/file-buffering)
+· [Robocopy](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy)
+
+Независимый сверщик `terrain_tiles` прочитал все extents и loose файлы.
+Совпали 9 657 ключей и 193 453 324 B в каждом дереве. Оба логических
+manifest имеют SHA-256
+`8a5f0f1a76015842e65f2b159d4de1984820f6265f2042f6a45a9d1029bb6e1a`.
+Двенадцать shards покрыты без пересечений, пропусков или хвостов.
+`active.idx` занимает 1 292 235 B. На приватной копии три контроля
+отвергли изменение одного байта, недостающий и лишний ключи вне маршрута.
+Команда закрылась с кодом 0 за 45,355 с. Артефакты находятся в
+`artifacts/pack-loose-integrity/corpus-200000`.
+
+Кандидат `41f61aa8` готов в `.worktrees/terrain-overview-runtime`.
+Проверки Cargo запланированы после четырёх обычных GPU-сессий.
+
+Обе пары `e39e8d7` закрылись. Четыре viewer PID 22292, 17452,
+29800 и 12384 завершились с кодом 0. Полный стартовый и оба
+движущихся кадра совпали во всех четырёх arms. Консервативная
+верхняя граница времени GPU readback от создания процесса
+4,431–4,498 с. Направление небольшой разницы меняется с порядком
+запусков, интервалы перекрываются. Сырые пары и сводка
+`artifacts/pack-loose-runtime/e39e8d7-comparison.json` сохранены.
+Первая проверка отвергла 0,66 мс между двумя штампами coarse-ready.
+Предварительный штамп sidecar и следующий CSV относятся к одному
+Update и разделены записью sidecar. Исправление проверяет порядок
+и границы Update, обе версии verifier сохранены.
+
+Независимое ревью `41f61aa8` подтвердило один winning resource,
+error precedence, отсутствие fallback после mismatch и сохранение
+проверок pack. Cargo на чистом дереве начался после закрытия
+последней native сессии в 20:11:48.750Z.
+
+Тот же `41f61aa8` прошёл fmt, 186 тестов workspace/all-targets,
+строгий Clippy ordinary/Tracy и locked offline release viewer/cook.
+SHA-256 viewer
+`CCD10F2FAA3CF886D70519EF8613253DD7BD1E4AA5ADC3DE62AA7263C37233EC`.
+Штатный и тесный Portal Lab прошли обе стороны. Все 44 PNG совпали
+с соответствующими `e39e8d7`. Replay подтвердил пустые read/upload/retired
+на завершении, тесный режим удержал резерв 109 224/110 000 GPU B
+и 87 380/90 000 read B. Обе сессии закрылись в 20:17:16.662Z.
+Логи и receipts в `artifacts/checked-range-open`. Код интегрирован
+fast-forward. Измерения pack/loose принадлежат `e39e8d7`. Влияние
+однократного открытия файла на время работы отдельно не измерялось.

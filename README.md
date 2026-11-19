@@ -34,6 +34,10 @@ cargo run --locked -p mundus-viewer -- --config config/viewer.json --pack local-
 ожидающего диапазона ограничен `texture.read_bytes`. Значение `false`
 возвращает последовательную обработку для сравнительных запусков.
 
+[Сравнение pack и cooked loose](docs/goals/tamriel/PACK_LOOSE_RUNTIME_EVIDENCE.md)
+содержит замеры старта, движения у горизонта, памяти и чтения диапазонов
+на одном корпусе с 200 000 размещений.
+
 Для объединения повторяемых непрозрачных mesh placements в cooked мире
 задайте верхнеуровневый ключ `static_mesh_batch_gpu_bytes` в JSON.
 Бюджет отдельный от `mesh.gpu_bytes` и измеряется в байтах.
