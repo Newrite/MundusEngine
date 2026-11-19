@@ -11,6 +11,7 @@ mod mesh;
 mod portal;
 mod records;
 mod terrain;
+mod terrain_pages;
 mod texture;
 
 pub use authoring::{WorldEditor, cook_cached_to, cook_to};
@@ -22,6 +23,7 @@ pub use records::{
     SpawnPoint, WorldIndex, WorldRepresentation,
 };
 pub use terrain::{Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSurface};
+pub use terrain_pages::{TerrainLayout, TerrainLod, TerrainPage, TerrainVertex};
 pub use texture::{MipTail, TextureAsset, TextureLayout};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
