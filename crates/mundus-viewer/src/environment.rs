@@ -1,0 +1,290 @@
+use bevy::{
+    asset::RenderAssetUsages,
+    image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
+    light::CascadeShadowConfigBuilder,
+    math::Affine2,
+    mesh::Indices,
+    prelude::*,
+    render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
+};
+use mundus_world::{GrassPatch, Sun, Terrain, WaterSurface};
+
+#[derive(Resource, Default)]
+pub struct EnvironmentControls {
+    pub scripted_seconds: Option<f32>,
+    pub shadow_override: Option<bool>,
+}
+
+#[derive(Component)]
+pub struct AuthoredShadows(bool);
+
+pub fn sunlight(sun: &Sun) -> impl Bundle {
+    let [r, g, b] = sun.color;
+    let cascades = CascadeShadowConfigBuilder {
+        num_cascades: if sun.shadow_distance > 10.0 { 2 } else { 1 },
+        minimum_distance: 0.0,
+        maximum_distance: sun.shadow_distance,
+        first_cascade_far_bound: 10.0,
+        ..default()
+    };
+    (
+        DirectionalLight {
+            color: Color::srgb(r, g, b),
+            illuminance: sun.illuminance,
+            shadow_maps_enabled: sun.shadows,
+            ..default()
+        },
+        Transform::IDENTITY.looking_to(
+            Vec3::from_array(sun.direction)
+                .as_dvec3()
+                .normalize()
+                .as_vec3(),
+            Vec3::Y,
+        ),
+        cascades.build(),
+        AuthoredShadows(sun.shadows),
+    )
+}
+
+/// XZ flow in metres/second and the wavelength of one normal-map tile in metres.
+#[derive(Component)]
+pub struct WaterFlow {
+    velocity: [f32; 2],
+    tile_size: f32,
+}
+
+impl WaterFlow {
+    fn uv_transform(&self, seconds: f64) -> Affine2 {
+        let phase = self.velocity.map(|velocity| {
+            (-f64::from(velocity) * seconds / f64::from(self.tile_size)).rem_euclid(1.0) as f32
+        });
+        Affine2::from_translation(Vec2::from_array(phase))
+    }
+}
+
+pub fn update(
+    time: Res<Time>,
+    controls: Res<EnvironmentControls>,
+    mut lights: Query<(&AuthoredShadows, &mut DirectionalLight)>,
+    surfaces: Query<(&WaterFlow, &MeshMaterial3d<StandardMaterial>)>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    for (authored, mut light) in &mut lights {
+        let enabled = controls.shadow_override.unwrap_or(authored.0);
+        if enabled != light.shadow_maps_enabled {
+            light.shadow_maps_enabled = enabled;
+        }
+    }
+    let seconds = controls
+        .scripted_seconds
+        .map_or_else(|| time.elapsed_secs_f64(), f64::from);
+    for (flow, handle) in &surfaces {
+        let uv = flow.uv_transform(seconds);
+        if materials.get(handle).is_some_and(|m| m.uv_transform != uv)
+            && let Some(mut material) = materials.get_mut(handle)
+        {
+            material.uv_transform = uv;
+        }
+    }
+}
+
+#[derive(Resource)]
+pub struct WaterNormals(pub Handle<Image>);
+
+impl FromWorld for WaterNormals {
+    fn from_world(world: &mut World) -> Self {
+        // Different integer frequencies give the tangent-space ripples a seamless tile.
+        const SIZE: u32 = 64;
+        let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+        for z in 0..SIZE {
+            for x in 0..SIZE {
+                let u = std::f32::consts::TAU * x as f32 / SIZE as f32;
+                let v = std::f32::consts::TAU * z as f32 / SIZE as f32;
+                let a = (u + 2.0 * v).cos();
+                let b = (3.0 * u - v).cos();
+                let n = Vec3::new(0.28 * a + 0.30 * b, 0.56 * a - 0.10 * b, 1.0).normalize();
+                pixels.extend(
+                    n.to_array()
+                        .map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8),
+                );
+                pixels.push(255);
+            }
+        }
+        let mut image = Image::new(
+            Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            pixels,
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            ..ImageSamplerDescriptor::linear()
+        });
+        Self(world.resource_mut::<Assets<Image>>().add(image))
+    }
+}
+
+pub fn water(surface: WaterSurface) -> Result<(Mesh, StandardMaterial, WaterFlow), String> {
+    // Translate by a whole number of tiles near the first vertex. Keep
+    // texture phase across adjacent surfaces while preserving local UV precision.
+    let anchor = surface.vertices[surface.triangles[0][0] as usize].map(f64::from);
+    let tile = f64::from(surface.wave_scale);
+    let uv = surface
+        .vertices
+        .iter()
+        .map(|p| {
+            let uv = [0, 2].map(|i| {
+                ((f64::from(p[i]) - anchor[i] + anchor[i].rem_euclid(tile)) / tile) as f32
+            });
+            if uv.iter().all(|c| c.is_finite()) {
+                Ok(uv)
+            } else {
+                Err(format!("water {} exceeds the GPU UV range", surface.id))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, surface.vertices)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+    .with_inserted_indices(Indices::U32(
+        surface.triangles.into_iter().flatten().collect(),
+    ));
+    mesh.compute_smooth_normals();
+    mesh.generate_tangents()
+        .map_err(|e| format!("water {}: {e}", surface.id))?;
+    let [r, g, b] = surface.color;
+    let material = StandardMaterial {
+        base_color: Color::srgba(r, g, b, surface.opacity),
+        alpha_mode: AlphaMode::Blend,
+        perceptual_roughness: 0.24,
+        reflectance: 0.45,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    };
+    Ok((
+        mesh,
+        material,
+        WaterFlow {
+            velocity: surface.flow,
+            tile_size: surface.wave_scale,
+        },
+    ))
+}
+
+// Per-resident-room CPU and geometry admission. Allocate the budget proportionally
+// before drawing any samples, even if the authored population exceeds usize::MAX.
+const GRASS_CANDIDATES_PER_ROOM: usize = 32_768;
+
+#[derive(Default)]
+pub struct GrassCounts {
+    pub candidates: usize,
+    pub blades: usize,
+    pub meshes: usize,
+}
+
+fn population(patch: &GrassPatch) -> f64 {
+    let width = f64::from(patch.max[0]) - f64::from(patch.min[0]);
+    let depth = f64::from(patch.max[1]) - f64::from(patch.min[1]);
+    width * depth * f64::from(patch.density)
+}
+
+pub fn grass(
+    patches: Vec<GrassPatch>,
+    terrain: &Terrain,
+    mut publish: impl FnMut(Mesh, StandardMaterial),
+) -> GrassCounts {
+    let total: f64 = patches.iter().map(population).sum();
+    let fraction = (GRASS_CANDIDATES_PER_ROOM as f64 / total).min(1.0);
+    let mut cumulative = 0.0;
+    let mut counts = GrassCounts::default();
+    for mut patch in patches {
+        cumulative += population(&patch);
+        let through_patch =
+            ((cumulative * fraction).round() as usize).min(GRASS_CANDIDATES_PER_ROOM);
+        let count = through_patch - counts.candidates;
+        counts.candidates = through_patch;
+        if count == 0 {
+            continue;
+        }
+        patch.terrain_materials.sort_unstable();
+        let mut positions = Vec::with_capacity(count * 3);
+        let mut random = BladeRandom(patch.seed);
+        for _ in 0..count {
+            let x = random.between(patch.min[0], patch.max[0]);
+            let z = random.between(patch.min[1], patch.max[1]);
+            // Consume the whole candidate before masking so editing the terrain does
+            // not shift the sequence of subsequent roots, sizes or orientations.
+            let height = random.between(patch.blade_height[0], patch.blade_height[1]);
+            let angle = random.between(0.0, std::f32::consts::TAU);
+            let Some(surface) = terrain.surface_at([x, z]) else {
+                continue;
+            };
+            if !patch.terrain_materials.is_empty()
+                && patch
+                    .terrain_materials
+                    .binary_search(&surface.material)
+                    .is_err()
+            {
+                continue;
+            }
+            let root = Vec3::new(x, surface.height, z);
+            let (sin, cos) = angle.sin_cos();
+            let half_width = Vec3::new(cos, 0.0, sin) * (0.5 * patch.blade_width);
+            let tip = root + Vec3::new(-0.16 * sin, 1.0, 0.16 * cos) * height;
+            positions.extend([
+                (root - half_width).to_array(),
+                (root + half_width).to_array(),
+                tip.to_array(),
+            ]);
+        }
+        if positions.is_empty() {
+            continue;
+        }
+        counts.blades += positions.len() / 3;
+        counts.meshes += 1;
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        mesh.compute_flat_normals();
+        let [r, g, b] = patch.color;
+        publish(
+            mesh,
+            StandardMaterial {
+                base_color: Color::srgb(r, g, b),
+                perceptual_roughness: 0.9,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            },
+        );
+    }
+    counts
+}
+
+// SplitMix64. The upper 24 bits map exactly to a uniform f32 in [0, 1).
+struct BladeRandom(u64);
+
+impl BladeRandom {
+    fn between(&mut self, min: f32, max: f32) -> f32 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let unit = ((z ^ (z >> 31)) >> 40) as f32 / (1u32 << 24) as f32;
+        (f64::from(min) + (f64::from(max) - f64::from(min)) * f64::from(unit)) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests;

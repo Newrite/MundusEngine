@@ -19,7 +19,7 @@ use crate::{
     Pilot, SceneIndex,
     editor::Editor,
     portal::{self, MAIN_NEAR},
-    stream::{self, ROOM_LAYERS, Stream},
+    stream::{self, Stream},
     transform,
 };
 
@@ -173,14 +173,6 @@ fn setup(
         active: false,
         texture_view: None,
     });
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 5400.,
-            ..default()
-        },
-        Transform::from_xyz(-4., 8., 5.).looking_at(Vec3::ZERO, Vec3::Y),
-        RenderLayers::layer(ROOM_LAYERS[0]).with(ROOM_LAYERS[1]),
-    ));
 }
 
 /// The portal's retained side is the destination frame's positive Z half-space.

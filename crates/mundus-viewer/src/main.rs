@@ -1,4 +1,5 @@
 mod editor;
+mod environment;
 mod portal;
 mod render;
 mod route;
@@ -207,6 +208,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             ..default()
         }),
     )
+    .insert_resource(environment::EnvironmentControls {
+        scripted_seconds: evidence.is_some().then_some(0.0),
+        ..default()
+    })
+    .init_resource::<environment::WaterNormals>()
     .add_plugins(render::PortalRenderer)
     .add_systems(
         Update,
@@ -215,6 +221,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             portal::fly,
             portal::advance,
             stream::stream_spaces,
+            environment::update,
             render::update_views,
             texture::update,
             route::record,
