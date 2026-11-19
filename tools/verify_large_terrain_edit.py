@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 import csv
+import itertools
 import json
 import math
 from pathlib import Path
@@ -155,12 +156,17 @@ def verify_pose(frame, view):
 def target_crop(view, height, size):
     # Bevy's default perspective projection has a 45 degree vertical field of view.
     eye, right, up, forward = camera_axes(view)
-    x, z, _, delta = BRUSHES[view]
+    x, z, radius, delta = BRUSHES[view]
     width, image_height = size
     focus = image_height / (2 * math.tan(math.pi / 8))
+    # Sample the brush interior at both elevations. The center alone projects
+    # along one screen column and can miss visible changes along the seam.
+    extent = min(radius / 4, 2.)
+    points = itertools.product((x - extent, x + extent), (height, height + delta),
+                               (z - extent, z + extent))
     positions = []
-    for y in (height, height + delta):
-        ray = difference((x, y, z), eye)
+    for point in points:
+        ray = difference(point, eye)
         depth = dot(ray, forward)
         require(depth > 0., f"{view}: brush is behind the camera")
         positions.append((width / 2 + focus * dot(ray, right) / depth,
@@ -354,8 +360,10 @@ def verify_transaction(mode, frames, milestones, events, near_budget, overview_b
     if mode == "held":
         holds = grouped["hold_overview"]
         require(holds and min(int(row["frame"]) for row in holds) <= saved
-                and not any(grouped[key] for key in ("hold_near", "reserve", "replace", "commit")),
+                and not any(grouped[key] for key in ("reserve", "gpu_ready", "replace", "commit")),
                 "overview pressure allowed a partial reservation or publication")
+        require(all(int(row["frame"]) > saved for row in grouped["hold_near"]),
+                "near pressure masked the initial overview hold")
         for number in range(applied, milestones["moved"]):
             frame = frames[number]
             for field in OWNER_FIELDS.values():
