@@ -1,0 +1,371 @@
+use crate::{
+    Pilot, SceneIndex,
+    portal::{Motion, PREFETCH_DISTANCE},
+    render::Surface,
+    stream::Stream,
+    transform,
+};
+use bevy::{
+    app::AppExit,
+    diagnostic::{DiagnosticPath, DiagnosticsStore},
+    prelude::*,
+    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{self, BufWriter, Write},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Spawn,
+    Request,
+    Cancel,
+    LateApproach,
+    LateCross,
+    Warm,
+    FrameCross,
+    FrameHold,
+    Left,
+    Right,
+    Oblique,
+    Near,
+    NearOblique,
+    Cross,
+    Inside,
+    Far,
+    ReturnApproach,
+    ReturnCross,
+    CompareOpen,
+    Closed,
+    ClosedCross,
+    Finish,
+}
+
+#[derive(Resource)]
+pub struct Route {
+    step: Step,
+    frames: u32,
+    started: Instant,
+    last_frame: Instant,
+    previous_sample: HashMap<DiagnosticPath, bevy::platform::time::Instant>,
+    directory: PathBuf,
+    trace: BufWriter<File>,
+    diagnostics: BufWriter<File>,
+    pending: usize,
+    failure: Option<String>,
+}
+
+impl Route {
+    pub fn new(directory: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&directory)?;
+        let mut trace = BufWriter::new(File::create(directory.join("frames.csv"))?);
+        writeln!(
+            trace,
+            "elapsed_ms,frame_interval_ms,step,space,x,y,z,qx,qy,qz,qw,portal_open,portal_view,resident,loading,requests,discarded,crossings,blocked"
+        )?;
+        let mut diagnostics = BufWriter::new(File::create(directory.join("render.csv"))?);
+        writeln!(diagnostics, "arrival_ms,step,path,ms")?;
+        let now = Instant::now();
+        Ok(Self {
+            step: Step::Spawn,
+            frames: 0,
+            started: now,
+            last_frame: now,
+            previous_sample: HashMap::new(),
+            directory,
+            trace,
+            diagnostics,
+            pending: 0,
+            failure: None,
+        })
+    }
+    fn next(&mut self, step: Step) {
+        self.step = step;
+        self.frames = 0;
+    }
+    fn capture(&mut self, commands: &mut Commands, name: &str) {
+        let path = self.directory.join(format!("{name}.png"));
+        self.pending += 1;
+        commands.spawn(Screenshot::primary_window()).observe(
+            move |image: On<ScreenshotCaptured>, mut route: ResMut<Route>| {
+                let result = image
+                    .image
+                    .clone()
+                    .try_into_dynamic()
+                    .map_err(|e| e.to_string())
+                    .and_then(|i| i.to_rgb8().save(&path).map_err(|e| e.to_string()));
+                if let Err(e) = result {
+                    route.failure = Some(format!("{}: {e}", path.display()));
+                }
+                route.pending -= 1;
+            },
+        );
+    }
+}
+
+pub fn drive(
+    mut commands: Commands,
+    route: Option<ResMut<Route>>,
+    index: Res<SceneIndex>,
+    mut pilot: ResMut<Pilot>,
+    stream: Res<Stream>,
+    mut motion: ResMut<Motion>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(mut r) = route else { return };
+    if let Some(e) = r.failure.take() {
+        error!("route: {e}");
+        exit.write(AppExit::error());
+        return;
+    }
+    if r.started.elapsed() > Duration::from_secs(120) {
+        error!("route timed out at {:?}", r.step);
+        exit.write(AppExit::error());
+        return;
+    }
+    let spawn = &index.0.spawn.space;
+    let Some((portal, (source, destination))) = index
+        .0
+        .portals
+        .iter()
+        .find_map(|p| p.endpoints(spawn).map(|ends| (p, ends)))
+    else {
+        error!("route needs a portal in the spawn space");
+        exit.write(AppExit::error());
+        return;
+    };
+    let target = &destination.space;
+    let local = |frame: Transform, x: f32, z: f32, yaw: f32| {
+        Transform::from_translation(frame.transform_point(Vec3::new(x, 0.05, z)))
+            .with_rotation(frame.rotation * Quat::from_rotation_y(yaw))
+    };
+    let src = transform(source.pose);
+    let dst = transform(destination.pose);
+    let solid_frame_point = (0..2)
+        .find(|&i| portal.half_size[i] < portal.frame_half_size[i])
+        .map(|i| {
+            let mut local = Vec3::ZERO;
+            local[i] = (portal.half_size[i] + portal.frame_half_size[i]) * 0.5;
+            local
+        });
+    r.frames += 1;
+    // Poses are deterministic. Waits use observed residency, publication and
+    // GPU readback. Each screenshot follows several presented frames at rest.
+    match r.step {
+        Step::Spawn if stream.ready(spawn) && r.frames >= 35 => {
+            r.capture(&mut commands, "01-spawn");
+            r.next(Step::Request);
+        }
+        Step::Request => {
+            motion.0 = Some(local(src, 0., 4., 0.));
+            r.next(Step::Cancel);
+        }
+        Step::Cancel => {
+            pilot.open = false;
+            if stream.loading().is_none() && stream.discarded > 0 {
+                r.next(Step::LateApproach);
+            }
+        }
+        Step::LateApproach => {
+            pilot.open = true;
+            motion.0 = Some(local(src, 0., 0.04, 0.));
+            r.next(Step::LateCross);
+        }
+        Step::LateCross => {
+            // advance() runs before collection of the outstanding destination job.
+            motion.0 = Some(local(src, 0., -0.2, 0.));
+            r.next(Step::Warm);
+        }
+        Step::Warm if stream.ready(target) && pilot.blocked > 0 => {
+            if let Some(point) = solid_frame_point {
+                motion.0 = Some(
+                    Transform::from_translation(src.transform_point(point + Vec3::Z * 0.04))
+                        .with_rotation(src.rotation),
+                );
+                r.next(Step::FrameCross);
+            } else {
+                motion.0 = Some(local(src, -0.65, 3.2, 0.));
+                r.next(Step::Left);
+            }
+        }
+        Step::FrameCross => {
+            let Some(point) = solid_frame_point else {
+                r.failure = Some("frame changed during route".into());
+                return;
+            };
+            motion.0 = Some(
+                Transform::from_translation(src.transform_point(point - Vec3::Z * 0.2))
+                    .with_rotation(src.rotation),
+            );
+            r.next(Step::FrameHold);
+        }
+        Step::FrameHold => {
+            if pilot.space != *spawn || pilot.blocked < 2 {
+                r.failure =
+                    Some("camera passed through the solid part of the resized frame".into());
+            } else {
+                motion.0 = Some(local(src, -0.65, 3.2, 0.));
+                r.next(Step::Left);
+            }
+        }
+        Step::Left if r.frames >= 50 => {
+            r.capture(&mut commands, "02-left");
+            r.next(Step::Right);
+        }
+        Step::Right => {
+            if r.frames > 1 {
+                motion.0 = Some(local(src, 0.65, 3.2, 0.));
+            }
+            if r.frames >= 45 {
+                r.capture(&mut commands, "03-right");
+                r.next(Step::Oblique);
+            }
+        }
+        Step::Oblique => {
+            if r.frames > 1 {
+                motion.0 = Some(local(src, 1.3, 2.4, 0.48));
+            }
+            if r.frames >= 20 {
+                r.capture(&mut commands, "04-oblique");
+                r.next(Step::Near);
+            }
+        }
+        Step::Near => {
+            if r.frames > 1 {
+                motion.0 = Some(local(src, 0., 0.015, 0.));
+            }
+            if r.frames >= 20 {
+                r.capture(&mut commands, "05-inside-main-near");
+                r.next(Step::NearOblique);
+            }
+        }
+        Step::NearOblique => {
+            if r.frames > 1 {
+                motion.0 = Some(local(src, 0.3, 0.015, 0.35));
+            }
+            if r.frames >= 20 {
+                r.capture(&mut commands, "06-near-oblique");
+                r.next(Step::Cross);
+            }
+        }
+        Step::Cross => {
+            motion.0 = Some(local(src, 0.3, -0.32, 0.35));
+            r.next(Step::Inside);
+        }
+        Step::Inside if pilot.space == *target && r.frames >= 25 => {
+            r.capture(&mut commands, "07-crossed");
+            r.next(Step::Far);
+        }
+        Step::Far => {
+            if r.frames > 1 {
+                motion.0 = Some(local(dst, 0., PREFETCH_DISTANCE + 1., 0.));
+            }
+            if r.frames >= 35 && !stream.resident_names().any(|s| s == spawn) {
+                r.capture(&mut commands, "08-released");
+                r.next(Step::ReturnApproach);
+            }
+        }
+        Step::ReturnApproach => {
+            if r.frames > 1 {
+                motion.0 = Some(local(dst, 0., 2.0, 0.));
+            }
+            if r.frames >= 35 && stream.ready(spawn) {
+                r.capture(&mut commands, "09-reverse");
+                r.next(Step::ReturnCross);
+            }
+        }
+        Step::ReturnCross => {
+            motion.0 = Some(local(dst, 0., -0.24, 0.));
+            r.next(Step::CompareOpen);
+        }
+        Step::CompareOpen if pilot.space == *spawn => {
+            motion.0 = Some(local(src, 0., 3., 0.));
+            if r.frames >= 125 && stream.ready(target) {
+                r.capture(&mut commands, "10-open");
+                r.next(Step::Closed);
+            }
+        }
+        Step::Closed if pilot.space == *spawn => {
+            pilot.open = false;
+            motion.0 = Some(local(src, 0., 3., 0.));
+            if r.frames >= 125 && !stream.resident_names().any(|s| s == target) {
+                r.capture(&mut commands, "11-closed");
+                r.next(Step::ClosedCross);
+            }
+        }
+        Step::ClosedCross => {
+            motion.0 = Some(local(src, 0., -0.3, 0.));
+            r.next(Step::Finish);
+        }
+        Step::Finish if r.pending == 0 && r.frames >= 3 => {
+            if pilot.crossings != 2
+                || pilot.blocked < 2
+                || pilot.space != *spawn
+                || stream.resident_names().count() != 1
+            {
+                error!("route invariants failed");
+                exit.write(AppExit::error());
+            } else if let Err(err) = r.trace.flush().and_then(|_| r.diagnostics.flush()) {
+                error!("route output: {err}");
+                exit.write(AppExit::error());
+            } else {
+                info!(
+                    "route passed: two crossings, late and closed holds, stale completion and release"
+                );
+                exit.write(AppExit::Success);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn record(
+    route: Option<ResMut<Route>>,
+    pilot: Res<Pilot>,
+    stream: Res<Stream>,
+    surface: Res<Surface>,
+    store: Res<DiagnosticsStore>,
+) {
+    let Some(mut r) = route else { return };
+    let now = Instant::now();
+    let ms = (now - r.started).as_secs_f64() * 1000.;
+    let dt = (now - r.last_frame).as_secs_f64() * 1000.;
+    r.last_frame = now;
+    let step = r.step;
+    let [x, y, z] = pilot.pose.translation;
+    let [qx, qy, qz, qw] = pilot.pose.rotation;
+    let resident = stream.resident_names().collect::<Vec<_>>().join("|");
+    let result = writeln!(
+        r.trace,
+        "{ms:.3},{dt:.3},{step:?},{},{x},{y},{z},{qx},{qy},{qz},{qw},{},{},{resident},{},{},{},{},{}",
+        pilot.space,
+        pilot.open,
+        surface.active,
+        stream.loading().unwrap_or(""),
+        stream.requested,
+        stream.discarded,
+        pilot.crossings,
+        pilot.blocked
+    );
+    if let Err(e) = result {
+        r.failure = Some(e.to_string());
+    }
+    for d in store.iter() {
+        let path = d.path();
+        if !path.as_str().ends_with("/elapsed_gpu") && !path.as_str().ends_with("/elapsed_cpu") {
+            continue;
+        }
+        if let Some(m) = d.measurement()
+            && r.previous_sample.get(path) != Some(&m.time)
+        {
+            r.previous_sample.insert(path.clone(), m.time);
+            if let Err(e) = writeln!(r.diagnostics, "{ms:.3},{step:?},{path},{:.6}", m.value) {
+                r.failure = Some(e.to_string());
+            }
+        }
+    }
+}

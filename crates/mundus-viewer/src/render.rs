@@ -1,0 +1,321 @@
+use bevy::{
+    asset::embedded_asset,
+    camera::{
+        RenderTarget,
+        visibility::{NoFrustumCulling, RenderLayers},
+    },
+    prelude::*,
+    render::{
+        ExtractSchedule, RenderApp,
+        render_resource::{AsBindGroup, TextureFormat},
+        view::{DebandDither, NoIndirectDrawing, Tonemapping},
+    },
+    shader::ShaderRef,
+    window::PrimaryWindow,
+};
+use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
+
+use crate::{
+    Pilot, SceneIndex,
+    editor::Editor,
+    portal::{self, MAIN_NEAR},
+    stream::{self, Stream},
+    transform,
+};
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub(crate) struct Aperture {
+    #[texture(0)]
+    #[sampler(1)]
+    image: Handle<Image>,
+    #[uniform(2)]
+    origin_ready: Vec4,
+    #[uniform(3)]
+    right_width: Vec4,
+    #[uniform(4)]
+    up_height: Vec4,
+    #[uniform(5)]
+    opening: Vec2,
+}
+
+impl Material for Aperture {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://mundus_viewer/aperture.wesl".into()
+    }
+    fn fragment_shader() -> ShaderRef {
+        Self::vertex_shader()
+    }
+    fn enable_prepass() -> bool {
+        false
+    }
+    fn enable_shadows() -> bool {
+        false
+    }
+}
+
+pub struct PortalRenderer;
+impl Plugin for PortalRenderer {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "aperture.wesl");
+        app.add_plugins(MaterialPlugin::<Aperture>::default())
+            .add_systems(Startup, setup);
+        app.sub_app_mut(RenderApp)
+            .add_systems(ExtractSchedule, stream::gpu_readiness);
+    }
+}
+
+#[derive(Component)]
+pub struct MainEye;
+#[derive(Component)]
+pub struct PortalEye;
+
+#[derive(Resource)]
+pub struct Surface {
+    material: Handle<Aperture>,
+    size: UVec2,
+    entity: Entity,
+    pub active: bool,
+}
+
+fn target(size: UVec2) -> Image {
+    Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None)
+}
+
+fn setup(
+    mut commands: Commands,
+    pilot: Res<Pilot>,
+    index: Res<SceneIndex>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<Aperture>>,
+    editor: Option<Res<Editor>>,
+    settings: Option<ResMut<EguiGlobalSettings>>,
+) {
+    let size = window.physical_size().max(UVec2::ONE);
+    let image = images.add(target(size));
+    let material = materials.add(Aperture {
+        image: image.clone(),
+        origin_ready: Vec4::ZERO,
+        right_width: Vec4::X,
+        up_height: Vec4::Y,
+        opening: Vec2::ZERO,
+    });
+    let entity = commands
+        .spawn((
+            Mesh3d(meshes.add(Rectangle::new(2., 2.))),
+            MeshMaterial3d(material.clone()),
+            RenderLayers::layer(0),
+            NoFrustumCulling,
+            Visibility::Hidden,
+        ))
+        .id();
+    commands.insert_resource(Surface {
+        material,
+        size,
+        entity,
+        active: false,
+    });
+    let color = Color::srgb(0.10, 0.16, 0.23);
+    let projection = Projection::Perspective(PerspectiveProjection {
+        near: MAIN_NEAR,
+        ..default()
+    });
+    let mut main_eye = commands.spawn((
+        MainEye,
+        Camera3d::default(),
+        Camera {
+            clear_color: color.into(),
+            ..default()
+        },
+        projection.clone(),
+        transform(pilot.pose),
+        stream::layer(&index.0, &pilot.space).with(0),
+        Msaa::Off,
+        Tonemapping::None,
+        DebandDither::Disabled,
+        NoIndirectDrawing,
+    ));
+    if let Some(mut settings) = settings {
+        settings.auto_create_primary_context = false;
+    }
+    if editor.is_some() {
+        main_eye.insert(PrimaryEguiContext);
+    }
+    commands.spawn((
+        PortalEye,
+        Camera3d::default(),
+        Camera {
+            order: -1,
+            is_active: false,
+            clear_color: color.into(),
+            ..default()
+        },
+        projection,
+        RenderTarget::Image(image.into()),
+        RenderLayers::none(),
+        Msaa::Off,
+        Tonemapping::None,
+        DebandDither::Disabled,
+        NoIndirectDrawing,
+    ));
+    let mut layers = RenderLayers::none();
+    for i in 1..=index.0.spaces.len() {
+        layers = layers.with(i);
+    }
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 5400.,
+            ..default()
+        },
+        Transform::from_xyz(-4., 8., 5.).looking_at(Vec3::ZERO, Vec3::Y),
+        layers,
+    ));
+}
+
+/// The portal's retained side is the destination frame's positive Z half-space.
+/// For an axial plane Bevy uses its scalar near value. For an oblique plane
+/// its reversed-Z projection expects (unit view normal, -normal dot point).
+fn clipped_projection(
+    eye: Transform,
+    destination: Transform,
+    aspect: f32,
+) -> PerspectiveProjection {
+    let normal = destination.rotation * Vec3::Z;
+    let normal_view = (eye.rotation.inverse() * normal).normalize();
+    let distance = normal
+        .dot(destination.translation - eye.translation)
+        .max(0.00001);
+    let normal_view = if normal_view.distance_squared(Vec3::NEG_Z) < 1e-12 {
+        Vec3::NEG_Z
+    } else {
+        normal_view
+    };
+    PerspectiveProjection {
+        near: distance,
+        near_clip_plane: normal_view.extend(-distance),
+        aspect_ratio: aspect,
+        ..default()
+    }
+}
+
+pub fn update_views(
+    index: Res<SceneIndex>,
+    pilot: Res<Pilot>,
+    stream: Res<Stream>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    mut surface: ResMut<Surface>,
+    mut materials: ResMut<Assets<Aperture>>,
+    mut images: ResMut<Assets<Image>>,
+    mut main: Single<(&mut Transform, &mut RenderLayers), (With<MainEye>, Without<PortalEye>)>,
+    mut rtt: Single<
+        (
+            &mut Camera,
+            &mut Transform,
+            &mut Projection,
+            &mut RenderLayers,
+            &mut RenderTarget,
+        ),
+        With<PortalEye>,
+    >,
+    mut visibility: Query<&mut Visibility>,
+) {
+    let (main_transform, main_layers) = &mut *main;
+    main_transform.set_if_neq(transform(pilot.pose));
+    main_layers.set_if_neq(stream::layer(&index.0, &pilot.space).with(0));
+    let aspect = portal::aspect(&window);
+    let (camera, rtt_transform, projection, rtt_layers, render_target) = &mut *rtt;
+    let candidate = portal::candidate(&index.0, &pilot, aspect);
+    let active = candidate.as_ref().is_some_and(|c| {
+        c.visible && c.demand && stream.resident_names().any(|s| s == c.target.space)
+    });
+    if camera.is_active != active {
+        camera.is_active = active;
+    }
+    surface.active = active;
+    let show = candidate.as_ref().is_some_and(|c| c.visible);
+    if let Ok(mut vis) = visibility.get_mut(surface.entity) {
+        vis.set_if_neq(if show {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        });
+    }
+    let size = window.physical_size().max(UVec2::ONE);
+    if size != surface.size {
+        let image = images.add(target(size));
+        **render_target = RenderTarget::Image(image.clone().into());
+        if let Some(mut material) = materials.get_mut(&surface.material) {
+            material.image = image;
+        }
+        surface.size = size;
+    }
+    let Some(c) = candidate else {
+        return;
+    };
+    if active && let Some(mapped) = c.portal.map_pose(&pilot.space, pilot.pose) {
+        let dest_eye = transform(mapped);
+        rtt_transform.set_if_neq(dest_eye);
+        rtt_layers.set_if_neq(stream::layer(&index.0, &c.target.space));
+        let clipped = clipped_projection(dest_eye, transform(c.target.pose), aspect);
+        if !matches!(&**projection,Projection::Perspective(p) if p.near == clipped.near && p.near_clip_plane == clipped.near_clip_plane && p.aspect_ratio == clipped.aspect_ratio)
+        {
+            **projection = Projection::Perspective(clipped);
+        }
+    }
+    let frame = transform(c.source.pose);
+    let origin = frame
+        .translation
+        .extend(if active && stream.ready(&c.target.space) {
+            1.
+        } else {
+            0.
+        });
+    let right = (frame.rotation * Vec3::X).extend(c.portal.frame_half_size[0]);
+    let up = (frame.rotation * Vec3::Y).extend(c.portal.frame_half_size[1]);
+    let opening = Vec2::from_array(c.portal.half_size);
+    if let Some(mat) = materials.get(&surface.material)
+        && (
+            mat.origin_ready,
+            mat.right_width,
+            mat.up_height,
+            mat.opening,
+        ) != (origin, right, up, opening)
+        && let Some(mut mat) = materials.get_mut(&surface.material)
+    {
+        mat.origin_ready = origin;
+        mat.right_width = right;
+        mat.up_height = up;
+        mat.opening = opening;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::camera::CameraProjection;
+    #[test]
+    fn near_plane_retains_only_destination_side_at_head_on_and_oblique_angles() {
+        let dest = Transform::from_xyz(3., 0., 0.).with_rotation(Quat::from_rotation_y(1.1));
+        for distance in [0.001, 0.04, 1.5] {
+            for yaw in [0., 0.35, -0.22] {
+                let normal = dest.rotation * Vec3::Z;
+                let camera = Transform::from_translation(dest.translation - normal * distance)
+                    .looking_to(normal, Vec3::Y)
+                    .with_rotation(
+                        dest.rotation * Quat::from_rotation_y(std::f32::consts::PI + yaw),
+                    );
+                let matrix = clipped_projection(camera, dest, 1.6).get_clip_from_view()
+                    * camera.to_matrix().inverse();
+                for (offset, inside) in [(-distance * 0.5, false), (0.05, true)] {
+                    let clip = matrix * (dest.translation + normal * offset).extend(1.);
+                    assert_eq!(
+                        clip.z <= clip.w && clip.z >= 0.,
+                        inside,
+                        "distance={distance} yaw={yaw} clip={clip:?}"
+                    );
+                }
+            }
+        }
+    }
+}
