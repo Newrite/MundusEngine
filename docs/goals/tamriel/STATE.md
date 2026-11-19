@@ -54,7 +54,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | STREAM | OPEN | `bd1826f` подтвердил 200k V6 coverage/trajectory, 5k/200k exact карты LOD/mip и профиль p95/p99 0,507/0,608 мс, 0/3288 moving >2 мс. Ранее `59ec9fa` подтвердил тесный terrain budget, release и reload. Точный целевой exterior открыт. [Замеры](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | Свежий `d154071`→`bd1826f` Tracy 3440/200k/горизонт/64 MiB. CPU streaming p95/p99 0,542/0,632→0,507/0,608 мс, 0 кадров >2 мс в обоих. Западный p99 0,651→0,695 мс. Порог p95 0,5 мс открыт. PresentMon по-прежнему пуст. Скрытый Win32 FIFO подтверждает capability первого пикселя на выходе, без замера actual viewer или visibility. Последние подтверждённые 111,10 FPS и шесть кругов с небольшим ростом RAM относятся к `5c00ea4`. [Профиль](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Показ](STATIC_MESH_BATCHES_EVIDENCE.md) |
+| PERF | BLOCKED | `d154071`→`bd1826f`, Tracy 3440/200k/горизонт/64 MiB. CPU streaming p95/p99 0,542/0,632→0,507/0,608 мс, 0 кадров >2 мс в обоих. Западный p99 0,651→0,695 мс. Порог p95 0,5 мс открыт. PresentMon пуст. В отдельном активном Win32 FIFO 174 полных Vulkan timing records вернули нулевой timestamp первого пикселя на выходе. Последние подтверждённые 111,10 FPS и шесть кругов с небольшим ростом RAM относятся к `5c00ea4`. [Профиль](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Нативная проба](NATIVE_PRESENTATION_EVIDENCE.md) · [Показ](STATIC_MESH_BATCHES_EVIDENCE.md) |
 | START | BLOCKED | `d154071`→`bd1826f` при 3440/200k/64 MiB. От процесса до GPU-ready 1,505→1,429 с, первый route readback 1,538→1,456 с. Один warm-intent наблюдаемый запуск на вариант. Предыдущий WPR вернул `0x80070005`. По пяти архивным Tracy один texture startup выброс 113,972 мс, не разделённый на write/cache/scheduler. Cold I/O, shader miss и целевой корпус открыты. [Замеры](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | EDITOR | OPEN | `bd1826f` подтвердил кисть, Undo/Redo, Save/cook и exact live/cooked loose PNG, две страницы, 13 точек шва, семь границ. V7 endpoint прошёл Save/reopen/repack, 22 PNG совпали в pack/loose. `6c7b917` ранее подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
@@ -1377,3 +1377,113 @@ swapchain и собственно timestamps ещё не измерены.
 Следующий полезный контроль presentation — реальные
 отметки одного swapchain с отделением output stage от
 visibility. Исходная приёмка остаётся прежней.
+## Нативные отметки показа и измерение старта
+
+Предыдущий этап — прогресс. `d35d89f` чиста, `bd1826f`
+дал p95/p99 стриминга 0,507/0,608 мс, сохранил GPU
+кадры и editor round trip. PresentMon всё ещё пуст.
+Скрытый Win32 FIFO сообщил stage mask 0x5, а реальные
+значения со swapchain отсутствуют. Это отдельная
+незакрытая часть исходной приёмки.
+
+1. Вне production собрать небольшой пробный
+   Win32 Vulkan viewer с известным RTX 4070
+   621.14, DISPLAY1, оконным FIFO 3440×1440.
+   Свой HWND в текущем сеансе, ограниченный срок
+   и число кадров. Очищаем swapchain images
+   своим цветом, проверяем actual format/extent,
+   поверхность и enabled device features. Запрашиваем
+   только поддержанные этапы, present ID монотонен.
+   Timing queue ограничена, результаты полностью
+   вычитываются, QPC и домены записываются отдельно.
+   `targetTime=0`, никакого режима планирования.
+2. Оракул проверяет source/driver/monitor, наличие
+   однозначной связи ID, полные уникальные записи,
+   отсутствие нулей или явные пропуски, порядок
+   timestamp и clock-domain. Queue end, pixel out
+   и visible разделены. По первому моменту отправки
+   пикселя или интервалу настоящего тестового окна
+   нельзя выдать p95 полного Mundus viewer. Готовность
+   Ext к внедрению определяется настоящими данными,
+   а не наличием флага. [Vulkan timing](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_present_timing.html)
+3. Параллельно отдельный worktree проверяет точки
+   интеграции в pinned wgpu-hal 30.0.2 и Bevy 0.20.1.
+   Предпочтителен малый opt-in диагностический путь.
+   Изменения default и shader/settings не нужны.
+   Vendor patch рассматривается после фактических
+   timestamp, с явным ABI и жизненным циклом swapchain.
+4. Независимо подготовить точную Tracy диагностику
+   старта. Наблюдение под прежним BufWriter измеряет
+   только реальные write/flush и их объём. Разделить
+   demand, poll, bind и schedule в текущем startup.
+   Обычный режим и CSV shape сохраняются. Exact
+   build, trusted входы, несколько запусков по
+   очереди; первый запуск без pre-read и немедленный
+   повтор помечаются буквально. Перезапуск ОС,
+   drop caches или изменение системных настроек
+   не требуются. Никуда не относить старые 114 мс,
+   если такой же выброс в новом захвате не повторился.
+
+Самопроверка. Пробный кадр принадлежит только нашему
+окну. Все Vulkan наработки в процессе и worker scope.
+Сравнение не опирается на предполагаемый 120 Hz.
+Неподдерживаемый или невалидный этап остаётся без
+данных. Сборки, капабилити и точные измерения не
+могут закрыть полный import, холодный старт или
+целевой preset без соответствующего доказательства.
+
+Нативный probe готовит `release_flight` · Sol / high
+в `artifacts/native-presentation/probe`. Pinned ash
+0.38 и windows-sys, минимальный rev3 ABI. Сборка и
+физический запуск получают раздельные слоты.
+`terrain_tiles` · Astra / high независимо подтвердил
+владение native create_swapchain/present в wgpu-hal.
+Raw init Bevy может расширить фичи device, но не
+может добавить PresentId2 и timing PNext. Проверены
+зависимости calibrated timestamps и отдельный ID2.
+Полный timing queue может завершить сам present
+ошибкой после потребления wait semaphore. Opt-in HAL
+нужен только после истинных данных. См.
+`artifacts/native-presentation/integration/REVIEW.md`.
+
+Startup telemetry `19736fb` в `work/startup-texture-write-probe`,
+отдельный `.worktrees/streaming-tracy`. Точные роли
+demand/poll/bind/schedule и TraceFile под прежним
+BufWriter. CSV shape/error order сохранены.
+`front_projection_review` проверил ordinary cfg:
+после раскрытия alias и удаления Tracy spans файл
+побайтно равен baseline. requested_bytes — размер
+аргумента, не подтверждение записи на диск.
+`artifacts/startup-telemetry/PROTOCOL.md` фиксирует
+хеши после измерения и первый запуск без pre-read
+плюс immediate repeat. На `19736fb` прошли 171 workspace-тест,
+отдельный тест записи с Tracy, форматирование и строгий Clippy
+в обеих конфигурациях. Закреплённая release-сборка Tracy
+готова с 18:04:58 UTC, SHA-256 `C93637EC81E1FC77949EB07D969A2C969CE90EC633389538E5FF63D509FC9ED6`.
+Слот измерения остаётся последовательным.
+
+Независимое ревью probe уточнило условия завершения: ответ
+`VK_NOT_READY` до первого present допустим. Семафоры и swapchain
+освобождаются после подтверждения present fences, включая случай
+отклонённого present с поставленными в очередь операциями. При
+анализе интервалы связываются только с кадрами подтверждённого окна,
+геометрии и одного стабильного домена. Остальные записи пригодны
+для отчёта о доступности отдельных этапов.
+
+`standalone-fifo-01` закрыт без ошибок и watchdog. Windows
+ограничила client, использован заявленный запасной 3408×1355
+на DISPLAY1 3440×1440@120, 180 foreground sends. Записано
+174 полных timing-ответа и 180 signaled retirement fences.
+На всех 174 этап `FIRST_PIXEL_OUT` вернул 0, `FIRST_PIXEL_VISIBLE`
+не объявлен, последние шесть ID остались без записей. Показ
+и FPS этой пробой не измерены. Форк `wgpu-hal` пока не принят.
+[Отчёт нативной пробы](NATIVE_PRESENTATION_EVIDENCE.md)
+
+Точный Tracy-профиль `19736fb` завершил два полных горизонтальных
+пролёта на 200k. Readiness основного вида 1,659/1,650 с, первый
+readback 1,702/1,694 с, память с активным Tracy 872,586/870,125 MiB.
+При первом запросе texture Update 0,192/0,168 мс, из них один
+`File::write` в demand 0,074/0,076 мс. Все файловые записи сверены
+с завершёнными CSV. Исторические 113,972 мс не повторились.
+Состояние системного и shader кешей неизвестно. PresentMon пуст.
+[Отчёт стартовой телеметрии](STARTUP_TELEMETRY_EVIDENCE.md)
