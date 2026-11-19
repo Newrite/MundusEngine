@@ -24,7 +24,9 @@ pub use records::{
     BaseGeometry, BaseObject, Bounds, Placement, PlacementMarker, Primitive, Space, SpaceScene,
     SpawnPoint, WorldIndex, WorldRepresentation,
 };
-pub use terrain::{Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSurface};
+pub use terrain::{
+    Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSampleChange, TerrainSurface,
+};
 pub use terrain_pages::{
     TerrainLayout, TerrainLod, TerrainPage, TerrainPageSnapshot, TerrainTile, TerrainVertex,
 };
