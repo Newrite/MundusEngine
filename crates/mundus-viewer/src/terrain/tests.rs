@@ -408,7 +408,7 @@ fn repeated_window_traversal_keeps_page_and_draw_records_bounded_at_the_window_b
     for x in (2..12).chain((2..12).rev()).cycle().take(60) {
         let eye = Vec2::new(x as f32 * 16. + 1., 33.);
         f.terrain.rooms.get_mut("yard").unwrap().eye = Some(eye);
-        f.terrain.admit_views("yard", 0).unwrap();
+        f.terrain.admit_views("yard").unwrap();
         for _ in 0..26 {
             let before = f.terrain.counts("yard").0;
             f.terrain
@@ -501,7 +501,7 @@ fn movement_waits_for_the_diagonal_edge_core_and_keeps_rotation_when_held() {
 fn failed_edge_upload_preserves_confirmed_camera_and_other_directions() {
     let mut f = Fixture::grid(64, 64, false);
     f.terrain.rooms.get_mut("yard").unwrap().eye = Some(Vec2::splat(33.));
-    f.terrain.admit_views("yard", 0).unwrap();
+    f.terrain.admit_views("yard").unwrap();
     let source = f.terrain.rooms["yard"].source.clone();
     for coord in source.window([2, 2], 1) {
         f.upload_at(coord, 0, true);
@@ -574,7 +574,7 @@ fn adjacent_handoffs_reclaim_the_wrong_edge_and_keep_the_current_core_under_pres
         let bytes = source.coarse_cost([0, 0]).gpu;
         f.terrain.budgets.gpu_bytes = bytes * slots;
         f.terrain.radius_override = Some(-1.);
-        f.terrain.admit_views("yard", 0).unwrap();
+        f.terrain.admit_views("yard").unwrap();
         for _ in 0..slots {
             assert!(f.service_coarse());
         }
@@ -587,7 +587,7 @@ fn adjacent_handoffs_reclaim_the_wrong_edge_and_keep_the_current_core_under_pres
             .collect::<Vec<_>>();
         assert_ne!(f.terrain.flight_coverage("yard", to), Some((9, 9)));
         f.terrain.request_steps(("yard", to), None);
-        f.terrain.admit_views("yard", 0).unwrap();
+        f.terrain.admit_views("yard").unwrap();
         for _ in 0..35 {
             assert_eq!(f.terrain.flight_coverage("yard", from), Some((9, 9)));
             assert!(f.terrain.reserved <= slots * bytes);
@@ -676,7 +676,7 @@ fn held_portal_requests_the_actual_exit_when_its_mapped_eye_is_many_cells_away()
     let bytes = source.coarse_cost([0, 0]).gpu;
     f.terrain.budgets.gpu_bytes = f.terrain.reserved + 9 * bytes;
     f.terrain.radius_override = Some(-1.);
-    f.terrain.admit_views("courtyard", 0).unwrap();
+    f.terrain.admit_views("courtyard").unwrap();
     for _ in 0..9 {
         assert!(f.service_coarse());
     }
@@ -704,7 +704,7 @@ fn held_portal_requests_the_actual_exit_when_its_mapped_eye_is_many_cells_away()
     assert_eq!(f.world.resource::<Pilot>().space, "courtyard");
     f.terrain = f.world.remove_resource().unwrap();
     f.rooms = f.world.remove_resource().unwrap();
-    f.terrain.admit_views("courtyard", 0).unwrap();
+    f.terrain.admit_views("courtyard").unwrap();
     let dest = &f.terrain.rooms["observatory"];
     assert_ne!(dest.cores.first, Some(source.center(mapped_eye.xz())));
     assert!(dest.cores.first.is_some());

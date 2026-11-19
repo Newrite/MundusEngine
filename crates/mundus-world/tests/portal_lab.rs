@@ -1112,3 +1112,366 @@ fn brush_hits_the_published_sample_position_at_large_origins() {
     assert_eq!(terrain.sample(marked).unwrap().material, 42);
     assert_ne!(terrain.sample([2, 0]).unwrap().material, 42);
 }
+fn open_with_layer(layer: &Value) -> WorldEditor {
+    let mut keys = Vec::new();
+    let editor = WorldEditor::open_index(|key| {
+        keys.push(key.to_owned());
+        if key == USER_LAYER_KEY {
+            Ok(serde_json::to_vec(layer).unwrap())
+        } else {
+            source(key)
+        }
+    })
+    .unwrap();
+    assert_eq!(keys, [WORLD_INDEX_KEY, USER_LAYER_KEY]);
+    assert_eq!(editor.resident_scene_count(), 0);
+    assert_eq!(editor.resident_terrain_sample_bytes(), 0);
+    editor
+}
+
+fn inherited_placement(id: &str) -> Value {
+    json!({
+        "version": WORLD_FORMAT_VERSION, "world": "portal-lab", "portals": [], "terrain_samples": [],
+        "placements": [{ "space": "observatory", "id": id,
+            "pose": { "translation": [-1.25, 0.9, -2.1], "rotation": [0.0,0.0,0.0,1.0] } }]
+    })
+}
+
+#[test]
+fn lazy_save_preserves_unvisited_entries_and_offscreen_history() {
+    let inherited = inherited_placement("sculpture");
+    let mut editor = open_with_layer(&inherited);
+    let load = |editor: &WorldEditor| {
+        editor
+            .begin_scene_load("courtyard")
+            .unwrap()
+            .load(source)
+            .unwrap()
+    };
+    let loaded = load(&editor);
+    let key = &editor.index().space("courtyard").unwrap().scene;
+    assert_eq!(loaded.raw_bytes(), source(key).unwrap().len());
+    let terrain = loaded.scene().terrain.as_ref().unwrap();
+    let coord = [15, 16];
+    let [x, _, z] = terrain.sample_position(coord).unwrap();
+    let before = terrain.sample(coord).unwrap();
+    let brush = TerrainBrush {
+        center: [x, z],
+        radius: terrain.spacing * 0.25,
+        edit: TerrainEdit::Height { delta: 0.25 },
+    };
+    let pose = Pose {
+        translation: [-2.0, 0.8, 8.2],
+        ..Pose::IDENTITY
+    };
+    assert!(editor.apply_terrain_brush("courtyard", brush).is_err());
+    assert!(
+        editor
+            .set_placement_pose("courtyard", "obelisk", pose)
+            .is_err()
+    );
+    assert!(editor.install_scene(loaded));
+    assert!(editor.resident_terrain_sample_bytes() > 0);
+    assert!(
+        editor
+            .set_placement_pose("courtyard", "obelisk", pose)
+            .unwrap()
+    );
+    assert!(editor.apply_terrain_brush("courtyard", brush).unwrap());
+    let Some(EditorChange::Terrain {
+        pages: dirty,
+        samples: forward,
+        ..
+    }) = editor.take_last_change()
+    else {
+        panic!("terrain edit")
+    };
+    let revision = editor.scene_revision("courtyard");
+    let stale = editor.begin_scene_load("courtyard").unwrap();
+    editor.evict_scene("courtyard");
+    assert_eq!(editor.resident_terrain_sample_bytes(), 0);
+    assert!(editor.undo());
+    assert!(editor.scene_revision("courtyard") > revision);
+    let Some(EditorChange::Terrain { pages, samples, .. }) = editor.take_last_change() else {
+        panic!("offscreen terrain undo")
+    };
+    assert_eq!(pages, dirty);
+    assert_eq!(
+        samples,
+        [TerrainSampleChange {
+            coordinate: coord,
+            before: forward[0].after,
+            after: before
+        }]
+    );
+    assert!(!editor.install_scene(stale.load(source).unwrap()));
+    assert!(editor.undo());
+    assert!(editor.redo());
+    assert!(editor.redo());
+    let mut reads = Vec::new();
+    let mut saved = Vec::new();
+    editor
+        .publish_validated_user_layer(
+            |key| {
+                reads.push(key.to_owned());
+                source(key)
+            },
+            |layer| layer.write(&mut saved),
+        )
+        .unwrap();
+    assert_eq!(
+        reads,
+        [editor.index().space("observatory").unwrap().scene.as_str()]
+    );
+    assert_eq!(editor.resident_scene_count(), 0);
+    let mut again = Vec::new();
+    editor
+        .publish_validated_user_layer(
+            |key| panic!("repeated read of {key}"),
+            |layer| layer.write(&mut again),
+        )
+        .unwrap();
+    assert_eq!(again, saved);
+    let layer: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(layer["placements"][1], inherited["placements"][0]);
+    assert_eq!(layer["terrain_samples"][0]["coordinate"], json!(coord));
+    let reopened = WorldEditor::open(|key| {
+        if key == USER_LAYER_KEY {
+            Ok(saved.clone())
+        } else {
+            source(key)
+        }
+    })
+    .unwrap();
+    assert!(editor.install_scene(load(&editor)));
+    assert_eq!(editor.scene("courtyard"), reopened.scene("courtyard"));
+    let courtyard = editor.scene("courtyard").unwrap();
+    assert_eq!(
+        courtyard.terrain.as_ref().unwrap().sample(coord),
+        Some(forward[0].after)
+    );
+    assert_eq!(
+        courtyard
+            .placements
+            .iter()
+            .find(|p| p.id == "obelisk")
+            .unwrap()
+            .pose,
+        pose
+    );
+}
+
+#[test]
+fn invalid_unvisited_overrides_leave_save_destination_untouched() {
+    let mut editor = open_with_layer(&inherited_placement("missing-placement"));
+    let previous = b"previous layer".to_vec();
+    let mut output = previous.clone();
+    let error = editor
+        .publish_validated_user_layer(source, |layer| layer.write(&mut output))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(USER_LAYER_KEY) && error.contains("missing-placement"),
+        "{error}"
+    );
+    assert_eq!(output, previous);
+    assert_eq!(editor.resident_scene_count(), 0);
+    assert!(editor.write_user_layer(&mut output).is_err());
+    assert_eq!(output, previous);
+}
+
+#[test]
+fn baseline_stays_bound_while_an_evicted_room_has_redo() {
+    let mut editor = WorldEditor::open_index(source).unwrap();
+    let load = |editor: &WorldEditor| {
+        editor.begin_scene_load("courtyard").unwrap().load(|key| {
+            let mut changed = source(key)?;
+            changed.push(b' ');
+            Ok(changed)
+        })
+    };
+    let first = editor
+        .begin_scene_load("courtyard")
+        .unwrap()
+        .load(source)
+        .unwrap();
+    assert!(editor.install_scene(first));
+    let pose = Pose {
+        translation: [-2.0, 0.8, 8.2],
+        ..Pose::IDENTITY
+    };
+    assert!(
+        editor
+            .set_placement_pose("courtyard", "obelisk", pose)
+            .unwrap()
+    );
+    editor.evict_scene("courtyard");
+    assert!(
+        load(&editor)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("baseline changed")
+    );
+    assert!(editor.undo());
+    assert!(
+        load(&editor)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("baseline changed")
+    );
+    let portal = editor.index().portals[0].id.clone();
+    assert!(editor.set_portal_half_size(&portal, [1.1, 1.6]).unwrap());
+    assert!(!editor.redo());
+    assert!(editor.install_scene(load(&editor).unwrap()));
+}
+
+#[test]
+fn an_older_request_cannot_reinstate_a_canonicalized_inherited_patch() {
+    let mut inherited = inherited_placement("sculpture");
+    let key = authored_index().space("observatory").unwrap().scene.clone();
+    let mut scene = SpaceScene::from_bytes(&source(&key).unwrap()).unwrap();
+    let sculpture = scene
+        .placements
+        .iter_mut()
+        .find(|p| p.id == "sculpture")
+        .unwrap();
+    inherited["placements"][0]["pose"] = json!(sculpture.pose);
+    sculpture.pose.translation[0] += 0.25;
+    let replacement = serde_json::to_vec(&scene).unwrap();
+    for validate_with_save in [true, false] {
+        let mut editor = open_with_layer(&inherited);
+        let delayed = editor.begin_scene_load("observatory").unwrap();
+        let revision = editor.scene_revision("observatory");
+        if validate_with_save {
+            let mut saved = Vec::new();
+            editor
+                .publish_validated_user_layer(source, |layer| layer.write(&mut saved))
+                .unwrap();
+            let layer: Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(layer["placements"], json!([]));
+            assert!(editor.scene_revision("observatory") > revision);
+        } else {
+            let current = editor
+                .begin_scene_load("observatory")
+                .unwrap()
+                .load(source)
+                .unwrap();
+            assert!(editor.install_scene(current));
+            assert_eq!(editor.scene_revision("observatory"), revision);
+        }
+        let stale = delayed.load(|_| Ok(replacement.clone())).unwrap();
+        assert!(!editor.install_scene(stale));
+        let fresh = editor
+            .begin_scene_load("observatory")
+            .unwrap()
+            .load(|_| Ok(replacement.clone()))
+            .unwrap();
+        assert!(editor.install_scene(fresh));
+        assert_eq!(editor.scene("observatory"), Some(&scene));
+    }
+}
+
+#[test]
+fn failed_multi_scene_save_revalidates_every_inherited_room_on_retry() {
+    let mut inherited = inherited_placement("sculpture");
+    inherited["placements"].as_array_mut().unwrap().push(json!({
+        "space": "courtyard", "id": "obelisk",
+        "pose": { "translation": [-2.0, 0.8, 8.2], "rotation": [0.0,0.0,0.0,1.0] }
+    }));
+    let mut editor = open_with_layer(&inherited);
+    let courtyard = editor.index().space("courtyard").unwrap().scene.clone();
+    let observatory = editor.index().space("observatory").unwrap().scene.clone();
+    let mut serialized = Vec::new();
+    let failure = editor
+        .publish_validated_user_layer(source, |layer| -> Result<(), Box<dyn std::error::Error>> {
+            layer.write(&mut serialized)?;
+            Err(io::Error::other("failed to publish serialized layer").into())
+        })
+        .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("failed to publish serialized layer")
+    );
+    let proposed: Value = serde_json::from_slice(&serialized).unwrap();
+    assert_eq!(proposed["placements"].as_array().unwrap().len(), 2);
+    assert_eq!(editor.scene_revision("courtyard"), 0);
+    assert_eq!(editor.scene_revision("observatory"), 0);
+    for (replaced, missing, expected_reads) in [
+        (
+            &observatory,
+            "sculpture",
+            vec![courtyard.as_str(), observatory.as_str()],
+        ),
+        (&courtyard, "obelisk", vec![courtyard.as_str()]),
+    ] {
+        let mut reads = Vec::new();
+        let mut output = Vec::new();
+        let error = editor
+            .publish_validated_user_layer(
+                |key| {
+                    reads.push(key.to_owned());
+                    let bytes = source(key)?;
+                    if key == replaced {
+                        let mut scene = SpaceScene::from_bytes(&bytes).unwrap();
+                        scene.placements.retain(|placement| placement.id != missing);
+                        Ok(serde_json::to_vec(&scene).unwrap())
+                    } else {
+                        Ok(bytes)
+                    }
+                },
+                |layer| layer.write(&mut output),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(missing), "{error}");
+        assert_eq!(reads, expected_reads);
+        assert!(output.is_empty());
+        assert_eq!(editor.scene_revision("courtyard"), 0);
+        assert_eq!(editor.scene_revision("observatory"), 0);
+        assert_eq!(editor.resident_scene_count(), 0);
+    }
+
+    struct FailedWriter;
+    impl io::Write for FailedWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("destination full"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    assert!(
+        editor
+            .publish_validated_user_layer(source, |layer| layer.write(FailedWriter))
+            .unwrap_err()
+            .to_string()
+            .contains("destination full")
+    );
+    assert_eq!(editor.scene_revision("courtyard"), 0);
+    assert_eq!(editor.scene_revision("observatory"), 0);
+    let mut reads = Vec::new();
+    let mut saved = Vec::new();
+    editor
+        .publish_validated_user_layer(
+            |key| {
+                reads.push(key.to_owned());
+                source(key)
+            },
+            |layer| layer.write(&mut saved),
+        )
+        .unwrap();
+    assert_eq!(reads, [courtyard, observatory]);
+    assert_eq!(editor.scene_revision("courtyard"), 1);
+    assert_eq!(editor.scene_revision("observatory"), 1);
+    assert_eq!(editor.resident_scene_count(), 0);
+    let mut again = Vec::new();
+    editor
+        .publish_validated_user_layer(
+            |key| panic!("unexpected read of {key}"),
+            |layer| layer.write(&mut again),
+        )
+        .unwrap();
+    assert_eq!(again, saved);
+}

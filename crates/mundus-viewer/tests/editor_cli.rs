@@ -51,3 +51,28 @@ fn terrain_edit_route_requires_an_editor_and_a_single_route() {
         assert!(!evidence.exists());
     }
 }
+
+#[test]
+fn authoring_residency_flags_require_their_matching_route_and_editor() {
+    for (args, diagnostic) in [
+        (
+            &["--authoring-residency-reopen"][..],
+            "requires --authoring-residency-route",
+        ),
+        (
+            &["--authoring-residency-route", "output"][..],
+            "requires --editor",
+        ),
+        (
+            &["--authoring-residency-route", "one", "--route", "two"][..],
+            "choose one route",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mundus-viewer"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+    }
+}

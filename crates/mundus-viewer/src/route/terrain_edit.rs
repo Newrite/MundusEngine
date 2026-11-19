@@ -105,7 +105,7 @@ impl Observation<'_, '_> {
         }
         let (_, root, revision, _) = stream.terrain_rooms().find(|(name, ..)| *name == SPACE)?;
         let visible = self.visible.get(self.surface.main_camera).ok()?;
-        if terrain.counts(SPACE).0 != PAGES.len() || revision != stream.revision {
+        if terrain.counts(SPACE).0 != PAGES.len() || revision != stream.room_revision(SPACE) {
             return None;
         }
         let mut pages = Vec::with_capacity(PAGES.len());
@@ -521,8 +521,7 @@ fn record_frame(
             } else {
                 route.handoff.is_some() && status.is_some_and(|status| status.discarded > 0)
             };
-            if applied {
-                editor.save().map_err(|error| error.to_string())?;
+            if applied && editor.request_or_poll_save()? {
                 route.step = Step::After;
             }
             return Ok(false);

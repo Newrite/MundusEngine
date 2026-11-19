@@ -91,11 +91,6 @@ impl Terrain {
         usize::try_from(u64::from(z) * u64::from(width) + u64::from(x)).ok()
     }
 
-    pub(crate) fn coordinate(&self, index: usize) -> [u32; 2] {
-        let width = self.dimensions[0] as usize;
-        [(index % width) as u32, (index / width) as u32]
-    }
-
     pub(crate) fn validate(&self) -> Result<(), WorldError> {
         let [width, depth] = self.dimensions;
         let count = usize::try_from(u64::from(width) * u64::from(depth));
@@ -153,7 +148,7 @@ impl Terrain {
         &self,
         space: &Space,
         brush: TerrainBrush,
-    ) -> Result<Vec<SampleChange>, WorldError> {
+    ) -> Result<Vec<TerrainSampleChange>, WorldError> {
         brush.validate()?;
         let [x, z] = brush.center.map(f64::from);
         let radius = f64::from(brush.radius);
@@ -191,8 +186,8 @@ impl Terrain {
                 }
                 if after != before {
                     Self::check_height(after.height, space)?;
-                    changes.push(SampleChange {
-                        index,
+                    changes.push(TerrainSampleChange {
+                        coordinate,
                         before,
                         after,
                     });
@@ -235,13 +230,6 @@ impl TerrainBrush {
         }
         Err(invalid("invalid terrain brush"))
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SampleChange {
-    pub(crate) index: usize,
-    pub(crate) before: TerrainSample,
-    pub(crate) after: TerrainSample,
 }
 
 pub(crate) fn grid_axis_position(origin: f32, spacing: f32, index: u32) -> f32 {

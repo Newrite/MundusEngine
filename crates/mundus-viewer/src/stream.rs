@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -35,7 +36,9 @@ use bevy::{
     window::PrimaryWindow,
 };
 use mundus_vfs::Vfs;
-use mundus_world::{BaseGeometry, Placement, Primitive, SpaceScene, Sun};
+use mundus_world::{BaseGeometry, LoadedAuthoringScene, Placement, Primitive, SpaceScene, Sun};
+
+mod authoring;
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
 type TerrainChanges = (
@@ -116,6 +119,7 @@ struct Resident {
     root: Entity,
     layer: usize,
     revision: u64,
+    requested_revision: u64,
     assets: Vec<DrawAsset>,
     placements: Vec<MeshPlacement>,
     preparation: Preparation,
@@ -146,19 +150,33 @@ pub struct PlacementIdentity {
 }
 
 struct Load {
+    id: u64,
     space: String,
     revision: u64,
+    author_revision: u64,
+    source: &'static str,
     cancelled: bool,
-    task: Task<Result<PreparedRoom, String>>,
+    task: Task<LoadResult>,
+}
+
+struct LoadResult {
+    raw_bytes: usize,
+    result: Result<LoadedRoom, String>,
+}
+
+enum LoadedRoom {
+    Admission(PreparedRoom, Option<Box<LoadedAuthoringScene>>),
+    Refresh(Vec<authoring::PoseUpdate>),
 }
 
 #[derive(Resource)]
 pub struct Stream {
+    author_trace: Option<authoring::Trace>,
     vfs: Arc<Vfs>,
     delay: Duration,
     inflight: Option<Load>,
     resident: BTreeMap<String, Resident>,
-    failed: HashSet<String>,
+    failed: HashMap<String, u64>,
     edit_epoch: u64,
     pub(crate) terrain_changes: BTreeMap<String, TerrainChanges>,
     pub revision: u64,
@@ -170,11 +188,12 @@ pub struct Stream {
 impl Stream {
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
+            author_trace: None,
             vfs,
             delay,
             inflight: None,
             resident: BTreeMap::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             edit_epoch: 0,
             terrain_changes: BTreeMap::new(),
             revision: 0,
@@ -183,6 +202,24 @@ impl Stream {
             requested: 0,
         }
     }
+    pub fn trace_authoring(&mut self, dir: &std::path::Path, editor: &Editor) -> io::Result<()> {
+        let mut trace = authoring::Trace::open(dir)?;
+        trace.event("open", None, "", (0, 0), editor)?;
+        self.author_trace = Some(trace);
+        Ok(())
+    }
+
+    pub fn placement_changed(&mut self, space: &str) {
+        if let Some(room) = self.resident.get_mut(space) {
+            self.revision += 1;
+            room.requested_revision = self.revision;
+        }
+    }
+
+    pub(crate) fn room_revision(&self, space: &str) -> u64 {
+        self.resident.get(space).map_or(0, |r| r.requested_revision)
+    }
+
     pub fn terrain_changed(
         &mut self,
         space: String,
@@ -199,7 +236,7 @@ impl Stream {
     pub fn ready(&self, space: &str) -> bool {
         self.aperture_ready
             && self.resident.get(space).is_some_and(|r| {
-                r.preparation.ready() && r.covered() && r.revision == self.revision
+                r.preparation.ready() && r.covered() && r.revision == r.requested_revision
             })
     }
     pub fn prepare_view(
@@ -349,7 +386,7 @@ impl Stream {
         eye: Vec3,
     ) -> bool {
         self.resident.get(space).is_some_and(|r| {
-            r.revision == self.revision
+            r.revision == r.requested_revision
                 && (r.terrain.is_none() || terrain.covered_at(space, r.root, eye))
         })
     }
@@ -388,6 +425,7 @@ impl Stream {
                 root,
                 layer: 1,
                 revision: self.revision,
+                requested_revision: self.revision,
                 assets: Vec::new(),
                 placements: Vec::new(),
                 preparation: Preparation::default(),
@@ -560,7 +598,7 @@ pub fn stream_spaces(
     index: Res<SceneIndex>,
     pilot: Res<Pilot>,
     window: Single<&Window, With<PrimaryWindow>>,
-    editor: Option<Res<Editor>>,
+    mut editor: Option<ResMut<Editor>>,
     mut stream: ResMut<Stream>,
     textures: Res<TextureStream>,
     water_normals: Res<WaterNormals>,
@@ -575,32 +613,93 @@ pub fn stream_spaces(
         .filter(|c| c.demand)
         .map(|c| c.target.space.as_str());
     let wanted = |s: &str| s == pilot.space || Some(s) == target;
-    stream.resident.retain(|name, room| {
-        if wanted(name) {
-            return true;
-        }
+    let gone: Vec<_> = stream
+        .resident
+        .keys()
+        .filter(|name| !wanted(name))
+        .cloned()
+        .collect();
+    for name in gone {
+        let room = stream.resident.remove(&name).unwrap();
         commands.entity(room.root).despawn();
+        if let Some(e) = editor.as_deref_mut() {
+            e.world.evict_scene(&name);
+            stream.note_authoring("evict", None, &name, (0, 0), Some(e), &mut exit);
+        }
         info!("release {name}");
-        false
+    }
+    stream.failed.retain(|name, generation| {
+        wanted(name) && editor.as_ref().map_or(0, |e| e.world.scene_revision(name)) == *generation
     });
-    stream.failed.retain(|name| wanted(name));
-    let revision = stream.revision;
+    let requested = stream
+        .inflight
+        .as_ref()
+        .map_or(0, |l| stream.room_revision(&l.space));
     if let Some(load) = stream.inflight.as_mut() {
-        load.cancelled |= !wanted(&load.space) || load.revision != revision;
+        load.cancelled |= !wanted(&load.space)
+            || load.revision != requested
+            || (load.source == "authoring"
+                && editor
+                    .as_ref()
+                    .is_some_and(|e| e.world.scene_revision(&load.space) != load.author_revision));
         if let Some(result) = block_on(poll_once(&mut load.task)) {
             let load = stream.inflight.take().expect("polled active load");
+            let work = (
+                result.raw_bytes,
+                result
+                    .result
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| match r {
+                        LoadedRoom::Admission(_, authoring) => authoring.as_ref(),
+                        LoadedRoom::Refresh(_) => None,
+                    })
+                    .and_then(|a| a.scene().terrain.as_ref())
+                    .map_or(0, |t| {
+                        t.samples.capacity() * size_of::<mundus_world::TerrainSample>()
+                    }),
+            );
+            let mut event = "discard";
             if load.cancelled {
                 stream.discarded += 1;
                 info!("discard {}", load.space);
             } else {
-                match result {
-                    Ok(room) => {
+                match result.result {
+                    Ok(LoadedRoom::Refresh(poses)) => {
+                        let room = stream
+                            .resident
+                            .get_mut(&load.space)
+                            .expect("current pose request");
+                        authoring::apply_poses(room, &load.space, poses, &mut commands);
+                        room.revision = load.revision;
+                        event = "refresh";
+                    }
+                    Ok(LoadedRoom::Admission(room, authoring)) => {
                         let Some(layer) = stream.layer_for_publish(&load.space) else {
                             error!("no render layer available for {}", load.space);
                             exit.write(AppExit::error());
                             return;
                         };
                         let layers = RenderLayers::layer(layer);
+                        if let Some(a) = authoring
+                            && !editor
+                                .as_deref_mut()
+                                .expect("authoring request")
+                                .world
+                                .install_scene(*a)
+                        {
+                            stream.discarded += 1;
+                            stream.note_authoring(
+                                "discard",
+                                Some(&load),
+                                &load.space,
+                                work,
+                                editor.as_deref(),
+                                &mut exit,
+                            );
+                            return;
+                        }
+                        event = "install";
                         let mut assets = Vec::with_capacity(room.objects.len());
                         let mut subjects = Vec::new();
                         let mut placements = Vec::new();
@@ -712,7 +811,8 @@ pub fn stream_spaces(
                             textures: subjects,
                             root,
                             layer,
-                            revision,
+                            revision: load.revision,
+                            requested_revision: load.revision,
                             assets,
                             placements,
                             preparation: Preparation::default(),
@@ -722,92 +822,134 @@ pub fn stream_spaces(
                         }
                     }
                     Err(err) => {
+                        event = "failure";
                         error!("loading {}: {err}", load.space);
-                        if load.space == pilot.space {
+                        if load.space == pilot.space && !stream.resident.contains_key(&load.space) {
                             exit.write(AppExit::error());
                         }
-                        stream.failed.insert(load.space);
+                        stream
+                            .failed
+                            .insert(load.space.clone(), load.author_revision);
                     }
                 }
             }
+            stream.note_authoring(
+                event,
+                Some(&load),
+                &load.space,
+                work,
+                editor.as_deref(),
+                &mut exit,
+            );
         }
     }
     if stream.inflight.is_some() {
         return;
     }
+    // All result payloads have been published or dropped. Save validation and room reads share
+    // this admission point so the next room cannot overlap a temporary validation scene.
+    if let Some(e) = editor.as_deref_mut()
+        && let Err(err) = stream.service_save(e)
+    {
+        error!("authoring save evidence: {err}");
+        exit.write(AppExit::error());
+        return;
+    }
     let next = std::iter::once(pilot.space.as_str())
         .chain(target)
         .find(|s| {
-            !stream.failed.contains(*s)
+            !stream.failed.contains_key(*s)
                 && !stream
                     .resident
                     .get(*s)
-                    .is_some_and(|r| r.revision == revision)
+                    .is_some_and(|r| r.revision == r.requested_revision)
         });
     let Some(name) = next else { return };
     let Some(space) = index.space(name) else {
         return;
     };
     let space = space.clone();
-    let key = space.scene.clone();
-    // WorldEditor validates records when opening a layer and before each edit.
-    // Freeze room metadata for publication. Terrain workers snapshot samples
-    // separately, only once a page is admitted to the streaming budget.
-    let snapshot = editor.as_ref().map(|e| {
-        let scene = e.world.scene(name).expect("editor owns indexed scene");
-        SpaceScene {
-            terrain: None,
-            terrain_pages: scene.terrain.as_ref().map(Into::into),
-            placements: scene.placements.clone(),
-            sun: scene.sun,
-            water_surfaces: scene.water_surfaces.clone(),
-            grass_patches: scene.grass_patches.clone(),
-            version: scene.version,
-            space: scene.space.clone(),
+    let author_revision = editor.as_ref().map_or(0, |e| e.world.scene_revision(name));
+    let input = if let Some(e) = &editor {
+        if let Some(scene) = e.world.scene(name) {
+            Some(authoring::EditorInput::Resident(scene.placements.clone()))
+        } else {
+            match e.world.begin_scene_load(name) {
+                Ok(request) => Some(authoring::EditorInput::Load(request)),
+                Err(err) => {
+                    error!("authoring request for {name}: {err}");
+                    exit.write(AppExit::error());
+                    return;
+                }
+            }
         }
-    });
+    } else {
+        None
+    };
     let vfs = Arc::clone(&stream.vfs);
     let slots = Arc::clone(&index.2);
     let index = Arc::clone(&index.0);
-    let expected = name.to_owned();
     let delay = stream.delay;
     info!("request {name}");
     stream.requested += 1;
-    stream.inflight = Some(Load {
+    let load = Load {
+        id: u64::from(stream.requested),
         space: name.to_owned(),
-        revision,
+        revision: stream.room_revision(name),
+        source: input.as_ref().map_or("runtime", |i| i.source()),
+        author_revision,
         cancelled: false,
         task: IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            if let Some(scene) = snapshot {
-                return prepare(scene, space.bounds, true);
-            }
-            let scene = {
-                let bytes = {
-                    #[cfg(feature = "tracy")]
-                    let _zone = info_span!("streaming.worker.room.read").entered();
-                    vfs.read(&key).map_err(|e| format!("{key}: {e}"))?
-                };
-                #[cfg(feature = "tracy")]
-                let _zone = info_span!("streaming.worker.room.decode").entered();
-                SpaceScene::from_bytes(&bytes).map_err(|e| format!("{key}: {e}"))?
+            let mut raw_bytes = 0;
+            let result = if let Some(input) = input {
+                input.prepare(&vfs, space.bounds, &index, &slots, &mut raw_bytes)
+            } else {
+                read_runtime(&vfs, &space, &index, &slots)
+                    .map(|room| LoadedRoom::Admission(room, None))
             };
-            scene
-                .check_in_space(
-                    &space,
-                    index.representation,
-                    |id| slots.bases.get(id).map(|&i| &index.base_objects[i]),
-                    |id| slots.meshes.get(id).map(|&i| &index.meshes[i]),
-                )
-                .map_err(|e| e.to_string())?;
-            if scene.space != expected {
-                return Err(format!("{key}: expected {expected}, got {}", scene.space));
-            }
-            prepare(scene, space.bounds, false)
+            LoadResult { raw_bytes, result }
         }),
-    });
+    };
+    stream.note_authoring(
+        "request",
+        Some(&load),
+        name,
+        (0, 0),
+        editor.as_deref(),
+        &mut exit,
+    );
+    stream.inflight = Some(load);
+}
+
+fn read_runtime(
+    vfs: &Vfs,
+    space: &mundus_world::Space,
+    index: &mundus_world::WorldIndex,
+    slots: &crate::ModelSlots,
+) -> Result<PreparedRoom, String> {
+    let key = &space.scene;
+    let scene = {
+        let bytes = {
+            #[cfg(feature = "tracy")]
+            let _zone = info_span!("streaming.worker.room.read").entered();
+            vfs.read(key).map_err(|e| format!("{key}: {e}"))?
+        };
+        #[cfg(feature = "tracy")]
+        let _zone = info_span!("streaming.worker.room.decode").entered();
+        SpaceScene::from_bytes(&bytes).map_err(|e| format!("{key}: {e}"))?
+    };
+    scene
+        .check_in_space(
+            space,
+            index.representation,
+            |id| slots.bases.get(id).map(|&i| &index.base_objects[i]),
+            |id| slots.meshes.get(id).map(|&i| &index.meshes[i]),
+        )
+        .map_err(|e| format!("{key}: {e}"))?;
+    prepare(scene, space.bounds, false)
 }
 
 fn prepare(
@@ -977,6 +1119,7 @@ mod tests {
                     root: Entity::PLACEHOLDER,
                     layer,
                     revision: 0,
+                    requested_revision: 0,
                     assets: Vec::new(),
                     placements: Vec::new(),
                     preparation: Preparation::default(),

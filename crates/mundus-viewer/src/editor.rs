@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     error::Error,
     fs,
-    io::{BufWriter, Write},
+    io::{self, BufWriter, Write},
     path::PathBuf,
     sync::Arc,
 };
@@ -25,6 +25,7 @@ struct PlacementSelection {
 pub struct Editor {
     pub world: WorldEditor,
     directory: PathBuf,
+    save: Save,
     selections: HashMap<String, PlacementSelection>,
     portal: Option<String>,
     half_size: [f32; 2],
@@ -37,11 +38,20 @@ pub struct Editor {
     message: String,
 }
 
+#[derive(Default)]
+enum Save {
+    #[default]
+    Idle,
+    Queued,
+    Finished(Result<(), String>),
+}
+
 impl Editor {
     pub fn new(world: WorldEditor, directory: PathBuf) -> Self {
         Self {
             world,
             directory,
+            save: Save::Idle,
             selections: HashMap::new(),
             portal: None,
             half_size: [0.; 2],
@@ -55,28 +65,52 @@ impl Editor {
         }
     }
 
-    pub(crate) fn save(&mut self) -> Result<(), Box<dyn Error>> {
-        let result = self.write_layer();
+    pub(crate) fn request_save(&mut self) {
+        self.save = Save::Queued;
+    }
+
+    pub(crate) fn save_queued(&self) -> bool {
+        matches!(self.save, Save::Queued)
+    }
+
+    /// The first call queues a save. Later calls consume its result once publication finishes.
+    pub(crate) fn request_or_poll_save(&mut self) -> Result<bool, String> {
+        if let Save::Finished(result) = std::mem::replace(&mut self.save, Save::Queued) {
+            self.save = Save::Idle;
+            return result.map(|()| true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn finish_save(&mut self, read: impl FnMut(&str) -> io::Result<Vec<u8>>) -> bool {
+        let result = self.write_layer(read).map_err(|error| error.to_string());
         self.message = match &result {
             Ok(()) => format!("Saved {USER_LAYER_KEY}"),
             Err(error) => format!("Save failed · {error}"),
         };
-        result
+        let published = result.is_ok();
+        self.save = Save::Finished(result);
+        published
     }
 
-    fn write_layer(&self) -> Result<(), Box<dyn Error>> {
+    fn write_layer(
+        &mut self,
+        read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+    ) -> Result<(), Box<dyn Error>> {
         let output = self.directory.join(USER_LAYER_KEY);
         let parent = output.parent().ok_or("missing edit layer directory")?;
-        fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        {
-            let mut writer = BufWriter::new(temp.as_file_mut());
-            self.world.write_user_layer(&mut writer)?;
-            writer.flush()?;
-        }
-        temp.as_file().sync_all()?;
-        temp.persist(output)?;
-        Ok(())
+        self.world.publish_validated_user_layer(read, |layer| {
+            fs::create_dir_all(parent)?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            {
+                let mut writer = BufWriter::new(temp.as_file_mut());
+                layer.write(&mut writer)?;
+                writer.flush()?;
+            }
+            temp.as_file().sync_all()?;
+            temp.persist(&output)?;
+            Ok(())
+        })
     }
 
     fn placement(&mut self, ui: &mut egui::Ui, space: &str) -> Result<bool, WorldError> {
@@ -247,7 +281,7 @@ impl Editor {
                         self.portal = None;
                         *index = SceneIndex::new(Arc::new(self.world.index().clone()));
                     }
-                    EditorChange::Placement { .. } => stream.revision += 1,
+                    EditorChange::Placement { space } => stream.placement_changed(&space),
                     EditorChange::Terrain {
                         space,
                         pages,
@@ -315,6 +349,9 @@ fn show_panel(
         .default_width(280.)
         .show(ctx, |ui| {
             ui.heading(space);
+            if editor.world.scene(space).is_none() {
+                ui.label("Loading authoring scene");
+            }
             ui.label("WASD move · Q/E lift · right drag look · O open/close");
             ui.separator();
             let result = editor.placement(ui, space);
@@ -335,13 +372,15 @@ fn show_panel(
                     editor.redo(index, stream);
                 }
                 if ui.button("Save edits").clicked() {
-                    let _ = editor.save();
+                    editor.request_save();
                 }
             });
             if let Some(status) = terrain_status {
                 ui.label(status);
             }
-            if !editor.message.is_empty() {
+            if editor.save_queued() {
+                ui.label("Save queued until the scene loader is idle");
+            } else if !editor.message.is_empty() {
                 ui.label(&editor.message);
             }
         });
