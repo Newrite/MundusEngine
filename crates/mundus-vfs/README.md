@@ -11,6 +11,8 @@ mundus-pack repack <loose-dir> <pack-dir>
 
 Both commands publish the complete source namespace. A cooker can call `publish(&vfs, output)` with multiple source mounts. `read_range` takes a half-open resource-relative u64 range. `read` materializes one resource. `copy_to` and publication stream payloads in 64 KiB blocks. The in-memory index scales with key count and integrity block count.
 
+`read_range_measured` also reports payload bytes read to serve the request. Loose reads report the requested length. Packed reads report the total size of the intersected integrity blocks, including the shorter last block. An empty range reads zero payload bytes. The measurement counts bytes read by the VFS and excludes filesystem metadata, OS read-ahead, and physical device I/O. `Vfs::range_read_bound` computes the worst-case payload cost from the range and resource length without I/O. `resource_len` resolves the visible length, and `copy_exact_to` checks that length against the caller's expected size before streaming and validating the payload.
+
 ## Layout and publication
 
 All integers are unsigned little-endian. Digests are 32 raw BLAKE3 bytes.

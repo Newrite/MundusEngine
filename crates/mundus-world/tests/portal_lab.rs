@@ -4,8 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use mundus_world::{
-    Pose, SpaceScene, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor,
-    WorldError, WorldIndex, WorldRepresentation, cook_cached_to, cook_to,
+    Pose, SpaceScene, TerrainBrush, TerrainEdit, TextureLayout, USER_LAYER_KEY,
+    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex,
+    WorldRepresentation, cook_cached_to, cook_to,
 };
 use serde_json::{Value, json};
 
@@ -21,14 +22,27 @@ fn cook(
     read: impl FnMut(&str) -> io::Result<Vec<u8>>,
 ) -> Result<BTreeMap<String, Vec<u8>>, WorldError> {
     let mut output = BTreeMap::new();
+    let mut textures = BTreeMap::new();
     let mut last_key = None;
-    cook_to(read, |key, bytes| {
-        assert!(output.insert(key.to_owned(), bytes.to_vec()).is_none());
-        last_key = Some(key.to_owned());
-        Ok(())
-    })?;
+    cook_to(
+        read,
+        |key, bytes| {
+            assert!(output.insert(key.to_owned(), bytes.to_vec()).is_none());
+            last_key = Some(key.to_owned());
+            Ok(())
+        },
+        |key, len| stage_texture(&mut textures, key, len),
+    )?;
     assert_eq!(last_key.as_deref(), Some(WORLD_INDEX_KEY));
+    output.extend(textures);
     Ok(output)
+}
+
+fn stage_texture(output: &mut BTreeMap<String, Vec<u8>>, key: &str, len: u64) -> io::Result<()> {
+    let bytes = source(key)?;
+    assert_eq!(bytes.len() as u64, len);
+    assert!(output.insert(key.to_owned(), bytes).is_none());
+    Ok(())
 }
 
 fn authored_index() -> WorldIndex {
@@ -57,7 +71,12 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
     assert_eq!(index.representation, WorldRepresentation::Cooked);
     assert_eq!(index.spaces.len(), 2);
     assert_eq!(index.portals.len(), 1);
-    assert_eq!(cooked.len(), index.spaces.len() + 1);
+    assert_eq!(cooked.len(), index.spaces.len() + index.textures.len() + 1);
+    for texture in &index.textures {
+        let layout = TextureLayout::new(texture.width, texture.height).unwrap();
+        assert_eq!(cooked[&texture.key].len() as u64, layout.byte_len());
+        assert_eq!(cooked[&texture.key], source(&texture.key).unwrap());
+    }
     for space in &index.spaces {
         let scene = SpaceScene::from_bytes(&cooked[&space.scene]).unwrap();
         index.check_scene(&scene).unwrap();
@@ -81,6 +100,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
     let mut cache = BTreeMap::new();
     let mut cook = |overrides: &BTreeMap<String, Vec<u8>>| {
         let mut output = BTreeMap::new();
+        let mut textures = BTreeMap::new();
         let mut misses = 0;
         cook_cached_to(
             |key| overrides.get(key).cloned().map_or_else(|| source(key), Ok),
@@ -88,6 +108,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
                 output.insert(key.to_owned(), bytes.to_vec());
                 Ok(())
             },
+            |key, len| stage_texture(&mut textures, key, len),
             |key, compile| {
                 if let Some(bytes) = cache.get(&key) {
                     return Ok(Vec::clone(bytes));
@@ -99,6 +120,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
             },
         )
         .unwrap();
+        output.extend(textures);
         (misses, output)
     };
 
@@ -112,7 +134,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
     assert_eq!(cook(&inputs), (0, baseline.clone()));
 
     let mut layer = json!({
-        "version": 1, "world": &index.id,
+        "version": WORLD_FORMAT_VERSION, "world": &index.id,
         "portals": [{ "id": &index.portals[0].id, "half_size": [1.1, 1.6] }],
         "placements": [], "terrain_samples": []
     });
@@ -437,7 +459,7 @@ fn rejects_bad_user_layers_instead_of_cooking_the_base() {
     let index = authored_index();
     for (space, coordinate) in [("missing", [3, 2]), ("courtyard", [70, 2])] {
         let invalid = json!({
-            "version": 1, "world": &index.id,
+            "version": WORLD_FORMAT_VERSION, "world": &index.id,
             "portals": [], "placements": [],
             "terrain_samples": [{ "space": space, "coordinate": coordinate,
                 "sample": { "height": 1.0, "material": 0 } }]
@@ -466,13 +488,17 @@ fn rejects_bad_user_layers_instead_of_cooking_the_base() {
 #[test]
 fn a_failed_write_never_emits_the_new_index() {
     let mut attempted = Vec::new();
-    let error = cook_to(source, |key, _| {
-        attempted.push(key.to_owned());
-        if attempted.len() == 2 {
-            return Err(io::Error::other("staging failed"));
-        }
-        Ok(())
-    })
+    let error = cook_to(
+        source,
+        |key, _| {
+            attempted.push(key.to_owned());
+            if attempted.len() == 2 {
+                return Err(io::Error::other("staging failed"));
+            }
+            Ok(())
+        },
+        |_, _| panic!("staging stopped at the failed write"),
+    )
     .unwrap_err();
     assert_eq!(attempted.len(), 2);
     assert!(matches!(error, WorldError::Io { key, .. } if key == attempted[1]));

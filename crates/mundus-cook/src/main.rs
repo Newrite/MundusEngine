@@ -1,6 +1,6 @@
 use std::env;
 use std::error::Error;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -10,6 +10,7 @@ use mundus_vfs::{Mount, Vfs, publish, validate_key};
 use mundus_world::{USER_LAYER_KEY, cook_cached_to};
 
 mod cache;
+mod texture;
 use cache::SceneCache;
 
 fn main() -> ExitCode {
@@ -24,11 +25,20 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
+    if let [command, source, destination] = args.as_slice()
+        && command == Path::new("texture")
+    {
+        return texture::convert_png(source, destination);
+    }
     let (source, destination, user_layer) = match args.as_slice() {
         [source, destination] => (source, destination, None),
         [source, destination, user_layer] => (source, destination, Some(user_layer)),
         _ => {
-            return Err("usage: mundus-cook <source-loose> <destination-pack> [user-layer]".into());
+            return Err(concat!(
+                "usage: mundus-cook <source-loose> <destination-pack> [user-layer]\n",
+                "       mundus-cook texture <source.png> <destination.rgba8>",
+            )
+            .into());
         }
     };
 
@@ -55,7 +65,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             (USER_LAYER_KEY, Some(user)) => user.read(key),
             _ => base.read(key),
         },
-        |key, bytes| stage_record(stage.path(), key, bytes),
+        |key, bytes| staged_file(stage.path(), key)?.write_all(bytes),
+        |key, bytes| base.copy_exact_to(key, bytes, &mut staged_file(stage.path(), key)?),
         |key, compile| cache.product(key, compile),
     )?;
     let cook_time = start.elapsed();
@@ -73,15 +84,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn stage_record(directory: &Path, key: &str, bytes: &[u8]) -> io::Result<()> {
+fn staged_file(directory: &Path, key: &str) -> io::Result<File> {
     validate_key(key)?;
     let path = directory.join(key);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?
-        .write_all(bytes)
+    OpenOptions::new().write(true).create_new(true).open(path)
 }

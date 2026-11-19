@@ -3832,8 +3832,10 @@ name = "mundus-cook"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "image",
  "mundus-vfs",
  "mundus-world",
+ "serde_json",
  "tempfile",
 ]
 
@@ -3863,6 +3865,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "glam",
+ "mundus-vfs",
  "serde",
  "serde_json",
  "tempfile",

@@ -5,20 +5,24 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::terrain::SampleChange;
 use crate::{
-    Pose, Record, Space, SpaceScene, Terrain, TerrainBrush, TerrainSample, USER_LAYER_KEY,
-    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode,
-    encode, invalid, resource_io, resource_validation,
+    Pose, Record, Space, SpaceScene, Terrain, TerrainBrush, TerrainSample, TextureLayout,
+    USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    WorldRepresentation, decode, encode, invalid, resource_io, resource_validation,
 };
 
-/// Emit scenes individually, followed by the minimal index.
+/// Emit scenes and texture payloads individually, followed by the minimal index.
 ///
 /// Stage writes and publish them after this function returns success. Source read
-/// errors are fatal except for an absent optional user layer.
+/// errors are fatal except for an absent optional user layer. The texture staging
+/// callback must stream each complete resource and reject a mismatched length.
 pub fn cook_to(
     read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+    stage_texture: impl FnMut(&str, u64) -> io::Result<()>,
 ) -> Result<(), WorldError> {
-    cook_with_scene_compiler(read, write, compile_scene)
+    cook_with_scene_compiler(read, write, stage_texture, |scene, bytes| {
+        scene.compile(bytes)
+    })
 }
 
 /// Cook with caller-managed reuse of previously validated scene products.
@@ -28,21 +32,23 @@ pub fn cook_to(
 pub fn cook_cached_to(
     read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+    stage_texture: impl FnMut(&str, u64) -> io::Result<()>,
     mut cache: impl FnMut(
         [u8; 32],
         &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
     ) -> Result<Vec<u8>, WorldError>,
 ) -> Result<(), WorldError> {
-    cook_with_scene_compiler(read, write, |space, source, edits| {
-        let key = scene_product_key(space, source, edits)?;
-        cache(key, &mut || compile_scene(space, source, edits))
+    cook_with_scene_compiler(read, write, stage_texture, |scene, source| {
+        let key = scene.product_key(source)?;
+        cache(key, &mut || scene.compile(source))
     })
 }
 
 fn cook_with_scene_compiler(
     mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     mut write: impl FnMut(&str, &[u8]) -> io::Result<()>,
-    mut compile: impl FnMut(&Space, &[u8], &SceneEdits) -> Result<Vec<u8>, WorldError>,
+    mut stage_texture: impl FnMut(&str, u64) -> io::Result<()>,
+    mut compile: impl FnMut(SceneSource<'_>, &[u8]) -> Result<Vec<u8>, WorldError>,
 ) -> Result<(), WorldError> {
     let (mut index, mut edits) = read_header(&mut read)?;
     let portal_changes = edits
@@ -51,13 +57,31 @@ fn cook_with_scene_compiler(
     for change in portal_changes {
         index.portals[change.index].half_size = change.after;
     }
+    let texture_ids = index.texture_ids();
+    let mut texture_ids_hash = blake3::Hasher::new();
+    for id in &texture_ids {
+        texture_ids_hash.update(id.as_bytes()).update(b"\0");
+    }
+    let texture_ids_hash = texture_ids_hash.finalize();
     for space in &index.spaces {
         let key = &space.scene;
         let source = read(key).map_err(|error| resource_io(key, error))?;
         let scene_edits = edits.take_scene(&space.id);
-        let product = compile(space, &source, &scene_edits)?;
+        let scene = SceneSource {
+            space,
+            edits: &scene_edits,
+            texture_ids: &texture_ids,
+            texture_ids_hash,
+        };
+        let product = compile(scene, &source)?;
         drop(source);
         write(key, &product).map_err(|error| resource_io(key, error))?;
+    }
+    for texture in &index.textures {
+        let layout =
+            TextureLayout::new(texture.width, texture.height).expect("validated texture layout");
+        stage_texture(&texture.key, layout.byte_len())
+            .map_err(|error| resource_io(&texture.key, error))?;
     }
     let key = WORLD_INDEX_KEY;
     index.representation = WorldRepresentation::Cooked;
@@ -65,29 +89,37 @@ fn cook_with_scene_compiler(
     write(key, &bytes).map_err(|error| resource_io(key, error))
 }
 
-fn compile_scene(space: &Space, bytes: &[u8], edits: &SceneEdits) -> Result<Vec<u8>, WorldError> {
-    let (scene, _) = decode_scene(bytes, space, edits)?;
-    encode(&scene).map_err(|error| resource_validation(&space.scene, error))
+struct SceneSource<'a> {
+    space: &'a Space,
+    edits: &'a SceneEdits,
+    texture_ids: &'a BTreeSet<&'a str>,
+    texture_ids_hash: blake3::Hash,
 }
 
-fn scene_product_key(
-    space: &Space,
-    source: &[u8],
-    edits: &SceneEdits,
-) -> Result<[u8; 32], WorldError> {
-    // Increment when scene validation or conversion changes independently of the record version.
-    const SCENE_PRODUCT_REVISION: u32 = 1;
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"mundus-world:scene-product\0");
-    hash.update(&SCENE_PRODUCT_REVISION.to_le_bytes());
-    hash.update(&WORLD_FORMAT_VERSION.to_le_bytes());
-    hash.update(&(source.len() as u64).to_le_bytes());
-    hash.update(source);
-    serde_json::to_writer(&mut hash, &(space, edits)).map_err(|source| WorldError::Json {
-        record: "scene product inputs",
-        source,
-    })?;
-    Ok(*hash.finalize().as_bytes())
+impl SceneSource<'_> {
+    fn compile(&self, bytes: &[u8]) -> Result<Vec<u8>, WorldError> {
+        let (scene, _) = decode_scene(bytes, self.space, self.edits, self.texture_ids)?;
+        encode(&scene).map_err(|error| resource_validation(&self.space.scene, error))
+    }
+
+    fn product_key(&self, source: &[u8]) -> Result<[u8; 32], WorldError> {
+        // Increment when scene validation or conversion changes independently of the record version.
+        const SCENE_PRODUCT_REVISION: u32 = 1;
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"mundus-world:scene-product\0");
+        hash.update(&SCENE_PRODUCT_REVISION.to_le_bytes());
+        hash.update(&WORLD_FORMAT_VERSION.to_le_bytes());
+        hash.update(self.texture_ids_hash.as_bytes());
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source);
+        serde_json::to_writer(&mut hash, &(self.space, self.edits)).map_err(|source| {
+            WorldError::Json {
+                record: "scene product inputs",
+                source,
+            }
+        })?;
+        Ok(*hash.finalize().as_bytes())
+    }
 }
 
 /// Editable world records with sparse overrides and in-session undo and redo.
@@ -117,10 +149,11 @@ impl WorldEditor {
         for change in portal_changes {
             editor.remember_and_apply(&Edit::Portal(change));
         }
+        let texture_ids = editor.index.texture_ids();
         for space in &editor.index.spaces {
             let source = read(&space.scene).map_err(|error| resource_io(&space.scene, error))?;
             let scene_edits = edits.take_scene(&space.id);
-            let (scene, changes) = decode_scene(&source, space, &scene_edits)?;
+            let (scene, changes) = decode_scene(&source, space, &scene_edits, &texture_ids)?;
             if !changes.is_empty() {
                 editor
                     .scene_originals
@@ -607,12 +640,14 @@ fn decode_scene(
     bytes: &[u8],
     space: &Space,
     edits: &SceneEdits,
+    texture_ids: &BTreeSet<&str>,
 ) -> Result<(SpaceScene, SceneChanges), WorldError> {
     let key = &space.scene;
     let mut scene =
         SpaceScene::from_bytes(bytes).map_err(|error| resource_validation(key, error))?;
     scene
         .check_bounds(space)
+        .and_then(|()| scene.check_texture_references(|id| texture_ids.contains(id)))
         .map_err(|error| resource_validation(key, error))?;
     let changes = edits
         .changes(&scene, space)
