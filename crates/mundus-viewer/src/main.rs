@@ -115,7 +115,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -180,6 +180,8 @@ struct LaunchOptions {
     evidence: Option<PathBuf>,
     edit_evidence: Option<PathBuf>,
     flight_evidence: Option<PathBuf>,
+    large_edit_evidence: Option<PathBuf>,
+    large_edit_mode: Option<route::LargeTerrainEditMode>,
     flight_laps: Option<NonZeroU16>,
     flight_speed: Option<f32>,
     expect_terrain_edit_hold: bool,
@@ -214,6 +216,10 @@ fn parse_args(
             "--route" => options.evidence = Some(PathBuf::from(value)),
             "--terrain-edit-route" => options.edit_evidence = Some(PathBuf::from(value)),
             "--terrain-flight-route" => options.flight_evidence = Some(PathBuf::from(value)),
+            "--large-terrain-edit-route" => {
+                options.large_edit_evidence = Some(PathBuf::from(value))
+            }
+            "--large-terrain-edit-mode" => options.large_edit_mode = Some(text()?.parse()?),
             "--flight-laps" => options.flight_laps = Some(text()?.parse()?),
             "--flight-speed" => options.flight_speed = Some(text()?.parse()?),
             "--config" => options.config_path = Some(PathBuf::from(value)),
@@ -247,6 +253,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         evidence,
         edit_evidence,
         flight_evidence,
+        large_edit_evidence,
+        large_edit_mode,
         flight_laps,
         flight_speed,
         expect_terrain_edit_hold,
@@ -257,14 +265,19 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         println!("{USAGE}");
         return Ok(AppExit::Success);
     };
-    if [&evidence, &edit_evidence, &flight_evidence]
-        .into_iter()
-        .filter(|route| route.is_some())
-        .count()
+    if [
+        &evidence,
+        &edit_evidence,
+        &flight_evidence,
+        &large_edit_evidence,
+    ]
+    .into_iter()
+    .filter(|route| route.is_some())
+    .count()
         > 1
     {
         return Err(
-            "choose one route: --route, --terrain-edit-route, or --terrain-flight-route".into(),
+            "choose one route: --route, --terrain-edit-route, --terrain-flight-route, or --large-terrain-edit-route".into(),
         );
     }
     if edit_evidence.is_some() && user_dir.is_none() {
@@ -279,10 +292,31 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if flight_evidence.is_none() && (flight_laps.is_some() || flight_speed.is_some()) {
         return Err("--flight-laps and --flight-speed require --terrain-flight-route".into());
     }
+    if large_edit_evidence.is_some() != large_edit_mode.is_some() {
+        return Err(
+            "--large-terrain-edit-route and --large-terrain-edit-mode must be used together".into(),
+        );
+    }
+    let large_edit_input = if let Some(mode) = large_edit_mode {
+        use route::{LargeTerrainEditInput::*, LargeTerrainEditMode::Capture};
+        Some(match (sources.as_slice(), user_dir.is_some()) {
+            ([Source::Loose(_)], true) => Authoring,
+            ([Source::Loose(_)], false) if mode == Capture => CookedLoose,
+            ([Source::Packed(_)], false) if mode == Capture => CookedPack,
+            _ => {
+                return Err(
+                    "large terrain edit requires one source and live/held require --editor".into(),
+                );
+            }
+        })
+    } else {
+        None
+    };
     let output = evidence
         .as_deref()
         .or(edit_evidence.as_deref())
-        .or(flight_evidence.as_deref());
+        .or(flight_evidence.as_deref())
+        .or(large_edit_evidence.as_deref());
     let settings = overrides.resolve(config_path.as_deref(), edit_evidence.is_some())?;
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
     let index = Arc::new(match &author {
@@ -299,10 +333,19 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             route::TerrainFlightRoute::new(dir, &vfs, &index, flight_laps, flight_speed, started)
         })
         .transpose()?;
+    let large_edit_route = large_edit_evidence
+        .as_deref()
+        .zip(large_edit_mode.zip(large_edit_input))
+        .map(|(dir, (mode, input))| {
+            route::LargeTerrainEditRoute::new(dir, &index, mode, input, started)
+        })
+        .transpose()?;
     let plugins = DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: if author.is_some() {
                 "Mundus · World editor"
+            } else if large_edit_route.is_some() {
+                "Mundus · Terrain edit proof"
             } else if flight_route.is_some() {
                 "Mundus · Terrain flight"
             } else {
@@ -327,8 +370,13 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             .as_ref()
             .map(route::TerrainEditRoute::camera)
             .or_else(|| flight_route.as_ref().map(route::TerrainFlightRoute::camera))
+            .or_else(|| {
+                large_edit_route
+                    .as_ref()
+                    .map(route::LargeTerrainEditRoute::camera)
+            })
             .unwrap_or(index.spawn.pose),
-        open: edit_route.is_none() && flight_route.is_none(),
+        open: edit_route.is_none() && flight_route.is_none() && large_edit_route.is_none(),
         crossings: 0,
         blocked: 0,
     })
@@ -368,7 +416,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             route::drive,
             portal::fly
                 .run_if(not(resource_exists::<route::TerrainEditRoute>))
-                .run_if(not(resource_exists::<route::TerrainFlightRoute>)),
+                .run_if(not(resource_exists::<route::TerrainFlightRoute>))
+                .run_if(not(resource_exists::<route::LargeTerrainEditRoute>)),
             portal::advance,
             stream::stream_spaces,
             environment::update,
@@ -382,7 +431,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     );
     if let Some(editor) = author {
         app.insert_resource(editor);
-        if edit_route.is_none() {
+        if edit_route.is_none() && large_edit_route.is_none() {
             app.add_plugins(EguiPlugin::default())
                 .add_systems(EguiPrimaryContextPass, editor::panel);
         }
@@ -399,6 +448,17 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
                     .after(route::drive)
                     .before(portal::advance),
                 route::record_terrain_flight.after(terrain::update),
+            ),
+        );
+    }
+    if let Some(route) = large_edit_route {
+        app.insert_resource(route).add_systems(
+            Update,
+            (
+                route::drive_large_terrain_edit
+                    .after(route::drive)
+                    .before(portal::advance),
+                route::record_large_terrain_edit.after(route::record),
             ),
         );
     }
