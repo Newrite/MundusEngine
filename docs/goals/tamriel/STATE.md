@@ -56,6 +56,11 @@ loose и edited GPU-маршруты World V3 с водой, травой и т�
 | Рендер окружения | `environment_render` · Astra / high | Интегрированы `047d540`, `b1f73ca` и `a23f7ca`. Water normals, batched grass, готовность directional shadows при смене камеры и очередь теневых команд. Проверены численные крайние случаи. |
 | Контрольные кадры окружения | `environment_route` · Sol / high | Интегрированы `93890c3` и `4a5fa36`. Пары фаз воды и теней обязательны для Portal Lab. Добавлен тест отказа при отсутствии авторского света. |
 | Ревью окружения | `environment_review` · Astra / high | Исправлены повторное использование GPU readiness, необязательный визуальный контроль, численные крайние случаи воды и расход кандидатов травы вне terrain. Итоговые GPU-проверки и замеры на `c854c34`. |
+| Формат мешей и offline LOD | `geometry_payload` · Sol / high | Worktree `work/geometry-payload`. Native preflight `meshopt` 0.6.2 с vendored meshoptimizer 0.25 прошёл. |
+| Базы и World V4 | `geometry_world` · Sol / high | Worktree `work/geometry-world`. Отдельные base/placement и привязка cache к фактическим зависимостям сцены. |
+| Резидентность мешей | `geometry_runtime` · Astra / high | Worktree `work/geometry-runtime`. Coarse, detail и подтверждение `RenderAssets`, общий меш для двух видов. |
+| Editor и маршрут геометрии | `geometry_proof` · Sol / high | Worktree `work/geometry-proof`. Round trip двух размещений одной базы и доступные в маршруте LOD. |
+| Воспроизводимый VFS range probe | `geometry_range_probe` · Sol / medium | Worktree `work/geometry-range-probe`. Адресные чтения и ограничения integrity blocks на большем авторском корпусе. |
 
 Git Worktree в Codex отказался открывать репозиторий из-за проверки владельца
 `.git`. Изолированные checkout созданы командами Git со scoped
@@ -63,9 +68,10 @@ Git Worktree в Codex отказался открывать репозитори
 
 ## Следующее действие
 
-Следующая независимая работа — общая резидентность мешей, адресное
-чтение LOD и стабильная связь base record ↔ placement ↔ GPU-представление
-через batching, правку и выгрузку. Полный профиль кадра остаётся открытым.
+В работе общая резидентность мешей, адресное чтение LOD и стабильная
+связь base record ↔ placement ↔ GPU-представление. Контракт и доказательства
+разнесены по независимым checkout. [План геометрии](GEOMETRY_PLAN.md)
+Полный профиль кадра остаётся открытым.
 
 Исходная Goal остаётся открытой. Для полномасштабной приёмки требуется
 согласованный целевой мир с допустимым содержимым. [Предыдущий отчёт](EVIDENCE.md)
