@@ -33,6 +33,7 @@ struct SceneIndex(
 );
 
 struct ModelSlots {
+    textures: HashMap<String, usize>,
     bases: HashMap<String, usize>,
     meshes: HashMap<String, usize>,
 }
@@ -65,6 +66,12 @@ impl SceneIndex {
             }
         }
         let slots = ModelSlots {
+            textures: index
+                .textures
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.id.clone(), i))
+                .collect(),
             bases: index
                 .base_objects
                 .iter()
@@ -439,6 +446,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         ..default()
     })
     .init_resource::<environment::WaterNormals>()
+    .init_resource::<stream::PlacementDemand>()
     .add_plugins(render::PortalRenderer)
     .add_systems(
         Update,
@@ -453,6 +461,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             stream::stream_spaces,
             environment::update,
             render::update_views,
+            stream::update_placement_demand,
             texture::update,
             geometry::update,
             terrain::update,

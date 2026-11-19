@@ -622,7 +622,7 @@ pub fn drive(
             if r.frames >= 125 && !stream.resident_names().any(|s| s == target) && geometry_settled
             {
                 r.capture(&mut commands, "11-closed");
-                r.next(if stream.subjects(spawn).is_empty() {
+                r.next(if stream.first_texture(spawn).is_none() {
                     Step::ClosedCross
                 } else {
                     Step::TextureNear
@@ -636,7 +636,7 @@ pub fn drive(
         | Step::TextureRequest
         | Step::TextureCancel
         | Step::TextureRetry => {
-            let Some(subject) = stream.subjects(spawn).first() else {
+            let Some((slot, bounds)) = stream.first_texture(spawn) else {
                 r.failure = Some("texture probe lost its active placement".into());
                 return;
             };
@@ -652,8 +652,8 @@ pub fn drive(
             } else {
                 axis
             };
-            let distance = subject.bounds.radius.max(0.1) * if far { 45. } else { 2.5 };
-            let position = subject.bounds.center + axis * distance;
+            let distance = bounds.radius.max(0.1) * if far { 45. } else { 2.5 };
+            let position = bounds.center + axis * distance;
             motion.0 = Some(
                 Transform::from_translation(position)
                     .looking_to(if away { axis } else { -axis }, up),
@@ -670,7 +670,7 @@ pub fn drive(
                 Step::TextureApproach if r.frames >= 8 && textures.settled() => {
                     r.next(Step::TextureHide);
                 }
-                Step::TextureHide if r.frames >= 2 && textures.released(subject.slot) => {
+                Step::TextureHide if r.frames >= 2 && textures.released(slot) => {
                     r.next(Step::TextureRequest)
                 }
                 Step::TextureRequest => r.next(Step::TextureCancel),

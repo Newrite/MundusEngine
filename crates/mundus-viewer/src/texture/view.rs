@@ -1,4 +1,4 @@
-use bevy::prelude::*;
+use bevy::{math::DVec3, prelude::*};
 use mundus_world::Primitive;
 
 use crate::{portal::Candidate, transform};
@@ -11,6 +11,20 @@ pub struct SubjectBounds {
 }
 
 impl SubjectBounds {
+    /// Enclose the actual rounded corners that the pixel oracle projects.
+    pub(crate) fn world_bounds(&self) -> [Vec3; 2] {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for corner in self.corners {
+            if !corner.is_finite() {
+                return [Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY)];
+            }
+            min = min.min(corner);
+            max = max.max(corner);
+        }
+        [min, max]
+    }
+
     pub fn new(pose: Transform, primitive: Primitive) -> Self {
         let half = match primitive {
             Primitive::Box { size } => Vec3::from_array(size) * 0.5,
@@ -57,6 +71,40 @@ pub struct TextureView {
 }
 
 impl TextureView {
+    pub(crate) fn culling_volume(&self) -> Option<CullingVolume> {
+        if self.prefetch
+            || !self.eye.translation.is_finite()
+            || !self.eye.rotation.is_normalized()
+            || !self.crop.min.is_finite()
+            || !self.crop.max.is_finite()
+            || !self.focal.is_finite()
+            || self.focal <= 0.0
+        {
+            return None;
+        }
+        let axis = |v: Vec3| (self.eye.rotation * v).as_dvec3();
+        let depth = axis(Vec3::NEG_Z);
+        let right = axis(Vec3::X);
+        let up = axis(Vec3::Y);
+        let min = self.crop.min.as_dvec2() / f64::from(self.focal);
+        let max = self.crop.max.as_dvec2() / f64::from(self.focal);
+        Some(CullingVolume {
+            eye: self.eye.translation.as_dvec3(),
+            near: self.near.into(),
+            depth,
+            sides: [
+                right - min.x * depth,
+                max.x * depth - right,
+                up - min.y * depth,
+                max.y * depth - up,
+            ],
+            crop_scale: 1.0 + min.abs().max(max.abs()).max_element(),
+            entrance: self
+                .plane
+                .map(|(origin, normal)| (origin.as_dvec3(), normal.as_dvec3())),
+        })
+    }
+
     pub fn main(eye: Transform, size: UVec2) -> Self {
         let size = size.max(UVec2::ONE).as_vec2();
         Self {
@@ -126,6 +174,60 @@ impl TextureView {
         }
         let rect = self.screen_bounds(&bounds.corners, self.near)?;
         Some(rect.size().min(self.size).max_element().ceil() as u32)
+    }
+}
+
+pub(crate) struct CullingVolume {
+    eye: DVec3,
+    near: f64,
+    depth: DVec3,
+    sides: [DVec3; 4],
+    crop_scale: f64,
+    entrance: Option<(DVec3, DVec3)>,
+}
+
+impl CullingVolume {
+    pub(crate) fn may_intersect(&self, [min, max]: [Vec3; 2]) -> bool {
+        if !min.is_finite() || !max.is_finite() {
+            return true;
+        }
+        let min = min.as_dvec3();
+        let max = max.as_dvec3();
+        let center = (max + min) * 0.5;
+        let half = (max - min) * 0.5;
+        let offset = center - self.eye;
+        // Bound f32 subtraction, quaternion rotation and the final projection in pixels().
+        // A scale based on the input components also covers cancellation in a dot product.
+        const ROUNDING: f64 = 64.0 * f32::EPSILON as f64;
+        let scale = (offset.abs() + half).max_element().max(1.0);
+        // At extreme magnitudes the oracle can overflow intermediate f32 products or
+        // underflow its reciprocal depth. Let it decide those cases individually.
+        if scale > 1e30 {
+            return true;
+        }
+        if let Some((origin, normal)) = self.entrance {
+            let delta = center - origin;
+            let magnitude = normal.abs().dot(delta.abs() + half);
+            if (delta.abs() + half).max_element() < 1e30
+                && normal.dot(delta) + normal.abs().dot(half) < -ROUNDING * magnitude.max(1.0)
+            {
+                return false;
+            }
+        }
+        let depth = self.depth.dot(offset);
+        let radius = self.depth.abs().dot(half);
+        let pad = ROUNDING * scale;
+        if depth + radius < self.near - pad {
+            return false;
+        }
+        if depth - radius <= self.near + pad {
+            // Intersecting edges are clipped by f32 lerp before perspective division.
+            // Keep this node rather than approximating the rounded near-plane intersection.
+            return true;
+        }
+        self.sides
+            .iter()
+            .all(|side| side.dot(offset) + side.abs().dot(half) >= -pad * self.crop_scale)
     }
 }
 
