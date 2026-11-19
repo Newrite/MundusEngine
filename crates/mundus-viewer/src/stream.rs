@@ -42,6 +42,7 @@ use mundus_vfs::Vfs;
 use mundus_world::{BaseGeometry, LoadedAuthoringScene, Placement, Primitive, SpaceScene, Sun};
 
 mod authoring;
+mod spatial;
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
 type TerrainChanges = (
