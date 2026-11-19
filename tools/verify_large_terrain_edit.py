@@ -291,8 +291,11 @@ def verify_milestones(folder, mode, input_type, size, frames, first_covered):
             == ("opened", mode, input_type, "0"), "unexpected viewer input or route mode")
     require([(row["event"], row["filename"] or None) for row in events] == expected_milestones(mode),
             "missing, stale or reordered capture milestones")
+    opened_ms = float(opened["elapsed_ms"])
+    require(0 < opened_ms <= float(frames[first_covered]["elapsed_ms"]),
+            "input did not open before confirmed local startup")
     prior = first_covered
-    milestones, captures = {}, {}
+    milestones, captures = {"input-open-ms": opened_ms}, {}
     for row in events:
         number = int(row["frame"])
         event, name = row["event"], row["filename"]
@@ -605,6 +608,7 @@ def verify_run(folder, mode, input_type, edited, size, near_budget, overview_bud
         mode, frames, milestones, events, near_budget, overview_budget)
     ledger = Ledgers(folder, (near_budget, overview_budget), input_type)
     cut = ledger.replay(frames, milestones, captures, replacements, events)
+    print(f"{folder.name} source and index opened at {milestones['input-open-ms']:.3f} ms")
     for key in ("startup-coverage", "startup-mixed-cut"):
         print(f"{folder.name} {key} {frames[milestones[key]]['elapsed_ms']} ms")
     intervals = [float(frame["frame_interval_ms"]) for frame in frames.values()][1:]

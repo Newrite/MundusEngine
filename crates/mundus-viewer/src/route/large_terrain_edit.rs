@@ -237,7 +237,13 @@ impl LargeTerrainEditRoute {
             events,
             "frame,elapsed_ms,mode,input,event,checkpoint,filename,width,height"
         )?;
-        writeln!(events, "0,0,{},{},opened,,,,", mode.label(), input.label())?;
+        writeln!(
+            events,
+            "0,{:.3},{},{},opened,,,,",
+            started.elapsed().as_secs_f64() * 1000.,
+            mode.label(),
+            input.label()
+        )?;
         Ok(Self {
             directory: directory.to_owned(),
             mode,
