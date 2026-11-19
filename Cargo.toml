@@ -1,0 +1,8 @@
+[workspace]
+members = [
+    "crates/mundus-cook",
+    "crates/mundus-vfs",
+    "crates/mundus-viewer",
+    "crates/mundus-world",
+]
+resolver = "3"
