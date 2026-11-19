@@ -1,0 +1,179 @@
+mod editor;
+mod portal;
+mod render;
+mod route;
+mod stream;
+
+use bevy::{app::AppExit, prelude::*};
+use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
+use mundus_vfs::{Mount, Vfs};
+use mundus_world::{Pose, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex};
+use std::{
+    error::Error,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+#[derive(Resource)]
+struct SceneIndex(Arc<WorldIndex>);
+
+#[derive(Resource)]
+struct Pilot {
+    space: String,
+    pose: Pose,
+    open: bool,
+    crossings: u32,
+    blocked: u32,
+}
+
+fn transform(pose: Pose) -> Transform {
+    Transform::from_translation(Vec3::from_array(pose.translation))
+        .with_rotation(Quat::from_array(pose.rotation))
+}
+
+fn pose(transform: Transform) -> Pose {
+    Pose {
+        translation: transform.translation.to_array(),
+        rotation: transform.rotation.to_array(),
+    }
+}
+
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR] [--load-delay-ms N]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR] [--load-delay-ms N]\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+
+enum Source {
+    Loose(PathBuf),
+    Packed(PathBuf),
+}
+
+impl Source {
+    fn mount(&self) -> io::Result<Mount> {
+        match self {
+            Self::Loose(path) => Mount::loose(path),
+            Self::Packed(path) => Mount::packed(path),
+        }
+    }
+}
+
+fn open_inputs(
+    sources: &[Source],
+    user: Option<&Path>,
+) -> Result<(Arc<Vfs>, Option<editor::Editor>), Box<dyn Error>> {
+    if let Some(directory) = user {
+        let [Source::Loose(source)] = sources else {
+            return Err(
+                "editor requires exactly one --loose AUTHORING_DIR as its original baseline".into(),
+            );
+        };
+        let base = Arc::new(Vfs::new(vec![Mount::loose(source)?]));
+        match base.read(USER_LAYER_KEY) {
+            Err(e) if e.kind()==io::ErrorKind::NotFound => {}
+            Err(e)=>return Err(e.into()),
+            Ok(_)=>return Err("authoring source already contains a user layer; use separate authoring and edit directories".into()),
+        }
+        fs::create_dir_all(directory)?;
+        if source.canonicalize()? == directory.canonicalize()? {
+            return Err(
+                "authoring source and writable user layer must be separate directories".into(),
+            );
+        }
+        let user = Vfs::new(vec![Mount::loose(directory)?]);
+        let world = WorldEditor::open(|key| {
+            if key == USER_LAYER_KEY {
+                user.read(key)
+            } else {
+                base.read(key)
+            }
+        })?;
+        return Ok((base, Some(editor::Editor::new(world, directory.to_owned()))));
+    }
+    let mut mounts = sources
+        .iter()
+        .map(Source::mount)
+        .collect::<io::Result<Vec<_>>>()?;
+    if mounts.is_empty() {
+        mounts.push(Mount::packed("local-data/portal-lab".as_ref())?);
+    }
+    Ok((Arc::new(Vfs::new(mounts)), None))
+}
+
+fn main() -> Result<AppExit, Box<dyn Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let mut sources = Vec::new();
+    let mut user_dir = None;
+    let mut evidence = None;
+    let mut delay = Duration::ZERO;
+    while let Some(flag) = args.next() {
+        let flag = flag.to_str().ok_or(USAGE)?;
+        if matches!(flag, "--help" | "-h") {
+            println!("{USAGE}");
+            return Ok(AppExit::Success);
+        }
+        let value = args.next().ok_or(USAGE)?;
+        match flag {
+            "--loose" => sources.push(Source::Loose(PathBuf::from(value))),
+            "--pack" => sources.push(Source::Packed(PathBuf::from(value))),
+            "--editor" => user_dir = Some(PathBuf::from(value)),
+            "--route" => evidence = Some(PathBuf::from(value)),
+            "--load-delay-ms" => {
+                delay = Duration::from_millis(value.to_str().ok_or(USAGE)?.parse()?)
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
+    let index = Arc::new(match &author {
+        Some(editor) => editor.world.index().clone(),
+        None => WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?,
+    });
+    let mut app = App::new();
+    app.insert_resource(Pilot {
+        space: index.spawn.space.clone(),
+        pose: index.spawn.pose,
+        open: true,
+        crossings: 0,
+        blocked: 0,
+    })
+    .insert_resource(SceneIndex(index))
+    .insert_resource(stream::Stream::new(vfs, delay))
+    .add_plugins(
+        DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: if author.is_some() {
+                    "Mundus · World editor"
+                } else {
+                    "Mundus · Portal lab"
+                }
+                .into(),
+                resolution: (960, 600).into(),
+                ..default()
+            }),
+            ..default()
+        }),
+    )
+    .add_plugins(render::PortalRenderer)
+    .add_systems(
+        Update,
+        (
+            route::drive,
+            portal::fly,
+            portal::advance,
+            stream::stream_spaces,
+            render::update_views,
+            route::record,
+        )
+            .chain(),
+    );
+    if let Some(editor) = author {
+        app.insert_resource(editor)
+            .add_plugins(EguiPlugin::default())
+            .add_systems(EguiPrimaryContextPass, editor::panel);
+    }
+    if let Some(dir) = evidence {
+        app.insert_resource(route::Route::new(dir)?)
+            .add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
+    app.init_resource::<portal::Motion>();
+    Ok(app.run())
+}

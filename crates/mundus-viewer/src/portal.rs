@@ -1,0 +1,190 @@
+use bevy::{input::mouse::AccumulatedMouseMotion, prelude::*};
+use bevy_egui::input::EguiWantsInput;
+use mundus_world::{Portal, PortalEndpoint, Pose, WorldIndex};
+
+use crate::{Pilot, SceneIndex, pose, route::Route, stream::Stream, transform};
+
+pub const PREFETCH_DISTANCE: f32 = 7.0;
+pub const MAIN_NEAR: f32 = 0.08;
+const HOLD_DISTANCE: f32 = 0.015;
+
+// Keep near portals warm for backward or sideways movement. Beyond arm's reach,
+// cull using the projected rectangle, including off-axis and partially visible openings.
+fn in_view(portal: &Portal, endpoint: &PortalEndpoint, eye: Transform, aspect: f32) -> bool {
+    let frame = transform(endpoint.pose);
+    let local_eye = frame.rotation.inverse() * (eye.translation - frame.translation);
+    if local_eye.z < -0.0001 {
+        return false;
+    }
+    let mut corners = [Vec3::ZERO; 4];
+    for (index, (x, y)) in [(-1., -1.), (-1., 1.), (1., -1.), (1., 1.)]
+        .into_iter()
+        .enumerate()
+    {
+        let p = frame.transform_point(Vec3::new(
+            x * portal.frame_half_size[0],
+            y * portal.frame_half_size[1],
+            0.,
+        ));
+        corners[index] = eye.rotation.inverse() * (p - eye.translation);
+    }
+    let ty = (PerspectiveProjection::default().fov * 0.5).tan();
+    let tx = ty * aspect;
+    ![
+        Vec3::NEG_Z,
+        Vec3::new(1., 0., -tx),
+        Vec3::new(-1., 0., -tx),
+        Vec3::new(0., 1., -ty),
+        Vec3::new(0., -1., -ty),
+    ]
+    .iter()
+    .any(|plane| corners.iter().all(|p| plane.dot(*p) < -0.0001))
+}
+
+pub struct Candidate<'a> {
+    pub portal: &'a Portal,
+    pub source: &'a PortalEndpoint,
+    pub target: &'a PortalEndpoint,
+    pub visible: bool,
+    pub demand: bool,
+}
+
+pub fn candidate<'a>(index: &'a WorldIndex, pilot: &Pilot, aspect: f32) -> Option<Candidate<'a>> {
+    let eye = transform(pilot.pose);
+    index
+        .portals
+        .iter()
+        .filter_map(|portal| {
+            let (source, target) = portal.endpoints(&pilot.space)?;
+            let distance = eye
+                .translation
+                .distance(Vec3::from_array(source.pose.translation));
+            let visible = in_view(portal, source, eye, aspect);
+            let demand = pilot.open && distance <= PREFETCH_DISTANCE && (visible || distance < 2.0);
+            Some((
+                demand,
+                distance,
+                Candidate {
+                    portal,
+                    source,
+                    target,
+                    visible,
+                    demand,
+                },
+            ))
+        })
+        .min_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)))
+        .map(|(_, _, c)| c)
+}
+
+pub fn aspect(window: &Window) -> f32 {
+    window.physical_width().max(1) as f32 / window.physical_height().max(1) as f32
+}
+
+#[derive(Resource, Default)]
+pub struct Motion(pub Option<Transform>);
+
+pub fn fly(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mouse: Res<AccumulatedMouseMotion>,
+    gui: Option<Res<EguiWantsInput>>,
+    route: Option<Res<Route>>,
+    mut pilot: ResMut<Pilot>,
+    mut motion: ResMut<Motion>,
+) {
+    if route.is_some() {
+        return;
+    }
+    let mut eye = transform(pilot.pose);
+    if buttons.pressed(MouseButton::Right)
+        && !gui
+            .as_ref()
+            .is_some_and(|gui| gui.wants_any_pointer_input())
+    {
+        let (yaw, pitch, roll) = eye.rotation.to_euler(EulerRot::YXZ);
+        eye.rotation = Quat::from_euler(
+            EulerRot::YXZ,
+            yaw - mouse.delta.x * 0.003,
+            (pitch - mouse.delta.y * 0.003).clamp(-1.55, 1.55),
+            roll,
+        );
+    }
+    if !gui
+        .as_ref()
+        .is_some_and(|gui| gui.wants_any_keyboard_input())
+    {
+        let axis = |positive, negative| {
+            (i8::from(keys.pressed(positive)) - i8::from(keys.pressed(negative))) as f32
+        };
+        let local = Vec3::new(
+            axis(KeyCode::KeyD, KeyCode::KeyA),
+            axis(KeyCode::KeyE, KeyCode::KeyQ),
+            axis(KeyCode::KeyS, KeyCode::KeyW),
+        );
+        let speed = if keys.pressed(KeyCode::ShiftLeft) {
+            9.
+        } else {
+            3.
+        };
+        eye.translation +=
+            eye.rotation * local.normalize_or_zero() * (time.delta_secs().min(0.1) * speed);
+        if keys.just_pressed(KeyCode::KeyO) {
+            pilot.open = !pilot.open;
+        }
+    }
+    motion.0 = Some(eye);
+}
+
+pub fn advance(
+    index: Res<SceneIndex>,
+    stream: Res<Stream>,
+    mut pilot: ResMut<Pilot>,
+    mut motion: ResMut<Motion>,
+) {
+    let Some(eye) = motion.0.take() else { return };
+    if !stream.ready(&pilot.space) {
+        return;
+    }
+    let proposed = pose(eye);
+    let previous = pilot.pose.translation;
+    let first = index
+        .0
+        .portals
+        .iter()
+        .filter_map(|portal| {
+            let (hit, inside_opening) = match portal.crossing(&pilot.space, previous, proposed) {
+                Some(hit) => (hit, true),
+                None => (
+                    portal.frame_crossing(&pilot.space, previous, proposed)?,
+                    false,
+                ),
+            };
+            let distance =
+                Vec3::from_array(hit.intersection).distance_squared(Vec3::from_array(previous));
+            Some((distance, portal, hit, inside_opening))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((_, portal, hit, inside_opening)) = first {
+        if inside_opening && pilot.open && stream.ready(hit.destination_space) {
+            info!(
+                "cross {} -> {} via {}",
+                pilot.space, hit.destination_space, portal.id
+            );
+            pilot.space = hit.destination_space.to_owned();
+            pilot.pose = hit.pose;
+            pilot.crossings += 1;
+        } else if let Some((endpoint, _)) = portal.endpoints(&pilot.space) {
+            let inward = Quat::from_array(endpoint.pose.rotation) * Vec3::Z;
+            pilot.pose = Pose {
+                translation: (Vec3::from_array(hit.intersection) + HOLD_DISTANCE * inward)
+                    .to_array(),
+                ..proposed
+            };
+            pilot.blocked += 1;
+        }
+    } else {
+        pilot.pose = proposed;
+    }
+}
