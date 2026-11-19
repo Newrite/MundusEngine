@@ -140,6 +140,8 @@ fn rejects_bad_versions_paths_spaces_and_placement_identities() {
         ("/version", json!(0)),
         ("/spaces/0/scene", json!("../courtyard.json")),
         ("/portals/0/b/space", json!("missing")),
+        ("/portals/0/frame_half_size", json!([0.0, 1.65])),
+        ("/portals/0/frame_half_size", json!([2.0, 7.0])),
         ("/portals/0/half_size", json!([30.0, 1.65])),
         ("/spawn/pose/rotation", json!([0.0, 0.0, 0.0, 2.0])),
     ] {
@@ -358,6 +360,30 @@ fn scene_decode_errors_identify_the_payload_key() {
 }
 
 #[test]
+fn logical_payload_keys_cannot_be_both_files_and_directories() {
+    let base: Value = serde_json::from_slice(&source(WORLD_INDEX_KEY).unwrap()).unwrap();
+    for (first, second) in [
+        (
+            "scenes/part.json".to_owned(),
+            "scenes/part.json/leaf.json".to_owned(),
+        ),
+        (
+            format!("{WORLD_INDEX_KEY}/world.json"),
+            "scenes/other.json".to_owned(),
+        ),
+        (
+            format!("{USER_LAYER_KEY}/world.json"),
+            "scenes/other.json".to_owned(),
+        ),
+    ] {
+        let mut invalid = base.clone();
+        invalid["spaces"][0]["scene"] = json!(first);
+        invalid["spaces"][1]["scene"] = json!(second);
+        assert!(WorldIndex::from_bytes(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    }
+}
+
+#[test]
 fn invalid_brush_is_atomic_and_an_undone_delta_saves_empty() {
     let mut editor = WorldEditor::open(source).unwrap();
     let original = editor.scene("courtyard").unwrap().clone();
@@ -386,4 +412,68 @@ fn invalid_brush_is_atomic_and_an_undone_delta_saves_empty() {
     let layer: Value = serde_json::from_slice(&layer).unwrap();
     assert_eq!(layer["terrain_samples"], json!([]));
     assert_eq!(editor.scene("courtyard"), Some(&original));
+}
+
+#[test]
+fn portal_edits_cannot_open_through_the_structural_frame() {
+    let mut editor = WorldEditor::open(source).unwrap();
+    let portal_id = editor.index().portals[0].id.clone();
+    let original = editor.index().portals[0].half_size;
+    assert!(
+        editor
+            .set_portal_half_size(&portal_id, [1.3, 1.65])
+            .is_err()
+    );
+    assert_eq!(editor.index().portals[0].half_size, original);
+    assert!(!editor.undo());
+    assert!(editor.set_portal_half_size(&portal_id, [1.1, 1.6]).unwrap());
+    let portal = &editor.index().portals[0];
+    let end = Pose {
+        translation: [1.2, 1.7, -0.2],
+        ..Pose::IDENTITY
+    };
+    let previous = [1.2, 1.7, 0.2];
+    assert!(portal.crossing("courtyard", previous, end).is_none());
+    assert_position(
+        portal
+            .frame_crossing("courtyard", previous, end)
+            .unwrap()
+            .intersection,
+        [1.2, 1.7, 0.0],
+    );
+    assert!(editor.set_portal_half_size(&portal_id, original).unwrap());
+    assert_eq!(editor.index().portals[0].half_size, original);
+}
+
+#[test]
+fn brush_hits_the_published_sample_position_at_large_origins() {
+    let key = authored_index().spaces[0].scene.clone();
+    let mut editor = WorldEditor::open(|read_key| {
+        let bytes = source(read_key)?;
+        if read_key != WORLD_INDEX_KEY && read_key != key {
+            return Ok(bytes);
+        }
+        let mut record: Value = serde_json::from_slice(&bytes).unwrap();
+        if read_key == WORLD_INDEX_KEY {
+            record["spaces"][0]["bounds"]["max"][0] = json!(10_000_010.0);
+        } else {
+            record["terrain"]["origin"][0] = json!(10_000_000.0);
+            record["terrain"]["spacing"] = json!(1.25);
+        }
+        Ok(serde_json::to_vec(&record).unwrap())
+    })
+    .unwrap();
+    let marked = [1, 0];
+    let terrain = editor.scene("courtyard").unwrap().terrain.as_ref().unwrap();
+    let [x, _, z] = terrain.sample_position(marked).unwrap();
+    assert_eq!(x, 10_000_001.0);
+    let brush = TerrainBrush {
+        center: [x, z],
+        radius: 0.1,
+        edit: TerrainEdit::Paint { material: 42 },
+    };
+    assert!(editor.apply_terrain_brush("courtyard", brush).unwrap());
+    let terrain = editor.scene("courtyard").unwrap().terrain.as_ref().unwrap();
+    assert_eq!(terrain.sample(marked).unwrap().material, 42);
+    assert_ne!(terrain.sample([2, 0]).unwrap().material, 42);
 }
