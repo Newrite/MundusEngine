@@ -1,5 +1,5 @@
 use crate::texture::{CullingVolume, SubjectBounds};
-use bevy::prelude::Vec3;
+use bevy::{math::DVec3, prelude::Vec3};
 use std::ops::Range;
 
 pub(crate) struct PlacementSubject {
@@ -26,6 +26,7 @@ pub(super) struct PlacementGroup {
 struct Node {
     bounds: [Vec3; 2],
     max_diameter: f64,
+    max_widths: Vec3,
     leaf: Range<usize>,
     // Left child immediately follows its parent.
     right: usize,
@@ -61,7 +62,7 @@ impl PlacementIndex {
         index
     }
 
-    fn build(&mut self, range: Range<usize>) -> ([Vec3; 2], f64) {
+    fn build(&mut self, range: Range<usize>) -> ([Vec3; 2], f64, Vec3) {
         const LEAF_SIZE: usize = 16;
         let empty = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
         let union = |a: [Vec3; 2], b: [Vec3; 2]| [a[0].min(b[0]), a[1].max(b[1])];
@@ -69,19 +70,29 @@ impl PlacementIndex {
         self.nodes.push(Node {
             bounds: empty,
             max_diameter: 0.0,
+            max_widths: Vec3::ZERO,
             leaf: 0..0,
             right: 0,
         });
         let ordinals = &mut self.ordinals[range.clone()];
-        let (bounds, max_diameter) = if ordinals.len() <= LEAF_SIZE {
+        let (bounds, max_diameter, max_widths) = if ordinals.len() <= LEAF_SIZE {
             self.nodes[node].leaf = range;
-            ordinals
-                .iter()
-                .fold((empty, 0.0_f64), |(bounds, diameter), &i| {
+            let (bounds, diameter, widths) = ordinals.iter().fold(
+                (empty, 0.0_f64, DVec3::ZERO),
+                |(bounds, diameter, widths), &i| {
                     let limits = self.subjects[i].bounds.world_bounds();
-                    let diagonal = limits[1].as_dvec3().distance(limits[0].as_dvec3());
-                    (union(bounds, limits), diameter.max(diagonal))
-                })
+                    let span = limits[1].as_dvec3() - limits[0].as_dvec3();
+                    (
+                        union(bounds, limits),
+                        diameter.max(span.length()),
+                        widths.max(span),
+                    )
+                },
+            );
+            // Widen once after measuring rounded world corners in f64. Ancestors
+            // only take componentwise maxima of these already enclosing widths.
+            let widths = Vec3::from_array(widths.as_vec3().to_array().map(f32::next_up));
+            (bounds, diameter, widths)
         } else {
             let [min, max] = ordinals.iter().fold(empty, |bounds, &i| {
                 let center = self.subjects[i].bounds.center;
@@ -94,14 +105,19 @@ impl PlacementIndex {
                     .total_cmp(&self.subjects[b].bounds.center[axis])
             });
             let mid = range.start + half;
-            let (left, left_diameter) = self.build(range.start..mid);
+            let (left, left_diameter, left_widths) = self.build(range.start..mid);
             self.nodes[node].right = self.nodes.len();
-            let (right, right_diameter) = self.build(mid..range.end);
-            (union(left, right), left_diameter.max(right_diameter))
+            let (right, right_diameter, right_widths) = self.build(mid..range.end);
+            (
+                union(left, right),
+                left_diameter.max(right_diameter),
+                left_widths.max(right_widths),
+            )
         };
         self.nodes[node].bounds = bounds;
         self.nodes[node].max_diameter = max_diameter;
-        (bounds, max_diameter)
+        self.nodes[node].max_widths = max_widths;
+        (bounds, max_diameter, max_widths)
     }
 
     pub(crate) fn subject(&self, ordinal: usize) -> &PlacementSubject {
@@ -118,7 +134,7 @@ impl PlacementIndex {
         let bound = |i: usize| {
             let node = &self.nodes[i];
             volume.map_or((0.0, u32::MAX), |v| {
-                v.pixel_bound(node.bounds, node.max_diameter)
+                v.pixel_bound(node.bounds, node.max_diameter, node.max_widths)
             })
         };
         if bound(group.root).1 > best {

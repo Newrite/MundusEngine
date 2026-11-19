@@ -70,6 +70,38 @@ fn portal_view(visible: bool) -> TextureView {
 }
 
 #[test]
+fn depth_extent_does_not_inflate_a_narrow_subjects_screen_width() {
+    let view = TextureView::main(Transform::IDENTITY, UVec2::new(960, 600));
+    let index = PlacementIndex::new(
+        [-8., 8.]
+            .into_iter()
+            .flat_map(|x| {
+                [-8., 8.].map(|y| {
+                    subject(
+                        0,
+                        Transform::from_xyz(x, y, -100.),
+                        Vec3::new(0.1, 0.1, 20.),
+                    )
+                })
+            })
+            .collect(),
+    );
+    let volume = view.culling_volume().unwrap();
+    let node = &index.nodes[0];
+    let (_, upper) = volume.pixel_bound(node.bounds, node.max_diameter, node.max_widths);
+    let exact = index
+        .subjects
+        .iter()
+        .filter_map(|s| view.pixels(&s.bounds))
+        .max()
+        .unwrap();
+    assert!(
+        exact > 0 && upper >= exact && upper < 24,
+        "exact {exact} upper {upper}"
+    );
+}
+
+#[test]
 fn projected_ids_and_pixels_match_a_full_scan_for_main_portal_and_prefetch() {
     let main = TextureView::main(Transform::IDENTITY, UVec2::new(960, 600));
     let views = [
@@ -242,7 +274,7 @@ fn every_subtree_bound_encloses_its_exact_maximum() {
                 .max()
                 .unwrap_or(0)
         };
-        let (_, upper) = volume.pixel_bound(node.bounds, node.max_diameter);
+        let (_, upper) = volume.pixel_bound(node.bounds, node.max_diameter, node.max_widths);
         assert!(
             upper >= exact,
             "subtree {i}: {upper} < {exact}, bounds {:?}",
