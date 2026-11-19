@@ -4000,6 +4000,12 @@ pub enum MeshMorphBindGroupKey {
     Storage((MeshSlabId, MeshSlabId)),
 }
 
+/// Opts the render world into preparing non-morph skinned mesh bind groups only
+/// when a skin is registered in [`SkinUniforms`]. Leave this resource absent
+/// for custom draw commands that request those groups without a registered skin.
+#[derive(Resource)]
+pub struct SkipUnusedSkinnedMeshBindGroups;
+
 /// Creates the per-mesh bind groups for each type of mesh and each phase.
 pub fn prepare_mesh_bind_groups(
     mut commands: Commands,
@@ -4020,7 +4026,11 @@ pub fn prepare_mesh_bind_groups(
     render_lightmaps: Res<RenderLightmaps>,
     metadata_fallback_buffer: Res<MeshMetadataFallbackBuffer>,
     mut mesh_bind_groups: Option<ResMut<MeshBindGroups>>,
+    skip_unused_skinned: Option<Res<SkipUnusedSkinnedMeshBindGroups>>,
 ) {
+    let prepare_skinned =
+        skip_unused_skinned.is_none() || skins_uniform.all_skins().next().is_some();
+
     // CPU mesh preprocessing path.
     if let Some(cpu_batched_instance_buffer) = cpu_batched_instance_buffer
         && let Some(instance_data_binding) = cpu_batched_instance_buffer
@@ -4050,6 +4060,7 @@ pub fn prepare_mesh_bind_groups(
             &render_device,
             &pipeline_cache,
             &skins_uniform,
+            prepare_skinned,
             &weights_uniform,
             &mesh_allocator,
             &render_morph_target_allocator,
@@ -4095,6 +4106,7 @@ pub fn prepare_mesh_bind_groups(
                 &render_device,
                 &pipeline_cache,
                 &skins_uniform,
+                prepare_skinned,
                 &weights_uniform,
                 &mesh_allocator,
                 &render_morph_target_allocator,
@@ -4118,6 +4130,7 @@ fn prepare_mesh_bind_groups_for_phase(
     render_device: &RenderDevice,
     pipeline_cache: &PipelineCache,
     skins_uniform: &SkinUniforms,
+    prepare_skinned: bool,
     weights_uniform: &MorphUniforms,
     mesh_allocator: &MeshAllocator,
     render_morph_target_allocator: &RenderMorphTargetAllocator,
@@ -4135,29 +4148,31 @@ fn prepare_mesh_bind_groups_for_phase(
             layouts.model_only(render_device, pipeline_cache, &model, metadata_buffer),
         );
 
-        // Create the skinned mesh bind group with the current and previous buffers
-        // (the latter being for motion vector computation).
-        let (skin, prev_skin) = (&skins_uniform.current_buffer, &skins_uniform.prev_buffer);
-        groups.skinned.insert(
-            metadata_slab_id,
-            MeshBindGroupPair {
-                motion_vectors: layouts.skinned_motion(
-                    render_device,
-                    pipeline_cache,
-                    &model,
-                    metadata_buffer,
-                    skin,
-                    prev_skin,
-                ),
-                no_motion_vectors: layouts.skinned(
-                    render_device,
-                    pipeline_cache,
-                    &model,
-                    metadata_buffer,
-                    skin,
-                ),
-            },
-        );
+        if prepare_skinned {
+            // Create the skinned mesh bind group with the current and previous buffers
+            // (the latter being for motion vector computation).
+            let (skin, prev_skin) = (&skins_uniform.current_buffer, &skins_uniform.prev_buffer);
+            groups.skinned.insert(
+                metadata_slab_id,
+                MeshBindGroupPair {
+                    motion_vectors: layouts.skinned_motion(
+                        render_device,
+                        pipeline_cache,
+                        &model,
+                        metadata_buffer,
+                        skin,
+                        prev_skin,
+                    ),
+                    no_motion_vectors: layouts.skinned(
+                        render_device,
+                        pipeline_cache,
+                        &model,
+                        metadata_buffer,
+                        skin,
+                    ),
+                },
+            );
+        }
 
         // Create the morphed bind groups with storage buffers.
         if weights_uniform.current_buffer.buffer().is_some() {

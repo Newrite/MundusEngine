@@ -8,6 +8,7 @@ use bevy::{
         RenderTarget,
         visibility::{NoFrustumCulling, RenderLayers},
     },
+    pbr::SkipUnusedSkinnedMeshBindGroups,
     prelude::*,
     render::{
         ExtractSchedule, RenderApp,
@@ -63,7 +64,9 @@ impl Plugin for PortalRenderer {
         embedded_asset!(app, "aperture.wesl");
         app.add_plugins(MaterialPlugin::<Aperture>::default())
             .add_systems(Startup, setup);
-        app.sub_app_mut(RenderApp).add_systems(
+        let render_app = app.sub_app_mut(RenderApp);
+        render_app.insert_resource(SkipUnusedSkinnedMeshBindGroups);
+        render_app.add_systems(
             ExtractSchedule,
             (
                 stream::gpu_readiness,
