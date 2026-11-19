@@ -7,6 +7,7 @@ use thiserror::Error;
 
 mod authoring;
 mod environment;
+mod grass_patch_index;
 mod mesh;
 mod portal;
 mod records;
@@ -16,6 +17,7 @@ mod texture;
 
 pub use authoring::{CookProduct, EditorChange, WorldEditor, cook_cached_to, cook_to};
 pub use environment::{GrassPatch, Sun, WaterSurface};
+pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{

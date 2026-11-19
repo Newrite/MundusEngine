@@ -721,3 +721,101 @@ fn held_portal_requests_the_actual_exit_when_its_mapped_eye_is_many_cells_away()
     f.world.run_system_once(advance).unwrap();
     assert_eq!(f.world.resource::<Pilot>().space, "observatory");
 }
+
+#[test]
+fn fine_page_grass_reservation_matches_ordered_worker_output() {
+    use mundus_world::{GrassPatch, Terrain, TerrainSample};
+
+    let layout = TerrainLayout {
+        origin: [0.0; 2],
+        spacing: 1.0,
+        dimensions: [33, 17],
+    };
+    let terrain = Terrain {
+        origin: layout.origin,
+        spacing: layout.spacing,
+        dimensions: layout.dimensions,
+        samples: vec![
+            TerrainSample {
+                height: 0.0,
+                material: 1,
+            };
+            33 * 17
+        ],
+    };
+    let patch = |ordinal: usize, x: [f32; 2], density, color| GrassPatch {
+        id: format!("patch-{ordinal}"),
+        min: [x[0], 0.0],
+        max: [x[1], 8.0],
+        density,
+        seed: ordinal as u64,
+        blade_height: [0.1, 0.2],
+        blade_width: 0.03,
+        color,
+        terrain_materials: vec![3, 1, 2],
+    };
+    let red = [1.0, 0.0, 0.0];
+    let green = [0.0, 1.0, 0.0];
+    let direct = [
+        patch(0, [8.0, 16.0], 0.2, red),
+        patch(17, [0.0, 8.0], 0.5, green),
+    ];
+    let mut patches = vec![direct[0].clone()];
+    patches.extend((1..=16).map(|i| patch(i, [16.0, 17.0], f32::MAX, red)));
+    patches.push(direct[1].clone());
+
+    let bounds = Bounds {
+        min: [-1.0; 3],
+        max: [64.0; 3],
+    };
+    let direct = PageSource::new(
+        layout,
+        PageData::Authoring(terrain.clone()),
+        direct.into(),
+        bounds,
+    );
+    let source = PageSource::new(layout, PageData::Authoring(terrain), patches, bounds);
+    let request = Request {
+        space: "yard".into(),
+        root: Entity::PLACEHOLDER,
+        revision: 0,
+        generation: 1,
+        edit_epoch: 0,
+        coord: [0, 0],
+        lod: TerrainLod::Fine,
+        view: "main",
+        cost: source.cost([0, 0], TerrainLod::Fine),
+    };
+    let vfs = Arc::new(Vfs::new(vec![]));
+    let (built, read) = source.build(vfs.clone(), &request, None);
+    let built = built.unwrap();
+    assert_eq!(read, 0);
+    assert_eq!(built.bytes, request.cost.gpu);
+    assert_eq!((built.counts.candidates, built.counts.blades), (45, 45));
+    assert_eq!(built.counts.meshes, 2);
+    let meshes: Vec<_> = built
+        .grass
+        .iter()
+        .map(|(mesh, material)| (mesh.count_vertices(), material.base_color))
+        .collect();
+    assert_eq!(
+        meshes,
+        [
+            (13 * 3, Color::srgb(1.0, 0.0, 0.0)),
+            (32 * 3, Color::srgb(0.0, 1.0, 0.0)),
+        ],
+    );
+    let (direct, _) = direct.build(vfs, &request, None);
+    let direct = direct.unwrap();
+    assert_eq!(built.grass.len(), direct.grass.len());
+    for ((indexed, _), (direct, _)) in built.grass.iter().zip(&direct.grass) {
+        for attribute in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
+            let indexed = indexed.attribute(attribute).unwrap().as_float3().unwrap();
+            let direct = direct.attribute(attribute).unwrap().as_float3().unwrap();
+            assert_eq!(indexed.len(), direct.len());
+            for (indexed, direct) in indexed.iter().zip(direct) {
+                assert_eq!(indexed.map(f32::to_bits), direct.map(f32::to_bits));
+            }
+        }
+    }
+}
