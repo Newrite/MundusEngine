@@ -91,6 +91,31 @@ struct MeshTrace {
     attachments: MeshAttachments,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct StartupMeshSlot {
+    pub id: String,
+    pub required: Option<usize>,
+    pub selected: Option<usize>,
+    pub selected_handle: Option<String>,
+    pub bound_handle: Option<String>,
+    pub draws: usize,
+    pub confirmed_draws: usize,
+    pub held_lod: Option<usize>,
+    pub failed_lod: Option<usize>,
+}
+
+impl StartupMeshSlot {
+    pub(super) fn ready(&self) -> bool {
+        self.required
+            .zip(self.selected)
+            .is_some_and(|(required, selected)| selected <= required)
+            && self.selected_handle.is_some()
+            && self.selected_handle == self.bound_handle
+            && self.draws > 0
+            && self.confirmed_draws == self.draws
+    }
+}
+
 #[derive(Resource)]
 pub struct MeshStream {
     vfs: Arc<Vfs>,
@@ -202,6 +227,36 @@ impl MeshStream {
         let loaded = self.active(slot)?;
         Some((loaded.allocation.tier, &loaded.mesh))
     }
+    pub(crate) fn startup_slot(
+        &self,
+        slot: usize,
+        bound: Option<AssetId<Mesh>>,
+        draws: impl ExactSizeIterator<Item = Option<AssetId<Mesh>>>,
+    ) -> StartupMeshSlot {
+        let selected = self.active(slot);
+        let id = selected.map(|loaded| loaded.mesh.id());
+        let draw_count = draws.len();
+        StartupMeshSlot {
+            id: self.index.meshes[slot].id.clone(),
+            required: self.demand.get(&slot).and_then(|d| d.main),
+            selected: selected.map(|l| l.allocation.tier.level),
+            selected_handle: id.map(handle_text),
+            bound_handle: bound.map(handle_text),
+            draws: draw_count,
+            confirmed_draws: draws
+                .filter(|current| id.is_some() && *current == id)
+                .count(),
+            held_lod: self.held.get(&slot).copied(),
+            failed_lod: self.failed_detail.get(&slot).copied(),
+        }
+    }
+
+    pub(crate) fn main_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.demand
+            .iter()
+            .filter_map(|(&slot, d)| d.main.map(|_| slot))
+    }
+
     pub fn flush(&mut self) -> io::Result<()> {
         if let Some(trace) = &mut self.trace {
             trace.out.flush()?;

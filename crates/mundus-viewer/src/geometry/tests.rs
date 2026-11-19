@@ -85,6 +85,33 @@ impl MeshStream {
 }
 
 #[test]
+fn startup_requires_main_lod_and_every_physical_binding_to_its_gpu_handle() {
+    let mut stream = stream();
+    let mut assets = Assets::<Mesh>::default();
+    publish(&mut stream, &mut assets, 2);
+    let coarse = Some(stream.selected(0).unwrap().1.id());
+    stream.hold(Tier { slot: 0, level: 0 });
+    let held = stream.startup_slot(0, coarse, [coarse].into_iter());
+    assert_eq!(
+        (held.required, held.selected, held.held_lod),
+        (Some(0), Some(2), Some(0))
+    );
+    assert!(!held.ready());
+
+    publish(&mut stream, &mut assets, 0);
+    let fine = Some(stream.selected(0).unwrap().1.id());
+    assert!(!stream.startup_slot(0, coarse, [fine].into_iter()).ready());
+    let mixed = stream.startup_slot(0, fine, [fine, coarse, None].into_iter());
+    assert_eq!((mixed.confirmed_draws, mixed.draws), (1, 3));
+    assert!(!mixed.ready());
+    stream.demand.get_mut(&0).unwrap().main = Some(1);
+    assert!(stream.startup_slot(0, fine, [fine; 2].into_iter()).ready());
+    assert!(!stream.startup_slot(0, fine, std::iter::empty()).ready());
+    stream.demand.get_mut(&0).unwrap().main = None;
+    assert!(!stream.startup_slot(0, fine, [fine].into_iter()).ready());
+}
+
+#[test]
 fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_poses() {
     let temp = tempfile::tempdir().unwrap();
     let p = mundus_world::Placement {
