@@ -1,6 +1,6 @@
 {
-  "scope": "Index of the eight materials supplied for Mundus Engine. Paths are relative to the project root; originals remain in Git-ignored materials/.",
-  "range_convention": "PDF ranges are one-based PDF leaf positions. The plain-text reference uses one-based line numbers. Notes inside some slide decks use a different numbering scheme.",
+  "scope": "Index of the nine materials supplied for Mundus Engine. Paths are relative to the project root; originals remain in Git-ignored materials/.",
+  "range_convention": "PDF ranges are one-based PDF leaf positions. Plain-text references use one-based line numbers. Transcript ranges may also cite video timestamps. Notes inside some slide decks use a different numbering scheme.",
   "materials": [
     {
       "filename": "Streaming the world of Horizon Zero Dawn.pdf",
@@ -332,6 +332,43 @@
         }
       ],
       "limitations": "This presentation benchmarks a scene and hardware from 2016. Demonstration pack widths and API support depend on the specific renderer. It provides no implementation contract for Bevy or terrain/texture residency."
+    },
+    {
+      "filename": "The Road to 60 fps in The Witcher 4 Unreal Engine 5.txt",
+      "sha256": "04595a4d5a19ac456d6b8df3889b6be174b3fff13afeb4d8b21e6136b7a55b7c",
+      "title": "The Road to 60 fps in The Witcher 4 Unreal Engine 5 Tech Demo",
+      "line_count": 368,
+      "authors": [
+        "Epic Games",
+        "CD PROJEKT RED"
+      ],
+      "attribution_evidence": "The Unreal Engine recording identifies the Unreal Fest Orlando 2025 session. The local transcript introduction identifies presenters from both teams.",
+      "attribution_url": "https://www.youtube.com/watch?v=ji0Hfiswcjo",
+      "ranges": [
+        "45–65 (05:17–07:47) frame budgets by scene type",
+        "66–100 (07:56–12:21) game, render and GPU timelines",
+        "101–146 (12:30–18:54) task dependencies, finalization and command-list translation",
+        "147–178 (19:02–22:45) GPU profiling, queue overlap and dependencies",
+        "349–368 (43:38–46:00) transient hitches and headroom"
+      ],
+      "lessons": [
+        {
+          "range": "45–100",
+          "source": "The PS5 tech demo overlaps game, render and GPU frames and budgets scene types separately.",
+          "mundus": "Compare horizon routes in dense foliage and built areas. Separate CPU update, render preparation, GPU timestamps and actual display cadence, with stable frame and route identity."
+        },
+        {
+          "range": "101–146",
+          "source": "The demo moves eligible work off the critical path, leaves dependency-bound finalization and parallelizes command-list translation.",
+          "mundus": "Measure batch finishing and its longest worker task before changing Bevy synchronization. Resolve encoding cost, task queue age, join wall time and submit separately."
+        },
+        {
+          "range": "147–178",
+          "source": "The GPU timeline exposes dependencies and overlap; work moved to another queue can regress if the overlap is poor.",
+          "mundus": "Measure overlap and tail latency per frame. Preserve render-pass order and resource dependencies when evaluating earlier finishing or parallel encoding."
+        }
+      ],
+      "limitations": "This is an automatic transcript of a PS5 Unreal Engine tech demo. The reported timings and frame offsets describe that configuration. Bevy, wgpu and Windows presentation require their own source and timing evidence."
     }
   ],
   "reading_priority": {
@@ -354,7 +391,8 @@
       "ghost_streaming_gdc2021.pdf pp. 41–44, 68–87",
       "gpugcm.pdf pp. 1–17",
       "GPU-dirven-instancing.txt lines 30–185",
-      "The Visibility Buffer A Cache-Friendly.pdf pp. 4–13 and GDCEU2016-Engel.pdf pp. 23–62 when profiling identifies a corresponding GPU cost"
+      "The Visibility Buffer A Cache-Friendly.pdf pp. 4–13 and GDCEU2016-Engel.pdf pp. 23–62 when profiling identifies a corresponding GPU cost",
+      "The Road to 60 fps in The Witcher 4 Unreal Engine 5.txt lines 45–178 for CPU/render/submit critical-path and queue overlap"
     ]
   },
   "examples_status": "The supplied archive contained no examples directory. The project checkout has 17 local references. See docs/references/RESEARCH.md for observed revisions, license file names, and reviewed symbols. All eight local materials matched their SHA-256 values at bootstrap.",

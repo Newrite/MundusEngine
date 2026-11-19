@@ -128,12 +128,24 @@
 
 Ограничения: This presentation benchmarks a scene and hardware from 2016. Demonstration pack widths and API support depend on the specific renderer. It provides no implementation contract for Bevy or terrain/texture residency.
 
+### 9. The Road to 60 fps in The Witcher 4 Unreal Engine 5 Tech Demo
+
+Файл `materials/The Road to 60 fps in The Witcher 4 Unreal Engine 5.txt`.
+368 строк. Доклад Epic Games и CD PROJEKT RED на Unreal Fest Orlando 2025.
+[Официальная запись](https://www.youtube.com/watch?v=ji0Hfiswcjo)
+
+- **05:17–12:21, строки 45–100.** Бюджеты зависят от типа сцены. На диаграмме рынка перекрываются игровой кадр N, render N−1 и GPU N−2. В Mundus стоит связывать отдельные Update, Render, GPU и display интервалы с позой и идентификатором кадра. Лес, застройка и открытый обзор проверяются отдельно.
+- **12:30–18:54, строки 101–146.** Подготовка запускается параллельно, финализация ждёт только нужные зависимости. В районе 15:14–15:31 авторы обсуждают параллельную трансляцию command lists. Для Mundus сначала измеряем самый длинный encoder finish, ожидание группы задач и submit, с сохранением порядка буферов.
+- **19:02–22:45, строки 147–178.** Отдельные дорожки и зависимости объясняют, где действительно перекрывается работа. Вынос прохода в другую очередь оценивается по длительности полного кадра и его хвостам.
+
+Ограничения. Это автоматический транскрипт демонстрации на PS5. Цифры и сдвиг стадий относятся к тому сценарию. Применимость к Bevy и wgpu проверяется в исходниках и на маршруте Mundus.
+
 ## Очерёдность чтения
 
 1. Streaming/runtime: Horizon Zero Dawn → Sunset Overdrive → Ghost of Tsushima. Разобрать отдельно выбор спроса, зависимости, I/O, активацию/освобождение, mip/LOD payloads и teleport/startup.
 2. Cooker и editor: Scaling Tools for Millions of Assets → соответствующие разделы Horizon. Общие индексы, авторские данные, поиск зависимостей и инкрементальная обработка.
 3. Terrain: geometry clipmaps; проверить seams, уровни представления и обновление после brush strokes.
-4. Rendering: GPU instancing/selection и два visibility-buffer материала. Сначала измерить обычный Bevy path; эти источники не требуют переписывать renderer.
+4. Rendering: GPU instancing/selection и два visibility-buffer материала. Сначала измерить обычный Bevy path; для CPU-зависимостей и command lists использовать доклад Unreal Fest, разделы 4–9.
 
 ## Локальные reference-репозитории
 
