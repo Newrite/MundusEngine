@@ -21,14 +21,28 @@ impl TerrainStream {
         tile: TerrainTile,
     ) -> Option<(Entity, AssetId<Mesh>, u8)> {
         let cut = &self.overview.rooms.get(space)?.1;
-        (0..16).find_map(|stitch_mask| {
-            let a = cut.assets.get(&CoverTile { tile, stitch_mask })?;
-            Some((a.entity?, a.buffer.mesh.id(), stitch_mask))
-        })
+        // A proposal can carry a second stitch mask for the same spatial tile.
+        cut.assets
+            .range(
+                CoverTile {
+                    tile,
+                    stitch_mask: 0,
+                }..=CoverTile {
+                    tile,
+                    stitch_mask: 15,
+                },
+            )
+            .find_map(|(k, a)| Some((a.entity?, a.buffer.mesh.id(), k.stitch_mask)))
     }
 }
 
 impl Overview {
+    pub(in crate::terrain) fn has_room_content(&self, space: &str, root: Entity) -> bool {
+        self.rooms
+            .get(space)
+            .is_some_and(|(r, c)| *r == root && (!c.assets.is_empty() || c.proposal.is_some()))
+            || self.jobs.iter().any(|job| job.ticket.root == root)
+    }
     pub(in crate::terrain) fn edit_owners(
         &self,
         space: &str,
@@ -142,11 +156,40 @@ impl Overview {
         }
         self.ledger.retire(std::mem::replace(old, new))
     }
+    pub(in crate::terrain) fn edit_candidates(
+        &self,
+        space: &str,
+        dirty: &BTreeSet<TerrainTile>,
+        keys: &mut BTreeSet<Product>,
+    ) {
+        let Some((root, cut)) = self.rooms.get(space) else {
+            return;
+        };
+        keys.extend(
+            cut.assets
+                .keys()
+                .filter(|k| !cut.active.contains(k) && dirty.contains(&k.tile))
+                .copied()
+                .map(Product::Far),
+        );
+        keys.extend(
+            self.jobs
+                .iter()
+                .filter(|j| {
+                    !j.stale
+                        && j.ticket.root == *root
+                        && j.ticket.edit_epoch == 0
+                        && dirty.contains(&j.ticket.key.tile)
+                })
+                .map(|j| Product::Far(j.ticket.key)),
+        );
+    }
+
     /// Unpublished topology may still be carrying the previously committed source.
     pub(in crate::terrain) fn invalidate_topology(
         &mut self,
         space: &Arc<str>,
-        dirty: &BTreeSet<TerrainTile>,
+        verified: &BTreeMap<Product, [u8; 32]>,
     ) -> io::Result<()> {
         let Some((root, mut cut)) = self.rooms.remove(space) else {
             return Ok(());
@@ -155,7 +198,9 @@ impl Overview {
         for job in &mut self.jobs {
             if job.ticket.root == root
                 && job.ticket.edit_epoch == 0
-                && dirty.contains(&job.ticket.key.tile)
+                && verified
+                    .get(&Product::Far(job.ticket.key))
+                    .is_some_and(|&digest| Some(digest) != job.ticket.digest)
             {
                 job.stale = true;
                 invalidated = true;
@@ -163,9 +208,14 @@ impl Overview {
         }
         let keys: Vec<_> = cut
             .assets
-            .keys()
-            .filter(|k| !cut.active.contains(k) && dirty.contains(&k.tile))
-            .copied()
+            .iter()
+            .filter(|(k, a)| {
+                !cut.active.contains(k)
+                    && verified
+                        .get(&Product::Far(**k))
+                        .is_some_and(|&digest| Some(digest) != a.ticket.digest)
+            })
+            .map(|(k, _)| *k)
             .collect();
         for k in keys {
             self.ledger.retire(cut.assets.remove(&k).unwrap())?;

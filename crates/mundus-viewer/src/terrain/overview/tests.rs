@@ -1,6 +1,7 @@
 use super::*;
 use crate::terrain::{PageData, PageSource, tests::Fixture};
 use mundus_world::{Terrain, TerrainSample};
+mod editor;
 
 fn fixture() -> Fixture {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());

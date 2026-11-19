@@ -68,6 +68,7 @@ pub(super) struct Owner {
 }
 
 struct Plan {
+    verified: BTreeMap<Product, [u8; 32]>,
     owners: BTreeMap<Product, Owner>,
     inspect: VecDeque<Product>,
     changed: BTreeMap<Product, [u8; 32]>,
@@ -79,6 +80,7 @@ struct Plan {
 impl Plan {
     fn new(owners: BTreeMap<Product, Owner>) -> Self {
         Self {
+            verified: default(),
             inspect: owners.keys().copied().collect(),
             owners,
             changed: default(),
@@ -187,6 +189,7 @@ impl TerrainStream {
         reads: usize,
     ) -> io::Result<()> {
         let (far, far_limit) = self.overview_reservation();
+        let frame = self.frame();
         let Some(out) = &mut self.live_trace else {
             return Ok(());
         };
@@ -194,7 +197,7 @@ impl TerrainStream {
         write!(
             out,
             "{},{event},{name},{},{},",
-            self.frame, live.epoch, live.published
+            frame, live.epoch, live.published
         )?;
         if let Some((k, old, new, hash)) = item {
             let (kind, level, [x, z], mask) = k.fields();
@@ -226,6 +229,21 @@ impl TerrainStream {
     ) -> io::Result<()> {
         self.cancel_live(name)?;
         let room = self.rooms.get_mut(name).unwrap();
+        let fresh = room.pages.is_empty()
+            && !self
+                .job
+                .as_ref()
+                .is_some_and(|j| j.request.root == room.root)
+            && !self.overview.has_room_content(name, room.root);
+        if fresh {
+            room.live = LiveRoom {
+                epoch,
+                published: epoch,
+                ..default()
+            };
+            self.live_event(name, "begin", None, 0)?;
+            return self.live_event(name, "commit", None, 0);
+        }
         room.live.apply(
             epoch,
             pages,
@@ -302,7 +320,10 @@ impl TerrainStream {
         let names: Vec<_> = self
             .rooms
             .iter()
-            .filter(|(_, r)| r.live.epoch != r.live.published)
+            .filter(|(_, r)| {
+                r.live.epoch != r.live.published
+                    && (r.live.phase != EditPhase::Failed || r.live.plan.is_some())
+            })
             .map(|(s, _)| s.clone())
             .collect();
         for name in names {
@@ -345,8 +366,32 @@ impl TerrainStream {
         // A reader lives for one bounded batch. Adjacent products can share exact source coordinates.
         const CAPTURES_PER_UPDATE: usize = 2;
         let mut memo = HashMap::new();
+        let room = &self.rooms[name];
+        let mut unpublished = BTreeSet::new();
+        if !room.live.before.is_empty() {
+            self.overview
+                .edit_candidates(name, &room.live.dirty, &mut unpublished);
+            if let Some(job) = &self.job
+                && !job.stale
+                && job.request.edit_epoch == 0
+                && job.request.root == room.root
+                && room.live.dirty.contains(&TerrainTile {
+                    level: 0,
+                    coord: job.request.coord,
+                })
+            {
+                unpublished.insert(Product::Near(job.request.coord, job.request.lod));
+            }
+        }
+        p.verified
+            .retain(|k, _| p.owners.contains_key(k) || unpublished.contains(k));
         for _ in 0..CAPTURES_PER_UPDATE {
-            let Some(k) = p.inspect.pop_front() else {
+            let Some(k) = p.inspect.pop_front().or_else(|| {
+                unpublished
+                    .iter()
+                    .find(|k| !p.verified.contains_key(k))
+                    .copied()
+            }) else {
                 break;
             };
             let reads = memo.len();
@@ -362,7 +407,11 @@ impl TerrainStream {
                 }
             };
             let hash = snapshot.source_hash();
-            let old = p.owners[&k];
+            p.verified.insert(k, hash);
+            let Some(&old) = p.owners.get(&k) else {
+                self.live_event(name, "verify_pending", None, memo.len() - reads)?;
+                continue;
+            };
             let event = if old.digest == hash {
                 "unchanged"
             } else {
@@ -379,7 +428,7 @@ impl TerrainStream {
                 memo.len() - reads,
             )?;
         }
-        if !p.inspect.is_empty() {
+        if !p.inspect.is_empty() || unpublished.iter().any(|k| !p.verified.contains_key(k)) {
             return Ok(());
         }
         if !p.admitted {
@@ -497,14 +546,21 @@ impl TerrainStream {
                             stream.bind_terrain_lod(name, page.entity, mesh.id());
                         }
                     }
-                    let old = std::mem::replace(&mut page.coarse, a);
+                    let mut old = std::mem::replace(&mut page.coarse, a);
+                    old.request.edit_epoch = r.live.epoch;
+                    let published = page.coarse.request.clone();
                     self.retire(old, "edit_retire")?;
+                    self.note("edit_publish", &published, Some(mesh.id()), 0, default())?;
                     mesh.id()
                 }
                 Product::Far(key) => {
                     let id = self.overview.staged_edit(root, key).unwrap();
                     self.overview
                         .replace_edit(name, root, key, stream, commands)?;
+                    debug_assert!(
+                        self.overview_binding(name, key.tile)
+                            .is_none_or(|(_, mesh, mask)| mesh == id && mask == key.stitch_mask)
+                    );
                     id
                 }
             };
@@ -513,14 +569,13 @@ impl TerrainStream {
         let room = self.rooms.get_mut(name).unwrap();
         if let Some(job) = &mut self.job
             && job.request.root == root
-            && room.live.dirty.contains(&TerrainTile {
-                level: 0,
-                coord: job.request.coord,
-            })
+            && p.verified
+                .get(&Product::Near(job.request.coord, job.request.lod))
+                .is_some_and(|&digest| Some(digest) != job.request.digest)
         {
             job.stale = true;
         }
-        self.overview.invalidate_topology(name, &room.live.dirty)?;
+        self.overview.invalidate_topology(name, &p.verified)?;
         room.live.before.clear();
         room.live.dirty.clear();
         room.live.published = room.live.epoch;

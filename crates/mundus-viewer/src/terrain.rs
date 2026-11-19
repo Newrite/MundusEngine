@@ -338,11 +338,19 @@ impl Room {
     }
 
     fn wants(&self, r: &Request, radius: f32) -> bool {
+        if r.edit_epoch != 0 && self.source.local() {
+            // The transaction follows its resident owner through admission and camera changes.
+            // Reconciliation cancels it when that owner's actual binding changes.
+            return self.root == r.root
+                && self.revision == r.revision
+                && self.live.accepts(r)
+                && self.page(r.coord).is_some();
+        }
         self.allowed
             && !self.failed
             && self.root == r.root
             && self.revision == r.revision
-            && (r.edit_epoch == 0 || self.edits.accepts(r) || self.live.accepts(r))
+            && (r.edit_epoch == 0 || self.edits.accepts(r))
             && self.wants_coarse(r.coord)
             && (r.lod == TerrainLod::Coarse
                 || (self.page(r.coord).is_some() && self.distance(r.coord) <= radius))
