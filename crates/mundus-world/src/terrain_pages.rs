@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Space, Terrain, TerrainSample, TerrainSurface, WorldError, invalid,
-    terrain::{grid_axis_position, sample_surface, surface_axis},
+    terrain::{SampleChange, grid_axis_position, sample_surface, surface_axis},
 };
 
 mod topology;
@@ -34,6 +36,17 @@ pub enum TerrainLod {
 pub struct TerrainPage {
     pub vertices: Vec<TerrainVertex>,
     pub indices: Vec<u32>,
+}
+
+/// Owned samples of a single page and its normal halo.
+#[derive(Debug)]
+pub struct TerrainPageSnapshot {
+    layout: TerrainLayout,
+    start: [u32; 2],
+    cells: [u32; 2],
+    sample_start: [u32; 2],
+    sample_width: usize,
+    samples: Vec<TerrainSample>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,11 +129,52 @@ impl TerrainLayout {
         coord: [u32; 2],
         lod: TerrainLod,
     ) -> Result<TerrainPage, WorldError> {
-        let (start, topology) = self.source_page(terrain, coord, lod)?;
+        let (start, cells) = self.checked_source_page(terrain, coord)?;
+        self.tessellate(start, cells, lod, |coordinate| terrain.sample(coordinate))
+    }
+
+    /// Copy the page and at most one sample beyond each edge for vertex normals.
+    pub fn snapshot_page(
+        &self,
+        terrain: &Terrain,
+        coord: [u32; 2],
+    ) -> Result<TerrainPageSnapshot, WorldError> {
+        let (start, cells) = self.checked_source_page(terrain, coord)?;
+        let sample_start = start.map(|index| index.saturating_sub(1));
+        let [end_x, end_z] = std::array::from_fn(|axis| {
+            (start[axis] + cells[axis] + 1).min(self.dimensions[axis] - 1)
+        });
+        let sample_width = (end_x - sample_start[0] + 1) as usize;
+        let rows = sample_start[1]..=end_z;
+        let mut samples = Vec::with_capacity(sample_width * (end_z - sample_start[1] + 1) as usize);
+        for row in rows {
+            let index = terrain
+                .sample_index([sample_start[0], row])
+                .expect("snapshot row starts inside terrain");
+            samples.extend_from_slice(&terrain.samples[index..index + sample_width]);
+        }
+        Ok(TerrainPageSnapshot {
+            layout: *self,
+            start,
+            cells,
+            sample_start,
+            sample_width,
+            samples,
+        })
+    }
+
+    fn tessellate(
+        &self,
+        start: [u32; 2],
+        cells: [u32; 2],
+        lod: TerrainLod,
+        sample: impl Fn([u32; 2]) -> Option<TerrainSample>,
+    ) -> Result<TerrainPage, WorldError> {
+        let topology = Topology::new(cells, lod);
         let mut vertices = Vec::with_capacity(topology.vertex_count());
         for [x, z] in topology.samples() {
             let coordinate = [start[0] + x, start[1] + z];
-            let source = self.source_vertex(terrain, coordinate)?;
+            let source = self.source_vertex(coordinate, &sample)?;
             let [x, z] = self.xz(coordinate);
             vertices.push(TerrainVertex {
                 position: [x, source.sample.height, z],
@@ -141,7 +195,8 @@ impl TerrainLayout {
         coord: [u32; 2],
         lod: TerrainLod,
     ) -> Result<[u8; 32], WorldError> {
-        let (start, topology) = self.source_page(terrain, coord, lod)?;
+        let (start, cells) = self.checked_source_page(terrain, coord)?;
+        let topology = Topology::new(cells, lod);
         let mut hash = blake3::Hasher::new();
         hash.update(b"mundus.terrain-page/v1\0")
             .update(lod.label().as_bytes());
@@ -152,7 +207,9 @@ impl TerrainLayout {
             hash.update(&value.to_le_bytes());
         }
         for [x, z] in topology.samples() {
-            let source = self.source_vertex(terrain, [start[0] + x, start[1] + z])?;
+            let source = self.source_vertex([start[0] + x, start[1] + z], |coordinate| {
+                terrain.sample(coordinate)
+            })?;
             hash.update(&source.sample.material.to_le_bytes());
             for height in [source.sample.height].into_iter().chain(source.heights) {
                 hash.update(&height.to_le_bytes());
@@ -280,54 +337,105 @@ impl TerrainLayout {
         Ok((start, cells))
     }
 
-    fn source_page(
+    fn checked_source_page(
         &self,
         terrain: &Terrain,
         coord: [u32; 2],
-        lod: TerrainLod,
-    ) -> Result<([u32; 2], Topology), WorldError> {
+    ) -> Result<([u32; 2], [u32; 2]), WorldError> {
         let [width, depth] = self.dimensions;
         let sample_count = usize::try_from(u64::from(width) * u64::from(depth));
         if *self != Self::from(terrain) || sample_count != Ok(terrain.samples.len()) {
             return Err(invalid("terrain source does not match page layout"));
         }
-        let (start, cells) = self.checked_page(coord)?;
-        Ok((start, Topology::new(cells, lod)))
+        self.checked_page(coord)
+    }
+
+    fn normal_coordinates(&self, [x, z]: [u32; 2]) -> [[u32; 2]; 4] {
+        let [width, depth] = self.dimensions;
+        [
+            [x.saturating_sub(1), z],
+            [(x + 1).min(width - 1), z],
+            [x, z.saturating_sub(1)],
+            [x, (z + 1).min(depth - 1)],
+        ]
     }
 
     fn source_vertex(
         &self,
-        terrain: &Terrain,
-        [x, z]: [u32; 2],
+        coord: [u32; 2],
+        sample: impl Fn([u32; 2]) -> Option<TerrainSample>,
     ) -> Result<SourceVertex, WorldError> {
-        let [width, depth] = self.dimensions;
-        let [west, east] = [x.saturating_sub(1), (x + 1).min(width - 1)];
-        let [north, south] = [z.saturating_sub(1), (z + 1).min(depth - 1)];
-        let sample = |coord| {
-            terrain
-                .sample(coord)
+        let checked_sample = |coord| {
+            sample(coord)
                 .filter(|sample| sample.height.is_finite())
                 .ok_or_else(|| invalid(format!("invalid terrain sample at {coord:?}")))
         };
+        let [west, east, north, south] = self.normal_coordinates(coord);
         let span = |axis, first, last| {
             f64::from(self.axis_position(axis, last)) - f64::from(self.axis_position(axis, first))
         };
-        let spans = [span(0, west, east), span(1, north, south)];
+        let spans = [span(0, west[0], east[0]), span(1, north[1], south[1])];
         if !spans.into_iter().all(|span| span.is_finite() && span > 0.0) {
             return Err(invalid(
                 "terrain normal uses unrepresentable grid coordinates",
             ));
         }
         Ok(SourceVertex {
-            sample: sample([x, z])?,
+            sample: checked_sample(coord)?,
             heights: [
-                sample([west, z])?.height,
-                sample([east, z])?.height,
-                sample([x, north])?.height,
-                sample([x, south])?.height,
+                checked_sample(west)?.height,
+                checked_sample(east)?.height,
+                checked_sample(north)?.height,
+                checked_sample(south)?.height,
             ],
             spans,
         })
+    }
+
+    pub(crate) fn affected_pages(
+        terrain: &Terrain,
+        changes: &[SampleChange],
+    ) -> BTreeSet<[u32; 2]> {
+        let layout = Self::from(terrain);
+        let [columns, rows] = layout.page_counts();
+        let mut pages = BTreeSet::new();
+        let mut include_sample = |[x, z]: [u32; 2]| {
+            // A sample on a page edge is a vertex of both adjacent pages.
+            let range = |sample: u32, count: u32| {
+                sample.saturating_sub(1) / Self::PAGE_CELLS
+                    ..=(sample / Self::PAGE_CELLS).min(count - 1)
+            };
+            for row in range(z, rows) {
+                for column in range(x, columns) {
+                    pages.insert([column, row]);
+                }
+            }
+        };
+        for change in changes {
+            let coord = terrain.coordinate(change.index);
+            include_sample(coord);
+            if change.before.height != change.after.height {
+                // The centered normal stencil also makes these vertices depend on this height.
+                for neighbor in layout.normal_coordinates(coord) {
+                    include_sample(neighbor);
+                }
+            }
+        }
+        pages
+    }
+}
+
+impl TerrainPageSnapshot {
+    pub fn build(&self, lod: TerrainLod) -> Result<TerrainPage, WorldError> {
+        self.layout
+            .tessellate(self.start, self.cells, lod, |[x, z]| {
+                let column = x.checked_sub(self.sample_start[0])? as usize;
+                let row = z.checked_sub(self.sample_start[1])? as usize;
+                if column >= self.sample_width {
+                    return None;
+                }
+                self.samples.get(row * self.sample_width + column).copied()
+            })
     }
 }
 
