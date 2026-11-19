@@ -15,6 +15,12 @@ CHECKPOINTS = {
     "GardenShadows": "16-garden-shadows.png",
     "GardenShadowsOff": "17-garden-shadows-off.png",
 }
+PORTAL_CHECKPOINTS = {
+    "01-spawn.png", "02-left.png", "03-right.png", "04-oblique.png",
+    "05-inside-main-near.png", "06-near-oblique.png", "07-crossed.png",
+    "08-released.png", "09-reverse.png", "10-open.png", "11-closed.png",
+    "12-texture-near.png", "13-texture-far.png",
+}
 POSE_FIELDS = ("space", "x", "y", "z", "qx", "qy", "qz", "qw")
 READBACK_SIZE = (960, 600)
 BASIN = (470, 342, 795, 480)
@@ -135,7 +141,8 @@ def readback_hashes(folder):
     for file in sorted(folder.glob("*.png")):
         with file.open("rb") as stream:
             hashes[file.name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    require(len(hashes) == 17, f"{folder}: expected 17 PNG checkpoints")
+    required = PORTAL_CHECKPOINTS | set(CHECKPOINTS.values())
+    require(required <= hashes.keys(), f"{folder}: missing checkpoints {sorted(required - hashes.keys())}")
     return hashes
 
 
@@ -146,14 +153,15 @@ def verify(root):
         print(f"{label}: blades={blades[label]} {check_frames(root / label)}")
     require(blades["packed"] == blades["loose"], "pack/loose grass counts differ")
     require(blades["edited"] < blades["packed"], "terrain paint did not reduce masked grass")
-    require(readback_hashes(root / "packed") == readback_hashes(root / "loose"),
-            "packed/loose readbacks differ")
+    packed, loose = (readback_hashes(root / label) for label in ("packed", "loose"))
+    differing = {name for name in packed.keys() | loose.keys() if packed.get(name) != loose.get(name)}
+    require(not differing, f"packed/loose readbacks differ: {sorted(differing)}")
     source, edited = [
         load_checkpoint(root / label / CHECKPOINTS["GardenShadows"]) for label in ("packed", "edited")
     ]
     edited_pixels = marked_count(changed_pixel_mask(source, edited), GARDEN)
     require(edited_pixels >= 64, "edited terrain and grass do not visibly differ")
-    print(f"packed/loose: matched 17 PNG SHA-256 hashes; garden edit changed {edited_pixels} pixels")
+    print(f"packed/loose: matched {len(packed)} PNG SHA-256 hashes; garden edit changed {edited_pixels} pixels")
 
 
 if __name__ == "__main__":
