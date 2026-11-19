@@ -4,8 +4,9 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Portal, Pose, Record, Terrain, TextureAsset, TextureLayout, USER_LAYER_KEY, WORLD_INDEX_KEY,
-    WorldError, decode, invalid, validate_id, validate_payload_key,
+    GrassPatch, Portal, Pose, Record, Sun, Terrain, TextureAsset, TextureLayout, USER_LAYER_KEY,
+    WORLD_INDEX_KEY, WaterSurface, WorldError, decode, invalid, valid_color, validate_id,
+    validate_payload_key,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -56,6 +57,9 @@ pub struct SpaceScene {
     pub space: String,
     pub placements: Vec<Placement>,
     pub terrain: Option<Terrain>,
+    pub sun: Option<Sun>,
+    pub water_surfaces: Vec<WaterSurface>,
+    pub grass_patches: Vec<GrassPatch>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -275,10 +279,7 @@ impl SpaceScene {
             }
             if !placement.pose.is_valid()
                 || !placement.primitive.is_valid()
-                || !placement
-                    .color
-                    .iter()
-                    .all(|value| (0.0..=1.0).contains(value))
+                || !valid_color(placement.color)
             {
                 return Err(invalid(format!(
                     "invalid placement {}/{}",
@@ -288,6 +289,31 @@ impl SpaceScene {
         }
         if let Some(terrain) = &self.terrain {
             terrain.validate()?;
+        }
+        if let Some(sun) = self.sun {
+            sun.validate(&self.space)?;
+        }
+        let mut water_ids = BTreeSet::new();
+        for water in &self.water_surfaces {
+            validate_id(&water.id)?;
+            if !water_ids.insert(&water.id) {
+                return Err(invalid(format!(
+                    "duplicate water surface ID {}/{}",
+                    self.space, water.id
+                )));
+            }
+            water.validate()?;
+        }
+        let mut grass_ids = BTreeSet::new();
+        for patch in &self.grass_patches {
+            validate_id(&patch.id)?;
+            if !grass_ids.insert(&patch.id) {
+                return Err(invalid(format!(
+                    "duplicate grass patch ID {}/{}",
+                    self.space, patch.id
+                )));
+            }
+            patch.validate()?;
         }
         Ok(())
     }
@@ -304,6 +330,12 @@ impl SpaceScene {
         }
         if let Some(terrain) = &self.terrain {
             terrain.check_bounds(space)?;
+        }
+        for water in &self.water_surfaces {
+            water.check_bounds(space)?;
+        }
+        for patch in &self.grass_patches {
+            patch.check_bounds(space)?;
         }
         Ok(())
     }

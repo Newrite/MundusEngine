@@ -6,22 +6,24 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 mod authoring;
+mod environment;
 mod portal;
 mod records;
 mod terrain;
 mod texture;
 
 pub use authoring::{WorldEditor, cook_cached_to, cook_to};
+pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{
     Bounds, Placement, Primitive, Space, SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,
 };
-pub use terrain::{Terrain, TerrainBrush, TerrainEdit, TerrainSample};
+pub use terrain::{Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSurface};
 pub use texture::{MipTail, TextureAsset, TextureLayout};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
 pub const USER_LAYER_KEY: &str = "world/portal-lab/edits.json";
-pub const WORLD_FORMAT_VERSION: u32 = 2;
+pub const WORLD_FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, Error)]
 pub enum WorldError {
@@ -110,6 +112,10 @@ fn encode<T: Record>(record: &T) -> Result<Vec<u8>, WorldError> {
         record: T::NAME,
         source,
     })
+}
+
+fn valid_color(color: [f32; 3]) -> bool {
+    color.into_iter().all(|value| (0.0..=1.0).contains(&value))
 }
 
 fn validate_id(id: &str) -> Result<(), WorldError> {
