@@ -4,7 +4,8 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Portal, Pose, Record, Terrain, WorldError, decode, invalid, validate_id, validate_scene_key,
+    Portal, Pose, Record, Terrain, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldError, decode, invalid,
+    validate_id, validate_scene_key,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -123,7 +124,7 @@ impl WorldIndex {
                     portal.id, space.id
                 )));
             }
-            let [width, height] = half_size;
+            let [width, height] = portal.frame_half_size;
             for (x, y) in [
                 (-width, -height),
                 (width, -height),
@@ -133,7 +134,7 @@ impl WorldIndex {
                 let corner = endpoint.pose.space_position(Vec3::new(x, y, 0.0));
                 if !space.bounds.contains(corner.to_array()) {
                     return Err(invalid(format!(
-                        "portal {} aperture extends outside space {}",
+                        "portal {} frame extends outside space {}",
                         portal.id, space.id
                     )));
                 }
@@ -145,12 +146,12 @@ impl WorldIndex {
     fn validate(&self) -> Result<(), WorldError> {
         validate_id(&self.id)?;
         let mut spaces_by_id = BTreeMap::new();
-        let mut scene_keys = BTreeSet::new();
+        let mut resource_keys = BTreeSet::from([WORLD_INDEX_KEY, USER_LAYER_KEY]);
         for space in &self.spaces {
             validate_id(&space.id)?;
             validate_scene_key(&space.scene)?;
             if spaces_by_id.insert(space.id.as_str(), space).is_some()
-                || !scene_keys.insert(&space.scene)
+                || !resource_keys.insert(space.scene.as_str())
             {
                 return Err(invalid(format!(
                     "duplicate space ID {} or scene payload {}",
@@ -159,6 +160,16 @@ impl WorldIndex {
             }
             if !space.bounds.is_valid() {
                 return Err(invalid(format!("invalid bounds in {}", space.id)));
+            }
+        }
+        for key in &resource_keys {
+            for (slash, _) in key.match_indices('/') {
+                let prefix = &key[..slash];
+                if resource_keys.contains(prefix) {
+                    return Err(invalid(format!(
+                        "resource {prefix:?} is both a file and a directory for {key:?}"
+                    )));
+                }
             }
         }
         let spawn_space = self.require_space(&self.spawn.space)?;

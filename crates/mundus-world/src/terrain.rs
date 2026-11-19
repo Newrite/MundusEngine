@@ -45,9 +45,9 @@ impl Terrain {
     pub fn sample_position(&self, [x, z]: [u32; 2]) -> Option<[f32; 3]> {
         let sample = self.sample([x, z])?;
         Some([
-            self.position(0, x) as f32,
+            self.axis_position(0, x),
             sample.height,
-            self.position(1, z) as f32,
+            self.axis_position(1, z),
         ])
     }
 
@@ -79,7 +79,7 @@ impl Terrain {
         for (axis, count) in self.dimensions.into_iter().enumerate() {
             let mut previous = self.origin[axis];
             for index in 1..count {
-                let next = self.position(axis, index) as f32;
+                let next = self.axis_position(axis, index);
                 if !next.is_finite() || next <= previous {
                     return Err(invalid("terrain grid coordinates cannot be represented"));
                 }
@@ -91,13 +91,10 @@ impl Terrain {
 
     pub(crate) fn check_bounds(&self, space: &Space) -> Result<(), WorldError> {
         let [x, z] = self.origin;
-        let max_x = self.position(0, self.dimensions[0] - 1);
-        let max_z = self.position(1, self.dimensions[1] - 1);
+        let max_x = self.axis_position(0, self.dimensions[0] - 1);
+        let max_z = self.axis_position(1, self.dimensions[1] - 1);
         let bounds = &space.bounds;
-        if x < bounds.min[0]
-            || z < bounds.min[2]
-            || max_x > f64::from(bounds.max[0])
-            || max_z > f64::from(bounds.max[2])
+        if x < bounds.min[0] || z < bounds.min[2] || max_x > bounds.max[0] || max_z > bounds.max[2]
         {
             return Err(invalid(format!(
                 "terrain extends outside space {}",
@@ -120,8 +117,23 @@ impl Terrain {
         )))
     }
 
-    fn position(&self, axis: usize, index: u32) -> f64 {
-        f64::from(self.origin[axis]) + f64::from(self.spacing) * f64::from(index)
+    fn axis_position(&self, axis: usize, index: u32) -> f32 {
+        (f64::from(self.origin[axis]) + f64::from(self.spacing) * f64::from(index)) as f32
+    }
+
+    // Find the end of the prefix matching the predicate among the published coordinates.
+    fn partition_axis(&self, axis: usize, before: impl Fn(f64) -> bool) -> u32 {
+        let mut start = 0;
+        let mut end = self.dimensions[axis];
+        while start < end {
+            let middle = start + (end - start) / 2;
+            if before(f64::from(self.axis_position(axis, middle))) {
+                start = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        start
     }
 
     pub(crate) fn brush_changes(
@@ -132,24 +144,18 @@ impl Terrain {
         brush.validate()?;
         let [x, z] = brush.center.map(f64::from);
         let radius = f64::from(brush.radius);
-        let spacing = f64::from(self.spacing);
         let range = |axis: usize, center: f64| {
-            let offset = center - f64::from(self.origin[axis]);
-            let last = f64::from(self.dimensions[axis] - 1);
-            let min = ((offset - radius) / spacing)
-                .ceil()
-                .max(0.0)
-                .min(last + 1.0);
-            let max = ((offset + radius) / spacing).floor().max(-1.0).min(last);
-            (min as i64)..=(max as i64)
+            let first = self.partition_axis(axis, |position| position < center - radius);
+            let end = self.partition_axis(axis, |position| position <= center + radius);
+            first..end
         };
         let x_range = range(0, x);
         let mut changes = Vec::new();
         for row in range(1, z) {
             for column in x_range.clone() {
-                let coordinate = [column as u32, row as u32];
-                let distance = (self.position(0, coordinate[0]) - x)
-                    .hypot(self.position(1, coordinate[1]) - z);
+                let coordinate = [column, row];
+                let distance = (f64::from(self.axis_position(0, column)) - x)
+                    .hypot(f64::from(self.axis_position(1, row)) - z);
                 if distance > radius {
                     continue;
                 }

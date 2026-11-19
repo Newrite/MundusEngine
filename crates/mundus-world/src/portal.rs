@@ -53,6 +53,9 @@ pub struct Portal {
     pub id: String,
     pub a: PortalEndpoint,
     pub b: PortalEndpoint,
+    /// Half size of the opening in the surrounding structural geometry.
+    pub frame_half_size: [f32; 2],
+    /// Traversable opening within the structural frame.
     pub half_size: [f32; 2],
 }
 
@@ -92,9 +95,32 @@ impl Portal {
         previous: [f32; 3],
         current: Pose,
     ) -> Option<PortalCrossing<'_>> {
+        if !valid_half_size(self.frame_half_size) || !self.fits_frame(self.half_size) {
+            return None;
+        }
+        self.crossing_in(source_space, previous, current, self.half_size)
+    }
+
+    /// Test against the structural rectangle, including any closed part of the opening.
+    pub fn frame_crossing(
+        &self,
+        source_space: &str,
+        previous: [f32; 3],
+        current: Pose,
+    ) -> Option<PortalCrossing<'_>> {
+        self.crossing_in(source_space, previous, current, self.frame_half_size)
+    }
+
+    fn crossing_in(
+        &self,
+        source_space: &str,
+        previous: [f32; 3],
+        current: Pose,
+        half_size: [f32; 2],
+    ) -> Option<PortalCrossing<'_>> {
         let (source, destination) = self.endpoints(source_space)?;
-        let [width, height] = self.half_size;
-        if !source.pose.is_valid() || !valid_half_size(self.half_size) {
+        let [width, height] = half_size;
+        if !source.pose.is_valid() || !valid_half_size(half_size) {
             return None;
         }
         let start = source.pose.local_position(Vec3::from_array(previous));
@@ -119,13 +145,26 @@ impl Portal {
     }
 
     pub(crate) fn validate_half_size(&self, half_size: [f32; 2]) -> Result<(), WorldError> {
-        if valid_half_size(half_size) {
-            return Ok(());
+        if !valid_half_size(self.frame_half_size) {
+            return Err(invalid(format!(
+                "portal {} has an invalid frame half size",
+                self.id
+            )));
         }
-        Err(invalid(format!(
-            "portal {} has an invalid half size",
-            self.id
-        )))
+        if !valid_half_size(half_size) || !self.fits_frame(half_size) {
+            return Err(invalid(format!(
+                "portal {} opening half size must be positive and fit within its frame",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
+    fn fits_frame(&self, half_size: [f32; 2]) -> bool {
+        half_size
+            .into_iter()
+            .zip(self.frame_half_size)
+            .all(|(extent, frame)| extent <= frame)
     }
 }
 

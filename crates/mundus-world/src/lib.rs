@@ -141,11 +141,7 @@ fn validate_scene_key(key: &str) -> Result<(), WorldError> {
                 [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
             )
     };
-    if key.len() <= 65535
-        && key.ends_with(".json")
-        && !matches!(key, WORLD_INDEX_KEY | USER_LAYER_KEY)
-        && key.split('/').all(valid_component)
-    {
+    if key.len() <= 65535 && key.ends_with(".json") && key.split('/').all(valid_component) {
         return Ok(());
     }
     Err(invalid(format!("invalid scene payload key {key:?}")))
