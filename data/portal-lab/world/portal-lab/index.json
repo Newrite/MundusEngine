@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "representation": "authoring",
   "id": "portal-lab",
   "spawn": {
     "space": "courtyard",

@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::terrain::SampleChange;
 use crate::{
     Pose, Record, Space, SpaceScene, Terrain, TerrainBrush, TerrainSample, USER_LAYER_KEY,
-    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, decode, encode, invalid,
-    resource_io, resource_validation,
+    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode,
+    encode, invalid, resource_io, resource_validation,
 };
 
 /// Emit scenes individually, followed by the minimal index.
@@ -60,6 +60,7 @@ fn cook_with_scene_compiler(
         write(key, &product).map_err(|error| resource_io(key, error))?;
     }
     let key = WORLD_INDEX_KEY;
+    index.representation = WorldRepresentation::Cooked;
     let bytes = encode(&index).map_err(|error| resource_validation(key, error))?;
     write(key, &bytes).map_err(|error| resource_io(key, error))
 }
@@ -584,6 +585,12 @@ fn read_header(
     let key = WORLD_INDEX_KEY;
     let bytes = read(key).map_err(|error| resource_io(key, error))?;
     let index = WorldIndex::from_bytes(&bytes).map_err(|error| resource_validation(key, error))?;
+    if index.representation == WorldRepresentation::Cooked {
+        return Err(resource_validation(
+            key,
+            invalid("the authoring source has a cooked world index"),
+        ));
+    }
     drop(bytes);
     let key = USER_LAYER_KEY;
     let edits = match read(key) {

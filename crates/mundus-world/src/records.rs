@@ -12,10 +12,18 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct WorldIndex {
     pub version: u32,
+    pub representation: WorldRepresentation,
     pub id: String,
     pub spawn: SpawnPoint,
     pub spaces: Vec<Space>,
     pub portals: Vec<Portal>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldRepresentation {
+    Authoring,
+    Cooked,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

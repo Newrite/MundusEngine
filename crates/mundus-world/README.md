@@ -6,7 +6,7 @@ Mount `data/portal-lab` as the loose authoring root. Portal Lab is an original t
 
 | Logical key | Record fields |
 | --- | --- |
-| `world/portal-lab/index.json` | `version`, world `id`, `spawn`, `spaces`, `portals` |
+| `world/portal-lab/index.json` | `version`, `representation`, world `id`, `spawn`, `spaces`, `portals` |
 | `world/portal-lab/spaces/courtyard.json` | `version`, `space`, `placements`, `terrain` |
 | `world/portal-lab/spaces/observatory.json` | `version`, `space`, `placements`, `terrain` |
 | `world/portal-lab/edits.json` | `version`, `world`, `portals`, `placements`, `terrain_samples` |
@@ -21,12 +21,12 @@ The optional `terrain` is one uniform XZ sample grid per space. It uses `origin`
 
 ## Read, edit, and cook
 
-Open only the index at runtime with `WorldIndex::from_bytes`. Read a scene on demand at its declared payload key. Decode it with `SpaceScene::from_bytes`, check its `space` against the requested space ID, then call `WorldIndex::check_scene` for reference and bounds validation.
+Open only the index at runtime with `WorldIndex::from_bytes`. The index requires a `representation` of `authoring` or `cooked`. Runtime accepts either representation. Read a scene on demand at its declared payload key. Decode it with `SpaceScene::from_bytes`, check its `space` against the requested space ID, then call `WorldIndex::check_scene` for reference and bounds validation.
 
-`WorldEditor::open` loads the index and the editable scenes from a logical-key reader. It applies an optional user layer named by `USER_LAYER_KEY`. The layer's `world` matches the index ID. Its `portals` entries use `id` and `half_size`, `placements` use `space`, `id`, and `pose`, and `terrain_samples` use `space`, integer XZ `coordinate`, and `sample`. Duplicate targets, dangling references, invalid values, and read errors other than absence are errors. Aperture edits adjust the traversable rectangle within the authored structural frame.
+`WorldEditor::open` requires an `authoring` index, then loads the editable scenes from a logical-key reader. It applies an optional user layer named by `USER_LAYER_KEY`. The layer's `world` matches the index ID. Its `portals` entries use `id` and `half_size`, `placements` use `space`, `id`, and `pose`, and `terrain_samples` use `space`, integer XZ `coordinate`, and `sample`. Duplicate targets, dangling references, invalid values, and read errors other than absence are errors. Aperture edits adjust the traversable rectangle within the authored structural frame.
 
 Each brush stroke visits the grid samples whose published `sample_position` lies within its radius. Height and smooth edits use linear radial falloff. Smooth computes a 3×3 average from the samples before the stroke. Paint assigns the material for the closed disk. Changes outside validated bounds reject the entire stroke. Undo and redo retain in-session changes, and `write_user_layer` writes sparse overrides relative to the original authoring records. The caller owns publication of that file.
 
-`cook_to` accepts a logical-key reader and a staging writer. It validates the index and optional layer, applies the overrides to each scene individually, and emits that scene as compact JSON at its original payload key. It emits the index last and omits the user layer from cooked output. Publish the staged output only after a successful return. The cooker holds a single decoded scene at a time. The editor holds the whole current map and its in-session history.
+`cook_to` accepts a logical-key reader and a staging writer. It validates the `authoring` index and optional layer, applies the overrides to each scene individually, and emits that scene as compact JSON at its original payload key. It emits the `cooked` index last. Publish the staged output only after a successful return. The cooker holds a single decoded scene at a time. The editor holds the whole current map and its in-session history.
 
 `cook_cached_to` additionally accepts a cache that receives a scene content key and a compile callback. The cache returns a verified product for that key or calls the compiler to produce it. The BLAKE3 key covers the scene's original bytes, expected space ID, payload path and bounds, canonical scene overrides, and product and record revisions. Both cooker entry points validate and emit the index on every run.
