@@ -176,3 +176,27 @@ impl PlacementIndex {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl PlacementIndex {
+    pub(super) fn replay_original_maximum(
+        &self,
+        group: &PlacementGroup,
+        volume: Option<&crate::texture::OriginalVolume>,
+        mut best: u32,
+        mut pixels: impl FnMut(&SubjectBounds) -> Option<u32>,
+    ) -> u32 {
+        let bound = |i: usize| {
+            let node = &self.nodes[i];
+            volume.map_or((0.0, u32::MAX), |v| {
+                v.pixel_bound(node.bounds, node.max_diameter, node.max_widths)
+            })
+        };
+        if bound(group.root).1 > best {
+            self.search(group.root, &bound, &mut best, &mut pixels);
+        }
+        best
+    }
+}
+#[cfg(test)]
+mod replay;

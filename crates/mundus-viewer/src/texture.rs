@@ -33,6 +33,8 @@ use crate::{
     stream::{PlacementDemand, Stream},
 };
 pub(crate) use view::CullingVolume;
+#[cfg(test)]
+pub(crate) use view::OriginalVolume;
 pub use view::{SubjectBounds, TextureView};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +83,7 @@ struct Admission {
     read_bound: u64,
 }
 
-// Every RGBA8 chain ends in a four-byte, 1×1 tail. With one upload at a
+// Every RGBA8 chain ends in a four-byte, 1Г—1 tail. With one upload at a
 // time, a single terminal replacement can make progress for any resident.
 const TERMINAL_BYTES: u64 = 4;
 

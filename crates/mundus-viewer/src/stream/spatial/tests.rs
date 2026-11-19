@@ -88,7 +88,13 @@ fn depth_extent_does_not_inflate_a_narrow_subjects_screen_width() {
     );
     let volume = view.culling_volume().unwrap();
     let node = &index.nodes[0];
-    let (_, upper) = volume.pixel_bound(node.bounds, node.max_diameter, node.max_widths);
+    let (depth, upper) = volume.pixel_bound(node.bounds, node.max_diameter, node.max_widths);
+    let (old_depth, old_upper) = view.replay_original_volume().unwrap().pixel_bound(
+        node.bounds,
+        node.max_diameter,
+        node.max_widths,
+    );
+    assert_eq!((depth.to_bits(), upper), (old_depth.to_bits(), old_upper));
     let exact = index
         .subjects
         .iter()
@@ -274,7 +280,13 @@ fn every_subtree_bound_encloses_its_exact_maximum() {
                 .max()
                 .unwrap_or(0)
         };
-        let (_, upper) = volume.pixel_bound(node.bounds, node.max_diameter, node.max_widths);
+        let (depth, upper) = volume.pixel_bound(node.bounds, node.max_diameter, node.max_widths);
+        let (old_depth, old_upper) = view.replay_original_volume().unwrap().pixel_bound(
+            node.bounds,
+            node.max_diameter,
+            node.max_widths,
+        );
+        assert_eq!((depth.to_bits(), upper), (old_depth.to_bits(), old_upper));
         assert!(
             upper >= exact,
             "subtree {i}: {upper} < {exact}, bounds {:?}",
