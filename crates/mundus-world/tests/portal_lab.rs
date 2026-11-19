@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use mundus_world::{
     CookProduct, EditorChange, PlacementMarker, Pose, SpaceScene, TerrainBrush, TerrainEdit,
-    TerrainLayout, TerrainLod, TextureLayout, USER_LAYER_KEY, WORLD_FORMAT_VERSION,
-    WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex, WorldRepresentation, cook_cached_to,
-    cook_to,
+    TerrainLayout, TerrainLod, TerrainSampleChange, TextureLayout, USER_LAYER_KEY,
+    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex,
+    WorldRepresentation, cook_cached_to, cook_to,
 };
 use serde_json::{Value, json};
 
@@ -583,6 +583,7 @@ fn brush_changes_report_pages_at_the_seam_and_height_halo() {
         ([48, 32], raise, &[[2, 1]][..]),
     ] {
         let terrain = editor.scene(space).unwrap().terrain.as_ref().unwrap();
+        let before_sample = terrain.sample(coordinate).unwrap();
         let layout = TerrainLayout::from(terrain);
         let [x, _, z] = terrain.sample_position(coordinate).unwrap();
         let brush = TerrainBrush {
@@ -602,12 +603,31 @@ fn brush_changes_report_pages_at_the_seam_and_height_halo() {
                 .collect::<Vec<_>>()
         };
         let before = page_hashes(&editor);
-        let expect = Some(EditorChange::Terrain {
-            space: space.to_owned(),
-            pages: BTreeSet::from_iter(pages.iter().copied()),
-        });
+        let expect = |before, after| {
+            Some(EditorChange::Terrain {
+                space: space.to_owned(),
+                pages: BTreeSet::from_iter(pages.iter().copied()),
+                samples: vec![TerrainSampleChange {
+                    coordinate,
+                    before,
+                    after,
+                }],
+            })
+        };
         assert!(editor.apply_terrain_brush(space, brush).unwrap());
-        assert_eq!(editor.take_last_change(), expect, "{coordinate:?} {edit:?}");
+        let after_sample = editor
+            .scene(space)
+            .unwrap()
+            .terrain
+            .as_ref()
+            .unwrap()
+            .sample(coordinate)
+            .unwrap();
+        assert_eq!(
+            editor.take_last_change(),
+            expect(before_sample, after_sample),
+            "{coordinate:?} {edit:?}"
+        );
         assert_eq!(editor.take_last_change(), None);
         let after = page_hashes(&editor);
         let changed: BTreeSet<_> = layout
@@ -617,13 +637,22 @@ fn brush_changes_report_pages_at_the_seam_and_height_halo() {
             .collect();
         assert_eq!(changed, BTreeSet::from_iter(pages.iter().copied()));
         assert!(editor.undo());
-        assert_eq!(editor.take_last_change(), expect);
+        assert_eq!(
+            editor.take_last_change(),
+            expect(after_sample, before_sample)
+        );
         assert_eq!(page_hashes(&editor), before);
         assert!(editor.redo());
-        assert_eq!(editor.take_last_change(), expect);
+        assert_eq!(
+            editor.take_last_change(),
+            expect(before_sample, after_sample)
+        );
         assert_eq!(page_hashes(&editor), after);
         assert!(editor.undo());
-        assert_eq!(editor.take_last_change(), expect);
+        assert_eq!(
+            editor.take_last_change(),
+            expect(after_sample, before_sample)
+        );
     }
 }
 
@@ -645,6 +674,23 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
     let north_cell = [24, 15];
     let south_cell = [24, 16];
     let before = sample(&editor, seam);
+    let check_seam_change = |editor: &mut WorldEditor, before, after| {
+        let Some(EditorChange::Terrain { space, samples, .. }) = editor.take_last_change() else {
+            panic!("expected a terrain edit");
+        };
+        assert_eq!(space, "courtyard");
+        let mut changes = samples.iter().filter(|change| change.coordinate == seam);
+        assert_eq!(
+            changes.next(),
+            Some(&TerrainSampleChange {
+                coordinate: seam,
+                before,
+                after
+            })
+        );
+        assert!(changes.next().is_none());
+        assert!(samples.iter().all(|change| change.before != change.after));
+    };
     let raise = TerrainBrush {
         center: [6.0, 5.0],
         radius: 1.5,
@@ -653,7 +699,9 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
     let north_before = sample(&editor, [24, 15]).height;
     let south_before = sample(&editor, [24, 17]).height;
     assert!(editor.apply_terrain_brush("courtyard", raise).unwrap());
-    let raised = sample(&editor, seam).height;
+    let raised_sample = sample(&editor, seam);
+    check_seam_change(&mut editor, before, raised_sample);
+    let raised = raised_sample.height;
     assert!((raised - (before.height + 1.0)).abs() < 1e-4);
     assert!(sample(&editor, [24, 15]).height > north_before);
     assert!(sample(&editor, [24, 17]).height > south_before);
@@ -668,19 +716,19 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
             )
             .unwrap()
     );
-    let smoothed = sample(&editor, seam).height;
+    let smoothed_sample = sample(&editor, seam);
+    check_seam_change(&mut editor, raised_sample, smoothed_sample);
+    let smoothed = smoothed_sample.height;
     assert!(smoothed < raised);
-    assert!(
-        editor
-            .apply_terrain_brush(
-                "courtyard",
-                TerrainBrush {
-                    edit: TerrainEdit::Paint { material: 7 },
-                    ..raise
-                }
-            )
-            .unwrap()
-    );
+    let paint = TerrainBrush {
+        edit: TerrainEdit::Paint { material: 7 },
+        ..raise
+    };
+    assert!(editor.apply_terrain_brush("courtyard", paint).unwrap());
+    let painted_sample = sample(&editor, seam);
+    check_seam_change(&mut editor, smoothed_sample, painted_sample);
+    assert!(!editor.apply_terrain_brush("courtyard", paint).unwrap());
+    assert_eq!(editor.take_last_change(), None);
     assert_eq!(sample(&editor, seam).material, 7);
     assert_eq!(sample(&editor, [24, 15]).material, 7);
     assert_eq!(sample(&editor, [24, 17]).material, 7);
@@ -692,14 +740,20 @@ fn seam_edits_are_shared_undoable_and_reopened_from_a_loose_layer() {
     assert_eq!(south_of_north, north_of_south);
     assert_eq!(south_of_north, [6.0, smoothed, 5.0]);
     assert!(editor.undo());
+    check_seam_change(&mut editor, painted_sample, smoothed_sample);
     assert_eq!(sample(&editor, seam).material, before.material);
     assert!(editor.undo());
+    check_seam_change(&mut editor, smoothed_sample, raised_sample);
     assert_eq!(sample(&editor, seam).height, raised);
     assert!(editor.undo());
+    check_seam_change(&mut editor, raised_sample, before);
     assert_eq!(sample(&editor, seam), before);
     assert!(editor.redo());
+    check_seam_change(&mut editor, before, raised_sample);
     assert!(editor.redo());
+    check_seam_change(&mut editor, raised_sample, smoothed_sample);
     assert!(editor.redo());
+    check_seam_change(&mut editor, smoothed_sample, painted_sample);
     assert_eq!(sample(&editor, seam).height, smoothed);
     assert_eq!(sample(&editor, seam).material, 7);
 

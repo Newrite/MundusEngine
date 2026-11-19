@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Space, Terrain, TerrainSample, TerrainSurface, WorldError, invalid,
-    terrain::{SampleChange, grid_axis_position, sample_surface, surface_axis},
+    Space, Terrain, TerrainSample, TerrainSampleChange, TerrainSurface, WorldError, invalid,
+    terrain::{grid_axis_position, sample_surface, surface_axis},
 };
 
 mod overview;
@@ -444,7 +444,7 @@ impl TerrainLayout {
 
     pub(crate) fn affected_pages(
         terrain: &Terrain,
-        changes: &[SampleChange],
+        changes: &[TerrainSampleChange],
     ) -> BTreeSet<[u32; 2]> {
         let layout = Self::from(terrain);
         let [columns, rows] = layout.page_counts();
@@ -462,7 +462,7 @@ impl TerrainLayout {
             }
         };
         for change in changes {
-            let coord = terrain.coordinate(change.index);
+            let coord = change.coordinate;
             include_sample(coord);
             if change.before.height != change.after.height {
                 // The centered normal stencil also makes these vertices depend on this height.
