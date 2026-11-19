@@ -284,3 +284,22 @@ mod tests {
         assert!(pixels(0., 0.).is_some());
     }
 }
+
+#[cfg(test)]
+impl TextureView {
+    pub(crate) fn replay_near_class(&self, bounds: &SubjectBounds) -> usize {
+        let front = bounds
+            .corners
+            .iter()
+            .filter(|p| {
+                let p = self.eye.rotation.inverse() * (**p - self.eye.translation);
+                p.z <= -self.near
+            })
+            .count();
+        match front {
+            8 => 0,
+            0 => 2,
+            _ => 1,
+        }
+    }
+}
