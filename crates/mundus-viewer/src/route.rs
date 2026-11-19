@@ -530,14 +530,16 @@ pub fn drive(
             r.next(Step::ClosedHold);
         }
         Step::ClosedHold => {
-            // The proof cameras are authored for the Portal Lab courtyard.
-            if index.0.id == "portal-lab" && has_shadow_state(true) {
+            // Portal Lab requires these proof cameras even if its light fails to publish.
+            if index.0.id == "portal-lab" {
                 r.next_environment(Step::WaterPhaseZero, &mut motion, &mut environment);
             } else {
                 r.next(Step::Finish);
             }
         }
-        Step::RestoreShadows if has_shadow_state(true) => r.next(Step::Finish),
+        Step::RestoreShadows if stream.ready(spawn) && has_shadow_state(true) => {
+            r.next(Step::Finish);
+        }
         Step::Finish if r.pending == 0 && r.frames >= 3 && textures.settled() => {
             if pilot.crossings != 2 || pilot.space != *spawn || stream.resident_names().count() != 1
             {
@@ -611,7 +613,13 @@ pub fn record(
 
 #[cfg(test)]
 mod tests {
-    use super::{Step, contains_pixel_variation};
+    use std::sync::Arc;
+
+    use mundus_vfs::Vfs;
+    use mundus_world::WorldIndex;
+
+    use super::*;
+    use crate::texture::{Budgets, TextureStream};
 
     #[test]
     fn route_startup_proof_rejects_a_clear_only_frame() {
@@ -640,5 +648,54 @@ mod tests {
         assert_eq!(garden_shadows.shadow_override, None);
         assert_eq!(garden_no_shadows.shadow_override, Some(false));
         assert_eq!(garden_no_shadows.next, Step::RestoreShadows);
+    }
+
+    #[test]
+    fn portal_lab_requires_environment_checkpoints_without_an_authored_light() {
+        let index = Arc::new(
+            WorldIndex::from_bytes(include_bytes!(
+                "../../../data/portal-lab/world/portal-lab/index.json"
+            ))
+            .unwrap(),
+        );
+        let spawn = index.spawn.space.clone();
+        let (source, _) = index.portals[0].endpoints(&spawn).unwrap();
+        let held = transform(source.pose);
+        let pilot = Pilot {
+            space: spawn,
+            pose: crate::pose(held.with_translation(held.transform_point(Vec3::Z * HOLD_DISTANCE))),
+            open: false,
+            crossings: 2,
+            blocked: 1,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut route = Route::new(dir.path().to_owned()).unwrap();
+        route.next(Step::ClosedHold);
+        let vfs = Arc::new(Vfs::new(vec![]));
+        let textures = TextureStream::new(
+            vfs.clone(),
+            &index.textures,
+            Budgets::default(),
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.insert_resource(route)
+            .insert_resource(SceneIndex::new(index))
+            .insert_resource(pilot)
+            .insert_resource(Stream::new(vfs, Duration::ZERO))
+            .insert_resource(textures)
+            .init_resource::<EnvironmentControls>()
+            .init_resource::<Motion>()
+            .add_systems(Update, drive);
+
+        app.update();
+        assert_eq!(app.world().resource::<Route>().step, Step::WaterPhaseZero);
+        assert_eq!(app.should_exit(), None);
+
+        app.world_mut().resource_mut::<Route>().started = Instant::now() - Duration::from_secs(121);
+        app.update();
+        assert_eq!(app.should_exit(), Some(AppExit::error()));
     }
 }
