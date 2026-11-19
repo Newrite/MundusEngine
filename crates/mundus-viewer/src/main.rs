@@ -342,7 +342,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .or(flight_evidence.as_deref())
         .or(large_edit_evidence.as_deref())
         .or(authoring_evidence.as_deref());
-    let settings = overrides.resolve(config_path.as_deref(), edit_evidence.is_some())?;
+    let settings = overrides.resolve(
+        config_path.as_deref(),
+        edit_evidence.is_some(),
+        flight_evidence.is_some(),
+    )?;
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
     let index = Arc::new(match &author {
         Some(editor) => editor.world.index().clone(),
@@ -429,7 +433,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         index.clone(),
         settings.mesh,
         settings.load_delay,
-        output,
+        output.map(|dir| (dir, settings.mesh_attachments)),
     )?)
     .insert_resource(terrain::TerrainStream::new(
         vfs.clone(),

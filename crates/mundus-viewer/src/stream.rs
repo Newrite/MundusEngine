@@ -200,8 +200,8 @@ struct MeshGroup {
     bound: Option<AssetId<Mesh>>,
 }
 
-pub struct MeshPlacement {
-    pub record: Arc<Placement>,
+struct MeshPlacement {
+    record: Arc<Placement>,
     ordinal: usize,
     draw: usize,
 }
@@ -395,7 +395,7 @@ impl Stream {
                     name,
                     group.members.iter().map(|&member| {
                         let p = &room.placements[member];
-                        (p, room.assets[p.draw].2)
+                        (p.record.as_ref(), room.assets[p.draw].2)
                     }),
                 );
             }

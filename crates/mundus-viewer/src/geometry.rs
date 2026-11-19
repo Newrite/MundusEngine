@@ -11,7 +11,8 @@ use std::{
 };
 
 use crate::{
-    stream::{MeshPlacement, PlacementDemand, Stream},
+    config::MeshAttachments,
+    stream::{PlacementDemand, Stream},
     texture::Budgets,
 };
 use bevy::{
@@ -85,6 +86,11 @@ struct Job {
     stage: Stage,
 }
 
+struct MeshTrace {
+    out: BufWriter<File>,
+    attachments: MeshAttachments,
+}
+
 #[derive(Resource)]
 pub struct MeshStream {
     vfs: Arc<Vfs>,
@@ -104,7 +110,7 @@ pub struct MeshStream {
     delay: Duration,
     frame: u64,
     generation: u64,
-    trace: Option<BufWriter<File>>,
+    trace: Option<MeshTrace>,
     trace_error: Option<io::Error>,
 }
 
@@ -114,13 +120,13 @@ impl MeshStream {
         index: Arc<WorldIndex>,
         budgets: Budgets,
         delay: Duration,
-        evidence: Option<&Path>,
+        evidence: Option<(&Path, MeshAttachments)>,
     ) -> io::Result<Self> {
-        let trace = evidence.map(|dir| -> io::Result<_> {
+        let trace = evidence.map(|(dir, attachments)| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("meshes.csv"))?);
-            writeln!(out,"frame,event,mesh,generation,main_lod,portal_lod,lod,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,space,placement,base,material_handle,x,y,z,qx,qy,qz,qw")?;
-            Ok(out)
+            writeln!(out,"frame,event,mesh,generation,main_lod,portal_lod,lod,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,space,placement,base,material_handle,x,y,z,qx,qy,qz,qw,instances")?;
+            Ok(MeshTrace { out, attachments })
         }).transpose()?;
         let slots = index
             .meshes
@@ -198,7 +204,7 @@ impl MeshStream {
     }
     pub fn flush(&mut self) -> io::Result<()> {
         if let Some(trace) = &mut self.trace {
-            trace.flush()?;
+            trace.out.flush()?;
         }
         Ok(())
     }
@@ -575,25 +581,42 @@ impl MeshStream {
         &mut self,
         tier: Tier,
         space: &str,
-        members: impl Iterator<Item = (&'a MeshPlacement, AssetId<StandardMaterial>)>,
+        members: impl ExactSizeIterator<Item = (&'a mundus_world::Placement, AssetId<StandardMaterial>)>,
     ) {
-        if self.trace.is_none() {
-            return;
-        }
+        let Some(trace) = &self.trace else { return };
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.attachment_log").entered();
         let l = &self.live[&tier];
         let generation = l.allocation.generation;
         let id = l.mesh.id();
-        for (p, mat) in members {
-            self.note(
-                "attach",
+        match trace.attachments {
+            MeshAttachments::Summary => self.note(
+                "attach_group",
                 tier,
                 generation,
                 Some(id),
                 0,
-                Some((space, p, mat)),
-            );
+                Some(format_args!("{space},,,,,,,,,,,{}", members.len())),
+            ),
+            MeshAttachments::Placements => {
+                for (p, mat) in members {
+                    let [x, y, z] = p.pose.translation;
+                    let [qx, qy, qz, qw] = p.pose.rotation;
+                    self.note(
+                        "attach",
+                        tier,
+                        generation,
+                        Some(id),
+                        0,
+                        Some(format_args!(
+                            "{space},{},{},{},{x},{y},{z},{qx},{qy},{qz},{qw},1",
+                            p.id,
+                            p.base,
+                            handle_text(mat)
+                        )),
+                    );
+                }
+            }
         }
     }
 
@@ -604,7 +627,7 @@ impl MeshStream {
         generation: u64,
         mesh: Option<AssetId<Mesh>>,
         read: u64,
-        attach: Option<(&str, &MeshPlacement, AssetId<StandardMaterial>)>,
+        attachment: Option<std::fmt::Arguments<'_>>,
     ) {
         if self.trace.is_none() {
             return;
@@ -613,21 +636,10 @@ impl MeshStream {
         let reserved = self.reserved();
         let demand = self.demand.get(&tier.slot).copied().unwrap_or_default();
         let number = |x: Option<usize>| x.map(|x| x.to_string()).unwrap_or_default();
-        let pose = attach
-            .map(|(space, p, mat)| {
-                let [x, y, z] = p.record.pose.translation;
-                let [qx, qy, qz, qw] = p.record.pose.rotation;
-                format!(
-                    "{space},{},{},{},{x},{y},{z},{qx},{qy},{qz},{qw}",
-                    p.record.id,
-                    p.record.base,
-                    handle_text(mat)
-                )
-            })
-            .unwrap_or_else(|| ",,,,,,,,,,".into());
+        let fields = attachment.unwrap_or(format_args!(",,,,,,,,,,,"));
         if let Err(e) = writeln!(
-            self.trace.as_mut().expect("trace exists"),
-            "{},{event},{},{generation},{},{},{},{},{},{bytes},{bound},{read},{reserved},{},{},{},{pose}",
+            self.trace.as_mut().expect("trace exists").out,
+            "{},{event},{},{generation},{},{},{},{},{},{bytes},{bound},{read},{reserved},{},{},{},{fields}",
             self.frame,
             self.index.meshes[tier.slot].id,
             number(demand.main),
