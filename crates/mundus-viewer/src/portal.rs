@@ -222,7 +222,7 @@ pub fn fly(
 pub fn advance(
     index: Res<SceneIndex>,
     stream: Res<Stream>,
-    terrain: Res<crate::terrain::TerrainStream>,
+    mut terrain: ResMut<crate::terrain::TerrainStream>,
     mut pilot: ResMut<Pilot>,
     mut motion: ResMut<Motion>,
 ) {
@@ -253,9 +253,6 @@ pub fn advance(
         .min_by(|a, b| a.0.total_cmp(&b.0));
     if let Some((_, portal, hit, inside_opening)) = first {
         let intersection = Vec3::from_array(hit.intersection);
-        if !stream.covered_at(&terrain, &pilot.space, intersection) {
-            return;
-        }
         let mut destination = hit.pose;
         let mut at_frame = proposed;
         at_frame.translation = hit.intersection;
@@ -267,6 +264,14 @@ pub fn advance(
                     destination.translation.into(),
                 )
                 .to_array();
+        }
+        let exit_demand = (inside_opening && pilot.open).then_some((
+            hit.destination_space,
+            Vec3::from_array(destination.translation),
+        ));
+        terrain.request_steps((&pilot.space, intersection), exit_demand);
+        if !stream.covered_at(&terrain, &pilot.space, intersection) {
+            return;
         }
         if inside_opening
             && pilot.open
@@ -295,7 +300,10 @@ pub fn advance(
             }
             pilot.blocked += 1;
         }
-    } else if stream.covered_at(&terrain, &pilot.space, eye.translation) {
-        pilot.pose = proposed;
+    } else {
+        terrain.request_steps((&pilot.space, eye.translation), None);
+        if stream.covered_at(&terrain, &pilot.space, eye.translation) {
+            pilot.pose = proposed;
+        }
     }
 }

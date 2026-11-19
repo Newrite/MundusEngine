@@ -196,33 +196,6 @@ impl TerrainStream {
         self.release_staged(name)
     }
 
-    pub(super) fn reject_edit_upload(&mut self, reason: &str) -> io::Result<()> {
-        let job = self.job.take().expect("observed upload");
-        let r = job.request;
-        let Stage::Uploading { buffers, .. } = job.stage else {
-            unreachable!()
-        };
-        let active = !job.stale
-            && self
-                .rooms
-                .get(&r.space)
-                .is_some_and(|room| room.root == r.root && room.edits.accepts(&r));
-        if active {
-            warn!("terrain edit {} {:?}: {reason}", r.space, r.coord);
-            self.fail_edit(&r.space)?;
-        } else {
-            self.record_discard(&r);
-        }
-        self.needs_work = true;
-        self.retire(
-            Allocation {
-                request: r,
-                buffers,
-            },
-            if active { "failed" } else { "discard" },
-        )
-    }
-
     pub(super) fn forget_edit_page(&mut self, name: &str, coord: [u32; 2]) -> io::Result<()> {
         let room = self.rooms.get_mut(name).expect("editing room");
         let e = &mut room.edits;
