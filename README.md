@@ -27,7 +27,14 @@ streaming. [Пример JSON](config/viewer.json) содержит бюджет
 ```powershell
 cargo run --locked -p mundus-viewer -- --config config/viewer.json --pack local-data/portal-lab
 ```
-Для объединения повторяемых непрозрачных mesh placements в cooked мире
+`texture_read_ahead` разрешает читать следующий диапазон mip, пока GPU
+готовит предыдущую текстуру. По умолчанию параметр включён.
+Одновременно есть максимум одно чтение и
+одна GPU-подготовка. Оба резерва входят в `texture.gpu_bytes`, размер
+ожидающего диапазона ограничен `texture.read_bytes`. Значение `false`
+возвращает последовательную обработку для сравнительных запусков.
+
+Для объединения повторяемых непрозрачных mesh placements в cooked мире
 задайте верхнеуровневый ключ `static_mesh_batch_gpu_bytes` в JSON.
 Бюджет отдельный от `mesh.gpu_bytes` и измеряется в байтах.
 Значение по умолчанию 0. На маршруте с 200 тысячами размещений измерен

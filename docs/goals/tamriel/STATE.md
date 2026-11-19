@@ -55,7 +55,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
 | PERF | BLOCKED | `2a12e1d`, 3440/200k/горизонт. Vulkan/DX12 recorder p95 17,487/17,481 мс, GPU RenderGraph p95 3,927/5,196 мс. Прямой Tracy контроль обнаружил Windows post-acquire wait 13,428 мс p95 на Vulkan. Ранее `bd1826f` дал CPU streaming p95/p99 0,507/0,608 мс, порог p95 0,5 мс открыт. PresentMon пуст, Vulkan first-pixel-out вернул нули. Последние подтверждённые 111,10 FPS относятся к `5c00ea4`. [Acquisition и DX12](VULKAN_ACQUIRE_TIMING_EVIDENCE.md) · [GPU и CPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
-| START | BLOCKED | `2a67855` при 3440/200k/64 MiB: coarse readback 1,462 с, target ready 5,737 с, подтверждённый target readback 5,804 с. Точные 97 overview owners, 9 near, 2 mesh LOD, 5300 групп и 96 material/mip привязок. Последняя текстура привязана к 5,705 с. Наблюдаемый запуск выше численного порога 5 с, кэши не измерялись. Cold I/O и целевой корпус открыты. [Покрытие старта](STARTUP_COVERAGE_EVIDENCE.md) |
+| START | BLOCKED | `e39e8d7` на 3440/200k/64 MiB: два противоположных порядка, target readback 4,212–4,338 с с read-ahead и 5,810–5,824 с без него. Верхняя граница от создания процесса до target pixels 4,448–4,577 с on. Те же точные 96 material/mip, 97 terrain owners, 2 mesh LOD. Кэши не измерялись. Cold I/O и целевой корпус открыты. [Read-ahead](TEXTURE_READ_AHEAD_EVIDENCE.md) · [Проверка покрытия](STARTUP_COVERAGE_EVIDENCE.md) |
 | EDITOR | OPEN | `bd1826f` подтвердил кисть, Undo/Redo, Save/cook и exact live/cooked loose PNG, две страницы, 13 точек шва, семь границ. V7 endpoint прошёл Save/reopen/repack, 22 PNG совпали в pack/loose. `6c7b917` ранее подтвердил ленивое открытие на 8/128 комнатах. Полный целевой мир открыт. [Проверки](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
 | QUALITY | OPEN | `bd1826f` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, обе locked release, 2×2 exact replay на 5k/200k, независимое ревью, реальный horizon/Tracy, Portal Lab и editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
@@ -1832,3 +1832,127 @@ workspace tests, fmt, strict ordinary и Tracy Clippy. Нативная
 Кэши остаются без подтверждения. Принятый readback frame 293,
 generation 101. Никакие пресеты и критерии не менялись.
 [Доказательство startup](STARTUP_COVERAGE_EVIDENCE.md)
+
+## Перекрытие чтения текстур и подготовки GPU
+
+Предыдущий этап — прогресс. `34198d5` подтвердил START
+для удержанной камеры на `2a67855`. Terrain cut и LOD готовы
+к 2,330 с, последняя обязательная mip привязана к 5,705 с.
+При бюджете GPU 12 MiB все 96 нужных tails занимают
+3 751 808 B. В старом `Option<Job>` каждый чтение, upload и
+публикация идут последовательно через одну пару расписаний.
+В одно время готовится только один слот даже без budget hold.
+
+1. Используем существующие VFS range read, IoTaskPool и
+   Bevy GPU observation. Два ограниченных участка — один read
+   и один upload. Результат чтения остаётся в одном read slot,
+   пока upload занят. После GPU ack публикуется не более одной
+   текстуры за Update. Учитываются resident, retired, read
+   reservation и upload reservation без двойного счёта.
+   Read budget ограничивает весь pending range, в том числе
+   CPU данные, дожидающиеся слота upload.
+2. Read-ahead допускается для следующего слота по прежнему
+   main-перед-portal/extent порядку, только для полного
+   требуемого mip и при оставшемся бюджете. Слот в работе
+   не запрашивается дважды. Если первая следующая работа не
+   помещается, ждём прежний upload и используем исходный
+   admission/fallback. Дополнительная занятость не порождает
+   speculative `budget_hold` или ухудшение mip. При отключении
+   параметра `texture_read_ahead` работает исходная
+   последовательность; кандидат проверяется с default true.
+3. Смена/исчезновение demand делает staged работу stale,
+   даже если прежний demand потом вернулся. Stale read
+   учитывается до завершения и отбрасывается, stale upload
+   удерживает GPU резерв до подтверждённого release. `settled`
+   и `released` включают оба участка. CSV формат сохраняется,
+   порядок событий между независимыми слотами может расходиться.
+
+Верификация. Фокусные тесты отрицательных состояний — двойной
+admission одного слота, непомещающееся спекулятивное чтение,
+stale с изменением demand при двух занятых участках, сумма
+резервов во время замены и release. Одно и то же release
+выполняет normal 3440/200k hold-and-flight с обоими режимами
+при одинаковых mip/LOD, coverage и бюджетах. Два парных порядка
+on/off и off/on, без явного pack pre-read до пары, cache state
+обозначается буквально. Сверяем reference startup cut, 96 mip,
+пики GPU/RAM, число фактических overlap, движущуюся камеру,
+late events и целевые снимки. Отдельно повторяем действующий
+Portal Lab с churn main/portal на той же реализации.
+
+Самопроверка. Диагностическая readiness не меняется и остаётся
+отдельным наблюдением. Улучшение зависит от фактических времени
+и бюджета, а не снижения требований, удаления GPU ack или ложной
+метки warm. Ускорение должно подтверждаться обычным viewer,
+не количеством jobs или упрощённым unit тестом. Источник по
+асинхронному графу — Horizon Zero Dawn PDF стр. 19, а native
+пулы и ограничения остаются из фактического кода Mundus.
+
+Read-only реконструкция старой native трассы: 96 однотипных
+цепочек request(r) → read(r+1) → GPU ready(r+2) → material(r+3).
+Следующий request записан на строке bind предыдущего. Старый
+request→material p50/p95 50,156/51,991 мс по recorder stamps.
+Требования 3 751 808 logical B, payload VFS 4 849 536 B из-за
+покрытия проверяемых диапазонов. На прежнем графике выборка
+даёт возможность убрать примерно 95 Updates при той же GPU
+задержке. Это оценка для проверки, ещё без новой трассы.
+
+`terrain_overview_runtime` · Astra / high пишет реализацию
+в `.worktrees/streaming-tracy`. `terrain_tiles` · Astra / high
+проверяет bounded overlap в штатном Portal Lab verifier в
+`.worktrees/release-flight`. `front_projection_review` · Sol / high
+ведёт независимый baseline и ревью. `release_flight` · Sol / high
+готовит startup A/B и полную сверку дискретных request lifetimes.
+
+Ревью выявило условие сохранения приоритета. Пока upload
+закрывает тот же запрос по mip, его можно миновать в порядке.
+Если запрос сменился и правильного резидента ещё нет, эта
+запись остаётся границей выбора. Нельзя опередить её более
+низким, в частности portal, read. Выбранный ранее read,
+который всё ещё нужен после смены другого слота, остаётся
+обычной уже начатой работой.
+
+Runtime `d720d06` прошёл 185 обычных workspace/all-targets,
+fmt, strict Clippy с Tracy и без него и focused проверку
+stale/limited main перед portal. Независимый расчёт запасов
+проверил 11 244 возможных состояния, включая 8773 допустимых
+overlap. Нарушений terminal spare нет при commit или discard.
+Verifier `9cf6ca0` сверяет очереди на 13 архивных Portal Lab
+логах, двух базовых 200k и пяти malformed controls. Exact
+совместный `e39e8d7` собирается в CPU сессии 61437.
+
+Exact release `e39e8d7`, SHA `7E9E06CB…B8A9895A` прошёл
+185 workspace тестов, 2 Python tests, fmt и strict Clippy в
+двух режимах. Сборка закрыта 19:44:17Z. Обе native пары закрылись
+19:46:56Z и 19:50:08Z, оба exit code 0 и post-hash pack.
+Read-ahead target ready 4,270/4,145 с, pixels 4,338/4,212 с
+против 5,824/5,810 с off. On даёт 95 startup overlaps в обеих.
+Все четыре target и полётные PNG совпали. Пик текстурного GPU
+8 415 824 on / 8 421 288 off B, read 1 398 100 B. В движении
+прочитано примерно на 4,7 MB больше за полный маршрут и стало
+больше stale; оба лога прослеживают discards до release. На одном
+бинарнике CPU recorder p95 отличается менее чем на 0,14 мс.
+Показ не измерялся, состояние кэшей неизвестно.
+[Замеры read-ahead](TEXTURE_READ_AHEAD_EVIDENCE.md)
+
+Portal Lab smoke на exact `e39e8d7` прошёл normal и limited.
+Оба прошли courtyard → observatory → courtyard, 22 readback,
+stale/retry и общий mosaic, release всех observatory-only images.
+Normal дал overlap `solar` с upload `mosaic`; limited не
+спекулировал, пики 109 224/110 000 GPU B и 87 380/90 000 read B.
+На выходе обе стадии и retired пусты, сессия 72010 закрыта.
+
+Для повторного editor round trip на этом же commit используем
+фактически полученный normal PNG и receipt как packed baseline.
+Cooker собирается из того же дерева. Старый оракул сравнивает
+live brush/undo/redo/save, неизменность исходных записей и
+live-vs-cooked PNG с новой копии автономного авторского corpus.
+Никаких изменений в авторских данных основного checkout.
+
+Editor `e39e8d7` завершён. Сессия 98796 закрылась с кодом 0,
+все viewer/cooker процессы закрыты. Brush прошла undo/redo
+и Save в V7 (109 overrides). Packed baseline совпал с live-before,
+edited cooked совпал с live-after побайтно. Проверены два
+изменённых pages, 13 seam samples и семь точных краёв. Исходные
+записи совпали с preflight. `texture_read_ahead` принят включённым
+по умолчанию с измеренным увеличением VFS traffic около 4,7 MB
+на полный 200k маршрут и явным контролем отключения.
