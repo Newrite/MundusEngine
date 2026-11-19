@@ -4,6 +4,7 @@ use std::{
     io::{self, BufWriter, Write},
     num::NonZeroU16,
     path::{Path, PathBuf},
+    str::FromStr,
     time::{Duration, Instant},
 };
 
@@ -25,7 +26,44 @@ use crate::{Pilot, portal::Motion, pose, render::MainEye, stream::Stream, terrai
 const DEFAULT_LAPS: NonZeroU16 = NonZeroU16::new(2).unwrap();
 const DEFAULT_SPEED: f32 = 8.0;
 const RETURN_SPEED_MULTIPLIER: f32 = 1.25;
+const LEGACY_VERTICAL: f32 = -1.6;
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+pub(crate) struct FlightPitch {
+    degrees: f64,
+    horizontal: f32,
+    vertical: f32,
+}
+
+impl Default for FlightPitch {
+    fn default() -> Self {
+        Self {
+            degrees: f64::from(LEGACY_VERTICAL).atan().to_degrees(),
+            horizontal: 1.0,
+            vertical: LEGACY_VERTICAL,
+        }
+    }
+}
+
+impl FromStr for FlightPitch {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str =
+            "--flight-pitch must be finite and strictly between -90 and 90 degrees";
+        let degrees: f64 = text.parse().map_err(|_| INVALID)?;
+        if !(-90.0 < degrees && degrees < 90.0) {
+            return Err(INVALID);
+        }
+        let (vertical, horizontal) = degrees.to_radians().sin_cos();
+        Ok(Self {
+            degrees,
+            horizontal: horizontal as f32,
+            vertical: vertical as f32,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Leg(u32);
@@ -90,9 +128,10 @@ impl FlightPath {
         })
     }
 
-    fn eye(&self, x: f32, leg: Leg) -> Transform {
+    fn eye(&self, x: f32, leg: Leg, pitch: FlightPitch) -> Transform {
         let eye = Vec3::new(x, self.west.y, self.west.z);
-        Transform::from_translation(eye).looking_to(Vec3::new(leg.sign(), -1.6, 0.0), Vec3::Y)
+        let direction = Vec3::new(leg.sign() * pitch.horizontal, pitch.vertical, 0.0);
+        Transform::from_translation(eye).looking_to(direction, Vec3::Y)
     }
 
     fn midpoint(&self) -> f32 {
@@ -103,14 +142,21 @@ impl FlightPath {
         if leg.east() { self.east } else { self.west.x }
     }
 
-    fn step(&self, x: f32, leg: Leg, captured: bool, distance: f32) -> Transform {
+    fn step(
+        &self,
+        x: f32,
+        leg: Leg,
+        captured: bool,
+        distance: f32,
+        pitch: FlightPitch,
+    ) -> Transform {
         let target = if captured {
             self.endpoint(leg)
         } else {
             self.midpoint()
         };
         let step = distance.min(self.max_step) * leg.sign();
-        self.eye((x + step).clamp(x.min(target), x.max(target)), leg)
+        self.eye((x + step).clamp(x.min(target), x.max(target)), leg, pitch)
     }
 }
 
@@ -180,6 +226,7 @@ impl MotionSample {
 #[derive(Resource)]
 pub(crate) struct TerrainFlightRoute {
     path: FlightPath,
+    pitch: FlightPitch,
     directory: PathBuf,
     trace: BufWriter<File>,
     events: BufWriter<File>,
@@ -204,6 +251,7 @@ impl TerrainFlightRoute {
         index: &WorldIndex,
         laps: Option<NonZeroU16>,
         speed: Option<f32>,
+        pitch: FlightPitch,
         started: Instant,
     ) -> Result<Self, Box<dyn Error>> {
         let speed = speed.unwrap_or(DEFAULT_SPEED);
@@ -213,6 +261,7 @@ impl TerrainFlightRoute {
         if index.representation != WorldRepresentation::Cooked {
             return Err("--terrain-flight-route requires a compiled world".into());
         }
+        let layout_started = Instant::now();
         let space = index
             .space(&index.spawn.space)
             .ok_or("terrain flight spawn space is missing")?;
@@ -222,7 +271,16 @@ impl TerrainFlightRoute {
             .ok_or("terrain flight spawn space needs a compiled terrain layout")?;
         let path = FlightPath::new(space, layout)
             .ok_or("terrain flight needs at least eight terrain columns and five rows inside the spawn space")?;
+        let layout_prepare_ms = ms(layout_started.elapsed());
         fs::create_dir_all(directory)?;
+        let setup = serde_json::json!({
+            "pitch_degrees": pitch.degrees,
+            "layout_prepare_ms": layout_prepare_ms,
+        });
+        fs::write(
+            directory.join("flight_setup.json"),
+            serde_json::to_vec_pretty(&setup)?,
+        )?;
         let mut trace = BufWriter::new(File::create(directory.join("flight.csv"))?);
         writeln!(
             trace,
@@ -249,6 +307,7 @@ impl TerrainFlightRoute {
         );
         Ok(Self {
             path,
+            pitch,
             directory: directory.to_owned(),
             trace,
             events,
@@ -268,7 +327,7 @@ impl TerrainFlightRoute {
     }
 
     pub(crate) fn camera(&self) -> Pose {
-        pose(self.path.eye(self.path.west.x, Leg(1)))
+        pose(self.path.eye(self.path.west.x, Leg(1), self.pitch))
     }
 
     fn event(
@@ -556,6 +615,7 @@ pub(crate) fn drive(
                 leg,
                 captured,
                 time.delta_secs() * speed,
+                route.pitch,
             );
             (eye, speed)
         }
@@ -616,12 +676,11 @@ pub(crate) fn record(
 
 #[cfg(test)]
 mod tests {
-    use mundus_world::Bounds;
+    use mundus_world::{Bounds, SpawnPoint};
 
     use super::*;
 
-    #[test]
-    fn corpus_path_crosses_58_columns_away_from_the_edges() {
+    fn corpus() -> (Space, TerrainLayout) {
         let space = Space {
             id: "terrain-corpus".into(),
             scene: "world/terrain-corpus.json".into(),
@@ -635,10 +694,17 @@ mod tests {
             spacing: 0.5,
             dimensions: [1025; 2],
         };
+        (space, layout)
+    }
+
+    #[test]
+    fn flight_corpus_path_crosses_58_columns_away_from_the_edges() {
+        let (space, layout) = corpus();
         let path = FlightPath::new(&space, layout).expect("valid corpus path");
         assert_eq!(path.west, Vec3::new(28., 14., 260.));
         assert_eq!(path.east, 484.);
         assert_eq!(path.midpoint(), 256.);
+        assert_eq!(path.max_step, 3.6);
     }
 
     #[test]
@@ -648,12 +714,88 @@ mod tests {
             east: 80.,
             max_step: 3.6,
         };
-        assert_eq!(path.step(0., Leg(1), false, 80.).translation.x, 3.6);
-        assert_eq!(path.step(39., Leg(1), false, 80.).translation.x, 40.);
-        assert_eq!(path.step(40., Leg(1), false, 80.).translation.x, 40.);
-        assert_eq!(path.step(79., Leg(1), true, 80.).translation.x, 80.);
-        assert_eq!(path.step(41., Leg(2), false, 80.).translation.x, 40.);
-        assert_eq!(path.step(1., Leg(2), true, 80.).translation.x, 0.);
-        assert!(path.eye(80., Leg(2)).forward().x < 0.);
+        for pitch in [FlightPitch::default(), "0".parse().unwrap()] {
+            assert_eq!(path.step(0., Leg(1), false, 80., pitch).translation.x, 3.6);
+            assert_eq!(path.step(39., Leg(1), false, 80., pitch).translation.x, 40.);
+            assert_eq!(path.step(40., Leg(1), false, 80., pitch).translation.x, 40.);
+            assert_eq!(path.step(79., Leg(1), true, 80., pitch).translation.x, 80.);
+            assert_eq!(path.step(41., Leg(2), false, 80., pitch).translation.x, 40.);
+            assert_eq!(path.step(1., Leg(2), true, 80., pitch).translation.x, 0.);
+        }
+    }
+
+    #[test]
+    fn flight_pitch_preserves_legacy_orientation_and_faces_the_horizon_in_both_legs() {
+        let (space, layout) = corpus();
+        let path = FlightPath::new(&space, layout).unwrap();
+        for leg in [Leg(1), Leg(2)] {
+            let legacy = Transform::from_translation(path.west)
+                .looking_to(Vec3::new(leg.sign(), -1.6, 0.0), Vec3::Y);
+            let default = path.eye(path.west.x, leg, FlightPitch::default());
+            assert_eq!(default, legacy);
+            let level = path.eye(path.west.x, leg, "0".parse().unwrap());
+            assert_eq!(level.translation, legacy.translation);
+            assert_eq!(level.forward().y, 0.0);
+            assert!((level.forward().x - leg.sign()).abs() < 1e-6);
+            for degrees in [-40.0_f32, 30.0] {
+                let configured = path.eye(path.west.x, leg, degrees.to_string().parse().unwrap());
+                let forward = configured.forward();
+                assert!((forward.y.asin().to_degrees() - degrees).abs() < 1e-4);
+                assert_eq!(forward.x.signum(), leg.sign());
+            }
+        }
+    }
+
+    #[test]
+    fn flight_setup_records_resolved_pitch_and_layout_time() {
+        let (space, layout) = corpus();
+        let temp = tempfile::tempdir().unwrap();
+        let scene_path = temp.path().join(&space.scene);
+        fs::create_dir_all(scene_path.parent().unwrap()).unwrap();
+        let scene = SpaceScene {
+            version: mundus_world::WORLD_FORMAT_VERSION,
+            space: space.id.clone(),
+            placements: Vec::new(),
+            terrain: None,
+            terrain_pages: Some(layout),
+            sun: None,
+            water_surfaces: Vec::new(),
+            grass_patches: Vec::new(),
+        };
+        fs::write(scene_path, serde_json::to_vec(&scene).unwrap()).unwrap();
+        let vfs = Vfs::new(vec![mundus_vfs::Mount::loose(temp.path()).unwrap()]);
+        let index = WorldIndex {
+            version: scene.version,
+            representation: WorldRepresentation::Cooked,
+            id: space.id.clone(),
+            spawn: SpawnPoint {
+                space: space.id.clone(),
+                pose: Pose::IDENTITY,
+            },
+            spaces: vec![space],
+            portals: Vec::new(),
+            textures: Vec::new(),
+            base_objects: Vec::new(),
+            meshes: Vec::new(),
+        };
+        for (subdir, pitch, expected) in [
+            ("level", "0".parse().unwrap(), 0.0),
+            (
+                "legacy",
+                FlightPitch::default(),
+                f64::from(-1.6_f32).atan().to_degrees(),
+            ),
+        ] {
+            let output = temp.path().join(subdir);
+            let route =
+                TerrainFlightRoute::new(&output, &vfs, &index, None, None, pitch, Instant::now())
+                    .unwrap();
+            let setup: serde_json::Value =
+                serde_json::from_slice(&fs::read(output.join("flight_setup.json")).unwrap())
+                    .unwrap();
+            assert_eq!(setup["pitch_degrees"].as_f64(), Some(expected));
+            assert!(setup["layout_prepare_ms"].as_f64().unwrap() >= 0.0);
+            assert_eq!(route.camera().translation, [28., 14., 260.]);
+        }
     }
 }

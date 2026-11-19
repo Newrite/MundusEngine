@@ -122,7 +122,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-pitch DEGREES with --terrain-flight-route (-90 < DEGREES < 90, positive looks up, 0 looks at the horizon, default about -58).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -194,6 +194,7 @@ struct LaunchOptions {
     large_edit_mode: Option<route::LargeTerrainEditMode>,
     flight_laps: Option<NonZeroU16>,
     flight_speed: Option<f32>,
+    flight_pitch: Option<route::FlightPitch>,
     expect_terrain_edit_hold: bool,
     config_path: Option<PathBuf>,
     overrides: config::Overrides,
@@ -239,6 +240,7 @@ fn parse_args(
             "--large-terrain-edit-mode" => options.large_edit_mode = Some(text()?.parse()?),
             "--flight-laps" => options.flight_laps = Some(text()?.parse()?),
             "--flight-speed" => options.flight_speed = Some(text()?.parse()?),
+            "--flight-pitch" => options.flight_pitch = Some(text()?.parse()?),
             "--config" => options.config_path = Some(PathBuf::from(value)),
             "--resolution" => {
                 options.overrides.window.resolution = Some(config::parse_resolution(text()?)?)
@@ -259,6 +261,9 @@ fn parse_args(
             _ => return Err(USAGE.into()),
         }
     }
+    if options.flight_pitch.is_some() && options.flight_evidence.is_none() {
+        return Err("--flight-pitch requires --terrain-flight-route".into());
+    }
     Ok(Some(options))
 }
 
@@ -276,6 +281,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         large_edit_mode,
         flight_laps,
         flight_speed,
+        flight_pitch,
         expect_terrain_edit_hold,
         config_path,
         overrides,
@@ -342,7 +348,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .or(flight_evidence.as_deref())
         .or(large_edit_evidence.as_deref())
         .or(authoring_evidence.as_deref());
-    let settings = overrides.resolve(config_path.as_deref(), edit_evidence.is_some())?;
+    let settings = overrides.resolve(
+        config_path.as_deref(),
+        edit_evidence.is_some(),
+        flight_evidence.is_some(),
+    )?;
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
     let index = Arc::new(match &author {
         Some(editor) => editor.world.index().clone(),
@@ -359,7 +369,15 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     let flight_route = flight_evidence
         .as_deref()
         .map(|dir| {
-            route::TerrainFlightRoute::new(dir, &vfs, &index, flight_laps, flight_speed, started)
+            route::TerrainFlightRoute::new(
+                dir,
+                &vfs,
+                &index,
+                flight_laps,
+                flight_speed,
+                flight_pitch.unwrap_or_default(),
+                started,
+            )
         })
         .transpose()?;
     let large_edit_route = large_edit_evidence
@@ -429,7 +447,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         index.clone(),
         settings.mesh,
         settings.load_delay,
-        output,
+        output.map(|dir| (dir, settings.mesh_attachments)),
     )?)
     .insert_resource(terrain::TerrainStream::new(
         vfs.clone(),
@@ -521,4 +539,52 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     }
     app.init_resource::<portal::Motion>();
     Ok(app.run())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flight_pitch_cli_requires_the_flight_route() {
+        let options = parse_args(
+            ["--terrain-flight-route", "flight", "--flight-pitch", "0"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(options.flight_pitch.is_some());
+        let result = parse_args(["--flight-pitch", "0"].into_iter().map(OsString::from));
+        let Err(error) = result else {
+            panic!("flight pitch without a terrain flight route was accepted");
+        };
+        assert_eq!(
+            error.to_string(),
+            "--flight-pitch requires --terrain-flight-route"
+        );
+    }
+
+    #[test]
+    fn flight_pitch_cli_rejects_nonnumeric_nonfinite_and_vertical_angles() {
+        for value in ["bad", "NaN", "inf", "-inf", "-90", "90", "91"] {
+            let result = parse_args(
+                ["--terrain-flight-route", "flight", "--flight-pitch", value]
+                    .into_iter()
+                    .map(OsString::from),
+            );
+            assert!(result.is_err(), "accepted invalid flight pitch {value}");
+        }
+        let result = parse_args(
+            [
+                "--terrain-flight-route",
+                "flight",
+                "--flight-pitch",
+                "-89.999999",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        );
+        assert!(result.is_ok());
+    }
 }
