@@ -39,6 +39,7 @@ pub use texture::{MipTail, TextureAsset, TextureLayout};
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
 pub const USER_LAYER_KEY: &str = "world/portal-lab/edits.json";
 pub const WORLD_FORMAT_VERSION: u32 = 6;
+pub const USER_LAYER_FORMAT_VERSION: u32 = 7;
 
 #[derive(Debug, Error)]
 pub enum WorldError {
@@ -60,8 +61,12 @@ pub enum WorldError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("unsupported {record} version {found}; expected {WORLD_FORMAT_VERSION}")]
-    Version { record: &'static str, found: u32 },
+    #[error("unsupported {record} version {found}; expected {expected}")]
+    Version {
+        record: &'static str,
+        found: u32,
+        expected: u32,
+    },
     #[error("{0}")]
     Invalid(String),
 }
@@ -85,6 +90,7 @@ fn resource_validation(key: &str, source: WorldError) -> WorldError {
 }
 
 trait Record: DeserializeOwned + Serialize {
+    const CURRENT_VERSION: u32 = WORLD_FORMAT_VERSION;
     const NAME: &'static str;
     fn version(&self) -> u32;
 }
@@ -96,12 +102,13 @@ fn decode<T: Record>(bytes: &[u8]) -> Result<T, WorldError> {
     }
 
     let check_version = |found| {
-        if found == WORLD_FORMAT_VERSION {
+        if found == T::CURRENT_VERSION {
             return Ok(());
         }
         Err(WorldError::Version {
             record: T::NAME,
             found,
+            expected: T::CURRENT_VERSION,
         })
     };
     match serde_json::from_slice::<T>(bytes) {

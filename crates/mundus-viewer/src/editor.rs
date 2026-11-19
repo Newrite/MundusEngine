@@ -11,14 +11,97 @@ use crate::{Pilot, SceneIndex, stream::Stream, terrain::TerrainStream};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use mundus_world::{
-    EditorChange, PlacementMarker, Pose, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WorldEditor,
-    WorldError,
+    EditorChange, PlacementMarker, Portal, PortalEndpoint, Pose, Space, TerrainBrush, TerrainEdit,
+    USER_LAYER_KEY, WorldEditor, WorldError,
 };
 
 struct PlacementSelection {
     id: String,
     recorded_position: [f32; 3],
     position: [f32; 3],
+}
+
+struct PortalDraft {
+    half_size: [f32; 2],
+    sides: [EndpointDraft; 2],
+}
+
+impl From<&Portal> for PortalDraft {
+    fn from(portal: &Portal) -> Self {
+        Self {
+            half_size: portal.half_size,
+            sides: [&portal.a, &portal.b].map(EndpointDraft::from),
+        }
+    }
+}
+
+struct EndpointDraft {
+    space: String,
+    position: [f32; 3],
+    angles: [f32; 3],
+    original_angles: [f32; 3],
+    original_rotation: [f32; 4],
+}
+
+impl From<&PortalEndpoint> for EndpointDraft {
+    fn from(endpoint: &PortalEndpoint) -> Self {
+        let rotation = Quat::from_array(endpoint.pose.rotation).normalize();
+        let (yaw, pitch, roll) = rotation.to_euler(EulerRot::YXZ);
+        let angles = [yaw, pitch, roll].map(f32::to_degrees);
+        Self {
+            space: endpoint.space.clone(),
+            position: endpoint.pose.translation,
+            angles,
+            original_angles: angles,
+            original_rotation: endpoint.pose.rotation,
+        }
+    }
+}
+
+impl EndpointDraft {
+    fn endpoint(&self) -> PortalEndpoint {
+        let rotation = if self.angles == self.original_angles {
+            self.original_rotation
+        } else {
+            let [yaw, pitch, roll] = self.angles.map(f32::to_radians);
+            Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll).to_array()
+        };
+        PortalEndpoint {
+            space: self.space.clone(),
+            pose: Pose {
+                translation: self.position,
+                rotation,
+            },
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, heading: &str, spaces: &[Space]) {
+        ui.push_id(heading, |ui| {
+            ui.label(heading);
+            let mut chosen = self.space.as_str();
+            egui::ComboBox::from_label("Space")
+                .selected_text(chosen)
+                .show_ui(ui, |ui| {
+                    for space in spaces {
+                        ui.selectable_value(&mut chosen, space.id.as_str(), &space.id);
+                    }
+                });
+            if chosen != self.space {
+                self.space = chosen.to_owned();
+            }
+            coordinates(ui, &mut self.position, &["X", "Y", "Z"]);
+            ui.horizontal_wrapped(|ui| {
+                for (angle, label) in self.angles.iter_mut().zip(["Yaw", "Pitch", "Roll"]) {
+                    ui.add(
+                        egui::DragValue::new(angle)
+                            .speed(0.25)
+                            .prefix(format!("{label} "))
+                            .suffix("°"),
+                    );
+                }
+            });
+        });
+    }
 }
 
 #[derive(Resource)]
@@ -28,7 +111,7 @@ pub struct Editor {
     save: Save,
     selections: HashMap<String, PlacementSelection>,
     portal: Option<String>,
-    half_size: [f32; 2],
+    portal_draft: Option<PortalDraft>,
     brush_space: String,
     center: [f32; 2],
     radius: f32,
@@ -54,7 +137,7 @@ impl Editor {
             save: Save::Idle,
             selections: HashMap::new(),
             portal: None,
-            half_size: [0.; 2],
+            portal_draft: None,
             brush_space: String::new(),
             center: [0.; 2],
             radius: 1.5,
@@ -161,30 +244,62 @@ impl Editor {
     }
 
     fn opening(&mut self, ui: &mut egui::Ui, space: &str) -> Result<bool, WorldError> {
-        let portals = &self.world.index().portals;
-        let list = || portals.iter().filter(|p| p.endpoints(space).is_some());
-        let mut chosen = list()
-            .find(|p| Some(&p.id) == self.portal.as_ref())
-            .or_else(|| list().next())
-            .map(|p| p.id.clone());
+        let index = self.world.index();
+        let selected = self.portal.as_deref();
+        let mut chosen = index
+            .portals
+            .iter()
+            .find(|portal| Some(portal.id.as_str()) == selected)
+            .or_else(|| {
+                index
+                    .portals
+                    .iter()
+                    .find(|portal| portal.endpoints(space).is_some())
+            })
+            .map(|portal| portal.id.as_str());
         egui::ComboBox::from_label("Portal")
-            .selected_text(chosen.as_deref().unwrap_or("No portal"))
+            .selected_text(chosen.unwrap_or("No portal"))
             .show_ui(ui, |ui| {
-                for p in list() {
-                    ui.selectable_value(&mut chosen, Some(p.id.clone()), &p.id);
+                for portal in &index.portals {
+                    let id = Some(portal.id.as_str());
+                    if id == selected || portal.endpoints(space).is_some() {
+                        ui.selectable_value(&mut chosen, id, &portal.id);
+                    }
                 }
             });
-        let Some(p) = list().find(|p| Some(&p.id) == chosen.as_ref()) else {
+        let Some(portal) = index
+            .portals
+            .iter()
+            .find(|portal| Some(portal.id.as_str()) == chosen)
+        else {
             return Ok(false);
         };
-        if self.portal != chosen {
-            self.half_size = p.half_size;
-            self.portal = chosen;
+        if selected != chosen {
+            self.portal = Some(portal.id.clone());
+            self.portal_draft = None;
         }
-        coordinates(ui, &mut self.half_size, &["Half width", "Half height"]);
-        if ui.button("Resize opening").clicked() {
-            let id = p.id.clone();
-            return self.world.set_portal_half_size(&id, self.half_size);
+        let draft = self
+            .portal_draft
+            .get_or_insert_with(|| PortalDraft::from(portal));
+        coordinates(ui, &mut draft.half_size, &["Half width", "Half height"]);
+        let resize = ui.button("Resize opening").clicked();
+        let apply_link = egui::CollapsingHeader::new("Link sides")
+            .show(ui, |ui| {
+                let [a, b] = &mut draft.sides;
+                a.show(ui, "Side A", &index.spaces);
+                b.show(ui, "Side B", &index.spaces);
+                ui.button("Apply link").clicked()
+            })
+            .body_returned
+            .unwrap_or(false);
+        if apply_link {
+            let id = portal.id.clone();
+            let [a, b] = draft.sides.each_ref().map(EndpointDraft::endpoint);
+            return self.world.set_portal(&id, a, b, draft.half_size);
+        }
+        if resize {
+            let id = portal.id.clone();
+            return self.world.set_portal_half_size(&id, draft.half_size);
         }
         Ok(false)
     }
@@ -256,11 +371,17 @@ impl Editor {
 
     pub(crate) fn undo(&mut self, index: &mut SceneIndex, stream: &mut Stream) -> bool {
         let changed = self.world.undo();
+        if changed {
+            self.portal_draft = None;
+        }
         self.feedback(Ok(changed), index, stream)
     }
 
     pub(crate) fn redo(&mut self, index: &mut SceneIndex, stream: &mut Stream) -> bool {
         let changed = self.world.redo();
+        if changed {
+            self.portal_draft = None;
+        }
         self.feedback(Ok(changed), index, stream)
     }
 
@@ -278,7 +399,7 @@ impl Editor {
                     .expect("successful editor command")
                 {
                     EditorChange::Portal => {
-                        self.portal = None;
+                        self.portal_draft = None;
                         *index = SceneIndex::new(Arc::new(self.world.index().clone()));
                     }
                     EditorChange::Placement { space } => stream.placement_changed(&space),
@@ -347,6 +468,8 @@ fn show_panel(
 ) {
     egui::Window::new("World editor")
         .default_width(280.)
+        .default_height(500.)
+        .vscroll(true)
         .show(ctx, |ui| {
             ui.heading(space);
             if editor.world.scene(space).is_none() {

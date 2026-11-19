@@ -196,7 +196,7 @@ def check_saved(initial, saved, expected, inherited):
     saved_bytes = (saved / LAYER).read_bytes()
     layer = json.loads(saved_bytes)
     require(set(layer) == {"version", "world", "portals", "placements", "terrain_samples"}
-            and layer["version"] == original["version"] == 6
+            and layer["version"] == original["version"] == 7
             and layer["world"] == original["world"] == "portal-lab",
             "unexpected user layer metadata")
     placement = {"id": "marker", "space": inherited,
@@ -215,7 +215,7 @@ def check_saved(initial, saved, expected, inherited):
         ]
         exact = [(space, SAMPLE, height, material) for space, (height, material) in wanted.items()]
         require(observed == exact, "lost signed zero, incorrect sparse samples, or noncanonical order")
-    print(f"saved V6 layer sha256 {sha256(saved_bytes).hexdigest()}, "
+    print(f"saved V7 layer sha256 {sha256(saved_bytes).hexdigest()}, "
           f"{len(expected)} terrain samples and one inherited placement")
     return inherited_sample, placement
 

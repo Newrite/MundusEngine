@@ -4,10 +4,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use mundus_world::{
-    CookProduct, EditorChange, PlacementMarker, Pose, SpaceScene, TerrainBrush, TerrainEdit,
-    TerrainLayout, TerrainLod, TerrainSampleChange, TextureLayout, USER_LAYER_KEY,
-    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex,
-    WorldRepresentation, cook_cached_to, cook_to,
+    CookProduct, EditorChange, PlacementMarker, PortalEndpoint, Pose, SpaceScene, TerrainBrush,
+    TerrainEdit, TerrainLayout, TerrainLod, TerrainSampleChange, TextureLayout,
+    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldError,
+    WorldIndex, WorldRepresentation, cook_cached_to, cook_to,
 };
 use serde_json::{Value, json};
 
@@ -108,7 +108,7 @@ fn scene_terrain_matches_the_index_representation() {
 }
 
 #[test]
-fn rejects_v5_authoring_and_cooked_records_and_sparse_layer() {
+fn rejects_outdated_world_records_and_user_layer_before_reading_scenes() {
     let scene_key = authored_index().spaces[0].scene.clone();
     let cooked = cook(source).unwrap();
     let with_previous_version = |bytes: &[u8]| {
@@ -129,18 +129,18 @@ fn rejects_v5_authoring_and_cooked_records_and_sparse_layer() {
         ));
     }
     let layer =
-        br#"{"version":5,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
+        br#"{"version":6,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
     let error = WorldEditor::open(|key| match key {
         USER_LAYER_KEY => Ok(layer.to_vec()),
         WORLD_INDEX_KEY => source(key),
-        _ => panic!("V5 user layer must be rejected before loading scenes"),
+        _ => panic!("V6 user layer must be rejected before loading scenes"),
     })
     .err()
     .unwrap();
     assert!(matches!(
         error,
         WorldError::Resource { key, source }
-            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 5, .. })
+            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 6, expected: USER_LAYER_FORMAT_VERSION, .. })
     ));
 }
 
@@ -253,9 +253,11 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
     assert_eq!(baseline, crate::cook(source).unwrap());
     assert_eq!(cook(&inputs), (0, baseline.clone()));
 
+    let mut endpoint = index.portals[0].b.clone();
+    endpoint.pose.translation[0] += 0.0625;
     let mut layer = json!({
-        "version": WORLD_FORMAT_VERSION, "world": &index.id,
-        "portals": [{ "id": &index.portals[0].id, "half_size": [1.1, 1.6] }],
+        "version": USER_LAYER_FORMAT_VERSION, "world": &index.id,
+        "portals": [{ "id": &index.portals[0].id, "b": endpoint, "half_size": [1.1, 1.6] }],
         "placements": [], "terrain_samples": []
     });
     inputs.insert(
@@ -264,9 +266,15 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
     );
     let (misses, portal_only) = cook(&inputs);
     assert_eq!(misses, 0);
-    assert_ne!(portal_only[WORLD_INDEX_KEY], baseline[WORLD_INDEX_KEY]);
-    assert_eq!(portal_only[courtyard], baseline[courtyard]);
-    assert_eq!(portal_only[observatory], baseline[observatory]);
+    let cooked_index = WorldIndex::from_bytes(&portal_only[WORLD_INDEX_KEY]).unwrap();
+    assert_eq!(cooked_index.portals[0].b, endpoint);
+    assert_eq!(cooked_index.portals[0].a, index.portals[0].a);
+    assert_eq!(cooked_index.portals[0].half_size, [1.1, 1.6]);
+    for (key, original) in &baseline {
+        if key != WORLD_INDEX_KEY {
+            assert_eq!(&portal_only[key], original, "{key}");
+        }
+    }
 
     layer["terrain_samples"] = json!([{
         "space": "courtyard", "coordinate": [3, 2], "sample": { "height": 1.0, "material": 7 }
@@ -925,7 +933,7 @@ fn rejects_bad_user_layers_instead_of_cooking_the_base() {
     let index = authored_index();
     for (space, coordinate) in [("missing", [3, 2]), ("courtyard", [70, 2])] {
         let invalid = json!({
-            "version": WORLD_FORMAT_VERSION, "world": &index.id,
+            "version": USER_LAYER_FORMAT_VERSION, "world": &index.id,
             "portals": [], "placements": [],
             "terrain_samples": [{ "space": space, "coordinate": coordinate,
                 "sample": { "height": 1.0, "material": 0 } }]
@@ -1131,7 +1139,7 @@ fn open_with_layer(layer: &Value) -> WorldEditor {
 
 fn inherited_placement(id: &str) -> Value {
     json!({
-        "version": WORLD_FORMAT_VERSION, "world": "portal-lab", "portals": [], "terrain_samples": [],
+        "version": USER_LAYER_FORMAT_VERSION, "world": "portal-lab", "portals": [], "terrain_samples": [],
         "placements": [{ "space": "observatory", "id": id,
             "pose": { "translation": [-1.25, 0.9, -2.1], "rotation": [0.0,0.0,0.0,1.0] } }]
     })
@@ -1474,4 +1482,166 @@ fn failed_multi_scene_save_revalidates_every_inherited_room_on_retry() {
         )
         .unwrap();
     assert_eq!(again, saved);
+}
+fn portal_index_with_layer(
+    index: &WorldIndex,
+    layer: Option<&Value>,
+) -> Result<WorldEditor, WorldError> {
+    WorldEditor::open_index(|key| match key {
+        WORLD_INDEX_KEY => Ok(serde_json::to_vec(index).unwrap()),
+        USER_LAYER_KEY => layer
+            .map(|v| serde_json::to_vec(v).unwrap())
+            .ok_or(io::ErrorKind::NotFound.into()),
+        _ => panic!("portal edit opened a scene: {key}"),
+    })
+}
+
+fn saved_portal_layer(editor: &WorldEditor) -> Value {
+    let mut bytes = Vec::new();
+    editor.write_user_layer(&mut bytes).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn portal_links_merge_only_changed_fields_and_undo_as_one_command() {
+    let mut base = authored_index();
+    let original = base.portals[0].clone();
+    let mut annex = base.space(&original.b.space).unwrap().clone();
+    annex.id = "annex".into();
+    annex.scene = "world/portal-lab/spaces/annex.json".into();
+    base.spaces.push(annex);
+    let mut editor = portal_index_with_layer(&base, None).unwrap();
+    let mut target = original.b.clone();
+    target.space = "annex".into();
+    target.pose.translation[0] += 0.0625;
+
+    assert!(
+        editor
+            .set_portal(
+                &original.id,
+                original.a.clone(),
+                target.clone(),
+                original.half_size
+            )
+            .unwrap()
+    );
+    let inherited = saved_portal_layer(&editor);
+    assert_eq!(inherited["version"], USER_LAYER_FORMAT_VERSION);
+    let [edit] = inherited["portals"].as_array().unwrap().as_slice() else {
+        panic!("expected one sparse portal override");
+    };
+    assert_eq!(edit.as_object().unwrap().len(), 2);
+    assert_eq!(edit["id"], original.id);
+    let saved_b: PortalEndpoint = serde_json::from_value(edit["b"].clone()).unwrap();
+    assert_eq!(saved_b, target);
+
+    // An omitted endpoint and aperture track later changes in the authored base.
+    base.portals[0].a.pose.translation[2] += 0.0625;
+    base.portals[0].half_size = [1.125, 1.5];
+    let mut expected = base.portals[0].clone();
+    expected.b = target;
+    let mut editor = portal_index_with_layer(&base, Some(&inherited)).unwrap();
+    assert_eq!(editor.index().portals[0], expected);
+    assert_eq!(saved_portal_layer(&editor), inherited);
+    let mut swapped = expected.clone();
+    // Either new side would conflict with the other side before the swap.
+    std::mem::swap(&mut swapped.a, &mut swapped.b);
+    swapped.half_size = [1.0, 1.25];
+    assert!(
+        editor
+            .set_portal(
+                &swapped.id,
+                swapped.a.clone(),
+                swapped.b.clone(),
+                swapped.half_size
+            )
+            .unwrap()
+    );
+    assert_eq!(editor.take_last_change(), Some(EditorChange::Portal));
+    assert!(
+        !editor
+            .set_portal(
+                &swapped.id,
+                swapped.a.clone(),
+                swapped.b.clone(),
+                swapped.half_size
+            )
+            .unwrap()
+    );
+    assert!(editor.undo());
+    assert_eq!(editor.index().portals[0], expected);
+    assert_eq!(saved_portal_layer(&editor), inherited);
+    assert!(!editor.undo());
+    assert!(editor.redo());
+    assert_eq!(editor.index().portals[0], swapped);
+    assert_eq!(editor.scene_revision(&swapped.a.space), 0);
+    assert_eq!(editor.scene_revision(&swapped.b.space), 0);
+    assert_eq!(editor.resident_scene_count(), 0);
+    let saved = saved_portal_layer(&editor);
+    let [edit] = saved["portals"].as_array().unwrap().as_slice() else {
+        panic!("expected one complete portal override");
+    };
+    assert_eq!(edit.as_object().unwrap().len(), 4);
+    assert_eq!(edit["id"], swapped.id);
+    let saved_a: PortalEndpoint = serde_json::from_value(edit["a"].clone()).unwrap();
+    let saved_b: PortalEndpoint = serde_json::from_value(edit["b"].clone()).unwrap();
+    let saved_half_size: [f32; 2] = serde_json::from_value(edit["half_size"].clone()).unwrap();
+    assert_eq!(saved_a, swapped.a);
+    assert_eq!(saved_b, swapped.b);
+    assert_eq!(saved_half_size, swapped.half_size);
+    let reopened = portal_index_with_layer(&base, Some(&saved)).unwrap();
+    assert_eq!(reopened.index().portals[0], swapped);
+}
+
+#[test]
+fn invalid_endpoint_transactions_preserve_the_link_and_history() {
+    let index = authored_index();
+    let original = &index.portals[0];
+    let mut editor = portal_index_with_layer(&index, None).unwrap();
+    let mut same_space = original.b.clone();
+    same_space.space.clone_from(&original.a.space);
+    let mut missing = original.b.clone();
+    missing.space = "absent".into();
+    let mut nonunit = original.b.clone();
+    nonunit.pose.rotation = [0.0; 4];
+    let mut outside_corner = original.b.clone();
+    outside_corner.pose.translation = index.space(&original.b.space).unwrap().bounds.max;
+    for (b, half_size) in [
+        (same_space, original.half_size),
+        (missing, original.half_size),
+        (nonunit, original.half_size),
+        (outside_corner, original.half_size),
+        (original.b.clone(), [100.0, 1.0]),
+    ] {
+        let mut moved = original.a.clone();
+        moved.pose.translation[2] += 0.0625;
+        assert!(
+            editor
+                .set_portal(&original.id, moved.clone(), b.clone(), half_size)
+                .is_err()
+        );
+        let mut layer = saved_portal_layer(&editor);
+        layer["portals"] = json!([{"id": original.id, "a": moved, "b": b, "half_size": half_size}]);
+        assert!(portal_index_with_layer(&index, Some(&layer)).is_err());
+        assert_eq!(&editor.index().portals[0], original);
+        assert_eq!(editor.take_last_change(), None);
+        assert!(!editor.undo());
+    }
+    for invalid in [
+        json!({"id": original.id}),
+        json!({"id": "unknown-portal", "a": original.a}),
+        json!({"id": original.id, "b": null}),
+        json!({"id": original.id, "half_size": null}),
+        json!({"id": original.id,"frame_half_size":[9,9]}),
+    ] {
+        let mut layer = saved_portal_layer(&editor);
+        layer["portals"] = json!([invalid]);
+        assert!(portal_index_with_layer(&index, Some(&layer)).is_err());
+    }
+    let mut duplicate = saved_portal_layer(&editor);
+    duplicate["portals"] = json!([
+        {"id": original.id, "a": original.a},
+        {"id": original.id, "b": original.b},
+    ]);
+    assert!(portal_index_with_layer(&index, Some(&duplicate)).is_err());
 }

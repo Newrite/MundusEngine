@@ -6,8 +6,8 @@ use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
     Bounds, PlacementMarker, Pose, Space, SpaceScene, SpawnPoint, Terrain, TerrainBrush,
     TerrainEdit, TerrainLayout, TerrainLod, TerrainPage, TerrainSample, TerrainTile, TerrainVertex,
-    TextureLayout, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
-    WorldRepresentation,
+    TextureLayout, USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION,
+    WORLD_INDEX_KEY, WorldEditor, WorldIndex, WorldRepresentation,
 };
 
 #[test]
@@ -136,7 +136,7 @@ fn overview_tiles_match_in_packed_and_loose_snapshots_and_rebuild_by_sample_depe
         &layer,
         USER_LAYER_KEY,
         &serde_json::json!({
-            "version": WORLD_FORMAT_VERSION,
+            "version": USER_LAYER_FORMAT_VERSION,
             "world": "overview",
             "portals": [],
             "placements": [],
@@ -477,7 +477,20 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     let authored_scene = read_scene(&authoring, &courtyard.scene);
     assert_texture_payloads(&original, &authoring, &old);
     let mut editor = WorldEditor::open(|key| authoring.read(key)).unwrap();
-    assert!(editor.set_portal_half_size(portal_id, new_size).unwrap());
+    let mut edited_portal = original.portals[0].clone();
+    std::mem::swap(&mut edited_portal.a, &mut edited_portal.b);
+    edited_portal.a.pose.translation[0] += 0.0625;
+    edited_portal.half_size = new_size;
+    assert!(
+        editor
+            .set_portal(
+                portal_id,
+                edited_portal.a.clone(),
+                edited_portal.b.clone(),
+                new_size
+            )
+            .unwrap()
+    );
     assert!(editor.undo());
     assert_eq!(
         editor.index().portals[0].half_size,
@@ -534,7 +547,7 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
         Mount::loose(&layers).unwrap(),
     ]);
     let reopened = WorldEditor::open(|key| authoring.read(key)).unwrap();
-    assert_eq!(reopened.index().portals[0].half_size, new_size);
+    assert_eq!(reopened.index().portals[0], edited_portal);
     let mut expected_sculpture = sculpture.clone();
     expected_sculpture.pose = sculpture_pose;
     let reloaded = reopened
@@ -552,7 +565,7 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     assert_products(cook(&source, &pack, Some(&layers)), 0, 2);
     let new = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
     let new_index = read_index(&new);
-    assert_eq!(new_index.portals[0].half_size, new_size);
+    assert_eq!(new_index.portals[0], edited_portal);
     assert_eq!(new_index.textures, original.textures);
     assert_eq!(new_index.base_objects, original.base_objects);
     assert_eq!(new_index.meshes, original.meshes);
