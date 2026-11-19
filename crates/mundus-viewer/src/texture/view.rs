@@ -341,3 +341,99 @@ impl TextureView {
         }
     }
 }
+
+#[cfg(test)]
+impl TextureView {
+    fn replay_old_screen_bounds(&self, corners: &[Vec3; 8], near: f32) -> Option<Rect> {
+        let eye = corners.map(|p| self.eye.rotation.inverse() * (p - self.eye.translation));
+        let mut low = Vec2::splat(f32::INFINITY);
+        let mut high = -low;
+        let mut include = |p: Vec3| {
+            let xy = p.truncate() * (self.focal / -p.z);
+            low = low.min(xy);
+            high = high.max(xy);
+        };
+        for (i, &p) in eye.iter().enumerate().filter(|(_, p)| p.z <= -near) {
+            include(p);
+            for bit in [1, 2, 4] {
+                let q = eye[i ^ bit];
+                if q.z > -near {
+                    include(p.lerp(q, (-near - p.z) / (q.z - p.z)));
+                }
+            }
+        }
+        let min = low.max(self.crop.min);
+        let max = high.min(self.crop.max);
+        (min.cmplt(max).all()).then_some(Rect { min, max })
+    }
+
+    pub(crate) fn replay_old_pixels(&self, bounds: &SubjectBounds) -> Option<u32> {
+        if self.prefetch {
+            return Some(1);
+        }
+        if let Some((origin, normal)) = self.plane
+            && bounds.corners.iter().all(|p| normal.dot(*p - origin) < 0.)
+        {
+            return None;
+        }
+        let rect = self.replay_old_screen_bounds(&bounds.corners, self.near)?;
+        Some(rect.size().min(self.size).max_element().ceil() as u32)
+    }
+    pub(crate) fn replay_projection_bits(&self, bounds: &SubjectBounds) {
+        let rect_bits =
+            |r: Option<Rect>| r.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y].map(f32::to_bits));
+        assert_eq!(
+            rect_bits(self.replay_old_screen_bounds(&bounds.corners, self.near)),
+            rect_bits(self.screen_bounds(&bounds.corners, self.near))
+        );
+        assert_eq!(self.replay_old_pixels(bounds), self.pixels(bounds));
+    }
+
+    pub(crate) fn replay_edge_cases() {
+        let view = Self::main(
+            Transform::from_xyz(1.0, 2.0, 3.0).with_rotation(Quat::from_euler(
+                EulerRot::YXZ,
+                0.31,
+                -0.72,
+                0.18,
+            )),
+            UVec2::new(3440, 1440),
+        );
+        let portal = Self {
+            eye: Transform::IDENTITY,
+            near: 1.0e-5,
+            plane: Some((Vec3::ZERO, Vec3::X)),
+            crop: Rect::from_corners(Vec2::new(-27.2, -125.7), Vec2::new(213.3, 51.04)),
+            ..view.clone()
+        };
+        let prefetch = Self {
+            prefetch: true,
+            ..portal.clone()
+        };
+        let direct = Self::main(Transform::IDENTITY, UVec2::new(801, 601));
+        for camera in [&direct, &view, &portal, &prefetch] {
+            for z in [
+                -camera.near,
+                (-camera.near).next_down(),
+                (-camera.near).next_up(),
+                -100.0,
+                0.0,
+                1.0,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NAN,
+            ] {
+                for scale in [0.0, 1.0e-6, 0.003, 1.0, 128.0, 1e28] {
+                    for yaw in [0.0, 0.35, 1.57] {
+                        let corners = SubjectBounds::from_half_extent(
+                            Transform::from_xyz(0.0, 0.0, z)
+                                .with_rotation(Quat::from_rotation_y(yaw)),
+                            Vec3::new(scale, scale * 0.5, scale * 0.25),
+                        );
+                        camera.replay_projection_bits(&corners);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -265,3 +265,57 @@ impl PlacementDemand {
         self.project(index, view, true, true);
     }
 }
+
+#[cfg(test)]
+impl PlacementDemand {
+    fn replay_kernel_project<const OLD: bool>(
+        &mut self,
+        index: &PlacementIndex,
+        view: &TextureView,
+        main: bool,
+        meshes: bool,
+    ) {
+        let volume = view.culling_volume();
+        for group in &index.groups {
+            let mesh = group.mesh.filter(|_| meshes);
+            let texture_floor = group
+                .texture
+                .map(|s| self.textures.get(&s).map_or(0, |p| p.get(main)));
+            let mesh_floor = mesh.map(|s| self.meshes.get(&s).map_or(0, |p| p.get(main)));
+            let Some(floor) = texture_floor.into_iter().chain(mesh_floor).min() else {
+                continue;
+            };
+            let pixels = index.maximum(group, volume.as_ref(), floor, |bounds| {
+                if OLD {
+                    view.replay_old_pixels(bounds)
+                } else {
+                    view.pixels(bounds)
+                }
+            });
+            if pixels == floor {
+                continue;
+            }
+            if let Some(slot) = group.texture {
+                self.textures.entry(slot).or_default().add(main, pixels);
+            }
+            if let Some(slot) = mesh {
+                self.meshes.entry(slot).or_default().add(main, pixels);
+            }
+        }
+    }
+
+    pub(super) fn replay_kernel_main<const OLD: bool>(
+        &mut self,
+        index: &PlacementIndex,
+        view: &TextureView,
+    ) {
+        self.meshes.clear();
+        self.textures.clear();
+        for g in &index.groups {
+            if let Some(slot) = g.mesh {
+                self.meshes.entry(slot).or_default().add(true, 0);
+            }
+        }
+        self.replay_kernel_project::<OLD>(index, view, true, true);
+    }
+}
