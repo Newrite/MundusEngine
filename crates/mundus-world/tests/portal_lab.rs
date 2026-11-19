@@ -4,10 +4,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use mundus_world::{
-    CookProduct, EditorChange, PlacementMarker, Pose, SpaceScene, TerrainBrush, TerrainEdit,
-    TerrainLayout, TerrainLod, TerrainSampleChange, TextureLayout, USER_LAYER_FORMAT_VERSION,
-    USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex, WorldRepresentation,
-    cook_cached_to, cook_to,
+    CookProduct, EditorChange, PlacementMarker, PortalEndpoint, Pose, SpaceScene, TerrainBrush,
+    TerrainEdit, TerrainLayout, TerrainLod, TerrainSampleChange, TextureLayout,
+    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldError,
+    WorldIndex, WorldRepresentation, cook_cached_to, cook_to,
 };
 use serde_json::{Value, json};
 
@@ -1527,10 +1527,13 @@ fn portal_links_merge_only_changed_fields_and_undo_as_one_command() {
     );
     let inherited = saved_portal_layer(&editor);
     assert_eq!(inherited["version"], USER_LAYER_FORMAT_VERSION);
-    assert_eq!(
-        inherited["portals"],
-        json!([{ "id": original.id, "b": target }])
-    );
+    let [edit] = inherited["portals"].as_array().unwrap().as_slice() else {
+        panic!("expected one sparse portal override");
+    };
+    assert_eq!(edit.as_object().unwrap().len(), 2);
+    assert_eq!(edit["id"], original.id);
+    let saved_b: PortalEndpoint = serde_json::from_value(edit["b"].clone()).unwrap();
+    assert_eq!(saved_b, target);
 
     // An omitted endpoint and aperture track later changes in the authored base.
     base.portals[0].a.pose.translation[2] += 0.0625;
@@ -1575,12 +1578,17 @@ fn portal_links_merge_only_changed_fields_and_undo_as_one_command() {
     assert_eq!(editor.scene_revision(&swapped.b.space), 0);
     assert_eq!(editor.resident_scene_count(), 0);
     let saved = saved_portal_layer(&editor);
-    assert_eq!(
-        saved["portals"],
-        json!([{
-            "id": swapped.id, "a": swapped.a, "b": swapped.b, "half_size": swapped.half_size,
-        }])
-    );
+    let [edit] = saved["portals"].as_array().unwrap().as_slice() else {
+        panic!("expected one complete portal override");
+    };
+    assert_eq!(edit.as_object().unwrap().len(), 4);
+    assert_eq!(edit["id"], swapped.id);
+    let saved_a: PortalEndpoint = serde_json::from_value(edit["a"].clone()).unwrap();
+    let saved_b: PortalEndpoint = serde_json::from_value(edit["b"].clone()).unwrap();
+    let saved_half_size: [f32; 2] = serde_json::from_value(edit["half_size"].clone()).unwrap();
+    assert_eq!(saved_a, swapped.a);
+    assert_eq!(saved_b, swapped.b);
+    assert_eq!(saved_half_size, swapped.half_size);
     let reopened = portal_index_with_layer(&base, Some(&saved)).unwrap();
     assert_eq!(reopened.index().portals[0], swapped);
 }
