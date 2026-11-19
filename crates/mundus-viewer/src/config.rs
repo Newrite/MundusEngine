@@ -233,6 +233,7 @@ mod tests {
                 "texture": {"gpu_bytes": 10, "read_bytes": 11},
                 "mesh": {"gpu_bytes": 20, "read_bytes": 21},
                 "terrain": {"gpu_bytes": 30},
+                "terrain_overview": {"gpu_bytes": 12345, "read_bytes": 123},
                 "window": {"resolution": [800, 450], "present_mode": "auto_no_vsync"},
                 "load_delay_ms": 45
             }"#,
@@ -246,6 +247,8 @@ mod tests {
             "22",
             "--terrain-read-bytes",
             "32",
+            "--terrain-overview-gpu-bytes",
+            "0",
             "--resolution",
             "1280x720",
             "--load-delay-ms",
@@ -274,6 +277,13 @@ mod tests {
                 (30, 32)
             );
             assert_eq!(settings.resolution.physical_size().to_array(), [1280, 720]);
+            assert_eq!(
+                (
+                    settings.terrain_overview.gpu_bytes,
+                    settings.terrain_overview.read_bytes
+                ),
+                (0, 123)
+            );
             assert_eq!(settings.resolution.scale_factor_override(), Some(1.0));
             assert_eq!(settings.present_mode, PresentMode::AutoNoVsync);
             assert_eq!(settings.load_delay, Duration::ZERO);
@@ -284,6 +294,13 @@ mod tests {
     #[test]
     fn omitted_fields_keep_previous_startup_defaults() {
         let settings = resolve_args(std::iter::empty());
+        assert_eq!(
+            (
+                settings.terrain_overview.gpu_bytes,
+                settings.terrain_overview.read_bytes
+            ),
+            (8 << 20, 1 << 20)
+        );
         for budgets in [settings.texture, settings.mesh, settings.terrain] {
             assert_eq!(
                 (budgets.gpu_bytes, budgets.read_bytes),

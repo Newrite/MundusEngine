@@ -1,12 +1,12 @@
 use super::*;
 use mundus_world::{Bounds, TerrainLayout};
 
-struct Fixture {
-    terrain: TerrainStream,
-    rooms: Stream,
-    meshes: Assets<Mesh>,
+pub(super) struct Fixture {
+    pub(super) terrain: TerrainStream,
+    pub(super) rooms: Stream,
+    pub(super) meshes: Assets<Mesh>,
     materials: Assets<StandardMaterial>,
-    world: World,
+    pub(super) world: World,
 }
 impl Fixture {
     fn covered() -> Self {
@@ -20,7 +20,7 @@ impl Fixture {
         Self::grid(columns, 1, editor)
     }
 
-    fn grid(columns: u32, rows: u32, editor: bool) -> Self {
+    pub(super) fn grid(columns: u32, rows: u32, editor: bool) -> Self {
         let vfs = Arc::new(Vfs::new(vec![]));
         let mut terrain = TerrainStream::new(
             vfs.clone(),
@@ -89,7 +89,7 @@ impl Fixture {
 
     // Drive the same completion stages as observe_gpu using deterministic render
     // outcomes. The CLI evidence route exercises the real allocator and device.
-    fn upload(&mut self, x: u32, edit_epoch: u64, ready: bool) {
+    pub(super) fn upload(&mut self, x: u32, edit_epoch: u64, ready: bool) {
         self.upload_at([x, 0], edit_epoch, ready);
     }
 
@@ -163,7 +163,7 @@ impl Fixture {
             self.terrain.reserved -= retired.request.cost.gpu;
         }
     }
-    fn poll(&mut self) {
+    pub(super) fn poll(&mut self) {
         self.terrain
             .poll(
                 &mut self.rooms,

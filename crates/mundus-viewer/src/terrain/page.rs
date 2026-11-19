@@ -3,6 +3,7 @@ use crate::{
     environment::{self, GrassCounts},
     residency,
 };
+use bevy::camera::primitives::{Aabb, MeshAabb};
 use bevy::{
     asset::RenderAssetUsages, mesh::Indices, prelude::*, render::render_resource::PrimitiveTopology,
 };
@@ -11,6 +12,13 @@ use mundus_world::{
     Bounds, GrassPatch, Terrain, TerrainLayout, TerrainLod, TerrainPage, TerrainPageSnapshot,
 };
 use std::sync::Arc;
+
+pub(super) struct OverviewMesh {
+    pub mesh: Mesh,
+    pub bytes: u64,
+    pub bounds: Aabb,
+}
+pub(super) type OverviewRead = (Result<OverviewMesh, String>, Option<u64>);
 
 pub(crate) enum PageData {
     Cooked,
@@ -242,17 +250,18 @@ impl PageSource {
         space: &str,
         key: super::cover::CoverTile,
         cost: Cost,
-    ) -> (Result<(Mesh, u64), String>, u64) {
+    ) -> OverviewRead {
         let tile = key.tile;
-        let mut read_bytes = 0;
+        let mut read_bytes = Some(0);
         let result = (|| {
             let page = match &self.data {
                 PageData::Cooked => {
                     let path = TerrainLayout::tile_key(space, tile);
+                    read_bytes = None;
                     let read =
                         residency::read_range(vfs, &path, 0..cost.logical, cost.logical, cost.read)
                             .map_err(|e| format!("{path}: {e}"))?;
-                    read_bytes = read.payload_bytes_read;
+                    read_bytes = Some(read.payload_bytes_read);
                     if tile.level == 0 {
                         self.layout
                             .decode_page(tile.coord, TerrainLod::Coarse, &read.bytes)
@@ -280,7 +289,15 @@ impl PageSource {
             if bytes > cost.gpu {
                 return Err("overview exceeded its GPU reservation".into());
             }
-            Ok((mesh, bytes))
+            let bounds = mesh
+                .get_aabb()
+                .filter(|a| a.center.is_finite() && a.half_extents.is_finite())
+                .ok_or_else(|| format!("unrepresentable terrain overview bounds {tile:?}"))?;
+            Ok(OverviewMesh {
+                mesh,
+                bytes,
+                bounds,
+            })
         })();
         (result, read_bytes)
     }
