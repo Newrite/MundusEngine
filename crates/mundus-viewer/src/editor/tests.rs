@@ -20,7 +20,7 @@ impl Panel {
             events,
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
-                egui::vec2(960., 700.),
+                egui::vec2(960., 600.),
             )),
             ..Default::default()
         };
@@ -76,6 +76,20 @@ impl Panel {
     fn click(&mut self, label: &str) {
         self.gesture(label, 0.);
     }
+    fn scroll_down_at(&mut self, at: Pos2) {
+        self.frame(vec![
+            Event::PointerMoved(at),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -1000.),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            },
+        ]);
+        for _ in 0..20 {
+            self.frame(vec![]);
+        }
+    }
     fn expect_seam_change(&mut self, epoch: u64) {
         assert_eq!(
             self.stream
@@ -89,19 +103,7 @@ impl Panel {
     fn select_mesh(&mut self, current: &str, placement: &str) {
         self.click(current);
         if !self.labels.iter().any(|(label, _)| label == placement) {
-            let popup = self.labels.last().unwrap().1;
-            self.frame(vec![
-                Event::PointerMoved(popup),
-                Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0., -1000.),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: Default::default(),
-                },
-            ]);
-            for _ in 0..20 {
-                self.frame(vec![]);
-            }
+            self.scroll_down_at(self.labels.last().unwrap().1);
         }
         self.click(placement);
     }
@@ -314,6 +316,7 @@ fn editor_widgets_save_reopen() {
     for _ in 0..12 {
         panel.frame(vec![]);
     }
+    panel.scroll_down_at(panel.point("Link sides"));
     let side_b = panel.point("Side B");
     let side_b_x = panel
         .labels
@@ -326,7 +329,6 @@ fn editor_widgets_save_reopen() {
         expected_portal.b.pose.translation[0].to_string(),
     )]);
     panel.click("Apply link");
-    panel.click("Link sides");
 
     let check_portal = |portal: &Portal| {
         assert_eq!(portal, &expected_portal);
@@ -344,7 +346,9 @@ fn editor_widgets_save_reopen() {
     check_portal(&panel.editor.world.index().portals[0]);
     assert_eq!(panel.stream.revision, revision);
 
-    panel.click("Save edits");
+    let save = panel.point("Save edits");
+    assert!(panel.ctx.content_rect().contains(save));
+    panel.gesture_at(save, 0.);
     let layer_path = dir.path().join(USER_LAYER_KEY);
     assert!(layer_path.is_file(), "{}", panel.editor.message);
     let layer: serde_json::Value = serde_json::from_slice(&fs::read(layer_path).unwrap()).unwrap();

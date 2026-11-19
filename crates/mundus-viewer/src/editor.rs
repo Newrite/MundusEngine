@@ -468,6 +468,8 @@ fn show_panel(
 ) {
     egui::Window::new("World editor")
         .default_width(280.)
+        .default_height(500.)
+        .vscroll(true)
         .show(ctx, |ui| {
             ui.heading(space);
             if editor.world.scene(space).is_none() {
