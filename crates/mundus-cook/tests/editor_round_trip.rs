@@ -48,6 +48,7 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     ];
 
     let authoring = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+    let authored_scene = read_scene(&authoring, &courtyard.scene);
     assert_texture_payloads(&original, &authoring, &old);
     let mut editor = WorldEditor::open(|key| authoring.read(key)).unwrap();
     assert!(editor.set_portal_half_size(portal_id, new_size).unwrap());
@@ -73,6 +74,19 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
                     radius: 1.2,
                     edit: TerrainEdit::Height { delta: 0.25 },
                 }
+            )
+            .unwrap()
+    );
+
+    assert!(
+        editor
+            .apply_terrain_brush(
+                "courtyard",
+                TerrainBrush {
+                    center: [6.0, 5.0],
+                    radius: 1.2,
+                    edit: TerrainEdit::Paint { material: 4 },
+                },
             )
             .unwrap()
     );
@@ -107,6 +121,18 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     assert_eq!(new_index.textures, original.textures);
     assert_texture_payloads(&new_index, &authoring, &new);
     let new_scene = read_scene(&new, &courtyard.scene);
+    assert!(new_scene.sun.unwrap().shadows);
+    assert_ne!(
+        new_scene.water_surfaces[1].vertices[0][1],
+        new_scene.water_surfaces[1].vertices[4][1]
+    );
+    assert_eq!(new_scene.sun, authored_scene.sun);
+    assert_eq!(new_scene.water_surfaces, authored_scene.water_surfaces);
+    assert_eq!(new_scene.grass_patches, authored_scene.grass_patches);
+    let observatory_key = &original.space("observatory").unwrap().scene;
+    let observatory = read_scene(&new, observatory_key);
+    assert!(!observatory.sun.unwrap().shadows);
+    assert_eq!(observatory, read_scene(&old, observatory_key));
     let edited = new_scene
         .placements
         .iter()
@@ -118,6 +144,20 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     for index in [16, 17, 18] {
         assert!(new_terrain.samples[index].height > old_terrain.samples[index].height);
     }
+    let before = old_terrain.surface_at([6.0, 5.0]).unwrap();
+    let after = new_terrain.surface_at([6.0, 5.0]).unwrap();
+    assert_eq!(before.material, 2);
+    assert_eq!(after.material, 4);
+    assert!(after.height > before.height);
+    assert!(
+        new_scene
+            .grass_patches
+            .iter()
+            .any(|patch| { patch.terrain_materials.contains(&before.material) })
+    );
+    assert!(new_scene.grass_patches.iter().all(|patch| {
+        !patch.terrain_materials.is_empty() && !patch.terrain_materials.contains(&after.material)
+    }));
     assert_eq!(
         read_index(&old).portals[0].half_size,
         original.portals[0].half_size

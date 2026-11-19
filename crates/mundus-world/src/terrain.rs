@@ -22,6 +22,12 @@ pub struct TerrainSample {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainSurface {
+    pub height: f32,
+    pub material: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainBrush {
     pub center: [f32; 2],
     pub radius: f32,
@@ -49,6 +55,53 @@ impl Terrain {
             sample.height,
             self.axis_position(1, z),
         ])
+    }
+
+    /// Sample the same two triangles per cell as the terrain mesh.
+    ///
+    /// The vertex with the greatest barycentric weight supplies the material.
+    /// On ties, the first vertex in winding order wins.
+    pub fn surface_at(&self, [x, z]: [f32; 2]) -> Option<TerrainSurface> {
+        let (column, u) = self.surface_axis(0, x)?;
+        let (row, v) = self.surface_axis(1, z)?;
+        let north_east = [column + 1, row];
+        let south_west = [column, row + 1];
+        let sum = u + v;
+        let (triangle, weights) = if sum <= 1.0 {
+            ([[column, row], south_west, north_east], [1.0 - sum, v, u])
+        } else {
+            (
+                [north_east, south_west, [column + 1, row + 1]],
+                [1.0 - v, 1.0 - u, sum - 1.0],
+            )
+        };
+        let [a, b, c] = triangle.map(|sample| self.sample(sample));
+        let samples = [a?, b?, c?];
+        let mut dominant = 0;
+        let mut height = 0.0;
+        for (index, (sample, weight)) in samples.iter().zip(weights).enumerate() {
+            if weight > weights[dominant] {
+                dominant = index;
+            }
+            height += weight * f64::from(sample.height);
+        }
+        Some(TerrainSurface {
+            height: height as f32,
+            material: samples[dominant].material,
+        })
+    }
+
+    fn surface_axis(&self, axis: usize, position: f32) -> Option<(u32, f64)> {
+        let last = self.dimensions[axis].checked_sub(1)?;
+        if last == 0 || !(self.origin[axis]..=self.axis_position(axis, last)).contains(&position) {
+            return None;
+        }
+        let position = f64::from(position);
+        let after = self.partition_axis(axis, |sample| sample <= position);
+        let cell = after.checked_sub(1)?.min(last - 1);
+        let start = f64::from(self.axis_position(axis, cell));
+        let end = f64::from(self.axis_position(axis, cell + 1));
+        (end > start).then(|| (cell, (position - start) / (end - start)))
     }
 
     pub(crate) fn sample_index(&self, [x, z]: [u32; 2]) -> Option<usize> {

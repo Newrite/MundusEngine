@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "space": "observatory",
   "placements": [
     {"id":"floor","pose":{"translation":[3.4,-0.2,0],"rotation":[0,0,0,1]},"primitive":{"shape":"box","size":[20,0.4,17.4]},"color":[0.49,0.29,0.23]},
@@ -35,5 +35,14 @@
     {"id":"alcove-center","pose":{"translation":[12.69,2.45,0],"rotation":[0,0,0,1]},"primitive":{"shape":"box","size":[0.14,2.7,2.1]},"color":[0.74,0.4,0.23]},
     {"id":"alcove-south","pose":{"translation":[12.69,2.45,3.4],"rotation":[0,0,0,1]},"primitive":{"shape":"box","size":[0.14,2.7,2.1]},"color":[0.55,0.3,0.24]}
   ],
-  "terrain": null
+  "terrain": null,
+  "sun": {
+    "direction": [0.62, -0.72, -0.34],
+    "color": [1.0, 0.94, 0.84],
+    "illuminance": 5950,
+    "shadows": false,
+    "shadow_distance": 24
+  },
+  "water_surfaces": [],
+  "grass_patches": []
 }
