@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 use crate::TerrainSample;
 
+mod tiles;
+
 fn terrain(dimensions: [u32; 2]) -> Terrain {
     let [width, depth] = dimensions;
     Terrain {
@@ -23,6 +25,14 @@ fn terrain(dimensions: [u32; 2]) -> Terrain {
 type PerimeterEdge = ([[u32; 3]; 2], [[u32; 3]; 2], [u16; 2]);
 
 fn perimeter(page: &TerrainPage, bounds: [[f32; 2]; 2]) -> BTreeSet<PerimeterEdge> {
+    checked_perimeter(page, bounds, 0)
+}
+
+fn checked_perimeter(
+    page: &TerrainPage,
+    bounds: [[f32; 2]; 2],
+    unused: usize,
+) -> BTreeSet<PerimeterEdge> {
     let [min, max] = bounds;
     let mut twice_area = 0.0;
     let mut incidence = BTreeMap::<_, Vec<_>>::new();
@@ -43,7 +53,11 @@ fn perimeter(page: &TerrainPage, bounds: [[f32; 2]; 2]) -> BTreeSet<PerimeterEdg
                 .push(from < to);
         }
     }
-    assert_eq!(used.len(), page.vertices.len(), "unused page vertex");
+    assert_eq!(
+        used.len() + unused,
+        page.vertices.len(),
+        "unexpected unused vertex count"
+    );
     assert_eq!(
         twice_area,
         2.0 * f64::from(max[0] - min[0]) * f64::from(max[1] - min[1])
