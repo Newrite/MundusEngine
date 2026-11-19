@@ -4,21 +4,31 @@ use std::{
     time::Duration,
 };
 
+use crate::environment::{self, GrassCounts, WaterFlow, WaterNormals};
 use crate::texture::{Subject, SubjectBounds, TextureStream};
 use crate::{Pilot, SceneIndex, editor::Editor, portal, render::Surface, transform};
 use bevy::{
     app::AppExit,
     asset::RenderAssetUsages,
     camera::visibility::{NoFrustumCulling, RenderLayers},
+    ecs::system::SystemParam,
+    light::NotShadowCaster,
     mesh::Indices,
-    pbr::{PreparedMaterial, SpecializedMaterialPipelineCache},
+    pbr::{
+        ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, Shadow,
+        SpecializedMaterialPipelineCache,
+    },
     prelude::*,
     render::{
         MainWorld,
         erased_render_asset::ErasedRenderAssets,
         mesh::RenderMesh,
         render_asset::RenderAssets,
-        render_resource::{CachedPipelineState, PipelineCache, PrimitiveTopology},
+        render_phase::ViewBinnedRenderPhases,
+        render_resource::{
+            CachedPipelineState, CachedRenderPipelineId, PipelineCache, PrimitiveTopology,
+        },
+        sync_world::MainEntity,
         view::RetainedViewEntity,
     },
     shader::ShaderCacheError,
@@ -26,18 +36,28 @@ use bevy::{
     window::PrimaryWindow,
 };
 use mundus_vfs::Vfs;
-use mundus_world::{Primitive, SpaceScene, Terrain};
+use mundus_world::{Primitive, SpaceScene, Sun, Terrain};
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
 
 struct Object {
     mesh: Mesh,
     texture: Option<(String, SubjectBounds)>,
-    color: Color,
+    material: StandardMaterial,
+    water: Option<WaterFlow>,
     transform: Transform,
 }
 
+struct PreparedRoom {
+    objects: Vec<Object>,
+    sun: Option<Sun>,
+    water_count: usize,
+    grass_patch_count: usize,
+    grass: GrassCounts,
+}
+
 struct Resident {
+    sun: Option<Entity>,
     textures: Vec<Subject>,
     root: Entity,
     layer: usize,
@@ -61,7 +81,7 @@ struct Load {
     space: String,
     revision: u64,
     cancelled: bool,
-    task: Task<Result<Vec<Object>, String>>,
+    task: Task<Result<PreparedRoom, String>>,
 }
 
 #[derive(Resource)]
@@ -131,12 +151,74 @@ impl Stream {
     }
 }
 
+fn pipeline_ready(cache: &PipelineCache, id: CachedRenderPipelineId) -> Result<bool, String> {
+    match cache.get_render_pipeline_state(id) {
+        CachedPipelineState::Ok(_) => Ok(true),
+        CachedPipelineState::Err(
+            ShaderCacheError::ShaderNotLoaded(_) | ShaderCacheError::ShaderImportNotYetAvailable,
+        )
+        | CachedPipelineState::Queued
+        | CachedPipelineState::Creating(_) => Ok(false),
+        CachedPipelineState::Err(err) => Err(format!("pipeline {id:?}: {err}")),
+    }
+}
+
+#[derive(SystemParam)]
+pub struct SunReadiness<'w, 's> {
+    lights: Query<'w, 's, (&'static MainEntity, &'static ExtractedDirectionalLight)>,
+    phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
+    pending: Res<'w, PendingShadowQueues>,
+}
+
+impl SunReadiness<'_, '_> {
+    fn ready(
+        &self,
+        sun: Entity,
+        camera: Entity,
+        shadows: bool,
+        pipelines: &PipelineCache,
+    ) -> Result<bool, String> {
+        let Some((_, light)) = self.lights.iter().find(|(id, _)| id.id() == sun) else {
+            return Ok(false);
+        };
+        if light.shadow_maps_enabled != shadows {
+            return Ok(false);
+        }
+        if shadows {
+            for index in 0..light.cascade_shadow_config.bounds.len() {
+                let view = RetainedViewEntity::new(sun.into(), Some(camera.into()), index as u32);
+                let (Some(phase), Some(queue)) = (self.phases.get(&view), self.pending.get(&view))
+                else {
+                    return Ok(false);
+                };
+                if !queue.current_frame.is_empty() {
+                    return Ok(false);
+                }
+                // A legitimately empty cascade is ready. Check pipelines only for
+                // actual queued shadow draws, including the portal camera's cascades.
+                let batches = phase
+                    .multidrawable_meshes
+                    .keys()
+                    .chain(phase.batchable_meshes.keys().map(|(batch, _)| batch))
+                    .chain(phase.unbatchable_meshes.keys().map(|(batch, _)| batch));
+                for batch in batches {
+                    if !pipeline_ready(pipelines, batch.pipeline)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub fn gpu_readiness(
     mut main_world: ResMut<MainWorld>,
     meshes: Res<RenderAssets<RenderMesh>>,
     materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     pipelines: Res<PipelineCache>,
     specialized: Res<SpecializedMaterialPipelineCache>,
+    sunlight: SunReadiness,
 ) {
     let stream = main_world.resource::<Stream>();
     if stream.aperture_ready && stream.resident.values().all(|room| room.ready) {
@@ -154,18 +236,8 @@ pub fn gpu_readiness(
         else {
             return Ok(false);
         };
-        match pipelines.get_render_pipeline_state(*id) {
-            CachedPipelineState::Ok(_) => Ok(true),
-            CachedPipelineState::Err(
-                ShaderCacheError::ShaderNotLoaded(_)
-                | ShaderCacheError::ShaderImportNotYetAvailable,
-            )
-            | CachedPipelineState::Queued
-            | CachedPipelineState::Creating(_) => Ok(false),
-            CachedPipelineState::Err(err) => Err(format!(
-                "pipeline {id:?} for view {camera:?}, mesh {mesh:?}: {err}"
-            )),
-        }
+        pipeline_ready(&pipelines, *id)
+            .map_err(|err| format!("view {camera:?}, mesh {mesh:?}: {err}"))
     };
     let result =
         main_world.resource_scope(|world, mut stream: Mut<Stream>| -> Result<(), String> {
@@ -178,7 +250,15 @@ pub fn gpu_readiness(
                     continue;
                 }
                 let camera = if name == current { main } else { portal };
-                let mut ready = true;
+                let mut ready = if let Some(sun) = room.sun {
+                    let enabled = world
+                        .get::<DirectionalLight>(sun)
+                        .expect("published room sun")
+                        .shadow_maps_enabled;
+                    sunlight.ready(sun, camera, enabled, &pipelines)?
+                } else {
+                    true
+                };
                 for (entity, mesh, material) in &room.assets {
                     ready &= draw_ready(camera, *entity)?
                         && meshes.get(*mesh).is_some()
@@ -220,6 +300,7 @@ pub fn stream_spaces(
     editor: Option<Res<Editor>>,
     mut stream: ResMut<Stream>,
     textures: Res<TextureStream>,
+    water_normals: Res<WaterNormals>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut exit: MessageWriter<AppExit>,
@@ -247,29 +328,33 @@ pub fn stream_spaces(
                 info!("discard {}", load.space);
             } else {
                 match result {
-                    Ok(objects) => {
+                    Ok(room) => {
                         let Some(layer) = stream.layer_for_publish(&load.space) else {
                             error!("no render layer available for {}", load.space);
                             exit.write(AppExit::error());
                             return;
                         };
                         let layers = RenderLayers::layer(layer);
-                        let mut assets = Vec::with_capacity(objects.len());
+                        let mut assets = Vec::with_capacity(room.objects.len());
                         let mut subjects = Vec::new();
+                        let mut sun_entity = None;
                         let root = commands
                             .spawn((Transform::default(), Visibility::default()))
                             .with_children(|parent| {
-                                for obj in objects {
+                                if let Some(sun) = &room.sun {
+                                    sun_entity = Some(
+                                        parent
+                                            .spawn((environment::sunlight(sun), layers.clone()))
+                                            .id(),
+                                    );
+                                }
+                                for mut obj in room.objects {
                                     let mesh = meshes.add(obj.mesh);
-                                    let mat = materials.add(StandardMaterial {
-                                        base_color: obj.color,
-                                        base_color_texture: obj
-                                            .texture
-                                            .as_ref()
-                                            .map(|_| Handle::<Image>::default()),
-                                        perceptual_roughness: 0.85,
-                                        ..default()
-                                    });
+                                    if obj.water.is_some() {
+                                        obj.material.normal_map_texture =
+                                            Some(water_normals.0.clone());
+                                    }
+                                    let mat = materials.add(obj.material);
                                     if let Some((id, bounds)) = obj.texture {
                                         subjects.push(Subject {
                                             slot: textures.slot(&id),
@@ -278,20 +363,33 @@ pub fn stream_spaces(
                                         });
                                     }
                                     let ids = (mesh.id(), mat.id());
-                                    let entity = parent
-                                        .spawn((
-                                            Mesh3d(mesh),
-                                            MeshMaterial3d(mat),
-                                            obj.transform,
-                                            layers.clone(),
-                                            NoFrustumCulling,
-                                        ))
-                                        .id();
-                                    assets.push((entity, ids.0, ids.1));
+                                    let mut entity = parent.spawn((
+                                        Mesh3d(mesh),
+                                        MeshMaterial3d(mat),
+                                        obj.transform,
+                                        layers.clone(),
+                                        NoFrustumCulling,
+                                    ));
+                                    if let Some(flow) = obj.water {
+                                        entity.insert((NotShadowCaster, flow));
+                                    }
+                                    assets.push((entity.id(), ids.0, ids.1));
                                 }
                             })
                             .id();
+                        info!(
+                            "publish {} water_surfaces={} grass_patches={} grass_candidates={} grass_blades={} grass_meshes={} sun={} authored_shadows={}",
+                            load.space,
+                            room.water_count,
+                            room.grass_patch_count,
+                            room.grass.candidates,
+                            room.grass.blades,
+                            room.grass.meshes,
+                            room.sun.is_some(),
+                            room.sun.as_ref().is_some_and(|s| s.shadows),
+                        );
                         let room = Resident {
+                            sun: sun_entity,
                             textures: subjects,
                             root,
                             layer,
@@ -302,7 +400,6 @@ pub fn stream_spaces(
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             previous.release(&mut commands, &mut materials);
                         }
-                        info!("publish {}", load.space);
                     }
                     Err(err) => {
                         error!("loading {}: {err}", load.space);
@@ -366,7 +463,7 @@ pub fn stream_spaces(
     });
 }
 
-fn prepare(scene: SpaceScene) -> Result<Vec<Object>, String> {
+fn prepare(scene: SpaceScene) -> Result<PreparedRoom, String> {
     let mut objects: Vec<_> = scene
         .placements
         .into_iter()
@@ -379,23 +476,64 @@ fn prepare(scene: SpaceScene) -> Result<Vec<Object>, String> {
             let [r, g, b] = p.color;
             Object {
                 mesh,
+                material: StandardMaterial {
+                    base_color: Color::srgb(r, g, b),
+                    base_color_texture: p
+                        .base_color_texture
+                        .as_ref()
+                        .map(|_| Handle::<Image>::default()),
+                    perceptual_roughness: 0.85,
+                    ..default()
+                },
+                water: None,
                 texture: p
                     .base_color_texture
                     .map(|id| (id, SubjectBounds::new(transform(p.pose), p.primitive))),
-                color: Color::srgb(r, g, b),
                 transform: transform(p.pose),
             }
         })
         .collect();
-    if let Some(terrain) = scene.terrain {
+    let water_count = scene.water_surfaces.len();
+    for surface in scene.water_surfaces {
+        let (mesh, material, flow) = environment::water(surface)?;
         objects.push(Object {
-            mesh: terrain_mesh(terrain)?,
+            mesh,
+            material,
+            water: Some(flow),
             texture: None,
-            color: Color::WHITE,
             transform: Transform::IDENTITY,
         });
     }
-    Ok(objects)
+    let grass_patch_count = scene.grass_patches.len();
+    let mut grass = GrassCounts::default();
+    if let Some(terrain) = scene.terrain {
+        grass = environment::grass(scene.grass_patches, &terrain, |mesh, material| {
+            objects.push(Object {
+                mesh,
+                material,
+                water: None,
+                texture: None,
+                transform: Transform::IDENTITY,
+            });
+        });
+        objects.push(Object {
+            mesh: terrain_mesh(terrain)?,
+            texture: None,
+            water: None,
+            material: StandardMaterial {
+                perceptual_roughness: 0.85,
+                ..default()
+            },
+            transform: Transform::IDENTITY,
+        });
+    }
+    Ok(PreparedRoom {
+        objects,
+        sun: scene.sun,
+        water_count,
+        grass_patch_count,
+        grass,
+    })
 }
 
 fn terrain_mesh(t: Terrain) -> Result<Mesh, String> {
@@ -447,6 +585,7 @@ mod tests {
             stream.resident.insert(
                 next.clone(),
                 Resident {
+                    sun: None,
                     textures: Vec::new(),
                     root: Entity::PLACEHOLDER,
                     layer,
