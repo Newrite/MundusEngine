@@ -199,7 +199,7 @@ pub fn stream_spaces(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let target = portal::candidate(&index.0, &pilot, portal::aspect(&window))
+    let target = portal::candidate(&index, &pilot, portal::aspect(&window))
         .filter(|c| c.demand)
         .map(|c| c.target.space.as_str());
     let wanted = |s: &str| s == pilot.space || Some(s) == target;
@@ -290,7 +290,7 @@ pub fn stream_spaces(
                     .is_some_and(|r| r.revision == revision)
         });
     let Some(name) = next else { return };
-    let Some(space) = index.0.spaces.iter().find(|s| s.id == name) else {
+    let Some(space) = index.space(name) else {
         return;
     };
     let key = space.scene.clone();
