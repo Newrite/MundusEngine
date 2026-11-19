@@ -1,10 +1,11 @@
 use std::{collections::HashMap, error::Error, fs, path::PathBuf, sync::Arc};
 
-use crate::{Pilot, SceneIndex, stream::Stream};
+use crate::{Pilot, SceneIndex, stream::Stream, terrain::TerrainStream};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use mundus_world::{
-    PlacementMarker, Pose, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError,
+    EditorChange, PlacementMarker, Pose, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WorldEditor,
+    WorldError,
 };
 
 struct PlacementSelection {
@@ -47,7 +48,16 @@ impl Editor {
         }
     }
 
-    fn save(&self) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn save(&mut self) -> Result<(), Box<dyn Error>> {
+        let result = self.write_layer();
+        self.message = match &result {
+            Ok(()) => format!("Saved {USER_LAYER_KEY}"),
+            Err(error) => format!("Save failed · {error}"),
+        };
+        result
+    }
+
+    fn write_layer(&self) -> Result<(), Box<dyn Error>> {
         let output = self.directory.join(USER_LAYER_KEY);
         let parent = output.parent().ok_or("missing edit layer directory")?;
         fs::create_dir_all(parent)?;
@@ -134,10 +144,8 @@ impl Editor {
         Ok(false)
     }
 
-    fn terrain(&mut self, ui: &mut egui::Ui, space: &str) -> Result<bool, WorldError> {
-        let Some(t) = self.world.scene(space).and_then(|s| s.terrain.as_ref()) else {
-            return Ok(false);
-        };
+    fn terrain(&mut self, ui: &mut egui::Ui, space: &str) -> Option<TerrainBrush> {
+        let t = self.world.scene(space)?.terrain.as_ref()?;
         if self.brush_space != space {
             self.brush_space = space.to_owned();
             self.center = std::array::from_fn(|i| {
@@ -183,27 +191,60 @@ impl Editor {
                 });
             }
         });
-        let Some(edit) = edit else { return Ok(false) };
-        self.world.apply_terrain_brush(
-            space,
-            TerrainBrush {
-                center: self.center,
-                radius: self.radius,
-                edit,
-            },
-        )
+        Some(TerrainBrush {
+            center: self.center,
+            radius: self.radius,
+            edit: edit?,
+        })
     }
 
-    fn feedback(&mut self, result: Result<bool, WorldError>) -> bool {
+    pub(crate) fn apply_terrain(
+        &mut self,
+        space: &str,
+        brush: TerrainBrush,
+        index: &mut SceneIndex,
+        stream: &mut Stream,
+    ) -> bool {
+        let result = self.world.apply_terrain_brush(space, brush);
+        self.feedback(result, index, stream)
+    }
+
+    pub(crate) fn undo(&mut self, index: &mut SceneIndex, stream: &mut Stream) -> bool {
+        let changed = self.world.undo();
+        self.feedback(Ok(changed), index, stream)
+    }
+
+    pub(crate) fn redo(&mut self, index: &mut SceneIndex, stream: &mut Stream) -> bool {
+        let changed = self.world.redo();
+        self.feedback(Ok(changed), index, stream)
+    }
+
+    fn feedback(
+        &mut self,
+        result: Result<bool, WorldError>,
+        index: &mut SceneIndex,
+        stream: &mut Stream,
+    ) -> bool {
         match result {
-            Ok(changed) => {
-                if changed {
-                    self.message = "Unsaved changes".into();
+            Ok(true) => {
+                match self
+                    .world
+                    .take_last_change()
+                    .expect("successful editor command")
+                {
+                    EditorChange::Portal => {
+                        self.portal = None;
+                        *index = SceneIndex::new(Arc::new(self.world.index().clone()));
+                    }
+                    EditorChange::Placement { .. } => stream.revision += 1,
+                    EditorChange::Terrain { space, pages } => stream.terrain_changed(space, pages),
                 }
-                changed
+                self.message = "Unsaved changes".into();
+                true
             }
-            Err(err) => {
-                self.message = err.to_string();
+            Ok(false) => false,
+            Err(error) => {
+                self.message = error.to_string();
                 false
             }
         }
@@ -228,6 +269,7 @@ pub fn panel(
     pilot: Res<Pilot>,
     mut index: ResMut<SceneIndex>,
     mut stream: ResMut<Stream>,
+    terrain: Res<TerrainStream>,
 ) -> Result {
     show_panel(
         contexts.ctx_mut()?,
@@ -235,6 +277,13 @@ pub fn panel(
         &pilot.space,
         &mut index,
         &mut stream,
+        terrain
+            .edit_status(&pilot.space)
+            .and_then(|status| match status.phase {
+                "held" => Some("Terrain preview is waiting for GPU budget"),
+                "building" => Some("Updating terrain preview"),
+                _ => None,
+            }),
     );
     Ok(())
 }
@@ -245,6 +294,7 @@ fn show_panel(
     space: &str,
     index: &mut SceneIndex,
     stream: &mut Stream,
+    terrain_status: Option<&str>,
 ) {
     egui::Window::new("World editor")
         .default_width(280.)
@@ -253,35 +303,28 @@ fn show_panel(
             ui.label("WASD move · Q/E lift · right drag look · O open/close");
             ui.separator();
             let result = editor.placement(ui, space);
-            let mut scene_changed = editor.feedback(result);
+            editor.feedback(result, index, stream);
             ui.separator();
             let result = editor.opening(ui, space);
-            let mut index_changed = editor.feedback(result);
+            editor.feedback(result, index, stream);
             ui.separator();
-            let result = editor.terrain(ui, space);
-            scene_changed |= editor.feedback(result);
+            if let Some(brush) = editor.terrain(ui, space) {
+                editor.apply_terrain(space, brush, index, stream);
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                let undo = ui.button("Undo").clicked();
-                let redo = ui.button("Redo").clicked();
-                if (undo && editor.world.undo()) || (redo && editor.world.redo()) {
-                    scene_changed = true;
-                    index_changed = true;
-                    editor.portal = None;
-                    editor.message = "Unsaved changes".into();
+                if ui.button("Undo").clicked() {
+                    editor.undo(index, stream);
+                }
+                if ui.button("Redo").clicked() {
+                    editor.redo(index, stream);
                 }
                 if ui.button("Save edits").clicked() {
-                    editor.message = match editor.save() {
-                        Ok(()) => format!("Saved {USER_LAYER_KEY}"),
-                        Err(e) => format!("Save failed · {e}"),
-                    };
+                    let _ = editor.save();
                 }
             });
-            if scene_changed {
-                stream.revision += 1;
-            }
-            if index_changed {
-                *index = SceneIndex::new(Arc::new(editor.world.index().clone()));
+            if let Some(status) = terrain_status {
+                ui.label(status);
             }
             if !editor.message.is_empty() {
                 ui.label(&editor.message);

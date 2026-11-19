@@ -11,8 +11,8 @@ use mundus_world::TerrainLod;
 
 use crate::{render::Surface, terrain::TerrainStream};
 
-const PAGES: [[u32; 2]; 6] = [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [2, 1]];
-const SHARED_EDGE: [[u32; 2]; 2] = [[1, 0], [1, 1]];
+pub(super) const PAGES: [[u32; 2]; 6] = [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [2, 1]];
+pub(super) const SHARED_EDGE: [[u32; 2]; 2] = [[1, 0], [1, 1]];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TerrainView {

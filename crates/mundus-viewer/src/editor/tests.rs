@@ -30,6 +30,7 @@ impl Panel {
                 self.space,
                 &mut self.index,
                 &mut self.stream,
+                None,
             )
         });
         output.textures_delta.clear();
@@ -158,7 +159,9 @@ fn editor_widgets_save_reopen() {
         changed
     );
     panel.gesture("Half width ", -8.);
+    let revision = panel.stream.revision;
     panel.click("Resize opening");
+    assert_eq!(panel.stream.revision, revision);
     assert!(panel.index.0.portals[0].half_size[0] < start_width);
     // The center is [6, 5], on the seam between pages [1, 0] and [1, 1].
     // The smaller radius keeps both outer page columns and their normal halos reusable.
@@ -171,6 +174,7 @@ fn editor_widgets_save_reopen() {
     );
     let baseline = start_scene.terrain.as_ref().unwrap();
     panel.click("Height");
+    assert_eq!(panel.stream.revision, revision);
     let raised = panel
         .editor
         .world
@@ -186,6 +190,17 @@ fn editor_widgets_save_reopen() {
     panel.gesture("Material ", 10.);
     panel.click("Paint");
     let courtyard_before = panel.editor.world.scene("courtyard").unwrap().clone();
+    panel.click("Undo");
+    assert_ne!(
+        panel.editor.world.scene("courtyard"),
+        Some(&courtyard_before)
+    );
+    panel.click("Redo");
+    assert_eq!(
+        panel.editor.world.scene("courtyard"),
+        Some(&courtyard_before)
+    );
+    assert_eq!(panel.stream.revision, revision);
     let edited = courtyard_before.terrain.as_ref().unwrap();
     for z in [15, 16, 17] {
         assert_ne!(edited.sample([24, z]), baseline.sample([24, z]));

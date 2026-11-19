@@ -27,3 +27,27 @@ fn editor_rejects_ambiguous_baselines_before_touching_saved_edits() {
         assert_eq!(fs::read(&output).unwrap(), b"retained edits");
     }
 }
+
+#[test]
+fn terrain_edit_route_requires_an_editor_and_a_single_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let evidence = temp.path().join("evidence");
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mundus-viewer"))
+            .args(flags)
+            .arg("--terrain-edit-route")
+            .arg(&evidence)
+            .output()
+            .unwrap()
+    };
+    for (flags, diagnostic) in [
+        (&[][..], "requires --editor"),
+        (&["--route", "portal-output"][..], "choose one route"),
+    ] {
+        let result = run(flags);
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(!evidence.exists());
+    }
+}
