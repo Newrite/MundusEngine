@@ -3,7 +3,9 @@ use std::{collections::HashMap, error::Error, fs, path::PathBuf, sync::Arc};
 use crate::{Pilot, SceneIndex, stream::Stream};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
-use mundus_world::{Pose, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError};
+use mundus_world::{
+    PlacementMarker, Pose, TerrainBrush, TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError,
+};
 
 struct PlacementSelection {
     id: String,
@@ -86,6 +88,10 @@ impl Editor {
             selection.id.clone_from(&p.id);
             selection.recorded_position = p.pose.translation;
             selection.position = p.pose.translation;
+        }
+        ui.label(format!("Base {}", p.base));
+        if let Some(PlacementMarker::Inspectable) = p.marker {
+            ui.label("Marker Inspectable");
         }
         coordinates(ui, &mut selection.position, &["X", "Y", "Z"]);
         if ui.button("Apply position").clicked() {
