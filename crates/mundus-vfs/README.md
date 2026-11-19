@@ -1,6 +1,6 @@
 # Mundus VFS and pack v1
 
-A mount addresses one logical namespace. Each texture mip and mesh LOD has its own authored key. Mounts resolve from last to first. A missing key permits lookup in the next mount. An unreadable winning file, a missing referenced shard, or a file/directory collision returns an error. Empty directories carry no data in a pack. Loose inputs are live. A packed mount retains the catalog it opened.
+A mount addresses one logical namespace. Each texture mip and mesh LOD has its own authored key. Mounts resolve from last to first. A missing key permits lookup in the next mount. An unreadable winning file, a missing referenced shard, or a file/directory collision returns an error. Enumeration also rejects a key that is a file in one layer and a parent of another file in a different layer. Empty directory trees occupy no logical names in either backend. Loose inputs are live. A packed mount retains the catalog it opened.
 
 Keys consist of lowercase ASCII letters, digits, dots, underscores and hyphens in slash-separated components. Components must be nonempty, fit 255 bytes, and end with a character other than a dot. DOS device names are reserved even with an extension. The binary key length fits a little-endian u16. The public validator checks these rules. Loose enumeration rejects unrepresentable names, symlinks, special files and Windows reparse points. Use trusted mount roots and stable source directories during publication. Concurrent hostile filesystem mutation would require a handle-relative sandbox.
 

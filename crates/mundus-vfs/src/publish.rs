@@ -6,7 +6,7 @@ use crate::{
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 use tempfile::NamedTempFile;
 
@@ -124,11 +124,33 @@ fn lock_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+// Resolve existing directories (including symlinks) and carry along any
+// missing suffix before creating it. Process '..' against the resolved parent.
+fn destination(path: &Path) -> io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match resolved.canonicalize() {
+                    Ok(path) => resolved = path,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => resolved.push(component.as_os_str()),
+        }
+    }
+    Ok(resolved)
+}
+
 /// Publishes the complete resolved source namespace. Publishers to one output
 /// serialize. Open packed mounts retain their original immutable shards.
 pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
-    fs::create_dir_all(output)?;
-    let output = output.canonicalize()?;
+    let output = destination(output)?;
     if source
         .mounts
         .iter()
@@ -136,6 +158,7 @@ pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
     {
         return Err(argument("pack output overlaps loose input"));
     }
+    fs::create_dir_all(&output)?;
     let lock = lock_file(&output.join("publish.lock"))?;
     lock.lock()?;
     let active = output.join(catalog::ACTIVE);
