@@ -681,7 +681,7 @@ impl Stream {
                     let prepared = geometry
                         .selected_skin(slot)
                         .expect("validated weighted mesh has a prepared rig");
-                    let joints = prepared.rig.joints.len();
+                    let joints = prepared.rig.joints().len();
                     let end = group
                         .members
                         .len()

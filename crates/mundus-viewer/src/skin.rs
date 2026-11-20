@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bevy::{camera::primitives::Aabb, mesh::skinning::SkinnedMesh, prelude::*};
-use mundus_world::{Bounds, Pose, SkinRig};
+use mundus_world::{Bounds, Pose, PreparedSkinRig};
 
 use crate::{geometry::PreparedSkin, stream::Stream, transform};
 
@@ -37,17 +37,14 @@ pub(super) fn aabb(bounds: Bounds) -> Aabb {
 
 #[derive(Component)]
 pub(crate) struct AnimatedJoint {
-    rig: Arc<SkinRig>,
+    rig: Arc<PreparedSkinRig>,
     track: usize,
     phase: f64,
 }
 
 impl AnimatedJoint {
     fn rotation(&self, seconds: f64) -> Quat {
-        let track = &self.rig.tracks[self.track];
-        let rest = self.rig.joints[usize::from(track.joint)].rest.rotation;
-        let time = self.rig.loop_time(seconds, self.phase);
-        (Quat::from_array(rest).normalize() * track.sample(time)).normalize()
+        self.rig.local_rotation(self.track, seconds, self.phase)
     }
 }
 
@@ -83,20 +80,19 @@ pub(super) fn install(
     phase: f64,
     seconds: f64,
 ) {
-    let mut joints = Vec::with_capacity(prepared.rig.joints.len());
-    for joint in &prepared.rig.joints {
+    let mut joints = Vec::with_capacity(prepared.rig.joints().len());
+    for joint in prepared.rig.joints() {
         let parent = joint.parent.map_or(draw, |i| joints[usize::from(i)]);
-        let rest = placed_transform(joint.rest);
+        let rest = transform(joint.rest);
         joints.push(commands.spawn((rest, ChildOf(parent))).id());
     }
-    for (index, track) in prepared.rig.tracks.iter().enumerate() {
+    for (index, joint) in prepared.rig.tracked_joints().enumerate() {
         let animation = AnimatedJoint {
             rig: prepared.rig.clone(),
             track: index,
             phase,
         };
-        let joint = usize::from(track.joint);
-        let mut posed = transform(prepared.rig.joints[joint].rest);
+        let mut posed = transform(prepared.rig.joints()[joint].rest);
         posed.rotation = animation.rotation(seconds);
         commands.entity(joints[joint]).insert((posed, animation));
     }

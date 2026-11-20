@@ -37,6 +37,32 @@ pub struct SkinRig {
     pub playback: SkinPlayback,
 }
 
+/// Validated rig whose rest rotations and track keys were normalized once for playback.
+pub struct PreparedSkinRig(SkinRig);
+
+impl PreparedSkinRig {
+    pub fn joints(&self) -> &[SkinJoint] {
+        &self.0.joints
+    }
+
+    /// Joint indices in the same order as the animation tracks.
+    pub fn tracked_joints(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.tracks.iter().map(|track| usize::from(track.joint))
+    }
+
+    pub fn phase_seconds(&self, space: &str, placement: &str) -> f64 {
+        self.0.phase_seconds(space, placement)
+    }
+
+    /// Sample the rest-local pose of a track at the placement's clock and phase.
+    pub fn local_rotation(&self, track: usize, seconds: f64, phase: f64) -> Quat {
+        let track = &self.0.tracks[track];
+        let time = self.0.loop_time(seconds, phase);
+        let rest = Quat::from_array(self.0.joints[usize::from(track.joint)].rest.rotation);
+        (rest * track.sample_with(time, Quat::from_array)).normalize()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkinJoint {
@@ -79,6 +105,20 @@ pub(crate) fn skin_roundoff(depth: u32, magnitude: f64) -> f64 {
 }
 
 impl SkinRig {
+    /// Compute inverse bind matrices from authored poses, then reuse the rig storage for playback.
+    pub fn prepare(mut self) -> Result<(PreparedSkinRig, Vec<Mat4>), WorldError> {
+        let inverse = self.inverse_bindposes()?;
+        for joint in &mut self.joints {
+            joint.rest.rotation = Quat::from_array(joint.rest.rotation).normalize().to_array();
+        }
+        for track in &mut self.tracks {
+            for key in &mut track.keys {
+                key.rotation = Quat::from_array(key.rotation).normalize().to_array();
+            }
+        }
+        Ok((PreparedSkinRig(self), inverse))
+    }
+
     /// Validate a parent-before-child tree and its authored loop before use.
     /// Matrices map bind-space mesh points into individual joint spaces.
     pub fn inverse_bindposes(&self) -> Result<Vec<Mat4>, WorldError> {
@@ -214,15 +254,18 @@ impl RotationTrack {
 
     /// Shortest-arc rest-local rotation delta for a validated track and wrapped time.
     pub fn sample(&self, time: f32) -> Quat {
+        self.sample_with(time, |key| Quat::from_array(key).normalize())
+    }
+
+    fn sample_with(&self, time: f32, rotation: impl Fn([f32; 4]) -> Quat) -> Quat {
         let right = self
             .keys
             .partition_point(|key| key.time < time)
             .clamp(1, self.keys.len() - 1);
         let [a, b] = [self.keys[right - 1], self.keys[right]];
         let fraction = ((time - a.time) / (b.time - a.time)).clamp(0.0, 1.0);
-        Quat::from_array(a.rotation)
-            .normalize()
-            .slerp(Quat::from_array(b.rotation).normalize(), fraction)
+        rotation(a.rotation)
+            .slerp(rotation(b.rotation), fraction)
             .normalize()
     }
 }
