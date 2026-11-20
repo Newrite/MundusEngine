@@ -10,6 +10,7 @@ tracy = ["bevy/trace_tracy", "dep:tracy-client"]
 wgpu = { version = "=30.0.2", default-features = false }
 bevy = { version = "=0.20.1", default-features = false, features = ["3d", "keyboard", "mouse"] }
 bevy_egui = { version = "=0.43.1", default-features = false, features = ["render", "default_fonts"] }
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 mundus-vfs = { path = "../mundus-vfs" }
 mundus-world = { path = "../mundus-world" }
 serde = { version = "1", features = ["derive"] }

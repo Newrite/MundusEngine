@@ -6,6 +6,7 @@ mod portal;
 mod render;
 mod residency;
 mod route;
+mod spawn_capture;
 mod startup_coverage;
 mod stream;
 mod terrain;
@@ -123,7 +124,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-pitch DEGREES with --terrain-flight-route (-90 < DEGREES < 90, positive looks up, 0 looks at the horizon, default about -58).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-pitch DEGREES with --terrain-flight-route (-90 < DEGREES < 90, positive looks up, 0 looks at the horizon, default about -58).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -187,6 +188,7 @@ struct LaunchOptions {
     sources: Vec<Source>,
     user_dir: Option<PathBuf>,
     evidence: Option<PathBuf>,
+    capture_spawn: Option<PathBuf>,
     edit_evidence: Option<PathBuf>,
     flight_evidence: Option<PathBuf>,
     large_edit_evidence: Option<PathBuf>,
@@ -230,6 +232,15 @@ fn parse_args(
             "--pack" => options.sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => options.user_dir = Some(PathBuf::from(value)),
             "--route" => options.evidence = Some(PathBuf::from(value)),
+            "--capture-spawn" => {
+                if options
+                    .capture_spawn
+                    .replace(PathBuf::from(value))
+                    .is_some()
+                {
+                    return Err("--capture-spawn accepts one output path".into());
+                }
+            }
             "--authoring-residency-route" => {
                 options.authoring_evidence = Some(PathBuf::from(value))
             }
@@ -265,6 +276,22 @@ fn parse_args(
     if options.flight_pitch.is_some() && options.flight_evidence.is_none() {
         return Err("--flight-pitch requires --terrain-flight-route".into());
     }
+    let routes = [
+        &options.evidence,
+        &options.edit_evidence,
+        &options.flight_evidence,
+        &options.large_edit_evidence,
+        &options.authoring_evidence,
+    ]
+    .into_iter()
+    .filter(|route| route.is_some())
+    .count();
+    if routes != 0 && options.capture_spawn.is_some() {
+        return Err("--capture-spawn and scripted routes are mutually exclusive".into());
+    }
+    if routes > 1 {
+        return Err("choose one route per viewer run".into());
+    }
     Ok(Some(options))
 }
 
@@ -274,6 +301,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         sources,
         user_dir,
         evidence,
+        capture_spawn,
         edit_evidence,
         flight_evidence,
         large_edit_evidence,
@@ -291,20 +319,6 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         println!("{USAGE}");
         return Ok(AppExit::Success);
     };
-    if [
-        &evidence,
-        &edit_evidence,
-        &flight_evidence,
-        &large_edit_evidence,
-        &authoring_evidence,
-    ]
-    .into_iter()
-    .filter(|route| route.is_some())
-    .count()
-        > 1
-    {
-        return Err("choose one route per viewer run".into());
-    }
     if authoring_evidence.is_some() && user_dir.is_none() {
         return Err("--authoring-residency-route requires --editor".into());
     }
@@ -477,7 +491,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
                 .run_if(not(resource_exists::<route::TerrainEditRoute>))
                 .run_if(not(resource_exists::<route::AuthoringResidencyRoute>))
                 .run_if(not(resource_exists::<route::TerrainFlightRoute>))
-                .run_if(not(resource_exists::<route::LargeTerrainEditRoute>)),
+                .run_if(not(resource_exists::<route::LargeTerrainEditRoute>))
+                .run_if(not(resource_exists::<spawn_capture::SpawnCapture>)),
             portal::advance,
             stream::stream_spaces,
             environment::update,
@@ -556,7 +571,13 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     } else {
         None
     };
+    let captured = capture_spawn.map(|path| spawn_capture::install(&mut app, path));
     let exit = app.run();
+    if exit == AppExit::Success
+        && captured.is_some_and(|complete| !complete.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return Err("viewer exited before saving the spawn capture".into());
+    }
     if let Some(writer) = gpu_writer {
         writer.join().map_err(|_| "GPU timing writer panicked")??;
     }
@@ -566,6 +587,30 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_spawn_cli_accepts_one_path_and_rejects_routes() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(|arg| OsString::from(*arg)));
+        let capture = parse(&["--capture-spawn", "spawn.png"]).unwrap().unwrap();
+        assert_eq!(
+            capture.capture_spawn.as_deref(),
+            Some(Path::new("spawn.png"))
+        );
+        assert!(parse(&["--capture-spawn"]).is_err());
+        assert!(parse(&["--capture-spawn", "a.png", "--capture-spawn", "b.png"]).is_err());
+        for flag in [
+            "--route",
+            "--terrain-edit-route",
+            "--terrain-flight-route",
+            "--large-terrain-edit-route",
+            "--authoring-residency-route",
+        ] {
+            assert!(
+                parse(&[flag, "route", "--capture-spawn", "spawn.png"]).is_err(),
+                "capture accepted with {flag}"
+            );
+        }
+    }
 
     #[test]
     fn flight_pitch_cli_requires_the_flight_route() {
