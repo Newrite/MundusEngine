@@ -29,7 +29,7 @@ const LAYOUT: TerrainLayout = TerrainLayout {
     dimensions: [769, 513],
 };
 const SPACE_BOUNDS: Bounds = Bounds {
-    min: [-5000.0, -48.0, 0.0],
+    min: [-5000.0, -48.0, -5000.0],
     max: [6536.0, 184.0, 6024.0],
 };
 const HERO: [f32; 2] = [419.0, 432.0];
@@ -609,9 +609,8 @@ fn grass(terrain: &Terrain) -> Vec<GrassPatch> {
 }
 
 fn water() -> WaterSurface {
-    let [left, _, _] = SPACE_BOUNDS.min;
+    let [left, _, near] = SPACE_BOUNDS.min;
     let [right, _, far] = SPACE_BOUNDS.max;
-    let near = 684.0;
     WaterSurface {
         id: "coastal-ocean".into(),
         vertices: vec![
