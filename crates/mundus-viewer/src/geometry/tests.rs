@@ -8,6 +8,7 @@ fn stream() -> MeshStream {
 
 fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments)>) -> MeshStream {
     let mesh = MeshAsset {
+        skin: None,
         id: "test".into(),
         key: "test.mesh".into(),
         bounds: Bounds {

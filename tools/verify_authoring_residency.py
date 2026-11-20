@@ -224,7 +224,7 @@ def check_cooked(cooked, edits, placement):
     inherited = placement["space"]
     index = records(cooked / INDEX)
     scene_paths = {record["id"]: record["scene"] for record in index["spaces"]}
-    require(index["version"] == 6 and index["representation"] == "cooked", "expected cooked V6")
+    require(index["version"] == 7 and index["representation"] == "cooked", "expected cooked V7")
     scene = records(cooked / scene_paths[inherited])
     marker = next(record for record in scene["placements"] if record["id"] == "marker")
     require(marker["pose"] == placement["pose"] and "terrain_pages" in scene,
@@ -238,7 +238,7 @@ def check_cooked(cooked, edits, placement):
             height, _, _, _, material = FINE_VERTEX.unpack_from(data, vertex * FINE_VERTEX.size)
             require((height, material) == sample_value,
                     f"{space} fine page {(page_x, page_z)} did not retain the exact seam sample")
-    print(f"cooked V6 retained {len(edits) * len(SEAM)} exact seam vertices and the inherited marker")
+    print(f"cooked V7 retained {len(edits) * len(SEAM)} exact seam vertices and the inherited marker")
 
 
 def image(path):
@@ -286,8 +286,8 @@ def main():
         index = records(args.source / INDEX)
         scene_paths = {space["id"]: space["scene"] for space in index["spaces"]}
         total = len(scene_paths)
-        require(total in (8, 128) and index["version"] == 6
-                and index["representation"] == "authoring", "unexpected original V6 corpus")
+        require(total in (8, 128) and index["version"] == 7
+                and index["representation"] == "authoring", "unexpected original V7 corpus")
         expected = expected_edits(min(total - 3, 24))
         edited = list(expected)
         inherited = annex(total - 3)
