@@ -1,0 +1,38 @@
+{
+  "camera_far_meters": 4500.0,
+  "exterior_atmosphere": {
+    "exposure_ev100": 13.0
+  },
+  "terrain_colors": {
+    "0": [0.29, 0.39, 0.15],
+    "1": [0.44, 0.45, 0.23],
+    "2": [0.36, 0.36, 0.34],
+    "3": [0.18, 0.24, 0.13],
+    "4": [0.52, 0.48, 0.36]
+  },
+  "texture": {
+    "gpu_bytes": 67108864,
+    "read_bytes": 16777216
+  },
+  "mesh": {
+    "gpu_bytes": 67108864,
+    "read_bytes": 16777216
+  },
+  "static_mesh_batch_gpu_bytes": 33554432,
+  "static_mesh_batch_cell_meters": 128,
+  "terrain": {
+    "gpu_bytes": 201326592,
+    "read_bytes": 33554432
+  },
+  "terrain_overview": {
+    "gpu_bytes": 16777216,
+    "read_bytes": 4194304
+  },
+  "window": {
+    "resolution": [3440, 1440],
+    "present_mode": "auto_vsync"
+  },
+  "profiling": {
+    "tracy": false
+  }
+}
