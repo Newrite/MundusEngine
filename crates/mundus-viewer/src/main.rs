@@ -473,6 +473,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     });
     let mut app = App::new();
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
+    stream.terrain_clumps = settings
+        .terrain_grass
+        .is_some_and(|grass| grass.strength > 0.0);
     stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
     stream.static_mesh_batch_cell_meters = settings.static_mesh_batch_cell_meters;
     stream.skin_settings = settings.skin;

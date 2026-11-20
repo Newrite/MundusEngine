@@ -352,6 +352,7 @@ pub struct Stream {
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
+    pub(crate) terrain_clumps: bool,
     held_skins: HashMap<String, HeldSkins>,
     retiring_skins: Vec<RetiringSkins>,
     /// Changes when the placement inputs visible to demand are published or removed.
@@ -394,6 +395,7 @@ impl Stream {
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
             skin_settings: default(),
             skin_seconds: 0.0,
+            terrain_clumps: false,
             held_skins: default(),
             retiring_skins: default(),
             placement_revision: 0,
@@ -1141,8 +1143,16 @@ pub fn stream_spaces(
                         stream.placement_revision += 1;
                         event = "refresh";
                     }
-                    Ok(LoadedRoom::Admission(room, authoring)) => {
+                    Ok(LoadedRoom::Admission(mut room, authoring)) => {
                         let exterior = exterior.as_deref().copied().unwrap_or_default();
+                        if stream.terrain_clumps
+                            && room.grass_patch_count > 0
+                            && let Some(source) = &mut room.terrain
+                        {
+                            Arc::get_mut(source)
+                                .expect("unpublished terrain source")
+                                .enable_clumps();
+                        }
                         let required = room.placements.pose_bytes;
                         let available = stream.available_pose_bytes();
                         if required > available {

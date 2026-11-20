@@ -1,4 +1,4 @@
-use super::{Request, TerrainAppearance};
+use super::{Request, TerrainAppearance, clumps};
 use crate::{
     config::TerrainGrass,
     environment::{self, GrassCounts},
@@ -12,7 +12,7 @@ use bevy::{
 use mundus_vfs::Vfs;
 use mundus_world::{
     Bounds, GrassPatch, GrassPatchIndex, Terrain, TerrainGeometrySnapshot, TerrainLayout,
-    TerrainLod, TerrainPage,
+    TerrainLod, TerrainPage, TerrainTile,
 };
 use std::sync::Arc;
 
@@ -36,6 +36,7 @@ pub(crate) struct PageSource {
     pub layout: TerrainLayout,
     data: PageData,
     patches: GrassPatchIndex,
+    clumps: bool,
     pub bounds: Bounds,
     pub full_coarse_gpu: u128,
     coarse: [[Cost; 2]; 2],
@@ -61,6 +62,7 @@ impl PageSource {
             layout,
             data,
             patches: GrassPatchIndex::new(patches),
+            clumps: false,
             bounds,
             full_coarse_gpu: 0,
             coarse: default(),
@@ -82,6 +84,46 @@ impl PageSource {
             }
         }
         source
+    }
+
+    pub(crate) fn enable_clumps(&mut self) {
+        if self.clumps {
+            return;
+        }
+        self.clumps = true;
+        for cost in self.coarse.iter_mut().flatten() {
+            cost.gpu += clumps::RESERVATION;
+        }
+        self.coarse_gpu += clumps::RESERVATION;
+        self.full_coarse_gpu += u128::from(self.page_count()) * u128::from(clumps::RESERVATION);
+    }
+
+    pub(super) fn has_clumps(&self) -> bool {
+        self.clumps
+    }
+
+    fn clump_grid(&self, tile: TerrainTile) -> Option<(clumps::Grid, Bounds)> {
+        if !self.clumps || tile.level > clumps::MAX_LEVEL {
+            return None;
+        }
+        let [first, end] = self.layout.tile_page_rect(tile)?;
+        let first_world = self.layout.page_bounds(first)?[0];
+        let end_world = self.layout.page_bounds(end.map(|i| i - 1))?[1];
+        let first = first.map(|i| i * TerrainLayout::PAGE_CELLS);
+        let end = std::array::from_fn(|axis| {
+            end[axis]
+                .saturating_mul(TerrainLayout::PAGE_CELLS)
+                .min(self.layout.dimensions[axis] - 1)
+        });
+        Some((
+            clumps::Grid::new(
+                self.layout,
+                [first, end],
+                [first_world, end_world],
+                tile.level,
+            ),
+            self.bounds,
+        ))
     }
     pub(super) fn coarse_cost(&self, coord: [u32; 2]) -> Cost {
         let [nx, nz] = self.layout.page_counts();
@@ -147,7 +189,15 @@ impl PageSource {
         Cost {
             logical,
             read,
-            gpu: vertices * 40 + triangles * 12,
+            gpu: vertices * 40 + triangles * 12 + self.clump_reservation(0),
+        }
+    }
+
+    fn clump_reservation(&self, level: u8) -> u64 {
+        if self.clumps && level <= clumps::MAX_LEVEL {
+            clumps::RESERVATION
+        } else {
+            0
         }
     }
     pub(super) fn fine_cost(&self, coord: [u32; 2], grass_limit: usize) -> Cost {
@@ -240,7 +290,13 @@ impl PageSource {
         } else {
             GrassCounts::default()
         };
-        let (mesh, surface_bytes) = surface_mesh(page, appearance, &self.patches);
+        let tile = TerrainTile {
+            level: 0,
+            coord: r.coord,
+        };
+        let (mesh, surface_bytes, clumps) =
+            surface_mesh(page, appearance, &self.patches, self.clump_grid(tile));
+        self.note_clumps(&r.space, tile, clumps);
         let bytes = surface_bytes + counts.blades as u64 * GRASS_BLADE_BYTES;
         if bytes > r.cost.gpu {
             return Err("terrain page exceeded its GPU reservation".into());
@@ -253,7 +309,7 @@ impl PageSource {
         })
     }
 
-    pub(super) fn overview_cost(&self, tile: mundus_world::TerrainTile) -> Option<Cost> {
+    pub(super) fn overview_cost(&self, tile: TerrainTile) -> Option<Cost> {
         if tile.level == 0 {
             return Some(self.coarse_cost(tile.coord));
         }
@@ -264,8 +320,20 @@ impl PageSource {
             0
         };
         // A triangulated disk has fewer than two triangles per vertex.
-        let gpu = logical / 18 * (40 + 2 * 12);
+        let gpu = logical / 18 * (40 + 2 * 12) + self.clump_reservation(tile.level);
         Some(Cost { logical, read, gpu })
+    }
+
+    fn note_clumps(&self, space: &str, tile: TerrainTile, count: usize) {
+        let reservation = self.clump_reservation(tile.level);
+        if reservation != 0 {
+            debug!(
+                target: "mundus_grass_clumps",
+                space, level = tile.level, x = tile.coord[0], z = tile.coord[1], count,
+                reserved_bytes = reservation, mesh_bytes = count as u64 * clumps::BYTES_PER_CLUMP,
+                "built terrain grass clumps"
+            );
+        }
     }
 
     pub(super) fn build_overview(
@@ -314,7 +382,9 @@ impl PageSource {
             {
                 return Err(format!("terrain tile {tile:?} is outside space {space}"));
             }
-            let (mesh, bytes) = surface_mesh(page, appearance, &self.patches);
+            let (mesh, bytes, clumps) =
+                surface_mesh(page, appearance, &self.patches, self.clump_grid(tile));
+            self.note_clumps(space, tile, clumps);
             if bytes > cost.gpu {
                 return Err("overview exceeded its GPU reservation".into());
             }
@@ -333,15 +403,16 @@ impl PageSource {
 }
 
 fn surface_mesh(
-    page: TerrainPage,
+    mut page: TerrainPage,
     appearance: Option<&TerrainAppearance>,
     patches: &GrassPatchIndex,
-) -> (Mesh, u64) {
+    clump_grid: Option<(clumps::Grid, Bounds)>,
+) -> (Mesh, u64, usize) {
     let mut positions = Vec::with_capacity(page.vertices.len());
     let mut normals = Vec::with_capacity(page.vertices.len());
     let mut colors = Vec::with_capacity(page.vertices.len());
     let grass = appearance.and_then(|appearance| appearance.grass);
-    for v in page.vertices {
+    for v in &page.vertices {
         positions.push(v.position);
         normals.push(v.normal);
         let override_color = appearance
@@ -361,6 +432,22 @@ fn surface_mesh(
             )
         }));
     }
+    let first = positions.len() as u32;
+    let count = if let Some((grid, bounds)) = clump_grid
+        && let Some(style) = grass
+    {
+        clumps::emit(&page, grid, patches, bounds, style.strength, |clump| {
+            for [a, b, c] in clump.faces {
+                let normal = (b - a).cross(c - a).normalize().to_array();
+                positions.extend([a.to_array(), b.to_array(), c.to_array()]);
+                normals.extend([normal; 3]);
+                colors.extend([clump.color; 3]);
+            }
+        })
+    } else {
+        0
+    };
+    page.indices.extend(first..positions.len() as u32);
     let bytes = positions.len() as u64 * 40 + page.indices.len() as u64 * 4;
     let mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -370,7 +457,7 @@ fn surface_mesh(
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
     .with_inserted_indices(Indices::U32(page.indices));
-    (mesh, bytes)
+    (mesh, bytes, count)
 }
 
 fn turf_color(
@@ -469,8 +556,8 @@ mod tests {
             ..default()
         };
         let patches = GrassPatchIndex::new(Vec::new());
-        let (legacy, legacy_bytes) = surface_mesh(page.clone(), None, &patches);
-        let (scenic, scenic_bytes) = surface_mesh(page, Some(&appearance), &patches);
+        let (legacy, legacy_bytes, _) = surface_mesh(page.clone(), None, &patches, None);
+        let (scenic, scenic_bytes, _) = surface_mesh(page, Some(&appearance), &patches, None);
         assert_eq!(legacy_bytes, scenic_bytes);
         let legacy = colors(&legacy);
         assert_eq!(colors(&scenic), &[meadow, legacy[1], rock]);
@@ -530,9 +617,10 @@ mod tests {
         let overview = layout
             .build_tile(&terrain, layout.overview_root().unwrap(), 0)
             .unwrap();
-        let (near_mesh, before_tint) = surface_mesh(fine.clone(), Some(&appearance), &patches);
-        let (next_page, _) = surface_mesh(coarse, Some(&appearance), &patches);
-        let (far_mesh, _) = surface_mesh(overview, Some(&appearance), &patches);
+        let (near_mesh, before_tint, _) =
+            surface_mesh(fine.clone(), Some(&appearance), &patches, None);
+        let (next_page, _, _) = surface_mesh(coarse, Some(&appearance), &patches, None);
+        let (far_mesh, _, _) = surface_mesh(overview, Some(&appearance), &patches, None);
         let seam = color_at(&near_mesh, [0.0, 0.0, 0.0]);
         assert!(seam[1] > base[1]);
         assert!((seam[3] - 0.8 * 24.0 / 36.0).abs() < 1e-6);
@@ -554,7 +642,7 @@ mod tests {
         assert_eq!(color_at(&far_mesh, [32.0, 0.0, 0.0]), no_grass);
 
         appearance.grass = None;
-        let (plain, plain_bytes) = surface_mesh(fine, Some(&appearance), &patches);
+        let (plain, plain_bytes, _) = surface_mesh(fine, Some(&appearance), &patches, None);
         assert_eq!(before_tint, plain_bytes);
         assert_eq!(near_mesh.indices(), plain.indices());
         assert_eq!(
@@ -562,5 +650,140 @@ mod tests {
             plain.attribute(Mesh::ATTRIBUTE_POSITION)
         );
         assert_eq!(color_at(&plain, [0.0, 0.0, 0.0]), base);
+    }
+
+    #[test]
+    fn clumps_follow_rendered_triangles_and_stay_in_reserved_tile_ownership() {
+        let terrain = Terrain {
+            origin: [0.0; 2],
+            spacing: 4.0,
+            dimensions: [257, 257],
+            samples: (0..257 * 257)
+                .map(|i| TerrainSample {
+                    height: (i % 257) as f32 * 0.5 - (i / 257) as f32 * 0.25,
+                    material: if i % 257 < 24 { 1 } else { 2 },
+                })
+                .collect(),
+        };
+        let layout = TerrainLayout::from(&terrain);
+        let bounds = Bounds {
+            min: [0.0, -64.0, 0.0],
+            max: [1024.0, 128.0, 1024.0],
+        };
+        let patch = GrassPatch {
+            id: "meadow".into(),
+            min: [0.0; 2],
+            max: [256.0; 2],
+            density: 100.0,
+            seed: 0,
+            blade_height: [0.2, 0.6],
+            blade_width: 0.035,
+            color: [0.24, 0.53, 0.14],
+            terrain_materials: vec![1],
+        };
+        let legacy = PageSource::new(layout, PageData::Cooked, vec![patch.clone()], bounds);
+        let mut source = PageSource::new(layout, PageData::Cooked, vec![patch], bounds);
+        source.enable_clumps();
+        let appearance = TerrainAppearance {
+            grass: Some(TerrainGrass {
+                strength: 1.0,
+                ..default()
+            }),
+            ..default()
+        };
+        let page = |coord, lod| layout.build_page(&terrain, coord, lod).unwrap();
+        let first = TerrainTile {
+            level: 0,
+            coord: [0, 0],
+        };
+        let next = TerrainTile {
+            level: 0,
+            coord: [1, 0],
+        };
+        let overview = TerrainTile {
+            level: 1,
+            coord: [0, 0],
+        };
+        let far = layout.overview_root().unwrap();
+        assert_eq!(
+            source.coarse_cost([0, 0]).gpu - legacy.coarse_cost([0, 0]).gpu,
+            clumps::RESERVATION
+        );
+        assert_eq!(
+            source.overview_cost(overview).unwrap().gpu
+                - legacy.overview_cost(overview).unwrap().gpu,
+            clumps::RESERVATION
+        );
+        assert!(source.overview_cost(far) == legacy.overview_cost(far));
+
+        let roots_for =
+            |page: TerrainPage, tile: TerrainTile, [min_x, max_x]: [f32; 2]| {
+                let vertices = page.vertices.len();
+                let indices = page.indices.clone();
+                let (_, before, empty) =
+                    surface_mesh(page.clone(), Some(&appearance), &source.patches, None);
+                assert_eq!(empty, 0);
+                let (mesh, after, count) = surface_mesh(
+                    page,
+                    Some(&appearance),
+                    &source.patches,
+                    source.clump_grid(tile),
+                );
+                assert!((1..=clumps::MAX_PER_TILE).contains(&count));
+                assert_eq!(after - before, count as u64 * clumps::BYTES_PER_CLUMP);
+                let budget = if tile.level == 0 {
+                    source.fine_cost(tile.coord, 0).gpu
+                } else {
+                    source.overview_cost(tile).unwrap().gpu
+                };
+                assert!(after <= budget);
+                let Some(Indices::U32(mesh_indices)) = mesh.indices() else {
+                    panic!("expected indexed terrain");
+                };
+                assert_eq!(&mesh_indices[..indices.len()], &indices);
+                assert_eq!(mesh_indices.len(), indices.len() + count * 9);
+                let Some(VertexAttributeValues::Float32x3(positions)) =
+                    mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+                else {
+                    panic!("expected positions");
+                };
+                positions[vertices..]
+                    .as_chunks::<9>()
+                    .0
+                    .iter()
+                    .map(|clump| {
+                        assert!(clump.iter().all(|p| p.iter().all(|c| c.is_finite())
+                            && min_x <= p[0]
+                            && p[0] < max_x));
+                        let [a, b] = [clump[0], clump[1]].map(Vec3::from_array);
+                        let root = (a + b) * 0.5;
+                        let rendered_height = root.x / 8.0 - root.z / 16.0;
+                        assert!((rendered_height - root.y).abs() <= 0.5);
+                        assert!(root.x < 96.0, "unsupported material acquired clumps");
+                        root.xz()
+                    })
+                    .collect::<Vec<_>>()
+            };
+        let fine = roots_for(page([0, 0], TerrainLod::Fine), first, [0.0, 64.0]);
+        let coarse = roots_for(page([0, 0], TerrainLod::Coarse), first, [0.0, 64.0]);
+        let neighbor = roots_for(page([1, 0], TerrainLod::Coarse), next, [64.0, 128.0]);
+        let stitched = roots_for(
+            layout
+                .build_tile(&terrain, overview, TerrainTile::X_MAX)
+                .unwrap(),
+            overview,
+            [0.0, 128.0],
+        );
+        let contains = |roots: &[Vec2], point: Vec2| roots.iter().any(|p| p.distance(point) < 1e-4);
+        assert_eq!(fine.len(), coarse.len());
+        assert!(fine.iter().all(|point| contains(&coarse, *point)));
+        assert!(neighbor.iter().all(|point| !contains(&coarse, *point)));
+        assert!(stitched.iter().any(|point| point.x > 64.0));
+        assert!(
+            stitched
+                .iter()
+                .filter(|point| point.x < 64.0 && point.y < 64.0)
+                .all(|point| contains(&fine, *point))
+        );
     }
 }

@@ -1,4 +1,5 @@
 mod bootstrap;
+mod clumps;
 mod cover;
 pub(crate) mod edit;
 mod grass;
@@ -27,7 +28,10 @@ use crate::{
 use bevy::{
     app::AppExit,
     asset::{StrongHandle, UntypedAssetId},
-    camera::{primitives::Aabb, visibility::NoFrustumCulling},
+    camera::{
+        primitives::Aabb,
+        visibility::{NoFrustumCulling, VisibilityRange},
+    },
     ecs::system::EntityCommands,
     pbr::PreparedMaterial,
     prelude::*,
@@ -1081,6 +1085,7 @@ impl TerrainStream {
         commands: &mut Commands,
     ) -> io::Result<()> {
         let r = a.request.clone();
+        let detail_radius = self.detail_radius_meters;
         let room = self.rooms.get_mut(&r.space).expect("current room");
         let layers = stream.layers(&r.space);
         let mesh = &a.buffers.surface.mesh;
@@ -1127,20 +1132,23 @@ impl TerrainStream {
                 if p.visible {
                     stream.bind_terrain_lod(&r.space, p.entity, id);
                 }
+                let fade = blade_fade(&room.source, detail_radius);
                 let grass_entities = a
                     .buffers
                     .grass
                     .iter()
                     .map(|(g, mat)| {
-                        commands
-                            .spawn((
-                                ChildOf(p.entity),
-                                Mesh3d(g.mesh.clone()),
-                                MeshMaterial3d(mat.clone()),
-                                Transform::IDENTITY,
-                                layers.clone(),
-                            ))
-                            .id()
+                        let mut entity = commands.spawn((
+                            ChildOf(p.entity),
+                            Mesh3d(g.mesh.clone()),
+                            MeshMaterial3d(mat.clone()),
+                            Transform::IDENTITY,
+                            layers.clone(),
+                        ));
+                        if let Some(fade) = &fade {
+                            entity.insert(fade.clone());
+                        }
+                        entity.id()
                     })
                     .collect();
                 p.fine = Some(Fine {
@@ -1703,6 +1711,21 @@ impl TerrainStream {
         }
         Ok(())
     }
+}
+
+fn blade_fade(source: &PageSource, detail_radius: f32) -> Option<VisibilityRange> {
+    let distance = if source.local() {
+        // Fine pages in a local cover are restricted to two pages from the eye's cell.
+        detail_radius
+            .min(2.0 * source.layout.spacing * mundus_world::TerrainLayout::PAGE_CELLS as f32)
+    } else {
+        detail_radius
+    };
+    (source.has_clumps() && distance > 0.0).then_some(VisibilityRange {
+        start_margin: 0.0..0.0,
+        end_margin: distance * 0.55..distance,
+        use_aabb: true,
+    })
 }
 
 #[expect(
