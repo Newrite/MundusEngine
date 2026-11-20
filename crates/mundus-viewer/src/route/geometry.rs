@@ -64,6 +64,7 @@ struct Binding {
     main_visible: bool,
     portal_visible: bool,
     budget_hold: bool,
+    spatial_lod: bool,
 }
 
 impl Binding {
@@ -136,6 +137,7 @@ impl Geometry<'_, '_> {
             mesh,
             material,
             member,
+            lod_pixels,
         } = placement;
         let (render_mesh, render_material, local, global, identity, group) =
             self.placements.get(entity).map_err(|error| {
@@ -169,7 +171,7 @@ impl Geometry<'_, '_> {
         }
         let stream = self.runtime()?;
         let lod = stream
-            .level(key.base)
+            .draw_level(key.base, lod_pixels)
             .ok_or_else(|| format!("missing GPU LOD for {}/{}", key.space, key.id))?;
         if mesh != render_mesh.id()
             || material != render_material.id()
@@ -189,6 +191,7 @@ impl Geometry<'_, '_> {
             main_visible: self.visible(surface.main_camera, entity)?,
             portal_visible: surface.active && self.visible(surface.portal_camera, entity)?,
             budget_hold: stream.budget_held(key.base),
+            spatial_lod: lod_pixels.is_some(),
         })
     }
 
@@ -421,9 +424,11 @@ impl MeshProof {
     pub(super) fn open(&mut self, rooms: &Stream, geometry: &Geometry) -> Result<bool, String> {
         let west = geometry.binding(rooms, WEST)?;
         let observatory = geometry.binding(rooms, OBSERVATORY)?;
-        if west.mesh != observatory.mesh || !observatory.portal_visible {
+        if (west.lod == observatory.lod && west.mesh != observatory.mesh)
+            || !observatory.portal_visible
+        {
             return Err(
-                "main and portal rooms must share a GPU mesh visible through the portal".into(),
+                "main and portal bindings must share each GPU tier and the portal draw must be visible".into(),
             );
         }
         let Some(count) = geometry.static_instances(west)? else {
@@ -451,7 +456,9 @@ impl MeshProof {
         }
         let valid = match view {
             MeshView::Near => binding.main_visible && (binding.lod == 0 || binding.budget_hold),
-            MeshView::Culled => !binding.main_visible && binding.lod == self.coarse_lod,
+            MeshView::Culled => {
+                !binding.main_visible && (binding.spatial_lod || binding.lod == self.coarse_lod)
+            }
             MeshView::Far => {
                 let near = self.near.ok_or("missing near sculpture checkpoint")?;
                 binding.main_visible
@@ -501,6 +508,7 @@ impl MeshProof {
             main_visible,
             portal_visible,
             budget_hold,
+            spatial_lod: _,
         } = binding;
         let (
             AssetId::Index { index: mesh, .. },

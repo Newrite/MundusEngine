@@ -208,8 +208,12 @@ impl MeshStream {
     pub fn settled(&self) -> bool {
         self.job.is_none() && self.retired.is_empty()
     }
-    pub fn level(&self, id: &str) -> Option<usize> {
-        Some(self.active(*self.slots.get(id)?)?.allocation.tier.level)
+    pub fn draw_level(&self, id: &str, pixels: Option<u32>) -> Option<usize> {
+        Some(
+            self.selected_for_draw(*self.slots.get(id)?, pixels)?
+                .0
+                .level,
+        )
     }
     pub fn handle(&self, id: &str, level: usize) -> Option<AssetId<Mesh>> {
         Some(

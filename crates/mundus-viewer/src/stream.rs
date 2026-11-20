@@ -198,6 +198,13 @@ impl Preparation {
     fn ready(self) -> bool {
         matches!(self, Self::Ready(_))
     }
+
+    fn shadows(self) -> bool {
+        match self {
+            Self::Unassigned => false,
+            Self::AwaitExtraction(view) | Self::Checking(view) | Self::Ready(view) => view.shadows,
+        }
+    }
 }
 
 type DrawAsset = (Entity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>);
@@ -296,7 +303,7 @@ struct MeshGroup {
     draws: Vec<usize>,
     // Spatial rigid batches occupy the prefix. Remaining draws share the active handle.
     spatial_count: usize,
-    view_revision: Option<u64>,
+    view_revision: Option<(u64, bool)>,
     // Placements using the shared handle. Each spatial batch owns its member list.
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
@@ -321,6 +328,7 @@ pub(crate) struct BoundPlacement<'a> {
     pub mesh: AssetId<Mesh>,
     pub material: AssetId<StandardMaterial>,
     pub member: Option<usize>,
+    pub lod_pixels: Option<u32>,
 }
 
 struct MeshPlacement {
@@ -703,6 +711,7 @@ impl Stream {
             mesh: mesh?,
             material,
             member,
+            lod_pixels: batches.lod(p.draw).map(|lod| lod.pixels),
         })
     }
 
@@ -719,14 +728,16 @@ impl Stream {
             trace.release(geometry.frame())?;
         }
         for (name, room) in &mut self.resident {
-            let project = projected.draw_pixels(name, room.sun.is_some());
+            let shadows = room.preparation.shadows();
+            let view = (projected.revision, shadows);
+            let project = projected.draw_pixels(name, shadows);
             for (&slot, group) in &mut room.mesh_groups {
                 let Some((tier, mesh)) = geometry.selected(slot) else {
                     continue;
                 };
                 let id = mesh.id();
                 let detail = tier.level != geometry.coarse(slot);
-                let view_changed = detail && group.view_revision != Some(projected.revision);
+                let view_changed = detail && group.view_revision != Some(view);
                 if group.spatial_count > 0 && (view_changed || group.bound != Some(id)) {
                     #[cfg(feature = "tracy")]
                     let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
@@ -767,7 +778,7 @@ impl Stream {
                             }),
                         );
                     }
-                    group.view_revision = detail.then_some(projected.revision);
+                    group.view_revision = detail.then_some(view);
                 }
                 if group.bound == Some(id) {
                     continue;

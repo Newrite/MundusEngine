@@ -231,13 +231,40 @@ impl CullingVolume {
         diameter: f64,
         shadows: bool,
     ) -> u32 {
-        let (_, visible) = self.pixel_bound(bounds, diameter, widths);
+        let (depth, mut visible) = self.pixel_bound(bounds, diameter, widths);
+        if depth <= self.near && visible == self.window && self.outside_crop(bounds) {
+            visible = 0;
+        }
         if !shadows || visible == self.window {
             return visible;
         }
         let nearest = self.eye.clamp(bounds[0].as_dvec3(), bounds[1].as_dvec3());
         let distance = self.eye.distance(nearest).max(self.near);
         visible.max(((self.focal * diameter / distance).ceil() as u32).min(self.window))
+    }
+
+    // A batch crossing near can be kilometres to the side. Test the four
+    // crop planes before accepting pixel_bound's conservative full window.
+    // This only narrows the color bound; casters still use their radial bound.
+    fn outside_crop(&self, [min, max]: [Vec3; 2]) -> bool {
+        let min = min.as_dvec3();
+        let max = max.as_dvec3();
+        let offset = min.midpoint(max) - self.eye;
+        let half = (max - min) * 0.5;
+        let scale = (offset.abs() + half).max_element().max(1.0);
+        if !scale.is_finite() || scale > 1e30 {
+            return false;
+        }
+        let outside = |axis: DVec3, edge: f32, sign: f64| {
+            let slope = f64::from(edge) / self.focal;
+            let inward = sign * (axis - slope * self.depth);
+            let pad = 128.0 * f64::from(f32::EPSILON) * scale * (1.0 + slope.abs());
+            inward.dot(offset) + inward.abs().dot(half) < -pad
+        };
+        outside(self.right, self.crop.min.x, 1.0)
+            || outside(self.right, self.crop.max.x, -1.0)
+            || outside(self.up, self.crop.min.y, 1.0)
+            || outside(self.up, self.crop.max.y, -1.0)
     }
 
     /// Lower camera depth for traversal order and an inclusive upper bound on leaf pixels.
@@ -336,6 +363,35 @@ impl CullingVolume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_plane_crossing_outside_the_crop_uses_only_the_shadow_bound() {
+        let volume = TextureView::main(Transform::IDENTITY, UVec2::new(900, 600))
+            .culling_volume()
+            .unwrap();
+        let widths = Vec3::splat(2.);
+        let diameter = widths.as_dvec3().length();
+        for (center, near) in [
+            (Vec3::X * 9., true),
+            (Vec3::X * 10_000., false),
+            (Vec3::Y * -10_000., false),
+        ] {
+            let bounds = [center - Vec3::ONE, center + Vec3::ONE];
+            assert_eq!(volume.draw_pixels(bounds, widths, diameter, false), 0);
+            let caster = volume.draw_pixels(bounds, widths, diameter, true);
+            if near {
+                assert!(caster > 10 && caster < volume.window);
+            } else {
+                assert_eq!(caster, 1);
+            }
+        }
+        // A box that crosses both near and a side plane still covers pixels.
+        let bounds = [-Vec3::ONE, Vec3::ONE];
+        assert_eq!(
+            volume.draw_pixels(bounds, widths, diameter, false),
+            volume.window
+        );
+    }
 
     #[test]
     fn projected_demand_falls_with_distance_and_culls_behind_or_outside() {

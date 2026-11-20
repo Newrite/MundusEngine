@@ -508,6 +508,20 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
     let original = bindings(app.world());
     let coarse_id = original[0].3;
     assert!(original.iter().all(|p| p.3 == coarse_id));
+    let set_shadows = |app: &mut App, shadows| {
+        let view = RoomView {
+            camera: Entity::PLACEHOLDER,
+            shadows,
+        };
+        app.world_mut()
+            .resource_mut::<Stream>()
+            .resident
+            .get_mut(main)
+            .unwrap()
+            .preparation
+            .assign(view, false);
+    };
+    set_shadows(&mut app, true);
     geometry.publish_test_lod(&mut app.world_mut().resource_mut::<Assets<Mesh>>(), slot, 0);
     assert!(bind(&mut app, &mut geometry, &demand));
     let detail_id = geometry.selected(slot).unwrap().1.id();
@@ -533,23 +547,76 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
         true
     ));
     assert!(!bind(&mut app, &mut geometry, &demand));
-    let portal_view = TextureView::main(Transform::from_xyz(0., 0., -1996.), size);
+    // Changing the assigned light alone must invalidate the cached draw sizes.
+    set_shadows(&mut app, false);
+    assert!(bind(&mut app, &mut geometry, &demand));
+    assert_eq!(bindings(app.world())[4].3, coarse_id);
+    assert_eq!(bindings(app.world())[0].3, detail_id);
+    assert!(!bind(&mut app, &mut geometry, &demand));
+
+    // Move the main camera to the other room. The mapped eye looks through
+    // its aperture at the far pair in the original room.
+    let mut gate = index.portals[0].clone();
+    let source = &mut gate.b;
+    source.pose = Pose {
+        translation: [0., 0., -3.],
+        ..Pose::IDENTITY
+    };
+    gate.a.pose = Pose {
+        translation: [0., 0., -1998.],
+        rotation: Quat::from_rotation_y(std::f32::consts::PI).to_array(),
+    };
+    let (source, target) = (&gate.b, &gate.a);
+    assert_ne!(source.space, target.space);
+    assert_eq!(&target.space, main);
+    let portal_view = |visible| {
+        let candidate = portal::Candidate {
+            portal: &gate,
+            source,
+            target,
+            visible,
+            demand: true,
+        };
+        let mapped = gate.map_pose(&source.space, Pose::IDENTITY).unwrap();
+        main_view.portal(&candidate, transform(mapped)).unwrap()
+    };
     assert!(demand.collect(
         app.world().resource::<Stream>(),
-        main,
+        &source.space,
         &main_view,
-        Some((main, &portal_view)),
+        Some((main, &portal_view(true))),
         true
     ));
     assert!(bind(&mut app, &mut geometry, &demand));
-    assert!(bindings(app.world()).iter().all(|p| p.3 == detail_id));
+    assert_eq!(
+        bindings(app.world()).map(|p| p.3),
+        [
+            coarse_id, coarse_id, detail_id, detail_id, coarse_id, coarse_id, detail_id
+        ]
+    );
+    for (visible, active) in [(true, false), (false, true)] {
+        assert!(demand.collect(
+            app.world().resource::<Stream>(),
+            &source.space,
+            &main_view,
+            Some((main, &portal_view(visible))),
+            active
+        ));
+        assert_eq!(bind(&mut app, &mut geometry, &demand), !active);
+        assert_eq!(
+            bindings(app.world()).map(|p| p.3),
+            [
+                coarse_id, coarse_id, coarse_id, coarse_id, coarse_id, coarse_id, detail_id
+            ]
+        );
+    }
     let ledger = fs::read_to_string(layer.path().join("mesh-draw-lods.csv")).unwrap();
     assert_eq!(
         ledger
             .lines()
             .filter(|line| line.contains(",bind,"))
             .count(),
-        6
+        9
     );
 }
 

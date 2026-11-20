@@ -238,7 +238,7 @@ fn pinned_coarse_covers_tight_detail_downgrade_until_render_release() {
     s.budgets.gpu_bytes = s.reserved();
     s.demand.get_mut(&0).unwrap().main = Some(1);
     s.schedule();
-    assert_eq!(s.level("test"), Some(2));
+    assert_eq!(s.draw_level("test", None), Some(2));
     assert_eq!(s.handle("test", 2), Some(coarse));
     assert_eq!(s.retired.len(), 1);
     assert_eq!(s.reserved(), s.budgets.gpu_bytes);
@@ -319,7 +319,7 @@ fn device_caps_apply_to_individual_buffers_and_keep_the_pinned_mesh() {
     publish(&mut s, &mut assets, 2);
     s.schedule();
     assert!(s.job.is_none());
-    assert_eq!(s.level("test"), Some(2));
+    assert_eq!(s.draw_level("test", None), Some(2));
     assert!(s.budget_held("test"));
 }
 
