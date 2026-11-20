@@ -205,6 +205,8 @@ struct Resident {
     texture_slots: Vec<usize>,
     mesh_groups: BTreeMap<usize, MeshGroup>,
     root: Entity,
+    // Keep joint dirtiness out of the static placement and terrain tree.
+    skinned_root: Option<Entity>,
     layer: usize,
     revision: u64,
     requested_revision: u64,
@@ -598,6 +600,9 @@ impl Stream {
             }
         }
         commands.entity(room.root).despawn();
+        if let Some(root) = room.skinned_root {
+            commands.entity(root).despawn();
+        }
     }
 
     fn acknowledge_skin_release(&mut self, registered: impl Fn(Entity) -> bool) {
@@ -816,6 +821,7 @@ impl Stream {
                 texture_bindings: Vec::new(),
                 mesh_groups: BTreeMap::new(),
                 root,
+                skinned_root: None,
                 layer: 1,
                 revision: self.revision,
                 requested_revision: self.revision,
@@ -1176,6 +1182,11 @@ pub fn stream_spaces(
                         };
                         let space_id: Arc<str> = load.space.as_str().into();
                         let mut sun_entity = None;
+                        let skinned_root = (required != 0).then(|| {
+                            commands
+                                .spawn((Transform::IDENTITY, Visibility::default()))
+                                .id()
+                        });
                         let root = commands
                             .spawn((Transform::default(), Visibility::default()))
                             .with_children(|parent| {
@@ -1258,12 +1269,18 @@ pub fn stream_spaces(
                                         let skin_bounds = skinned_bounds
                                             .next_if(|(i, _)| *i == ordinal)
                                             .map(|(_, bounds)| bounds);
-                                        let placement_transform = if skin_bounds.is_some() {
-                                            crate::skin::placed_transform(p.pose)
+                                        let (placement_transform, placement_root) = if skin_bounds
+                                            .is_some()
+                                        {
+                                            (
+                                                crate::skin::placed_transform(p.pose),
+                                                skinned_root.expect("admitted skinned placement"),
+                                            )
                                         } else {
-                                            transform(p.pose)
+                                            (transform(p.pose), parent.target_entity())
                                         };
-                                        let mut entity = parent.spawn((
+                                        let mut entity = parent.commands_mut().spawn((
+                                            ChildOf(placement_root),
                                             MeshMaterial3d(mat),
                                             placement_transform,
                                             layers.clone(),
@@ -1361,6 +1378,7 @@ pub fn stream_spaces(
                             texture_bindings,
                             mesh_groups,
                             root,
+                            skinned_root,
                             layer,
                             revision: load.revision,
                             requested_revision: load.revision,
@@ -1831,6 +1849,7 @@ mod tests {
                     texture_bindings: Vec::new(),
                     mesh_groups: BTreeMap::new(),
                     root: Entity::PLACEHOLDER,
+                    skinned_root: None,
                     layer,
                     revision: 0,
                     requested_revision: 0,

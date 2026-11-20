@@ -194,6 +194,13 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         Quat::from_array(edited.rotation).normalize()
     );
     let room = &app.world().resource::<Stream>().resident[&main];
+    let static_root = room.root;
+    let static_draw = room
+        .assets
+        .iter()
+        .find(|(e, _, _)| !ids.contains(e))
+        .unwrap()
+        .0;
     let placement = room
         .placements
         .iter()
@@ -212,12 +219,47 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
             .translation()
             .abs_diff_eq(expected_root(app.world()), 1e-5)
     );
-    let rotation = app.world().get::<Transform>(joints[1]).unwrap().rotation;
+    let global = app.world().get::<GlobalTransform>(first).unwrap();
+    assert!(
+        global
+            .translation()
+            .abs_diff_eq(edited.translation.into(), 1e-5)
+    );
+    assert!(
+        global
+            .rotation()
+            .abs_diff_eq(Quat::from_rotation_y(0.3), 1e-5)
+    );
+    let global_tick = |world: &World, entity: Entity| {
+        world
+            .entity(entity)
+            .get_ref::<GlobalTransform>()
+            .unwrap()
+            .last_changed()
+    };
+    let static_ticks = [static_root, static_draw].map(|e| global_tick(app.world(), e));
+    let posed = *app.world().get::<GlobalTransform>(joints[1]).unwrap();
     app.world_mut().resource_mut::<crate::skin::SkinClock>().0 = 0.75;
     app.update();
     assert_ne!(
-        app.world().get::<Transform>(joints[1]).unwrap().rotation,
-        rotation
+        *app.world().get::<GlobalTransform>(joints[1]).unwrap(),
+        posed
+    );
+    assert_eq!(
+        [static_root, static_draw].map(|e| global_tick(app.world(), e)),
+        static_ticks,
+        "advancing SkinClock must leave the static transform tree untouched"
+    );
+    let animated_root = app.world().get::<ChildOf>(first).unwrap().parent();
+    assert_ne!(static_root, animated_root);
+    assert!(app.world().get::<ChildOf>(animated_root).is_none());
+    assert_eq!(
+        app.world().get::<ChildOf>(static_draw).unwrap().parent(),
+        static_root
+    );
+    assert_eq!(
+        app.world().get::<ChildOf>(second).unwrap().parent(),
+        animated_root
     );
     app.world_mut().resource_mut::<Pilot>().open = true;
     until(&mut app, &|s| s.held_skins.contains_key(&target));
@@ -232,7 +274,9 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         pilot.open = false;
     }
     app.update();
-    assert!(app.world().get_entity(first).is_err());
+    for entity in [static_root, static_draw, animated_root, first, second] {
+        assert!(app.world().get_entity(entity).is_err());
+    }
     assert!(
         joints
             .iter()
@@ -245,9 +289,20 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     stream.acknowledge_skin_release(|_| false);
     assert_eq!(stream.available_pose_bytes(), u128::from(2 * per_rig));
     until(&mut app, &|s| s.resident.contains_key(&target));
+    let target_room = &app.world().resource::<Stream>().resident[&target];
+    assert_eq!(target_room.pose_bytes, per_rig);
+    let static_root = target_room.root;
+    let shell = target_room.assets[target_room.mesh_groups[&slot].draws[0]].0;
+    assert!(app.world().get::<SkinnedMesh>(shell).is_none());
+    let animated_root = app.world().get::<ChildOf>(shell).unwrap().parent();
+    app.world_mut().resource_mut::<Pilot>().space = main.clone();
+    app.update();
+    for entity in [static_root, animated_root, shell] {
+        assert!(app.world().get_entity(entity).is_err());
+    }
     assert_eq!(
-        app.world().resource::<Stream>().resident[&target].pose_bytes,
-        per_rig
+        app.world().resource::<Stream>().available_pose_bytes(),
+        u128::from(2 * per_rig)
     );
 }
 
