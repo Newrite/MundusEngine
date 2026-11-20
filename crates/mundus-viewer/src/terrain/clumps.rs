@@ -5,9 +5,9 @@ use bevy::{
 use mundus_world::{Bounds, GrassPatchIndex, TerrainLayout, TerrainPage};
 
 pub const MAX_LEVEL: u8 = 3;
-pub const MAX_PER_TILE: usize = TerrainLayout::PAGE_CELLS.pow(2) as usize;
-pub const VERTICES_PER_CLUMP: usize = 8;
-pub const INDICES: [u32; 12] = [0, 1, 4, 1, 2, 5, 2, 3, 6, 3, 0, 7];
+pub const MAX_PER_TILE: usize = (2 * TerrainLayout::PAGE_CELLS).pow(2) as usize;
+pub const VERTICES_PER_CLUMP: usize = 5;
+pub const INDICES: [u32; 9] = [0, 2, 1, 0, 4, 2, 2, 4, 3];
 pub const BYTES_PER_CLUMP: u64 = VERTICES_PER_CLUMP as u64 * 40 + INDICES.len() as u64 * 4;
 pub const RESERVATION: u64 = MAX_PER_TILE as u64 * BYTES_PER_CLUMP;
 
@@ -16,8 +16,8 @@ pub(super) struct Grid {
     bounds: [[f32; 2]; 2],
     step: f64,
     stride: u32,
-    first: [u32; 2],
-    end: [u32; 2],
+    first: [u64; 2],
+    end: [u64; 2],
     level: u8,
 }
 
@@ -36,28 +36,29 @@ impl Grid {
         Self {
             origin: layout.origin.map(f64::from),
             bounds,
-            step: spacing * f64::from(stride),
+            step: spacing * f64::from(stride) * 0.5,
             stride,
-            first: min.map(|i| i.div_ceil(stride)),
-            end: max.map(|i| i.div_ceil(stride)),
+            first: min.map(|i| (2 * u64::from(i)).div_ceil(u64::from(stride))),
+            end: max.map(|i| (2 * u64::from(i)).div_ceil(u64::from(stride))),
             level,
         }
     }
 
-    fn point(&self, cell: [u32; 2]) -> ([f32; 2], u64) {
-        let [x, z] = cell.map(|i| i * self.stride);
-        let seed = (u64::from(x) << 32) | u64::from(z);
+    fn point(&self, cell: [u64; 2]) -> ([f32; 2], u64) {
+        // Half-sample coordinates retain the same roots when a parent tile refines.
+        let [x, z] = cell.map(|i| i * u64::from(self.stride));
+        let seed = x.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ z;
         let base_step = self.step / f64::from(1 << self.level);
         let point = std::array::from_fn(|axis| {
-            let jitter = 0.32 + 0.36 * f64::from(unit(seed, axis as u64));
-            (self.origin[axis] + f64::from(cell[axis]) * self.step + jitter * base_step) as f32
+            let jitter = 0.12 + 0.76 * f64::from(unit(seed, axis as u64));
+            (self.origin[axis] + cell[axis] as f64 * self.step + jitter * base_step) as f32
         });
         (point, seed)
     }
 
-    fn candidates(&self, min: DVec2, max: DVec2) -> [std::ops::Range<u32>; 2] {
+    fn candidates(&self, min: DVec2, max: DVec2) -> [std::ops::Range<u64>; 2] {
         std::array::from_fn(|i| {
-            let cell = |x: f64| ((x - self.origin[i]) / self.step).floor() as u32;
+            let cell = |x: f64| ((x - self.origin[i]) / self.step).floor() as u64;
             let start = cell(min[i]).saturating_sub(1).max(self.first[i]);
             let end = cell(max[i]).saturating_add(2).min(self.end[i]);
             start..end
@@ -82,6 +83,8 @@ pub(super) fn emit(
     let mut written = 0;
     let width = grid.end[0] - grid.first[0];
     let mut visited = [false; MAX_PER_TILE];
+    let radius = (grid.step as f32 * 0.88).min(1.9 + 1.35 * f32::from(grid.level));
+
     for [ia, ib, ic] in page.indices.as_chunks::<3>().0 {
         let verts = [*ia, *ib, *ic].map(|i| page.vertices[i as usize]);
         let [a, b, c] = verts.map(|v| Vec3::from_array(v.position).as_dvec3());
@@ -92,6 +95,10 @@ pub(super) fn emit(
         if det == 0.0 {
             continue;
         }
+        let slope = Vec2::new(
+            (((b.y - a.y) * v.y - (c.y - a.y) * u.y) / det) as f32,
+            (((c.y - a.y) * u.x - (b.y - a.y) * v.x) / det) as f32,
+        );
         let [xs, zs] = grid.candidates(a_xz.min(b_xz).min(c_xz), a_xz.max(b_xz).max(c_xz));
         for z in zs {
             for x in xs.clone() {
@@ -115,7 +122,7 @@ pub(super) fn emit(
                     .max_by(|&i, &j| weights[i].total_cmp(&weights[j]))
                     .map(|i| verts[i].material)
                     .unwrap();
-                let Some(tint) = patch_tint(patches, point, material, strength, seed) else {
+                let Some(tuft) = tuft_at(patches, point, material, strength, seed, radius) else {
                     continue;
                 };
                 let root = DVec3::new(
@@ -124,13 +131,8 @@ pub(super) fn emit(
                     f64::from(point[1]),
                 )
                 .as_vec3();
-                let footprint = (0..2)
-                    .map(|i| (point[i] - grid.bounds[0][i]).min(grid.bounds[1][i] - point[i]))
-                    .fold(f32::INFINITY, f32::min);
-                let radius = (grid.step as f32 * 0.27)
-                    .min(1.00 + 0.64 * f32::from(grid.level))
-                    .min(footprint * 0.97);
-                if let Some(clump) = make_clump(root, radius, tint, seed, world_bounds) {
+                if let Some(clump) = make_clump(root, slope, tuft, grid.bounds, seed, world_bounds)
+                {
                     written += 1;
                     visit(clump);
                 }
@@ -140,13 +142,21 @@ pub(super) fn emit(
     written
 }
 
-fn patch_tint(
+struct Tuft {
+    color: [f32; 3],
+    height: [f32; 2],
+    rect: [[f32; 2]; 2],
+    radius: f32,
+}
+
+fn tuft_at(
     patches: &GrassPatchIndex,
     point: [f32; 2],
     material: u16,
     strength: f32,
     seed: u64,
-) -> Option<[f32; 3]> {
+    radius: f32,
+) -> Option<Tuft> {
     let mut best = None;
     let mut density = 0.0;
     let bounds = [point, point.map(f32::next_up)];
@@ -157,7 +167,12 @@ fn patch_tint(
                 || patch.terrain_materials.binary_search(&material).is_ok())
         {
             density = patch.density;
-            best = Some(patch.color);
+            best = Some(Tuft {
+                color: patch.color,
+                height: patch.blade_height,
+                rect: [patch.min, patch.max],
+                radius,
+            });
         }
     });
     (unit(seed, 2) < strength * (density / (density + 2.5)))
@@ -167,29 +182,42 @@ fn patch_tint(
 
 fn make_clump(
     root: Vec3,
-    radius: f32,
-    [r, g, b]: [f32; 3],
+    slope: Vec2,
+    tuft: Tuft,
+    tile: [[f32; 2]; 2],
     seed: u64,
     bounds: Bounds,
 ) -> Option<Clump> {
-    let angle = unit(seed, 3) * std::f32::consts::TAU;
-    let base_y = root.y - radius * 0.09;
-    let outward = |angle: f32| {
-        let (sin, cos) = angle.sin_cos();
-        Vec3::new(cos, 0.0, sin)
-    };
-    let positions = std::array::from_fn(|vertex| {
-        let leaf = vertex % 4;
-        let heading = angle + leaf as f32 * std::f32::consts::FRAC_PI_2;
-        if vertex < 4 {
-            Vec3::new(root.x, base_y, root.z) + outward(heading) * (radius * 0.26)
-        } else {
-            let lane = 3 * leaf as u64 + 4;
-            let bend = heading + std::f32::consts::FRAC_PI_4 + (unit(seed, lane) - 0.5) * 0.8;
-            let reach = radius * (0.48 + 0.52 * unit(seed, lane + 1));
-            let height = radius.min(1.2) * (0.43 + 0.24 * unit(seed, lane + 2));
-            root + outward(bend) * reach + Vec3::Y * height
-        }
+    let forward = Vec2::from_angle(unit(seed, 3) * std::f32::consts::TAU);
+    let side = forward.perp();
+    let left = 0.47 + 0.24 * unit(seed, 4);
+    let right = 0.47 + 0.24 * unit(seed, 5);
+    let offsets = [
+        -side * 0.68,
+        forward * left - side * (0.47 + 0.23 * unit(seed, 6)),
+        forward * 0.29 + side * (unit(seed, 7) - 0.5) * 0.29,
+        forward * right + side * (0.47 + 0.23 * unit(seed, 8)),
+        side * 0.68,
+    ]
+    .map(|v| v * tuft.radius);
+
+    // Fit each horizontal axis separately so tufts alongside an authored edge
+    // retain their span along that edge. The two root vertices stay symmetric.
+    let center = root.xz();
+    let min = Vec2::from_array(tile[0]).max(Vec2::from_array(tuft.rect[0]));
+    let max = Vec2::from_array(tile[1].map(f32::next_down))
+        .min(Vec2::from_array(tuft.rect[1].map(f32::next_down)));
+    let lo = offsets.into_iter().fold(Vec2::ZERO, Vec2::min);
+    let hi = offsets.into_iter().fold(Vec2::ZERO, Vec2::max);
+    let scale = Vec2::ONE
+        .min((center - min) / (-lo).max(Vec2::splat(f32::MIN_POSITIVE)))
+        .min((max - center) / hi.max(Vec2::splat(f32::MIN_POSITIVE)));
+    let [short, tall] = tuft.height;
+    let height = |lane| short + (tall - short) * (0.45 + 0.55 * unit(seed, lane));
+    let heights = [-0.03, height(9), 0.24 * height(10), height(11), -0.03];
+    let positions = std::array::from_fn(|i| {
+        let xz = (center + offsets[i] * scale).clamp(min, max);
+        Vec3::new(xz.x, root.y + slope.dot(xz - center) + heights[i], xz.y)
     });
     if positions.iter().any(|p| !bounds.contains(p.to_array())) {
         return None;
@@ -205,9 +233,10 @@ fn make_clump(
             normals[i as usize] += normal;
         }
     }
+    let [r, g, b] = tuft.color;
     let [r, g, b, _] = Color::srgb(r, g, b).to_linear().to_f32_array();
     let colors = std::array::from_fn(|vertex| {
-        let shade = if vertex < 4 { 0.66 } else { 1.06 };
+        let shade = [0.62, 1.05, 0.81, 0.96, 0.62][vertex];
         [
             (r * shade).min(1.0),
             (g * shade).min(1.0),
@@ -234,22 +263,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn middle_clump_preserves_top_facing_leaf_area_in_its_storage_budget() {
+    fn split_tufts_cover_a_four_meter_cell_from_above_and_follow_its_slope() {
         let bounds = Bounds {
             min: [-4.0; 3],
             max: [4.0; 3],
         };
-        let clump = make_clump(Vec3::ZERO, 1.0, [0.24, 0.5, 0.15], 0, bounds).unwrap();
-        let area: f32 = INDICES
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|&[a, b, c]| {
+        let rect = [[-4.0; 2], [4.0; 2]];
+        let slope = Vec2::new(-0.4, 0.3);
+        for seed in 0..128 {
+            let tuft = Tuft {
+                color: [0.24, 0.5, 0.15],
+                height: [0.2, 0.54],
+                rect,
+                radius: 1.76,
+            };
+            let clump = make_clump(Vec3::ZERO, slope, tuft, rect, seed, bounds).unwrap();
+            let mut area = 0.;
+            for &[a, b, c] in INDICES.as_chunks::<3>().0 {
                 let [a, b, c] = [a, b, c].map(|i| clump.positions[i as usize]);
-                (b - a).cross(c - a).y * 0.5
-            })
-            .sum();
-        assert!(area >= 0.25);
-        assert_eq!(RESERVATION, 94_208);
+                let projection = (b - a).cross(c - a).y * 0.5;
+                assert!(projection > 0.);
+                area += projection;
+            }
+            assert!(area > 1.3, "projected tuft area {area}");
+            let h = clump.positions.map(|p| p.y - slope.dot(p.xz()));
+            assert!((h[0] + 0.03).abs() < 1e-5 && (h[4] + 0.03).abs() < 1e-5);
+            assert!(h[1] > 2.0 * h[2] && h[3] > 2.0 * h[2]);
+        }
+        assert_eq!(RESERVATION, 241_664);
     }
 }

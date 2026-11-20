@@ -807,7 +807,7 @@ mod tests {
                         assert!(clump.iter().all(|p| p.iter().all(|c| c.is_finite())
                             && min_x <= p[0]
                             && p[0] < max_x));
-                        let [a, b] = [clump[0], clump[2]].map(Vec3::from_array);
+                        let [a, b] = [clump[0], clump[4]].map(Vec3::from_array);
                         let root = (a + b) * 0.5;
                         let rendered_height = root.x / 8.0 - root.z / 16.0;
                         assert!((rendered_height - root.y).abs() <= 0.5);
@@ -828,12 +828,9 @@ mod tests {
         let contains = |roots: &[Vec2], point: Vec2| roots.iter().any(|p| p.distance(point) < 1e-4);
         assert!(neighbor.iter().all(|point| !contains(&coarse, *point)));
         assert!(stitched.iter().any(|point| point.x > 64.0));
-        assert!(
-            stitched
-                .iter()
-                .filter(|point| point.x < 64.0 && point.y < 64.0)
-                .all(|point| contains(&coarse, *point))
-        );
+        for root in stitched.iter().filter(|p| p.x < 64.0 && p.y < 64.0) {
+            assert!(contains(&coarse, *root), "missing common root {root:?}");
+        }
         let previous = source.fine_cost([0, 0], 17);
         let mut request = Request {
             digest: None,
