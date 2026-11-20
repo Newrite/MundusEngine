@@ -54,7 +54,9 @@ fn exterior_water_preserves_base_normals_and_filters_all_mip_levels() {
     let mut start = 0;
     for side in [64, 32, 16, 8, 4, 2, 1] {
         let end = start + side * side * 4;
-        for p in bytes[start..end].chunks_exact(4) {
+        let (texels, remainder) = bytes[start..end].as_chunks::<4>();
+        assert!(remainder.is_empty());
+        for p in texels {
             let n = decode(p);
             assert!((n.length() - 1.0).abs() < 0.009 && n.z > 0.0);
             assert_eq!(p[3], 255);

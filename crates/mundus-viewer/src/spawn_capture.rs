@@ -12,6 +12,7 @@ use std::{
 
 use bevy::{
     app::AppExit,
+    ecs::system::SystemParam,
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
 };
@@ -52,14 +53,19 @@ pub(crate) fn install(app: &mut App, path: PathBuf, wait_for_terrain: bool) -> A
     complete
 }
 
+#[derive(SystemParam)]
+struct CaptureStreams<'w> {
+    stream: Res<'w, Stream>,
+    textures: Res<'w, TextureStream>,
+    meshes: Res<'w, MeshStream>,
+    terrain: Res<'w, terrain::TerrainStream>,
+}
+
 fn request_capture(
     mut commands: Commands,
     mut capture: ResMut<SpawnCapture>,
     pilot: Res<Pilot>,
-    stream: Res<Stream>,
-    textures: Res<TextureStream>,
-    meshes: Res<MeshStream>,
-    terrain: Res<terrain::TerrainStream>,
+    streams: CaptureStreams,
     mut exit: MessageWriter<AppExit>,
 ) {
     if matches!(capture.progress, Progress::Finished) {
@@ -71,6 +77,12 @@ fn request_capture(
         exit.write(AppExit::error());
         return;
     }
+    let CaptureStreams {
+        stream,
+        textures,
+        meshes,
+        terrain,
+    } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
     let Progress::Settling(frames) = &mut capture.progress else {
         return;
