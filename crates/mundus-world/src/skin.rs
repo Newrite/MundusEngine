@@ -9,6 +9,7 @@ use crate::{Bounds, MeshVertex, Pose, WorldError, invalid};
 pub struct SkinLayout {
     pub joint_count: u32,
     pub rig_bytes: u64,
+    pub palette_translation_bound: f64,
 }
 
 #[repr(C)]
@@ -67,10 +68,24 @@ pub enum SkinPlayback {
     },
 }
 
+struct BindPose {
+    inverse: Vec<Mat4>,
+    chains: Vec<(f64, u32)>,
+    palette_translation_bound: f64,
+}
+
+pub(crate) fn skin_roundoff(depth: u32, magnitude: f64) -> f64 {
+    64.0 * f64::from(depth) * (f64::from(f32::EPSILON) * magnitude + f64::from(f32::MIN_POSITIVE))
+}
+
 impl SkinRig {
     /// Validate a parent-before-child tree and its authored loop before use.
     /// Matrices map bind-space mesh points into individual joint spaces.
     pub fn inverse_bindposes(&self) -> Result<Vec<Mat4>, WorldError> {
+        Ok(self.bind_pose()?.inverse)
+    }
+
+    fn bind_pose(&self) -> Result<BindPose, WorldError> {
         if self.joints.is_empty() || self.joints.len() > usize::from(u16::MAX) + 1 {
             return Err(invalid("skin joint count outside the u16 palette"));
         }
@@ -111,7 +126,10 @@ impl SkinRig {
             }
             matrices.push(matrix);
         }
-        for matrix in &mut matrices {
+        let root_length = self.joints[0].rest.position().as_dvec3().length();
+        let mut chains: Vec<(f64, u32)> = Vec::with_capacity(matrices.len());
+        let mut palette_translation_bound = 0.0_f64;
+        for (matrix, joint) in matrices.iter_mut().zip(&self.joints) {
             let determinant = matrix.determinant();
             if !determinant.is_finite() || determinant <= 0.0 {
                 return Err(invalid("unrepresentable joint inverse bind"));
@@ -120,8 +138,29 @@ impl SkinRig {
             if !matrix.is_finite() {
                 return Err(invalid("non-finite joint inverse bind"));
             }
+            let (length, depth) = joint.parent.map_or((0.0, 1), |parent| {
+                let (length, depth) = chains[usize::from(parent)];
+                (
+                    length + joint.rest.position().as_dvec3().length(),
+                    depth + 1,
+                )
+            });
+            chains.push((length, depth));
+            // Bone rotations preserve lengths. Bound the global joint translation and
+            // the rotated translation of its inverse bind before they can cancel.
+            // The shader reads all four matrices, even in a zero-weight lane.
+            let magnitude = root_length + length + matrix.w_axis.truncate().as_dvec3().length();
+            let bound = magnitude + skin_roundoff(depth, magnitude);
+            if bound > f64::from(f32::MAX) {
+                return Err(invalid("unrepresentable animated palette translation"));
+            }
+            palette_translation_bound = palette_translation_bound.max(bound);
         }
-        Ok(matrices)
+        Ok(BindPose {
+            inverse: matrices,
+            chains,
+            palette_translation_bound,
+        })
     }
 
     pub fn phase_seconds(&self, space: &str, placement: &str) -> f64 {
@@ -193,26 +232,30 @@ impl MeshSkin {
     /// its influence joint. Rotations preserve lengths; normalized nonnegative
     /// skin weights make each final point a convex combination of bounded points.
     pub fn bounds(&self, vertices: &[MeshVertex]) -> Result<Bounds, WorldError> {
+        Ok(self.measure_bounds(vertices)?.0)
+    }
+
+    /// Derive the animated vertex envelope and an outward-rounded palette bound for the descriptor.
+    pub fn bounds_and_palette(&self, vertices: &[MeshVertex]) -> Result<(Bounds, f64), WorldError> {
+        let (bounds, required) = self.measure_bounds(vertices)?;
+        // Leave room for the decimal JSON round trip before checking it against
+        // the independently recomputed f64 requirement on decode.
+        Ok((bounds, f64::from((required as f32).next_up().min(f32::MAX))))
+    }
+
+    pub(crate) fn measure_bounds(
+        &self,
+        vertices: &[MeshVertex],
+    ) -> Result<(Bounds, f64), WorldError> {
         if vertices.len() != self.influences.len() || vertices.is_empty() {
             return Err(invalid("skin needs one influence tuple per vertex"));
         }
-        let inverse = self.rig.inverse_bindposes()?;
+        let bind = self.rig.bind_pose()?;
         let root = self.rig.joints[0].rest.position().as_dvec3();
-        let mut chains = Vec::<(f64, u32)>::with_capacity(inverse.len());
-        for joint in &self.rig.joints {
-            let chain = joint.parent.map_or((0.0, 1), |parent| {
-                let (length, depth) = chains[usize::from(parent)];
-                (
-                    length + joint.rest.position().as_dvec3().length(),
-                    depth + 1,
-                )
-            });
-            chains.push(chain);
-        }
         let mut radius = 0.0f64;
         for (vertex, influence) in vertices.iter().zip(&self.influences) {
             let sum: f64 = influence.weights.into_iter().map(f64::from).sum();
-            if !influence.weights.iter().all(|w| w.is_finite() && *w >= 0.0)
+            if !influence.weights.iter().all(|w| (0.0..=1.0).contains(w))
                 || (sum - 1.0).abs() > f64::from(f32::EPSILON) * 2.0
             {
                 return Err(invalid("invalid normalized skin weights"));
@@ -223,20 +266,19 @@ impl MeshSkin {
             }
             for (&joint, weight) in influence.joints.iter().zip(influence.weights) {
                 let j = usize::from(joint);
-                let matrix = inverse
+                let matrix = bind
+                    .inverse
                     .get(j)
                     .ok_or_else(|| invalid("skin influence joint outside palette"))?;
                 if weight == 0.0 {
                     continue;
                 }
-                let (length, depth) = chains[j];
+                let (length, depth) = bind.chains[j];
                 let distance = length + matrix.as_dmat4().transform_point3(position).length();
                 // Allow for float matrix products, hierarchy propagation, weight
                 // rounding and cancellation when moving away from a large rest origin.
                 let scale = root.abs().max_element() + position.abs().max_element() + distance;
-                let pad = 64.0
-                    * f64::from(depth)
-                    * (f64::from(f32::EPSILON) * scale + f64::from(f32::MIN_POSITIVE));
+                let pad = skin_roundoff(depth, scale);
                 radius = radius.max(distance + pad);
             }
         }
@@ -246,6 +288,6 @@ impl MeshSkin {
         if !min.into_iter().chain(max).all(f32::is_finite) {
             return Err(invalid("unrepresentable animated mesh bounds"));
         }
-        Ok(Bounds { min, max })
+        Ok((Bounds { min, max }, bind.palette_translation_bound))
     }
 }

@@ -394,6 +394,7 @@ fn weighted_admission_separates_rig_reads_from_gpu_geometry_and_rejects_oversize
     asset.skin = Some(mundus_world::SkinLayout {
         joint_count: 2,
         rig_bytes: 123,
+        palette_translation_bound: 4.0,
     });
     let vertex_bytes = u64::from(asset.lods[0].vertices) * 56;
     let gpu = vertex_bytes + u64::from(asset.lods[0].indices) * 4;
