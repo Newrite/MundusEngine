@@ -1005,7 +1005,7 @@ fn distribution(values: impl IntoIterator<Item = f64>) -> serde_json::Value {
     })
 }
 
-fn green(pixel: &[u8]) -> bool {
+fn green(pixel: &[u8; 3]) -> bool {
     u16::from(pixel[1]) * 10 >= u16::from(pixel[0]) * 12 + 30
         && u16::from(pixel[1]) * 10 >= u16::from(pixel[2]) * 12 + 30
 }
