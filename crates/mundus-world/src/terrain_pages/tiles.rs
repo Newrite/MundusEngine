@@ -129,7 +129,7 @@ impl TerrainLayout {
     }
 
     /// Capture a level-one or coarser tile from the retained source samples and their normals' inputs.
-    /// All stitch masks share this snapshot and its V6 source digest.
+    /// All stitch masks share this snapshot and its source digest.
     pub fn capture_tile(
         &self,
         tile: TerrainTile,
