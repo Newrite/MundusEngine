@@ -203,6 +203,12 @@ struct TerrainAppearance {
     grass: Option<crate::config::TerrainGrass>,
 }
 
+struct PrefetchHeading {
+    root: Entity,
+    step: [i32; 2],
+    frame: u64,
+}
+
 struct Room {
     live: live::LiveRoom,
     near_changed: bool,
@@ -392,6 +398,7 @@ enum Stage {
 struct Job {
     request: Request,
     stale: bool,
+    directional: bool,
     stage: Stage,
 }
 struct Retired {
@@ -428,6 +435,7 @@ pub(crate) struct TerrainStream {
     // bootstrap, prefetch and Fine continue through the serial owner above.
     coarse_job_limit: usize,
     coarse_jobs: VecDeque<Job>,
+    prefetch_heading: Option<PrefetchHeading>,
     retired: Vec<Retired>,
     reserved: u64,
     frame: u64,
@@ -470,6 +478,7 @@ impl TerrainStream {
             job: None,
             coarse_job_limit: 1,
             coarse_jobs: VecDeque::new(),
+            prefetch_heading: None,
             retired: default(),
             reserved: 0,
             frame: 0,
@@ -565,7 +574,28 @@ impl TerrainStream {
         &mut self,
         source: (&str, Vec3),
         destination: Option<(&str, Vec3)>,
+        direct_step: Option<Vec2>,
     ) {
+        if self.coarse_job_limit > 1 {
+            let heading = direct_step
+                .filter(|delta| destination.is_none() && delta.is_finite() && *delta != Vec2::ZERO)
+                .and_then(|delta| {
+                    let room = self.rooms.get(source.0)?;
+                    if !room.main || !room.source.local() || !room.source.is_cooked() {
+                        return None;
+                    }
+                    let sign = |axis| i32::from(axis > 0.) - i32::from(axis < 0.);
+                    Some(PrefetchHeading {
+                        root: room.root,
+                        step: [sign(delta.x), sign(delta.y)],
+                        frame: self.frame + 1,
+                    })
+                });
+            let identity = |h: &PrefetchHeading| (h.root, h.step);
+            self.needs_work |=
+                self.prefetch_heading.as_ref().map(identity) != heading.as_ref().map(identity);
+            self.prefetch_heading = heading;
+        }
         for (name, room) in &mut self.rooms {
             if !room.source.local() {
                 continue;
@@ -581,6 +611,18 @@ impl TerrainStream {
                 self.admission_dirty = true;
                 self.needs_work = true;
             }
+        }
+    }
+
+    fn begin_update(&mut self) {
+        self.frame += 1;
+        if self
+            .prefetch_heading
+            .as_ref()
+            .is_some_and(|h| h.frame != self.frame)
+        {
+            self.prefetch_heading = None;
+            self.needs_work = true;
         }
     }
 
@@ -1109,16 +1151,24 @@ impl TerrainStream {
         Ok(())
     }
 
+    fn wants_job(&self, job: &Job) -> bool {
+        let r = &job.request;
+        self.rooms.get(&r.space).is_some_and(|room| {
+            room.wants(r, self.radius())
+                && (!job.directional
+                    || room.cores.contains(r.coord)
+                    || self
+                        .prefetch_core(room)
+                        .is_some_and(|(_, next)| in_radius(r.coord, next, 1)))
+        })
+    }
+
     fn reject_upload(&mut self, job: Job, error: &str) -> io::Result<()> {
+        let active = !job.stale && self.wants_job(&job);
         let Stage::Uploading { buffers, .. } = job.stage else {
             unreachable!()
         };
         let r = job.request;
-        let active = !job.stale
-            && self
-                .rooms
-                .get(&r.space)
-                .is_some_and(|room| room.wants(&r, self.radius()));
         let outcome = if active {
             self.fail_request(&r, error)
         } else {
@@ -1163,11 +1213,8 @@ impl TerrainStream {
         materials: &mut Assets<StandardMaterial>,
         commands: &mut Commands,
     ) -> io::Result<Option<Job>> {
+        job.stale |= !self.wants_job(&job);
         let r = &mut job.request;
-        job.stale |= self
-            .rooms
-            .get(&r.space)
-            .is_none_or(|room| !room.wants(r, self.radius()));
         match &mut job.stage {
             Stage::Reading(task) => {
                 if let Some((result, read)) = block_on(poll_once(task)) {
@@ -1321,6 +1368,7 @@ impl TerrainStream {
         Ok(Job {
             request: r,
             stale: false,
+            directional: false,
             stage: Stage::Reading(task),
         })
     }
@@ -1340,20 +1388,58 @@ impl TerrainStream {
             })
     }
 
+    fn coarse_available(&self, room: &Room, coord: Cell) -> bool {
+        room.missing_coarse(coord)
+            && !self
+                .job
+                .iter()
+                .chain(&self.coarse_jobs)
+                .any(|job| job.request.root == room.root && job.request.coord == coord)
+    }
+
+    fn prefetch_core(&self, room: &Room) -> Option<(Cell, Cell)> {
+        let h = self.prefetch_heading.as_ref()?;
+        if !room.main || room.root != h.root {
+            return None;
+        }
+        let center = room.source.center(room.eye?);
+        let counts = room.source.layout.page_counts();
+        let next = std::array::from_fn(|i| {
+            center[i]
+                .saturating_add_signed(h.step[i])
+                .min(counts[i] - 1)
+        });
+        (center != next).then_some((center, next))
+    }
+
+    fn next_directional_coarse(&self, order: &[Arc<str>]) -> Option<Request> {
+        let name = order.first()?;
+        let room = &self.rooms[name];
+        if !room.allowed || room.failed {
+            return None;
+        }
+        let (center, next) = self.prefetch_core(room)?;
+        let coord = room.source.window(next, 1).find(|&coord| {
+            !in_radius(coord, center, 1)
+                && in_radius(coord, center, 2)
+                && !room.cores.contains(coord)
+                && self.coarse_available(room, coord)
+        })?;
+        let mut request = Request::coarse(name, room, coord);
+        request.view = "main_directional";
+        Some(request)
+    }
+
     fn next_mandatory_coarse(&self, order: &[Arc<str>]) -> Option<Request> {
         order.iter().find_map(|name| {
             let room = &self.rooms[name];
             if !room.allowed || room.failed {
                 return None;
             }
-            let coord = room.cores.coords(&room.source).find(|&coord| {
-                room.missing_coarse(coord)
-                    && !self
-                        .job
-                        .iter()
-                        .chain(&self.coarse_jobs)
-                        .any(|job| job.request.root == room.root && job.request.coord == coord)
-            })?;
+            let coord = room
+                .cores
+                .coords(&room.source)
+                .find(|&coord| self.coarse_available(room, coord))?;
             Some(Request::coarse(name, room, coord))
         })
     }
@@ -1374,10 +1460,26 @@ impl TerrainStream {
             .sum::<u64>();
         let mut free_read = self.budgets.read_bytes - reading;
         while self.coarse_jobs.len() < slots {
-            let Some(request) = self.next_mandatory_coarse(order) else {
+            let (request, directional) = if let Some(request) = self.next_mandatory_coarse(order) {
+                (request, false)
+            } else if self.coarse_jobs.len() + 1 < slots
+                && let Some(request) = self.next_directional_coarse(order)
+            {
+                // Leave one slot and one page's read/GPU headroom for a new mandatory step.
+                (request, true)
+            } else {
                 return Ok(!self.coarse_jobs.is_empty());
             };
             let cost = request.cost;
+            if directional {
+                let (spare_read, spare_gpu) = self.largest_coarse_cost();
+                if cost.gpu > self.device_limit
+                    || cost.read > free_read.saturating_sub(spare_read)
+                    || cost.gpu > (self.budgets.gpu_bytes - self.reserved).saturating_sub(spare_gpu)
+                {
+                    return Ok(!self.coarse_jobs.is_empty());
+                }
+            }
             if cost.gpu > self.device_limit {
                 return Err(io::Error::other(
                     "terrain page exceeds adapter buffer limit",
@@ -1392,15 +1494,15 @@ impl TerrainStream {
             }
             free_read -= cost.read;
             self.reserved += cost.gpu;
-            let job = self.spawn_job(request, None)?;
+            let mut job = self.spawn_job(request, None)?;
+            job.directional = directional;
             self.coarse_jobs.push_back(job);
         }
         Ok(true)
     }
 
-    fn coarse_headroom(&self) -> (u64, u64) {
-        let (read, gpu) = self
-            .rooms
+    fn largest_coarse_cost(&self) -> (u64, u64) {
+        self.rooms
             .values()
             .filter(|room| room.allowed && !room.failed)
             .fold((0_u64, 0_u64), |(read, gpu), room| {
@@ -1408,7 +1510,11 @@ impl TerrainStream {
                     read.max(room.source.coarse_read),
                     gpu.max(room.source.coarse_gpu),
                 )
-            });
+            })
+    }
+
+    fn coarse_headroom(&self) -> (u64, u64) {
+        let (read, gpu) = self.largest_coarse_cost();
         let limit = self.coarse_job_limit as u64;
         (read.saturating_mul(limit), gpu.saturating_mul(limit))
     }
@@ -1587,7 +1693,7 @@ pub(crate) fn update(
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.terrain").entered();
     let start = terrain.trace.is_some().then(std::time::Instant::now);
-    terrain.frame += 1;
+    terrain.begin_update();
     let result = (|| -> io::Result<()> {
         let radius = terrain.radius();
         terrain.needs_work |= terrain.evaluated_radius.replace(radius) != Some(radius);
