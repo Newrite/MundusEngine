@@ -289,11 +289,10 @@ fn warm_detail_reversal_reuses_handles_and_selects_all_three_spatial_tiers() {
     assert_eq!(s.selected(0).unwrap().1.id(), middle);
     assert_eq!(
         s.spatial_lods(0).handles(),
-        [Some(coarse), Some(middle), Some(fine)]
+        [Some(coarse), Some(middle), None]
     );
-    for (px, expected) in [(500, fine), (50, middle), (3, coarse)] {
-        assert_eq!(s.selected_for_draw(0, Some(px)).unwrap().1.id(), expected);
-    }
+    assert_eq!(s.handle("test", 0), Some(fine));
+    assert_eq!(s.selected_for_draw(0, Some(500)).unwrap().1.id(), middle);
     let charge = s.reserved();
     s.demand.get_mut(&0).unwrap().main = Some(0);
     s.reconcile();
@@ -301,7 +300,13 @@ fn warm_detail_reversal_reuses_handles_and_selects_all_three_spatial_tiers() {
     assert!(s.settled() && s.job.is_none());
     assert_eq!(s.generation, 3);
     assert_eq!(s.selected(0).unwrap().1.id(), fine);
-    assert_eq!(s.selected_for_draw(0, Some(50)).unwrap().1.id(), middle);
+    assert_eq!(
+        s.spatial_lods(0).handles(),
+        [Some(coarse), Some(middle), Some(fine)]
+    );
+    for (px, expected) in [(500, fine), (50, middle), (3, coarse)] {
+        assert_eq!(s.selected_for_draw(0, Some(px)).unwrap().1.id(), expected);
+    }
     assert_eq!(s.reserved(), charge);
     s.demand.clear();
     s.reconcile();
@@ -310,6 +315,35 @@ fn warm_detail_reversal_reuses_handles_and_selects_all_three_spatial_tiers() {
     assert_eq!(s.reserved(), charge);
     s.retired.clear();
     assert!(s.released("test"));
+}
+
+#[test]
+fn culled_then_far_batch_keeps_finer_detail_warm_until_exact_demand_returns() {
+    let mut s = stream().with_retained_detail_budget(1 << 20);
+    let mut assets = Assets::default();
+    s.demand.get_mut(&0).unwrap().spatial = true;
+    let coarse = s.confirm_test_lod(&mut assets, 0, 2);
+    let fine = s.confirm_test_lod(&mut assets, 0, 0);
+    // The conservative batch projection still scores 500 pixels, even when
+    // the exact placement query reports nothing visible and later LOD1.
+    s.demand.get_mut(&0).unwrap().main = Some(2);
+    s.reconcile();
+    assert_eq!(s.selected_for_draw(0, Some(500)).unwrap().1.id(), coarse);
+    s.demand.get_mut(&0).unwrap().main = Some(1);
+    let middle = s.confirm_test_lod(&mut assets, 0, 1);
+    assert_eq!(s.handle("test", 0), Some(fine));
+    assert_eq!(s.selected_for_draw(0, Some(500)).unwrap().1.id(), middle);
+    assert!(
+        !s.startup_slot(0, Some(middle), [(Some(500), Some(fine))].into_iter())
+            .ready()
+    );
+    s.demand.get_mut(&0).unwrap().main = Some(0);
+    s.reconcile();
+    s.schedule();
+    assert!(s.settled());
+    assert_eq!(s.generation, 3);
+    assert_eq!(s.selected_for_draw(0, Some(500)).unwrap().1.id(), fine);
+    assert_eq!(s.selected_for_draw(0, Some(50)).unwrap().1.id(), middle);
 }
 
 #[test]

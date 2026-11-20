@@ -312,10 +312,18 @@ impl MeshStream {
             level: self.coarse(slot),
         };
         let asset = &self.index.meshes[slot];
+        let active = self.active(slot);
+        // Exact per-placement view demand controls the finest active LOD. A
+        // conservative batch bound may refine up to it. Finer standby detail
+        // remains warm until the slot's demand promotes it.
+        let retained =
+            self.retained.get(&slot).map(|r| &r.loaded).filter(|l| {
+                active.is_some_and(|a| l.allocation.tier.level > a.allocation.tier.level)
+            });
         let mut levels = [
             self.live.get(&coarse),
-            self.active(slot).filter(|l| l.allocation.tier != coarse),
-            self.retained.get(&slot).map(|r| &r.loaded),
+            active.filter(|l| l.allocation.tier != coarse),
+            retained,
         ]
         .map(|entry| {
             entry.map(|l| {
