@@ -158,6 +158,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     gpu_frame_timing: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    shadow_cascade_diagnostics: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     startup_coverage: Option<bool>,
 }
 
@@ -275,6 +277,7 @@ pub struct Settings {
     pub load_delay: Duration,
     pub tracy: bool,
     pub gpu_frame_timing: bool,
+    pub shadow_cascade_diagnostics: bool,
     pub startup_coverage: bool,
 }
 
@@ -399,6 +402,11 @@ impl Overrides {
                 .gpu_frame_timing
                 .or(file.profiling.gpu_frame_timing)
                 .unwrap_or(false),
+            shadow_cascade_diagnostics: self
+                .profiling
+                .shadow_cascade_diagnostics
+                .or(file.profiling.shadow_cascade_diagnostics)
+                .unwrap_or(false),
             tracy: self
                 .profiling
                 .tracy
@@ -516,6 +524,11 @@ impl Overrides {
         }
         if settings.gpu_frame_timing && !terrain_flight_route {
             return Err("profiling.gpu_frame_timing requires --terrain-flight-route".into());
+        }
+        if settings.shadow_cascade_diagnostics && !settings.gpu_frame_timing {
+            return Err(
+                "profiling.shadow_cascade_diagnostics requires profiling.gpu_frame_timing".into(),
+            );
         }
         if settings.tracy && !cfg!(feature = "tracy") {
             return Err("Tracy profiling requires a viewer built with `cargo build --locked -p mundus-viewer --features tracy`".into());
