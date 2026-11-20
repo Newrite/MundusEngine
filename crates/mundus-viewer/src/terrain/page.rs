@@ -591,9 +591,16 @@ fn turf_color(
     let weight = style.strength * (density_area / footprint).min(1.0) as f32;
     let [r, g, b] = color.map(|channel| (channel / density_area).clamp(0.0, 1.0) as f32);
     let tint = Color::srgb(r, g, b).to_linear().to_f32_array();
+    // Two overlapping layers of blades expose soil only where both have a gap.
+    // Keep the original coverage separately for filtering the material detail.
+    let tint_weight = if style.filtered_canopy {
+        weight * (2.0 - weight)
+    } else {
+        weight
+    };
     let mut result = base;
     for channel in 0..3 {
-        result[channel] = VectorSpace::lerp(base[channel], tint[channel], weight);
+        result[channel] = VectorSpace::lerp(base[channel], tint[channel], tint_weight);
     }
     // The opt-in terrain material consumes alpha as coverage and keeps
     // rendered terrain opaque. Legacy surface colors retain their alpha.
@@ -718,7 +725,7 @@ mod tests {
         let (near_mesh, before_tint, _) =
             surface_mesh(fine.clone(), Some(&appearance), &patches, None);
         let (next_page, _, _) = surface_mesh(coarse, Some(&appearance), &patches, None);
-        let (far_mesh, _, _) = surface_mesh(overview, Some(&appearance), &patches, None);
+        let (far_mesh, _, _) = surface_mesh(overview.clone(), Some(&appearance), &patches, None);
         let seam = color_at(&near_mesh, [0.0, 0.0, 0.0]);
         assert!(seam[1] > base[1]);
         assert!((seam[3] - 0.8 * 24.0 / 36.0).abs() < 1e-6);
@@ -738,6 +745,17 @@ mod tests {
         let no_grass = [base[0], base[1], base[2], 0.0];
         assert_eq!(color_at(&near_mesh, [-128.0, 0.0, 0.0]), no_grass);
         assert_eq!(color_at(&far_mesh, [32.0, 0.0, 0.0]), no_grass);
+
+        appearance.grass.as_mut().unwrap().filtered_canopy = true;
+        let (filtered, bytes, _) = surface_mesh(fine.clone(), Some(&appearance), &patches, None);
+        assert_eq!(bytes, before_tint);
+        let filtered_seam = color_at(&filtered, [0.0, 0.0, 0.0]);
+        assert_eq!(filtered_seam[3], seam[3]);
+        assert!(filtered_seam[1] > seam[1]);
+        assert_eq!(color_at(&filtered, [-128.0, 0.0, 0.0]), no_grass);
+        let (filtered_far, _, _) = surface_mesh(overview, Some(&appearance), &patches, None);
+        assert_eq!(color_at(&filtered_far, [0.0, 0.0, 0.0]), filtered_seam);
+        assert_eq!(color_at(&filtered_far, [32.0, 0.0, 0.0]), no_grass);
 
         appearance.grass = None;
         let (plain, plain_bytes, _) = surface_mesh(fine, Some(&appearance), &patches, None);

@@ -235,6 +235,7 @@ impl Default for ExteriorShadows {
 #[serde(default, deny_unknown_fields)]
 pub struct TerrainGrass {
     pub compact_tufts: bool,
+    pub filtered_canopy: bool,
     pub strength: f32,
     pub patch_size_meters: f32,
     #[serde(deserialize_with = "specified")]
@@ -245,6 +246,7 @@ impl Default for TerrainGrass {
     fn default() -> Self {
         Self {
             compact_tufts: false,
+            filtered_canopy: false,
             strength: 0.8,
             patch_size_meters: 96.0,
             blade_fade_meters: None,
@@ -665,7 +667,7 @@ mod tests {
             "exterior_water": {"roughness": 0.3, "ripple_slope": 0.2},
             "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]},
-            "terrain_grass": {"patch_size_meters": 108.0}
+            "terrain_grass": {"patch_size_meters": 108.0, "filtered_canopy": true}
         }"#,
         )
         .unwrap();
@@ -677,6 +679,8 @@ mod tests {
         assert_eq!(scenic.terrain_colors[&0], [0.31, 0.43, 0.22]);
         assert_eq!(scenic.terrain_colors[&5], [0.41, 0.42, 0.40]);
         let turf = scenic.terrain_grass.unwrap();
+        assert!(turf.filtered_canopy);
+        assert!(!TerrainGrass::default().filtered_canopy);
         assert_eq!(turf.patch_size_meters, 108.0);
         assert_eq!(turf.strength, TerrainGrass::default().strength);
         let water = scenic.exterior_view.water.unwrap();

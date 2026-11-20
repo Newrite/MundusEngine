@@ -92,7 +92,7 @@ impl Surface {
                         tile_meters: Vec4::new(
                             (style.patch_size_meters * 0.5).max(1.0),
                             (style.patch_size_meters / 12.0).max(0.125),
-                            0.0,
+                            if style.filtered_canopy { 1.0 } else { 0.0 },
                             0.0,
                         ),
                     },
