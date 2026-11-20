@@ -1,0 +1,29 @@
+{
+  "version": 6,
+  "space": "gallery",
+  "placements": [
+    {"id":"floor","base":"gallery-floor","pose":{"translation":[0,-0.15,3.5],"rotation":[0,0,0,1]}},
+    {"id":"backdrop","base":"slate-backdrop","pose":{"translation":[0,1.775,-1.06],"rotation":[0,0,0,1]}},
+    {"id":"inlay-left","base":"cream-inlay","pose":{"translation":[-3.34,1.69,-0.87],"rotation":[0,0,0,1]}},
+    {"id":"inlay-middle-left","base":"cream-inlay","pose":{"translation":[-1.70,1.69,-0.87],"rotation":[0,0,0,1]}},
+    {"id":"inlay-middle","base":"cream-inlay","pose":{"translation":[-0.16,1.69,-0.87],"rotation":[0,0,0,1]}},
+    {"id":"inlay-cyan","base":"cream-inlay","pose":{"translation":[1.12,1.69,-0.87],"rotation":[0,0,0,1]}},
+    {"id":"inlay-overlap","base":"cream-inlay","pose":{"translation":[2.32,1.69,-0.87],"rotation":[0,0,0,1]}},
+    {"id":"inlay-rose","base":"cream-inlay","pose":{"translation":[3.55,1.69,-0.87],"rotation":[0,0,0,1]}},
+    {"id":"lattice-pedestal","base":"display-plinth","pose":{"translation":[-2.35,0.19,0.40],"rotation":[0,0,0,1]}},
+    {"id":"cyan-pedestal","base":"glass-plinth","pose":{"translation":[1.20,0.21,0.16],"rotation":[0,0,0,1]}},
+    {"id":"rose-pedestal","base":"glass-plinth","pose":{"translation":[2.62,0.21,0.92],"rotation":[0,0,0,1]}},
+    {"id":"lattice","base":"lattice-panel","pose":{"translation":[-2.35,1.70,0.40],"rotation":[0,0,0,1]}},
+    {"id":"cyan","base":"cyan-glass","pose":{"translation":[1.20,1.66,0.16],"rotation":[0,0,0,1]}},
+    {"id":"rose","base":"rose-glass","pose":{"translation":[2.62,1.66,0.92],"rotation":[0,0,0,1]}}
+  ],
+  "sun": {
+    "direction": [0.32, -0.44, -0.84],
+    "color": [1, 0.97, 0.93],
+    "illuminance": 6200,
+    "shadows": false,
+    "shadow_distance": 24
+  },
+  "water_surfaces": [],
+  "grass_patches": []
+}
