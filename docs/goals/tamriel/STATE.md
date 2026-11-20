@@ -56,7 +56,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
 | PERF | BLOCKED | `71edc86`: p95/p99 таймера приложения 17,543/18,186 мс, GPU RenderGraph 4,015/4,562 мс. Все 19 711 принятых кадров движения сопоставлены с CPU/GPU. На кругах 4–6 WDDM и логические резервы стабильны, медиана рабочего набора 673,520→677,418 МиБ. Полный целевой маршрут, plateau RAM и фактический показ открыты. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [Память](ROUTE_HEAP_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
 | START | BLOCKED | `71edc86` на 3440/200k после буферизированного чтения: полный GPU readback 4,221–4,460 с от создания процесса, 96 точных mip, 97 terrain owners и два mesh LOD. Состояние OS/device/shader caches, cold I/O и целевой corpus открыты. [Готовность](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
-| EDITOR | OPEN | На `71edc86` production egui подтвердил выбор из списка, move/Undo/Redo, Height/Smooth/Paint через шов и Save. Независимый loose editor и packed runtime подтвердили pose/base/Inspectable и совпадение ROI. Повтор cook записал 0 B. Ray pick и полный целевой мир открыты. [Round trip](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#редактор-и-repack) |
+| EDITOR | OPEN | На `71edc86` production egui подтвердил выбор из списка, move/Undo/Redo, Height/Smooth/Paint через шов и Save. Независимый loose editor и packed runtime подтвердили pose/base/Inspectable и совпадение ROI. В `7d83481` список проверен на 200k и V7 слой и 66 PNG совпали при повторе. Ray pick и полный целевой мир открыты. [Round trip](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#редактор-и-repack) · [200k](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#список-размещений-на-200-тысяч-строк) |
 | IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
 | QUALITY | OPEN | `bd1826f` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, обе locked release, 2×2 exact replay на 5k/200k, независимое ревью, реальный horizon/Tracy, Portal Lab и editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 
@@ -3185,3 +3185,12 @@ App p95 17,543 мс, GPU graph p95 4,015 мс. До Extract p95
 по соответствующей метрике. Медиана WS на кругах 4→6 выросла
 на 3,898 МиБ и private на 4,312 МиБ. WDDM и резервы без роста.
 [Нативный отчёт](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов)
+
+Список прошёл release gate на `7d83481`: по 8 реальных виджетов
+для 200 000 записей у обеих границ scroll, выбор первого/последнего,
+сохранение черновика после eviction и reorder, очистка удалённого ID.
+200 workspace тестов, fmt и strict viewer Clippy прошли. Нативный
+round trip повторён, V7 layer и 66 PNG точно равны `71edc86`,
+те же 35 199/0 B после cook. Интегрированный код `248ec0f`.
+Нативные процессы закрыты. Полная приёмка остаётся открытой.
+[Проверка списка](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#список-размещений-на-200-тысяч-строк)
