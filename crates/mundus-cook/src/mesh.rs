@@ -36,7 +36,7 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
     if geometry.skin.is_some() && !lod_targets.is_empty() {
         return Err("automatic skinned LOD simplification is unsupported".into());
     }
-    let bounds = geometry_bounds(&geometry)?;
+    let (bounds, palette_bound) = geometry_bounds(&geometry)?;
     geometry.validate(&bounds)?;
     let rig_bytes = geometry
         .skin
@@ -47,9 +47,11 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
         .skin
         .as_ref()
         .zip(rig_bytes.as_ref())
-        .map(|(s, bytes)| SkinLayout {
+        .zip(palette_bound)
+        .map(|((s, bytes), palette_translation_bound)| SkinLayout {
             joint_count: s.rig.joints.len() as u32, // validated u16 palette
             rig_bytes: bytes.len() as u64,
+            palette_translation_bound,
         });
 
     let mut asset = MeshAsset {
@@ -88,7 +90,7 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
     } = geometry;
     let detail = compact(&vertices, indices, skin)?;
     drop(vertices);
-    let bounds = geometry_bounds(&detail)?;
+    let (bounds, _) = geometry_bounds(&detail)?;
     asset.bounds = bounds;
     detail.validate(&bounds)?;
     asset.lods[0] = lod(&detail, 0.0)?;
@@ -147,9 +149,12 @@ fn validate_targets(targets: &[LodTarget], detail_triangles: u32) -> Result<(), 
     Ok(())
 }
 
-fn geometry_bounds(geometry: &MeshGeometry) -> Result<Bounds, mundus_world::WorldError> {
+fn geometry_bounds(
+    geometry: &MeshGeometry,
+) -> Result<(Bounds, Option<f64>), mundus_world::WorldError> {
     if let Some(skin) = &geometry.skin {
-        return skin.bounds(&geometry.vertices);
+        let (bounds, palette) = skin.bounds_and_palette(&geometry.vertices)?;
+        return Ok((bounds, Some(palette)));
     }
     let mut bounds = Bounds {
         min: [f32::INFINITY; 3],
@@ -161,7 +166,7 @@ fn geometry_bounds(geometry: &MeshGeometry) -> Result<Bounds, mundus_world::Worl
             bounds.max[axis] = bounds.max[axis].max(value);
         }
     }
-    Ok(bounds)
+    Ok((bounds, None))
 }
 
 fn lod(geometry: &MeshGeometry, error: f32) -> Result<MeshLod, Box<dyn Error>> {

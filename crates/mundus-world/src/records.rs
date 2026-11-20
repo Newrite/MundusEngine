@@ -576,30 +576,17 @@ impl Placement {
                 space.id, self.id, self.base
             ))
         })?;
-        let rotation = pose.orientation();
-        let position = pose.position();
         let fits = match &base.geometry {
             BaseGeometry::Primitive { primitive } => {
-                let half_extents = primitive.half_extents(rotation);
+                let position = pose.position();
+                let half_extents = primitive.half_extents(pose.orientation());
                 let min = position - half_extents;
                 let max = position + half_extents;
                 space.bounds.contains(min.to_array()) && space.bounds.contains(max.to_array())
             }
-            BaseGeometry::Mesh { mesh } => {
-                let bounds = find_mesh(mesh)
-                    .ok_or_else(|| unknown_mesh(base, mesh))?
-                    .bounds;
-                let [min_x, min_y, min_z] = bounds.min;
-                let [max_x, max_y, max_z] = bounds.max;
-                [min_x, max_x].into_iter().all(|x| {
-                    [min_y, max_y].into_iter().all(|y| {
-                        [min_z, max_z].into_iter().all(|z| {
-                            let corner = position + rotation * Vec3::new(x, y, z);
-                            space.bounds.contains(corner.to_array())
-                        })
-                    })
-                })
-            }
+            BaseGeometry::Mesh { mesh } => find_mesh(mesh)
+                .ok_or_else(|| unknown_mesh(base, mesh))?
+                .fits(space.bounds, pose)?,
         };
         if !fits {
             return Err(invalid(format!(
