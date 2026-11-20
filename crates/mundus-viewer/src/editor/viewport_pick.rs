@@ -2,6 +2,7 @@ use bevy::{
     camera::RenderTarget,
     ecs::query::QueryData,
     input::ButtonState,
+    math::DVec2,
     prelude::*,
     window::{AppLifecycle, PrimaryWindow, WindowEvent, WindowRef},
 };
@@ -462,8 +463,13 @@ fn viewport_sample(
     if !scale_factor.is_finite() || scale_factor <= 0. || !logical_position.is_finite() {
         return None;
     }
-    // Match Bevy's logical window units before choosing the absolute target texel.
-    let physical = (logical_position * scale_factor).floor().as_dvec2();
+    let scale = f64::from(scale_factor);
+    let scaled = logical_position.as_dvec2() * scale;
+    let nearest = scaled.round();
+    // Winit narrows physical/scale to f32 for CursorMoved. Recover an integer
+    // pixel if converting it back yields that exact logical value.
+    let exact = (nearest / scale).as_vec2().cmpeq(logical_position);
+    let physical = DVec2::select(exact, nearest, scaled.floor());
     if !physical.cmpge(viewport.min.as_dvec2()).all()
         || !physical.cmplt(viewport.max.as_dvec2()).all()
     {
@@ -471,7 +477,7 @@ fn viewport_sample(
     }
     Some(ViewportSample {
         pixel: physical.as_uvec2(),
-        logical_center: ((physical + 0.5) / f64::from(scale_factor)).as_vec2(),
+        logical_center: ((physical + 0.5) / scale).as_vec2(),
     })
 }
 
@@ -610,6 +616,22 @@ mod depth_tests {
         assert!(viewport_sample(view.physical, scale, Vec2::new(59.9, 43.) / scale).is_none());
         assert!(viewport_sample(view.physical, scale, Vec2::new(160., 43.) / scale).is_none());
         assert!(viewport_sample(view.physical, scale, Vec2::NAN).is_none());
+    }
+
+    #[test]
+    fn fractional_dpi_recovers_integer_cursor_pixels_and_floors_subpixels() {
+        let (_, view) = test_view();
+        let scale = 1.75;
+        // Match Winit's DVec2 physical position to f32 logical cursor event conversion.
+        let logical = (DVec2::new(117., 31.) / f64::from(scale)).as_vec2();
+        let integer = viewport_sample(view.physical, scale, logical).unwrap();
+        assert_eq!(integer.pixel, UVec2::new(117, 31));
+        assert_eq!(integer.logical_center, Vec2::new(117.5, 31.5) / scale);
+
+        let logical = (DVec2::new(116.9, 31.) / f64::from(scale)).as_vec2();
+        let fractional = viewport_sample(view.physical, scale, logical).unwrap();
+        assert_eq!(fractional.pixel, UVec2::new(116, 31));
+        assert_eq!(fractional.logical_center, Vec2::new(116.5, 31.5) / scale);
     }
 
     #[test]
