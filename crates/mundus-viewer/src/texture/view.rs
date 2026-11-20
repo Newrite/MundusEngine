@@ -46,6 +46,30 @@ impl SubjectBounds {
         }
     }
 
+    pub(crate) fn authored_mesh(pose: Transform, bounds: mundus_world::Bounds) -> Self {
+        let min = Vec3::from_array(bounds.min);
+        let max = Vec3::from_array(bounds.max);
+        let low = min.as_dvec3();
+        let high = max.as_dvec3();
+        let corners = std::array::from_fn(|i| {
+            let local = Vec3::from_array(std::array::from_fn(|axis| {
+                if i & (1 << axis) == 0 {
+                    min[axis]
+                } else {
+                    max[axis]
+                }
+            }));
+            pose.transform_point(local)
+        });
+        // Keep the authored endpoints through the pose transform. The center and
+        // radius are metadata and use a widened span so large finite boxes fit.
+        Self {
+            center: pose.transform_point(low.midpoint(high).as_vec3()),
+            radius: ((high - low) * 0.5).length() as f32,
+            corners,
+        }
+    }
+
     pub fn mesh(pose: Transform, bounds: mundus_world::Bounds) -> Self {
         let min = Vec3::from_array(bounds.min);
         let max = Vec3::from_array(bounds.max);
