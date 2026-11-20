@@ -4957,3 +4957,157 @@ Goal API active.
 [Команды и общие границы](../../../artifacts/room-transform-roots/masked-static-pages/commands/local-work.json) ·
 [GPU timing guard](../../../artifacts/room-transform-roots/masked-static-pages/commands/timing-guard.json) ·
 [Редактор и cook](../../../artifacts/room-transform-roots/masked-static-pages/editor/run-9831a1e/report.json)
+
+### 2026-11-20. Атрибуция остатка live Rust у девятого разворота
+
+Предыдущий turn был прогрессом. Ветка goal/engine-foundation
+на a9abae6 с интегрированным alpha-mask и пройденными native
+и editor проверками. Worktree чистый. Длинный диагностический
+capture b4e8457 ранее дошёл до 39 697 принятых движений,
+устранил две ступени cluster staging и показал другой
+устойчивый подъём у E17→W18.
+
+Повтор причинного окна строим от того же b4e8457 с прежним
+Vulkan HAL overlay и OFF, 11 laps, исходным 200k V7 pack,
+256 м, Vulkan FIFO 3440×1440, pitch 0 и 60/75 м/с.
+Разница только диагностическая. Одна GlobalAlloc композиция
+Tracy ProfiledAllocator<MeasuredSystem> сохраняет атомарный
+счётчик и учитывает успешный realloc. Локальный on-demand
+collector подключается на западной середине плеча 16,
+снимает как минимум W16→W18→W20. В нужных граничных
+точках используются метки фазы и тот же clock, чтобы
+связать Rust total, сырые lifetimes, pose, focus и барьеры.
+Равнозначный инструмент допустим при таком же provenance.
+
+Самопроверка. Пинним exact source и exe/PDB, pre/post archive,
+исходные пресет и signed HAL. Allocation test проверяет
+счётчик, offline controls ловят повторное использование
+адреса/pre-attach и ложный retained cohort. Native требует
+22 плеча, 97 mip, 3 mesh slots, 2183 групп и 0 holds.
+В том же захвате сначала ищем рост к соответствующим x
+предыдущего круга и выживание до W20. Только после этого
+разбираем call stacks, размеры, освобождения и исходный
+владелец. Размер одной временной аллокации около разворота
+не считается причиной. Изменения профилирования, cadence
+и focus отдельно от обычной приёмки. Native слот один.
+
+Параллельно проверяем источник оставшегося CPU p95 по текущим
+Tracy captures 9831a1e и старшему exact acquire trace.
+Извлечение и тяжёлый анализ сериализуются с CPU-сборкой/мемори
+прогоном. Источник должен различить present pacing, Game и
+активный Render по одному ordinal и окнами сопоставимого фокуса.
+Кандидат на изменение должен указать существующего владельца
+работы и сохранить FIFO, визуальный результат и GPU latency.
+Смена режима отображения или новый fork требуют отдельного
+эмпирического обоснования. Открытый критерий 8,33 мс остаётся.
+
+Срез CPU на старой точной B-трассе подтверждает, что
+в 142 из 151 длинных строк есть nearest foreground control
+не дальше 8 м. У этих строк окно прежнего main Render
+относительно control +0,180 мс, внутри RenderGraph +0,148.
+Skin sampling 1,919→1,980 мс, самый большой наблюдаемый
+владелец до записи Game, общий Update 2,410→2,531 мс.
+Terrain объясняет лишь ~0,01 мс хвоста. У acquire есть
+зависимость от создания видов, обновления surface и lifetime
+attachments. Перенос acquire сейчас не обоснован.
+[Срез Tracy](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/cpu-scan/report.json)
+
+Проверяем один независимый кандидат от a9abae6.
+Параллельно вычислить AnimationJoint.rotation для разных
+entity/Transform через штатный Bevy ComputeTaskPool,
+оставить SkinClock, нормализацию, skipping одинаковой rotation,
+порядок Systems и синхронное завершение до Transform propagation.
+Самопроверка. Сравнить данные одного угла времени по всем
+суставам, порядок и изменение Transform ticks, фиксированный
+силуэт, 5000 скелетов и обычный 200k маршрут. Сравнивать Game
+и прежний Render одновременно, чтобы выявить contention между
+пулами, а также полный p95 App, GPU и PresentMon c одинаковым
+записанным фокусом. Стриминг, rigs, схемы и FIFO сохраняют
+свой контракт. Пока идёт memory capture — только diff в
+своём worktree, CPU build и native затем по очереди.
+
+Native 2771939 завершился штатно. 63 853 записей, 63 580
+принятых движений и signed route с теми же входами.
+Tracy подключился по W16 около 430–432 с. Первая устойчивая
+ступень в текущем foreground появилась раньше, на первом
+западном повороте круга 6, около строки 36 741 / 36 493
+принятых движений и 307,459 с. С x-контролем окно на
+32 строки +634 366,5 B, 80 строк +630 447 B, уровень выше
+на следующем одноимённом плече. Старый девятый поворот
+в этой записи не повторил ступень. Порог 65 536 не достигнут.
+Стек раннего перехода вне capture.
+
+Физическая трасса 534 582 706 B сохранена. Журнал
+Tracy сообщает 8518 кадров и 1:51,4. Исходная receipt
+ошибочно дала ноль, поскольку переменная $trace в finally
+была повторно использована для PresentMon. Raw остаётся тем же,
+offline witness проверит фактический хеш и точные сообщения.
+Вторая разница в уровне видна рядом с концом записи.
+Её onset и scope нужно определить по разбору, до решения о стеке.
+
+Следующий обратимый шаг, если сохранённой трассы мало для
+атрибуции. Подключение по фактическому числу ready-accepted
+движений до меньшей наблюдённой границы, с запасом на
+buffered CSV и плавание частоты. Сохраняем план 11 кругов,
+verified PID/localhost, парные подстановки x/direction и
+коллекторный cap. Модификация writer только при нехватке
+точности существующего CSV. Gate новой попытки — быстро
+проверить на sealed raw, что detection до обоих изученных
+порогов, а окно включает прямой pre/post и всё следующее
+одноимённое плечо или честно закрывается как частичное.
+
+Offline проверка 2771939 подтвердила 593,481 с движения,
+97 mip / 3 mesh / 2183 groups и ноль holds. Трасса SHA
+d14ee771b80fce1027ee4e953508a4bfe002cfdf4982c156bc7c5ec09ecba387
+прошла проверку PID и CodeView. Декодированы 33 557 991
+lifetime и 21 786 payload callstack. Последнее точное
+сообщение — W20 midpoint x1024, W20 finish вне записи.
+У W18 эффекта в этом прогоне нет (−53 667,5 B после x-контроля).
+У родившихся между W16 и W18 живых к последней точно
+наблюдаемой точке 118 144 B. Во время записи нет материала
+для привязки раннего остатка к владельцу.
+
+Второй подъём также после capture, около строки 60 577 /
+60 306 принятых движений, E21 x123,146, 183,721 мс после W20.
+На x-контроле +601 325,5 B по 32 и +578 982,5 B по 80 строкам.
+Две границы разделяет 23 836 строк. Поддержки закономерности
+ёмкостей 2^n нет. 47 Vulkan encoders / 752 handles закрылись,
+сумма измеренных barrier vectors у cuts 96 256 B.
+В следующем wrapper используем count trigger 30 000 и тот же
+12% guard. Прежний collector почти подошёл к общему 8 GiB,
+поэтому лимит не увеличиваем.
+
+[Маршрут и хеши](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/run/report.json) ·
+[Первый переход до attach](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/run/w12-pre-attach-step.json)
+
+Параллельный skin sampler 224adc8 собран как обычный release.
+В production diff только QueryParIter для независимых суставов.
+Точный тест сохранения rotation bits/change ticks требует
+ComputeTaskPool в изолированной fixture и прошёл отдельно.
+Workspace тесты 239/0/1, форматирование и strict Clippy прошли.
+[Рецепт сборки](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/parallel-skin-build/manifest.json)
+
+Обычный A/B/B/A закрыл четыре процесса viewer/PresentMon.
+Обе руки подтвердили 200k данные, 5000 weighted draws,
+2277 static groups и одинаковое покрытие. Эксперимент 224adc8
+отклонён. По одинаковому x/фокусу p95 App A→B
+9,348→13,190 мс на первой паре и 9,696→13,049 на второй.
+p95 Game 4,103→7,009 и 4,154→6,699.
+p95 Render 8,752→9,154 и 9,129→9,191.
+PresentMon в измеренной подвыборке ~8,35 мс.
+В обычной трассе дополнительное время видно перед
+записью Game, но стоимость queue/fork-join каждого
+ComputeTaskPool worker вне измерения. Сам sampler
+имеет exact tick/pose proof в headless test. В production
+он остаётся последовательным. Отдельный визуальный overlay
+остановлен после решения на основании обычных замеров.
+[Обычная сводка](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/parallel-skin-performance/ordinary-abba/report.json)
+
+Исправленный count-trigger wrapper отслеживает полные
+CSV rows через bounded cursor и подключает collector на
+30 000 ready-accepted. Два коротких независимых архива
+проверили переход через границу при разном cadence и
+разбитом входном буфере. Actual heartbeat/handshake
+подтверждаются только в native. Сборка и исходные данные
+сохраняют точный 2771939, 11 laps и 12% collector guard.
+[Независимый heap отчёт](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/analysis/RESULTS.md)
