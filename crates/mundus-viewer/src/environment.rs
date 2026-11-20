@@ -100,41 +100,82 @@ pub struct WaterNormals(pub Handle<Image>);
 
 impl FromWorld for WaterNormals {
     fn from_world(world: &mut World) -> Self {
-        // Different integer frequencies give the tangent-space ripples a seamless tile.
-        const SIZE: u32 = 64;
-        let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-        for z in 0..SIZE {
-            for x in 0..SIZE {
-                let u = std::f32::consts::TAU * x as f32 / SIZE as f32;
-                let v = std::f32::consts::TAU * z as f32 / SIZE as f32;
-                let a = (u + 2.0 * v).cos();
-                let b = (3.0 * u - v).cos();
-                let n = Vec3::new(0.28 * a + 0.30 * b, 0.56 * a - 0.10 * b, 1.0).normalize();
-                pixels.extend(
-                    n.to_array()
-                        .map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8),
-                );
-                pixels.push(255);
+        // Exterior lighting is opt-in and can show large, minified bodies of water.
+        // Keep the original single-level sampling for the legacy appearance.
+        let exterior = world
+            .get_resource::<crate::config::ExteriorView>()
+            .is_some_and(|view| view.atmosphere.is_some());
+        Self(
+            world
+                .resource_mut::<Assets<Image>>()
+                .add(water_normal_image(exterior)),
+        )
+    }
+}
+
+fn water_normal_image(mipmapped: bool) -> Image {
+    fn texel(normal: Vec3) -> [u8; 4] {
+        let [r, g, b] = normal
+            .to_array()
+            .map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8);
+        [r, g, b, 255]
+    }
+
+    // Different integer frequencies give the tangent-space ripples a seamless tile.
+    const SIZE: u32 = 64;
+    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    let mut means = Vec::with_capacity(if mipmapped { (SIZE * SIZE) as usize } else { 0 });
+    for z in 0..SIZE {
+        for x in 0..SIZE {
+            let u = std::f32::consts::TAU * x as f32 / SIZE as f32;
+            let v = std::f32::consts::TAU * z as f32 / SIZE as f32;
+            let a = (u + 2.0 * v).cos();
+            let b = (3.0 * u - v).cos();
+            let n = Vec3::new(0.28 * a + 0.30 * b, 0.56 * a - 0.10 * b, 1.0).normalize();
+            pixels.extend(texel(n));
+            if mipmapped {
+                means.push(n);
             }
         }
-        let mut image = Image::new(
-            Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            pixels,
-            TextureFormat::Rgba8Unorm,
-            RenderAssetUsages::RENDER_WORLD,
-        );
-        image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-            address_mode_u: ImageAddressMode::Repeat,
-            address_mode_v: ImageAddressMode::Repeat,
-            ..ImageSamplerDescriptor::linear()
-        });
-        Self(world.resource_mut::<Assets<Image>>().add(image))
     }
+
+    let mut mip_count = 1;
+    let mut size = SIZE as usize;
+    while mipmapped && size > 1 {
+        let mut lower = Vec::with_capacity((size / 2).pow(2));
+        for z in (0..size).step_by(2) {
+            for x in (0..size).step_by(2) {
+                let i = z * size + x;
+                let mean = (means[i] + means[i + 1] + means[i + size] + means[i + size + 1]) * 0.25;
+                // Keep this mean unnormalized for the next level so that each
+                // base texel has equal weight. Normalize only the stored normal.
+                pixels.extend(texel(mean.normalize()));
+                lower.push(mean);
+            }
+        }
+        means = lower;
+        size /= 2;
+        mip_count += 1;
+    }
+
+    let mut image = Image::new_uninit(
+        Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.mip_level_count = mip_count;
+    image.data = Some(pixels);
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        ..ImageSamplerDescriptor::linear()
+    });
+    image
 }
 
 pub fn water(surface: WaterSurface) -> Result<(Mesh, StandardMaterial, WaterFlow), String> {
