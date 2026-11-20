@@ -300,6 +300,8 @@ fn parse_args(
 
 fn main() -> Result<AppExit, Box<dyn Error>> {
     let started = Instant::now();
+    #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+    allocator_metrics::start_selected_heap();
     let Some(LaunchOptions {
         sources,
         user_dir,

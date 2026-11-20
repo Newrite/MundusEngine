@@ -911,7 +911,13 @@ pub(crate) fn record(
         return;
     }
     let flushed = route.flush(&mut terrain, &mut meshes, &mut textures);
-    match result.and_then(|_| Ok(flushed?)) {
+    let result = result.and_then(|_| Ok(flushed?));
+    #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+    let result = result.and_then(|()| {
+        crate::allocator_metrics::flush_selected_heap(&route.directory, route.recorded_rows)?;
+        Ok(())
+    });
+    match result {
         Ok(()) => {
             exit.write(AppExit::Success);
         }

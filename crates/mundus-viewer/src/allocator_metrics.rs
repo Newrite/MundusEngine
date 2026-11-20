@@ -6,8 +6,19 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
+#[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+mod selected_heap;
+#[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+use selected_heap::{Operation, SELECTED_HEAP, SelectedHeap};
+#[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+pub(crate) use selected_heap::{flush_selected_heap, start_selected_heap};
+
 #[global_allocator]
-static ALLOCATOR: MeasuredSystem = MeasuredSystem::new();
+static ALLOCATOR: MeasuredSystem = MeasuredSystem {
+    #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+    selected_heap: Some(&SELECTED_HEAP),
+    ..MeasuredSystem::new()
+};
 
 pub(crate) fn live_requested_bytes() -> usize {
     ALLOCATOR.live.load(Relaxed)
@@ -22,6 +33,8 @@ struct MeasuredSystem {
     live: AtomicUsize,
     #[cfg(feature = "allocator-size-buckets")]
     buckets: [SizeBucket; usize::BITS as usize],
+    #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+    selected_heap: Option<&'static SelectedHeap>,
 }
 
 impl MeasuredSystem {
@@ -30,6 +43,8 @@ impl MeasuredSystem {
             live: AtomicUsize::new(0),
             #[cfg(feature = "allocator-size-buckets")]
             buckets: [const { SizeBucket::new() }; usize::BITS as usize],
+            #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+            selected_heap: None,
         }
     }
 
@@ -94,30 +109,65 @@ impl SizeBucket {
 }
 
 // SAFETY: Every operation forwards the caller's original pointer, sizes and layout to System.
-// Accounting uses only nonallocating atomics and never accesses the allocation itself.
+// Accounting and selected address capture never access the allocation itself.
 unsafe impl GlobalAlloc for MeasuredSystem {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+        let attempt = self
+            .selected_heap
+            .and_then(|log| log.begin(Operation::Alloc, 0, layout.size(), 0));
         // SAFETY: The caller supplies a valid, nonzero allocation layout.
-        self.record_result(unsafe { System.alloc(layout) }, 0, layout.size())
+        let result = self.record_result(unsafe { System.alloc(layout) }, 0, layout.size());
+        #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+        if let Some(attempt) = attempt {
+            attempt.finish(result.addr());
+        }
+        result
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+        let attempt = self
+            .selected_heap
+            .and_then(|log| log.begin(Operation::AllocZeroed, 0, layout.size(), 0));
         // SAFETY: Same layout contract as alloc. System initializes the returned memory.
-        self.record_result(unsafe { System.alloc_zeroed(layout) }, 0, layout.size())
+        let result = self.record_result(unsafe { System.alloc_zeroed(layout) }, 0, layout.size());
+        #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+        if let Some(attempt) = attempt {
+            attempt.finish(result.addr());
+        }
+        result
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+        let attempt = self
+            .selected_heap
+            .and_then(|log| log.begin(Operation::Dealloc, layout.size(), 0, ptr.addr()));
         self.live.fetch_sub(layout.size(), Relaxed);
         #[cfg(feature = "allocator-size-buckets")]
         self.buckets[layout.size().ilog2() as usize].remove(layout.size());
         // SAFETY: The caller transfers a live System allocation with its original layout.
         unsafe { System.dealloc(ptr, layout) };
+        #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+        if let Some(attempt) = attempt {
+            attempt.finish(0);
+        }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+        let attempt = self
+            .selected_heap
+            .and_then(|log| log.begin(Operation::Realloc, layout.size(), new_size, ptr.addr()));
         // SAFETY: The caller owns ptr with this layout and supplies a valid nonzero new size.
         let result = unsafe { System.realloc(ptr, layout, new_size) };
-        self.record_result(result, layout.size(), new_size)
+        let result = self.record_result(result, layout.size(), new_size);
+        #[cfg(all(feature = "allocator-selected-stacks", target_os = "windows"))]
+        if let Some(attempt) = attempt {
+            attempt.finish(result.addr());
+        }
+        result
     }
 }
 
