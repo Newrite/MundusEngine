@@ -243,10 +243,11 @@ fn authored_static_lods_round_trip_their_own_triangles_and_reject_invalid_chains
         };
         let expected: MeshGeometry = serde_json::from_value(authored.clone()).unwrap();
         let triangles = |mesh: &MeshGeometry| {
-            let mut faces: Vec<_> = mesh
-                .indices
-                .chunks_exact(3)
-                .map(|tri| [tri[0], tri[1], tri[2]].map(|i| vertex_bits(mesh.vertices[i as usize])))
+            let (indices, remainder) = mesh.indices.as_chunks::<3>();
+            assert!(remainder.is_empty());
+            let mut faces: Vec<_> = indices
+                .iter()
+                .map(|triangle| triangle.map(|index| vertex_bits(mesh.vertices[index as usize])))
                 .collect();
             faces.sort_unstable();
             faces
