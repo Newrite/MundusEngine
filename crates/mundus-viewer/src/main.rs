@@ -515,6 +515,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             app.add_plugins(EguiPlugin::default())
                 .add_systems(EguiPrimaryContextPass, editor::panel);
             if output.is_none() && capture_spawn.is_none() {
+                render::viewport_depth::install(&mut app);
                 app.add_systems(
                     PostUpdate,
                     editor::viewport_pick::pick
