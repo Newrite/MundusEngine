@@ -187,9 +187,9 @@ impl TerrainStream {
     pub(super) fn release_staged(&mut self, name: &str) -> io::Result<()> {
         let room = self.rooms.get_mut(name).expect("editing room");
         let staged = std::mem::take(&mut room.edits.staged);
-        for (&coord, a) in &staged {
+        for &coord in staged.keys() {
             room.edits.remaining.insert(coord);
-            room.edits.remaining_gpu += a.request.cost.gpu;
+            room.edits.remaining_gpu += room.source.coarse_cost(coord).gpu;
         }
         room.edits.discarded += staged.len() as u64;
         for a in staged.into_values() {
@@ -299,10 +299,12 @@ impl TerrainStream {
         let r = a.request.clone();
         let id = a.buffers.surface.mesh.id();
         self.note("edit_staged", &r, Some(id), 0, a.buffers.counts)?;
-        let e = &mut self.rooms.get_mut(&r.space).expect("editing room").edits;
+        let room = self.rooms.get_mut(&r.space).expect("editing room");
+        let reservation = room.source.coarse_cost(r.coord).gpu;
+        let e = &mut room.edits;
         let removed = e.remaining.remove(&r.coord);
         debug_assert!(removed);
-        e.remaining_gpu -= r.cost.gpu;
+        e.remaining_gpu -= reservation;
         e.staged.insert(r.coord, a);
         if !e.remaining.is_empty() {
             return Ok(());
@@ -316,6 +318,12 @@ impl TerrainStream {
             let p = room.pages.get_mut(&i).expect("resident edited page");
             let mesh = &a.buffers.surface.mesh;
             let id = mesh.id();
+            a.buffers.surface.bind_compact(
+                &mut p.compact_entity,
+                p.entity,
+                stream.layers(&r.space),
+                commands,
+            );
             commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
             stream.bind_terrain_lod(&r.space, p.entity, id);
             p.held = false;

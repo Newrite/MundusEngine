@@ -1,5 +1,5 @@
 use super::{
-    Buffer, Cell, Cost, Room,
+    Buffer, Cell, Cost, Room, compact,
     cover::{CoverTile, select_cover},
     in_radius,
 };
@@ -47,6 +47,7 @@ struct Ticket {
 }
 
 struct Allocation {
+    compact_entity: Option<Entity>,
     ticket: Ticket,
     buffer: Buffer,
     bounds: Aabb,
@@ -54,6 +55,7 @@ struct Allocation {
 }
 
 struct Retired {
+    compact: Option<compact::Ids>,
     ticket: Ticket,
     id: AssetId<Mesh>,
     confirmed_bytes: u64,
@@ -272,6 +274,7 @@ impl Ledger {
         let id = allocation.buffer.mesh.id();
         self.note("retire", &allocation.ticket, Some(id), 0)?;
         self.retired.push(Retired {
+            compact: allocation.buffer.compact_ids(),
             confirmed_bytes: allocation.ticket.cost.gpu,
             ticket: allocation.ticket,
             id,
@@ -831,7 +834,8 @@ impl Overview {
                                     cut.note_progress(job.ticket.key, self.ledger.frame);
                                 }
                                 job.stage = Stage::Uploading {
-                                    buffer: Buffer::new(built.mesh, meshes),
+                                    buffer: Buffer::new(built.mesh, meshes)
+                                        .with_compact(built.compact),
                                     bounds: built.bounds,
                                     result: None,
                                 };
@@ -866,6 +870,7 @@ impl Overview {
                             self.fail(&job.ticket, &error)?;
                         }
                         self.ledger.retired.push(Retired {
+                            compact: buffer.compact_ids(),
                             id: buffer.mesh.id(),
                             ticket: job.ticket,
                             confirmed_bytes: 0,
@@ -873,6 +878,7 @@ impl Overview {
                         continue;
                     }
                     let allocation = Allocation {
+                        compact_entity: None,
                         ticket: job.ticket,
                         buffer,
                         bounds,
@@ -966,6 +972,12 @@ impl Overview {
                     if stream.bind_coarse(space, entity, a.buffer.mesh.id(), room.material.id()) {
                         commands.entity(entity).insert(NoFrustumCulling);
                     }
+                    a.buffer.bind_compact(
+                        &mut a.compact_entity,
+                        entity,
+                        stream.layers(space),
+                        commands,
+                    );
                     a.entity = Some(entity);
                     self.ledger
                         .note("show", &a.ticket, Some(a.buffer.mesh.id()), 0)?;
@@ -973,6 +985,7 @@ impl Overview {
                 (false, Some(entity)) => {
                     stream.unbind_coarse(space, entity);
                     commands.entity(entity).despawn();
+                    a.compact_entity = None; // Despawning the owner also despawns its child.
                     a.entity = None;
                     self.ledger
                         .note("hide", &a.ticket, Some(a.buffer.mesh.id()), 0)?;
@@ -987,6 +1000,7 @@ impl Overview {
         &mut self,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
+        gpu: &compact::Gpu,
     ) -> io::Result<()> {
         for job in &mut self.jobs {
             let Stage::Uploading { buffer, result, .. } = &mut job.stage else {
@@ -995,9 +1009,12 @@ impl Overview {
             if result.is_some() {
                 continue;
             }
-            match buffer.uploaded(meshes, allocator) {
+            match buffer.ready(gpu, meshes, allocator) {
                 Ok(false) => continue,
                 Ok(true) => {
+                    if let Some(ids) = buffer.compact_ids() {
+                        ids.note("gpu_ready", buffer.mesh.id());
+                    }
                     self.ledger.confirmed += job.ticket.cost.gpu;
                     self.ledger
                         .note("gpu_ready", &job.ticket, Some(buffer.mesh.id()), 0)?;
@@ -1008,11 +1025,18 @@ impl Overview {
         }
         for i in (0..self.ledger.retired.len()).rev() {
             let id = self.ledger.retired[i].id;
-            if meshes.get(id).is_none()
+            if self.ledger.retired[i]
+                .compact
+                .as_ref()
+                .is_none_or(|ids| ids.released(gpu))
+                && meshes.get(id).is_none()
                 && allocator.mesh_vertex_slice(&id).is_none()
                 && allocator.mesh_index_slice(&id).is_none()
             {
                 let r = self.ledger.retired.swap_remove(i);
+                if let Some(ids) = &r.compact {
+                    ids.note("gpu_release", r.id);
+                }
                 self.ledger.reserved -= r.ticket.cost.gpu;
                 self.ledger.confirmed -= r.confirmed_bytes;
                 self.ledger.note("gpu_release", &r.ticket, Some(id), 0)?;

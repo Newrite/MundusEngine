@@ -110,7 +110,7 @@ pub(super) struct LiveRoom {
     pub phase: EditPhase,
     discarded: u64,
     before: BTreeMap<Cell, TerrainSample>,
-    dirty: BTreeSet<TerrainTile>,
+    pub(super) dirty: BTreeSet<TerrainTile>,
     plan: Option<Plan>,
     pub staged: BTreeMap<Cell, Allocation>,
 }
@@ -301,13 +301,16 @@ impl TerrainStream {
                     Owner {
                         mesh: a.buffers.surface.mesh.id(),
                         digest: a.request.digest.expect("editor geometry source digest"),
-                        cost: a.request.cost,
+                        cost: if a.request.lod == TerrainLod::Coarse {
+                            room.source.coarse_cost(coord)
+                        } else {
+                            a.request.cost
+                        },
                     },
                 );
             }
         }
-        self.overview
-            .edit_owners(name, &room.live.dirty, &mut owners);
+        self.overview.edit_owners(name, room, &mut owners);
         owners
     }
 
@@ -464,6 +467,7 @@ impl TerrainStream {
                 .copied()
         {
             let mut r = room.page(coord).unwrap().coarse.request.clone();
+            r.cost = p.owners[&k].cost;
             r.edit_epoch = room.live.epoch;
             r.view = if room.main { "main" } else { "portal" };
             self.start_snapshot(r, Some(Ok(p.queued.remove(&k).unwrap())))?;
@@ -541,6 +545,12 @@ impl TerrainStream {
                     let mesh = a.buffers.surface.mesh.clone();
                     let page = r.pages.get_mut(&r.source.index(coord).unwrap()).unwrap();
                     if page.fine.is_none() {
+                        a.buffers.surface.bind_compact(
+                            &mut page.compact_entity,
+                            page.entity,
+                            stream.layers(name),
+                            commands,
+                        );
                         commands.entity(page.entity).insert(Mesh3d(mesh.clone()));
                         if page.visible {
                             stream.bind_terrain_lod(name, page.entity, mesh.id());

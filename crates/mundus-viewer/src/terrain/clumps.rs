@@ -2,7 +2,7 @@ use bevy::{
     math::{DVec2, DVec3},
     prelude::*,
 };
-use mundus_world::{Bounds, GrassPatchIndex, TerrainLayout, TerrainPage};
+use mundus_world::{Bounds, GrassPatch, GrassPatchIndex, TerrainLayout, TerrainPage};
 
 pub const MAX_LEVEL: u8 = 3;
 pub const MAX_PER_TILE: usize = TerrainLayout::PAGE_CELLS.pow(2) as usize;
@@ -16,8 +16,9 @@ pub(super) struct Grid {
     bounds: [[f32; 2]; 2],
     step: f64,
     stride: u32,
-    first: [u32; 2],
-    end: [u32; 2],
+    first: [u64; 2],
+    end: [u64; 2],
+    subdivisions: u32,
     level: u8,
 }
 
@@ -27,37 +28,56 @@ impl Grid {
         [min, max]: [[u32; 2]; 2],
         bounds: [[f32; 2]; 2],
         level: u8,
+        compact: bool,
     ) -> Self {
         let spacing = f64::from(layout.spacing);
         let stride = (4.0 / spacing)
             .ceil()
             .clamp(1.0, f64::from(u32::MAX >> MAX_LEVEL)) as u32
             * (1 << level);
+        let subdivisions = if compact { 4 } else { 1 };
         Self {
+            subdivisions,
             origin: layout.origin.map(f64::from),
             bounds,
-            step: spacing * f64::from(stride),
+            step: spacing * f64::from(stride) / f64::from(subdivisions),
             stride,
-            first: min.map(|i| i.div_ceil(stride)),
-            end: max.map(|i| i.div_ceil(stride)),
+            first: min.map(|i| {
+                let first = u64::from(i) * u64::from(subdivisions);
+                if compact {
+                    first / u64::from(stride)
+                } else {
+                    first.div_ceil(u64::from(stride))
+                }
+            }),
+            end: max.map(|i| (u64::from(i) * u64::from(subdivisions)).div_ceil(u64::from(stride))),
             level,
         }
     }
 
-    fn point(&self, cell: [u32; 2]) -> ([f32; 2], u64) {
-        let [x, z] = cell.map(|i| i * self.stride);
-        let seed = (u64::from(x) << 32) | u64::from(z);
+    fn point(&self, cell: [u64; 2]) -> ([f32; 2], u64) {
+        let [x, z] = cell.map(|i| i * u64::from(self.stride));
+        let seed = if self.subdivisions == 1 {
+            x << 32 | z
+        } else {
+            x.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ z
+        };
         let base_step = self.step / f64::from(1 << self.level);
         let point = std::array::from_fn(|axis| {
-            let jitter = 0.32 + 0.36 * f64::from(unit(seed, axis as u64));
-            (self.origin[axis] + f64::from(cell[axis]) * self.step + jitter * base_step) as f32
+            let noise = f64::from(unit(seed, axis as u64));
+            let jitter = if self.subdivisions == 1 {
+                0.32 + 0.36 * noise
+            } else {
+                0.08 + 0.84 * noise
+            };
+            (self.origin[axis] + cell[axis] as f64 * self.step + jitter * base_step) as f32
         });
         (point, seed)
     }
 
-    fn candidates(&self, min: DVec2, max: DVec2) -> [std::ops::Range<u32>; 2] {
+    fn candidates(&self, min: DVec2, max: DVec2) -> [std::ops::Range<u64>; 2] {
         std::array::from_fn(|i| {
-            let cell = |x: f64| ((x - self.origin[i]) / self.step).floor() as u32;
+            let cell = |x: f64| ((x - self.origin[i]) / self.step).floor() as u64;
             let start = cell(min[i]).saturating_sub(1).max(self.first[i]);
             let end = cell(max[i]).saturating_add(2).min(self.end[i]);
             start..end
@@ -80,73 +100,102 @@ pub(super) fn emit(
     mut visit: impl FnMut(Clump),
 ) -> usize {
     let mut written = 0;
-    let width = grid.end[0] - grid.first[0];
-    let mut visited = [false; MAX_PER_TILE];
-    for [ia, ib, ic] in page.indices.as_chunks::<3>().0 {
-        let verts = [*ia, *ib, *ic].map(|i| page.vertices[i as usize]);
-        let [a, b, c] = verts.map(|v| Vec3::from_array(v.position).as_dvec3());
-        let [a_xz, b_xz, c_xz] = [a, b, c].map(|p| DVec2::new(p.x, p.z));
-        let u = b_xz - a_xz;
-        let v = c_xz - a_xz;
-        let det = u.perp_dot(v);
-        if det == 0.0 {
-            continue;
+    grid.visit(page, |root, _, seed, material| {
+        if let Some(tint) = patch_sample(
+            patches,
+            root.xz().to_array(),
+            material,
+            strength,
+            seed,
+            |p| p.color,
+        ) {
+            let point = root.xz().to_array();
+            let footprint = (0..2)
+                .map(|i| (point[i] - grid.bounds[0][i]).min(grid.bounds[1][i] - point[i]))
+                .fold(f32::INFINITY, f32::min);
+            let radius = (grid.step as f32 * 0.27)
+                .min(1.0 + 0.64 * f32::from(grid.level))
+                .min(footprint * 0.97);
+            if let Some(clump) = make_clump(root, radius, tint, seed, world_bounds) {
+                written += 1;
+                visit(clump);
+            }
         }
-        let [xs, zs] = grid.candidates(a_xz.min(b_xz).min(c_xz), a_xz.max(b_xz).max(c_xz));
-        for z in zs {
-            for x in xs.clone() {
-                let slot = ((z - grid.first[1]) * width + x - grid.first[0]) as usize;
-                if visited[slot] {
-                    continue;
-                }
-                let (point, seed) = grid.point([x, z]);
-                if !(0..2).all(|i| grid.bounds[0][i] <= point[i] && point[i] < grid.bounds[1][i]) {
-                    continue;
-                }
-                let q = DVec2::from_array(point.map(f64::from)) - a_xz;
-                let wb = q.perp_dot(v) / det;
-                let wc = u.perp_dot(q) / det;
-                let weights = [1.0 - wb - wc, wb, wc];
-                if weights.iter().any(|w| *w < -1e-10) {
-                    continue;
-                }
-                visited[slot] = true;
-                let material = (0..3)
-                    .max_by(|&i, &j| weights[i].total_cmp(&weights[j]))
-                    .map(|i| verts[i].material)
-                    .unwrap();
-                let Some(tint) = patch_tint(patches, point, material, strength, seed) else {
-                    continue;
-                };
-                let root = DVec3::new(
-                    f64::from(point[0]),
-                    weights[0] * a.y + wb * b.y + wc * c.y,
-                    f64::from(point[1]),
-                )
-                .as_vec3();
-                let footprint = (0..2)
-                    .map(|i| (point[i] - grid.bounds[0][i]).min(grid.bounds[1][i] - point[i]))
-                    .fold(f32::INFINITY, f32::min);
-                let radius = (grid.step as f32 * 0.27)
-                    .min(1.00 + 0.64 * f32::from(grid.level))
-                    .min(footprint * 0.97);
-                if let Some(clump) = make_clump(root, radius, tint, seed, world_bounds) {
-                    written += 1;
-                    visit(clump);
+    });
+    written
+}
+
+impl Grid {
+    pub(super) fn rect(&self) -> [[f32; 2]; 2] {
+        self.bounds
+    }
+    pub(super) fn level(&self) -> u8 {
+        self.level
+    }
+    pub(super) fn visit(&self, page: &TerrainPage, mut visit: impl FnMut(Vec3, Vec2, u64, u16)) {
+        let grid = self;
+        let width = grid.end[0] - grid.first[0];
+        let mut visited = vec![false; (width * (grid.end[1] - grid.first[1])) as usize];
+        for [ia, ib, ic] in page.indices.as_chunks::<3>().0 {
+            let verts = [*ia, *ib, *ic].map(|i| page.vertices[i as usize]);
+            let [a, b, c] = verts.map(|v| Vec3::from_array(v.position).as_dvec3());
+            let [a_xz, b_xz, c_xz] = [a, b, c].map(|p| DVec2::new(p.x, p.z));
+            let u = b_xz - a_xz;
+            let v = c_xz - a_xz;
+            let det = u.perp_dot(v);
+            if det == 0.0 {
+                continue;
+            }
+            let slope = Vec2::new(
+                (((b.y - a.y) * v.y - (c.y - a.y) * u.y) / det) as f32,
+                (((c.y - a.y) * u.x - (b.y - a.y) * v.x) / det) as f32,
+            );
+            let [xs, zs] = grid.candidates(a_xz.min(b_xz).min(c_xz), a_xz.max(b_xz).max(c_xz));
+            for z in zs {
+                for x in xs.clone() {
+                    let slot = ((z - grid.first[1]) * width + x - grid.first[0]) as usize;
+                    if visited[slot] {
+                        continue;
+                    }
+                    let (point, seed) = grid.point([x, z]);
+                    if !(0..2)
+                        .all(|i| grid.bounds[0][i] <= point[i] && point[i] < grid.bounds[1][i])
+                    {
+                        continue;
+                    }
+                    let q = DVec2::from_array(point.map(f64::from)) - a_xz;
+                    let wb = q.perp_dot(v) / det;
+                    let wc = u.perp_dot(q) / det;
+                    let weights = [1.0 - wb - wc, wb, wc];
+                    if weights.iter().any(|w| *w < -1e-10) {
+                        continue;
+                    }
+                    visited[slot] = true;
+                    let material = (0..3)
+                        .max_by(|&i, &j| weights[i].total_cmp(&weights[j]))
+                        .map(|i| verts[i].material)
+                        .unwrap();
+                    let root = DVec3::new(
+                        f64::from(point[0]),
+                        weights[0] * a.y + wb * b.y + wc * c.y,
+                        f64::from(point[1]),
+                    )
+                    .as_vec3();
+                    visit(root, slope, seed, material);
                 }
             }
         }
     }
-    written
 }
 
-fn patch_tint(
+pub(super) fn patch_sample<T>(
     patches: &GrassPatchIndex,
     point: [f32; 2],
     material: u16,
     strength: f32,
     seed: u64,
-) -> Option<[f32; 3]> {
+    sample: impl Fn(&GrassPatch) -> T,
+) -> Option<T> {
     let mut best = None;
     let mut density = 0.0;
     let bounds = [point, point.map(f32::next_up)];
@@ -157,7 +206,7 @@ fn patch_tint(
                 || patch.terrain_materials.binary_search(&material).is_ok())
         {
             density = patch.density;
-            best = Some(patch.color);
+            best = Some(sample(patch));
         }
     });
     (unit(seed, 2) < strength * (density / (density + 2.5)))

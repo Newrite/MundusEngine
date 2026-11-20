@@ -42,6 +42,15 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex_no_morph.instance_index);
 
+@if(MUNDUS_COMPACT_TUFT) {
+    let tuft = mesh_functions::mundus_tuft_vertex(vertex.position, mesh_world_from_local);
+    vertex.position = tuft.position;
+    @if(VERTEX_NORMALS)
+    vertex.normal = tuft.normal;
+    @if(VERTEX_COLORS)
+    vertex.color = vec4(vertex.color.rgb * tuft.tint, vertex.color.a);
+}
+
 @if(SKINNED)
     // Use vertex_no_morph.instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
     // See https://github.com/gfx-rs/naga/issues/2416 .

@@ -1,4 +1,4 @@
-use super::{Request, TerrainAppearance, clumps};
+use super::{Request, TerrainAppearance, clumps, compact};
 use crate::{
     config::TerrainGrass,
     environment::{self, GrassCounts},
@@ -20,6 +20,7 @@ use std::sync::Arc;
 const GRASS_BLADE_BYTES: u64 = 3 * (12 + 12);
 
 pub(super) struct OverviewMesh {
+    pub compact: Option<compact::Page>,
     pub mesh: Mesh,
     pub bytes: u64,
     pub bounds: Aabb,
@@ -37,6 +38,7 @@ pub(crate) struct PageSource {
     data: PageData,
     patches: GrassPatchIndex,
     clumps: bool,
+    compact: Option<Arc<compact::Templates>>,
     blade_fade: Option<[f32; 2]>,
     pub bounds: Bounds,
     pub full_coarse_gpu: u128,
@@ -64,6 +66,7 @@ impl PageSource {
             data,
             patches: GrassPatchIndex::new(patches),
             clumps: false,
+            compact: None,
             blade_fade: None,
             bounds,
             full_coarse_gpu: 0,
@@ -88,16 +91,18 @@ impl PageSource {
         source
     }
 
-    pub(crate) fn enable_clumps(&mut self) {
+    pub(crate) fn enable_grass_geometry(&mut self, templates: Option<Arc<compact::Templates>>) {
         if self.clumps {
             return;
         }
         self.clumps = true;
+        self.compact = templates;
+        let reservation = self.clump_reservation(0);
         for cost in self.coarse.iter_mut().flatten() {
-            cost.gpu += clumps::RESERVATION;
+            cost.gpu += reservation;
         }
-        self.coarse_gpu += clumps::RESERVATION;
-        self.full_coarse_gpu += u128::from(self.page_count()) * u128::from(clumps::RESERVATION);
+        self.coarse_gpu += reservation;
+        self.full_coarse_gpu += u128::from(self.page_count()) * u128::from(reservation);
     }
 
     pub(crate) fn enable_blade_fade(&mut self, range: [f32; 2], detail_radius: f32) {
@@ -138,6 +143,7 @@ impl PageSource {
                 [first, end],
                 [first_world, end_world],
                 tile.level,
+                self.compact.is_some(),
             ),
             self.bounds,
         ))
@@ -218,7 +224,11 @@ impl PageSource {
 
     fn clump_reservation(&self, level: u8) -> u64 {
         if self.clumps && level <= clumps::MAX_LEVEL {
-            clumps::RESERVATION
+            if self.compact.is_some() {
+                compact::reservation()
+            } else {
+                clumps::RESERVATION
+            }
         } else {
             0
         }
@@ -319,20 +329,55 @@ impl PageSource {
             coord: r.coord,
         };
         let grid = self.page_clump_grid(tile, r.lod);
+        let (grid, compact) = self.grass_geometry(
+            &page,
+            grid,
+            appearance,
+            (r.lod == TerrainLod::Fine)
+                .then_some(self.blade_fade)
+                .flatten(),
+        );
         let (mesh, surface_bytes, clumps) = surface_mesh(page, appearance, &self.patches, grid);
         if r.lod == TerrainLod::Coarse || self.blade_fade.is_some() {
-            self.note_clumps(&r.space, tile, clumps);
+            self.note_grass(&r.space, tile, clumps, compact.as_ref());
         }
-        let bytes = surface_bytes + counts.blades as u64 * self.blade_bytes();
+        let bytes = surface_bytes
+            + compact.as_ref().map_or(0, compact::Page::bytes)
+            + counts.blades as u64 * self.blade_bytes();
         if bytes > r.cost.gpu {
             return Err("terrain page exceeded its GPU reservation".into());
         }
         Ok(Built {
+            compact,
             mesh,
             grass,
             counts,
             bytes,
         })
+    }
+
+    fn grass_geometry(
+        &self,
+        page: &TerrainPage,
+        grid: Option<(clumps::Grid, Bounds)>,
+        appearance: Option<&TerrainAppearance>,
+        fade: Option<[f32; 2]>,
+    ) -> (Option<(clumps::Grid, Bounds)>, Option<compact::Page>) {
+        let Some(templates) = &self.compact else {
+            return (grid, None);
+        };
+        let compact = grid.and_then(|(grid, bounds)| {
+            compact::Page::build(
+                page,
+                grid,
+                &self.patches,
+                appearance?.grass?.strength,
+                bounds,
+                fade,
+                templates.clone(),
+            )
+        });
+        (None, compact)
     }
 
     fn page_clump_grid(
@@ -362,7 +407,17 @@ impl PageSource {
         Some(Cost { logical, read, gpu })
     }
 
-    fn note_clumps(&self, space: &str, tile: TerrainTile, count: usize) {
+    fn note_grass(
+        &self,
+        space: &str,
+        tile: TerrainTile,
+        count: usize,
+        compact: Option<&compact::Page>,
+    ) {
+        if self.compact.is_some() {
+            debug!(target: "mundus_grass_compact", event="build", space, level=tile.level, x=tile.coord[0], z=tile.coord[1], roots=compact.map_or(0, compact::Page::count), reserved_bytes=self.clump_reservation(tile.level), draw_bytes=compact.map_or(0, compact::Page::bytes));
+            return;
+        }
         let reservation = self.clump_reservation(tile.level);
         if reservation != 0 {
             debug!(
@@ -420,9 +475,11 @@ impl PageSource {
             {
                 return Err(format!("terrain tile {tile:?} is outside space {space}"));
             }
-            let (mesh, bytes, clumps) =
-                surface_mesh(page, appearance, &self.patches, self.clump_grid(tile));
-            self.note_clumps(space, tile, clumps);
+            let (grid, compact) =
+                self.grass_geometry(&page, self.clump_grid(tile), appearance, None);
+            let (mesh, surface_bytes, clumps) = surface_mesh(page, appearance, &self.patches, grid);
+            self.note_grass(space, tile, clumps, compact.as_ref());
+            let bytes = surface_bytes + compact.as_ref().map_or(0, compact::Page::bytes);
             if bytes > cost.gpu {
                 return Err("overview exceeded its GPU reservation".into());
             }
@@ -431,6 +488,7 @@ impl PageSource {
                 .filter(|a| a.center.is_finite() && a.half_extents.is_finite())
                 .ok_or_else(|| format!("unrepresentable terrain overview bounds {tile:?}"))?;
             Ok(OverviewMesh {
+                compact,
                 mesh,
                 bytes,
                 bounds,
@@ -544,6 +602,7 @@ fn turf_color(
 }
 
 pub(super) struct Built {
+    pub compact: Option<compact::Page>,
     pub mesh: Mesh,
     pub grass: Vec<(Mesh, StandardMaterial)>,
     pub counts: GrassCounts,
@@ -722,7 +781,7 @@ mod tests {
         };
         let legacy = PageSource::new(layout, PageData::Cooked, vec![patch.clone()], bounds);
         let mut source = PageSource::new(layout, PageData::Cooked, vec![patch], bounds);
-        source.enable_clumps();
+        source.enable_grass_geometry(None);
         let appearance = TerrainAppearance {
             grass: Some(TerrainGrass {
                 strength: 1.0,

@@ -234,6 +234,7 @@ impl Default for ExteriorShadows {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TerrainGrass {
+    pub compact_tufts: bool,
     pub strength: f32,
     pub patch_size_meters: f32,
     #[serde(deserialize_with = "specified")]
@@ -243,6 +244,7 @@ pub struct TerrainGrass {
 impl Default for TerrainGrass {
     fn default() -> Self {
         Self {
+            compact_tufts: false,
             strength: 0.8,
             patch_size_meters: 96.0,
             blade_fade_meters: None,
@@ -489,6 +491,12 @@ impl Overrides {
             }
         }
         if let Some(grass) = settings.terrain_grass {
+            if grass.strength > 0.0
+                && grass.compact_tufts
+                && settings.terrain.gpu_bytes < crate::terrain::compact::TEMPLATE_BYTES
+            {
+                return Err("terrain GPU budget cannot fit shared compact grass templates".into());
+            }
             if !(0.0..=1.0).contains(&grass.strength) {
                 return Err("terrain_grass.strength must be between 0 and 1".into());
             }

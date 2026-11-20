@@ -380,6 +380,7 @@ pub struct Stream {
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
     pub(crate) terrain_clumps: bool,
+    pub(crate) tuft_templates: Option<Arc<crate::terrain::compact::Templates>>,
     pub(crate) terrain_blade_fade: Option<([f32; 2], f32)>,
     held_skins: HashMap<String, HeldSkins>,
     retiring_skins: Vec<RetiringSkins>,
@@ -426,6 +427,7 @@ impl Stream {
             skin_settings: default(),
             skin_seconds: 0.0,
             terrain_clumps: false,
+            tuft_templates: None,
             terrain_blade_fade: None,
             held_skins: default(),
             retiring_skins: default(),
@@ -1262,7 +1264,7 @@ pub fn stream_spaces(
                             && let Some(source) = &mut room.terrain
                         {
                             let source = Arc::get_mut(source).expect("unpublished terrain source");
-                            source.enable_clumps();
+                            source.enable_grass_geometry(stream.tuft_templates.clone());
                             if let Some((range, detail_radius)) = stream.terrain_blade_fade {
                                 source.enable_blade_fade(range, detail_radius);
                             }

@@ -11,6 +11,70 @@ import package::render::{
 import bevy_render::maths::{affine3_to_square, mat2x4_f32_to_mat3x3_unpack};
 import bevy_render::mesh::metadata_types::MeshMetadata;
 
+@if(MUNDUS_COMPACT_TUFT)
+struct MundusRoot {
+    position: vec3<f32>,
+    tint_fit: u32,
+    low: f32,
+    high: f32,
+    width: f32,
+    slope: u32,
+};
+@if(MUNDUS_COMPACT_TUFT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage, read> mundus_roots: array<MundusRoot>;
+@if(MUNDUS_COMPACT_TUFT)
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<uniform> mundus_tuft_geometry: vec4<f32>;
+@if(MUNDUS_COMPACT_TUFT)
+struct MundusTuftVertex {
+    position: vec3<f32>,
+    normal: vec3<f32>,
+    tint: vec3<f32>,
+};
+@if(MUNDUS_COMPACT_TUFT)
+fn mundus_tuft_vertex(encoded: vec3<f32>, model: mat4x4<f32>) -> MundusTuftVertex {
+    var out: MundusTuftVertex;
+    out.normal = vec3(0.,1.,0.);
+    let index = u32(encoded.x);
+    let slot = index / 32u;
+    // All vertices of an unused slot coincide and rasterize no fragments.
+    if slot >= arrayLength(&mundus_roots) { return out; }
+    let root = mundus_roots[slot];
+    out.position = root.position;
+    let bits = bitcast<vec2<u32>>(root.position.xz);
+    var hash = (bits.x * 0x9e3779b1u) ^ (bits.y * 0x85ebca77u);
+    hash = (hash ^ (hash >> 16u)) * 0x7feb352du;
+    let rotation = f32(hash >> 8u) * (6.2831853 / 16777216.);
+    if mundus_tuft_geometry.y > 0. {
+        let world_root = (model * vec4(root.position, 1.)).xz;
+        let d = distance(world_root, view.lod_view_world_position.xz);
+        let fade = smoothstep(mundus_tuft_geometry.x, mundus_tuft_geometry.y, d);
+        if f32(hash & 65535u) / 65536. >= fade { return out; }
+    }
+    let x_axis = vec2(cos(rotation), sin(rotation));
+    let z_axis = vec2(-x_axis.y, x_axis.x);
+    let center = x_axis * encoded.y + z_axis * encoded.z;
+    let direction = normalize(center);
+    let side = vec2(-direction.y,direction.x);
+    let blade = (index & 31u) / 4u;
+    let corner = index & 3u;
+    let fraction = fract(f32(blade) * 0.618034 + f32(hash & 255u) / 256.);
+    let height = mix(root.low, root.high, fraction);
+    let lean = 0.20 + 0.21 * fraction;
+    let tint_fit = unpack4x8unorm(root.tint_fit);
+    var xz = center * mundus_tuft_geometry.z;
+    if corner == 2u { xz += direction * (height * lean); }
+    else { xz += side * (select(-0.5,0.5,corner == 1u) * root.width); }
+    xz *= tint_fit.a;
+    let oct = unpack2x16snorm(root.slope);
+    let slope = oct / max(1. - abs(oct.x) - abs(oct.y), 1. / 32767.);
+    out.position += vec3(xz.x, dot(slope,xz) + select(0.,height,corner == 2u), xz.y);
+    let fitted_lean = lean * tint_fit.a;
+    let facing = -direction - slope * fitted_lean;
+    out.normal = normalize(vec3(facing.x, fitted_lean, facing.y));
+    out.tint = select(pow((tint_fit.rgb + 0.055) / 1.055, vec3(2.4)), tint_fit.rgb / 12.92, tint_fit.rgb <= vec3(0.04045));
+    return out;
+}
+
 @if(MUNDUS_GRASS_BLADE_FADE)
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> mundus_blade_fade: vec4<f32>;
 

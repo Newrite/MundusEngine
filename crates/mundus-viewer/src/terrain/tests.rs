@@ -16,7 +16,7 @@ fn fine_grass_keeps_the_standard_draw_after_render_only_extraction() {
         vec![],
         room.source.bounds,
     );
-    source.enable_clumps();
+    source.enable_grass_geometry(None);
     room.source = Arc::new(source);
     let page = room.page([0, 0]).unwrap();
     let parent = page.entity;

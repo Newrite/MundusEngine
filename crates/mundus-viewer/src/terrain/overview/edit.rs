@@ -46,18 +46,25 @@ impl Overview {
     pub(in crate::terrain) fn edit_owners(
         &self,
         space: &str,
-        dirty: &BTreeSet<TerrainTile>,
+        room: &Room,
         owners: &mut BTreeMap<Product, Owner>,
     ) {
         if let Some((_, cut)) = self.rooms.get(space) {
-            for key in cut.active.iter().filter(|key| dirty.contains(&key.tile)) {
+            for key in cut
+                .active
+                .iter()
+                .filter(|key| room.live.dirty.contains(&key.tile))
+            {
                 let a = &cut.assets[key];
                 owners.insert(
                     Product::Far(*key),
                     Owner {
                         mesh: a.buffer.mesh.id(),
                         digest: a.ticket.digest.expect("editor tile snapshot"),
-                        cost: a.ticket.cost,
+                        cost: room
+                            .source
+                            .overview_cost(key.tile)
+                            .expect("active tile has a reservation"),
                     },
                 );
             }
@@ -100,6 +107,10 @@ impl Overview {
     ) -> io::Result<()> {
         let old = &self.rooms[space].1.assets[&key];
         let ticket = Ticket {
+            cost: room
+                .source
+                .overview_cost(key.tile)
+                .expect("active tile has a reservation"),
             edit_epoch: room.live.epoch,
             digest: Some(snapshot.source_hash()),
             view: if room.main { "main" } else { "portal" },
@@ -145,6 +156,13 @@ impl Overview {
         let old = cut.assets.get_mut(&key).expect("current owner");
         new.entity = old.entity;
         if let Some(entity) = new.entity {
+            new.compact_entity = old.compact_entity.take();
+            new.buffer.bind_compact(
+                &mut new.compact_entity,
+                entity,
+                stream.layers(space),
+                commands,
+            );
             self.ledger
                 .note("hide", &old.ticket, Some(old.buffer.mesh.id()), 0)?;
             commands
