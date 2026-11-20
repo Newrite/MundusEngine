@@ -291,3 +291,26 @@ PNG из исходного pack, повторно открытого editor и 
 Все 13 команд завершились с кодом 0, отрицательный контроль ROI
 снова отклонён. Шестикруговой замер выше относится к `71edc86`.
 [Нативный повтор round trip](../../../artifacts/current-71edc86/editor-virtual/native/run-7d83481-1/report.json)
+
+### Повтор редактора на World V7
+
+На `02ab82dfe9db634dddb7bdbee7a3d5fcbccf8b15` release
+egui-тест провёл Height, Smooth, Paint, перенос размещений,
+Undo/Redo и Save. Он записал отдельный слой V7 с 97 семплами.
+Семь исходных файлов до и после проверки совпали по SHA-256.
+Обычные 960×600 viewer и cooker использовали точную копию
+авторской World V7 сцены.
+
+Loose reopen и обычный pack подтвердили ID `sculpture-west`,
+base `sculpture`, маркер `inspectable` и X −1,7 м вместо −2,2 м
+на шести точках в каждом маршруте. Каждый маршрут прошёл
+две стороны портала. Независимая проверка сверила 1 734 вершины,
+две изменённые fine pages, 13 семплов на шве и семь точных
+общих рёбер. В заранее выбранной области сада изменились
+10 225 пикселей между базой и правкой. После повторного открытия
+эта область совпала между loose и pack.
+
+Инкрементальный cook записал 6 записей и 35 199 B, оставив
+8 terrain page products в кэше. Повтор записал 0 B и сохранил
+тот же active index. Все 13 subprocess receipts завершились
+с кодом 0. [Отчёт](../../../artifacts/room-transform-roots/editor-v7/run-02ab82df/report.json) · [Команды](../../../artifacts/room-transform-roots/editor-v7/run-02ab82df/commands.jsonl)

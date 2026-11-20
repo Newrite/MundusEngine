@@ -54,11 +54,11 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | STREAM | OPEN | `71edc86` прошёл 315,214 с принятого движения за 6 кругов на 200k, 0 holds, с точными readback и проверенным lifetime. Tracy `31006b4` на одном круге дал CPU streaming p95/p99 0,427/0,499 мс. Полный целевой exterior открыт. [Шесть кругов](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [CPU](PLACEMENT_BVH_LAYOUT_EVIDENCE.md#нативный-контроль-стриминга) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | `71edc86`: p95/p99 таймера приложения 17,543/18,186 мс, GPU RenderGraph 4,015/4,562 мс. Все 19 711 принятых кадров движения сопоставлены с CPU/GPU. На кругах 4–6 WDDM и логические резервы стабильны, медиана рабочего набора 673,520→677,418 МиБ. Полный целевой маршрут, plateau RAM и фактический показ открыты. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [Память](ROUTE_HEAP_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
+| PERF | BLOCKED | На V7 mixed `02ab82d` среднее двух p95 интервала приложения 14,260 мс, Game 6,424 мс, GPU RenderGraph 3,849 мс. PresentMon p95 смены кадра около 16,67 мс. На четырёх отдельных 54,73-секундных кругах GPU/CPU строки сопоставлены, 0 holds. Полный маршрут, порог 8,33 мс и plateau актуального целевого мира открыты. [ABBA](SKINNED_LOAD_EVIDENCE.md#независимые-деревья-трансформов) |
 | START | BLOCKED | `71edc86` на 3440/200k после буферизированного чтения: полный GPU readback 4,221–4,460 с от создания процесса, 96 точных mip, 97 terrain owners и два mesh LOD. Состояние OS/device/shader caches, cold I/O и целевой corpus открыты. [Готовность](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
-| EDITOR | OPEN | На `71edc86` production egui подтвердил выбор из списка, move/Undo/Redo, Height/Smooth/Paint через шов и Save. Независимый loose editor и packed runtime подтвердили pose/base/Inspectable и совпадение ROI. В `7d83481` список проверен на 200k и V7 слой и 66 PNG совпали при повторе. Ray pick и полный целевой мир открыты. [Round trip](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#редактор-и-repack) · [200k](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#список-размещений-на-200-тысяч-строк) |
+| EDITOR | OPEN | На `02ab82d` World V7 production egui подтвердил move/Undo/Redo, Height/Smooth/Paint через шов и Save. Loose reopen и реальный packed viewer подтвердили pose/base/Inspectable, 7 точных общих рёбер и одинаковый ROI. Repack записал 35 199 B, повтор 0 B. Полный целевой мир открыт. [Round trip V7](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#повтор-редактора-на-world-v7) |
 | IDENTITY | OPEN | `cc90e36` подтвердил основной depth attachment при выборе авторских границ и тот же `sculpture-west` после V7 Save, reopen, cook, batching и reload в Portal Lab. CPU oracle на `46fde97` проверил 120 лучей на 200k. Выбор по ID примитива, прямой выбор члена cooked batch и целевой мир открыты. [Проверка](VIEWPORT_PICK_EVIDENCE.md) |
-| QUALITY | OPEN | `82dde34` прошёл 237 workspace release тестов, fmt, строгий workspace Clippy, парный нативный horizon и контроль skinning и его выгрузки. Source-equivalent код интегрирован в `e182603`. Редакторская проверка глубины на `cc90e36` отдельно замкнула V7 save/reopen/cook/repack. Полный целевой набор открыт. [Проверки](SKINNED_LOAD_EVIDENCE.md) |
+| QUALITY | OPEN | `02ab82d` прошёл 237 workspace release тестов, fmt, строгий workspace Clippy, четыре нативных пролёта ABBA, отдельный skin pose/shadow/eviction proof и World V7 editor round trip. Полный целевой набор открыт. [Нативные проверки](SKINNED_LOAD_EVIDENCE.md#независимые-деревья-трансформов) |
 
 ## Работа и исполнители
 
@@ -3524,3 +3524,74 @@ propagation 0,977/2,171 мс, CPU visibility 0,364/0,416 мс.
 
 Goal API active. Нативные viewer/cooker/Tracy процессы закрыты.
 Полная приёмка исходного Tamriel остаётся открытой.
+
+### 2026-11-20. Иерархия анимированных размещений
+
+Рабочая база `84379f2`, чистая. Предыдущий ход завершил
+V7 cook/VFS, нативную проверку поз, теней и выгрузки, полёт
+и Tracy на `82dde34`. Обычный смешанный маршрут дал p95/p99
+14,129/15,748 мс. В диагностике pose loop 2,155 мс p95,
+propagation 0,977 мс p95 и 12,375 мс на худшем кадре.
+
+В Bevy 0.20.1 изменившаяся кость помечает всех предков.
+Propagation пишет GlobalTransform грязного корня даже при
+неизменном Transform. Его дочерние узлы проверяют этот флаг.
+Сегодня почти все размещения и скелеты делят один корень.
+Для V7 выбрали два независимых корня в одной записи Resident.
+Второй появляется только у пространства со skinned draws.
+Оба корня в мировом identity. Главный остаётся владельцем
+terrain и прежних статических draws. Рендер-слой, порядок
+записей, позы, дедупликация и лимит костей не пересчитываются.
+Оба дерева удаляются в release/replacement, в том числе если
+rig ещё не успел установиться. Палитры освобождаются только
+после прежнего подтверждения extraction.
+
+Самопроверка. Отделение только ложной зависимости dirty
+не меняет временную выборку поз, видимость, геометрию или
+данные V7. Проверяем собственный механизм вместо изменения
+глобального поведения vendored Bevy. Тест на настоящем
+TransformPlugin с одной анимированной и одной статической
+веткой фиксирует изменение кадра кости при неизменном tick
+GlobalTransform статического корня. Тем же тестом проверяем
+перемещение authored draw и полную выгрузку обоих деревьев.
+Нативно — прежние pose/shadow/portal controls. Обычный A/B
+на одном final V7 mixed pack, 3440×1440, pitch 0, прогрев
+pack перед каждым запуском. При возможности ABBA с фиксацией
+startup, движения, p95/p99 CPU и GPU, RAM и ухода комнат.
+Сравниваем только одинаковые фазы и охват. Один Tracy
+повтор используется отдельно при необходимости атрибуции.
+
+`room_transform_roots` (Sol / high) подтвердил исходную ошибку
+на `84379f2`: кость двигалась, change tick общего корня
+изменился 4406 → 4417 при том же тике статического draw.
+На `02ab82d` тот же тест подтверждает неподвижный статический
+корень, редактирование мировой позы и удаление двух деревьев,
+включая скелетный draw до подготовки joint. `fmt`, 237
+release-тестов и strict workspace Clippy прошли.
+[Бинарники](../../../artifacts/room-transform-roots/build-02ab82d/manifest.json)
+
+`world_v7_editor_proof` (Sol / high) завершил V7 round trip
+на том же commit. 13 команд exit 0, 1 734 проверки вершин,
+семь точных швов, 10 225 пикселей правки в garden ROI.
+ROI одинаков в loose reopen и pack. Repack 35 199 B,
+повтор 0 B. Прогон редактора завершён до серии ABBA.
+[Отчёт](../../../artifacts/room-transform-roots/editor-v7/run-02ab82df/report.json)
+
+`transform_roots_measurement` (Sol / high) завершил ABBA
+на одном packed 200k World V7 с 5k веток. Среднее двух p95
+Game 7,811 → 6,424 мс, после Route Record 5,195 → 3,702 мс.
+App 14,080 → 14,260 мс, GPU 3,854 → 3,849 мс, PresentMon
+около 16,67 мс p95 во всех четырёх. Пик WS 798,35 → 798,46 МиБ.
+Первое сравнение остановил лишний порог разрыва выборок
+Win32; чистая серия сохранила полные QPC окна и записала
+фактические разрывы. Максимум Render CPU остаётся предметом
+разбора: на B p95 участка Render Before Commands → PostCleanup
+13,52–13,78 мс, включая ожидания.
+[Четыре круга](../../../artifacts/room-transform-roots/abba-02/abba-report.json)
+
+`current_editor_proof` подтвердил native loose/pack позы,
+shadow-only контроль и release/reuse на `02ab82d`.
+Код `02ab82d` вошёл fast-forward. Ветка цели остаётся
+активной. Принятый прогон проверяет оригинальный
+инженерный корпус. Полный Tamriel, длинный актуальный
+проход с plateau и порог 120 FPS остаются открытыми.
