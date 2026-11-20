@@ -1232,22 +1232,41 @@ pub fn stream_spaces(
                                         &mut materials,
                                     );
                                     let material = mat.id();
-                                    let entity = parent
-                                        .spawn((
-                                            Transform::IDENTITY,
-                                            MeshMaterial3d(mat),
-                                            layers.clone(),
-                                            batch.instances,
-                                            batch.bounds,
-                                            NoAutoAabb,
-                                            NoAutomaticBatching,
-                                        ))
-                                        .id();
-                                    let group = mesh_groups
-                                        .entry(subject.mesh.expect("prepared static mesh"))
-                                        .or_default();
-                                    group.draws.push(assets.len());
-                                    assets.push((entity, None, material));
+                                    let mut entity = parent.spawn((
+                                        Transform::IDENTITY,
+                                        MeshMaterial3d(mat),
+                                        layers.clone(),
+                                        batch.instances,
+                                        batch.bounds,
+                                        NoAutoAabb,
+                                        NoAutomaticBatching,
+                                    ));
+                                    let mesh = match batch.geometry {
+                                        batches::BatchGeometry::Mesh(slot) => {
+                                            mesh_groups.entry(slot).or_default().draws.push(assets.len());
+                                            None
+                                        }
+                                        batches::BatchGeometry::Primitive(slot) => {
+                                            let BaseGeometry::Primitive { primitive } = &base.geometry else {
+                                                unreachable!("prepared primitive batch");
+                                            };
+                                            let mesh = shared.primitive(slot, *primitive, &mut meshes);
+                                            let id = mesh.id();
+                                            entity.insert(Mesh3d(mesh));
+                                            Some(id)
+                                        }
+                                    };
+                                    let entity = entity.id();
+                                    if let BaseAlpha::Mask { cutoff } = base.alpha {
+                                        debug!(target: "mundus_mask_pages",
+                                            space = %load.space, representative = %p.id,
+                                            entity_bits = entity.to_bits(), count = batch.count,
+                                            geometry = if mesh.is_some() { "primitive" } else { "mesh" },
+                                            cutoff_bits = cutoff.to_bits(), texture_slot = ?subject.texture,
+                                            "mask batch installed"
+                                        );
+                                    }
+                                    assets.push((entity, mesh, material));
                                     static_draws.counts.push(batch.count);
                                 }
                                 let mut skinned_bounds =
@@ -1607,7 +1626,7 @@ fn prepare(
     })
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum AlphaKey {
     Opaque,
     Mask(u32),

@@ -1,14 +1,14 @@
 use std::num::NonZeroU32;
 
-use super::PreparedPlacements;
-use crate::{ModelSlots, transform};
+use super::{AlphaKey, PreparedPlacements};
+use crate::{ModelSlots, texture::SubjectBounds, transform};
 use bevy::{
     camera::primitives::Aabb,
     math::{Affine3A, DVec3},
     pbr::StaticMeshInstances,
     prelude::*,
 };
-use mundus_world::{Bounds, WorldIndex};
+use mundus_world::{BaseAlpha, BaseGeometry, Bounds, WorldIndex};
 
 #[derive(Default)]
 pub(super) struct BatchPlan {
@@ -20,13 +20,41 @@ pub(super) struct BatchPlan {
 pub(super) struct Batch {
     pub first: usize,
     pub count: u32,
+    pub geometry: BatchGeometry,
     pub bounds: Aabb,
     pub instances: StaticMeshInstances,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum BatchGeometry {
+    Mesh(usize),
+    Primitive(usize),
+}
+
+impl BatchGeometry {
+    fn local_bounds(self, world: &WorldIndex) -> Bounds {
+        match self {
+            Self::Mesh(slot) => world.meshes[slot].bounds,
+            Self::Primitive(slot) => {
+                let BaseGeometry::Primitive { primitive } = &world.base_objects[slot].geometry
+                else {
+                    unreachable!("prepared primitive batch");
+                };
+                let half = SubjectBounds::primitive_half_extent(*primitive);
+                Bounds {
+                    min: (-half).to_array(),
+                    max: half.to_array(),
+                }
+            }
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
-    mesh: usize,
+    // Opaque groups keep their existing order and get first claim on the budget.
+    alpha: AlphaKey,
+    geometry: BatchGeometry,
     color: [u32; 3],
     texture: Option<usize>,
     cell: [i64; 3],
@@ -54,11 +82,18 @@ impl BatchPlan {
         let mut candidates = Vec::new();
         for (ordinal, p) in placements.records.iter().enumerate() {
             let subject = placements.index.subject(ordinal);
-            let Some(mesh) = subject.mesh else { continue };
-            let base = &world.base_objects[slots.bases[&p.base]];
-            if !base.alpha.is_opaque() || world.meshes[mesh].skin.is_some() {
-                continue;
-            }
+            let base_slot = slots.bases[&p.base];
+            let base = &world.base_objects[base_slot];
+            let alpha = match base.alpha {
+                BaseAlpha::Opaque {} => AlphaKey::Opaque,
+                BaseAlpha::Mask { cutoff } => AlphaKey::Mask(cutoff.to_bits()),
+                BaseAlpha::Blend { .. } => continue,
+            };
+            let geometry = match subject.mesh {
+                Some(mesh) if world.meshes[mesh].skin.is_none() => BatchGeometry::Mesh(mesh),
+                None if matches!(alpha, AlphaKey::Mask(_)) => BatchGeometry::Primitive(base_slot),
+                _ => continue,
+            };
             let cell = std::array::from_fn(|i| {
                 ((f64::from(p.pose.translation[i]) - f64::from(origin[i])) / cell_meters).floor()
             });
@@ -71,7 +106,8 @@ impl BatchPlan {
             }
             candidates.push((
                 Key {
-                    mesh,
+                    alpha,
+                    geometry,
                     color: base.color.map(f32::to_bits),
                     texture: subject.texture,
                     cell: cell.map(|x| x as i64),
@@ -96,8 +132,8 @@ impl BatchPlan {
                     .iter()
                     .map(|(_, i)| transform(placements.records[*i].pose).compute_affine())
                     .collect();
-                let Some(bounds) = union_bounds(&poses, world.meshes[chunk[0].0.mesh].bounds)
-                else {
+                let geometry = chunk[0].0.geometry;
+                let Some(bounds) = union_bounds(&poses, geometry.local_bounds(world)) else {
                     continue;
                 };
                 let Some(instances) = StaticMeshInstances::new(poses.into()) else {
@@ -112,6 +148,7 @@ impl BatchPlan {
                 plan.groups.push(Batch {
                     first: chunk[0].1,
                     count: count as u32,
+                    geometry,
                     bounds,
                     instances,
                 });
@@ -175,7 +212,7 @@ fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<Aabb> {
 mod tests {
     use super::*;
     use crate::{SceneIndex, config::DEFAULT_STATIC_MESH_BATCH_CELL_METERS};
-    use mundus_world::{Placement, Pose};
+    use mundus_world::{Placement, Pose, Primitive};
     use std::{collections::BTreeMap, sync::Arc};
 
     #[test]
@@ -215,15 +252,40 @@ mod tests {
         );
         let mut masked = sculpture.clone();
         masked.id = "masked".into();
-        masked.alpha = mundus_world::BaseAlpha::Mask { cutoff: 0.5 };
+        masked.alpha = BaseAlpha::Mask { cutoff: 0.5 };
+        let mut masked_high = masked.clone();
+        masked_high.id = "mask-high".into();
+        masked_high.alpha = BaseAlpha::Mask {
+            cutoff: 0.5_f32.next_up(),
+        };
+        let mut masked_painted = masked.clone();
+        masked_painted.id = "mask-texture".into();
+        masked_painted.base_color_texture = painted.base_color_texture.clone();
+        let mut masked_box = masked.clone();
+        masked_box.id = "mask-box".into();
+        masked_box.geometry = world
+            .base_objects
+            .iter()
+            .find(|b| b.id == "courtyard-floor")
+            .unwrap()
+            .geometry
+            .clone();
+        let mut masked_other_box = masked_box.clone();
+        masked_other_box.id = "mask-box-other".into();
         let mut blended = sculpture.clone();
         blended.id = "blended".into();
-        blended.alpha = mundus_world::BaseAlpha::Blend { opacity: 1.0 };
+        blended.alpha = BaseAlpha::Blend { opacity: 1.0 };
+        let mut blended_box = masked_box.clone();
+        blended_box.id = "blend-box".into();
+        blended_box.alpha = blended.alpha;
         let mut skinned = sculpture.clone();
         skinned.id = "skinned".into();
         skinned.geometry = mundus_world::BaseGeometry::Mesh {
             mesh: "weighted".into(),
         };
+        let mut masked_skinned = skinned.clone();
+        masked_skinned.id = "mask-skin".into();
+        masked_skinned.alpha = masked.alpha;
         let mut weighted = world.meshes[0].clone();
         weighted.id = "weighted".into();
         weighted.lods.truncate(1);
@@ -233,9 +295,19 @@ mod tests {
             rig_bytes: 32,
         });
         world.meshes.push(weighted);
-        world
-            .base_objects
-            .extend([tinted, painted, masked, blended, skinned]);
+        world.base_objects.extend([
+            tinted,
+            painted,
+            masked,
+            masked_high,
+            masked_painted,
+            masked_box,
+            masked_other_box,
+            blended,
+            blended_box,
+            skinned,
+            masked_skinned,
+        ]);
         let index = SceneIndex::new(Arc::new(world));
         let origin = [-200., -96., 230.];
         let edge = cell_meters.get() as f32;
@@ -252,8 +324,14 @@ mod tests {
                 ("z", "sculpture", 1, [2., 0., edge]),
                 ("primitive", "courtyard-floor", 2, [2., 0., 0.]),
                 ("masked", "masked", 3, [2., 0., 0.]),
+                ("mask-high", "mask-high", 2, [2., 0., 0.]),
+                ("mask-texture", "mask-texture", 2, [2., 0., 0.]),
+                ("mask-box", "mask-box", 5, [2., 0., 0.]),
+                ("mask-box-other", "mask-box-other", 2, [2., 0., 0.]),
                 ("blended", "blended", 3, [2., 0., 0.]),
+                ("blend-box", "blend-box", 2, [2., 0., 0.]),
                 ("skinned", "skinned", 3, [2., 0., 0.]),
+                ("mask-skin", "mask-skin", 3, [2., 0., 0.]),
             ] {
                 if i >= n {
                     continue;
@@ -272,7 +350,7 @@ mod tests {
             }
         }
         let placements = PreparedPlacements::new(records, &index.0, &index.2, false).unwrap();
-        assert_eq!(placements.pose_bytes, 3 * 8 * 64 * 2);
+        assert_eq!(placements.pose_bytes, 6 * 8 * 64 * 2);
         let stride = StaticMeshInstances::instance_stride();
         let build = |cap, bytes| {
             BatchPlan::build(
@@ -319,9 +397,29 @@ mod tests {
                 if let Some(g) = *group {
                     observed[g].push(ordinal);
                     let batch = &plan.groups[g];
-                    let slot = placements.index.subject(ordinal).mesh.unwrap();
-                    let local = index.0.meshes[slot].bounds;
-                    let affine = transform(placements.records[ordinal].pose).compute_affine();
+                    let p = &placements.records[ordinal];
+                    let subject = placements.index.subject(ordinal);
+                    let local = match batch.geometry {
+                        BatchGeometry::Mesh(slot) => {
+                            assert_eq!(subject.mesh, Some(slot));
+                            index.0.meshes[slot].bounds
+                        }
+                        BatchGeometry::Primitive(slot) => {
+                            assert!(subject.mesh.is_none());
+                            assert_eq!(slot, index.2.bases[&p.base]);
+                            let BaseGeometry::Primitive {
+                                primitive: Primitive::Box { size },
+                            } = index.0.base_objects[slot].geometry
+                            else {
+                                panic!("fixture box");
+                            };
+                            Bounds {
+                                min: size.map(|v| -v * 0.5),
+                                max: size.map(|v| v * 0.5),
+                            }
+                        }
+                    };
+                    let affine = transform(p.pose).compute_affine();
                     for x in [local.min[0], local.max[0]] {
                         for y in [local.min[1], local.max[1]] {
                             for z in [local.min[2], local.max[2]] {
@@ -340,15 +438,24 @@ mod tests {
                     (batch.count as usize, batch.first)
                 );
             }
-            let mut reference: Vec<_> = expected
-                .iter()
-                .filter(|(key, _)| !matches!(**key, "primitive" | "masked" | "blended" | "skinned"))
-                .flat_map(|(_, v)| v.chunks(cap.min(256) as usize))
-                .filter(|m| m.len() >= 2)
-                .map(<[usize]>::to_vec)
-                .collect();
-            reference.sort();
-            observed.sort();
+            let reference: Vec<_> = [
+                "color",
+                "normal",
+                "y",
+                "x",
+                "texture",
+                "mesh",
+                "masked",
+                "mask-texture",
+                "mask-box",
+                "mask-box-other",
+                "mask-high",
+            ]
+            .into_iter()
+            .flat_map(|key| expected[key].chunks(cap.min(256) as usize))
+            .filter(|m| m.len() >= 2)
+            .map(<[usize]>::to_vec)
+            .collect();
             assert_eq!(observed, reference);
             let members = reference.iter().map(Vec::len).sum::<usize>();
             assert_eq!(plan.reserved_bytes, members as u64 * stride);
@@ -361,6 +468,9 @@ mod tests {
         let partial = build(256, 2 * stride + 1);
         assert_eq!(partial.reserved_bytes, 2 * stride);
         assert_eq!(partial.by_ordinal.iter().flatten().count(), 2);
+        for &ordinal in &expected["color"][..2] {
+            assert_eq!(partial.by_ordinal[ordinal], Some(0));
+        }
         assert_eq!(partial.groups.len(), 1);
         assert_eq!(partial.groups[0].instances.instance_range(), 0..2);
         assert_eq!(partial.groups[0].instances.page_instance_count(), 2);
