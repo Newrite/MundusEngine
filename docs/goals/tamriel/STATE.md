@@ -3959,3 +3959,132 @@ worker с тем же порядком фаз применения, если п�
 приёмке сравниваем render coverage, stable IDs, снимки,
 рабочий набор и чётко определённый кадр разворота.
 [Разбор trace](../../../artifacts/room-transform-roots/render-wgpu-256-9bfe20d/turn-tail.json)
+
+### 2026-11-20. Команды кадра и последовательный collect
+
+Предыдущий ход — продвижение: `1106be6` сохранил
+последний submitted GPU readback. `60946f6` содержит
+шесть кругов 256 м, полный startup и разбивку фокуса.
+Новые сравнения используют тот же mixed World V7 pack
+и прежний графический пресет. Изменение шага ячейки
+затрагивает отсечение групп и контролируется отдельно.
+
+Для обычного хвоста делаем обратимую пробу 256 → 512 м
+на одном frozen `f2b87ac` и только по JSON. Одна пара
+проверяет, окупает ли снижение числа групп GPU-стоимость
+более широких bounds. Сверяем точные 97 mip и 3 mesh slots,
+скелетные draw, стабильный путь и фокус, все readback.
+Сравниваем App, Render, GPU, физический показ и память.
+Пара определяет перспективность, а не приёмку; выигрыш
+требует обратного порядка и проверки объектов/теней.
+Default 128 м сохраняет исходное поведение.
+
+Отдельная ветка Bevy проверяет причину выброса на повороте.
+Trace-only A размечает collect после завершения scope:
+aggregate prepared insert/update, removals и retries,
+время каждого drain. В B меняется передача результатов:
+один owned пакет на worker вместо сообщения на объект.
+Порядок применения сохраняется: prepared → removed → reextract,
+быстрый путь существующего GPU input неизменен. Проверки
+сверяют числа по категориям, предыдущий transform, повторное
+использование слотов и readiness. Никаких spans на объект.
+A/B с одинаковой диагностикой на том же повороте. Приёмка
+требует подтверждённого выигрыша и неизменного покрытия.
+
+Сборки и GPU-прогоны сериализованы. Начинается ordinary
+проба на готовом бинарнике. В это время можно писать
+изолированный патч без Cargo. Для фактических render
+команд отдельно проверяется минимальный способ задействовать
+пометки opaque и shadow в закреплённом wgpu 30.0.2.
+
+`transform_roots_measurement` (Sol/high) выполнил 256→512
+на одном `f2b87ac`; единственный дельта-ключ в JSON.
+6 538→6 570 полных CPU/GPU joins, 0 holds/drops.
+97 точных mip, 3 mesh slots, все 5 000 skin draws.
+Native groups 2 183→1 200, физические mesh draws
+7 188→6 202 при тех же 187 410 logical placements.
+Независимый расчёт 512 м пока отсутствует, два runtime
+свидетельства совпадают. Foreground App p95 9,326→8,891,
+Render 8,698→8,315, GPU 4,082→4,384 мс, PresentMon
+8,3501→8,3493. Интервалы ≥1,5 периода 25/6 483→0/6 512.
+Пик WS 755,20→759,10 МиБ. Все 57/56 выборок PID viewer,
+62/93 app rows с неопределённым фокусом отдельно.
+Пиксельная разница в четырёх согласованных позах
+0,21–0,34%, живую анимацию отделить по этим кадрам нельзя.
+512 м остаётся контролем одной пары, 8,33 мс App открыты.
+[Обычная пара](../../../artifacts/room-transform-roots/static-cells-512/ab/report.json)
+
+Сборки collector A `9eccbab` и B `f02893b`
+заморожены. A добавляет aggregate trace, B только
+передачу одного пакета на worker. B прошёл 239
+release тестов и strict workspace Clippy. Одно
+vendored предупреждение `unused-qualifications`
+сохранено в журнале сборки. Baseline rustfmt upstream
+проверен отдельным диффом. Native обе стороны дали
+6 438/6 465 полных joins и то же startup/terrain coverage.
+[Гейты](../../../artifacts/room-transform-roots/mesh-collector-transfer/B/manifest.json) ·
+[Логи трасс](../../../artifacts/room-transform-roots/mesh-collector-transfer/ab/capture-report.json)
+
+На первом движении на запад обе стороны имеют
+17 076 visible, 17 063 main added, 9 CPU queues,
+18 204 prepared inserts, 0 updates и 269 removal requests.
+Collector A/B 4,630/4,073 мс, producer join
+1,217/1,181, prepared drain 3,393/2,873 мс.
+Shutdown poll отмечен not_attempted на обеих сторонах,
+все GPU строки `ok`. A foreground,
+B background. 4 511 steady pairs с одинаковыми
+операциями, совпавшего подтверждённого фокуса 0.
+Получен повод испытать передачу пакетами при одинаковом
+фокусе. Выигрыш обычного кадра пока открыт.
+[Работа по кадрам](../../../artifacts/room-transform-roots/mesh-collector-transfer/reduction/report.json)
+
+`viewport_render_research` (Astra/high) заморозил
+локальный overlay wgpu-core 30.0.2 на runtime
+`f2b87ac`. Счётчик выдаётся после успешного encode.
+Из 6 441 кадров движения 6 440 содержат один main
+opaque и два directional shadow pass. Последняя строка
+6659 target passes не содержит. 19 320 меток
+в движении, все найдены с тем же encoder и точным
+Render turn. Main p95/p99 1 725/1 896 draw
+и 1 616/1 779 bind; слот 2 меша даёт 1 613/1 776.
+Draw и mesh binds составляют 99,02% от 11 007 901
+записанных main команд. Измерены частоты команд.
+[Команды](../../../artifacts/room-transform-roots/render-command-counts/counts.json)
+
+Следующий steady-state эксперимент направлен на
+существующий `StaticMeshInstanceBuffers`. Сейчас
+каждая готовая группа удерживает отдельный storage
+buffer и model bind group; draw использует 0..count.
+Проверяем разделение по GPU page и metadata slab,
+передаём в direct draw диапазон внутри общей страницы.
+Оставляем группировку 256 м, culling bounds, material
+slot, stable placement ID и видимые transforms.
+Проверка должна разделять текущие logical bytes и
+физические capacity, включая retired resources.
+Публикуем группу только при готовом диапазоне и
+актуальном metadata binding. Проверяем eviction,
+re-entry, две комнаты, mesh LOD/material revision,
+native визуальные и редакторские контроли.
+Успех — меньше SetMeshBindGroup в той же сцене,
+затем обычный A/B под теми же условиями.
+
+Отдельный B repeat `f02893b` дал 6 437 полных joins
+и 117/117 foreground выборок, максимальный разрыв 0,479 с
+против 7,444 с у исходного A. На первом западном
+кадре совпали все 11 work counts, включая 18 204
+prepared inserts и 269 removal requests. Позиции
+отличались на 14,9 мм. Collector 4,630→4,389 мс,
+producer join 1,217→1,076, prepared drain
+3,393→3,291 мс. Вся Render turn 22,526→22,543 мс.
+У 3 673 matched steady pairs p95 collector немного
+снизился, p99 вырос. Выигрыш 0,52 мс в prepared drain
+первой пары не повторился. Одна A трасса повторно
+использована. B остаётся в экспериментальной ветке.
+[Native повтор](../../../artifacts/room-transform-roots/mesh-collector-transfer/ab-repeat/capture-report.json) ·
+[Повторный разбор](../../../artifacts/room-transform-roots/mesh-collector-transfer/reduction-repeat/report.json)
+
+На базе `60946f6` новых production правок нет.
+Следующий приоритет — общие mesh bindings с точным
+учётом ресурсов, затем ordinary A/B по 256 м при
+том же покрытии. 512 м остаётся измеренной настройкой
+одной пары. Goal API active.

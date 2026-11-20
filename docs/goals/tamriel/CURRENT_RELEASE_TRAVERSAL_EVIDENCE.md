@@ -594,3 +594,102 @@ WDDM дала 591,656 МиБ dedicated и 214,582
 длительности, которую не измеряли. Интегрированный
 `1106be6` совпадает по runtime с `f2b87ac`.
 [Отчёт](../../../artifacts/room-transform-roots/static-cells-256/long-current/report.json) · [Сборка](../../../artifacts/room-transform-roots/gpu-timing-shutdown/manifest.json)
+
+### Проба ячейки 512 м
+
+Обычный frozen `f2b87ac`, один круг на 256 м, затем
+один на 512 м. JSON отличается только размером ячейки,
+mixed V7 pack совпал по полному pre/post read. Vulkan FIFO,
+3440×1440/120 Гц. 6 538 и 6 570 кадров движения
+с полными CPU/GPU данными. Оба подтвердили 187 410
+логических mesh placements, 5 000 skinned draws,
+97 texture mip и три mesh slots. Native static groups
+2 183 → 1 200. Число 1 200 совпало в install, GPU-ready
+и startup.
+
+| Foreground, p95 / p99 | 256 м | 512 м |
+| --- | ---: | ---: |
+| Интервал приложения, мс | 9,326 / 10,236 | 8,891 / 9,717 |
+| CPU Render, мс | 8,698 / 9,366 | 8,315 / 8,943 |
+| GPU RenderGraph, мс | 4,082 / 4,216 | 4,384 / 4,597 |
+| PresentMon, мс | 8,3501 / 8,3683 | 8,3493 / 8,3594 |
+
+Все 57/56 выборок PID в движении показали viewer.
+В приложении 62/93 строки имеют неопределённый фокус.
+Peak WS 755,20 → 759,10 МиБ. Четыре пары PNG
+сняты в согласованных позах. Отличались 0,21–0,34%
+пикселей, включая области с живой анимацией.
+Обратный порядок, геометрия групп и отдельный shadow
+control нужны для принятия другого профиля.
+[Отчёт пары](../../../artifacts/room-transform-roots/static-cells-512/ab/report.json)
+
+### Передача результатов mesh collector
+
+Две экспериментальные сборки профилировали одинаковый
+256 м маршрут. `9eccbab` использовал прежние каналы и
+новые агрегированные зоны, `f02893b` возвращал один
+пакет на worker. Обе стороны сохранили порядок
+prepared updates, removals, retries. Подтверждены
+6 438/6 465 joins, 97 mip и 2 183 статические группы.
+
+На первом западном кадре обе стороны имели
+17 076 видимых Mesh3d, 17 063 новых для main view,
+18 204 вставки mesh inputs и 269 remove requests.
+Позиция отличалась на 8,2 мм. Суммируются только
+непересекающиеся зоны одной ветки.
+
+| Участок разворота | Канал на объект | Пакет на worker |
+| --- | ---: | ---: |
+| Collector, мс | 4,630 | 4,073 |
+| Producer join, мс | 1,217 | 1,181 |
+| Применение prepared results, мс | 3,393 | 2,873 |
+
+A классифицирован как foreground, B как background.
+По остальному движению найдено 4 511 пар с одинаковыми
+операциями, совпавший известный фокус отсутствует.
+Разница сосредоточена в обработке prepared results.
+Причинный и обычный выигрыш требуют сопоставимого
+повтора. Production остаётся на предыдущем collector.
+[Трассы](../../../artifacts/room-transform-roots/mesh-collector-transfer/ab/capture-report.json) · [Сводка](../../../artifacts/room-transform-roots/mesh-collector-transfer/reduction/report.json)
+
+
+Однократный самостоятельный B repeat совпал с A по
+режиму подтверждённого фокуса и всем 11 work counts
+на первом западном кадре. С целым Render turn 22,526 →
+22,543 мс collector 4,630 → 4,389, producer join 1,217 →
+1,076, prepared drain 3,393 → 3,291 мс. Из 3 673
+согласованных steady строк p95 collector 0,0436 →
+0,0405 мс, p99 0,0613 → 0,0650 мс. Одна A трасса
+переиспользована. Разрывы по фокусу у A и B сохранены
+отдельно. Production-переключение не принято.
+[Согласованный повтор](../../../artifacts/room-transform-roots/mesh-collector-transfer/reduction-repeat/report.json)
+
+### Фактически закодированные команды opaque и shadow
+
+Локальный диагностический overlay wgpu-core 30.0.2
+считал варианты записанных команд только в успешно
+закодированных pass. Счётчики сравнивались с метками
+того же encoder и точными Game/Render/GPU рядами на
+256 м. 54,781 с движения, 6 441 CPU/GPU join, 0 holds.
+6 440 кадров содержат все три выбранных прохода, одна
+последняя строка не содержит выбранного прохода.
+Все 117 выборок движения совпали с PID viewer.
+
+| Проход | Direct draw p95 / p99 | Bind group sets p95 / p99 | CPU direct instances p95 / p99 |
+| --- | ---: | ---: | ---: |
+| Main opaque | 1 725 / 1 896 | 1 616 / 1 779 | 162 223 / 176 310 |
+| Два sun shadow каскада вместе | 448 / 462 | 398 / 424 | 76 076 / 83 012 |
+
+Main opaque p95 общего числа encode commands 3 355.
+5 668 646 draw и 5 231 237 bind mesh slot 2 вместе
+составляют 99,02% учтённых команд main opaque.
+Slot 3 material, pipeline, vertex и index менялись
+существенно реже. `DrawMaterial` определяет
+назначение slot 2. Indirect draws и bundles
+в выбранных проходах равны нулю. На развороте
+17 076 видимых ECS meshes соответствовали 1 982
+direct indexed команд для 191 770 instance arguments.
+Замер покрывает переданные wgpu-core команды, а
+фактическое GPU покрытие и время каждого класса
+команд требуют отдельных измерений.
+[Сводка](../../../artifacts/room-transform-roots/render-command-counts/counts.json) · [По проходам](../../../artifacts/room-transform-roots/render-command-counts/passes.csv)
