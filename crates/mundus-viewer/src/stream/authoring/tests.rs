@@ -31,7 +31,7 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     });
     index.meshes[slot].lods.truncate(1);
     let asset = index.meshes[slot].clone();
-    let rig = Arc::new(SkinRig {
+    let fixture_rig = || SkinRig {
         joints: (0..joint_count)
             .map(|i| SkinJoint {
                 parent: (i > 0).then_some(0),
@@ -41,7 +41,7 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
                     } else {
                         [0.0, 0.3, 0.0]
                     },
-                    rotation: Quat::from_rotation_x(0.2).to_array(),
+                    rotation: Quat::from_rotation_x(0.2).to_array().map(|v| v * 1.00002),
                 },
             })
             .collect(),
@@ -56,7 +56,8 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
                 })
                 .into(),
         }],
-    });
+    };
+    let rig = fixture_rig();
     let main = index.spawn.space.clone();
     let target = index.portals[0].endpoints(&main).unwrap().1.space.clone();
     let mut app = test_app(&fixture, layer.path(), &index);
@@ -94,7 +95,7 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         slot,
         0,
         crate::geometry::PreparedSkin {
-            rig: rig.clone(),
+            rig: Arc::new(fixture_rig().prepare().unwrap().0),
             inverse_bindposes: default(),
         },
     );
@@ -136,6 +137,16 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         .clone();
     let other = &app.world().get::<SkinnedMesh>(second).unwrap().joints;
     let world = app.world();
+    let root_rotation = Quat::from_array(rig.joints[0].rest.rotation).normalize();
+    assert_eq!(
+        world
+            .get::<Transform>(joints[0])
+            .unwrap()
+            .rotation
+            .to_array()
+            .map(f32::to_bits),
+        root_rotation.to_array().map(f32::to_bits)
+    );
     assert_ne!(
         world.get::<Transform>(joints[1]).unwrap().rotation,
         world.get::<Transform>(other[1]).unwrap().rotation
@@ -239,7 +250,8 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     };
     let static_ticks = [static_root, static_draw].map(|e| global_tick(app.world(), e));
     let posed = *app.world().get::<GlobalTransform>(joints[1]).unwrap();
-    app.world_mut().resource_mut::<crate::skin::SkinClock>().0 = 0.75;
+    let seconds = 0.75;
+    app.world_mut().resource_mut::<crate::skin::SkinClock>().0 = seconds;
     app.update();
     assert_ne!(
         *app.world().get::<GlobalTransform>(joints[1]).unwrap(),
@@ -250,6 +262,32 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         static_ticks,
         "advancing SkinClock must leave the static transform tree untouched"
     );
+    let rest = Quat::from_array(rig.joints[1].rest.rotation).normalize();
+    let pose_ticks = [first, second].map(|draw| {
+        let world = app.world();
+        let placement = &world.get::<PlacementIdentity>(draw).unwrap().record;
+        let phase = rig.phase_seconds(&main, &placement.id);
+        let expected = (rest * rig.tracks[0].sample(rig.loop_time(seconds, phase))).normalize();
+        let joint = world.get::<SkinnedMesh>(draw).unwrap().joints[1];
+        let transform = world.entity(joint).get_ref::<Transform>().unwrap();
+        assert_eq!(
+            transform.rotation.to_array().map(f32::to_bits),
+            expected.to_array().map(f32::to_bits)
+        );
+        (joint, transform.last_changed())
+    });
+    app.update();
+    for (joint, tick) in pose_ticks {
+        assert_eq!(
+            app.world()
+                .entity(joint)
+                .get_ref::<Transform>()
+                .unwrap()
+                .last_changed(),
+            tick,
+            "sampling the same pose must preserve the local transform change tick"
+        );
+    }
     let animated_root = app.world().get::<ChildOf>(first).unwrap().parent();
     assert_ne!(static_root, animated_root);
     assert!(app.world().get::<ChildOf>(animated_root).is_none());

@@ -31,7 +31,7 @@ use bevy::{
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use mundus_vfs::Vfs;
-use mundus_world::{MeshAsset, MeshGeometry, SkinRig, WorldIndex};
+use mundus_world::{MeshAsset, MeshGeometry, PreparedSkinRig, WorldIndex};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Demand {
@@ -77,13 +77,13 @@ struct Loaded {
 }
 
 pub(crate) struct PreparedSkin {
-    pub rig: Arc<SkinRig>,
+    pub rig: Arc<PreparedSkinRig>,
     pub inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
 }
 
 struct DecodedMesh {
     mesh: Mesh,
-    skin: Option<(SkinRig, SkinnedMeshInverseBindposes)>,
+    skin: Option<(PreparedSkinRig, SkinnedMeshInverseBindposes)>,
 }
 
 enum Stage {
@@ -793,7 +793,7 @@ fn render_mesh(geometry: MeshGeometry) -> io::Result<DecodedMesh> {
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
     .with_inserted_indices(Indices::U32(geometry.indices));
     let skin = if let Some(skin) = geometry.skin {
-        let matrices = skin.rig.inverse_bindposes().map_err(io::Error::other)?;
+        let (rig, matrices) = skin.rig.prepare().map_err(io::Error::other)?;
         let (joints, weights): (Vec<_>, Vec<_>) = skin
             .influences
             .into_iter()
@@ -804,7 +804,7 @@ fn render_mesh(geometry: MeshGeometry) -> io::Result<DecodedMesh> {
             VertexAttributeValues::Uint16x4(joints),
         );
         mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
-        Some((skin.rig, SkinnedMeshInverseBindposes::from(matrices)))
+        Some((rig, SkinnedMeshInverseBindposes::from(matrices)))
     } else {
         None
     };

@@ -318,7 +318,7 @@ fn coarsest_lod_with_subpixel_error_respects_the_finer_camera_demand() {
 
 #[test]
 fn weighted_mesh_preserves_palette_indices_weights_and_inverse_bindposes() {
-    use mundus_world::{MeshSkin, MeshVertex, SkinJoint, VertexInfluences};
+    use mundus_world::{MeshSkin, MeshVertex, SkinJoint, SkinRig, VertexInfluences};
     let child = Pose {
         translation: [0., 2., 0.],
         ..Pose::IDENTITY
@@ -379,7 +379,7 @@ fn weighted_mesh_preserves_palette_indices_weights_and_inverse_bindposes() {
     assert_eq!(joints.as_slice(), influences.map(|v| v.joints));
     assert_eq!(weights.as_slice(), influences.map(|v| v.weights));
     let (rig, matrices) = decoded.skin.unwrap();
-    assert_eq!(rig.joints.len(), 2);
+    assert_eq!(rig.joints().len(), 2);
     assert_eq!(
         &*matrices,
         &[Mat4::IDENTITY, Mat4::from_translation(Vec3::NEG_Y * 2.)]

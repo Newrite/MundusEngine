@@ -104,6 +104,62 @@ fn inverse_rest_and_interpolated_weighted_points_stay_in_the_cooked_envelope() {
 }
 
 #[test]
+fn prepared_rotations_match_raw_bits_at_keys_and_wrapped_clocks() {
+    let authored = || {
+        let mut raw = rig();
+        raw.playback = SkinPlayback::Spread { seed: 23 };
+        for joint in &mut raw.joints {
+            joint.rest.rotation = joint.rest.rotation.map(|v| v * 1.00002);
+        }
+        for key in &mut raw.tracks[0].keys {
+            key.rotation = key.rotation.map(|v| v * 0.99998);
+        }
+        raw
+    };
+    let raw = authored();
+    let (prepared, inverse) = authored().prepare().unwrap();
+    let bits = |q: Quat| q.to_array().map(f32::to_bits);
+    let phase = raw.phase_seconds("room", "actor");
+    assert_eq!(
+        prepared.phase_seconds("room", "actor").to_bits(),
+        phase.to_bits()
+    );
+    assert!(prepared.tracked_joints().eq([1]));
+    let raw_inverse = raw.inverse_bindposes().unwrap();
+    assert_eq!(prepared.joints().len(), raw.joints.len());
+    for (i, joint) in prepared.joints().iter().enumerate() {
+        let expected = Quat::from_array(raw.joints[i].rest.rotation).normalize();
+        assert_eq!(joint.rest.rotation.map(f32::to_bits), bits(expected));
+        assert_eq!(
+            inverse[i].to_cols_array().map(f32::to_bits),
+            raw_inverse[i].to_cols_array().map(f32::to_bits)
+        );
+    }
+    let clocks = [
+        -1e300,
+        -1e-300,
+        -0.0,
+        f64::from(1.0_f32.next_down()),
+        1.0,
+        f64::from(1.0_f32.next_up()),
+        2.0_f64.next_down(),
+        2.0,
+        1e300,
+    ];
+    let rest = Quat::from_array(raw.joints[1].rest.rotation).normalize();
+    for offset in [0.0, phase] {
+        for seconds in clocks {
+            let time = raw.loop_time(seconds, offset);
+            let expected = (rest * raw.tracks[0].sample(time)).normalize();
+            assert_eq!(
+                bits(prepared.local_rotation(0, seconds, offset)),
+                bits(expected)
+            );
+        }
+    }
+}
+
+#[test]
 fn malformed_rigs_fail_before_sampling() {
     let cases: &[fn(&mut SkinRig)] = &[
         |r| r.joints.clear(),

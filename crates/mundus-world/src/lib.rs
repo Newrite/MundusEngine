@@ -29,8 +29,8 @@ pub use records::{
     SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,
 };
 pub use skin::{
-    MeshSkin, RotationKey, RotationTrack, SkinJoint, SkinLayout, SkinPlayback, SkinRig,
-    VertexInfluences,
+    MeshSkin, PreparedSkinRig, RotationKey, RotationTrack, SkinJoint, SkinLayout, SkinPlayback,
+    SkinRig, VertexInfluences,
 };
 pub use terrain::{
     Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSampleChange, TerrainSurface,
