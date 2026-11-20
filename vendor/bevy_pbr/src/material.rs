@@ -24,6 +24,7 @@ use bevy_ecs::{
 use bevy_material::{
     key::{ErasedMaterialKey, ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     labels::{DrawFunctionLabel, InternedShaderLabel, ShaderLabel},
+    specialize::{BaseSpecializeFn, UserSpecializeFn},
     MaterialProperties, OpaqueRendererMethod, RenderPhaseType,
 };
 use bevy_math::{Affine3, Affine3Ext as _};
@@ -995,10 +996,15 @@ struct SpecializeTurn {
     missing_mesh: usize,
     missing_callback: usize,
     callbacks: usize,
+    memo_eligible: usize,
+    memo_hits: usize,
+    memo_cold: usize,
     published: usize,
     errors: usize,
     resolve_samples: usize,
     resolve_sample_time: Duration,
+    stock_callback_samples: usize,
+    stock_callback_sample_time: Duration,
     publish_samples: usize,
     publish_sample_time: Duration,
 }
@@ -1072,8 +1078,17 @@ pub(crate) struct SpecializationWorkItem {
     mesh_key: MeshPipelineKey,
     layout: MeshVertexBufferLayoutRef,
     properties: Arc<MaterialProperties>,
-    material_type_id: TypeId,
+    material_id: UntypedAssetId,
 }
+
+/// Opts the render world into sharing successful stock [`StandardMaterial`] specializations
+/// within a single invocation of the material mesh specialization system.
+///
+/// Only enable this with the stock preparation of `StandardMaterial` assets. Applications
+/// that override the prepared properties, erased keys, or callbacks for `StandardMaterial`
+/// must leave this disabled.
+#[derive(Resource, Default)]
+pub struct ReuseStandardMaterialSpecializations;
 
 /// Holds all entities with mesh materials that couldn't be specialized and/or
 /// queued because their materials hadn't loaded yet.
@@ -1285,7 +1300,7 @@ pub(crate) fn specialize_material_meshes(
                     mesh_key,
                     layout: mesh.layout.clone(),
                     properties: material.properties.clone(),
-                    material_type_id: material_instance.asset_id.type_id(),
+                    material_id: material_instance.asset_id,
                 });
             }
         }
@@ -1298,38 +1313,103 @@ pub(crate) fn specialize_material_meshes(
     #[cfg(feature = "trace")]
     let cache_probe = shape.as_ref().map(|_| GlobalPipelineProbe::begin());
     #[cfg(feature = "trace")]
+    let resolve_publish_start = shape.as_ref().map(|_| Instant::now());
+    #[cfg(feature = "trace")]
     let resolve_span = material_turn_span!(shape, "material_specialize.resolve_publish");
+    let reuse_standard_materials =
+        world.contains_resource::<ReuseStandardMaterialSpecializations>();
+    let mut successful_specializations = HashMap::new();
     for item in work_items.drain(..) {
-        // Resolution and publication are interleaved. Sparse timestamps break down
-        // the loop without an extra pass or a tracing zone for each mesh.
-        #[cfg(feature = "trace")]
-        let resolve_start = shape.as_ref().and_then(|shape| {
-            shape
-                .callbacks
-                .is_multiple_of(RESOLVE_SAMPLE_INTERVAL)
-                .then(Instant::now)
-        });
-        let key = ErasedMaterialPipelineKey {
-            type_id: item.material_type_id,
-            mesh_key: ErasedMeshPipelineKey::new(item.mesh_key),
-            material_key: item.properties.material_key.clone(),
+        let material_type_id = item.material_id.type_id();
+        let specialize = |world: &mut World, layout: &MeshVertexBufferLayoutRef| {
+            let key = ErasedMaterialPipelineKey {
+                type_id: material_type_id,
+                mesh_key: ErasedMeshPipelineKey::new(item.mesh_key),
+                material_key: item.properties.material_key.clone(),
+            };
+            item.properties
+                .base_specialize
+                .map(|callback| callback(world, key, layout, &item.properties))
         };
 
-        let Some(base_specialize) = item.properties.base_specialize else {
-            count_material_turn!(shape, missing_callback);
-            continue;
-        };
-        count_material_turn!(shape, callbacks);
-        let resolved = base_specialize(world, key, &item.layout, &item.properties);
+        let memo_eligible = reuse_standard_materials
+            && material_type_id == TypeId::of::<StandardMaterial>()
+            && item.properties.base_specialize.is_some_and(|callback| {
+                core::ptr::fn_addr_eq(callback, base_specialize as BaseSpecializeFn)
+            })
+            && item.properties.user_specialize.is_some_and(|callback| {
+                core::ptr::fn_addr_eq(
+                    callback,
+                    user_specialize::<StandardMaterial> as UserSpecializeFn,
+                )
+            });
+
+        // Keep the original cadence over actual callbacks. A run of memo hits must
+        // never resample the same callback ordinal or enter timing on each hit.
         #[cfg(feature = "trace")]
-        let publish_start = shape.as_mut().zip(resolve_start).map(|(shape, start)| {
-            let next = Instant::now();
-            shape.resolve_samples += 1;
-            shape.resolve_sample_time += next - start;
-            next
-        });
-        match resolved {
-            Ok(pipeline_id) => {
+        let mut publish_start = None;
+        #[cfg(feature = "trace")]
+        let mut specialize = |world: &mut World, layout: &MeshVertexBufferLayoutRef| {
+            let resolve_start = shape.as_ref().and_then(|shape| {
+                shape
+                    .callbacks
+                    .is_multiple_of(RESOLVE_SAMPLE_INTERVAL)
+                    .then(Instant::now)
+            });
+            let resolved = specialize(world, layout);
+            if let Some(shape) = shape.as_mut()
+                && resolved.is_some()
+            {
+                shape.callbacks += 1;
+                if let Some(start) = resolve_start {
+                    let now = Instant::now();
+                    let elapsed = now - start;
+                    shape.resolve_samples += 1;
+                    shape.resolve_sample_time += elapsed;
+                    if memo_eligible {
+                        shape.stock_callback_samples += 1;
+                        shape.stock_callback_sample_time += elapsed;
+                    }
+                    publish_start = Some(now);
+                }
+            }
+            resolved
+        };
+        #[cfg(feature = "trace")]
+        let mut memo_hit = false;
+
+        let result = if memo_eligible {
+            // Each material ID refers to the same prepared snapshot in the collection above.
+            // The key owns the layout reference, whose equality is the interned layout identity.
+            match successful_specializations.entry((item.material_id, item.mesh_key, item.layout)) {
+                Entry::Occupied(entry) => {
+                    #[cfg(feature = "trace")]
+                    {
+                        memo_hit = true;
+                    }
+                    Some(Ok(*entry.get()))
+                }
+                Entry::Vacant(entry) => {
+                    let result = specialize(world, &entry.key().2);
+                    if let Some(Ok(id)) = result {
+                        entry.insert(id);
+                    }
+                    result
+                }
+            }
+        } else {
+            // A custom callback can change render-world resources before the next item.
+            successful_specializations.clear();
+            specialize(world, &item.layout)
+        };
+        #[cfg(feature = "trace")]
+        if memo_eligible && let Some(shape) = shape.as_mut() {
+            shape.memo_eligible += 1;
+            shape.memo_hits += usize::from(memo_hit);
+            shape.memo_cold += usize::from(!memo_hit);
+        }
+        match result {
+            Some(Ok(pipeline_id)) => {
                 world
                     .resource_mut::<SpecializedMaterialPipelineCache>()
                     .entry(item.retained_view_entity)
@@ -1344,14 +1424,22 @@ pub(crate) fn specialize_material_meshes(
                     }
                 }
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 count_material_turn!(shape, errors);
                 error!("{}", err);
+            }
+            None => {
+                count_material_turn!(shape, missing_callback);
             }
         }
     }
     #[cfg(feature = "trace")]
+    drop(successful_specializations);
+    #[cfg(feature = "trace")]
     drop(resolve_span);
+    #[cfg(feature = "trace")]
+    let resolve_publish_wall =
+        resolve_publish_start.map_or(Duration::ZERO, |start| start.elapsed());
     #[cfg(feature = "trace")]
     let global = cache_probe
         .map(GlobalPipelineProbe::finish)
@@ -1373,10 +1461,14 @@ pub(crate) fn specialize_material_meshes(
             candidates = shape.candidates, view_cache_hits = shape.view_cache_hits,
             pending = shape.pending, missing_mesh = shape.missing_mesh, work_items = work_item_count,
             callbacks = shape.callbacks, missing_callback = shape.missing_callback,
+            memo_eligible = shape.memo_eligible, memo_hits = shape.memo_hits, memo_cold = shape.memo_cold,
+            resolve_publish_wall_ns = resolve_publish_wall.as_nanos() as u64,
             global_hits = global.hits, global_misses = global.misses,
             published = shape.published, errors = shape.errors,
             sample_interval = RESOLVE_SAMPLE_INTERVAL, resolve_samples = shape.resolve_samples,
             resolve_sample_ns = shape.resolve_sample_time.as_nanos() as u64,
+            stock_callback_samples = shape.stock_callback_samples,
+            stock_callback_sample_ns = shape.stock_callback_sample_time.as_nanos() as u64,
             publish_samples = shape.publish_samples,
             publish_sample_ns = shape.publish_sample_time.as_nanos() as u64,
         ).entered();
