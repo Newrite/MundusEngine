@@ -689,13 +689,14 @@ impl Overview {
             ticket.key,
             ticket.cost,
         );
+        let colors = room.colors.clone();
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
             #[cfg(feature = "tracy")]
             let _zone = info_span!("streaming.worker.terrain_overview").entered();
-            source.build_overview(&vfs, &space, key, cost, snapshot)
+            source.build_overview(&vfs, &space, key, cost, snapshot, colors.as_deref())
         });
         self.jobs.push(Job {
             ticket,

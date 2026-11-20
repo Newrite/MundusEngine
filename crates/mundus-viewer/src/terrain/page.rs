@@ -1,4 +1,4 @@
-use super::Request;
+use super::{Request, TerrainColors};
 use crate::{
     environment::{self, GrassCounts},
     residency,
@@ -152,6 +152,7 @@ impl PageSource {
         vfs: Arc<Vfs>,
         r: &Request,
         snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
+        colors: Option<&TerrainColors>,
     ) -> (Result<Built, String>, u64) {
         let page = match &self.data {
             PageData::Editor => (
@@ -187,9 +188,17 @@ impl PageSource {
                 )
             }
         };
-        (page.0.and_then(|page| self.build_meshes(page, r)), page.1)
+        (
+            page.0.and_then(|page| self.build_meshes(page, r, colors)),
+            page.1,
+        )
     }
-    fn build_meshes(&self, page: TerrainPage, r: &Request) -> Result<Built, String> {
+    fn build_meshes(
+        &self,
+        page: TerrainPage,
+        r: &Request,
+        colors: Option<&TerrainColors>,
+    ) -> Result<Built, String> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.terrain.mesh").entered();
         if page
@@ -214,7 +223,7 @@ impl PageSource {
         } else {
             GrassCounts::default()
         };
-        let (mesh, surface_bytes) = surface_mesh(page);
+        let (mesh, surface_bytes) = surface_mesh(page, colors);
         let bytes = surface_bytes + counts.blades as u64 * 72;
         if bytes > r.cost.gpu {
             return Err("terrain page exceeded its GPU reservation".into());
@@ -249,6 +258,7 @@ impl PageSource {
         key: super::cover::CoverTile,
         cost: Cost,
         snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
+        colors: Option<&TerrainColors>,
     ) -> OverviewRead {
         let tile = key.tile;
         let mut read_bytes = Some(0);
@@ -287,7 +297,7 @@ impl PageSource {
             {
                 return Err(format!("terrain tile {tile:?} is outside space {space}"));
             }
-            let (mesh, bytes) = surface_mesh(page);
+            let (mesh, bytes) = surface_mesh(page, colors);
             if bytes > cost.gpu {
                 return Err("overview exceeded its GPU reservation".into());
             }
@@ -305,15 +315,20 @@ impl PageSource {
     }
 }
 
-fn surface_mesh(page: TerrainPage) -> (Mesh, u64) {
+fn surface_mesh(page: TerrainPage, palette: Option<&TerrainColors>) -> (Mesh, u64) {
     let mut positions = Vec::with_capacity(page.vertices.len());
     let mut normals = Vec::with_capacity(page.vertices.len());
     let mut colors = Vec::with_capacity(page.vertices.len());
     for v in page.vertices {
         positions.push(v.position);
         normals.push(v.normal);
-        let hue = (f32::from(v.material) * 137.508 + 107.) % 360.;
-        colors.push(Color::hsl(hue, 0.42, 0.43).to_linear().to_f32_array());
+        let override_color = palette
+            .and_then(|palette| palette.get(&v.material))
+            .copied();
+        colors.push(override_color.unwrap_or_else(|| {
+            let hue = (f32::from(v.material) * 137.508 + 107.) % 360.;
+            Color::hsl(hue, 0.42, 0.43).to_linear().to_f32_array()
+        }));
     }
     let bytes = positions.len() as u64 * 40 + page.indices.len() as u64 * 4;
     let mesh = Mesh::new(
@@ -332,4 +347,47 @@ pub(super) struct Built {
     pub grass: Vec<(Mesh, StandardMaterial)>,
     pub counts: GrassCounts,
     pub bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::mesh::VertexAttributeValues;
+    use mundus_world::TerrainVertex;
+
+    #[test]
+    fn terrain_palette_changes_exact_material_ids_without_changing_mesh_size() {
+        let page = TerrainPage {
+            vertices: [2, 5, 7]
+                .into_iter()
+                .zip([[0., 0., 0.], [0., 0., 1.], [1., 0., 0.]])
+                .map(|(material, position)| TerrainVertex {
+                    position,
+                    normal: [0., 1., 0.],
+                    material,
+                })
+                .collect(),
+            indices: vec![0, 1, 2],
+        };
+        let meadow = Color::srgb(0.31, 0.43, 0.22).to_linear().to_f32_array();
+        let rock = Color::srgb(0.41, 0.42, 0.40).to_linear().to_f32_array();
+        let palette = TerrainColors::from([(2, meadow), (7, rock)]);
+        let (legacy, legacy_bytes) = surface_mesh(page.clone(), None);
+        let (scenic, scenic_bytes) = surface_mesh(page, Some(&palette));
+        let colors = |mesh: &Mesh| {
+            let Some(VertexAttributeValues::Float32x4(values)) =
+                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!("expected linear RGBA vertex colors");
+            };
+            [values[0], values[1], values[2]]
+        };
+        assert_eq!(legacy_bytes, scenic_bytes);
+        let legacy = colors(&legacy);
+        assert_eq!(colors(&scenic), [meadow, legacy[1], rock]);
+        let fallback = Color::hsl((5.0 * 137.508 + 107.0) % 360.0, 0.42, 0.43)
+            .to_linear()
+            .to_f32_array();
+        assert_eq!(legacy[1], fallback);
+    }
 }
