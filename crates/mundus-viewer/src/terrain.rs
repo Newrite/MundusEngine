@@ -4,6 +4,7 @@ pub(crate) mod compact;
 mod cover;
 pub(crate) mod edit;
 mod grass;
+pub(crate) use grass::GrassMaterial;
 mod live;
 mod overview;
 mod page;

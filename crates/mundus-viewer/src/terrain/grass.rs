@@ -22,7 +22,7 @@ use bevy::{
 
 use crate::config::TerrainGrass;
 
-pub(super) type GrassMaterial = ExtendedMaterial<StandardMaterial, GrassExtension>;
+pub(crate) type GrassMaterial = ExtendedMaterial<StandardMaterial, GrassExtension>;
 pub(crate) type FadingBladeMaterial = ExtendedMaterial<StandardMaterial, BladeFade>;
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
@@ -47,7 +47,7 @@ impl MaterialExtension for BladeFade {
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
-pub(super) struct GrassExtension {
+pub(crate) struct GrassExtension {
     #[texture(100)]
     #[sampler(101)]
     tufts: Handle<Image>,

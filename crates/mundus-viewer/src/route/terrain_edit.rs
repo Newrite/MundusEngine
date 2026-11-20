@@ -9,6 +9,7 @@ use std::{
 
 use bevy::{
     app::AppExit,
+    asset::UntypedAssetId,
     camera::visibility::VisibleEntities,
     ecs::system::SystemParam,
     prelude::*,
@@ -27,7 +28,7 @@ use crate::{
     pose,
     render::Surface,
     stream::{PlacementIdentity, Stream},
-    terrain::{TerrainStream, edit::TerrainEditStatus},
+    terrain::{GrassMaterial, TerrainStream, edit::TerrainEditStatus},
     texture::TextureStream,
 };
 
@@ -61,7 +62,7 @@ enum Step {
 struct Draw {
     entity: Entity,
     mesh: AssetId<Mesh>,
-    material: AssetId<StandardMaterial>,
+    material: UntypedAssetId,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +82,10 @@ struct Coverage {
 type DrawQuery = (
     Entity,
     &'static Mesh3d,
-    &'static MeshMaterial3d<StandardMaterial>,
+    AnyOf<(
+        &'static MeshMaterial3d<StandardMaterial>,
+        &'static MeshMaterial3d<GrassMaterial>,
+    )>,
     &'static ChildOf,
     Option<&'static PlacementIdentity>,
 );
@@ -111,7 +115,12 @@ impl Observation<'_, '_> {
         let mut pages = Vec::with_capacity(PAGES.len());
         for coord in PAGES {
             let (entity, mesh) = terrain.binding(SPACE, coord)?;
-            let (_, attached, material, child, _) = self.draws.get(entity).ok()?;
+            let (_, attached, materials, child, _) = self.draws.get(entity).ok()?;
+            let material = match materials {
+                (Some(standard), None) => standard.id().untyped(),
+                (None, Some(grass)) => grass.id().untyped(),
+                _ => return None,
+            };
             if child.parent() != root
                 || attached.id() != mesh
                 || (SHARED_EDGE.contains(&coord)
@@ -123,7 +132,7 @@ impl Observation<'_, '_> {
                 draw: Draw {
                     entity,
                     mesh,
-                    material: material.id(),
+                    material,
                 },
                 coarse: terrain.coarse_binding(SPACE, coord)?,
                 lod: terrain.level(SPACE, coord)?,
@@ -132,15 +141,16 @@ impl Observation<'_, '_> {
         let placements = self
             .draws
             .iter()
-            .filter_map(|(entity, mesh, material, child, identity)| {
+            .filter_map(|(entity, mesh, (standard, grass), child, identity)| {
                 identity?;
+                let material = standard.filter(|_| grass.is_none())?.id().untyped();
                 (child.parent() == root).then_some({
                     (
                         entity,
                         Draw {
                             entity,
                             mesh: mesh.id(),
-                            material: material.id(),
+                            material,
                         },
                     )
                 })
