@@ -4,6 +4,34 @@ use crate::texture::TextureView;
 use bevy::prelude::*;
 use mundus_world::{Portal, PortalEndpoint, Pose, Primitive};
 
+#[test]
+fn original_ordinals_include_subjects_without_demand_slots() {
+    for count in [0, 3, 48] {
+        let subjects = (0..count)
+            .map(|ordinal| {
+                let mut s = subject(
+                    ordinal,
+                    Transform::from_xyz(ordinal as f32, 0.0, -10.0),
+                    Vec3::ONE,
+                );
+                s.texture = (count > 3 && ordinal % 3 == 0).then_some(0);
+                s.mesh = (count > 3 && ordinal % 5 == 0).then_some(1);
+                s
+            })
+            .collect();
+        let index = PlacementIndex::new(subjects);
+        for ordinal in 0..count {
+            let s = index.subject(ordinal);
+            assert_eq!(s.bounds.center.x, ordinal as f32);
+            assert_eq!(s.texture, (count > 3 && ordinal % 3 == 0).then_some(0));
+            assert_eq!(s.mesh, (count > 3 && ordinal % 5 == 0).then_some(1));
+        }
+        if count <= 3 {
+            assert!(index.groups.is_empty());
+        }
+    }
+}
+
 fn subject(id: usize, pose: Transform, size: Vec3) -> PlacementSubject {
     PlacementSubject {
         bounds: SubjectBounds::new(
@@ -266,7 +294,7 @@ fn every_subtree_bound_encloses_its_exact_maximum() {
     fn check(
         index: &PlacementIndex,
         i: usize,
-        members: &[usize],
+        members: &[PlacementSubject],
         view: &TextureView,
         volume: &CullingVolume,
     ) -> u32 {
@@ -283,7 +311,7 @@ fn every_subtree_bound_encloses_its_exact_maximum() {
         } else {
             members
                 .iter()
-                .filter_map(|&j| view.pixels(&index.subject(j).bounds))
+                .filter_map(|subject| view.pixels(&subject.bounds))
                 .max()
                 .unwrap_or(0)
         };
@@ -331,7 +359,7 @@ fn every_subtree_bound_encloses_its_exact_maximum() {
             check(
                 &index,
                 index.groups[0].root,
-                &index.ordinals[index.groups[0].ordinals.clone()],
+                &index.subjects[index.groups[0].subjects.clone()],
                 &view,
                 &view.culling_volume().unwrap(),
             );
