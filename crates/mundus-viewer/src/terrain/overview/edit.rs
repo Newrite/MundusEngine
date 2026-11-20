@@ -77,7 +77,7 @@ impl Overview {
         self.ledger.reserved -= bytes;
     }
     pub(in crate::terrain) fn has_worker_slot(&self) -> bool {
-        self.jobs.len() < MAX_JOBS
+        self.reading_jobs() < MAX_READ_JOBS
     }
     pub(in crate::terrain) fn edit_inflight(&self, root: Entity) -> bool {
         self.jobs

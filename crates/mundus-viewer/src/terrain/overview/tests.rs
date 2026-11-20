@@ -60,7 +60,9 @@ fn tick(f: &mut Fixture) {
     assert!(ledger.reserved <= ledger.budget.gpu_bytes);
     assert!(ledger.confirmed <= ledger.reserved);
     assert!(ledger.reading <= ledger.budget.read_bytes);
-    assert!(t.overview.jobs.len() <= MAX_JOBS);
+    let reading = t.overview.reading_jobs();
+    assert!(reading <= MAX_READ_JOBS);
+    assert!(t.overview.jobs.len() - reading <= MAX_UPLOAD_JOBS);
 }
 
 fn acknowledge(f: &mut Fixture) {
@@ -91,6 +93,75 @@ fn until(f: &mut Fixture, confirm: bool, done: impl Fn(&Overview) -> bool) {
         );
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn next_reads_overlap_unacknowledged_uploads_and_wait_when_both_stages_are_full() {
+    let mut f = fixture_grid(16, 9);
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);
+    let original = f.terrain.overview.rooms["yard"].1.active.clone();
+    let pending_uploads = |o: &Overview| {
+        o.jobs
+            .iter()
+            .filter(|job| matches!(job.stage, Stage::Uploading { result: None, .. }))
+            .count()
+    };
+    until(&mut f, false, |o| pending_uploads(o) == 8);
+
+    for _ in 0..4 {
+        tick(&mut f);
+        let overview = &f.terrain.overview;
+        assert_eq!(pending_uploads(overview), 8);
+        assert_eq!(
+            overview
+                .jobs
+                .iter()
+                .filter(|job| matches!(job.stage, Stage::Reading(_)))
+                .count(),
+            8,
+            "free read slots should advance while uploads wait for acknowledgment"
+        );
+        assert_eq!(overview.rooms["yard"].1.active, original);
+    }
+
+    let overview = &mut f.terrain.overview;
+    // Put the acknowledged upload ahead of every reader, preserving reader age.
+    overview
+        .jobs
+        .sort_by_key(|j| matches!(j.stage, Stage::Reading(_)));
+    let (uploads, readers) = overview.jobs.split_at_mut(MAX_UPLOAD_JOBS);
+    let oldest = readers[0].ticket.key;
+    let start = std::time::Instant::now();
+    while readers
+        .iter()
+        .any(|job| matches!(&job.stage, Stage::Reading(task) if !task.is_finished()))
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    let upload = &mut uploads[0];
+    let Stage::Uploading { result, .. } = &mut upload.stage else {
+        panic!("expected a held upload");
+    };
+    *result = Some(Ok(()));
+    overview.ledger.confirmed += upload.ticket.cost.gpu;
+    tick(&mut f);
+    let overview = &f.terrain.overview;
+    assert_eq!(pending_uploads(overview), 8);
+    assert!(
+        overview
+            .jobs
+            .iter()
+            .any(|j| { j.ticket.key == oldest && matches!(j.stage, Stage::Uploading { .. }) })
+    );
+
+    acknowledge(&mut f);
+    until(&mut f, true, |o| o.rooms["yard"].1.active != original);
+    let expected = refined_keys(&f.terrain.rooms["yard"].source.layout, [0, 0]);
+    assert_eq!(
+        f.terrain.overview.rooms["yard"].1.active,
+        expected.into_iter().collect()
+    );
 }
 
 #[test]
