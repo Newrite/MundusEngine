@@ -1,6 +1,70 @@
 use super::*;
 use mundus_world::{GrassPatch, Terrain, TerrainSample};
 
+#[test]
+fn exterior_water_preserves_base_normals_and_filters_all_mip_levels() {
+    use bevy::image::ImageFilterMode;
+
+    let legacy = water_normal_image(false);
+    let exterior = water_normal_image(true);
+    let size = exterior.texture_descriptor.size;
+    assert_eq!(
+        (size.width, size.height, size.depth_or_array_layers),
+        (64, 64, 1)
+    );
+    assert_eq!(legacy.texture_descriptor.mip_level_count, 1);
+    assert_eq!(exterior.texture_descriptor.mip_level_count, 7);
+    assert_eq!(
+        exterior.texture_descriptor.usage,
+        legacy.texture_descriptor.usage
+    );
+    assert_eq!(
+        exterior.texture_descriptor.format,
+        TextureFormat::Rgba8Unorm
+    );
+    assert_eq!(exterior.asset_usage, RenderAssetUsages::RENDER_WORLD);
+    let ImageSampler::Descriptor(sampler) = &exterior.sampler else {
+        panic!("water uses a repeat sampler");
+    };
+    assert_eq!(sampler.address_mode_u, ImageAddressMode::Repeat);
+    assert_eq!(sampler.address_mode_v, ImageAddressMode::Repeat);
+    assert_eq!(sampler.min_filter, ImageFilterMode::Linear);
+    assert_eq!(sampler.mag_filter, ImageFilterMode::Linear);
+    assert_eq!(sampler.mipmap_filter, ImageFilterMode::Linear);
+
+    let bytes = exterior.data.as_deref().unwrap();
+    let base_bytes = 64 * 64 * 4;
+    assert_eq!(legacy.data.as_deref().unwrap(), &bytes[..base_bytes]);
+    let first = Vec3::new(0.28 + 0.30, 0.56 - 0.10, 1.0).normalize();
+    assert_eq!(
+        &bytes[..3],
+        &first
+            .to_array()
+            .map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8)
+    );
+    let decode =
+        |p: &[u8]| Vec3::from_array([p[0], p[1], p[2]].map(|v| f32::from(v) * (2.0 / 255.0) - 1.0));
+    let mean = [0, 4, 64 * 4, 65 * 4]
+        .into_iter()
+        .map(|i| decode(&bytes[i..]))
+        .sum::<Vec3>()
+        .normalize();
+    assert!(decode(&bytes[base_bytes..]).distance(mean) < 0.016);
+
+    let mut start = 0;
+    for side in [64, 32, 16, 8, 4, 2, 1] {
+        let end = start + side * side * 4;
+        for p in bytes[start..end].chunks_exact(4) {
+            let n = decode(p);
+            assert!((n.length() - 1.0).abs() < 0.009 && n.z > 0.0);
+            assert_eq!(p[3], 255);
+        }
+        start = end;
+    }
+    assert_eq!(start, bytes.len());
+    assert!(decode(&bytes[start - 4..]).distance(Vec3::Z) < 0.009);
+}
+
 fn grass(
     patches: Vec<GrassPatch>,
     terrain: &Terrain,
