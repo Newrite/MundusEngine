@@ -149,3 +149,38 @@ PresentRefreshCount, SyncRefreshCount и SyncQPCTime.
 сохранились SHA-256 и сырые результаты после второй сборки.
 [Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe)
 · [DXGI Frame Statistics](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-flip-model)
+
+## Нативная общая шкала кадра
+
+Точный ordinary release `975b5803d46f7308a08879568ebe017041fd724d`
+прошёл авторский маршрут 200k, Vulkan FIFO, 3440×1440/120 Гц,
+наклон 0°, 60/75 м/с. В стандартном JSON включено
+`profiling.gpu_frame_timing`. Все 6040 CPU rows совпали с валидными
+GPU samples, включая 5832 строки подтверждённого движения
+(3250 east и 2582 west). Таймер Vulkan 1,0 нс/tick. Writer drops 0.
+Нет незакрытых строк в конце. Все четыре checkpoint PNG совпали
+с эталоном. На полном старте подтверждены 96 mips, 97 terrain
+owners и 2 mesh LOD. Верхняя граница старта до полного GPU readback
+составила 3,502 с. Показ дисплея остаётся неизмеренным.
+
+| В движении | p95, мс |
+| --- | ---: |
+| Game First → AfterLast | 1,5251 |
+| Game AfterLast → Extract | 11,8516 |
+| Хвост предыдущего Render до PostCleanup после нового AfterLast | 11,7611 |
+| Extract после обеих CPU-границ | 0,1008 |
+| Render ExtractCommands → PostCleanup | 13,2029 |
+| GPU RenderGraph queue bracket | 3,9035 |
+
+Во всех 5832 строках предыдущий Render PostCleanup наступил
+после AfterLast нового Game и до его Extract. На худшей строке
+3457 от Game до Extract прошло 22,6662 мс. Предыдущий Render
+оставался до своей отметки ещё 22,5820 мс, остаток после обеих
+границ составил 0,0842 мс. Это согласуется с тем, что Bevy ждёт
+возврата RenderApp перед Extract. Шкала CPU не используется для
+вычитания GPU ticks. [Механизм handoff](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_render/src/pipelined_rendering.rs#L217-L236)
+
+Сырые данные и команды в `artifacts/flight-frame-timeline/native/route-975b580`.
+`report.json` SHA-256
+`552E4B9BA0283D7EBD2F8DB0642F8868FFE214FF9308F0BFD405C82C78A643FD`.
+Сопоставление соседних CPU кадров воспроизводит `handoff.py`.

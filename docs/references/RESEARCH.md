@@ -49,6 +49,16 @@
   смещения. `Content/Assets/ModelBase.cpp` выделяет отдельные запросы LOD,
   `SkinnedModel.cpp` разделяет skeletal metadata и начало streaming.
   Локальная LICENSE.md описывает Flax Engine EULA.
+- **Инстансинг анимированных моделей Flax 1.13.** В закреплённом
+  `AnimatedModel.cpp` класс `AnimatedModelRenderListExtension` размещает
+  позы в общем GPU-буфере. `SkinnedMesh::Draw` передаёт draw текущее
+  смещение и сдвиг предыдущей позы. В Bevy 0.20.1
+  `SkinUniforms` хранит два GPU-буфера и per-instance index в storage
+  варианте. Сравниваем прежде всего реальные группы draw, стоимость
+  поз и upload, длину проходов main/shadow, число костей и поведение
+  storage versus uniform fallback. Flax сообщает 5 000 простых
+  моделей на RTX 2080 Ti. Показатель относится к их сцене и пресету.
+  [Flax Facts #34](https://flaxengine.com/blog/flax-facts-34/)
 - **Физические mip allocations.** При `UpdateAllocation` Flax создаёт
   ресурс с уменьшенными размерами и меньшим числом уровней. GPU-задача
   копирует общие уровни, затем `OnSync` публикует замену. В Mundus
