@@ -52,7 +52,7 @@ impl BatchPlan {
             let subject = placements.index.subject(ordinal);
             let Some(mesh) = subject.mesh else { continue };
             let base = &world.base_objects[slots.bases[&p.base]];
-            if !base.alpha.is_opaque() {
+            if !base.alpha.is_opaque() || world.meshes[mesh].skin.is_some() {
                 continue;
             }
             let cell = std::array::from_fn(|i| {
@@ -202,9 +202,22 @@ mod tests {
         let mut blended = sculpture.clone();
         blended.id = "blended".into();
         blended.alpha = mundus_world::BaseAlpha::Blend { opacity: 1.0 };
+        let mut skinned = sculpture.clone();
+        skinned.id = "skinned".into();
+        skinned.geometry = mundus_world::BaseGeometry::Mesh {
+            mesh: "weighted".into(),
+        };
+        let mut weighted = world.meshes[0].clone();
+        weighted.id = "weighted".into();
+        weighted.lods.truncate(1);
+        weighted.skin = Some(mundus_world::SkinLayout {
+            joint_count: 5,
+            rig_bytes: 32,
+        });
+        world.meshes.push(weighted);
         world
             .base_objects
-            .extend([tinted, painted, masked, blended]);
+            .extend([tinted, painted, masked, blended, skinned]);
         let index = SceneIndex::new(Arc::new(world));
         let origin = [-200., -96., 230.];
         let mut records = Vec::new();
@@ -221,6 +234,7 @@ mod tests {
                 ("primitive", "courtyard-floor", 2, [2., 0., 0.]),
                 ("masked", "masked", 3, [2., 0., 0.]),
                 ("blended", "blended", 3, [2., 0., 0.]),
+                ("skinned", "skinned", 3, [2., 0., 0.]),
             ] {
                 if i >= n {
                     continue;
@@ -239,6 +253,7 @@ mod tests {
             }
         }
         let placements = PreparedPlacements::new(records, &index.0, &index.2, false);
+        assert_eq!(placements.pose_bytes, 3 * 8 * 64 * 2);
         let stride = StaticMeshInstances::instance_stride();
         let build =
             |cap, bytes| BatchPlan::build(&placements, &index.0, &index.2, origin, cap, bytes);
@@ -272,7 +287,7 @@ mod tests {
             }
             let mut reference: Vec<_> = expected
                 .iter()
-                .filter(|(key, _)| !matches!(**key, "primitive" | "masked" | "blended"))
+                .filter(|(key, _)| !matches!(**key, "primitive" | "masked" | "blended" | "skinned"))
                 .flat_map(|(_, v)| v.chunks(cap.min(256) as usize))
                 .filter(|m| m.len() >= 2)
                 .map(<[usize]>::to_vec)

@@ -23,6 +23,8 @@ pub struct Overrides {
     #[serde(deserialize_with = "object")]
     pub mesh: BudgetOverrides,
     #[serde(deserialize_with = "object")]
+    pub skin: SkinOverrides,
+    #[serde(deserialize_with = "object")]
     pub terrain: BudgetOverrides,
     #[serde(deserialize_with = "object")]
     pub terrain_overview: BudgetOverrides,
@@ -41,6 +43,30 @@ pub struct BudgetOverrides {
     pub gpu_bytes: Option<u64>,
     #[serde(deserialize_with = "specified")]
     pub read_bytes: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkinOverrides {
+    #[serde(deserialize_with = "specified")]
+    pose_bytes: Option<u64>,
+    #[serde(deserialize_with = "specified")]
+    joints_per_update: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SkinSettings {
+    pub pose_bytes: u64,
+    pub joints_per_update: usize,
+}
+
+impl Default for SkinSettings {
+    fn default() -> Self {
+        Self {
+            pose_bytes: 32 << 20,
+            joints_per_update: 2048,
+        }
+    }
 }
 
 impl BudgetOverrides {
@@ -108,6 +134,7 @@ pub enum MeshAttachments {
 }
 
 pub struct Settings {
+    pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
     pub static_mesh_batch_gpu_bytes: u64,
     pub texture: Budgets,
@@ -145,7 +172,20 @@ impl Overrides {
         terrain_flight_route: bool,
     ) -> Result<Settings, Box<dyn Error>> {
         let file = path.map(Self::read).transpose()?.unwrap_or_default();
+        let defaults = SkinSettings::default();
         let settings = Settings {
+            skin: SkinSettings {
+                pose_bytes: self
+                    .skin
+                    .pose_bytes
+                    .or(file.skin.pose_bytes)
+                    .unwrap_or(defaults.pose_bytes),
+                joints_per_update: self
+                    .skin
+                    .joints_per_update
+                    .or(file.skin.joints_per_update)
+                    .unwrap_or(defaults.joints_per_update),
+            },
             mesh_attachments: self
                 .profiling
                 .mesh_attachments
@@ -210,6 +250,13 @@ impl Overrides {
                 .or(file.profiling.tracy)
                 .unwrap_or(false),
         };
+        if settings.skin.joints_per_update < bevy::pbr::MAX_JOINTS {
+            return Err(format!(
+                "skin.joints_per_update must be at least {}",
+                bevy::pbr::MAX_JOINTS
+            )
+            .into());
+        }
         if settings.startup_coverage && !terrain_flight_route {
             return Err("profiling.startup_coverage requires --terrain-flight-route".into());
         }
@@ -292,6 +339,20 @@ mod tests {
         assert!(on().resolve(None, false, true).unwrap().startup_coverage);
         assert!(on().resolve(None, false, false).is_err());
         assert!(Overrides::from_json(br#"{"profiling":{"startup_coverage":null}}"#).is_err());
+    }
+
+    #[test]
+    fn skin_settings_allow_zero_residency_and_require_one_whole_rig_per_update() {
+        let parse = |bytes: &[u8]| {
+            Overrides::from_json(bytes)
+                .unwrap()
+                .resolve(None, false, false)
+        };
+        let zero = parse(br#"{"skin":{"pose_bytes":0,"joints_per_update":256}}"#).unwrap();
+        assert_eq!(zero.skin.pose_bytes, 0);
+        assert_eq!(zero.skin.joints_per_update, bevy::pbr::MAX_JOINTS);
+        assert!(parse(br#"{"skin":{"joints_per_update":255}}"#).is_err());
+        assert!(Overrides::from_json(br#"{"skin":{"pose_bytes":null}}"#).is_err());
     }
 
     #[test]
