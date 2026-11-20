@@ -520,6 +520,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             settings.terrain,
             settings.terrain_overview,
             settings.grass_candidates_per_page,
+            settings.terrain_detail_radius_meters,
             settings.load_delay,
             output,
         )?
