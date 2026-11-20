@@ -16,8 +16,7 @@ struct Gesture {
     view: View<u32>,
     view_ready: bool,
     space: &'static str,
-    popup_open: bool,
-    gui_owns_pointer: bool,
+    gui: GuiPointer,
 }
 
 impl Gesture {
@@ -39,22 +38,28 @@ impl Gesture {
             },
             view_ready: true,
             space: "courtyard",
-            popup_open: false,
-            gui_owns_pointer: false,
+            gui: GuiPointer::default(),
         }
     }
 
     fn frame(&mut self, events: &[WindowEvent]) -> Vec<(Vec2, u32)> {
         let mut picks = Vec::new();
+        let cursor = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                WindowEvent::CursorMoved(event) => Some(event.position),
+                _ => None,
+            })
+            .or(self.clicks.cursor);
         self.clicks.frame(
             Frame {
                 window: self.window,
                 focused: true,
-                cursor: Some(CENTER),
+                cursor,
                 view: self.view_ready.then_some(self.view),
                 space: self.space,
-                popup_open: self.popup_open,
-                gui_owns_pointer: self.gui_owns_pointer,
+                gui: self.gui,
             },
             events.iter(),
             |pos| pos.x >= 200. && pos.x <= 250.,
@@ -133,6 +138,54 @@ fn alt_click_uses_press_position_and_accepts_same_frame_events() {
 }
 
 #[test]
+fn viewport_click_completes_before_later_panel_hover_in_the_same_batch() {
+    let panel_cursor = Vec2::new(210., 100.);
+    let mut context = EguiContext::default();
+    let ctx = context.get_mut();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500., 500.));
+    for _ in 0..3 {
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(egui::pos2(
+                    panel_cursor.x,
+                    panel_cursor.y,
+                ))],
+                ..Default::default()
+            },
+            |ui| {
+                egui::Area::new(egui::Id::new("panel"))
+                    .fixed_pos(egui::pos2(200., 90.))
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_space(egui::vec2(50., 30.));
+                    });
+            },
+        );
+    }
+
+    let mut app = App::new();
+    app.init_resource::<EguiWantsInput>()
+        .add_systems(Update, bevy_egui::input::write_egui_wants_input_system);
+    app.world_mut().spawn(context);
+    app.update();
+    let gui = app.world().resource::<EguiWantsInput>();
+    assert!(gui.is_pointer_over_area());
+
+    let mut gesture = Gesture::new();
+    gesture.gui = GuiPointer::from(gui);
+    assert_eq!(
+        gesture.frame(&[
+            gesture.moved(CENTER),
+            gesture.alt(ButtonState::Pressed),
+            gesture.down(),
+            gesture.up(),
+            gesture.moved(panel_cursor),
+        ]),
+        [(CENTER, 1)]
+    );
+}
+
+#[test]
 fn dragging_away_and_back_or_releasing_alt_cancels_the_click() {
     let mut gesture = Gesture::new();
     gesture.press();
@@ -152,9 +205,9 @@ fn dragging_away_and_back_or_releasing_alt_cancels_the_click() {
 #[test]
 fn pointer_ownership_includes_popup_dismissal_panel_capture_and_viewport_bounds() {
     let mut gesture = Gesture::new();
-    gesture.popup_open = true;
+    gesture.gui.popup_open = true;
     gesture.expect_no_pick(&[]);
-    gesture.popup_open = false;
+    gesture.gui.popup_open = false;
     gesture.expect_no_pick(&[
         gesture.alt(ButtonState::Pressed),
         gesture.moved(CENTER),
@@ -179,7 +232,7 @@ fn pointer_ownership_includes_popup_dismissal_panel_capture_and_viewport_bounds(
         gesture.up(),
     ]);
     gesture.press();
-    gesture.gui_owns_pointer = true;
+    gesture.gui.captured = true;
     gesture.expect_no_pick(&[gesture.up()]);
 }
 
