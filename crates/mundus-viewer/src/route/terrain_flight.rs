@@ -231,6 +231,8 @@ pub(crate) struct TerrainFlightRoute {
     directory: PathBuf,
     trace: BufWriter<File>,
     events: BufWriter<File>,
+    #[cfg(all(feature = "allocator-size-buckets", target_os = "windows"))]
+    heap_sizes: BufWriter<File>,
     space: String,
     phase: Phase,
     legs: u32,
@@ -311,6 +313,16 @@ impl TerrainFlightRoute {
             events,
             "elapsed_ms,event,leg,direction,x,y,z,width,height{allocator_column}"
         )?;
+        #[cfg(all(feature = "allocator-size-buckets", target_os = "windows"))]
+        let heap_sizes = {
+            let mut writer = BufWriter::new(File::create(directory.join("flight_heap_sizes.csv"))?);
+            writeln!(
+                writer,
+                "row,elapsed_ms,leg,direction,pool_before_ns,pool_after_ns,rust_live_requested_bytes,\
+                 bucket_before_ns,bucket_after_ns,rust_live_requested_bytes_before,rust_live_requested_bytes_after,buckets"
+            )?;
+            writer
+        };
         info!(
             "terrain flight world={} space={} samples={:?} origin={:?} spacing={} x={}..{} y={} z={} laps={} speed={speed}",
             index.id,
@@ -330,6 +342,8 @@ impl TerrainFlightRoute {
             directory: directory.to_owned(),
             trace,
             events,
+            #[cfg(all(feature = "allocator-size-buckets", target_os = "windows"))]
+            heap_sizes,
             space: space.id.clone(),
             phase: Phase::Startup,
             legs: u32::from(laps.unwrap_or(DEFAULT_LAPS).get()) * 2,
@@ -520,6 +534,8 @@ impl TerrainFlightRoute {
     ) -> io::Result<()> {
         self.trace.flush()?;
         self.events.flush()?;
+        #[cfg(all(feature = "allocator-size-buckets", target_os = "windows"))]
+        self.heap_sizes.flush()?;
         terrain.flush()?;
         meshes.flush()?;
         textures.flush()
@@ -564,6 +580,16 @@ impl TerrainFlightRoute {
             coverage.confirmed,
             ms(terrain.update_duration()),
         )?;
+        #[cfg(all(feature = "allocator-size-buckets", target_os = "windows"))]
+        finish_heap_frame(
+            &mut self.trace,
+            &mut self.heap_sizes,
+            self.recorded_rows + 1,
+            elapsed,
+            leg,
+            direction,
+        )?;
+        #[cfg(not(all(feature = "allocator-size-buckets", target_os = "windows")))]
         finish_sample_row(&mut self.trace)?;
         self.recorded_rows += 1;
         Ok((coverage, outcome))
@@ -730,16 +756,40 @@ fn window_pixel_variation(image: &Image) -> Result<bool, Box<dyn Error>> {
     Ok(rest.iter().any(|pixel| pixel[..3] != first[..3]))
 }
 
-fn finish_sample_row(writer: &mut impl Write) -> io::Result<()> {
-    #[cfg(all(feature = "allocator-metrics", target_os = "windows"))]
-    {
+#[cfg(all(feature = "allocator-metrics", target_os = "windows"))]
+struct AllocatorSample {
+    bytes: usize,
+    before_ns: u64,
+    after_ns: u64,
+}
+
+#[cfg(all(feature = "allocator-metrics", target_os = "windows"))]
+impl AllocatorSample {
+    fn read() -> Self {
         use wgpu::hal::vulkan::memory_probe_now_ns;
 
-        let before = memory_probe_now_ns();
+        let before_ns = memory_probe_now_ns();
         let bytes = crate::allocator_metrics::live_requested_bytes();
-        let after = memory_probe_now_ns();
-        write!(writer, ",{bytes},{before},{after}")?;
+        let after_ns = memory_probe_now_ns();
+        Self {
+            bytes,
+            before_ns,
+            after_ns,
+        }
     }
+
+    fn append(&self, writer: &mut impl Write) -> io::Result<()> {
+        write!(
+            writer,
+            ",{},{},{}",
+            self.bytes, self.before_ns, self.after_ns
+        )
+    }
+}
+
+fn finish_sample_row(writer: &mut impl Write) -> io::Result<()> {
+    #[cfg(all(feature = "allocator-metrics", target_os = "windows"))]
+    AllocatorSample::read().append(writer)?;
     #[cfg(all(feature = "allocator-metrics", not(target_os = "windows")))]
     write!(
         writer,
@@ -747,6 +797,42 @@ fn finish_sample_row(writer: &mut impl Write) -> io::Result<()> {
         crate::allocator_metrics::live_requested_bytes()
     )?;
     writeln!(writer)
+}
+
+#[cfg(all(feature = "allocator-size-buckets", target_os = "windows"))]
+fn finish_heap_frame(
+    trace: &mut impl Write,
+    heap_sizes: &mut impl Write,
+    row: u64,
+    elapsed: f64,
+    leg: u32,
+    direction: &str,
+) -> io::Result<()> {
+    use crate::allocator_metrics::{live_requested_bytes, live_size_buckets};
+    use wgpu::hal::vulkan::memory_probe_now_ns;
+
+    let raw = AllocatorSample::read();
+    let bucket_before_ns = memory_probe_now_ns();
+    let before = live_requested_bytes();
+    let buckets = live_size_buckets();
+    let after = live_requested_bytes();
+    let bucket_after_ns = memory_probe_now_ns();
+
+    raw.append(trace)?;
+    writeln!(trace)?;
+    write!(
+        heap_sizes,
+        "{row},{elapsed:.3},{leg},{direction},{},{},{},{bucket_before_ns},{bucket_after_ns},{before},{after},",
+        raw.before_ns, raw.after_ns, raw.bytes,
+    )?;
+    let mut delimiter = "";
+    for (class, (bytes, requests)) in buckets.into_iter().enumerate() {
+        if bytes != 0 || requests != 0 {
+            write!(heap_sizes, "{delimiter}{class}:{bytes}:{requests}")?;
+            delimiter = "|";
+        }
+    }
+    writeln!(heap_sizes)
 }
 
 fn ms(duration: Duration) -> f64 {

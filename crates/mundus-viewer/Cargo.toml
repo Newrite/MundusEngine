@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 allocator-metrics = []
+allocator-size-buckets = ["allocator-metrics"]
 tracy = ["bevy/trace_tracy", "dep:tracy-client"]
 
 [dependencies]
