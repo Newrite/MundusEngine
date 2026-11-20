@@ -1,4 +1,4 @@
-//! Direct, model-only PBR draws for repeated static, opaque meshes.
+//! Direct, model-only PBR draws for repeated static opaque or alpha-masked meshes.
 use super::*;
 use alloc::sync::Weak;
 use bevy_camera::visibility::NoAutoAabb;
@@ -9,8 +9,8 @@ use bevy_render::material_bind_groups::MaterialBindGroupSlot;
 /// Immutable transforms in the entity's local coordinates for a direct, storage-backed draw.
 ///
 /// Supply a local-space AABB enclosing every transformed mesh. Use with an opaque
-/// standard material and a rigid mesh without skinning, morph targets, lightmaps
-/// or per-instance visibility ranges. Each participating view must use direct drawing.
+/// or alpha-masked standard material and a rigid mesh without skinning, morph targets,
+/// lightmaps or per-instance visibility ranges. Each participating view must use direct drawing.
 #[derive(Component)]
 #[require(NoAutoAabb, NoAutomaticBatching)]
 pub struct StaticMeshInstances {

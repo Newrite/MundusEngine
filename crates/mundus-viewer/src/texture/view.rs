@@ -26,12 +26,15 @@ impl SubjectBounds {
     }
 
     pub fn new(pose: Transform, primitive: Primitive) -> Self {
-        let half = match primitive {
+        Self::from_half_extent(pose, Self::primitive_half_extent(primitive))
+    }
+
+    pub(crate) fn primitive_half_extent(primitive: Primitive) -> Vec3 {
+        match primitive {
             Primitive::Box { size } => Vec3::from_array(size) * 0.5,
             Primitive::Cylinder { radius, height } => Vec3::new(radius, height * 0.5, radius),
             Primitive::Sphere { radius } => Vec3::splat(radius),
-        };
-        Self::from_half_extent(pose, half)
+        }
     }
 
     fn from_half_extent(pose: Transform, half: Vec3) -> Self {
