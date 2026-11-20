@@ -47,7 +47,7 @@ use bevy_render::material_bind_groups::{
 use bevy_render::render_asset::{prepare_assets, RenderAssets};
 use bevy_render::storage::GpuShaderBuffer;
 use bevy_render::sync_world::MainEntityHashSet;
-use bevy_render::view::RenderVisibleEntities;
+use bevy_render::view::{RenderVisibleEntities, RenderVisibleEntitiesClass};
 use bevy_render::GpuResourceAppExt;
 use bevy_render::RenderStartup;
 use bevy_render::{
@@ -1055,6 +1055,12 @@ struct QueueMaterialTurn {
     eligible_views: usize,
     dequeue_requests: usize,
     candidates: usize,
+    ordered_views: usize,
+    ordered_candidates: usize,
+    added_candidates: usize,
+    pending_in: usize,
+    wipe_views: usize,
+    dirty_renderables: usize,
     missing_pipeline: usize,
     pending: usize,
     missing_slabs: usize,
@@ -1383,6 +1389,32 @@ pub(crate) fn specialize_material_meshes(
     }
 }
 
+fn iter_material_meshes_to_queue<'a>(
+    dirty: &'a DirtySpecializations,
+    view: RetainedViewEntity,
+    visibility: &'a RenderVisibleEntitiesClass,
+    previous_pending: &'a HashSet<(Entity, MainEntity)>,
+    scratch: &'a mut MainEntityHashSet,
+) -> (bool, impl Iterator<Item = (&'a Entity, &'a MainEntity)>) {
+    let added = visibility.added_entities();
+    // The added list is public and the visibility producers sort without
+    // deduplicating. Verify uniqueness before skipping the scratch set.
+    let ordered = !dirty.must_wipe_specializations_for_view(view)
+        && dirty.changed_renderables.is_empty()
+        && previous_pending.is_empty()
+        && added.windows(2).all(|pair| pair[0].1 < pair[1].1);
+    let direct = if ordered { added } else { &[] };
+    let fallback =
+        (!ordered).then(|| dirty.iter_to_queue(view, visibility, previous_pending, scratch));
+    (
+        ordered,
+        direct
+            .iter()
+            .map(|(render, main)| (render, main))
+            .chain(fallback.into_iter().flatten()),
+    )
+}
+
 /// For each view, iterates over all the meshes visible from that view and adds
 /// them to [`BinnedRenderPhase`]s or [`SortedRenderPhase`]s as appropriate.
 pub fn queue_material_meshes(
@@ -1410,7 +1442,10 @@ pub fn queue_material_meshes(
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
     #[cfg(feature = "trace")]
-    let mut shape = material_turn_enabled().then(QueueMaterialTurn::default);
+    let mut shape = material_turn_enabled().then(|| QueueMaterialTurn {
+        dirty_renderables: dirty_specializations.changed_renderables.len(),
+        ..Default::default()
+    });
     for (view, visible_entities, has_transmission) in &views {
         count_material_turn!(shape, views);
         let (
@@ -1465,12 +1500,27 @@ pub fn queue_material_meshes(
             );
 
         // Now iterate through all newly-visible entities and those needing respecialization.
-        for (render_entity, visible_entity) in dirty_specializations.iter_to_queue(
+        let (_ordered, candidates) = iter_material_meshes_to_queue(
+            &dirty_specializations,
             view.retained_view_entity,
             render_visible_mesh_entities,
             &view_pending_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
-        ) {
+        );
+        #[cfg(feature = "trace")]
+        if let Some(shape) = &mut shape {
+            let added = render_visible_mesh_entities.added_entities().len();
+            shape.added_candidates += added;
+            shape.pending_in += view_pending_mesh_material_queues.prev_frame.len();
+            shape.wipe_views += usize::from(
+                dirty_specializations.must_wipe_specializations_for_view(view.retained_view_entity),
+            );
+            if _ordered {
+                shape.ordered_views += 1;
+                shape.ordered_candidates += added;
+            }
+        }
+        for (render_entity, visible_entity) in candidates {
             count_material_turn!(shape, candidates);
             let Some(pipeline_id) = view_specialized_material_pipeline_cache
                 .get(visible_entity)
@@ -1694,6 +1744,10 @@ pub fn queue_material_meshes(
             missing_draw_function = shape.missing_draw_function,
             opaque = shape.opaque, alpha_mask = shape.alpha_mask,
             transmissive = shape.transmissive, transparent = shape.transparent,
+            ordered_views = shape.ordered_views, ordered_candidates = shape.ordered_candidates,
+            fallback_views = shape.eligible_views - shape.ordered_views,
+            added_candidates = shape.added_candidates, pending_in = shape.pending_in,
+            wipe_views = shape.wipe_views, dirty_renderables = shape.dirty_renderables,
         )
         .entered();
     }
@@ -2093,5 +2147,78 @@ impl MaterialPropertiesExt for MaterialProperties {
         // So we have to disable the optimization for depth only prepass and always bind the material's bind group.
         self.get_shader(PrepassVertexShader).is_some()
             || self.get_shader(PrepassFragmentShader).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn material_queue_preserves_candidate_pairs_and_order() {
+        let pair = |index| {
+            (
+                Entity::from_raw_u32(index + 10).unwrap(),
+                MainEntity::from(Entity::from_raw_u32(index).unwrap()),
+            )
+        };
+        let mut pairs = [pair(1), pair(2), pair(3)];
+        pairs.sort_unstable_by_key(|&(_, main)| main);
+        let [first, second, third] = pairs;
+        let other_render_entity = Entity::PLACEHOLDER;
+        let view = RetainedViewEntity::new(pair(4).1, None, 0);
+        let mut visibility = RenderVisibleEntitiesClass {
+            entities_cpu_culling: vec![first, second, third],
+            added_entities: vec![first, second],
+            ..Default::default()
+        };
+        let mut dirty = DirtySpecializations::default();
+        let mut pending = HashSet::default();
+        let check = |visibility: &RenderVisibleEntitiesClass,
+                     dirty: &DirtySpecializations,
+                     pending: &HashSet<(Entity, MainEntity)>,
+                     expected_ordered| {
+            let mut reference_scratch = MainEntityHashSet::default();
+            let expected: Vec<_> = dirty
+                .iter_to_queue(view, visibility, pending, &mut reference_scratch)
+                .map(|(&render, &main)| (render, main))
+                .collect();
+            let mut scratch = MainEntityHashSet::default();
+            scratch.insert(pair(5).1);
+            let (ordered, candidates) =
+                iter_material_meshes_to_queue(dirty, view, visibility, pending, &mut scratch);
+            assert_eq!(ordered, expected_ordered);
+            assert_eq!(
+                candidates
+                    .map(|(&render, &main)| (render, main))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            if ordered {
+                assert_eq!(scratch.len(), 1);
+                assert!(scratch.contains(&pair(5).1));
+            }
+        };
+
+        dirty.removed_renderables.insert(third.1);
+        check(&visibility, &dirty, &pending, true);
+        visibility.added_entities.reverse();
+        check(&visibility, &dirty, &pending, false);
+        visibility.added_entities = vec![first, (other_render_entity, first.1), second];
+        check(&visibility, &dirty, &pending, false);
+        visibility.added_entities = vec![first, second];
+
+        dirty.views.insert(view);
+        check(&visibility, &dirty, &pending, false);
+        dirty.views.clear();
+        dirty.changed_renderables.extend([first.1, third.1]);
+        check(&visibility, &dirty, &pending, false);
+        dirty.changed_renderables.clear();
+        pending.extend([(other_render_entity, second.1), pair(6)]);
+        check(&visibility, &dirty, &pending, false);
+
+        visibility.added_entities.clear();
+        pending.clear();
+        check(&visibility, &dirty, &pending, true);
     }
 }
