@@ -28,9 +28,11 @@ from mathutils.bvhtree import BVHTree
 
 TAU = math.tau
 UP = Vector((0, 0, 1))
-TREE_SPECIES = ("woody-alder", "silver-birch", "coast-spruce")
-SHRUB_SPECIES = ("moor-heath", "coast-gorse")
-ROCK_SPECIES = ("jointed-greywacke", "scarp-ledge")
+TREE_SPECIES = ("woody-alder", "silver-birch", "coast-spruce", "valley-oak", "highland-fir", "alpine-snag")
+SHRUB_SPECIES = ("moor-heath", "coast-gorse", "dry-juniper", "alpine-willow")
+MOUNTAINS = ("ridge-spire", "mountain-buttress")
+ROCK_SPECIES = ("jointed-greywacke", "scarp-ledge", "talus-block", "granite-erratic", *MOUNTAINS)
+HI_RES = ("valley-oak", "granite-erratic", *MOUNTAINS)
 CUTOFF = 0.45
 
 
@@ -53,8 +55,63 @@ def save_png(path, rgba):
                      + chunk(b"IEND", b""))
 
 
+def high_resolution_map(species):
+    """Evaluate native 2048px geology or oak bark in strips. All bands are periodic."""
+    size = 2048
+    texture = np.empty((size, size, 4), np.uint8)
+    rng = np.random.default_rng(seed_for(species))
+    # Fractional coordinates in lattice cells. The last 3 bands resolve crystals,
+    # micas and pores smaller than a single texel of the 512px maps.
+    frequencies = (4, 15, 43, 111, 287, 713, 1259)
+    grids = [rng.uniform(-1, 1, (freq, freq)).astype(np.float32) for freq in frequencies]
+    x = np.arange(size, dtype=np.float32)[None, :]/size
+    for row in range(0, size, 64):
+        y = np.arange(row, row+64, dtype=np.float32)[:, None]/size
+        bands = []
+        for freq, grid in zip(frequencies, grids):
+            xx, yy = x*freq, y*freq
+            ix, iy = xx.astype(int), yy.astype(int)
+            tx, ty = xx-ix, yy-iy
+            tx, ty = tx*tx*(3-2*tx), ty*ty*(3-2*ty)
+            nx, ny = (ix+1)%freq, (iy+1)%freq
+            bands.append(((1-ty)*((1-tx)*grid[iy,ix]+tx*grid[iy,nx])
+                          + ty*((1-tx)*grid[ny,ix]+tx*grid[ny,nx])))
+        drift, mottling, fracture, grain, chips, mica, pores = bands
+        if species == "valley-oak":
+            step = x*23 + .40*drift + .13*mottling + .065*fracture
+            furrow = np.exp(-np.square(np.sin(math.pi*step)/.27))
+            plate = np.exp(-np.square(np.sin(math.pi*(41*y+1.8*drift+.85*mottling))/.22))
+            value = 11*drift + 9*mottling - 42*furrow - 12*plate + 6*chips + 7*mica + 5*pores
+            lichen = np.clip(2*mottling + .55*fracture + .2*chips - .49, 0, 1)
+            rgb = [107, 94, 74] + value[...,None] + lichen[...,None]*[13, 22, 9]
+        elif species == "granite-erratic":
+            feldspar = np.clip((chips+.32*grain-.16)*2.6, 0, 1)
+            dark_mica = np.clip((mica+.28*pores-.21)*3.3, 0, 1)
+            quartz = np.exp(-np.square(np.sin(math.pi*(6*x+2*y+1.15*drift+.12*fracture))/.12))
+            value = 13*mottling + 9*fracture + 20*feldspar - 41*dark_mica + 24*quartz + 9*pores
+            rgb = [140, 139, 137] + value[...,None] + feldspar[...,None]*[14, 6, 3]
+        else:
+            spire = species == "ridge-spire"
+            dip = (16*y + 5*x if spire else 10*y - 2*x) + .72*drift + .20*mottling
+            beds = np.sin(TAU*dip)
+            ledges = np.exp(-np.square(np.sin(math.pi*(dip+.08*fracture))/.16))
+            joint = 22*x + (1.2 if spire else .6)*y + .70*drift + .18*mottling
+            water = np.exp(-np.square(np.sin(math.pi*joint)/.20))
+            calcite = np.clip((chips+.42*mica-.43)*2.5, 0, 1)
+            value = (14*drift + 13*mottling + 10*fracture + 8*beds - 23*ledges
+                     - 24*water + 6*grain + 12*calcite + 6*mica + 5*pores)
+            base = [113, 122, 128] if spire else [149, 142, 129]
+            iron = np.maximum(0, beds+.6*mottling-.4)
+            rgb = base + value[...,None] + iron[...,None]*[10, 3, -2]
+        texture[row:row+64, :, :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+        texture[row:row+64, :, 3] = 255
+    return texture
+
+
 def stone_or_bark(species):
     """Periodic lithology/bark with weathering at three spatial scales."""
+    if species in HI_RES:
+        return high_resolution_map(species)
     rng = np.random.default_rng(seed_for(species))
     y, x = np.mgrid[0:512, 0:512] / 512
     field = np.zeros_like(x)
@@ -79,7 +136,9 @@ def stone_or_bark(species):
     else:
         grooves = np.sin(TAU*(x*13 + .28*np.sin(TAU*(2*x+y)) + .08*field))
         shade = 11*field + 5*grooves - 21*np.maximum(grooves-.38, 0) + 3*grains
-        color = np.array((103, 96, 74) if species == "woody-alder" else (98, 81, 67))
+        colors = {"woody-alder": (103, 96, 74), "alpine-snag": (152, 143, 125),
+                  "highland-fir": (105, 101, 88)}
+        color = np.array(colors.get(species, (98, 81, 67)))
         color = color + shade[..., None]
     return np.dstack((np.uint8(color.clip(0, 255)), np.full(x.shape, 255, np.uint8)))
 
@@ -92,6 +151,11 @@ def spray_atlas(species):
         "coast-spruce": (66, 108, 81),
         "moor-heath": (96, 114, 61),
         "coast-gorse": (95, 126, 62),
+        "valley-oak": (94, 124, 47),
+        "highland-fir": (66, 99, 83),
+        "alpine-snag": (130, 119, 93),
+        "dry-juniper": (117, 122, 76),
+        "alpine-willow": (134, 147, 89),
     }
     base = np.array(palettes[species])
     tile_size = 256
@@ -113,6 +177,8 @@ def spray_atlas(species):
             along = ((xx-a[0])*d[0]+(yy-a[1])*d[1]) / max(.01, d@d)
             cross = ((xx-a[0])*d[1]-(yy-a[1])*d[0]) / max(.1, np.linalg.norm(d))
             width = radius * np.sin(math.pi*np.clip(along, 0, 1))**.67
+            if species == "valley-oak" and radius > 4:
+                width *= .72 + .28*np.square(np.sin(math.pi*3.6*along))
             inside = (along > 0) & (along < 1) & (np.abs(cross) < width)
             shade = 4*(cross > 0) + 8*along + 3*(np.abs(cross) < .8)
             target = tile_img[lo[1]:hi[1], lo[0]:hi[0]]
@@ -121,10 +187,10 @@ def spray_atlas(species):
 
         root = np.array((126., 246.))
         tip = np.array((rng.uniform(106, 147), 12.))
-        bark = (70, 73, 40)
+        bark = (136, 128, 110) if species == "alpine-snag" else (70, 73, 40)
         blade(root, tip, 3.4, bark)
-        fine = species in ("coast-spruce", *SHRUB_SPECIES)
-        count = 9 if fine else 7
+        fine = species in ("coast-spruce", "highland-fir", "dry-juniper", "moor-heath", "coast-gorse")
+        count = 5 if species == "alpine-snag" else (9 if fine else 7)
         for level in range(count):
             for side in (-1, 1):
                 t = (level + rng.uniform(.25, .7)) / (count+1)
@@ -146,7 +212,12 @@ def spray_atlas(species):
                             tint = (183, 155, 55)
                         if species == "moor-heath" and rng.random() < .15:
                             tint = (151, 109, 126)
-                        blade(node, point, rng.uniform(2.1, 3.8) if fine else rng.uniform(6, 10), tint)
+                        radius = rng.uniform(2.1, 3.8) if fine else rng.uniform(6, 10)
+                        if species == "alpine-snag":
+                            radius *= .21
+                        if species == "alpine-willow":
+                            radius *= .6
+                        blade(node, point, radius, tint)
     return atlas
 
 
@@ -163,6 +234,7 @@ class Geometry:
         self.uvs = []
         self.faces = []
         self.lookup = {}
+        self.sprays = []
 
     def triangle(self, points, uvs, normals=None):
         if normals is None:
@@ -181,6 +253,11 @@ class Geometry:
                 self.uvs.append(uv)
             indices.append(index)
         self.faces.append(tuple(indices))
+
+    def copy_faces(self, source, faces):
+        for face in faces:
+            self.triangle([source.points[i] for i in face], [source.uvs[i] for i in face],
+                          [source.normals[i] for i in face])
 
     def bridge(self):
         def y_up(v):
@@ -227,6 +304,7 @@ def tube(mesh, centers, radii, sides):
 
 def spray(mesh, base, axis, side, width, tile, folded):
     """Bent spray (or a simple distant plane), explicitly wound on both sides."""
+    start = len(mesh.faces)
     axis_dir = axis.normalized()
     side = (side - axis_dir*axis_dir.dot(side)).normalized() * (width/2)
     normal = side.cross(axis).normalized()
@@ -243,15 +321,57 @@ def spray(mesh, base, axis, side, width, tile, folded):
     for tri in tris:
         for order in (tri, tri[::-1]):
             mesh.triangle([points[i] for i in order], [atlas[i] for i in order])
+    mesh.sprays.append(slice(start, len(mesh.faces)))
+
+
+def snag(lod):
+    """Wind-pruned standing deadwood with broken forks and bleached twig fans."""
+    wood, twigs = Geometry(), Geometry()
+    rng = random.Random(seed_for("alpine-snag"))
+    points = [Vector(v) for v in ((0,0,0), (0,0,.27), (-.13,.12,1.91),
+              (.24,.10,3.70), (.58,-.13,5.0), (.52,-.22,6.55), (.94,-.04,7.40))]
+    radii = [.45, .35, .27, .24, .18, .12, .066]
+    stem = [range(7), (0, 1, 2, 4, 5, 6), (0, 2, 4, 6)][lod]
+    tube(wood, [points[j] for j in stem], [radii[j] for j in stem], [9, 6, 4][lod])
+    for i in range(12):
+        t = i/12
+        root = points[2+i//3].lerp(points[3+i//3], (i%3)/3)
+        a = i*2.40 + rng.uniform(-.18,.18)
+        radial = direction(a)
+        bend = root + radial*(1.25-.62*t) + UP*(.31+.43*t)
+        tip = bend + radial*(.64-.32*t) + UP*rng.uniform(.16,.96) + Vector((.36,0,0))
+        taper = .12-.052*t
+        tube(wood, [root, bend, tip] if lod < 2 else [root, tip],
+             [taper, taper*.62, .025] if lod < 2 else [taper,.025], [6,4,3][lod])
+        fork = bend + direction(a+.71)*.64 + UP*.65
+        if lod == 0:
+            tube(wood, [bend, fork], [taper*.53,.013], 4)
+        if i in (2, 6, 7):
+            continue
+        for j in range(3):
+            angle = a+(j-1)*.70
+            axis = direction(angle)*.76 + UP*rng.uniform(.48,.95)
+            if lod == 0:
+                spray(twigs, tip-axis*.20, axis, direction(angle+math.pi/2)+UP*.23,
+                      .83, (i+j)%4, True)
+    return wood, twigs
 
 
 def tree(species, lod):
+    if species == "alpine-snag":
+        return snag(lod)
     trunk, crown = Geometry(), Geometry()
     rng = random.Random(seed_for(species))
-    spruce = species == "coast-spruce"
+    fir = species == "highland-fir"
+    oak = species == "valley-oak"
+    spruce = species == "coast-spruce" or fir
     birch = species == "silver-birch"
     height = 14.4 if spruce else (12.3 if birch else 10.5)
     lean = Vector((.37 if spruce else (1.2 if birch else 1.85), -.33, 0))
+    if oak:
+        height, lean = 13.5, Vector((.82, .93, 0))
+    if fir:
+        height, lean = 20.4, Vector((-.22, .17, 0))
 
     def stem(t):
         return UP*(height*t) + lean*(t*t) + Vector((0, .3*t*math.sin(6*t), 0))
@@ -259,6 +379,8 @@ def tree(species, lod):
     t_levels = [[0, .035, .18, .36, .58, .78, 1], [0, .035, .36, .70, 1],
                 [0, .36, 1]][lod]
     girth = .29 if spruce else (.24 if birch else .37)
+    if oak or fir:
+        girth = .68 if oak else .46
     tube(trunk, [stem(t) for t in t_levels],
          [girth*(1.53 if t == 0 else (1-t)**.77+.027) for t in t_levels],
          [10, 8, 5][lod])
@@ -270,10 +392,20 @@ def tree(species, lod):
         main = direction(angle)
         lateral = direction(angle+math.pi/2)
         root = stem((.18+.76*((i//4+rng.uniform(.08,.32))/9)) if spruce else (.22+.61*t))
+        if oak:
+            root = stem(.17+.52*t)
+        if fir:
+            root = stem(.09+.84*((i//4+.2)/9))
         length = ((3.20*(1-t)**.72+.24) if spruce else
                   ((2.45 if birch else 3.3) * math.sin(math.pi*(.18+.74*t))**.55))
         length *= rng.uniform(.84, 1.14)
         rise = (.45-.35*t) if spruce else (2.15 if birch else 1.9)*(1-.38*t)
+        if oak:
+            length *= 1.52
+            rise = 3.8-.9*t
+        if fir:
+            length *= 1.12
+            rise = .51+.56*(1-t)
         elbow = root + main*(length*.48) + UP*(rise*(.27 if spruce else .43))
         tip = root + main*length + UP*rise
         if (not spruce or i%3 != 1) and (lod != 2 or i%2 == 0):
@@ -292,9 +424,13 @@ def tree(species, lod):
                 a = angle+sign*(.34+.35*wing)+rng.uniform(-.5,.5)
                 pitch = (rng.uniform(-1.18, -.54) if spruce else
                          rng.uniform(-1.04,.19) if birch and k >= 2 else rng.uniform(-.45,.94))
+                if fir:
+                    pitch = rng.uniform(-.16,.46)
                 axis = direction(a)+UP*pitch
                 blade_side = direction(a+math.pi/2) + UP*rng.uniform(-.95,.95)
                 size = (2.35 if spruce else (2.07 if birch else 1.86))*rng.uniform(.76, 1.20)
+                if oak or fir:
+                    size *= 1.57 if oak else 1.32
                 size *= (.6+.4*(1-t)) if spruce else 1
                 tile = rng.randrange(4)
                 if lod == 0 and wing and (k != 2 or spruce):
@@ -332,13 +468,110 @@ def shrub(species, lod):
         axis += UP*((1.4 if gorse else .73)*(1-.47*r)*rng.uniform(.76,1.2))
         side = direction(a+math.pi/2) + UP*rng.uniform(-.38,.38)
         width = rng.uniform(.48,.82)*(.85 if not gorse else 1.1)
+        if species == "dry-juniper":
+            base.x *= 1.6
+            axis.x *= 1.65
+            axis.z *= .84
+            axis += Vector((.24,0,0))
+            width *= 1.20
+        if species == "alpine-willow":
+            # Low suckering stems, with leaves turning upward along the twigs.
+            base *= 1.5
+            axis.x *= 1.49
+            axis.z *= .64
+            side.z += .65
+            width *= .72
         if i % [1, 2, 5][lod] == 0:
             spray(mesh, base, axis, side, width*[1, 1.2, 1.45][lod], i%4, lod == 0)
     return mesh
 
 
+def close_rings(mesh, rings, cap_rise):
+    sides = len(rings[0])
+    z_max = max(v.z for ring in rings for v in ring)
+    for j in range(len(rings)-1):
+        for i in range(sides):
+            k = (i+1)%sides
+            corners = (rings[j][i], rings[j][k], rings[j+1][k], rings[j+1][i])
+            uv = [(u, 1-p.z/z_max) for u, p in
+                  zip((i/sides, (i+1)/sides, (i+1)/sides, i/sides), corners)]
+            pairs = ((0,1,2), (0,2,3)) if (i+j)%2 else ((0,1,3), (1,2,3))
+            for tri in pairs:
+                mesh.triangle([corners[n] for n in tri], [uv[n] for n in tri])
+    for ring, is_top in [(rings[0], False), (rings[-1], True)]:
+        center = sum(ring, Vector()) / sides
+        extent = [max(abs(v[d]-center[d]) for v in ring) for d in (0, 1)]
+        if is_top:
+            center.z += cap_rise
+        for i in range(sides):
+            k = (i+1)%sides
+            a, b = (ring[i], ring[k]) if is_top else (ring[k], ring[i])
+            pts = [center, a, b]
+            mesh.triangle(pts, [(.5+(v.x-center.x)/extent[0]*.46,
+                                 .5-(v.y-center.y)/extent[1]*.46) for v in pts])
+
+
+def highland_rock(species, lod):
+    """Granite erratic, scree, and high-relief glacial arêtes and cirque walls.
+
+    Each principal profile retains the summit and its col at every LOD. Spurs
+    reach the foot, with angular fluting extending over multiple surface rings.
+    """
+    profiles = {
+        "ridge-spire": [(0,.94),(.04,1),(.12,.81),(.23,.70),(.34,.55),(.45,.47),
+                        (.56,.38),(.67,.33),(.75,.25),(.83,.21),(.90,.15),(.96,.08),(1,.025)],
+        "mountain-buttress": [(0,.91),(.06,1),(.13,.89),(.23,.82),(.31,.70),(.41,.61),
+                             (.53,.57),(.62,.57),(.70,.50),(.77,.41),(.85,.38),(.94,.30),(1,.19)],
+        "granite-erratic": [(0,.56),(.05,.81),(.14,.95),(.25,1),(.35,1.02),(.45,1),
+                           (.55,.98),(.65,.91),(.74,.84),(.82,.79),(.90,.62),(.96,.43),(1,.22)],
+        "talus-block": [(0,.63),(.05,.83),(.13,1),(.23,1.02),(.30,.99),(.40,.98),
+                        (.54,.89),(.65,.81),(.75,.70),(.82,.62),(.91,.47),(.97,.32),(1,.16)],
+    }
+    # Centre xy, base radii, height and lean as a fraction of the radii.
+    shapes = {
+        "ridge-spire": [(0,0,112,64,216,.36,-.13),(-83,10,77,52,149,-.12,.22),
+                        (86,16,65,42,117,.17,-.16),(-23,-45,48,52,101,-.22,-.17)],
+        "mountain-buttress": [(0,0,180,128,294,-.25,.49),(-161,8,119,98,222,-.23,.45),
+                              (139,19,114,88,178,.32,.42),(-49,-82,88,90,149,-.32,-.21)],
+        "granite-erratic": [(0,0,3.45,2.70,4.05,-.19,.08),(2.13,.66,1.38,1.53,1.71,.16,-.1)],
+        "talus-block": [(-.57,0,1.57,.99,1.93,-.23,.17),(1.14,.38,.95,.78,1.14,.13,-.16),
+                        (.36,-1.17,.69,.68,.71,-.19,-.23),(-1.65,.85,.74,.49,.69,.22,.32)],
+    }
+    mesh = Geometry()
+    mountains = species in MOUNTAINS
+    sides = ([32, 16, 8] if mountains else [16, 8, 4])[lod]
+    heights = [range(13), (0,1,3,5,7,9,11,12), (0,1,4,7,10,12)][lod]
+    seed = random.Random(seed_for(species))
+    for cx,cy,sx,sy,sz,lean_x,lean_y in shapes[species]:
+        phase = seed.uniform(0, TAU)
+        rings = []
+        for j in heights:
+            z, width = profiles[species][j]
+            ring = []
+            for i in range(sides):
+                angle = TAU*i/sides
+                radial = angle + phase
+                ridge = (abs(math.sin(3*radial+z*.74))**1.4
+                         + .44*abs(math.sin(5*radial-z*1.27)))
+                edge = (1.20 - .31*ridge + .09*math.cos(2*radial) +
+                        .055*math.sin(7*radial+z*1.18) + .041*math.sin(9*radial+j*.49))
+                fraction = .75 if species in ("granite-erratic", "mountain-buttress") else .91
+                def profile(v):
+                    return math.copysign(abs(v)**fraction, v)*edge*width
+                x, y = profile(math.cos(angle)), profile(math.sin(angle))
+                h = z*(1+.065*math.sin(2*radial)+.031*math.cos(5*radial+z*.7))
+                # Slightly tilted, fractured strata. Never lift the ground ring.
+                h += z*(1-z)*(.17*x-.105*y+.077*math.sin(3*radial+j*.14))
+                ring.append(Vector((cx+sx*(x+lean_x*z**1.35), cy+sy*(y+lean_y*z**1.35), sz*h)))
+            rings.append(ring)
+        close_rings(mesh, rings, sz*.035)
+    return mesh
+
+
 def rock(species, lod):
     """Eroded bedding planes on asymmetrical, joined sandstone blocks."""
+    if species not in ("jointed-greywacke", "scarp-ledge"):
+        return highland_rock(species, lod)
     mesh = Geometry()
     big = species == "scarp-ledge"
     layers = [(0., .81), (.055, 1.), (.21, .98), (.235, .89), (.29, .92),
@@ -372,27 +605,7 @@ def rock(species, lod):
                                     cy+x*math.sin(turn)+y*math.cos(turn)+sy*.12*z,
                                     cz+height)))
             rings.append(ring)
-        z_max = max(v.z for ring in rings for v in ring)
-        for j in range(len(rings)-1):
-            for i in range(sides):
-                k = (i+1)%sides
-                corners = (rings[j][i], rings[j][k], rings[j+1][k], rings[j+1][i])
-                uv = [(u, 1-p.z/z_max) for u, p in
-                      zip((i/sides, (i+1)/sides, (i+1)/sides, i/sides), corners)]
-                pairs = ((0,1,2), (0,2,3)) if (i+j)%2 else ((0,1,3), (1,2,3))
-                for tri in pairs:
-                    mesh.triangle([corners[n] for n in tri], [uv[n] for n in tri])
-        for ring, is_top in [(rings[0], False), (rings[-1], True)]:
-            center = sum(ring, Vector()) / sides
-            extent = [max(abs(v[d]-center[d]) for v in ring) for d in (0, 1)]
-            if is_top:
-                center.z += sz*.08
-            for i in range(sides):
-                k = (i+1)%sides
-                a, b = (ring[i], ring[k]) if is_top else (ring[k], ring[i])
-                pts = [center, a, b]
-                mesh.triangle(pts, [(.5+(v.x-center.x)/extent[0]*.46,
-                                     .5-(v.y-center.y)/extent[1]*.46) for v in pts])
+        close_rings(mesh, rings, sz*.08)
     return mesh
 
 
@@ -558,19 +771,56 @@ def write_json(path, data, pretty=False):
                                separators=None if pretty else (",", ":"))+"\n", encoding="utf-8")
 
 
+def distant_twigs(detail, texture, angles):
+    """Retain complete, identically oriented fans on sparse standing deadwood.
+
+    The twig mask has little overlap between neighbours. Ranking each fan by
+    newly covered pixels keeps both the weakest view and the average readable.
+    """
+    masks = []
+    for fan in detail.sprays:
+        group = Geometry()
+        group.copy_faces(detail, detail.faces[fan])
+        masks.append([portrait([(group, texture)], [detail], yaw)[:,:,3] > 0 for yaw in angles])
+    masks = np.asarray(masks)
+    total_pixels = masks.any(0).sum((1, 2))
+    selected = []
+    coverage = np.zeros_like(masks[0])
+    mid_count, far_count = 2*len(masks)//3, len(masks)//3
+    for _ in range(mid_count):
+        projected = np.logical_or(coverage, masks).sum((2, 3)) / total_pixels
+        score = projected.mean(1) + projected.min(1)
+        score[selected] = -1
+        choice = int(np.argmax(score))
+        selected.append(choice)
+        coverage |= masks[choice]
+    reduced = []
+    for count in (mid_count, far_count):
+        g = Geometry()
+        for i in selected[:count]:
+            g.copy_faces(detail, detail.faces[detail.sprays[i]])
+        reduced.append(g)
+    return [detail, *reduced]
+
+
 def build(out):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.context.preferences.filepaths.save_version = 0
     for folder in ("meshes", "textures"):
         (out/folder).mkdir(parents=True, exist_ok=True)
     manifest, report, gallery = [], {}, []
+    collection_x = 0.
+    angles = [i*TAU/8 for i in range(8)]
     for species in (*TREE_SPECIES, *SHRUB_SPECIES, *ROCK_SPECIES):
         collection = bpy.data.collections.new(species)
         bpy.context.scene.collection.children.link(collection)
         if species in TREE_SPECIES:
             trunks, crowns = zip(*(tree(species, lod) for lod in range(3)))
+            canopy_texture = spray_atlas(species)
+            if species == "alpine-snag":
+                crowns = distant_twigs(crowns[0], canopy_texture, angles)
             parts = [(species+"-trunk", "tree-trunk", trunks, stone_or_bark(species)),
-                     (species+"-crown", "tree-foliage", crowns, spray_atlas(species))]
+                     (species+"-crown", "tree-foliage", crowns, canopy_texture)]
         elif species in SHRUB_SPECIES:
             parts = [(species, "shrub", [shrub(species, lod) for lod in range(3)], spray_atlas(species))]
         else:
@@ -595,13 +845,17 @@ def build(out):
                     previous_error = math.ceil((error+1.e-5)*1000)/1000
                 entry["error_m"] = previous_error
                 entry["silhouettes"] = []
-                for j, angle in enumerate((0., .77, 1.57)):
+                for j, angle in enumerate(angles):
                     mask = portrait([(g, tex)], [levels[0]], angle)[:,:,3] > 0
                     if not lod:
                         baselines.append(mask)
                     base = baselines[j]
+                    assert mask.any() and base.any()
                     entry["silhouettes"].append({"yaw_radians": angle, "pixels": int(mask.sum()),
                         "iou_with_lod0": float((mask & base).sum() / (mask | base).sum())})
+                entry["worst_silhouette"] = min(entry["silhouettes"], key=lambda m: m["iou_with_lod0"])
+                if name in MOUNTAINS:
+                    assert entry["bounds_m"][0][1] == 0 and 80 <= entry["extent_m"][1] <= 350
                 stats.append(entry)
                 lods.append({"geometry": g.bridge(), "error": previous_error})
                 archive_mesh(name, g, mat, collection, lod)
@@ -610,25 +864,27 @@ def build(out):
                 "geometry": lods[0]["geometry"], "lod_targets": [], "authored_lods": lods[1:]})
             manifest.append({"id": name, "role": role, "variant": species, "source": source,
                              "texture": texture, "alpha_cutoff": CUTOFF if masked else None})
-            report[name] = {"lods": stats, "alpha_coverage": float(np.mean(tex[:,:,3] > 255*CUTOFF))}
+            report[name] = {"lods": stats, "texture_size": list(tex.shape[1::-1]),
+                            "alpha_coverage": float(np.mean(tex[:,:,3] > 255*CUTOFF))}
             print(name, [s["triangles"] for s in stats], [s["error_m"] for s in stats], flush=True)
         gallery.append(np.concatenate([portrait([(gs[lod], tex) for _, _, gs, tex in parts],
                           [gs[0] for _, _, gs, _ in parts], .7, 240) for lod in range(3)], axis=1))
-    # Space the editable collections for inspection without modifying source pivots.
-    strip = bpy.context.scene
-    for i, species in enumerate((*TREE_SPECIES, *SHRUB_SPECIES, *ROCK_SPECIES)):
-        collection = bpy.data.collections[species]
+        # Space the editable collections at real scale without changing local pivots.
+        strip = bpy.context.scene
         strip.collection.children.unlink(collection)
         showcase = bpy.data.objects.new(species+" (collection)", None)
         strip.collection.objects.link(showcase)
         showcase.instance_type = "COLLECTION"
         showcase.instance_collection = collection
-        showcase.location.x = (i-2)*15 if i<6 else 86
+        xmin = min(min(p[0] for p in levels[0].points) for _, _, levels, _ in parts)
+        xmax = max(max(p[0] for p in levels[0].points) for _, _, levels, _ in parts)
+        showcase.location.x = collection_x - xmin
+        collection_x += xmax-xmin + max(2., (xmax-xmin)*.12)
     rgba = np.concatenate(gallery, axis=0)
     backdrop = np.array([183, 196, 194], np.uint8)
     save_png(out/"asset-lod-sheet.png", np.where(rgba[:,:,3:4] > 0, rgba[:,:,:3], backdrop))
     write_json(out/"topology.json", {"version": 1, "coordinate_system": "Mundus Y up, meters",
-        "silhouette": "Orthographic 144px; nearest alpha cutout; 3 azimuths; common LOD0 scale",
+        "silhouette": "Orthographic 144px; nearest alpha cutout; 8 azimuths; common LOD0 scale",
         "error": "Bidirectional geometric surface distance upper bounds in meters before alpha testing",
         "assets": report}, True)
     bpy.ops.wm.save_as_mainfile(filepath=str(out/"coastal-highlands.blend"),
