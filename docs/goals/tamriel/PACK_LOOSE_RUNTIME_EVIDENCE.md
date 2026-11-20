@@ -112,3 +112,24 @@ shader cache остаются открытыми. Windows `FILE_FLAG_NO_BUFFERIN
 для обычного буферизированного VFS. [Доступ к WPR](FRAME_PACING_EVIDENCE.md)
 · [File buffering](https://learn.microsoft.com/en-us/windows/win32/fileio/file-buffering)
 · [QueryWorkingSetEx](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingsetex)
+
+## Прерывание repack до замены каталога
+
+На Windows и Rust 1.99.1 тест `interrupted_repack_keeps_published_snapshot`
+запускает штатный `mundus-pack repack` отдельным процессом, пока
+родитель держит `catalog.lock`. Новый shard содержит только добавленный
+и изменённый payload. Байты временного каталога совпадают с каталогом
+успешного контрольного repack. В этот момент старый `active.idx` и все
+ресурсы уже открытого mount доступны без изменений.
+
+После принудительной остановки издателя заново открытый mount читает
+исходные ключи и байты. Повторный repack сохраняет ранее подготовленный
+shard и публикует новый набор с добавленным и изменённым ресурсами и без
+удалённого ключа. Оба старых mount продолжают читать исходный набор.
+Отрицательный контроль с заменой `active.idx` до gate упал на проверке
+старого каталога. Контроль относится к публикации при остановке процесса.
+
+Тестовый `797517f642712297381a18ac60433f790c8564f7` и интегрированный
+`7e278cc` совпадают по исходникам. Прошли 12 release-тестов VFS,
+строгий Clippy пакета, `fmt` и 20 повторов этого сценария.
+[Тест](../../../crates/mundus-vfs/tests/pack.rs) · [Логи](../../../artifacts/vfs-interruption/)
