@@ -1,6 +1,7 @@
 use super::{
     Buffer, Cell, Cost, Room,
     cover::{CoverTile, select_cover},
+    in_radius,
 };
 use crate::{geometry::handle_text, residency::Budgets, stream::Stream};
 use bevy::{
@@ -13,7 +14,7 @@ use bevy::{
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use mundus_vfs::Vfs;
-use mundus_world::TerrainTile;
+use mundus_world::{TerrainLayout, TerrainTile};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
@@ -24,6 +25,10 @@ use std::{
 };
 
 const MAX_JOBS: usize = 8;
+// Level three always splits within eight base pages of the proposal's center.
+const MOTION_CENTER_RADIUS: u32 = 8;
+// Ordinary overview reads confirmed two updates after request in the flight trace.
+const MAX_UPDATES_WITHOUT_PROGRESS: u64 = 12;
 mod edit;
 
 #[cfg(test)]
@@ -76,6 +81,8 @@ struct Cut {
     assets: BTreeMap<CoverTile, Allocation>,
     proposal: Option<Proposal>,
     driver: Option<(Cell, bool)>,
+    motion_eye: Option<Vec2>,
+    motion_heading: Option<Vec2>,
     generation: u64,
     published_generation: Option<u64>,
 }
@@ -87,9 +94,67 @@ struct Proposal {
     admitted: bool,
     held_at: Option<u64>,
     oversize: bool,
+    last_progress: Option<u64>,
 }
 
 impl Cut {
+    fn observe_motion(&mut self, room: &Room, frame: u64, read_only: bool) -> bool {
+        let eye = room.eye.filter(|eye| {
+            read_only
+                && room.main
+                && room.allowed
+                && room.ready
+                && !room.failed
+                && !room.source.is_editor()
+                && eye.is_finite()
+        });
+        let previous = std::mem::replace(&mut self.motion_eye, eye);
+        let Some((previous, eye)) = previous.zip(eye) else {
+            self.motion_heading = None;
+            return false;
+        };
+        let movement = eye - previous;
+        let step = room
+            .direct_overview_step
+            .as_ref()
+            .filter(|step| step.frame == frame);
+        let Some(step) = step else {
+            if movement == Vec2::ZERO {
+                return true;
+            }
+            self.motion_heading = None;
+            return false;
+        };
+        let half_page = room.source.layout.spacing * TerrainLayout::PAGE_CELLS as f32 * 0.5;
+        let direct = step.delta.abs().max_element() <= half_page
+            && (movement == Vec2::ZERO || (eye == step.proposed && movement == step.delta));
+        let continuing = direct
+            && self
+                .motion_heading
+                .is_none_or(|heading| heading.dot(step.delta) > 0.);
+        self.motion_heading = direct.then_some(step.delta);
+        continuing
+    }
+
+    fn can_finish_near(&self, center: Cell, frame: u64) -> bool {
+        self.driver.is_some_and(|(anchor, refined)| {
+            refined && in_radius(center, anchor, MOTION_CENTER_RADIUS)
+        }) && self.proposal.as_ref().is_some_and(|p| {
+            p.admitted
+                && (p
+                    .last_progress
+                    .is_some_and(|progress| frame - progress <= MAX_UPDATES_WITHOUT_PROGRESS)
+                    || self.complete())
+        })
+    }
+
+    fn note_progress(&mut self, key: CoverTile, frame: u64) {
+        if let Some(p) = &mut self.proposal
+            && p.keys.contains(&key)
+        {
+            p.last_progress = Some(frame);
+        }
+    }
     fn near_owns(&self, coord: Cell) -> bool {
         self.active.is_empty()
             || self.active.contains(&CoverTile {
@@ -455,36 +520,36 @@ impl Overview {
                     .eye
                     .filter(|_| room.allowed)
                     .map(|eye| room.source.center(eye));
-                if !self.rooms.contains_key(space) && (!room.ready || center.is_none()) {
-                    continue;
-                }
-                if let Some((_, cut)) = self.rooms.get(space) {
-                    let refined = !cut.active.is_empty();
-                    let driver = center.map(|c| (c, refined));
-                    if cut.proposal.is_none() && !room.near_changed && cut.driver == driver {
-                        continue;
+                let continuing = match self.rooms.get_mut(space) {
+                    Some((_, cut)) => {
+                        let continuing = cut.observe_motion(room, frame, editor.is_none());
+                        let refined = !cut.active.is_empty();
+                        let driver = center.map(|c| (c, refined));
+                        if cut.proposal.is_none() && !room.near_changed && cut.driver == driver {
+                            continue;
+                        }
+                        Some(continuing)
                     }
-                }
+                    None if !room.ready || center.is_none() => continue,
+                    None => None,
+                };
                 let mut cut = self
                     .rooms
                     .remove(space)
                     .map(|(_, cut)| cut)
                     .unwrap_or_default();
+                let continuing =
+                    continuing.unwrap_or_else(|| cut.observe_motion(room, frame, editor.is_none()));
+                let mut next_after_publish = None;
                 if let Some(center) = center {
                     let refined = !cut.active.is_empty();
                     let driver = (center, refined);
                     if cut.driver != Some(driver) {
-                        cut.driver = Some(driver);
-                        let layout = &room.source.layout;
-                        let keys = if refined {
-                            refined_keys(layout, center)
+                        if continuing && cut.can_finish_near(center, frame) {
+                            next_after_publish = Some(center);
                         } else {
-                            vec![CoverTile {
-                                tile: layout.overview_root().expect("local layout"),
-                                stitch_mask: 0,
-                            }]
-                        };
-                        self.propose(space, room, &mut cut, keys, device_limit)?;
+                            self.retarget(space, room, &mut cut, center, device_limit)?;
+                        }
                     }
                 } else {
                     self.abandon(room.root, &mut cut)?;
@@ -523,6 +588,10 @@ impl Overview {
                     cut.published_generation = Some(cut.generation);
                     self.bind_draws(space, room, &mut cut, stream, commands)?;
                     self.ledger.cut_event("publish", space, room, &cut)?;
+                    if let Some(center) = next_after_publish {
+                        self.retarget(space, room, &mut cut, center, device_limit)?;
+                        self.advance(space, room, &mut cut, vfs, delay, editor)?;
+                    }
                 } else if room.near_changed && (!cut.active.is_empty() || center.is_none()) {
                     self.bind_draws(space, room, &mut cut, stream, commands)?;
                     self.ledger.cut_event("ownership", space, room, &cut)?;
@@ -532,6 +601,28 @@ impl Overview {
             }
         }
         self.poll(meshes)
+    }
+
+    fn retarget(
+        &mut self,
+        space: &str,
+        room: &Room,
+        cut: &mut Cut,
+        center: Cell,
+        device_limit: u64,
+    ) -> io::Result<()> {
+        let refined = !cut.active.is_empty();
+        cut.driver = Some((center, refined));
+        let layout = &room.source.layout;
+        let keys = if refined {
+            refined_keys(layout, center)
+        } else {
+            vec![CoverTile {
+                tile: layout.overview_root().expect("local layout"),
+                stitch_mask: 0,
+            }]
+        };
+        self.propose(space, room, cut, keys, device_limit)
     }
 
     fn cancel_queue(&mut self, cut: &mut Cut) {
@@ -589,15 +680,18 @@ impl Overview {
         let mut waiting = VecDeque::new();
         let mut queued_bytes = 0;
         let mut oversize = false;
+        let mut last_progress = None;
         for &key in &keys {
-            if cut.assets.contains_key(&key)
-                || self.jobs.iter().any(|j| {
-                    !j.stale
-                        && j.ticket.edit_epoch == 0
-                        && j.ticket.root == room.root
-                        && j.ticket.key == key
-                })
-            {
+            if cut.assets.contains_key(&key) {
+                continue;
+            }
+            if self.jobs.iter().any(|j| {
+                !j.stale
+                    && j.ticket.edit_epoch == 0
+                    && j.ticket.root == room.root
+                    && j.ticket.key == key
+            }) {
+                last_progress = Some(self.ledger.frame);
                 continue;
             }
             let Some(cost) = room.source.overview_cost(key.tile) else {
@@ -617,6 +711,7 @@ impl Overview {
             admitted: false,
             held_at: None,
             oversize,
+            last_progress,
         });
         self.ledger.cut_event("target", space, room, cut)
     }
@@ -668,6 +763,7 @@ impl Overview {
                 view: if room.main { "main" } else { "portal" },
             };
             self.spawn(ticket, room, vfs, delay, snapshot)?;
+            p.last_progress = Some(self.ledger.frame);
         }
         Ok(())
     }
@@ -729,6 +825,11 @@ impl Overview {
                             Ok(built) => {
                                 self.ledger.reserved -= job.ticket.cost.gpu - built.bytes;
                                 job.ticket.cost.gpu = built.bytes;
+                                if job.ticket.edit_epoch == 0
+                                    && let Some((_, cut)) = self.rooms.get_mut(&job.ticket.space)
+                                {
+                                    cut.note_progress(job.ticket.key, self.ledger.frame);
+                                }
                                 job.stage = Stage::Uploading {
                                     buffer: Buffer::new(built.mesh, meshes),
                                     bounds: built.bounds,
@@ -788,6 +889,7 @@ impl Overview {
                             .get_mut(&allocation.ticket.space)
                             .expect("live job")
                             .1;
+                        cut.note_progress(allocation.ticket.key, self.ledger.frame);
                         cut.assets.insert(allocation.ticket.key, allocation);
                     }
                 }

@@ -369,6 +369,117 @@ fn teleport_cannot_revive_an_obsolete_upload_and_shared_tiles_keep_their_meshes(
     }
 }
 
+fn move_direct(f: &mut Fixture, x: f32) {
+    let old = f.terrain.rooms["yard"].eye.unwrap();
+    let eye = Vec2::new(x, old.y);
+    f.terrain
+        .request_steps(("yard", Vec3::new(eye.x, 0., eye.y)), None, Some(eye - old));
+    f.terrain.rooms.get_mut("yard").unwrap().eye = Some(eye);
+    tick(f);
+}
+
+fn moving_proposal() -> Fixture {
+    let mut f = fixture_grid(24, 6);
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);
+    until(&mut f, false, |o| {
+        o.jobs
+            .iter()
+            .any(|job| matches!(job.stage, Stage::Uploading { result: None, .. }))
+    });
+    f
+}
+
+#[test]
+fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
+    let mut f = moving_proposal();
+    let first = &f.terrain.overview.rooms["yard"].1;
+    let (generation, keys) = (
+        first.generation,
+        first.proposal.as_ref().unwrap().keys.clone(),
+    );
+    let active = first.active.clone();
+    for x in [8., 16., 24., 32., 40., 48.] {
+        move_direct(&mut f, x);
+        let cut = &f.terrain.overview.rooms["yard"].1;
+        assert_eq!(cut.driver, Some(([0, 0], true)));
+        assert_eq!(cut.generation, generation);
+        assert_eq!(cut.active, active);
+        assert_eq!(cut.proposal.as_ref().unwrap().keys, keys);
+    }
+    // Complete each actual worker/acknowledgment batch before advancing the
+    // synthetic frame clock. Busy-polling otherwise ages a real I/O task by
+    // hundreds of synthetic frames before its worker runs.
+    let start = std::time::Instant::now();
+    loop {
+        while !f.terrain.overview.jobs.is_empty() {
+            acknowledge(&mut f);
+            f.terrain.overview.poll(&mut f.meshes).unwrap();
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "overview worker did not finish"
+            );
+            std::thread::yield_now();
+        }
+        tick(&mut f);
+        let cut = &f.terrain.overview.rooms["yard"].1;
+        if cut.active == keys {
+            break;
+        }
+        assert_eq!(cut.generation, generation);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "retained cut did not publish"
+        );
+    }
+    let cut = &f.terrain.overview.rooms["yard"].1;
+    assert_eq!(cut.published_generation, Some(generation));
+    assert_eq!(cut.driver, Some(([3, 0], true)));
+    assert!(cut.generation > generation);
+    assert_eq!(
+        cut.active
+            .iter()
+            .filter(|key| cut.assets.contains_key(key))
+            .count(),
+        cut.active.len()
+    );
+}
+
+#[test]
+fn admitted_overview_retention_has_a_spatial_and_progress_bound() {
+    let mut f = moving_proposal();
+    let cut = &mut f.terrain.overview.rooms.get_mut("yard").unwrap().1;
+    let frame = f.terrain.frame;
+    cut.proposal.as_mut().unwrap().last_progress = Some(frame);
+    assert!(cut.can_finish_near([MOTION_CENTER_RADIUS, 0], frame));
+    assert!(!cut.can_finish_near([MOTION_CENTER_RADIUS + 1, 0], frame));
+    assert!(!cut.can_finish_near([1, 0], frame + MAX_UPDATES_WITHOUT_PROGRESS + 1));
+}
+
+#[test]
+fn reversal_and_uncommanded_center_change_replace_the_retained_cut() {
+    for reverse in [false, true] {
+        let mut f = moving_proposal();
+        let generation = f.terrain.overview.rooms["yard"].1.generation;
+        for x in [8., 16., 24., 32.] {
+            move_direct(&mut f, x);
+        }
+        assert_eq!(f.terrain.overview.rooms["yard"].1.generation, generation);
+        let expected = if reverse {
+            move_direct(&mut f, 24.);
+            [1, 0]
+        } else {
+            // Even an adjacent cell change without a direct proposal is a reassignment.
+            f.terrain.rooms.get_mut("yard").unwrap().eye = Some(Vec2::new(48., 0.));
+            tick(&mut f);
+            [3, 0]
+        };
+        let cut = &f.terrain.overview.rooms["yard"].1;
+        assert_eq!(cut.driver, Some((expected, true)));
+        assert!(cut.generation > generation);
+        assert_eq!(cut.active.len(), 1);
+    }
+}
+
 #[test]
 fn camera_reassignment_invalidates_a_complete_unpublished_target_before_new_admission() {
     let mut f = fixture();

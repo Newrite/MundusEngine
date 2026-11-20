@@ -138,6 +138,7 @@ impl Fixture {
                 appearance: None,
                 material: SurfaceMaterial::Standard(materials.add(StandardMaterial::default())),
                 eye: Some(Vec2::ZERO),
+                direct_overview_step: None,
                 main: true,
                 allowed: true,
                 failed: false,

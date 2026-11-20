@@ -237,6 +237,12 @@ impl SurfaceMaterial {
     }
 }
 
+struct DirectOverviewStep {
+    frame: u64,
+    proposed: Vec2,
+    delta: Vec2,
+}
+
 struct Room {
     live: live::LiveRoom,
     near_changed: bool,
@@ -251,6 +257,7 @@ struct Room {
     cores: Cores,
     detail_visible: bool,
     eye: Option<Vec2>,
+    direct_overview_step: Option<DirectOverviewStep>,
     main: bool,
     allowed: bool,
     failed: bool,
@@ -632,6 +639,19 @@ impl TerrainStream {
             if !room.source.local() {
                 continue;
             }
+            room.direct_overview_step = direct_step
+                .filter(|delta| {
+                    room.main
+                        && name.as_ref() == source.0
+                        && destination.is_none()
+                        && delta.is_finite()
+                        && *delta != Vec2::ZERO
+                })
+                .map(|delta| DirectOverviewStep {
+                    frame: self.frame + 1,
+                    proposed: source.1.xz(),
+                    delta,
+                });
             let target = [Some(source), destination]
                 .into_iter()
                 .flatten()
@@ -874,6 +894,7 @@ impl TerrainStream {
                         cores: default(),
                         detail_visible: false,
                         eye: None,
+                        direct_overview_step: None,
                         main: false,
                         allowed: false,
                         failed: false,
