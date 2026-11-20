@@ -1,5 +1,11 @@
 use mundus_vfs::{Mount, Vfs, publish};
-use std::{fs, io, path::Path, process::Command};
+use std::{
+    fs, io,
+    path::Path,
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
+};
 use tempfile::tempdir;
 
 fn loose(root: &Path) -> io::Result<Vfs> {
@@ -235,6 +241,140 @@ fn failed_repack_keeps_published_snapshot() -> io::Result<()> {
     assert_eq!(index, fs::read(out.join("active.idx"))?);
     assert_eq!(packed(&out)?.read("a")?, b"one");
     assert_eq!(old.read("a")?, b"one");
+    Ok(())
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[test]
+fn interrupted_repack_keeps_published_snapshot() -> io::Result<()> {
+    let temp = tempdir()?;
+    let src = temp.path().join("source");
+    let out = temp.path().join("pack");
+    let control = temp.path().join("control");
+    fs::create_dir(&src)?;
+    let before: [(&str, &[u8]); 3] = [
+        ("changed", b"original"),
+        ("dropped", b"retired"),
+        ("retained", b"unchanged"),
+    ];
+    let after: [(&str, &[u8]); 3] = [
+        ("added", b"introduced"),
+        ("changed", b"edited"),
+        ("retained", b"unchanged"),
+    ];
+    let cli = |command: &str, destination: &Path| {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_mundus-pack"));
+        cli.arg(command).arg(&src).arg(destination);
+        cli
+    };
+    let assert_snapshot = |vfs: &Vfs, files: &[(&str, &[u8])]| -> io::Result<()> {
+        let keys: Vec<_> = files.iter().map(|(key, _)| *key).collect();
+        assert_eq!(vfs.keys()?, keys);
+        for &(key, bytes) in files {
+            assert_eq!(vfs.read(key)?, bytes, "{key}");
+        }
+        Ok(())
+    };
+
+    for (key, bytes) in before {
+        fs::write(src.join(key), bytes)?;
+    }
+    assert!(cli("pack", &out).status()?.success());
+    assert!(cli("pack", &control).status()?.success());
+    let old = packed(&out)?;
+    let active = out.join("active.idx");
+    let old_catalog = fs::read(&active)?;
+    let original_shards = shards(&out)?;
+    assert_eq!(original_shards.len(), 1);
+
+    fs::remove_file(src.join("dropped"))?;
+    for (key, bytes) in after {
+        fs::write(src.join(key), bytes)?;
+    }
+    assert!(cli("repack", &control).status()?.success());
+    let expected_catalog = fs::read(control.join("active.idx"))?;
+    assert_ne!(old_catalog, expected_catalog);
+    let expected_shards = shards(&control)?;
+    assert_eq!(expected_shards.len(), 2);
+    let new_shard = expected_shards
+        .iter()
+        .find(|path| path.file_name() != original_shards[0].file_name())
+        .expect("control repack produced a new shard");
+    let candidate_shard = out.join(new_shard.file_name().unwrap());
+    // The candidate shard contains only the added and changed payloads.
+    let expected_payload = b"introducededited";
+    assert_eq!(fs::read(new_shard)?, expected_payload);
+
+    let gate = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(out.join("catalog.lock"))?;
+    gate.lock()?;
+    // Drop the child before the gate on an early return or panic.
+    let mut repack = KillOnDrop(cli("repack", &out).spawn()?);
+    // The publisher promotes the shard before writing its temporary catalog.
+    // Match the complete catalog from the control run before terminating it.
+    let catalog_ready = || -> io::Result<bool> {
+        if !candidate_shard.try_exists()? {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(&out)? {
+            let entry = entry?;
+            if entry.file_name() != "active.idx"
+                && entry.metadata()?.len() == expected_catalog.len() as u64
+                && fs::read(entry.path())? == expected_catalog
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !catalog_ready()? {
+        assert_eq!(repack.0.try_wait()?, None, "repack exited before staging");
+        assert!(
+            Instant::now() < deadline,
+            "repack did not stage its catalog"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read(&candidate_shard)?, expected_payload);
+    assert_eq!(
+        fs::read(&active)?,
+        old_catalog,
+        "active catalog changed while the publish gate was held"
+    );
+    assert_snapshot(&old, &before)?;
+    assert_eq!(
+        repack.0.try_wait()?,
+        None,
+        "repack exited before interruption"
+    );
+    repack.0.kill()?;
+    assert!(!repack.0.wait()?.success());
+    drop(gate);
+
+    assert_eq!(fs::read(&active)?, old_catalog);
+    let after_interruption = packed(&out)?;
+    assert_snapshot(&after_interruption, &before)?;
+    let staged_shards = shards(&out)?;
+
+    assert!(cli("repack", &out).status()?.success());
+    assert_eq!(fs::read(&active)?, expected_catalog);
+    assert_eq!(shards(&out)?, staged_shards);
+    assert_snapshot(&packed(&out)?, &after)?;
+    assert_snapshot(&old, &before)?;
+    assert_snapshot(&after_interruption, &before)?;
     Ok(())
 }
 
