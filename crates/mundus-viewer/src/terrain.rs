@@ -2011,14 +2011,16 @@ pub(crate) fn install_grass(app: &mut App) {
         .as_ref()
         .and_then(|appearance| appearance.grass);
     if let Some(style) = style {
+        let mut mask = None;
         if style.compact_tufts {
-            let templates = compact::Templates::install(app);
+            let templates = compact::Templates::install(app, style.compact_tuft_cards);
+            mask = templates.mask.as_ref().map(Handle::id);
             app.world_mut().resource_mut::<Stream>().tuft_templates = Some(templates);
             let mut stream = app.world_mut().resource_mut::<TerrainStream>();
-            stream.shared_grass_bytes = compact::TEMPLATE_BYTES;
-            stream.reserved += compact::TEMPLATE_BYTES;
+            stream.shared_grass_bytes = compact::shared_bytes(style.compact_tuft_cards);
+            stream.reserved += stream.shared_grass_bytes;
         }
-        let surface = grass::Surface::install(app, style);
+        let surface = grass::Surface::install(app, style, mask);
         app.world_mut()
             .resource_mut::<TerrainStream>()
             .grass_surface = Some(surface);

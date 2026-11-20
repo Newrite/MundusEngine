@@ -58,16 +58,27 @@ fn mundus_tuft_vertex(encoded: vec3<f32>, model: mat4x4<f32>) -> MundusTuftVerte
     let blade = (index & 31u) / 4u;
     let corner = index & 3u;
     let fraction = fract(f32(blade) * 0.618034 + f32(hash & 255u) / 256.);
-    let height = mix(root.low, root.high, fraction);
+    let card = mundus_tuft_geometry.w > 0.0;
+    let height = mix(root.low, root.high, select(fraction, 0.76 + 0.24 * fraction, card));
     let lean = 0.20 + 0.21 * fraction;
     let tint_fit = unpack4x8unorm(root.tint_fit);
     var xz = center * mundus_tuft_geometry.z;
-    if corner == 2u { xz += direction * (height * lean); }
-    else { xz += side * (select(-0.5,0.5,corner == 1u) * root.width); }
+    var upper = corner == 2u;
+    if card {
+        // Card support stays inside the same fitted rooted clump as the individual blades.
+        // Width comes from the authored leaf width, capped by the existing ground envelope.
+        let half_span = min(0.42 * mundus_tuft_geometry.z, 4.3 * root.width);
+        xz = side * (select(-half_span, half_span, (corner & 1u) != 0u));
+        upper = corner >= 2u;
+        if upper { xz += direction * (height * lean); }
+    } else {
+        if upper { xz += direction * (height * lean); }
+        else { xz += side * (select(-0.5,0.5,corner == 1u) * root.width); }
+    }
     xz *= tint_fit.a;
     let oct = unpack2x16snorm(root.slope);
     let slope = oct / max(1. - abs(oct.x) - abs(oct.y), 1. / 32767.);
-    out.position += vec3(xz.x, dot(slope,xz) + select(0.,height,corner == 2u), xz.y);
+    out.position += vec3(xz.x, dot(slope,xz) + select(0.,height,upper), xz.y);
     let fitted_lean = lean * tint_fit.a;
     let facing = -direction - slope * fitted_lean;
     out.normal = normalize(vec3(facing.x, fitted_lean, facing.y));

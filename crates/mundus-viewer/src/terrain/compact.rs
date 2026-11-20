@@ -1,3 +1,5 @@
+pub(super) mod cards;
+
 use super::{Buffer, clumps};
 use bevy::{
     asset::RenderAssetUsages,
@@ -30,7 +32,14 @@ use std::{any::TypeId, sync::Arc};
 const BLADES: usize = 8;
 pub(super) const MAX_ROOTS: usize = (4 * TerrainLayout::PAGE_CELLS).pow(2) as usize;
 const RECORD_BYTES: u64 = size_of::<[u32; 8]>() as u64;
-pub(crate) const TEMPLATE_BYTES: u64 = (MAX_ROOTS * 2 - 1) as u64 * (BLADES * 3 * 40) as u64;
+const TEMPLATE_BYTES: u64 = (MAX_ROOTS * 2 - 1) as u64 * (BLADES * 3 * 40) as u64;
+pub(crate) fn shared_bytes(cards: bool) -> u64 {
+    if cards {
+        (MAX_ROOTS * 2 - 1) as u64 * cards::SLOT_BYTES + cards::IMAGE_BYTES
+    } else {
+        TEMPLATE_BYTES
+    }
+}
 fn draw_bytes(count: usize) -> u64 {
     if count == 0 {
         0
@@ -69,17 +78,31 @@ impl MaterialExtension for TuftExtension {
 }
 
 pub(crate) struct Templates {
+    pub(super) mask: Option<Handle<Image>>,
     meshes: Vec<Buffer>,
 }
 impl Templates {
-    pub(super) fn install(app: &mut App) -> Arc<Self> {
+    pub(super) fn install(app: &mut App, cards: bool) -> Arc<Self> {
         app.add_plugins(MaterialPlugin::<TuftMaterial>::default());
+        let mask = cards.then(|| {
+            app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .add(cards::image())
+        });
         let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
         let meshes = (0..=MAX_ROOTS.ilog2())
-            .map(|power| Buffer::new(template(1 << power), &mut meshes))
+            .map(|power| {
+                let slots = 1 << power;
+                let mesh = if cards {
+                    cards::template(slots)
+                } else {
+                    template(slots)
+                };
+                Buffer::new(mesh, &mut meshes)
+            })
             .collect();
-        info!(target: "mundus_grass_compact", event="templates", bytes=TEMPLATE_BYTES, max_roots=MAX_ROOTS);
-        Arc::new(Self { meshes })
+        info!(target: "mundus_grass_compact", event="templates", bytes=shared_bytes(cards), cards, max_roots=MAX_ROOTS);
+        Arc::new(Self { mask, meshes })
     }
 }
 
@@ -155,15 +178,22 @@ impl Page {
     }
     pub(super) fn upload(self, assets: &mut UploadAssets) -> Draw {
         let count = self.records.len();
-        let template = self.templates.meshes[count.next_power_of_two().ilog2() as usize]
-            .mesh
-            .clone();
+        let template = &self.templates.meshes[count.next_power_of_two().ilog2() as usize];
+        let mask = self.templates.mask.clone();
+        let mut geometry = self.geometry;
+        geometry.w = if mask.is_some() { 1.0 } else { 0.0 };
         let roots = assets.roots.add(ShaderBuffer::new(
             self.records,
             RenderAssetUsages::RENDER_WORLD,
         ));
         let material = assets.materials.add(TuftMaterial {
             base: StandardMaterial {
+                alpha_mode: if mask.is_some() {
+                    AlphaMode::Mask(0.5)
+                } else {
+                    AlphaMode::Opaque
+                },
+                base_color_texture: mask.clone(),
                 cull_mode: None,
                 double_sided: true,
                 perceptual_roughness: 0.91,
@@ -171,11 +201,12 @@ impl Page {
             },
             extension: TuftExtension {
                 roots: roots.clone(),
-                geometry: self.geometry,
+                geometry,
             },
         });
         Draw {
-            template,
+            template: template.mesh.clone(),
+            template_vertices: template.vertices,
             roots,
             material,
             bounds: self.bounds,
@@ -255,6 +286,7 @@ fn encode_slope(slope: Vec2) -> (u32, Vec2) {
 }
 
 pub(super) struct Draw {
+    template_vertices: u32,
     template: Handle<Mesh>,
     roots: Handle<ShaderBuffer>,
     material: Handle<TuftMaterial>,
@@ -301,11 +333,10 @@ impl Draw {
             return Err("compact grass storage size mismatch".into());
         }
         let template_id = self.template.id();
-        let vertices = self.count.next_power_of_two() * BLADES * 3;
         let Some(template) = meshes.get(template_id) else {
             return Ok(false);
         };
-        if template.vertex_count != vertices as u32 {
+        if template.vertex_count != self.template_vertices {
             return Err("compact grass template size mismatch".into());
         }
         let group = gpu
@@ -319,7 +350,7 @@ impl Draw {
         Ok(group.is_some_and(|slab| slab.bind_group().is_some())
             && allocator
                 .mesh_vertex_slice(&template_id)
-                .is_some_and(|v| v.range.len() >= vertices))
+                .is_some_and(|v| v.range.len() >= self.template_vertices as usize))
     }
 }
 
@@ -361,6 +392,7 @@ mod tests {
             bounds: Aabb::from_min_max(Vec3::ZERO, Vec3::ONE),
             geometry: Vec4::ZERO,
             templates: Arc::new(Templates {
+                mask: None,
                 meshes: vec![Buffer::new(template(1), &mut meshes)],
             }),
         };
@@ -484,6 +516,7 @@ mod tests {
         owner.compact = Some(Box::new(Draw {
             roots: Handle::default(),
             material: Handle::default(),
+            template_vertices: 24,
             template: meshes.add(template(1)),
             bounds: Aabb::from_min_max(Vec3::ZERO, Vec3::ONE),
             count: 1,

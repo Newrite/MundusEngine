@@ -235,6 +235,7 @@ impl Default for ExteriorShadows {
 #[serde(default, deny_unknown_fields)]
 pub struct TerrainGrass {
     pub compact_tufts: bool,
+    pub compact_tuft_cards: bool,
     pub strength: f32,
     pub patch_size_meters: f32,
     #[serde(deserialize_with = "specified")]
@@ -245,6 +246,7 @@ impl Default for TerrainGrass {
     fn default() -> Self {
         Self {
             compact_tufts: false,
+            compact_tuft_cards: false,
             strength: 0.8,
             patch_size_meters: 96.0,
             blade_fade_meters: None,
@@ -491,9 +493,13 @@ impl Overrides {
             }
         }
         if let Some(grass) = settings.terrain_grass {
+            if grass.compact_tuft_cards && !grass.compact_tufts {
+                return Err("compact_tuft_cards requires compact_tufts".into());
+            }
             if grass.strength > 0.0
                 && grass.compact_tufts
-                && settings.terrain.gpu_bytes < crate::terrain::compact::TEMPLATE_BYTES
+                && settings.terrain.gpu_bytes
+                    < crate::terrain::compact::shared_bytes(grass.compact_tuft_cards)
             {
                 return Err("terrain GPU budget cannot fit shared compact grass templates".into());
             }
@@ -718,6 +724,7 @@ mod tests {
             r#"{"terrain_colors":{"1":[0,1.1,0]}}"#,
             r#"{"terrain_grass":null}"#,
             r#"{"terrain_grass":{"strength":1.1}}"#,
+            r#"{"terrain_grass":{"compact_tuft_cards":true}}"#,
             r#"{"terrain_grass":{"patch_size_meters":0}}"#,
             r#"{"terrain_grass":{"blade_fade_meters":null}}"#,
             r#"{"terrain_grass":{"blade_fade_meters":[52,52]}}"#,
