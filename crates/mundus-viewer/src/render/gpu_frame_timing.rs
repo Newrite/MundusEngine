@@ -23,6 +23,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+mod shadows;
 mod timeline;
 mod writer;
 use timeline::{Clock, Frame, GameTimeline, RenderTimeline, Snapshot};
@@ -162,18 +163,28 @@ impl Drop for Timing {
     }
 }
 
-pub(crate) fn install(app: &mut App, directory: &Path) -> io::Result<JoinHandle<io::Result<()>>> {
+pub(crate) fn install(
+    app: &mut App,
+    directory: &Path,
+    shadow_diagnostics: bool,
+) -> io::Result<JoinHandle<io::Result<()>>> {
     let csv = BufWriter::new(File::create(directory.join("gpu_frame_timing.csv"))?);
     let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
     let timeline_csv = BufWriter::new(File::create(directory.join("frame_timeline.csv"))?);
     let uploads = BufWriter::new(File::create(directory.join("static_model_uploads.csv"))?);
+    let shadow_csv = shadow_diagnostics
+        .then(|| File::create(directory.join("shadow-cascade-workload.csv")).map(BufWriter::new))
+        .transpose()?;
     let (jobs, receiver) = sync_channel(128);
     let writer = thread::Builder::new()
         .name("gpu-timing-writer".into())
-        .spawn(move || writer::run(receiver, csv, summary, timeline_csv, uploads))?;
+        .spawn(move || writer::run(receiver, csv, summary, timeline_csv, uploads, shadow_csv))?;
     let clock = Clock::new();
     let extracted_row = Arc::new(AtomicU64::new(0));
     timeline::install(app, clock, extracted_row.clone(), jobs.clone());
+    if shadow_diagnostics {
+        shadows::install(app);
+    }
     app.sub_app_mut(RenderApp)
         .init_resource::<StaticMeshUploadStats>()
         .insert_resource(Timing {

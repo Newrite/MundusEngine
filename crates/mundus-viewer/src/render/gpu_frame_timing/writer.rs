@@ -78,6 +78,7 @@ pub(super) fn run(
     summary: impl Write,
     mut timeline_csv: impl Write,
     mut uploads: impl Write,
+    mut shadows: Option<impl Write>,
 ) -> io::Result<()> {
     writeln!(
         csv,
@@ -85,6 +86,15 @@ pub(super) fn run(
     )?;
     writeln!(timeline_csv, "{}", timeline::HEADER)?;
     writeln!(uploads, "{}", timeline::UPLOAD_HEADER)?;
+    if let Some(out) = &mut shadows {
+        writeln!(out, "{}", super::shadows::HEADER)?;
+    }
+    let mut write_frame = |frame: Frame| {
+        if let Some(out) = &mut shadows {
+            super::shadows::write(&frame, out)?;
+        }
+        frame.write(&mut timeline_csv, &mut uploads)
+    };
     let mut pending: Vec<Sample> = Vec::with_capacity(RING_SLOTS);
     let mut game_finished = None;
     let mut render_finished = None;
@@ -98,16 +108,16 @@ pub(super) fn run(
                 write_row(&mut csv, row, reason, false, None, period)?
             }
             Job::Pending(row, slot, period) => pending.push(Sample { row, slot, period }),
-            Job::Frame(frame) => frame.write(&mut timeline_csv, &mut uploads)?,
+            Job::Frame(frame) => write_frame(frame)?,
             Job::GameFinished(mut exit) => {
                 if let Some(last) = exit.last.take() {
-                    last.write(&mut timeline_csv, &mut uploads)?;
+                    write_frame(last)?;
                 }
                 game_finished = Some(exit);
             }
             Job::Finish(counts, mut exit) => {
                 if let Some(last) = exit.last.take() {
-                    last.write(&mut timeline_csv, &mut uploads)?;
+                    write_frame(last)?;
                 }
                 render_finished = Some(exit);
                 final_counts = Some(counts);
@@ -132,6 +142,9 @@ pub(super) fn run(
     )?;
     timeline_csv.flush()?;
     uploads.flush()?;
+    if let Some(out) = &mut shadows {
+        out.flush()?;
+    }
     csv.flush()?;
     serde_json::to_writer_pretty(summary, &final_counts.expect("GPU writer closure"))?;
     Ok(())

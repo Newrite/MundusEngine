@@ -648,7 +648,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         let directory = flight_evidence
             .as_deref()
             .ok_or("missing GPU timing flight directory")?;
-        Some(render::gpu_frame_timing::install(&mut app, directory)?)
+        Some(render::gpu_frame_timing::install(
+            &mut app,
+            directory,
+            settings.shadow_cascade_diagnostics,
+        )?)
     } else {
         None
     };
