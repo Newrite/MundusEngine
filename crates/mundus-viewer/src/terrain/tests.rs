@@ -266,7 +266,10 @@ impl Fixture {
         self.terrain
             .poll(
                 &mut self.rooms,
-                &mut self.meshes,
+                &mut PageAssets {
+                    meshes: &mut self.meshes,
+                    compact: None,
+                },
                 &mut self.materials,
                 None,
                 &mut self.world.commands(),

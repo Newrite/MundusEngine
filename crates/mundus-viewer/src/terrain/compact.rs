@@ -69,19 +69,17 @@ impl MaterialExtension for TuftExtension {
 }
 
 pub(crate) struct Templates {
-    server: AssetServer,
     meshes: Vec<Buffer>,
 }
 impl Templates {
     pub(super) fn install(app: &mut App) -> Arc<Self> {
         app.add_plugins(MaterialPlugin::<TuftMaterial>::default());
-        let server = app.world().resource::<AssetServer>().clone();
         let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
         let meshes = (0..=MAX_ROOTS.ilog2())
             .map(|power| Buffer::new(template(1 << power), &mut meshes))
             .collect();
         info!(target: "mundus_grass_compact", event="templates", bytes=TEMPLATE_BYTES, max_roots=MAX_ROOTS);
-        Arc::new(Self { server, meshes })
+        Arc::new(Self { meshes })
     }
 }
 
@@ -117,6 +115,12 @@ fn template(slots: usize) -> Mesh {
     .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct UploadAssets<'w> {
+    roots: ResMut<'w, Assets<ShaderBuffer>>,
+    materials: ResMut<'w, Assets<TuftMaterial>>,
+}
+
 pub(super) struct Page {
     records: Vec<[u32; 8]>,
     bounds: Aabb,
@@ -149,16 +153,16 @@ impl Page {
     pub(super) fn count(&self) -> usize {
         self.records.len()
     }
-    pub(super) fn upload(self) -> Draw {
+    pub(super) fn upload(self, assets: &mut UploadAssets) -> Draw {
         let count = self.records.len();
         let template = self.templates.meshes[count.next_power_of_two().ilog2() as usize]
             .mesh
             .clone();
-        let roots = self.templates.server.add(ShaderBuffer::new(
+        let roots = assets.roots.add(ShaderBuffer::new(
             self.records,
             RenderAssetUsages::RENDER_WORLD,
         ));
-        let material = self.templates.server.add(TuftMaterial {
+        let material = assets.materials.add(TuftMaterial {
             base: StandardMaterial {
                 cull_mode: None,
                 double_sided: true,
@@ -345,6 +349,35 @@ impl Ids {
 mod tests {
     use super::*;
     use mundus_world::{GrassPatch, Terrain, TerrainLod, TerrainSample};
+
+    #[test]
+    fn upload_inserts_roots_and_dependent_material_in_the_same_update() {
+        let mut world = World::new();
+        world.init_resource::<Assets<ShaderBuffer>>();
+        world.init_resource::<Assets<TuftMaterial>>();
+        let mut meshes = Assets::<Mesh>::default();
+        let page = Page {
+            records: vec![[0; 8]],
+            bounds: Aabb::from_min_max(Vec3::ZERO, Vec3::ONE),
+            geometry: Vec4::ZERO,
+            templates: Arc::new(Templates {
+                meshes: vec![Buffer::new(template(1), &mut meshes)],
+            }),
+        };
+        let mut state = bevy::ecs::system::SystemState::<UploadAssets>::new(&mut world);
+        let mut assets = state.get_mut(&mut world).unwrap();
+        let draw = page.upload(&mut assets);
+        assert!(assets.roots.contains(&draw.roots));
+        assert_eq!(
+            assets
+                .materials
+                .get(&draw.material)
+                .unwrap()
+                .extension
+                .roots,
+            draw.roots
+        );
+    }
 
     #[test]
     fn packed_roots_follow_current_triangle_mask_fit_and_reservation() {

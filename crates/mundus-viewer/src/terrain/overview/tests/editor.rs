@@ -116,7 +116,10 @@ impl Harness {
                 t.device_limit,
                 &mut t.rooms,
                 &mut self.f.rooms,
-                &mut self.f.meshes,
+                &mut PageAssets {
+                    meshes: &mut self.f.meshes,
+                    compact: None,
+                },
                 &mut self.f.world.commands(),
                 Some(&self.editor),
             )

@@ -76,6 +76,24 @@ impl Request {
     }
 }
 
+struct PageAssets<'a, 'w> {
+    meshes: &'a mut Assets<Mesh>,
+    compact: Option<&'a mut compact::UploadAssets<'w>>,
+}
+impl PageAssets<'_, '_> {
+    fn surface(&mut self, mesh: Mesh, page: Option<compact::Page>) -> io::Result<Buffer> {
+        let mut buffer = Buffer::new(mesh, self.meshes);
+        if let Some(page) = page {
+            let assets = self
+                .compact
+                .as_deref_mut()
+                .ok_or_else(|| io::Error::other("missing opt-in compact grass assets"))?;
+            buffer.compact = Some(Box::new(page.upload(assets)));
+        }
+        Ok(buffer)
+    }
+}
+
 struct Buffer {
     compact: Option<Box<compact::Draw>>,
     mesh: Handle<Mesh>,
@@ -90,10 +108,6 @@ impl Buffer {
             indices: mesh.indices().map(|i| i.len() as u32),
             mesh: assets.add(mesh),
         }
-    }
-    fn with_compact(mut self, page: Option<compact::Page>) -> Self {
-        self.compact = page.map(|page| Box::new(page.upload()));
-        self
     }
     fn bind_compact(
         &self,
@@ -1309,7 +1323,7 @@ impl TerrainStream {
     fn poll(
         &mut self,
         stream: &mut Stream,
-        meshes: &mut Assets<Mesh>,
+        pages: &mut PageAssets,
         materials: &mut Assets<StandardMaterial>,
         mut fading_blades: Option<&mut Assets<grass::FadingBladeMaterial>>,
         commands: &mut Commands,
@@ -1318,7 +1332,7 @@ impl TerrainStream {
             self.job = self.poll_job(
                 job,
                 stream,
-                meshes,
+                pages,
                 materials,
                 fading_blades.as_deref_mut(),
                 commands,
@@ -1329,7 +1343,7 @@ impl TerrainStream {
             if let Some(job) = self.poll_job(
                 job,
                 stream,
-                meshes,
+                pages,
                 materials,
                 fading_blades.as_deref_mut(),
                 commands,
@@ -1344,7 +1358,7 @@ impl TerrainStream {
         &mut self,
         mut job: Job,
         stream: &mut Stream,
-        meshes: &mut Assets<Mesh>,
+        pages: &mut PageAssets,
         materials: &mut Assets<StandardMaterial>,
         fading_blades: Option<&mut Assets<grass::FadingBladeMaterial>>,
         commands: &mut Commands,
@@ -1390,7 +1404,7 @@ impl TerrainStream {
                         .transpose()?;
                     job.stage = Stage::Uploading {
                         buffers: Uploaded {
-                            surface: Buffer::new(built.mesh, meshes).with_compact(built.compact),
+                            surface: pages.surface(built.mesh, built.compact)?,
                             grass: built
                                 .grass
                                 .into_iter()
@@ -1419,7 +1433,7 @@ impl TerrainStream {
                                             || mat,
                                         ))
                                     };
-                                    (Buffer::new(m, meshes), material)
+                                    (Buffer::new(m, pages.meshes), material)
                                 })
                                 .collect(),
                             counts: built.counts,
@@ -1851,6 +1865,7 @@ pub(crate) fn update(
     surface: Res<Surface>,
     editor: Option<Res<Editor>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut compact: Option<compact::UploadAssets>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut fading_blades: Option<ResMut<Assets<grass::FadingBladeMaterial>>>,
     mut commands: Commands,
@@ -1860,6 +1875,10 @@ pub(crate) fn update(
     let _zone = info_span!("streaming.update.terrain").entered();
     let start = terrain.trace.is_some().then(std::time::Instant::now);
     terrain.begin_update();
+    let mut pages = PageAssets {
+        meshes: &mut meshes,
+        compact: compact.as_mut(),
+    };
     let result = (|| -> io::Result<()> {
         let radius = terrain.radius();
         terrain.needs_work |= terrain.evaluated_radius.replace(radius) != Some(radius);
@@ -1881,7 +1900,7 @@ pub(crate) fn update(
             }
             terrain.poll(
                 &mut stream,
-                &mut meshes,
+                &mut pages,
                 &mut materials,
                 fading_blades.as_deref_mut(),
                 &mut commands,
@@ -1899,7 +1918,7 @@ pub(crate) fn update(
             terrain.device_limit,
             &mut terrain.rooms,
             &mut stream,
-            &mut meshes,
+            &mut pages,
             &mut commands,
             editor.as_deref(),
         )?;

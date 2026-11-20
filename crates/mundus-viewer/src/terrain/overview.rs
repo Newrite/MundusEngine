@@ -1,5 +1,5 @@
 use super::{
-    Buffer, Cell, Cost, Room, compact,
+    Buffer, Cell, Cost, PageAssets, Room, compact,
     cover::{CoverTile, select_cover},
     in_radius,
 };
@@ -478,7 +478,7 @@ impl Overview {
         device_limit: u64,
         rooms: &mut BTreeMap<Arc<str>, Room>,
         stream: &mut Stream,
-        meshes: &mut Assets<Mesh>,
+        pages: &mut PageAssets,
         commands: &mut Commands,
         editor: Option<&crate::editor::Editor>,
     ) -> io::Result<()> {
@@ -603,7 +603,7 @@ impl Overview {
                 self.rooms.insert(space.clone(), (room.root, cut));
             }
         }
-        self.poll(meshes)
+        self.poll(pages)
     }
 
     fn retarget(
@@ -805,7 +805,7 @@ impl Overview {
         Ok(())
     }
 
-    fn poll(&mut self, meshes: &mut Assets<Mesh>) -> io::Result<()> {
+    fn poll(&mut self, pages: &mut PageAssets) -> io::Result<()> {
         let mut i = 0;
         while i < self.jobs.len() {
             let job = &mut self.jobs[i];
@@ -834,8 +834,7 @@ impl Overview {
                                     cut.note_progress(job.ticket.key, self.ledger.frame);
                                 }
                                 job.stage = Stage::Uploading {
-                                    buffer: Buffer::new(built.mesh, meshes)
-                                        .with_compact(built.compact),
+                                    buffer: pages.surface(built.mesh, built.compact)?,
                                     bounds: built.bounds,
                                     result: None,
                                 };

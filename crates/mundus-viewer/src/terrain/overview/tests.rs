@@ -47,7 +47,10 @@ fn tick(f: &mut Fixture) {
             t.device_limit,
             &mut t.rooms,
             &mut f.rooms,
-            &mut f.meshes,
+            &mut PageAssets {
+                meshes: &mut f.meshes,
+                compact: None,
+            },
             &mut f.world.commands(),
             None,
         )
@@ -413,7 +416,13 @@ fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
     loop {
         while !f.terrain.overview.jobs.is_empty() {
             acknowledge(&mut f);
-            f.terrain.overview.poll(&mut f.meshes).unwrap();
+            f.terrain
+                .overview
+                .poll(&mut PageAssets {
+                    meshes: &mut f.meshes,
+                    compact: None,
+                })
+                .unwrap();
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "overview worker did not finish"
