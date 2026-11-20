@@ -80,6 +80,7 @@ impl MeshStream {
                     bytes,
                 },
                 mesh,
+                skin: None,
             },
         );
     }
@@ -235,9 +236,10 @@ fn detail_read_failure_keeps_coarse_and_prevents_same_demand_retry() {
     IoTaskPool::get_or_init(TaskPool::default);
     s.schedule();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut bindposes = Assets::default();
     while s.job.is_some() {
         assert!(std::time::Instant::now() < deadline);
-        s.poll(&mut assets).unwrap();
+        s.poll(&mut assets, &mut bindposes).unwrap();
         std::thread::yield_now();
     }
     s.schedule();
@@ -308,4 +310,113 @@ fn coarsest_lod_with_subpixel_error_respects_the_finer_camera_demand() {
     assert_eq!(demand.level(), 1);
     demand.add(true, projected_level(asset, 500));
     assert_eq!(demand.level(), 0);
+}
+
+#[test]
+fn weighted_mesh_preserves_palette_indices_weights_and_inverse_bindposes() {
+    use mundus_world::{MeshSkin, MeshVertex, SkinJoint, VertexInfluences};
+    let child = Pose {
+        translation: [0., 2., 0.],
+        ..Pose::IDENTITY
+    };
+    let influences = [
+        VertexInfluences {
+            joints: [0, 1, 0, 0],
+            weights: [0.25, 0.75, 0., 0.],
+        },
+        VertexInfluences {
+            joints: [1, 0, 0, 0],
+            weights: [1., 0., 0., 0.],
+        },
+        VertexInfluences {
+            joints: [0, 0, 0, 0],
+            weights: [1., 0., 0., 0.],
+        },
+    ];
+    let decoded = render_mesh(MeshGeometry {
+        vertices: [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
+            .map(|position| MeshVertex {
+                position,
+                normal: [0., 0., 1.],
+                uv: [0.; 2],
+            })
+            .to_vec(),
+        indices: vec![0, 1, 2],
+        skin: Some(MeshSkin {
+            influences: influences.to_vec(),
+            rig: SkinRig {
+                joints: vec![
+                    SkinJoint {
+                        parent: None,
+                        rest: Pose::IDENTITY,
+                    },
+                    SkinJoint {
+                        parent: Some(0),
+                        rest: child,
+                    },
+                ],
+                tracks: Vec::new(),
+                duration: 1.,
+                playback: default(),
+            },
+        }),
+    })
+    .unwrap();
+    let Some(VertexAttributeValues::Uint16x4(joints)) =
+        decoded.mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
+    else {
+        panic!("expected four u16 joint indices");
+    };
+    let Some(VertexAttributeValues::Float32x4(weights)) =
+        decoded.mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+    else {
+        panic!("expected four f32 weights");
+    };
+    assert_eq!(joints.as_slice(), influences.map(|v| v.joints));
+    assert_eq!(weights.as_slice(), influences.map(|v| v.weights));
+    let (rig, matrices) = decoded.skin.unwrap();
+    assert_eq!(rig.joints.len(), 2);
+    assert_eq!(
+        &*matrices,
+        &[Mat4::IDENTITY, Mat4::from_translation(Vec3::NEG_Y * 2.)]
+    );
+}
+
+#[test]
+fn weighted_admission_separates_rig_reads_from_gpu_geometry_and_rejects_oversized_palettes() {
+    let mut s = stream();
+    let asset = &mut Arc::get_mut(&mut s.index).unwrap().meshes[0];
+    asset.lods.truncate(1);
+    asset.skin = Some(mundus_world::SkinLayout {
+        joint_count: 2,
+        rig_bytes: 123,
+    });
+    let vertex_bytes = u64::from(asset.lods[0].vertices) * 56;
+    let gpu = vertex_bytes + u64::from(asset.lods[0].indices) * 4;
+    let tier = Tier { slot: 0, level: 0 };
+    let (range, reservation, read_bound) = s.range_size(tier);
+    assert_eq!(range, 0..gpu + 123);
+    assert_eq!(reservation, gpu);
+    s.budgets = Budgets {
+        gpu_bytes: gpu,
+        read_bytes: read_bound,
+    };
+    s.max_buffer_size = Some(vertex_bytes);
+    s.check_main_budget().unwrap();
+    s.max_buffer_size = Some(vertex_bytes - 1);
+    assert!(!s.device_fits(tier));
+    s.max_buffer_size = Some(vertex_bytes);
+    s.budgets.read_bytes -= 1;
+    assert!(s.check_main_budget().is_err());
+
+    Arc::get_mut(&mut s.index).unwrap().meshes[0]
+        .skin
+        .as_mut()
+        .unwrap()
+        .joint_count = MAX_JOINTS as u32 + 1;
+    let Err(error) = MeshStream::new(s.vfs, s.index, s.budgets, Duration::ZERO, None) else {
+        panic!("expected to reject over-limit rig before streaming");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("skin joints"));
 }
