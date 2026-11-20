@@ -1,5 +1,6 @@
 //! Direct, model-only PBR draws for repeated static, opaque meshes.
 use super::*;
+use alloc::sync::Weak;
 use bevy_camera::visibility::NoAutoAabb;
 use bevy_math::Affine3A;
 use bevy_render::erased_render_asset::ErasedRenderAssets;
@@ -10,9 +11,21 @@ use bevy_render::material_bind_groups::MaterialBindGroupSlot;
 /// Supply a local-space AABB enclosing every transformed mesh. Use with an opaque
 /// standard material and a rigid mesh without skinning, morph targets, lightmaps
 /// or per-instance visibility ranges. Each participating view must use direct drawing.
-#[derive(Clone, Component)]
+#[derive(Component)]
 #[require(NoAutoAabb, NoAutomaticBatching)]
-pub struct StaticMeshInstances(Arc<[Affine3A]>);
+pub struct StaticMeshInstances {
+    poses: Arc<[Affine3A]>,
+    page: Option<PageAssignment>,
+}
+
+struct PagePlan {
+    count: u32,
+}
+
+struct PageAssignment {
+    plan: Arc<PagePlan>,
+    first: u32,
+}
 
 impl StaticMeshInstances {
     /// Constructs a nonempty draw with finite, invertible instance transforms.
@@ -26,12 +39,59 @@ impl StaticMeshInstances {
         {
             return None;
         }
-        Some(Self(poses))
+        Some(Self { poses, page: None })
     }
 
     /// Ordered local-space transforms represented by this draw.
     pub fn transforms(&self) -> &[Affine3A] {
-        &self.0
+        &self.poses
+    }
+
+    /// Assigns consecutive whole groups to exact-size pages owned by this call.
+    /// A group larger than `capacity` remains a standalone draw.
+    pub fn assign_pages<'a>(groups: impl IntoIterator<Item = &'a mut Self>, capacity: u32) {
+        fn finish(pending: &mut Vec<(&mut StaticMeshInstances, u32)>, count: u32) {
+            if pending.is_empty() {
+                return;
+            }
+            let plan = Arc::new(PagePlan { count });
+            for (group, first) in pending.drain(..) {
+                group.page = Some(PageAssignment {
+                    plan: plan.clone(),
+                    first,
+                });
+            }
+        }
+
+        let mut pending = Vec::new();
+        let mut used = 0u32;
+        for group in groups {
+            let count = group.poses.len() as u32;
+            if count > capacity {
+                group.page = None;
+                continue;
+            }
+            if used.checked_add(count).is_none_or(|end| end > capacity) {
+                finish(&mut pending, used);
+                used = 0;
+            }
+            pending.push((group, used));
+            used += count;
+        }
+        finish(&mut pending, used);
+    }
+
+    /// Absolute instance indices within this draw's model storage binding.
+    pub fn instance_range(&self) -> core::ops::Range<u32> {
+        let first = self.page.as_ref().map_or(0, |page| page.first);
+        first..first + self.poses.len() as u32
+    }
+
+    /// Total number of model uniforms owned by the page, including pending groups.
+    pub fn page_instance_count(&self) -> u32 {
+        self.page
+            .as_ref()
+            .map_or(self.poses.len() as u32, |page| page.plan.count)
     }
 
     /// Encoded bytes per element of the standard PBR mesh storage array.
@@ -39,7 +99,7 @@ impl StaticMeshInstances {
         MeshUniform::min_size().get()
     }
 
-    /// Largest single draw supported by the device's model storage binding.
+    /// Largest page supported by the device's model storage binding.
     pub fn capacity(device: &RenderDevice) -> u32 {
         let limits = device.limits();
         if GpuArrayBuffer::<MeshUniform>::batch_size(&limits).is_some() {
@@ -60,30 +120,70 @@ struct Source {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct Binding {
+struct Binding {
     first_vertex: u32,
     metadata_index: Option<u32>,
     metadata_buffer: BufferId,
-    metadata_slab: Option<MeshSlabId>,
     material_slot: MaterialBindGroupSlot,
 }
 
 struct Prepared {
     key: Binding,
-    bind_group: BindGroup,
-    bytes: u64,
+    bind_group: Arc<BindGroup>,
 }
 
 struct Group {
     poses: Arc<[Affine3A]>,
     source: Source,
+    page: PageKey,
+    range: core::ops::Range<u32>,
     prepared: Option<Prepared>,
 }
 
-impl Group {
-    fn invalidate(&mut self, bytes: &mut u64) {
-        if let Some(old) = self.prepared.take() {
-            *bytes -= old.bytes;
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PageKey {
+    Room(usize),
+    Standalone(MainEntity),
+}
+
+struct Page {
+    // Keep the plan address unique for as long as it identifies this page.
+    _plan: Option<Arc<PagePlan>>,
+    count: u32,
+    groups: usize,
+    buffer: Option<Buffer>,
+    bindings: HashMap<BufferId, Weak<BindGroup>>,
+}
+
+fn retain_page(pages: &mut HashMap<PageKey, Page>, key: PageKey, instances: &StaticMeshInstances) {
+    let page = pages.entry(key).or_insert_with(|| Page {
+        _plan: instances.page.as_ref().map(|page| page.plan.clone()),
+        count: instances.page_instance_count(),
+        groups: 0,
+        buffer: None,
+        bindings: HashMap::default(),
+    });
+    page.groups += 1;
+}
+
+fn release_page(
+    pages: &mut HashMap<PageKey, Page>,
+    key: PageKey,
+    entity: MainEntity,
+    bytes: &mut u64,
+) {
+    let Entry::Occupied(mut entry) = pages.entry(key) else {
+        unreachable!("extracted static group owns a page");
+    };
+    entry.get_mut().groups -= 1;
+    if entry.get().groups == 0 {
+        let page = entry.remove();
+        if let Some(buffer) = page.buffer {
+            *bytes -= buffer.size();
+            tracing::debug!(target: "mundus_static_pages", event = "release", page = ?buffer.id(),
+                entity = ?entity, entity_bits = entity.id().to_bits(), count = page.count,
+                owned_bytes = buffer.size(), total_bytes = *bytes,
+                "static model page");
         }
     }
 }
@@ -92,6 +192,7 @@ impl Group {
 #[derive(Resource, Default)]
 pub struct StaticMeshInstanceBuffers {
     groups: MainEntityHashMap<Group>,
+    pages: HashMap<PageKey, Page>,
     bytes: u64,
 }
 
@@ -103,7 +204,7 @@ impl StaticMeshInstanceBuffers {
             .then_some(group.poses.len() as u32)
     }
 
-    /// Bytes of live instance storage owned by the prepared group bindings.
+    /// Bytes of live model storage, including any pending ranges on allocated pages.
     pub fn resident_bytes(&self) -> u64 {
         self.bytes
     }
@@ -116,7 +217,7 @@ impl StaticMeshInstanceBuffers {
             && group.source.mesh == mesh
             && let Some(prepared) = &group.prepared
         {
-            return Draw::Ready(&prepared.bind_group, group.poses.len() as u32);
+            return Draw::Ready(&prepared.bind_group, group.range.clone());
         }
         Draw::Pending
     }
@@ -125,7 +226,7 @@ impl StaticMeshInstanceBuffers {
 pub(super) enum Draw<'a> {
     Ordinary,
     Pending,
-    Ready(&'a BindGroup, u32),
+    Ready(&'a BindGroup, core::ops::Range<u32>),
 }
 
 pub(super) fn extract(
@@ -144,13 +245,28 @@ pub(super) fn extract(
         )>,
     >,
 ) {
-    let StaticMeshInstanceBuffers { groups, bytes } = &mut *buffers;
+    let StaticMeshInstanceBuffers {
+        groups,
+        pages,
+        bytes,
+    } = &mut *buffers;
     for entity in removed.read() {
-        if let Some(mut group) = groups.remove(&MainEntity::from(entity)) {
-            group.invalidate(bytes);
+        let entity = MainEntity::from(entity);
+        if let Some(group) = groups.remove(&entity) {
+            let page = group.page;
+            drop(group);
+            release_page(pages, page, entity, bytes);
         }
     }
-    for (entity, poses, mesh, material, transform, no_shadow, transmitted, tag) in &query {
+    for (entity, instances, mesh, material, transform, no_shadow, transmitted, tag) in &query {
+        let entity = MainEntity::from(entity);
+        let page = instances
+            .page
+            .as_ref()
+            .map_or(PageKey::Standalone(entity), |page| {
+                PageKey::Room(Arc::as_ptr(&page.plan) as usize)
+            });
+        let range = instances.instance_range();
         let transform = transform.copied().unwrap_or(GlobalTransform::IDENTITY);
         // Frustum culling happens on the representative's union bounds. The
         // direct model uniforms are never inputs to GPU instance culling.
@@ -163,19 +279,29 @@ pub(super) fn extract(
             flags: flags.bits(),
             tag: tag.map(|t| t.value),
         };
-        match groups.entry(entity.into()) {
+        match groups.entry(entity) {
             Entry::Occupied(mut entry) => {
                 let group = entry.get_mut();
-                if group.source != source || !Arc::ptr_eq(&group.poses, &poses.0) {
-                    group.invalidate(bytes);
+                if group.page != page || group.range != range {
+                    group.prepared = None;
+                    release_page(pages, group.page, entity, bytes);
+                    retain_page(pages, page, instances);
+                    group.page = page;
+                    group.range = range;
+                }
+                if group.source != source || !Arc::ptr_eq(&group.poses, &instances.poses) {
+                    group.prepared = None;
                     group.source = source;
-                    group.poses = poses.0.clone();
+                    group.poses = instances.poses.clone();
                 }
             }
             Entry::Vacant(entry) => {
+                retain_page(pages, page, instances);
                 entry.insert(Group {
                     source,
-                    poses: poses.0.clone(),
+                    poses: instances.poses.clone(),
+                    page,
+                    range,
                     prepared: None,
                 });
             }
@@ -183,7 +309,46 @@ pub(super) fn extract(
     }
 }
 
-type BindingCache = HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>), Option<Binding>>;
+pub(super) struct ResolvedBinding {
+    key: Binding,
+    metadata: Buffer,
+}
+
+type BindingCache = HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>), Option<ResolvedBinding>>;
+
+fn encoded_uniforms(poses: &[Affine3A], source: &Source, binding: Binding) -> Vec<u8> {
+    let uniforms: Vec<_> = poses
+        .iter()
+        .map(|pose| {
+            let world = source.transform * *pose;
+            let mut flags = MeshFlags::from_bits_retain(source.flags);
+            flags.set(
+                MeshFlags::SIGN_DETERMINANT_MODEL_3X3,
+                world.matrix3.determinant().is_sign_positive(),
+            );
+            let transforms = MeshTransforms {
+                world_from_local: world.into(),
+                previous_world_from_local: world.into(),
+                flags: flags.bits(),
+            };
+            MeshUniform::new(
+                &transforms,
+                binding.first_vertex,
+                binding.material_slot,
+                None,
+                None,
+                None,
+                source.tag,
+                binding.metadata_index,
+            )
+        })
+        .collect();
+    let mut encoded = encase::StorageBuffer::new(Vec::new());
+    encoded
+        .write(&uniforms)
+        .expect("encode static mesh uniforms");
+    encoded.into_inner()
+}
 
 pub(super) fn prepare(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
@@ -201,17 +366,17 @@ pub(super) fn prepare(
         return;
     }
     let capacity = StaticMeshInstances::capacity(&device);
-    bindings.clear();
-    let StaticMeshInstanceBuffers { groups, bytes } = &mut *buffers;
-    for group in groups.values_mut() {
+    let stride = StaticMeshInstances::instance_stride();
+    let StaticMeshInstanceBuffers {
+        groups,
+        pages,
+        bytes,
+    } = &mut *buffers;
+    for (&entity, group) in groups.iter_mut() {
         let Some((mesh, material)) = group.source.mesh.zip(group.source.material) else {
-            group.invalidate(bytes);
+            group.prepared = None;
             continue;
         };
-        if group.poses.len() > capacity as usize {
-            group.invalidate(bytes);
-            continue;
-        }
         // Spatial groups commonly share the same mesh and material. Read slab
         // and asset state once per pair per frame, including pending pairs.
         let binding = bindings.entry((mesh, material)).or_insert_with(|| {
@@ -229,76 +394,120 @@ pub(super) fn prepare(
             let metadata_buffer = metadata
                 .as_ref()
                 .map_or(&fallback.buffer, |slice| slice.buffer);
-            let key = Binding {
-                first_vertex,
-                metadata_index: metadata.map(|s| s.range.start),
-                metadata_buffer: metadata_buffer.id(),
-                metadata_slab,
-                material_slot: material.binding.slot,
-            };
-            Some(key)
+            Some(ResolvedBinding {
+                key: Binding {
+                    first_vertex,
+                    metadata_index: metadata.map(|s| s.range.start),
+                    metadata_buffer: metadata_buffer.id(),
+                    material_slot: material.binding.slot,
+                },
+                metadata: metadata_buffer.clone(),
+            })
         });
-        let Some(key) = *binding else {
-            group.invalidate(bytes);
+        let Some(ResolvedBinding { key, metadata }) = binding else {
+            group.prepared = None;
             continue;
         };
-        if group.prepared.as_ref().is_some_and(|p| p.key == key) {
+        if group.prepared.as_ref().is_some_and(|p| p.key == *key) {
             continue;
         }
-        group.invalidate(bytes);
-        let metadata = key
-            .metadata_slab
-            .and_then(|slab| allocator.buffer_for_slab(slab))
-            .unwrap_or(&fallback.buffer);
-        let uniforms: Vec<_> = group
-            .poses
-            .iter()
-            .map(|pose| {
-                let world = group.source.transform * *pose;
-                let mut flags = MeshFlags::from_bits_retain(group.source.flags);
-                flags.set(
-                    MeshFlags::SIGN_DETERMINANT_MODEL_3X3,
-                    world.matrix3.determinant().is_sign_positive(),
-                );
-                let transforms = MeshTransforms {
-                    world_from_local: world.into(),
-                    previous_world_from_local: world.into(),
-                    flags: flags.bits(),
-                };
-                MeshUniform::new(
-                    &transforms,
-                    key.first_vertex,
-                    key.material_slot,
-                    None,
-                    None,
-                    None,
-                    group.source.tag,
-                    key.metadata_index,
-                )
-            })
-            .collect();
-        let mut storage = StorageBuffer::from(uniforms);
-        storage.write_buffer(&device, &queue);
-        let bind_group = pipeline.mesh_layouts.model_only(
-            &device,
-            &cache,
-            &storage.binding().unwrap(),
-            metadata,
-        );
-        let size = storage.buffer().unwrap().size();
-        *bytes += size;
-        // The bind group holds the GPU buffer. Release both CPU staging arrays.
+        let page = pages
+            .get_mut(&group.page)
+            .expect("extracted static group owns a page");
+        if page.count > capacity {
+            group.prepared = None;
+            continue;
+        }
+        let storage = page.buffer.get_or_insert_with(|| {
+            let buffer = device.create_buffer(&BufferDescriptor {
+                label: Some("static mesh model page"),
+                size: u64::from(page.count) * stride,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            *bytes += buffer.size();
+            tracing::debug!(target: "mundus_static_pages", event = "allocate", page = ?buffer.id(),
+                entity = ?entity, entity_bits = entity.id().to_bits(), count = page.count,
+                owned_bytes = buffer.size(), total_bytes = *bytes,
+                "static model page");
+            buffer
+        });
+        let offset = u64::from(group.range.start) * stride;
+        let encoded = encoded_uniforms(&group.poses, &group.source, *key);
+        assert_eq!(encoded.len() as u64, group.range.len() as u64 * stride);
+        queue.write_buffer(storage, offset, &encoded);
+        let binding = page.bindings.entry(key.metadata_buffer).or_default();
+        let bind_group = binding.upgrade().unwrap_or_else(|| {
+            let bind_group = Arc::new(pipeline.mesh_layouts.model_only(
+                &device,
+                &cache,
+                &storage.as_entire_binding(),
+                metadata,
+            ));
+            *binding = Arc::downgrade(&bind_group);
+            bind_group
+        });
+        tracing::debug!(target: "mundus_static_pages", event = "upload", page = ?storage.id(),
+            entity = ?entity, entity_bits = entity.id().to_bits(), first = group.range.start,
+            count = group.range.len(), page_count = page.count,
+            offset_bytes = offset, upload_bytes = encoded.len(), owned_bytes = storage.size(), total_bytes = *bytes,
+            mesh = ?mesh, metadata = ?key.metadata_buffer, metadata_index = ?key.metadata_index,
+            first_vertex = key.first_vertex, material_slot = ?key.material_slot,
+            binding = ?bind_group.id(), "static model page");
         group.prepared = Some(Prepared {
-            key,
+            key: *key,
             bind_group,
-            bytes: size,
         });
     }
+    for page in pages.values_mut() {
+        page.bindings
+            .retain(|_, binding| binding.strong_count() > 0);
+    }
+    bindings.clear();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_pages_hold_sparse_ranges_until_the_last_group_and_reload_separately() {
+        let groups = || {
+            let mut groups = [2, 3, 2].map(|count| {
+                StaticMeshInstances::new(vec![Affine3A::IDENTITY; count].into()).unwrap()
+            });
+            StaticMeshInstances::assign_pages(&mut groups, 5);
+            groups
+        };
+        let [first, second, rollover] = groups();
+        assert_eq!(first.instance_range(), 0..2);
+        assert_eq!(second.instance_range(), 2..5);
+        assert_eq!(rollover.instance_range(), 0..2);
+        assert_eq!(second.page_instance_count(), 5);
+        assert_eq!(rollover.page_instance_count(), 2);
+        let key = |instances: &StaticMeshInstances| {
+            PageKey::Room(Arc::as_ptr(&instances.page.as_ref().unwrap().plan) as usize)
+        };
+        assert_eq!(key(&first), key(&second));
+        assert_ne!(key(&rollover), key(&second));
+
+        let [_, reloaded, _] = groups();
+        assert_ne!(key(&second), key(&reloaded));
+        let mut pages = HashMap::default();
+        let mut bytes = 0;
+        let entity = MainEntity::from(Entity::PLACEHOLDER);
+        retain_page(&mut pages, key(&first), &first);
+        retain_page(&mut pages, key(&second), &second);
+        retain_page(&mut pages, key(&reloaded), &reloaded);
+        release_page(&mut pages, key(&first), entity, &mut bytes);
+        assert_eq!(pages[&key(&second)].count, 5);
+        assert_eq!(pages[&key(&second)].groups, 1);
+        assert_eq!(second.instance_range(), 2..5);
+        release_page(&mut pages, key(&second), entity, &mut bytes);
+        assert!(!pages.contains_key(&key(&second)));
+        assert!(pages.contains_key(&key(&reloaded)));
+        assert_eq!(bytes, 0);
+    }
 
     #[test]
     fn static_instance_stride_matches_the_encoded_array_and_rejects_invalid_poses() {
@@ -327,5 +536,31 @@ mod tests {
         assert!(StaticMeshInstances::new(Arc::from([])).is_none());
         assert!(StaticMeshInstances::new(Arc::from([Affine3A::ZERO])).is_none());
         assert!(StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).is_some());
+    }
+
+    #[test]
+    fn static_group_uploads_encode_exact_records_with_distinct_transforms() {
+        let source = Source {
+            mesh: None,
+            material: None,
+            transform: Affine3A::IDENTITY,
+            flags: 0,
+            tag: None,
+        };
+        let key = Binding {
+            first_vertex: 0,
+            metadata_index: None,
+            metadata_buffer: BufferId::new(),
+            material_slot: MaterialBindGroupSlot(0),
+        };
+        let poses = [Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X)];
+        let all = encoded_uniforms(&poses, &source, key);
+        let stride = StaticMeshInstances::instance_stride() as usize;
+        assert_eq!(all.len(), 2 * stride);
+        let first = encoded_uniforms(&poses[..1], &source, key);
+        let second = encoded_uniforms(&poses[1..], &source, key);
+        assert_eq!(&all[..stride], first.as_slice());
+        assert_eq!(&all[stride..], second.as_slice());
+        assert_ne!(first, second);
     }
 }
