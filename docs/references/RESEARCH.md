@@ -50,14 +50,20 @@
   `SkinnedModel.cpp` разделяет skeletal metadata и начало streaming.
   Локальная LICENSE.md описывает Flax Engine EULA.
 - **Инстансинг анимированных моделей Flax 1.13.** В закреплённом
-  `AnimatedModel.cpp` класс `AnimatedModelRenderListExtension` размещает
-  позы в общем GPU-буфере. `SkinnedMesh::Draw` передаёт draw текущее
-  смещение и сдвиг предыдущей позы. В Bevy 0.20.1
-  `SkinUniforms` хранит два GPU-буфера и per-instance index в storage
-  варианте. Сравниваем прежде всего реальные группы draw, стоимость
-  поз и upload, длину проходов main/shadow, число костей и поведение
-  storage versus uniform fallback. Flax сообщает 5 000 простых
-  моделей на RTX 2080 Ti. Показатель относится к их сцене и пресету.
+  `Source/Engine/Level/Actors/AnimatedModel.cpp` класс
+  `AnimatedModelRenderListExtension` размещает позы в общем
+  GPU-буфере. `SkinnedMesh::Draw` передаёт текущее смещение и
+  знаковый сдвиг предыдущей позы. `RenderList::SortDrawCalls`
+  объединяет совместимые записи после сортировки. При отрисовке
+  `DrawsEqual` также сверяет фактическую геометрию. Состояние
+  skinning, включая предыдущую позу, остаётся частью совместимости.
+  `PostDraw` пишет изменённые диапазоны или весь занятый префикс,
+  когда отдельных обновлений много. Размеры и пороги относятся к
+  Flax. В Bevy 0.20.1 `SkinUniforms` уже хранит два GPU-буфера
+  и per-instance index в storage варианте. Сравниваем реальные
+  группы draw, изменённые байты и число записей upload, время
+  поз, main/shadow и storage versus uniform fallback. Flax сообщает
+  5 000 простых моделей на RTX 2080 Ti для своей сцены и пресета.
   [Flax Facts #34](https://flaxengine.com/blog/flax-facts-34/)
 - **Физические mip allocations.** При `UpdateAllocation` Flax создаёт
   ресурс с уменьшенными размерами и меньшим числом уровней. GPU-задача

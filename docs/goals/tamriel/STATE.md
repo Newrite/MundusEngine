@@ -54,8 +54,8 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | STREAM | OPEN | `71edc86` прошёл 315,214 с принятого движения за 6 кругов на 200k, 0 holds, с точными readback и проверенным lifetime. Tracy `31006b4` на одном круге дал CPU streaming p95/p99 0,427/0,499 мс. Полный целевой exterior открыт. [Шесть кругов](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [CPU](PLACEMENT_BVH_LAYOUT_EVIDENCE.md#нативный-контроль-стриминга) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | На V7 mixed `02ab82d` среднее двух p95 интервала приложения 14,260 мс, Game 6,424 мс, GPU RenderGraph 3,849 мс. PresentMon p95 смены кадра около 16,67 мс. На четырёх отдельных 54,73-секундных кругах GPU/CPU строки сопоставлены, 0 holds. Полный маршрут, порог 8,33 мс и plateau актуального целевого мира открыты. [ABBA](SKINNED_LOAD_EVIDENCE.md#независимые-деревья-трансформов) |
-| START | BLOCKED | `71edc86` на 3440/200k после буферизированного чтения: полный GPU readback 4,221–4,460 с от создания процесса, 96 точных mip, 97 terrain owners и два mesh LOD. Состояние OS/device/shader caches, cold I/O и целевой corpus открыты. [Готовность](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
+| PERF | BLOCKED | На V7 mixed `02ab82d` среднее двух p95 интервала приложения 14,260 мс, Game 6,424 мс, GPU RenderGraph 3,849 мс. PresentMon p95 около 16,67 мс. Длительный фоновый прогон сопоставил все 33 970 кадров за 325,422 с принятого движения и дал 0 holds. WDDM хвост стабилен, RAM ещё немного растёт. Полный маршрут и порог 8,33 мс открыты. [ABBA](SKINNED_LOAD_EVIDENCE.md#независимые-деревья-трансформов) · [Длительный V7](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#шесть-кругов-со-скелетными-размещениями-на-world-v7) |
+| START | BLOCKED | На `02ab82d` V7 mixed 200k после полного buffered pre-read первый coarse readback 1,677–1,940 с, полное требуемое покрытие 3,839–4,101 с от запуска по QPC. Подтверждены 97 mip, 3 mesh slots, 5 133 групп. Изоляция cold I/O, первый пользовательский запуск и целевой корпус открыты. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#шесть-кругов-со-скелетными-размещениями-на-world-v7) |
 | EDITOR | OPEN | На `02ab82d` World V7 production egui подтвердил move/Undo/Redo, Height/Smooth/Paint через шов и Save. Loose reopen и реальный packed viewer подтвердили pose/base/Inspectable, 7 точных общих рёбер и одинаковый ROI. Repack записал 35 199 B, повтор 0 B. Полный целевой мир открыт. [Round trip V7](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#повтор-редактора-на-world-v7) |
 | IDENTITY | OPEN | `cc90e36` подтвердил основной depth attachment при выборе авторских границ и тот же `sculpture-west` после V7 Save, reopen, cook, batching и reload в Portal Lab. CPU oracle на `46fde97` проверил 120 лучей на 200k. Выбор по ID примитива, прямой выбор члена cooked batch и целевой мир открыты. [Проверка](VIEWPORT_PICK_EVIDENCE.md) |
 | QUALITY | OPEN | `02ab82d` прошёл 237 workspace release тестов, fmt, строгий workspace Clippy, четыре нативных пролёта ABBA, отдельный skin pose/shadow/eviction proof и World V7 editor round trip. Полный целевой набор открыт. [Нативные проверки](SKINNED_LOAD_EVIDENCE.md#независимые-деревья-трансформов) |
@@ -3595,3 +3595,117 @@ shadow-only контроль и release/reuse на `02ab82d`.
 активной. Принятый прогон проверяет оригинальный
 инженерный корпус. Полный Tamriel, длинный актуальный
 проход с plateau и порог 120 FPS остаются открытыми.
+
+### 2026-11-20. Длительный V7 маршрут и Render CPU
+
+Предыдущий ход дал изменение в `02ab82d`, точный editor
+round trip и четыре валидных ABBA. Рабочая ветка `03e0ae2`
+совпадает с `02ab82d` по коду и данным. На mixed pack с
+5k скелетов Game p95 6,42 мс, Render CPU elapsed p95
+13,52–13,78 мс, GPU 3,85 мс и показ около 16,67 мс p95.
+Принятый этап подтверждает уменьшение работы Game.
+
+Длительный обычный запуск. Сохраняем frozen `02ab82d`,
+тот же V7 pack, окно 3440×1440/120 Гц, Vulkan FIFO, pitch 0
+и скорости 60/75. Полный хешируемый pre-read, шесть кругов
+без перезапуска, PresentMon с PID и одним swapchain.
+Критерии доказательства: не менее 300 с принятого движения,
+каждый кадр движения имеет CPU/GPU join и terrain coverage,
+на всех кругах пройдены восток и запад. Сохраняем углы
+и hold events, старт от запуска процесса до coarse/full,
+выборки RAM/WDDM по кругам и интервалы показа. Рост или
+редкие/неравномерные выборки памяти записываем явно.
+
+Разбор Render использует встроенные spans Bevy 0.20.1.
+`prepare_windows` включает получение texture,
+`main_render_schedule` включает граф, submit финализации
+и `present_frames`. Уточняем доступные wgpu spans в
+архивной трассе, затем один сопоставимый круг с feature
+`tracy` на точном `02ab82d`. Считаем per-frame inclusive
+интервалы и объединяем только наблюдаемое время без
+двойного суммирования. Отделяем acquire, команды, submit,
+present и ожидание между render и extraction. На тайминги
+вывода отвечает обычный PresentMon. Сначала проверяем
+имеющуюся телеметрию. Решение о дальнейшей оптимизации
+зависит от измеренного участка.
+
+Порядок один GPU владелец, обычные шесть кругов, затем
+сопоставимый профиль. CPU сборка выполняется за пределами
+измерения. Счётчики и входы архивируем под точным commit.
+
+`transform_roots_measurement` (Sol / high) подтвердил
+длительный ordinary `02ab82d`. 33 970 joins, 325,422 с
+движения, 12 плеч, 0 holds и полное terrain coverage.
+Все 327 считываний foreground видели другой PID. Показ
+target PID всё равно наблюдался, p95 около 16,67 мс.
+WDDM на последних трёх кругах стабилен. WS median
+772,377 → 773,059 → 773,432 МиБ и private p95
+1 332,828 → 1 333,203 → 1 335,734. Плато всего процесса
+по этому прогону не подтверждено. Нативные процессы закрылись.
+[Отчёт](../../../artifacts/room-transform-roots/long-02ab82d/report.json)
+
+`viewport_render_research` (Astra / high) завершил FIFO Tracy
+на том же `02ab82d` и mixed pack. Все 5 510 кадров движения
+сопоставлены с конкретным Render turn. p95 Render turn
+14,545 мс, prepare_windows 4,748, finish_command_buffers
+9,765, queue_submit 0,473 и present_frames 0,227.
+Длительность завершения main opaque encoder p95 9,703 мс.
+Он самый длинный на 4 438 из 5 510 кадров, shadow encoder
+на 1 071. Основной проход Bevy включает opaque и alpha mask.
+Следующий профиль должен объяснить работу внутри этого
+encoder и выделить видимость/группировку команд.
+[Сопоставление Tracy](../../../artifacts/room-transform-roots/render-tracy-02ab82d/report.json)
+
+Сначала включаем выбранные существующие INFO-зоны wgpu
+через `RUST_LOG` того же viewer, так как Bevy уже включил
+`profiling/profile-with-tracing`. Старый фильтр подавлял
+`wgpu_core` INFO. Сохраняем один FIFO-маршрут и тот же pack.
+Принимаем объяснение, когда вложенные зоны по потоку и кадру
+показывают, какая часть `encoder.finish` приходится на
+проигрывание render pass и его завершение. Отдельно сверяем
+число и классы draw-команд и возможность измерить CPU on-core.
+Только если нужного покрытия не хватает, выбираем узкую
+инструментацию, не меняющую draw, validation или preset.
+Сравнение FPS проводим на обычной сборке.
+
+Точечный повтор использовал тот же exe. Единственное отличие
+процесса в параметрах захвата — child `RUST_LOG` с именованными
+`wgpu_core` INFO-зонами. 5 461 кадр движения принят, 5 460
+opaque encoder наблюдались. p95 самого `CommandEncoder::finish`
+9,799 мс, между выходом из `RenderPassInfo::start` и входом
+в `RenderPassInfo::finish` 9,723 мс. Начало/конец прохода
+и барьеры в объединении занимают 0,042 мс p95. Определена
+граница исходника в wgpu-core. Внутри неё есть проигрывание
+команд, валидация и вызовы HAL. Состав затрат и время on-core
+проверяются отдельно. Два диагностических процесса exit 0,
+сохранилась хешируемая идентичность pack.
+[Вложенные зоны](../../../artifacts/room-transform-roots/render-wgpu-02ab82d/opaque.json)
+
+Offline Tracy Worker подтвердил отсутствие callstack samples,
+context switches и wait stacks в этом файле. Признак sampling
+в Cargo включён, причина отсутствия системных событий в захвате
+не записана. Профиль показывает elapsed.
+[Проверка файла](../../../artifacts/room-transform-roots/render-wgpu-02ab82d/sample-count/counts.json)
+
+Source review: основной и портальный view выбирают direct
+draw. `StaticMeshInstances` требует этот режим. На подписанном
+входе опубликованы 5 133 custom группы с 181 949 экземплярами.
+Каждая видимая готовая группа создаёт отдельный draw и использует
+собственный model bind group. 5 133 — верхняя граница на один
+view/phase, а не число команд кадра. Alpha mask и skin
+используют общие mesh/material и могут батчиться. Число их
+размещений не определяет число команд.
+
+Перед сравнительным изменением проверяем по одному frame ID
+число видимых Mesh3d, фактически выпущенных draw/instances
+для custom, skin и остальных, и effective state changes после
+снятия дубликатов. Отдельно записываем main alpha mask и shadow.
+Диагностические числа и обычное время кадра берём из разных
+режимов сборки. При существенном количестве custom draws
+обратимый первый контроль — 128 → 256 м для пространственного
+шага при том же лимите экземпляров, ключах материалов и preset.
+Результат должен сохранить точное членство, pose, readback,
+покрытие и работу portal/editor. Обычный A/B измеряет main/shadow
+commands, CPU, GPU и показ. Большая группа может расширить
+shadow AABB и повысить объём геометрии. Настройку принимаем только
+после сравнения работы и качества кадра.
