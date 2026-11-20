@@ -6,8 +6,8 @@ use mundus_world::{Bounds, GrassPatchIndex, TerrainLayout, TerrainPage};
 
 pub const MAX_LEVEL: u8 = 3;
 pub const MAX_PER_TILE: usize = (2 * TerrainLayout::PAGE_CELLS).pow(2) as usize;
-pub const VERTICES_PER_CLUMP: usize = 5;
-pub const INDICES: [u32; 9] = [0, 2, 1, 0, 4, 2, 2, 4, 3];
+pub const VERTICES_PER_CLUMP: usize = 6;
+pub const INDICES: [u32; 9] = [0, 1, 3, 1, 2, 4, 2, 0, 5];
 pub const BYTES_PER_CLUMP: u64 = VERTICES_PER_CLUMP as u64 * 40 + INDICES.len() as u64 * 4;
 pub const RESERVATION: u64 = MAX_PER_TILE as u64 * BYTES_PER_CLUMP;
 
@@ -83,7 +83,7 @@ pub(super) fn emit(
     let mut written = 0;
     let width = grid.end[0] - grid.first[0];
     let mut visited = [false; MAX_PER_TILE];
-    let radius = (grid.step as f32 * 0.88).min(1.9 + 1.35 * f32::from(grid.level));
+    let lod_scale = 1.0 + 0.42 * f32::from(grid.level);
 
     for [ia, ib, ic] in page.indices.as_chunks::<3>().0 {
         let verts = [*ia, *ib, *ic].map(|i| page.vertices[i as usize]);
@@ -122,7 +122,7 @@ pub(super) fn emit(
                     .max_by(|&i, &j| weights[i].total_cmp(&weights[j]))
                     .map(|i| verts[i].material)
                     .unwrap();
-                let Some(tuft) = tuft_at(patches, point, material, strength, seed, radius) else {
+                let Some(tuft) = tuft_at(patches, point, material, strength, seed) else {
                     continue;
                 };
                 let root = DVec3::new(
@@ -131,8 +131,15 @@ pub(super) fn emit(
                     f64::from(point[1]),
                 )
                 .as_vec3();
-                if let Some(clump) = make_clump(root, slope, tuft, grid.bounds, seed, world_bounds)
-                {
+                if let Some(clump) = make_clump(
+                    root,
+                    slope,
+                    tuft,
+                    grid.bounds,
+                    seed,
+                    lod_scale,
+                    world_bounds,
+                ) {
                     written += 1;
                     visit(clump);
                 }
@@ -146,7 +153,7 @@ struct Tuft {
     color: [f32; 3],
     height: [f32; 2],
     rect: [[f32; 2]; 2],
-    radius: f32,
+    width: f32,
 }
 
 fn tuft_at(
@@ -155,7 +162,6 @@ fn tuft_at(
     material: u16,
     strength: f32,
     seed: u64,
-    radius: f32,
 ) -> Option<Tuft> {
     let mut best = None;
     let mut density = 0.0;
@@ -171,7 +177,7 @@ fn tuft_at(
                 color: patch.color,
                 height: patch.blade_height,
                 rect: [patch.min, patch.max],
-                radius,
+                width: patch.blade_width,
             });
         }
     });
@@ -186,23 +192,29 @@ fn make_clump(
     tuft: Tuft,
     tile: [[f32; 2]; 2],
     seed: u64,
+    lod_scale: f32,
     bounds: Bounds,
 ) -> Option<Clump> {
-    let forward = Vec2::from_angle(unit(seed, 3) * std::f32::consts::TAU);
-    let side = forward.perp();
-    let left = 0.47 + 0.24 * unit(seed, 4);
-    let right = 0.47 + 0.24 * unit(seed, 5);
-    let offsets = [
-        -side * 0.68,
-        forward * left - side * (0.47 + 0.23 * unit(seed, 6)),
-        forward * 0.29 + side * (unit(seed, 7) - 0.5) * 0.29,
-        forward * right + side * (0.47 + 0.23 * unit(seed, 8)),
-        side * 0.68,
-    ]
-    .map(|v| v * tuft.radius);
+    let angle = unit(seed, 3) * std::f32::consts::TAU;
+    let directions: [Vec2; 3] =
+        std::array::from_fn(|i| Vec2::from_angle(angle + i as f32 * std::f32::consts::TAU / 3.0));
+    // Each edge of this small root triangle supports one outward blade. The
+    // three tips have separate faces and leave the soil visible between them.
+    let width = (4.8 * tuft.width).min(0.20) * lod_scale;
+    let roots = directions.map(|d| d * (width / 3.0_f32.sqrt()));
+    let [short, tall] = tuft.height;
+    let heights: [f32; 3] =
+        std::array::from_fn(|i| short + (tall - short) * (0.30 + 0.70 * unit(seed, 4 + i as u64)));
+    let tips: [Vec2; 3] = std::array::from_fn(|i| {
+        let heading = -directions[(i + 2) % 3];
+        let lean = (0.16 + 0.10 * unit(seed, 7 + i as u64)).min(heights[i] * 0.65) * lod_scale;
+        let bend = heading.perp() * (unit(seed, 10 + i as u64) - 0.5) * 0.5;
+        (roots[i] + roots[(i + 1) % 3]) * 0.5 + (heading + bend) * lean
+    });
+    let offsets = [roots[0], roots[1], roots[2], tips[0], tips[1], tips[2]];
 
     // Fit each horizontal axis separately so tufts alongside an authored edge
-    // retain their span along that edge. The two root vertices stay symmetric.
+    // retain their span along that edge and the root centroid stays anchored.
     let center = root.xz();
     let min = Vec2::from_array(tile[0]).max(Vec2::from_array(tuft.rect[0]));
     let max = Vec2::from_array(tile[1].map(f32::next_down))
@@ -212,9 +224,7 @@ fn make_clump(
     let scale = Vec2::ONE
         .min((center - min) / (-lo).max(Vec2::splat(f32::MIN_POSITIVE)))
         .min((max - center) / hi.max(Vec2::splat(f32::MIN_POSITIVE)));
-    let [short, tall] = tuft.height;
-    let height = |lane| short + (tall - short) * (0.45 + 0.55 * unit(seed, lane));
-    let heights = [-0.03, height(9), 0.24 * height(10), height(11), -0.03];
+    let heights = [-0.02, -0.02, -0.02, heights[0], heights[1], heights[2]];
     let positions = std::array::from_fn(|i| {
         let xz = (center + offsets[i] * scale).clamp(min, max);
         Vec3::new(xz.x, root.y + slope.dot(xz - center) + heights[i], xz.y)
@@ -236,7 +246,7 @@ fn make_clump(
     let [r, g, b] = tuft.color;
     let [r, g, b, _] = Color::srgb(r, g, b).to_linear().to_f32_array();
     let colors = std::array::from_fn(|vertex| {
-        let shade = [0.62, 1.05, 0.81, 0.96, 0.62][vertex];
+        let shade = [0.62, 0.62, 0.62, 1.05, 0.96, 1.01][vertex];
         [
             (r * shade).min(1.0),
             (g * shade).min(1.0),
@@ -263,7 +273,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_tufts_cover_a_four_meter_cell_from_above_and_follow_its_slope() {
+    fn narrow_blades_stand_over_the_rendered_slope_with_distinct_grazing_and_aerial_silhouettes() {
         let bounds = Bounds {
             min: [-4.0; 3],
             max: [4.0; 3],
@@ -275,21 +285,24 @@ mod tests {
                 color: [0.24, 0.5, 0.15],
                 height: [0.2, 0.54],
                 rect,
-                radius: 1.76,
+                width: 0.035,
             };
-            let clump = make_clump(Vec3::ZERO, slope, tuft, rect, seed, bounds).unwrap();
-            let mut area = 0.;
+            let clump = make_clump(Vec3::ZERO, slope, tuft, rect, seed, 1.0, bounds).unwrap();
+            let mut grazing = [0.0_f32; 2];
             for &[a, b, c] in INDICES.as_chunks::<3>().0 {
                 let [a, b, c] = [a, b, c].map(|i| clump.positions[i as usize]);
-                let projection = (b - a).cross(c - a).y * 0.5;
-                assert!(projection > 0.);
-                area += projection;
+                let area = (b - a).cross(c - a) * 0.5;
+                assert!(area.y > 0.012);
+                grazing[0] += area.x.abs();
+                grazing[1] += area.z.abs();
+                assert!(a.xz().distance(b.xz()) <= 0.20);
+                assert!(c.xz().length() < 0.33);
             }
-            assert!(area > 1.3, "projected tuft area {area}");
+            assert!(grazing.into_iter().all(|area| area > 0.025));
             let h = clump.positions.map(|p| p.y - slope.dot(p.xz()));
-            assert!((h[0] + 0.03).abs() < 1e-5 && (h[4] + 0.03).abs() < 1e-5);
-            assert!(h[1] > 2.0 * h[2] && h[3] > 2.0 * h[2]);
+            assert!(h[..3].iter().all(|h| (h + 0.02).abs() < 1e-5));
+            assert!(h[3..].iter().all(|h| (0.2..=0.54).contains(h)));
         }
-        assert_eq!(RESERVATION, 241_664);
+        assert_eq!(RESERVATION, 282_624);
     }
 }

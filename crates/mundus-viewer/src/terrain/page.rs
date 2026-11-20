@@ -807,8 +807,8 @@ mod tests {
                         assert!(clump.iter().all(|p| p.iter().all(|c| c.is_finite())
                             && min_x <= p[0]
                             && p[0] < max_x));
-                        let [a, b] = [clump[0], clump[4]].map(Vec3::from_array);
-                        let root = (a + b) * 0.5;
+                        let [a, b, c] = [clump[0], clump[1], clump[2]].map(Vec3::from_array);
+                        let root = (a + b + c) / 3.0;
                         let rendered_height = root.x / 8.0 - root.z / 16.0;
                         assert!((rendered_height - root.y).abs() <= 0.5);
                         assert!(root.x < 96.0, "unsupported material acquired clumps");
