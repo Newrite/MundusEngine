@@ -313,7 +313,7 @@ impl Route {
     }
 }
 
-fn contains_pixel_variation(rgb: &[u8]) -> bool {
+pub(crate) fn contains_pixel_variation(rgb: &[u8]) -> bool {
     let Some((first, rest)) = rgb.as_chunks::<3>().0.split_first() else {
         return false;
     };

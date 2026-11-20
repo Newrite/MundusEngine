@@ -2,7 +2,7 @@ use std::{
     error::Error,
     fs::File,
     io::{Cursor, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,7 +16,10 @@ use bevy::{
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
 };
 
-use crate::{Pilot, geometry::MeshStream, stream::Stream, terrain, texture::TextureStream};
+use crate::{
+    Pilot, geometry::MeshStream, route::contains_pixel_variation, stream::Stream, terrain,
+    texture::TextureStream,
+};
 
 const SETTLED_FRAMES: u8 = 4;
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,6 +35,7 @@ pub(crate) struct SpawnCapture {
 enum Progress {
     Settling(u8),
     Capturing,
+    Finished,
 }
 
 pub(crate) fn install(app: &mut App, path: PathBuf) -> Arc<AtomicBool> {
@@ -55,7 +59,11 @@ fn request_capture(
     meshes: Res<MeshStream>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    if matches!(capture.progress, Progress::Finished) {
+        return;
+    }
     if capture.started.elapsed() >= TIMEOUT {
+        capture.progress = Progress::Finished;
         error!("spawn capture timed out: {}", capture.path.display());
         exit.write(AppExit::error());
         return;
@@ -74,15 +82,15 @@ fn request_capture(
     capture.progress = Progress::Capturing;
     commands.spawn(Screenshot::primary_window()).observe(
         |mut screenshot: On<ScreenshotCaptured>,
-         capture: Res<SpawnCapture>,
+         mut capture: ResMut<SpawnCapture>,
          mut exit: MessageWriter<AppExit>| {
             let image = std::mem::take(&mut screenshot.image);
-            match write_png(image, &capture.path) {
-                Ok(()) => {
+            match capture.receive(image) {
+                Ok(true) => {
                     info!("spawn capture saved: {}", capture.path.display());
-                    capture.complete.store(true, Ordering::Relaxed);
                     exit.write(AppExit::Success);
                 }
+                Ok(false) => {}
                 Err(error) => {
                     error!(
                         "spawn capture failed for {}: {error}",
@@ -95,28 +103,102 @@ fn request_capture(
     );
 }
 
-fn write_png(image: Image, path: &Path) -> Result<(), Box<dyn Error>> {
-    let mut png = Cursor::new(Vec::new());
-    image
-        .try_into_dynamic()?
-        .to_rgb8()
-        .write_to(&mut png, image::ImageFormat::Png)?;
-    File::create_new(path)?.write_all(&png.into_inner())?;
-    Ok(())
+impl SpawnCapture {
+    fn receive(&mut self, image: Image) -> Result<bool, Box<dyn Error>> {
+        if !matches!(self.progress, Progress::Capturing) {
+            return Ok(false);
+        }
+        self.progress = Progress::Finished;
+        self.check_deadline()?;
+        let rgb = image.try_into_dynamic()?.to_rgb8();
+        if !contains_pixel_variation(rgb.as_raw()) {
+            // Prepared pipelines can still yield a clear-only window image.
+            self.progress = Progress::Settling(0);
+            return Ok(false);
+        }
+        let mut png = Cursor::new(Vec::new());
+        rgb.write_to(&mut png, image::ImageFormat::Png)?;
+        self.check_deadline()?;
+        File::create_new(&self.path)?.write_all(png.get_ref())?;
+        self.complete.store(true, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    fn check_deadline(&self) -> Result<(), Box<dyn Error>> {
+        if self.started.elapsed() >= TIMEOUT {
+            return Err("timed out".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::{
+        asset::RenderAssetUsages,
+        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    };
+
+    fn captured(path: PathBuf) -> SpawnCapture {
+        SpawnCapture {
+            path,
+            started: Instant::now(),
+            progress: Progress::Capturing,
+            complete: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn visible(other: u8) -> Image {
+        Image::new(
+            Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            vec![26, 41, 59, 255, 26, other, 59, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        )
+    }
 
     #[test]
-    fn capture_writes_a_png_without_replacing_an_existing_file() {
+    fn capture_retries_uniform_readback_and_ignores_a_late_frame() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("spawn.png");
-        write_png(Image::default(), &path).unwrap();
+        let mut capture = captured(path.clone());
+
+        assert!(!capture.receive(visible(41)).unwrap());
+        assert!(matches!(capture.progress, Progress::Settling(0)));
+        assert!(!path.exists());
+        assert!(!capture.complete.load(Ordering::Relaxed));
+        assert!(!capture.receive(visible(42)).unwrap());
+        assert!(!path.exists());
+
+        capture.progress = Progress::Capturing;
+        assert!(capture.receive(visible(42)).unwrap());
         let png = std::fs::read(&path).unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(write_png(Image::default(), &path).is_err());
+        assert!(capture.complete.load(Ordering::Relaxed));
+        assert!(!capture.receive(visible(43)).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), png);
+
+        let mut another_capture = captured(path.clone());
+        assert!(another_capture.receive(visible(44)).is_err());
+        assert!(!another_capture.complete.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+    }
+
+    #[test]
+    fn capture_rejects_a_readback_after_the_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("spawn.png");
+        let mut capture = captured(path.clone());
+        capture.started = Instant::now() - TIMEOUT;
+        assert!(capture.receive(visible(42)).is_err());
+        assert!(matches!(capture.progress, Progress::Finished));
+        assert!(!capture.complete.load(Ordering::Relaxed));
+        assert!(!path.exists());
     }
 }
