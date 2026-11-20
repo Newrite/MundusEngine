@@ -852,16 +852,15 @@ impl Overview {
             let a = cut.assets.get_mut(key).expect("complete GPU cut");
             match (visible, a.entity) {
                 (true, None) => {
-                    let entity = commands
-                        .spawn((
-                            ChildOf(room.root),
-                            Mesh3d(a.buffer.mesh.clone()),
-                            MeshMaterial3d(room.material.clone()),
-                            Transform::IDENTITY,
-                            stream.layers(space),
-                            a.bounds,
-                        ))
-                        .id();
+                    let mut entity = commands.spawn((
+                        ChildOf(room.root),
+                        Mesh3d(a.buffer.mesh.clone()),
+                        Transform::IDENTITY,
+                        stream.layers(space),
+                        a.bounds,
+                    ));
+                    room.material.insert(&mut entity);
+                    let entity = entity.id();
                     if stream.bind_coarse(space, entity, a.buffer.mesh.id(), room.material.id()) {
                         commands.entity(entity).insert(NoFrustumCulling);
                     }

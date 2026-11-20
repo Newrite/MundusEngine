@@ -956,7 +956,12 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
     let draw = app.world_mut().spawn_empty().id();
     {
         let mut stream = app.world_mut().resource_mut::<Stream>();
-        stream.bind_coarse(main, draw, AssetId::default(), AssetId::default());
+        stream.bind_coarse(
+            main,
+            draw,
+            AssetId::default(),
+            AssetId::<StandardMaterial>::default().untyped(),
+        );
         stream.set_coverage(main, true);
     }
     let original_bounds = app

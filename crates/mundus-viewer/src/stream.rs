@@ -20,7 +20,7 @@ use crate::{
 };
 use bevy::{
     app::AppExit,
-    asset::StrongHandle,
+    asset::{StrongHandle, UntypedAssetId},
     camera::visibility::{NoAutoAabb, NoFrustumCulling, RenderLayers},
     ecs::system::SystemParam,
     light::NotShadowCaster,
@@ -199,12 +199,13 @@ impl Preparation {
 }
 
 type DrawAsset = (Entity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>);
+type TerrainDrawAsset = (Entity, Option<AssetId<Mesh>>, UntypedAssetId);
 
 struct Resident {
     pose_bytes: u64,
     static_draws: StaticDraws,
     terrain: Option<Arc<crate::terrain::PageSource>>,
-    terrain_draws: BTreeMap<Entity, DrawAsset>,
+    terrain_draws: BTreeMap<Entity, TerrainDrawAsset>,
     coverage_ready: bool,
     sun: Option<Entity>,
     index: PlacementIndex,
@@ -264,8 +265,11 @@ impl Resident {
         }
     }
 
-    fn draws(&self) -> impl Iterator<Item = &DrawAsset> {
-        self.assets.iter().chain(self.terrain_draws.values())
+    fn draws(&self) -> impl Iterator<Item = TerrainDrawAsset> + '_ {
+        self.assets
+            .iter()
+            .map(|&(entity, mesh, material)| (entity, mesh, material.untyped()))
+            .chain(self.terrain_draws.values().copied())
     }
 }
 
@@ -561,7 +565,7 @@ impl Stream {
         {
             // Warm all layouts even if the current pose faces away from them.
             for (entity, _, _) in room.draws() {
-                commands.entity(*entity).insert(NoFrustumCulling);
+                commands.entity(entity).insert(NoFrustumCulling);
             }
         }
     }
@@ -751,7 +755,7 @@ impl Stream {
         space: &str,
         entity: Entity,
         mesh: AssetId<Mesh>,
-        material: AssetId<StandardMaterial>,
+        material: UntypedAssetId,
     ) -> bool {
         let room = self.resident.get_mut(space).expect("current terrain room");
         room.terrain_draws
@@ -989,8 +993,8 @@ pub fn gpu_readiness(
                 let mut ready = true;
                 for (entity, mesh, material) in room.draws() {
                     ready &= mesh.is_some_and(|id| meshes.get(id).is_some())
-                        && draw_ready(view.camera, *entity)?
-                        && materials.get(*material).is_some();
+                        && draw_ready(view.camera, entity)?
+                        && materials.get(material).is_some();
                 }
                 for (i, &count) in room.static_draws.counts.iter().enumerate() {
                     let (entity, mesh, _) = room.assets[room.static_draws.start + i];
@@ -1008,7 +1012,7 @@ pub fn gpu_readiness(
                     room.log_batches("gpu_ready", name);
                     room.preparation = Preparation::Ready(view);
                     for (entity, _, _) in room.draws() {
-                        world.entity_mut(*entity).remove::<NoFrustumCulling>();
+                        world.entity_mut(entity).remove::<NoFrustumCulling>();
                     }
                     info!(
                         "GPU ready {name} view={} shadows_enabled={} shadow_batches={shadow_batches}",

@@ -399,42 +399,22 @@ fn turf_color(
         }
     });
     if density_area == 0.0 {
-        return base;
+        return [base[0], base[1], base[2], 0.0];
     }
 
     let footprint = (f64::from(bounds[1][0]) - f64::from(bounds[0][0]))
         * (f64::from(bounds[1][1]) - f64::from(bounds[0][1]));
     let weight = style.strength * (density_area / footprint).min(1.0) as f32;
     let [r, g, b] = color.map(|channel| (channel / density_area).clamp(0.0, 1.0) as f32);
-    let fine = turf_noise(xz, f64::from(style.patch_size_meters), 0);
-    let broad = turf_noise(xz, 3.5 * f64::from(style.patch_size_meters), 1);
-    let brightness = 0.63 + 0.64 * (0.38 * fine + 0.62 * broad);
     let tint = Color::srgb(r, g, b).to_linear().to_f32_array();
     let mut result = base;
     for channel in 0..3 {
-        let tint = (brightness * tint[channel]).min(1.0);
-        result[channel] = VectorSpace::lerp(base[channel], tint, weight);
+        result[channel] = VectorSpace::lerp(base[channel], tint[channel], weight);
     }
+    // The opt-in terrain material consumes alpha as coverage and keeps
+    // rendered terrain opaque. Legacy surface colors retain their alpha.
+    result[3] = weight;
     result
-}
-
-fn turf_noise(xz: [f32; 2], cell_size: f64, seed: u32) -> f32 {
-    let [x, z] = xz.map(|axis| f64::from(axis) / cell_size);
-    let [cell_x, cell_z] = [x.floor(), z.floor()];
-    let smooth = |value| value * value * (3.0 - 2.0 * value);
-    let u = smooth((x - cell_x) as f32);
-    let v = smooth((z - cell_z) as f32);
-    let sample = |dx, dz| {
-        // Hash the world lattice corners. Adjacent cells share edge values.
-        let x = (cell_x as i64 as u32).wrapping_add(dx);
-        let z = (cell_z as i64 as u32).wrapping_add(dz);
-        let mut hash = x.wrapping_mul(0x9E37_79B1) ^ z.wrapping_mul(0x85EB_CA77) ^ seed;
-        hash = (hash ^ (hash >> 16)).wrapping_mul(0x7FEB_352D);
-        hash = (hash ^ (hash >> 15)).wrapping_mul(0x846C_A68B);
-        ((hash ^ (hash >> 16)) >> 8) as f32 / 16_777_215.0
-    };
-    let row = |z| VectorSpace::lerp(sample(0, z), sample(1, z), u);
-    VectorSpace::lerp(row(0), row(1), v)
 }
 
 pub(super) struct Built {
@@ -554,11 +534,12 @@ mod tests {
         let (next_page, _) = surface_mesh(coarse, Some(&appearance), &patches);
         let (far_mesh, _) = surface_mesh(overview, Some(&appearance), &patches);
         let seam = color_at(&near_mesh, [0.0, 0.0, 0.0]);
-        assert!(seam[1] > base[1] && seam[3] == base[3]);
+        assert!(seam[1] > base[1]);
+        assert!((seam[3] - 0.8 * 24.0 / 36.0).abs() < 1e-6);
         assert_eq!(seam, color_at(&next_page, [0.0, 0.0, 0.0]));
         assert_eq!(seam, color_at(&far_mesh, [0.0, 0.0, 0.0]));
         let interior = color_at(&near_mesh, [-64.0, 0.0, 0.0]);
-        assert!((seam[1] - interior[1]).abs() > 0.01);
+        assert_eq!(seam, interior);
         assert_eq!(interior, color_at(&far_mesh, [-64.0, 0.0, 0.0]));
         let patch_edge = color_at(&near_mesh, [-80.0, 0.0, 0.0]);
         assert!(
@@ -567,8 +548,10 @@ mod tests {
                 .all(|value| (0.0..=1.0).contains(&value))
         );
         assert!(base[1] < patch_edge[1] && patch_edge[1] < interior[1]);
-        assert_eq!(color_at(&near_mesh, [-128.0, 0.0, 0.0]), base);
-        assert_eq!(color_at(&far_mesh, [32.0, 0.0, 0.0]), base);
+        assert!((patch_edge[3] * 2.0 - seam[3]).abs() < 1e-6);
+        let no_grass = [base[0], base[1], base[2], 0.0];
+        assert_eq!(color_at(&near_mesh, [-128.0, 0.0, 0.0]), no_grass);
+        assert_eq!(color_at(&far_mesh, [32.0, 0.0, 0.0]), no_grass);
 
         appearance.grass = None;
         let (plain, plain_bytes) = surface_mesh(fine, Some(&appearance), &patches);

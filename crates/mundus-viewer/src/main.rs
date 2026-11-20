@@ -561,6 +561,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         )
             .chain(),
     );
+    terrain::install_grass(&mut app);
     #[cfg(feature = "tracy")]
     if settings.tracy {
         render::turn_probe::install(&mut app);

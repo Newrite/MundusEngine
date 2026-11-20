@@ -1,6 +1,7 @@
 mod bootstrap;
 mod cover;
 pub(crate) mod edit;
+mod grass;
 mod live;
 mod overview;
 mod page;
@@ -25,8 +26,9 @@ use crate::{
 };
 use bevy::{
     app::AppExit,
-    asset::StrongHandle,
+    asset::{StrongHandle, UntypedAssetId},
     camera::{primitives::Aabb, visibility::NoFrustumCulling},
+    ecs::system::EntityCommands,
     pbr::PreparedMaterial,
     prelude::*,
     render::{
@@ -36,6 +38,7 @@ use bevy::{
         render_asset::RenderAssets,
         render_resource::IndexFormat,
         renderer::RenderDevice,
+        texture::GpuImage,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
@@ -209,6 +212,27 @@ struct PrefetchHeading {
     frame: u64,
 }
 
+enum SurfaceMaterial {
+    Standard(Handle<StandardMaterial>),
+    Grass(Handle<grass::GrassMaterial>),
+}
+
+impl SurfaceMaterial {
+    fn id(&self) -> UntypedAssetId {
+        match self {
+            Self::Standard(handle) => handle.id().untyped(),
+            Self::Grass(handle) => handle.id().untyped(),
+        }
+    }
+
+    fn insert(&self, entity: &mut EntityCommands) {
+        match self {
+            Self::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
+            Self::Grass(handle) => entity.insert(MeshMaterial3d(handle.clone())),
+        };
+    }
+}
+
 struct Room {
     live: live::LiveRoom,
     near_changed: bool,
@@ -216,7 +240,7 @@ struct Room {
     revision: u64,
     source: Arc<PageSource>,
     appearance: Option<Arc<TerrainAppearance>>,
-    material: Handle<StandardMaterial>,
+    material: SurfaceMaterial,
     pages: BTreeMap<usize, Draw>,
     failed_coarse: BTreeSet<[u32; 2]>,
     target: Option<Cell>,
@@ -428,6 +452,7 @@ pub(crate) struct TerrainStream {
     grass_candidates_per_page: usize,
     detail_radius_meters: f32,
     appearance: Option<Arc<TerrainAppearance>>,
+    grass_surface: Option<grass::Surface>,
     delay: Duration,
     rooms: BTreeMap<Arc<str>, Room>,
     job: Option<Job>,
@@ -473,6 +498,7 @@ impl TerrainStream {
             grass_candidates_per_page,
             detail_radius_meters,
             appearance: None,
+            grass_surface: None,
             delay,
             rooms: default(),
             job: None,
@@ -825,10 +851,15 @@ impl TerrainStream {
                         revision,
                         source: source.clone(),
                         appearance: self.appearance.clone(),
-                        material: materials.add(StandardMaterial {
-                            perceptual_roughness: 0.85,
-                            ..default()
-                        }),
+                        material: self.grass_surface.as_ref().map_or_else(
+                            || {
+                                SurfaceMaterial::Standard(materials.add(StandardMaterial {
+                                    perceptual_roughness: 0.85,
+                                    ..default()
+                                }))
+                            },
+                            |grass| SurfaceMaterial::Grass(grass.material.clone()),
+                        ),
                         pages: BTreeMap::new(),
                         failed_coarse: default(),
                         target: None,
@@ -1063,16 +1094,15 @@ impl TerrainStream {
                     Vec3::new(min[0], room.source.bounds.min[1], min[1]),
                     Vec3::new(max[0], room.source.bounds.max[1], max[1]),
                 );
-                let entity = commands
-                    .spawn((
-                        ChildOf(room.root),
-                        Mesh3d(mesh.clone()),
-                        MeshMaterial3d(room.material.clone()),
-                        Transform::IDENTITY,
-                        layers,
-                        aabb,
-                    ))
-                    .id();
+                let mut entity = commands.spawn((
+                    ChildOf(room.root),
+                    Mesh3d(mesh.clone()),
+                    Transform::IDENTITY,
+                    layers,
+                    aabb,
+                ));
+                room.material.insert(&mut entity);
+                let entity = entity.id();
                 if stream.bind_coarse(&r.space, entity, id, room.material.id()) {
                     commands.entity(entity).insert(NoFrustumCulling);
                 }
@@ -1749,6 +1779,7 @@ pub(crate) fn observe_gpu(
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
     materials: Res<ErasedRenderAssets<PreparedMaterial>>,
+    images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
 ) {
     #[cfg(feature = "tracy")]
@@ -1757,6 +1788,11 @@ pub(crate) fn observe_gpu(
     let limit = device.limits().max_buffer_size;
     stream.needs_work |= stream.device_limit != limit;
     stream.device_limit = limit;
+    if let Some(grass) = &mut stream.grass_surface
+        && !grass.confirm(&images, &materials)
+    {
+        return;
+    }
     let result = (|| -> io::Result<()> {
         stream.overview.observe(&meshes, &allocator)?;
         if let Some(job) = stream.job.take() {
@@ -1792,5 +1828,20 @@ pub(crate) fn observe_gpu(
     if let Err(e) = result {
         error!("terrain GPU residency: {e}");
         world.write_message(AppExit::error());
+    }
+}
+
+pub(crate) fn install_grass(app: &mut App) {
+    let style = app
+        .world()
+        .resource::<TerrainStream>()
+        .appearance
+        .as_ref()
+        .and_then(|appearance| appearance.grass);
+    if let Some(style) = style {
+        let surface = grass::Surface::install(app, style);
+        app.world_mut()
+            .resource_mut::<TerrainStream>()
+            .grass_surface = Some(surface);
     }
 }

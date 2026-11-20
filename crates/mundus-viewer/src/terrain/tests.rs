@@ -64,7 +64,7 @@ impl Fixture {
                 revision: 0,
                 source,
                 appearance: None,
-                material: materials.add(StandardMaterial::default()),
+                material: SurfaceMaterial::Standard(materials.add(StandardMaterial::default())),
                 eye: Some(Vec2::ZERO),
                 main: true,
                 allowed: true,
