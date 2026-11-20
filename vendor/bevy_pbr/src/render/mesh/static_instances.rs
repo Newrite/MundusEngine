@@ -162,7 +162,7 @@ impl Group {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
 enum PageKey {
     Room(usize),
     Standalone(MainEntity),
@@ -249,11 +249,9 @@ impl<'a> PrepareMeasurement<'a> {
         }
     }
 
-    fn record(&mut self, instances: usize, bytes: usize, reason: UploadReason) {
+    fn record_member(&mut self, instances: usize, bytes: u64, reason: UploadReason) {
         let stats = &mut *self.stats;
-        stats.write_calls += 1;
         stats.instances += instances as u64;
-        stats.bytes += bytes as u64;
         let category = match reason {
             UploadReason::Initial => &mut stats.initial_bytes,
             UploadReason::PageRange => &mut stats.page_range_bytes,
@@ -263,7 +261,7 @@ impl<'a> PrepareMeasurement<'a> {
             UploadReason::Unavailable => &mut stats.unavailable_bytes,
             UploadReason::BindingKey => &mut stats.binding_key_bytes,
         };
-        *category += bytes as u64;
+        *category += bytes;
     }
 }
 
@@ -399,10 +397,35 @@ pub(super) struct ResolvedBinding {
 
 type BindingCache = HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>), Option<ResolvedBinding>>;
 
-fn encoded_uniforms(poses: &[Affine3A], source: &Source, binding: Binding) -> Vec<u8> {
-    let uniforms: Vec<_> = poses
-        .iter()
-        .map(|pose| {
+const MAX_UPLOAD_BYTES: u64 = 1024 * 1024;
+
+struct PendingUpload {
+    entity: MainEntity,
+    page: PageKey,
+    range: core::ops::Range<u32>,
+    prepared: Prepared,
+}
+
+#[derive(Default)]
+pub(super) struct UploadScratch {
+    pending: Vec<PendingUpload>,
+    encoding: UniformEncoding,
+}
+
+#[derive(Default)]
+struct UniformEncoding {
+    uniforms: Vec<MeshUniform>,
+    bytes: Vec<u8>,
+}
+
+impl UniformEncoding {
+    fn begin(&mut self, count: usize) {
+        self.uniforms.clear();
+        self.uniforms.reserve_exact(count);
+    }
+
+    fn append(&mut self, poses: &[Affine3A], source: &Source, binding: Binding) {
+        self.uniforms.extend(poses.iter().map(|pose| {
             let world = source.transform * *pose;
             let mut flags = MeshFlags::from_bits_retain(source.flags);
             flags.set(
@@ -424,13 +447,122 @@ fn encoded_uniforms(poses: &[Affine3A], source: &Source, binding: Binding) -> Ve
                 source.tag,
                 binding.metadata_index,
             )
-        })
-        .collect();
-    let mut encoded = encase::StorageBuffer::new(Vec::new());
-    encoded
-        .write(&uniforms)
-        .expect("encode static mesh uniforms");
-    encoded.into_inner()
+        }));
+    }
+
+    fn encode(&mut self, count: usize, stride: u64) -> &[u8] {
+        assert_eq!(self.uniforms.len(), count);
+        let bytes = usize::try_from(count as u64 * stride).expect("static model payload fits host");
+        if self.bytes.len() < bytes {
+            self.bytes.reserve_exact(bytes - self.bytes.len());
+            self.bytes.resize(bytes, 0);
+        }
+        let encoded = &mut self.bytes[..bytes];
+        encase::StorageBuffer::new(&mut *encoded)
+            .write(&self.uniforms)
+            .expect("encode static mesh uniforms");
+        encoded
+    }
+}
+
+fn extend_upload(
+    page: PageKey,
+    run: &mut core::ops::Range<u32>,
+    next_page: PageKey,
+    next: &core::ops::Range<u32>,
+    max_instances: u32,
+) -> bool {
+    if page != next_page || run.end != next.start || next.end - run.start > max_instances {
+        return false;
+    }
+    run.end = next.end;
+    true
+}
+
+impl UploadScratch {
+    fn flush(
+        &mut self,
+        buffers: &mut StaticMeshInstanceBuffers,
+        queue: &RenderQueue,
+        stride: u64,
+        mut measurement: Option<&mut PrepareMeasurement<'_>>,
+    ) {
+        let max_instances = (MAX_UPLOAD_BYTES / stride) as u32;
+        let Self { pending, encoding } = self;
+        let StaticMeshInstanceBuffers {
+            groups,
+            pages,
+            bytes,
+        } = buffers;
+        pending.sort_unstable_by_key(|upload| (upload.page, upload.range.start));
+        let mut remaining = pending.as_slice();
+        while let Some((first, rest)) = remaining.split_first() {
+            let mut range = first.range.clone();
+            let adjacent = rest
+                .iter()
+                .take_while(|next| {
+                    extend_upload(
+                        first.page,
+                        &mut range,
+                        next.page,
+                        &next.range,
+                        max_instances,
+                    )
+                })
+                .count();
+            let (run, tail) = remaining.split_at(adjacent + 1);
+            remaining = tail;
+            // A legal large single group can exceed the run limit. Release its
+            // temporary allocation after this write instead of retaining it in Local.
+            let mut oversized = UniformEncoding::default();
+            let encoder = if range.len() > max_instances as usize {
+                &mut oversized
+            } else {
+                &mut *encoding
+            };
+            encoder.begin(range.len());
+            for upload in run {
+                let group = &groups[&upload.entity];
+                encoder.append(&group.poses, &group.source, upload.prepared.key);
+            }
+            let storage = pages[&first.page]
+                .buffer
+                .as_ref()
+                .expect("ready static page");
+            let encoded = encoder.encode(range.len(), stride);
+            queue.write_buffer(storage, u64::from(range.start) * stride, encoded);
+            if let Some(measurement) = &mut measurement {
+                measurement.stats.write_calls += 1;
+                measurement.stats.bytes += encoded.len() as u64;
+            }
+        }
+        for upload in pending.drain(..) {
+            let group = groups.get_mut(&upload.entity).expect("queued static group");
+            let member_bytes = upload.range.len() as u64 * stride;
+            if let Some(measurement) = &mut measurement {
+                let reason = group
+                    .prepared
+                    .as_ref()
+                    .err()
+                    .copied()
+                    .unwrap_or(UploadReason::BindingKey);
+                measurement.record_member(upload.range.len(), member_bytes, reason);
+            }
+            if tracing::enabled!(target: "mundus_static_pages", tracing::Level::DEBUG) {
+                let page = &pages[&upload.page];
+                let storage = page.buffer.as_ref().expect("ready static page");
+                let key = upload.prepared.key;
+                tracing::debug!(target: "mundus_static_pages", event = "upload", page = ?storage.id(),
+                    entity = ?upload.entity, entity_bits = upload.entity.id().to_bits(), first = upload.range.start,
+                    count = upload.range.len(), page_count = page.count,
+                    offset_bytes = u64::from(upload.range.start) * stride, upload_bytes = member_bytes, owned_bytes = storage.size(), total_bytes = *bytes,
+                    mesh = ?group.source.mesh.expect("ready static mesh"), metadata = ?key.metadata_buffer, metadata_index = ?key.metadata_index,
+                    first_vertex = key.first_vertex, material_slot = ?key.material_slot,
+                    binding = ?upload.prepared.bind_group.id(), "static model page");
+            }
+            group.prepared = Ok(upload.prepared);
+        }
+    }
 }
 
 pub(super) fn prepare(
@@ -445,6 +577,7 @@ pub(super) fn prepare(
     pipeline: Res<MeshPipeline>,
     cache: Res<PipelineCache>,
     mut bindings: Local<BindingCache>,
+    mut scratch: Local<UploadScratch>,
 ) {
     let mut measurement = stats.as_deref_mut().map(PrepareMeasurement::begin);
     if buffers.groups.is_empty() {
@@ -517,19 +650,6 @@ pub(super) fn prepare(
                 "static model page");
             buffer
         });
-        let offset = u64::from(group.range.start) * stride;
-        let encoded = encoded_uniforms(&group.poses, &group.source, *key);
-        assert_eq!(encoded.len() as u64, group.range.len() as u64 * stride);
-        queue.write_buffer(storage, offset, &encoded);
-        if let Some(measurement) = &mut measurement {
-            let reason = group
-                .prepared
-                .as_ref()
-                .err()
-                .copied()
-                .unwrap_or(UploadReason::BindingKey);
-            measurement.record(group.range.len(), encoded.len(), reason);
-        }
         let binding = page.bindings.entry(key.metadata_buffer).or_default();
         let bind_group = binding.upgrade().unwrap_or_else(|| {
             let bind_group = Arc::new(pipeline.mesh_layouts.model_only(
@@ -541,19 +661,19 @@ pub(super) fn prepare(
             *binding = Arc::downgrade(&bind_group);
             bind_group
         });
-        tracing::debug!(target: "mundus_static_pages", event = "upload", page = ?storage.id(),
-            entity = ?entity, entity_bits = entity.id().to_bits(), first = group.range.start,
-            count = group.range.len(), page_count = page.count,
-            offset_bytes = offset, upload_bytes = encoded.len(), owned_bytes = storage.size(), total_bytes = *bytes,
-            mesh = ?mesh, metadata = ?key.metadata_buffer, metadata_index = ?key.metadata_index,
-            first_vertex = key.first_vertex, material_slot = ?key.material_slot,
-            binding = ?bind_group.id(), "static model page");
-        group.prepared = Ok(Prepared {
-            key: *key,
-            bind_group,
+        scratch.pending.push(PendingUpload {
+            entity,
+            page: group.page,
+            range: group.range.clone(),
+            prepared: Prepared {
+                key: *key,
+                bind_group,
+            },
         });
     }
-    for page in pages.values_mut() {
+
+    scratch.flush(&mut buffers, &queue, stride, measurement.as_mut());
+    for page in buffers.pages.values_mut() {
         page.bindings
             .retain(|_, binding| binding.strong_count() > 0);
     }
@@ -633,7 +753,29 @@ mod tests {
     }
 
     #[test]
-    fn static_group_uploads_encode_exact_records_with_distinct_transforms() {
+    fn static_upload_runs_require_adjacent_ranges_on_the_same_page_within_the_limit() {
+        let page = PageKey::Room(1);
+        let mut run = 7..9;
+        assert!(!extend_upload(
+            page,
+            &mut run,
+            PageKey::Room(2),
+            &(9..10),
+            5
+        ));
+        assert!(!extend_upload(page, &mut run, page, &(10..11), 5));
+        assert!(!extend_upload(page, &mut run, page, &(8..9), 5));
+        assert_eq!(run, 7..9);
+        assert!(extend_upload(page, &mut run, page, &(9..12), 5));
+        assert!(!extend_upload(page, &mut run, page, &(12..13), 5));
+        assert_eq!(run, 7..12);
+        let mut large_single = 20..26;
+        assert!(!extend_upload(page, &mut large_single, page, &(26..27), 5));
+        assert_eq!(large_single, 20..26);
+    }
+
+    #[test]
+    fn static_upload_run_matches_independent_mesh_uniform_arrays() {
         let source = Source {
             mesh: None,
             material: None,
@@ -647,14 +789,61 @@ mod tests {
             metadata_buffer: BufferId::new(),
             material_slot: MaterialBindGroupSlot(0),
         };
+        let moved = Source {
+            transform: Affine3A::from_translation(Vec3::Y),
+            tag: Some(65),
+            ..source
+        };
+        let other = Binding {
+            first_vertex: 217,
+            metadata_index: Some(17),
+            metadata_buffer: BufferId::new(),
+            material_slot: MaterialBindGroupSlot(3),
+        };
         let poses = [Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X)];
-        let all = encoded_uniforms(&poses, &source, key);
-        let stride = StaticMeshInstances::instance_stride() as usize;
-        assert_eq!(all.len(), 2 * stride);
-        let first = encoded_uniforms(&poses[..1], &source, key);
-        let second = encoded_uniforms(&poses[1..], &source, key);
-        assert_eq!(&all[..stride], first.as_slice());
-        assert_eq!(&all[stride..], second.as_slice());
-        assert_ne!(first, second);
+        let reflected = [Affine3A::from_scale(Vec3::new(-1., 2., 1.))];
+        let stride = StaticMeshInstances::instance_stride();
+        let mut encoder = UniformEncoding::default();
+        encoder.begin(3);
+        encoder.append(&poses, &source, key);
+        encoder.append(&reflected, &moved, other);
+
+        // Construct the original one-array-per-group payloads independently.
+        let mut expected = Vec::new();
+        for (poses, source, key) in [(&poses[..], &source, key), (&reflected[..], &moved, other)] {
+            let standalone: Vec<_> = poses
+                .iter()
+                .map(|pose| {
+                    let world = source.transform * *pose;
+                    let flags = if world.matrix3.determinant() > 0. {
+                        MeshFlags::SIGN_DETERMINANT_MODEL_3X3.bits()
+                    } else {
+                        0
+                    };
+                    MeshUniform::new(
+                        &MeshTransforms {
+                            world_from_local: world.into(),
+                            previous_world_from_local: world.into(),
+                            flags,
+                        },
+                        key.first_vertex,
+                        key.material_slot,
+                        None,
+                        None,
+                        None,
+                        source.tag,
+                        key.metadata_index,
+                    )
+                })
+                .collect();
+            let mut encoded = encase::StorageBuffer::new(Vec::<u8>::new());
+            encoded.write(&standalone).unwrap();
+            expected.extend(encoded.into_inner());
+        }
+        assert_eq!(encoder.encode(3, stride), expected);
+        // Reuse after a longer run must expose only the new payload.
+        encoder.begin(1);
+        encoder.append(&reflected, &moved, other);
+        assert_eq!(encoder.encode(1, stride), &expected[2 * stride as usize..]);
     }
 }
