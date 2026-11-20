@@ -4566,3 +4566,169 @@ Smooth, Paint, move, Undo, Redo и Save. Native editor reopen
 ordinary прогонах 594,79 MiB dedicated / 214,58 MiB shared.
 Приёмка CPU 8,33 мс, долговременное private RAM plateau
 и полный импорт Tamriel остаются открыты. Goal API active.
+
+### 2026-11-20. Метки draw function и память Vulkan encoder
+
+Предыдущий turn дал прогресс. `17f3890` интегрирован и измерен
+обычным ABBA, подтверждён точный editor replay. Текущая база
+`10f5130` отличается от принятого `17f3890` журналом.
+
+В очереди main pass `MaterialProperties::get_draw_function`
+сейчас интернирует переданную метку внутри прохода по каждому
+элементу списка. Для четырёх неизменных stock labels сохраняем
+уже интернированные значения. В каждой фазе по-прежнему считываем
+первый подходящий DrawFunctionId из конкретного подготовленного
+материала. Custom labels, missing IDs, порядок, pending,
+видимость, dirty и shadow/prepass без изменений. Выделения
+на placement или новый cache на кадр не нужны. Обычная ветка
+основана на `10f5130`, trace sibling на `0534050` с тем же
+материальным reuse и схемой измерений. Проверяем повторяемость
+enqueue на первом настоящем западном кадре без смены качества,
+плюс четыре readback, покрытие и phase counts. Для принятия
+нужны полный native Portal Lab и обычный проверенный профиль.
+
+Для RAM повторяем exact 6-lap 256 м FIFO с выключенным
+GPU recorder и счётчиком живых Rust requests. В отдельном
+диагностическом HAL overlay отмечаем успешное создание и Drop
+Vulkan энкодера, рост buffer/image barriers capacity и успешное
+выделение native command buffers. Стабильный ID энкодера нужен
+для защиты от переиспользования raw pool handle. Учитываем всё
+растущее и освобождаемое Rust capacity. Количество Vk buffers
+публикуем отдельно, Vulkan size неизвестен. Без shrink, смены
+fence flags и вмешательства в recycling. При трассировке только
+события изменений на opt-in target, с clock joins к границам
+кругов и диапазоном при неоднозначном порядке. Анализ запаса
+buffer/image отдельно от private и totals allocator.
+
+Самопроверка. Оптимизация labels и HAL overlay изолированы и
+компилируются последовательно. В очереди единственная причина
+отличия — отсутствие повторного поиска identity глобальным
+interner, фазы проверяются отдельно от времени. Изменение
+capacity и handle count делает проверяемым измерение
+Rust scratch; mismatch событий, пропуск жизненного цикла или
+смена фокуса для OS ряда отражаются как ограничения.
+
+Кандидаты labels `a6c9a35` ordinary и `84cc08a` trace имеют
+одинаковые изменённые строки только в `material.rs`. Нативно
+проверялась trace-пара со свежим `0534050`; focused test прошёл
+идентичность, первый из повторных ID и отсутствующий ID.
+На развороте A/B разница 4,7 мм, 17 065 visible, 17 052 added,
+и одинаковые 6 249 opaque / 9 458 mask / 1 345 transparent.
+Количество сдвинулось на 11 от старой foreground трассы.
+Ближайшие моменты до/после разворота в обеих сторонах
+видели другой одинаковый foreground PID, пробел 0,943/0,918 с.
+В этом локальном background наблюдении enqueue 4,194 → 3,781 мс.
+Общий фокус смешан и различается, 4 foreground/97 background
+против 23/95, и два стационарных окна не совпали по входам.
+Условия проверки всего круга сохранили, результат не принят
+как gain release. A и B вышли 0; маршруты, coverage, archive,
+readbacks и joins проверены. Кандидат остаётся отдельно.
+[Замеры](../../../artifacts/room-transform-roots/queue-labels/trace/comparison.json) ·
+[Фокус](../../../artifacts/room-transform-roots/queue-labels/trace/first-west-focus.json)
+
+Нативный pool probe `14db500` прошёл 326,384 с движения,
+39 415 covered rows, ноль holds, все 97 mip/3 mesh/2183 groups
+и 332/332 foreground наблюдений. 338 событий закрыли 38 lifetimes.
+Все 41 точки и 3 888 поздних positional rows однозначны
+на общем clock. На каждом западном конце 38 pools и 608 native
+handles. Barrier capacity L1 74 848 B, L2–L6 76 288 B.
+За весь интервал из +2 601 344 B Rust только +1 440 B у barriers.
+L4→L6 +1 470 720 B остаются вне них. Late WS/private slope
++1,046/+1,742 MiB/min, WDDM 591,637/209,082 MiB, постоянно.
+[Ledger](../../../artifacts/room-transform-roots/current-vulkan-pool/results/RESULTS.md) ·
+[Маршрут](../../../artifacts/room-transform-roots/current-vulkan-pool/run/report.json)
+
+Новый проверяемый владелец обнаружен в `cluster/gpu.rs`.
+`metadata_staging_pending_buffers` создаётся пустым и получает
+клон на каждом выполнении `get_or_create_staging_buffer`.
+В файле и модуле нет ни одного чтения, удаления или clear.
+Клон откладывается до уничтожения view даже после возврата
+того же GPU buffer во free list. `map_buffer_on_submit` в
+wgpu хранит собственный `buffer.clone()` в DeferredBufferMapping.
+Callback также владеет клоном и возвращает его после unmap.
+Требуемое время жизни обеспечивает существующий механизм.
+Убираем поле и append, сохраняем GPU commands, copy, callback,
+recycle и порядок. Возможная связь с прежним 1 310 720 B стеком
+`cluster_on_gpu` проверяется размером Buffer и текущим A/B.
+
+Самопроверка. Обычный кандидат от `10f5130`, диагностический
+sibling от `14db500`, одинаковая точная правка, один HAL overlay
+и одинаковый native OFF preset. Повтор шести кругов проверяет
+полноту маршрута, ownership, calibrated lap endpoints, WDDM
+и private slopes. Нужна проверка реальной GPU reuse и native
+визуальных контролей. Исчезновение одного роста не закрывает
+общее плато заранее. Label обратный порядок независимо
+завершает свои две трассы до выдачи слота новой сборке.
+
+Labels B→A повторён один раз. B x1935,375 имеет 17 076 visible,
+17 063 adds и foreground около разворота. A x1934,786, 17 066
+visible, 17 053 adds и background в тех же наблюдениях. Кадры
+прошли coverage и frame joins. Число, поза и фокус различаются,
+поэтому 4,398 → 3,589 мс не принимаем как скорость кода.
+У полного круга смешанный фокус, дополнительных повторов нет.
+Кандидат остаётся в отдельной ветке.
+[Обратная пара](../../../artifacts/room-transform-roots/queue-labels/trace-reverse/comparison.json)
+
+Пользователь сообщил о визуальных паузах после выделения другого
+окна. В reverse A был один App interval ≥50 мс в движении,
+113,696 мс у route 36,594 с. Возможное окно возврата фокуса
+36,231–37,343 с с неопределённостью QPC origin 0,658 с.
+Точный Render join 4,519 мс, максимальный Render/window scope
+возможного окна 8,482/4,582 мс. В B max App в движении
+40,555 мс у возврата фокуса. Время клика и физического показа
+в Tracy arms отсутствуют, причинная связь не установлена.
+[Разбор интервалов](../../../artifacts/room-transform-roots/queue-labels/trace-reverse/focus-stalls.json)
+
+Кандидаты `e729cad` ordinary и `b4e8457` diagnostic имеют
+одинаковую правку 2+/8− в одном `cluster/gpu.rs`. Изменён
+только never-drained владелец staging clone. Compile witness
+показал 40 B у реального Bevy Buffer из связанного rlib.
+Базовые steps на 16 426 и 32 810 recorded rows совпадают с
+2^14+42 и 2^15+42. Поздний median step 1 302 774 B
+согласуется с 1 310 720 B net для увеличения на 32 768 slots.
+WGPU scratch был 76 288 B во всех сравниваемых рядах.
+[Атрибуция исходных ступеней](../../../artifacts/room-transform-roots/current-vulkan-pool/results/LATE-STEP.md)
+
+`b4e8457` с тем же HAL и OFF прошёл 322,354 с по смещению,
+22 849 covered accepted rows, 12 плеч, 0 holds, все 97/3/2183
+targets. Route и PresentMon exit 0, clock coverage полная.
+На первой общей границе exposure pose-controlled median
+step A +655 780 B, B −303 B. При прямом поиске локального
+пика это +671 544 B против +38 848 B около того же row либо
+accepted count. B не достиг 32 768 записей, поэтому второй
+порог проверен лишь по позе и разному exposure.
+У западных концов L4→L6 Rust +1 470 720 → +40 664 B.
+B barrier capacity постоянна 86 048 B, 51 pools/816 native
+handles и закрытые lifetimes. B late focus 166/166 другой PID,
+A 166/166 viewer. Raw private slope +1,742 → +0,922 MiB/мин,
+но по accepted exposure +0,242 → +0,256 MiB/1000 updates.
+Причинного вывода для Windows RAM здесь нет. WDDM flat внутри
+каждого прогона. Нужна exact ordinary визуальная проверка.
+[Две серии памяти](../../../artifacts/room-transform-roots/current-vulkan-pool/fixed-run/report.json) ·
+[Общий clock и пороги](../../../artifacts/room-transform-roots/current-vulkan-pool/fixed-results/RESULTS.md)
+
+Обычный `e729cad` собран без diagnostic features и HAL override.
+Проверены 239 release workspace tests (один ignored), строгий
+Clippy и форматирование. Native Portal Lab прошёл один обычный
+Vulkan запуск. 22/22 PNG и RGB совпали с `17f3890`, оба crossing,
+page eviction/reentry и контроль света и тени прошли. Положительные
+GPU clustering spans присутствуют на всех требуемых pose checkpoints.
+Принимаем исправление лишнего владельца по совпадению отрисовки
+и исчезновению ступени на общей границе exposure. Обычные
+производительные метрики по запуску Portal Lab не оцениваем.
+[Обычная сборка](../../../artifacts/room-transform-roots/current-vulkan-pool/ordinary-build/manifest.json) ·
+[Точный Portal Lab](../../../artifacts/room-transform-roots/current-vulkan-pool/visual/portal-e729cad-1/report.json)
+
+Точный ordinary `e729cad` прошёл editor replay оригинального
+V7. Production egui прошёл Height, Smooth, Paint, move,
+Undo, Redo и Save. После переоткрытия и pack остались тот же
+placement и изменение terrain. 10 225 пикселей garden отличаются
+от базы, reopened→packed diff 0. Incremental cook написал
+35 199 B, повтор 0 B с тем же индексом. Все 13 подпроцессов
+завершились с кодом 0. `e729cad` принят fast-forward, только
+один файл production. Вариант с интернированными метками очереди остаётся в
+отдельных refs `a6c9a35` и `84cc08a`.
+[Точный editor round trip](../../../artifacts/room-transform-roots/current-vulkan-pool/editor/run-e729cad5/report.json)
+
+Критерии CPU 8,33 мс, долгого private RAM plateau и полного
+импорта Tamriel открыты. Goal API active.
