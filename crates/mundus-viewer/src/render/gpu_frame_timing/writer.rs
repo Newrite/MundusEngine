@@ -77,12 +77,14 @@ pub(super) fn run(
     mut csv: impl Write,
     summary: impl Write,
     mut timeline_csv: impl Write,
+    mut uploads: impl Write,
 ) -> io::Result<()> {
     writeln!(
         csv,
         "flight_row,status,submitted,begin_tick,end_tick,period_ns"
     )?;
     writeln!(timeline_csv, "{}", timeline::HEADER)?;
+    writeln!(uploads, "{}", timeline::UPLOAD_HEADER)?;
     let mut pending: Vec<Sample> = Vec::with_capacity(RING_SLOTS);
     let mut game_finished = None;
     let mut render_finished = None;
@@ -96,16 +98,16 @@ pub(super) fn run(
                 write_row(&mut csv, row, reason, false, None, period)?
             }
             Job::Pending(row, slot, period) => pending.push(Sample { row, slot, period }),
-            Job::Frame(frame) => frame.write(&mut timeline_csv)?,
+            Job::Frame(frame) => frame.write(&mut timeline_csv, &mut uploads)?,
             Job::GameFinished(mut exit) => {
                 if let Some(last) = exit.last.take() {
-                    last.write(&mut timeline_csv)?;
+                    last.write(&mut timeline_csv, &mut uploads)?;
                 }
                 game_finished = Some(exit);
             }
             Job::Finish(counts, mut exit) => {
                 if let Some(last) = exit.last.take() {
-                    last.write(&mut timeline_csv)?;
+                    last.write(&mut timeline_csv, &mut uploads)?;
                 }
                 render_finished = Some(exit);
                 final_counts = Some(counts);
@@ -129,6 +131,7 @@ pub(super) fn run(
         render_finished.expect("render writer closure"),
     )?;
     timeline_csv.flush()?;
+    uploads.flush()?;
     csv.flush()?;
     serde_json::to_writer_pretty(summary, &final_counts.expect("GPU writer closure"))?;
     Ok(())

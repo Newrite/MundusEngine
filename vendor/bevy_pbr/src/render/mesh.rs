@@ -1,5 +1,5 @@
 mod static_instances;
-pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances};
+pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
 
 use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
