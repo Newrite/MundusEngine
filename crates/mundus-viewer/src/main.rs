@@ -518,13 +518,16 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         settings.load_delay,
         output,
     )?)
-    .insert_resource(geometry::MeshStream::new(
-        vfs.clone(),
-        index.clone(),
-        settings.mesh,
-        settings.load_delay,
-        output.map(|dir| (dir, settings.mesh_attachments)),
-    )?)
+    .insert_resource(
+        geometry::MeshStream::new(
+            vfs.clone(),
+            index.clone(),
+            settings.mesh,
+            settings.load_delay,
+            output.map(|dir| (dir, settings.mesh_attachments)),
+        )?
+        .with_retained_detail_budget(settings.mesh_retained_detail_bytes),
+    )
     .insert_resource(
         terrain::TerrainStream::new(
             vfs.clone(),

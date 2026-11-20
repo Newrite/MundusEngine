@@ -52,6 +52,7 @@ fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments)>) -> MeshStrea
         Demand {
             main: Some(0),
             portal: None,
+            spatial: false,
         },
     );
     stream
@@ -62,6 +63,54 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
 }
 
 impl MeshStream {
+    pub(crate) fn update_test_demand(&mut self, projected: &PlacementDemand) {
+        self.collect(projected).unwrap();
+        self.reconcile();
+    }
+
+    /// Supply the render acknowledgement without starting a GPU device; use
+    /// the production upload-completion path to hand off the allocation.
+    pub(crate) fn confirm_test_lod(
+        &mut self,
+        assets: &mut Assets<Mesh>,
+        slot: usize,
+        level: usize,
+    ) -> AssetId<Mesh> {
+        let tier = Tier { slot, level };
+        self.generation += 1;
+        let mesh = assets.add(Mesh::from(Cuboid::default()));
+        let id = mesh.id();
+        self.job = Some(Job {
+            allocation: Reservation {
+                tier,
+                generation: self.generation,
+                bytes: self.range_size(tier).1,
+            },
+            wanted: self.demand[&slot].level(),
+            stale: false,
+            stage: Stage::Uploading {
+                mesh,
+                skin: None,
+                ready: true,
+            },
+        });
+        self.poll(assets, &mut Assets::default()).unwrap();
+        id
+    }
+
+    pub(crate) fn request_test_coarse_at_capacity(&mut self, slot: usize) {
+        self.budgets.gpu_bytes = self.reserved();
+        self.max_buffer_size = Some(u64::MAX);
+        self.demand.insert(
+            slot,
+            Demand {
+                main: Some(self.coarse(slot)),
+                ..default()
+            },
+        );
+        self.schedule();
+    }
+
     pub(crate) fn set_test_skin(&mut self, slot: usize, level: usize, skin: PreparedSkin) {
         self.live.get_mut(&Tier { slot, level }).unwrap().skin = Some(skin);
     }
@@ -225,6 +274,132 @@ fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_p
                 }
             }
         }
+    }
+}
+
+#[test]
+fn warm_detail_reversal_reuses_handles_and_selects_all_three_spatial_tiers() {
+    let mut s = stream().with_retained_detail_budget(1 << 20);
+    let mut assets = Assets::default();
+    s.demand.get_mut(&0).unwrap().spatial = true;
+    let coarse = s.confirm_test_lod(&mut assets, 0, 2);
+    let fine = s.confirm_test_lod(&mut assets, 0, 0);
+    s.demand.get_mut(&0).unwrap().main = Some(1);
+    let middle = s.confirm_test_lod(&mut assets, 0, 1);
+    assert_eq!(s.selected(0).unwrap().1.id(), middle);
+    assert_eq!(
+        s.spatial_lods(0).handles(),
+        [Some(coarse), Some(middle), Some(fine)]
+    );
+    for (px, expected) in [(500, fine), (50, middle), (3, coarse)] {
+        assert_eq!(s.selected_for_draw(0, Some(px)).unwrap().1.id(), expected);
+    }
+    let charge = s.reserved();
+    s.demand.get_mut(&0).unwrap().main = Some(0);
+    s.reconcile();
+    s.schedule();
+    assert!(s.settled() && s.job.is_none());
+    assert_eq!(s.generation, 3);
+    assert_eq!(s.selected(0).unwrap().1.id(), fine);
+    assert_eq!(s.selected_for_draw(0, Some(50)).unwrap().1.id(), middle);
+    assert_eq!(s.reserved(), charge);
+    s.demand.clear();
+    s.reconcile();
+    assert!(s.retained.is_empty() && s.live.is_empty());
+    assert!(!s.released("test") && s.handle("test", 1).is_none());
+    assert_eq!(s.reserved(), charge);
+    s.retired.clear();
+    assert!(s.released("test"));
+}
+
+#[test]
+fn cold_coarse_and_other_active_detail_preempt_standby_with_deferred_gpu_release() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    for cold in [true, false] {
+        let mut s = stream().with_retained_detail_budget(1 << 20);
+        let mut second = s.index.meshes[0].clone();
+        second.id = "second".into();
+        Arc::make_mut(&mut s.index).meshes.push(second);
+        let mut meshes = Assets::default();
+        s.demand.get_mut(&0).unwrap().spatial = true;
+        s.confirm_test_lod(&mut meshes, 0, 2);
+        let retained = s.confirm_test_lod(&mut meshes, 0, 0);
+        s.demand.get_mut(&0).unwrap().main = Some(1);
+        let active = s.confirm_test_lod(&mut meshes, 0, 1);
+        let level = if cold { 2 } else { 0 };
+        s.demand.insert(
+            1,
+            Demand {
+                main: Some(level),
+                ..default()
+            },
+        );
+        if !cold {
+            s.confirm_test_lod(&mut meshes, 1, 2);
+        }
+        let charge = s.reserved();
+        s.budgets.gpu_bytes = charge;
+        s.schedule();
+        assert_eq!(s.retired[0].1, retained);
+        assert_eq!(s.selected(0).unwrap().1.id(), active);
+        assert_eq!(s.selected_for_draw(0, Some(500)).unwrap().1.id(), active);
+        assert_eq!(s.retained_bytes, 0);
+        assert_eq!(s.reserved(), charge);
+        s.schedule();
+        assert!(s.job.is_none());
+        s.retired.clear();
+        s.schedule();
+        assert_eq!(s.job.as_ref().unwrap().allocation.tier.level, level);
+        assert!(s.reserved() <= charge);
+    }
+}
+
+#[test]
+fn standby_cap_is_shared_and_unpublished_spatial_groups_relinquish_their_bytes() {
+    let mut s = stream();
+    let mut second = s.index.meshes[0].clone();
+    second.id = "second".into();
+    Arc::make_mut(&mut s.index).meshes.push(second);
+    let cap = s.range_size(Tier { slot: 0, level: 0 }).1;
+    s.retained_budget = cap;
+    let mut meshes = Assets::default();
+    for slot in 0..2 {
+        s.demand.insert(
+            slot,
+            Demand {
+                main: Some(0),
+                spatial: true,
+                ..default()
+            },
+        );
+        s.confirm_test_lod(&mut meshes, slot, 2);
+        s.confirm_test_lod(&mut meshes, slot, 0);
+        s.demand.get_mut(&slot).unwrap().main = Some(1);
+        s.confirm_test_lod(&mut meshes, slot, 1);
+        assert_eq!(s.retained_bytes, cap);
+    }
+    assert_eq!(s.retained.keys().copied().collect::<Vec<_>>(), [1]);
+    assert_eq!(s.retired[0].0.tier.slot, 0);
+    let charge = s.reserved();
+    s.demand.get_mut(&1).unwrap().spatial = false;
+    s.reconcile();
+    assert_eq!(s.retained_bytes, 0);
+    assert_eq!(s.reserved(), charge);
+    assert_eq!(s.selected(1).unwrap().0.level, 1);
+}
+
+#[test]
+fn direct_only_and_over_cap_previous_detail_follow_the_legacy_retirement_path() {
+    for (cap, spatial) in [(0, true), (1, true), (1 << 20, false)] {
+        let mut s = stream().with_retained_detail_budget(cap);
+        let mut meshes = Assets::default();
+        s.demand.get_mut(&0).unwrap().spatial = spatial;
+        s.confirm_test_lod(&mut meshes, 0, 2);
+        let old = s.confirm_test_lod(&mut meshes, 0, 0);
+        s.demand.get_mut(&0).unwrap().main = Some(1);
+        s.confirm_test_lod(&mut meshes, 0, 1);
+        assert_eq!(s.retired[0].1, old);
+        assert!(s.retained.is_empty());
     }
 }
 

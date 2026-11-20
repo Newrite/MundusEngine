@@ -2,6 +2,7 @@ use super::{PlacementIndex, Stream};
 use crate::{Pilot, render::Surface, texture::TextureView, transform};
 use bevy::{prelude::*, window::PrimaryWindow};
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 /// One high-water mark per view. Mesh presence at zero pixels pins the room's coarse tier.
 #[derive(Default)]
@@ -29,6 +30,7 @@ impl ViewPixels {
 pub(crate) struct PlacementDemand {
     pub textures: HashMap<usize, ViewPixels>,
     pub meshes: HashMap<usize, ViewPixels>,
+    pub spatial_meshes: HashSet<usize>,
     previous: DemandInputs,
     pub(super) revision: u64,
     main_volume: Option<crate::texture::CullingVolume>,
@@ -154,6 +156,7 @@ impl PlacementDemand {
         let _zone = info_span!("streaming.update.placement_demand.rebuild").entered();
         self.textures.clear();
         self.meshes.clear();
+        self.spatial_meshes.clear();
         self.revision += 1;
         if stream.static_mesh_batch_spatial_lod {
             self.main_volume = main.culling_volume();
@@ -161,8 +164,11 @@ impl PlacementDemand {
         }
         for (space, room) in &stream.resident {
             let is_main = space == main_space;
-            for &slot in room.mesh_groups.keys() {
+            for (&slot, group) in &room.mesh_groups {
                 self.meshes.entry(slot).or_default().add(is_main, 0);
+                if group.spatial_count > 0 {
+                    self.spatial_meshes.insert(slot);
+                }
             }
             if is_main {
                 self.project(&room.index, main, true, true);

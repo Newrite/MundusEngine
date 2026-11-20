@@ -304,6 +304,7 @@ struct MeshGroup {
     // Spatial rigid batches occupy the prefix. Remaining draws share the active handle.
     spatial_count: usize,
     view_revision: Option<(u64, bool)>,
+    available_meshes: [Option<AssetId<Mesh>>; 3],
     // Placements using the shared handle. Each spatial batch owns its member list.
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
@@ -736,49 +737,55 @@ impl Stream {
                     continue;
                 };
                 let id = mesh.id();
-                let detail = tier.level != geometry.coarse(slot);
-                let view_changed = detail && group.view_revision != Some(view);
-                if group.spatial_count > 0 && (view_changed || group.bound != Some(id)) {
-                    #[cfg(feature = "tracy")]
-                    let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
-                    for &draw in &group.draws[..group.spatial_count] {
-                        let lod = room
-                            .static_draws
-                            .lod_mut(draw)
-                            .expect("published spatial batch");
-                        if view_changed {
-                            lod.pixels = project(lod);
-                        }
-                        let (chosen, handle) = geometry
-                            .selected_for_draw(slot, Some(lod.pixels))
-                            .expect("confirmed group");
-                        let (entity, current, material) = &mut room.assets[draw];
-                        if *current == Some(handle.id()) {
-                            continue;
-                        }
-                        *current = Some(handle.id());
-                        commands.entity(*entity).insert(Mesh3d(handle.clone()));
-                        if let Some(trace) = &mut self.draw_lod_trace {
-                            trace.bind(
-                                geometry,
+                let choices = (group.spatial_count > 0).then(|| geometry.spatial_lods(slot));
+                if let Some(choices) = choices {
+                    let available = choices.handles();
+                    let detail = available[1].is_some();
+                    let view_changed = detail && group.view_revision != Some(view);
+                    if view_changed || available != group.available_meshes {
+                        #[cfg(feature = "tracy")]
+                        let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
+                        for &draw in &group.draws[..group.spatial_count] {
+                            let lod = room
+                                .static_draws
+                                .lod_mut(draw)
+                                .expect("published spatial batch");
+                            if view_changed {
+                                lod.pixels = project(lod);
+                            }
+                            let (chosen, chosen_id) =
+                                choices.choose(lod.pixels).expect("confirmed group");
+                            let (entity, current, material) = &mut room.assets[draw];
+                            if *current == Some(chosen_id) {
+                                continue;
+                            }
+                            *current = Some(chosen_id);
+                            commands
+                                .entity(*entity)
+                                .insert(Mesh3d(geometry.confirmed_handle(chosen).clone()));
+                            if let Some(trace) = &mut self.draw_lod_trace {
+                                trace.bind(
+                                    geometry,
+                                    name,
+                                    room.root,
+                                    draw,
+                                    slot,
+                                    chosen.level,
+                                    chosen_id,
+                                    lod.members.len(),
+                                )?;
+                            }
+                            geometry.attachments(
+                                chosen,
                                 name,
-                                room.root,
-                                draw,
-                                slot,
-                                chosen.level,
-                                handle.id(),
-                                lod.members.len(),
-                            )?;
+                                lod.members.iter().map(|&member| {
+                                    (room.placements[member].record.as_ref(), *material)
+                                }),
+                            );
                         }
-                        geometry.attachments(
-                            chosen,
-                            name,
-                            lod.members.iter().map(|&member| {
-                                (room.placements[member].record.as_ref(), *material)
-                            }),
-                        );
+                        group.view_revision = detail.then_some(view);
+                        group.available_meshes = available;
                     }
-                    group.view_revision = detail.then_some(view);
                 }
                 if group.bound == Some(id) {
                     continue;

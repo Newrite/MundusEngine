@@ -618,6 +618,45 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
             .count(),
         9
     );
+
+    // Warm the middle LOD from a real view, then move so the two nearby
+    // batches straddle its one-pixel threshold. The third batch stays coarse.
+    let mut geometry = geometry.with_retained_detail_budget(2 << 20);
+    let update = |app: &App, geometry: &mut MeshStream, demand: &mut PlacementDemand, z| {
+        let view = TextureView::main(Transform::from_xyz(0., 0., z), size);
+        assert!(demand.collect(app.world().resource::<Stream>(), main, &view, None, true));
+        geometry.update_test_demand(demand);
+    };
+    update(&app, &mut geometry, &mut demand, 90.);
+    let middle =
+        geometry.confirm_test_lod(&mut app.world_mut().resource_mut::<Assets<Mesh>>(), slot, 1);
+    assert!(bind(&mut app, &mut geometry, &demand));
+    update(&app, &mut geometry, &mut demand, 30.);
+    assert!(bind(&mut app, &mut geometry, &demand));
+    let three = bindings(app.world());
+    assert_eq!(
+        three.map(|p| p.3),
+        [
+            middle, middle, coarse_id, coarse_id, detail_id, detail_id, detail_id
+        ]
+    );
+    assert_eq!(
+        three.map(|(e, m, i, _)| (e, m, i)),
+        original.map(|(e, m, i, _)| (e, m, i))
+    );
+    // The active fine handle and camera stay fixed. A new cold coarse mesh
+    // makes the retained middle handle unavailable before its GPU release.
+    geometry
+        .request_test_coarse_at_capacity(app.world().resource::<SceneIndex>().2.meshes["obelisk"]);
+    assert_eq!(geometry.selected(slot).unwrap().1.id(), detail_id);
+    assert!(bind(&mut app, &mut geometry, &demand));
+    assert_eq!(
+        bindings(app.world()).map(|p| p.3),
+        [
+            detail_id, detail_id, coarse_id, coarse_id, detail_id, detail_id, detail_id
+        ]
+    );
+    assert!(!bind(&mut app, &mut geometry, &demand));
 }
 
 #[test]

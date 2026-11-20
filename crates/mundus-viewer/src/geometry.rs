@@ -1,3 +1,4 @@
+mod retention;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,7 @@ use mundus_world::{MeshAsset, MeshGeometry, PreparedSkinRig, WorldIndex};
 struct Demand {
     main: Option<usize>,
     portal: Option<usize>,
+    spatial: bool,
 }
 impl Demand {
     fn level(self) -> usize {
@@ -74,6 +76,35 @@ struct Loaded {
     allocation: Reservation,
     mesh: Handle<Mesh>,
     skin: Option<PreparedSkin>,
+}
+
+struct RetainedDetail {
+    loaded: Loaded,
+    since: u64,
+}
+
+/// Coarse-to-fine snapshot for all physical draws of one mesh slot. Construct
+/// it once per group; no residency lookup is needed for unchanged bindings.
+pub(crate) struct SpatialLods {
+    levels: [Option<(Tier, AssetId<Mesh>, f32)>; 3],
+    diameter: f32,
+}
+
+impl SpatialLods {
+    pub fn handles(&self) -> [Option<AssetId<Mesh>>; 3] {
+        self.levels.map(|level| level.map(|(_, handle, _)| handle))
+    }
+
+    pub fn choose(&self, pixels: u32) -> Option<(Tier, AssetId<Mesh>)> {
+        let mut best = None;
+        for &(tier, id, error) in self.levels.iter().flatten() {
+            best = Some((tier, id));
+            if error * pixels as f32 <= self.diameter {
+                break;
+            }
+        }
+        best
+    }
 }
 
 pub(crate) struct PreparedSkin {
@@ -141,6 +172,11 @@ pub struct MeshStream {
     demand: BTreeMap<usize, Demand>,
     // One pinned coarse plus at most one selected detail per demanded asset.
     live: BTreeMap<Tier, Loaded>,
+    // Optional previous detail. It is unavailable to direct draws and yields
+    // to active allocations. Retirement waits for render acknowledgement.
+    retained: BTreeMap<usize, RetainedDetail>,
+    retained_bytes: u64,
+    retained_budget: u64,
     // The asset ID addresses the real render allocation. Dropping strong
     // main-world handles triggers Unused, which Bevy needs to free the slices.
     retired: Vec<(Reservation, AssetId<Mesh>)>,
@@ -191,6 +227,9 @@ impl MeshStream {
             slots,
             demand: default(),
             live: default(),
+            retained: default(),
+            retained_bytes: 0,
+            retained_budget: 0,
             retired: default(),
             job: None,
             held: default(),
@@ -208,6 +247,10 @@ impl MeshStream {
     pub fn settled(&self) -> bool {
         self.job.is_none() && self.retired.is_empty()
     }
+    pub fn with_retained_detail_budget(mut self, bytes: u64) -> Self {
+        self.retained_budget = bytes;
+        self
+    }
     pub fn draw_level(&self, id: &str, pixels: Option<u32>) -> Option<usize> {
         Some(
             self.selected_for_draw(*self.slots.get(id)?, pixels)?
@@ -217,13 +260,12 @@ impl MeshStream {
     }
     pub fn handle(&self, id: &str, level: usize) -> Option<AssetId<Mesh>> {
         Some(
-            self.live
-                .get(&Tier {
-                    slot: *self.slots.get(id)?,
-                    level,
-                })?
-                .mesh
-                .id(),
+            self.confirmed(Tier {
+                slot: *self.slots.get(id)?,
+                level,
+            })?
+            .mesh
+            .id(),
         )
     }
     pub fn budget_held(&self, id: &str) -> bool {
@@ -235,6 +277,7 @@ impl MeshStream {
         self.slots.get(id).is_some_and(|slot| {
             !self.demand.contains_key(slot)
                 && self.active(*slot).is_none()
+                && !self.retained.contains_key(slot)
                 && !self.retired.iter().any(|(r, _)| r.tier.slot == *slot)
                 && !self
                     .job
@@ -257,26 +300,51 @@ impl MeshStream {
         let loaded = self.active(slot)?;
         Some((loaded.allocation.tier, &loaded.mesh))
     }
-    /// Coarse is pinned alongside at most one confirmed detail. If coarse
-    /// exceeds the same one-pixel error used for residency, use the best live tier.
+    fn confirmed(&self, tier: Tier) -> Option<&Loaded> {
+        self.live.get(&tier).or_else(|| {
+            let cached = &self.retained.get(&tier.slot)?.loaded;
+            (cached.allocation.tier == tier).then_some(cached)
+        })
+    }
+    pub fn spatial_lods(&self, slot: usize) -> SpatialLods {
+        let coarse = Tier {
+            slot,
+            level: self.coarse(slot),
+        };
+        let asset = &self.index.meshes[slot];
+        let mut levels = [
+            self.live.get(&coarse),
+            self.active(slot).filter(|l| l.allocation.tier != coarse),
+            self.retained.get(&slot).map(|r| &r.loaded),
+        ]
+        .map(|entry| {
+            entry.map(|l| {
+                let tier = l.allocation.tier;
+                (tier, l.mesh.id(), asset.lods[tier.level].error)
+            })
+        });
+        levels
+            .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.map(|(tier, _, _)| tier.level)));
+        SpatialLods {
+            levels,
+            diameter: mesh_diameter(asset),
+        }
+    }
+
+    pub fn confirmed_handle(&self, tier: Tier) -> &Handle<Mesh> {
+        &self.confirmed(tier).expect("confirmed draw tier").mesh
+    }
+
     pub(crate) fn selected_for_draw(
         &self,
         slot: usize,
         pixels: Option<u32>,
     ) -> Option<(Tier, &Handle<Mesh>)> {
-        if let Some(pixels) = pixels {
-            let coarse = Tier {
-                slot,
-                level: self.coarse(slot),
-            };
-            let asset = &self.index.meshes[slot];
-            if meets_error(asset, coarse.level, pixels)
-                && let Some(loaded) = self.live.get(&coarse)
-            {
-                return Some((coarse, &loaded.mesh));
-            }
-        }
-        self.selected(slot)
+        let Some(pixels) = pixels else {
+            return self.selected(slot);
+        };
+        let (tier, _) = self.spatial_lods(slot).choose(pixels)?;
+        Some((tier, self.confirmed_handle(tier)))
     }
 
     pub(crate) fn asset_name(&self, slot: usize) -> &str {
@@ -299,9 +367,14 @@ impl MeshStream {
         let id = selected.map(|loaded| loaded.mesh.id());
         let draw_count = draws.len();
         let mut confirmed_draws_by_lod = BTreeMap::new();
+        let choices = self.spatial_lods(slot);
         for (pixels, physical) in draws {
-            if let Some((tier, handle)) = self.selected_for_draw(slot, pixels)
-                && Some(handle.id()) == physical
+            let expected = match pixels {
+                Some(pixels) => choices.choose(pixels),
+                None => selected.map(|l| (l.allocation.tier, l.mesh.id())),
+            };
+            if let Some((tier, handle)) = expected
+                && Some(handle) == physical
             {
                 *confirmed_draws_by_lod.entry(tier.level).or_insert(0) += 1;
             }
@@ -350,6 +423,7 @@ impl MeshStream {
         self.live
             .values()
             .map(|l| l.allocation.bytes)
+            .chain(std::iter::once(self.retained_bytes))
             .chain(self.retired.iter().map(|(r, _)| r.bytes))
             .chain(self.job.iter().map(|j| j.allocation.bytes))
             .sum()
@@ -372,7 +446,12 @@ impl MeshStream {
         let mut changes = Vec::new();
         for (&slot, pixels) in &projected.meshes {
             let asset = &self.index.meshes[slot];
-            let mut next = Demand::default();
+            let mut next = Demand {
+                spatial: self.retained_budget != 0
+                    && asset.skin.is_none()
+                    && projected.spatial_meshes.contains(&slot),
+                ..default()
+            };
             for (main, size) in [(true, pixels.main), (false, pixels.portal)] {
                 if let Some(size) = size {
                     next.add(
@@ -455,6 +534,7 @@ impl MeshStream {
     }
 
     fn reconcile(&mut self) {
+        self.reconcile_retained();
         let remove: Vec<_> = self
             .live
             .keys()
@@ -466,10 +546,12 @@ impl MeshStream {
             })
             .collect();
         for tier in remove {
-            let loaded = self.live.remove(&tier).expect("selected allocation");
             let gone = !self.demand.contains_key(&tier.slot);
-            self.retire(loaded, if gone { "evict" } else { "retire" });
-            if !gone {
+            if gone {
+                let loaded = self.live.remove(&tier).expect("selected allocation");
+                self.retire(loaded, "evict");
+            } else {
+                self.displace_detail(tier);
                 self.note_current(tier.slot, "downgrade");
             }
         }
@@ -546,18 +628,7 @@ impl MeshStream {
                     self.retire(next, "discard_gpu");
                     return Ok(());
                 }
-                let old = self.active(tier.slot).map(|l| l.allocation.tier);
-                self.live.insert(tier, next);
-                if let Some(previous) = old.filter(|t| t.level != self.coarse(t.slot)) {
-                    let l = self.live.remove(&previous).expect("previous detail");
-                    self.retire(l, "retire");
-                }
-                let event = match old {
-                    None => "bind",
-                    Some(t) if tier.level < t.level => "upgrade",
-                    Some(_) => "downgrade",
-                };
-                self.note_current(tier.slot, event);
+                self.publish_confirmed(next, false);
                 return Ok(());
             }
             Stage::Uploading { .. } => {}
@@ -577,6 +648,7 @@ impl MeshStream {
             return;
         }
         let free = self.budgets.gpu_bytes - self.reserved();
+        let reclaimable = free + self.retained_bytes;
         let mut order: Vec<_> = self.demand.iter().map(|(&slot, d)| (slot, *d)).collect();
         order.sort_unstable_by_key(|(slot, d)| {
             (self.active(*slot).is_some(), d.main.is_none(), *slot)
@@ -603,8 +675,15 @@ impl MeshStream {
             let best = (wanted..=coarse)
                 .map(|level| Tier { slot, level })
                 .find(|t| {
+                    if self
+                        .retained
+                        .get(&slot)
+                        .is_some_and(|r| r.loaded.allocation.tier == *t)
+                    {
+                        return true;
+                    }
                     let (_, bytes, read) = self.range_size(*t);
-                    bytes <= free
+                    bytes <= reclaimable
                         && read <= self.budgets.read_bytes
                         && self.device_fits(*t)
                         && !self.live.contains_key(t)
@@ -624,6 +703,10 @@ impl MeshStream {
                     })
                 {
                     waiting_for_coarse = true;
+                    if self.retained_bytes > 0 {
+                        self.release_retained_bytes(bytes.saturating_sub(free));
+                        return;
+                    }
                     if let Some(t) = self
                         .live
                         .keys()
@@ -643,14 +726,22 @@ impl MeshStream {
                 // predecessor is freed. The pinned coarse covers the gap.
                 if let Some(t) = current.filter(|t| t.level != coarse) {
                     let reclaimed = self.live[&t].allocation.bytes;
-                    if t.level < wanted
-                        || (wanted..t.level).any(|level| {
-                            let (_, bytes, read) = self.range_size(Tier { slot, level });
-                            bytes <= free + reclaimed
-                                && read <= self.budgets.read_bytes
-                                && self.device_fits(Tier { slot, level })
-                        })
+                    let end = if t.level < wanted { coarse } else { t.level };
+                    let after_release = (wanted..end).find_map(|level| {
+                        let (_, bytes, read) = self.range_size(Tier { slot, level });
+                        (bytes <= reclaimable + reclaimed
+                            && read <= self.budgets.read_bytes
+                            && self.device_fits(Tier { slot, level }))
+                        .then_some(bytes)
+                    });
+                    if self.retained_bytes > 0
+                        && let Some(bytes) = after_release
+                        && bytes > free
                     {
+                        self.release_retained_bytes(bytes - free);
+                        return;
+                    }
+                    if t.level < wanted || after_release.is_some() {
                         self.fall_back(t);
                         return;
                     }
@@ -662,6 +753,19 @@ impl MeshStream {
                 continue;
             };
             self.held.remove(&slot);
+            if self
+                .retained
+                .get(&slot)
+                .is_some_and(|r| r.loaded.allocation.tier == tier)
+            {
+                self.reuse_detail(slot);
+                return;
+            }
+            let bytes = self.range_size(tier).1;
+            if bytes > free {
+                self.release_retained_bytes(bytes - free);
+                return;
+            }
             self.start(tier, wanted);
             return;
         }
@@ -728,7 +832,7 @@ impl MeshStream {
         let Some(trace) = &self.trace else { return };
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.attachment_log").entered();
-        let l = &self.live[&tier];
+        let l = self.confirmed(tier).expect("attached confirmed mesh");
         let generation = l.allocation.generation;
         let id = l.mesh.id();
         match trace.attachments {
@@ -806,15 +910,13 @@ pub(crate) fn handle_text<A: Asset>(id: AssetId<A>) -> String {
     }
 }
 
-fn meets_error(asset: &MeshAsset, level: usize, pixels: u32) -> bool {
-    let diameter =
-        (Vec3::from_array(asset.bounds.max) - Vec3::from_array(asset.bounds.min)).max_element();
-    asset.lods[level].error * pixels as f32 <= diameter
+fn mesh_diameter(asset: &MeshAsset) -> f32 {
+    (Vec3::from_array(asset.bounds.max) - Vec3::from_array(asset.bounds.min)).max_element()
 }
 
 fn projected_level(asset: &MeshAsset, pixels: u32) -> usize {
     (0..asset.lods.len())
-        .rfind(|&level| meets_error(asset, level, pixels))
+        .rfind(|&level| asset.lods[level].error * pixels as f32 <= mesh_diameter(asset))
         .unwrap_or(0)
 }
 

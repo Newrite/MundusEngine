@@ -35,6 +35,8 @@ pub struct Overrides {
     static_mesh_batch_cell_meters: Option<NonZeroU32>,
     #[serde(deserialize_with = "specified")]
     static_mesh_batch_spatial_lod: Option<bool>,
+    #[serde(deserialize_with = "specified")]
+    mesh_retained_detail_bytes: Option<u64>,
     #[serde(deserialize_with = "object")]
     pub mesh: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -254,6 +256,7 @@ pub struct Settings {
     pub static_mesh_batch_gpu_bytes: u64,
     pub static_mesh_batch_cell_meters: NonZeroU32,
     pub static_mesh_batch_spatial_lod: bool,
+    pub mesh_retained_detail_bytes: u64,
     pub texture: Budgets,
     pub texture_read_ahead: bool,
     pub mesh: Budgets,
@@ -328,6 +331,7 @@ impl Overrides {
                 .static_mesh_batch_cell_meters
                 .unwrap_or(DEFAULT_STATIC_MESH_BATCH_CELL_METERS),
             static_mesh_batch_spatial_lod: file.static_mesh_batch_spatial_lod.unwrap_or(false),
+            mesh_retained_detail_bytes: file.mesh_retained_detail_bytes.unwrap_or_default(),
             texture: self.texture.resolve(file.texture),
             texture_read_ahead: self
                 .texture_read_ahead
@@ -767,6 +771,7 @@ mod tests {
             r#"{
                 "static_mesh_batch_gpu_bytes": 67108864,
                 "static_mesh_batch_cell_meters": 256,
+                "mesh_retained_detail_bytes": 2097152,
                 "texture_read_ahead": false,
                 "texture": {"gpu_bytes": 10, "read_bytes": 11},
                 "mesh": {"gpu_bytes": 20, "read_bytes": 21},
@@ -798,6 +803,7 @@ mod tests {
         assert!(!file_only.texture_read_ahead);
         assert_eq!(file_only.static_mesh_batch_gpu_bytes, 64 << 20);
         assert_eq!(file_only.static_mesh_batch_cell_meters.get(), 256);
+        assert_eq!(file_only.mesh_retained_detail_bytes, 2097152);
         assert_eq!(file_only.resolution.physical_size().to_array(), [800, 450]);
         assert_eq!(file_only.resolution.scale_factor_override(), Some(1.0));
         assert_eq!(file_only.load_delay, Duration::from_millis(45));
@@ -873,6 +879,7 @@ mod tests {
         assert!(settings.texture_read_ahead);
         assert_eq!(settings.static_mesh_batch_gpu_bytes, 0);
         assert_eq!(settings.static_mesh_batch_cell_meters.get(), 128);
+        assert_eq!(settings.mesh_retained_detail_bytes, 0);
         assert_eq!(
             (
                 settings.terrain_overview.gpu_bytes,
