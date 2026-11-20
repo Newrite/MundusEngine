@@ -62,13 +62,14 @@ impl MaterialExtension for GrassExtension {
 }
 
 pub(super) struct Surface {
+    mask: Option<AssetId<Image>>,
     image: Handle<Image>,
     pub material: Handle<GrassMaterial>,
     confirmed: bool,
 }
 
 impl Surface {
-    pub fn install(app: &mut App, style: TerrainGrass) -> Self {
+    pub fn install(app: &mut App, style: TerrainGrass, mask: Option<AssetId<Image>>) -> Self {
         embedded_asset!(app, "grass.wesl");
         app.add_plugins(MaterialPlugin::<GrassMaterial>::default());
         if style.blade_fade_meters.is_some() {
@@ -98,6 +99,7 @@ impl Surface {
                     },
                 });
         Self {
+            mask,
             image: texture,
             material,
             confirmed: false,
@@ -117,6 +119,19 @@ impl Surface {
         };
         if materials.get(self.material.id()).is_none() {
             return false;
+        }
+        if let Some(id) = self.mask {
+            let Some(mask) = images.get(id) else {
+                return false;
+            };
+            let desc = &mask.texture_descriptor;
+            if desc.size.width != super::compact::cards::SIDE
+                || desc.size.height != super::compact::cards::SIDE
+                || desc.mip_level_count != super::compact::cards::LEVELS
+            {
+                return false;
+            }
+            info!(target: "mundus_grass_compact", event="mask_ready", mask=?id, width=desc.size.width, height=desc.size.height, mip_levels=desc.mip_level_count);
         }
         let size = image.texture_descriptor.size;
         let levels = image.texture_descriptor.mip_level_count;
