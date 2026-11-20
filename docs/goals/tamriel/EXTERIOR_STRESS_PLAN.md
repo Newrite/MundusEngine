@@ -34,6 +34,18 @@ cargo run --release --locked -p mundus-world --example streaming_stress_corpus -
 cargo run --release --locked -p mundus-cook -- local-data/exterior-stress-200000/source local-data/exterior-stress-200000/pack
 ```
 
+Вариант `--alpha-mixed` использует те же координаты и ID размещений,
+террейн и маршрут. В каждом блоке из 16 объектов после ориентиров
+одно размещение заменяется тонкой панелью. Семь блоков используют
+`Mask` с решёткой Alpha Lab, каждый восьмой использует `Blend`.
+На 200 000 размещений получается 10 933 маски и 1 561 Blend-панель.
+
+```powershell
+cargo run --release --locked -p mundus-world --example streaming_stress_corpus -- local-data/exterior-stress-alpha --placements 200000 --alpha-mixed
+cargo run --release --locked -p mundus-cook -- local-data/exterior-stress-alpha/source local-data/exterior-stress-alpha/pack
+cargo run --release --locked -p mundus-cook -- --loose local-data/exterior-stress-alpha/source local-data/exterior-stress-alpha/loose
+```
+
 ## Cook и VFS
 
 | Размещений | Первый pack, с | Repack, с | Cook loose, с | Пик рабочего набора cooker, MiB |
