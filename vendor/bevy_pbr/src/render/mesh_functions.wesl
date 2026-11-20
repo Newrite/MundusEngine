@@ -30,7 +30,7 @@ fn mundus_blade_clip_position(root_xz: vec2<f32>, clip: vec4<f32>) -> vec4<f32> 
         return clip;
     }
     let root = bitcast<vec2<u32>>(root_xz);
-    var hash = root.x * 0x9e3779b1u ^ root.y * 0x85ebca77u;
+    var hash = (root.x * 0x9e3779b1u) ^ (root.y * 0x85ebca77u);
     hash = (hash ^ (hash >> 16u)) * 0x7feb352du;
     hash = (hash ^ (hash >> 15u)) * 0x846ca68bu;
     let sample = f32((hash ^ (hash >> 16u)) >> 8u) * (1.0 / 16777216.0);
