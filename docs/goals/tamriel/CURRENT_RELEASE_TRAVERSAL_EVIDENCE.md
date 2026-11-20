@@ -315,6 +315,31 @@ base `sculpture`, маркер `inspectable` и X −1,7 м вместо −2,2 
 тот же active index. Все 13 subprocess receipts завершились
 с кодом 0. [Отчёт](../../../artifacts/room-transform-roots/editor-v7/run-02ab82df/report.json) · [Команды](../../../artifacts/room-transform-roots/editor-v7/run-02ab82df/commands.jsonl)
 
+### Повтор редактора на 0f598bd
+
+На авторском Portal Lab production egui сохранил перенос объекта
+после Undo/Redo и правки кистями Height, Smooth и Paint. World V7
+слой содержит 97 изменённых семплов. Независимая проверка охватила
+1 734 вершины, два изменённых Fine продукта, 13 изменённых точек
+на шве и семь совпадающих общих рёбер.
+
+Возобновлённый loose редактор и обычный packed viewer подтвердили
+положение sculpture-west после переноса X −2,2 → −1,7 м и
+сохранённый маркер inspectable. Оба запуска повторили маршрут
+через портал в обе стороны и воспроизвели сохранённую точку
+приземления. В фиксированном ROI 10 225 пикселей изменились
+относительно исходного кадра. Пиксели ROI после loose reopen
+и в packed runtime совпали. Проверка отклонила исходный кадр
+в качестве свидетельства успешного reopen.
+
+Инкрементальная публикация использовала 13 готовых extent и
+записала 6 новых объёмом 35 199 B. Повторный cook записал 0 B.
+Все семь источников совпали по SHA-256 до и после. Widget-тест
+и cooker собраны на 0f598bd. Обычный viewer взят из release
+1b9e643 с проверкой трёх документальных отличий до 0f598bd.
+[Отчёт](../../../artifacts/room-transform-roots/editor-v7-0f598bd/run-0f598bd3/report.json) ·
+[Сборка](../../../artifacts/room-transform-roots/editor-v7-0f598bd/build/manifest.json)
+
 ### Шесть кругов со скелетными размещениями на World V7
 
 Обычная release сборка `02ab82d` открыла финальный mixed

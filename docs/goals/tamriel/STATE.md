@@ -56,7 +56,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
 | PERF | BLOCKED | Шесть кругов World V7 200k+5k на `f2b87ac` с 256 м дали 324,460 с принятого движения и все 33 608 CPU/GPU joins. Foreground app p95 9,272 мс, Render 8,656, GPU 3,988, PresentMon 8,350. WDDM стабилен, CPU RAM ещё растёт. 8,33 мс и полный целевой маршрут остаются открытыми. [Длительный прогон](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#шесть-кругов-с-ячейкой-256-м) |
 | START | BLOCKED | На `f2b87ac` V7 mixed 200k после полного buffered pre-read coarse readback 1,343–1,995 с, полный readback 2,751–3,403 с от запуска по QPC. Подтверждены 97 mip, 3 mesh slots, 2 183 группы. Cold I/O, первый пользовательский запуск и полный целевой корпус открыты. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#шесть-кругов-с-ячейкой-256-м) |
-| EDITOR | OPEN | На `02ab82d` World V7 production egui подтвердил move/Undo/Redo, Height/Smooth/Paint через шов и Save. Loose reopen и реальный packed viewer подтвердили pose/base/Inspectable, 7 точных общих рёбер и одинаковый ROI. Repack записал 35 199 B, повтор 0 B. Полный целевой мир открыт. [Round trip V7](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#повтор-редактора-на-world-v7) |
+| EDITOR | OPEN | На 0f598bd повторили production egui move/Undo/Redo, Height/Smooth/Paint через шов и Save. Loose reopen и packed viewer подтвердили pose/base/Inspectable, 7 общих рёбер и одинаковый ROI. Repack записал 35 199 B, повтор 0 B. Приёмка полного целевого мира открыта. [Round trip V7](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#повтор-редактора-на-0f598bd) |
 | IDENTITY | OPEN | `cc90e36` подтвердил основной depth attachment при выборе авторских границ и тот же `sculpture-west` после V7 Save, reopen, cook, batching и reload в Portal Lab. CPU oracle на `46fde97` проверил 120 лучей на 200k. Выбор по ID примитива, прямой выбор члена cooked batch и целевой мир открыты. [Проверка](VIEWPORT_PICK_EVIDENCE.md) |
 | QUALITY | OPEN | `9bfe20d` прошёл 237 workspace release тестов, fmt, строгий workspace Clippy, нативный JSON default/256 и два Vulkan маршрута с группировкой, включая 22 точных PNG сохранённого World V7. Полный editor save/cook/repack на `02ab82d`. Целевой мир остаётся открытым. [Проверка](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#проверка-настройки-в-одной-сборке) |
 
@@ -5958,3 +5958,99 @@ App 18,068/45,387 → 18,228/45,984 мс. Обе трассы без holds,
 Принят точный source 1b9e643, локальный fast-forward в
 goal/engine-foundation. Артефакты и pack по-прежнему локальные.
 Подробности, матрица сравнений и числа в COASTAL_HIGHLANDS.md.
+
+## Пространственный LOD и повтор редактора
+
+Предыдущий goal turn дал изменения и native proof на 1b9e643.
+Чистая ветка 0f598bd. Исходный диагностический clamp трёх крон
+на 8efdeea снизил GPU Graph p50 83,69 → 62,54 мс в 22 общих
+64 м бинах. Крупнейшие выигрыши в shadow и opaque. Это мотивация
+исправить распределение LOD, а не выставлять ошибку LOD1 в 0.
+Flax Foliage.cpp:203–271 выбирает LOD в пространственном обходе
+по размеру отдельных экземпляров и отделяет применение LOD к
+теням. Mundus сохраняет уже существующие spatial batches.
+
+Первый ограниченный срез: резидентность остаётся общей по ассету
+и хранит coarse + текущий detail. Выбор физического mesh handle
+у rigid batch делается по экранному размеру его членов или
+консервативной оценке от общего bounds и максимального размера
+объекта. Direct/skinned остаются на своей существующей логике.
+Готовый coarse сохраняет покрытие во время чтения detail, текущий
+бюджет включает переходные allocations. Изменяем mesh handle с
+сохранением координат, stable ID и порядка экземпляров. Для
+startup подтверждаем ожидаемый handle каждого draw. Нативная
+приёмка проверяет один mesh одновременно в двух реальных LOD в
+одном кадре, сравнивает кадры и обычный Vulkan prefix по общим
+позициям при одинаковом pack и оптике. Сравнение не меняет
+authored ошибки LOD и не засчитывает скрытую потерю качества.
+
+Независимая дорожка: повторить существующий World V7 editor/cook
+round trip на свежем исходнике с раздельным user слоем и cook
+выходом. Пока действует native слот, разработка LOD без тяжёлой
+конкурирующей компиляции. INPUT/WORLD остаются BLOCKED в матрице,
+Goal активен и ни одна из этих дорожек не завершает всю цель.
+
+На 0f598bd повтор редактора завершился успешно. 13 команд exit 0.
+Production widgets записали 97 слоёвых семплов. Проверены высота и материал
+1734 вершин, два изменённых Fine продукта, 13
+изменённых семплов вдоль шва и 7 совпадающих общих рёбер.
+Loose reopen и packed runtime воспроизвели обе стороны портала,
+новую точку приземления, pose и inspectable sculpture-west.
+В ROI изменились 10 225 пикселей от исходного, 0 loose→pack.
+Инкрементальный cook записал 35 199 B, повтор 0 B.
+Отчёт SHA 4f191aef…2f02 в
+artifacts/room-transform-roots/editor-v7-0f598bd/run-0f598bd3.
+
+Кандидат 2ae7d57, обычный release. Один binary, grounded pack
+9151…84, straight 150 м/с, y250, pitch −4°, 3440×1440.
+63 общих 64 м бина с sampled foreground в обеих версиях.
+GPU Graph p50/p95 68,84/84,99 → 66,18/78,37 мс, App p95
+86,80→79,66 мс, Game p95 4,19→5,70 мс. Holds 18→8.
+В mesh frame 144 woody-alder-crown использовал GPU handles
+161 и 44, соответственно 31 844 экземпляра LOD0 и 8 640 LOD2
+в spatial draws. Startup завершился в обеих версиях, 18/18
+точных mesh slots. Три парных кадра просмотрены. Артефакты
+artifacts/coastal-highlands/spatial-mesh-lod.
+
+Независимое ревью выявило угловой случай BVH upper bound.
+Пересечение near plane возвращало весь экран до проверки
+боковых плоскостей. Для конечного spatial draw это оставляло
+дорогой LOD у групп далеко сбоку. Проверяем отсечение AABB
+по боковым плоскостям и отдельно сохраняем близкие теневые
+casters. Наличие sun заменяем фактическим состоянием теней
+ответственного вида. Native Portal Lab должен сверять
+выбранный физический draw, а не глобальный активный handle.
+
+На a13d5d3 near-plane AABB проверяет боковые плоскости активного
+view, теневой bound учитывает флаг ответственного вида. Новый
+двухкомнатный тест проверяет реальную portal projection, inactive
+и prefetch. 177 release tests passed / один ignored, Clippy и fmt.
+Обычный signed release fba9d7e0…82aa.
+
+Повтор пары a13d5d3 дал 65 общих 64 м бинов и 62 общих foreground.
+GPU Graph p50/p95 70,09/85,70 → 66,27/77,72 мс.
+App p50/p95 70,59/86,76 → 66,91/78,91 мс.
+Game p50/p95 3,05/3,91 → 4,76/5,99 мс.
+Guard held 19→7, 1,564→0,523 с. Пик резерва mesh assets
+2 093 872 B в обоих режимах. Geometry frame 148 подтверждает
+31 844 экземпляра woody-alder-crown на LOD0 и 8 640 на LOD2,
+два разных GPU-ready handles. 18/18 mesh slots в startup.
+Startup target readback 8,283→7,922 с в одной паре.
+Portal Lab с включённым пространственным LOD и V7 edited pack
+записал 986 кадров и 22 PNG. Два прохода, сохранённое приземление
+и идентификатор sculpture-west подтверждены.
+Локальный fast-forward до a13d5d3. Полный прямой и поворотный
+маршруты измерены отдельно.
+
+Полные straight / sweep a13d5d3 на grounded pack. Дистанция
+по 19,584 км, wall 128,717/126,923 с, App p95 74,12/66,29 мс,
+GPU Graph p95 73,27/64,74 мс, 34/10 holds. Стартовый target
+readback 7,838/7,780 с, coarse 3,915/3,881 с. Peak working
+set 1,277/1,371 ГиБ. Полная CPU/GPU корреляция 3216/3002,
+0 drops. Foreground 122/123 и131/132. Оба viewers exit0.
+PresentMon трижды exit0 без CSV или строк, включая отдельный
+20-секундный таймер в работающем viewer. Восстановлен отчёт
+по подтверждённым internal timestamps и сырым memory samples,
+SHA 635ead4e…018b. Коллектор и сырые прогоны не изменялись.
+docs/goals/tamriel/COASTAL_HIGHLANDS.md содержит точные ссылки.
+Целевой мир и целевой кадровый бюджет остаются открытыми.
