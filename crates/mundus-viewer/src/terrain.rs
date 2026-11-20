@@ -124,8 +124,13 @@ impl Buffer {
 }
 struct Uploaded {
     surface: Buffer,
-    grass: Vec<(Buffer, Handle<StandardMaterial>)>,
+    grass: Vec<GrassBuffer>,
     counts: GrassCounts,
+}
+struct GrassBuffer {
+    buffer: Buffer,
+    material: Handle<StandardMaterial>,
+    bounds: Option<Aabb>,
 }
 impl Uploaded {
     fn confirmed(
@@ -135,9 +140,9 @@ impl Uploaded {
         materials: &ErasedRenderAssets<PreparedMaterial>,
     ) -> Result<bool, String> {
         let mut ready = self.surface.uploaded(meshes, allocator)?;
-        for (grass, material) in &self.grass {
-            ready &= materials.get(material.id()).is_some();
-            ready &= grass.uploaded(meshes, allocator)?;
+        for grass in &self.grass {
+            ready &= materials.get(grass.material.id()).is_some();
+            ready &= grass.buffer.uploaded(meshes, allocator)?;
         }
         Ok(ready)
     }
@@ -791,7 +796,7 @@ impl TerrainStream {
         let id = a.buffers.surface.mesh.id();
         let counts = a.buffers.counts;
         let ids = std::iter::once(id)
-            .chain(a.buffers.grass.iter().map(|(g, _)| g.mesh.id()))
+            .chain(a.buffers.grass.iter().map(|g| g.buffer.mesh.id()))
             .collect();
         self.note(event, &a.request, Some(id), 0, counts)?;
         self.retired.push(Retired {
@@ -1137,16 +1142,19 @@ impl TerrainStream {
                     .buffers
                     .grass
                     .iter()
-                    .map(|(g, mat)| {
+                    .map(|grass| {
                         let mut entity = commands.spawn((
                             ChildOf(p.entity),
-                            Mesh3d(g.mesh.clone()),
-                            MeshMaterial3d(mat.clone()),
+                            Mesh3d(grass.buffer.mesh.clone()),
+                            MeshMaterial3d(grass.material.clone()),
                             Transform::IDENTITY,
                             layers.clone(),
                         ));
-                        if let Some(fade) = &fade {
-                            entity.insert(fade.clone());
+                        if let Some(bounds) = grass.bounds {
+                            entity.insert(bounds);
+                            if let Some(fade) = &fade {
+                                entity.insert(fade.clone());
+                            }
                         }
                         entity.id()
                     })
@@ -1286,17 +1294,30 @@ impl TerrainStream {
                             grass: built
                                 .grass
                                 .into_iter()
-                                .map(|(m, mat)| {
-                                    let key =
-                                        mat.base_color.to_srgba().to_f32_array().map(f32::to_bits);
-                                    let shared = crate::stream::shared_asset(
-                                        &mut self.grass_materials,
-                                        key,
-                                        materials,
-                                        || mat,
-                                    );
-                                    (Buffer::new(m, meshes), shared)
-                                })
+                                .map(
+                                    |page::GrassMesh {
+                                         mesh,
+                                         material,
+                                         bounds,
+                                     }| {
+                                        let key = material
+                                            .base_color
+                                            .to_srgba()
+                                            .to_f32_array()
+                                            .map(f32::to_bits);
+                                        let material = crate::stream::shared_asset(
+                                            &mut self.grass_materials,
+                                            key,
+                                            materials,
+                                            || material,
+                                        );
+                                        GrassBuffer {
+                                            buffer: Buffer::new(mesh, meshes),
+                                            material,
+                                            bounds,
+                                        }
+                                    },
+                                )
                                 .collect(),
                             counts: built.counts,
                         },

@@ -6,7 +6,9 @@ use mundus_world::{Bounds, GrassPatchIndex, TerrainLayout, TerrainPage};
 
 pub const MAX_LEVEL: u8 = 3;
 pub const MAX_PER_TILE: usize = TerrainLayout::PAGE_CELLS.pow(2) as usize;
-pub const BYTES_PER_CLUMP: u64 = 3 * (3 * 40 + 12);
+pub const VERTICES_PER_CLUMP: usize = 8;
+pub const INDICES: [u32; 12] = [0, 1, 4, 1, 2, 5, 2, 3, 6, 3, 0, 7];
+pub const BYTES_PER_CLUMP: u64 = VERTICES_PER_CLUMP as u64 * 40 + INDICES.len() as u64 * 4;
 pub const RESERVATION: u64 = MAX_PER_TILE as u64 * BYTES_PER_CLUMP;
 
 pub(super) struct Grid {
@@ -64,8 +66,9 @@ impl Grid {
 }
 
 pub(super) struct Clump {
-    pub faces: [[Vec3; 3]; 3],
-    pub color: [f32; 4],
+    pub positions: [Vec3; VERTICES_PER_CLUMP],
+    pub normals: [Vec3; VERTICES_PER_CLUMP],
+    pub colors: [[f32; 4]; VERTICES_PER_CLUMP],
 }
 
 pub(super) fn emit(
@@ -125,15 +128,9 @@ pub(super) fn emit(
                     .map(|i| (point[i] - grid.bounds[0][i]).min(grid.bounds[1][i] - point[i]))
                     .fold(f32::INFINITY, f32::min);
                 let radius = (grid.step as f32 * 0.27)
-                    .min(1.02 + 1.10 * f32::from(grid.level))
+                    .min(0.71 + 0.67 * f32::from(grid.level))
                     .min(footprint * 0.97);
-                let clump = make_clump(root, radius, tint, seed);
-                if clump.faces.iter().all(|face| {
-                    let normal = (face[1] - face[0]).cross(face[2] - face[0]);
-                    face.iter().all(|p| world_bounds.contains(p.to_array()))
-                        && normal.y > 0.0
-                        && normal.try_normalize().is_some()
-                }) {
+                if let Some(clump) = make_clump(root, radius, tint, seed, world_bounds) {
                     written += 1;
                     visit(clump);
                 }
@@ -168,28 +165,61 @@ fn patch_tint(
         .flatten()
 }
 
-fn make_clump(root: Vec3, radius: f32, [r, g, b]: [f32; 3], seed: u64) -> Clump {
+fn make_clump(
+    root: Vec3,
+    radius: f32,
+    [r, g, b]: [f32; 3],
+    seed: u64,
+    bounds: Bounds,
+) -> Option<Clump> {
     let angle = unit(seed, 3) * std::f32::consts::TAU;
-    let height = (0.44 + 0.22 * unit(seed, 4)) * radius.min(1.70);
-    let target = radius * height.min(1.0) / 5.0;
-    let color = Color::srgb(r, g, b).to_linear().to_f32_array();
-    let faces = std::array::from_fn(|leaf| {
-        let angle = angle + leaf as f32 * std::f32::consts::TAU / 3.0;
+    let base_y = root.y - radius * 0.09;
+    let outward = |angle: f32| {
         let (sin, cos) = angle.sin_cos();
-        let forward = Vec3::new(cos, 0.0, sin);
-        let across = Vec3::new(-sin, 0.0, cos);
-        let base = root - Vec3::Y * target;
-        let outward = radius * (0.70 + 0.30 * unit(seed, 5 + leaf as u64));
+        Vec3::new(cos, 0.0, sin)
+    };
+    let positions = std::array::from_fn(|vertex| {
+        let leaf = vertex % 4;
+        let heading = angle + leaf as f32 * std::f32::consts::FRAC_PI_2;
+        if vertex < 4 {
+            Vec3::new(root.x, base_y, root.z) + outward(heading) * (radius * 0.19)
+        } else {
+            let lane = 3 * leaf as u64 + 4;
+            let bend = heading + std::f32::consts::FRAC_PI_4 + (unit(seed, lane) - 0.5) * 0.8;
+            let reach = radius * (0.48 + 0.52 * unit(seed, lane + 1));
+            let height = radius.min(1.2) * (0.46 + 0.29 * unit(seed, lane + 2));
+            root + outward(bend) * reach + Vec3::Y * height
+        }
+    });
+    if positions.iter().any(|p| !bounds.contains(p.to_array())) {
+        return None;
+    }
+    let mut normals = [Vec3::ZERO; VERTICES_PER_CLUMP];
+    for &[ia, ib, ic] in INDICES.as_chunks::<3>().0 {
+        let [a, b, c] = [ia, ib, ic].map(|i| positions[i as usize]);
+        let normal = (b - a).cross(c - a).try_normalize()?;
+        if normal.y <= 0.0 {
+            return None;
+        }
+        for i in [ia, ib, ic] {
+            normals[i as usize] += normal;
+        }
+    }
+    let [r, g, b, _] = Color::srgb(r, g, b).to_linear().to_f32_array();
+    let colors = std::array::from_fn(|vertex| {
+        let shade = if vertex < 4 { 0.66 } else { 1.06 };
         [
-            base - across * radius * 0.39,
-            base + across * radius * 0.39,
-            root + forward * outward + Vec3::Y * height,
+            (r * shade).min(1.0),
+            (g * shade).min(1.0),
+            (b * shade).min(1.0),
+            0.0,
         ]
     });
-    Clump {
-        faces,
-        color: [color[0], color[1], color[2], 0.0],
-    }
+    Some(Clump {
+        positions,
+        normals: normals.map(Vec3::normalize),
+        colors,
+    })
 }
 
 fn unit(seed: u64, lane: u64) -> f32 {
