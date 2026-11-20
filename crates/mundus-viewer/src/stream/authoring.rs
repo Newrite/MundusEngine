@@ -48,7 +48,7 @@ impl EditorInput {
             }
             Self::Resident(placements) => Ok(LoadedRoom::Refresh(PreparedPlacements::new(
                 placements, index, slots, true,
-            ))),
+            )?)),
         }
     }
 }
@@ -65,16 +65,23 @@ pub(super) fn apply_poses(
     debug_assert!(room.static_draws.counts.is_empty());
     let start = room.assets.len() - updates.records.len();
     let mut meshes = room.placements.iter_mut();
+    let mut skinned_bounds = updates.skinned_bounds.into_iter().peekable();
     let space: Arc<str> = space.into();
     for (ordinal, ((entity, _, _), record)) in
         room.assets[start..].iter().zip(updates.records).enumerate()
     {
-        let pose = transform(record.pose);
+        let mut draw = commands.entity(*entity);
+        let pose = if let Some((_, bounds)) = skinned_bounds.next_if(|(i, _)| *i == ordinal) {
+            draw.insert(bounds);
+            crate::skin::placed_transform(record.pose)
+        } else {
+            transform(record.pose)
+        };
         let record = Arc::new(record);
         if updates.index.subject(ordinal).mesh.is_some() {
             meshes.next().expect("resident mesh placement").record = record.clone();
         }
-        commands.entity(*entity).insert((
+        draw.insert((
             pose,
             PlacementIdentity {
                 space: space.clone(),
