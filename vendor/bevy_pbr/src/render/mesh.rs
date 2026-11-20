@@ -1581,11 +1581,16 @@ impl RenderMeshInstanceGpuPrepared {
         render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
         current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
         previous_input_buffer: &PreviousInstanceInputUniformBuffer<PreviousMeshInputUniform>,
+        #[cfg(feature = "trace")] shape: &mut MeshCollectorShape,
     ) -> u32 {
         // Did the last frame contain this entity as well?
         let current_uniform_index;
         match render_mesh_instances.entry(entity) {
             Entry::Occupied(mut occupied_entry) => {
+                #[cfg(feature = "trace")]
+                {
+                    shape.prepared_occupied += 1;
+                }
                 // Yes, it did. Replace its entry with the new one.
 
                 // Reserve a slot.
@@ -1617,6 +1622,10 @@ impl RenderMeshInstanceGpuPrepared {
             }
 
             Entry::Vacant(vacant_entry) => {
+                #[cfg(feature = "trace")]
+                {
+                    shape.prepared_vacant += 1;
+                }
                 // No, this is a new entity. Push its data on to the buffer.
                 current_uniform_index = current_input_buffer.add(self.mesh_input_uniform);
 
@@ -2496,6 +2505,20 @@ pub fn set_mesh_motion_vector_flags(
     }
 }
 
+#[cfg(feature = "trace")]
+#[derive(Default)]
+struct MeshCollectorShape {
+    cpu_queues: usize,
+    gpu_queues: usize,
+    queued_cpu_culled: usize,
+    queued_gpu_culled: usize,
+    prepared_occupied: usize,
+    prepared_vacant: usize,
+    remove_requests: usize,
+    removed: usize,
+    retry_requests: usize,
+}
+
 /// Creates the [`RenderMeshInstanceGpu`]s and [`MeshInputUniform`]s when GPU
 /// preprocessing is in use.
 pub fn collect_meshes_for_gpu_building(
@@ -2548,7 +2571,11 @@ pub fn collect_meshes_for_gpu_building(
     let (reextract_tx, reextract_rx) = mpsc::channel();
     let (removed_tx, removed_rx) = mpsc::channel();
 
+    #[cfg(feature = "trace")]
+    let mut shape = MeshCollectorShape::default();
     {
+        #[cfg(feature = "trace")]
+        let _span = info_span!("mesh_collector.producer_join").entered();
         // Reference data shared between tasks
         let mesh_allocator = &mesh_allocator;
         let mesh_material_ids = &mesh_material_ids;
@@ -2576,6 +2603,11 @@ pub fn collect_meshes_for_gpu_building(
                         ref mut changed,
                         ref mut removed,
                     } => {
+                        #[cfg(feature = "trace")]
+                        {
+                            shape.cpu_queues += 1;
+                            shape.queued_cpu_culled += changed.len();
+                        }
                         let prepared_tx = prepared_tx.clone();
                         let reextract_tx = reextract_tx.clone();
                         let removed_tx = removed_tx.clone();
@@ -2615,6 +2647,12 @@ pub fn collect_meshes_for_gpu_building(
                         ref mut changed_gpu_culling,
                         ref mut removed,
                     } => {
+                        #[cfg(feature = "trace")]
+                        {
+                            shape.gpu_queues += 1;
+                            shape.queued_cpu_culled += changed_cpu_culling.len();
+                            shape.queued_gpu_culled += changed_gpu_culling.len();
+                        }
                         let prepared_tx = prepared_tx.clone();
                         let reextract_tx = reextract_tx.clone();
                         let removed_tx = removed_tx.clone();
@@ -2717,6 +2755,8 @@ pub fn collect_meshes_for_gpu_building(
         });
     }
 
+    #[cfg(feature = "trace")]
+    let prepared_drain = info_span!("mesh_collector.prepared_drain").entered();
     while let Ok(batch) = prepared_rx.recv() {
         let (entity, prepared, mesh_culling_builder) = batch;
         let instance_data_index = prepared.update(
@@ -2724,6 +2764,8 @@ pub fn collect_meshes_for_gpu_building(
             &mut *render_mesh_instances,
             current_input_buffer,
             previous_input_buffer,
+            #[cfg(feature = "trace")]
+            &mut shape,
         );
         if let Some(mesh_culling_data) = mesh_culling_builder {
             mesh_culling_data.update(&mut mesh_culling_data_buffer, instance_data_index);
@@ -2745,17 +2787,64 @@ pub fn collect_meshes_for_gpu_building(
         };
         render_gpu_culled_entities.update(entity, render_layers, no_cpu_culling);
     }
+    #[cfg(feature = "trace")]
+    drop(prepared_drain);
+
+    #[cfg(feature = "trace")]
+    let removed_drain = info_span!("mesh_collector.removed_drain").entered();
     while let Ok(batch) = removed_rx.recv() {
         let entity = batch;
-        remove_mesh_input_uniform(entity, &mut *render_mesh_instances, current_input_buffer);
+        let _removed_index =
+            remove_mesh_input_uniform(entity, &mut *render_mesh_instances, current_input_buffer);
+        #[cfg(feature = "trace")]
+        {
+            shape.remove_requests += 1;
+            shape.removed += usize::from(_removed_index.is_some());
+        }
         render_gpu_culled_entities.remove(entity);
     }
+    #[cfg(feature = "trace")]
+    drop(removed_drain);
+
+    #[cfg(feature = "trace")]
+    let reextract_drain = info_span!("mesh_collector.reextract_drain").entered();
     while let Ok(batch) = reextract_rx.recv() {
         let entity = batch;
         meshes_to_reextract_next_frame.insert(entity);
+        #[cfg(feature = "trace")]
+        {
+            shape.retry_requests += 1;
+        }
     }
+    #[cfg(feature = "trace")]
+    drop(reextract_drain);
     // Buffers can't be empty. Make sure there's something in the previous input buffer.
     previous_input_buffer.ensure_nonempty();
+
+    #[cfg(feature = "trace")]
+    {
+        // Each changed mesh takes one of the direct, prepared, or retry paths.
+        let fast_path = shape.queued_cpu_culled + shape.queued_gpu_culled
+            - shape.prepared_occupied
+            - shape.prepared_vacant
+            - shape.retry_requests;
+        let _shape = info_span!(
+            "mesh_collector.shape",
+            frame = frame_count.0,
+            cpu_queues = shape.cpu_queues,
+            gpu_queues = shape.gpu_queues,
+            queued_cpu_culled = shape.queued_cpu_culled,
+            queued_gpu_culled = shape.queued_gpu_culled,
+            fast_path,
+            prepared_occupied = shape.prepared_occupied,
+            prepared_vacant = shape.prepared_vacant,
+            remove_requests = shape.remove_requests,
+            removed = shape.removed,
+            retry_requests = shape.retry_requests,
+            retry_entities = meshes_to_reextract_next_frame.len(),
+        )
+        .entered();
+    }
 }
 
 /// All data needed to construct a pipeline for rendering 3D meshes.
