@@ -1,5 +1,8 @@
 use crate::texture::{CullingVolume, SubjectBounds};
-use bevy::{math::DVec3, prelude::Vec3};
+use bevy::{
+    math::DVec3,
+    prelude::{Ray3d, Vec3},
+};
 use std::{num::NonZeroUsize, ops::Range};
 
 pub(crate) struct PlacementSubject {
@@ -13,6 +16,7 @@ pub(crate) struct PlacementSubject {
 pub(crate) struct PlacementIndex {
     subjects: Vec<PlacementSubject>,
     subject_positions: Vec<usize>,
+    pick_ordinals: Option<Vec<usize>>,
     nodes: Vec<Node>,
     pub(super) groups: Vec<PlacementGroup>,
 }
@@ -34,11 +38,20 @@ struct Node {
 
 impl PlacementIndex {
     pub(crate) fn new(subjects: Vec<PlacementSubject>) -> Self {
+        Self::with_picking(subjects, false)
+    }
+
+    pub(super) fn authoring(subjects: Vec<PlacementSubject>) -> Self {
+        Self::with_picking(subjects, true)
+    }
+
+    fn with_picking(subjects: Vec<PlacementSubject>, pickable: bool) -> Self {
         let mut ordinals: Vec<_> = (0..subjects.len())
             .filter(|&i| subjects[i].texture.is_some() || subjects[i].mesh.is_some())
             .collect();
         let mut index = Self {
             subject_positions: Vec::new(),
+            pick_ordinals: None,
             subjects,
             nodes: Vec::new(),
             groups: Vec::new(),
@@ -59,7 +72,27 @@ impl PlacementIndex {
             index.build(&mut ordinals[start..start + len]);
             start += len;
         }
-        index.subject_positions = order_subjects(&mut index.subjects, ordinals);
+        if pickable && start < index.subjects.len() {
+            // Preserve the existing demand groups and index the slotless primitives last.
+            ordinals.reserve_exact(index.subjects.len() - start);
+            ordinals.extend(
+                index
+                    .subjects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, subject)| slots(subject) == (None, None))
+                    .map(|(ordinal, _)| ordinal),
+            );
+            index.groups.push(PlacementGroup {
+                texture: None,
+                mesh: None,
+                root: index.nodes.len(),
+                subjects: start..ordinals.len(),
+            });
+            index.build(&mut ordinals[start..]);
+        }
+        index.subject_positions = order_subjects(&mut index.subjects, &mut ordinals);
+        index.pick_ordinals = pickable.then_some(ordinals);
         index
     }
 
@@ -120,6 +153,45 @@ impl PlacementIndex {
 
     pub(crate) fn subject(&self, ordinal: usize) -> &PlacementSubject {
         &self.subjects[self.subject_positions[ordinal]]
+    }
+
+    pub(super) fn is_pickable(&self) -> bool {
+        self.pick_ordinals.is_some()
+    }
+
+    pub(super) fn pick(&self, ray: Ray3d, max_distance: f32) -> Option<usize> {
+        self.pick_with(ray, max_distance, &mut || {})
+    }
+
+    fn pick_with(
+        &self,
+        ray: Ray3d,
+        max_distance: f32,
+        inspect: &mut impl FnMut(),
+    ) -> Option<usize> {
+        let ordinals = self.pick_ordinals.as_deref()?;
+        if max_distance.is_nan()
+            || max_distance < 0.0
+            || !ray.origin.is_finite()
+            || !ray.direction.is_finite()
+        {
+            return None;
+        }
+        let mut query = RayPick {
+            index: self,
+            ordinals,
+            origin: ray.origin.as_dvec3(),
+            direction: ray.direction.as_dvec3(),
+            distance: f64::from(max_distance),
+            ordinal: None,
+            inspect,
+        };
+        for group in &self.groups {
+            if query.node_entry(group.root).is_some() {
+                query.search(group.root, group.subjects.clone());
+            }
+        }
+        query.ordinal
     }
 
     pub(super) fn maximum(
@@ -183,7 +255,93 @@ impl PlacementIndex {
     }
 }
 
-fn order_subjects(subjects: &mut [PlacementSubject], mut ordinals: Vec<usize>) -> Vec<usize> {
+struct RayPick<'a, F> {
+    index: &'a PlacementIndex,
+    ordinals: &'a [usize],
+    origin: DVec3,
+    direction: DVec3,
+    distance: f64,
+    ordinal: Option<usize>,
+    inspect: F,
+}
+
+impl<F: FnMut()> RayPick<'_, F> {
+    fn entry(&self, [min, max]: [Vec3; 2]) -> Option<f64> {
+        let mut entry = 0.0_f64;
+        let mut exit = self.distance;
+        for axis in 0..3 {
+            let origin = self.origin[axis];
+            let direction = self.direction[axis];
+            let min = f64::from(min[axis]);
+            let max = f64::from(max[axis]);
+            if direction == 0.0 {
+                if origin < min || origin > max {
+                    return None;
+                }
+                continue;
+            }
+            let a = (min - origin) / direction;
+            let b = (max - origin) / direction;
+            entry = entry.max(a.min(b));
+            exit = exit.min(a.max(b));
+            if entry > exit {
+                return None;
+            }
+        }
+        Some(entry)
+    }
+
+    fn node_entry(&self, node: usize) -> Option<f64> {
+        let bounds = self.index.nodes[node].bounds;
+        if finite_bounds(bounds) {
+            self.entry(bounds)
+        } else {
+            // A nonfinite subject can unbound its ancestors despite finite siblings.
+            Some(0.0)
+        }
+    }
+
+    fn search(&mut self, node: usize, subjects: Range<usize>) {
+        let Some(right) = self.index.nodes[node].right else {
+            for position in subjects {
+                (self.inspect)();
+                let bounds = self.index.subjects[position].bounds.world_bounds();
+                if finite_bounds(bounds)
+                    && let Some(distance) = self.entry(bounds)
+                {
+                    let ordinal = self.ordinals[position];
+                    if distance < self.distance || self.ordinal.is_none_or(|best| ordinal < best) {
+                        self.distance = distance;
+                        self.ordinal = Some(ordinal);
+                    }
+                }
+            }
+            return;
+        };
+        let left = node + 1;
+        let right = right.get();
+        let mid = subjects.start + subjects.len() / 2;
+        let mut children = [
+            (self.node_entry(left), left, subjects.start..mid),
+            (self.node_entry(right), right, mid..subjects.end),
+        ];
+        if children[0].0.unwrap_or(f64::INFINITY) > children[1].0.unwrap_or(f64::INFINITY) {
+            children.swap(0, 1);
+        }
+        for (entry, child, members) in children {
+            // Equal distances can still improve the authored ordinal.
+            if entry.is_some_and(|entry| entry <= self.distance) {
+                self.search(child, members);
+            }
+        }
+    }
+}
+
+fn finite_bounds([min, max]: [Vec3; 2]) -> bool {
+    min.is_finite() && max.is_finite()
+}
+
+fn order_subjects(subjects: &mut [PlacementSubject], ordinals: &mut Vec<usize>) -> Vec<usize> {
     if ordinals.is_empty() {
         return (0..subjects.len()).collect();
     }
@@ -211,7 +369,7 @@ fn order_subjects(subjects: &mut [PlacementSubject], mut ordinals: Vec<usize>) -
         }
     }
     // The swaps consumed the destinations. Restore the original ordinal lookup.
-    for (position, ordinal) in ordinals.into_iter().enumerate() {
+    for (position, &ordinal) in ordinals.iter().enumerate() {
         subject_positions[ordinal] = position;
     }
     subject_positions

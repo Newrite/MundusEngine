@@ -47,7 +47,7 @@ impl EditorInput {
                 Ok(LoadedRoom::Admission(room, Some(Box::new(loaded))))
             }
             Self::Resident(placements) => Ok(LoadedRoom::Refresh(PreparedPlacements::new(
-                placements, index, slots,
+                placements, index, slots, true,
             ))),
         }
     }
