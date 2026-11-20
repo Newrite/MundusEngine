@@ -32,7 +32,7 @@ const SPACE_BOUNDS: Bounds = Bounds {
     min: [-5000.0, -48.0, 0.0],
     max: [6536.0, 184.0, 6024.0],
 };
-const HERO: [f32; 2] = [318.0, 460.0];
+const HERO: [f32; 2] = [419.0, 432.0];
 const COAST_VIEW: [f32; 2] = [1280.0, 655.0];
 const SEED: u64 = 0xac67_cf36_246a_aa61;
 
@@ -683,7 +683,7 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
         &asset_set.assets,
     )?;
     let terrain = terrain();
-    let spawn = viewpoint(&terrain, HERO, [874.0, 92.0, 523.0]);
+    let spawn = viewpoint(&terrain, HERO, [860.0, 17.0, 667.0]);
     let coast = viewpoint(&terrain, COAST_VIEW, [1448.0, 5.0, 929.0]);
     let index = WorldIndex {
         version: WORLD_FORMAT_VERSION,
