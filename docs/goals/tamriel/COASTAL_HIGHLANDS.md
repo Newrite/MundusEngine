@@ -257,3 +257,48 @@ PresentMon завершился с кодом 0 без CSV в обоих зап�
 [Подтверждённый отчёт](../../../artifacts/coastal-highlands/native/capture-spatial-a13d5d3-complete/report-runtime.json) ·
 [Кадровые распределения](../../../artifacts/coastal-highlands/native/capture-spatial-a13d5d3-complete/motion-summary.json) ·
 [Повтор PresentMon](../../../artifacts/coastal-highlands/spatial-mesh-lod/spatial-a13d5d3-etw-retry/presentmon-attempt.json)
+
+## Повторное использование детальных LOD
+
+В сборке `29116d4` параметр `mesh_retained_detail_bytes` в байтах
+разрешает хранить один ранее подтверждённый детальный уровень
+на ассет с rigid пространственными группами. При возврате точного
+спроса viewer снова использует тот же GPU handle. Для отдельной
+группы запасной уровень служит выбором с меньшей детализацией по
+текущей экранной ошибке. Обязательные запросы вытесняют запасные
+уровни, а отложенные GPU-освобождения учитываются в общем
+лимите геометрии до подтверждения.
+
+Две пары обычных 52-секундных пролётов выполнены в
+противоположном порядке на одном бинарнике и grounded pack.
+У обоих режимов включён spatial LOD. Менялось значение
+`mesh_retained_detail_bytes` от 0 до 2 097 152. Для чтений и
+физических draw handles сравнивалась дистанция до X5120 м.
+В обеих парах количество запросов снизилось с 54 до 40,
+повторных чтений с 14 до 0, VFS payload с 4 415 936 до
+3 573 952 B. Подтверждены 17 и 15 возвратов к прежним GPU
+handles. Число перевязанных экземпляров уменьшилось с
+764 541 до 577 359 и с 764 529 до 572 797. Пиковый запасной
+резерв 174 024 B. Пиковая совокупная mesh резервация выросла
+с 2 093 872 до 2 148 560 B при лимите 128 МиБ.
+
+| p95 в 97 совпавших foreground интервалах | Пара 0→2 МиБ | Обратная пара, значения 0→2 МиБ |
+| --- | ---: | ---: |
+| App, мс | 77,88 → 79,28 | 77,75 → 80,02 |
+| GPU Graph, мс | 76,91 → 78,16 | 76,59 → 78,66 |
+| Game, мс | 5,67 → 5,59 | 5,67 → 6,05 |
+
+Пресет Coastal Highlands оставляет бюджет удержания равным 0.
+Сокращение повторной работы воспроизвелось, а App и GPU p95
+выросли в обеих парах этого release.
+[Первый замер](../../../artifacts/coastal-highlands/lod-retention-analysis/comparison-29116d4.json) ·
+[Обратный замер](../../../artifacts/coastal-highlands/lod-retention-analysis/comparison-29116d4-ba.json) ·
+[Проверка до X5120](../../../artifacts/coastal-highlands/lod-retention-analysis/midpoint-29116d4/replay.json) ·
+[Контрольный ракурс](../../../artifacts/coastal-highlands/lod-retention-analysis/midpoint-29116d4-comparison.jpg)
+
+Тот же release с бюджетом 2 МиБ завершил Portal Lab из
+сохранённого V7 pack. Оба прохода, 22 PNG и переключение
+sculpture-west с LOD0 на LOD1 в дальней точке проверены.
+182 release tests, один ignored, строгий Clippy и fmt.
+[Портальный сценарий](../../../artifacts/coastal-highlands/lod-retention-analysis/portal-29116d4/verified.json) ·
+[Сборка](../../../artifacts/coastal-highlands/spatial-mesh-lod-retention/build-reviewed/manifest.json)
