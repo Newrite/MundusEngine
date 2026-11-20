@@ -60,7 +60,7 @@ impl Demand {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Tier {
     slot: usize,
-    level: usize,
+    pub(crate) level: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +116,7 @@ pub(crate) struct StartupMeshSlot {
     pub bound_handle: Option<String>,
     pub draws: usize,
     pub confirmed_draws: usize,
+    pub confirmed_draws_by_lod: BTreeMap<usize, usize>,
     pub held_lod: Option<usize>,
     pub failed_lod: Option<usize>,
 }
@@ -252,6 +253,35 @@ impl MeshStream {
         let loaded = self.active(slot)?;
         Some((loaded.allocation.tier, &loaded.mesh))
     }
+    /// Coarse is pinned alongside at most one confirmed detail. If coarse
+    /// exceeds the same one-pixel error used for residency, use the best live tier.
+    pub(crate) fn selected_for_draw(
+        &self,
+        slot: usize,
+        pixels: Option<u32>,
+    ) -> Option<(Tier, &Handle<Mesh>)> {
+        if let Some(pixels) = pixels {
+            let coarse = Tier {
+                slot,
+                level: self.coarse(slot),
+            };
+            let asset = &self.index.meshes[slot];
+            if meets_error(asset, coarse.level, pixels)
+                && let Some(loaded) = self.live.get(&coarse)
+            {
+                return Some((coarse, &loaded.mesh));
+            }
+        }
+        self.selected(slot)
+    }
+
+    pub(crate) fn asset_name(&self, slot: usize) -> &str {
+        &self.index.meshes[slot].id
+    }
+
+    pub(crate) fn frame(&self) -> u64 {
+        self.frame
+    }
     pub(crate) fn selected_skin(&self, slot: usize) -> Option<&PreparedSkin> {
         self.active(slot)?.skin.as_ref()
     }
@@ -259,11 +289,19 @@ impl MeshStream {
         &self,
         slot: usize,
         bound: Option<AssetId<Mesh>>,
-        draws: impl ExactSizeIterator<Item = Option<AssetId<Mesh>>>,
+        draws: impl ExactSizeIterator<Item = (Option<u32>, Option<AssetId<Mesh>>)>,
     ) -> StartupMeshSlot {
         let selected = self.active(slot);
         let id = selected.map(|loaded| loaded.mesh.id());
         let draw_count = draws.len();
+        let mut confirmed_draws_by_lod = BTreeMap::new();
+        for (pixels, physical) in draws {
+            if let Some((tier, handle)) = self.selected_for_draw(slot, pixels)
+                && Some(handle.id()) == physical
+            {
+                *confirmed_draws_by_lod.entry(tier.level).or_insert(0) += 1;
+            }
+        }
         StartupMeshSlot {
             id: self.index.meshes[slot].id.clone(),
             required: self.demand.get(&slot).and_then(|d| d.main),
@@ -271,9 +309,8 @@ impl MeshStream {
             selected_handle: id.map(handle_text),
             bound_handle: bound.map(handle_text),
             draws: draw_count,
-            confirmed_draws: draws
-                .filter(|current| id.is_some() && *current == id)
-                .count(),
+            confirmed_draws: confirmed_draws_by_lod.values().sum(),
+            confirmed_draws_by_lod,
             held_lod: self.held.get(&slot).copied(),
             failed_lod: self.failed_detail.get(&slot).copied(),
         }
@@ -291,7 +328,7 @@ impl MeshStream {
         }
         Ok(())
     }
-    fn coarse(&self, slot: usize) -> usize {
+    pub(crate) fn coarse(&self, slot: usize) -> usize {
         self.index.meshes[slot].lods.len() - 1
     }
 
@@ -765,13 +802,15 @@ pub(crate) fn handle_text<A: Asset>(id: AssetId<A>) -> String {
     }
 }
 
-fn projected_level(asset: &MeshAsset, pixels: u32) -> usize {
+fn meets_error(asset: &MeshAsset, level: usize, pixels: u32) -> bool {
     let diameter =
         (Vec3::from_array(asset.bounds.max) - Vec3::from_array(asset.bounds.min)).max_element();
-    asset
-        .lods
-        .iter()
-        .rposition(|lod| lod.error * pixels as f32 <= diameter)
+    asset.lods[level].error * pixels as f32 <= diameter
+}
+
+fn projected_level(asset: &MeshAsset, pixels: u32) -> usize {
+    (0..asset.lods.len())
+        .rfind(|&level| meets_error(asset, level, pixels))
         .unwrap_or(0)
 }
 
@@ -832,7 +871,10 @@ pub fn update(
         return;
     }
     geometry.schedule();
-    stream.bind_geometry(&mut geometry, &mut commands);
+    if let Err(err) = stream.bind_geometry(&mut geometry, &projected, &mut commands) {
+        error!("mesh draw LOD trace: {err}");
+        exit.write(AppExit::error());
+    }
     if let Some(err) = geometry.trace_error.take() {
         error!("mesh trace: {err}");
         exit.write(AppExit::error());

@@ -103,7 +103,13 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         let mut queue = CommandQueue::default();
         app.world_mut()
             .resource_scope(|world, mut stream: Mut<Stream>| {
-                stream.bind_geometry(&mut geometry, &mut Commands::new(&mut queue, world))
+                stream
+                    .bind_geometry(
+                        &mut geometry,
+                        &PlacementDemand::default(),
+                        &mut Commands::new(&mut queue, world),
+                    )
+                    .unwrap();
             });
         queue.apply(app.world_mut());
     };
@@ -385,13 +391,182 @@ fn oversized_main_room_exits_before_any_weighted_placement_is_published() {
 }
 
 #[test]
+fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
+    use crate::texture::TextureView;
+    use bevy::ecs::world::CommandQueue;
+    use mundus_world::{Pose, WorldIndex};
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = tempfile::tempdir().unwrap();
+    let index =
+        WorldIndex::from_bytes(&fs::read(fixture.join(mundus_world::WORLD_INDEX_KEY)).unwrap())
+            .unwrap();
+    let main = &index.spawn.space;
+    let space = index.space(main).unwrap();
+    let mut app = test_app(&fixture, layer.path(), &index);
+    app.world_mut().remove_resource::<Editor>();
+    let mut scene = SpaceScene::from_bytes(&fs::read(fixture.join(&space.scene)).unwrap()).unwrap();
+    assert!(scene.sun.is_some());
+    let zs = [-5., -6., -2000., -2001., 5., 6., -4000.];
+    scene.placements = zs
+        .into_iter()
+        .enumerate()
+        .map(|(i, z)| Placement {
+            id: format!("member-{i}"),
+            base: "sculpture".into(),
+            marker: None,
+            origin: None,
+            pose: Pose {
+                translation: [0., 0., z],
+                ..Pose::IDENTITY
+            },
+        })
+        .collect();
+    let slots = &app.world().resource::<SceneIndex>().2;
+    let slot = slots.meshes["sculpture"];
+    let mut prepared = prepare(scene, space.bounds, false, &index, slots).unwrap();
+    prepared.static_batches = batches::BatchPlan::build(
+        &prepared.placements,
+        &index,
+        slots,
+        [0.; 3],
+        DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
+        256,
+        u64::MAX,
+    );
+    assert_eq!(prepared.static_batches.groups.len(), 3);
+    {
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        stream.static_mesh_batch_spatial_lod = true;
+        stream.trace_draw_lods(layer.path()).unwrap();
+        // Headless admission supplies the device capacity above. Publication
+        // and subsequent handle replacements run through their normal systems.
+        stream.inflight = Some(Load {
+            id: 1,
+            space: main.clone(),
+            revision: 0,
+            author_revision: 0,
+            source: "runtime",
+            cancelled: false,
+            task: IoTaskPool::get().spawn(async move {
+                LoadResult {
+                    raw_bytes: 0,
+                    result: Ok(LoadedRoom::Admission(prepared, None)),
+                }
+            }),
+        });
+    }
+    until(&mut app, &|s| s.resident.contains_key(main));
+    let mut geometry = MeshStream::new(
+        Arc::new(Vfs::new(vec![])),
+        Arc::new(index.clone()),
+        default(),
+        Duration::ZERO,
+        None,
+    )
+    .unwrap();
+    let coarse = index.meshes[slot].lods.len() - 1;
+    let size = UVec2::new(900, 600);
+    let main_view = TextureView::main(Transform::IDENTITY, size);
+    let mut demand = PlacementDemand::default();
+    assert!(demand.collect(
+        app.world().resource::<Stream>(),
+        main,
+        &main_view,
+        None,
+        true
+    ));
+    let bind = |app: &mut App, geometry: &mut MeshStream, demand: &PlacementDemand| {
+        let mut queue = CommandQueue::default();
+        app.world_mut()
+            .resource_scope(|world, mut stream: Mut<Stream>| {
+                stream
+                    .bind_geometry(geometry, demand, &mut Commands::new(&mut queue, world))
+                    .unwrap();
+            });
+        let changed = !queue.is_empty();
+        queue.apply(app.world_mut());
+        changed
+    };
+    let bindings = |world: &World| {
+        std::array::from_fn::<_, 7, _>(|i| {
+            let p = world
+                .resource::<Stream>()
+                .mesh_placement(main, &format!("member-{i}"))
+                .unwrap();
+            assert_eq!(world.get::<Mesh3d>(p.entity).unwrap().id(), p.mesh);
+            assert_eq!(world.get::<StaticMeshInstances>(p.entity).is_some(), i < 6);
+            (p.entity, p.material, p.member, p.mesh)
+        })
+    };
+    geometry.publish_test_lod(
+        &mut app.world_mut().resource_mut::<Assets<Mesh>>(),
+        slot,
+        coarse,
+    );
+    assert!(bind(&mut app, &mut geometry, &demand));
+    let original = bindings(app.world());
+    let coarse_id = original[0].3;
+    assert!(original.iter().all(|p| p.3 == coarse_id));
+    geometry.publish_test_lod(&mut app.world_mut().resource_mut::<Assets<Mesh>>(), slot, 0);
+    assert!(bind(&mut app, &mut geometry, &demand));
+    let detail_id = geometry.selected(slot).unwrap().1.id();
+    let split = bindings(app.world());
+    assert_ne!(coarse_id, detail_id);
+    // The near pair behind the camera can cast onto the visible scene. The
+    // distant singleton retains the shared direct-draw detail selection.
+    assert_eq!(
+        split.map(|p| p.3),
+        [
+            detail_id, detail_id, coarse_id, coarse_id, detail_id, detail_id, detail_id
+        ]
+    );
+    assert_eq!(
+        split.map(|(e, m, i, _)| (e, m, i)),
+        original.map(|(e, m, i, _)| (e, m, i))
+    );
+    assert!(!demand.collect(
+        app.world().resource::<Stream>(),
+        main,
+        &main_view,
+        None,
+        true
+    ));
+    assert!(!bind(&mut app, &mut geometry, &demand));
+    let portal_view = TextureView::main(Transform::from_xyz(0., 0., -1996.), size);
+    assert!(demand.collect(
+        app.world().resource::<Stream>(),
+        main,
+        &main_view,
+        Some((main, &portal_view)),
+        true
+    ));
+    assert!(bind(&mut app, &mut geometry, &demand));
+    assert!(bindings(app.world()).iter().all(|p| p.3 == detail_id));
+    let ledger = fs::read_to_string(layer.path().join("mesh-draw-lods.csv")).unwrap();
+    assert_eq!(
+        ledger
+            .lines()
+            .filter(|line| line.contains(",bind,"))
+            .count(),
+        6
+    );
+}
+
+#[test]
 fn grouped_binding_skips_unchanged_handles_and_rebinds_reopened_entities() {
     use bevy::ecs::world::CommandQueue;
 
     fn bind(world: &mut World, geometry: &mut MeshStream) -> bool {
         let mut queue = CommandQueue::default();
         world.resource_scope(|w, mut stream: Mut<Stream>| {
-            stream.bind_geometry(geometry, &mut Commands::new(&mut queue, w));
+            stream
+                .bind_geometry(
+                    geometry,
+                    &PlacementDemand::default(),
+                    &mut Commands::new(&mut queue, w),
+                )
+                .unwrap();
         });
         let changed = !queue.is_empty();
         queue.apply(world);

@@ -54,7 +54,9 @@ use spatial::{PlacementHit, PlacementIndex, PlacementSubject};
 
 mod authoring;
 mod batches;
+mod draw_lod;
 mod spatial;
+use draw_lod::{DrawLodTrace, SpatialDraw};
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
 type TerrainChanges = (
@@ -228,7 +230,17 @@ struct StaticDraws {
     // The grouped entities occupy a contiguous slice of the room's physical draws.
     start: usize,
     counts: Vec<u32>,
+    lods: Vec<Option<SpatialDraw>>,
     reserved_bytes: u64,
+}
+
+impl StaticDraws {
+    fn lod(&self, draw: usize) -> Option<&SpatialDraw> {
+        self.lods.get(draw.checked_sub(self.start)?)?.as_ref()
+    }
+    fn lod_mut(&mut self, draw: usize) -> Option<&mut SpatialDraw> {
+        self.lods.get_mut(draw.checked_sub(self.start)?)?.as_mut()
+    }
 }
 
 impl Resident {
@@ -282,6 +294,10 @@ struct TextureBinding {
 #[derive(Default)]
 struct MeshGroup {
     draws: Vec<usize>,
+    // Spatial rigid batches occupy the prefix. Remaining draws share the active handle.
+    spatial_count: usize,
+    view_revision: Option<u64>,
+    // Placements using the shared handle. Each spatial batch owns its member list.
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
     /// Only skinned direct groups have a cursor. Joints are installed once.
@@ -350,6 +366,8 @@ pub struct Stream {
     resident: BTreeMap<String, Resident>,
     pub(crate) static_mesh_batch_gpu_bytes: u64,
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
+    pub(crate) static_mesh_batch_spatial_lod: bool,
+    draw_lod_trace: Option<DrawLodTrace>,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
     pub(crate) terrain_clumps: bool,
@@ -394,6 +412,8 @@ impl Stream {
             resident: BTreeMap::new(),
             static_mesh_batch_gpu_bytes: 0,
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
+            static_mesh_batch_spatial_lod: false,
+            draw_lod_trace: None,
             skin_settings: default(),
             skin_seconds: 0.0,
             terrain_clumps: false,
@@ -414,6 +434,11 @@ impl Stream {
         let mut trace = authoring::Trace::open(dir)?;
         trace.event("open", None, "", (0, 0), editor)?;
         self.author_trace = Some(trace);
+        Ok(())
+    }
+
+    pub(crate) fn trace_draw_lods(&mut self, dir: &std::path::Path) -> io::Result<()> {
+        self.draw_lod_trace = Some(DrawLodTrace::new(dir)?);
         Ok(())
     }
 
@@ -506,8 +531,9 @@ impl Stream {
                     group.bound,
                     group.draws.iter().map(|&d| {
                         let (entity, cached, _) = room.assets[d];
-                        let physical = physical_meshes.get(entity).ok()?.id();
-                        (cached == Some(physical)).then_some(physical)
+                        let physical = physical_meshes.get(entity).ok().map(|mesh| mesh.id());
+                        let pixels = room.static_draws.lod(d).map(|lod| lod.pixels);
+                        (pixels, physical.filter(|id| cached == Some(*id)))
                     }),
                 ));
             }
@@ -600,6 +626,11 @@ impl Stream {
     }
 
     fn release_room(&mut self, name: &str, room: Resident, commands: &mut Commands) {
+        if let Some(trace) = &mut self.draw_lod_trace
+            && !room.static_draws.lods.is_empty()
+        {
+            trace.releases.push((name.to_owned(), room.root));
+        }
         room.log_batches("release", name);
         if room.pose_bytes != 0 {
             let draws: Vec<_> = room
@@ -675,19 +706,73 @@ impl Stream {
         })
     }
 
-    pub fn bind_geometry(&mut self, geometry: &mut MeshStream, commands: &mut Commands) {
+    pub fn bind_geometry(
+        &mut self,
+        geometry: &mut MeshStream,
+        projected: &PlacementDemand,
+        commands: &mut Commands,
+    ) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.bind").entered();
         let mut joints_left = self.skin_settings.joints_per_update;
+        if let Some(trace) = &mut self.draw_lod_trace {
+            trace.release(geometry.frame())?;
+        }
         for (name, room) in &mut self.resident {
+            let project = projected.draw_pixels(name, room.sun.is_some());
             for (&slot, group) in &mut room.mesh_groups {
                 let Some((tier, mesh)) = geometry.selected(slot) else {
                     continue;
                 };
                 let id = mesh.id();
+                let detail = tier.level != geometry.coarse(slot);
+                let view_changed = detail && group.view_revision != Some(projected.revision);
+                if group.spatial_count > 0 && (view_changed || group.bound != Some(id)) {
+                    #[cfg(feature = "tracy")]
+                    let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
+                    for &draw in &group.draws[..group.spatial_count] {
+                        let lod = room
+                            .static_draws
+                            .lod_mut(draw)
+                            .expect("published spatial batch");
+                        if view_changed {
+                            lod.pixels = project(lod);
+                        }
+                        let (chosen, handle) = geometry
+                            .selected_for_draw(slot, Some(lod.pixels))
+                            .expect("confirmed group");
+                        let (entity, current, material) = &mut room.assets[draw];
+                        if *current == Some(handle.id()) {
+                            continue;
+                        }
+                        *current = Some(handle.id());
+                        commands.entity(*entity).insert(Mesh3d(handle.clone()));
+                        if let Some(trace) = &mut self.draw_lod_trace {
+                            trace.bind(
+                                geometry,
+                                name,
+                                room.root,
+                                draw,
+                                slot,
+                                chosen.level,
+                                handle.id(),
+                                lod.members.len(),
+                            )?;
+                        }
+                        geometry.attachments(
+                            chosen,
+                            name,
+                            lod.members.iter().map(|&member| {
+                                (room.placements[member].record.as_ref(), *material)
+                            }),
+                        );
+                    }
+                    group.view_revision = detail.then_some(projected.revision);
+                }
                 if group.bound == Some(id) {
                     continue;
                 }
+                let (_, mesh) = geometry.selected(slot).expect("confirmed group");
                 if let Some(cursor) = &mut group.installed_skins
                     && group.bound.is_none()
                 {
@@ -719,7 +804,7 @@ impl Stream {
                         continue;
                     }
                 } else {
-                    for &draw in &group.draws {
+                    for &draw in &group.draws[group.spatial_count..] {
                         let (entity, current, _) = &mut room.assets[draw];
                         *current = Some(id);
                         commands.entity(*entity).insert(Mesh3d(mesh.clone()));
@@ -729,6 +814,9 @@ impl Stream {
                     room.preparation = Preparation::Unassigned;
                 }
                 group.bound = Some(id);
+                if group.members.is_empty() {
+                    continue;
+                }
                 geometry.attachments(
                     tier,
                     name,
@@ -739,6 +827,10 @@ impl Stream {
                 );
             }
         }
+        if let Some(trace) = &mut self.draw_lod_trace {
+            trace.flush()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn terrain_rooms(
@@ -1274,7 +1366,11 @@ pub fn stream_spaces(
                                     ));
                                     let mesh = match batch.geometry {
                                         batches::BatchGeometry::Mesh(slot) => {
-                                            mesh_groups.entry(slot).or_default().draws.push(assets.len());
+                                            let group = mesh_groups.entry(slot).or_default();
+                                            group.draws.push(assets.len());
+                                            if stream.static_mesh_batch_spatial_lod {
+                                                group.spatial_count += 1;
+                                            }
                                             None
                                         }
                                         batches::BatchGeometry::Primitive(slot) => {
@@ -1299,6 +1395,9 @@ pub fn stream_spaces(
                                     }
                                     assets.push((entity, mesh, material));
                                     static_draws.counts.push(batch.count);
+                                    if stream.static_mesh_batch_spatial_lod {
+                                        static_draws.lods.push(matches!(batch.geometry, batches::BatchGeometry::Mesh(_)).then(|| SpatialDraw::new(batch.bounds, batch.max_member_widths, batch.count)));
+                                    }
                                 }
                                 let mut skinned_bounds =
                                     room.placements.skinned_bounds.into_iter().peekable();
@@ -1383,11 +1482,11 @@ pub fn stream_spaces(
                                     };
                                     let material = assets[draw].2;
                                     if let Some(slot) = subject.mesh {
-                                        mesh_groups
-                                            .get_mut(&slot)
-                                            .expect("published mesh draw")
-                                            .members
-                                            .push(placements.len());
+                                        if let Some(lod) = static_draws.lod_mut(draw) {
+                                            lod.members.push(placements.len());
+                                        } else {
+                                            mesh_groups.get_mut(&slot).expect("published mesh draw").members.push(placements.len());
+                                        }
                                         placements.push(MeshPlacement {
                                             record: p,
                                             ordinal,

@@ -97,7 +97,8 @@ fn startup_requires_main_lod_and_every_physical_binding_to_its_gpu_handle() {
     publish(&mut stream, &mut assets, 2);
     let coarse = Some(stream.selected(0).unwrap().1.id());
     stream.hold(Tier { slot: 0, level: 0 });
-    let held = stream.startup_slot(0, coarse, [coarse].into_iter());
+    let direct = |id| (None, id);
+    let held = stream.startup_slot(0, coarse, [direct(coarse)].into_iter());
     assert_eq!(
         (held.required, held.selected, held.held_lod),
         (Some(0), Some(2), Some(0))
@@ -106,15 +107,35 @@ fn startup_requires_main_lod_and_every_physical_binding_to_its_gpu_handle() {
 
     publish(&mut stream, &mut assets, 0);
     let fine = Some(stream.selected(0).unwrap().1.id());
-    assert!(!stream.startup_slot(0, coarse, [fine].into_iter()).ready());
-    let mixed = stream.startup_slot(0, fine, [fine, coarse, None].into_iter());
+    assert!(
+        !stream
+            .startup_slot(0, coarse, [direct(fine)].into_iter())
+            .ready()
+    );
+    let mixed = stream.startup_slot(0, fine, [fine, coarse, None].map(direct).into_iter());
     assert_eq!((mixed.confirmed_draws, mixed.draws), (1, 3));
     assert!(!mixed.ready());
+    let split = stream.startup_slot(0, fine, [(Some(120), fine), (Some(2), coarse)].into_iter());
+    assert!(split.ready());
+    assert_eq!(split.confirmed_draws_by_lod, [(0, 1), (2, 1)].into());
+    assert!(
+        !stream
+            .startup_slot(0, fine, [(Some(2), fine)].into_iter())
+            .ready()
+    );
     stream.demand.get_mut(&0).unwrap().main = Some(1);
-    assert!(stream.startup_slot(0, fine, [fine; 2].into_iter()).ready());
+    assert!(
+        stream
+            .startup_slot(0, fine, [direct(fine); 2].into_iter())
+            .ready()
+    );
     assert!(!stream.startup_slot(0, fine, std::iter::empty()).ready());
     stream.demand.get_mut(&0).unwrap().main = None;
-    assert!(!stream.startup_slot(0, fine, [fine].into_iter()).ready());
+    assert!(
+        !stream
+            .startup_slot(0, fine, [direct(fine)].into_iter())
+            .ready()
+    );
 }
 
 #[test]

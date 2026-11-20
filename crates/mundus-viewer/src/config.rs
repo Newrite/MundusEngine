@@ -33,6 +33,8 @@ pub struct Overrides {
     pub static_mesh_batch_gpu_bytes: Option<u64>,
     #[serde(deserialize_with = "specified")]
     static_mesh_batch_cell_meters: Option<NonZeroU32>,
+    #[serde(deserialize_with = "specified")]
+    static_mesh_batch_spatial_lod: Option<bool>,
     #[serde(deserialize_with = "object")]
     pub mesh: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -251,6 +253,7 @@ pub struct Settings {
     pub mesh_attachments: MeshAttachments,
     pub static_mesh_batch_gpu_bytes: u64,
     pub static_mesh_batch_cell_meters: NonZeroU32,
+    pub static_mesh_batch_spatial_lod: bool,
     pub texture: Budgets,
     pub texture_read_ahead: bool,
     pub mesh: Budgets,
@@ -324,6 +327,7 @@ impl Overrides {
             static_mesh_batch_cell_meters: file
                 .static_mesh_batch_cell_meters
                 .unwrap_or(DEFAULT_STATIC_MESH_BATCH_CELL_METERS),
+            static_mesh_batch_spatial_lod: file.static_mesh_batch_spatial_lod.unwrap_or(false),
             texture: self.texture.resolve(file.texture),
             texture_read_ahead: self
                 .texture_read_ahead

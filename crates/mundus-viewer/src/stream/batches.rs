@@ -22,6 +22,7 @@ pub(super) struct Batch {
     pub count: u32,
     pub geometry: BatchGeometry,
     pub bounds: Aabb,
+    pub max_member_widths: Vec3,
     pub instances: StaticMeshInstances,
 }
 
@@ -133,7 +134,9 @@ impl BatchPlan {
                     .map(|(_, i)| transform(placements.records[*i].pose).compute_affine())
                     .collect();
                 let geometry = chunk[0].0.geometry;
-                let Some(bounds) = union_bounds(&poses, geometry.local_bounds(world)) else {
+                let Some((bounds, max_member_widths)) =
+                    union_bounds(&poses, geometry.local_bounds(world))
+                else {
                     continue;
                 };
                 let Some(instances) = StaticMeshInstances::new(poses.into()) else {
@@ -150,6 +153,7 @@ impl BatchPlan {
                     count: count as u32,
                     geometry,
                     bounds,
+                    max_member_widths,
                     instances,
                 });
                 plan.reserved_bytes += stride * count as u64;
@@ -165,9 +169,10 @@ impl BatchPlan {
 
 // Bound the same affine rows that the renderer uploads. For each coordinate the
 // absolute sum bounds rounding in the three f32 products and three additions.
-fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<Aabb> {
+fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<(Aabb, Vec3)> {
     let mut low = DVec3::splat(f64::INFINITY);
     let mut high = -low;
+    let mut widths = DVec3::ZERO;
     for pose in poses {
         let mut min = pose.translation.as_dvec3();
         let mut max = min;
@@ -194,6 +199,7 @@ fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<Aabb> {
             + DVec3::splat(8.0 * f64::from(f32::MIN_POSITIVE));
         low = low.min(min - pad);
         high = high.max(max + pad);
+        widths = widths.max(max - min + 2.0 * pad);
     }
     let center = low.midpoint(high).as_vec3();
     let half = (high - center.as_dvec3())
@@ -202,9 +208,15 @@ fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<Aabb> {
         .to_array()
         .map(f32::next_up);
     let half = Vec3::from_array(half);
-    (center.is_finite() && half.is_finite()).then(|| Aabb {
-        center: center.into(),
-        half_extents: half.into(),
+    let widths = Vec3::from_array(widths.as_vec3().to_array().map(f32::next_up));
+    (center.is_finite() && half.is_finite()).then(|| {
+        (
+            Aabb {
+                center: center.into(),
+                half_extents: half.into(),
+            },
+            widths,
+        )
     })
 }
 

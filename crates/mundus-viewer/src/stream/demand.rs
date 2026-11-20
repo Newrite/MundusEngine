@@ -30,6 +30,9 @@ pub(crate) struct PlacementDemand {
     pub textures: HashMap<usize, ViewPixels>,
     pub meshes: HashMap<usize, ViewPixels>,
     previous: DemandInputs,
+    pub(super) revision: u64,
+    main_volume: Option<crate::texture::CullingVolume>,
+    portal_volume: Option<crate::texture::CullingVolume>,
 }
 
 #[derive(Default)]
@@ -73,6 +76,35 @@ impl DemandInputs {
 }
 
 impl PlacementDemand {
+    pub(super) fn draw_pixels(
+        &self,
+        space: &str,
+        shadows: bool,
+    ) -> impl Fn(&super::SpatialDraw) -> u32 + '_ {
+        let main = (self.previous.main.is_some() && self.previous.main_space == space)
+            .then_some(self.main_volume.as_ref());
+        let portal = (self.previous.active
+            && self.previous.portal_space == space
+            && self
+                .previous
+                .portal
+                .as_ref()
+                .is_some_and(|view| !view.prefetch))
+        .then_some(self.portal_volume.as_ref());
+        move |draw| {
+            [main, portal]
+                .into_iter()
+                .flatten()
+                .map(|volume| {
+                    volume.map_or(u32::MAX, |v| {
+                        v.draw_pixels(draw.bounds, draw.widths, draw.diameter, shadows)
+                    })
+                })
+                .max()
+                .unwrap_or(0)
+        }
+    }
+
     pub(crate) fn evaluated_for(&self, stream: &Stream, space: &str) -> bool {
         self.previous.main.is_some()
             && self.previous.main_space == space
@@ -122,6 +154,11 @@ impl PlacementDemand {
         let _zone = info_span!("streaming.update.placement_demand.rebuild").entered();
         self.textures.clear();
         self.meshes.clear();
+        self.revision += 1;
+        if stream.static_mesh_batch_spatial_lod {
+            self.main_volume = main.culling_volume();
+            self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
+        }
         for (space, room) in &stream.resident {
             let is_main = space == main_space;
             for &slot in room.mesh_groups.keys() {

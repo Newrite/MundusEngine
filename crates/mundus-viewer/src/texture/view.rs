@@ -222,6 +222,24 @@ pub(crate) struct CullingVolume {
 }
 
 impl CullingVolume {
+    /// Keep nearby casters detailed even when their triangles are outside the
+    /// color frustum. Use the nearest point of the draw and one member's span.
+    pub(crate) fn draw_pixels(
+        &self,
+        bounds: [Vec3; 2],
+        widths: Vec3,
+        diameter: f64,
+        shadows: bool,
+    ) -> u32 {
+        let (_, visible) = self.pixel_bound(bounds, diameter, widths);
+        if !shadows || visible == self.window {
+            return visible;
+        }
+        let nearest = self.eye.clamp(bounds[0].as_dvec3(), bounds[1].as_dvec3());
+        let distance = self.eye.distance(nearest).max(self.near);
+        visible.max(((self.focal * diameter / distance).ceil() as u32).min(self.window))
+    }
+
     /// Lower camera depth for traversal order and an inclusive upper bound on leaf pixels.
     pub(crate) fn pixel_bound(
         &self,

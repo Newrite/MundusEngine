@@ -482,6 +482,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .map(|range| (range, settings.terrain_detail_radius_meters));
     stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
     stream.static_mesh_batch_cell_meters = settings.static_mesh_batch_cell_meters;
+    stream.static_mesh_batch_spatial_lod = settings.static_mesh_batch_spatial_lod;
+    if let Some(dir) = output.filter(|_| settings.static_mesh_batch_spatial_lod) {
+        stream.trace_draw_lods(dir)?;
+    }
     stream.skin_settings = settings.skin;
     if let (Some(dir), Some(editor)) = (output, &author) {
         std::fs::create_dir_all(dir)?;
