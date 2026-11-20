@@ -354,3 +354,30 @@ foreground бинам p95 App 64,20/65,96/65,35 мс и p95 Vulkan Graph
 обе стороны с компактной травой.
 [Живая правка](../../../artifacts/coastal-highlands/grass-compact-proof/editor/compact-86f922d6-1/live-report.json) ·
 [Портал из pack](../../../artifacts/coastal-highlands/grass-compact-proof/editor/compact-86f922d6-1/portal-report.json)
+
+## Объединение записей статических экземпляров
+
+В обычном Vulkan sweep 092bba0 возле X702 на возврате
+смена mesh LOD вызвала 10 787 записей, 46,37 MB и 62,26 мс
+CPU static prepare на одном кадре. В c2e0263 соседние
+диапазоны одной страницы объединяются до 1 МиБ. Записи
+сохраняют layout и смещение каждого экземпляра.
+[Исходный измеренный всплеск](../../../artifacts/coastal-highlands/static-model-queue-proof/native-092bba0-1/report.json)
+
+В двух парах с обратным порядком на X670–734 число вызовов
+18 509→266 и 18 511→261 при объёме около 72,25 MB.
+Суммарный CPU static prepare 93,77→40,21 и 72,64→40,64 мс.
+Во всей сцене p95 GPU Graph лежит примерно в 63–66 мс
+по общим foreground бинам. На grouped Portal Lab все
+22 контрольных кадра совпали побайтно. Оба перехода пройдены.
+[Первая пара](../../../artifacts/coastal-highlands/static-model-queue-proof/native-c2e0263-1/coalesced-comparison.json) ·
+[Обратная пара](../../../artifacts/coastal-highlands/static-model-queue-proof/native-c2e0263-2/coalesced-comparison.json) ·
+[Портал](../../../artifacts/coastal-highlands/static-model-queue-proof/native-c2e0263-1/portal-c2e0263-1/report.json)
+
+Три круга в одном процессе прошли 58,752 км за 364,53 с.
+Верхний уровень выделенной GPU-памяти около 1,16 GB на
+каждом круге. В одинаковых тёплых окнах между вторым и
+третьим кругами медиана private выросла на 32,55 MB,
+working set на 31,04 MB, WDDM shared на 18,87 MB.
+[Три круга](../../../artifacts/coastal-highlands/static-model-queue-proof/native-c2e0263-soak3-1/report.json) ·
+[Память по кругам](../../../artifacts/coastal-highlands/static-model-queue-proof/native-c2e0263-soak3-1/memory-per-lap.json)
