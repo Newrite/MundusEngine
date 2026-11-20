@@ -147,7 +147,8 @@ fn exterior_water_normal(u: f32, v: f32, water: ExteriorWater) -> Vec3 {
     // Integer wave vectors make each direction periodic across the authored
     // metre-scale tile. The coefficients control slope, so selecting a shorter
     // wavelength does not implicitly make a wave steeper.
-    let wave = |x, z, phase| Vec2::new(x, z).normalize() * (x * u + z * v + phase).cos();
+    let wave =
+        |x: f32, z: f32, phase: f32| Vec2::new(x, z).normalize() * (x * u + z * v + phase).cos();
     let broad = wave(1.0, 2.0, 0.0) * 0.60 + wave(3.0, -1.0, 0.6) * 0.40;
     let ripple = wave(12.0, 7.0, 1.3) * 0.55 + wave(8.0, -15.0, 2.1) * 0.45;
     let slope = broad * water.broad_wave_slope + ripple * water.ripple_slope;
