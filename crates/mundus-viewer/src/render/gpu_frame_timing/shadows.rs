@@ -5,19 +5,23 @@ use crate::{geometry::handle_text, render::Surface};
 use bevy::{
     ecs::system::SystemParam,
     pbr::{
-        ExtractedDirectionalLight, LightEntity, PendingShadowQueues, RenderMeshInstances, Shadow,
-        ShadowView, StaticMeshInstanceBuffers, ViewLightEntities,
+        ExtractedDirectionalLight, LightEntity, PendingShadowQueues, PreparedMaterial,
+        PrepassViewBindGroup, PreprocessBindGroups, PreprocessPipelines, RenderMaterialInstances,
+        RenderMeshInstances, Shadow, ShadowView, StaticMeshInstanceBuffers, ViewLightEntities,
     },
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        batching::gpu_preprocessing::GpuPreprocessingSupport,
+        erased_render_asset::ErasedRenderAssets,
+        material_bind_groups::MaterialBindGroupAllocators,
         mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
         occlusion_culling::OcclusionCulling,
         render_asset::RenderAssets,
         render_phase::ViewBinnedRenderPhases,
         render_resource::{PipelineCache, PrimitiveTopology},
         sync_world::MainEntity,
-        view::{ExtractedView, NoIndirectDrawing},
+        view::{ExtractedView, NoIndirectDrawing, ViewUniformOffset},
     },
 };
 use std::{
@@ -109,6 +113,34 @@ struct Phases<'w> {
     instances: Res<'w, RenderMeshInstances>,
     pipelines: Res<'w, PipelineCache>,
     allocator: Res<'w, MeshAllocator>,
+    preprocessing: Option<Res<'w, PreprocessPipelines>>,
+    support: Res<'w, GpuPreprocessingSupport>,
+    prepass: Res<'w, PrepassViewBindGroup>,
+    materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
+    material_instances: Res<'w, RenderMaterialInstances>,
+    material_groups: Res<'w, MaterialBindGroupAllocators>,
+}
+
+impl Phases<'_> {
+    // The depth-only opaque command binds an empty group. The material prepass
+    // must be able to bind the current material even if its bin survived a reload.
+    fn material_ready(&self, entity: MainEntity, expected: Option<u32>) -> bool {
+        let Some(expected) = expected else {
+            return true;
+        };
+        let Some(instance) = self.material_instances.instances.get(&entity) else {
+            return false;
+        };
+        let Some(material) = self.materials.get(instance.asset_id) else {
+            return false;
+        };
+        material.binding.group.0 == expected
+            && self
+                .material_groups
+                .get(&instance.asset_id.type_id())
+                .and_then(|allocator| allocator.get(material.binding.group))
+                .is_some_and(|group| group.bind_group().is_some())
+    }
 }
 
 type ShadowSubview = (
@@ -117,6 +149,8 @@ type ShadowSubview = (
     &'static ExtractedView,
     Has<NoIndirectDrawing>,
     Has<OcclusionCulling>,
+    Has<PreprocessBindGroups>,
+    Has<ViewUniformOffset>,
 );
 
 fn observe(
@@ -137,7 +171,16 @@ fn observe(
     };
     let mut sample = Sample::default();
     let mut mesh_slots = MAX_MESH_ROWS;
-    for (shadow, kind, view, direct, occlusion) in &views {
+    // DrawMesh rejects every item in a cold GPU preprocessing view. Resolve its
+    // shared pipeline gate once per sample and its view-specific gate once per view.
+    let preprocessing_ready = phases.preprocessing.as_ref().is_none_or(|preprocess| {
+        preprocess.pipelines_are_loaded(&phases.pipelines, &phases.support)
+    });
+    for (shadow, kind, view, direct, occlusion, has_preprocess_groups, has_view_uniform) in &views {
+        let view_ready = has_view_uniform
+            && phases.prepass.no_motion_vectors.is_some()
+            && preprocessing_ready
+            && (phases.preprocessing.is_none() || has_preprocess_groups);
         let id = view.retained_view_entity;
         let camera = id.auxiliary_entity.map(|entity| entity.id());
         let role = match (camera, roles.active) {
@@ -213,10 +256,11 @@ fn observe(
                     }
                     _ => None,
                 });
-                let inputs_ready = phases
-                    .pipelines
-                    .get_render_pipeline(batch.pipeline)
-                    .is_some()
+                let inputs_ready = view_ready
+                    && phases
+                        .pipelines
+                        .get_render_pipeline(batch.pipeline)
+                        .is_some()
                     && phases.allocator.mesh_slabs(&mesh) == Some(batch.slabs)
                     && phases.allocator.mesh_vertex_slice(&mesh).is_some()
                     && phases.allocator.mesh_index_slice(&mesh).is_some();
@@ -224,12 +268,21 @@ fn observe(
                 for &entity in members.entities.keys() {
                     if let Some(instances) = phases.buffers.instance_count(entity, mesh) {
                         if render_mesh.is_none()
-                            || phases.instances.mesh_asset_id(entity) != Some(mesh)
+                            || phases
+                                .instances
+                                .render_mesh_queue_data(entity)
+                                .is_none_or(|input| {
+                                    input.mesh_asset_id() != mesh
+                                        || input.current_uniform_index.0 == u32::MAX
+                                })
                         {
                             bin_counts.unready += 1;
                         } else if !direct || occlusion || triangles.is_none() {
                             bin_counts.unsupported += 1;
-                        } else if let Some(triangles) = triangles.filter(|_| inputs_ready) {
+                        } else if let Some(triangles) = triangles.filter(|_| {
+                            inputs_ready
+                                && phases.material_ready(entity, batch.material_bind_group_index)
+                        }) {
                             bin_counts.ready += 1;
                             bin_counts.instances += u64::from(instances);
                             bin_counts.triangles += u64::from(instances) * triangles;
@@ -328,4 +381,71 @@ fn record(
         opt(omitted),
     ];
     writeln!(out, "{}", fields.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::gpu_frame_timing::timeline::{Clock, RenderTimeline, Snapshot};
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    #[test]
+    fn sparse_csv_separates_unobserved_views_and_physical_mesh_workload() {
+        let mut timeline = RenderTimeline::new(Clock::new(), Arc::new(AtomicU64::new(0)));
+        let mut data = Vec::new();
+        for row in [7, 8, 16] {
+            assert!(timeline.extract(row, Snapshot::test(row), 40));
+            let mut frame = timeline.frame.take().unwrap();
+            if row == 16 {
+                let mesh = AssetId::<Mesh>::default();
+                let counts = Counts {
+                    ready: 2,
+                    instances: 9,
+                    triangles: 27,
+                    unready: 1,
+                    unsupported: 3,
+                    other: 4,
+                };
+                frame.shadows = Some(Box::new(Sample {
+                    omitted_views: 0,
+                    views: vec![ViewSample {
+                        role: "main",
+                        camera: Some(Entity::PLACEHOLDER),
+                        kind: "directional",
+                        light: Entity::PLACEHOLDER,
+                        subview: 2,
+                        shadow: Entity::PLACEHOLDER,
+                        texel_size: Some(0.25),
+                        far_bound: Some(64.),
+                        direct: true,
+                        occlusion: false,
+                        phase_present: true,
+                        pending: Some(5),
+                        batchable_bins: 0,
+                        multidraw_sets: 0,
+                        nonmesh_bins: 0,
+                        totals: counts,
+                        meshes: BTreeMap::from([(mesh, counts)]),
+                        omitted_mesh_bins: 0,
+                    }],
+                }));
+            }
+            write(&frame, &mut data).unwrap();
+        }
+        let csv = String::from_utf8(data).unwrap();
+        let rows: Vec<_> = csv
+            .lines()
+            .map(|line| line.split(',').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|r| r.len() == HEADER.split(',').count()));
+        assert_eq!(&rows[0][..2], ["8", "unobserved"]);
+        assert_eq!(&rows[1][..2], ["16", "sample"]);
+        assert_eq!(&rows[2][..3], ["16", "view", "main"]);
+        assert_eq!(&rows[3][..3], ["16", "mesh", "main"]);
+        assert_eq!(&rows[3][8..10], ["0.25", "64"]);
+        assert_eq!(rows[3][17], handle_text(AssetId::<Mesh>::default()));
+        assert_eq!(&rows[3][18..25], ["10", "2", "9", "27", "1", "3", "4"]);
+        assert_eq!(&rows[2][18..25], &rows[3][18..25]);
+    }
 }

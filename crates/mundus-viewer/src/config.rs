@@ -791,6 +791,31 @@ mod tests {
     }
 
     #[test]
+    fn shadow_cascade_workload_requires_an_explicit_timed_flight() {
+        let resolve = |json: &[u8], route| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, route)
+        };
+        let timing = br#"{"profiling":{"gpu_frame_timing":true}}"#;
+        let enabled =
+            br#"{"profiling":{"gpu_frame_timing":true,"shadow_cascade_diagnostics":true}}"#;
+        assert!(!resolve(timing, true).unwrap().shadow_cascade_diagnostics);
+        assert!(resolve(enabled, true).unwrap().shadow_cascade_diagnostics);
+        assert!(resolve(enabled, false).is_err());
+        assert!(
+            resolve(
+                br#"{"profiling":{"shadow_cascade_diagnostics":true}}"#,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            Overrides::from_json(br#"{"profiling":{"shadow_cascade_diagnostics":null}}"#).is_err()
+        );
+    }
+
+    #[test]
     fn gpu_frame_timing_requires_a_flight_route_and_defaults_off() {
         let on = || Overrides::from_json(br#"{"profiling":{"gpu_frame_timing":true}}"#).unwrap();
         assert!(
