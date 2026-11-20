@@ -5201,3 +5201,93 @@ sampling. Приёмка App/Render/present ждёт обычных полёто
 Goal API active, полный импорт не предъявлен.
 [CPU replay](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/prepared-skin-cpu/report.json) ·
 [Release receipt](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/prepared-skin-build/manifest.json)
+
+### 2026-11-20. Полёт с подготовленными rotations и профиль размеров
+
+Предыдущий turn — прогресс. 862d881 отслеживает повторяемый
+отказ от par_iter, закрытый count-trigger и 1 280 000
+побайтно проверенных rotation результатов serial 8383658.
+Ветка goal/engine-foundation чистая, её код совпадает с a9abae6.
+Сначала обычный A/B/B/A на исходном 200k V7, 5000 weighted,
+2277 groups, 97 mip, три mesh slots, без изменения FIFO
+и камеры. A точный frozen 9831a1e, тот же код что в базе
+кандидата. B exact 8383658. Сверяем Game, App, Render, GPU,
+PresentMon, старт и память на одинаковых позах и фокусе.
+Цель сначала отсеять рост p95/p99. CPU-only выигрыш 7,5%
+на sampling остаётся отдельным. Для интеграции ещё нужны
+проверенная fixed-time картинка и editor round trip.
+
+Отдельный диагностический worktree из b4e8457, прежний
+signed HAL и feature без Tracy. Дополнительный фиксированный
+набор атомарных счётчиков live bytes/requests по floor(log2(size)).
+Alloc/zeroed добавляют только успехи. Успешный realloc
+переносит старую и новую величину, failure оставляет старые.
+Без аллокаций/стека/lock на пути учёта. Raw flight.csv
+остаётся пригодным предыдущим декодерам, отдельный sidecar
+с exact row/common clock, скаляр до/после и sparse бакетами.
+Один снимок не атомарен между потоками. Сверяем баланс
+и одинаковые pose/lap окна, количественно учитываем skew.
+
+Самопроверка. В тесте точные bytes/count, boundary классы,
+realloc grow/shrink/failure, независимый общий итог и нулевой
+тестовый хвост. Нативно те же 11 laps/22 legs, 97/3/2183,
+0 holds, exact signed exe/HAL/pack, allocator sidecar rows и
+пассивный focus. Сопоставляем с исходными timestamps и
+скалярным b4e8457, выбираем size classes только при устойчивом
+вкладе в одно и то же наблюдённое увеличение. Если рост не
+повторится, фиксируем измеренное окно как таковое. GPU слот
+один, CPU сборки после ordinary flight.
+
+Ordinary 8383658 прошёл 4 полёта, заверенный pack и startup,
+все 5000 weighted, 2277 groups, 97 mip и три меша.
+В сопоставимом foreground 6499 строк/руку за 54,151 с и
+4762 за 39,68 с. p95 App 9,249→9,032 и 9,326→9,040,
+Game 4,065→3,937 и 4,171→3,949, Render 8,693→8,483
+и 8,741→8,466 мс. p99 App 10,101→9,741 и 10,122→9,789.
+Median App ~8,33 мс, p95 фактического показа ~8,35 мс.
+GPU whole-graph изменился в этих полётах, без атрибуции
+работе CPU sampler.
+
+На первом западном Render +1,687 и +1,041 мс при start
+x в пределах 2 см и одинаковом sampled foreground.
+Первые 31 м (49 кадров/руку) дали p95 App 10,119→9,787
+и 10,002→9,767, Render p95 также ниже. Первые 2 с дали
+p95 App 9,677→9,199 и 10,002→9,320, Render p99
+9,628→10,056 и 9,715→10,532. Локальный Render хвост
+сохраняется в отчёте. С учётом наблюдаемого App и общего
+улучшения продолжаем fixed-time и editor проверки.
+[Обычный ABBA](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/prepared-skin-performance/ordinary-abba/summary.json)
+
+Размеры heap: b3231828b2700a0cf82e7587b84da8c1b5c39f03
+напрямую от b4e8457. Схема sidecar согласована с двумя
+независимыми декодерами. Малый замкнутый контроль разбирает
+перенос 524 288→1 048 576 B между классами, requests −1/+1,
+skew и оборванный хвост. Для native допуска нужен frozen
+viewer, полный signed preflight и свободный слот.
+
+Fixed-time визуальный A/B прошёл на 8383658. Три 1280×720
+PNG побайтно одинаковы в loose/pack и прежнем эталоне.
+ROI движения ветвей 25 569 / 18 489 pixels, отбрасываемые
+тени 21 898 изменённых pixels у receiver. Матрицы того же
+кадра сопоставлены по двум ветвям с max abs error 5,15e−7.
+Два пересечения в pack: skin registration 2→0→2,
+reservation 2048→none→2048, fresh IDs / offsets {0,8}
+переиспользованы. PIDs/оригинальные mounts закрыты/сверены.
+[Native proof](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/prepared-skin-visual/native-8383658-1/report.json)
+
+Authoring round trip прошёл на 8383658 с точным обычным
+viewer и cooker одного коммита. Height, Smooth, Paint
+и placement undo/redo/save попали в отдельный layer.
+97 samples, 1734 проверки высоты/материала, 2 изменённые
+pages, 13 seam samples, 7 exact edges. Reopen и pack
+прочли ту же авторскую запись и ROI совпал (0 отличий,
+10 225 отличий от исходника). Incremental 6 новых,
+13 reused, 35 199 B. Повторный cook 19 reused и 0 B
+изменений. Все 13 process receipts exit 0.
+[Editor proof](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/prepared-skin-editor/run-8383658/report.json)
+
+Интегрируем 8383658 локально, учитывая улучшение
+обычных p95/p99 и измеренный частный хвост Render
+у разворота. Порог App 8,33 мс, устойчивое private RAM
+и полномасштабный целевой импорт остаются открыты.
+Отдельный size-profile готовится с того же b4e8457.
