@@ -376,6 +376,34 @@ terrain cut. На 12975021 сравнили свет в фиксированны
 [Контровой свет на 145 м](../../../artifacts/coastal-highlands/grass-distance-current/transmission-12975021-1/anchor-145m/anchor-145m-paired.png) ·
 [Четыре пролёта](../../../artifacts/coastal-highlands/grass-distance-current/cards-d90beaa-ownership-abba.json)
 
+### Дальний каскад теней крон
+
+В `config/viewer-coastal-continental.json` поле `static_shadow_lod`
+задаёт три cooked mesh ID и предел ошибки 0,5 texel. На C3
+основного солнца движок может взять более грубый резидентный
+LOD этих крон. Исходные материал и диапазон инстансов служат
+обоим вариантам. Выбор автоматически возвращается к исходному
+мешу без подходящего GPU-ресурса.
+
+На 44707067 сравнили два порядка обычных пролётов и Tracy
+с одинаковыми масками травы и 0,20 diffuse transmission.
+В обоих сравнениях GPU C3 ускорился на 3,74 мс по медиане.
+В обычных пролётах p95 GPU Graph снизился на 3,37–3,64 мс.
+В фиксированном C3-контроле средняя яркость изменилась на
+0,007%. Кадры Portal Lab совпали побайтно. Набор запрошенных
+mesh/tier совпал, эффект на объём процессной памяти остаётся
+открытым. [Оба порядка пролёта](../../../artifacts/coastal-highlands/shadow-cascade-proof/far-4470706-2-on/repeated-pairs.json) ·
+[Фиксированный контроль](../../../artifacts/coastal-highlands/shadow-cascade-proof/far-4470706-1-on/fixed-comparison/report.json)
+
+Обычный пролёт с файлом пресета и диагностикой подтвердил
+312/368 moving samples с заменой в C3. Медианное сокращение
+входной геометрии составило 11,80%. GPU Graph p95 59,12 мс,
+целевое стартовое покрытие готово за 5,96 с. В отдельном
+Portal Lab на том же viewer сохранены 109 правок terrain,
+проверены швы после cook и по одному проходу в обе стороны.
+[Пролёт из пресета](../../../artifacts/coastal-highlands/shadow-cascade-proof/configured-4470706-1/report.json) ·
+[Редактор и pack](../../../artifacts/coastal-highlands/shadow-cascade-proof/configured-4470706-1/editor-roundtrip/report.json)
+
 ## Объединение записей статических экземпляров
 
 В обычном Vulkan sweep 092bba0 возле X702 на возврате
