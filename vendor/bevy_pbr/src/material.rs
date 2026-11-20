@@ -70,6 +70,8 @@ use core::{
     marker::PhantomData,
 };
 use smallvec::SmallVec;
+#[cfg(feature = "trace")]
+use std::time::{Duration, Instant};
 use tracing::error;
 
 pub const MATERIAL_BIND_GROUP_INDEX: usize = 3;
@@ -954,6 +956,116 @@ pub fn check_entities_needing_specialization<M>(
     }
 }
 
+macro_rules! count_material_turn {
+    ($shape:ident, $field:ident) => {
+        #[cfg(feature = "trace")]
+        if let Some(shape) = $shape.as_mut() {
+            shape.$field += 1;
+        }
+    };
+}
+
+#[cfg(feature = "trace")]
+macro_rules! material_turn_span {
+    ($shape:ident, $name:literal) => {
+        $shape.as_ref().map(|_| {
+            tracing::debug_span!(target: "mundus_material_turn", $name).entered()
+        })
+    };
+}
+
+#[cfg(feature = "trace")]
+fn material_turn_enabled() -> bool {
+    tracing::enabled!(target: "mundus_material_turn", tracing::Level::DEBUG)
+}
+
+#[cfg(feature = "trace")]
+const RESOLVE_SAMPLE_INTERVAL: usize = 64;
+
+#[cfg(feature = "trace")]
+#[derive(Default)]
+struct SpecializeTurn {
+    views: usize,
+    eligible_views: usize,
+    view_wipes: usize,
+    invalidated: usize,
+    candidates: usize,
+    view_cache_hits: usize,
+    pending: usize,
+    missing_mesh: usize,
+    missing_callback: usize,
+    callbacks: usize,
+    published: usize,
+    errors: usize,
+    resolve_samples: usize,
+    resolve_sample_time: Duration,
+    publish_samples: usize,
+    publish_sample_time: Duration,
+}
+
+#[cfg(feature = "trace")]
+#[derive(Clone, Copy, Default)]
+struct GlobalPipelineLookups {
+    hits: usize,
+    misses: usize,
+}
+
+#[cfg(feature = "trace")]
+std::thread_local! {
+    static GLOBAL_PIPELINE_LOOKUPS: core::cell::Cell<Option<GlobalPipelineLookups>> =
+        const { core::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "trace")]
+struct GlobalPipelineProbe(Option<GlobalPipelineLookups>);
+
+#[cfg(feature = "trace")]
+impl GlobalPipelineProbe {
+    fn begin() -> Self {
+        Self(GLOBAL_PIPELINE_LOOKUPS.replace(Some(GlobalPipelineLookups::default())))
+    }
+
+    fn finish(self) -> GlobalPipelineLookups {
+        GLOBAL_PIPELINE_LOOKUPS.get().unwrap_or_default()
+    }
+}
+
+#[cfg(feature = "trace")]
+impl Drop for GlobalPipelineProbe {
+    fn drop(&mut self) {
+        GLOBAL_PIPELINE_LOOKUPS.set(self.0);
+    }
+}
+
+#[cfg(feature = "trace")]
+fn count_global_pipeline_lookup(hit: bool) {
+    GLOBAL_PIPELINE_LOOKUPS.with(|active| {
+        if let Some(mut counts) = active.get() {
+            counts.hits += usize::from(hit);
+            counts.misses += usize::from(!hit);
+            active.set(Some(counts));
+        }
+    });
+}
+
+#[cfg(feature = "trace")]
+#[derive(Default)]
+struct QueueMaterialTurn {
+    views: usize,
+    eligible_views: usize,
+    dequeue_requests: usize,
+    candidates: usize,
+    missing_pipeline: usize,
+    pending: usize,
+    missing_slabs: usize,
+    deferred_cache_only: usize,
+    missing_draw_function: usize,
+    opaque: usize,
+    alpha_mask: usize,
+    transmissive: usize,
+    transparent: usize,
+}
+
 pub(crate) struct SpecializationWorkItem {
     visible_entity: MainEntity,
     retained_view_entity: RetainedViewEntity,
@@ -997,8 +1109,12 @@ pub(crate) fn specialize_material_meshes(
 ) {
     work_items.clear();
     all_views.clear();
+    #[cfg(feature = "trace")]
+    let mut shape = material_turn_enabled().then(SpecializeTurn::default);
 
     {
+        #[cfg(feature = "trace")]
+        let _gather = material_turn_span!(shape, "material_specialize.gather");
         let SpecializeMaterialMeshesSystemParam {
             render_meshes,
             render_materials,
@@ -1018,6 +1134,7 @@ pub(crate) fn specialize_material_meshes(
         } = state.get_mut(world).unwrap();
 
         for (view, visible_entities) in &views {
+            count_material_turn!(shape, views);
             all_views.insert(view.retained_view_entity);
 
             if !transparent_render_phases.contains_key(&view.retained_view_entity)
@@ -1035,6 +1152,7 @@ pub(crate) fn specialize_material_meshes(
             let Some(render_visible_mesh_entities) = visible_entities.get::<Mesh3d>() else {
                 continue;
             };
+            count_material_turn!(shape, eligible_views);
 
             let mut maybe_specialized_material_pipeline_cache =
                 specialized_material_pipeline_cache.get_mut(&view.retained_view_entity);
@@ -1044,13 +1162,25 @@ pub(crate) fn specialize_material_meshes(
             if let Some(ref mut specialized_material_pipeline_cache) =
                 maybe_specialized_material_pipeline_cache
             {
+                #[cfg(feature = "trace")]
+                let _invalidate = material_turn_span!(shape, "material_specialize.invalidate");
                 if dirty_specializations
                     .must_wipe_specializations_for_view(view.retained_view_entity)
                 {
+                    count_material_turn!(shape, view_wipes);
+                    #[cfg(feature = "trace")]
+                    if let Some(shape) = shape.as_mut() {
+                        shape.invalidated += specialized_material_pipeline_cache.len();
+                    }
                     specialized_material_pipeline_cache.clear();
                 } else {
                     for &renderable_entity in dirty_specializations.iter_to_despecialize() {
-                        specialized_material_pipeline_cache.remove(&renderable_entity);
+                        let _removed =
+                            specialized_material_pipeline_cache.remove(&renderable_entity);
+                        #[cfg(feature = "trace")]
+                        if let Some(shape) = shape.as_mut() {
+                            shape.invalidated += usize::from(_removed.is_some());
+                        }
                     }
                 }
             }
@@ -1065,12 +1195,14 @@ pub(crate) fn specialize_material_meshes(
                 render_visible_mesh_entities,
                 &view_pending_mesh_material_queues.prev_frame,
             ) {
+                count_material_turn!(shape, candidates);
                 if maybe_specialized_material_pipeline_cache
                     .as_ref()
                     .is_some_and(|specialized_material_pipeline_cache| {
                         specialized_material_pipeline_cache.contains_key(visible_entity)
                     })
                 {
+                    count_material_turn!(shape, view_cache_hits);
                     continue;
                 }
 
@@ -1081,6 +1213,7 @@ pub(crate) fn specialize_material_meshes(
                 let Some(material_instance) =
                     render_material_instances.instances.get(visible_entity)
                 else {
+                    count_material_turn!(shape, pending);
                     view_pending_mesh_material_queues
                         .current_frame
                         .insert((*render_entity, *visible_entity));
@@ -1089,15 +1222,18 @@ pub(crate) fn specialize_material_meshes(
                 let Some(mesh_instance) =
                     render_mesh_instances.render_mesh_queue_data(*visible_entity)
                 else {
+                    count_material_turn!(shape, pending);
                     view_pending_mesh_material_queues
                         .current_frame
                         .insert((*render_entity, *visible_entity));
                     continue;
                 };
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
+                    count_material_turn!(shape, missing_mesh);
                     continue;
                 };
                 let Some(material) = render_materials.get(material_instance.asset_id) else {
+                    count_material_turn!(shape, pending);
                     view_pending_mesh_material_queues
                         .current_frame
                         .insert((*render_entity, *visible_entity));
@@ -1157,7 +1293,22 @@ pub(crate) fn specialize_material_meshes(
         pending_mesh_material_queues.expire_stale_views(&all_views);
     }
 
+    #[cfg(feature = "trace")]
+    let work_item_count = work_items.len();
+    #[cfg(feature = "trace")]
+    let cache_probe = shape.as_ref().map(|_| GlobalPipelineProbe::begin());
+    #[cfg(feature = "trace")]
+    let resolve_span = material_turn_span!(shape, "material_specialize.resolve_publish");
     for item in work_items.drain(..) {
+        // Resolution and publication are interleaved. Sparse timestamps break down
+        // the loop without an extra pass or a tracing zone for each mesh.
+        #[cfg(feature = "trace")]
+        let resolve_start = shape.as_ref().and_then(|shape| {
+            shape
+                .callbacks
+                .is_multiple_of(RESOLVE_SAMPLE_INTERVAL)
+                .then(Instant::now)
+        });
         let key = ErasedMaterialPipelineKey {
             type_id: item.material_type_id,
             mesh_key: ErasedMeshPipelineKey::new(item.mesh_key),
@@ -1165,23 +1316,71 @@ pub(crate) fn specialize_material_meshes(
         };
 
         let Some(base_specialize) = item.properties.base_specialize else {
+            count_material_turn!(shape, missing_callback);
             continue;
         };
-        match base_specialize(world, key, &item.layout, &item.properties) {
+        count_material_turn!(shape, callbacks);
+        let resolved = base_specialize(world, key, &item.layout, &item.properties);
+        #[cfg(feature = "trace")]
+        let publish_start = shape.as_mut().zip(resolve_start).map(|(shape, start)| {
+            let next = Instant::now();
+            shape.resolve_samples += 1;
+            shape.resolve_sample_time += next - start;
+            next
+        });
+        match resolved {
             Ok(pipeline_id) => {
                 world
                     .resource_mut::<SpecializedMaterialPipelineCache>()
                     .entry(item.retained_view_entity)
                     .or_default()
                     .insert(item.visible_entity, pipeline_id);
+                #[cfg(feature = "trace")]
+                if let Some(shape) = shape.as_mut() {
+                    shape.published += 1;
+                    if let Some(start) = publish_start {
+                        shape.publish_samples += 1;
+                        shape.publish_sample_time += start.elapsed();
+                    }
+                }
             }
-            Err(err) => error!("{}", err),
+            Err(err) => {
+                count_material_turn!(shape, errors);
+                error!("{}", err);
+            }
         }
     }
+    #[cfg(feature = "trace")]
+    drop(resolve_span);
+    #[cfg(feature = "trace")]
+    let global = cache_probe
+        .map(GlobalPipelineProbe::finish)
+        .unwrap_or_default();
 
+    #[cfg(feature = "trace")]
+    let retain_span = material_turn_span!(shape, "material_specialize.retain_views");
     world
         .resource_mut::<SpecializedMaterialPipelineCache>()
         .retain(|view, _| all_views.contains(view));
+    #[cfg(feature = "trace")]
+    drop(retain_span);
+
+    #[cfg(feature = "trace")]
+    if let Some(shape) = shape {
+        let _shape = tracing::debug_span!(target: "mundus_material_turn", "material_specialize.shape",
+            views = shape.views, eligible_views = shape.eligible_views,
+            view_wipes = shape.view_wipes, invalidated = shape.invalidated,
+            candidates = shape.candidates, view_cache_hits = shape.view_cache_hits,
+            pending = shape.pending, missing_mesh = shape.missing_mesh, work_items = work_item_count,
+            callbacks = shape.callbacks, missing_callback = shape.missing_callback,
+            global_hits = global.hits, global_misses = global.misses,
+            published = shape.published, errors = shape.errors,
+            sample_interval = RESOLVE_SAMPLE_INTERVAL, resolve_samples = shape.resolve_samples,
+            resolve_sample_ns = shape.resolve_sample_time.as_nanos() as u64,
+            publish_samples = shape.publish_samples,
+            publish_sample_ns = shape.publish_sample_time.as_nanos() as u64,
+        ).entered();
+    }
 }
 
 /// For each view, iterates over all the meshes visible from that view and adds
@@ -1210,7 +1409,10 @@ pub fn queue_material_meshes(
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
+    #[cfg(feature = "trace")]
+    let mut shape = material_turn_enabled().then(QueueMaterialTurn::default);
     for (view, visible_entities, has_transmission) in &views {
+        count_material_turn!(shape, views);
         let (
             Some(opaque_phase),
             Some(alpha_mask_phase),
@@ -1235,17 +1437,25 @@ pub fn queue_material_meshes(
         let Some(render_visible_mesh_entities) = visible_entities.get::<Mesh3d>() else {
             continue;
         };
+        count_material_turn!(shape, eligible_views);
 
         // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
+        #[cfg(feature = "trace")]
+        let dequeue_span = material_turn_span!(shape, "material_queue.dequeue");
         for &main_entity in dirty_specializations
             .iter_to_dequeue(view.retained_view_entity, render_visible_mesh_entities)
         {
+            count_material_turn!(shape, dequeue_requests);
             opaque_phase.remove(main_entity);
             alpha_mask_phase.remove(main_entity);
             transmissive_phase.remove(Entity::PLACEHOLDER, main_entity);
             transparent_phase.remove(Entity::PLACEHOLDER, main_entity);
         }
+        #[cfg(feature = "trace")]
+        drop(dequeue_span);
 
+        #[cfg(feature = "trace")]
+        let _enqueue_span = material_turn_span!(shape, "material_queue.enqueue");
         // Fetch the pending mesh material queues for this view.
         let view_pending_mesh_material_queues = pending_mesh_material_queues
             .get_mut(&view.retained_view_entity)
@@ -1261,10 +1471,12 @@ pub fn queue_material_meshes(
             &view_pending_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {
+            count_material_turn!(shape, candidates);
             let Some(pipeline_id) = view_specialized_material_pipeline_cache
                 .get(visible_entity)
                 .copied()
             else {
+                count_material_turn!(shape, missing_pipeline);
                 continue;
             };
 
@@ -1274,6 +1486,7 @@ pub fn queue_material_meshes(
             // materials and bail.
             let Some(material_instance) = render_material_instances.instances.get(visible_entity)
             else {
+                count_material_turn!(shape, pending);
                 view_pending_mesh_material_queues
                     .current_frame
                     .insert((*render_entity, *visible_entity));
@@ -1281,12 +1494,14 @@ pub fn queue_material_meshes(
             };
             let Some(mesh_instance) = render_mesh_instances.render_mesh_queue_data(*visible_entity)
             else {
+                count_material_turn!(shape, pending);
                 view_pending_mesh_material_queues
                     .current_frame
                     .insert((*render_entity, *visible_entity));
                 continue;
             };
             let Some(material) = render_materials.get(material_instance.asset_id) else {
+                count_material_turn!(shape, pending);
                 view_pending_mesh_material_queues
                     .current_frame
                     .insert((*render_entity, *visible_entity));
@@ -1295,6 +1510,7 @@ pub fn queue_material_meshes(
 
             // Fetch the slabs that this mesh resides in.
             let Some(mesh_slabs) = mesh_allocator.mesh_slabs(&mesh_instance.mesh_asset_id()) else {
+                count_material_turn!(shape, missing_slabs);
                 continue;
             };
 
@@ -1318,6 +1534,7 @@ pub fn queue_material_meshes(
                         .properties
                         .get_draw_function(MainPassTransmissiveDrawFunction)
                     else {
+                        count_material_turn!(shape, missing_draw_function);
                         continue;
                     };
                     transmissive_phase.add_retained(Transmissive3d {
@@ -1345,6 +1562,7 @@ pub fn queue_material_meshes(
                         // Filled in later.
                         distance: 0.0,
                     });
+                    count_material_turn!(shape, transmissive);
                 }
                 RenderPhaseType::Opaque => {
                     if material.properties.render_method == OpaqueRendererMethod::Deferred {
@@ -1353,12 +1571,14 @@ pub fn queue_material_meshes(
                         // way, we know we don't need to re-examine it in future
                         // frames.
                         opaque_phase.update_cache(*visible_entity, None);
+                        count_material_turn!(shape, deferred_cache_only);
                         continue;
                     }
                     let Some(draw_function) = material
                         .properties
                         .get_draw_function(MainPassOpaqueDrawFunction)
                     else {
+                        count_material_turn!(shape, missing_draw_function);
                         continue;
                     };
                     let batch_set_key = Opaque3dBatchSetKey {
@@ -1384,6 +1604,7 @@ pub fn queue_material_meshes(
                             &gpu_preprocessing_support,
                         ),
                     );
+                    count_material_turn!(shape, opaque);
                 }
                 // Alpha mask
                 RenderPhaseType::AlphaMask => {
@@ -1393,12 +1614,14 @@ pub fn queue_material_meshes(
                         // way, we know we don't need to re-examine it in future
                         // frames.
                         alpha_mask_phase.update_cache(*visible_entity, None);
+                        count_material_turn!(shape, deferred_cache_only);
                         continue;
                     }
                     let Some(draw_function) = material
                         .properties
                         .get_draw_function(MainPassAlphaMaskDrawFunction)
                     else {
+                        count_material_turn!(shape, missing_draw_function);
                         continue;
                     };
                     let batch_set_key = OpaqueNoLightmap3dBatchSetKey {
@@ -1420,12 +1643,14 @@ pub fn queue_material_meshes(
                             &gpu_preprocessing_support,
                         ),
                     );
+                    count_material_turn!(shape, alpha_mask);
                 }
                 RenderPhaseType::Transparent => {
                     let Some(draw_function) = material
                         .properties
                         .get_draw_function(MainPassTransparentDrawFunction)
                     else {
+                        count_material_turn!(shape, missing_draw_function);
                         continue;
                     };
                     transparent_phase.add_retained(Transparent3d {
@@ -1453,9 +1678,24 @@ pub fn queue_material_meshes(
                         // Filled in later.
                         distance: 0.0,
                     });
+                    count_material_turn!(shape, transparent);
                 }
             }
         }
+    }
+
+    #[cfg(feature = "trace")]
+    if let Some(shape) = shape {
+        let _shape = tracing::debug_span!(target: "mundus_material_turn", "material_queue.shape",
+            views = shape.views, eligible_views = shape.eligible_views,
+            dequeue_requests = shape.dequeue_requests, candidates = shape.candidates,
+            missing_pipeline = shape.missing_pipeline, pending = shape.pending,
+            missing_slabs = shape.missing_slabs, deferred_cache_only = shape.deferred_cache_only,
+            missing_draw_function = shape.missing_draw_function,
+            opaque = shape.opaque, alpha_mask = shape.alpha_mask,
+            transmissive = shape.transmissive, transparent = shape.transparent,
+        )
+        .entered();
     }
 }
 
@@ -1552,9 +1792,13 @@ pub fn base_specialize(
         world.get_resource::<SpecializedMeshPipelines<MaterialPipelineSpecializer>>()
         && let Some(id) = pipelines.get_pipeline(&key, layout)
     {
+        #[cfg(feature = "trace")]
+        count_global_pipeline_lookup(true);
         return Ok(id);
     }
 
+    #[cfg(feature = "trace")]
+    count_global_pipeline_lookup(false);
     world.resource_scope(
         |world, mut pipelines: Mut<SpecializedMeshPipelines<MaterialPipelineSpecializer>>| {
             let mesh_pipeline = world.resource::<MeshPipeline>().clone();
