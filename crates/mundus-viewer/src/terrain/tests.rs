@@ -27,6 +27,7 @@ impl Fixture {
             Budgets::default(),
             Budgets::default(),
             crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE,
+            crate::config::DEFAULT_TERRAIN_DETAIL_RADIUS_METERS,
             Duration::ZERO,
             None,
         )
@@ -767,6 +768,26 @@ fn held_portal_requests_the_actual_exit_when_its_mapped_eye_is_many_cells_away()
     f.world.resource_mut::<Motion>().0 = Some(target);
     f.world.run_system_once(advance).unwrap();
     assert_eq!(f.world.resource::<Pilot>().space, "observatory");
+}
+
+#[test]
+fn terrain_detail_radius_selects_fine_pages_and_yields_to_scripted_overrides() {
+    let mut f = Fixture::new(3, false);
+    f.terrain.rooms.get_mut("yard").unwrap().eye = Some(Vec2::splat(8.));
+    for x in 0..3 {
+        f.upload(x, 0, true);
+        f.poll();
+    }
+    let candidates = |t: &TerrainStream| t.rooms["yard"].detail_candidates(t.radius()).len();
+    assert_eq!(candidates(&f.terrain), 1);
+    f.terrain.detail_radius_meters = 112.;
+    assert_eq!(candidates(&f.terrain), 3);
+    for (radius, expected) in [(-1., 0), (4., 1), (12., 2)] {
+        f.terrain.radius_override = Some(radius);
+        assert_eq!(candidates(&f.terrain), expected);
+    }
+    f.terrain.radius_override = None;
+    assert_eq!(candidates(&f.terrain), 3);
 }
 
 #[test]

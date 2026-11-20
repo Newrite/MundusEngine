@@ -16,6 +16,7 @@ use crate::residency::Budgets;
 
 pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32::new(128).unwrap();
 pub(crate) const DEFAULT_GRASS_CANDIDATES_PER_PAGE: usize = 32_768;
+pub(crate) const DEFAULT_TERRAIN_DETAIL_RADIUS_METERS: f32 = 6.5;
 const MAX_GRASS_CANDIDATES_PER_PAGE: usize = 131_072;
 
 type Resolution = [NonZeroU32; 2];
@@ -39,6 +40,8 @@ pub struct Overrides {
     pub terrain: BudgetOverrides,
     #[serde(deserialize_with = "specified")]
     grass_candidates_per_page: Option<usize>,
+    #[serde(deserialize_with = "specified")]
+    terrain_detail_radius_meters: Option<f32>,
     #[serde(deserialize_with = "object")]
     pub terrain_overview: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -229,6 +232,7 @@ pub struct Settings {
     pub mesh: Budgets,
     pub terrain: Budgets,
     pub grass_candidates_per_page: usize,
+    pub terrain_detail_radius_meters: f32,
     pub terrain_overview: Budgets,
     pub resolution: WindowResolution,
     pub present_mode: PresentMode,
@@ -305,6 +309,10 @@ impl Overrides {
                 .grass_candidates_per_page
                 .or(file.grass_candidates_per_page)
                 .unwrap_or(DEFAULT_GRASS_CANDIDATES_PER_PAGE),
+            terrain_detail_radius_meters: self
+                .terrain_detail_radius_meters
+                .or(file.terrain_detail_radius_meters)
+                .unwrap_or(DEFAULT_TERRAIN_DETAIL_RADIUS_METERS),
             terrain_overview: self.terrain_overview.with_defaults(
                 file.terrain_overview,
                 Budgets {
@@ -356,6 +364,9 @@ impl Overrides {
                 .or(file.profiling.tracy)
                 .unwrap_or(false),
         };
+        if !(0.0..=1024.0).contains(&settings.terrain_detail_radius_meters) {
+            return Err("terrain_detail_radius_meters must be between 0 and 1024".into());
+        }
         if settings.grass_candidates_per_page > MAX_GRASS_CANDIDATES_PER_PAGE {
             return Err(format!(
                 "grass_candidates_per_page must be at most {MAX_GRASS_CANDIDATES_PER_PAGE}"
@@ -508,6 +519,25 @@ mod tests {
                 options.flight_evidence.is_some(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn terrain_detail_radius_defaults_to_legacy_and_accepts_finite_meters() {
+        let parse = |json: &str| -> Result<f32, Box<dyn Error>> {
+            Ok(Overrides::from_json(json.as_bytes())?
+                .resolve(None, false, false)?
+                .terrain_detail_radius_meters)
+        };
+        assert_eq!(parse("{}").unwrap(), 6.5);
+        for meters in [0., 112., 1024.] {
+            assert_eq!(
+                parse(&format!(r#"{{"terrain_detail_radius_meters":{meters}}}"#)).unwrap(),
+                meters
+            );
+        }
+        for value in ["-1", "1024.5", "1e100", "null"] {
+            assert!(parse(&format!(r#"{{"terrain_detail_radius_meters":{value}}}"#)).is_err());
+        }
     }
 
     #[test]

@@ -393,6 +393,7 @@ pub(crate) struct TerrainStream {
     vfs: Arc<Vfs>,
     budgets: Budgets,
     grass_candidates_per_page: usize,
+    detail_radius_meters: f32,
     colors: Option<Arc<TerrainColors>>,
     delay: Duration,
     rooms: BTreeMap<Arc<str>, Room>,
@@ -416,6 +417,7 @@ impl TerrainStream {
         budgets: Budgets,
         overview_budgets: Budgets,
         grass_candidates_per_page: usize,
+        detail_radius_meters: f32,
         delay: Duration,
         evidence: Option<&Path>,
     ) -> io::Result<Self> {
@@ -431,6 +433,7 @@ impl TerrainStream {
             vfs,
             budgets,
             grass_candidates_per_page,
+            detail_radius_meters,
             colors: None,
             delay,
             rooms: default(),
@@ -627,7 +630,7 @@ impl TerrainStream {
         Ok(())
     }
     fn radius(&self) -> f32 {
-        self.radius_override.unwrap_or(6.5)
+        self.radius_override.unwrap_or(self.detail_radius_meters)
     }
     fn note(
         &mut self,
