@@ -392,6 +392,7 @@ pub(crate) struct TerrainStream {
     overview: overview::Overview,
     vfs: Arc<Vfs>,
     budgets: Budgets,
+    grass_candidates_per_page: usize,
     colors: Option<Arc<TerrainColors>>,
     delay: Duration,
     rooms: BTreeMap<Arc<str>, Room>,
@@ -414,6 +415,7 @@ impl TerrainStream {
         vfs: Arc<Vfs>,
         budgets: Budgets,
         overview_budgets: Budgets,
+        grass_candidates_per_page: usize,
         delay: Duration,
         evidence: Option<&Path>,
     ) -> io::Result<Self> {
@@ -428,6 +430,7 @@ impl TerrainStream {
             overview: overview::Overview::new(overview_budgets, evidence)?,
             vfs,
             budgets,
+            grass_candidates_per_page,
             colors: None,
             delay,
             rooms: default(),
@@ -1201,12 +1204,13 @@ impl TerrainStream {
         let room = &self.rooms[&r.space];
         let source = room.source.clone();
         let colors = room.colors.clone();
+        let grass_limit = self.grass_candidates_per_page;
         let (vfs, delay, request) = (self.vfs.clone(), self.delay, r.clone());
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            source.build(vfs, &request, snapshot, colors.as_deref())
+            source.build(vfs, &request, snapshot, colors.as_deref(), grass_limit)
         });
         self.note("request", &r, None, 0, GrassCounts::default())?;
         self.job = Some(Job {
@@ -1323,7 +1327,7 @@ impl TerrainStream {
                     view: if room.main { "main" } else { "portal" },
                     cost: *page.fine_cost.get_or_insert_with(|| {
                         room.source
-                            .cost(page.coarse.request.coord, TerrainLod::Fine)
+                            .fine_cost(page.coarse.request.coord, self.grass_candidates_per_page)
                     }),
                     ..page.coarse.request.clone()
                 };

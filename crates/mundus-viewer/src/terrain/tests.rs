@@ -26,6 +26,7 @@ impl Fixture {
             vfs.clone(),
             Budgets::default(),
             Budgets::default(),
+            crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE,
             Duration::ZERO,
             None,
         )
@@ -97,7 +98,7 @@ impl Fixture {
 
     fn upload_at(&mut self, coord: [u32; 2], edit_epoch: u64, ready: bool) {
         let room = &self.terrain.rooms["yard"];
-        let cost = room.source.cost(coord, TerrainLod::Coarse);
+        let cost = room.source.coarse_cost(coord);
         self.terrain.reserved += cost.gpu;
         assert!(self.terrain.reserved <= self.terrain.budgets.gpu_bytes);
         assert!(self.terrain.job.is_none());
@@ -187,7 +188,7 @@ fn read_or_gpu_pressure_holds_the_confirmed_coarse_handle_without_a_job() {
         let pinned = draw.coarse.request.cost.gpu;
         let fine_cost = f.terrain.rooms["yard"]
             .source
-            .cost([0, 0], TerrainLod::Fine);
+            .fine_cost([0, 0], f.terrain.grass_candidates_per_page);
         if constrain_read {
             f.terrain.budgets.read_bytes = fine_cost.read - 1;
         } else {
@@ -217,7 +218,9 @@ fn terrain_spawn_capture_waits_for_the_visible_gpu_confirmed_fine_page() {
     let request = Request {
         generation: 2,
         lod: TerrainLod::Fine,
-        cost: room.source.cost([0, 0], TerrainLod::Fine),
+        cost: room
+            .source
+            .fine_cost([0, 0], f.terrain.grass_candidates_per_page),
         ..room.pages[&0].coarse.request.clone()
     };
     f.terrain.reserved += request.cost.gpu;
@@ -253,7 +256,7 @@ fn canceled_upload_stays_stale_if_the_eye_returns_before_gpu_confirmation() {
         lod: TerrainLod::Fine,
         cost: f.terrain.rooms["yard"]
             .source
-            .cost([0, 0], TerrainLod::Fine),
+            .fine_cost([0, 0], f.terrain.grass_candidates_per_page),
         ..draw.coarse.request.clone()
     };
     let pinned = f.terrain.reserved;
@@ -440,7 +443,7 @@ fn late_coarse_cannot_fill_the_core_after_its_window_was_withdrawn() {
 fn repeated_window_traversal_keeps_page_and_draw_records_bounded_at_the_window_budget() {
     let mut f = Fixture::grid(64, 64, false);
     let source = f.terrain.rooms["yard"].source.clone();
-    let page_bytes = source.cost([0, 0], TerrainLod::Coarse).gpu;
+    let page_bytes = source.coarse_cost([0, 0]).gpu;
     assert_eq!(source.page_count(), 4096);
     assert_eq!(source.full_coarse_gpu, u128::from(4096 * page_bytes));
     f.terrain.budgets.gpu_bytes = 25 * page_bytes;
@@ -593,8 +596,8 @@ fn admission_covers_partial_edges_with_more_vertices_than_a_full_coarse_page() {
             max: [1024.; 3],
         },
     );
-    let full = source.cost([0, 0], TerrainLod::Coarse).gpu;
-    let edge = source.cost([6, 3], TerrainLod::Coarse).gpu;
+    let full = source.coarse_cost([0, 0]).gpu;
+    let edge = source.coarse_cost([6, 3]).gpu;
     assert!(edge > full);
     let edge_core = Cores {
         first: Some([5, 3]),
@@ -767,6 +770,86 @@ fn held_portal_requests_the_actual_exit_when_its_mapped_eye_is_many_cells_away()
 }
 
 #[test]
+fn grass_limit_charges_the_whole_fine_page_before_building() {
+    use mundus_world::{GrassPatch, Terrain, TerrainSample};
+
+    IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(1).build());
+    for limit in [0, 114_688] {
+        let mut f = Fixture::new(1, false);
+        f.terrain.grass_candidates_per_page = limit;
+        let room = f.terrain.rooms.get_mut("yard").unwrap();
+        let terrain = Terrain {
+            spacing: 4.0,
+            origin: [0.; 2],
+            dimensions: [17; 2],
+            samples: vec![
+                TerrainSample {
+                    height: 0.,
+                    material: 1
+                };
+                17 * 17
+            ],
+        };
+        let patch = GrassPatch {
+            id: "meadow".into(),
+            min: [0.; 2],
+            max: [64.; 2],
+            density: 40.,
+            seed: 7,
+            blade_height: [0.1, 0.2],
+            blade_width: 0.03,
+            color: [0.2, 0.4, 0.1],
+            terrain_materials: vec![1],
+        };
+        room.source = Arc::new(PageSource::new(
+            (&terrain).into(),
+            PageData::Authoring(terrain),
+            vec![patch],
+            room.source.bounds,
+        ));
+        let expected_bytes = room.source.fine_cost([0, 0], 0).gpu + limit as u64 * 72;
+        f.upload(0, 0, true);
+        f.poll();
+        let coarse_bytes = f.terrain.reserved;
+        let coarse = f.terrain.binding("yard", [0, 0]);
+        f.terrain.budgets.gpu_bytes = coarse_bytes + expected_bytes - 1;
+        f.terrain
+            .schedule(&mut f.rooms, &mut f.world.commands(), None)
+            .unwrap();
+        assert!(f.terrain.held_page("yard", [0, 0]));
+        assert!(f.terrain.job.is_none());
+        assert_eq!(f.terrain.reserved, coarse_bytes);
+        assert_eq!(f.terrain.binding("yard", [0, 0]), coarse);
+
+        f.terrain.budgets.gpu_bytes += 1;
+        f.terrain
+            .schedule(&mut f.rooms, &mut f.world.commands(), None)
+            .unwrap();
+        let job = f.terrain.job.take().unwrap();
+        assert_eq!(job.request.lod, TerrainLod::Fine);
+        assert_eq!(job.request.cost.gpu, expected_bytes);
+        assert_eq!(f.terrain.reserved, f.terrain.budgets.gpu_bytes);
+        let Stage::Reading(task) = job.stage else {
+            panic!("expected a page worker");
+        };
+        let built = block_on(task).0.unwrap();
+        assert_eq!(built.bytes, expected_bytes);
+        assert_eq!(
+            (built.counts.candidates, built.counts.blades),
+            (limit, limit)
+        );
+        assert_eq!(
+            built
+                .grass
+                .iter()
+                .map(|(mesh, _)| mesh.count_vertices())
+                .sum::<usize>(),
+            limit * 3
+        );
+    }
+}
+
+#[test]
 fn fine_page_grass_reservation_matches_ordered_worker_output() {
     use mundus_world::{GrassPatch, Terrain, TerrainSample};
 
@@ -819,6 +902,7 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
         bounds,
     );
     let source = PageSource::new(layout, PageData::Authoring(terrain), patches, bounds);
+    let limit = crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE;
     let request = Request {
         space: "yard".into(),
         digest: None,
@@ -829,10 +913,10 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
         coord: [0, 0],
         lod: TerrainLod::Fine,
         view: "main",
-        cost: source.cost([0, 0], TerrainLod::Fine),
+        cost: source.fine_cost([0, 0], limit),
     };
     let vfs = Arc::new(Vfs::new(vec![]));
-    let (built, read) = source.build(vfs.clone(), &request, None, None);
+    let (built, read) = source.build(vfs.clone(), &request, None, None, limit);
     let built = built.unwrap();
     assert_eq!(read, 0);
     assert_eq!(built.bytes, request.cost.gpu);
@@ -850,7 +934,7 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
             (32 * 3, Color::srgb(0.0, 1.0, 0.0)),
         ],
     );
-    let (direct, _) = direct.build(vfs, &request, None, None);
+    let (direct, _) = direct.build(vfs, &request, None, None, limit);
     let direct = direct.unwrap();
     assert_eq!(built.grass.len(), direct.grass.len());
     for ((indexed, _), (direct, _)) in built.grass.iter().zip(&direct.grass) {

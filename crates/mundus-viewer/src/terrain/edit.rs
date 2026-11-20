@@ -136,7 +136,7 @@ impl TerrainStream {
         };
         room.edits.remaining_gpu = dirty
             .iter()
-            .map(|coord| room.source.cost(*coord, TerrainLod::Coarse).gpu)
+            .map(|coord| room.source.coarse_cost(*coord).gpu)
             .sum();
         room.edits.remaining = dirty;
         self.needs_work = true;
@@ -207,7 +207,7 @@ impl TerrainStream {
         let room = self.rooms.get_mut(name).expect("editing room");
         let e = &mut room.edits;
         if e.remaining.remove(&coord) {
-            e.remaining_gpu -= room.source.cost(coord, TerrainLod::Coarse).gpu;
+            e.remaining_gpu -= room.source.coarse_cost(coord).gpu;
         }
         let staged = e.staged.remove(&coord);
         if e.remaining.is_empty() && e.staged.is_empty() {
