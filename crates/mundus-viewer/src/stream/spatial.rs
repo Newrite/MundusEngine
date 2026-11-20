@@ -188,6 +188,8 @@ fn order_subjects(subjects: &mut [PlacementSubject], mut ordinals: Vec<usize>) -
         return (0..subjects.len()).collect();
     }
     ordinals.reserve_exact(subjects.len() - ordinals.len());
+    #[cfg(test)]
+    locality_replay::PERMUTATION_BYTES.set(ordinals.capacity() * size_of::<usize>());
     let mut subject_positions = vec![usize::MAX; subjects.len()];
     for (position, &ordinal) in ordinals.iter().enumerate() {
         subject_positions[ordinal] = position;
@@ -219,3 +221,8 @@ fn order_subjects(subjects: &mut [PlacementSubject], mut ordinals: Vec<usize>) -
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) mod compact4;
+#[cfg(test)]
+mod locality_replay;

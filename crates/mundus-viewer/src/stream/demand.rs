@@ -104,6 +104,61 @@ impl PlacementDemand {
         }
     }
 
+    #[cfg(test)]
+    fn project_compact4(
+        &mut self,
+        index: &super::spatial::compact4::PlacementIndex,
+        view: &TextureView,
+        main: bool,
+        meshes: bool,
+    ) {
+        let volume = view.culling_volume();
+        for group in &index.groups {
+            let mesh = group.mesh.filter(|_| meshes);
+            let texture_floor = group
+                .texture
+                .map(|s| self.textures.get(&s).map_or(0, |p| p.get(main)));
+            let mesh_floor = mesh.map(|s| self.meshes.get(&s).map_or(0, |p| p.get(main)));
+            let Some(floor) = texture_floor.into_iter().chain(mesh_floor).min() else {
+                continue;
+            };
+            let pixels = index.maximum(group, volume.as_ref(), floor, |bounds| view.pixels(bounds));
+            if pixels == floor {
+                continue;
+            }
+            if let Some(slot) = group.texture {
+                self.textures.entry(slot).or_default().add(main, pixels);
+            }
+            if let Some(slot) = mesh {
+                self.meshes.entry(slot).or_default().add(main, pixels);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn replay_main(&mut self, index: &PlacementIndex, view: &TextureView) {
+        self.textures.clear();
+        self.meshes.clear();
+        for slot in index.groups.iter().filter_map(|g| g.mesh) {
+            self.meshes.entry(slot).or_default().add(true, 0);
+        }
+        self.project(index, view, true, true);
+    }
+
+    #[cfg(test)]
+    pub(super) fn replay_compact4(
+        &mut self,
+        index: &super::spatial::compact4::PlacementIndex,
+        view: &TextureView,
+    ) {
+        self.textures.clear();
+        self.meshes.clear();
+        for slot in index.groups.iter().filter_map(|g| g.mesh) {
+            self.meshes.entry(slot).or_default().add(true, 0);
+        }
+        self.project_compact4(index, view, true, true);
+    }
+
     pub(super) fn collect(
         &mut self,
         stream: &Stream,
