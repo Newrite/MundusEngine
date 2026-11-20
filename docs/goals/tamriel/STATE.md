@@ -58,7 +58,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | START | BLOCKED | `71edc86` на 3440/200k после буферизированного чтения: полный GPU readback 4,221–4,460 с от создания процесса, 96 точных mip, 97 terrain owners и два mesh LOD. Состояние OS/device/shader caches, cold I/O и целевой corpus открыты. [Готовность](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
 | EDITOR | OPEN | На `71edc86` production egui подтвердил выбор из списка, move/Undo/Redo, Height/Smooth/Paint через шов и Save. Независимый loose editor и packed runtime подтвердили pose/base/Inspectable и совпадение ROI. В `7d83481` список проверен на 200k и V7 слой и 66 PNG совпали при повторе. Ray pick и полный целевой мир открыты. [Round trip](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#редактор-и-repack) · [200k](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#список-размещений-на-200-тысяч-строк) |
 | IDENTITY | OPEN | `cc90e36` подтвердил основной depth attachment при выборе авторских границ и тот же `sculpture-west` после V7 Save, reopen, cook, batching и reload в Portal Lab. CPU oracle на `46fde97` проверил 120 лучей на 200k. Выбор по ID примитива, прямой выбор члена cooked batch и целевой мир открыты. [Проверка](VIEWPORT_PICK_EVIDENCE.md) |
-| QUALITY | OPEN | `bd1826f` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, обе locked release, 2×2 exact replay на 5k/200k, независимое ревью, реальный horizon/Tracy, Portal Lab и editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
+| QUALITY | OPEN | `82dde34` прошёл 237 workspace release тестов, fmt, строгий workspace Clippy, парный нативный horizon и контроль skinning и его выгрузки. Source-equivalent код интегрирован в `e182603`. Редакторская проверка глубины на `cc90e36` отдельно замкнула V7 save/reopen/cook/repack. Полный целевой набор открыт. [Проверки](SKINNED_LOAD_EVIDENCE.md) |
 
 ## Работа и исполнители
 
@@ -3454,3 +3454,62 @@ Pack и cooked loose содержат 9 659 одинаковых ключей и
 V7 сцены с двумя ветками, отдельными фазами и управлением их
 тенями. На каждом proof checkpoint итоговый rig привязан
 к реальному размещению и GPU регистрации.
+
+Ревью `74b4546` воспроизвело три дефекта. Взвешивание
+мирового смещения в f32 может вынести даже нормализованную
+вершину из тесного bounds при координате 2 048 м. Конечная
+rest цепочка может выйти за f32 в анимации, и нулевой вес
+такой матрицы передаёт NaN. Генератор принимал сторонний
+rig, который физически не умещается в этом exterior.
+
+Проверяем границу локального переноса каждой палитры,
+включая неиспользуемые кости, и записываем
+`palette_translation_bound` в V7 SkinLayout. Декодер сверяет
+её с actual rig. Для размещения проверяем сумму ограничения
+палитры и world pose. `MeshAsset::local_bounds_at(pose)`
+добавляет запас roundoff для world translation с учётом числа
+костей. Вычисленные границы используются world validator,
+BVH, runtime AABB и сдвигом редактора, а `MeshAsset::fits`
+переиспользует точный контроль углов при генерации. Rigid
+layout и границы прежние. Локальные выходы V7 пересобираются
+под изменённый заголовок. Принятые V6 артефакты не меняются.
+
+Регрессии. Два точно нормализованных веса у малой поверхности
+при координате около 1 500 м. Длинная цепочка 2e38 с нулевым
+весом и поворотом на 180°. Слишком высокий внешний asset и
+посадка возле фактической границы. Повторяем 5k pack/loose.
+
+Ранняя сборка `5914571` на базе ECS `ace267e` прошла 135
+release viewer тестов и strict Clippy на исходнике ECS.
+Обычный Vulkan viewer отдельно открыл два исходных V7 pack.
+Portal Lab 960×600 записал 22 PNG и смог пройти туда и обратно.
+Кадр большого pack создан после `skin_gpu_ready`.
+Логический резерв 5 120 000 B, staging 2 559 808 B, в момент
+сигнала current и previous buffer по 3 188 648 B. Лог
+пишется при extraction. Замер high-water после prepare_skins
+и сравнительный пролёт будут на финальном исходнике.
+[Ранний запуск](../../../artifacts/streamed-skin-native/smoke-5914571/)
+
+`demand_budget_review` (Sol / high) исправляет общий численный
+контракт в `.worktrees/geometry-payload` на
+`work/streamed-skin-bounds`. `streamed_skin_corpus` добавляет
+reuse world fit и атомарную проверку генератора на
+`work/streamed-skin-corpus-bounds`. `streamed_skin_design`
+встраивает один новый helper для BVH, AABB и pose-only edit.
+Текущие V7 входы пока хранятся как до-исправительный набор.
+
+Итог V7. Сборка `82dde34` прошла 237 workspace release тестов,
+fmt, strict workspace Clippy. Код в `e182603` совпадает с
+проверенным по Cargo, crates, tools, config, data, vendor и README.
+Pack/loose 193 506 052 B и 9 659 ключей. В коротком native
+подтверждены матрицы, две тени, release/reuse слотов и одинаковые
+кадры pack/loose при трёх фиксированных контролях.
+
+На ordinary 3440×1440 горизонте p95 интервала приложения
+13,291 → 14,129 мс, Game 2,053 → 7,483 мс, GPU 3,813 → 3,855 мс.
+В движении 54,73 с на вариант, 0 holds, полное покрытие terrain
+и 97 текстурных mip. Полная готовность от начала маршрута
+3,454 → 3,673 с, пиковый WS 760,57 → 798,47 МиБ.
+Отдельный Tracy build того же исходника нужен для разделения
+подготовки поз, propagation, visibility и ожидания render.
+[Доказательства](SKINNED_LOAD_EVIDENCE.md)

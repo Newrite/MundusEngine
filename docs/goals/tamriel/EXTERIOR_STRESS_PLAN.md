@@ -1,7 +1,7 @@
 # Нагрузочный exterior на оригинальных данных
 
 Небольшие образцы по-прежнему проверяют форматы и преобразование
-ассетов. Нагрузочный мир проверяет реальные пути World V6, cook,
+ассетов. Нагрузочный мир проверяет реальные пути World V7, cook,
 repack, VFS, CPU и GPU. В нём используются собственные процедурные
 данные и исходные ресурсы Portal Lab.
 
@@ -45,6 +45,31 @@ cargo run --release --locked -p mundus-world --example streaming_stress_corpus -
 cargo run --release --locked -p mundus-cook -- local-data/exterior-stress-alpha/source local-data/exterior-stress-alpha/pack
 cargo run --release --locked -p mundus-cook -- --loose local-data/exterior-stress-alpha/source local-data/exterior-stress-alpha/loose
 ```
+
+### Вариант с анимированными ветками
+
+`--skinned-placements` задаёт точное число замен. `--skinned-mesh`
+принимает результат `mundus-cook mesh` с нулевой минимальной Y
+в rest pose. Выбранные ветки распределяются по всем участкам маршрута.
+Их authored ID, X/Z и поворот сохраняются. Y считается от поверхности.
+Террейн, вода, трава, ориентиры и alpha-панели одинаковы
+в обоих вариантах.
+
+~~~powershell
+cargo +1.99.1 run --release --locked --offline -p mundus-cook -- mesh data/exterior-stress-mesh-sources/wind-bent-branch.json local-data/exterior-branch-v7
+cargo +1.99.1 run --release --locked --offline -p mundus-world --example streaming_stress_corpus -- local-data/exterior-v7-alpha --seed 7331 --placements 200000 --alpha-mixed
+cargo +1.99.1 run --release --locked --offline -p mundus-world --example streaming_stress_corpus -- local-data/exterior-v7-skin --seed 7331 --placements 200000 --alpha-mixed --skinned-placements 5000 --skinned-mesh local-data/exterior-branch-v7
+cargo +1.99.1 run --release --locked --offline -p mundus-cook -- local-data/exterior-v7-alpha/source local-data/exterior-v7-alpha/pack
+cargo +1.99.1 run --release --locked --offline -p mundus-cook -- local-data/exterior-v7-skin/source local-data/exterior-v7-skin/pack
+~~~
+
+В конфиге `skin.pose_bytes` задаёт логический суммарный резерв
+двух палитр. Число костей каждого rig округляется до четырёх.
+`skin.joints_per_update` ограничивает установку новых костей за
+Update. По умолчанию 32 МиБ и 2 048 костей. Физический размер
+буферов Bevy измеряется отдельно.
+
+[Точные команды](../../../artifacts/streamed-skin-corpus-final-82dde34/commands.json) · [Парный замер](SKINNED_LOAD_EVIDENCE.md#потоковая-геометрия-в-обычном-viewer)
 
 ## Cook и VFS
 
