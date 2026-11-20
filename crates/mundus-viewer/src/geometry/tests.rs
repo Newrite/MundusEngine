@@ -274,7 +274,8 @@ fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_p
                         ("attach", id, "stone", mat.as_str())
                     );
                     assert_eq!(&row[20..23], &translation);
-                    assert_eq!(&row[23..], &["0", "0", "0", "1", "1"]);
+                    assert_eq!(&row[23..28], &["0", "0", "0", "1", "1"]);
+                    assert_eq!(&row[28..], &["visible", "visible", "0", "0"]);
                 }
             }
         }
