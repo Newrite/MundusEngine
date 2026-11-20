@@ -51,7 +51,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | COOK | OPEN | V6 release `5ed3795` собрал 8192 базовых и 1365 дальних payload за 23,597 с. Правка на 14 518 семплах перестроила 164 базовых и 43 overview продукта. Повтор записал 0 B. Целевой full-world cook открыт. |
 | PACK | OPEN | Raw pack V1 через общий VFS. На `e39e8d7` все 9 657 ключей (193 453 324 B) совпали в pack и cooked loose. В обоих порядках на 200k совпали полный стартовый PNG и оба PNG у горизонта. Pack прочитал на 29,26% больше VFS payload bytes для ровно тех же 96 стартовых mip. Ранее `5ed3795` подтвердил repack после массовой правки. Cold I/O и полный целевой corpus открыты. [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
 | VISUAL | OPEN | V6 заменил границу ближнего окна полным дальним покрытием на исходной сетке. Во всех шести midpoint readbacks 0 фоновых пикселей внутри проекции. Portal Lab повторно подтвердил воду, траву, PBR и тени. Полный exterior открыт. |
-| STREAM | OPEN | `41f61aa8` прошёл 315,122 с подтверждённого движения за 6 кругов на 200k, 0 holds, 58 terrain columns на каждом плече. Near/far release и reload подтверждены на каждом круге. На `bd1826f` CPU streaming p95/p99 0,507/0,608 мс. Полный целевой exterior открыт. [Маршрут](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [CPU](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
+| STREAM | OPEN | `41f61aa8` прошёл 315,122 с подтверждённого движения за 6 кругов на 200k, 0 holds, 58 terrain columns на каждом плече. Near/far release и reload подтверждены на каждом круге. Native Tracy `31006b4` на одном круге дал CPU streaming p95/p99 0,427/0,499 мс с точными PNG и residency. Полный целевой exterior открыт. [Шесть кругов](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [CPU](PLACEMENT_BVH_LAYOUT_EVIDENCE.md#нативный-контроль-стриминга) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
 | PERF | BLOCKED | `41f61aa8` дал p95/p99 таймера приложения 17,471/18,145 мс в подтверждённом движении. WDDM и логические резервы совпали на кругах 4–6. Медиана working set 690,832→693,234 МиБ. Более ранний `2a12e1d` дал GPU RenderGraph p95 3,927 мс на Vulkan и 5,196 мс на DX12. Порог frame-critical streaming, plateau RAM и фактический показ открыты. Счётчик Rust подтвердил +0,717/+0,989 МиБ в совпадающих поздних окнах. [Память](ROUTE_HEAP_EVIDENCE.md) · [Bind groups](SKINNED_BIND_GROUP_EVIDENCE.md) · [FIFO/Immediate](VULKAN_PRESENT_MODE_EVIDENCE.md) · [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md) · [GPU](GPU_RENDER_TIMING_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
@@ -3116,3 +3116,16 @@ p95 взятых замеров 0,3875→0,3510 и 0,3847→0,3492 мс.
 штатных release Tracy на одном 200k pack, с точными GPU-кадрами.
 Измеряется сумма пяти последовательных scope при 0° и 60/75 м/с.
 [Артефакты replay](../../../artifacts/demand-leaf-locality/)
+
+Нативная пара `aa13849`→`31006b4` завершилась нормально.
+По 3 290/3 288 кадрам движения CPU streaming p95
+0,497842→0,427380 мс, p99 0,578350→0,499480 мс. В обеих
+записях 0 moving выбросов >2 мс. Все три PNG и checkpoint
+texture mip, mesh LOD и terrain ownership совпали. West p95
+0,513492→0,451580 мс. East core holds 5→7. Пик рабочего
+набора 847,33→846,53 МиБ, coarse readback от часов маршрута
+1,548→1,616 с. В базовой выборке foreground остался разрыв
+9,244 с на востоке. Физический показ остаётся открытым.
+`fmt`, 199 release-тестов workspace и строгий Clippy прошли
+на точном кандидате. В основной ветке эквивалент `67880da`.
+[Нативная проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md#нативный-контроль-стриминга)
