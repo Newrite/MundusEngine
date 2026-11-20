@@ -3403,3 +3403,54 @@ Ordinary reopen и pack подтвердили V7 правку, обе стор�
 `SkinUniforms`: при пустом списке живых rig после eviction
 ненулевой staging high-water всё ещё может приводить к полному
 upload в `prepare_skins`. Измеряем его в смешанном маршруте.
+
+Для V7 runtime: `selected_skin(slot)` возвращает общий rig
+и inverse-bind handle из GPU-готового MeshStream. Mesh3d,
+SkinnedMesh и дети с rest/позой устанавливаются вместе.
+Точная фазовая функция берёт elapsed_secs_f64 в обычном пролёте.
+Управление водой может замораживать собственные часы в route,
+поэтому контрольные кадры анимации получают отдельное время.
+
+Планируем `skin.pose_bytes` как логический резерв пары палитр
+с округлением числа костей каждого экземпляра до четырёх.
+`skin.joints_per_update` ограничивает число новых костей за Update
+и не меньше аппаратного предела числа костей одного rig в Bevy.
+Суммируем резервы двух пространств при прогреве. Крупная main
+сцена получает явную ошибку бюджета, optional portal удерживается
+без повторного разбора на каждом кадре. Метрики фактического
+`SkinUniforms` отделены от этих значений. Не меняем vendor
+allocator до наблюдения реальных offsets и driver limit.
+Самопроверка. Установка сохраняет идентичность и связку с
+редакторским transform. Выгрузка удаляет всё дерево, сохраняет
+возможность следующего допуска и очищает живые смещения.
+У неподвижного rigid-only мира нет posed instances и обновления
+трансформов анимации. Проверяем через обычные render schedule,
+room readiness и source/pack oracle.
+
+На `da99d21` прошли 74 release теста World/Cook со всеми targets,
+fmt и diff. Native geometry ветка `3744f9d` ждёт совместной
+сборки. [Данные и тесты](../../../artifacts/streamed-skin-data/da99d21/summary.json)
+
+Подготовка геометрии `18a9987` (исходник `3744f9d` над V7)
+прошла 11 viewer release тестов, включая проверку атрибутов
+и раздельные GPU/VFS байты. Выполнены workspace fmt и diff.
+[Тесты](../../../artifacts/streamed-skin-geometry/receipt.json)
+
+Набор `bf06dac` на 200 000 размещений проверен через converter,
+cook, pack и loose. В исходных данных 5 000 новых веток,
+10 933 Mask, 1 561 Blend и 96 landmarks. Все остальные
+размещения и 99 ресурсов исходного alpha корпуса совпали.
+Изменяемые ID, X/Z, поворот сохранены для всех 5 000.
+Один weighted меш 8 353 B с пятью костями и одним LOD.
+Pack и cooked loose содержат 9 659 одинаковых ключей и
+193 506 006 B. Во входных данных текущего mixed прогона
+эта проверка замыкает authoring → cook → VFS.
+[Сверка](../../../artifacts/streamed-skin-corpus/verify.txt) · [Команды](../../../artifacts/streamed-skin-corpus/generate.ps1)
+
+Кандидат V7 `74b4546` в `.worktrees/terrain-tiles`
+подготовлен отдельно. `streamed_skin_design` ведёт ECS
+в `.worktrees/terrain-edit-runtime` на `work/streamed-skin-runtime`.
+`current_editor_proof` ведёт независимые расчёты для короткой
+V7 сцены с двумя ветками, отдельными фазами и управлением их
+тенями. На каждом proof checkpoint итоговый rig привязан
+к реальному размещению и GPU регистрации.
