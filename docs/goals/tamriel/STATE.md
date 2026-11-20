@@ -4412,3 +4412,157 @@ Foreground PID менялся, допуск clock origin 651,070 мс.
 
 В основной ветке только доказательства. CPU 8,33 мс, private
 RAM plateau и полный импорт Tamriel открыты. Goal API active.
+
+### 2026-11-20. Повторная подготовка мешей при развороте
+
+Предыдущий turn дал native атрибуцию RAM и Vulkan/Render.
+Текущая база `8345a04`, production совпадает с `1ac617f`.
+Сначала измеряем stage split в одной trace-only ветке. В
+`specialize_material_meshes` различаем invalidation, сбор work
+items, число view/entity skips, обращения к pipeline cache и
+публикацию результирующих ID. В `queue_material_meshes`
+различаем dequeue, фактические добавления по фазам и pending.
+Счётчики и границы фаз не должны требовать трассы на каждый mesh.
+Для collector используем только ранее проверенные aggregate
+стадии join/drain. На развороте отдельно сверяем тот же массив
+visible/added и ряд после него. Если режим диагностики меняет
+стоимость горячего цикла, обычная сборка решает приёмку.
+
+Параллельно проверяем обратимый кандидат только для повторных
+положительных разрешений стандартного материала. Один scheduled
+вызов может переиспользовать результат для того же exact prepared
+material, mesh pipeline key и vertex layout. Обновление кэша
+view/entity остаётся обязательным для каждого размещения.
+Кеш результатов очищается при следующем вызове системы.
+Внешние custom callbacks, ошибки, pending, wipe, prepass,
+тени и sorted phases сохраняют контракт. Если допустимый точный
+ключ или доказательство эквивалентности не складывается, держим
+вторую ветку исследовательской до данных первого эксперимента.
+
+Самопроверка. Обе ветки исходят из одного commit и независимы.
+Trace A и кандидат B сравниваются на первом фактическом западном
+кадре при фиксированных 256 м, 3440×1440 Vulkan/FIFO, горизонте
+60/75 и одинаковом pack. Требуются те же terrain/mesh/mip
+readbacks, draw shape, visible groups, отсутствие пропуска при
+развороте и проверка первого кадра. Визуальный контроль на
+оригинальном Portal Lab отдельно проверяет portal и тени с
+перезагрузкой. На обычной сборке оцениваем движение, startup и
+PresentMon. Параллельные native/Cargo прогоны исключены.
+
+A `458fecc` прошёл native FIFO 256 м, 6 570 полных joins,
+0 holds, 101/101 foreground и все четыре readbacks. На x1935,377
+повторились 17 076 visible, 17 063 added, 1 removed.
+Specialize 2,523 мс, из них gather 0,977 и resolve+publish 1,536.
+Из 17 063 кандидатов 5 799 прошли по view cache, а 11 264
+вызвали base callback и публикацию. Все 11 264 были точными
+попаданиями в глобальный pipeline cache. Ошибок и misses 0.
+Оценки callback и publish по sparse sample не экстраполируем.
+Queue 4,434 мс, из них dequeue 0,002, enqueue 4,421
+для 6 253 opaque, 9 464 mask и 1 346 transparent additions.
+В следующем кадре enqueue 0,001 мс.
+[Связанные времена и счётчики](../../../artifacts/room-transform-roots/reversal-material/trace/A/material.json)
+
+B `17f3890` готов и независимо просмотрен. Он сохраняет
+порядок публикации, опирается на opt-in только для штатного
+`StandardMaterial` и очищает локальные попадания перед
+произвольными callback. В дополнительной trace ветке считаем
+реальные memo hits и сравниваем с A. По результату A очередь
+остаётся большей стадией, поэтому отдельно читаем контракт
+записи sorted/binned phases и стоимость повторного разрешения
+неизменных атрибутов материала и mesh slabs перед добавлением.
+
+Независимый источник накладных расходов внутри enqueue —
+`DirtySpecializations::iter_to_queue` вставляет каждый новый
+MainEntity в scratch HashSet даже при отсутствии других входов.
+Ставим один локальный эксперимент для очереди материалов.
+При отсутствии view wipe, changed и previous pending и при
+строго возрастающем срезе added используем тот же срез напрямую.
+Публичный added может быть несортированным или содержать
+повторы, поэтому линейная проверка порядка обязательна.
+GPU additions могут присоединиться к CPU списку и проходят
+ту же проверку. Любой другой ввод использует прежний итератор
+со всеми его точными правилами. Фазы, ключи, размещения и sorted
+порядок не меняются. Патч находится в отдельной ветке от B.
+
+Самопроверка. Четыре guards доказывают, что исходник выдал бы
+ровно те же пары в том же порядке. Проверяем sorted, duplicate,
+несортированный и wipe/dirty/pending случай с прежним
+итератором как oracle. В native trace подтверждаем реальное
+число direct entries и совпадение phase counts на развороте
+перед сравнением времени enqueue и обычного кадра. Полный
+пересмотр bin API и кеши draw labels оставляем независимыми
+от этого эксперимента. Порог качества тот же.
+
+Trace B `0534050` повторяет обычное поведение `17f3890`.
+На первой западной позе разница A/B 6,7 мм, quaternion,
+покрытие и все счётчики visibility/cache/phase совпали.
+B опубликовал те же 11 264 ID и выполнил 98 реальных callback,
+11 166 reuse hits. Misses/errors по-прежнему 0.
+Resolve+publish 1,536 → 0,838 мс, specialize 2,523 → 1,840 мс.
+Обе трассы дали 6 570 joined rows, 0 holds и 101/101,
+117/117 foreground наблюдений. Одна trace пара доказывает
+механизм. Разброс длительности queue не выдаём за изменение её кода.
+[Пара трасс](../../../artifacts/room-transform-roots/reversal-material/trace/RESULTS.md)
+
+Обычный `17f3890` прошёл 239 workspace tests, один ignored,
+strict Clippy и fmt. Отдельный fixture с точным resolver
+проверил раннюю публикацию перед произвольным callback
+и реакцию на замену canonical cache. У контрольной версии
+без clear fixture действительно увидел stale ID.
+Native Portal Lab прошёл два crossing, page release/reentry,
+охват terrain, воду и тени, все 22 PNG совпали побайтно с
+`1ac617f`. Затем выполняется обычный четырёхпроходный ABBA.
+[Сборка](../../../artifacts/room-transform-roots/reversal-material/B/ordinary/manifest.json) ·
+[Portal Lab](../../../artifacts/room-transform-roots/reversal-material/visual/portal-17f3890-1/report.json)
+
+Обычный ABBA `1ac617f` → `17f3890` дал четыре exit 0,
+полное покрытие и 4/4 корректных наборов checkpoint states.
+На первом западном кадре фокус совпал во всех запусках.
+Render A→B 15,624 → 14,079 мс и 15,235 → 14,183 мс.
+Худший App interval в окне −250…+2000 мс от поворота
+15,958 → 14,839 и 15,805 → 14,714 мс. На общей зоне foreground
+east 112–1936, west 1936–1536,567 App p95/p99 по порядку
+A1 8,706/9,350, B1 8,661/8,970, B2 8,659/9,049,
+A2 8,662/8,993 мс. Выигрыш p99 всей зоны не повторился
+в обратном порядке. Высокие задержки вокруг поворота снизились
+в обеих парах. Полный warm readback QPC у B 2,559–2,805
+и 2,610–2,866 с, у A 2,636–2,883 и 2,666–2,902 с.
+Пиковый WS каждого процесса примерно 761–763 MiB.
+Два A потеряли фокус после поворота. Сравнение общих p95/p99
+считает только сопоставимый foreground путь.
+[Обычный ABBA](../../../artifacts/room-transform-roots/reversal-material/ordinary/abba/report.json)
+
+Принимаем `17f3890` по повторившемуся снижению задержки
+на развороте, совпавшей геометрии/фазам и native visual gate.
+Более широкий CPU порог 8,33 мс остаётся открыт.
+
+Независимый C `251f89e` с trace sibling `8c503ed` прошёл
+сравнение с настоящим upstream iterator для sorted, duplicate,
+reverse, wipe, changed и pending, строгий Clippy и trace build.
+Native A/C разворот отличался на 11,3 мм при одинаковых quaternion,
+terrain, 17 076 visible, 17 063 adds и всех phase counters.
+Единственный eligible view C прошёл ordered для всех 17 063.
+Enqueue 4,421 → 4,137 мс. В том же кадре неизменная стадия
+specialization колебалась 2,523 → 2,712 мс, collector
+5,034 → 4,720 мс. В C один непустой direct из 5 240 движущихся
+кадров, 1 958 пустых direct, 3 281 fallback с dirty.
+Все joins и покрытие прошли, но после разворота изменился фокус.
+C доказывает возможность обойти дедупликацию, а оценки одного
+события мало для принятия в runtime. Ветка сохраняется отдельно.
+[Сравнение A/C](../../../artifacts/room-transform-roots/reversal-material/trace/C/comparison.json)
+
+Точный `17f3890` прошёл V7 editor replay на signed viewer,
+который участвовал в обычном ABBA. Реальные egui Height,
+Smooth, Paint, move, Undo, Redo и Save. Native editor reopen
+и cooked packed режим восстановили тот же стабильный placement,
+изменённый проход и terrain. 1 734 проверки значений на семи
+общих границах. Изменение видимо в 10 225 пикселях ROI, reopen
+и pack имеют 0 differing pixels. Incremental cook записал
+35 199 B, повтор 0 B. Три Vulkan маршрута, три cook и
+шесть readback verifiers плюс production widget exit 0.
+[Точный editor replay](../../../artifacts/room-transform-roots/reversal-material/editor/run-17f38906/report.json)
+
+`17f3890` интегрирован fast-forward. Пик WDDM в четырёх
+ordinary прогонах 594,79 MiB dedicated / 214,58 MiB shared.
+Приёмка CPU 8,33 мс, долговременное private RAM plateau
+и полный импорт Tamriel остаются открыты. Goal API active.
