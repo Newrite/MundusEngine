@@ -1,0 +1,24 @@
+{
+  "version": 6,
+  "representation": "authoring",
+  "id": "alpha-lab",
+  "spawn": {"space":"gallery","pose":{"translation":[0,1.65,7.6],"rotation":[0,0,0,1]}},
+  "spaces": [
+    {"id":"gallery","scene":"world/alpha-lab/spaces/gallery.json","bounds":{"min":[-6,-1,-3],"max":[6,5,10]}}
+  ],
+  "portals": [],
+  "textures": [
+    {"id":"jade-lattice","key":"world/alpha-lab/textures/jade-lattice.rgba8","width":128,"height":128}
+  ],
+  "base_objects": [
+    {"id":"gallery-floor","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[11,0.3,11.5]}},"color":[0.20,0.25,0.30]},
+    {"id":"slate-backdrop","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[9.1,3.55,0.3]}},"color":[0.10,0.16,0.23]},
+    {"id":"cream-inlay","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[0.25,3.05,0.05]}},"color":[0.94,0.91,0.72]},
+    {"id":"display-plinth","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[3.25,0.38,0.56]}},"color":[0.19,0.29,0.32]},
+    {"id":"glass-plinth","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[2.30,0.42,0.46]}},"color":[0.23,0.32,0.38]},
+    {"id":"lattice-panel","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[3.2,2.6,0.055]}},"color":[1,1,1],"base_color_texture":"jade-lattice","alpha":{"mode":"mask","cutoff":0.5}},
+    {"id":"cyan-glass","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[2.25,2.45,0.045]}},"color":[0.09,0.72,0.94],"alpha":{"mode":"blend","opacity":0.55}},
+    {"id":"rose-glass","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[2.25,2.45,0.045]}},"color":[0.94,0.22,0.31],"alpha":{"mode":"blend","opacity":0.55}}
+  ],
+  "meshes": []
+}
