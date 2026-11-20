@@ -379,6 +379,10 @@ fn skin_capacity(rigs: u32) -> u64 {
     capacity
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The setup system declares its independent Bevy resources explicitly"
+)]
 fn setup(
     mut commands: Commands,
     config: Res<Config>,
@@ -401,7 +405,7 @@ fn setup(
         return;
     }
     if skins_use_uniform_buffers(&limits)
-        || buffer_bytes > u64::from(limits.max_storage_buffer_binding_size)
+        || buffer_bytes > limits.max_storage_buffer_binding_size
         || buffer_bytes > limits.max_buffer_size
     {
         error!("the requested scene does not fit the adapter's storage skinning limits");
@@ -556,6 +560,10 @@ fn extract(mut commands: Commands, run: Extract<Option<Res<Run>>>, config: Extra
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The proof system reads independent Bevy render resources"
+)]
 fn verify_prepared(
     probe: Option<Res<ExtractedProbe>>,
     device: Res<RenderDevice>,
@@ -597,7 +605,7 @@ fn verify_prepared(
             ));
         }
         let limits = device.limits();
-        let max_storage = u64::from(limits.max_storage_buffer_binding_size);
+        let max_storage = limits.max_storage_buffer_binding_size;
         let current = skins.current_buffer.size();
         let previous = skins.prev_buffer.size();
         if skins_use_uniform_buffers(&limits) || current > max_storage || previous > max_storage {
@@ -621,7 +629,7 @@ fn verify_prepared(
                 return Err("branch skin not yet registered".to_owned());
             };
             let start = offset as usize;
-            if start % JOINT_Y.len() != 0
+            if !start.is_multiple_of(JOINT_Y.len())
                 || start + JOINT_Y.len() > staged.len()
                 || !offsets.insert(offset)
             {
@@ -970,11 +978,11 @@ fn advance(
 }
 
 fn has_rgb_variance(pixels: &[u8]) -> bool {
-    let mut colors = pixels.chunks_exact(3);
-    let Some(first) = colors.next() else {
+    let (colors, _) = pixels.as_chunks::<3>();
+    let Some((first, rest)) = colors.split_first() else {
         return false;
     };
-    colors.any(|pixel| pixel != first)
+    rest.iter().any(|pixel| pixel != first)
 }
 
 fn settled(run: &Run) -> Option<RenderProof> {
@@ -1019,14 +1027,17 @@ fn publish_result(config: &Config, run: &Run) -> Result<(), Box<dyn Error>> {
     let [a, b, unshadowed] = run.images.as_slice() else {
         return Err("expected three readbacks".into());
     };
+    let (a, _) = a.as_chunks::<3>();
+    let (b, _) = b.as_chunks::<3>();
+    let (unshadowed, _) = unshadowed.as_chunks::<3>();
     let silhouette_delta = a
-        .chunks_exact(3)
-        .zip(b.chunks_exact(3))
+        .iter()
+        .zip(b)
         .filter(|(a, b)| green(a) != green(b))
         .count();
     let ground_shadow_delta = b
-        .chunks_exact(3)
-        .zip(unshadowed.chunks_exact(3))
+        .iter()
+        .zip(unshadowed)
         .filter(|(a, b)| {
             !green(a) && !green(b) && a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) >= 8)
         })
