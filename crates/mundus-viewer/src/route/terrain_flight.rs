@@ -1,5 +1,6 @@
 use std::{
     error::Error,
+    f64::consts::PI,
     fs::{self, File},
     io::{self, BufWriter, Write},
     num::NonZeroU16,
@@ -28,6 +29,10 @@ const DEFAULT_LAPS: NonZeroU16 = NonZeroU16::new(2).unwrap();
 const DEFAULT_SPEED: f32 = 8.0;
 const RETURN_SPEED_MULTIPLIER: f32 = 1.25;
 const LEGACY_VERTICAL: f32 = -1.6;
+const SWEEP_PITCH_DEGREES: f64 = -12.0;
+const SWEEP_PITCH_AMPLITUDE: f64 = 8.0;
+const SWEEP_YAW_AMPLITUDE: f64 = 55.0;
+const SWEEP_MAX_RISE: f32 = 40.0;
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
@@ -35,6 +40,17 @@ pub(crate) struct FlightPitch {
     degrees: f64,
     horizontal: f32,
     vertical: f32,
+}
+
+impl FlightPitch {
+    fn from_degrees(degrees: f64) -> Self {
+        let (vertical, horizontal) = degrees.to_radians().sin_cos();
+        Self {
+            degrees,
+            horizontal: horizontal as f32,
+            vertical: vertical as f32,
+        }
+    }
 }
 
 impl Default for FlightPitch {
@@ -57,13 +73,46 @@ impl FromStr for FlightPitch {
         if !(-90.0 < degrees && degrees < 90.0) {
             return Err(INVALID);
         }
-        let (vertical, horizontal) = degrees.to_radians().sin_cos();
-        Ok(Self {
-            degrees,
-            horizontal: horizontal as f32,
-            vertical: vertical as f32,
-        })
+        Ok(Self::from_degrees(degrees))
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FlightProfile {
+    #[default]
+    Straight,
+    Sweep,
+}
+
+impl FromStr for FlightProfile {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "straight" => Ok(Self::Straight),
+            "sweep" => Ok(Self::Sweep),
+            _ => Err("--flight-profile must be straight or sweep"),
+        }
+    }
+}
+
+impl FlightProfile {
+    pub(crate) fn with_pitch(self, pitch: Option<FlightPitch>) -> FlightCamera {
+        let pitch = pitch.unwrap_or_else(|| match self {
+            Self::Straight => FlightPitch::default(),
+            Self::Sweep => FlightPitch::from_degrees(SWEEP_PITCH_DEGREES),
+        });
+        FlightCamera {
+            profile: self,
+            pitch,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FlightCamera {
+    profile: FlightProfile,
+    pitch: FlightPitch,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +144,7 @@ struct FlightPath {
     west: Vec3,
     east: f32,
     max_step: f32,
+    sweep_top: f32,
 }
 
 impl FlightPath {
@@ -126,12 +176,34 @@ impl FlightPath {
             east: east.x,
             // Leave room for rounding near the edge of a large coordinate system.
             max_step: page_width * 0.45,
+            sweep_top: (west.y + SWEEP_MAX_RISE).min(space.bounds.max[1]),
         })
     }
 
-    fn eye(&self, x: f32, leg: Leg, pitch: FlightPitch) -> Transform {
-        let eye = Vec3::new(x, self.west.y, self.west.z);
-        let direction = Vec3::new(leg.sign() * pitch.horizontal, pitch.vertical, 0.0);
+    fn eye(&self, x: f32, leg: Leg, camera: FlightCamera) -> Transform {
+        let mut eye = Vec3::new(x, self.west.y, self.west.z);
+        let pitch = camera.pitch;
+        let direction = if camera.profile == FlightProfile::Sweep
+            && self.west.x < x
+            && x < self.east
+        {
+            let phase = PI * (f64::from(x) - f64::from(self.west.x))
+                / (f64::from(self.east) - f64::from(self.west.x));
+            let rise = (f64::from(self.sweep_top) - f64::from(self.west.y)) * phase.sin().powi(2);
+            eye.y = (f64::from(eye.y) + rise) as f32;
+            // The midpoint readback looks toward +Z on both legs.
+            let (lateral, forward) =
+                (-SWEEP_YAW_AMPLITUDE.to_radians() * (3.0 * phase).sin()).sin_cos();
+            let amplitude = SWEEP_PITCH_AMPLITUDE.min((90.0 - pitch.degrees.abs()) * 0.5);
+            let pitch = FlightPitch::from_degrees(pitch.degrees + amplitude * (4.0 * phase).sin());
+            Vec3::new(
+                leg.sign() * (forward as f32) * pitch.horizontal,
+                pitch.vertical,
+                (lateral as f32) * pitch.horizontal,
+            )
+        } else {
+            Vec3::new(leg.sign() * pitch.horizontal, pitch.vertical, 0.0)
+        };
         Transform::from_translation(eye).looking_to(direction, Vec3::Y)
     }
 
@@ -149,7 +221,7 @@ impl FlightPath {
         leg: Leg,
         captured: bool,
         distance: f32,
-        pitch: FlightPitch,
+        camera: FlightCamera,
     ) -> Transform {
         let target = if captured {
             self.endpoint(leg)
@@ -157,7 +229,7 @@ impl FlightPath {
             self.midpoint()
         };
         let step = distance.min(self.max_step) * leg.sign();
-        self.eye((x + step).clamp(x.min(target), x.max(target)), leg, pitch)
+        self.eye((x + step).clamp(x.min(target), x.max(target)), leg, camera)
     }
 }
 
@@ -227,7 +299,7 @@ impl MotionSample {
 #[derive(Resource)]
 pub(crate) struct TerrainFlightRoute {
     path: FlightPath,
-    pitch: FlightPitch,
+    camera: FlightCamera,
     directory: PathBuf,
     trace: BufWriter<File>,
     events: BufWriter<File>,
@@ -260,7 +332,7 @@ impl TerrainFlightRoute {
         index: &WorldIndex,
         laps: Option<NonZeroU16>,
         speed: Option<f32>,
-        pitch: FlightPitch,
+        camera: FlightCamera,
         started: Instant,
     ) -> Result<Self, Box<dyn Error>> {
         let speed = speed.unwrap_or(DEFAULT_SPEED);
@@ -282,10 +354,13 @@ impl TerrainFlightRoute {
             .ok_or("terrain flight needs at least eight terrain columns and five rows inside the spawn space")?;
         let layout_prepare_ms = ms(layout_started.elapsed());
         fs::create_dir_all(directory)?;
-        let setup = serde_json::json!({
-            "pitch_degrees": pitch.degrees,
+        let mut setup = serde_json::json!({
+            "pitch_degrees": camera.pitch.degrees,
             "layout_prepare_ms": layout_prepare_ms,
         });
+        if camera.profile == FlightProfile::Sweep {
+            setup["profile"] = serde_json::json!("sweep");
+        }
         fs::write(
             directory.join("flight_setup.json"),
             serde_json::to_vec_pretty(&setup)?,
@@ -316,7 +391,7 @@ impl TerrainFlightRoute {
         );
         Ok(Self {
             path,
-            pitch,
+            camera,
             directory: directory.to_owned(),
             trace,
             events,
@@ -351,7 +426,7 @@ impl TerrainFlightRoute {
     }
 
     pub(crate) fn camera(&self) -> Pose {
-        pose(self.path.eye(self.path.west.x, Leg(1), self.pitch))
+        pose(self.path.eye(self.path.west.x, Leg(1), self.camera))
     }
 
     fn event(
@@ -744,7 +819,7 @@ pub(crate) fn drive(
                 leg,
                 captured,
                 time.delta_secs() * speed,
-                route.pitch,
+                route.camera,
             );
             (eye, speed)
         }
@@ -844,14 +919,28 @@ mod tests {
             west: Vec3::ZERO,
             east: 80.,
             max_step: 3.6,
+            sweep_top: 40.,
         };
-        for pitch in [FlightPitch::default(), "0".parse().unwrap()] {
-            assert_eq!(path.step(0., Leg(1), false, 80., pitch).translation.x, 3.6);
-            assert_eq!(path.step(39., Leg(1), false, 80., pitch).translation.x, 40.);
-            assert_eq!(path.step(40., Leg(1), false, 80., pitch).translation.x, 40.);
-            assert_eq!(path.step(79., Leg(1), true, 80., pitch).translation.x, 80.);
-            assert_eq!(path.step(41., Leg(2), false, 80., pitch).translation.x, 40.);
-            assert_eq!(path.step(1., Leg(2), true, 80., pitch).translation.x, 0.);
+        for camera in [
+            FlightProfile::Straight.with_pitch(None),
+            FlightProfile::Straight.with_pitch(Some("0".parse().unwrap())),
+            FlightProfile::Sweep.with_pitch(None),
+        ] {
+            assert_eq!(path.step(0., Leg(1), false, 80., camera).translation.x, 3.6);
+            assert_eq!(
+                path.step(39., Leg(1), false, 80., camera).translation.x,
+                40.
+            );
+            assert_eq!(
+                path.step(40., Leg(1), false, 80., camera).translation.x,
+                40.
+            );
+            assert_eq!(path.step(79., Leg(1), true, 80., camera).translation.x, 80.);
+            assert_eq!(
+                path.step(41., Leg(2), false, 80., camera).translation.x,
+                40.
+            );
+            assert_eq!(path.step(1., Leg(2), true, 80., camera).translation.x, 0.);
         }
     }
 
@@ -862,19 +951,71 @@ mod tests {
         for leg in [Leg(1), Leg(2)] {
             let legacy = Transform::from_translation(path.west)
                 .looking_to(Vec3::new(leg.sign(), -1.6, 0.0), Vec3::Y);
-            let default = path.eye(path.west.x, leg, FlightPitch::default());
+            let default = path.eye(path.west.x, leg, FlightProfile::Straight.with_pitch(None));
             assert_eq!(default, legacy);
-            let level = path.eye(path.west.x, leg, "0".parse().unwrap());
+            let level = path.eye(
+                path.west.x,
+                leg,
+                FlightProfile::Straight.with_pitch(Some("0".parse().unwrap())),
+            );
             assert_eq!(level.translation, legacy.translation);
             assert_eq!(level.forward().y, 0.0);
             assert!((level.forward().x - leg.sign()).abs() < 1e-6);
             for degrees in [-40.0_f32, 30.0] {
-                let configured = path.eye(path.west.x, leg, degrees.to_string().parse().unwrap());
+                let configured = path.eye(
+                    path.west.x,
+                    leg,
+                    FlightProfile::Straight.with_pitch(Some(degrees.to_string().parse().unwrap())),
+                );
                 let forward = configured.forward();
                 assert!((forward.y.asin().to_degrees() - degrees).abs() < 1e-4);
                 assert_eq!(forward.x.signum(), leg.sign());
             }
         }
+    }
+
+    #[test]
+    fn sweep_camera_is_repeatable_bounded_and_looks_to_both_sides() {
+        let (space, layout) = corpus();
+        let path = FlightPath::new(&space, layout).unwrap();
+        let camera = FlightProfile::Sweep.with_pitch(Some("0".parse().unwrap()));
+        let at = |fraction: f32, leg| {
+            let x = path.west.x + fraction * (path.east - path.west.x);
+            path.eye(x, leg, camera)
+        };
+
+        for leg in [Leg(1), Leg(2)] {
+            for step in 0..=128 {
+                let fraction = step as f32 / 128.;
+                let eye = at(fraction, leg);
+                let forward = eye.forward();
+                assert_eq!(eye, at(fraction, Leg(leg.0 + 2)));
+                assert_eq!(eye.translation.z, path.west.z);
+                assert!((path.west.y..=space.bounds.max[1]).contains(&eye.translation.y));
+                assert_eq!(forward.x.signum(), leg.sign());
+                assert!(forward.y.abs() <= 8.01_f32.to_radians().sin());
+            }
+            for (fraction, x) in [(0., path.west.x), (1., path.east)] {
+                let eye = at(fraction, leg);
+                assert_eq!(eye.translation, Vec3::new(x, path.west.y, path.west.z));
+                assert!(eye.forward().distance(Vec3::X * leg.sign()) < 1e-6);
+            }
+            assert!(at(0.5, leg).forward().z > 0.8);
+            assert!(at(1. / 6., leg).forward().z < -0.8);
+            assert!(at(5. / 6., leg).forward().z < -0.8);
+            assert!(at(0.125, leg).forward().y > 0.13);
+            assert!(at(0.375, leg).forward().y < -0.13);
+            assert_eq!(at(0.5, leg).translation.y, space.bounds.max[1]);
+        }
+
+        let mut tall_space = space;
+        tall_space.bounds.max[1] = 256.;
+        let tall_path = FlightPath::new(&tall_space, layout).unwrap();
+        let top = tall_path
+            .eye(tall_path.midpoint(), Leg(1), camera)
+            .translation
+            .y;
+        assert_eq!(top - tall_path.west.y, 40.);
     }
 
     #[test]
@@ -909,22 +1050,38 @@ mod tests {
             base_objects: Vec::new(),
             meshes: Vec::new(),
         };
-        for (subdir, pitch, expected) in [
-            ("level", "0".parse().unwrap(), 0.0),
+        for (subdir, camera, expected_pitch, profile) in [
+            (
+                "level",
+                FlightProfile::Straight.with_pitch(Some("0".parse().unwrap())),
+                0.0,
+                None,
+            ),
             (
                 "legacy",
-                FlightPitch::default(),
+                FlightProfile::default().with_pitch(None),
                 f64::from(-1.6_f32).atan().to_degrees(),
+                None,
+            ),
+            (
+                "sweep",
+                FlightProfile::Sweep.with_pitch(None),
+                -12.0,
+                Some("sweep"),
             ),
         ] {
             let output = temp.path().join(subdir);
             let route =
-                TerrainFlightRoute::new(&output, &vfs, &index, None, None, pitch, Instant::now())
+                TerrainFlightRoute::new(&output, &vfs, &index, None, None, camera, Instant::now())
                     .unwrap();
             let setup: serde_json::Value =
                 serde_json::from_slice(&fs::read(output.join("flight_setup.json")).unwrap())
                     .unwrap();
-            assert_eq!(setup["pitch_degrees"].as_f64(), Some(expected));
+            assert_eq!(setup["pitch_degrees"].as_f64(), Some(expected_pitch));
+            assert_eq!(
+                setup.get("profile").and_then(serde_json::Value::as_str),
+                profile
+            );
             assert!(setup["layout_prepare_ms"].as_f64().unwrap() >= 0.0);
             assert_eq!(route.camera().translation, [28., 14., 260.]);
         }

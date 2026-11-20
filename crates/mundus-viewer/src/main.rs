@@ -125,7 +125,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-pitch DEGREES with --terrain-flight-route (-90 < DEGREES < 90, positive looks up, 0 looks at the horizon, default about -58).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -199,6 +199,7 @@ struct LaunchOptions {
     flight_laps: Option<NonZeroU16>,
     flight_speed: Option<f32>,
     flight_pitch: Option<route::FlightPitch>,
+    flight_profile: Option<route::FlightProfile>,
     expect_terrain_edit_hold: bool,
     config_path: Option<PathBuf>,
     overrides: config::Overrides,
@@ -254,6 +255,7 @@ fn parse_args(
             "--flight-laps" => options.flight_laps = Some(text()?.parse()?),
             "--flight-speed" => options.flight_speed = Some(text()?.parse()?),
             "--flight-pitch" => options.flight_pitch = Some(text()?.parse()?),
+            "--flight-profile" => options.flight_profile = Some(text()?.parse()?),
             "--config" => options.config_path = Some(PathBuf::from(value)),
             "--resolution" => {
                 options.overrides.window.resolution = Some(config::parse_resolution(text()?)?)
@@ -276,6 +278,9 @@ fn parse_args(
     }
     if options.flight_pitch.is_some() && options.flight_evidence.is_none() {
         return Err("--flight-pitch requires --terrain-flight-route".into());
+    }
+    if options.flight_profile.is_some() && options.flight_evidence.is_none() {
+        return Err("--flight-profile requires --terrain-flight-route".into());
     }
     let routes = [
         &options.evidence,
@@ -312,6 +317,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         flight_laps,
         flight_speed,
         flight_pitch,
+        flight_profile,
         expect_terrain_edit_hold,
         config_path,
         overrides,
@@ -391,7 +397,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
                 &index,
                 flight_laps,
                 flight_speed,
-                flight_pitch.unwrap_or_default(),
+                flight_profile.unwrap_or_default().with_pitch(flight_pitch),
                 started,
             )
         })
@@ -624,6 +630,53 @@ mod tests {
                 "capture accepted with {flag}"
             );
         }
+    }
+
+    #[test]
+    fn flight_profile_cli_accepts_straight_and_sweep_for_flights() {
+        assert_eq!(
+            route::FlightProfile::default(),
+            route::FlightProfile::Straight
+        );
+        for (value, expected) in [
+            ("straight", route::FlightProfile::Straight),
+            ("sweep", route::FlightProfile::Sweep),
+        ] {
+            let options = parse_args(
+                [
+                    "--terrain-flight-route",
+                    "flight",
+                    "--flight-profile",
+                    value,
+                ]
+                .into_iter()
+                .map(OsString::from),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(options.flight_profile, Some(expected));
+        }
+        assert!(
+            parse_args(
+                ["--flight-profile", "sweep"]
+                    .into_iter()
+                    .map(OsString::from)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                [
+                    "--terrain-flight-route",
+                    "flight",
+                    "--flight-profile",
+                    "orbit"
+                ]
+                .into_iter()
+                .map(OsString::from),
+            )
+            .is_err()
+        );
     }
 
     #[test]
