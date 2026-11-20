@@ -77,11 +77,14 @@ impl Panel {
         self.gesture(label, 0.);
     }
     fn scroll_down_at(&mut self, at: Pos2) {
+        self.scroll_at(at, -1000.);
+    }
+    fn scroll_at(&mut self, at: Pos2, delta: f32) {
         self.frame(vec![
             Event::PointerMoved(at),
             Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0., -1000.),
+                delta: egui::vec2(0., delta),
                 phase: egui::TouchPhase::Move,
                 modifiers: Default::default(),
             },
@@ -504,4 +507,116 @@ fn editor_widgets_apply_portal_sides_and_opening_as_one_edit() {
         original.b.pose.rotation.map(f32::to_bits)
     );
     assert_eq!(reopened.resident_scene_count(), 0);
+}
+
+#[test]
+fn editor_widgets_virtualize_dense_placement_picker() {
+    const ROWS: usize = 200_000;
+    const FIRST: &str = "sculpture-west";
+    const LAST: &str = "sculpture-east";
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = tempfile::tempdir().unwrap();
+    let (vfs, editor) = open_inputs(&[Source::Loose(fixture)], Some(layer.path())).unwrap();
+    let editor = editor.unwrap();
+    let space = "courtyard";
+    let scene_key = &editor.world.index().space(space).unwrap().scene;
+    let mut authored = mundus_world::SpaceScene::from_bytes(&vfs.read(scene_key).unwrap()).unwrap();
+    let original = |id| {
+        authored
+            .placements
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .clone()
+    };
+    let first = original(FIRST);
+    let last = original(LAST);
+    assert_eq!(first.base, last.base);
+    assert_ne!(first.pose.translation, last.pose.translation);
+    authored.placements.clear();
+    authored.placements.push(first.clone());
+    authored
+        .placements
+        .extend((1..ROWS - 1).map(|ordinal| Placement {
+            id: format!("placement-{ordinal:06}"),
+            origin: None,
+            marker: None,
+            ..first.clone()
+        }));
+    authored.placements.push(last.clone());
+
+    let install = |editor: &mut Editor, scene: &mundus_world::SpaceScene| {
+        let scene = editor
+            .world
+            .begin_scene_load(space)
+            .unwrap()
+            .load(|_| Ok(serde_json::to_vec(scene).unwrap()))
+            .unwrap();
+        assert!(editor.world.install_scene(scene));
+    };
+    let mut panel = Panel {
+        ctx: egui::Context::default(),
+        index: SceneIndex::new(Arc::new(editor.world.index().clone())),
+        editor,
+        stream: Stream::new(vfs, Duration::ZERO),
+        space,
+        labels: vec![],
+    };
+    // Exercise rows taller than egui's minimum interactive height.
+    panel.ctx.all_styles_mut(|style| {
+        style.override_font_id = Some(egui::FontId::proportional(22.));
+    });
+    install(&mut panel.editor, &authored);
+    for _ in 0..12 {
+        panel.frame(vec![]);
+    }
+
+    let submitted = |panel: &Panel| {
+        let rows = panel.editor.placement_rows_submitted;
+        assert!((1..=16).contains(&rows), "submitted {rows} placement rows");
+        rows
+    };
+    assert_eq!(panel.editor.placement_rows_submitted, 0);
+    panel.click("Select object");
+    let top_rows = submitted(&panel);
+    assert!(panel.point(FIRST).y < panel.point("placement-000001").y);
+    panel.click(FIRST);
+    assert_eq!(panel.editor.selections[space].id, FIRST);
+    assert_eq!(panel.editor.selections[space].ordinal, 0);
+    assert_eq!(panel.editor.placement_rows_submitted, 0);
+
+    panel.click(FIRST);
+    panel.scroll_at(panel.point("placement-000001"), -10_000_000.);
+    let bottom_rows = submitted(&panel);
+    assert!(panel.point("placement-199998").y < panel.point(LAST).y);
+    panel.click(LAST);
+    let selection = &panel.editor.selections[space];
+    assert_eq!(selection.id, LAST);
+    assert_eq!(selection.ordinal, ROWS - 1);
+    assert_eq!(selection.position, last.pose.translation);
+
+    panel.gesture("X ", 10.);
+    let draft = panel.editor.selections[space].position;
+    assert_ne!(draft, last.pose.translation);
+    panel.editor.world.evict_scene(space);
+    panel.frame(vec![]);
+    assert_eq!(panel.editor.selections[space].position, draft);
+    authored.placements.swap(0, ROWS - 1);
+    install(&mut panel.editor, &authored);
+    panel.frame(vec![]);
+    panel.point(LAST);
+    let selection = &panel.editor.selections[space];
+    assert_eq!(selection.id, LAST);
+    assert_eq!(selection.ordinal, 0);
+    assert_eq!(selection.position, draft);
+
+    authored.placements = vec![first];
+    install(&mut panel.editor, &authored);
+    panel.frame(vec![]);
+    assert!(!panel.editor.selections.contains_key(space));
+    panel.point("Select object");
+    println!(
+        "placement picker submitted {top_rows} rows at the top and {bottom_rows} at the bottom of {ROWS}"
+    );
 }

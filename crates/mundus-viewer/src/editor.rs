@@ -11,14 +11,24 @@ use crate::{Pilot, SceneIndex, stream::Stream, terrain::TerrainStream};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use mundus_world::{
-    EditorChange, PlacementMarker, Portal, PortalEndpoint, Pose, Space, TerrainBrush, TerrainEdit,
-    USER_LAYER_KEY, WorldEditor, WorldError,
+    EditorChange, Placement, PlacementMarker, Portal, PortalEndpoint, Pose, Space, TerrainBrush,
+    TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError,
 };
 
 struct PlacementSelection {
     id: String,
+    ordinal: usize,
     recorded_position: [f32; 3],
     position: [f32; 3],
+}
+
+impl PlacementSelection {
+    fn resolve(&mut self, placements: &[Placement]) -> Option<usize> {
+        if placements.get(self.ordinal).is_none_or(|p| p.id != self.id) {
+            self.ordinal = placements.iter().position(|p| p.id == self.id)?;
+        }
+        Some(self.ordinal)
+    }
 }
 
 struct PortalDraft {
@@ -110,6 +120,8 @@ pub struct Editor {
     directory: PathBuf,
     save: Save,
     selections: HashMap<String, PlacementSelection>,
+    #[cfg(test)]
+    placement_rows_submitted: usize,
     portal: Option<String>,
     portal_draft: Option<PortalDraft>,
     brush_space: String,
@@ -136,6 +148,8 @@ impl Editor {
             directory,
             save: Save::Idle,
             selections: HashMap::new(),
+            #[cfg(test)]
+            placement_rows_submitted: 0,
             portal: None,
             portal_draft: None,
             brush_space: String::new(),
@@ -197,33 +211,77 @@ impl Editor {
     }
 
     fn placement(&mut self, ui: &mut egui::Ui, space: &str) -> Result<bool, WorldError> {
+        #[cfg(test)]
+        {
+            self.placement_rows_submitted = 0;
+        }
         let Some(scene) = self.world.scene(space) else {
             return Ok(false);
         };
-        let mut choice = self
+        let placements = &scene.placements;
+        let selected = self
             .selections
-            .get(space)
-            .map(|selection| selection.id.as_str());
+            .get_mut(space)
+            .and_then(|selection| selection.resolve(placements));
+        let mut choice = selected;
         egui::ComboBox::from_label("Placement")
-            .selected_text(choice.unwrap_or("Select object"))
+            .selected_text(
+                selected.map_or("Select object", |ordinal| placements[ordinal].id.as_str()),
+            )
             .show_ui(ui, |ui| {
-                for p in &scene.placements {
-                    ui.selectable_value(&mut choice, Some(p.id.as_str()), &p.id);
+                // ComboBox already opens a vertical ScrollArea. Use its content origin and clip
+                // rectangle with the same row layout and auto-ID pattern as ScrollArea::show_rows.
+                let row_height = placement_row_height(ui);
+                let spacing = ui.spacing().item_spacing.y;
+                let stride = row_height + spacing;
+                let top = ui.max_rect().top();
+                let clip = ui.clip_rect();
+                let first = (((clip.top() - top) / stride).floor() as usize).saturating_sub(1);
+                let end = (((clip.bottom() - top) / stride).ceil() as usize)
+                    .saturating_add(1)
+                    .min(placements.len());
+                ui.set_min_height((placements.len() as f32 * stride - spacing).max(0.0));
+                if first >= end {
+                    return;
                 }
+                let rect = egui::Rect::from_x_y_ranges(
+                    ui.max_rect().x_range(),
+                    (top + first as f32 * stride)..=(top + end as f32 * stride),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.skip_ahead_auto_ids(first);
+                    for (ordinal, placement) in (first..end).zip(&placements[first..end]) {
+                        let button =
+                            egui::Button::selectable(choice == Some(ordinal), &placement.id)
+                                .min_size(egui::vec2(0.0, row_height));
+                        if ui.add(button).clicked() {
+                            choice = Some(ordinal);
+                        }
+                        #[cfg(test)]
+                        {
+                            self.placement_rows_submitted += 1;
+                        }
+                    }
+                });
             });
-        let Some(p) = choice.and_then(|id| scene.placements.iter().find(|p| p.id == id)) else {
+        let Some(ordinal) = choice else {
+            self.selections.remove(space);
             return Ok(false);
         };
-        let selection =
-            self.selections
-                .entry(space.to_owned())
-                .or_insert_with(|| PlacementSelection {
+        let p = &placements[ordinal];
+        if choice != selected {
+            self.selections.insert(
+                space.to_owned(),
+                PlacementSelection {
                     id: p.id.clone(),
+                    ordinal,
                     recorded_position: p.pose.translation,
                     position: p.pose.translation,
-                });
-        if selection.id != p.id || selection.recorded_position != p.pose.translation {
-            selection.id.clone_from(&p.id);
+                },
+            );
+        }
+        let selection = self.selections.get_mut(space).expect("selected placement");
+        if selection.recorded_position != p.pose.translation {
             selection.recorded_position = p.pose.translation;
             selection.position = p.pose.translation;
         }
@@ -419,6 +477,34 @@ impl Editor {
             }
         }
     }
+}
+
+fn placement_row_height(ui: &egui::Ui) -> f32 {
+    use egui::widget_style::{Classes, WidgetState};
+
+    let style = ui.style();
+    let classes = Classes::default();
+    let inactive = style.button_style(&classes, WidgetState::Inactive);
+    let label_height = ui.fonts_mut(|fonts| fonts.row_height(&inactive.text_style.font_id));
+    // Inactive, unselected buttons keep only their inner margin. The other states
+    // use the full frame margin, including the stroke.
+    let padding = [
+        WidgetState::Inactive,
+        WidgetState::Hovered,
+        WidgetState::Active,
+        WidgetState::Noninteractive,
+    ]
+    .into_iter()
+    .map(|state| {
+        style
+            .button_style(&classes, state)
+            .frame
+            .total_margin()
+            .sum()
+            .y
+    })
+    .fold(inactive.frame.inner_margin.sum().y, f32::max);
+    (label_height + padding).max(ui.spacing().interact_size.y)
 }
 
 fn coordinates<const N: usize>(ui: &mut egui::Ui, values: &mut [f32; N], labels: &[&str; N]) {
