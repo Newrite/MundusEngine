@@ -1,14 +1,16 @@
+use super::timeline::{self, Frame, GameFinished, RenderFinished};
 use super::{ENCODING, FREE, MAP_ERROR, MAPPED, RING_SLOTS, SUBMITTED, Slot};
 use std::{
-    fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, Write},
     sync::{atomic::Ordering, mpsc::Receiver},
 };
 
 pub(super) enum Job {
     Skipped(u64, &'static str, f32),
     Pending(u64, Slot, f32),
-    Finish(serde_json::Value),
+    Frame(Frame),
+    GameFinished(GameFinished),
+    Finish(serde_json::Value, RenderFinished),
 }
 
 struct Sample {
@@ -72,25 +74,42 @@ fn write_row(
 
 pub(super) fn run(
     receiver: Receiver<Job>,
-    mut csv: BufWriter<File>,
-    summary: File,
+    mut csv: impl Write,
+    summary: impl Write,
+    mut timeline_csv: impl Write,
 ) -> io::Result<()> {
     writeln!(
         csv,
         "flight_row,status,submitted,begin_tick,end_tick,period_ns"
     )?;
+    writeln!(timeline_csv, "{}", timeline::HEADER)?;
     let mut pending: Vec<Sample> = Vec::with_capacity(RING_SLOTS);
+    let mut game_finished = None;
+    let mut render_finished = None;
+    let mut final_counts = None;
     loop {
         let job = receiver
             .recv()
             .map_err(|_| io::Error::other("GPU timing recorder closed without summary"))?;
-        let mut final_counts = None;
         match job {
             Job::Skipped(row, reason, period) => {
                 write_row(&mut csv, row, reason, false, None, period)?
             }
             Job::Pending(row, slot, period) => pending.push(Sample { row, slot, period }),
-            Job::Finish(counts) => final_counts = Some(counts),
+            Job::Frame(frame) => frame.write(&mut timeline_csv)?,
+            Job::GameFinished(mut exit) => {
+                if let Some(last) = exit.last.take() {
+                    last.write(&mut timeline_csv)?;
+                }
+                game_finished = Some(exit);
+            }
+            Job::Finish(counts, mut exit) => {
+                if let Some(last) = exit.last.take() {
+                    last.write(&mut timeline_csv)?;
+                }
+                render_finished = Some(exit);
+                final_counts = Some(counts);
+            }
         }
         let mut i = 0;
         while i < pending.len() {
@@ -100,10 +119,17 @@ pub(super) fn run(
                 i += 1;
             }
         }
-        if let Some(counts) = final_counts {
-            csv.flush()?;
-            serde_json::to_writer_pretty(summary, &counts)?;
-            return Ok(());
+        if game_finished.is_some() && render_finished.is_some() && final_counts.is_some() {
+            break;
         }
     }
+    timeline::write_summary(
+        &mut timeline_csv,
+        game_finished.expect("game writer closure"),
+        render_finished.expect("render writer closure"),
+    )?;
+    timeline_csv.flush()?;
+    csv.flush()?;
+    serde_json::to_writer_pretty(summary, &final_counts.expect("GPU writer closure"))?;
+    Ok(())
 }

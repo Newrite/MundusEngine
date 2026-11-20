@@ -1,9 +1,9 @@
-//! GPU queue timestamps bracketing the terrain-flight RenderGraph command stream.
+//! Opt-in terrain-flight CPU timeline and GPU queue timestamps.
 use crate::route::TerrainFlightRoute;
 use bevy::{
     prelude::*,
     render::{
-        Extract, ExtractSchedule, RenderApp, RenderStartup,
+        Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
         renderer::{
             PendingCommandBuffers, RenderAdapterInfo, RenderDevice, RenderGraph,
             RenderGraphSystems, RenderQueue,
@@ -16,13 +16,15 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
 };
 
+mod timeline;
 mod writer;
+use timeline::{Clock, Frame, GameTimeline, RenderTimeline, Snapshot};
 use writer::Job;
 
 const RING_SLOTS: usize = 8;
@@ -51,7 +53,7 @@ struct Timing {
     period_ns: f32,
     device_status: &'static str,
     backend: String,
-    last_row: u64,
+    timeline: RenderTimeline,
     next_row: Option<u64>,
     extracted: u64,
     submitted: u64,
@@ -60,15 +62,31 @@ struct Timing {
 }
 
 impl Timing {
-    fn observe_row(&mut self, row: u64) {
-        if row == self.last_row {
-            return;
-        }
-        if let Some(previous) = self.next_row.replace(row) {
+    fn observe_extract(&mut self, row: u64, snapshot: Option<Snapshot>, at: u64) {
+        // Even a repeat extraction starts a new RenderApp update. That update
+        // cannot consume the row of a previous extraction.
+        if let Some(previous) = self.next_row.take() {
             self.skipped(previous, "not_submitted");
         }
-        self.last_row = row;
-        self.extracted += 1;
+        if let Some(frame) = self.timeline.frame.take() {
+            self.offer_frame(frame);
+        }
+        if self.timeline.extract(row, snapshot, at) {
+            self.next_row = Some(row);
+            self.extracted += 1;
+        }
+    }
+
+    fn offer_frame(&mut self, frame: Frame) {
+        if self.jobs.try_send(Job::Frame(frame)).is_err() {
+            self.timeline.dropped();
+        }
+    }
+
+    fn gpu_request(&mut self, status: &'static str) {
+        if let Some(frame) = &mut self.timeline.frame {
+            frame.gpu_request = status;
+        }
     }
 
     fn offer(&mut self, job: Job) -> bool {
@@ -90,33 +108,40 @@ impl Drop for Timing {
             self.skipped(row, "not_submitted");
         }
         // Teardown only. The consumer never waits for a GPU callback.
-        let _ = self.jobs.send(Job::Finish(serde_json::json!({
-            "scope": "render_graph_queue",
-            "ring_slots": RING_SLOTS,
-            "device_status": self.device_status,
-            "backend": self.backend,
-            "period_ns": self.period_ns,
-            "extracted": self.extracted,
-            "submitted": self.submitted,
-            "writer_full": self.writer_full,
-        })));
+        let _ = self.jobs.send(Job::Finish(
+            serde_json::json!({
+                "scope": "render_graph_queue",
+                "ring_slots": RING_SLOTS,
+                "device_status": self.device_status,
+                "backend": self.backend,
+                "period_ns": self.period_ns,
+                "extracted": self.extracted,
+                "submitted": self.submitted,
+                "writer_full": self.writer_full,
+            }),
+            self.timeline.finish(),
+        ));
     }
 }
 
 pub(crate) fn install(app: &mut App, directory: &Path) -> io::Result<JoinHandle<io::Result<()>>> {
     let csv = BufWriter::new(File::create(directory.join("gpu_frame_timing.csv"))?);
     let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
+    let timeline_csv = BufWriter::new(File::create(directory.join("frame_timeline.csv"))?);
     let (jobs, receiver) = sync_channel(128);
     let writer = thread::Builder::new()
         .name("gpu-timing-writer".into())
-        .spawn(move || writer::run(receiver, csv, summary))?;
+        .spawn(move || writer::run(receiver, csv, summary, timeline_csv))?;
+    let clock = Clock::new();
+    let extracted_row = Arc::new(AtomicU64::new(0));
+    timeline::install(app, clock, extracted_row.clone(), jobs.clone());
     app.sub_app_mut(RenderApp)
         .insert_resource(Timing {
             queries: None,
             period_ns: 0.,
             device_status: "not_initialized",
             backend: String::new(),
-            last_row: 0,
+            timeline: RenderTimeline::new(clock, extracted_row),
             next_row: None,
             extracted: 0,
             submitted: 0,
@@ -126,12 +151,21 @@ pub(crate) fn install(app: &mut App, directory: &Path) -> io::Result<JoinHandle<
         .add_systems(RenderStartup, initialize)
         .add_systems(ExtractSchedule, extract_row)
         .add_systems(
+            Render,
+            (
+                render_before_extract_commands.before(RenderSystems::ExtractCommands),
+                render_after_post_cleanup.after(RenderSystems::PostCleanup),
+            ),
+        )
+        .add_systems(
             RenderGraph,
             (
                 begin.before(RenderGraphSystems::Begin),
                 end.after(RenderGraphSystems::Render)
                     .before(RenderGraphSystems::Submit),
-                acknowledge_submission.after(RenderGraphSystems::Submit),
+                acknowledge_submission
+                    .after(RenderGraphSystems::Submit)
+                    .before(RenderGraphSystems::Finish),
             ),
         );
     Ok(writer)
@@ -189,8 +223,28 @@ fn initialize(
     timing.device_status = "ready";
 }
 
-fn extract_row(route: Extract<Res<TerrainFlightRoute>>, mut timing: ResMut<Timing>) {
-    timing.observe_row(route.recorded_rows());
+fn extract_row(
+    route: Extract<Res<TerrainFlightRoute>>,
+    game: Extract<Res<GameTimeline>>,
+    mut timing: ResMut<Timing>,
+) {
+    let at = timing.timeline.clock.now();
+    timing.observe_extract(route.recorded_rows(), game.snapshot, at);
+}
+
+fn render_before_extract_commands(mut timing: ResMut<Timing>) {
+    let at = timing.timeline.clock.now();
+    if let Some(frame) = &mut timing.timeline.frame {
+        frame.render_before_extract_commands = Some(at);
+    }
+}
+
+fn render_after_post_cleanup(mut timing: ResMut<Timing>) {
+    let at = timing.timeline.clock.now();
+    if let Some(mut frame) = timing.timeline.frame.take() {
+        frame.render_after_post_cleanup = Some(at);
+        timing.offer_frame(frame);
+    }
 }
 
 fn begin(
@@ -201,8 +255,13 @@ fn begin(
     let Some(row) = timing.next_row.take() else {
         return;
     };
+    let at = timing.timeline.clock.now();
+    if let Some(frame) = &mut timing.timeline.frame {
+        frame.graph_before_begin = Some(at);
+    }
     let Some(queries) = &timing.queries else {
         let reason = timing.device_status;
+        timing.gpu_request(reason);
         timing.skipped(row, reason);
         return;
     };
@@ -211,6 +270,7 @@ fn begin(
         .iter()
         .position(|s| s.status.load(Ordering::Acquire) == FREE)
     else {
+        timing.gpu_request("ring_full");
         timing.skipped(row, "ring_full");
         return;
     };
@@ -219,8 +279,10 @@ fn begin(
     let period = timing.period_ns;
     if !timing.offer(Job::Pending(row, slot.clone(), period)) {
         slot.status.store(FREE, Ordering::Release);
+        timing.gpu_request("writer_full");
         return;
     }
+    timing.gpu_request("queued");
     let queries = timing.queries.as_mut().unwrap();
     queries.active = Some(index);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -253,6 +315,12 @@ fn end(timing: Res<Timing>, device: Res<RenderDevice>, mut pending: ResMut<Pendi
 }
 
 fn acknowledge_submission(mut timing: ResMut<Timing>) {
+    let at = timing.timeline.clock.now();
+    if let Some(frame) = &mut timing.timeline.frame
+        && frame.graph_before_begin.is_some()
+    {
+        frame.graph_after_submit_set = Some(at);
+    }
     let Some(queries) = &mut timing.queries else {
         return;
     };
@@ -276,12 +344,13 @@ mod tests {
     #[test]
     fn gpu_frame_timing_accounts_for_extracted_rows_without_a_render_or_writer_slot() {
         let (jobs, receiver) = sync_channel(1);
+        let clock = Clock::new();
         let mut timing = Timing {
             queries: None,
             period_ns: 0.,
             device_status: "not_initialized",
             backend: String::new(),
-            last_row: 0,
+            timeline: RenderTimeline::new(clock, Arc::new(AtomicU64::new(0))),
             next_row: None,
             extracted: 0,
             submitted: 0,
@@ -289,7 +358,7 @@ mod tests {
             jobs,
         };
         for row in [0, 1, 1, 2, 3] {
-            timing.observe_row(row);
+            timing.observe_extract(row, Snapshot::test(row), 40);
         }
         assert_eq!(timing.extracted, 3);
         assert_eq!(timing.writer_full, 1);
@@ -303,12 +372,13 @@ mod tests {
                 receiver.recv().unwrap(),
                 Job::Skipped(3, "not_submitted", _)
             ));
-            let Job::Finish(counts) = receiver.recv().unwrap() else {
+            let Job::Finish(counts, render) = receiver.recv().unwrap() else {
                 panic!("missing summary")
             };
             assert_eq!(counts["extracted"], 3);
             assert_eq!(counts["submitted"], 0);
             assert_eq!(counts["writer_full"], 1);
+            assert!(render.last.is_some());
         });
         drop(timing);
         consumer.join().unwrap();

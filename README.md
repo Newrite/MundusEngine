@@ -191,7 +191,8 @@ ID и поз каждого экземпляра. По умолчанию terrai
 
 Для маршрута `--terrain-flight-route` JSON-флаг `profiling.gpu_frame_timing`
 (по умолчанию `false`) записывает `gpu_frame_timing.csv` и
-`gpu_frame_timing_summary.json` рядом с `flight.csv`. Поле `flight_row`
+`gpu_frame_timing_summary.json` рядом с `flight.csv` и добавляет
+`frame_timeline.csv`. Поле `flight_row`
 содержит номер строки данных маршрута, начиная с 1. Два GPU timestamp
 охватывают команды RenderGraph между Begin и концом Render на одной очереди.
 Копии загрузок, автоматически добавленные перед командами submit, отдельный
@@ -200,6 +201,26 @@ submit для screenshot/readback и показ изображения на мо
 `(end_tick - begin_tick) * period_ns / 1e6`. Остальные статусы объясняют
 пропущенные данные. Итог содержит число извлечённых и отправленных кадров,
 пропуски очереди записи и состояние поддержки timestamps.
+
+В `frame_timeline.csv` тот же `flight_row` связывает CPU-отметки со
+строкой маршрута и результатом GPU. Отметки в наносекундах отсчитываются
+от одного монотонного начала. `game_first_ns` записывается системой
+`First`, `route_record_ns` соответствует отметке рекордера, а
+`game_after_last_ns` ставится после расписания `Last`.
+`extract_snapshot_ns` означает приём именно этого снимка игрового мира.
+Интервал после `Last` до снимка может включать ожидание RenderApp,
+служебную работу и часть Extract.
+
+`render_before_extract_commands_ns` и `render_after_post_cleanup_ns`
+обрамляют именованные наборы Render. Внутри них `graph_before_begin_ns`
+и `graph_after_submit_set_ns` отмечают границы наборов RenderGraph.
+Прохождение Submit само по себе не подтверждает выполнение GPU или
+показ кадра. `gpu_request` описывает допуск запроса, а окончательный
+статус timestamp находится в `gpu_frame_timing.csv`. Шкалы CPU и GPU
+сравниваются по идентификатору строки, арифметика между шкалами
+не определена. Пустые отметки сопровождаются `render_status`.
+Последняя строка `summary` не имеет ID и содержит счётчики пропусков,
+повторов Extract и переполнения ограниченной очереди записи.
 
 JSON-флаг `profiling.startup_coverage` (по умолчанию `false`)
 добавляет проверку стартовой камеры к `--terrain-flight-route`.
