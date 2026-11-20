@@ -10,8 +10,8 @@ use std::path::Path;
 use glam::{Mat3, Quat, Vec3};
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    BaseGeometry, BaseObject, Bounds, GrassPatch, MeshAsset, Placement, Pose, Primitive, Space,
-    SpawnPoint, Sun, Terrain, TerrainLayout, TerrainSample, TextureAsset, TextureLayout,
+    BaseAlpha, BaseGeometry, BaseObject, Bounds, GrassPatch, MeshAsset, Placement, Pose, Primitive,
+    Space, SpawnPoint, Sun, Terrain, TerrainLayout, TerrainSample, TextureAsset, TextureLayout,
     WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WaterSurface, WorldIndex, WorldRepresentation,
 };
 use serde::ser::SerializeSeq;
@@ -20,7 +20,13 @@ use serde::{Serialize, Serializer};
 const WORLD: &str = "exterior-stress";
 const SCENE_KEY: &str = "world/exterior-stress/scene.json";
 const PORTAL_LAB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/portal-lab");
+const ALPHA_LAB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/alpha-lab");
 const MESHES: [&str; 2] = ["obelisk", "sculpture"];
+const LATTICE_TEXTURE: &str = "jade-lattice";
+const LATTICE_TEXTURE_SIZE: u32 = 128;
+const ALPHA_BLOCK_SIZE: u32 = 16;
+const BLEND_BLOCK_INTERVAL: u32 = 8;
+const PANEL_SIZE: [f32; 3] = [3.6, 5.0, 0.075];
 const DENSE_CENTERS: [f32; 6] = [0.10, 0.26, 0.42, 0.58, 0.74, 0.90];
 const DENSE_HALF_WIDTH: f32 = 0.032;
 const LANDMARK_SIZE: [f32; 3] = [8.0, 14.0, 8.0];
@@ -29,7 +35,7 @@ const Y_BOUNDS: [f32; 2] = [-96.0, 96.0];
 const WATER_Y: f32 = -6.0;
 const PATTERN_SIZE: u32 = 8;
 
-const USAGE: &str = "streaming_stress_corpus <new-dir> [--seed N] [--width N] [--depth N]\n    [--spacing METERS] [--placements N] [--textures N] [--texture-size N]\n    Defaults: seed 7331, 1025×1025 samples, 2 m, 200000 placements, 96 textures at 512×512.\n    Write a loose authoring mount to <new-dir>/source. Texture size must be a power of two (at least 8).";
+const USAGE: &str = "streaming_stress_corpus <new-dir> [--seed N] [--width N] [--depth N]\n    [--spacing METERS] [--placements N] [--textures N] [--texture-size N] [--alpha-mixed]\n    Defaults: seed 7331, 1025×1025 samples, 2 m, 200000 placements, 96 textures at 512×512.\n    Write a loose authoring mount to <new-dir>/source. Texture size must be a power of two (at least 8).\n    --alpha-mixed replaces one non-landmark per group of 16 with an alpha panel when its seeded slot exists. Every eighth group uses blend.";
 
 #[derive(Clone, Copy)]
 struct Preset {
@@ -39,6 +45,7 @@ struct Preset {
     placements: u32,
     textures: u32,
     texture_size: u32,
+    alpha_mixed: bool,
 }
 
 impl Default for Preset {
@@ -50,6 +57,7 @@ impl Default for Preset {
             placements: 200_000,
             textures: 96,
             texture_size: 512,
+            alpha_mixed: false,
         }
     }
 }
@@ -315,6 +323,60 @@ impl Prop {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AlphaPanel {
+    Masked,
+    Blended,
+}
+
+impl AlphaPanel {
+    const ALL: [Self; 2] = [Self::Masked, Self::Blended];
+
+    fn in_block(seed: u64, block: u32) -> (u32, Self) {
+        let offset = (mix(seed ^ u64::from(block) ^ 0x8abe_7283_2bfb_1279)
+            % u64::from(ALPHA_BLOCK_SIZE)) as u32;
+        let panel = if (block + 1).is_multiple_of(BLEND_BLOCK_INTERVAL) {
+            Self::Blended
+        } else {
+            Self::Masked
+        };
+        (block * ALPHA_BLOCK_SIZE + offset, panel)
+    }
+
+    fn at(seed: u64, index: u32) -> Option<Self> {
+        let (selected, panel) = Self::in_block(seed, index / ALPHA_BLOCK_SIZE);
+        (selected == index).then_some(panel)
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Masked => "masked-panel",
+            Self::Blended => "blended-panel",
+        }
+    }
+
+    fn base(self) -> BaseObject {
+        let (color, alpha, texture) = match self {
+            Self::Masked => (
+                [1.0; 3],
+                BaseAlpha::Mask { cutoff: 0.5 },
+                Some(LATTICE_TEXTURE.into()),
+            ),
+            Self::Blended => ([0.94, 0.22, 0.31], BaseAlpha::Blend { opacity: 0.55 }, None),
+        };
+        BaseObject {
+            id: self.id().into(),
+            geometry: BaseGeometry::Primitive {
+                primitive: Primitive::Box { size: PANEL_SIZE },
+            },
+            color,
+            alpha,
+            base_color_texture: texture,
+            origin: None,
+        }
+    }
+}
+
 struct Placements<'a> {
     exterior: &'a Exterior,
     terrain: &'a Terrain,
@@ -376,7 +438,19 @@ impl Placements<'_> {
             z
         }
         .clamp(PROP_MARGIN, depth - PROP_MARGIN);
-        let y = self.terrain.surface_at([x, z])?.height + prop.ground_offset(self.mesh_offsets);
+        let panel = if scene.preset.alpha_mixed {
+            index
+                .checked_sub(textures)
+                .and_then(|mesh_index| AlphaPanel::at(scene.preset.seed, mesh_index))
+        } else {
+            None
+        };
+        let ground_offset = if panel.is_some() {
+            PANEL_SIZE[1] * 0.5
+        } else {
+            prop.ground_offset(self.mesh_offsets)
+        };
+        let y = self.terrain.surface_at([x, z])?.height + ground_offset;
         let quarter_turns = (key >> 37 & 3) as usize;
         let rotation = [
             Quat::IDENTITY,
@@ -401,7 +475,10 @@ impl Placements<'_> {
                 translation: [x, y, z],
                 rotation,
             },
-            base: prop.id(texture),
+            base: match panel {
+                Some(panel) => panel.id().into(),
+                None => prop.id(texture),
+            },
             marker: None,
             origin: None,
         })
@@ -548,9 +625,23 @@ fn load_mesh_templates() -> Result<(Vfs, [MeshAsset; 2]), Box<dyn Error>> {
     Ok((library, [mesh(MESHES[0])?, mesh(MESHES[1])?]))
 }
 
+fn load_lattice_template() -> Result<(Vfs, TextureAsset), Box<dyn Error>> {
+    let library = Vfs::new(vec![Mount::loose(Path::new(ALPHA_LAB))?]);
+    let index = WorldIndex::from_bytes(&library.read(WORLD_INDEX_KEY)?)?;
+    let texture = index
+        .textures
+        .into_iter()
+        .find(|texture| texture.id == LATTICE_TEXTURE)
+        .ok_or("Alpha Lab is missing the jade-lattice texture template")?;
+    if [texture.width, texture.height] != [LATTICE_TEXTURE_SIZE; 2] {
+        return Err("Alpha Lab jade-lattice template must be 128×128".into());
+    }
+    Ok((library, texture))
+}
+
 fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
     let exterior = Exterior::new(preset)?;
-    let texture_bytes = TextureLayout::new(preset.texture_size, preset.texture_size)
+    let mut texture_bytes = TextureLayout::new(preset.texture_size, preset.texture_size)
         .and_then(|layout| layout.byte_len().checked_mul(u64::from(preset.textures)))
         .ok_or("unique texture byte total overflows")?;
     let (library, templates) = load_mesh_templates()?;
@@ -561,10 +652,10 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
         mesh
     });
     let mesh_bytes: u64 = meshes.iter().map(|mesh| mesh.byte_len().unwrap()).sum();
-    let textures: Vec<_> = (0..preset.textures)
+    let mut textures: Vec<_> = (0..preset.textures)
         .map(|slot| texture_asset(slot, preset.texture_size))
         .collect();
-    let base_objects = textures
+    let mut base_objects: Vec<_> = textures
         .iter()
         .enumerate()
         .flat_map(|(slot, texture)| {
@@ -578,6 +669,19 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
             })
         })
         .collect();
+    let lattice = preset.alpha_mixed.then(load_lattice_template).transpose()?;
+    let lattice_bytes = TextureLayout::new(LATTICE_TEXTURE_SIZE, LATTICE_TEXTURE_SIZE)
+        .unwrap()
+        .byte_len();
+    if let Some((_, template)) = &lattice {
+        let mut texture = template.clone();
+        texture.key = format!("world/{WORLD}/textures/{}.rgba8", texture.id);
+        textures.push(texture);
+        base_objects.extend(AlphaPanel::ALL.map(AlphaPanel::base));
+        texture_bytes = texture_bytes
+            .checked_add(lattice_bytes)
+            .ok_or("unique texture byte total overflows")?;
+    }
     let index = WorldIndex {
         version: WORLD_FORMAT_VERSION,
         representation: WorldRepresentation::Authoring,
@@ -605,13 +709,25 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
         library.copy_exact_to(&template.key, mesh.byte_len().unwrap(), &mut payload)?;
         payload.flush()?;
     }
-    for (slot, texture) in index.textures.iter().enumerate() {
+    for (slot, texture) in index
+        .textures
+        .iter()
+        .take(preset.textures as usize)
+        .enumerate()
+    {
         let mut writer = create_record(&source, &texture.key)?;
         write_texture(
             &mut writer,
             texture.width,
             &paint_pattern(preset.seed, slot as u32),
         )?;
+        writer.flush()?;
+    }
+
+    if let Some((library, template)) = lattice {
+        let texture = index.textures.last().expect("lattice texture was appended");
+        let mut writer = create_record(&source, &texture.key)?;
+        library.copy_exact_to(&template.key, lattice_bytes, &mut writer)?;
         writer.flush()?;
     }
 
@@ -640,8 +756,26 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
 
     let landmarks = preset.placements.min(preset.textures);
     let props = preset.placements - landmarks;
-    let sculptures = props.div_ceil(4);
-    let obelisks = props - sculptures;
+    let mut sculptures = props.div_ceil(4);
+    let mut obelisks = props - sculptures;
+    let (mut masked, mut blended) = (0, 0);
+    if preset.alpha_mixed {
+        for block in 0..props.div_ceil(ALPHA_BLOCK_SIZE) {
+            let (selected, panel) = AlphaPanel::in_block(preset.seed, block);
+            if selected >= props {
+                break;
+            }
+            if selected.is_multiple_of(4) {
+                sculptures -= 1;
+            } else {
+                obelisks -= 1;
+            }
+            match panel {
+                AlphaPanel::Masked => masked += 1,
+                AlphaPanel::Blended => blended += 1,
+            }
+        }
+    }
     let scene_bytes = fs::metadata(source.join(SCENE_KEY))?.len();
     println!(
         "world={WORLD} terrain={:?} spacing={} seed={} scene_bytes={scene_bytes}\n         placements={} landmarks={landmarks} obelisk_instances={obelisks} sculpture_instances={sculptures} unique_meshes={} mesh_bytes={mesh_bytes}\n         unique_textures={} texture_size={} texture_bytes={texture_bytes} grass_patches={} water_surfaces=1",
@@ -650,10 +784,15 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
         preset.seed,
         preset.placements,
         index.meshes.len(),
-        preset.textures,
+        index.textures.len(),
         preset.texture_size,
         scene.grass_patches.len(),
     );
+    if preset.alpha_mixed {
+        println!(
+            "masked_panel_instances={masked} blended_panel_instances={blended} mask_texture_size={LATTICE_TEXTURE_SIZE}"
+        );
+    }
     Ok(())
 }
 
@@ -668,6 +807,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut preset = Preset::default();
     while let Some(flag) = args.next() {
+        if flag == "--alpha-mixed" {
+            preset.alpha_mixed = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("{flag:?} requires a value"))?;
@@ -690,6 +833,127 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use mundus_world::SpaceScene;
+
+    #[test]
+    fn mixed_alpha_replaces_only_selected_non_landmarks_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let opaque = temp.path().join("opaque");
+        let mixed = temp.path().join("mixed");
+        let short = temp.path().join("short");
+        let preset = Preset {
+            dimensions: [129, 81],
+            textures: 12,
+            texture_size: 16,
+            placements: 156,
+            ..Preset::default()
+        };
+        generate(&opaque, preset).unwrap();
+        let preset = Preset {
+            alpha_mixed: true,
+            ..preset
+        };
+        generate(&mixed, preset).unwrap();
+        generate(
+            &short,
+            Preset {
+                placements: 43,
+                ..preset
+            },
+        )
+        .unwrap();
+
+        let read = |root: &Path, key: &str| fs::read(root.join("source").join(key)).unwrap();
+        let index = WorldIndex::from_bytes(&read(&mixed, WORLD_INDEX_KEY)).unwrap();
+        let original_index = WorldIndex::from_bytes(&read(&opaque, WORLD_INDEX_KEY)).unwrap();
+        assert_eq!(read(&mixed, WORLD_INDEX_KEY), read(&short, WORLD_INDEX_KEY));
+        assert_eq!(index.spawn, original_index.spawn);
+        assert_eq!(index.spaces, original_index.spaces);
+        assert_eq!(index.meshes, original_index.meshes);
+        assert_eq!(index.textures.len(), original_index.textures.len() + 1);
+        assert_eq!(
+            index.textures[..preset.textures as usize],
+            original_index.textures[..]
+        );
+        let lattice = index.textures.last().unwrap();
+        assert_eq!(lattice.id, "jade-lattice");
+        assert_eq!([lattice.width, lattice.height], [128, 128]);
+        let (library, template) = load_lattice_template().unwrap();
+        assert_eq!(
+            read(&mixed, &lattice.key),
+            library.read(&template.key).unwrap()
+        );
+
+        let original = SpaceScene::from_bytes(&read(&opaque, SCENE_KEY)).unwrap();
+        let mixed = SpaceScene::from_bytes(&read(&mixed, SCENE_KEY)).unwrap();
+        let short = SpaceScene::from_bytes(&read(&short, SCENE_KEY)).unwrap();
+        index.check_scene(&mixed).unwrap();
+        index.check_scene(&short).unwrap();
+        assert_eq!(short.placements, mixed.placements[..43]);
+        assert_eq!(mixed.placements.len(), 156);
+        assert_eq!(mixed.sun, original.sun);
+        assert_eq!(mixed.water_surfaces, original.water_surfaces);
+        assert_eq!(mixed.grass_patches, original.grass_patches);
+        assert_eq!(mixed.terrain, original.terrain);
+        let terrain = mixed.terrain.as_ref().unwrap();
+        let base_by_id: std::collections::HashMap<_, _> = index
+            .base_objects
+            .iter()
+            .map(|base| (base.id.as_str(), base))
+            .collect();
+        let mut mask_count = 0;
+        let mut blend_count = 0;
+        let mut block_counts = [0; 9];
+        for (index, (before, after)) in original
+            .placements
+            .iter()
+            .zip(&mixed.placements)
+            .enumerate()
+        {
+            let base = base_by_id[after.base.as_str()];
+            if base.alpha.is_opaque() {
+                assert_eq!(before, after);
+                continue;
+            }
+
+            let prop_index = index
+                .checked_sub(preset.textures as usize)
+                .expect("landmarks stay opaque");
+            let block = prop_index / 16;
+            block_counts[block] += 1;
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.pose.rotation, before.pose.rotation);
+            let [x, y, z] = after.pose.translation;
+            assert_eq!(
+                [x, z],
+                [before.pose.translation[0], before.pose.translation[2]]
+            );
+            let BaseGeometry::Primitive {
+                primitive: Primitive::Box { size },
+            } = &base.geometry
+            else {
+                panic!("alpha placement must use a box panel");
+            };
+            assert!(size[2] < 0.1);
+            assert_eq!(
+                y,
+                terrain.surface_at([x, z]).unwrap().height + size[1] * 0.5
+            );
+            if (block + 1).is_multiple_of(8) {
+                assert_eq!(base.alpha, BaseAlpha::Blend { opacity: 0.55 });
+                assert_eq!(base.base_color_texture, None);
+                blend_count += 1;
+            } else {
+                assert_eq!(base.alpha, BaseAlpha::Mask { cutoff: 0.5 });
+                assert_eq!(
+                    base.base_color_texture.as_deref(),
+                    Some(lattice.id.as_str())
+                );
+                mask_count += 1;
+            }
+        }
+        assert_eq!(block_counts, [1; 9]);
+        assert_eq!((mask_count, blend_count), (8, 1));
+    }
 
     #[test]
     fn smaller_corpus_is_a_stable_prefix_of_the_same_world() {
