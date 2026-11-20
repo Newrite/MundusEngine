@@ -160,7 +160,7 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
                 BaseGeometry::Mesh { mesh } => {
                     let slot = model.meshes[mesh];
                     (
-                        SubjectBounds::mesh(pose, index.meshes[slot].bounds),
+                        SubjectBounds::authored_mesh(pose, index.meshes[slot].bounds),
                         Some(slot),
                     )
                 }
@@ -596,7 +596,7 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
             .iter()
             .filter(|p| p.record.base == "sculpture")
             .filter_map(|p| {
-                view.pixels(&SubjectBounds::mesh(
+                view.pixels(&SubjectBounds::authored_mesh(
                     transform(p.record.pose),
                     index.meshes[slot].bounds,
                 ))
