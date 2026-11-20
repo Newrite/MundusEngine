@@ -1,9 +1,10 @@
 use std::ops::Range;
 
+use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Bounds, MeshSkin, SkinLayout, SkinRig, VertexInfluences, WorldError, invalid,
+    Bounds, MeshSkin, Pose, SkinLayout, SkinRig, VertexInfluences, WorldError, invalid,
     resource_validation, validate_id, validate_payload_key,
 };
 
@@ -59,6 +60,7 @@ impl MeshAsset {
         if let Some(skin) = self.skin
             && (self.lods.len() != 1
                 || skin.rig_bytes == 0
+                || !(0.0..=f64::from(f32::MAX)).contains(&skin.palette_translation_bound)
                 || !(1..=u32::from(u16::MAX) + 1).contains(&skin.joint_count))
         {
             return Err(invalid("invalid skinned mesh descriptor"));
@@ -89,6 +91,57 @@ impl MeshAsset {
             }
         }
         Ok(())
+    }
+
+    /// Skin matrices include the placement translation before the GPU blends them.
+    /// Pad in local axes so the same box can be used for validation, picking and culling.
+    pub fn local_bounds_at(&self, pose: Pose) -> Result<Bounds, WorldError> {
+        let Some(skin) = self.skin else {
+            return Ok(self.bounds);
+        };
+        if !pose.is_valid() {
+            return Err(invalid("invalid skinned mesh placement pose"));
+        }
+        let translation = pose.position().as_dvec3();
+        // Include the hierarchy, the four weighted world transforms and the final
+        // vertex transform. A Euclidean magnitude covers rotation into any local axis.
+        let pad = crate::skin::skin_roundoff(skin.joint_count, translation.length());
+        if !(0.0..=f64::from(f32::MAX))
+            .contains(&(translation.abs().max_element() + skin.palette_translation_bound + pad))
+        {
+            return Err(invalid("unrepresentable world skin palette translation"));
+        }
+        let pad = DVec3::splat(pad);
+        let min = (Vec3::from_array(self.bounds.min).as_dvec3() - pad)
+            .as_vec3()
+            .to_array()
+            .map(f32::next_down);
+        let max = (Vec3::from_array(self.bounds.max).as_dvec3() + pad)
+            .as_vec3()
+            .to_array()
+            .map(f32::next_up);
+        let bounds = Bounds { min, max };
+        validate_bounds(&bounds)?;
+        Ok(bounds)
+    }
+
+    /// Check every rotated corner of the placement's actual local bounds.
+    pub fn fits(&self, space_bounds: Bounds, pose: Pose) -> Result<bool, WorldError> {
+        if !pose.is_valid() {
+            return Err(invalid("invalid mesh placement pose"));
+        }
+        let bounds = self.local_bounds_at(pose)?;
+        let [min_x, min_y, min_z] = bounds.min;
+        let [max_x, max_y, max_z] = bounds.max;
+        let rotation = pose.orientation();
+        let position = pose.position();
+        Ok([min_x, max_x].into_iter().all(|x| {
+            [min_y, max_y].into_iter().all(|y| {
+                [min_z, max_z].into_iter().all(|z| {
+                    space_bounds.contains((position + rotation * Vec3::new(x, y, z)).to_array())
+                })
+            })
+        }))
     }
 
     /// One interleaved vertex array, followed by u32 triangles and (for a
@@ -229,7 +282,7 @@ impl MeshLod {
             indices,
             skin,
         };
-        geometry.validate(bounds)?;
+        geometry.validate_geometry(bounds, layout)?;
         Ok(geometry)
     }
 }
@@ -249,6 +302,14 @@ impl MeshVertex {
 
 impl MeshGeometry {
     pub fn validate(&self, bounds: &Bounds) -> Result<(), WorldError> {
+        self.validate_geometry(bounds, None)
+    }
+
+    fn validate_geometry(
+        &self,
+        bounds: &Bounds,
+        layout: Option<SkinLayout>,
+    ) -> Result<(), WorldError> {
         validate_bounds(bounds)?;
         let vertex_count = u32::try_from(self.vertices.len())
             .map_err(|_| invalid("mesh vertex count exceeds u32"))?;
@@ -281,7 +342,14 @@ impl MeshGeometry {
             )));
         }
         if let Some(skin) = &self.skin {
-            let envelope = skin.bounds(&self.vertices)?;
+            let (envelope, palette_bound) = skin.measure_bounds(&self.vertices)?;
+            if layout.is_some_and(|layout| {
+                !(palette_bound..=f64::from(f32::MAX)).contains(&layout.palette_translation_bound)
+            }) {
+                return Err(invalid(
+                    "descriptor does not cover the skin palette translation",
+                ));
+            }
             if !bounds.contains(envelope.min) || !bounds.contains(envelope.max) {
                 return Err(invalid("mesh bounds exclude the animated envelope"));
             }

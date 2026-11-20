@@ -222,6 +222,7 @@ fn compacted_skin_round_trips_from_a_pack_with_the_original_vertex_associations(
         serde_json::from_slice(&fs::read(output.join("mesh.json")).unwrap()).unwrap();
     let layout = asset.skin.unwrap();
     assert_eq!(layout.joint_count, 2);
+    assert!(layout.palette_translation_bound >= 2.0 * 2.0_f64.sqrt());
     assert_eq!(asset.geometry_bytes(0), Some(3 * 56 + 3 * 4));
     assert_eq!(asset.byte_len(), Some(3 * 56 + 3 * 4 + layout.rig_bytes));
     let loose = Vfs::new(vec![Mount::loose(&output.join("payload")).unwrap()]);
@@ -250,6 +251,10 @@ fn compacted_skin_round_trips_from_a_pack_with_the_original_vertex_associations(
     assert!(asset.decode_lod(0, &bytes[..bytes.len() - 1]).is_err());
     let mut wrong = asset.clone();
     wrong.skin.as_mut().unwrap().joint_count = 3;
+    assert!(wrong.decode_lod(0, &bytes).is_err());
+    wrong = asset.clone();
+    wrong.skin.as_mut().unwrap().palette_translation_bound = 0.0;
+    assert!(wrong.validate().is_ok());
     assert!(wrong.decode_lod(0, &bytes).is_err());
     wrong = asset.clone();
     wrong.bounds.min[2] = 0.0;
