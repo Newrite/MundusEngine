@@ -5374,3 +5374,485 @@ f6c6e6d86aed8ee896793c001b2fad6e8af57d55 и частичные
 capture нет. Диагностику размера оставляем в журнале.
 Практический приоритет p95 App ~9,04 мс против 8,33,
 проверяемые фазы CPU и полная приёмка исходной цели.
+
+### 2026-11-20. Причинная трасса кадра после prepared rotations
+
+Предыдущий turn — прогресс. db9312d чистый, runtime code
+точно 8383658, интегрированный 35659c7. Live terrain,
+двусторонний портал и editor/cook подтверждены. Диагностика
+малой устойчивой ступени памяти снята с очереди.
+
+Один репрезентативный CPU/GPU захват на текущем runtime:
+точный source 8383658 + feature tracy + ранее подписанные
+Vulkan fence scopes из acquire-timing, без allocator и
+command-count overlay. Оригинальный 200k V7, 3440×1440,
+120 Гц Vulkan FIFO, 256 м, pitch 0, одно плечо 60 и одно
+75 м/с, без смены пресета или фокуса руками.
+Сверяем current/preceding Game и Render на той же шкале.
+Размер интервала App не приписываем всему параллельному
+Render. Внутри окна считаем неперекрывающиеся участки
+и используем matched pose controls для p95/p99, отдельно
+разворот и соседи. Канонический ordinary ABBA остаётся
+мерилом p95 App и показов.
+
+Самопроверка. Независимое полное покрытие, 5000 weighted
+draws, 2277 groups / 193338 instances / 34027488 B,
+97 mip/3 mesh, no holds. Exact executable/overlay/input
+receipt, process/PID, passive focus, clock fit, frame/lifetime
+joins, qualifiers для incomplete shutdown row. Phase
+attribution должна отличить active Game, RenderGraph,
+CPU swapchain wait и безымянные интервалы. Если данных
+не хватает, фиксируем необходимый локальный probe,
+не уменьшаем согласованные качество или бюджеты.
+
+### 2026-11-20. Оригинальный Coastal Highlands для реального кадра
+
+Точный CPU trace 8383658 закрыт: 6569 движений и joins,
+6517 background, 52 focus-uncertain, 0 foreground. В p95
+background +1,282 мс fence из +1,575 pregraph. Разворот
+имеет отдельно +1,793 мс material queue с overlap, без clipped
+fence. Худшая строка 20,033 мс включает 9,616 мс camera driver.
+Перенос на ordinary foreground не установлен.
+[CPU/GPU trace](../../../artifacts/room-transform-roots/current-frame-attribution/analysis/RESULTS.md)
+
+Новая пользовательская сцена Coastal Highlands остаётся
+оригинальным набором данных Mundus. Визуальный референс
+определяет плотный луг, уступ, лес, атмосферу и воду, а
+координаты, силуэты, материалы и композицию проектируем свои.
+1536×1024 м terrain с 2 м сеткой, идущие к морю холмы,
+скальный уступ, пятна травы и кустов, несколько тысяч деревьев,
+берег и внешняя водная плоскость за land grid. Указанный
+Blender 5.2.1 LTS прошёл --background/Python smoke.
+Локальные AI ресурсы доступны. Для первых карт выбираем
+исходно воспроизводимые Blender/procedural материалы.
+Установка моделей не является условием процесса.
+
+Astra владеет формами, материалами и LOD в headless Blender.
+Объект дерева делится на opaque ствол и masked крону с одним
+pivot/rotation. Leaf normals/UV/winding и вид с обеих сторон
+проверяем в геометрии, не меняя глобальный PBR. Rock, shrubs,
+tree pairs с управляемым треугольным бюджетом; минимум три
+реальных LOD для созданных семейств. Blender генерирует
+raw meshes + PNG + .blend. Существующий mesh converter
+получает authored_lods как альтернативу auto targets,
+проверяет geometry/bounds/errors/triangle order и публикует
+тот же V7 .mesh. Это осознанно: LockBorder в auto meshopt
+сохраняет открытые leaf cards и может не упростить их.
+Контракт набора и world generator используют обычный
+texture→mesh→authoring→cook loose/pack→repack→viewer.
+
+Viewer optional exterior preset включает stock Atmosphere
+и управляемый дальний вид, с цветами terrain по материалам.
+Legacy defaults и Portal Lab canonical пиксели сохраняются.
+Пользовательские два маршрута: default straight path
+с фиксированными высотой/направлением и sweep с тем же
+порядком X, плавным yaw/pitch/высотой по пройденному
+расстоянию, safe bounds и отдельным telemetry tag.
+Числовые настройки идут в preset; новый профиль не меняет
+старые recorded inputs. Проверяем обе кампании с реальным
+readback, streaming coverage, startup/frame/memory evidence.
+
+Самопроверка. Asset topology: finite verts, нормали, UV,
+нулевые degenerate triangles, валидные indices, bounds,
+убывающий triangle count, actual near/far silhouette.
+Новый world клип между default и sweep по одному pack;
+readback обязан показать траву, разные формы растительности,
+скалы/рельеф, дневное небо/солнце, дымку и береговую воду.
+Сохранить отдельно исходник Blender, pack/loose/unchanged cook
+и команды. По результатам смотрим изображения и исправляем
+реальные visual/coverage пробелы. Приёмка исходного Tamriel
+остаётся открытой, как и прежний ordinary PERF порог.
+
+Интеграция d4ee4b1. Release build на Rust 1.99.1 и fmt
+прошли. Исходный набор содержит 10 meshes с 30 authored LOD,
+10 textures, 12663 placements и 970 grass patches. Обычный
+cook выпустил 3607 объектов в двух shards. Повтор переиспользовал
+все объекты с нулём новых байт. Каталог 6730d26e…5663.
+
+Первый native кадр подтвердил атмосферу и воду, но захват
+успел до полной подготовки ближней травы и дальнего рельефа.
+Камера с западной стороны смотрела через ближний подъём.
+Уточняем готовность захвата и отдельную авторскую точку обзора.
+Контрольные пролёты используют один и тот же X/Z-маршрут и
+скорость внутри пары. Диагностические настройки отделены от
+обычного запуска. Две первые нативные записи проверяют маршрут
+на d4ee4b1 независимо от композиции стартового кадра.
+
+Маршрут d4ee4b1, 3440×1440, свежие процессы с кэшами как
+оставлены системой. Straight: y=124, фиксированные углы
+на отрезке. Sweep: y=124…164, yaw ±55°, pitch ±8°. В обоих
+42 колонки на отрезок, 42 страницы с GPU-готовой травой,
+205 coarse pages сняты и восстановлены, 4838 полных
+Vulkan кадров на профиль, без потерь сверки. Coarse/target
+ready 1027/1451 мс и 1018/1439 мс, target PNG 1495 и 1483 мс.
+Display p95 8,351 и 8,353 мс. Peak WS 612,3 и 564,6 MiB,
+WDDM dedicated 598,0 MiB и shared 206,6 MiB в каждом прогоне.
+Отчёт artifacts/coastal-highlands/native/capture-d4ee4b1-1/report.json.
+Release workspace --all-targets: 246 проверок, suite exit 0.
+
+Кадр полёта выявил резкую границу океана и муар волн.
+Проверяем наличие суши выше y=0 перед расширением воды.
+Нормали волн требуют mip chain на том же существующем ресурсе.
+Внесено отдельное ожидание реальной GPU-готовности fine/overview
+в --capture-spawn-wait-terrain. Точка обзора перенесена на склон
+с 27,87 травинки на м² и уклоном −5,25 м на первых 40 м взгляда.
+
+## Coastal Highlands: крупный ландшафт после просмотра
+
+Новый пользовательский критерий — уровень большой целой области.
+Сетка 10 240 × 10 240 м, шаг 4 м, 2561² семплов,
+160² V7 terrain pages, цель минимум 70 км² суши по сетке.
+Это выбранный инженерный масштаб, география и ассеты оригинальные.
+Линию полёта, скорости и телеметрию задаём так, чтобы обе камеры
+видели одинаковый маршрут. Нужны несколько отчётливых зон:
+густой прибрежный луг, смешанный лес, сухая каменистая зона,
+альпийские склоны, осыпи и вершины. Высоты гор до 1,4–1,8 км.
+На большой сцене terrain сам несёт хребет и силуэт; authored
+меши усиливают грань, вертикальный профиль и нависающие скалы.
+Отдельные точки обзора у земли и против низкого солнца проверяют
+траву, контакты и длинную тень. Основной путь идёт через долину
+с контролем просвета относительно ground, обзор включает хребет.
+Исходный малый capture и sealed pack остаются историческими.
+
+Astra расширяет текущий Blender-генератор: новые варианты по
+биомам, горные outcrop/summit meshes, три проверенных LOD на вид,
+выборочные текстуры 2048 с честной детализацией. Контракт asset
+manifest остаётся V1. World generator в Rust продолжает V7 loop
+authoring→loose/pack/repack, без специального runtime пути.
+Цель 100–200k размещений или больше по фактическим биомам,
+с независимой сверкой счётчиков. Шаг 4 м даёт 6,56 млн семплов
+и удерживает цену общего cook. Трава укладывается в 32768
+кандидатов на 64² м страницу, со сгущениями в узких полосах.
+Для океана viewport покрывает вода под всей полем высот на y=0,
+земля закрывает воду глубиной; мокрые низины только авторские.
+Дальняя граница воды лежит за far plane в любой тестовой позе.
+Нормали mip-filtered. Следом отдельная проверка осмысленной
+ряби и волн на нисходящих углах, явное отсутствие муара/пробелов.
+
+Самопроверка масштаба: посчитать площадь суши из height samples,
+посчитать объекты/биомы/страницы/модели/2K maps, измерить min/max,
+проверить маршрут по всей линии на запас над рельефом. Проверить
+геометрию, bounds, LOD и воспроизводимость. Полный pack + loose
+cook и повтор pack. Нативная пара на одинаковом commit/preset,
+present/CPU/GPU, память и start, реальные кадры hero / горы /
+берег. GI будет измеряться на видимых горных затенителях при
+наличии рабочего GI, обычная сцена уже даёт baseline теней.
+
+Уточнение после просмотра: минимум 220 000 деревьев считаем
+по отдельным стволам и соответствующим кронам, то есть ≥440k
+placements ещё до кустов и камней. Лесные участки плотные,
+луговые зоны и скальные пояса получают свои интервалы и виды.
+Трава покрывает вегетирующие биомы. Прежний cap 32768
+означал не более 8/м² на Fine странице 64×64 м. Для большого
+прогона проверяем настраиваемый лимит 114688 с тем же
+путём расчёта резервирования (72 B/candidate) и генерации;
+глобальный бюджет страницы продолжает ограничивать нагрузку.
+Legacy cap и editor/runtime ownership должны совпадать.
+
+Малый контроль 1c84141: новый кадр с GPU-готовым fine terrain
+чётко показал высокую густую траву у камеры, альфа-кроны и воду.
+Вода без старых широких полос муара. Отдельная большая
+версия добавит рябь более одного масштаба и проверит анимацию.
+Малый repack: 3605 reuse, 2 объекта записаны, 2125441 B.
+Повтор 3607 reuse / 0 B, каталог a6fbc383…e54c9.
+Release viewer tests 146 PASS, 1 ignored.
+Ранняя независимая выборка увеличенного terrain: 80,379533 км²
+связной суши, максимум 1749,752 м, ось полёта не выше 132,030 м.
+Подтверждение этих цифр на финальном pack впереди.
+
+Большая генерация: ранний полный pack 59785 объектов,
+51200 near pages и 8539 overview tiles, 387089979 B, 22 shards.
+Подготовка 163,220 с, публикация 10,817 с, снаружи процесса
+180,115 с. Peak working set 541708288 B, sampled private
+698564608 B. Каталог 3b2e6134…d240 оставлен как ранняя
+неизменяемая копия. Финальная смена шести вариантов дерева,
+других точек обзора и границы океана проверяется отдельным repack.
+
+Immutable DCC dcc-continental-final: 22 mesh, 66 LOD,
+4 карты 2048², 47 PNG/JSON совпали в независимых повторах.
+Горные меши 234 и 319 м, min IoU LOD2 ≥0,9 в восьми
+ракурсах. 44 результата конвертера сверены после декодирования.
+Финальная авторская точка берега [640,35.14924,5600], первая
+вода примерно 164 м, дно границы land grid ниже нуля.
+Финальная сетка та же: 2561² семплов, 80,294176 км² полностью
+сухих 4-угольных ячеек по pack-audit. Ровно 235000 пар.
+Лес распределён по шести семействам. Океан расширен на 30 км
+за края land grid при перспективной глубине 18 км.
+Flight y=250 и sweep peak 430, проверенный запас над
+центральной полосой terrain минимум 117,83 м.
+
+Последняя визуальная проверка требует, чтобы травяные биомы
+оставались различимы до дальности леса. Количество семплов
+в мире подтверждено, но Fine по умолчанию включался лишь в
+6,5 м от границы страницы. В профиле меняем до 112 м и
+сохраняем ограниченный GPU admission. Для расстояний дальше
+Fine сохраняем стабильный мировых координатах рисунок дернины
+и различимость по общей near/overview поверхности. Дальняя
+трава должна сохранять визуальное покрытие между уровнями
+и ракурсами. Число настоящих лезвий не растёт с горизонтом.
+Сравниваем кадры Flight и ground, переход около резидентной
+границы и нет ли дополнительного муара или полного CPU scan.
+
+Пользователь увидел периодический фриз сверх обычного
+низкого FPS. Native 8efdeea straight дошёл до западного
+midpoint и был остановлен ограничением 210 секунд. Tracy
+выключен; Vulkan timings и PresentMon активны. Startup coarse
+3726 мс, target readback 8199 мс. Проверяем сохранившиеся
+строки, контекст перегруза, период по времени и клеткам и
+стыки Game/Render/GPU. После уточнения таймаута сравниваем
+при тех же флагах и отдельно контроль без инструментирования,
+если связь с sampler остаётся реальной. Full progress guard
+и временные метрики не подменяем между режимами.
+
+Native baseline 8efdeea08bd6feb6fecb98580231ce496efb091d,
+каталог 644de6e0…4847, обычный viewer, трассировка Tracy off,
+gpu_frame_timing on, 3440×1440 Vulkan / 120 Hz. Таймаут
+210 с на втором midpoint. 4035 полных строк, 4034 CPU joins,
+4037 GPU-измерения, 4042 PresentMon presents. Движение:
+восток App p50/p95 51,03/84,78 мс, запад до cutoff
+57,89/88,63 мс. PresentMon display p50/p95 50,01/83,34 мс.
+GPU graph med 50,25/56,96 мс, Game med 2,69/2,86 мс.
+Все 1730 hold rows на входе в новую 64-метровую колонку:
+6–8/9 coarse owners. East 146 эпизодов, разнос 62,93 м или
+0,796 с, median 364 мс, p95 851 мс. West partial 85 эпизодов,
+63,57 м или 0,854 с, median 514 мс, p95 974 мс. WDDM опрашивался
+примерно раз в 0,964 с. Holds потратили 61,42 с east и 46,45 с
+на записанном западе. Надёжно отдельно от общего GPU low FPS.
+Точная корреляция по трассам производится из сырого артефакта
+artifacts/coastal-highlands/native/capture-continental-8efdeea-1.
+
+Tracy-тест диагностический, на той же точной 8efdeea базе,
+в отдельной release --features tracy сборке, тот же pack,
+профиль движения и конфиг. Первая проба сохраняет upstream HAL.
+Окно после старта 25–40 с включает серии границ и выпуск
+трёх новых coarse страниц в колонке. CPU zones + штатный
+GPU queue / Game↔Render ledger. Длительность всего полёта
+отдельно от diagnostic partial. Сопоставляем с Witcher 4
+по критическому пути, Horizon по I/O → upload → activation,
+кодом Bevy 0.20.1 и Flax где подходит. Рассматриваем
+структурно два узких места: допуск/подтверждение страниц
+и устойчивое время рендера. Изменение кормит конкретную
+подтверждённую задержку и измеряется отдельно от арт-правок.
+
+Проверка attach replay: в 218 полных hold эпизодах камера
+продолжает ход следующим update после последнего нужного attach.
+Первая серия x313,144: 10 удержаний; требуемые x6/z79…81
+допускаются на 223/226/229. 671 завершённая coarse генерация
+в начале: request→read→gpu_ready→attach через 1+1+1 updates.
+Каждая 1314 B. При 150 м/с нужна колонка каждые 427 мс,
+то есть 7,03 обязательных страницы/с. Serial 3 updates
+при 50–57 мс в кадре даёт 5,85–6,67 страницы/с даже
+до speculative. Это фундаментальный лимит схемы, помимо
+возможного приоритета prefetch. Tracy 0.14.1 stock HAL
+снят/снимается отдельным 36-с capture после точной сборки.
+
+Запланирован структурный эксперимент: bounded локальный
+coarse read/build/ack допускает несколько независимых
+пакетов, ровно один Request на key, текущие/предложенные
+owner важнее prefetch и Fine. Координаты, запрет движения
+без confirmed и GPU/read budgets остаются инвариантами.
+Не вводим неконтролируемые speculative слои или фиктивное
+покрытие overview. Редактор и нелокальный bootstrap держат
+существующую транзакционную семантику. Тестируем concurrent
+reservation, stale retirement, порядок приоритета, полную
+проверку герметичных budget/portal/edit. Отдельный нативный
+A/B сравнит holds при сопоставимой GPU цене и одинаковом
+каталоге 644de6e0…, прежде чем переносить в сцену.
+Отдельная GPU работа: сравнить shadow phase, alpha canopy
+и texture/mesh residency. Одно near размещение сейчас может
+потребовать LOD0 для всей группы общего mesh id, включая далёкие
+пакеты. Показать visibility/triangle pass counts или
+сопоставимый диагностический A/B прежде чем менять Bevy.
+
+Кандидат внешнего вида 0cc9c0c1f905f0451a06df5085b3d5ff2755e001:
+fmt / release build / строгий Clippy / release all-targets PASS.
+Grounded catalog 9151a1d5…7784. Repack 59783 reuse, 2 объекта
+75 410 151 B, страницы/тайлы неизменны. Камера очерчивает
+главный пик, крупные скалы посажены по нижней границе footprint.
+Fine radius 112 м, 114688 candidates/page, дальний грунт
+берёт цвет/плотность принятого grass patch из той же мировой
+точки в Fine/Coarse/Overview. Сохранили игровой предел 5×5.
+Vulkan hero: 21 fine / 591891 blades, coast: 16 / 1310273,
+mountain: 18 fine / 372935 blades. Рябь и солнечный блик
+читаются на настоящем береговом кадре. Четыре capture exit0
+и рецепты в artifacts/coastal-highlands/continental-views.
+
+Точная Tracy сборка 8efdeea с upstream HAL. Первый 36,01 с
+захват сохранён, обе программы exit 0, размер 6 065 114 B,
+976 002 CPU зон. GPU граф независимо закрыт 554/554.
+Сверка clocks на 545 кадрах; 332 eastbound GPU p50/p95:
+Graph 83,75/86,52 мс, тени (union) 49,21/50,14,
+main opaque 33,27/36,67, union этих стадий 82,83/85,55.
+Atmosphere LUT 0,262/0,265, transparent 0,011/0,014.
+Held и accepted на сопоставимой географии имеют близкую цену
+GPU, камера ждёт покрытия при работающем GPU. Абсолютное
+GPU время при Tracy отличается от ordinary, pass ranking
+относится к диагностическому прогону. Отдельный pinned LOD
+повтор меняет только три crown LOD1 error поля через VFS
+overlay и сопоставляет конкретные X-бины. Final data untouched.
+
+Исходные материалы проверены по оригиналу: Horizon pp.17–19
+и 35–40 различает подготовку, асинхронные зависимости и
+сигналы загрузки/активации. Witcher 4 транскрипт 10:44–12:03
+и 15:14–16:57 полезен именно зависимостью и ожиданиями
+критического пути. Локальный Flax Foliage.cpp:203–271
+выбирает draw lod с ограничением доступной residency.
+Текущий Mundus выбирает самый подробный LOD на asset ID,
+затем распространяет handle на все группы этого меша.
+Подробная сверка материалов и источников:
+artifacts/coastal-highlands/diagnostics/materials.md.
+
+Tracy LOD probe verified on 22 full common 64m X bins, identical
+y/z/pose and sample foreground 48/50 per arm. Comparing
+median of bin medians, GPU Graph 83,69→62,54 ms, shadow union
+49,19→36,50, main opaque 33,37→25,07. Median matched hold
+sum 841,67→511,63 ms with same guard. All three changed
+crown assets actually requested and attached LOD1 in B
+instead of LOD0 in A. Hash comparison 46fcd56b…a22.
+artifacts/coastal-highlands/tracy-8efdeea/comparison-64m.json.
+Diagnostic overlay remains outside shipped content.
+
+Grounded loose/pack raw extent bytes exactly matched:
+59785/59785, 387332989 B, logical SHA af337ab9…2727.
+Repeat reused all entries, wrote 0 B, same active catalogue.
+Two coastline PNGs gave mean 10,88 RGB shifts in fixed water
+crop and 0 in fixed sky crop. These support visible animated
+waves and ripples. Native mountain terrain silhouette is still
+coarse in the distance. Preset and original V7 Blender data
+integrated to local goal/engine-foundation at 0cc9c0c.
+
+Experimental measured queue pin 1f09e211. No Tracy feature,
+43 terrain and 10 config focused tests exact, strict Clippy/fmt.
+Same binary, old baseline catalog, two 38 s prefixes compare
+default one mandatory request and explicit four. CPU/GPU bins,
+guard held time and per-generation confirmation are observed.
+No asset/colour/radius/LOD overlay changed during this A/B.
+
+Обычный A/B 1f09e211: один и тот же бинарник release,
+каталог и камера, GPU timestamps включены, Tracy выключен.
+Два процесса exit0, foreground 38/39 samples в каждом.
+23 общих полных 64m bins. Held rows 25 эпизодов и 18,526 с
+при 1 job, 23 и 7,597 с при 4 jobs. Улучшение 59,0%.
+Медиана App 83,789→83,644 мс, близкая цена кадра.
+Отчёт diagnostics/coarse-admission/comparison-1f09e21-1.json
+SHA 7decdb23…65d1. Колонки продолжают держать, так как
+параллель запускается по mandatory demand. Следующий узкий
+эксперимент: внутри существующего окна 5×5 подготовить до
+трёх внешних coarse pages впереди направления шага до
+смены центра, используя тот же bound и приоритет required.
+Вести та же coverage proof, stale cleanup, один ключ,
+бюджет движения, test stationary/turn/portal/load.
+
+Пользовательские native кадры подтвердили: цветовой turf
+в e96440f визуально не проходит. На земле 112m Fine выглядит
+резкой границей, из y250 и −4° трава под камерой почти целиком
+ниже frustum. Красить те же вершины ещё сильнее недостаточно.
+Нужны различимый структурный травяной материал на всех
+дистанциях terrain, переход от настоящих blades к средним
+пучкам/отпечаткам с world-space фазой и мип-фильтрацией.
+Один grass mask с авторскими bounds/материалами; на камнях,
+снегу и воде нет grass. Стабильность near/coarse/overview,
+bounded geometry or one material pass, амплитуда покрытия
+ощутима в кадре. Повторить один и тот же береговой и
+полетный ракурс с фиксацией позы и размеров crop, оценить
+видимую смену фактуры и исчезновение резкой границы.
+Проверка малой/большой сцены включает фактический GPU кадр,
+не только готовность или число grass. Независимые обзоры
+materials/code: independent_streaming_review (GPT-6.2 Sol high)
+и independent_render_review (GPT-6.2 Astra high).
+
+Полные native straight/sweep e96440f завершились exit0,
+3D окна и PresentMon закрыты, independent timeline + coast
+verifier PASS. Result SHA 35cf87b7…a9de. Каждые 19,584 км,
+131,597/128,372 с, startup target PNG 8126,656/8223,544 мс,
+64/22 held, Display p50 41,66/41,67 и p95 83,33/75,00 мс.
+Peak WS 1373798400/1367773184 B; часть маршрутов в фоне.
+Интегрировано в goal/engine-foundation на e96440f.
+Source build 267 passed, 1 ignored, fmt/Clippy clean.
+GPU performance и вид дальней травы остаются открыты.
+
+Зафиксировали точные визуальные pose из actual flight CSV:
+coast [640,35.14924,5600], straight [5120,250,5152],
+sweep [5120,430,5152], SHA всех трех overlay в
+artifacts/coastal-highlands/grass-visual-ab/poses.json.
+Проверка нового слоя будет в тех же позах с грунтом
+и дальним обзором на неизменном исходном pack.
+
+Native grass material a81845b подтвердил texture GPU 256²×RGBA,
+349524 B и 9 mip. Шесть capture на одном pack,
+те же 16 fine и те же физические экземпляры в каждой паре.
+Из точной прямой позы пользователя [5120,250,5152] на лугу
+появилась структурная фактура. На берегу осталась видимая
+дальняя линия плотных полигональных blades. Требование
+промежуточного визуального слоя всё ещё открыто. Допуск
+следующего варианта: компактные мировые пучки на реальной
+рендер-триангуляции у близких coarse/overview LOD. Маска
+авторского grass и классификация материала обязательны,
+полигональный вклад bounded и charged. Дальний turf material
+сохраняется. Сравниваем на тех же трёх позах, мелкие поля
+и переход от плотности к текстуре, заодно проверяем
+возможные швы, occlusion и GPU cost без нового огромного
+радиуса реальных травинок.
+
+Независимые дополнительный streaming/render обзоры готовы,
+docs/COASTAL_HIGHLANDS.md связывает их исходники и измерения.
+a81845b визуально и нативно подтвержден и fast-forward
+в goal/engine-foundation. Пары coast, straight и sweep
+в grass-visual-ab/a81845b-1. Raycast береговой границы
+подтвердил существующие patches вокруг camera distance
+152/166/199/221/271 м. Средний геометрический LOD в работе.
+
+3a98f00 midpoint geometry: release 167 tests PASS, runtime
+сделал три PNG, однако native shoreline визуально провалился:
+замена Fine grass на крупные треугольники у самой камеры.
+Старая загрузочная отметка 1310273 blades описывает residency
+и не означает, что VisibilityRange пропустил draw. В Bevy 0.20.1
+calculate_bounds ожидает CPU Mesh, а RENDER_WORLD-only
+уже ушёл на render к моменту спавна Fine attachment.
+VisibilityRange с use_aabb падает к трансформации identity
+и отсекает геометрию по расстоянию до мирового начала.
+Это межсистемный контракт нашей интеграции с Bevy.
+Исправляем явный AABB из действительной геометрии на worker,
+переносим с prepared payload, Fine поверхность без грубых
+пучков. Middle сохраняется на coarse и low overview,
+форма 4 более узких листа, 368 B/пучок вместо 396 B.
+На main остаётся корректный a81845b до визуальной сдачи.
+
+1427bd0: новые геометрические пучки в кадрах подтверждены
+на 150–270 м. Debug build L0(8,84) 91, (8,85) 96, (9,85)
+156 и L1(4,41) 130 клампов, 94 208 B upper per tile.
+Но явный AABB исправил лишь CPU-path. В stock mesh.wesl
+и prepass.wesl GPU visibility dither берёт mesh_world_from_local[3]
+и насыщается для identity translation у нашей world-space mesh.
+pbr_functions.wesl отбрасывает все плотные фрагменты.
+Нативно даже 1427 не показывает Fine blades при 1,310,273
+resident. Финальный кандидат откатывает экспериментальный
+VisibilityRange и временный worker AABB scan к a818 Fine draw,
+сохраняет узкие истинные clumps Coarse/Overview и текстуру.
+Оба неудачных candidate screenshot набора остаются proof,
+не merged. Требуется три фактических native readback перед merge.
+
+Финальная визуальная версия 937b9bcbfbb7a9e0cc6fac962b26b104cd3c1977.
+Manifest cb172041…1497, viewer sha 1598d88e…f957, 168 tests
+passed / 1 ignored, strict Clippy/fmt/ordinary build exit0.
+Сохранили stock Dense attachment от a81845b, mids только
+Coarse/overview L0–3. Три новых fixed PNG из одинакового
+pack/pose, exit0. Shoreline near restored точно (38,117%
+пикселей выбранного реестра и в a818, и финале, 0% в 1427).
+Middle crop dark-green proxy 13,916%→15,009%.
+Подтверждены L0(8,84):91, (8,85):96, (9,85):156, L1(4,41):130.
+Все debug counts ×368 B ≤94 208 B на плитку.
+Фактура при y250/y430 различима, реальный перепад густоты
+на границе Fine сохранён. Native PNG/receipt и скрипты
+artifacts/coastal-highlands/grass-visual-ab/937b9bc-1.
+Полная приёмка Tamriel не закрыта.
+
+Final grass prefix 937b9bc ordinary/Vulkan: wall 38,566 s,
+X224→4431,6426, 396 accepted with all confirmed, 22 held
+with unchanged actual pose. 633/633 GPU records, no loss,
+standard window close, foreground 38/39. Exact script/pins
+in diag capture-grass-prefix.ps1 and receipt. Both full
+camera routes measured earlier e96440f, final grass runtime
+short prefix + triple validated native screenshots. Source
+fast-forwarded locally; no source data, examples or captures
+staged. See tracked COASTAL_HIGHLANDS.md.
