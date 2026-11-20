@@ -3513,3 +3513,14 @@ Pack/loose 193 506 052 B и 9 659 ключей. В коротком native
 Отдельный Tracy build того же исходника нужен для разделения
 подготовки поз, propagation, visibility и ожидания render.
 [Доказательства](SKINNED_LOAD_EVIDENCE.md)
+
+Tracy на `82dde34` дал 3 290 сопоставленных кадров движения
+за 54,805 с без holds. Pose update p95/p99 2,155/2,277 мс,
+propagation 0,977/2,171 мс, CPU visibility 0,364/0,416 мс.
+В худшем post-record кадре propagation занял 12,375 мс.
+Отдельная сборка с трассировкой. Обычный A/B остаётся
+основным результатом для интервалов приложения.
+[Tracy](SKINNED_LOAD_EVIDENCE.md#cpu-зоны-в-отдельном-захвате-tracy)
+
+Goal API active. Нативные viewer/cooker/Tracy процессы закрыты.
+Полная приёмка исходного Tamriel остаётся открытой.
