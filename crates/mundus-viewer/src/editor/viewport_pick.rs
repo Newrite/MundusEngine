@@ -9,13 +9,14 @@ use bevy_egui::{EguiContext, EguiZoomFactor, egui, input::EguiWantsInput};
 
 use crate::{
     Pilot,
-    render::MainEye,
+    render::{MainEye, viewport_depth::ViewportDepth},
     stream::{PlacementPickContext, Stream},
 };
 
 use super::Editor;
 
 const CLICK_TRAVEL: f32 = 4.;
+const DEPTH_TOLERANCE_ULPS: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq)]
 struct View<C> {
@@ -34,6 +35,12 @@ struct Press<C> {
     position: Vec2,
     space: String,
     view: View<C>,
+}
+
+enum ClickIntent<C> {
+    Keep,
+    Cancel,
+    Pick(Press<C>),
 }
 
 struct Frame<'a, C> {
@@ -69,6 +76,7 @@ pub(crate) struct ViewportClicks<C> {
     right: bool,
     popup_open: bool,
     press: Option<Press<C>>,
+    pending: Option<DepthPick<C>>,
 }
 
 impl<C> Default for ViewportClicks<C> {
@@ -81,6 +89,7 @@ impl<C> Default for ViewportClicks<C> {
             right: false,
             popup_open: false,
             press: None,
+            pending: None,
         }
     }
 }
@@ -92,11 +101,13 @@ impl<C: Copy + PartialEq> ViewportClicks<C> {
         events: impl Iterator<Item = &'a WindowEvent>,
         ui_at: impl Fn(Vec2) -> bool,
         mut pick: impl FnMut(Vec2, C),
-    ) {
-        if self.window != Some(frame.window) {
+    ) -> bool {
+        let window_changed = self.window != Some(frame.window);
+        if window_changed {
             *self = Self {
                 window: Some(frame.window),
                 focused: frame.focused,
+                pending: self.pending.take(),
                 ..Self::default()
             };
         }
@@ -107,6 +118,11 @@ impl<C: Copy + PartialEq> ViewportClicks<C> {
         let view = frame
             .view
             .filter(|_| frame.focused && !popup_owned && !frame.gui.captured);
+        let mut intent = if window_changed || view.is_none() || self.right {
+            ClickIntent::Cancel
+        } else {
+            ClickIntent::Keep
+        };
         let eligible = |position: Vec2| {
             view.filter(|view| {
                 position.cmpge(view.viewport.min).all()
@@ -142,25 +158,42 @@ impl<C: Copy + PartialEq> ViewportClicks<C> {
                     self.focused = event.focused;
                     if !event.focused {
                         self.cancel_input();
+                        intent = ClickIntent::Cancel;
                     }
                 }
                 WindowEvent::KeyboardFocusLost(_)
                 | WindowEvent::AppLifecycle(AppLifecycle::WillSuspend | AppLifecycle::Suspended) => {
                     self.focused = false;
                     self.cancel_input();
+                    intent = ClickIntent::Cancel;
                 }
                 WindowEvent::WindowResized(event) if event.window == frame.window => {
                     self.cursor = None;
                     self.press = None;
+                    intent = ClickIntent::Cancel;
                 }
                 WindowEvent::WindowScaleFactorChanged(event) if event.window == frame.window => {
                     self.cursor = None;
                     self.press = None;
+                    intent = ClickIntent::Cancel;
                 }
                 WindowEvent::KeyboardInput(input) if input.window == frame.window => {
                     let alt = match input.key_code {
                         KeyCode::AltLeft => &mut self.alt[0],
                         KeyCode::AltRight => &mut self.alt[1],
+                        KeyCode::KeyW
+                        | KeyCode::KeyA
+                        | KeyCode::KeyS
+                        | KeyCode::KeyD
+                        | KeyCode::KeyQ
+                        | KeyCode::KeyE
+                        | KeyCode::KeyO
+                            if input.state.is_pressed() =>
+                        {
+                            self.press = None;
+                            intent = ClickIntent::Cancel;
+                            continue;
+                        }
                         _ => continue,
                     };
                     *alt = input.state.is_pressed();
@@ -174,10 +207,12 @@ impl<C: Copy + PartialEq> ViewportClicks<C> {
                             self.right = state.is_pressed();
                             if self.right {
                                 self.press = None;
+                                intent = ClickIntent::Cancel;
                             }
                         }
                         (MouseButton::Left, ButtonState::Pressed) => {
                             self.press = None;
+                            intent = ClickIntent::Cancel;
                             if let Some(position) = self.cursor
                                 && self.focused
                                 && self.alt.contains(&true)
@@ -195,7 +230,7 @@ impl<C: Copy + PartialEq> ViewportClicks<C> {
                             if let Some(press) = self.press.take()
                                 && self.cursor.and_then(eligible).is_some()
                             {
-                                pick(press.position, press.view.scene);
+                                intent = ClickIntent::Pick(press);
                             }
                         }
                         _ => {}
@@ -209,6 +244,10 @@ impl<C: Copy + PartialEq> ViewportClicks<C> {
         if !self.focused {
             self.cancel_input();
         }
+        if let ClickIntent::Pick(press) = &intent {
+            pick(press.position, press.view.scene);
+        }
+        !matches!(intent, ClickIntent::Keep)
     }
 
     fn cancel_input(&mut self) {
@@ -243,8 +282,12 @@ pub(crate) fn pick(
     stream: Res<Stream>,
     mut editor: ResMut<Editor>,
     mut clicks: Local<ViewportClicks<PlacementPickContext>>,
+    mut depth: ResMut<ViewportDepth>,
 ) {
     let Ok((window_entity, window)) = primary.single() else {
+        if let Some(pending) = clicks.pending.take() {
+            cancel_pending(&mut depth, pending);
+        }
         *clicks = ViewportClicks::default();
         events.clear();
         return;
@@ -264,28 +307,40 @@ pub(crate) fn pick(
             return None;
         };
         let viewport = eye.camera.logical_viewport_rect()?;
-        Some(View {
-            scene: stream.placement_pick_context(&pilot.space, eye.entity)?,
-            camera: eye.entity,
-            transform: *eye.transform,
-            clip_from_view: eye.camera.clip_from_view(),
-            viewport,
-            near: projection.near,
-            far: projection.far,
-            scale_factor: window.scale_factor(),
-            crossings: pilot.crossings,
+        let physical = eye.camera.physical_viewport_rect()?;
+        let target_size = eye.camera.physical_target_size()?;
+        let scale_factor = eye.camera.target_scaling_factor()?;
+        if physical.max.cmpgt(target_size).any() || scale_factor != window.scale_factor() {
+            return None;
+        }
+        Some(DepthView {
+            view: View {
+                scene: stream.placement_pick_context(&pilot.space, eye.entity)?,
+                camera: eye.entity,
+                transform: *eye.transform,
+                clip_from_view: eye.camera.clip_from_view(),
+                viewport,
+                near: projection.near,
+                far: projection.far,
+                scale_factor,
+                crossings: pilot.crossings,
+            },
+            physical,
+            target_size,
+            portal_open: pilot.open,
         })
     });
     let main = main.as_mut().map(|eye| {
         let context: &egui::Context = eye.gui.bypass_change_detection().get_mut();
         (eye.camera, eye.transform, context, eye.zoom.zoom_factor)
     });
-    clicks.frame(
+    let mut click = None;
+    let superseded = clicks.frame(
         Frame {
             window: window_entity,
             focused: window.focused,
             cursor: window.cursor_position(),
-            view,
+            view: view.map(|view| view.view),
             space: &pilot.space,
             gui: GuiPointer::from(gui.as_ref()),
         },
@@ -298,26 +353,184 @@ pub(crate) fn pick(
                     .is_some_and(|layer| layer.order != egui::Order::Background)
             })
         },
-        |position, scene| {
-            let Some((camera, transform, _, _)) = main else {
-                return;
-            };
-            let Some(view) = view else {
-                return;
-            };
-            let Ok(ray) = camera.viewport_to_world(transform, position) else {
-                return;
-            };
-            let Some(max_distance) =
-                far_plane_distance(view.near, view.far, ray.direction, transform.forward())
-            else {
-                return;
-            };
-            if let Some(ordinal) = stream.pick_placement(&pilot.space, scene, ray, max_distance) {
-                editor.select_placement(&pilot.space, ordinal);
-            }
-        },
+        |position, _| click = Some(position),
     );
+
+    if (superseded
+        || clicks
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !pending.matches_view(view, &pilot.space)))
+        && let Some(pending) = clicks.pending.take()
+    {
+        cancel_pending(&mut depth, pending);
+    }
+
+    if let Some(position) = click
+        && let Some(view) = view
+        && let Some((camera, transform, _, _)) = main
+        && let Some(sample) = viewport_sample(view.physical, view.view.scale_factor, position)
+        && let Ok(ray) = camera.viewport_to_world(transform, sample.logical_center)
+        && let Some(max_distance) = far_plane_distance(
+            view.view.near,
+            view.view.far,
+            ray.direction,
+            transform.forward(),
+        )
+        && let Some(hit) =
+            stream.pick_placement_hit(&pilot.space, view.view.scene, ray, max_distance)
+        && let Some(entry_depth) = projected_entry_depth(&view.view, ray, hit.distance)
+    {
+        let request_id = depth.submit(view.view.camera, sample.pixel);
+        debug!(
+            request_id,
+            space = %pilot.space,
+            ordinal = hit.ordinal,
+            pixel_x = sample.pixel.x,
+            pixel_y = sample.pixel.y,
+            entry_distance = hit.distance,
+            entry_depth,
+            "viewport depth submitted"
+        );
+        clicks.pending = Some(DepthPick {
+            request_id,
+            space: pilot.space.clone(),
+            view,
+            ordinal: hit.ordinal,
+            entry_depth,
+        });
+    }
+
+    if let Some(result) = depth.take_result() {
+        if let Some(pending) = take_matching_pick(&mut clicks.pending, result.id) {
+            let outcome = depth_outcome(pending.entry_depth, result.depth);
+            debug!(
+                request_id = result.id,
+                sampled_depth = ?result.depth,
+                outcome = outcome.label(),
+                "viewport depth resolved"
+            );
+            if outcome == DepthOutcome::Accepted {
+                editor.select_placement(&pending.space, pending.ordinal);
+            }
+        } else {
+            debug!(
+                request_id = result.id,
+                outcome = "stale",
+                "viewport depth resolved"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DepthView<C> {
+    view: View<C>,
+    physical: URect,
+    target_size: UVec2,
+    portal_open: bool,
+}
+
+struct DepthPick<C> {
+    request_id: u64,
+    space: String,
+    view: DepthView<C>,
+    ordinal: usize,
+    entry_depth: f32,
+}
+
+impl<C: Copy + PartialEq> DepthPick<C> {
+    fn matches_view(&self, view: Option<DepthView<C>>, space: &str) -> bool {
+        view == Some(self.view) && space == self.space
+    }
+}
+
+fn take_matching_pick<C>(pending: &mut Option<DepthPick<C>>, id: u64) -> Option<DepthPick<C>> {
+    if pending.as_ref()?.request_id == id {
+        pending.take()
+    } else {
+        None
+    }
+}
+
+fn cancel_pending<C>(depth: &mut ViewportDepth, pending: DepthPick<C>) {
+    depth.clear();
+    debug!(
+        request_id = pending.request_id,
+        outcome = "stale",
+        "viewport depth cancelled"
+    );
+}
+
+struct ViewportSample {
+    pixel: UVec2,
+    logical_center: Vec2,
+}
+
+fn viewport_sample(
+    viewport: URect,
+    scale_factor: f32,
+    logical_position: Vec2,
+) -> Option<ViewportSample> {
+    if !scale_factor.is_finite() || scale_factor <= 0. || !logical_position.is_finite() {
+        return None;
+    }
+    // Match Bevy's logical window units before choosing the absolute target texel.
+    let physical = (logical_position * scale_factor).floor().as_dvec2();
+    if !physical.cmpge(viewport.min.as_dvec2()).all()
+        || !physical.cmplt(viewport.max.as_dvec2()).all()
+    {
+        return None;
+    }
+    Some(ViewportSample {
+        pixel: physical.as_uvec2(),
+        logical_center: ((physical + 0.5) / f64::from(scale_factor)).as_vec2(),
+    })
+}
+
+fn projected_entry_depth<C>(view: &View<C>, ray: Ray3d, distance: f64) -> Option<f32> {
+    let camera = view.transform.affine();
+    let camera_from_world = camera.matrix3.as_dmat3().inverse();
+    // Keep the BVH's f64 entry and subtract the camera translation before adding it.
+    // A round trip through a world-space f32 point can move the entry to another depth.
+    let offset = ray.origin.as_dvec3() - camera.translation.as_dvec3();
+    let relative_hit = offset + ray.direction.as_dvec3() * distance;
+    let clip = view.clip_from_view.as_dmat4() * (camera_from_world * relative_hit).extend(1.);
+    let depth = (clip.z / clip.w) as f32;
+    (clip.w > 0. && depth > 0. && depth <= depth_with_tolerance(1.)).then_some(depth.min(1.))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepthOutcome {
+    Accepted,
+    Occluded,
+    Invalid,
+}
+
+impl DepthOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Occluded => "occluded",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+fn depth_outcome(entry: f32, sample: Option<f32>) -> DepthOutcome {
+    let Some(sample) = sample.filter(|sample| (0.0..=1.0).contains(sample)) else {
+        return DepthOutcome::Invalid;
+    };
+    // The MainEye depth clear is zero. Greater reversed-Z depth is nearer.
+    if sample <= depth_with_tolerance(entry) {
+        DepthOutcome::Accepted
+    } else {
+        DepthOutcome::Occluded
+    }
+}
+
+fn depth_with_tolerance(depth: f32) -> f32 {
+    f32::from_bits(depth.to_bits() + DEPTH_TOLERANCE_ULPS)
 }
 
 fn far_plane_distance(near: f32, far: f32, direction: Dir3, forward: Dir3) -> Option<f32> {
@@ -333,3 +546,212 @@ fn far_plane_distance(near: f32, far: f32, direction: Dir3, forward: Dir3) -> Op
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use bevy::{
+        camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo, Viewport},
+        input::{
+            keyboard::{Key, KeyboardInput},
+            mouse::MouseButtonInput,
+        },
+        window::{CursorMoved, WindowFocused},
+    };
+
+    const SPACE: &str = "courtyard";
+
+    fn test_view() -> (Camera, DepthView<u32>) {
+        let projection = PerspectiveProjection {
+            aspect_ratio: 100. / 70.,
+            ..default()
+        };
+        let camera = Camera {
+            viewport: Some(Viewport {
+                physical_position: UVec2::new(60, 30),
+                physical_size: UVec2::new(100, 70),
+                ..default()
+            }),
+            computed: ComputedCameraValues {
+                clip_from_view: projection.get_clip_from_view(),
+                target_info: Some(RenderTargetInfo {
+                    physical_size: UVec2::new(200, 120),
+                    scale_factor: 1.5,
+                }),
+                ..default()
+            },
+            ..default()
+        };
+        let view = DepthView {
+            view: View {
+                scene: 1,
+                camera: Entity::from_raw_u32(2).unwrap(),
+                transform: GlobalTransform::IDENTITY,
+                clip_from_view: camera.clip_from_view(),
+                viewport: camera.logical_viewport_rect().unwrap(),
+                near: projection.near,
+                far: projection.far,
+                scale_factor: camera.target_scaling_factor().unwrap(),
+                crossings: 0,
+            },
+            physical: camera.physical_viewport_rect().unwrap(),
+            target_size: camera.physical_target_size().unwrap(),
+            portal_open: true,
+        };
+        (camera, view)
+    }
+
+    #[test]
+    fn offset_viewport_samples_the_center_of_the_absolute_physical_pixel() {
+        let (camera, view) = test_view();
+        let scale = view.view.scale_factor;
+        let sample = viewport_sample(view.physical, scale, Vec2::new(62., 43.) / scale).unwrap();
+        assert_eq!(sample.pixel, UVec2::new(62, 43));
+        assert_eq!(sample.logical_center, Vec2::new(62.5, 43.5) / scale);
+        let ray = camera
+            .viewport_to_world(&view.view.transform, sample.logical_center)
+            .unwrap();
+        let world_point = ray.origin + *ray.direction * 5.;
+        let ndc = camera
+            .world_to_ndc(&view.view.transform, world_point)
+            .unwrap();
+        let at = view.physical.min.as_vec2()
+            + Vec2::new(ndc.x + 1., 1. - ndc.y) * 0.5 * view.physical.size().as_vec2();
+        assert!(at.distance(Vec2::new(62.5, 43.5)) < 0.0001, "{at:?}");
+        assert!(viewport_sample(view.physical, scale, Vec2::new(59.9, 43.) / scale).is_none());
+        assert!(viewport_sample(view.physical, scale, Vec2::new(160., 43.) / scale).is_none());
+        assert!(viewport_sample(view.physical, scale, Vec2::NAN).is_none());
+    }
+
+    #[test]
+    fn reversed_depth_accepts_clear_and_farther_samples_and_rejects_opaque_foreground() {
+        let (camera, view) = test_view();
+        let ray = camera
+            .viewport_to_world(&view.view.transform, view.view.viewport.center())
+            .unwrap();
+        let entry = projected_entry_depth(&view.view, ray, 4.).unwrap();
+        let foreground = projected_entry_depth(&view.view, ray, 2.).unwrap();
+        let background = projected_entry_depth(&view.view, ray, 8.).unwrap();
+        assert!(foreground > entry && entry > background && background > 0.);
+        assert_eq!(
+            depth_outcome(entry, Some(foreground)),
+            DepthOutcome::Occluded
+        );
+        for sample in [0., background, entry, depth_with_tolerance(entry)] {
+            assert_eq!(depth_outcome(entry, Some(sample)), DepthOutcome::Accepted);
+        }
+        for invalid in [None, Some(f32::NAN), Some(-0.1), Some(1.1)] {
+            assert_eq!(depth_outcome(entry, invalid), DepthOutcome::Invalid);
+        }
+    }
+
+    #[test]
+    fn pending_depth_requires_the_latest_id_and_unchanged_view() {
+        let (_, view) = test_view();
+        let current = DepthPick {
+            request_id: 8,
+            space: SPACE.into(),
+            view,
+            ordinal: 4,
+            entry_depth: 0.1,
+        };
+        assert!(current.matches_view(Some(view), SPACE));
+        assert!(!current.matches_view(Some(view), "observatory"));
+        assert!(!current.matches_view(None, SPACE));
+        assert!(!current.matches_view(
+            Some(DepthView {
+                portal_open: false,
+                ..view
+            }),
+            SPACE
+        ));
+        assert!(!current.matches_view(
+            Some(DepthView {
+                view: View {
+                    scene: 2,
+                    ..view.view
+                },
+                ..view
+            }),
+            SPACE
+        ));
+        assert!(!current.matches_view(
+            Some(DepthView {
+                view: View {
+                    transform: GlobalTransform::from_translation(Vec3::X),
+                    ..view.view
+                },
+                ..view
+            }),
+            SPACE
+        ));
+        let mut pending = Some(current);
+        assert!(take_matching_pick(&mut pending, 7).is_none());
+        assert_eq!(take_matching_pick(&mut pending, 8).unwrap().ordinal, 4);
+        assert!(take_matching_pick(&mut pending, 8).is_none());
+    }
+
+    #[test]
+    fn passive_cursor_motion_preserves_pending_depth_but_new_input_cancels_it() {
+        let (_, view) = test_view();
+        let window = Entity::from_raw_u32(1).unwrap();
+        let frame = |gui| Frame {
+            window,
+            focused: true,
+            cursor: Some(view.view.viewport.center()),
+            view: Some(view.view),
+            space: SPACE,
+            gui,
+        };
+        let mut clicks = ViewportClicks::default();
+        let ignored = |_, _| unreachable!("these events cannot complete a click");
+        let outside_after_release = WindowEvent::CursorMoved(CursorMoved {
+            window,
+            position: Vec2::splat(10.),
+            delta: None,
+        });
+        let right = WindowEvent::MouseButtonInput(MouseButtonInput {
+            window,
+            button: MouseButton::Right,
+            state: ButtonState::Pressed,
+        });
+        let navigate = WindowEvent::KeyboardInput(KeyboardInput {
+            window,
+            key_code: KeyCode::KeyW,
+            logical_key: Key::Unidentified(bevy::input::keyboard::NativeKey::Unidentified),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+        });
+        assert!(clicks.frame(frame(GuiPointer::default()), [].iter(), |_| false, ignored));
+        assert!(!clicks.frame(
+            frame(GuiPointer::default()),
+            [&outside_after_release].into_iter(),
+            |_| true,
+            ignored,
+        ));
+        assert!(clicks.frame(
+            frame(GuiPointer {
+                popup_open: true,
+                captured: false
+            }),
+            [].iter(),
+            |_| false,
+            ignored,
+        ));
+        assert!(clicks.frame(frame(GuiPointer::default()), [].iter(), |_| false, ignored));
+        assert!(!clicks.frame(frame(GuiPointer::default()), [].iter(), |_| false, ignored));
+        let unfocused = WindowEvent::WindowFocused(WindowFocused {
+            window,
+            focused: false,
+        });
+        for event in [&navigate, &unfocused, &right] {
+            assert!(clicks.frame(
+                frame(GuiPointer::default()),
+                [event].into_iter(),
+                |_| false,
+                ignored,
+            ));
+        }
+    }
+}
