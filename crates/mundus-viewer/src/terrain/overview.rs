@@ -24,7 +24,8 @@ use std::{
     time::Duration,
 };
 
-const MAX_JOBS: usize = 8;
+const MAX_READ_JOBS: usize = 8;
+const MAX_UPLOAD_JOBS: usize = 8;
 // Level three always splits within eight base pages of the proposal's center.
 const MOTION_CENTER_RADIUS: u32 = 8;
 // Ordinary overview reads confirmed two updates after request in the flight trace.
@@ -719,6 +720,13 @@ impl Overview {
         self.ledger.cut_event("target", space, room, cut)
     }
 
+    fn reading_jobs(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|job| matches!(job.stage, Stage::Reading(_)))
+            .count()
+    }
+
     fn advance(
         &mut self,
         space: &Arc<str>,
@@ -742,10 +750,11 @@ impl Overview {
             self.ledger.reserved += p.queued_bytes;
             p.admitted = true;
         }
-        while let Some(&(key, cost)) = p.waiting.front() {
-            if self.jobs.len() >= MAX_JOBS
-                || cost.read > self.ledger.budget.read_bytes - self.ledger.reading
-            {
+        for _ in self.reading_jobs()..MAX_READ_JOBS {
+            let Some(&(key, cost)) = p.waiting.front() else {
+                break;
+            };
+            if cost.read > self.ledger.budget.read_bytes - self.ledger.reading {
                 break;
             }
             p.waiting.pop_front();
@@ -806,98 +815,121 @@ impl Overview {
     }
 
     fn poll(&mut self, pages: &mut PageAssets) -> io::Result<()> {
+        // Preserve admission order so a newer read cannot repeatedly take a freed upload slot.
+        self.reap_uploads()?;
+        let uploading = self.jobs.len() - self.reading_jobs();
+        let mut upload_slots = MAX_UPLOAD_JOBS - uploading;
         let mut i = 0;
         while i < self.jobs.len() {
             let job = &mut self.jobs[i];
-            match &mut job.stage {
-                Stage::Reading(task) => {
-                    let Some((result, read)) = block_on(poll_once(task)) else {
+            let Stage::Reading(task) = &mut job.stage else {
+                i += 1;
+                continue;
+            };
+            // Keep the task and its read reservation until its output can upload.
+            // A stale result can be discarded without an upload slot.
+            if upload_slots == 0 && !job.stale {
+                i += 1;
+                continue;
+            }
+            let Some((result, read)) = block_on(poll_once(task)) else {
+                i += 1;
+                continue;
+            };
+            self.ledger.reading -= job.ticket.cost.read;
+            let event = if read.is_some() {
+                "read"
+            } else {
+                "read_unmeasured"
+            };
+            self.ledger
+                .note(event, &job.ticket, None, read.unwrap_or_default())?;
+            if !job.stale {
+                match result {
+                    Ok(built) => {
+                        self.ledger.reserved -= job.ticket.cost.gpu - built.bytes;
+                        job.ticket.cost.gpu = built.bytes;
+                        if job.ticket.edit_epoch == 0
+                            && let Some((_, cut)) = self.rooms.get_mut(&job.ticket.space)
+                        {
+                            cut.note_progress(job.ticket.key, self.ledger.frame);
+                        }
+                        job.stage = Stage::Uploading {
+                            buffer: pages.surface(built.mesh, built.compact)?,
+                            bounds: built.bounds,
+                            result: None,
+                        };
+                        upload_slots -= 1;
                         i += 1;
                         continue;
-                    };
-                    self.ledger.reading -= job.ticket.cost.read;
-                    let event = if read.is_some() {
-                        "read"
-                    } else {
-                        "read_unmeasured"
-                    };
-                    self.ledger
-                        .note(event, &job.ticket, None, read.unwrap_or_default())?;
-                    if !job.stale {
-                        match result {
-                            Ok(built) => {
-                                self.ledger.reserved -= job.ticket.cost.gpu - built.bytes;
-                                job.ticket.cost.gpu = built.bytes;
-                                if job.ticket.edit_epoch == 0
-                                    && let Some((_, cut)) = self.rooms.get_mut(&job.ticket.space)
-                                {
-                                    cut.note_progress(job.ticket.key, self.ledger.frame);
-                                }
-                                job.stage = Stage::Uploading {
-                                    buffer: pages.surface(built.mesh, built.compact)?,
-                                    bounds: built.bounds,
-                                    result: None,
-                                };
-                                i += 1;
-                                continue;
-                            }
-                            Err(error) => {
-                                let ticket = job.ticket.clone();
-                                self.fail(&ticket, &error)?;
-                            }
-                        }
                     }
-                    let job = self.jobs.swap_remove(i);
-                    self.ledger.reserved -= job.ticket.cost.gpu;
-                    self.ledger.note("discard", &job.ticket, None, 0)?;
+                    Err(error) => {
+                        let ticket = job.ticket.clone();
+                        self.fail(&ticket, &error)?;
+                    }
                 }
-                Stage::Uploading { result: None, .. } => i += 1,
+            }
+            let job = self.jobs.remove(i);
+            self.ledger.reserved -= job.ticket.cost.gpu;
+            self.ledger.note("discard", &job.ticket, None, 0)?;
+        }
+        Ok(())
+    }
+
+    fn reap_uploads(&mut self) -> io::Result<()> {
+        let mut i = 0;
+        while i < self.jobs.len() {
+            if !matches!(
+                self.jobs[i].stage,
                 Stage::Uploading {
-                    result: Some(_), ..
-                } => {
-                    let job = self.jobs.swap_remove(i);
-                    let Stage::Uploading {
-                        buffer,
-                        bounds,
-                        result: Some(result),
-                    } = job.stage
-                    else {
-                        unreachable!()
-                    };
-                    if let Err(error) = result {
-                        if !job.stale {
-                            self.fail(&job.ticket, &error)?;
-                        }
-                        self.ledger.retired.push(Retired {
-                            compact: buffer.compact_ids(),
-                            id: buffer.mesh.id(),
-                            ticket: job.ticket,
-                            confirmed_bytes: 0,
-                        });
-                        continue;
-                    }
-                    let allocation = Allocation {
-                        compact_entity: None,
-                        ticket: job.ticket,
-                        buffer,
-                        bounds,
-                        entity: None,
-                    };
-                    if job.stale {
-                        self.ledger.retire(allocation)?;
-                    } else if allocation.ticket.edit_epoch != 0 {
-                        self.edit_ready
-                            .insert((allocation.ticket.root, allocation.ticket.key), allocation);
-                    } else {
-                        let cut = &mut self
-                            .rooms
-                            .get_mut(&allocation.ticket.space)
-                            .expect("live job")
-                            .1;
-                        cut.note_progress(allocation.ticket.key, self.ledger.frame);
-                        cut.assets.insert(allocation.ticket.key, allocation);
-                    }
+                    result: Some(_),
+                    ..
                 }
+            ) {
+                i += 1;
+                continue;
+            }
+            let job = self.jobs.remove(i);
+            let Stage::Uploading {
+                buffer,
+                bounds,
+                result: Some(result),
+            } = job.stage
+            else {
+                unreachable!()
+            };
+            if let Err(error) = result {
+                if !job.stale {
+                    self.fail(&job.ticket, &error)?;
+                }
+                self.ledger.retired.push(Retired {
+                    compact: buffer.compact_ids(),
+                    id: buffer.mesh.id(),
+                    ticket: job.ticket,
+                    confirmed_bytes: 0,
+                });
+                continue;
+            }
+            let allocation = Allocation {
+                compact_entity: None,
+                ticket: job.ticket,
+                buffer,
+                bounds,
+                entity: None,
+            };
+            if job.stale {
+                self.ledger.retire(allocation)?;
+            } else if allocation.ticket.edit_epoch != 0 {
+                self.edit_ready
+                    .insert((allocation.ticket.root, allocation.ticket.key), allocation);
+            } else {
+                let cut = &mut self
+                    .rooms
+                    .get_mut(&allocation.ticket.space)
+                    .expect("live job")
+                    .1;
+                cut.note_progress(allocation.ticket.key, self.ledger.frame);
+                cut.assets.insert(allocation.ticket.key, allocation);
             }
         }
         Ok(())
