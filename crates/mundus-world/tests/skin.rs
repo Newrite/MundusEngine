@@ -1,7 +1,7 @@
 use glam::{Mat4, Quat, Vec3};
 use mundus_world::{
-    MeshSkin, MeshVertex, Pose, RotationKey, RotationTrack, SkinJoint, SkinPlayback, SkinRig,
-    VertexInfluences,
+    Bounds, MeshAsset, MeshLod, MeshSkin, MeshVertex, Pose, RotationKey, RotationTrack, SkinJoint,
+    SkinLayout, SkinPlayback, SkinRig, VertexInfluences,
 };
 
 fn rig() -> SkinRig {
@@ -146,7 +146,12 @@ fn invalid_weights_or_unrepresentable_envelope_are_rejected() {
         }],
     };
     let vertices = [MeshVertex::default()];
-    for weights in [[0.0; 4], [-0.25, 1.25, 0.0, 0.0], [f32::NAN, 0.0, 0.0, 0.0]] {
+    for weights in [
+        [0.0; 4],
+        [-0.25, 1.25, 0.0, 0.0],
+        [f32::NAN, 0.0, 0.0, 0.0],
+        [1.0_f32.next_up(), 0.0, 0.0, 0.0],
+    ] {
         skin.influences[0].weights = weights;
         assert!(skin.bounds(&vertices).is_err());
     }
@@ -160,4 +165,95 @@ fn invalid_weights_or_unrepresentable_envelope_are_rejected() {
         ..MeshVertex::default()
     }];
     assert!(skin.bounds(&vertices).is_err());
+}
+
+#[test]
+fn a_zero_weight_joint_cannot_overflow_its_animated_palette() {
+    let mut rig = rig();
+    for (joint, x) in rig.joints.iter_mut().zip([0.0, 2e38, -2e38]) {
+        joint.rest = Pose {
+            translation: [x, 0.0, 0.0],
+            ..Pose::IDENTITY
+        };
+    }
+    rig.tracks[0].keys[1].rotation = [0.0, 0.0, 1.0, 0.0];
+    let skin = MeshSkin {
+        rig,
+        influences: vec![VertexInfluences {
+            joints: [0, 2, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        }],
+    };
+    let error = skin.bounds(&[MeshVertex::default()]).unwrap_err();
+    assert!(error.to_string().contains("palette translation"), "{error}");
+}
+
+#[test]
+fn placed_bounds_enclose_world_space_weight_blending_and_preserve_rigid_bounds() {
+    let weights = [0.3_f32, 0.7, 0.0, 0.0];
+    assert_eq!(weights.into_iter().map(f64::from).sum::<f64>(), 1.0);
+    let skin = MeshSkin {
+        rig: SkinRig {
+            joints: vec![SkinJoint {
+                parent: None,
+                rest: Pose::IDENTITY,
+            }],
+            duration: 1.0,
+            tracks: vec![],
+            playback: SkinPlayback::Synchronized,
+        },
+        influences: vec![
+            VertexInfluences {
+                joints: [0; 4],
+                weights
+            };
+            3
+        ],
+    };
+    let vertices =
+        [[0.0, 0.0, 0.0], [0.0, 1e-5, 0.0], [0.0, 0.0, 1e-5]].map(|position| MeshVertex {
+            position,
+            ..MeshVertex::default()
+        });
+    let (bounds, palette_translation_bound) = skin.bounds_and_palette(&vertices).unwrap();
+    let mut mesh = MeshAsset {
+        id: "tiny".into(),
+        key: "tiny.mesh".into(),
+        bounds,
+        lods: vec![MeshLod {
+            vertices: 3,
+            indices: 3,
+            error: 0.0,
+        }],
+        skin: Some(SkinLayout {
+            joint_count: 1,
+            rig_bytes: 1,
+            palette_translation_bound,
+        }),
+    };
+    let x = 1500.0_f32.next_up();
+    let pose = Pose {
+        translation: [x, 0.0, 0.0],
+        ..Pose::IDENTITY
+    };
+    let blended = x * weights[0] + x * weights[1];
+    assert!(blended > x + mesh.bounds.max[0]);
+    let placed = mesh.local_bounds_at(pose).unwrap();
+    assert!(blended <= x + placed.max[0]);
+    let space = Bounds {
+        min: [0.0, -1.0, -1.0],
+        max: [x, 1.0, 1.0],
+    };
+    assert!(!mesh.fits(space, pose).unwrap());
+    mesh.skin.as_mut().unwrap().palette_translation_bound = 2e38;
+    assert!(
+        mesh.local_bounds_at(Pose {
+            translation: [2e38, 0.0, 0.0],
+            ..pose
+        })
+        .is_err()
+    );
+    mesh.skin = None;
+    assert_eq!(mesh.local_bounds_at(pose).unwrap(), mesh.bounds);
+    assert!(mesh.fits(space, pose).unwrap());
 }

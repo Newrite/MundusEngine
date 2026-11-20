@@ -158,7 +158,7 @@ fn scene_product_key(
     base_hashes: &mut HashMap<String, blake3::Hash>,
 ) -> Result<[u8; 32], WorldError> {
     // Increment when scene validation or conversion changes independently of the record version.
-    const SCENE_PRODUCT_REVISION: u32 = 1;
+    const SCENE_PRODUCT_REVISION: u32 = 2;
     let mut hash = blake3::Hasher::new();
     hash.update(b"mundus-world:scene-product\0");
     hash.update(&SCENE_PRODUCT_REVISION.to_le_bytes());
@@ -180,7 +180,13 @@ fn scene_product_key(
         } else {
             let bounds = match &base.geometry {
                 BaseGeometry::Primitive { .. } => None,
-                BaseGeometry::Mesh { mesh } => geometry.mesh(index, mesh).map(|mesh| mesh.bounds),
+                BaseGeometry::Mesh { mesh } => geometry.mesh(index, mesh).map(|mesh| {
+                    (
+                        mesh.bounds,
+                        mesh.skin
+                            .map(|skin| (skin.joint_count, skin.palette_translation_bound)),
+                    )
+                }),
             };
             let mut hasher = blake3::Hasher::new();
             serde_json::to_writer(&mut hasher, &(base, bounds)).map_err(|source| {
