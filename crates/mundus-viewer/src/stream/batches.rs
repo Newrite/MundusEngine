@@ -56,7 +56,7 @@ impl BatchPlan {
                 continue;
             }
             let cell = std::array::from_fn(|i| {
-                ((f64::from(p.pose.translation[i]) - f64::from(origin[i])) / 128.0).floor()
+                ((f64::from(p.pose.translation[i]) - f64::from(origin[i])) / 256.0).floor()
             });
             // At this scale adjacent integer cells cease to be distinguishable in f64.
             if cell
