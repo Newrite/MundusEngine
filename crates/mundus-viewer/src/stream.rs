@@ -10,8 +10,13 @@ use crate::environment::{self, WaterFlow, WaterNormals};
 use crate::texture::SubjectBounds;
 mod demand;
 use crate::{
-    Pilot, SceneIndex, config::DEFAULT_STATIC_MESH_BATCH_CELL_METERS, editor::Editor,
-    geometry::MeshStream, portal, render::Surface, transform,
+    Pilot, SceneIndex,
+    config::{DEFAULT_STATIC_MESH_BATCH_CELL_METERS, ExteriorView},
+    editor::Editor,
+    geometry::MeshStream,
+    portal,
+    render::Surface,
+    transform,
 };
 use bevy::{
     app::AppExit,
@@ -1031,6 +1036,7 @@ pub fn stream_spaces(
     mut editor: Option<ResMut<Editor>>,
     mut stream: ResMut<Stream>,
     water_normals: Res<WaterNormals>,
+    exterior: Option<Res<ExteriorView>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shared: Local<PlacementAssets>,
@@ -1132,6 +1138,7 @@ pub fn stream_spaces(
                         event = "refresh";
                     }
                     Ok(LoadedRoom::Admission(room, authoring)) => {
+                        let exterior = exterior.as_deref().copied().unwrap_or_default();
                         let required = room.placements.pose_bytes;
                         let available = stream.available_pose_bytes();
                         if required > available {
@@ -1206,6 +1213,9 @@ pub fn stream_spaces(
                                     if obj.water.is_some() {
                                         obj.material.normal_map_texture =
                                             Some(water_normals.0.clone());
+                                        if let Some(water) = exterior.water {
+                                            obj.material.perceptual_roughness = water.roughness;
+                                        }
                                     }
                                     let mat = materials.add(obj.material);
                                     let ids = (mesh.id(), mat.id());
