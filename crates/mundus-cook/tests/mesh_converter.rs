@@ -186,6 +186,123 @@ fn convert(source: &Path, output: &Path) -> std::process::Output {
 }
 
 #[test]
+fn authored_static_lods_round_trip_their_own_triangles_and_reject_invalid_chains() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("card.json");
+    let geometry = |positions: &[[f32; 2]], indices: &[u32]| {
+        let vertices: Vec<_> = positions
+            .iter()
+            .map(|&[x, y]| json!({"position":[x,y,0], "normal":[0,0,1], "uv":[x,y]}))
+            .collect();
+        json!({"vertices":vertices, "indices":indices, "skin":null})
+    };
+    let detail = geometry(
+        &[[0., 0.], [1., 0.], [1., 1.], [0., 1.], [0.5, 0.5], [2., 2.]],
+        &[0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
+    );
+    let mid = geometry(
+        &[[0., 0.], [1., 0.], [0.8, 1.], [0.2, 1.]],
+        &[0, 1, 2, 0, 2, 3],
+    );
+    let coarse = geometry(&[[0., 0.], [1., 0.], [0.45, 1.], [0.4, 0.4]], &[0, 1, 2]);
+    let source = json!({
+        "id":"card", "key":"meshes/card.mesh", "geometry":detail,
+        "authored_lods":[{"geometry":mid,"error":0.2},{"geometry":coarse,"error":0.5}]
+    });
+    fs::write(&file, serde_json::to_vec(&source).unwrap()).unwrap();
+    let output = scratch.path().join("product");
+    let result = convert(&file, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let asset: MeshAsset =
+        serde_json::from_slice(&fs::read(output.join("mesh.json")).unwrap()).unwrap();
+    let payload = fs::read(output.join("payload").join(&asset.key)).unwrap();
+    assert_eq!(asset.byte_len(), Some(payload.len() as u64));
+    assert_eq!(asset.bounds.max, [1., 1., 0.]);
+    assert_eq!(asset.lods.len(), 3);
+    for (level, (vertices, indices, error)) in [(5, 12, 0.0), (4, 6, 0.2), (3, 3, 0.5)]
+        .into_iter()
+        .enumerate()
+    {
+        let lod = asset.lods[level];
+        assert_eq!(
+            (lod.vertices, lod.indices, lod.error),
+            (vertices, indices, error)
+        );
+        let range = asset.range(level).unwrap();
+        let actual = asset
+            .decode_lod(level, &payload[range.start as usize..range.end as usize])
+            .unwrap();
+        let authored = if level == 0 {
+            &source["geometry"]
+        } else {
+            &source["authored_lods"][level - 1]["geometry"]
+        };
+        let expected: MeshGeometry = serde_json::from_value(authored.clone()).unwrap();
+        let triangles = |mesh: &MeshGeometry| {
+            let mut faces: Vec<_> = mesh
+                .indices
+                .chunks_exact(3)
+                .map(|tri| [tri[0], tri[1], tri[2]].map(|i| vertex_bits(mesh.vertices[i as usize])))
+                .collect();
+            faces.sort_unstable();
+            faces
+        };
+        assert_eq!(triangles(&actual), triangles(&expected));
+    }
+
+    let skin = json!({"influences":[], "rig":{"joints":[], "tracks":[], "duration":1}});
+    let invalid_output = scratch.path().join("invalid");
+    for (path, value, why) in [
+        (
+            "/lod_targets",
+            json!([{"triangles":1,"error":1}]),
+            "cannot both",
+        ),
+        ("/geometry/skin", skin.clone(), "static geometry"),
+        ("/authored_lods/1/geometry/skin", skin, "static geometry"),
+        ("/authored_lods/1/error", json!(0.1), "LOD order"),
+        ("/authored_lods/0/error", json!(1e40), "mesh LOD"),
+        (
+            "/authored_lods/1/geometry/indices",
+            json!([0, 1, 2, 0, 2, 1]),
+            "LOD order",
+        ),
+        (
+            "/authored_lods/1/geometry/indices/0",
+            json!(4),
+            "mesh index",
+        ),
+        (
+            "/authored_lods/1/geometry/vertices/3/normal",
+            json!([0, 0, 0]),
+            "unit normal",
+        ),
+        (
+            "/authored_lods/1/geometry/vertices/2/position",
+            json!([1.5, 1, 0]),
+            "outside its bounds",
+        ),
+    ] {
+        let mut invalid = source.clone();
+        invalid["lod_targets"] = json!([]);
+        *invalid.pointer_mut(path).unwrap() = value;
+        fs::write(&file, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let result = convert(&file, &invalid_output);
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && message.contains(why),
+            "{path}: {message}"
+        );
+        assert!(!invalid_output.exists());
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 2);
+    }
+}
+
+#[test]
 fn compacted_skin_round_trips_from_a_pack_with_the_original_vertex_associations() {
     let scratch = tempfile::tempdir().unwrap();
     let file = scratch.path().join("skin.json");

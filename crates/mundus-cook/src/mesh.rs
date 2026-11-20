@@ -14,7 +14,18 @@ struct MeshSource {
     id: String,
     key: String,
     geometry: MeshGeometry,
+    #[serde(default)]
     lod_targets: Vec<LodTarget>,
+    #[serde(default)]
+    authored_lods: Vec<AuthoredLod>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthoredLod {
+    geometry: MeshGeometry,
+    /// Authored geometric error relative to LOD 0, in local meters.
+    error: f32,
 }
 
 #[derive(Deserialize)]
@@ -32,7 +43,16 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
         key,
         geometry,
         lod_targets,
+        authored_lods,
     } = source;
+    if !authored_lods.is_empty() {
+        if !lod_targets.is_empty() {
+            return Err("authored_lods and lod_targets cannot both supply LODs".into());
+        }
+        if geometry.skin.is_some() || authored_lods.iter().any(|lod| lod.geometry.skin.is_some()) {
+            return Err("authored LODs require static geometry at every level".into());
+        }
+    }
     if geometry.skin.is_some() && !lod_targets.is_empty() {
         return Err("automatic skinned LOD simplification is unsupported".into());
     }
@@ -117,6 +137,13 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
         }
     }
 
+    for AuthoredLod { geometry, error } in authored_lods {
+        // Validate every authored vertex before compaction discards unreferenced ones.
+        geometry.validate(&bounds)?;
+        let geometry = compact(&geometry.vertices, geometry.indices, None)?;
+        asset.lods.push(lod(&geometry, error)?);
+        write_geometry(&mut payload, &geometry)?;
+    }
     asset.validate()?;
     finish_file(payload)?;
     if Some(fs::metadata(&payload_path)?.len()) != asset.byte_len() {
