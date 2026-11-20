@@ -71,6 +71,30 @@ render world, `streaming.worker.*` показывают чтение и деко
 снимайте PresentMon. Для базового замера используйте обычную сборку.
 [Метрики PresentMon](https://github.com/GameTechDev/PresentMon/blob/v2.6.0/README-ConsoleApplication.md)
 
+## Alpha Lab
+
+Alpha Lab содержит решётку с текстурной маской и две полупрозрачные
+панели на разной глубине. Полосы на задней стене видны через отверстия
+решётки и позволяют проверить смешивание в области перекрытия панелей.
+
+```powershell
+cargo run --release --locked -p mundus-cook -- data/alpha-lab local-data/alpha-lab-pack
+cargo run --release --locked -p mundus-cook -- --loose data/alpha-lab local-data/alpha-lab-loose
+cargo run --release --locked -p mundus-viewer -- --pack local-data/alpha-lab-pack
+```
+
+Поле `alpha` у базового объекта задаёт отсечение
+`{"mode":"mask","cutoff":0.5}` или смешивание
+`{"mode":"blend","opacity":0.55}`. По умолчанию материал непрозрачен.
+Для проверки первого ракурса передайте `--capture-spawn` с новым путём
+к PNG. Viewer завершится после записи кадра или по ошибке.
+
+```powershell
+New-Item -ItemType Directory -Force artifacts/alpha-lab
+cargo run --release --locked -p mundus-viewer -- --pack local-data/alpha-lab-pack --resolution 960x600 --capture-spawn artifacts/alpha-lab/pack.png
+cargo run --release --locked -p mundus-viewer -- --loose local-data/alpha-lab-loose --resolution 960x600 --capture-spawn artifacts/alpha-lab/loose.png
+```
+
 ## Portal Lab
 
 ```powershell
