@@ -54,11 +54,11 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | STREAM | OPEN | `71edc86` прошёл 315,214 с принятого движения за 6 кругов на 200k, 0 holds, с точными readback и проверенным lifetime. Tracy `31006b4` на одном круге дал CPU streaming p95/p99 0,427/0,499 мс. Полный целевой exterior открыт. [Шесть кругов](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [CPU](PLACEMENT_BVH_LAYOUT_EVIDENCE.md#нативный-контроль-стриминга) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | На V7 mixed `02ab82d` среднее двух p95 интервала приложения 14,260 мс, Game 6,424 мс, GPU RenderGraph 3,849 мс. PresentMon p95 около 16,67 мс. Длительный фоновый прогон сопоставил все 33 970 кадров за 325,422 с принятого движения и дал 0 holds. WDDM хвост стабилен, RAM ещё немного растёт. Полный маршрут и порог 8,33 мс открыты. [ABBA](SKINNED_LOAD_EVIDENCE.md#независимые-деревья-трансформов) · [Длительный V7](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#шесть-кругов-со-скелетными-размещениями-на-world-v7) |
+| PERF | BLOCKED | World V7 mixed ABBA `02ab82d` → `82e2785`, 128 → 256 м: средний p95 interval приложения 13,976 → 9,201 мс, GPU 3,858 → 4,135, PresentMon 16,664 → 8,350. Оба варианта настройки подтверждены в `9bfe20d`. Шесть фоновых кругов на 128 м дали 325,422 с движения, стабильный WDDM и остаточный рост RAM. Открыты CPU 8,33 мс, process-memory plateau и целевой мир. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#размер-пространственных-групп-статики) |
 | START | BLOCKED | На `02ab82d` V7 mixed 200k после полного buffered pre-read первый coarse readback 1,677–1,940 с, полное требуемое покрытие 3,839–4,101 с от запуска по QPC. Подтверждены 97 mip, 3 mesh slots, 5 133 групп. Изоляция cold I/O, первый пользовательский запуск и целевой корпус открыты. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#шесть-кругов-со-скелетными-размещениями-на-world-v7) |
 | EDITOR | OPEN | На `02ab82d` World V7 production egui подтвердил move/Undo/Redo, Height/Smooth/Paint через шов и Save. Loose reopen и реальный packed viewer подтвердили pose/base/Inspectable, 7 точных общих рёбер и одинаковый ROI. Repack записал 35 199 B, повтор 0 B. Полный целевой мир открыт. [Round trip V7](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#повтор-редактора-на-world-v7) |
 | IDENTITY | OPEN | `cc90e36` подтвердил основной depth attachment при выборе авторских границ и тот же `sculpture-west` после V7 Save, reopen, cook, batching и reload в Portal Lab. CPU oracle на `46fde97` проверил 120 лучей на 200k. Выбор по ID примитива, прямой выбор члена cooked batch и целевой мир открыты. [Проверка](VIEWPORT_PICK_EVIDENCE.md) |
-| QUALITY | OPEN | `02ab82d` прошёл 237 workspace release тестов, fmt, строгий workspace Clippy, четыре нативных пролёта ABBA, отдельный skin pose/shadow/eviction proof и World V7 editor round trip. Полный целевой набор открыт. [Нативные проверки](SKINNED_LOAD_EVIDENCE.md#независимые-деревья-трансформов) |
+| QUALITY | OPEN | `9bfe20d` прошёл 237 workspace release тестов, fmt, строгий workspace Clippy, нативный JSON default/256 и два Vulkan маршрута с группировкой, включая 22 точных PNG сохранённого World V7. Полный editor save/cook/repack на `02ab82d`. Целевой мир остаётся открытым. [Проверка](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#проверка-настройки-в-одной-сборке) |
 
 ## Работа и исполнители
 
@@ -3803,3 +3803,39 @@ RGB различается в 0,20–0,58% пикселей, изменения 
 Фаза анимации живая. На композите не видно крупных
 отверстий или пропавших непрозрачных объектов.
 [Сравнение](../../../artifacts/room-transform-roots/static-cells-256/visual/ab-diagnostic.png)
+
+`room_transform_roots` (Sol / high) подготовил `9bfe20d`.
+Проверены 128 м по умолчанию, 256 из файла, отказ на 0,
+null и дробном значении, группировка по трём осям в обоих
+размерах. 237 release workspace тестов, 1 ignored, fmt и
+strict Clippy. Обычные viewer и cooker заморожены.
+[Приёмка сборки](../../../artifacts/room-transform-roots/static-cells-256/config-build/manifest.json)
+
+`current_editor_proof` подтвердил на обычном `9bfe20d` два
+коротких Vulkan маршрута с 64 МиБ и 256 м. Сохранённый ранее
+V7 слой загрузился из pack. Во дворе одна native группа
+объединяет два sculpture, группа прошла install, GPU-ready,
+release и reload со свежей сущностью. X сохранённого
+`sculpture-west` равен −1,7 м. Два перехода сохранили
+ожидаемые изменённые позы. Все 22 PNG совпали побайтно
+с V7 edited reference `02ab82d`. Terrain ROI сохранила
+10 225 изменённых пикселей и совпала с edited reference.
+Контроли воды и теней прошли. Второй pack подтвердил
+обе ветки и подготовку их поз до и после разгрузки двора.
+Два процесса exit 0. [Маршруты](../../../artifacts/room-transform-roots/static-cells-256/visual/portal-9bfe20d-1/report.json)
+
+На том же frozen `9bfe20d` подтверждены оба режима JSON.
+Default 128 м — 5 133 группы и 5 707/5 707 CPU/GPU joins
+после однократного повтора. 256 м — 2 183 группы и
+6 530/6 530 joins. Совпали 97 mip и 3 mesh slots, полное
+terrain coverage, 0 holds и writer drops. Оба input сохранены.
+Первый default оставил GPU row 3668 pending_at_exit.
+Отчёт сохраняет попытку и разницу фокуса. Подтверждение
+конфигурации и покрытия независимо от ABBA производительности.
+[Два режима](../../../artifacts/room-transform-roots/static-cells-256/config-native/report.json)
+
+Интегрирован `28a6b15`, совпадает с `9bfe20d` по исходникам,
+Cargo.lock, конфигам, данным и инструментам. 128 м остаётся
+default. Сохранены ранее измеренные времена ABBA отдельно
+от native config proof. Порог CPU 8,33 мс, плато RAM
+и полный Tamriel остаются открытыми. Goal API active.

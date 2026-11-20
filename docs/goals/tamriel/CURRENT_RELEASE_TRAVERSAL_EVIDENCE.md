@@ -478,3 +478,29 @@ PID своего viewer. Максимальный разрыв 7,720 с
 отсутствие заметных крупных отверстий или исчезнувших
 крупных объектов в этих видах.
 [Снимки](../../../artifacts/room-transform-roots/static-cells-256/visual/ab-diagnostic.png)
+
+### Проверка настройки в одной сборке
+
+`9bfe20d` (исходно эквивалентен интегрированному `28a6b15`)
+использовал один обычный viewer и базовый JSON без нового ключа.
+Default 128 м опубликовал 5 133 группы. JSON с единственным
+новым ключом `static_mesh_batch_cell_meters: 256` опубликовал
+2 183. Второй default запуск подтвердил 5 707/5 707
+принятых CPU/GPU строк, 256 м подтвердил 6 530/6 530.
+Оба подтвердили 97 mip, 3 mesh slots и полное terrain
+coverage на маршруте. Первый default оставил одну
+явную строку GPU pending_at_exit. Исходные попытки
+сохранены. Режимы фокуса отличались.
+[Проверка конфигурации](../../../artifacts/room-transform-roots/static-cells-256/config-native/report.json)
+
+В 960×600 Vulkan Portal Lab тот же viewer с 256 м
+и 64 МиБ показал сохранённый World V7 pack. Одна custom
+группа из двух скульптур прошла GPU-ready, release
+и reload. Все 22 PNG совпали побайтно с edited
+reference `02ab82d`. Два направления перехода, слой
+редактирования terrain, вода и тени прошли проверку.
+На другом pack те же группы сосуществовали с двумя
+скелетными ветками, обе ветки восстановили GPU-позы
+после выгрузки двора. Workspace release: 237 passed,
+1 ignored. `fmt` и strict Clippy exit 0.
+[Портальные маршруты](../../../artifacts/room-transform-roots/static-cells-256/visual/portal-9bfe20d-1/report.json) · [Сборка](../../../artifacts/room-transform-roots/static-cells-256/config-build/manifest.json)
