@@ -67,6 +67,8 @@ struct PreparedPlacements {
     records: Vec<Placement>,
     index: PlacementIndex,
     pose_bytes: u128,
+    /// Only weighted direct draws need translation-dependent local bounds.
+    skinned_bounds: Vec<(usize, bevy::camera::primitives::Aabb)>,
 }
 
 impl PreparedPlacements {
@@ -75,13 +77,15 @@ impl PreparedPlacements {
         world: &mundus_world::WorldIndex,
         slots: &crate::ModelSlots,
         editor: bool,
-    ) -> Self {
+    ) -> Result<Self, String> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.placement_index").entered();
         let mut pose_bytes = 0u128;
+        let mut skinned_bounds = Vec::new();
         let subjects = records
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(ordinal, p)| {
                 let base = &world.base_objects[slots.bases[&p.base]];
                 let pose = transform(p.pose);
                 let (bounds, mesh) = match &base.geometry {
@@ -90,37 +94,45 @@ impl PreparedPlacements {
                     }
                     BaseGeometry::Mesh { mesh } => {
                         let slot = slots.meshes[mesh];
-                        if let Some(layout) = world.meshes[slot].skin {
+                        let asset = &world.meshes[slot];
+                        let bounds = if let Some(layout) = asset.skin {
                             pose_bytes += u128::from(crate::skin::pose_bytes(layout.joint_count));
-                        }
-                        let local = world.meshes[slot].bounds;
-                        let bounds = if editor {
-                            SubjectBounds::authored_mesh(pose, local)
+                            let local = asset
+                                .local_bounds_at(p.pose)
+                                .map_err(|e| format!("placement {}: {e}", p.id))?;
+                            skinned_bounds.push((ordinal, crate::skin::aabb(local)));
+                            SubjectBounds::authored_mesh(
+                                crate::skin::placed_transform(p.pose),
+                                local,
+                            )
+                        } else if editor {
+                            SubjectBounds::authored_mesh(pose, asset.bounds)
                         } else {
-                            SubjectBounds::mesh(pose, local)
+                            SubjectBounds::mesh(pose, asset.bounds)
                         };
                         (bounds, Some(slot))
                     }
                 };
-                PlacementSubject {
+                Ok(PlacementSubject {
                     bounds,
                     texture: base
                         .base_color_texture
                         .as_ref()
                         .map(|id| slots.textures[id]),
                     mesh,
-                }
+                })
             })
-            .collect();
-        Self {
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
             records,
             pose_bytes,
+            skinned_bounds,
             index: if editor {
                 PlacementIndex::authoring(subjects)
             } else {
                 PlacementIndex::new(subjects)
             },
-        }
+        })
     }
 }
 
@@ -1223,6 +1235,8 @@ pub fn stream_spaces(
                                     assets.push((entity, None, material));
                                     static_draws.counts.push(batch.count);
                                 }
+                                let mut skinned_bounds =
+                                    room.placements.skinned_bounds.into_iter().peekable();
                                 for (ordinal, p) in room.placements.records.into_iter().enumerate()
                                 {
                                     let subject = room.placements.index.subject(ordinal);
@@ -1241,9 +1255,17 @@ pub fn stream_spaces(
                                             &mut materials,
                                         );
                                         let material = mat.id();
+                                        let skin_bounds = skinned_bounds
+                                            .next_if(|(i, _)| *i == ordinal)
+                                            .map(|(_, bounds)| bounds);
+                                        let placement_transform = if skin_bounds.is_some() {
+                                            crate::skin::placed_transform(p.pose)
+                                        } else {
+                                            transform(p.pose)
+                                        };
                                         let mut entity = parent.spawn((
                                             MeshMaterial3d(mat),
-                                            transform(p.pose),
+                                            placement_transform,
                                             layers.clone(),
                                             PlacementIdentity {
                                                 space: space_id.clone(),
@@ -1268,17 +1290,18 @@ pub fn stream_spaces(
                                             BaseGeometry::Mesh { .. } => {
                                                 let slot =
                                                     subject.mesh.expect("prepared mesh placement");
-                                                let local = index.0.meshes[slot].bounds;
-                                                entity.insert(
-                                                    bevy::camera::primitives::Aabb::from_min_max(
-                                                        local.min.into(),
-                                                        local.max.into(),
-                                                    ),
-                                                );
                                                 let group = mesh_groups.entry(slot).or_default();
-                                                if index.0.meshes[slot].skin.is_some() {
-                                                    entity.insert(NoAutoAabb);
+                                                if let Some(bounds) = skin_bounds {
+                                                    entity.insert((bounds, NoAutoAabb));
                                                     group.installed_skins = Some(0);
+                                                } else {
+                                                    let local = index.0.meshes[slot].bounds;
+                                                    entity.insert(
+                                                        bevy::camera::primitives::Aabb::from_min_max(
+                                                            local.min.into(),
+                                                            local.max.into(),
+                                                        ),
+                                                    );
                                                 }
                                                 group.draws.push(draw);
                                                 None
@@ -1310,6 +1333,7 @@ pub fn stream_spaces(
                                         });
                                     }
                                 }
+                                debug_assert!(skinned_bounds.next().is_none());
                             })
                             .id();
                         info!(
@@ -1550,7 +1574,7 @@ fn prepare(
     .map(|(layout, data)| Arc::new(PageSource::new(layout, data, scene.grass_patches, bounds)));
     Ok(PreparedRoom {
         static_batches: batches::BatchPlan::default(),
-        placements: PreparedPlacements::new(scene.placements, index, slots, editor),
+        placements: PreparedPlacements::new(scene.placements, index, slots, editor)?,
         objects,
         sun: scene.sun,
         water_count,
@@ -1711,8 +1735,8 @@ mod tests {
             })
             .collect();
         let scene = SceneIndex::new(Arc::new(world));
-        let editor = PreparedPlacements::new(records.clone(), &scene.0, &scene.2, true);
-        let runtime = PreparedPlacements::new(records, &scene.0, &scene.2, false);
+        let editor = PreparedPlacements::new(records.clone(), &scene.0, &scene.2, true).unwrap();
+        let runtime = PreparedPlacements::new(records, &scene.0, &scene.2, false).unwrap();
         for (ordinal, (_, min, max, z)) in cases.into_iter().enumerate() {
             let bounds = editor.index.subject(ordinal).bounds;
             let translation = Vec3::Z * z;

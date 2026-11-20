@@ -211,6 +211,7 @@ mod tests {
         weighted.id = "weighted".into();
         weighted.lods.truncate(1);
         weighted.skin = Some(mundus_world::SkinLayout {
+            palette_translation_bound: 1.0,
             joint_count: 5,
             rig_bytes: 32,
         });
@@ -252,7 +253,7 @@ mod tests {
                 });
             }
         }
-        let placements = PreparedPlacements::new(records, &index.0, &index.2, false);
+        let placements = PreparedPlacements::new(records, &index.0, &index.2, false).unwrap();
         assert_eq!(placements.pose_bytes, 3 * 8 * 64 * 2);
         let stride = StaticMeshInstances::instance_stride();
         let build =

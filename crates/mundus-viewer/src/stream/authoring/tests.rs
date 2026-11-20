@@ -25,10 +25,12 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         .unwrap();
     let joint_count = 129;
     index.meshes[slot].skin = Some(SkinLayout {
+        palette_translation_bound: 2.0,
         joint_count,
         rig_bytes: 1,
     });
     index.meshes[slot].lods.truncate(1);
+    let asset = index.meshes[slot].clone();
     let rig = Arc::new(SkinRig {
         joints: (0..joint_count)
             .map(|i| SkinJoint {
@@ -156,8 +158,9 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         .record
         .clone();
     let mut edited = entry.pose;
-    edited.translation[0] += 0.25;
-    edited.rotation = Quat::from_rotation_y(0.3).to_array();
+    edited.translation[0] = -9.0;
+    edited.rotation = Quat::from_rotation_y(0.3).to_array().map(|v| v * 1.00002);
+    let original_bounds = *world.get::<bevy::camera::primitives::Aabb>(first).unwrap();
     assert!(
         app.world_mut()
             .resource_mut::<Editor>()
@@ -174,6 +177,33 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     assert_eq!(
         app.world().get::<SkinnedMesh>(first).unwrap().joints,
         joints
+    );
+    let authored_bounds = asset.local_bounds_at(edited).unwrap();
+    let expected = crate::skin::aabb(authored_bounds);
+    let live = app
+        .world()
+        .get::<bevy::camera::primitives::Aabb>(first)
+        .unwrap();
+    assert_ne!(original_bounds.half_extents, live.half_extents);
+    assert_eq!(
+        (live.center, live.half_extents),
+        (expected.center, expected.half_extents)
+    );
+    assert_eq!(
+        app.world().get::<Transform>(first).unwrap().rotation,
+        Quat::from_array(edited.rotation).normalize()
+    );
+    let room = &app.world().resource::<Stream>().resident[&main];
+    let placement = room
+        .placements
+        .iter()
+        .find(|p| p.record.id == entry.id)
+        .unwrap();
+    let expected_subject =
+        SubjectBounds::authored_mesh(crate::skin::placed_transform(edited), authored_bounds);
+    assert_eq!(
+        room.index.subject(placement.ordinal).bounds.world_bounds(),
+        expected_subject.world_bounds()
     );
     assert!(
         app.world()
@@ -219,6 +249,46 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         app.world().resource::<Stream>().resident[&target].pose_bytes,
         per_rig
     );
+}
+
+#[test]
+fn oversized_main_room_exits_before_any_weighted_placement_is_published() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = tempfile::tempdir().unwrap();
+    let mut index = mundus_world::WorldIndex::from_bytes(
+        &fs::read(fixture.join(mundus_world::WORLD_INDEX_KEY)).unwrap(),
+    )
+    .unwrap();
+    let mesh = index
+        .meshes
+        .iter_mut()
+        .find(|m| m.id == "sculpture")
+        .unwrap();
+    mesh.skin = Some(mundus_world::SkinLayout {
+        joint_count: 4,
+        rig_bytes: 1,
+        palette_translation_bound: 2.0,
+    });
+    mesh.lods.truncate(1);
+    let mut app = test_app(&fixture, layer.path(), &index);
+    app.world_mut()
+        .resource_mut::<Stream>()
+        .skin_settings
+        .pose_bytes = 0;
+    let started = Instant::now();
+    loop {
+        app.update();
+        if let Some(exit) = app.should_exit() {
+            assert!(!exit.is_success());
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    let stream = app.world().resource::<Stream>();
+    assert_eq!(stream.requested, 1);
+    assert_eq!(stream.held_skins[&index.spawn.space].bytes, 1024);
+    assert!(stream.resident.is_empty());
 }
 
 #[test]
