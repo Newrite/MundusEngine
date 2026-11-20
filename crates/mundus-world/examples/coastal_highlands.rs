@@ -1,7 +1,7 @@
 //! Build the Coastal Highlands authoring source by converting the staged DCC assets with mundus-cook.
 //! Run coastal_highlands --assets <dcc> --cooker <mundus-cook-exe> --output <new-authoring-dir>.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -21,46 +21,33 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 const WORLD: &str = "coastal-highlands";
 const SCENE: &str = "world/coastal-highlands/scene.json";
 const ASSET_PREFIX: &str = "assets/coastal-highlands";
-const WIDTH: f32 = 1536.0;
-const DEPTH: f32 = 1024.0;
+const WIDTH: f32 = 10_240.0;
+const DEPTH: f32 = 10_240.0;
+const ROUTE_Z: f32 = 5_152.0;
+const OCEAN_PADDING: f32 = 30_000.0;
 const LAYOUT: TerrainLayout = TerrainLayout {
     origin: [0.0, 0.0],
-    spacing: 2.0,
-    dimensions: [769, 513],
+    spacing: 4.0,
+    dimensions: [2561, 2561],
 };
 const SPACE_BOUNDS: Bounds = Bounds {
-    min: [-5000.0, -48.0, -5000.0],
-    max: [6536.0, 184.0, 6024.0],
+    min: [-OCEAN_PADDING, -240.0, -OCEAN_PADDING],
+    max: [WIDTH + OCEAN_PADDING, 2080.0, DEPTH + OCEAN_PADDING],
 };
-const HERO: [f32; 2] = [419.0, 432.0];
-const COAST_VIEW: [f32; 2] = [1280.0, 655.0];
+const HERO: [f32; 2] = [2208.0, 5738.0];
+const COAST_VIEW: [f32; 2] = [640.0, 5600.0];
+const PASS_VIEW: [f32; 2] = [5380.0, 3990.0];
 const SEED: u64 = 0xac67_cf36_246a_aa61;
+const TREE_COUNT: usize = 235_000;
 
 const MEADOW: u16 = 0;
 const DRY_GRASS: u16 = 1;
 const STONE: u16 = 2;
 const FOREST_FLOOR: u16 = 3;
 const SAND: u16 = 4;
-
-// Each ellipse is a position, radii in XZ, and density at the centre.
-const GROVES: [([f32; 2], [f32; 2], f32); 10] = [
-    ([170.0, 195.0], [130.0, 110.0], 0.95),
-    ([420.0, 245.0], [180.0, 106.0], 0.94),
-    ([630.0, 380.0], [135.0, 113.0], 0.98),
-    ([260.0, 660.0], [155.0, 96.0], 0.86),
-    ([570.0, 710.0], [156.0, 90.0], 0.90),
-    ([820.0, 180.0], [161.0, 126.0], 0.95),
-    ([997.0, 300.0], [162.0, 115.0], 0.93),
-    ([1130.0, 625.0], [137.0, 95.0], 0.96),
-    ([1400.0, 405.0], [123.0, 130.0], 0.93),
-    ([1430.0, 650.0], [96.0, 91.0], 0.88),
-];
-const CLEARINGS: [([f32; 2], [f32; 2]); 4] = [
-    ([380.0, 465.0], [177.0, 78.0]),
-    ([715.0, 570.0], [115.0, 90.0]),
-    ([1050.0, 487.0], [116.0, 59.0]),
-    (COAST_VIEW, [73.0, 49.0]),
-];
+const ALPINE: u16 = 5;
+const SNOW: u16 = 6;
+const GRASS_MATERIALS: [u16; 4] = [MEADOW, DRY_GRASS, FOREST_FLOOR, ALPINE];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,7 +80,7 @@ struct Vegetation<'a> {
     trees: Vec<(&'a Asset, &'a Asset)>,
     shrubs: Vec<&'a Asset>,
     rocks: Vec<&'a Asset>,
-    ledge: &'a Asset,
+    accents: Vec<&'a Asset>,
 }
 
 struct SceneAssets {
@@ -132,7 +119,7 @@ fn assembly(assets: &[Asset]) -> Result<Vegetation<'_>, Box<dyn Error>> {
     let mut foliage = BTreeMap::new();
     let mut shrubs = Vec::new();
     let mut rocks = Vec::new();
-    let mut ledge = None;
+    let mut accents = Vec::new();
     for asset in assets {
         if !valid_id(&asset.id) || !valid_id(&asset.variant) || !ids.insert(&asset.id) {
             return Err(format!("invalid or repeated asset ID or variant: {}", asset.id).into());
@@ -150,7 +137,15 @@ fn assembly(assets: &[Asset]) -> Result<Vegetation<'_>, Box<dyn Error>> {
                 shrubs.push(asset);
                 false
             }
-            Role::Rock if asset.variant == "scarp-ledge" => ledge.replace(asset).is_some(),
+            Role::Rock
+                if matches!(
+                    asset.variant.as_str(),
+                    "scarp-ledge" | "ridge-spire" | "mountain-buttress"
+                ) =>
+            {
+                accents.push(asset);
+                false
+            }
             Role::Rock => {
                 rocks.push(asset);
                 false
@@ -177,7 +172,7 @@ fn assembly(assets: &[Asset]) -> Result<Vegetation<'_>, Box<dyn Error>> {
         trees,
         shrubs,
         rocks,
-        ledge: ledge.ok_or("asset set is missing the scarp-ledge rock")?,
+        accents,
     })
 }
 
@@ -333,60 +328,137 @@ fn hill(point: [f32; 2], position: [f32; 2], radius: [f32; 2]) -> f32 {
     (-ellipse(point, position, radius)).exp()
 }
 
-fn shoreline(x: f32) -> f32 {
-    786.0
-        + 54.0 * (x / 234.0 + 0.55).sin()
-        + 24.0 * (x / 86.0 + 1.2).sin()
-        + 12.0 * (x / 49.0).sin()
+// Each summit has a compact crown and a broader shoulder, both oriented in XZ.
+const SUMMITS: [([f32; 2], [f32; 2], f32, f32); 11] = [
+    ([2600.0, 3400.0], [1000.0, 645.0], 1640.0, -0.22),
+    ([3570.0, 2460.0], [860.0, 710.0], 1510.0, 0.43),
+    ([4675.0, 3140.0], [1050.0, 760.0], 1730.0, -0.41),
+    ([5780.0, 2510.0], [910.0, 690.0], 1570.0, 0.19),
+    ([6640.0, 3610.0], [1080.0, 730.0], 1660.0, 0.47),
+    ([7940.0, 2870.0], [960.0, 680.0], 1490.0, -0.32),
+    ([2980.0, 6870.0], [920.0, 680.0], 1470.0, 0.35),
+    ([4180.0, 7750.0], [1040.0, 755.0], 1700.0, -0.47),
+    ([5500.0, 7020.0], [1110.0, 740.0], 1540.0, 0.30),
+    ([6840.0, 7910.0], [1020.0, 770.0], 1650.0, -0.32),
+    ([7910.0, 6760.0], [1000.0, 685.0], 1490.0, 0.56),
+];
+
+fn inland_distance(point @ [x, z]: [f32; 2]) -> f32 {
+    let u = ((x - 5040.0 + 120.0 * (z / 1760.0).sin()) / 4590.0).abs();
+    let v = ((z - 5155.0 - 130.0 * (x / 1280.0).sin()) / 4470.0).abs();
+    let outline = (u.powi(8) + v.powi(8)).sqrt().sqrt().sqrt();
+    (1.0 - outline) * 4510.0
+        + 158.0 * noise(point, 915.0, SEED ^ 17)
+        + 79.0 * noise(point, 297.0, SEED ^ 59)
+        + 27.0 * noise(point, 114.0, SEED ^ 77)
 }
 
-fn scarp_x(z: f32) -> f32 {
-    856.0 + (z - 504.0) * 0.18 + 20.0 * (z / 82.0).sin()
+fn moisture(point @ [x, z]: [f32; 2]) -> f32 {
+    let distance = inland_distance(point).max(0.0);
+    let coastal = 1.0 - smoothstep(260.0, 2160.0, distance);
+    let rain_shadow = hill(point, [6750.0, 5100.0], [2150.0, 1070.0]);
+    (0.52 + 0.24 * coastal - 0.23 * rain_shadow
+        + 0.21 * noise([x, z], 1580.0, SEED ^ 43)
+        + 0.15 * noise(point, 422.0, SEED ^ 93))
+    .clamp(0.0, 1.0)
 }
 
-fn height(point @ [x, z]: [f32; 2]) -> f32 {
-    let inland = shoreline(x) - z;
-    let shore = (inland * 0.18).clamp(-36.0, 20.0);
-    if inland <= 0.0 {
-        return shore;
+fn mountain(point @ [x, z]: [f32; 2]) -> f32 {
+    let offset = (z - ROUTE_Z).abs();
+    let belt = smoothstep(360.0, 1240.0, offset);
+    if belt == 0.0 {
+        return 0.0;
     }
-    let shoulders = 25.0 * hill(point, [348.0, 339.0], [215.0, 142.0])
-        + 32.0 * hill(point, [594.0, 408.0], [253.0, 175.0])
-        + 43.0 * hill(point, [1087.0, 476.0], [263.0, 211.0])
-        + 37.0 * hill(point, [1302.0, 271.0], [204.0, 191.0])
-        + 30.0 * hill(point, [1442.0, 590.0], [165.0, 130.0]);
-    let rim =
-        34.0 * smoothstep(
-            -13.0,
-            15.0,
-            x - scarp_x(z) + 5.0 * noise(point, 45.0, SEED ^ 23),
-        ) * hill(point, [1028.0, 505.0], [290.0, 181.0]);
-    let upland = 26.0
-        + shoulders
-        + rim
-        + 10.0 * noise(point, 178.0, SEED)
-        + 4.6 * noise(point, 69.0, SEED ^ 7)
-        + 1.2 * noise(point, 21.0, SEED ^ 17);
-    blend(shore, upland, smoothstep(15.0, 158.0, inland))
+    let wx = x + 159.0 * noise(point, 752.0, SEED ^ 41);
+    let wz = z + 143.0 * noise(point, 711.0, SEED ^ 57);
+    let mut first = 0.0_f32;
+    let mut second = 0.0_f32;
+    for ([cx, cz], radius, peak, tilt) in SUMMITS {
+        let (u, v) = (wx - cx, wz - cz);
+        let d = ellipse([u + tilt * v, v - tilt * u], [0.0; 2], radius);
+        if d >= 9.0 {
+            continue;
+        }
+        let shoulder = (-0.78 * d).exp();
+        let crown = (-3.8 * d).exp();
+        let m = peak * (0.68 * shoulder + 0.32 * crown);
+        if m > first {
+            (first, second) = (m, first);
+        } else {
+            second = second.max(m);
+        }
+    }
+    let chiselled = 108.0 * (1.0 - noise([wx, wz], 429.0, SEED ^ 101).abs()) - 59.0
+        + 34.0 * noise(point, 166.0, SEED ^ 127)
+        + 13.0 * noise(point, 57.0, SEED ^ 211);
+    let mass = first + second * 0.14 + smoothstep(175.0, 790.0, first) * chiselled;
+    mass * belt
 }
 
-fn glade(point: [f32; 2]) -> f32 {
-    CLEARINGS
-        .into_iter()
-        .fold(1.0_f32, |open, (center, radii)| {
-            open.min(smoothstep(0.70, 1.47, ellipse(point, center, radii)))
-        })
+fn height(point @ [_, z]: [f32; 2]) -> f32 {
+    let inland = inland_distance(point);
+    let foreshore = (inland * 0.24).clamp(-185.0, 67.0);
+    if inland <= 0.0 {
+        return foreshore;
+    }
+    let lowland = 74.0
+        + 52.0 * noise(point, 1493.0, SEED)
+        + 31.0 * noise(point, 599.0, SEED ^ 7)
+        + 13.0 * noise(point, 223.0, SEED ^ 9)
+        + 5.6 * noise(point, 78.0, SEED ^ 11);
+    let side = smoothstep(330.0, 1700.0, (z - ROUTE_Z).abs());
+    let foothills = side * (47.0 + 38.0 * noise(point, 884.0, SEED ^ 47));
+    let hero_shoulder = 58.0 * hill(point, [HERO[0] - 134.0, HERO[1] + 155.0], [416.0, 345.0]);
+    let pass = 29.0 * hill(point, [5100.0, 5250.0], [1450.0, 600.0]);
+    let upland = lowland + foothills + hero_shoulder + pass + mountain(point);
+    // Round the highest summit profile without flattening it.
+    let over = (upland - 1670.0).max(0.0);
+    let rounded = upland - over + over / (1.0 + over / 124.0);
+    blend(foreshore, rounded, smoothstep(48.0, 340.0, inland))
 }
 
 fn grove(point: [f32; 2]) -> f32 {
-    let strength = GROVES
-        .into_iter()
-        .fold(0.0_f32, |max, (center, radii, strength)| {
-            max.max(strength * (1.0 - smoothstep(0.24, 1.45, ellipse(point, center, radii))))
-        });
-    let variation =
-        0.83 + 0.23 * noise(point, 31.0, SEED ^ 59) + 0.10 * noise(point, 14.0, SEED ^ 67);
-    strength * variation * glade(point)
+    let wet = moisture(point);
+    let coast_fields = 0.55 * noise(point, 706.0, SEED ^ 73)
+        + 0.31 * noise(point, 244.0, SEED ^ 97)
+        + 0.14 * noise(point, 83.0, SEED ^ 137);
+    let clearing = smoothstep(
+        0.68,
+        1.18,
+        ellipse(point, [HERO[0] + 52.0, HERO[1] - 34.0], [277.0, 204.0]),
+    );
+    let valley_meadows = 1.0 - hill(point, [3760.0, 5410.0], [454.0, 246.0]);
+    smoothstep(-0.29, 0.32, coast_fields + (wet - 0.5) * 0.65) * clearing * valley_meadows
+}
+
+fn material(point: [f32; 2], height: f32, slope: f32) -> u16 {
+    if height <= 7.0 {
+        return SAND;
+    }
+    let grain = noise(point, 121.0, SEED ^ 13);
+    let snow_start = 1480.0 + 105.0 * noise(point, 880.0, SEED ^ 114) + grain * 42.0;
+    if height > snow_start + 115.0 * (slope - 0.45).max(0.0) {
+        return SNOW;
+    }
+    if slope > 0.63 + grain * 0.15 {
+        return STONE;
+    }
+    if height > 985.0 + grain * 136.0 {
+        return if slope > 0.38 + grain * 0.12 {
+            STONE
+        } else {
+            ALPINE
+        };
+    }
+    if grove(point) > 0.56 && height < 1070.0 {
+        return FOREST_FLOOR;
+    }
+    let dryness = (0.56 - moisture(point)) * 2.0 + 0.24 * grain;
+    if dryness > 0.24 {
+        if slope > 0.38 { STONE } else { DRY_GRASS }
+    } else {
+        MEADOW
+    }
 }
 
 fn terrain() -> Terrain {
@@ -411,18 +483,7 @@ fn terrain() -> Terrain {
                 .hypot(b / ((front - back) as f32 * LAYOUT.spacing));
             let sample = &mut samples[z * width + x];
             let point = point(x, z);
-            let dryness = noise(point, 83.0, SEED ^ 31) + 0.36 * noise(point, 26.0, SEED ^ 33);
-            sample.material = if sample.height <= 4.8 {
-                SAND
-            } else if slope > 0.60 + dryness * 0.12 {
-                STONE
-            } else if grove(point) > 0.53 {
-                FOREST_FLOOR
-            } else if dryness > 0.35 || (sample.height < 14.0 && dryness > -0.18) {
-                DRY_GRASS
-            } else {
-                MEADOW
-            };
+            sample.material = material(point, sample.height, slope);
         }
     }
     Terrain {
@@ -451,12 +512,6 @@ fn scatter(spacing: f32, seed: u64, mut emit: impl FnMut([f32; 2], u64)) {
     }
 }
 
-fn pick(variants: &[&Asset], seed: u64) -> String {
-    variants[(hash(seed) % variants.len() as u64) as usize]
-        .id
-        .clone()
-}
-
 fn placement(id: String, base: String, point: [f32; 2], y: f32, yaw: f32) -> Placement {
     Placement {
         id,
@@ -470,142 +525,329 @@ fn placement(id: String, base: String, point: [f32; 2], y: f32, yaw: f32) -> Pla
     }
 }
 
-fn placements(terrain: &Terrain, veg: &Vegetation<'_>) -> Vec<Placement> {
-    let mut items = Vec::new();
-    let mut trees = 0;
-    scatter(6.6, SEED ^ 0x13, |point, seed| {
-        let density = grove(point);
+fn preferred<'a>(variants: &[&'a Asset], variant: &str, seed: u64) -> &'a Asset {
+    variants
+        .iter()
+        .copied()
+        .find(|asset| asset.variant == variant)
+        .unwrap_or(variants[(hash(seed) % variants.len() as u64) as usize])
+}
+
+struct TreeSite {
+    point: [f32; 2],
+    height: f32,
+    seed: u64,
+    priority: f32,
+}
+
+fn tree_sites(terrain: &Terrain) -> Result<Vec<TreeSite>, Box<dyn Error>> {
+    let mut sites = Vec::new();
+    scatter(7.0, SEED ^ 0x13, |point, seed| {
         let surface = terrain
             .surface_at(point)
             .expect("scatter stays within terrain");
-        if surface.height < 9.0 || surface.material == STONE || unit(seed ^ 61) >= density * 0.87 {
+        if !(12.0..=1320.0).contains(&surface.height)
+            || !GRASS_MATERIALS.contains(&surface.material)
+        {
             return;
         }
-        let [_, z] = point;
-        if (z - 528.0).abs() < 20.0 && surface.height > 105.0 {
+        let canopy = grove(point);
+        if canopy < 0.045 {
             return;
         }
-        let (trunk, crown) = veg.trees[(hash(seed ^ 313) % veg.trees.len() as u64) as usize];
+        let biome_weight = match surface.material {
+            FOREST_FLOOR => 0.18 + 0.82 * canopy,
+            MEADOW => 0.25 * canopy * canopy,
+            DRY_GRASS => 0.16 * canopy * canopy,
+            ALPINE => 0.040 * canopy,
+            _ => unreachable!("tree sites require a vegetated surface"),
+        };
+        let upper_woodland = 1.0 + 6.5 * smoothstep(490.0, 910.0, surface.height);
+        let weight = biome_weight * upper_woodland;
+        let priority = -(-unit(seed ^ 61)).ln_1p() / weight;
+        sites.push(TreeSite {
+            point,
+            height: surface.height,
+            seed,
+            priority,
+        });
+    });
+    if sites.len() <= TREE_COUNT {
+        return Err(format!("only {} suitable sites for {TREE_COUNT} trees", sites.len()).into());
+    }
+    // Select exactly the authored population with a seeded, weighted draw.
+    // Woodland dominates; low alpine and fragmented valley sites remain sparse.
+    sites.select_nth_unstable_by(TREE_COUNT, |a, b| {
+        a.priority.total_cmp(&b.priority).then(a.seed.cmp(&b.seed))
+    });
+    sites.truncate(TREE_COUNT);
+    sites.sort_unstable_by(|a, b| {
+        a.point[1]
+            .total_cmp(&b.point[1])
+            .then(a.point[0].total_cmp(&b.point[0]))
+    });
+    Ok(sites)
+}
+
+fn tree_family<'a>(veg: &Vegetation<'a>, site: &TreeSite) -> (&'a Asset, &'a Asset) {
+    let TreeSite {
+        point,
+        height,
+        seed,
+        ..
+    } = *site;
+    let wet = moisture(point);
+    let coast = 1.0 - smoothstep(460.0, 2250.0, inland_distance(point));
+    let uplift = smoothstep(180.0, 590.0, height);
+    let foothills = 4.0 * uplift * (1.0 - uplift);
+    let wet_lowland = (1.0 - smoothstep(112.0, 325.0, height)) * smoothstep(0.5, 0.8, wet);
+    let grove = smoothstep(-0.31, 0.48, noise(point, 391.0, SEED ^ 0x514));
+    let weight = |variant: &str| match variant {
+        "woody-alder" => wet_lowland * (0.65 + 1.35 * grove),
+        "silver-birch" => 0.12 + 0.62 * foothills + 0.36 * grove * (1.0 - uplift),
+        "coast-spruce" => 0.08 + 1.18 * coast * (1.0 - uplift) * (0.45 + 0.55 * grove),
+        "valley-oak" => 0.10 + 1.42 * (1.0 - uplift) * (1.0 - 0.57 * wet_lowland),
+        "highland-fir" => 0.19 + 1.75 * uplift,
+        "alpine-snag" => 5.8 * smoothstep(590.0, 970.0, height),
+        _ => 0.10,
+    };
+    let total = veg
+        .trees
+        .iter()
+        .map(|(trunk, _)| weight(&trunk.variant))
+        .sum::<f32>();
+    let mut draw = unit(seed ^ 313) * total;
+    for &pair @ (trunk, _) in &veg.trees {
+        draw -= weight(&trunk.variant);
+        if draw < 0.0 {
+            return pair;
+        }
+    }
+    veg.trees[(hash(seed ^ 317) % veg.trees.len() as u64) as usize]
+}
+
+fn placements(
+    terrain: &Terrain,
+    veg: &Vegetation<'_>,
+    meshes: &[MeshAsset],
+) -> Result<Vec<Placement>, Box<dyn Error>> {
+    let mut items = Vec::with_capacity(TREE_COUNT * 2);
+    for (tree, site) in tree_sites(terrain)?.into_iter().enumerate() {
+        let (trunk, crown) = tree_family(veg, &site);
+        let TreeSite {
+            point,
+            height,
+            seed,
+            ..
+        } = site;
         let yaw = unit(seed ^ 103) * std::f32::consts::TAU;
-        let root = surface.height - 0.15;
+        let root = height - 0.19;
         items.push(placement(
-            format!("tree-{trees:05}-trunk"),
+            format!("tree-{tree:06}-trunk"),
             trunk.id.clone(),
             point,
             root,
             yaw,
         ));
         items.push(placement(
-            format!("tree-{trees:05}-crown"),
+            format!("tree-{tree:06}-crown"),
             crown.id.clone(),
             point,
             root,
             yaw,
         ));
-        trees += 1;
-    });
+    }
 
     let mut shrubs = 0;
-    scatter(4.9, SEED ^ 0x61, |point, seed| {
+    scatter(18.0, SEED ^ 0x61, |point, seed| {
         let surface = terrain
             .surface_at(point)
             .expect("scatter stays within terrain");
-        let density = grove(point);
-        let threshold = (0.012 + 0.055 * (1.0 - (density - 0.40).abs() * 2.3).max(0.0))
-            * smoothstep(0.18, 0.56, 0.42 + noise(point, 47.0, SEED ^ 191) * 0.37);
-        if surface.height < 5.5 || surface.material == STONE || unit(seed ^ 451) >= threshold {
+        if surface.height < 7.0
+            || surface.height > 1430.0
+            || matches!(surface.material, STONE | SAND | SNOW)
+        {
             return;
         }
+        let edge = (1.0 - (grove(point) - 0.44).abs() * 2.3).max(0.0);
+        let patch = smoothstep(-0.24, 0.68, noise(point, 233.0, SEED ^ 191));
+        let threshold = 0.018
+            + 0.15 * edge * patch
+            + if surface.material == ALPINE {
+                0.08
+            } else {
+                0.0
+            };
+        if unit(seed ^ 451) >= threshold {
+            return;
+        }
+        let kind = if surface.height > 690.0 || moisture(point) > 0.66 {
+            "alpine-willow"
+        } else {
+            "dry-juniper"
+        };
         items.push(placement(
-            format!("shrub-{shrubs:05}"),
-            pick(&veg.shrubs, seed ^ 103),
+            format!("shrub-{shrubs:06}"),
+            preferred(&veg.shrubs, kind, seed ^ 103).id.clone(),
             point,
-            surface.height - 0.14,
+            surface.height - 0.22,
             unit(seed ^ 301) * std::f32::consts::TAU,
         ));
         shrubs += 1;
     });
 
     let mut rocks = 0;
-    scatter(10.2, SEED ^ 0xa0, |point @ [x, z], seed| {
+    scatter(19.5, SEED ^ 0xa0, |point, seed| {
         let surface = terrain
             .surface_at(point)
             .expect("scatter stays within terrain");
-        let along_face = hill(point, [scarp_x(z) - 25.0, 530.0], [93.0, 163.0]);
-        let broken_ground = smoothstep(0.21, 0.70, noise(point, 42.0, SEED ^ 97));
-        let threshold = 0.007 + 0.51 * along_face + 0.21 * broken_ground;
-        if surface.height < 4.0 || x > WIDTH - 28.0 || unit(seed ^ 513) >= threshold {
+        if surface.height < 5.0 || surface.height > 1705.0 {
             return;
         }
+        let talus = matches!(surface.material, STONE | ALPINE) && surface.height > 450.0;
+        let fractured = smoothstep(0.09, 0.73, noise(point, 296.0, SEED ^ 97));
+        let threshold = if talus {
+            0.052 + 0.26 * fractured
+        } else {
+            0.008 + 0.09 * fractured
+        };
+        if unit(seed ^ 513) >= threshold {
+            return;
+        }
+        let kind = if talus {
+            "talus-block"
+        } else {
+            "granite-erratic"
+        };
         items.push(placement(
-            format!("rock-{rocks:05}"),
-            pick(&veg.rocks, seed ^ 104),
+            format!("rock-{rocks:06}"),
+            preferred(&veg.rocks, kind, seed ^ 104).id.clone(),
             point,
-            surface.height - 0.52,
+            surface.height - 0.47,
             unit(seed ^ 301) * std::f32::consts::TAU,
         ));
         rocks += 1;
     });
 
-    for (index, (z, shift, yaw)) in [
-        (404.0, -5.0, 1.44),
-        (464.0, 2.0, 1.22),
-        (524.0, 1.0, 1.60),
-        (582.0, 4.0, 1.80),
-        (635.0, -6.0, 1.15),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let point = [scarp_x(z) + shift, z];
-        let y = terrain
+    let ridge_outcrops = [
+        ([2865.0, 3800.0], 1.42, "mountain-buttress"),
+        ([4350.0, 3610.0], 1.09, "ridge-spire"),
+        ([4990.0, 3630.0], 2.37, "mountain-buttress"),
+        ([5960.0, 3100.0], 0.83, "ridge-spire"),
+        ([6290.0, 4100.0], 0.60, "mountain-buttress"),
+        ([7340.0, 3300.0], 2.60, "ridge-spire"),
+        ([3815.0, 7240.0], 1.28, "mountain-buttress"),
+        ([5740.0, 6560.0], 1.61, "ridge-spire"),
+        ([6750.0, 7350.0], 2.08, "mountain-buttress"),
+        ([7460.0, 6260.0], 0.41, "ridge-spire"),
+    ];
+    for (index, (point, yaw, variant)) in ridge_outcrops.into_iter().enumerate() {
+        if veg.accents.is_empty() {
+            break;
+        }
+        let asset = preferred(&veg.accents, variant, SEED ^ index as u64);
+        let mesh = meshes
+            .iter()
+            .find(|mesh| mesh.id == asset.id)
+            .expect("each asset was cooked");
+        let height = mesh.bounds.max[1] - mesh.bounds.min[1];
+        let ground = terrain
             .surface_at(point)
-            .expect("rock face is inside terrain")
-            .height
-            - 5.8;
+            .expect("outcrop lies inside terrain")
+            .height;
+        let y = ground - mesh.bounds.min[1] - height * 0.34;
         items.push(placement(
-            format!("scarp-{index:02}"),
-            veg.ledge.id.clone(),
+            format!("ridge-outcrop-{index:02}"),
+            asset.id.clone(),
             point,
             y,
             yaw,
         ));
     }
-    items
+    Ok(items)
 }
 
-fn grass(terrain: &Terrain) -> Vec<GrassPatch> {
+#[derive(Serialize)]
+struct GrassEvidence {
+    covered_square_meters_at_cell_centers_by_material: [u64; 7],
+    dominant_pages_by_material: [u32; 7],
+    maximum_page_candidates: usize,
+    dense_foreground_pages: usize,
+}
+
+fn grass(terrain: &Terrain) -> (Vec<GrassPatch>, GrassEvidence) {
     let mut patches = Vec::new();
+    let mut evidence = GrassEvidence {
+        covered_square_meters_at_cell_centers_by_material: [0; 7],
+        dominant_pages_by_material: [0; 7],
+        maximum_page_candidates: 0,
+        dense_foreground_pages: 0,
+    };
     for coord @ [x, z] in LAYOUT.pages() {
         let [min, max] = LAYOUT
             .page_bounds(coord)
             .expect("enumerated terrain pages exist");
         let center = [f32::midpoint(min[0], max[0]), f32::midpoint(min[1], max[1])];
-        let candidates = [min, max, [min[0], max[1]], [max[0], min[1]], center];
-        if !candidates.into_iter().any(|p| {
-            terrain
-                .surface_at(p)
-                .is_some_and(|s| matches!(s.material, MEADOW | DRY_GRASS))
-        }) {
+        let mut by_material = [0_u16; SNOW as usize + 1];
+        let [columns, rows] = [
+            ((max[0] - min[0]) / LAYOUT.spacing) as u32,
+            ((max[1] - min[1]) / LAYOUT.spacing) as u32,
+        ];
+        for row in 0..rows {
+            for col in 0..columns {
+                let point = [
+                    min[0] + (col as f32 + 0.5) * LAYOUT.spacing,
+                    min[1] + (row as f32 + 0.5) * LAYOUT.spacing,
+                ];
+                let surface = terrain
+                    .surface_at(point)
+                    .expect("page cell center is inside terrain");
+                by_material[surface.material as usize] += 1;
+            }
+        }
+        let cover = |material| by_material[material as usize];
+        for material in GRASS_MATERIALS {
+            evidence.covered_square_meters_at_cell_centers_by_material[material as usize] +=
+                u64::from(cover(material)) * LAYOUT.spacing.powi(2) as u64;
+        }
+        let dominant = GRASS_MATERIALS
+            .into_iter()
+            .max_by_key(|&material| cover(material))
+            .expect("grass materials are defined");
+        if cover(dominant) == 0 {
             continue;
         }
-        let lush = (0.52 + 0.45 * noise(center, 84.0, SEED ^ 93)).clamp(0.0, 1.0);
-        let foreground = hill(center, [377.0, 470.0], [123.0, 83.0]);
-        let clearing = 1.0 - glade(center);
-        let density = (2.5 + 7.0 * lush + 9.0 * clearing + 16.0 * foreground).min(30.0);
+        let lush = moisture(center);
+        let front = ellipse(center, [HERO[0] + 70.0, HERO[1] - 55.0], [158.0, 100.0]) <= 1.0;
+        evidence.dense_foreground_pages += usize::from(front && dominant == MEADOW);
+        let (density, blade_height, color) = match dominant {
+            MEADOW if front => (27.5, [0.24, 0.67], [0.23, 0.51, 0.115]),
+            MEADOW => (
+                16.0 + 11.0 * lush,
+                [0.22, 0.47 + 0.24 * lush],
+                [0.33 - 0.12 * lush, 0.4 + 0.17 * lush, 0.19 - 0.065 * lush],
+            ),
+            DRY_GRASS => (6.0 + 7.0 * lush, [0.16, 0.40], [0.39, 0.42, 0.17]),
+            FOREST_FLOOR => (6.5 + 6.0 * lush, [0.14, 0.44], [0.25, 0.38, 0.14]),
+            ALPINE => (2.0 + 6.0 * lush, [0.10, 0.28], [0.36, 0.41, 0.23]),
+            _ => unreachable!("above-sea vegetation has a grass profile"),
+        };
+        evidence.dominant_pages_by_material[dominant as usize] += 1;
+        let candidates = ((max[0] - min[0]) * (max[1] - min[1]) * density).round() as usize;
+        evidence.maximum_page_candidates = evidence.maximum_page_candidates.max(candidates);
         patches.push(GrassPatch {
-            id: format!("grass-{x:02}-{z:02}"),
+            id: format!("grass-{x:03}-{z:03}"),
             min,
             max,
             density,
             seed: hash(SEED ^ 0x9632 ^ (u64::from(z) << 32) ^ u64::from(x)),
-            blade_height: [0.17 + lush * 0.13, 0.46 + lush * 0.36],
-            blade_width: 0.030 + lush * 0.012,
-            color: [0.32 - 0.10 * lush, 0.42 + 0.15 * lush, 0.18 - 0.055 * lush],
-            terrain_materials: vec![MEADOW, DRY_GRASS],
+            blade_height,
+            blade_width: 0.026 + lush * 0.012,
+            color,
+            terrain_materials: GRASS_MATERIALS.to_vec(),
         });
     }
-    patches
+    (patches, evidence)
 }
 
 fn water() -> WaterSurface {
@@ -620,10 +862,10 @@ fn water() -> WaterSurface {
             [left, 0.0, far],
         ],
         triangles: vec![[0, 2, 1], [0, 3, 2]],
-        color: [0.10, 0.32, 0.43],
-        opacity: 0.76,
-        flow: [-0.043, 0.074],
-        wave_scale: 4.5,
+        color: [0.055, 0.22, 0.33],
+        opacity: 0.88,
+        flow: [-0.15, 0.24],
+        wave_scale: 96.0,
     }
 }
 
@@ -638,6 +880,117 @@ fn viewpoint(terrain: &Terrain, [x, z]: [f32; 2], target: [f32; 3]) -> Pose {
         translation: eye.to_array(),
         rotation: Quat::from_mat3(&Mat3::from_cols(right, right.cross(forward), -forward))
             .to_array(),
+    }
+}
+
+#[derive(Serialize)]
+struct TerrainEvidence {
+    total_dry_square_meters: f64,
+    connected_dry_square_meters: f64,
+    height_limits_m: [f32; 2],
+    central_route_height_limits_m: [f32; 2],
+    central_route_max_within_64_m: f32,
+    boundary_height_limits_m: [f32; 2],
+    flight_x_m: [f32; 2],
+    flight_z_m: f32,
+    recommended_flight_y_m: f32,
+}
+
+fn sightline_ground(terrain: &Terrain, pose: Pose) -> [(f32, f32); 7] {
+    let eye = Vec3::from_array(pose.translation);
+    let forward = Quat::from_array(pose.rotation) * Vec3::NEG_Z;
+    let heading = Vec3::new(forward.x, 0.0, forward.z).normalize();
+    [4.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0].map(|distance| {
+        let point = eye + heading * distance;
+        let ground = terrain
+            .surface_at([point.x, point.z])
+            .expect("viewpoint sightline remains inside terrain");
+        (distance, ground.height)
+    })
+}
+
+fn dry_triangle_fraction(a: f32, b: f32, c: f32) -> f64 {
+    let mut heights = [f64::from(a), f64::from(b), f64::from(c)];
+    heights.sort_unstable_by(f64::total_cmp);
+    let [lo, mid, hi] = heights;
+    if lo >= 0.0 {
+        1.0
+    } else if hi <= 0.0 {
+        0.0
+    } else if mid <= 0.0 {
+        (hi / (hi - lo)) * (hi / (hi - mid))
+    } else {
+        1.0 - (lo / (lo - mid)) * (lo / (lo - hi))
+    }
+}
+
+fn extrema(values: impl Iterator<Item = f32>) -> [f32; 2] {
+    values.fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], y| {
+        [low.min(y), high.max(y)]
+    })
+}
+
+fn terrain_evidence(terrain: &Terrain) -> TerrainEvidence {
+    let [w, d] = LAYOUT.dimensions.map(|n| n as usize);
+    let height = |i: usize| terrain.samples[i].height;
+    let center = (d / 2) * w + w / 2;
+    assert!(height(center) > 0.0, "central landmass is dry");
+    let mut connected = vec![false; w * d];
+    let mut visit = VecDeque::from([center]);
+    connected[center] = true;
+    while let Some(index) = visit.pop_front() {
+        let [x, z] = [(index % w) as isize, (index / w) as isize];
+        for [dx, dz] in [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, 1], [1, -1]] {
+            let [x, z] = [x + dx, z + dz];
+            if x >= 0 && (x as usize) < w && z >= 0 && (z as usize) < d {
+                let adjacent = z as usize * w + x as usize;
+                if !connected[adjacent] && height(adjacent) > 0.0 {
+                    connected[adjacent] = true;
+                    visit.push_back(adjacent);
+                }
+            }
+        }
+    }
+    let mut total_dry = 0.0;
+    let mut connected_dry = 0.0;
+    let half_cell = f64::from(LAYOUT.spacing).powi(2) * 0.5;
+    for z in 0..d - 1 {
+        for x in 0..w - 1 {
+            let i = z * w + x;
+            for triangle in [[i, i + w, i + 1], [i + 1, i + w, i + w + 1]] {
+                let [a, b, c] = triangle.map(height);
+                let area = half_cell * dry_triangle_fraction(a, b, c);
+                total_dry += area;
+                if triangle.into_iter().any(|vertex| connected[vertex]) {
+                    connected_dry += area;
+                }
+            }
+        }
+    }
+    let row = (ROUTE_Z / LAYOUT.spacing) as usize;
+    let flight_x_m = [224.0, WIDTH - 224.0];
+    let range =
+        (flight_x_m[0] / LAYOUT.spacing) as usize..=(flight_x_m[1] / LAYOUT.spacing) as usize;
+    let routes = extrema(range.clone().map(|x| height(row * w + x)));
+    let margin = (64.0 / LAYOUT.spacing) as usize;
+    let corridor = extrema(
+        (row - margin..=row + margin).flat_map(|z| range.clone().map(move |x| height(z * w + x))),
+    );
+    let boundary = extrema(
+        (0..w)
+            .flat_map(|x| [height(x), height((d - 1) * w + x)])
+            .chain((1..d - 1).flat_map(|z| [height(z * w), height(z * w + w - 1)])),
+    );
+    TerrainEvidence {
+        total_dry_square_meters: total_dry,
+        connected_dry_square_meters: connected_dry,
+        height_limits_m: extrema(terrain.samples.iter().map(|sample| sample.height)),
+        central_route_height_limits_m: routes,
+        central_route_max_within_64_m: corridor[1],
+        boundary_height_limits_m: boundary,
+        flight_x_m,
+        flight_z_m: ROUTE_Z,
+        recommended_flight_y_m: (corridor[1] + 70.0).max(250.0).ceil(),
     }
 }
 
@@ -682,8 +1035,36 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
         &asset_set.assets,
     )?;
     let terrain = terrain();
-    let spawn = viewpoint(&terrain, HERO, [860.0, 17.0, 667.0]);
-    let coast = viewpoint(&terrain, COAST_VIEW, [1448.0, 5.0, 929.0]);
+    let land = terrain_evidence(&terrain);
+    if land.connected_dry_square_meters < 70_000_000.0 {
+        return Err(format!(
+            "connected land is only {:.3} km²",
+            land.connected_dry_square_meters / 1_000_000.0
+        )
+        .into());
+    }
+    let spawn = viewpoint(&terrain, HERO, [4140.0, 39.0, 3800.0]);
+    let coast = viewpoint(&terrain, COAST_VIEW, [456.51, 0.0, 5471.52]);
+    let pass = viewpoint(&terrain, PASS_VIEW, [5500.0, 1200.0, 7020.0]);
+    let placements = placements(&terrain, &vegetation, &assets.meshes)?;
+    let (grass_patches, grass_evidence) = grass(&terrain);
+    let mut tree_variants = BTreeMap::new();
+    for tree in placements.iter().take(TREE_COUNT * 2).step_by(2) {
+        *tree_variants.entry(tree.base.as_str()).or_insert(0) += 1;
+    }
+    let density_summary = serde_json::json!({
+        "tree_positions": TREE_COUNT,
+        "tree_positions_by_trunk": tree_variants,
+        "shrubs": placements.iter().filter(|placement| placement.id.starts_with("shrub-")).count(),
+        "rocks": placements.iter().filter(|placement| placement.id.starts_with("rock-")).count(),
+        "ridge_outcrops": placements.iter().filter(|placement| placement.id.starts_with("ridge-outcrop-")).count(),
+        "grass": grass_evidence,
+    });
+    let sightlines = serde_json::json!({
+        "hero": sightline_ground(&terrain, spawn),
+        "coast": sightline_ground(&terrain, coast),
+        "mountain_pass": sightline_ground(&terrain, pass),
+    });
     let index = WorldIndex {
         version: WORLD_FORMAT_VERSION,
         representation: WorldRepresentation::Authoring,
@@ -705,39 +1086,47 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
     let scene = SpaceScene {
         version: WORLD_FORMAT_VERSION,
         space: WORLD.into(),
-        placements: placements(&terrain, &vegetation),
-        grass_patches: grass(&terrain),
+        placements,
+        grass_patches,
         terrain: Some(terrain),
         terrain_pages: None,
         sun: Some(Sun {
-            direction: [0.56, -0.81, 0.20],
+            direction: [0.76, -0.37, 0.53],
             color: [1.0; 3],
             illuminance: 130_000.0,
             shadows: true,
-            shadow_distance: 400.0,
+            shadow_distance: 5800.0,
         }),
         water_surfaces: vec![water()],
     };
     write_record(stage.path(), WORLD_INDEX_KEY, &index)?;
     write_record(stage.path(), SCENE, &scene)?;
+    write_record(
+        stage.path(),
+        "viewpoints.json",
+        &serde_json::json!({
+            "space": WORLD, "hero": spawn, "coast": coast, "mountain_pass": pass,
+            "terrain_evidence": land,
+            "sightline_distance_and_ground_elevation_m": sightlines,
+            "vegetation_evidence": density_summary,
+        }),
+    )?;
     let validated_index = WorldIndex::from_bytes(&fs::read(stage.path().join(WORLD_INDEX_KEY))?)?;
     let validated_scene = SpaceScene::from_bytes(&fs::read(stage.path().join(SCENE))?)?;
     validated_index.check_scene(&validated_scene)?;
     ready_destination(output)?;
     fs::rename(stage.path(), output)?;
 
-    let trees = scene
-        .placements
-        .iter()
-        .filter(|p| p.id.starts_with("tree-") && p.id.ends_with("-trunk"))
-        .count();
     println!(
-        "Coastal Highlands V7: {trees} tree pairs, {} placements, {} grass pages",
+        "Coastal Highlands V7: {TREE_COUNT} tree pairs, {} placements, {} grass pages",
         scene.placements.len(),
         scene.grass_patches.len()
     );
     println!("Hero spawn: {}", serde_json::to_string(&spawn)?);
     println!("Coastal viewpoint: {}", serde_json::to_string(&coast)?);
+    println!("Mountain viewpoint: {}", serde_json::to_string(&pass)?);
+    println!("Terrain: {}", serde_json::to_string(&land)?);
+    println!("Vegetation: {density_summary}");
     Ok(())
 }
 
