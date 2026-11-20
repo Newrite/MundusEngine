@@ -1,4 +1,4 @@
-//! Generate deterministic World V6 exterior data for renderer and streaming measurements.
+//! Generate deterministic World exterior data for renderer and streaming measurements.
 //! Use the same options with `--placements 5000` and `--placements 200000` for a placement-count comparison.
 
 use std::env;

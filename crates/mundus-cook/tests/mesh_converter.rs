@@ -32,6 +32,13 @@ fn sculpture_conversion_is_deterministic_compact_and_addressable() {
     assert_eq!(asset.lods.len(), 3);
     let loose_root = first.join("payload");
     let payload = fs::read(loose_root.join(&asset.key)).unwrap();
+    let shipped_rigid = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/portal-lab")
+            .join(&asset.key),
+    )
+    .unwrap();
+    assert_eq!(blake3::hash(&payload), blake3::hash(&shipped_rigid));
     assert_eq!(
         payload,
         fs::read(second.join("payload").join(&asset.key)).unwrap()
@@ -176,6 +183,84 @@ fn convert(source: &Path, output: &Path) -> std::process::Output {
         .arg(output)
         .output()
         .unwrap()
+}
+
+#[test]
+fn compacted_skin_round_trips_from_a_pack_with_the_original_vertex_associations() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("skin.json");
+    let output = scratch.path().join("output");
+    let pose = |p| json!({"translation": p, "rotation": [0,0,0,1]});
+    let positions = [[10, 9, 8], [2, 1, 0], [1, 0, 0], [0, 1, 0]];
+    let vertices: Vec<_> = positions
+        .iter()
+        .map(|p| json!({"position":p,"normal":[0,0,1],"uv":[0,0]}))
+        .collect();
+    let influences: Vec<_> = (0..4)
+        .map(|i| {
+            let w = i as f32 * 0.25;
+            json!({"joints":[0,1,0,0],"weights":[w,1.0-w,0,0]})
+        })
+        .collect();
+    let mut source = json!({
+        "id":"sprig","key":"meshes/sprig.mesh","lod_targets":[],
+        "geometry":{"vertices":vertices,"indices":[3,1,2],"skin":{
+            "influences":influences,
+            "rig":{"joints":[{"rest":pose([0,0,0]),"parent":null},{"rest":pose([1,1,0]),"parent":0}],
+                   "duration":1,"tracks":[{"joint":1,"keys":[{"time":0,"rotation":[0,0,0,1]},
+                    {"time":0.5,"rotation":[0,0,1,0]},{"time":1,"rotation":[0,0,0,-1]}]}]}
+        }}
+    });
+    fs::write(&file, serde_json::to_vec(&source).unwrap()).unwrap();
+    let result = convert(&file, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let asset: MeshAsset =
+        serde_json::from_slice(&fs::read(output.join("mesh.json")).unwrap()).unwrap();
+    let layout = asset.skin.unwrap();
+    assert_eq!(layout.joint_count, 2);
+    assert_eq!(asset.geometry_bytes(0), Some(3 * 56 + 3 * 4));
+    assert_eq!(asset.byte_len(), Some(3 * 56 + 3 * 4 + layout.rig_bytes));
+    let loose = Vfs::new(vec![Mount::loose(&output.join("payload")).unwrap()]);
+    let pack = scratch.path().join("pack");
+    publish(&loose, &pack).unwrap();
+    let packed = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let bytes = packed
+        .read_range(&asset.key, asset.range(0).unwrap())
+        .unwrap();
+    let decoded = asset.decode_lod(0, &bytes).unwrap();
+    let skin = decoded.skin.unwrap();
+    assert_eq!(decoded.vertices.len(), 3);
+    for (vertex, influence) in decoded.vertices.iter().zip(skin.influences) {
+        let source_index = positions
+            .iter()
+            .position(|p| p.map(|v| v as f32) == vertex.position)
+            .unwrap();
+        assert_ne!(source_index, 0);
+        assert_eq!(influence.weights[0], source_index as f32 * 0.25);
+    }
+    for (offset, byte) in [(38, 255), (47, 255), (168, 255), (180, b'!')] {
+        let mut broken = bytes.clone();
+        broken[offset] = byte;
+        assert!(asset.decode_lod(0, &broken).is_err(), "offset {offset}");
+    }
+    assert!(asset.decode_lod(0, &bytes[..bytes.len() - 1]).is_err());
+    let mut wrong = asset.clone();
+    wrong.skin.as_mut().unwrap().joint_count = 3;
+    assert!(wrong.decode_lod(0, &bytes).is_err());
+    wrong = asset.clone();
+    wrong.bounds.min[2] = 0.0;
+    assert!(wrong.decode_lod(0, &bytes).is_err());
+    wrong.skin.as_mut().unwrap().rig_bytes = u64::MAX;
+    assert!(wrong.validate().is_err());
+    source["lod_targets"] = json!([{"triangles":1,"error":1}]);
+    fs::write(&file, serde_json::to_vec(&source).unwrap()).unwrap();
+    let result = convert(&file, &scratch.path().join("invalid"));
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("automatic skinned LOD"));
 }
 
 fn vertex_bits(vertex: MeshVertex) -> [u32; 8] {

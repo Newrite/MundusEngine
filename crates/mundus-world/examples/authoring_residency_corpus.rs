@@ -1,4 +1,4 @@
-//! Generate loose World V6 authoring corpora for residency comparisons.
+//! Generate loose world authoring corpora for residency comparisons.
 //!
 //! Run `cargo run --release -p mundus-world --example authoring_residency_corpus -- <new-dir> <space-count>`.
 //! The comparison uses 8 and 128 spaces with mounts at `<new-dir>/source` and `<new-dir>/user-layer`.
@@ -163,7 +163,7 @@ fn prepare(root: &Path, space_count: usize) -> Result<(), Box<dyn Error>> {
         write_record(&source, &space.scene, &annex_scene(space, annex))?;
     }
 
-    // Check the real V6 scene reader and bounds with one decoded room at a time.
+    // Check the scene reader and bounds with one decoded room at a time.
     let generated = Vfs::new(vec![Mount::loose(&source)?]);
     let mut scene_bytes = 0;
     for space in &index.spaces {

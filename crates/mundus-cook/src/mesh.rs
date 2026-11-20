@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::path::Path;
 
 use meshopt::{SimplifyOptions, VertexDataAdapter};
-use mundus_world::{Bounds, MeshAsset, MeshGeometry, MeshLod, MeshVertex};
+use mundus_world::{Bounds, MeshAsset, MeshGeometry, MeshLod, MeshSkin, MeshVertex, SkinLayout};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -33,13 +33,30 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
         geometry,
         lod_targets,
     } = source;
-    let bounds = vertex_bounds(&geometry.vertices);
+    if geometry.skin.is_some() && !lod_targets.is_empty() {
+        return Err("automatic skinned LOD simplification is unsupported".into());
+    }
+    let bounds = geometry_bounds(&geometry)?;
     geometry.validate(&bounds)?;
+    let rig_bytes = geometry
+        .skin
+        .as_ref()
+        .map(|s| serde_json::to_vec(&s.rig))
+        .transpose()?;
+    let skin = geometry
+        .skin
+        .as_ref()
+        .zip(rig_bytes.as_ref())
+        .map(|(s, bytes)| SkinLayout {
+            joint_count: s.rig.joints.len() as u32, // validated u16 palette
+            rig_bytes: bytes.len() as u64,
+        });
 
     let mut asset = MeshAsset {
         id,
         key,
         bounds,
+        skin,
         lods: vec![lod(&geometry, 0.0)?],
     };
     asset.validate()?;
@@ -64,14 +81,21 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
         &asset.key,
     )?);
 
-    let MeshGeometry { vertices, indices } = geometry;
-    let detail = compact(&vertices, indices)?;
+    let MeshGeometry {
+        vertices,
+        indices,
+        skin,
+    } = geometry;
+    let detail = compact(&vertices, indices, skin)?;
     drop(vertices);
-    let bounds = vertex_bounds(&detail.vertices);
+    let bounds = geometry_bounds(&detail)?;
     asset.bounds = bounds;
     detail.validate(&bounds)?;
     asset.lods[0] = lod(&detail, 0.0)?;
     write_geometry(&mut payload, &detail)?;
+    if let Some(bytes) = rig_bytes {
+        payload.write_all(&bytes)?;
+    }
 
     if !lod_targets.is_empty() {
         let simplifier = Simplifier::new(&detail, &bounds)?;
@@ -84,7 +108,7 @@ pub fn convert_mesh(source: &Path, destination: &Path) -> Result<(), Box<dyn Err
                     asset.id, index + 1
                 ).into());
             }
-            let geometry = compact(&detail.vertices, indices)?;
+            let geometry = compact(&detail.vertices, indices, None)?;
             geometry.validate(&bounds)?;
             asset.lods.push(lod(&geometry, error.max(finer.error))?);
             write_geometry(&mut payload, &geometry)?;
@@ -123,18 +147,21 @@ fn validate_targets(targets: &[LodTarget], detail_triangles: u32) -> Result<(), 
     Ok(())
 }
 
-fn vertex_bounds(vertices: &[MeshVertex]) -> Bounds {
+fn geometry_bounds(geometry: &MeshGeometry) -> Result<Bounds, mundus_world::WorldError> {
+    if let Some(skin) = &geometry.skin {
+        return skin.bounds(&geometry.vertices);
+    }
     let mut bounds = Bounds {
         min: [f32::INFINITY; 3],
         max: [f32::NEG_INFINITY; 3],
     };
-    for vertex in vertices {
+    for vertex in &geometry.vertices {
         for (axis, value) in vertex.position.into_iter().enumerate() {
             bounds.min[axis] = bounds.min[axis].min(value);
             bounds.max[axis] = bounds.max[axis].max(value);
         }
     }
-    bounds
+    Ok(bounds)
 }
 
 fn lod(geometry: &MeshGeometry, error: f32) -> Result<MeshLod, Box<dyn Error>> {
@@ -244,7 +271,11 @@ impl Simplifier {
     }
 }
 
-fn compact(vertices: &[MeshVertex], mut indices: Vec<u32>) -> Result<MeshGeometry, Box<dyn Error>> {
+fn compact(
+    vertices: &[MeshVertex],
+    mut indices: Vec<u32>,
+    skin: Option<MeshSkin>,
+) -> Result<MeshGeometry, Box<dyn Error>> {
     if indices.is_empty()
         || !indices.len().is_multiple_of(3)
         || indices
@@ -254,15 +285,32 @@ fn compact(vertices: &[MeshVertex], mut indices: Vec<u32>) -> Result<MeshGeometr
         return Err("invalid triangles for mesh compaction".into());
     }
 
-    // The C++ fetch optimizer copies an interleaved plain vertex as one unit.
     const _: () = assert!(size_of::<MeshVertex>() == 32);
     meshopt::optimize_vertex_cache_in_place(&mut indices, vertices.len());
-    let vertices = meshopt::optimize_vertex_fetch(&mut indices, vertices);
-    Ok(MeshGeometry { vertices, indices })
+    if let Some(mut skin) = skin {
+        // Optimize source ordinals as the fetch stream. The same output mapping
+        // selects every vertex attribute, including when holes were removed.
+        let ordinals: Vec<_> = (0..u32::try_from(vertices.len())?).collect();
+        let order = meshopt::optimize_vertex_fetch(&mut indices, &ordinals);
+        let vertices = order.iter().map(|&i| vertices[i as usize]).collect();
+        skin.influences = order.iter().map(|&i| skin.influences[i as usize]).collect();
+        Ok(MeshGeometry {
+            vertices,
+            indices,
+            skin: Some(skin),
+        })
+    } else {
+        let vertices = meshopt::optimize_vertex_fetch(&mut indices, vertices);
+        Ok(MeshGeometry {
+            vertices,
+            indices,
+            skin: None,
+        })
+    }
 }
 
 fn write_geometry(output: &mut impl Write, geometry: &MeshGeometry) -> io::Result<()> {
-    for vertex in &geometry.vertices {
+    for (i, vertex) in geometry.vertices.iter().enumerate() {
         for component in vertex
             .position
             .into_iter()
@@ -270,6 +318,15 @@ fn write_geometry(output: &mut impl Write, geometry: &MeshGeometry) -> io::Resul
             .chain(vertex.uv)
         {
             output.write_all(&component.to_le_bytes())?;
+        }
+        if let Some(skin) = &geometry.skin {
+            let influence = skin.influences[i];
+            for joint in influence.joints {
+                output.write_all(&joint.to_le_bytes())?;
+            }
+            for weight in influence.weights {
+                output.write_all(&weight.to_le_bytes())?;
+            }
         }
     }
     for index in &geometry.indices {

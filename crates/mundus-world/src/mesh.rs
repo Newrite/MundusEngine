@@ -2,9 +2,13 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Bounds, WorldError, invalid, resource_validation, validate_id, validate_payload_key};
+use crate::{
+    Bounds, MeshSkin, SkinLayout, SkinRig, VertexInfluences, WorldError, invalid,
+    resource_validation, validate_id, validate_payload_key,
+};
 
 const VERTEX_BYTES: u64 = 32;
+const SKINNED_VERTEX_BYTES: usize = 56;
 const INDEX_BYTES: u64 = 4;
 const NORMAL_LENGTH_TOLERANCE: f32 = 0.01;
 
@@ -16,6 +20,8 @@ pub struct MeshAsset {
     pub key: String,
     pub bounds: Bounds,
     pub lods: Vec<MeshLod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skin: Option<SkinLayout>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -41,6 +47,8 @@ pub struct MeshVertex {
 pub struct MeshGeometry {
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skin: Option<MeshSkin>,
 }
 
 impl MeshAsset {
@@ -48,6 +56,13 @@ impl MeshAsset {
         validate_id(&self.id)?;
         validate_payload_key(&self.key, ".mesh")?;
         validate_bounds(&self.bounds)?;
+        if let Some(skin) = self.skin
+            && (self.lods.len() != 1
+                || skin.rig_bytes == 0
+                || !(1..=u32::from(u16::MAX) + 1).contains(&skin.joint_count))
+        {
+            return Err(invalid("invalid skinned mesh descriptor"));
+        }
 
         if self.lods.is_empty() || self.byte_len().is_none() {
             return Err(invalid(format!(
@@ -76,16 +91,33 @@ impl MeshAsset {
         Ok(())
     }
 
-    /// Each range starts with interleaved little-endian f32 vertices, followed by
-    /// little-endian u32 triangle indices.
+    /// One interleaved vertex array, followed by u32 triangles and (for a
+    /// skinned mesh) one exact-length UTF-8 rig object.
     pub fn range(&self, level: usize) -> Option<Range<u64>> {
-        let start = layout_size(self.lods.get(..level)?)?;
-        let end = start.checked_add(self.lods.get(level)?.byte_len()?)?;
+        let stride = self.vertex_stride();
+        let start = layout_size(self.lods.get(..level)?, stride)?;
+        let mut end = start.checked_add(self.geometry_bytes(level)?)?;
+        if level + 1 == self.lods.len() {
+            end = end.checked_add(self.skin.map_or(0, |s| s.rig_bytes))?;
+        }
         Some(start..end)
     }
 
     pub fn byte_len(&self) -> Option<u64> {
-        layout_size(&self.lods)
+        layout_size(&self.lods, self.vertex_stride())?
+            .checked_add(self.skin.map_or(0, |s| s.rig_bytes))
+    }
+
+    pub fn vertex_stride(&self) -> u64 {
+        if self.skin.is_some() {
+            SKINNED_VERTEX_BYTES as u64
+        } else {
+            VERTEX_BYTES
+        }
+    }
+
+    pub fn geometry_bytes(&self, level: usize) -> Option<u64> {
+        self.lods.get(level)?.byte_len(self.vertex_stride())
     }
 
     /// Decodes bytes for exactly one level returned by `range`.
@@ -94,20 +126,20 @@ impl MeshAsset {
             .lods
             .get(level)
             .ok_or_else(|| invalid(format!("missing mesh LOD {level}")))?;
-        lod.decode(&self.bounds, bytes)
+        lod.decode(&self.bounds, self.skin, bytes)
             .map_err(|error| resource_validation(&self.key, error))
     }
 }
 
-fn layout_size(lods: &[MeshLod]) -> Option<u64> {
+fn layout_size(lods: &[MeshLod], stride: u64) -> Option<u64> {
     lods.iter()
-        .try_fold(0u64, |total, lod| total.checked_add(lod.byte_len()?))
+        .try_fold(0u64, |total, lod| total.checked_add(lod.byte_len(stride)?))
 }
 
 impl MeshLod {
-    fn byte_len(self) -> Option<u64> {
+    fn byte_len(self, stride: u64) -> Option<u64> {
         u64::from(self.vertices)
-            .checked_mul(VERTEX_BYTES)?
+            .checked_mul(stride)?
             .checked_add(u64::from(self.indices).checked_mul(INDEX_BYTES)?)
     }
 
@@ -121,28 +153,82 @@ impl MeshLod {
         Ok(())
     }
 
-    fn decode(self, bounds: &Bounds, bytes: &[u8]) -> Result<MeshGeometry, WorldError> {
+    fn decode(
+        self,
+        bounds: &Bounds,
+        layout: Option<SkinLayout>,
+        bytes: &[u8],
+    ) -> Result<MeshGeometry, WorldError> {
         self.validate()?;
-        if self.byte_len().and_then(|len| usize::try_from(len).ok()) != Some(bytes.len()) {
+        let stride = if layout.is_some() {
+            SKINNED_VERTEX_BYTES as u64
+        } else {
+            VERTEX_BYTES
+        };
+        let geometry_bytes = self
+            .byte_len(stride)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| invalid("mesh geometry exceeds address space"))?;
+        let (geometry, rig_bytes) = bytes
+            .split_at_checked(geometry_bytes)
+            .ok_or_else(|| invalid("incorrect mesh LOD byte length"))?;
+        if Some(rig_bytes.len()) != usize::try_from(layout.map_or(0, |l| l.rig_bytes)).ok() {
             return Err(invalid("incorrect mesh LOD byte length"));
         }
-        let index_offset = usize::try_from(u64::from(self.vertices) * VERTEX_BYTES)
+        let index_offset = usize::try_from(u64::from(self.vertices) * stride)
             .map_err(|_| invalid("mesh LOD vertex bytes exceed address space"))?;
-        let (vertex_bytes, index_bytes) = bytes.split_at(index_offset);
-        let (vertex_bytes, _) = vertex_bytes.as_chunks::<32>();
+        let (vertex_bytes, index_bytes) = geometry.split_at(index_offset);
         let (index_bytes, _) = index_bytes.as_chunks::<4>();
 
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         vertices
-            .try_reserve_exact(vertex_bytes.len())
+            .try_reserve_exact(self.vertices as usize)
             .map_err(|error| invalid(format!("cannot allocate mesh LOD vertices: {error}")))?;
         indices
             .try_reserve_exact(index_bytes.len())
             .map_err(|error| invalid(format!("cannot allocate mesh LOD indices: {error}")))?;
-        vertices.extend(vertex_bytes.iter().map(MeshVertex::decode));
+        let skin = if let Some(layout) = layout {
+            let rig: SkinRig =
+                serde_json::from_slice(rig_bytes).map_err(|source| WorldError::Json {
+                    record: "mesh rig",
+                    source,
+                })?;
+            if rig.joints.len() as u64 != u64::from(layout.joint_count) {
+                return Err(invalid("mesh rig joint count differs from descriptor"));
+            }
+            let mut influences = Vec::new();
+            influences
+                .try_reserve_exact(self.vertices as usize)
+                .map_err(|e| invalid(format!("cannot allocate mesh influences: {e}")))?;
+            for bytes in vertex_bytes.as_chunks::<SKINNED_VERTEX_BYTES>().0 {
+                let (base, skin) = bytes.split_first_chunk::<32>().unwrap();
+                vertices.push(MeshVertex::decode(base));
+                let (joints, weights) = skin.split_at(8);
+                let joints = joints.as_chunks::<2>().0;
+                let weights = weights.as_chunks::<4>().0;
+                influences.push(VertexInfluences {
+                    joints: std::array::from_fn(|i| u16::from_le_bytes(joints[i])),
+                    weights: std::array::from_fn(|i| f32::from_le_bytes(weights[i])),
+                });
+            }
+            Some(MeshSkin { rig, influences })
+        } else {
+            vertices.extend(
+                vertex_bytes
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .map(MeshVertex::decode),
+            );
+            None
+        };
         indices.extend(index_bytes.iter().copied().map(u32::from_le_bytes));
-        let geometry = MeshGeometry { vertices, indices };
+        let geometry = MeshGeometry {
+            vertices,
+            indices,
+            skin,
+        };
         geometry.validate(bounds)?;
         Ok(geometry)
     }
@@ -193,6 +279,12 @@ impl MeshGeometry {
             return Err(invalid(format!(
                 "mesh index {index} is outside {vertex_count} vertices"
             )));
+        }
+        if let Some(skin) = &self.skin {
+            let envelope = skin.bounds(&self.vertices)?;
+            if !bounds.contains(envelope.min) || !bounds.contains(envelope.max) {
+                return Err(invalid("mesh bounds exclude the animated envelope"));
+            }
         }
         Ok(())
     }
