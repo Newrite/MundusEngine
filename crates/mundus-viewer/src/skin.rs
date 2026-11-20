@@ -66,12 +66,14 @@ pub(super) fn animate(
         .as_deref()
         .map_or_else(|| time.elapsed_secs_f64(), |clock| clock.0);
     stream.skin_seconds = seconds;
-    for (animation, mut transform) in &mut joints {
-        let rotation = animation.rotation(seconds);
-        if transform.rotation != rotation {
-            transform.rotation = rotation;
-        }
-    }
+    joints
+        .par_iter_mut()
+        .for_each(|(animation, mut transform)| {
+            let rotation = animation.rotation(seconds);
+            if transform.rotation != rotation {
+                transform.rotation = rotation;
+            }
+        });
 }
 
 /// Publish a complete placed hierarchy and its weighted draw in one command flush.
