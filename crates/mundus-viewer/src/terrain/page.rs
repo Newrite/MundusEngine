@@ -14,6 +14,9 @@ use mundus_world::{
 };
 use std::sync::Arc;
 
+// Three vertices, each with an f32 position and normal.
+const GRASS_BLADE_BYTES: u64 = 3 * (12 + 12);
+
 pub(super) struct OverviewMesh {
     pub mesh: Mesh,
     pub bytes: u64,
@@ -63,8 +66,8 @@ impl PageSource {
         // The four possible shapes include thin partial pages, which can
         // cost more than a full page because of their different triangulation.
         let [nx, nz] = layout.page_counts();
-        source.coarse =
-            [0, nx - 1].map(|x| [0, nz - 1].map(|z| source.cost([x, z], TerrainLod::Coarse)));
+        source.coarse = [0, nx - 1]
+            .map(|x| [0, nz - 1].map(|z| source.surface_cost([x, z], TerrainLod::Coarse)));
         for (x, cols) in [nx - 1, 1].into_iter().enumerate() {
             for (z, rows) in [nz - 1, 1].into_iter().enumerate() {
                 let cost = source.coarse[x][z];
@@ -119,7 +122,7 @@ impl PageSource {
         let [x, z] = self.layout.page_counts();
         u64::from(x) * u64::from(z)
     }
-    pub(super) fn cost(&self, coord: [u32; 2], lod: TerrainLod) -> Cost {
+    fn surface_cost(&self, coord: [u32; 2], lod: TerrainLod) -> Cost {
         let logical = self
             .layout
             .byte_len(coord, lod)
@@ -133,19 +136,21 @@ impl PageSource {
         // Euler's formula for a triangulated disk with all perimeter vertices.
         let vertices = logical / 18;
         let triangles = 2 * vertices - 2 * u64::from(w + d) - 2;
-        let grass = if lod == TerrainLod::Fine {
-            environment::grass_candidates(
-                &self.patches,
-                self.layout.page_bounds(coord).expect("valid page"),
-            ) as u64
-        } else {
-            0
-        };
         Cost {
             logical,
             read,
-            gpu: vertices * 40 + triangles * 12 + grass * 72,
+            gpu: vertices * 40 + triangles * 12,
         }
+    }
+    pub(super) fn fine_cost(&self, coord: [u32; 2], grass_limit: usize) -> Cost {
+        let mut cost = self.surface_cost(coord, TerrainLod::Fine);
+        let grass = environment::grass_candidates(
+            &self.patches,
+            self.layout.page_bounds(coord).expect("valid page"),
+            grass_limit,
+        );
+        cost.gpu += grass as u64 * GRASS_BLADE_BYTES;
+        cost
     }
     pub(super) fn build(
         &self,
@@ -153,6 +158,7 @@ impl PageSource {
         r: &Request,
         snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
         colors: Option<&TerrainColors>,
+        grass_limit: usize,
     ) -> (Result<Built, String>, u64) {
         let page = match &self.data {
             PageData::Editor => (
@@ -189,7 +195,8 @@ impl PageSource {
             }
         };
         (
-            page.0.and_then(|page| self.build_meshes(page, r, colors)),
+            page.0
+                .and_then(|page| self.build_meshes(page, r, colors, grass_limit)),
             page.1,
         )
     }
@@ -198,6 +205,7 @@ impl PageSource {
         page: TerrainPage,
         r: &Request,
         colors: Option<&TerrainColors>,
+        grass_limit: usize,
     ) -> Result<Built, String> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.terrain.mesh").entered();
@@ -217,6 +225,7 @@ impl PageSource {
                 &self.patches,
                 self.layout.page_bounds(r.coord).expect("valid page"),
                 r.coord,
+                grass_limit,
                 |xz| self.layout.fine_surface_at(r.coord, &page, xz),
                 |mesh, material| grass.push((mesh, material)),
             )
@@ -224,7 +233,7 @@ impl PageSource {
             GrassCounts::default()
         };
         let (mesh, surface_bytes) = surface_mesh(page, colors);
-        let bytes = surface_bytes + counts.blades as u64 * 72;
+        let bytes = surface_bytes + counts.blades as u64 * GRASS_BLADE_BYTES;
         if bytes > r.cost.gpu {
             return Err("terrain page exceeded its GPU reservation".into());
         }

@@ -418,7 +418,12 @@ fn request_page(h: &mut Harness, coord: Cell, lod: mundus_world::TerrainLod) {
     let request = crate::terrain::Request {
         coord,
         lod,
-        cost: room.source.cost(coord, lod),
+        cost: match lod {
+            mundus_world::TerrainLod::Fine => {
+                room.source.fine_cost(coord, t.grass_candidates_per_page)
+            }
+            mundus_world::TerrainLod::Coarse => room.source.coarse_cost(coord),
+        },
         edit_epoch: 0,
         ..room.page([0, 0]).unwrap().coarse.request.clone()
     };

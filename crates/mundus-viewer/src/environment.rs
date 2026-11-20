@@ -295,10 +295,6 @@ pub fn water(surface: WaterSurface) -> Result<(Mesh, StandardMaterial, WaterFlow
     ))
 }
 
-// A page is one admission and sampling unit. Its worst-case grass buffers are
-// charged to the same GPU budget as its terrain mesh before either is built.
-pub const GRASS_CANDIDATES_PER_PAGE: usize = 32_768;
-
 #[derive(Default, Clone, Copy)]
 pub struct GrassCounts {
     pub candidates: usize,
@@ -307,24 +303,31 @@ pub struct GrassCounts {
     pub unrepresentable: usize,
 }
 
-pub fn grass_candidates(patches: &GrassPatchIndex, bounds: [[f32; 2]; 2]) -> usize {
+pub fn grass_candidates(patches: &GrassPatchIndex, bounds: [[f32; 2]; 2], limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
     (patches
         .clipped(bounds)
-        .population_up_to(GRASS_CANDIDATES_PER_PAGE as f64)
+        .population_up_to(limit as f64)
         .round() as usize)
-        .min(GRASS_CANDIDATES_PER_PAGE)
+        .min(limit)
 }
 
 pub fn grass(
     patches: &GrassPatchIndex,
     bounds: [[f32; 2]; 2],
     coord: [u32; 2],
+    limit: usize,
     surface_at: impl Fn([f32; 2]) -> Option<TerrainSurface>,
     mut publish: impl FnMut(Mesh, StandardMaterial),
 ) -> GrassCounts {
+    if limit == 0 {
+        return GrassCounts::default();
+    }
     let overlaps = patches.clipped(bounds);
     let total = overlaps.total_population();
-    let fraction = (GRASS_CANDIDATES_PER_PAGE as f64 / total).min(1.0);
+    let fraction = (limit as f64 / total).min(1.0);
     let mut cumulative = 0.0;
     let mut counts = GrassCounts::default();
     overlaps.for_each(|overlap| {
@@ -335,8 +338,7 @@ pub fn grass(
             population,
         } = overlap;
         cumulative += population;
-        let through_patch =
-            ((cumulative * fraction).round() as usize).min(GRASS_CANDIDATES_PER_PAGE);
+        let through_patch = ((cumulative * fraction).round() as usize).min(limit);
         let count = through_patch - counts.candidates;
         counts.candidates = through_patch;
         if count == 0 {

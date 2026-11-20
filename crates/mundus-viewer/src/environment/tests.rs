@@ -118,6 +118,7 @@ fn grass(
         &GrassPatchIndex::new(patches),
         [[0.; 2], [1.; 2]],
         [0; 2],
+        crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE,
         |xz| terrain.surface_at(xz),
         publish,
     )
@@ -209,10 +210,11 @@ fn extreme_densities_share_the_page_candidate_budget_before_sampling() {
     let counts = grass(vec![dense.clone(), dense], &terrain(), |mesh, _| {
         sizes.push(mesh.count_vertices());
     });
-    assert_eq!(counts.candidates, GRASS_CANDIDATES_PER_PAGE);
+    let limit = crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE;
+    assert_eq!(counts.candidates, limit);
     assert_eq!(counts.blades, counts.candidates);
     assert_eq!(counts.meshes, 2);
-    assert_eq!(sizes, [GRASS_CANDIDATES_PER_PAGE * 3 / 2; 2]);
+    assert_eq!(sizes, [limit * 3 / 2; 2]);
 }
 
 #[test]

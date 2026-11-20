@@ -15,6 +15,8 @@ use std::{
 use crate::residency::Budgets;
 
 pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32::new(128).unwrap();
+pub(crate) const DEFAULT_GRASS_CANDIDATES_PER_PAGE: usize = 32_768;
+const MAX_GRASS_CANDIDATES_PER_PAGE: usize = 131_072;
 
 type Resolution = [NonZeroU32; 2];
 
@@ -35,6 +37,8 @@ pub struct Overrides {
     pub skin: SkinOverrides,
     #[serde(deserialize_with = "object")]
     pub terrain: BudgetOverrides,
+    #[serde(deserialize_with = "specified")]
+    grass_candidates_per_page: Option<usize>,
     #[serde(deserialize_with = "object")]
     pub terrain_overview: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -224,6 +228,7 @@ pub struct Settings {
     pub texture_read_ahead: bool,
     pub mesh: Budgets,
     pub terrain: Budgets,
+    pub grass_candidates_per_page: usize,
     pub terrain_overview: Budgets,
     pub resolution: WindowResolution,
     pub present_mode: PresentMode,
@@ -296,6 +301,10 @@ impl Overrides {
                 .unwrap_or(true),
             mesh: self.mesh.resolve(file.mesh),
             terrain: self.terrain.resolve(file.terrain),
+            grass_candidates_per_page: self
+                .grass_candidates_per_page
+                .or(file.grass_candidates_per_page)
+                .unwrap_or(DEFAULT_GRASS_CANDIDATES_PER_PAGE),
             terrain_overview: self.terrain_overview.with_defaults(
                 file.terrain_overview,
                 Budgets {
@@ -347,6 +356,12 @@ impl Overrides {
                 .or(file.profiling.tracy)
                 .unwrap_or(false),
         };
+        if settings.grass_candidates_per_page > MAX_GRASS_CANDIDATES_PER_PAGE {
+            return Err(format!(
+                "grass_candidates_per_page must be at most {MAX_GRASS_CANDIDATES_PER_PAGE}"
+            )
+            .into());
+        }
         if settings.skin.joints_per_update < bevy::pbr::MAX_JOINTS {
             return Err(format!(
                 "skin.joints_per_update must be at least {}",
@@ -493,6 +508,25 @@ mod tests {
                 options.flight_evidence.is_some(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn grass_candidates_per_page_defaults_to_legacy_and_accepts_bounded_counts() {
+        let parse = |json: &str| -> Result<usize, Box<dyn Error>> {
+            Ok(Overrides::from_json(json.as_bytes())?
+                .resolve(None, false, false)?
+                .grass_candidates_per_page)
+        };
+        assert_eq!(parse("{}").unwrap(), 32_768);
+        for count in [0, 114_688, 131_072] {
+            assert_eq!(
+                parse(&format!(r#"{{"grass_candidates_per_page":{count}}}"#)).unwrap(),
+                count
+            );
+        }
+        for value in ["-1", "1.5", "131073", "null"] {
+            assert!(parse(&format!(r#"{{"grass_candidates_per_page":{value}}}"#)).is_err());
+        }
     }
 
     #[test]
