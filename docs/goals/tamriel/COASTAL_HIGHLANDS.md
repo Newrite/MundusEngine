@@ -355,6 +355,27 @@ foreground бинам p95 App 64,20/65,96/65,35 мс и p95 Vulkan Graph
 [Живая правка](../../../artifacts/coastal-highlands/grass-compact-proof/editor/compact-86f922d6-1/live-report.json) ·
 [Портал из pack](../../../artifacts/coastal-highlands/grass-compact-proof/editor/compact-86f922d6-1/portal-report.json)
 
+### Маски травы и контровой свет
+
+Для сравнительного пролёта в копии `config/viewer-coastal-continental.json`
+сохрани `terrain_grass.compact_tufts: true` и добавь в тот же объект
+`"compact_tuft_cards": true` и `"card_diffuse_transmission": 0.20`.
+Передай копию в `mundus-viewer --config PATH` с тем же pack.
+Первая настройка выбирает три перекрещенные маски на существующий корень.
+Вторая регулирует прохождение света сквозь траву с учётом теней.
+В основном пресете можно повторить прежний вариант для сравнения.
+
+В паре d90beaa2 с одинаковыми владельцами на 145 м густота видимой
+травы выросла, а на 450 м покрытие стало различимо между деревьями.
+Четыре полных поворотных пролёта той же сборки дали близкий p95 GPU
+Graph. В обеих парах восточный кадр с масками застал более грубый
+terrain cut. На 12975021 сравнили свет в фиксированных ракурсах от
+145 до 450 м. При 0,20 яркость травы в контровом свете выросла при
+тех же силуэтах. Замеры полного пролёта относятся к маскам с 0,0.
+[175 м и 450 м](../../../artifacts/coastal-highlands/grass-distance-current/cards-d90beaa-1/early-comparison) ·
+[Контровой свет на 145 м](../../../artifacts/coastal-highlands/grass-distance-current/transmission-12975021-1/anchor-145m/anchor-145m-paired.png) ·
+[Четыре пролёта](../../../artifacts/coastal-highlands/grass-distance-current/cards-d90beaa-ownership-abba.json)
+
 ## Объединение записей статических экземпляров
 
 В обычном Vulkan sweep 092bba0 возле X702 на возврате
