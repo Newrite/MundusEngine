@@ -23,7 +23,7 @@ use bevy_ecs::{
 };
 use bevy_material::{
     key::{ErasedMaterialKey, ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
-    labels::{DrawFunctionLabel, InternedShaderLabel, ShaderLabel},
+    labels::{DrawFunctionLabel, InternedDrawFunctionLabel, InternedShaderLabel, ShaderLabel},
     specialize::{BaseSpecializeFn, UserSpecializeFn},
     MaterialProperties, OpaqueRendererMethod, RenderPhaseType,
 };
@@ -71,6 +71,7 @@ use core::{
     marker::PhantomData,
 };
 use smallvec::SmallVec;
+use std::sync::LazyLock;
 use tracing::error;
 
 pub const MATERIAL_BIND_GROUP_INDEX: usize = 3;
@@ -1255,6 +1256,7 @@ pub fn queue_material_meshes(
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
+    let draw_function_labels = &*MAIN_PASS_DRAW_FUNCTION_LABELS;
     for (view, visible_entities, has_transmission) in &views {
         let (
             Some(opaque_phase),
@@ -1361,7 +1363,7 @@ pub fn queue_material_meshes(
                 RenderPhaseType::Transmissive => {
                     let Some(draw_function) = material
                         .properties
-                        .get_draw_function(MainPassTransmissiveDrawFunction)
+                        .get_draw_function(draw_function_labels.transmissive)
                     else {
                         continue;
                     };
@@ -1402,7 +1404,7 @@ pub fn queue_material_meshes(
                     }
                     let Some(draw_function) = material
                         .properties
-                        .get_draw_function(MainPassOpaqueDrawFunction)
+                        .get_draw_function(draw_function_labels.opaque)
                     else {
                         continue;
                     };
@@ -1442,7 +1444,7 @@ pub fn queue_material_meshes(
                     }
                     let Some(draw_function) = material
                         .properties
-                        .get_draw_function(MainPassAlphaMaskDrawFunction)
+                        .get_draw_function(draw_function_labels.alpha_mask)
                     else {
                         continue;
                     };
@@ -1469,7 +1471,7 @@ pub fn queue_material_meshes(
                 RenderPhaseType::Transparent => {
                     let Some(draw_function) = material
                         .properties
-                        .get_draw_function(MainPassTransparentDrawFunction)
+                        .get_draw_function(draw_function_labels.transparent)
                     else {
                         continue;
                     };
@@ -1563,6 +1565,23 @@ pub struct MainPassAlphaMaskDrawFunction;
 pub struct MainPassTransmissiveDrawFunction;
 #[derive(DrawFunctionLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
 pub struct MainPassTransparentDrawFunction;
+
+struct MainPassDrawFunctionLabels {
+    opaque: InternedDrawFunctionLabel,
+    alpha_mask: InternedDrawFunctionLabel,
+    transmissive: InternedDrawFunctionLabel,
+    transparent: InternedDrawFunctionLabel,
+}
+
+// Passing interned labels keeps the material's lookup while avoiding a global
+// interner lookup for every label comparison in the main pass.
+static MAIN_PASS_DRAW_FUNCTION_LABELS: LazyLock<MainPassDrawFunctionLabels> =
+    LazyLock::new(|| MainPassDrawFunctionLabels {
+        opaque: MainPassOpaqueDrawFunction.intern(),
+        alpha_mask: MainPassAlphaMaskDrawFunction.intern(),
+        transmissive: MainPassTransmissiveDrawFunction.intern(),
+        transparent: MainPassTransparentDrawFunction.intern(),
+    });
 
 #[derive(DrawFunctionLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
 pub struct PrepassOpaqueDrawFunction;
@@ -1894,5 +1913,65 @@ impl MaterialPropertiesExt for MaterialProperties {
         // So we have to disable the optimization for depth only prepass and always bind the material's bind group.
         self.get_shader(PrepassVertexShader).is_some()
             || self.get_shader(PrepassFragmentShader).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_material::labels::DrawFunctionId;
+
+    #[test]
+    fn cached_main_pass_labels_preserve_draw_function_lookup() {
+        fn check(
+            properties: &MaterialProperties,
+            stock: impl DrawFunctionLabel,
+            cached: InternedDrawFunctionLabel,
+            expected: Option<DrawFunctionId>,
+        ) {
+            assert_eq!(stock.intern(), cached);
+            assert_eq!(properties.get_draw_function(stock), expected);
+            assert_eq!(properties.get_draw_function(cached), expected);
+        }
+
+        let mut properties = MaterialProperties::default();
+        properties.add_draw_function(PrepassOpaqueDrawFunction, DrawFunctionId(0));
+        properties.add_draw_function(MainPassOpaqueDrawFunction, DrawFunctionId(1));
+        properties.add_draw_function(MainPassAlphaMaskDrawFunction, DrawFunctionId(2));
+        properties.add_draw_function(MainPassTransparentDrawFunction, DrawFunctionId(3));
+        properties.add_draw_function(MainPassOpaqueDrawFunction, DrawFunctionId(4));
+
+        let labels = &*MAIN_PASS_DRAW_FUNCTION_LABELS;
+        check(
+            &properties,
+            MainPassOpaqueDrawFunction,
+            labels.opaque,
+            Some(DrawFunctionId(1)),
+        );
+        check(
+            &properties,
+            MainPassAlphaMaskDrawFunction,
+            labels.alpha_mask,
+            Some(DrawFunctionId(2)),
+        );
+        check(
+            &properties,
+            MainPassTransmissiveDrawFunction,
+            labels.transmissive,
+            None,
+        );
+        check(
+            &properties,
+            MainPassTransparentDrawFunction,
+            labels.transparent,
+            Some(DrawFunctionId(3)),
+        );
+        properties.add_draw_function(MainPassTransmissiveDrawFunction, DrawFunctionId(5));
+        check(
+            &properties,
+            MainPassTransmissiveDrawFunction,
+            labels.transmissive,
+            Some(DrawFunctionId(5)),
+        );
     }
 }
