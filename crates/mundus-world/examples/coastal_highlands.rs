@@ -9,7 +9,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use mundus_world::{
     BaseAlpha, BaseGeometry, BaseObject, Bounds, GrassPatch, MeshAsset, Placement, Pose, Space,
     SpaceScene, SpawnPoint, Sun, Terrain, TerrainLayout, TerrainSample, TextureAsset,
@@ -626,11 +626,123 @@ fn tree_family<'a>(veg: &Vegetation<'a>, site: &TreeSite) -> (&'a Asset, &'a Ass
     veg.trees[(hash(seed ^ 317) % veg.trees.len() as u64) as usize]
 }
 
+#[derive(Serialize)]
+struct OutcropSeating {
+    id: String,
+    old_xz: [f32; 2],
+    new_xz: [f32; 2],
+    old_base_y_m: f32,
+    new_base_y_m: f32,
+    old_support_floor_y_m: f32,
+    new_support_floor_y_m: f32,
+    old_base_above_support_floor_m: f32,
+    new_base_above_support_floor_m: f32,
+    visible_height_above_center_m: f32,
+}
+
+fn seat_outcrop(
+    terrain: &Terrain,
+    anchor: [f32; 2],
+    yaw: f32,
+    mesh: &MeshAsset,
+    id: String,
+) -> (Placement, OutcropSeating) {
+    let anchor = Vec2::from_array(anchor);
+    let [min_x, min_y, min_z] = mesh.bounds.min;
+    let [max_x, max_y, max_z] = mesh.bounds.max;
+    let height = max_y - min_y;
+    let rotation = Quat::from_rotation_y(yaw);
+    let to_world = |p: Vec2| {
+        let p = rotation * Vec3::new(p.x, 0.0, p.y);
+        Vec2::new(p.x, p.z)
+    };
+    let min = Vec2::new(min_x, min_z);
+    let max = Vec2::new(max_x, max_z);
+    let corners = [min, max, Vec2::new(min_x, max_z), Vec2::new(max_x, min_z)].map(to_world);
+    // A coarse page cell spans at most 16 m per side. Include its furthest
+    // possible triangle vertex when bounding the height under this footprint.
+    let margin = 4.0 * LAYOUT.spacing * std::f32::consts::SQRT_2;
+    let offset_min = corners.into_iter().reduce(Vec2::min).unwrap() - Vec2::splat(margin);
+    let offset_max = corners.into_iter().reduce(Vec2::max).unwrap() + Vec2::splat(margin);
+    let assess = |point: Vec2| {
+        let start = ((point + offset_min) / LAYOUT.spacing).ceil().as_uvec2();
+        let end = ((point + offset_max) / LAYOUT.spacing).floor().as_uvec2();
+        let mut floor = f32::INFINITY;
+        for z in start.y..=end.y {
+            for x in start.x..=end.x {
+                let sample_point = Vec2::new(x as f32, z as f32) * LAYOUT.spacing - point;
+                let local = rotation.conjugate() * Vec3::new(sample_point.x, 0.0, sample_point.y);
+                if (min_x - margin..=max_x + margin).contains(&local.x)
+                    && (min_z - margin..=max_z + margin).contains(&local.z)
+                {
+                    floor = floor.min(
+                        terrain
+                            .sample([x, z])
+                            .expect("outcrop footprint is inland")
+                            .height,
+                    );
+                }
+            }
+        }
+        let center = terrain
+            .surface_at(point.to_array())
+            .expect("outcrop is inland")
+            .height;
+        let old_rule_y = center - 0.34 * height;
+        let base = old_rule_y.min(floor - 6.0);
+        (old_rule_y, floor, base, base + height - center)
+    };
+    let (old_base, old_floor, mut base, mut visible) = assess(anchor);
+    let mut point = anchor;
+    let mut floor = old_floor;
+    if visible < 0.40 * height {
+        let mut best = visible;
+        for z in -4_i32..=4 {
+            for x in -4_i32..=4 {
+                if x * x + z * z > 16 || (x == 0 && z == 0) {
+                    continue;
+                }
+                let offset = Vec2::new(x as f32, z as f32) * 32.0;
+                let candidate = anchor + offset;
+                let (_, candidate_floor, candidate_base, candidate_visible) = assess(candidate);
+                let score = candidate_visible - 0.15 * offset.length();
+                if score > best {
+                    best = score;
+                    point = candidate;
+                    base = candidate_base;
+                    floor = candidate_floor;
+                    visible = candidate_visible;
+                }
+            }
+        }
+    }
+    let placement = placement(
+        id.clone(),
+        mesh.id.clone(),
+        point.to_array(),
+        base - min_y,
+        yaw,
+    );
+    let evidence = OutcropSeating {
+        id,
+        old_xz: anchor.to_array(),
+        new_xz: point.to_array(),
+        old_base_y_m: old_base,
+        new_base_y_m: base,
+        old_support_floor_y_m: old_floor,
+        new_support_floor_y_m: floor,
+        old_base_above_support_floor_m: old_base - old_floor,
+        new_base_above_support_floor_m: base - floor,
+        visible_height_above_center_m: visible,
+    };
+    (placement, evidence)
+}
+
 fn placements(
     terrain: &Terrain,
     veg: &Vegetation<'_>,
     meshes: &[MeshAsset],
-) -> Result<Vec<Placement>, Box<dyn Error>> {
+) -> Result<(Vec<Placement>, Vec<OutcropSeating>), Box<dyn Error>> {
     let mut items = Vec::with_capacity(TREE_COUNT * 2);
     for (tree, site) in tree_sites(terrain)?.into_iter().enumerate() {
         let (trunk, crown) = tree_family(veg, &site);
@@ -741,6 +853,7 @@ fn placements(
         ([6750.0, 7350.0], 2.08, "mountain-buttress"),
         ([7460.0, 6260.0], 0.41, "ridge-spire"),
     ];
+    let mut outcrop_evidence = Vec::with_capacity(ridge_outcrops.len());
     for (index, (point, yaw, variant)) in ridge_outcrops.into_iter().enumerate() {
         if veg.accents.is_empty() {
             break;
@@ -750,21 +863,17 @@ fn placements(
             .iter()
             .find(|mesh| mesh.id == asset.id)
             .expect("each asset was cooked");
-        let height = mesh.bounds.max[1] - mesh.bounds.min[1];
-        let ground = terrain
-            .surface_at(point)
-            .expect("outcrop lies inside terrain")
-            .height;
-        let y = ground - mesh.bounds.min[1] - height * 0.34;
-        items.push(placement(
-            format!("ridge-outcrop-{index:02}"),
-            asset.id.clone(),
+        let (outcrop, seating) = seat_outcrop(
+            terrain,
             point,
-            y,
             yaw,
-        ));
+            mesh,
+            format!("ridge-outcrop-{index:02}"),
+        );
+        items.push(outcrop);
+        outcrop_evidence.push(seating);
     }
-    Ok(items)
+    Ok((items, outcrop_evidence))
 }
 
 #[derive(Serialize)]
@@ -1043,10 +1152,10 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
         )
         .into());
     }
-    let spawn = viewpoint(&terrain, HERO, [4140.0, 39.0, 3800.0]);
+    let spawn = viewpoint(&terrain, HERO, [4140.0, 420.0, 3800.0]);
     let coast = viewpoint(&terrain, COAST_VIEW, [456.51, 0.0, 5471.52]);
     let pass = viewpoint(&terrain, PASS_VIEW, [5500.0, 1200.0, 7020.0]);
-    let placements = placements(&terrain, &vegetation, &assets.meshes)?;
+    let (placements, outcrop_evidence) = placements(&terrain, &vegetation, &assets.meshes)?;
     let (grass_patches, grass_evidence) = grass(&terrain);
     let mut tree_variants = BTreeMap::new();
     for tree in placements.iter().take(TREE_COUNT * 2).step_by(2) {
@@ -1107,6 +1216,7 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
         &serde_json::json!({
             "space": WORLD, "hero": spawn, "coast": coast, "mountain_pass": pass,
             "terrain_evidence": land,
+            "ridge_outcrop_seating": outcrop_evidence,
             "sightline_distance_and_ground_elevation_m": sightlines,
             "vegetation_evidence": density_summary,
         }),
