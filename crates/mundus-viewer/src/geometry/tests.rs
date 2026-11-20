@@ -84,6 +84,8 @@ impl MeshStream {
             allocation: Reservation {
                 tier,
                 generation: self.generation,
+                origin: shadow::Owner::Visible,
+                owner: shadow::Owner::Visible,
                 bytes: self.range_size(tier).1,
             },
             wanted: self.demand[&slot].level(),
@@ -130,6 +132,8 @@ impl MeshStream {
                 allocation: Reservation {
                     tier,
                     generation: level as u64 + 1,
+                    origin: shadow::Owner::Visible,
+                    owner: shadow::Owner::Visible,
                     bytes,
                 },
                 mesh,
@@ -221,7 +225,7 @@ fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_p
                 (p, material)
             }),
         );
-        s.note("gpu_release", tier, 1, None, 0, None);
+        s.note("gpu_release", tier, None, None, 0, None);
         s.flush().unwrap();
         let path = directory.join("meshes.csv");
         assert_eq!(
@@ -241,11 +245,11 @@ fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_p
             .lines()
             .map(|r| r.split(',').collect::<Vec<_>>())
             .collect();
-        assert_eq!(lines[0].last(), Some(&"instances"));
-        assert!(lines.iter().all(|row| row.len() == 28));
+        assert_eq!(lines[0][27], "instances");
+        assert!(lines.iter().all(|row| row.len() == 32));
         let last = lines.last().unwrap();
         assert_eq!(last[1], "gpu_release");
-        assert!(last[16..].iter().all(|field| field.is_empty()));
+        assert!(last[16..28].iter().all(|field| field.is_empty()));
         for row in &lines[1..lines.len() - 1] {
             assert_eq!(
                 (row[2], row[3], row[6], row[15], row[16]),
@@ -458,6 +462,234 @@ fn pinned_coarse_covers_tight_detail_downgrade_until_render_release() {
     s.schedule();
     assert_eq!(s.job.as_ref().unwrap().allocation.tier.level, 1);
     assert!(s.reserved() <= s.budgets.gpu_bytes);
+}
+
+#[test]
+fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut s = stream();
+    let mut meshes = Assets::default();
+    let coarse = s.confirm_test_lod(&mut meshes, 0, 2);
+    let fine = s.confirm_test_lod(&mut meshes, 0, 0);
+    let tier = Tier { slot: 0, level: 1 };
+    let (range, bytes, bound) = s.range_size(tier);
+    let temp = tempfile::tempdir().unwrap();
+    let asset = &s.index.meshes[0];
+    let mut data = vec![0u8; asset.byte_len().unwrap() as usize];
+    for i in 0..asset.lods[1].vertices as usize {
+        let offset = range.start as usize + i * 32 + 16;
+        data[offset..offset + 4].copy_from_slice(&1f32.to_le_bytes());
+    }
+    fs::write(temp.path().join("test.mesh"), data).unwrap();
+    s.vfs = Arc::new(Vfs::new(vec![
+        mundus_vfs::Mount::loose(temp.path()).unwrap(),
+    ]));
+    s.shadow.wanted.insert(0, 1);
+    s.shadow.budget = bytes - 1;
+    s.shadow.admit = true;
+    s.schedule();
+    assert!(s.job.is_none());
+    s.shadow.budget = bytes;
+    s.budgets.read_bytes = bound - 1;
+    s.schedule();
+    assert!(s.job.is_none());
+    s.budgets.read_bytes = bound;
+    s.shadow.admit = false;
+    s.schedule();
+    assert!(s.job.is_none());
+    s.shadow.admit = true;
+    s.schedule();
+    assert_eq!(s.shadow_reserved(), bytes);
+    let generation = s.generation;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        s.poll(&mut meshes, &mut Assets::default()).unwrap();
+        if let Stage::Uploading { ready, .. } = &mut s.job.as_mut().expect("range decoded").stage {
+            *ready = true;
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    s.poll(&mut meshes, &mut Assets::default()).unwrap();
+    let middle = s.shadow.loaded[&0].mesh.id();
+    assert!(
+        s.rigid_shadow_levels("test")
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|(id, _)| *id == middle)
+    );
+    assert_eq!(
+        s.spatial_lods(0).handles(),
+        [Some(coarse), Some(fine), None]
+    );
+    assert!(s.handle("test", 1).is_none());
+    s.schedule();
+    assert_eq!(s.generation, generation);
+    s.shadow.wanted.clear();
+    s.demand.get_mut(&0).unwrap().main = Some(1);
+    s.reconcile();
+    assert_eq!(s.selected(0).unwrap().1.id(), middle);
+    assert_eq!(s.shadow_reserved(), 0);
+    s.shadow.wanted.insert(0, 1);
+    s.demand.get_mut(&0).unwrap().main = Some(0);
+    s.confirm_test_lod(&mut meshes, 0, 0);
+    assert_eq!(s.shadow.loaded[&0].mesh.id(), middle);
+    assert_eq!(s.shadow_reserved(), bytes);
+    // A different (portal) slot's cold coarse takes priority, even though the
+    // main intermediate is still wanted. Bytes remain charged until release.
+    s.retired.clear(); // ACK the previous visible fine mesh.
+    let second = s.index.meshes[0].clone();
+    Arc::make_mut(&mut s.index).meshes.push(second);
+    s.demand.insert(
+        1,
+        Demand {
+            portal: Some(2),
+            ..default()
+        },
+    );
+    s.budgets.gpu_bytes = s.reserved();
+    s.schedule();
+    assert_eq!(s.retired[0].1, middle);
+    assert_eq!(s.shadow_reserved(), bytes);
+    assert_eq!(s.reserved(), s.budgets.gpu_bytes);
+    s.retired.clear();
+    s.schedule();
+    assert_eq!(s.job.as_ref().unwrap().allocation.tier.slot, 1);
+    assert_eq!(s.shadow_reserved(), 0);
+}
+
+#[test]
+fn portal_demand_precedes_optional_reads_and_adopts_already_uploading_mesh() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut s = stream();
+    let mut meshes = Assets::default();
+    let other = s.index.meshes[0].clone();
+    Arc::make_mut(&mut s.index).meshes.push(other);
+    s.confirm_test_lod(&mut meshes, 0, 2);
+    s.confirm_test_lod(&mut meshes, 0, 0);
+    s.demand.insert(
+        1,
+        Demand {
+            portal: Some(0),
+            ..default()
+        },
+    );
+    s.confirm_test_lod(&mut meshes, 1, 2);
+    s.failed_detail.insert(1, 0);
+    s.shadow.wanted.insert(0, 1);
+    s.shadow.budget = 1 << 16;
+    s.shadow.admit = true;
+    s.schedule();
+    assert!(s.job.is_none(), "unresolved portal still needs LOD0");
+    s.demand.get_mut(&1).unwrap().portal = Some(2);
+    s.schedule();
+    let generation = s.generation;
+    let mesh = meshes.add(Mesh::from(Cuboid::default()));
+    let id = mesh.id();
+    s.job.as_mut().unwrap().stage = Stage::Uploading {
+        mesh,
+        skin: None,
+        ready: false,
+    };
+    s.shadow.wanted.clear();
+    s.poll(&mut meshes, &mut Assets::default()).unwrap();
+    assert!(s.job.as_ref().unwrap().stale);
+    s.demand.insert(
+        0,
+        Demand {
+            portal: Some(1),
+            ..default()
+        },
+    );
+    s.poll(&mut meshes, &mut Assets::default()).unwrap();
+    let job = s.job.as_mut().unwrap();
+    assert_eq!(
+        (job.allocation.origin, job.allocation.owner),
+        (shadow::Owner::Shadow, shadow::Owner::Visible)
+    );
+    assert!(!job.stale);
+    let Stage::Uploading { ready, .. } = &mut job.stage else {
+        unreachable!()
+    };
+    *ready = true;
+    s.poll(&mut meshes, &mut Assets::default()).unwrap();
+    assert_eq!(s.selected(0).unwrap().1.id(), id);
+    assert_eq!(s.generation, generation);
+    assert_eq!(s.shadow_reserved(), 0);
+}
+
+#[test]
+fn shadow_failures_and_stale_uploads_do_not_control_visible_retries() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    for adopt in [false, true] {
+        let mut s = stream();
+        let mut meshes = Assets::default();
+        s.confirm_test_lod(&mut meshes, 0, 2);
+        s.confirm_test_lod(&mut meshes, 0, 0);
+        s.shadow.admit = true;
+        s.shadow.budget = 1 << 16;
+        s.shadow.wanted.insert(0, 1);
+        s.schedule();
+        let generation = s.generation;
+        if adopt {
+            s.demand.get_mut(&0).unwrap().main = Some(1);
+        }
+        // No mounted payload: this uses the production decoder/error path.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while s.job.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            s.poll(&mut meshes, &mut Assets::default()).unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(s.shadow.failed.get(&0), Some(&1));
+        assert!(s.failed_detail.is_empty());
+        s.schedule();
+        assert_eq!(s.generation, generation + u64::from(adopt));
+        if adopt {
+            assert_eq!(
+                s.job.as_ref().unwrap().allocation.origin,
+                shadow::Owner::Visible
+            );
+        }
+    }
+    for invalid in [false, true] {
+        let mut s = stream();
+        let mut meshes = Assets::default();
+        s.confirm_test_lod(&mut meshes, 0, 2);
+        s.confirm_test_lod(&mut meshes, 0, 0);
+        s.shadow.budget = 1 << 16;
+        s.shadow.admit = true;
+        s.shadow.wanted.insert(0, 1);
+        s.schedule();
+        let charge = s.shadow_reserved();
+        let mesh = meshes.add(Mesh::from(Cuboid::default()));
+        let id = mesh.id();
+        s.job.as_mut().unwrap().stage = Stage::Uploading {
+            mesh,
+            skin: None,
+            ready: false,
+        };
+        s.shadow.wanted.clear();
+        s.poll(&mut meshes, &mut Assets::default()).unwrap();
+        assert!(s.job.as_ref().unwrap().stale);
+        assert_eq!(s.shadow_reserved(), charge);
+        if invalid {
+            s.reject_shadow_upload();
+        } else {
+            let Stage::Uploading { ready, .. } = &mut s.job.as_mut().unwrap().stage else {
+                unreachable!()
+            };
+            *ready = true;
+            s.poll(&mut meshes, &mut Assets::default()).unwrap();
+        }
+        assert_eq!(s.retired[0].1, id);
+        assert_eq!(s.shadow_reserved(), charge);
+        assert!(s.shadow.loaded.is_empty() && s.failed_detail.is_empty());
+        s.retired.clear();
+        assert_eq!(s.shadow_reserved(), 0);
+    }
 }
 
 #[test]

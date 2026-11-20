@@ -32,6 +32,7 @@ struct Candidates {
 pub(super) struct PrepareShadowLods;
 
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
+    crate::geometry::shadow::install(app, &policy);
     app.sub_app_mut(RenderApp)
         .insert_resource(Candidates {
             assets: Vec::with_capacity(policy.mesh_ids.len()),
@@ -73,7 +74,7 @@ fn extract(
 
 // Both errors are relative to the authored reference mesh. With rigid poses
 // the conservative world-space displacement bound is their sum.
-fn within_error(source: f32, target: f32, texel: f32, budget: f32) -> bool {
+pub(crate) fn within_error(source: f32, target: f32, texel: f32, budget: f32) -> bool {
     texel.is_finite()
         && texel > 0.
         && f64::from(source) + f64::from(target) <= f64::from(texel) * f64::from(budget)
@@ -82,7 +83,7 @@ fn within_error(source: f32, target: f32, texel: f32, budget: f32) -> bool {
 // Confirmed levels are unique and coarsest first. Only earlier entries can
 // reduce a source draw. An unprepared target falls through to the next level.
 fn select(
-    levels: &RigidShadowLevels,
+    levels: &[Option<(AssetId<Mesh>, f32)>],
     texel: f32,
     budget: f32,
     mut prepare: impl FnMut(AssetId<Mesh>, AssetId<Mesh>) -> bool,

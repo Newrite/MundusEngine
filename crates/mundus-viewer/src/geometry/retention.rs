@@ -7,14 +7,13 @@ impl MeshStream {
         loaded
     }
 
-    fn release_retained(&mut self, slot: usize) {
-        let old = self.take_retained(slot);
-        self.retire(old, "retire_retained");
-    }
-
     /// Drop the oldest standby handles first. Their bytes remain charged to
     /// the GPU budget until the render mesh and both allocator slices vanish.
     pub(super) fn release_retained_bytes(&mut self, bytes: u64) {
+        self.trim_retained(bytes, false);
+    }
+
+    fn trim_retained(&mut self, bytes: u64, preserve_shadow: bool) {
         if bytes == 0 {
             return;
         }
@@ -36,7 +35,12 @@ impl MeshStream {
             if self.retained_bytes <= target {
                 break;
             }
-            self.release_retained(slot);
+            let old = self.take_retained(slot);
+            if preserve_shadow {
+                self.demote_or_retire(old, "retire_retained");
+            } else {
+                self.retire(old, "retire_retained");
+            }
         }
     }
 
@@ -47,17 +51,18 @@ impl MeshStream {
         let slot = previous.slot;
         if r.bytes > self.retained_budget || !self.demand.get(&slot).is_some_and(|d| d.spatial) {
             let old = self.live.remove(&previous).expect("previous detail");
-            self.retire(old, "retire");
+            self.demote_or_retire(old, "retire");
             return;
         }
         if self.retained.contains_key(&slot) {
-            self.release_retained(slot);
+            let old = self.take_retained(slot);
+            self.demote_or_retire(old, "retire_retained");
         }
         let room = self.retained_budget - r.bytes;
-        self.release_retained_bytes(self.retained_bytes.saturating_sub(room));
+        self.trim_retained(self.retained_bytes.saturating_sub(room), true);
         let old = self.live.remove(&previous).expect("previous detail");
         if self.retained_bytes > room {
-            self.retire(old, "retire");
+            self.demote_or_retire(old, "retire");
             return;
         }
         let id = old.mesh.id();
@@ -69,17 +74,17 @@ impl MeshStream {
                 since: self.frame,
             },
         );
-        self.note("retain", previous, r.generation, Some(id), 0, None);
+        self.note("retain", previous, Some(r), Some(id), 0, None);
     }
 
-    pub(super) fn publish_confirmed(&mut self, next: Loaded, reused: bool) {
+    pub(super) fn publish_confirmed(&mut self, next: Loaded, transfer: Option<&str>) {
         let r = next.allocation;
         let tier = r.tier;
         let id = next.mesh.id();
         let old = self.active(tier.slot).map(|l| l.allocation.tier);
         self.live.insert(tier, next);
-        if reused {
-            self.note("reuse", tier, r.generation, Some(id), 0, None);
+        if let Some(event) = transfer {
+            self.note(event, tier, Some(r), Some(id), 0, None);
         }
         if let Some(previous) = old.filter(|t| t.level != self.coarse(t.slot)) {
             self.displace_detail(previous);
@@ -94,7 +99,7 @@ impl MeshStream {
 
     pub(super) fn reuse_detail(&mut self, slot: usize) {
         let next = self.take_retained(slot);
-        self.publish_confirmed(next, true);
+        self.publish_confirmed(next, Some("reuse"));
         self.held.remove(&slot);
     }
 
@@ -118,7 +123,8 @@ impl MeshStream {
                 if reuse {
                     self.reuse_detail(slot);
                 } else {
-                    self.release_retained(slot);
+                    let old = self.take_retained(slot);
+                    self.demote_or_retire(old, "retire_retained");
                 }
             }
         }
