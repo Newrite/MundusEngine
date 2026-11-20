@@ -137,11 +137,43 @@ pub struct BaseObject {
     pub id: String,
     pub geometry: BaseGeometry,
     pub color: [f32; 3],
+    #[serde(default, skip_serializing_if = "BaseAlpha::is_opaque")]
+    pub alpha: BaseAlpha,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_color_texture: Option<String>,
     /// Optional provenance for the shared definition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+}
+
+/// How authored RGB and the base texture's straight alpha are rendered.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BaseAlpha {
+    Opaque {},
+    Mask { cutoff: f32 },
+    Blend { opacity: f32 },
+}
+
+impl Default for BaseAlpha {
+    fn default() -> Self {
+        Self::Opaque {}
+    }
+}
+
+impl BaseAlpha {
+    pub fn is_opaque(&self) -> bool {
+        matches!(self, Self::Opaque {})
+    }
+
+    fn is_valid(self) -> bool {
+        match self {
+            Self::Opaque {} => true,
+            Self::Mask { cutoff: value } | Self::Blend { opacity: value } => {
+                (0.0..=1.0).contains(&value)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -315,6 +347,12 @@ impl WorldIndex {
             if !valid_color(base.color) {
                 return Err(invalid(format!(
                     "invalid color for base object {}",
+                    base.id
+                )));
+            }
+            if !base.alpha.is_valid() {
+                return Err(invalid(format!(
+                    "invalid alpha for base object {}",
                     base.id
                 )));
             }

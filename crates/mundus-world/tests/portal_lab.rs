@@ -4,8 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use mundus_world::{
-    CookProduct, EditorChange, PlacementMarker, PortalEndpoint, Pose, SpaceScene, TerrainBrush,
-    TerrainEdit, TerrainLayout, TerrainLod, TerrainSampleChange, TextureLayout,
+    BaseAlpha, CookProduct, EditorChange, PlacementMarker, PortalEndpoint, Pose, SpaceScene,
+    TerrainBrush, TerrainEdit, TerrainLayout, TerrainLod, TerrainSampleChange, TextureLayout,
     USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldError,
     WorldIndex, WorldRepresentation, cook_cached_to, cook_to,
 };
@@ -48,6 +48,66 @@ fn stage_payload(output: &mut BTreeMap<String, Vec<u8>>, key: &str, len: u64) ->
 
 fn authored_index() -> WorldIndex {
     WorldIndex::from_bytes(&source(WORLD_INDEX_KEY).unwrap()).unwrap()
+}
+
+#[test]
+fn base_alpha_defaults_to_opaque_and_validates_authored_parameters() {
+    let mut index = serde_json::to_value(authored_index()).unwrap();
+    index["base_objects"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("alpha");
+    let parse = |index: &Value| WorldIndex::from_bytes(&serde_json::to_vec(index).unwrap());
+    let base = &parse(&index).unwrap().base_objects[0];
+    assert!(base.alpha.is_opaque());
+    assert!(serde_json::to_value(base).unwrap().get("alpha").is_none());
+    for (json, expected) in [
+        (json!({"mode":"opaque"}), BaseAlpha::default()),
+        (
+            json!({"mode":"mask","cutoff":0.0}),
+            BaseAlpha::Mask { cutoff: 0.0 },
+        ),
+        (
+            json!({"mode":"mask","cutoff":1.0}),
+            BaseAlpha::Mask { cutoff: 1.0 },
+        ),
+        (
+            json!({"mode":"blend","opacity":0.55}),
+            BaseAlpha::Blend { opacity: 0.55 },
+        ),
+    ] {
+        index["base_objects"][0]["alpha"] = json;
+        assert_eq!(parse(&index).unwrap().base_objects[0].alpha, expected);
+    }
+    index["base_objects"][0]["alpha"] = json!({"mode":"mask","cutoff":0.4});
+    index["base_objects"][1]["alpha"] = json!({"mode":"blend","opacity":0.55});
+    let bytes = serde_json::to_vec(&index).unwrap();
+    let cooked = cook(|key| {
+        if key == WORLD_INDEX_KEY {
+            Ok(bytes.clone())
+        } else {
+            source(key)
+        }
+    })
+    .unwrap();
+    let cooked = WorldIndex::from_bytes(&cooked[WORLD_INDEX_KEY]).unwrap();
+    assert_eq!(cooked.base_objects, parse(&index).unwrap().base_objects);
+    for invalid in [
+        json!(null),
+        json!({"mode":"unknown"}),
+        json!({"mode":"opaque","cutoff":0.5}),
+        json!({"mode":"blend"}),
+        json!({"mode":"mask","cutoff":-0.01}),
+        json!({"mode":"blend","opacity":1.01}),
+        json!({"mode":"mask","cutoff":1,"opacity":1}),
+    ] {
+        index["base_objects"][0]["alpha"] = invalid;
+        assert!(
+            parse(&index).is_err(),
+            "{}",
+            index["base_objects"][0]["alpha"]
+        );
+    }
 }
 
 fn assert_position(got: [f32; 3], want: [f32; 3]) {

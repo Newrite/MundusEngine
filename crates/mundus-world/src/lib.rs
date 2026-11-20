@@ -24,8 +24,8 @@ pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery}
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{
-    BaseGeometry, BaseObject, Bounds, Placement, PlacementMarker, Primitive, Space, SpaceScene,
-    SpawnPoint, WorldIndex, WorldRepresentation,
+    BaseAlpha, BaseGeometry, BaseObject, Bounds, Placement, PlacementMarker, Primitive, Space,
+    SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,
 };
 pub use terrain::{
     Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSampleChange, TerrainSurface,

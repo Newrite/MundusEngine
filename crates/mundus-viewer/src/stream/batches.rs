@@ -51,6 +51,10 @@ impl BatchPlan {
         for (ordinal, p) in placements.records.iter().enumerate() {
             let subject = placements.index.subject(ordinal);
             let Some(mesh) = subject.mesh else { continue };
+            let base = &world.base_objects[slots.bases[&p.base]];
+            if !base.alpha.is_opaque() {
+                continue;
+            }
             let cell = std::array::from_fn(|i| {
                 ((f64::from(p.pose.translation[i]) - f64::from(origin[i])) / 128.0).floor()
             });
@@ -64,9 +68,7 @@ impl BatchPlan {
             candidates.push((
                 Key {
                     mesh,
-                    color: world.base_objects[slots.bases[&p.base]]
-                        .color
-                        .map(f32::to_bits),
+                    color: base.color.map(f32::to_bits),
                     texture: subject.texture,
                     cell: cell.map(|x| x as i64),
                 },
@@ -194,7 +196,15 @@ mod tests {
                 .id
                 .clone(),
         );
-        world.base_objects.extend([tinted, painted]);
+        let mut masked = sculpture.clone();
+        masked.id = "masked".into();
+        masked.alpha = mundus_world::BaseAlpha::Mask { cutoff: 0.5 };
+        let mut blended = sculpture.clone();
+        blended.id = "blended".into();
+        blended.alpha = mundus_world::BaseAlpha::Blend { opacity: 1.0 };
+        world
+            .base_objects
+            .extend([tinted, painted, masked, blended]);
         let index = SceneIndex::new(Arc::new(world));
         let origin = [-200., -96., 230.];
         let mut records = Vec::new();
@@ -209,6 +219,8 @@ mod tests {
                 ("y", "sculpture", 3, [2., 128., 0.]),
                 ("z", "sculpture", 1, [2., 0., 128.]),
                 ("primitive", "courtyard-floor", 2, [2., 0., 0.]),
+                ("masked", "masked", 3, [2., 0., 0.]),
+                ("blended", "blended", 3, [2., 0., 0.]),
             ] {
                 if i >= n {
                     continue;
@@ -260,7 +272,7 @@ mod tests {
             }
             let mut reference: Vec<_> = expected
                 .iter()
-                .filter(|(key, _)| **key != "primitive")
+                .filter(|(key, _)| !matches!(**key, "primitive" | "masked" | "blended"))
                 .flat_map(|(_, v)| v.chunks(cap.min(256) as usize))
                 .filter(|m| m.len() >= 2)
                 .map(<[usize]>::to_vec)
