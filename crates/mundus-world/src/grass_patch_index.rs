@@ -89,7 +89,14 @@ impl GrassPatchIndex {
                 {
                     let mut matching = Vec::new();
                     if self
-                        .collect_overlapping(0, bounds, &mut matching)
+                        .try_visit_overlapping(0, bounds, &mut |ordinal| {
+                            matching.push(ordinal);
+                            if matching.len() == QUERY_ORDINAL_LIMIT {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        })
                         .is_break()
                     {
                         PatchSelection::Authored
@@ -110,11 +117,31 @@ impl GrassPatchIndex {
         }
     }
 
-    fn collect_overlapping(
+    /// Visits positive-area clips in spatial index order without allocating.
+    pub fn for_each_clip(&self, bounds: XzBounds, mut visit: impl FnMut(GrassPatchOverlap<'_>)) {
+        if !(bounds[0][0] < bounds[1][0] && bounds[0][1] < bounds[1][1]) {
+            return;
+        }
+        if self.nodes.is_empty() {
+            self.patches
+                .iter()
+                .filter_map(|patch| clipped_patch(patch, bounds))
+                .for_each(visit);
+        } else {
+            let _ = self.try_visit_overlapping(0, bounds, &mut |ordinal| {
+                if let Some(clip) = clipped_patch(&self.patches[ordinal], bounds) {
+                    visit(clip);
+                }
+                ControlFlow::Continue(())
+            });
+        }
+    }
+
+    fn try_visit_overlapping(
         &self,
         node: usize,
         bounds: XzBounds,
-        matching: &mut Vec<usize>,
+        visit: &mut impl FnMut(usize) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let current = &self.nodes[node];
         if !intersects(current.bounds, bounds) {
@@ -125,16 +152,13 @@ impl GrassPatchIndex {
                 for &ordinal in &self.ordinals[range.clone()] {
                     let patch = &self.patches[ordinal];
                     if intersects([patch.min, patch.max], bounds) {
-                        matching.push(ordinal);
-                        if matching.len() == QUERY_ORDINAL_LIMIT {
-                            return ControlFlow::Break(());
-                        }
+                        visit(ordinal)?;
                     }
                 }
             }
             NodeKind::Branch { right } => {
-                self.collect_overlapping(node + 1, bounds, matching)?;
-                self.collect_overlapping(*right, bounds, matching)?;
+                self.try_visit_overlapping(node + 1, bounds, visit)?;
+                self.try_visit_overlapping(*right, bounds, visit)?;
             }
         }
         ControlFlow::Continue(())
@@ -183,20 +207,9 @@ impl GrassPatchQuery<'_> {
         initial: A,
         mut reduce: impl FnMut(A, GrassPatchOverlap<'a>) -> ControlFlow<B, A>,
     ) -> ControlFlow<B, A> {
-        let clip_and_reduce = |acc, patch: &'a GrassPatch| {
-            let Some([min, max]) = intersection([patch.min, patch.max], self.bounds) else {
-                return ControlFlow::Continue(acc);
-            };
-            let extent = |axis: usize| f64::from(max[axis]) - f64::from(min[axis]);
-            reduce(
-                acc,
-                GrassPatchOverlap {
-                    patch,
-                    min,
-                    max,
-                    population: extent(0) * extent(1) * f64::from(patch.density),
-                },
-            )
+        let clip_and_reduce = |acc, patch: &'a GrassPatch| match clipped_patch(patch, self.bounds) {
+            Some(clip) => reduce(acc, clip),
+            None => ControlFlow::Continue(acc),
         };
         match &self.selection {
             PatchSelection::Empty => ControlFlow::Continue(initial),
@@ -207,6 +220,18 @@ impl GrassPatchQuery<'_> {
                 .try_fold(initial, clip_and_reduce),
         }
     }
+}
+
+#[inline]
+fn clipped_patch(patch: &GrassPatch, bounds: XzBounds) -> Option<GrassPatchOverlap<'_>> {
+    let [min, max] = intersection([patch.min, patch.max], bounds)?;
+    let extent = |axis: usize| f64::from(max[axis]) - f64::from(min[axis]);
+    Some(GrassPatchOverlap {
+        patch,
+        min,
+        max,
+        population: extent(0) * extent(1) * f64::from(patch.density),
+    })
 }
 
 fn build_nodes(
