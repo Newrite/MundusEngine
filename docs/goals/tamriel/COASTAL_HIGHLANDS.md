@@ -327,3 +327,30 @@ Release 89ffde60 даёт допущенному обзорному набору
 и 66,29→67,23 мс в активных строках двух одиночных пар.
 [Полные маршруты, запуск и память](../../../artifacts/coastal-highlands/grass-distance-review/overview-coalesce-motion/full-89ffde60/verified.json) ·
 [Проверка владельцев](../../../artifacts/coastal-highlands/grass-distance-review/overview-coalesce-motion/full-89ffde60/ownership/cover_replay.json)
+
+## Компактные пучки на средней дистанции
+
+Обычный Vulkan release 86f922d6 рисует компактную траву в Coastal
+preset. Восемь тонких травинок используют общий mesh. На странице
+64 × 64 м корни выбираются на сетке с шагом 1 м с учётом authored
+материалов. Каждый корень стоит 32 B, общие шаблоны занимают
+7,5 МиБ. На 145 и 175 м покров заметно заполняет прежние
+просветы. Кадры на 450 м и в воздушных ракурсах показывают
+более редкую фактуру.
+[145 м с выключенным и включённым слоем](../../../artifacts/coastal-highlands/grass-compact-proof/compact-86f922d6-1/comparison-early/anchor-145m-paired.png) ·
+[Восемь пар](../../../artifacts/coastal-highlands/grass-compact-proof/compact-8fa39af-1/comparison-full/report.json)
+
+На полном поворотном пролёте сравнили три обычных release:
+выключенный слой, первоначальное добавление через AssetServer и
+финальное прямое добавление ресурсов в текущем Update. Holds
+10/233/12, время полного пути 127,0/140,4/127,2 с. По 292 общим
+foreground бинам p95 App 64,20/65,96/65,35 мс и p95 Vulkan Graph
+62,39/64,11/63,78 мс. Целевой кадровый бюджет ещё открыт.
+[Сравнение пролётов](../../../artifacts/coastal-highlands/grass-compact-proof/compact-86f922d6-1/direct-comparison.json)
+
+На том же release кисть и Undo/Redo меняют две страницы на шве.
+Травяные ресурсы заменились вместе с террейном, 109 значений высоты
+сохранены точно. Сохранённый ранее pack Portal Lab отдельно прошёл в
+обе стороны с компактной травой.
+[Живая правка](../../../artifacts/coastal-highlands/grass-compact-proof/editor/compact-86f922d6-1/live-report.json) ·
+[Портал из pack](../../../artifacts/coastal-highlands/grass-compact-proof/editor/compact-86f922d6-1/portal-report.json)

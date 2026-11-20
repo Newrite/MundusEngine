@@ -13,6 +13,7 @@
     "first_cascade_far_meters": 40.0
   },
   "terrain_grass": {
+    "compact_tufts": true,
     "strength": 0.8,
     "patch_size_meters": 96.0,
     "blade_fade_meters": [52.0, 112.0]
