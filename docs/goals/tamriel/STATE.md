@@ -57,7 +57,7 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | PERF | BLOCKED | `71edc86`: p95/p99 таймера приложения 17,543/18,186 мс, GPU RenderGraph 4,015/4,562 мс. Все 19 711 принятых кадров движения сопоставлены с CPU/GPU. На кругах 4–6 WDDM и логические резервы стабильны, медиана рабочего набора 673,520→677,418 МиБ. Полный целевой маршрут, plateau RAM и фактический показ открыты. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [Память](ROUTE_HEAP_EVIDENCE.md) · [Показ](NATIVE_PRESENTATION_EVIDENCE.md) |
 | START | BLOCKED | `71edc86` на 3440/200k после буферизированного чтения: полный GPU readback 4,221–4,460 с от создания процесса, 96 точных mip, 97 terrain owners и два mesh LOD. Состояние OS/device/shader caches, cold I/O и целевой corpus открыты. [Готовность](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [Pack/loose](PACK_LOOSE_RUNTIME_EVIDENCE.md) |
 | EDITOR | OPEN | На `71edc86` production egui подтвердил выбор из списка, move/Undo/Redo, Height/Smooth/Paint через шов и Save. Независимый loose editor и packed runtime подтвердили pose/base/Inspectable и совпадение ROI. В `7d83481` список проверен на 200k и V7 слой и 66 PNG совпали при повторе. Ray pick и полный целевой мир открыты. [Round trip](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#редактор-и-repack) · [200k](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#список-размещений-на-200-тысяч-строк) |
-| IDENTITY | OPEN | В авторском срезе стабильный base/placement/marker пережил общий opaque bin, LOD, culling, eviction, reload и sparse edit. Компактная подача больших статических групп и picking в плотной сцене остаются открытыми. |
+| IDENTITY | OPEN | `46fde97` подтвердил viewport выбор границы `sculpture-west` и stable ID после V7 Save, reopen, cook, batching и reload в Portal Lab. CPU oracle проверил 120 лучей на 200k. Точная видимость пикселя, прямой выбор члена cooked batch и целевой мир открыты. [Проверка](VIEWPORT_PICK_EVIDENCE.md) |
 | QUALITY | OPEN | `bd1826f` прошёл 171 workspace тест, fmt, строгий ordinary/Tracy Clippy, обе locked release, 2×2 exact replay на 5k/200k, независимое ревью, реальный horizon/Tracy, Portal Lab и editor/cook. Полный целевой набор открыт. [Интеграция](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) |
 
 ## Работа и исполнители
@@ -3194,3 +3194,71 @@ round trip повторён, V7 layer и 66 PNG точно равны `71edc86`,
 те же 35 199/0 B после cook. Интегрированный код `248ec0f`.
 Нативные процессы закрыты. Полная приёмка остаётся открытой.
 [Проверка списка](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#список-размещений-на-200-тысяч-строк)
+
+### 2026-11-20. Выбор размещения во viewport
+
+Предыдущий ход подтвердил `71edc86` одним обычным viewer на
+315 с движения и editor round trip, затем интегрировал ограниченный
+список на 200k. Текущая база `f0566a9` чиста. Следующий открытый
+пункт IDENTITY — перейти от списка к клику в авторском viewport.
+
+Первый инструмент выбирает ближайшую границу размещения в
+активной готовой комнате по Alt+левому клику. Используем BVH и
+связь leaf member → authored ordinal. В editor-only построении
+включаем примитивы без mesh/texture. Обычный runtime сохраняет
+исходную структуру и память индекса. В редакторе выбор хранится
+по stable ID тем же способом, что в списке. Pointer принадлежит
+viewport от press до release, UI, drag, потеря фокуса, смена
+комнаты и публикации pose отменяют клик. Промах сохраняет выбор.
+
+Есть две границы доказательства. Editor открывает authoring loose
+и публикует отдельные draw entities. В обычном cooked режиме
+можно доказать последующий round trip того же ID через batching,
+но нативный выбор члена cooked batch остаётся открытым. Exact
+visible fragment требует отдельного ID pass с готовыми GPU LOD,
+depth, alpha и apertures. Alt+клик по границам явно обозначается
+в UI. Он выбирает в активной комнате, через RTT не выбирает цель.
+
+Проверки перед интеграцией. Независимый плоский ray oracle со
+стабильными ordinals, формами без ресурсов, перекрытиями, tie,
+параллельным лучом и inside. Считаем трудоёмкость на 200k вне
+кадра, память от editor-only ветви. Отдельно проверяем пиксель→ray
+из MainEye, игнорирование UI, drag и stale room. На Portal Lab
+реальный клик выбирает нужную запись, сохраняет единственную
+правку и она повторяется в editor reopen и обычном packed runtime.
+
+Ядро `b67c995` прошло четыре focused release теста. На двух
+повторах с 200 000 размещений все 120 лучей совпали с плоским
+оракулом, в том числе 80 попаданий. BVH проверил 5 704 границы
+вместо 24 000 000, 1,14–1,30 мс за серию против 201,92–202,60 мс.
+Генерированный сценарий содержит 12 групп, 120 948 узлов.
+Исходник ввода соединён с ядром в `5e79616`; объединённая сборка
+и проверка жеста выполняются. Контрольный луч к `sculpture-west`
+получен независимо из authoring записей. Для живой проверки
+готовится испытательный вход в обычный движок, который подаёт
+события Bevy в штатный pipeline и читает вывод egui.
+[Отбор 200k](../../../artifacts/viewport-pick/index/)
+
+На `5e79616` прошли 211 workspace release тестов, форматирование
+и строгий viewer Clippy. Независимое ревью выявило потерю точных
+концов box при f32 midpoint/half-span и отмену завершённого
+клика при позднем наведении на панель в том же пакете. Исправления
+готовятся отдельно, этот исходник в main не принят.
+Первый нативный proof overlay вышел по контролю ввода на 39-м
+кадре без Save. Bevy Winit передал изменение тестового `Window`
+системному курсору и вернул native move. Overlay теперь должен
+временно подставлять cursor state с обходом change detection и
+восстанавливать исходное значение до `Last`. Повтор только на
+новом точном исходнике. Архив первой попытки сохранён.
+[Первый запуск](../../../artifacts/viewport-pick/native/run-5e79616-1)
+
+Обе точечные коррекции проверены на `46fde97`. 213 workspace
+release тестов, fmt, strict viewer Clippy и повторный CPU oracle
+200k прошли. Финальный proof overlay на `run-46fde97-2` выбрал
+`sculpture-west` через обычный Bevy input и egui. Нейтральные
+контроли не меняли ID. V7 содержит только X −2,2→−1,7 м.
+Отдельные обычные reopen и packed viewer закрылись с кодом 0.
+В pack west/east имеют общий draw на два экземпляра и точные
+раздельные pose после перезагрузки комнаты. Incremental 7 477 B,
+повтор 0 B. Полный source-equivalent commit в main `4ef4658`.
+[Выбор во viewport](VIEWPORT_PICK_EVIDENCE.md)

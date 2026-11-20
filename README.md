@@ -162,6 +162,8 @@ cargo run --locked -p mundus-viewer -- --pack local-data/portal-lab --route arti
 Для редактирования откройте авторские записи и отдельный слой правок.
 Правая кнопка мыши управляет обзором, WASD перемещает камеру, Q/E меняют
 высоту, Shift ускоряет. O закрывает или открывает связь во время проверки.
+Alt+левый клик выбирает ближайшее пересечение с границей размещения
+в активной комнате и открывает ту же запись в инспекторе размещений.
 
 ```powershell
 cargo run --locked -p mundus-viewer -- --loose data/portal-lab --editor local-data/portal-lab-edits
