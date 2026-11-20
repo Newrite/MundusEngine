@@ -1,7 +1,7 @@
 {
   "camera_far_meters": 18000.0,
   "exterior_atmosphere": {
-    "exposure_ev100": 14.0
+    "exposure_ev100": 13.4
   },
   "exterior_water": {
     "roughness": 0.24,
@@ -11,6 +11,10 @@
   "exterior_shadows": {
     "cascade_count": 4,
     "first_cascade_far_meters": 40.0
+  },
+  "terrain_grass": {
+    "strength": 0.8,
+    "patch_size_meters": 96.0
   },
   "terrain_colors": {
     "0": [0.23, 0.37, 0.13],
@@ -32,6 +36,7 @@
   "static_mesh_batch_gpu_bytes": 100663296,
   "static_mesh_batch_cell_meters": 128,
   "grass_candidates_per_page": 114688,
+  "terrain_detail_radius_meters": 112.0,
   "terrain": {
     "gpu_bytes": 268435456,
     "read_bytes": 50331648
