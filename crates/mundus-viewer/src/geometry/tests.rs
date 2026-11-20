@@ -62,6 +62,10 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
 }
 
 impl MeshStream {
+    pub(crate) fn set_test_skin(&mut self, slot: usize, level: usize, skin: PreparedSkin) {
+        self.live.get_mut(&Tier { slot, level }).unwrap().skin = Some(skin);
+    }
+
     pub(crate) fn publish_test_lod(
         &mut self,
         assets: &mut Assets<Mesh>,

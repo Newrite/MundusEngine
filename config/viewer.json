@@ -7,6 +7,10 @@
     "gpu_bytes": 67108864,
     "read_bytes": 16777216
   },
+  "skin": {
+    "pose_bytes": 33554432,
+    "joints_per_update": 2048
+  },
   "terrain": {
     "gpu_bytes": 67108864,
     "read_bytes": 16777216

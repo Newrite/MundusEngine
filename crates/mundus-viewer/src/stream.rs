@@ -66,6 +66,7 @@ struct Object {
 struct PreparedPlacements {
     records: Vec<Placement>,
     index: PlacementIndex,
+    pose_bytes: u128,
 }
 
 impl PreparedPlacements {
@@ -77,6 +78,7 @@ impl PreparedPlacements {
     ) -> Self {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.placement_index").entered();
+        let mut pose_bytes = 0u128;
         let subjects = records
             .iter()
             .map(|p| {
@@ -88,6 +90,9 @@ impl PreparedPlacements {
                     }
                     BaseGeometry::Mesh { mesh } => {
                         let slot = slots.meshes[mesh];
+                        if let Some(layout) = world.meshes[slot].skin {
+                            pose_bytes += u128::from(crate::skin::pose_bytes(layout.joint_count));
+                        }
                         let local = world.meshes[slot].bounds;
                         let bounds = if editor {
                             SubjectBounds::authored_mesh(pose, local)
@@ -109,6 +114,7 @@ impl PreparedPlacements {
             .collect();
         Self {
             records,
+            pose_bytes,
             index: if editor {
                 PlacementIndex::authoring(subjects)
             } else {
@@ -176,6 +182,7 @@ impl Preparation {
 type DrawAsset = (Entity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>);
 
 struct Resident {
+    pose_bytes: u64,
     static_draws: StaticDraws,
     terrain: Option<Arc<crate::terrain::PageSource>>,
     terrain_draws: BTreeMap<Entity, DrawAsset>,
@@ -252,6 +259,19 @@ struct MeshGroup {
     draws: Vec<usize>,
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
+    /// Only skinned direct groups have a cursor. Joints are installed once.
+    installed_skins: Option<usize>,
+}
+
+struct RetiringSkins {
+    bytes: u64,
+    draws: Vec<Entity>,
+}
+
+struct HeldSkins {
+    bytes: u128,
+    revision: u64,
+    author_revision: u64,
 }
 
 pub(crate) struct BoundPlacement<'a> {
@@ -304,6 +324,10 @@ pub struct Stream {
     inflight: Option<Load>,
     resident: BTreeMap<String, Resident>,
     pub(crate) static_mesh_batch_gpu_bytes: u64,
+    pub(crate) skin_settings: crate::config::SkinSettings,
+    pub(crate) skin_seconds: f64,
+    held_skins: HashMap<String, HeldSkins>,
+    retiring_skins: Vec<RetiringSkins>,
     /// Changes when the placement inputs visible to demand are published or removed.
     placement_revision: u64,
     failed: HashMap<String, u64>,
@@ -341,6 +365,10 @@ impl Stream {
             inflight: None,
             resident: BTreeMap::new(),
             static_mesh_batch_gpu_bytes: 0,
+            skin_settings: default(),
+            skin_seconds: 0.0,
+            held_skins: default(),
+            retiring_skins: default(),
             placement_revision: 0,
             failed: HashMap::new(),
             edit_epoch: 0,
@@ -518,6 +546,52 @@ impl Stream {
     pub fn resident_names(&self) -> impl Iterator<Item = &str> {
         self.resident.keys().map(String::as_str)
     }
+
+    pub(crate) fn has_skinned_rooms(&self) -> bool {
+        self.resident.values().any(|room| room.pose_bytes > 0)
+    }
+
+    fn resident_pose_bytes(&self) -> u128 {
+        self.resident
+            .values()
+            .map(|r| u128::from(r.pose_bytes))
+            .sum()
+    }
+
+    fn available_pose_bytes(&self) -> u128 {
+        let retiring: u128 = self
+            .retiring_skins
+            .iter()
+            .map(|r| u128::from(r.bytes))
+            .sum();
+        u128::from(self.skin_settings.pose_bytes)
+            .saturating_sub(self.resident_pose_bytes() + retiring)
+    }
+
+    fn release_room(&mut self, name: &str, room: Resident, commands: &mut Commands) {
+        room.log_batches("release", name);
+        if room.pose_bytes != 0 {
+            let draws: Vec<_> = room
+                .mesh_groups
+                .values()
+                .filter_map(|g| Some(&g.draws[..g.installed_skins?]))
+                .flatten()
+                .map(|&i| room.assets[i].0)
+                .collect();
+            if !draws.is_empty() {
+                self.retiring_skins.push(RetiringSkins {
+                    bytes: room.pose_bytes,
+                    draws,
+                });
+            }
+        }
+        commands.entity(room.root).despawn();
+    }
+
+    fn acknowledge_skin_release(&mut self, registered: impl Fn(Entity) -> bool) {
+        self.retiring_skins
+            .retain(|room| room.draws.iter().copied().any(&registered));
+    }
     pub fn first_texture(&self, space: &str) -> Option<(usize, SubjectBounds)> {
         let room = self.resident.get(space)?;
         let first = room.texture_bindings.first()?;
@@ -570,6 +644,7 @@ impl Stream {
     pub fn bind_geometry(&mut self, geometry: &mut MeshStream, commands: &mut Commands) {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.bind").entered();
+        let mut joints_left = self.skin_settings.joints_per_update;
         for (name, room) in &mut self.resident {
             for (&slot, group) in &mut room.mesh_groups {
                 let Some((tier, mesh)) = geometry.selected(slot) else {
@@ -579,13 +654,45 @@ impl Stream {
                 if group.bound == Some(id) {
                     continue;
                 }
+                if let Some(cursor) = &mut group.installed_skins
+                    && group.bound.is_none()
+                {
+                    let prepared = geometry
+                        .selected_skin(slot)
+                        .expect("validated weighted mesh has a prepared rig");
+                    let joints = prepared.rig.joints.len();
+                    let end = group
+                        .members
+                        .len()
+                        .min(cursor.saturating_add(joints_left / joints));
+                    for &i in &group.members[*cursor..end] {
+                        let p = &room.placements[i];
+                        let (entity, current, _) = &mut room.assets[p.draw];
+                        let phase = prepared.rig.phase_seconds(name, &p.record.id);
+                        crate::skin::install(
+                            commands,
+                            *entity,
+                            mesh,
+                            prepared,
+                            phase,
+                            self.skin_seconds,
+                        );
+                        *current = Some(id);
+                    }
+                    joints_left -= (end - *cursor) * joints;
+                    *cursor = end;
+                    if end < group.members.len() {
+                        continue;
+                    }
+                } else {
+                    for &draw in &group.draws {
+                        let (entity, current, _) = &mut room.assets[draw];
+                        *current = Some(id);
+                        commands.entity(*entity).insert(Mesh3d(mesh.clone()));
+                    }
+                }
                 if group.bound.is_none() {
                     room.preparation = Preparation::Unassigned;
-                }
-                for &draw in &group.draws {
-                    let (entity, current, _) = &mut room.assets[draw];
-                    *current = Some(id);
-                    commands.entity(*entity).insert(Mesh3d(mesh.clone()));
                 }
                 group.bound = Some(id);
                 geometry.attachments(
@@ -686,6 +793,7 @@ impl Stream {
         self.resident.insert(
             name.to_owned(),
             Resident {
+                pose_bytes: 0,
                 static_draws: StaticDraws::default(),
                 terrain: Some(source),
                 terrain_draws: default(),
@@ -789,8 +897,13 @@ impl SunReadiness<'_, '_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Readiness inspects the actual mesh, material, skin, instance and light render resources"
+)]
 pub fn gpu_readiness(
     mut main_world: ResMut<MainWorld>,
+    skins: Res<bevy::pbr::SkinUniforms>,
     meshes: Res<RenderAssets<RenderMesh>>,
     materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     pipelines: Res<PipelineCache>,
@@ -800,6 +913,11 @@ pub fn gpu_readiness(
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.ack.room").entered();
+    if !main_world.resource::<Stream>().retiring_skins.is_empty() {
+        main_world
+            .resource_mut::<Stream>()
+            .acknowledge_skin_release(|e| skins.skin_index(e.into()).is_some());
+    }
     let stream = main_world.resource::<Stream>();
     if stream.aperture_ready
         && stream
@@ -838,6 +956,9 @@ pub fn gpu_readiness(
                     batches
                 } else { 0 };
                 if !room.covered() { continue; }
+                if room.mesh_groups.values().any(|g|g.installed_skins.is_some_and(|built|built < g.draws.len())) {
+                    continue;
+                }
                 let mut ready = true;
                 for (entity, mesh, material) in room.draws() {
                     ready &= mesh.is_some_and(|id| meshes.get(id).is_some())
@@ -848,7 +969,15 @@ pub fn gpu_readiness(
                     let (entity, mesh, _) = room.assets[room.static_draws.start + i];
                     ready &= mesh.and_then(|mesh| buffers.as_ref()?.instance_count(entity.into(), mesh)) == Some(count);
                 }
+                if room.pose_bytes != 0 {
+                    ready &= room.mesh_groups.values().filter(|g|g.installed_skins.is_some()).flat_map(|g|&g.draws)
+                        .all(|&i|skins.skin_index(room.assets[i].0.into()).is_some());
+                }
                 if ready {
+                    if room.pose_bytes != 0 {
+                        info!("skin_gpu_ready space={name} pose_reserved_bytes={} staging_bytes={} current_buffer_bytes={} previous_buffer_bytes={}",
+                            room.pose_bytes, skins.current_staging_buffer.len()*size_of::<Mat4>(), skins.current_buffer.size(), skins.prev_buffer.size());
+                    }
                     room.log_batches("gpu_ready", name);
                     room.preparation = Preparation::Ready(view);
                     for (entity, _, _) in room.draws() {
@@ -892,17 +1021,41 @@ pub fn stream_spaces(
         .filter(|c| c.demand)
         .map(|c| c.target.space.as_str());
     let wanted = |s: &str| s == pilot.space || Some(s) == target;
+    stream.held_skins.retain(|name, held| {
+        wanted(name)
+            && editor.as_ref().map_or(0, |e| e.world.scene_revision(name)) == held.author_revision
+    });
+    let primary_demand = stream
+        .held_skins
+        .get(&pilot.space)
+        .filter(|h| h.revision == stream.room_revision(&pilot.space))
+        .map(|h| h.bytes);
+    let budget = u128::from(stream.skin_settings.pose_bytes);
+    if let Some(required) = primary_demand
+        && required > budget
+    {
+        error!(
+            "main room {} needs {required} logical skin pose bytes, budget {budget}",
+            pilot.space
+        );
+        exit.write(AppExit::error());
+        return;
+    }
+    let preempt_optional =
+        primary_demand.is_some_and(|required| required + stream.resident_pose_bytes() > budget);
     let gone: Vec<_> = stream
         .resident
-        .keys()
-        .filter(|name| !wanted(name))
-        .cloned()
+        .iter()
+        .filter(|(name, room)| {
+            !wanted(name)
+                || (preempt_optional && name.as_str() != pilot.space && room.pose_bytes != 0)
+        })
+        .map(|(name, _)| name.clone())
         .collect();
     for name in gone {
         let room = stream.resident.remove(&name).unwrap();
-        room.log_batches("release", &name);
+        stream.release_room(&name, room, &mut commands);
         stream.placement_revision += 1;
-        commands.entity(room.root).despawn();
         if let Some(e) = editor.as_deref_mut() {
             e.world.evict_scene(&name);
             stream.note_authoring("evict", None, &name, (0, 0), Some(e), &mut exit);
@@ -957,6 +1110,24 @@ pub fn stream_spaces(
                         event = "refresh";
                     }
                     Ok(LoadedRoom::Admission(room, authoring)) => {
+                        let required = room.placements.pose_bytes;
+                        let available = stream.available_pose_bytes();
+                        if required > available {
+                            info!(
+                                "skin_budget_hold space={} required={required} available={available} budget={budget}",
+                                load.space
+                            );
+                            stream.held_skins.insert(
+                                load.space.clone(),
+                                HeldSkins {
+                                    bytes: required,
+                                    revision: load.revision,
+                                    author_revision: load.author_revision,
+                                },
+                            );
+                            return;
+                        }
+                        stream.held_skins.remove(&load.space);
                         let Some(layer) = stream.layer_for_publish(&load.space) else {
                             error!("no render layer available for {}", load.space);
                             exit.write(AppExit::error());
@@ -1104,11 +1275,12 @@ pub fn stream_spaces(
                                                         local.max.into(),
                                                     ),
                                                 );
-                                                mesh_groups
-                                                    .entry(slot)
-                                                    .or_default()
-                                                    .draws
-                                                    .push(draw);
+                                                let group = mesh_groups.entry(slot).or_default();
+                                                if index.0.meshes[slot].skin.is_some() {
+                                                    entity.insert(NoAutoAabb);
+                                                    group.installed_skins = Some(0);
+                                                }
+                                                group.draws.push(draw);
                                                 None
                                             }
                                         };
@@ -1149,6 +1321,7 @@ pub fn stream_spaces(
                             room.sun.as_ref().is_some_and(|s| s.shadows)
                         );
                         let room = Resident {
+                            pose_bytes: required as u64, // admitted against a u64 budget
                             static_draws,
                             terrain: room.terrain,
                             terrain_draws: default(),
@@ -1172,8 +1345,7 @@ pub fn stream_spaces(
                             preparation: Preparation::default(),
                         };
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
-                            previous.log_batches("release", &load.space);
-                            commands.entity(previous.root).despawn();
+                            stream.release_room(&load.space, previous, &mut commands);
                         }
                         stream.resident[&load.space].log_batches("install", &load.space);
                         stream.placement_revision += 1;
@@ -1215,7 +1387,11 @@ pub fn stream_spaces(
     let next = std::iter::once(pilot.space.as_str())
         .chain(target)
         .find(|s| {
-            !stream.failed.contains_key(*s)
+            (*s == pilot.space || stream.resident.contains_key(&pilot.space))
+                && !stream.held_skins.get(*s).is_some_and(|h| {
+                    h.revision == stream.room_revision(s) && h.bytes > stream.available_pose_bytes()
+                })
+                && !stream.failed.contains_key(*s)
                 && !stream
                     .resident
                     .get(*s)
@@ -1620,6 +1796,7 @@ mod tests {
             stream.resident.insert(
                 next.clone(),
                 Resident {
+                    pose_bytes: 0,
                     static_draws: StaticDraws::default(),
                     sun: None,
                     terrain: None,

@@ -70,7 +70,7 @@ impl Plugin for PortalRenderer {
         render_app.add_systems(
             ExtractSchedule,
             (
-                stream::gpu_readiness,
+                stream::gpu_readiness.after(bevy::pbr::extract_skins),
                 crate::texture::observe_gpu,
                 crate::geometry::observe_gpu,
                 crate::terrain::observe_gpu,
