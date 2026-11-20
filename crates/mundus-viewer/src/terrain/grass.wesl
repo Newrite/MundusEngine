@@ -66,7 +66,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 tufts, tuft_sampler, xz / tile_meters.x, dx / tile_meters.x, dy / tile_meters.x,
             );
             let mid_signal = select(0.52 * (mid.g - 0.14) - 0.28 * (mid.r - 0.18),
-                canopy_relief(mid.rg, 0.64, 0.18), filtered);
+                canopy_relief(mid.rg, 0.35, 0.18), filtered);
             reflectance += mid_weight * mid_signal;
             let slope = (mid.ba * 2.0 - 1.0) * (canopy * mid_weight * 0.24);
             let nudge = vec3(-slope.x, 0.0, -slope.y);
