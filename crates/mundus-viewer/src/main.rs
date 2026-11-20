@@ -125,7 +125,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Add --capture-spawn-wait-terrain to require settled, visible fine terrain and the confirmed overview.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -190,6 +190,7 @@ struct LaunchOptions {
     user_dir: Option<PathBuf>,
     evidence: Option<PathBuf>,
     capture_spawn: Option<PathBuf>,
+    capture_spawn_wait_terrain: bool,
     edit_evidence: Option<PathBuf>,
     flight_evidence: Option<PathBuf>,
     large_edit_evidence: Option<PathBuf>,
@@ -213,6 +214,10 @@ fn parse_args(
         let flag = flag.to_str().ok_or(USAGE)?;
         match flag {
             "--help" | "-h" => return Ok(None),
+            "--capture-spawn-wait-terrain" => {
+                options.capture_spawn_wait_terrain = true;
+                continue;
+            }
             "--authoring-residency-reopen" => {
                 options.authoring_reopen = true;
                 continue;
@@ -282,6 +287,9 @@ fn parse_args(
     if options.flight_profile.is_some() && options.flight_evidence.is_none() {
         return Err("--flight-profile requires --terrain-flight-route".into());
     }
+    if options.capture_spawn_wait_terrain && options.capture_spawn.is_none() {
+        return Err("--capture-spawn-wait-terrain requires --capture-spawn".into());
+    }
     let routes = [
         &options.evidence,
         &options.edit_evidence,
@@ -308,6 +316,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         user_dir,
         evidence,
         capture_spawn,
+        capture_spawn_wait_terrain,
         edit_evidence,
         flight_evidence,
         large_edit_evidence,
@@ -595,7 +604,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     } else {
         None
     };
-    let captured = capture_spawn.map(|path| spawn_capture::install(&mut app, path));
+    let captured = capture_spawn
+        .map(|path| spawn_capture::install(&mut app, path, capture_spawn_wait_terrain));
     let exit = app.run();
     if exit == AppExit::Success
         && captured.is_some_and(|complete| !complete.load(std::sync::atomic::Ordering::Relaxed))
@@ -620,6 +630,17 @@ mod tests {
             capture.capture_spawn.as_deref(),
             Some(Path::new("spawn.png"))
         );
+        assert!(!capture.capture_spawn_wait_terrain);
+        let terrain = parse(&[
+            "--capture-spawn-wait-terrain",
+            "--capture-spawn",
+            "spawn.png",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(terrain.capture_spawn, capture.capture_spawn);
+        assert!(terrain.capture_spawn_wait_terrain);
+        assert!(parse(&["--capture-spawn-wait-terrain"]).is_err());
         assert!(parse(&["--capture-spawn"]).is_err());
         assert!(parse(&["--capture-spawn", "a.png", "--capture-spawn", "b.png"]).is_err());
         for flag in [

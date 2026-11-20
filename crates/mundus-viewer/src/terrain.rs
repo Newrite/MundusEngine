@@ -585,6 +585,18 @@ impl TerrainStream {
                 r.edits.phase == EditPhase::Building || r.live.phase == EditPhase::Building
             })
     }
+
+    pub(crate) fn spawn_capture_ready(&self, space: &str, eye: Vec3) -> bool {
+        // Coarse ownership is enough for movement, but grass belongs to the
+        // visible fine draw and is published with its GPU-confirmed buffers.
+        self.settled()
+            && self.rooms.get(space).is_some_and(|room| {
+                room.page(room.source.center(eye.xz()))
+                    .is_some_and(|page| page.visible && page.fine.is_some())
+            })
+            && self.startup_coverage(space, eye).ready
+    }
+
     pub fn binding(&self, space: &str, coord: [u32; 2]) -> Option<(Entity, AssetId<Mesh>)> {
         let p = self.rooms.get(space)?.page(coord)?;
         let a = p.fine.as_ref().map_or(&p.coarse, |f| &f.allocation);

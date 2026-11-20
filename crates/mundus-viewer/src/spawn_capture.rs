@@ -27,6 +27,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Resource)]
 pub(crate) struct SpawnCapture {
     path: PathBuf,
+    wait_for_terrain: bool,
     started: Instant,
     progress: Progress,
     complete: Arc<AtomicBool>,
@@ -38,10 +39,11 @@ enum Progress {
     Finished,
 }
 
-pub(crate) fn install(app: &mut App, path: PathBuf) -> Arc<AtomicBool> {
+pub(crate) fn install(app: &mut App, path: PathBuf, wait_for_terrain: bool) -> Arc<AtomicBool> {
     let complete = Arc::new(AtomicBool::new(false));
     app.insert_resource(SpawnCapture {
         path,
+        wait_for_terrain,
         started: Instant::now(),
         progress: Progress::Settling(0),
         complete: complete.clone(),
@@ -57,6 +59,7 @@ fn request_capture(
     stream: Res<Stream>,
     textures: Res<TextureStream>,
     meshes: Res<MeshStream>,
+    terrain: Res<terrain::TerrainStream>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if matches!(capture.progress, Progress::Finished) {
@@ -68,16 +71,35 @@ fn request_capture(
         exit.write(AppExit::error());
         return;
     }
+    let wait_for_terrain = capture.wait_for_terrain;
     let Progress::Settling(frames) = &mut capture.progress else {
         return;
     };
-    if !(stream.ready(&pilot.space) && textures.settled() && meshes.settled()) {
+    if !(stream.ready(&pilot.space)
+        && textures.settled()
+        && meshes.settled()
+        && (!wait_for_terrain
+            || terrain.spawn_capture_ready(&pilot.space, Vec3::from_array(pilot.pose.translation))))
+    {
         *frames = 0;
         return;
     }
     *frames += 1;
     if *frames < SETTLED_FRAMES {
         return;
+    }
+    if wait_for_terrain {
+        let coverage =
+            terrain.startup_coverage(&pilot.space, Vec3::from_array(pilot.pose.translation));
+        let (_, fine) = terrain.counts(&pilot.space);
+        let (_, blades, grass_meshes) = terrain.grass(&pilot.space);
+        info!(
+            "spawn capture terrain ready space={} near={}/{} overview_owners={} fine={fine} grass_blades={blades} grass_meshes={grass_meshes}",
+            pilot.space,
+            coverage.near_confirmed,
+            coverage.near_required,
+            coverage.overview.confirmed_owners,
+        );
     }
     capture.progress = Progress::Capturing;
     commands.spawn(Screenshot::primary_window()).observe(
@@ -143,6 +165,7 @@ mod tests {
     fn captured(path: PathBuf) -> SpawnCapture {
         SpawnCapture {
             path,
+            wait_for_terrain: false,
             started: Instant::now(),
             progress: Progress::Capturing,
             complete: Arc::new(AtomicBool::new(false)),

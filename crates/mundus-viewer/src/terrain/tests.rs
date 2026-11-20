@@ -205,6 +205,45 @@ fn read_or_gpu_pressure_holds_the_confirmed_coarse_handle_without_a_job() {
 }
 
 #[test]
+fn terrain_spawn_capture_waits_for_the_visible_gpu_confirmed_fine_page() {
+    let mut f = Fixture::covered();
+    let eye = Vec3::ZERO;
+    assert!(f.terrain.startup_coverage("yard", eye).ready);
+    assert!(f.terrain.settled());
+    assert!(!f.terrain.spawn_capture_ready("missing", eye));
+    assert!(!f.terrain.spawn_capture_ready("yard", eye));
+
+    let room = &f.terrain.rooms["yard"];
+    let request = Request {
+        generation: 2,
+        lod: TerrainLod::Fine,
+        cost: room.source.cost([0, 0], TerrainLod::Fine),
+        ..room.pages[&0].coarse.request.clone()
+    };
+    f.terrain.reserved += request.cost.gpu;
+    f.terrain.job = Some(Job {
+        request,
+        stale: false,
+        stage: Stage::Uploading {
+            buffers: Uploaded {
+                surface: Buffer::new(Mesh::from(Cuboid::default()), &mut f.meshes),
+                grass: vec![],
+                counts: default(),
+            },
+            ready: false,
+        },
+    });
+    f.poll();
+    assert!(!f.terrain.spawn_capture_ready("yard", eye));
+    f.confirm();
+    assert!(f.terrain.spawn_capture_ready("yard", eye));
+
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.pages.get_mut(&0).unwrap().visible = false;
+    assert!(!f.terrain.spawn_capture_ready("yard", eye));
+}
+
+#[test]
 fn canceled_upload_stays_stale_if_the_eye_returns_before_gpu_confirmation() {
     let mut f = Fixture::covered();
     let draw = &f.terrain.rooms["yard"].pages[&0];
