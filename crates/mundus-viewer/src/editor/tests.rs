@@ -620,3 +620,64 @@ fn editor_widgets_virtualize_dense_placement_picker() {
         "placement picker submitted {top_rows} rows at the top and {bottom_rows} at the bottom of {ROWS}"
     );
 }
+
+#[test]
+fn viewport_selection_shares_combo_identity_and_preserves_the_draft() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = tempfile::tempdir().unwrap();
+    let (vfs, editor) = open_inputs(&[Source::Loose(fixture)], Some(layer.path())).unwrap();
+    let mut editor = editor.unwrap();
+    let space = "courtyard";
+    let scene = editor
+        .world
+        .begin_scene_load(space)
+        .unwrap()
+        .load(|key| vfs.read(key))
+        .unwrap();
+    assert!(editor.world.install_scene(scene));
+    let ordinal = |id| {
+        editor
+            .world
+            .scene(space)
+            .unwrap()
+            .placements
+            .iter()
+            .position(|p| p.id == id)
+            .unwrap()
+    };
+    let east = ordinal("portal-jamb-east");
+    let west = ordinal("portal-jamb-west");
+    let mut panel = Panel {
+        ctx: egui::Context::default(),
+        index: SceneIndex::new(Arc::new(editor.world.index().clone())),
+        editor,
+        stream: Stream::new(vfs, Duration::ZERO),
+        space,
+        labels: vec![],
+    };
+    for _ in 0..12 {
+        panel.frame(vec![]);
+    }
+
+    panel.click("Select object");
+    panel.click("portal-jamb-east");
+    panel.gesture("X ", 10.);
+    let draft = panel.editor.selections[space].position;
+    assert_ne!(draft, panel.editor.selections[space].recorded_position);
+
+    panel.editor.select_placement(space, east);
+    panel.editor.select_placement(space, usize::MAX);
+    panel.editor.select_placement("missing space", west);
+    assert_eq!(panel.editor.selections.len(), 1);
+    assert_eq!(panel.editor.selections[space].id, "portal-jamb-east");
+    assert_eq!(panel.editor.selections[space].ordinal, east);
+    assert_eq!(panel.editor.selections[space].position, draft);
+
+    panel.editor.select_placement(space, west);
+    panel.frame(vec![]);
+    panel.point("portal-jamb-west");
+    let selection = &panel.editor.selections[space];
+    assert_eq!(selection.id, "portal-jamb-west");
+    assert_eq!(selection.ordinal, west);
+    assert_eq!(selection.position, selection.recorded_position);
+}

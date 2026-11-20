@@ -15,6 +15,8 @@ use mundus_world::{
     TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError,
 };
 
+pub(crate) mod viewport_pick;
+
 struct PlacementSelection {
     id: String,
     ordinal: usize,
@@ -29,6 +31,29 @@ impl PlacementSelection {
         }
         Some(self.ordinal)
     }
+}
+
+fn set_placement_selection(
+    selections: &mut HashMap<String, PlacementSelection>,
+    space: &str,
+    placement: &Placement,
+    ordinal: usize,
+) {
+    if let Some(selection) = selections.get_mut(space)
+        && selection.id == placement.id
+    {
+        selection.ordinal = ordinal;
+        return;
+    }
+    selections.insert(
+        space.to_owned(),
+        PlacementSelection {
+            id: placement.id.clone(),
+            ordinal,
+            recorded_position: placement.pose.translation,
+            position: placement.pose.translation,
+        },
+    );
 }
 
 struct PortalDraft {
@@ -210,6 +235,16 @@ impl Editor {
         })
     }
 
+    fn select_placement(&mut self, space: &str, ordinal: usize) {
+        if let Some(placement) = self
+            .world
+            .scene(space)
+            .and_then(|scene| scene.placements.get(ordinal))
+        {
+            set_placement_selection(&mut self.selections, space, placement, ordinal);
+        }
+    }
+
     fn placement(&mut self, ui: &mut egui::Ui, space: &str) -> Result<bool, WorldError> {
         #[cfg(test)]
         {
@@ -223,7 +258,7 @@ impl Editor {
             .selections
             .get_mut(space)
             .and_then(|selection| selection.resolve(placements));
-        let mut choice = selected;
+        let mut choice = None;
         egui::ComboBox::from_label("Placement")
             .selected_text(
                 selected.map_or("Select object", |ordinal| placements[ordinal].id.as_str()),
@@ -252,7 +287,7 @@ impl Editor {
                     ui.skip_ahead_auto_ids(first);
                     for (ordinal, placement) in (first..end).zip(&placements[first..end]) {
                         let button =
-                            egui::Button::selectable(choice == Some(ordinal), &placement.id)
+                            egui::Button::selectable(selected == Some(ordinal), &placement.id)
                                 .min_size(egui::vec2(0.0, row_height));
                         if ui.add(button).clicked() {
                             choice = Some(ordinal);
@@ -264,21 +299,13 @@ impl Editor {
                     }
                 });
             });
-        let Some(ordinal) = choice else {
+        let Some(ordinal) = choice.or(selected) else {
             self.selections.remove(space);
             return Ok(false);
         };
         let p = &placements[ordinal];
-        if choice != selected {
-            self.selections.insert(
-                space.to_owned(),
-                PlacementSelection {
-                    id: p.id.clone(),
-                    ordinal,
-                    recorded_position: p.pose.translation,
-                    position: p.pose.translation,
-                },
-            );
+        if choice.is_some() {
+            set_placement_selection(&mut self.selections, space, p, ordinal);
         }
         let selection = self.selections.get_mut(space).expect("selected placement");
         if selection.recorded_position != p.pose.translation {
@@ -562,6 +589,7 @@ fn show_panel(
                 ui.label("Loading authoring scene");
             }
             ui.label("WASD move · Q/E lift · right drag look · O open/close");
+            ui.label("Alt + left click selects a placement by its bounds.");
             ui.separator();
             let result = editor.placement(ui, space);
             editor.feedback(result, index, stream);
