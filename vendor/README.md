@@ -6,6 +6,8 @@ The workspace selects `vendor/bevy_pbr` through its Cargo registry patch. This i
 
 `StaticMeshInstances` opts one opaque, rigid standard-material mesh into multiple native PBR instances. Its transforms are local to the entity. Callers provide enclosing bounds, check device capacity and select direct drawing on each camera and shadow view. The component requires `NoAutoAabb` and `NoAutomaticBatching`. Extraction keeps the full main-entity generation, and render preparation encodes standard mesh uniforms with the current material slot and mesh metadata. The regular main, portal and shadow draw commands bind this model buffer and draw its instance count when ready. The render-world `StaticMeshInstanceBuffers` reports prepared counts for exact meshes and total instance storage bytes. Validate both indexed and non-indexed meshes, room retirement, LOD replacement and portal/shadow readbacks when updating these hooks.
 
+`MUNDUS_GRASS_BLADE_FADE` is enabled by the viewer’s fading blade material. Both the forward mesh and prepass vertex shaders use the shared clip-position predicate. UV0 contains one world-space XZ root copied to every vertex of a blade. The predicate uses the LOD camera position for the main, depth and directional shadow views. Recheck a real Vulkan grass capture when updating either vertex entry point.
+
 To inspect the local source delta, compare against the pristine source tree from the registry import.
 
 ```sh
