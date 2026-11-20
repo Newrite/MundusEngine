@@ -3047,6 +3047,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
+    #[cfg(feature = "trace")]
+    let diagnostics = ctx.diagnostic_recorder();
     let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -3058,8 +3060,16 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
+    #[cfg(feature = "trace")]
+    let pass_span = diagnostics
+        .as_deref()
+        .map(|recorder| recorder.pass_span(&mut render_pass, view_light.pass_name.clone()));
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");
+    }
+    #[cfg(feature = "trace")]
+    if let Some(span) = pass_span {
+        span.end(&mut render_pass);
     }
 }
 

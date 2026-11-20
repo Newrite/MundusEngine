@@ -272,6 +272,11 @@ impl Drop for PrepareMeasurement<'_> {
 }
 
 impl StaticMeshInstanceBuffers {
+    /// Whether a queued entity belongs to the static model path, including pending groups.
+    pub fn contains_group(&self, entity: MainEntity) -> bool {
+        self.groups.contains_key(&entity)
+    }
+
     /// Returns the number of instances prepared for this entity generation and exact mesh.
     pub fn instance_count(&self, entity: MainEntity, mesh: AssetId<Mesh>) -> Option<u32> {
         let group = self.groups.get(&entity)?;

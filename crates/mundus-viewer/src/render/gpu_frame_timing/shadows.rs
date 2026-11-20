@@ -1,0 +1,451 @@
+//! Prepared direct static mesh workload. A phase membership is counted once per
+//! shadow view. These are indexed triangle inputs, before clipping or rasterization.
+use super::{Timing, timeline::Frame};
+use crate::{geometry::handle_text, render::Surface};
+use bevy::{
+    ecs::system::SystemParam,
+    pbr::{
+        ExtractedDirectionalLight, LightEntity, PendingShadowQueues, PreparedMaterial,
+        PrepassViewBindGroup, PreprocessBindGroups, PreprocessPipelines, RenderMaterialInstances,
+        RenderMeshInstances, Shadow, ShadowView, StaticMeshInstanceBuffers, ViewLightEntities,
+    },
+    prelude::*,
+    render::{
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        batching::gpu_preprocessing::GpuPreprocessingSupport,
+        erased_render_asset::ErasedRenderAssets,
+        material_bind_groups::MaterialBindGroupAllocators,
+        mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
+        occlusion_culling::OcclusionCulling,
+        render_asset::RenderAssets,
+        render_phase::ViewBinnedRenderPhases,
+        render_resource::{PipelineCache, PrimitiveTopology},
+        sync_world::MainEntity,
+        view::{ExtractedView, NoIndirectDrawing, ViewUniformOffset},
+    },
+};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+};
+
+const CADENCE: u64 = 8;
+const MAX_VIEWS: usize = 32;
+const MAX_MESH_ROWS: usize = 512;
+
+pub(super) const HEADER: &str = "flight_row,record_type,view_kind,camera,light_kind,light,subview,shadow_view,texel_size,far_bound,direct,occlusion,phase_present,pending_entities,batchable_bins,multidraw_sets,nonmesh_bins,mesh_handle,queued,ready_static,instances,indexed_triangles,unready_static,unsupported_static,other_unbatchable,omitted_mesh_bins,omitted_views";
+
+#[derive(Resource, Default)]
+struct CameraRoles {
+    active: Option<(Entity, Entity)>,
+}
+
+pub(super) fn install(app: &mut App) {
+    app.sub_app_mut(RenderApp)
+        .init_resource::<CameraRoles>()
+        .add_systems(ExtractSchedule, extract_cameras)
+        .add_systems(
+            Render,
+            observe
+                .after(RenderSystems::Prepare)
+                .before(RenderSystems::Render),
+        );
+}
+
+fn extract_cameras(surface: Extract<Option<Res<Surface>>>, mut roles: ResMut<CameraRoles>) {
+    roles.active = surface.as_ref().map(|s| (s.main_camera, s.portal_camera));
+}
+
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    ready: u64,
+    instances: u64,
+    triangles: u64,
+    unready: u64,
+    unsupported: u64,
+    other: u64,
+}
+
+impl Counts {
+    fn add(&mut self, rhs: Self) {
+        self.ready += rhs.ready;
+        self.instances += rhs.instances;
+        self.triangles += rhs.triangles;
+        self.unready += rhs.unready;
+        self.unsupported += rhs.unsupported;
+        self.other += rhs.other;
+    }
+}
+
+struct ViewSample {
+    role: &'static str,
+    camera: Option<Entity>,
+    kind: &'static str,
+    light: Entity,
+    subview: u32,
+    shadow: Entity,
+    texel_size: Option<f32>,
+    far_bound: Option<f32>,
+    direct: bool,
+    occlusion: bool,
+    phase_present: bool,
+    pending: Option<usize>,
+    batchable_bins: usize,
+    multidraw_sets: usize,
+    nonmesh_bins: usize,
+    totals: Counts,
+    meshes: BTreeMap<AssetId<Mesh>, Counts>,
+    omitted_mesh_bins: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Sample {
+    views: Vec<ViewSample>,
+    omitted_views: usize,
+}
+
+#[derive(SystemParam)]
+struct Phases<'w> {
+    phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
+    pending: Res<'w, PendingShadowQueues>,
+    buffers: Res<'w, StaticMeshInstanceBuffers>,
+    meshes: Res<'w, RenderAssets<RenderMesh>>,
+    instances: Res<'w, RenderMeshInstances>,
+    pipelines: Res<'w, PipelineCache>,
+    allocator: Res<'w, MeshAllocator>,
+    preprocessing: Option<Res<'w, PreprocessPipelines>>,
+    support: Res<'w, GpuPreprocessingSupport>,
+    prepass: Res<'w, PrepassViewBindGroup>,
+    materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
+    material_instances: Res<'w, RenderMaterialInstances>,
+    material_groups: Res<'w, MaterialBindGroupAllocators>,
+}
+
+impl Phases<'_> {
+    // The depth-only opaque command binds an empty group. The material prepass
+    // must be able to bind the current material even if its bin survived a reload.
+    fn material_ready(&self, entity: MainEntity, expected: Option<u32>) -> bool {
+        let Some(expected) = expected else {
+            return true;
+        };
+        let Some(instance) = self.material_instances.instances.get(&entity) else {
+            return false;
+        };
+        let Some(material) = self.materials.get(instance.asset_id) else {
+            return false;
+        };
+        material.binding.group.0 == expected
+            && self
+                .material_groups
+                .get(&instance.asset_id.type_id())
+                .and_then(|allocator| allocator.get(material.binding.group))
+                .is_some_and(|group| group.bind_group().is_some())
+    }
+}
+
+type ShadowSubview = (
+    Entity,
+    &'static LightEntity,
+    &'static ExtractedView,
+    Has<NoIndirectDrawing>,
+    Has<OcclusionCulling>,
+    Has<PreprocessBindGroups>,
+    Has<ViewUniformOffset>,
+);
+
+fn observe(
+    mut timing: ResMut<Timing>,
+    roles: Res<CameraRoles>,
+    views: Query<ShadowSubview, With<ShadowView>>,
+    cameras: Query<(Entity, &MainEntity, &ViewLightEntities)>,
+    lights: Query<&ExtractedDirectionalLight>,
+    phases: Phases,
+) {
+    let Some(frame) = timing
+        .timeline
+        .frame
+        .as_mut()
+        .filter(|f| f.row().is_multiple_of(CADENCE))
+    else {
+        return;
+    };
+    let mut sample = Sample::default();
+    let mut mesh_slots = MAX_MESH_ROWS;
+    // DrawMesh rejects every item in a cold GPU preprocessing view. Resolve its
+    // shared pipeline gate once per sample and its view-specific gate once per view.
+    let preprocessing_ready = phases.preprocessing.as_ref().is_none_or(|preprocess| {
+        preprocess.pipelines_are_loaded(&phases.pipelines, &phases.support)
+    });
+    for (shadow, kind, view, direct, occlusion, has_preprocess_groups, has_view_uniform) in &views {
+        let view_ready = has_view_uniform
+            && phases.prepass.no_motion_vectors.is_some()
+            && preprocessing_ready
+            && (phases.preprocessing.is_none() || has_preprocess_groups);
+        let id = view.retained_view_entity;
+        let camera = id.auxiliary_entity.map(|entity| entity.id());
+        let role = match (camera, roles.active) {
+            (None, _) => "shared",
+            (Some(e), Some((main, _))) if e == main => "main",
+            (Some(e), Some((_, portal))) if e == portal => "portal",
+            _ => "other",
+        };
+        let (kind, texel_size, far_bound) = match kind {
+            LightEntity::Directional {
+                light_entity,
+                cascade_index,
+            } => {
+                // Use the camera render entity that owns this view: the light's
+                // actual cascade map is keyed by that entity, not the main ID.
+                let Some((owner, _, _)) = cameras.iter().find(|(_, main, assigned)| {
+                    Some(main.id()) == camera && assigned.lights.contains(&shadow)
+                }) else {
+                    continue;
+                };
+                let light = lights.get(*light_entity).ok();
+                (
+                    "directional",
+                    light
+                        .and_then(|l| l.cascades.get(&owner)?.get(*cascade_index))
+                        .map(|c| c.texel_size),
+                    light
+                        .and_then(|l| l.cascade_shadow_config.bounds.get(*cascade_index))
+                        .copied(),
+                )
+            }
+            LightEntity::Point { .. } => ("point", None, None),
+            LightEntity::Spot { .. } => ("spot", None, None),
+        };
+        if sample.views.len() >= MAX_VIEWS {
+            sample.omitted_views += 1;
+            continue;
+        }
+        let phase = phases.phases.get(&id);
+        let mut row = ViewSample {
+            role,
+            camera,
+            kind,
+            light: id.main_entity.id(),
+            subview: id.subview_index,
+            shadow,
+            texel_size,
+            far_bound,
+            direct,
+            occlusion,
+            phase_present: phase.is_some(),
+            pending: phases.pending.get(&id).map(|q| q.current_frame.len()),
+            batchable_bins: 0,
+            multidraw_sets: 0,
+            nonmesh_bins: 0,
+            totals: Counts::default(),
+            meshes: BTreeMap::new(),
+            omitted_mesh_bins: 0,
+        };
+        if let Some(phase) = phase {
+            row.batchable_bins = phase.batchable_meshes.len();
+            row.multidraw_sets = phase.multidrawable_meshes.len();
+            row.nonmesh_bins = phase.non_mesh_items.len();
+            for ((batch, bin), members) in &phase.unbatchable_meshes {
+                // ShadowBinKey is authored from the physical RenderMeshInstances mesh.
+                let mesh = bin.asset_id.typed::<Mesh>();
+                let render_mesh = phases.meshes.get(mesh);
+                let triangles = render_mesh.and_then(|m| match m.buffer_info {
+                    RenderMeshBufferInfo::Indexed { count, .. }
+                        if m.primitive_topology() == PrimitiveTopology::TriangleList =>
+                    {
+                        Some(u64::from(count / 3))
+                    }
+                    _ => None,
+                });
+                let inputs_ready = view_ready
+                    && phases
+                        .pipelines
+                        .get_render_pipeline(batch.pipeline)
+                        .is_some()
+                    && phases.allocator.mesh_slabs(&mesh) == Some(batch.slabs)
+                    && phases.allocator.mesh_vertex_slice(&mesh).is_some()
+                    && phases.allocator.mesh_index_slice(&mesh).is_some();
+                let mut bin_counts = Counts::default();
+                for &entity in members.entities.keys() {
+                    if let Some(instances) = phases.buffers.instance_count(entity, mesh) {
+                        if render_mesh.is_none()
+                            || phases
+                                .instances
+                                .render_mesh_queue_data(entity)
+                                .is_none_or(|input| {
+                                    input.mesh_asset_id() != mesh
+                                        || input.current_uniform_index.0 == u32::MAX
+                                })
+                        {
+                            bin_counts.unready += 1;
+                        } else if !direct || occlusion || triangles.is_none() {
+                            bin_counts.unsupported += 1;
+                        } else if let Some(triangles) = triangles.filter(|_| {
+                            inputs_ready
+                                && phases.material_ready(entity, batch.material_bind_group_index)
+                        }) {
+                            bin_counts.ready += 1;
+                            bin_counts.instances += u64::from(instances);
+                            bin_counts.triangles += u64::from(instances) * triangles;
+                        } else {
+                            bin_counts.unready += 1;
+                        }
+                    } else if phases.buffers.contains_group(entity) {
+                        bin_counts.unready += 1;
+                    } else {
+                        bin_counts.other += 1;
+                    }
+                }
+                row.totals.add(bin_counts);
+                if let Some(total) = row.meshes.get_mut(&mesh) {
+                    total.add(bin_counts);
+                } else if mesh_slots > 0 {
+                    mesh_slots -= 1;
+                    row.meshes.insert(mesh, bin_counts);
+                } else {
+                    row.omitted_mesh_bins += 1;
+                }
+            }
+        }
+        sample.views.push(row);
+    }
+    frame.shadows = Some(Box::new(sample));
+}
+
+pub(super) fn write(frame: &Frame, out: &mut impl Write) -> io::Result<()> {
+    let row = frame.row();
+    if !frame.extracted() || !row.is_multiple_of(CADENCE) {
+        return Ok(());
+    }
+    let Some(sample) = &frame.shadows else {
+        return record(out, row, "unobserved", None, None, None, None);
+    };
+    record(
+        out,
+        row,
+        "sample",
+        None,
+        None,
+        None,
+        Some(sample.omitted_views),
+    )?;
+    for view in &sample.views {
+        record(out, row, "view", Some(view), None, Some(view.totals), None)?;
+        for (&mesh, &counts) in &view.meshes {
+            record(out, row, "mesh", Some(view), Some(mesh), Some(counts), None)?;
+        }
+    }
+    Ok(())
+}
+
+fn opt<T: ToString>(value: Option<T>) -> String {
+    value.map_or_else(String::new, |v| v.to_string())
+}
+
+fn record(
+    out: &mut impl Write,
+    row: u64,
+    kind: &str,
+    view: Option<&ViewSample>,
+    mesh: Option<AssetId<Mesh>>,
+    counts: Option<Counts>,
+    omitted: Option<usize>,
+) -> io::Result<()> {
+    // Formatting runs solely on the bounded timing writer thread.
+    let fields = [
+        row.to_string(),
+        kind.to_owned(),
+        opt(view.map(|v| v.role)),
+        opt(view.and_then(|v| v.camera).map(Entity::to_bits)),
+        opt(view.map(|v| v.kind)),
+        opt(view.map(|v| v.light.to_bits())),
+        opt(view.map(|v| v.subview)),
+        opt(view.map(|v| v.shadow.to_bits())),
+        opt(view.and_then(|v| v.texel_size)),
+        opt(view.and_then(|v| v.far_bound)),
+        opt(view.map(|v| v.direct)),
+        opt(view.map(|v| v.occlusion)),
+        opt(view.map(|v| v.phase_present)),
+        opt(view.and_then(|v| v.pending)),
+        opt(view.map(|v| v.batchable_bins)),
+        opt(view.map(|v| v.multidraw_sets)),
+        opt(view.map(|v| v.nonmesh_bins)),
+        mesh.map_or_else(String::new, handle_text),
+        opt(counts.map(|c| c.ready + c.unready + c.unsupported + c.other)),
+        opt(counts.map(|c| c.ready)),
+        opt(counts.map(|c| c.instances)),
+        opt(counts.map(|c| c.triangles)),
+        opt(counts.map(|c| c.unready)),
+        opt(counts.map(|c| c.unsupported)),
+        opt(counts.map(|c| c.other)),
+        opt(view.filter(|_| mesh.is_none()).map(|v| v.omitted_mesh_bins)),
+        opt(omitted),
+    ];
+    writeln!(out, "{}", fields.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::gpu_frame_timing::timeline::{Clock, RenderTimeline, Snapshot};
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    #[test]
+    fn sparse_csv_separates_unobserved_views_and_physical_mesh_workload() {
+        let mut timeline = RenderTimeline::new(Clock::new(), Arc::new(AtomicU64::new(0)));
+        let mut data = Vec::new();
+        for row in [7, 8, 16] {
+            assert!(timeline.extract(row, Snapshot::test(row), 40));
+            let mut frame = timeline.frame.take().unwrap();
+            if row == 16 {
+                let mesh = AssetId::<Mesh>::default();
+                let counts = Counts {
+                    ready: 2,
+                    instances: 9,
+                    triangles: 27,
+                    unready: 1,
+                    unsupported: 3,
+                    other: 4,
+                };
+                frame.shadows = Some(Box::new(Sample {
+                    omitted_views: 0,
+                    views: vec![ViewSample {
+                        role: "main",
+                        camera: Some(Entity::PLACEHOLDER),
+                        kind: "directional",
+                        light: Entity::PLACEHOLDER,
+                        subview: 2,
+                        shadow: Entity::PLACEHOLDER,
+                        texel_size: Some(0.25),
+                        far_bound: Some(64.),
+                        direct: true,
+                        occlusion: false,
+                        phase_present: true,
+                        pending: Some(5),
+                        batchable_bins: 0,
+                        multidraw_sets: 0,
+                        nonmesh_bins: 0,
+                        totals: counts,
+                        meshes: BTreeMap::from([(mesh, counts)]),
+                        omitted_mesh_bins: 0,
+                    }],
+                }));
+            }
+            write(&frame, &mut data).unwrap();
+        }
+        let csv = String::from_utf8(data).unwrap();
+        let rows: Vec<_> = csv
+            .lines()
+            .map(|line| line.split(',').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|r| r.len() == HEADER.split(',').count()));
+        assert_eq!(&rows[0][..2], ["8", "unobserved"]);
+        assert_eq!(&rows[1][..2], ["16", "sample"]);
+        assert_eq!(&rows[2][..3], ["16", "view", "main"]);
+        assert_eq!(&rows[3][..3], ["16", "mesh", "main"]);
+        assert_eq!(&rows[3][8..10], ["0.25", "64"]);
+        assert_eq!(rows[3][17], handle_text(AssetId::<Mesh>::default()));
+        assert_eq!(&rows[3][18..25], ["10", "2", "9", "27", "1", "3", "4"]);
+        assert_eq!(&rows[2][18..25], &rows[3][18..25]);
+    }
+}

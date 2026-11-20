@@ -158,6 +158,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     gpu_frame_timing: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    shadow_cascade_diagnostics: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     startup_coverage: Option<bool>,
 }
 
@@ -279,6 +281,7 @@ pub struct Settings {
     pub load_delay: Duration,
     pub tracy: bool,
     pub gpu_frame_timing: bool,
+    pub shadow_cascade_diagnostics: bool,
     pub startup_coverage: bool,
 }
 
@@ -402,6 +405,11 @@ impl Overrides {
                 .profiling
                 .gpu_frame_timing
                 .or(file.profiling.gpu_frame_timing)
+                .unwrap_or(false),
+            shadow_cascade_diagnostics: self
+                .profiling
+                .shadow_cascade_diagnostics
+                .or(file.profiling.shadow_cascade_diagnostics)
                 .unwrap_or(false),
             tracy: self
                 .profiling
@@ -530,6 +538,11 @@ impl Overrides {
         }
         if settings.gpu_frame_timing && !terrain_flight_route {
             return Err("profiling.gpu_frame_timing requires --terrain-flight-route".into());
+        }
+        if settings.shadow_cascade_diagnostics && !settings.gpu_frame_timing {
+            return Err(
+                "profiling.shadow_cascade_diagnostics requires profiling.gpu_frame_timing".into(),
+            );
         }
         if settings.tracy && !cfg!(feature = "tracy") {
             return Err("Tracy profiling requires a viewer built with `cargo build --locked -p mundus-viewer --features tracy`".into());
@@ -775,6 +788,31 @@ mod tests {
         assert_eq!(zero.skin.joints_per_update, bevy::pbr::MAX_JOINTS);
         assert!(parse(br#"{"skin":{"joints_per_update":255}}"#).is_err());
         assert!(Overrides::from_json(br#"{"skin":{"pose_bytes":null}}"#).is_err());
+    }
+
+    #[test]
+    fn shadow_cascade_workload_requires_an_explicit_timed_flight() {
+        let resolve = |json: &[u8], route| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, route)
+        };
+        let timing = br#"{"profiling":{"gpu_frame_timing":true}}"#;
+        let enabled =
+            br#"{"profiling":{"gpu_frame_timing":true,"shadow_cascade_diagnostics":true}}"#;
+        assert!(!resolve(timing, true).unwrap().shadow_cascade_diagnostics);
+        assert!(resolve(enabled, true).unwrap().shadow_cascade_diagnostics);
+        assert!(resolve(enabled, false).is_err());
+        assert!(
+            resolve(
+                br#"{"profiling":{"shadow_cascade_diagnostics":true}}"#,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            Overrides::from_json(br#"{"profiling":{"shadow_cascade_diagnostics":null}}"#).is_err()
+        );
     }
 
     #[test]

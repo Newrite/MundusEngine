@@ -237,6 +237,7 @@ pub(super) struct Frame {
     pub(super) render_after_post_cleanup: Option<u64>,
     pub(super) gpu_request: &'static str,
     pub(super) static_uploads: StaticMeshUploadStats,
+    pub(super) shadows: Option<Box<super::shadows::Sample>>,
 }
 
 impl Frame {
@@ -250,7 +251,16 @@ impl Frame {
             render_after_post_cleanup: None,
             gpu_request: "not_attempted",
             static_uploads: StaticMeshUploadStats::default(),
+            shadows: None,
         }
+    }
+
+    pub(super) fn row(&self) -> u64 {
+        self.game.row.get()
+    }
+
+    pub(super) fn extracted(&self) -> bool {
+        self.extracted.is_some()
     }
 
     fn status(&self) -> &'static str {
@@ -479,6 +489,7 @@ mod tests {
                 &mut summary,
                 &mut timeline,
                 &mut uploads,
+                None::<io::Sink>,
             )
             .unwrap();
             assert_eq!(
