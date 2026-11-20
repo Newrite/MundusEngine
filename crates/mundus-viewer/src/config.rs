@@ -18,6 +18,7 @@ pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32:
 pub(crate) const DEFAULT_GRASS_CANDIDATES_PER_PAGE: usize = 32_768;
 pub(crate) const DEFAULT_TERRAIN_DETAIL_RADIUS_METERS: f32 = 6.5;
 const MAX_GRASS_CANDIDATES_PER_PAGE: usize = 131_072;
+const MAX_TERRAIN_COARSE_JOBS: usize = 4;
 
 type Resolution = [NonZeroU32; 2];
 
@@ -38,6 +39,8 @@ pub struct Overrides {
     pub skin: SkinOverrides,
     #[serde(deserialize_with = "object")]
     pub terrain: BudgetOverrides,
+    #[serde(deserialize_with = "specified")]
+    terrain_coarse_jobs: Option<usize>,
     #[serde(deserialize_with = "specified")]
     grass_candidates_per_page: Option<usize>,
     #[serde(deserialize_with = "specified")]
@@ -249,6 +252,7 @@ pub struct Settings {
     pub texture_read_ahead: bool,
     pub mesh: Budgets,
     pub terrain: Budgets,
+    pub terrain_coarse_jobs: usize,
     pub grass_candidates_per_page: usize,
     pub terrain_detail_radius_meters: f32,
     pub terrain_overview: Budgets,
@@ -324,6 +328,10 @@ impl Overrides {
                 .unwrap_or(true),
             mesh: self.mesh.resolve(file.mesh),
             terrain: self.terrain.resolve(file.terrain),
+            terrain_coarse_jobs: self
+                .terrain_coarse_jobs
+                .or(file.terrain_coarse_jobs)
+                .unwrap_or(1),
             grass_candidates_per_page: self
                 .grass_candidates_per_page
                 .or(file.grass_candidates_per_page)
@@ -386,6 +394,12 @@ impl Overrides {
         };
         if !(0.0..=1024.0).contains(&settings.terrain_detail_radius_meters) {
             return Err("terrain_detail_radius_meters must be between 0 and 1024".into());
+        }
+        if !(1..=MAX_TERRAIN_COARSE_JOBS).contains(&settings.terrain_coarse_jobs) {
+            return Err(format!(
+                "terrain_coarse_jobs must be between 1 and {MAX_TERRAIN_COARSE_JOBS}"
+            )
+            .into());
         }
         if settings.grass_candidates_per_page > MAX_GRASS_CANDIDATES_PER_PAGE {
             return Err(format!(
@@ -536,6 +550,24 @@ mod tests {
     use super::*;
     use crate::parse_args;
     use std::ffi::OsString;
+
+    #[test]
+    fn terrain_coarse_jobs_default_to_one_and_are_bounded() {
+        let resolve = |json: &[u8]| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, false)
+        };
+        assert_eq!(resolve(br#"{}"#).unwrap().terrain_coarse_jobs, 1);
+        assert_eq!(
+            resolve(br#"{"terrain_coarse_jobs":4}"#)
+                .unwrap()
+                .terrain_coarse_jobs,
+            4
+        );
+        assert!(resolve(br#"{"terrain_coarse_jobs":0}"#).is_err());
+        assert!(resolve(br#"{"terrain_coarse_jobs":5}"#).is_err());
+    }
 
     fn resolve_args(args: impl Iterator<Item = OsString>) -> Settings {
         let options = parse_args(args).unwrap().unwrap();

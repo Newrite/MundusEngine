@@ -11,7 +11,7 @@ mod tests;
 use page::{Built, Cost};
 pub(crate) use page::{PageData, PageSource};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File},
     io::{self, BufWriter, Write},
     path::Path,
@@ -55,6 +55,23 @@ struct Request {
     view: &'static str,
     cost: Cost,
 }
+impl Request {
+    fn coarse(name: &Arc<str>, room: &Room, coord: Cell) -> Self {
+        Self {
+            digest: None,
+            space: name.clone(),
+            root: room.root,
+            revision: room.revision,
+            generation: 0,
+            edit_epoch: 0,
+            coord,
+            lod: TerrainLod::Coarse,
+            view: if room.main { "main" } else { "portal" },
+            cost: room.source.coarse_cost(coord),
+        }
+    }
+}
+
 struct Buffer {
     mesh: Handle<Mesh>,
     vertices: u32,
@@ -264,10 +281,13 @@ impl Room {
         cores
     }
 
+    fn missing_coarse(&self, coord: Cell) -> bool {
+        self.page(coord).is_none() && !self.failed_coarse.contains(&coord)
+    }
+
     fn next_coarse(&self, prefetch: bool, free: u64) -> Option<Cell> {
         if self.source.local() {
-            let missing =
-                |coord: &Cell| self.page(*coord).is_none() && !self.failed_coarse.contains(coord);
+            let missing = |coord: &Cell| self.missing_coarse(*coord);
             if !prefetch {
                 return self.cores.coords(&self.source).find(missing);
             }
@@ -404,6 +424,10 @@ pub(crate) struct TerrainStream {
     delay: Duration,
     rooms: BTreeMap<Arc<str>, Room>,
     job: Option<Job>,
+    // Ordinary local pages can share this bounded lane. Editor work, non-local
+    // bootstrap, prefetch and Fine continue through the serial owner above.
+    coarse_job_limit: usize,
+    coarse_jobs: VecDeque<Job>,
     retired: Vec<Retired>,
     reserved: u64,
     frame: u64,
@@ -444,6 +468,8 @@ impl TerrainStream {
             delay,
             rooms: default(),
             job: None,
+            coarse_job_limit: 1,
+            coarse_jobs: VecDeque::new(),
             retired: default(),
             reserved: 0,
             frame: 0,
@@ -458,6 +484,11 @@ impl TerrainStream {
             trace,
         })
     }
+    pub(crate) fn with_coarse_jobs(mut self, limit: usize) -> Self {
+        self.coarse_job_limit = limit;
+        self
+    }
+
     pub(crate) fn with_appearance(
         mut self,
         colors: BTreeMap<u16, [f32; 3]>,
@@ -597,6 +628,7 @@ impl TerrainStream {
     }
     pub fn settled(&self) -> bool {
         self.job.is_none()
+            && self.coarse_jobs.is_empty()
             && self.retired.is_empty()
             && self.overview.settled()
             && !self.rooms.values().any(|r| {
@@ -1077,8 +1109,7 @@ impl TerrainStream {
         Ok(())
     }
 
-    fn reject_upload(&mut self, error: &str) -> io::Result<()> {
-        let job = self.job.take().expect("observed upload");
+    fn reject_upload(&mut self, job: Job, error: &str) -> io::Result<()> {
         let Stage::Uploading { buffers, .. } = job.stage else {
             unreachable!()
         };
@@ -1112,9 +1143,26 @@ impl TerrainStream {
         materials: &mut Assets<StandardMaterial>,
         commands: &mut Commands,
     ) -> io::Result<()> {
-        let Some(mut job) = self.job.take() else {
-            return Ok(());
-        };
+        if let Some(job) = self.job.take() {
+            self.job = self.poll_job(job, stream, meshes, materials, commands)?;
+        }
+        for _ in 0..self.coarse_jobs.len() {
+            let job = self.coarse_jobs.pop_front().expect("bounded coarse job");
+            if let Some(job) = self.poll_job(job, stream, meshes, materials, commands)? {
+                self.coarse_jobs.push_back(job);
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_job(
+        &mut self,
+        mut job: Job,
+        stream: &mut Stream,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        commands: &mut Commands,
+    ) -> io::Result<Option<Job>> {
         let r = &mut job.request;
         job.stale |= self
             .rooms
@@ -1127,14 +1175,16 @@ impl TerrainStream {
                     if job.stale {
                         self.record_discard(r);
                         self.reserved -= r.cost.gpu;
-                        return self.note("discard", r, None, 0, GrassCounts::default());
+                        self.note("discard", r, None, 0, GrassCounts::default())?;
+                        return Ok(None);
                     }
                     let built = match result {
                         Ok(b) => b,
                         Err(e) => {
                             self.reserved -= r.cost.gpu;
                             self.fail_request(r, &e)?;
-                            return self.note("failed", r, None, 0, GrassCounts::default());
+                            self.note("failed", r, None, 0, GrassCounts::default())?;
+                            return Ok(None);
                         }
                     };
                     self.reserved -= r.cost.gpu - built.bytes;
@@ -1177,7 +1227,7 @@ impl TerrainStream {
                     request: job.request,
                     buffers,
                 };
-                return if job.stale {
+                if job.stale {
                     self.record_discard(&a.request);
                     self.retire(a, "discard")
                 } else if a.request.edit_epoch != 0 && self.rooms[&a.request.space].source.local() {
@@ -1190,12 +1240,43 @@ impl TerrainStream {
                     self.stage_bootstrap(a, stream, commands)
                 } else {
                     self.attach(a, stream, commands)
-                };
+                }?;
+                return Ok(None);
             }
             Stage::Uploading { .. } => {}
         }
-        self.job = Some(job);
-        Ok(())
+        Ok(Some(job))
+    }
+
+    fn observe_job(
+        &mut self,
+        mut job: Job,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+        materials: &ErasedRenderAssets<PreparedMaterial>,
+    ) -> io::Result<Option<Job>> {
+        if let Stage::Uploading { buffers, ready } = &mut job.stage
+            && !*ready
+        {
+            match buffers.confirmed(meshes, allocator, materials) {
+                Ok(true) => {
+                    *ready = true;
+                    self.note(
+                        "gpu_ready",
+                        &job.request,
+                        Some(buffers.surface.mesh.id()),
+                        0,
+                        buffers.counts,
+                    )?;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.reject_upload(job, &error)?;
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(job))
     }
     fn start(&mut self, r: Request, editor: Option<&Editor>) -> io::Result<()> {
         self.reserved += r.cost.gpu;
@@ -1207,9 +1288,18 @@ impl TerrainStream {
     }
     fn start_snapshot(
         &mut self,
-        mut r: Request,
+        r: Request,
         snapshot: Option<Result<Arc<mundus_world::TerrainGeometrySnapshot>, String>>,
     ) -> io::Result<()> {
+        self.job = Some(self.spawn_job(r, snapshot)?);
+        Ok(())
+    }
+
+    fn spawn_job(
+        &mut self,
+        mut r: Request,
+        snapshot: Option<Result<Arc<mundus_world::TerrainGeometrySnapshot>, String>>,
+    ) -> io::Result<Job> {
         self.generation += 1;
         r.generation = self.generation;
         r.digest = snapshot
@@ -1228,13 +1318,101 @@ impl TerrainStream {
             source.build(vfs, &request, snapshot, appearance.as_deref(), grass_limit)
         });
         self.note("request", &r, None, 0, GrassCounts::default())?;
-        self.job = Some(Job {
+        Ok(Job {
             request: r,
             stale: false,
             stage: Stage::Reading(task),
-        });
-        Ok(())
+        })
     }
+    fn allows_parallel_coarse(&self, editor: Option<&Editor>) -> bool {
+        self.coarse_job_limit > 1
+            && editor.is_none()
+            && self
+                .rooms
+                .values()
+                .all(|room| room.source.local() && room.source.is_cooked() && !room.edits.pending())
+            && self.job.as_ref().is_none_or(|job| {
+                let request = &job.request;
+                request.edit_epoch == 0
+                    && self.rooms.get(&request.space).is_some_and(|room| {
+                        room.root == request.root && room.revision == request.revision
+                    })
+            })
+    }
+
+    fn next_mandatory_coarse(&self, order: &[Arc<str>]) -> Option<Request> {
+        order.iter().find_map(|name| {
+            let room = &self.rooms[name];
+            if !room.allowed || room.failed {
+                return None;
+            }
+            let coord = room.cores.coords(&room.source).find(|&coord| {
+                room.missing_coarse(coord)
+                    && !self
+                        .job
+                        .iter()
+                        .chain(&self.coarse_jobs)
+                        .any(|job| job.request.root == room.root && job.request.coord == coord)
+            })?;
+            Some(Request::coarse(name, room, coord))
+        })
+    }
+
+    fn schedule_parallel_coarse(
+        &mut self,
+        order: &[Arc<str>],
+        slots: usize,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<bool> {
+        let reading = self
+            .job
+            .iter()
+            .chain(&self.coarse_jobs)
+            .filter(|job| matches!(job.stage, Stage::Reading(_)))
+            .map(|job| job.request.cost.read)
+            .sum::<u64>();
+        let mut free_read = self.budgets.read_bytes - reading;
+        while self.coarse_jobs.len() < slots {
+            let Some(request) = self.next_mandatory_coarse(order) else {
+                return Ok(!self.coarse_jobs.is_empty());
+            };
+            let cost = request.cost;
+            if cost.gpu > self.device_limit {
+                return Err(io::Error::other(
+                    "terrain page exceeds adapter buffer limit",
+                ));
+            }
+            if cost.read > free_read {
+                return Ok(true);
+            }
+            if cost.gpu > self.budgets.gpu_bytes - self.reserved {
+                self.make_coarse_space(cost.gpu, stream, commands)?;
+                return Ok(true);
+            }
+            free_read -= cost.read;
+            self.reserved += cost.gpu;
+            let job = self.spawn_job(request, None)?;
+            self.coarse_jobs.push_back(job);
+        }
+        Ok(true)
+    }
+
+    fn coarse_headroom(&self) -> (u64, u64) {
+        let (read, gpu) = self
+            .rooms
+            .values()
+            .filter(|room| room.allowed && !room.failed)
+            .fold((0_u64, 0_u64), |(read, gpu), room| {
+                (
+                    read.max(room.source.coarse_read),
+                    gpu.max(room.source.coarse_gpu),
+                )
+            });
+        let limit = self.coarse_job_limit as u64;
+        (read.saturating_mul(limit), gpu.saturating_mul(limit))
+    }
+
     fn schedule(
         &mut self,
         stream: &mut Stream,
@@ -1244,7 +1422,10 @@ impl TerrainStream {
         // Backpressure also bounds the render-world release scan if the device
         // lags while the camera repeatedly abandons different terrain windows.
         const RETIREMENT_BACKLOG: usize = 2 * 5 * 5;
-        if self.job.is_some() || self.device_limit == 0 || self.retired.len() >= RETIREMENT_BACKLOG
+        let parallel = self.allows_parallel_coarse(editor);
+        if self.device_limit == 0
+            || self.retired.len() >= RETIREMENT_BACKLOG
+            || (!parallel && (self.job.is_some() || !self.coarse_jobs.is_empty()))
         {
             return Ok(());
         }
@@ -1254,6 +1435,20 @@ impl TerrainStream {
         let radius = self.radius();
         let mut order: Vec<_> = self.rooms.keys().cloned().collect();
         order.sort_by_key(|name| !self.rooms[name].main);
+        if parallel {
+            let serial_coarse = self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.request.lod == TerrainLod::Coarse);
+            let coarse_slots = self.coarse_job_limit - usize::from(serial_coarse);
+            let retirement_slots =
+                RETIREMENT_BACKLOG - self.retired.len() - usize::from(self.job.is_some());
+            let slots = coarse_slots.min(retirement_slots);
+            if self.schedule_parallel_coarse(&order, slots, stream, commands)? || self.job.is_some()
+            {
+                return Ok(());
+            }
+        }
         if self.rooms.values().any(|room| room.edits.pending()) {
             order.sort_by_key(|name| {
                 (
@@ -1267,6 +1462,14 @@ impl TerrainStream {
             order.sort_by_key(|name| !self.rooms[name].main);
         }
         let free = self.budgets.gpu_bytes - self.reserved;
+        // Optional loads leave room for the next set of mandatory Coarse jobs.
+        let (read_headroom, gpu_headroom) = if parallel {
+            self.coarse_headroom()
+        } else {
+            (0, 0)
+        };
+        let optional_read = self.budgets.read_bytes.saturating_sub(read_headroom);
+        let optional_gpu = free.saturating_sub(gpu_headroom);
         // Complete the mandatory coverage of admitted views before admitting detail.
         for (prefetch, name) in [false, true]
             .into_iter()
@@ -1276,21 +1479,14 @@ impl TerrainStream {
             if !room.allowed || room.failed || room.edits.pending() {
                 continue;
             }
-            let Some(coord) = room.next_coarse(prefetch, free) else {
+            let coarse_free = if prefetch { optional_gpu } else { free };
+            let Some(coord) = room.next_coarse(prefetch, coarse_free) else {
                 continue;
             };
-            let r = Request {
-                digest: None,
-                space: name.clone(),
-                root: room.root,
-                revision: room.revision,
-                generation: 0,
-                edit_epoch: 0,
-                coord,
-                lod: TerrainLod::Coarse,
-                view: if room.main { "main" } else { "portal" },
-                cost: room.source.coarse_cost(coord),
-            };
+            let r = Request::coarse(name, room, coord);
+            if parallel && prefetch && r.cost.read > optional_read {
+                continue;
+            }
             if r.cost.gpu > self.device_limit {
                 return Err(io::Error::other(
                     "terrain page exceeds adapter buffer limit",
@@ -1299,32 +1495,7 @@ impl TerrainStream {
             if r.cost.gpu <= free {
                 return self.start(r, editor);
             }
-            // Pending releases stay charged until render-world acknowledgement.
-            if self.retired.iter().map(|a| a.request.cost.gpu).sum::<u64>() >= r.cost.gpu - free {
-                return Ok(());
-            }
-            // New coverage may displace optional pages, one confirmed retirement per update.
-            let victim = self.rooms.iter().find_map(|(n, r)| {
-                Some((
-                    n.clone(),
-                    *r.pages.iter().find(|(_, p)| p.fine.is_some())?.0,
-                ))
-            });
-            if let Some((n, i)) = victim {
-                self.downgrade(&n, i, stream, commands)?;
-            } else if let Some((name, i)) = self.rooms.iter().find_map(|(name, room)| {
-                if !room.source.local() {
-                    return None;
-                }
-                let (&i, _) = room.pages.iter().find(|(_, draw)| {
-                    !room.allowed || !room.cores.contains(draw.coarse.request.coord)
-                })?;
-                Some((name.clone(), i))
-            }) {
-                let draw = self.rooms.get_mut(&name).unwrap().pages.remove(&i).unwrap();
-                self.evict(&name, draw, stream, commands)?;
-            }
-            return Ok(());
+            return self.make_coarse_space(r.cost.gpu, stream, commands);
         }
         for name in order {
             let room = &self.rooms[&name];
@@ -1346,8 +1517,8 @@ impl TerrainStream {
                     }),
                     ..page.coarse.request.clone()
                 };
-                if r.cost.read <= self.budgets.read_bytes
-                    && r.cost.gpu <= free
+                if r.cost.read <= optional_read
+                    && r.cost.gpu <= optional_gpu
                     && r.cost.gpu <= self.device_limit
                 {
                     page.held = false;
@@ -1358,6 +1529,41 @@ impl TerrainStream {
                     self.note("hold", &r, None, 0, GrassCounts::default())?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn make_coarse_space(
+        &mut self,
+        requested: u64,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<()> {
+        // Pending releases stay charged until render-world acknowledgement.
+        let shortfall = requested - (self.budgets.gpu_bytes - self.reserved);
+        if self.retired.iter().map(|a| a.request.cost.gpu).sum::<u64>() >= shortfall {
+            return Ok(());
+        }
+        // New coverage may displace optional pages, one confirmed retirement per update.
+        let victim = self.rooms.iter().find_map(|(n, r)| {
+            Some((
+                n.clone(),
+                *r.pages.iter().find(|(_, p)| p.fine.is_some())?.0,
+            ))
+        });
+        if let Some((n, i)) = victim {
+            self.downgrade(&n, i, stream, commands)?;
+        } else if let Some((name, i)) = self.rooms.iter().find_map(|(name, room)| {
+            if !room.source.local() {
+                return None;
+            }
+            let (&i, _) = room.pages.iter().find(|(_, draw)| {
+                !room.allowed || !room.cores.contains(draw.coarse.request.coord)
+            })?;
+            Some((name.clone(), i))
+        }) {
+            let draw = self.rooms.get_mut(&name).unwrap().pages.remove(&i).unwrap();
+            self.evict(&name, draw, stream, commands)?;
         }
         Ok(())
     }
@@ -1397,7 +1603,7 @@ pub(crate) fn update(
                 terrain.changed(&space, epoch, dirty)?;
             }
         }
-        if terrain.needs_work || terrain.job.is_some() {
+        if terrain.needs_work || terrain.job.is_some() || !terrain.coarse_jobs.is_empty() {
             if std::mem::take(&mut terrain.needs_work) {
                 terrain.reconcile(&mut stream, &mut commands)?;
             }
@@ -1447,22 +1653,13 @@ pub(crate) fn observe_gpu(
     stream.device_limit = limit;
     let result = (|| -> io::Result<()> {
         stream.overview.observe(&meshes, &allocator)?;
-        if let Some(Job {
-            request,
-            stage: Stage::Uploading { buffers, ready },
-            ..
-        }) = &mut stream.job
-            && !*ready
-        {
-            match buffers.confirmed(&meshes, &allocator, &materials) {
-                Ok(true) => {
-                    *ready = true;
-                    let (r, id, counts) =
-                        (request.clone(), buffers.surface.mesh.id(), buffers.counts);
-                    stream.note("gpu_ready", &r, Some(id), 0, counts)?;
-                }
-                Ok(false) => {}
-                Err(error) => stream.reject_upload(&error)?,
+        if let Some(job) = stream.job.take() {
+            stream.job = stream.observe_job(job, &meshes, &allocator, &materials)?;
+        }
+        for _ in 0..stream.coarse_jobs.len() {
+            let job = stream.coarse_jobs.pop_front().expect("bounded coarse job");
+            if let Some(job) = stream.observe_job(job, &meshes, &allocator, &materials)? {
+                stream.coarse_jobs.push_back(job);
             }
         }
         let mut released_grass = false;
