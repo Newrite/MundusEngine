@@ -39,12 +39,12 @@ impl BatchPlan {
         slots: &ModelSlots,
         origin: [f32; 3],
         cell_meters: NonZeroU32,
-        capacity: u32,
+        device_capacity: u32,
         bytes: u64,
     ) -> Self {
         let mut plan = Self::default();
         let stride = StaticMeshInstances::instance_stride();
-        let capacity = capacity.min(256) as usize;
+        let capacity = device_capacity.min(256) as usize;
         if capacity < 2 || bytes / stride < 2 {
             return plan;
         }
@@ -81,12 +81,12 @@ impl BatchPlan {
         }
         // The ordinal tie-break preserves authored order inside each draw.
         candidates.sort_unstable();
-        for run in candidates.chunk_by(|a, b| a.0 == b.0) {
+        'runs: for run in candidates.chunk_by(|a, b| a.0 == b.0) {
             for chunk in run.chunks(capacity) {
                 let available = (bytes - plan.reserved_bytes) / stride;
                 let count = available.min(chunk.len() as u64) as usize;
                 if available < 2 {
-                    return plan;
+                    break 'runs;
                 }
                 if count < 2 {
                     continue;
@@ -118,6 +118,10 @@ impl BatchPlan {
                 plan.reserved_bytes += stride * count as u64;
             }
         }
+        StaticMeshInstances::assign_pages(
+            plan.groups.iter_mut().map(|group| &mut group.instances),
+            device_capacity,
+        );
         plan
     }
 }
@@ -283,6 +287,33 @@ mod tests {
         };
         for cap in [3, 255, 1024] {
             let plan = build(cap, u64::MAX);
+            let mut page_end = 0;
+            let mut next_first = 0;
+            let mut page_bytes = 0;
+            let mut nonzero_first = false;
+            for batch in &plan.groups {
+                let range = batch.instances.instance_range();
+                let count = batch.instances.page_instance_count();
+                if range.start == 0 {
+                    assert_eq!(next_first, page_end);
+                    page_end = count;
+                    page_bytes += u64::from(count) * stride;
+                } else {
+                    nonzero_first = true;
+                    assert_eq!(range.start, next_first);
+                    assert_eq!(count, page_end);
+                }
+                assert_eq!(range.end - range.start, batch.count);
+                assert!(range.end <= page_end && page_end <= cap);
+                next_first = range.end;
+            }
+            assert_eq!(page_end, next_first);
+            assert_eq!(page_bytes, plan.reserved_bytes);
+            if cap == 1024 {
+                assert!(nonzero_first);
+            } else {
+                assert!(page_bytes > u64::from(cap) * stride);
+            }
             let mut observed = vec![Vec::new(); plan.groups.len()];
             for (ordinal, group) in plan.by_ordinal.iter().enumerate() {
                 if let Some(g) = *group {
@@ -331,5 +362,7 @@ mod tests {
         assert_eq!(partial.reserved_bytes, 2 * stride);
         assert_eq!(partial.by_ordinal.iter().flatten().count(), 2);
         assert_eq!(partial.groups.len(), 1);
+        assert_eq!(partial.groups[0].instances.instance_range(), 0..2);
+        assert_eq!(partial.groups[0].instances.page_instance_count(), 2);
     }
 }
