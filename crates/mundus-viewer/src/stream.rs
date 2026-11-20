@@ -397,6 +397,14 @@ impl Stream {
             requested: 0,
         }
     }
+    pub(crate) fn short_proof_skin_lease(&self, space: &str) -> (Option<u64>, u64, u128) {
+        (
+            self.resident.get(space).map(|room| room.pose_bytes),
+            self.skin_settings.pose_bytes,
+            self.retiring_skins.iter().map(|entry| u128::from(entry.bytes)).sum(),
+        )
+    }
+
     pub fn trace_authoring(&mut self, dir: &std::path::Path, editor: &Editor) -> io::Result<()> {
         let mut trace = authoring::Trace::open(dir)?;
         trace.event("open", None, "", (0, 0), editor)?;
