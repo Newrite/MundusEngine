@@ -6,16 +6,24 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
+static LIVE_REQUESTED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(feature = "tracy"))]
 #[global_allocator]
-static ALLOCATOR: MeasuredSystem = MeasuredSystem(AtomicUsize::new(0));
+static ALLOCATOR: MeasuredSystem<'static> = MeasuredSystem(&LIVE_REQUESTED_BYTES);
+
+#[cfg(feature = "tracy")]
+#[global_allocator]
+static ALLOCATOR: tracy_client::ProfiledAllocator<MeasuredSystem<'static>> =
+    tracy_client::ProfiledAllocator::new(MeasuredSystem(&LIVE_REQUESTED_BYTES), 28);
 
 pub(crate) fn live_requested_bytes() -> usize {
-    ALLOCATOR.0.load(Relaxed)
+    LIVE_REQUESTED_BYTES.load(Relaxed)
 }
 
-struct MeasuredSystem(AtomicUsize);
+struct MeasuredSystem<'a>(&'a AtomicUsize);
 
-impl MeasuredSystem {
+impl MeasuredSystem<'_> {
     fn record_result(&self, result: *mut u8, old_size: usize, new_size: usize) -> *mut u8 {
         if !result.is_null() {
             // One update also covers shrinking or growing in place.
@@ -27,7 +35,7 @@ impl MeasuredSystem {
 
 // SAFETY: Every operation forwards the caller's original pointer, sizes and layout to System.
 // Accounting uses only nonallocating atomics and never accesses the allocation itself.
-unsafe impl GlobalAlloc for MeasuredSystem {
+unsafe impl GlobalAlloc for MeasuredSystem<'_> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: The caller supplies a valid, nonzero allocation layout.
         self.record_result(unsafe { System.alloc(layout) }, 0, layout.size())
@@ -57,8 +65,9 @@ mod tests {
 
     #[test]
     fn counts_successful_allocations_and_realloc_deltas() {
-        let allocator = MeasuredSystem(AtomicUsize::new(0));
-        let live = || allocator.0.load(Relaxed);
+        let bytes = AtomicUsize::new(0);
+        let allocator = MeasuredSystem(&bytes);
+        let live = || bytes.load(Relaxed);
         let layout = |n| Layout::from_size_align(n, 16).unwrap();
 
         // SAFETY: Requests have nonzero valid sizes. Only nonnull pointers are accessed,
