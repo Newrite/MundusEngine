@@ -79,11 +79,10 @@ use bevy_transform::components::GlobalTransform;
 use bevy_utils::{default, Parallel, TypeIdHashMap};
 use core::any::TypeId;
 use core::iter;
-use core::mem::size_of;
+use core::mem::{size_of, take};
 use core::sync::atomic::{AtomicU64, Ordering};
 use indexmap::IndexSet;
 use static_assertions::const_assert_eq;
-use std::sync::mpsc;
 #[cfg(feature = "trace")]
 use tracing::info_span;
 use tracing::{error, warn};
@@ -2566,14 +2565,9 @@ pub fn collect_meshes_for_gpu_building(
     // `RenderGpuCulledEntities`, so clear them out.
     render_gpu_culled_entities.prepare_for_new_frame();
 
-    // Channels used by parallel workers to send data to the single consumer.
-    let (prepared_tx, prepared_rx) = mpsc::channel();
-    let (reextract_tx, reextract_rx) = mpsc::channel();
-    let (removed_tx, removed_rx) = mpsc::channel();
-
     #[cfg(feature = "trace")]
     let mut shape = MeshCollectorShape::default();
-    {
+    let mut batches = {
         #[cfg(feature = "trace")]
         let _span = info_span!("mesh_collector.producer_join").entered();
         // Reference data shared between tasks
@@ -2608,37 +2602,33 @@ pub fn collect_meshes_for_gpu_building(
                             shape.cpu_queues += 1;
                             shape.queued_cpu_culled += changed.len();
                         }
-                        let prepared_tx = prepared_tx.clone();
-                        let reextract_tx = reextract_tx.clone();
-                        let removed_tx = removed_tx.clone();
                         scope.spawn(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
-                            changed
-                                .drain(..)
-                                .for_each(|(entity, mesh_instance_builder)| {
-                                    match mesh_instance_builder.prepare(
-                                        entity,
-                                        mesh_allocator,
-                                        mesh_material_ids,
-                                        render_material_bindings,
-                                        render_lightmaps,
-                                        skin_uniforms,
-                                        morph_indices,
-                                        frame_count,
-                                    ) {
-                                        Some(prepared) => {
-                                            prepared_tx.send((entity, prepared, None)).ok();
-                                        }
-                                        None => {
-                                            reextract_tx.send(entity).ok();
-                                        }
+                            let mut prepared_batch = Vec::new();
+                            let mut retry_batch = Vec::new();
+                            for (entity, mesh_instance_builder) in changed.drain(..) {
+                                match mesh_instance_builder.prepare(
+                                    entity,
+                                    mesh_allocator,
+                                    mesh_material_ids,
+                                    render_material_bindings,
+                                    render_lightmaps,
+                                    skin_uniforms,
+                                    morph_indices,
+                                    frame_count,
+                                ) {
+                                    Some(prepared) => {
+                                        prepared_batch.push((entity, prepared, None));
                                     }
-                                });
-
-                            for entity in removed.drain(..) {
-                                removed_tx.send(entity).unwrap();
+                                    None => retry_batch.push(entity),
+                                }
                             }
+                            (
+                                prepared_batch,
+                                removed.drain(..).collect::<Vec<_>>(),
+                                retry_batch,
+                            )
                         });
                     }
 
@@ -2653,12 +2643,11 @@ pub fn collect_meshes_for_gpu_building(
                             shape.queued_cpu_culled += changed_cpu_culling.len();
                             shape.queued_gpu_culled += changed_gpu_culling.len();
                         }
-                        let prepared_tx = prepared_tx.clone();
-                        let reextract_tx = reextract_tx.clone();
-                        let removed_tx = removed_tx.clone();
                         scope.spawn(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
+                            let mut prepared_batch = Vec::new();
+                            let mut retry_batch = Vec::new();
                             for (entity, mesh_instance_builder, mesh_culling_builder) in
                                 changed_cpu_culling
                                     .drain(..)
@@ -2674,16 +2663,15 @@ pub fn collect_meshes_for_gpu_building(
                                     morph_indices,
                                     frame_count,
                                 ) else {
-                                    reextract_tx.send(entity).ok();
+                                    retry_batch.push(entity);
                                     continue;
                                 };
 
                                 let Some(render_mesh_instance) = render_mesh_instances.get(&entity)
                                 else {
                                     // We must take the slow path because we
-                                    // haven't seen the mesh instance yet. Send
-                                    // the mesh instance to the collection sink.
-                                    let _ = prepared_tx.send((
+                                    // haven't seen the mesh instance yet.
+                                    prepared_batch.push((
                                         entity,
                                         prepared,
                                         Some(mesh_culling_builder),
@@ -2703,9 +2691,8 @@ pub fn collect_meshes_for_gpu_building(
                                 {
                                     // We must take the slow path because the
                                     // instance either changed render layers or
-                                    // CPU/GPU culling mode. Send the mesh
-                                    // instance to the collection sink.
-                                    let _ = prepared_tx.send((
+                                    // CPU/GPU culling mode.
+                                    prepared_batch.push((
                                         entity,
                                         prepared,
                                         Some(mesh_culling_builder),
@@ -2738,27 +2725,25 @@ pub fn collect_meshes_for_gpu_building(
                                     .set(current_uniform_index, mesh_culling_builder);
                             }
 
-                            for entity in removed.drain(..) {
-                                removed_tx.send(entity).unwrap();
-                            }
+                            (
+                                prepared_batch,
+                                removed.drain(..).collect::<Vec<_>>(),
+                                retry_batch,
+                            )
                         });
                     }
                 }
             }
+        })
+    };
 
-            // Drop the senders owned by the scope, so the only senders left are those captured by the
-            // spawned tasks. When the tasks are complete, the channels will close, and the consumer
-            // will finish. Without this, the scope would deadlock on the blocked consumer.
-            drop(prepared_tx);
-            drop(reextract_tx);
-            drop(removed_tx);
-        });
-    }
-
+    // Apply all prepared updates before any removal can retire an input slot.
     #[cfg(feature = "trace")]
     let prepared_drain = info_span!("mesh_collector.prepared_drain").entered();
-    while let Ok(batch) = prepared_rx.recv() {
-        let (entity, prepared, mesh_culling_builder) = batch;
+    for (entity, prepared, mesh_culling_builder) in batches
+        .iter_mut()
+        .flat_map(|(prepared, _, _)| take(prepared))
+    {
         let instance_data_index = prepared.update(
             entity,
             &mut *render_mesh_instances,
@@ -2792,8 +2777,7 @@ pub fn collect_meshes_for_gpu_building(
 
     #[cfg(feature = "trace")]
     let removed_drain = info_span!("mesh_collector.removed_drain").entered();
-    while let Ok(batch) = removed_rx.recv() {
-        let entity = batch;
+    for entity in batches.iter_mut().flat_map(|(_, removed, _)| take(removed)) {
         let _removed_index =
             remove_mesh_input_uniform(entity, &mut *render_mesh_instances, current_input_buffer);
         #[cfg(feature = "trace")]
@@ -2808,8 +2792,7 @@ pub fn collect_meshes_for_gpu_building(
 
     #[cfg(feature = "trace")]
     let reextract_drain = info_span!("mesh_collector.reextract_drain").entered();
-    while let Ok(batch) = reextract_rx.recv() {
-        let entity = batch;
+    for entity in batches.into_iter().flat_map(|(_, _, retry)| retry) {
         meshes_to_reextract_next_frame.insert(entity);
         #[cfg(feature = "trace")]
         {
