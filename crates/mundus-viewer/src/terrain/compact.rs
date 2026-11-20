@@ -7,6 +7,7 @@ use bevy::{
         primitives::Aabb,
         visibility::{NoAutoAabb, RenderLayers},
     },
+    light::TransmittedShadowReceiver,
     mesh::MeshVertexBufferLayoutRef,
     pbr::{
         ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
@@ -79,10 +80,12 @@ impl MaterialExtension for TuftExtension {
 
 pub(crate) struct Templates {
     pub(super) mask: Option<Handle<Image>>,
+    diffuse_transmission: f32,
     meshes: Vec<Buffer>,
 }
 impl Templates {
-    pub(super) fn install(app: &mut App, cards: bool) -> Arc<Self> {
+    pub(super) fn install(app: &mut App, style: crate::config::TerrainGrass) -> Arc<Self> {
+        let cards = style.compact_tuft_cards;
         app.add_plugins(MaterialPlugin::<TuftMaterial>::default());
         let mask = cards.then(|| {
             app.world_mut()
@@ -101,8 +104,12 @@ impl Templates {
                 Buffer::new(mesh, &mut meshes)
             })
             .collect();
-        info!(target: "mundus_grass_compact", event="templates", bytes=shared_bytes(cards), cards, max_roots=MAX_ROOTS);
-        Arc::new(Self { mask, meshes })
+        info!(target: "mundus_grass_compact", event="templates", bytes=shared_bytes(cards), cards, diffuse_transmission=style.card_diffuse_transmission, max_roots=MAX_ROOTS);
+        Arc::new(Self {
+            mask,
+            meshes,
+            diffuse_transmission: style.card_diffuse_transmission,
+        })
     }
 }
 
@@ -194,6 +201,7 @@ impl Page {
                     AlphaMode::Opaque
                 },
                 base_color_texture: mask.clone(),
+                diffuse_transmission: self.templates.diffuse_transmission,
                 cull_mode: None,
                 double_sided: true,
                 perceptual_roughness: 0.91,
@@ -205,6 +213,7 @@ impl Page {
             },
         });
         Draw {
+            transmitted_shadow: self.templates.diffuse_transmission > 0.0,
             template: template.mesh.clone(),
             template_vertices: template.vertices,
             roots,
@@ -286,6 +295,7 @@ fn encode_slope(slope: Vec2) -> (u32, Vec2) {
 }
 
 pub(super) struct Draw {
+    transmitted_shadow: bool,
     template_vertices: u32,
     template: Handle<Mesh>,
     roots: Handle<ShaderBuffer>,
@@ -300,17 +310,19 @@ impl Draw {
         layers: RenderLayers,
         commands: &mut Commands,
     ) -> Entity {
-        commands
-            .spawn((
-                ChildOf(parent),
-                layers,
-                Transform::IDENTITY,
-                Mesh3d(self.template.clone()),
-                MeshMaterial3d(self.material.clone()),
-                NoAutoAabb,
-                self.bounds,
-            ))
-            .id()
+        let mut child = commands.spawn((
+            ChildOf(parent),
+            layers,
+            Transform::IDENTITY,
+            Mesh3d(self.template.clone()),
+            MeshMaterial3d(self.material.clone()),
+            NoAutoAabb,
+            self.bounds,
+        ));
+        if self.transmitted_shadow {
+            child.insert(TransmittedShadowReceiver);
+        }
+        child.id()
     }
     pub(super) fn ids(&self) -> Ids {
         Ids {
@@ -392,23 +404,20 @@ mod tests {
             bounds: Aabb::from_min_max(Vec3::ZERO, Vec3::ONE),
             geometry: Vec4::ZERO,
             templates: Arc::new(Templates {
-                mask: None,
-                meshes: vec![Buffer::new(template(1), &mut meshes)],
+                mask: Some(Handle::default()),
+                diffuse_transmission: 0.2,
+                meshes: vec![Buffer::new(cards::template(1), &mut meshes)],
             }),
         };
         let mut state = bevy::ecs::system::SystemState::<UploadAssets>::new(&mut world);
         let mut assets = state.get_mut(&mut world).unwrap();
         let draw = page.upload(&mut assets);
         assert!(assets.roots.contains(&draw.roots));
-        assert_eq!(
-            assets
-                .materials
-                .get(&draw.material)
-                .unwrap()
-                .extension
-                .roots,
-            draw.roots
-        );
+        let material = assets.materials.get(&draw.material).unwrap();
+        assert_eq!(material.extension.roots, draw.roots);
+        assert_eq!(material.base.diffuse_transmission, 0.2);
+        assert_eq!(material.base.alpha_mode, AlphaMode::Mask(0.5));
+        assert!(draw.transmitted_shadow);
     }
 
     #[test]
@@ -516,6 +525,7 @@ mod tests {
         owner.compact = Some(Box::new(Draw {
             roots: Handle::default(),
             material: Handle::default(),
+            transmitted_shadow: true,
             template_vertices: 24,
             template: meshes.add(template(1)),
             bounds: Aabb::from_min_max(Vec3::ZERO, Vec3::ONE),
@@ -531,11 +541,14 @@ mod tests {
         assert_eq!(world.get::<ChildOf>(first).unwrap().parent(), parent);
         assert_eq!(world.get::<RenderLayers>(first), Some(&layers));
         assert!(world.get::<NoAutoAabb>(first).is_some());
+        assert!(world.get::<TransmittedShadowReceiver>(first).is_some());
         assert_eq!(world.get::<Aabb>(first).unwrap().max(), Vec3::ONE.into());
+        owner.compact.as_mut().unwrap().transmitted_shadow = false;
         owner.bind_compact(&mut child, parent, layers.clone(), &mut world.commands());
         world.flush();
         assert!(world.get_entity(first).is_err());
         let second = child.unwrap();
+        assert!(world.get::<TransmittedShadowReceiver>(second).is_none());
         owner.compact = None;
         owner.bind_compact(&mut child, parent, layers, &mut world.commands());
         world.flush();

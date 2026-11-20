@@ -2013,7 +2013,7 @@ pub(crate) fn install_grass(app: &mut App) {
     if let Some(style) = style {
         let mut mask = None;
         if style.compact_tufts {
-            let templates = compact::Templates::install(app, style.compact_tuft_cards);
+            let templates = compact::Templates::install(app, style);
             mask = templates.mask.as_ref().map(Handle::id);
             app.world_mut().resource_mut::<Stream>().tuft_templates = Some(templates);
             let mut stream = app.world_mut().resource_mut::<TerrainStream>();
