@@ -66,6 +66,7 @@ impl Plugin for PortalRenderer {
         app.add_plugins(MaterialPlugin::<Aperture>::default())
             .add_systems(Startup, setup);
         let render_app = app.sub_app_mut(RenderApp);
+        render_app.insert_resource(bevy::pbr::ReuseStandardMaterialSpecializations);
         render_app.insert_resource(SkipUnusedSkinnedMeshBindGroups);
         render_app.add_systems(
             ExtractSchedule,

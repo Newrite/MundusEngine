@@ -24,6 +24,7 @@ use bevy_ecs::{
 use bevy_material::{
     key::{ErasedMaterialKey, ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     labels::{DrawFunctionLabel, InternedShaderLabel, ShaderLabel},
+    specialize::{BaseSpecializeFn, UserSpecializeFn},
     MaterialProperties, OpaqueRendererMethod, RenderPhaseType,
 };
 use bevy_math::{Affine3, Affine3Ext as _};
@@ -960,8 +961,17 @@ pub(crate) struct SpecializationWorkItem {
     mesh_key: MeshPipelineKey,
     layout: MeshVertexBufferLayoutRef,
     properties: Arc<MaterialProperties>,
-    material_type_id: TypeId,
+    material_id: UntypedAssetId,
 }
+
+/// Opts the render world into sharing successful stock [`StandardMaterial`] specializations
+/// within a single invocation of the material mesh specialization system.
+///
+/// Only enable this with the stock preparation of `StandardMaterial` assets. Applications
+/// that override the prepared properties, erased keys, or callbacks for `StandardMaterial`
+/// must leave this disabled.
+#[derive(Resource, Default)]
+pub struct ReuseStandardMaterialSpecializations;
 
 /// Holds all entities with mesh materials that couldn't be specialized and/or
 /// queued because their materials hadn't loaded yet.
@@ -1149,7 +1159,7 @@ pub(crate) fn specialize_material_meshes(
                     mesh_key,
                     layout: mesh.layout.clone(),
                     properties: material.properties.clone(),
-                    material_type_id: material_instance.asset_id.type_id(),
+                    material_id: material_instance.asset_id,
                 });
             }
         }
@@ -1157,25 +1167,60 @@ pub(crate) fn specialize_material_meshes(
         pending_mesh_material_queues.expire_stale_views(&all_views);
     }
 
+    let reuse_standard_materials =
+        world.contains_resource::<ReuseStandardMaterialSpecializations>();
+    let mut successful_specializations = HashMap::new();
     for item in work_items.drain(..) {
-        let key = ErasedMaterialPipelineKey {
-            type_id: item.material_type_id,
-            mesh_key: ErasedMeshPipelineKey::new(item.mesh_key),
-            material_key: item.properties.material_key.clone(),
+        let material_type_id = item.material_id.type_id();
+        let specialize = |world: &mut World, layout: &MeshVertexBufferLayoutRef| {
+            let key = ErasedMaterialPipelineKey {
+                type_id: material_type_id,
+                mesh_key: ErasedMeshPipelineKey::new(item.mesh_key),
+                material_key: item.properties.material_key.clone(),
+            };
+            item.properties
+                .base_specialize
+                .map(|callback| callback(world, key, layout, &item.properties))
         };
 
-        let Some(base_specialize) = item.properties.base_specialize else {
-            continue;
+        let result = if reuse_standard_materials
+            && material_type_id == TypeId::of::<StandardMaterial>()
+            && item.properties.base_specialize.is_some_and(|callback| {
+                core::ptr::fn_addr_eq(callback, base_specialize as BaseSpecializeFn)
+            })
+            && item.properties.user_specialize.is_some_and(|callback| {
+                core::ptr::fn_addr_eq(
+                    callback,
+                    user_specialize::<StandardMaterial> as UserSpecializeFn,
+                )
+            }) {
+            // Each material ID refers to the same prepared snapshot in the collection above.
+            // The key owns the layout reference, whose equality is the interned layout identity.
+            match successful_specializations.entry((item.material_id, item.mesh_key, item.layout)) {
+                Entry::Occupied(entry) => Some(Ok(*entry.get())),
+                Entry::Vacant(entry) => {
+                    let result = specialize(world, &entry.key().2);
+                    if let Some(Ok(id)) = result {
+                        entry.insert(id);
+                    }
+                    result
+                }
+            }
+        } else {
+            // A custom callback can change render-world resources before the next item.
+            successful_specializations.clear();
+            specialize(world, &item.layout)
         };
-        match base_specialize(world, key, &item.layout, &item.properties) {
-            Ok(pipeline_id) => {
+        match result {
+            Some(Ok(pipeline_id)) => {
                 world
                     .resource_mut::<SpecializedMaterialPipelineCache>()
                     .entry(item.retained_view_entity)
                     .or_default()
                     .insert(item.visible_entity, pipeline_id);
             }
-            Err(err) => error!("{}", err),
+            Some(Err(err)) => error!("{}", err),
+            None => (),
         }
     }
 
