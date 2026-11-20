@@ -497,7 +497,13 @@ struct Placements<'a> {
     exterior: &'a Exterior,
     terrain: &'a Terrain,
     mesh_offsets: [f32; 2],
-    skinned: Option<SkinnedSelection>,
+    skinned: Option<SkinnedPlacements<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct SkinnedPlacements<'a> {
+    selection: SkinnedSelection,
+    mesh: &'a MeshAsset,
 }
 
 impl Placements<'_> {
@@ -583,12 +589,30 @@ impl Placements<'_> {
 
 impl Serialize for Placements<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let count = self.exterior.preset.placements;
+        let preset = self.exterior.preset;
+        let bounds = self.exterior.bounds();
+        let count = preset.placements;
+        let selection = self.skinned.map(|skinned| skinned.selection);
         let mut sequence = serializer.serialize_seq(Some(count as usize))?;
-        for (index, kind) in (0..count).zip(placement_kinds(self.exterior.preset, self.skinned)) {
+        for (index, kind) in (0..count).zip(placement_kinds(preset, selection)) {
             let placement = self.placement(index, kind).ok_or_else(|| {
                 serde::ser::Error::custom(format!("prop-{index:010} missed the terrain"))
             })?;
+            if kind == PlacementKind::Skinned {
+                let mesh = self.skinned.expect("skinned kind needs a mesh").mesh;
+                let fits = mesh.fits(bounds, placement.pose).map_err(|error| {
+                    serde::ser::Error::custom(format!(
+                        "invalid skinned placement {WORLD}/{} with mesh {}: {error}",
+                        placement.id, mesh.id,
+                    ))
+                })?;
+                if !fits {
+                    return Err(serde::ser::Error::custom(format!(
+                        "skinned placement {WORLD}/{} with mesh {} extends outside its space",
+                        placement.id, mesh.id,
+                    )));
+                }
+            }
             sequence.serialize_element(&placement)?;
         }
         sequence.end()
@@ -705,6 +729,17 @@ fn write_record(root: &Path, key: &str, record: &impl Serialize) -> Result<(), B
     writer.write_all(b"\n")?;
     writer.flush()?;
     Ok(())
+}
+
+fn require_fresh_output(root: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("corpus output {} already exists", root.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn load_mesh_templates() -> Result<(Vfs, [MeshAsset; 2]), Box<dyn Error>> {
@@ -851,8 +886,41 @@ fn generate(
     };
     WorldIndex::from_bytes(&serde_json::to_vec(&index)?)?;
 
-    fs::create_dir(root)?;
-    let source = root.join("source");
+    require_fresh_output(root)?;
+    let parent = root
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = tempfile::Builder::new()
+        .prefix(".exterior-stress-")
+        .tempdir_in(parent)?;
+    let source = stage.path().join("source");
+    let terrain = exterior.terrain()?;
+    let scene = ExteriorScene {
+        version: WORLD_FORMAT_VERSION,
+        space: WORLD,
+        terrain: &terrain,
+        placements: Placements {
+            exterior: &exterior,
+            terrain: &terrain,
+            mesh_offsets,
+            skinned: selection.map(|selection| SkinnedPlacements {
+                selection,
+                mesh: index.meshes.last().expect("skinned mesh was appended"),
+            }),
+        },
+        sun: Sun {
+            direction: [0.58, -0.78, -0.36],
+            color: [1.0, 0.98, 0.94],
+            illuminance: 6_300.0,
+            shadows: true,
+            shadow_distance: 135.0,
+        },
+        water_surfaces: [exterior.water()],
+        grass_patches: exterior.grass(),
+    };
+    write_record(&source, SCENE_KEY, &scene)?;
+
     for (template, mesh) in templates.iter().zip(&index.meshes) {
         let mut payload = create_record(&source, &mesh.key)?;
         library.copy_exact_to(&template.key, mesh.byte_len().unwrap(), &mut payload)?;
@@ -885,29 +953,10 @@ fn generate(
         writer.flush()?;
     }
 
-    let terrain = exterior.terrain()?;
-    let scene = ExteriorScene {
-        version: WORLD_FORMAT_VERSION,
-        space: WORLD,
-        terrain: &terrain,
-        placements: Placements {
-            exterior: &exterior,
-            terrain: &terrain,
-            mesh_offsets,
-            skinned: selection,
-        },
-        sun: Sun {
-            direction: [0.58, -0.78, -0.36],
-            color: [1.0, 0.98, 0.94],
-            illuminance: 6_300.0,
-            shadows: true,
-            shadow_distance: 135.0,
-        },
-        water_surfaces: [exterior.water()],
-        grass_patches: exterior.grass(),
-    };
-    write_record(&source, SCENE_KEY, &scene)?;
     write_record(&source, WORLD_INDEX_KEY, &index)?;
+    let scene_bytes = fs::metadata(source.join(SCENE_KEY))?.len();
+    require_fresh_output(root)?;
+    fs::rename(stage.path(), root)?;
 
     let (mut landmarks, mut obelisks, mut sculptures) = (0u32, 0u32, 0u32);
     let (mut masked, mut blended, mut skinned) = (0u32, 0u32, 0u32);
@@ -921,7 +970,6 @@ fn generate(
             PlacementKind::Skinned => skinned += 1,
         }
     }
-    let scene_bytes = fs::metadata(source.join(SCENE_KEY))?.len();
     println!(
         "world={WORLD} terrain={:?} spacing={} seed={} scene_bytes={scene_bytes}\n         placements={} landmarks={landmarks} obelisk_instances={obelisks} sculpture_instances={sculptures} unique_meshes={} mesh_bytes={mesh_bytes}\n         unique_textures={} texture_size={} texture_bytes={texture_bytes} grass_patches={} water_surfaces=1",
         preset.dimensions,
@@ -995,7 +1043,153 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mundus_world::SpaceScene;
+    use mundus_world::{
+        MeshLod, MeshSkin, MeshVertex, SkinJoint, SkinLayout, SkinRig, SpaceScene, VertexInfluences,
+    };
+
+    fn skinned_product(product: &Path, positions: [[f32; 3]; 3], rest: Pose) -> MeshAsset {
+        let vertices = positions.map(|position| MeshVertex {
+            position,
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+        });
+        let influence = VertexInfluences {
+            joints: [0; 4],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let skin = MeshSkin {
+            influences: vec![influence; vertices.len()],
+            rig: SkinRig {
+                joints: vec![SkinJoint { parent: None, rest }],
+                duration: 1.0,
+                tracks: Vec::new(),
+                playback: Default::default(),
+            },
+        };
+        let (bounds, palette_translation_bound) = skin.bounds_and_palette(&vertices).unwrap();
+        let rig = serde_json::to_vec(&skin.rig).unwrap();
+        let mesh = MeshAsset {
+            id: "test-branch".into(),
+            key: "world/exterior-stress/meshes/test-branch.mesh".into(),
+            bounds,
+            lods: vec![MeshLod {
+                vertices: 3,
+                indices: 3,
+                error: 0.0,
+            }],
+            skin: Some(SkinLayout {
+                joint_count: 1,
+                rig_bytes: rig.len() as u64,
+                palette_translation_bound,
+            }),
+        };
+        write_record(product, "mesh.json", &mesh).unwrap();
+        let mut payload = create_record(&product.join("payload"), &mesh.key).unwrap();
+        for vertex in vertices {
+            for value in vertex
+                .position
+                .into_iter()
+                .chain(vertex.normal)
+                .chain(vertex.uv)
+            {
+                payload.write_all(&value.to_le_bytes()).unwrap();
+            }
+            for joint in influence.joints {
+                payload.write_all(&joint.to_le_bytes()).unwrap();
+            }
+            for weight in influence.weights {
+                payload.write_all(&weight.to_le_bytes()).unwrap();
+            }
+        }
+        for index in [0u32, 1, 2] {
+            payload.write_all(&index.to_le_bytes()).unwrap();
+        }
+        payload.write_all(&rig).unwrap();
+        payload.flush().unwrap();
+        mesh
+    }
+
+    fn two_placements() -> Preset {
+        Preset {
+            dimensions: [129, 81],
+            textures: 1,
+            texture_size: 8,
+            placements: 2,
+            ..Preset::default()
+        }
+    }
+
+    fn expect_skinned_bounds_error(root: &Path, product: &Path, preset: Preset) {
+        let error = generate(
+            root,
+            preset,
+            Some(SkinnedOptions {
+                count: NonZeroU32::new(1).unwrap(),
+                mesh_product: product,
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("prop-0000000001"), "{error}");
+        assert!(error.contains("test-branch"), "{error}");
+        assert!(error.contains("outside"), "{error}");
+        assert_eq!(root.parent().unwrap().read_dir().unwrap().count(), 1);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn tall_grounded_skin_does_not_publish_an_out_of_bounds_world() {
+        let temp = tempfile::tempdir().unwrap();
+        let product = temp.path().join("mesh");
+        skinned_product(
+            &product,
+            [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 200.0, 0.0]],
+            Pose::IDENTITY,
+        );
+        expect_skinned_bounds_error(&temp.path().join("world"), &product, two_placements());
+    }
+
+    #[test]
+    fn rotated_skin_uses_its_transformed_bounds_at_the_space_edge() {
+        let temp = tempfile::tempdir().unwrap();
+        let product = temp.path().join("mesh");
+        let mesh = skinned_product(
+            &product,
+            [[12.0, 0.0, 0.0], [13.0, 0.0, 0.0], [12.0, 1.0, 0.0]],
+            Pose {
+                translation: [12.0, 0.0, 0.0],
+                ..Pose::IDENTITY
+            },
+        );
+        let preset = Preset {
+            seed: 10,
+            spacing: 0.4,
+            ..two_placements()
+        };
+        let exterior = Exterior::new(preset).unwrap();
+        let terrain = exterior.terrain().unwrap();
+        let placement = Placements {
+            exterior: &exterior,
+            terrain: &terrain,
+            mesh_offsets: [0.0; 2],
+            skinned: None,
+        }
+        .placement(1, PlacementKind::Skinned)
+        .unwrap();
+        assert_eq!(placement.pose.translation[0], PROP_MARGIN);
+        assert!(
+            mesh.fits(
+                exterior.bounds(),
+                Pose {
+                    rotation: Pose::IDENTITY.rotation,
+                    ..placement.pose
+                },
+            )
+            .unwrap()
+        );
+        assert!(!mesh.fits(exterior.bounds(), placement.pose).unwrap());
+        expect_skinned_bounds_error(&temp.path().join("world"), &product, preset);
+    }
 
     #[test]
     fn skin_selection_spreads_exact_count_across_eligible_placements() {
@@ -1059,6 +1253,12 @@ mod tests {
 
     #[test]
     fn skin_replacements_keep_original_poses_on_the_terrain() {
+        let temp = tempfile::tempdir().unwrap();
+        let mesh = skinned_product(
+            temp.path(),
+            [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            Pose::IDENTITY,
+        );
         let preset = Preset {
             dimensions: [129, 81],
             placements: 156,
@@ -1075,7 +1275,10 @@ mod tests {
             skinned: None,
         };
         let mixed = Placements {
-            skinned: Some(SkinnedSelection::new(preset, NonZeroU32::new(27).unwrap()).unwrap()),
+            skinned: Some(SkinnedPlacements {
+                selection: SkinnedSelection::new(preset, NonZeroU32::new(27).unwrap()).unwrap(),
+                mesh: &mesh,
+            }),
             ..original
         };
         let read = |placements: &Placements<'_>| -> Vec<Placement> {
