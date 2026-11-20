@@ -7,7 +7,8 @@ use bevy::{
     pbr::{
         ExtractedDirectionalLight, LightEntity, PendingShadowQueues, PreparedMaterial,
         PrepassViewBindGroup, PreprocessBindGroups, PreprocessPipelines, RenderMaterialInstances,
-        RenderMeshInstances, Shadow, ShadowView, StaticMeshInstanceBuffers, ViewLightEntities,
+        RenderMeshInstances, Shadow, ShadowView, StaticMeshInstanceBuffers, StaticMeshShadowLods,
+        ViewLightEntities,
     },
     prelude::*,
     render::{
@@ -33,7 +34,7 @@ const CADENCE: u64 = 8;
 const MAX_VIEWS: usize = 32;
 const MAX_MESH_ROWS: usize = 512;
 
-pub(super) const HEADER: &str = "flight_row,record_type,view_kind,camera,light_kind,light,subview,shadow_view,texel_size,far_bound,direct,occlusion,phase_present,pending_entities,batchable_bins,multidraw_sets,nonmesh_bins,mesh_handle,queued,ready_static,instances,indexed_triangles,unready_static,unsupported_static,other_unbatchable,omitted_mesh_bins,omitted_views";
+pub(super) const HEADER: &str = "flight_row,record_type,view_kind,camera,light_kind,light,subview,shadow_view,texel_size,far_bound,direct,occlusion,phase_present,pending_entities,batchable_bins,multidraw_sets,nonmesh_bins,mesh_handle,queued,ready_static,instances,indexed_triangles,unready_static,unsupported_static,other_unbatchable,omitted_mesh_bins,omitted_views,effective_mesh_handle,source_indexed_triangles,replaced_static,replaced_instances";
 
 #[derive(Resource, Default)]
 struct CameraRoles {
@@ -47,6 +48,7 @@ pub(super) fn install(app: &mut App) {
         .add_systems(
             Render,
             observe
+                .after(crate::render::shadow_lod::PrepareShadowLods)
                 .after(RenderSystems::Prepare)
                 .before(RenderSystems::Render),
         );
@@ -61,6 +63,9 @@ struct Counts {
     ready: u64,
     instances: u64,
     triangles: u64,
+    source_triangles: u64,
+    replaced: u64,
+    replaced_instances: u64,
     unready: u64,
     unsupported: u64,
     other: u64,
@@ -71,6 +76,9 @@ impl Counts {
         self.ready += rhs.ready;
         self.instances += rhs.instances;
         self.triangles += rhs.triangles;
+        self.source_triangles += rhs.source_triangles;
+        self.replaced += rhs.replaced;
+        self.replaced_instances += rhs.replaced_instances;
         self.unready += rhs.unready;
         self.unsupported += rhs.unsupported;
         self.other += rhs.other;
@@ -94,7 +102,7 @@ struct ViewSample {
     multidraw_sets: usize,
     nonmesh_bins: usize,
     totals: Counts,
-    meshes: BTreeMap<AssetId<Mesh>, Counts>,
+    meshes: BTreeMap<(AssetId<Mesh>, Option<AssetId<Mesh>>), Counts>,
     omitted_mesh_bins: usize,
 }
 
@@ -113,6 +121,7 @@ struct Phases<'w> {
     instances: Res<'w, RenderMeshInstances>,
     pipelines: Res<'w, PipelineCache>,
     allocator: Res<'w, MeshAllocator>,
+    shadow_lods: Option<Res<'w, StaticMeshShadowLods>>,
     preprocessing: Option<Res<'w, PreprocessPipelines>>,
     support: Res<'w, GpuPreprocessingSupport>,
     prepass: Res<'w, PrepassViewBindGroup>,
@@ -265,6 +274,8 @@ fn observe(
                     && phases.allocator.mesh_vertex_slice(&mesh).is_some()
                     && phases.allocator.mesh_index_slice(&mesh).is_some();
                 let mut bin_counts = Counts::default();
+                let mut replaced_counts = Counts::default();
+                let mut target = None;
                 for &entity in members.entities.keys() {
                     if let Some(instances) = phases.buffers.instance_count(entity, mesh) {
                         if render_mesh.is_none()
@@ -283,9 +294,29 @@ fn observe(
                             inputs_ready
                                 && phases.material_ready(entity, batch.material_bind_group_index)
                         }) {
-                            bin_counts.ready += 1;
-                            bin_counts.instances += u64::from(instances);
-                            bin_counts.triangles += u64::from(instances) * triangles;
+                            let n = u64::from(instances);
+                            let alternate = phases.shadow_lods.as_ref().and_then(|lods| {
+                                lods.replacement(
+                                    shadow,
+                                    mesh,
+                                    &phases.material_instances,
+                                    entity,
+                                    &phases.meshes,
+                                    &phases.allocator,
+                                )
+                            });
+                            let (counts, effective_triangles) = if let Some(geometry) = alternate {
+                                target = Some(geometry.id);
+                                replaced_counts.replaced += 1;
+                                replaced_counts.replaced_instances += n;
+                                (&mut replaced_counts, geometry.indexed_triangles())
+                            } else {
+                                (&mut bin_counts, triangles)
+                            };
+                            counts.ready += 1;
+                            counts.instances += n;
+                            counts.triangles += n * effective_triangles;
+                            counts.source_triangles += n * triangles;
                         } else {
                             bin_counts.unready += 1;
                         }
@@ -295,14 +326,20 @@ fn observe(
                         bin_counts.other += 1;
                     }
                 }
-                row.totals.add(bin_counts);
-                if let Some(total) = row.meshes.get_mut(&mesh) {
-                    total.add(bin_counts);
-                } else if mesh_slots > 0 {
-                    mesh_slots -= 1;
-                    row.meshes.insert(mesh, bin_counts);
-                } else {
-                    row.omitted_mesh_bins += 1;
+                for (effective, counts) in [(None, bin_counts), (target, replaced_counts)] {
+                    if counts.ready + counts.unready + counts.unsupported + counts.other == 0 {
+                        continue;
+                    }
+                    row.totals.add(counts);
+                    let key = (mesh, effective);
+                    if let Some(total) = row.meshes.get_mut(&key) {
+                        total.add(counts);
+                    } else if mesh_slots > 0 {
+                        mesh_slots -= 1;
+                        row.meshes.insert(key, counts);
+                    } else {
+                        row.omitted_mesh_bins += 1;
+                    }
                 }
             }
         }
@@ -346,7 +383,7 @@ fn record(
     row: u64,
     kind: &str,
     view: Option<&ViewSample>,
-    mesh: Option<AssetId<Mesh>>,
+    mesh: Option<(AssetId<Mesh>, Option<AssetId<Mesh>>)>,
     counts: Option<Counts>,
     omitted: Option<usize>,
 ) -> io::Result<()> {
@@ -369,7 +406,7 @@ fn record(
         opt(view.map(|v| v.batchable_bins)),
         opt(view.map(|v| v.multidraw_sets)),
         opt(view.map(|v| v.nonmesh_bins)),
-        mesh.map_or_else(String::new, handle_text),
+        mesh.map_or_else(String::new, |(id, _)| handle_text(id)),
         opt(counts.map(|c| c.ready + c.unready + c.unsupported + c.other)),
         opt(counts.map(|c| c.ready)),
         opt(counts.map(|c| c.instances)),
@@ -379,6 +416,13 @@ fn record(
         opt(counts.map(|c| c.other)),
         opt(view.filter(|_| mesh.is_none()).map(|v| v.omitted_mesh_bins)),
         opt(omitted),
+        mesh.filter(|_| counts.is_some_and(|c| c.ready > 0))
+            .map_or_else(String::new, |(source, target)| {
+                handle_text(target.unwrap_or(source))
+            }),
+        opt(counts.map(|c| c.source_triangles)),
+        opt(counts.map(|c| c.replaced)),
+        opt(counts.map(|c| c.replaced_instances)),
     ];
     writeln!(out, "{}", fields.join(","))
 }
@@ -402,6 +446,9 @@ mod tests {
                     ready: 2,
                     instances: 9,
                     triangles: 27,
+                    source_triangles: 81,
+                    replaced: 2,
+                    replaced_instances: 9,
                     unready: 1,
                     unsupported: 3,
                     other: 4,
@@ -425,7 +472,7 @@ mod tests {
                         multidraw_sets: 0,
                         nonmesh_bins: 0,
                         totals: counts,
-                        meshes: BTreeMap::from([(mesh, counts)]),
+                        meshes: BTreeMap::from([((mesh, Some(mesh)), counts)]),
                         omitted_mesh_bins: 0,
                     }],
                 }));
@@ -447,5 +494,8 @@ mod tests {
         assert_eq!(rows[3][17], handle_text(AssetId::<Mesh>::default()));
         assert_eq!(&rows[3][18..25], ["10", "2", "9", "27", "1", "3", "4"]);
         assert_eq!(&rows[2][18..25], &rows[3][18..25]);
+        assert_eq!(&rows[3][28..], ["81", "2", "9"]);
+        assert!(rows[2][27].is_empty());
+        assert_eq!(rows[3][27], handle_text(AssetId::<Mesh>::default()));
     }
 }

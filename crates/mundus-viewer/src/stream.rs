@@ -413,6 +413,12 @@ pub(crate) struct StartupMeshCoverage {
 }
 
 impl Stream {
+    pub(crate) fn exterior_sun(&self, space: &str) -> Option<Entity> {
+        let resident = self.resident.get(space)?;
+        resident.terrain.as_ref()?;
+        resident.sun
+    }
+
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
             author_trace: None,

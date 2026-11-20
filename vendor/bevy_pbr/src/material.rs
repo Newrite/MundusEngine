@@ -385,8 +385,8 @@ impl Plugin for MaterialsPlugin {
                 .allow_ambiguous_resource::<PendingMeshMaterialQueues>()
                 .init_gpu_resource::<PendingShadowQueues>()
                 .allow_ambiguous_resource::<PendingShadowQueues>()
-                .add_render_command::<Shadow, DrawPrepass>()
-                .add_render_command::<Shadow, DrawDepthOnlyPrepass>()
+                .add_render_command::<Shadow, DrawPrepass<DrawShadowMesh>>()
+                .add_render_command::<Shadow, DrawDepthOnlyPrepass<DrawShadowMesh>>()
                 .add_render_command::<Transparent3d, DrawMaterial>()
                 .add_render_command::<Opaque3d, DrawMaterial>()
                 .add_render_command::<AlphaMask3d, DrawMaterial>()
@@ -1752,8 +1752,12 @@ where
         let draw_alpha_mask_deferred = alpha_mask_deferred_draw_functions
             .read()
             .id::<DrawPrepass>();
-        let draw_shadows = shadow_draw_functions.read().id::<DrawPrepass>();
-        let draw_shadows_depth_only = shadow_draw_functions.read().id::<DrawDepthOnlyPrepass>();
+        let draw_shadows = shadow_draw_functions
+            .read()
+            .id::<DrawPrepass<DrawShadowMesh>>();
+        let draw_shadows_depth_only = shadow_draw_functions
+            .read()
+            .id::<DrawDepthOnlyPrepass<DrawShadowMesh>>();
 
         let draw_functions = SmallVec::from_const([
             (MainPassOpaqueDrawFunction.intern(), draw_opaque_pbr),

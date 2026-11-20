@@ -1600,20 +1600,20 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassEmptyMaterialB
     }
 }
 
-pub type DrawPrepass = (
+pub type DrawPrepass<D = DrawMesh> = (
     SetItemPipeline,
     SetPrepassViewBindGroup<0>,
     SetPrepassViewEmptyBindGroup<1>,
     SetMeshBindGroup<2>,
     SetMaterialBindGroup<3>,
-    DrawMesh,
+    D,
 );
 
-pub type DrawDepthOnlyPrepass = (
+pub type DrawDepthOnlyPrepass<D = DrawMesh> = (
     SetItemPipeline,
     SetPrepassViewBindGroup<0>,
     SetPrepassViewEmptyBindGroup<1>,
     SetMeshBindGroup<2>,
     SetPrepassEmptyMaterialBindGroup<3>,
-    DrawMesh,
+    D,
 );
