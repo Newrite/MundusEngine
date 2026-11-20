@@ -18,7 +18,8 @@ use crate::{
 use bevy::{
     app::AppExit,
     asset::RenderAssetUsages,
-    mesh::Indices,
+    mesh::{Indices, VertexAttributeValues, skinning::SkinnedMeshInverseBindposes},
+    pbr::MAX_JOINTS,
     prelude::*,
     render::{
         MainWorld,
@@ -30,7 +31,7 @@ use bevy::{
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use mundus_vfs::Vfs;
-use mundus_world::{MeshAsset, MeshGeometry, WorldIndex};
+use mundus_world::{MeshAsset, MeshGeometry, SkinRig, WorldIndex};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Demand {
@@ -72,11 +73,26 @@ struct Reservation {
 struct Loaded {
     allocation: Reservation,
     mesh: Handle<Mesh>,
+    skin: Option<PreparedSkin>,
+}
+
+pub(crate) struct PreparedSkin {
+    pub rig: Arc<SkinRig>,
+    pub inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
+}
+
+struct DecodedMesh {
+    mesh: Mesh,
+    skin: Option<(SkinRig, SkinnedMeshInverseBindposes)>,
 }
 
 enum Stage {
-    Reading(Task<(io::Result<Mesh>, u64)>),
-    Uploading { mesh: Handle<Mesh>, ready: bool },
+    Reading(Task<(io::Result<DecodedMesh>, u64)>),
+    Uploading {
+        mesh: Handle<Mesh>,
+        skin: Option<PreparedSkin>,
+        ready: bool,
+    },
 }
 
 struct Job {
@@ -147,18 +163,27 @@ impl MeshStream {
         delay: Duration,
         evidence: Option<(&Path, MeshAttachments)>,
     ) -> io::Result<Self> {
+        let mut slots = HashMap::with_capacity(index.meshes.len());
+        for (slot, mesh) in index.meshes.iter().enumerate() {
+            if let Some(layout) = mesh.skin
+                && u64::from(layout.joint_count) > MAX_JOINTS as u64
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "mesh {} needs {} skin joints, renderer supports {MAX_JOINTS}",
+                        mesh.id, layout.joint_count
+                    ),
+                ));
+            }
+            slots.insert(mesh.id.clone(), slot);
+        }
         let trace = evidence.map(|(dir, attachments)| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("meshes.csv"))?);
             writeln!(out,"frame,event,mesh,generation,main_lod,portal_lod,lod,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,space,placement,base,material_handle,x,y,z,qx,qy,qz,qw,instances")?;
             Ok(MeshTrace { out, attachments })
         }).transpose()?;
-        let slots = index
-            .meshes
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (m.id.clone(), i))
-            .collect();
         Ok(Self {
             vfs,
             index,
@@ -227,6 +252,9 @@ impl MeshStream {
         let loaded = self.active(slot)?;
         Some((loaded.allocation.tier, &loaded.mesh))
     }
+    pub(crate) fn selected_skin(&self, slot: usize) -> Option<&PreparedSkin> {
+        self.active(slot)?.skin.as_ref()
+    }
     pub(crate) fn startup_slot(
         &self,
         slot: usize,
@@ -270,8 +298,9 @@ impl MeshStream {
     // Bevy allocates distinct vertex and index buffers for large meshes.
     // Each buffer must fit the adapter independently of the total byte budget.
     fn device_fits(&self, tier: Tier) -> bool {
-        let lod = &self.index.meshes[tier.slot].lods[tier.level];
-        let vertices = u64::from(lod.vertices) * size_of::<mundus_world::MeshVertex>() as u64;
+        let asset = &self.index.meshes[tier.slot];
+        let lod = &asset.lods[tier.level];
+        let vertices = u64::from(lod.vertices) * asset.vertex_stride();
         let indices = u64::from(lod.indices) * size_of::<u32>() as u64;
         self.max_buffer_size
             .is_some_and(|limit| vertices.max(indices) <= limit)
@@ -287,7 +316,11 @@ impl MeshStream {
     fn range_size(&self, tier: Tier) -> (std::ops::Range<u64>, u64, u64) {
         let mesh = &self.index.meshes[tier.slot];
         let range = mesh.range(tier.level).expect("validated mesh range");
-        let bytes = range.end - range.start;
+        // Only vertex and index buffers consume the geometry budget. The range and
+        // its physical read bound also cover the rig payload of a weighted mesh.
+        let bytes = mesh
+            .geometry_bytes(tier.level)
+            .expect("validated mesh geometry");
         let read_bound =
             Vfs::range_read_bound(range.clone(), mesh.byte_len().expect("validated mesh size"))
                 .expect("valid range bound");
@@ -408,7 +441,11 @@ impl MeshStream {
         }
     }
 
-    fn poll(&mut self, meshes: &mut Assets<Mesh>) -> io::Result<()> {
+    fn poll(
+        &mut self,
+        meshes: &mut Assets<Mesh>,
+        inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+    ) -> io::Result<()> {
         let Some(mut job) = self.job.take() else {
             return Ok(());
         };
@@ -426,7 +463,7 @@ impl MeshStream {
                         self.note("discard_read", tier, r.generation, None, payload, None);
                         return Ok(());
                     }
-                    let mesh = match result {
+                    let decoded = match result {
                         Ok(mesh) => mesh,
                         Err(error) if tier.level != self.coarse(tier.slot) => {
                             warn!(
@@ -439,10 +476,14 @@ impl MeshStream {
                         }
                         Err(error) => return Err(error),
                     };
-                    let handle = meshes.add(mesh);
+                    let handle = meshes.add(decoded.mesh);
                     let id = handle.id();
                     job.stage = Stage::Uploading {
                         mesh: handle,
+                        skin: decoded.skin.map(|(rig, matrices)| PreparedSkin {
+                            rig: Arc::new(rig),
+                            inverse_bindposes: inverse_bindposes.add(matrices),
+                        }),
                         ready: false,
                     };
                     self.job = Some(job);
@@ -450,10 +491,15 @@ impl MeshStream {
                     return Ok(());
                 }
             }
-            Stage::Uploading { mesh, ready: true } => {
+            Stage::Uploading {
+                mesh,
+                skin,
+                ready: true,
+            } => {
                 let next = Loaded {
                     allocation: r,
                     mesh: mesh.clone(),
+                    skin: skin.take(),
                 };
                 if job.stale {
                     self.retire(next, "discard_gpu");
@@ -615,7 +661,7 @@ impl MeshStream {
             let geometry = asset
                 .decode_lod(tier.level, &read.bytes)
                 .map_err(io::Error::other);
-            (geometry.map(render_mesh), read.payload_bytes_read)
+            (geometry.and_then(render_mesh), read.payload_bytes_read)
         });
         self.generation += 1;
         let allocation = Reservation {
@@ -687,7 +733,8 @@ impl MeshStream {
         if self.trace.is_none() {
             return;
         }
-        let (range, bytes, bound) = self.range_size(tier);
+        let (range, _, bound) = self.range_size(tier);
+        let bytes = range.end - range.start;
         let reserved = self.reserved();
         let demand = self.demand.get(&tier.slot).copied().unwrap_or_default();
         let number = |x: Option<usize>| x.map(|x| x.to_string()).unwrap_or_default();
@@ -728,7 +775,7 @@ fn projected_level(asset: &MeshAsset, pixels: u32) -> usize {
         .unwrap_or(0)
 }
 
-fn render_mesh(geometry: MeshGeometry) -> Mesh {
+fn render_mesh(geometry: MeshGeometry) -> io::Result<DecodedMesh> {
     let mut positions = Vec::with_capacity(geometry.vertices.len());
     let mut normals = Vec::with_capacity(geometry.vertices.len());
     let mut uv = Vec::with_capacity(geometry.vertices.len());
@@ -737,14 +784,31 @@ fn render_mesh(geometry: MeshGeometry) -> Mesh {
         normals.push(v.normal);
         uv.push(v.uv);
     }
-    Mesh::new(
+    let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD,
     )
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
-    .with_inserted_indices(Indices::U32(geometry.indices))
+    .with_inserted_indices(Indices::U32(geometry.indices));
+    let skin = if let Some(skin) = geometry.skin {
+        let matrices = skin.rig.inverse_bindposes().map_err(io::Error::other)?;
+        let (joints, weights): (Vec<_>, Vec<_>) = skin
+            .influences
+            .into_iter()
+            .map(|v| (v.joints, v.weights))
+            .unzip();
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            VertexAttributeValues::Uint16x4(joints),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
+        Some((skin.rig, SkinnedMeshInverseBindposes::from(matrices)))
+    } else {
+        None
+    };
+    Ok(DecodedMesh { mesh, skin })
 }
 
 pub fn update(
@@ -752,6 +816,7 @@ pub fn update(
     projected: Res<PlacementDemand>,
     mut geometry: ResMut<MeshStream>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -760,7 +825,7 @@ pub fn update(
     geometry.frame += 1;
     if let Err(err) = geometry.collect(&projected).and_then(|()| {
         geometry.reconcile();
-        geometry.poll(&mut meshes)
+        geometry.poll(&mut meshes, &mut inverse_bindposes)
     }) {
         error!("mesh streaming: {err}");
         exit.write(AppExit::error());
@@ -793,7 +858,9 @@ pub fn observe_gpu(
     }
     if let Some(Job {
         allocation,
-        stage: Stage::Uploading { mesh, ready: false },
+        stage: Stage::Uploading {
+            mesh, ready: false, ..
+        },
         ..
     }) = &stream.job
     {
@@ -803,8 +870,12 @@ pub fn observe_gpu(
             allocator.mesh_vertex_slice(&id),
             allocator.mesh_index_slice(&id),
         ) {
-            let lod = &stream.index.meshes[r.tier.slot].lods[r.tier.level];
+            let asset = &stream.index.meshes[r.tier.slot];
+            let lod = &asset.lods[r.tier.level];
             if render.vertex_count != lod.vertices
+                || render.layout.0.layout().array_stride != asset.vertex_stride()
+                || render.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX) != asset.skin.is_some()
+                || render.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT) != asset.skin.is_some()
                 || !matches!(render.buffer_info,RenderMeshBufferInfo::Indexed {count,index_format:IndexFormat::Uint32} if count==lod.indices)
                 || vertices.range.end - vertices.range.start < lod.vertices
                 || indices.range.end - indices.range.start < lod.indices
