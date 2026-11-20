@@ -11,6 +11,7 @@ mod grass_patch_index;
 mod mesh;
 mod portal;
 mod records;
+mod skin;
 mod terrain;
 mod terrain_pages;
 mod texture;
@@ -27,6 +28,10 @@ pub use records::{
     BaseAlpha, BaseGeometry, BaseObject, Bounds, Placement, PlacementMarker, Primitive, Space,
     SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,
 };
+pub use skin::{
+    MeshSkin, RotationKey, RotationTrack, SkinJoint, SkinLayout, SkinPlayback, SkinRig,
+    VertexInfluences,
+};
 pub use terrain::{
     Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSampleChange, TerrainSurface,
 };
@@ -38,7 +43,7 @@ pub use texture::{MipTail, TextureAsset, TextureLayout};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
 pub const USER_LAYER_KEY: &str = "world/portal-lab/edits.json";
-pub const WORLD_FORMAT_VERSION: u32 = 6;
+pub const WORLD_FORMAT_VERSION: u32 = 7;
 pub const USER_LAYER_FORMAT_VERSION: u32 = 7;
 
 #[derive(Debug, Error)]

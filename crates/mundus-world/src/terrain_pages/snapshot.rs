@@ -1,7 +1,7 @@
 use super::{SourceVertex, TerrainLayout, TerrainLod, TerrainPage, Topology};
 use crate::{TerrainSample, WorldError, invalid};
 
-/// Immutable inputs for one addressed geometry product and its V6 dependency digest.
+/// Immutable inputs for one addressed geometry product and its dependency digest.
 /// The snapshot owns the retained center samples and their four source-grid normal heights.
 /// Capture makes at most five reader calls per retained vertex, including clamped edges.
 pub struct TerrainGeometrySnapshot {
@@ -13,7 +13,7 @@ pub struct TerrainGeometrySnapshot {
 }
 
 impl TerrainGeometrySnapshot {
-    /// Same identity used by the V6 cooker's cache for this page LOD or overview tile.
+    /// Same identity used by the cooker's cache for this page LOD or overview tile.
     pub fn source_hash(&self) -> [u8; 32] {
         self.source_hash
     }

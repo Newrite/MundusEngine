@@ -27,9 +27,13 @@ def authored_ranges(index_path):
     for mesh in index["meshes"]:
         start = 0
         tiers = []
-        for lod in mesh["lods"]:
-            end = start + 32 * lod["vertices"] + 4 * lod["indices"]
-            tiers.append((start, end))
+        skin = mesh.get("skin")
+        for level, lod in enumerate(mesh["lods"]):
+            geometry = (56 if skin else 32) * lod["vertices"] + 4 * lod["indices"]
+            end = start + geometry
+            if skin and level == len(mesh["lods"]) - 1:
+                end += skin["rig_bytes"]
+            tiers.append((start, end, geometry))
             start = end
         ranges[mesh["id"]] = tiers
     return ranges
@@ -69,7 +73,7 @@ def verify(rows, ranges, loose, limited):
         require((mesh, row["generation"], row["lod"], row["start"], row["end"]) in requests,
                 f"{mesh}: completed range read has no matching request")
         start, end = int(row["start"]), int(row["end"])
-        require((start, end) == ranges[mesh][level], f"{mesh}: read was outside the indexed LOD")
+        require((start, end) == ranges[mesh][level][:2], f"{mesh}: read was outside the indexed LOD")
         logical, actual = int(row["logical_bytes"]), int(row["payload_bytes_read"])
         limit = int(row["read_bound"])
         require(logical == end - start and logical <= actual <= limit <= int(row["read_budget"]),
@@ -79,7 +83,7 @@ def verify(rows, ranges, loose, limited):
     live = {}
     for row in rows:
         event, handle = row["event"], row["mesh_handle"]
-        allocation = (row["mesh"], row["lod"], int(row["logical_bytes"]))
+        allocation = (row["mesh"], row["lod"], ranges[row["mesh"]][int(row["lod"])][2])
         if event == "gpu_ready":
             require(handle and handle not in live, "duplicate or missing GPU mesh handle")
             live[handle] = allocation
