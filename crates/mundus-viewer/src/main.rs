@@ -523,6 +523,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             settings.load_delay,
             output,
         )?
+        .with_coarse_jobs(settings.terrain_coarse_jobs)
         .with_colors(settings.terrain_colors),
     )
     .insert_resource(settings.exterior_view)

@@ -154,6 +154,26 @@ impl Fixture {
         true
     }
 
+    fn schedule(&mut self) {
+        IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(1).build());
+        self.terrain
+            .schedule(&mut self.rooms, &mut self.world.commands(), None)
+            .unwrap();
+    }
+
+    fn ready_coarse_uploads(&mut self) {
+        for job in &mut self.terrain.coarse_jobs {
+            job.stage = Stage::Uploading {
+                buffers: Uploaded {
+                    surface: Buffer::new(Mesh::from(Cuboid::default()), &mut self.meshes),
+                    grass: vec![],
+                    counts: default(),
+                },
+                ready: true,
+            };
+        }
+    }
+
     fn confirm(&mut self) {
         let Stage::Uploading { ready, .. } = &mut self.terrain.job.as_mut().unwrap().stage else {
             unreachable!()
@@ -176,6 +196,129 @@ impl Fixture {
                 &mut self.world.commands(),
             )
             .unwrap();
+    }
+}
+
+#[test]
+fn parallel_coarse_keeps_mandatory_coverage_ahead_of_optional_fine() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.terrain.coarse_job_limit = 4;
+    let eye = Vec3::splat(49.);
+    let target = Vec3::new(65., 49., 49.);
+    let source = f.terrain.rooms["yard"].source.clone();
+    f.terrain.rooms.get_mut("yard").unwrap().eye = Some(eye.xz());
+    for coord in source.window([3, 3], 1) {
+        f.upload_at(coord, 0, true);
+        f.poll();
+    }
+    // A previously allowed fine upload cannot hold the mandatory coarse slots.
+    f.upload_at([3, 3], 0, false);
+    f.terrain.job.as_mut().unwrap().request.lod = TerrainLod::Fine;
+    f.terrain.request_steps(("yard", target), None);
+    f.terrain.admit_views("yard").unwrap();
+    f.schedule();
+    f.schedule();
+    assert_eq!(
+        f.terrain
+            .coarse_jobs
+            .iter()
+            .map(|job| job.request.coord)
+            .collect::<Vec<_>>(),
+        vec![[5, 2], [5, 3], [5, 4]]
+    );
+    assert_eq!(f.terrain.flight_coverage("yard", eye), Some((9, 9)));
+    assert_eq!(f.terrain.flight_coverage("yard", target), Some((9, 6)));
+    f.ready_coarse_uploads();
+    f.poll();
+    assert!(f.terrain.job.is_some());
+    assert!(f.terrain.coarse_jobs.is_empty());
+    assert_eq!(f.terrain.flight_coverage("yard", target), Some((9, 9)));
+}
+
+#[test]
+fn parallel_coarse_bounds_the_whole_batch_and_retires_stale_uploads() {
+    for (read_pages, gpu_pages, expected) in [(16, 16, 4), (2, 16, 2), (16, 3, 3)] {
+        let mut f = Fixture::grid(64, 64, false);
+        f.terrain.coarse_job_limit = 4;
+        let room = f.terrain.rooms.get_mut("yard").unwrap();
+        room.eye = Some(Vec2::splat(49.));
+        room.cores.first = Some([3, 3]);
+        let cost = room.source.coarse_cost([2, 2]);
+        f.terrain.budgets = Budgets {
+            read_bytes: read_pages * cost.read,
+            gpu_bytes: gpu_pages * cost.gpu,
+        };
+        f.schedule();
+        f.schedule();
+        assert_eq!(f.terrain.coarse_jobs.len(), expected);
+        assert_eq!(
+            f.terrain
+                .coarse_jobs
+                .iter()
+                .map(|j| j.request.coord)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            expected
+        );
+        assert!(f.terrain.job.is_none());
+        assert_eq!(f.terrain.reserved, expected as u64 * cost.gpu);
+        assert_eq!(f.terrain.counts("yard"), (0, 0));
+        f.terrain.rooms.get_mut("yard").unwrap().revision += 1;
+        f.ready_coarse_uploads();
+        f.poll();
+        assert_eq!(f.terrain.counts("yard"), (0, 0));
+        assert!(f.terrain.coarse_jobs.is_empty());
+        assert_eq!(f.terrain.retired.len(), expected);
+        assert_eq!(f.terrain.reserved, expected as u64 * cost.gpu);
+        f.release();
+        assert_eq!(f.terrain.reserved, 0);
+    }
+}
+
+#[test]
+fn one_page_read_budget_makes_progress_with_four_coarse_slots() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.terrain.coarse_job_limit = 4;
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.eye = Some(Vec2::splat(49.));
+    room.cores.first = Some([3, 3]);
+    f.terrain.budgets.read_bytes = room.source.coarse_cost([3, 3]).read;
+    for attached in 1..=9 {
+        f.schedule();
+        assert_eq!(f.terrain.coarse_jobs.len(), 1);
+        f.ready_coarse_uploads();
+        f.poll();
+        assert_eq!(f.terrain.counts("yard").0, attached);
+    }
+    assert_eq!(
+        f.terrain.flight_coverage("yard", Vec3::splat(49.)),
+        Some((9, 9))
+    );
+}
+
+#[test]
+fn serial_prefetch_counts_against_the_parallel_coarse_limit() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.terrain.coarse_job_limit = 4;
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.eye = Some(Vec2::splat(49.));
+    room.cores.first = Some([3, 3]);
+    f.upload_at([1, 1], 0, false);
+    f.schedule();
+    assert_eq!(f.terrain.coarse_jobs.len(), 3);
+    let job = f.terrain.job.as_ref().unwrap();
+    assert_eq!(job.request.coord, [1, 1]);
+    assert_eq!(job.request.lod, TerrainLod::Coarse);
+}
+
+#[test]
+fn parallel_setting_keeps_nonlocal_and_editor_jobs_serial() {
+    for mut f in [Fixture::new(3, false), Fixture::grid(64, 64, true)] {
+        f.terrain.coarse_job_limit = 4;
+        f.schedule();
+        f.schedule();
+        assert!(f.terrain.job.is_some());
+        assert!(f.terrain.coarse_jobs.is_empty());
     }
 }
 
@@ -342,8 +485,9 @@ fn editing_two_pages() -> Fixture {
 fn failing_last_group_upload_keeps_both_draws_and_releases_both_replacements() {
     let mut f = editing_two_pages();
     let old = [0, 1].map(|x| f.terrain.binding("yard", [x, 0]).unwrap());
+    let job = f.terrain.job.take().unwrap();
     f.terrain
-        .reject_upload("invalid vertex allocation")
+        .reject_upload(job, "invalid vertex allocation")
         .unwrap();
     assert_eq!(f.terrain.edit_status("yard").unwrap().phase, "failed");
     assert_eq!(f.terrain.edit_status("yard").unwrap().published, 0);
@@ -551,8 +695,9 @@ fn failed_edge_upload_preserves_confirmed_camera_and_other_directions() {
         f.poll();
     }
     f.upload_at([4, 2], 0, false);
+    let job = f.terrain.job.take().unwrap();
     f.terrain
-        .reject_upload("unexpected vertex allocation")
+        .reject_upload(job, "unexpected vertex allocation")
         .unwrap();
     assert_eq!(
         f.terrain.flight_coverage("yard", Vec3::splat(33.)),

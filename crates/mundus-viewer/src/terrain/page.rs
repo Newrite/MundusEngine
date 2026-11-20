@@ -38,6 +38,7 @@ pub(crate) struct PageSource {
     pub full_coarse_gpu: u128,
     coarse: [[Cost; 2]; 2],
     pub coarse_read: u64,
+    pub(super) coarse_gpu: u64,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -62,6 +63,7 @@ impl PageSource {
             full_coarse_gpu: 0,
             coarse: default(),
             coarse_read: 0,
+            coarse_gpu: 0,
         };
         // The four possible shapes include thin partial pages, which can
         // cost more than a full page because of their different triangulation.
@@ -72,6 +74,7 @@ impl PageSource {
             for (z, rows) in [nz - 1, 1].into_iter().enumerate() {
                 let cost = source.coarse[x][z];
                 source.coarse_read = source.coarse_read.max(cost.read);
+                source.coarse_gpu = source.coarse_gpu.max(cost.gpu);
                 source.full_coarse_gpu +=
                     u128::from(cols) * u128::from(rows) * u128::from(cost.gpu);
             }
@@ -114,6 +117,9 @@ impl PageSource {
         let [w, h] = self.layout.page_counts();
         (coord[0] < w && coord[1] < h)
             .then(|| (u64::from(coord[1]) * u64::from(w) + u64::from(coord[0])) as usize)
+    }
+    pub(super) fn is_cooked(&self) -> bool {
+        matches!(self.data, PageData::Cooked)
     }
     pub(super) fn is_editor(&self) -> bool {
         matches!(self.data, PageData::Editor)
