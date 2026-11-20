@@ -4751,7 +4751,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         let batch_range = match static_instances.into_inner().draw(item, Some(mesh_asset_id)) {
             static_instances::Draw::Ordinary => item.batch_range().clone(),
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
-            static_instances::Draw::Ready(_, count) => 0..count,
+            static_instances::Draw::Ready(_, range) => range,
         };
 
         // Draw either directly or indirectly, as appropriate. If we're in
