@@ -290,7 +290,9 @@ impl TerrainFlightRoute {
             directory.join("flight_setup.json"),
             serde_json::to_vec_pretty(&setup)?,
         )?;
-        let allocator_column = if cfg!(feature = "allocator-metrics") {
+        let allocator_column = if cfg!(all(feature = "allocator-metrics", target_os = "windows")) {
+            ",rust_live_requested_bytes,pool_before_ns,pool_after_ns"
+        } else if cfg!(feature = "allocator-metrics") {
             ",rust_live_requested_bytes"
         } else {
             ""
@@ -729,7 +731,16 @@ fn window_pixel_variation(image: &Image) -> Result<bool, Box<dyn Error>> {
 }
 
 fn finish_sample_row(writer: &mut impl Write) -> io::Result<()> {
-    #[cfg(feature = "allocator-metrics")]
+    #[cfg(all(feature = "allocator-metrics", target_os = "windows"))]
+    {
+        use wgpu::hal::vulkan::memory_probe_now_ns;
+
+        let before = memory_probe_now_ns();
+        let bytes = crate::allocator_metrics::live_requested_bytes();
+        let after = memory_probe_now_ns();
+        write!(writer, ",{bytes},{before},{after}")?;
+    }
+    #[cfg(all(feature = "allocator-metrics", not(target_os = "windows")))]
     write!(
         writer,
         ",{}",
