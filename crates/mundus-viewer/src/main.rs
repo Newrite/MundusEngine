@@ -1,5 +1,6 @@
 mod config;
 mod editor;
+mod viewport_pick_proof;
 mod environment;
 mod geometry;
 mod portal;
@@ -515,6 +516,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             app.add_plugins(EguiPlugin::default())
                 .add_systems(EguiPrimaryContextPass, editor::panel);
             if output.is_none() && capture_spawn.is_none() {
+                if let Some(layer) = user_dir.as_deref() {
+                    viewport_pick_proof::install(&mut app, layer)?;
+                }
                 app.add_systems(
                     PostUpdate,
                     editor::viewport_pick::pick
