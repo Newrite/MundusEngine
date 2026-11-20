@@ -88,10 +88,13 @@ impl PreparedPlacements {
                     }
                     BaseGeometry::Mesh { mesh } => {
                         let slot = slots.meshes[mesh];
-                        (
-                            SubjectBounds::mesh(pose, world.meshes[slot].bounds),
-                            Some(slot),
-                        )
+                        let local = world.meshes[slot].bounds;
+                        let bounds = if editor {
+                            SubjectBounds::authored_mesh(pose, local)
+                        } else {
+                            SubjectBounds::mesh(pose, local)
+                        };
+                        (bounds, Some(slot))
                     }
                 };
                 PlacementSubject {
@@ -1481,6 +1484,64 @@ mod tests {
                 .id(),
             id
         );
+    }
+
+    #[test]
+    fn placement_ray_preserves_authored_mesh_endpoints_at_f32_extremes() {
+        let mut world = mundus_world::WorldIndex::from_bytes(include_bytes!(
+            "../../../data/portal-lab/world/portal-lab/index.json"
+        ))
+        .unwrap();
+        let cases = [
+            (
+                "sculpture",
+                [16_777_216.0, -1.0, -1.0],
+                [16_777_218.0, 1.0, 1.0],
+                4.0,
+            ),
+            ("obelisk", [-2.0e38, -1.0, -1.0], [2.0e38, 1.0, 1.0], 0.0),
+        ];
+        let records: Vec<_> = cases
+            .into_iter()
+            .map(|(id, min, max, z)| {
+                world
+                    .meshes
+                    .iter_mut()
+                    .find(|mesh| mesh.id == id)
+                    .unwrap()
+                    .bounds = mundus_world::Bounds { min, max };
+                Placement {
+                    id: id.into(),
+                    base: id.into(),
+                    marker: None,
+                    origin: None,
+                    pose: mundus_world::Pose {
+                        translation: [0.0, 0.0, z],
+                        ..mundus_world::Pose::IDENTITY
+                    },
+                }
+            })
+            .collect();
+        let scene = SceneIndex::new(Arc::new(world));
+        let editor = PreparedPlacements::new(records.clone(), &scene.0, &scene.2, true);
+        let runtime = PreparedPlacements::new(records, &scene.0, &scene.2, false);
+        for (ordinal, (_, min, max, z)) in cases.into_iter().enumerate() {
+            let bounds = editor.index.subject(ordinal).bounds;
+            let translation = Vec3::Z * z;
+            assert_eq!(
+                bounds.world_bounds(),
+                [
+                    Vec3::from_array(min) + translation,
+                    Vec3::from_array(max) + translation,
+                ]
+            );
+            assert!(bounds.center.is_finite() && bounds.radius.is_finite());
+            let ray = Ray3d::new(Vec3::new(max[0], 0.0, z + 3.0), Dir3::NEG_Z);
+            assert_eq!(editor.index.pick(ray, 2.0), Some(ordinal));
+            assert_eq!(runtime.index.pick(ray, 2.0), None);
+        }
+        assert!(runtime.index.subject(0).bounds.world_bounds()[1].x < cases[0].2[0]);
+        assert!(!runtime.index.subject(1).bounds.world_bounds()[1].is_finite());
     }
 
     #[test]
