@@ -239,7 +239,8 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     };
     let static_ticks = [static_root, static_draw].map(|e| global_tick(app.world(), e));
     let posed = *app.world().get::<GlobalTransform>(joints[1]).unwrap();
-    app.world_mut().resource_mut::<crate::skin::SkinClock>().0 = 0.75;
+    let seconds = 0.75;
+    app.world_mut().resource_mut::<crate::skin::SkinClock>().0 = seconds;
     app.update();
     assert_ne!(
         *app.world().get::<GlobalTransform>(joints[1]).unwrap(),
@@ -250,6 +251,32 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         static_ticks,
         "advancing SkinClock must leave the static transform tree untouched"
     );
+    let rest = Quat::from_array(rig.joints[1].rest.rotation).normalize();
+    let pose_ticks = [first, second].map(|draw| {
+        let world = app.world();
+        let placement = &world.get::<PlacementIdentity>(draw).unwrap().record;
+        let phase = rig.phase_seconds(&main, &placement.id);
+        let expected = (rest * rig.tracks[0].sample(rig.loop_time(seconds, phase))).normalize();
+        let joint = world.get::<SkinnedMesh>(draw).unwrap().joints[1];
+        let transform = world.entity(joint).get_ref::<Transform>().unwrap();
+        assert_eq!(
+            transform.rotation.to_array().map(f32::to_bits),
+            expected.to_array().map(f32::to_bits)
+        );
+        (joint, transform.last_changed())
+    });
+    app.update();
+    for (joint, tick) in pose_ticks {
+        assert_eq!(
+            app.world()
+                .entity(joint)
+                .get_ref::<Transform>()
+                .unwrap()
+                .last_changed(),
+            tick,
+            "sampling the same pose must preserve the local transform change tick"
+        );
+    }
     let animated_root = app.world().get::<ChildOf>(first).unwrap().parent();
     assert_ne!(static_root, animated_root);
     assert!(app.world().get::<ChildOf>(animated_root).is_none());
