@@ -159,16 +159,32 @@ impl PlacementIndex {
         self.pick_ordinals.is_some()
     }
 
-    pub(super) fn pick(&self, ray: Ray3d, max_distance: f32) -> Option<usize> {
-        self.pick_with(ray, max_distance, &mut || {})
+    pub(super) fn pick_hit(&self, ray: Ray3d, max_distance: f32) -> Option<PlacementHit> {
+        self.pick_hit_with(ray, max_distance, &mut || {})
     }
 
+    #[cfg(test)]
+    pub(super) fn pick(&self, ray: Ray3d, max_distance: f32) -> Option<usize> {
+        self.pick_hit(ray, max_distance).map(|hit| hit.ordinal)
+    }
+
+    #[cfg(test)]
     fn pick_with(
         &self,
         ray: Ray3d,
         max_distance: f32,
         inspect: &mut impl FnMut(),
     ) -> Option<usize> {
+        self.pick_hit_with(ray, max_distance, inspect)
+            .map(|hit| hit.ordinal)
+    }
+
+    fn pick_hit_with(
+        &self,
+        ray: Ray3d,
+        max_distance: f32,
+        inspect: &mut impl FnMut(),
+    ) -> Option<PlacementHit> {
         let ordinals = self.pick_ordinals.as_deref()?;
         if max_distance.is_nan()
             || max_distance < 0.0
@@ -191,7 +207,10 @@ impl PlacementIndex {
                 query.search(group.root, group.subjects.clone());
             }
         }
-        query.ordinal
+        Some(PlacementHit {
+            ordinal: query.ordinal?,
+            distance: query.distance,
+        })
     }
 
     pub(super) fn maximum(
@@ -253,6 +272,11 @@ impl PlacementIndex {
             }
         }
     }
+}
+
+pub(crate) struct PlacementHit {
+    pub ordinal: usize,
+    pub distance: f64,
 }
 
 struct RayPick<'a, F> {

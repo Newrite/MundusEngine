@@ -43,7 +43,7 @@ use mundus_vfs::Vfs;
 use mundus_world::{
     BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, Primitive, SpaceScene, Sun,
 };
-use spatial::{PlacementIndex, PlacementSubject};
+use spatial::{PlacementHit, PlacementIndex, PlacementSubject};
 
 mod authoring;
 mod batches;
@@ -407,17 +407,29 @@ impl Stream {
         })
     }
 
-    pub(crate) fn pick_placement(
+    pub(crate) fn pick_placement_hit(
+        &self,
+        space: &str,
+        context: PlacementPickContext,
+        ray: Ray3d,
+        max_distance: f32,
+    ) -> Option<PlacementHit> {
+        if self.placement_pick_context(space, context.camera)? != context {
+            return None;
+        }
+        self.resident.get(space)?.index.pick_hit(ray, max_distance)
+    }
+
+    #[cfg(test)]
+    fn pick_placement(
         &self,
         space: &str,
         context: PlacementPickContext,
         ray: Ray3d,
         max_distance: f32,
     ) -> Option<usize> {
-        if self.placement_pick_context(space, context.camera)? != context {
-            return None;
-        }
-        self.resident.get(space)?.index.pick(ray, max_distance)
+        self.pick_placement_hit(space, context, ray, max_distance)
+            .map(|hit| hit.ordinal)
     }
 
     pub(crate) fn startup_mesh_coverage(
@@ -1537,7 +1549,9 @@ mod tests {
             );
             assert!(bounds.center.is_finite() && bounds.radius.is_finite());
             let ray = Ray3d::new(Vec3::new(max[0], 0.0, z + 3.0), Dir3::NEG_Z);
-            assert_eq!(editor.index.pick(ray, 2.0), Some(ordinal));
+            let hit = editor.index.pick_hit(ray, 2.0).unwrap();
+            assert_eq!(hit.ordinal, ordinal);
+            assert_eq!(hit.distance, 2.0);
             assert_eq!(runtime.index.pick(ray, 2.0), None);
         }
         assert!(runtime.index.subject(0).bounds.world_bounds()[1].x < cases[0].2[0]);
