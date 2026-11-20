@@ -28,6 +28,7 @@ use timeline::{Clock, Frame, GameTimeline, RenderTimeline, Snapshot};
 use writer::Job;
 
 const RING_SLOTS: usize = 8;
+const SHUTDOWN_POLL_TIMEOUT_MS: u64 = 250;
 const FREE: u8 = 0;
 const ENCODING: u8 = 1;
 const SUBMITTED: u8 = 2;
@@ -41,6 +42,8 @@ struct Slot {
 }
 
 struct Queries {
+    #[cfg(not(target_arch = "wasm32"))]
+    device: wgpu::Device,
     set: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     slots: [Slot; RING_SLOTS],
@@ -102,12 +105,44 @@ impl Timing {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_submitted_at_shutdown<'a>(
+    mut slots: impl Iterator<Item = &'a AtomicU8>,
+    poll: impl FnOnce(wgpu::PollType) -> Result<wgpu::PollStatus, wgpu::PollError>,
+) -> &'static str {
+    if !slots.any(|slot| slot.load(Ordering::Acquire) == SUBMITTED) {
+        return "not_attempted";
+    }
+    if thread::panicking() {
+        return "skipped_unwinding";
+    }
+    match poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(std::time::Duration::from_millis(SHUTDOWN_POLL_TIMEOUT_MS)),
+    }) {
+        Ok(status) if status.wait_finished() => "completed",
+        Ok(_) => "incomplete",
+        Err(wgpu::PollError::Timeout) => "timeout",
+        Err(_) => "poll_error",
+    }
+}
+
 impl Drop for Timing {
     fn drop(&mut self) {
         if let Some(row) = self.next_row.take() {
             self.skipped(row, "not_submitted");
         }
-        // Teardown only. The consumer never waits for a GPU callback.
+        // The final render update has returned. Give submitted mappings one
+        // bounded wait before the consumer closes its pending rows.
+        #[cfg(not(target_arch = "wasm32"))]
+        let shutdown_poll = self.queries.as_ref().map_or("not_attempted", |queries| {
+            poll_submitted_at_shutdown(
+                queries.slots.iter().map(|slot| slot.status.as_ref()),
+                |poll| queries.device.poll(poll),
+            )
+        });
+        #[cfg(target_arch = "wasm32")]
+        let shutdown_poll = "not_attempted";
         let _ = self.jobs.send(Job::Finish(
             serde_json::json!({
                 "scope": "render_graph_queue",
@@ -118,6 +153,8 @@ impl Drop for Timing {
                 "extracted": self.extracted,
                 "submitted": self.submitted,
                 "writer_full": self.writer_full,
+                "shutdown_poll": shutdown_poll,
+                "shutdown_poll_timeout_ms": SHUTDOWN_POLL_TIMEOUT_MS,
             }),
             self.timeline.finish(),
         ));
@@ -202,6 +239,8 @@ fn initialize(
     // Queue order protects the shared queries and resolve buffer. Only the copied
     // staging buffer can still be owned by a CPU mapping when the next frame begins.
     timing.queries = Some(Queries {
+        #[cfg(not(target_arch = "wasm32"))]
+        device: raw.clone(),
         set: raw.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("flight graph timestamps"),
             ty: wgpu::QueryType::Timestamp,
@@ -341,6 +380,48 @@ fn acknowledge_submission(mut timing: ResMut<Timing>) {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shutdown_poll_waits_only_for_submitted_timestamp_slots() {
+        let slots = [FREE, ENCODING, MAPPED, MAP_ERROR].map(AtomicU8::new);
+        for slots in [&slots[..], &[]] {
+            assert_eq!(
+                poll_submitted_at_shutdown(slots.iter(), |_| panic!("unexpected device wait")),
+                "not_attempted"
+            );
+        }
+
+        let slots = [ENCODING, SUBMITTED, SUBMITTED].map(AtomicU8::new);
+        let outcome = poll_submitted_at_shutdown(slots.iter(), |poll| {
+            assert!(matches!(
+                poll,
+                wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(timeout),
+                } if timeout == std::time::Duration::from_millis(250)
+            ));
+            slots[1].store(MAPPED, Ordering::Release);
+            slots[2].store(MAP_ERROR, Ordering::Release);
+            Ok(wgpu::PollStatus::QueueEmpty)
+        });
+        assert_eq!(outcome, "completed");
+        assert_eq!(
+            slots.map(AtomicU8::into_inner),
+            [ENCODING, MAPPED, MAP_ERROR]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shutdown_poll_timeout_keeps_the_submitted_slot_pending() {
+        let pending = AtomicU8::new(SUBMITTED);
+        let outcome = poll_submitted_at_shutdown(std::iter::once(&pending), |_| {
+            Err(wgpu::PollError::Timeout)
+        });
+        assert_eq!(outcome, "timeout");
+        assert_eq!(pending.into_inner(), SUBMITTED);
+    }
+
     #[test]
     fn gpu_frame_timing_accounts_for_extracted_rows_without_a_render_or_writer_slot() {
         let (jobs, receiver) = sync_channel(1);
@@ -378,6 +459,7 @@ mod tests {
             assert_eq!(counts["extracted"], 3);
             assert_eq!(counts["submitted"], 0);
             assert_eq!(counts["writer_full"], 1);
+            assert_eq!(counts["shutdown_poll"], "not_attempted");
             assert!(render.last.is_some());
         });
         drop(timing);
