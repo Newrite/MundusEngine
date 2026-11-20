@@ -349,7 +349,10 @@
         "66–100 (07:56–12:21) game, render and GPU timelines",
         "101–146 (12:30–18:54) task dependencies, finalization and command-list translation",
         "147–178 (19:02–22:45) GPU profiling, queue overlap and dependencies",
-        "349–368 (43:38–46:00) transient hitches and headroom"
+        "179–233 (22:52–29:24) foliage assemblies, wind and distance representations",
+        "234–296 (29:30–37:13) bounded far proxies and staggered updates",
+        "297–348 (37:22–43:30) shadow budgets and intermediate render resolution",
+        "349–368 (43:38–46:00) transient hitches and camera-cut occlusion"
       ],
       "lessons": [
         {
