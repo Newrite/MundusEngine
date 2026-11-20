@@ -42,8 +42,23 @@ struct Frame<'a, C> {
     cursor: Option<Vec2>,
     view: Option<View<C>>,
     space: &'a str,
+    gui: GuiPointer,
+}
+
+#[derive(Clone, Copy, Default)]
+struct GuiPointer {
     popup_open: bool,
-    gui_owns_pointer: bool,
+    captured: bool,
+}
+
+impl From<&EguiWantsInput> for GuiPointer {
+    fn from(gui: &EguiWantsInput) -> Self {
+        Self {
+            popup_open: gui.is_popup_open(),
+            // Hover depends on each event's position. This snapshot only tracks active capture.
+            captured: gui.is_using_pointer(),
+        }
+    }
 }
 
 pub(crate) struct ViewportClicks<C> {
@@ -87,11 +102,11 @@ impl<C: Copy + PartialEq> ViewportClicks<C> {
         }
 
         // An outside click may already have closed a popup in this egui pass.
-        let popup_owned = self.popup_open || frame.popup_open;
-        self.popup_open = frame.popup_open;
+        let popup_owned = self.popup_open || frame.gui.popup_open;
+        self.popup_open = frame.gui.popup_open;
         let view = frame
             .view
-            .filter(|_| frame.focused && !popup_owned && !frame.gui_owns_pointer);
+            .filter(|_| frame.focused && !popup_owned && !frame.gui.captured);
         let eligible = |position: Vec2| {
             view.filter(|view| {
                 position.cmpge(view.viewport.min).all()
@@ -272,8 +287,7 @@ pub(crate) fn pick(
             cursor: window.cursor_position(),
             view,
             space: &pilot.space,
-            popup_open: gui.is_popup_open(),
-            gui_owns_pointer: gui.wants_any_pointer_input(),
+            gui: GuiPointer::from(gui.as_ref()),
         },
         events.read(),
         |position| {
