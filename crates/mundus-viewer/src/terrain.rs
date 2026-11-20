@@ -28,10 +28,7 @@ use crate::{
 use bevy::{
     app::AppExit,
     asset::{StrongHandle, UntypedAssetId},
-    camera::{
-        primitives::Aabb,
-        visibility::{NoFrustumCulling, VisibilityRange},
-    },
+    camera::{primitives::Aabb, visibility::NoFrustumCulling},
     ecs::system::EntityCommands,
     pbr::PreparedMaterial,
     prelude::*,
@@ -124,13 +121,8 @@ impl Buffer {
 }
 struct Uploaded {
     surface: Buffer,
-    grass: Vec<GrassBuffer>,
+    grass: Vec<(Buffer, Handle<StandardMaterial>)>,
     counts: GrassCounts,
-}
-struct GrassBuffer {
-    buffer: Buffer,
-    material: Handle<StandardMaterial>,
-    bounds: Option<Aabb>,
 }
 impl Uploaded {
     fn confirmed(
@@ -140,9 +132,9 @@ impl Uploaded {
         materials: &ErasedRenderAssets<PreparedMaterial>,
     ) -> Result<bool, String> {
         let mut ready = self.surface.uploaded(meshes, allocator)?;
-        for grass in &self.grass {
-            ready &= materials.get(grass.material.id()).is_some();
-            ready &= grass.buffer.uploaded(meshes, allocator)?;
+        for (grass, material) in &self.grass {
+            ready &= materials.get(material.id()).is_some();
+            ready &= grass.uploaded(meshes, allocator)?;
         }
         Ok(ready)
     }
@@ -796,7 +788,7 @@ impl TerrainStream {
         let id = a.buffers.surface.mesh.id();
         let counts = a.buffers.counts;
         let ids = std::iter::once(id)
-            .chain(a.buffers.grass.iter().map(|g| g.buffer.mesh.id()))
+            .chain(a.buffers.grass.iter().map(|(g, _)| g.mesh.id()))
             .collect();
         self.note(event, &a.request, Some(id), 0, counts)?;
         self.retired.push(Retired {
@@ -1090,7 +1082,6 @@ impl TerrainStream {
         commands: &mut Commands,
     ) -> io::Result<()> {
         let r = a.request.clone();
-        let detail_radius = self.detail_radius_meters;
         let room = self.rooms.get_mut(&r.space).expect("current room");
         let layers = stream.layers(&r.space);
         let mesh = &a.buffers.surface.mesh;
@@ -1137,26 +1128,20 @@ impl TerrainStream {
                 if p.visible {
                     stream.bind_terrain_lod(&r.space, p.entity, id);
                 }
-                let fade = blade_fade(&room.source, detail_radius);
                 let grass_entities = a
                     .buffers
                     .grass
                     .iter()
-                    .map(|grass| {
-                        let mut entity = commands.spawn((
-                            ChildOf(p.entity),
-                            Mesh3d(grass.buffer.mesh.clone()),
-                            MeshMaterial3d(grass.material.clone()),
-                            Transform::IDENTITY,
-                            layers.clone(),
-                        ));
-                        if let Some(bounds) = grass.bounds {
-                            entity.insert(bounds);
-                            if let Some(fade) = &fade {
-                                entity.insert(fade.clone());
-                            }
-                        }
-                        entity.id()
+                    .map(|(g, mat)| {
+                        commands
+                            .spawn((
+                                ChildOf(p.entity),
+                                Mesh3d(g.mesh.clone()),
+                                MeshMaterial3d(mat.clone()),
+                                Transform::IDENTITY,
+                                layers.clone(),
+                            ))
+                            .id()
                     })
                     .collect();
                 p.fine = Some(Fine {
@@ -1294,30 +1279,17 @@ impl TerrainStream {
                             grass: built
                                 .grass
                                 .into_iter()
-                                .map(
-                                    |page::GrassMesh {
-                                         mesh,
-                                         material,
-                                         bounds,
-                                     }| {
-                                        let key = material
-                                            .base_color
-                                            .to_srgba()
-                                            .to_f32_array()
-                                            .map(f32::to_bits);
-                                        let material = crate::stream::shared_asset(
-                                            &mut self.grass_materials,
-                                            key,
-                                            materials,
-                                            || material,
-                                        );
-                                        GrassBuffer {
-                                            buffer: Buffer::new(mesh, meshes),
-                                            material,
-                                            bounds,
-                                        }
-                                    },
-                                )
+                                .map(|(m, mat)| {
+                                    let key =
+                                        mat.base_color.to_srgba().to_f32_array().map(f32::to_bits);
+                                    let shared = crate::stream::shared_asset(
+                                        &mut self.grass_materials,
+                                        key,
+                                        materials,
+                                        || mat,
+                                    );
+                                    (Buffer::new(m, meshes), shared)
+                                })
                                 .collect(),
                             counts: built.counts,
                         },
@@ -1732,21 +1704,6 @@ impl TerrainStream {
         }
         Ok(())
     }
-}
-
-fn blade_fade(source: &PageSource, detail_radius: f32) -> Option<VisibilityRange> {
-    let distance = if source.local() {
-        // Fine pages in a local cover are restricted to two pages from the eye's cell.
-        detail_radius
-            .min(2.0 * source.layout.spacing * mundus_world::TerrainLayout::PAGE_CELLS as f32)
-    } else {
-        detail_radius
-    };
-    (source.has_clumps() && distance > 0.0).then_some(VisibilityRange {
-        start_margin: 0.0..0.0,
-        end_margin: distance * 0.55..distance,
-        use_aabb: true,
-    })
 }
 
 #[expect(

@@ -98,10 +98,6 @@ impl PageSource {
         self.full_coarse_gpu += u128::from(self.page_count()) * u128::from(clumps::RESERVATION);
     }
 
-    pub(super) fn has_clumps(&self) -> bool {
-        self.clumps
-    }
-
     fn clump_grid(&self, tile: TerrainTile) -> Option<(clumps::Grid, Bounds)> {
         if !self.clumps || tile.level > clumps::MAX_LEVEL {
             return None;
@@ -291,7 +287,7 @@ impl PageSource {
                 r.coord,
                 grass_limit,
                 |xz| self.layout.fine_surface_at(r.coord, &page, xz),
-                |mesh, material| grass.push(GrassMesh::new(mesh, material, self.clumps)),
+                |mesh, material| grass.push((mesh, material)),
             )
         } else {
             GrassCounts::default()
@@ -526,31 +522,9 @@ fn turf_color(
 
 pub(super) struct Built {
     pub mesh: Mesh,
-    pub grass: Vec<GrassMesh>,
+    pub grass: Vec<(Mesh, StandardMaterial)>,
     pub counts: GrassCounts,
     pub bytes: u64,
-}
-
-pub(super) struct GrassMesh {
-    pub mesh: Mesh,
-    pub material: StandardMaterial,
-    pub bounds: Option<Aabb>,
-}
-
-impl GrassMesh {
-    fn new(mesh: Mesh, material: StandardMaterial, retain_bounds: bool) -> Self {
-        // Render extraction takes these CPU vertices before the entity is
-        // attached. Preserve the fade origin while the worker owns them.
-        let bounds = retain_bounds
-            .then(|| mesh.get_aabb())
-            .flatten()
-            .filter(|bounds| bounds.center.is_finite() && bounds.half_extents.is_finite());
-        Self {
-            mesh,
-            material,
-            bounds,
-        }
-    }
 }
 
 #[cfg(test)]

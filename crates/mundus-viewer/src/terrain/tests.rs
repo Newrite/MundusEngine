@@ -2,71 +2,51 @@ use super::*;
 use mundus_world::{Bounds, TerrainLayout};
 
 #[test]
-fn confirmed_render_only_grass_keeps_its_fade_origin_away_from_world_origin() {
+fn fine_grass_keeps_the_standard_draw_after_render_only_extraction() {
     use bevy::{
-        camera::visibility::{VisibleEntityRanges, check_visibility_ranges},
-        tasks::{ComputeTaskPool, TaskPool},
+        asset::RenderAssetUsages, camera::visibility::VisibilityRange,
+        render::render_resource::PrimitiveTopology,
     };
-    use mundus_world::{GrassPatch, Terrain, TerrainSample};
 
     let mut f = Fixture::covered();
-    let terrain = Terrain {
-        origin: [640.0, 5600.0],
-        spacing: 4.0,
-        dimensions: [17, 17],
-        samples: vec![
-            TerrainSample {
-                height: 0.0,
-                material: 1
-            };
-            17 * 17
-        ],
-    };
-    let patch = GrassPatch {
-        id: "coast".into(),
-        min: terrain.origin,
-        max: [704.0, 5664.0],
-        density: 1.0,
-        seed: 7,
-        blade_height: [0.3, 0.5],
-        blade_width: 0.04,
-        color: [0.2, 0.5, 0.1],
-        terrain_materials: vec![1],
-    };
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
     let mut source = PageSource::new(
-        TerrainLayout::from(&terrain),
-        PageData::Authoring(terrain),
-        vec![patch],
-        Bounds {
-            min: [640.0, -10.0, 5600.0],
-            max: [704.0, 10.0, 5664.0],
-        },
+        room.source.layout,
+        PageData::Cooked,
+        vec![],
+        room.source.bounds,
     );
     source.enable_clumps();
-    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.source = Arc::new(source);
+    let page = room.page([0, 0]).unwrap();
+    let parent = page.entity;
     let request = Request {
         lod: TerrainLod::Fine,
-        cost: source.fine_cost([0, 0], 1),
-        ..room.page([0, 0]).unwrap().coarse.request.clone()
+        ..page.coarse.request.clone()
     };
-    let (built, _) = source.build(Arc::new(Vfs::new(vec![])), &request, None, None, 1);
-    room.source = Arc::new(source);
-    let built = built.unwrap();
-    let blade = built.grass.into_iter().next().unwrap();
-    let bounds = blade.bounds.unwrap();
-    let buffer = Buffer::new(blade.mesh, &mut f.meshes);
-    // Model the render-only asset being consumed before confirmed attachment.
-    f.meshes.remove(buffer.mesh.id()).unwrap();
+    let mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [640.0, 0.0, 5600.0],
+            [640.05, 0.0, 5600.0],
+            [640.0, 0.5, 5600.0],
+        ],
+    );
+    let buffer = Buffer::new(mesh, &mut f.meshes);
+    let mesh_id = buffer.mesh.id();
+    f.meshes.remove(mesh_id).unwrap(); // Consume the main-world copy before attachment.
+    let material = f.materials.add(StandardMaterial::default());
+    let material_id = material.id();
     let allocation = Allocation {
         request,
         buffers: Uploaded {
-            surface: Buffer::new(built.mesh, &mut f.meshes),
-            grass: vec![GrassBuffer {
-                buffer,
-                material: f.materials.add(blade.material),
-                bounds: Some(bounds),
-            }],
-            counts: built.counts,
+            surface: Buffer::new(Mesh::from(Cuboid::default()), &mut f.meshes),
+            grass: vec![(buffer, material)],
+            counts: default(),
         },
     };
     f.terrain
@@ -80,33 +60,17 @@ fn confirmed_render_only_grass_keeps_its_fade_origin_away_from_world_origin() {
         .as_ref()
         .unwrap()
         .grass_entities[0];
-    assert_eq!(f.world.get::<Aabb>(blade), Some(&bounds));
-    assert!(f.world.get::<VisibilityRange>(blade).unwrap().use_aabb);
-
-    let camera = f
-        .world
-        .spawn((
-            Camera::default(),
-            GlobalTransform::from_translation(Vec3::from(bounds.center) + Vec3::Y * 2.0),
-        ))
-        .id();
-    ComputeTaskPool::get_or_init(TaskPool::new);
-    f.world.init_resource::<VisibleEntityRanges>();
-    let mut schedule = Schedule::default();
-    schedule.add_systems(check_visibility_ranges);
-    schedule.run(&mut f.world);
-    assert!(
+    assert_eq!(f.world.get::<Mesh3d>(blade).unwrap().id(), mesh_id);
+    assert_eq!(
         f.world
-            .resource::<VisibleEntityRanges>()
-            .entity_is_in_range_of_view(blade, camera)
+            .get::<MeshMaterial3d<StandardMaterial>>(blade)
+            .unwrap()
+            .0
+            .id(),
+        material_id
     );
-    f.world.entity_mut(blade).remove::<Aabb>();
-    schedule.run(&mut f.world);
-    assert!(
-        !f.world
-            .resource::<VisibleEntityRanges>()
-            .entity_is_in_range_of_view(blade, camera)
-    );
+    assert_eq!(f.world.get::<ChildOf>(blade).unwrap().parent(), parent);
+    assert!(f.world.get::<VisibilityRange>(blade).is_none());
 }
 
 pub(super) struct Fixture {
@@ -1241,7 +1205,7 @@ fn grass_limit_charges_the_whole_fine_page_before_building() {
             built
                 .grass
                 .iter()
-                .map(|grass| grass.mesh.count_vertices())
+                .map(|(mesh, _)| mesh.count_vertices())
                 .sum::<usize>(),
             limit * 3
         );
@@ -1324,7 +1288,7 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
     let meshes: Vec<_> = built
         .grass
         .iter()
-        .map(|grass| (grass.mesh.count_vertices(), grass.material.base_color))
+        .map(|(mesh, material)| (mesh.count_vertices(), material.base_color))
         .collect();
     assert_eq!(
         meshes,
@@ -1336,20 +1300,10 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
     let (direct, _) = direct.build(vfs, &request, None, None, limit);
     let direct = direct.unwrap();
     assert_eq!(built.grass.len(), direct.grass.len());
-    for (indexed, direct) in built.grass.iter().zip(&direct.grass) {
+    for ((indexed, _), (direct, _)) in built.grass.iter().zip(&direct.grass) {
         for attribute in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
-            let indexed = indexed
-                .mesh
-                .attribute(attribute)
-                .unwrap()
-                .as_float3()
-                .unwrap();
-            let direct = direct
-                .mesh
-                .attribute(attribute)
-                .unwrap()
-                .as_float3()
-                .unwrap();
+            let indexed = indexed.attribute(attribute).unwrap().as_float3().unwrap();
+            let direct = direct.attribute(attribute).unwrap().as_float3().unwrap();
             assert_eq!(indexed.len(), direct.len());
             for (indexed, direct) in indexed.iter().zip(direct) {
                 assert_eq!(indexed.map(f32::to_bits), direct.map(f32::to_bits));
