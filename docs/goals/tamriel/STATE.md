@@ -54,8 +54,8 @@ World V3 на `c854c34` записан в [отчёте окружения](ENVI
 | STREAM | OPEN | `71edc86` прошёл 315,214 с принятого движения за 6 кругов на 200k, 0 holds, с точными readback и проверенным lifetime. Tracy `31006b4` на одном круге дал CPU streaming p95/p99 0,427/0,499 мс. Полный целевой exterior открыт. [Шесть кругов](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#старт-шесть-кругов-и-связь-таймингов) · [CPU](PLACEMENT_BVH_LAYOUT_EVIDENCE.md#нативный-контроль-стриминга) |
 | TEXTURE | OPEN | В авторском срезе подтверждены реальные GPU mip upgrade/downgrade, чтение диапазонов в обоих backend, ограничение резерва, безопасная отмена и освобождение. На целевом наборе текстуры не проверены. |
 | PORTAL | OPEN | `bd1826f` на 0/64 MiB повторил обе стороны, 22 исходных PNG и 22 exact main/portal mip states, RTT, тени и выгрузку/загрузку. V7 B.x +0,125 м пережил редактор и repack, все 22 edited PNG совпали в pack и loose. Физическая память и отдельная работа камер остаются открытыми. [Проверка](PLACEMENT_BVH_LAYOUT_EVIDENCE.md) · [Стоимость](PORTAL_COST_EVIDENCE.md) |
-| PERF | BLOCKED | World V7 mixed ABBA `02ab82d` → `82e2785`, 128 → 256 м: средний p95 interval приложения 13,976 → 9,201 мс, GPU 3,858 → 4,135, PresentMon 16,664 → 8,350. Оба варианта настройки подтверждены в `9bfe20d`. Шесть фоновых кругов на 128 м дали 325,422 с движения, стабильный WDDM и остаточный рост RAM. Открыты CPU 8,33 мс, process-memory plateau и целевой мир. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#размер-пространственных-групп-статики) |
-| START | BLOCKED | На `02ab82d` V7 mixed 200k после полного buffered pre-read первый coarse readback 1,677–1,940 с, полное требуемое покрытие 3,839–4,101 с от запуска по QPC. Подтверждены 97 mip, 3 mesh slots, 5 133 групп. Изоляция cold I/O, первый пользовательский запуск и целевой корпус открыты. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#шесть-кругов-со-скелетными-размещениями-на-world-v7) |
+| PERF | BLOCKED | Шесть кругов World V7 200k+5k на `f2b87ac` с 256 м дали 324,460 с принятого движения и все 33 608 CPU/GPU joins. Foreground app p95 9,272 мс, Render 8,656, GPU 3,988, PresentMon 8,350. WDDM стабилен, CPU RAM ещё растёт. 8,33 мс и полный целевой маршрут остаются открытыми. [Длительный прогон](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#шесть-кругов-с-ячейкой-256-м) |
+| START | BLOCKED | На `f2b87ac` V7 mixed 200k после полного buffered pre-read coarse readback 1,343–1,995 с, полный readback 2,751–3,403 с от запуска по QPC. Подтверждены 97 mip, 3 mesh slots, 2 183 группы. Cold I/O, первый пользовательский запуск и полный целевой корпус открыты. [Замеры](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#шесть-кругов-с-ячейкой-256-м) |
 | EDITOR | OPEN | На `02ab82d` World V7 production egui подтвердил move/Undo/Redo, Height/Smooth/Paint через шов и Save. Loose reopen и реальный packed viewer подтвердили pose/base/Inspectable, 7 точных общих рёбер и одинаковый ROI. Repack записал 35 199 B, повтор 0 B. Полный целевой мир открыт. [Round trip V7](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#повтор-редактора-на-world-v7) |
 | IDENTITY | OPEN | `cc90e36` подтвердил основной depth attachment при выборе авторских границ и тот же `sculpture-west` после V7 Save, reopen, cook, batching и reload в Portal Lab. CPU oracle на `46fde97` проверил 120 лучей на 200k. Выбор по ID примитива, прямой выбор члена cooked batch и целевой мир открыты. [Проверка](VIEWPORT_PICK_EVIDENCE.md) |
 | QUALITY | OPEN | `9bfe20d` прошёл 237 workspace release тестов, fmt, строгий workspace Clippy, нативный JSON default/256 и два Vulkan маршрута с группировкой, включая 22 точных PNG сохранённого World V7. Полный editor save/cook/repack на `02ab82d`. Целевой мир остаётся открытым. [Проверка](CURRENT_RELEASE_TRAVERSAL_EVIDENCE.md#проверка-настройки-в-одной-сборке) |
@@ -3839,3 +3839,123 @@ Cargo.lock, конфигам, данным и инструментам. 128 м �
 default. Сохранены ранее измеренные времена ABBA отдельно
 от native config proof. Порог CPU 8,33 мс, плато RAM
 и полный Tamriel остаются открытыми. Goal API active.
+
+### 2026-11-20. Критический путь 256 м и завершение GPU-тайминга
+
+Предыдущий ход дал продвижение: интегрирован `28a6b15`,
+ABBA 128→256 улучшил p95 приложения 13,976→9,201 мс
+и показ 16,664→8,350 мс. Текущий `e31c49f` эквивалентен
+проверенному `9bfe20d` по runtime. Дальнейшее решение
+о рендерере опирается на профиль **256 м**.
+
+На frozen `9bfe20d` с Tracy повторяем один горизонтальный
+круг с текущими 256 м, тем же hashed mixed pack и FIFO.
+Сопоставляем кадры движения Game, Render и GPU. Нужны
+распределения по основному opaque и shadow encoder,
+глубина очереди и интервалы ожидания до следующей стадии.
+Физический показ берём из обычной сборки. Исходники
+закреплённых Bevy/wgpu сверяем с отчетами, вложенные зоны
+не суммируем дважды. До профиля изменения render
+производительности не принимаем.
+
+Отдельная ошибка доказательства воспроизводилась на
+default `9bfe20d`: раппорт GPU содержит принятую
+строку 3668 `pending_at_exit`, хотя была отправка.
+`Timing::Drop` посылает `Job::Finish` до обязательного
+завершения pending mapping. Если render world уже вышел
+из расписания и имеет submitted slots, разрешаем один
+ограниченный `Device::poll(Wait)` перед Finish. Программно
+проверяем отсутствие ожидания во frame path и при пустом
+кольце, ограничение таймаута и сохранение причин ошибки.
+Writer читает только реальные callback outcomes, поэтому
+таймаут не превращает pending строку в валидную. Тест
+должен различать submitted и encoding. Native проверка
+привязывает shutdown к последнему реальному Submit и
+проверяет готовые тайминги на движении.
+
+Цель длительного обычного прогона на 256 м — шесть кругов
+с ≥300 с движения, полное startup/terrain покрытие,
+PresentMon QPC scope и RAM/VRAM по кругам. GPU и тяжёлая
+сборка сериализованы. Повторяемость и плато оцениваем
+по измеренным данным, не по порогу для фикстуры.
+
+`demand_budget_review` (Sol/high) вычислил непересекающиеся
+интервалы между соседними Route Record в обоих 256 м ordinary
+кругах. Предыдущий Render ещё шёл после Game AfterLast на 630
+из 657 строк ≥p95. В том же круге, плече и 64 м бине
+сравнение со строками ≤8,333 мс дало среднюю разницу
+2,135/2,355 мс. Её доля в предыдущем RenderGraph
+1,249/1,578 мс, до Graph 0,377/0,317 мс, после cleanup
+0,004/0,005 мс. Это разности по строкам, с exact frame lag.
+Обе худшие строки были третьим движением после разворота
+у X≈1933, 22,656/23,403 мс с ~9 мс до Graph и ~8,3 мс
+в Graph. 27 из 657 строк были в отдельном Game tail.
+Все 657 классифицированы foreground по сохранённым QPC.
+[Критический путь](../../../artifacts/room-transform-roots/static-cells-256/critical-path/summary.json)
+
+`viewport_render_research` (Astra/high) завершил Tracy
+на `9bfe20d` 256 м. 6 420 движущихся кадров, 54,779 с,
+0 holds, точные группы 2 183 и все startup-цели. p95
+Render turn 9,179 мс, command finish 5,345, prepare
+windows 4,701, queue submit 0,418, present 0,201,
+GPU 3,632. В 323 интервалах ≥p95 52,01% времени
+перекрыли command-buffer finish, 0,59% prepare_windows,
+40,86% прочая часть Render. Сегменты разделены по
+каждому интервалу. Основной encoder дольше остальных
+в 4 699 кадрах, ранний shadow в 1 720.
+
+На первой западной строке 3787 при развороте
+14 → 17 076 visible. Render turn 23,200 мс.
+Полные collect / specialize / queue 4,941 / 2,502 /
+4,602 мс. В максимальном app interval на строке 3789
+эти зоны перекрывают 2,316 / 2,502 / 4,602 мс,
+encoder finish 6,358 мс, prepare_windows 0,026 мс.
+Это распределение подтверждает два разных профиля:
+типовой хвост команд и всплеск заполнения на развороте.
+[Трасса](../../../artifacts/room-transform-roots/render-wgpu-256-9bfe20d/report.json) · [Разворот](../../../artifacts/room-transform-roots/render-wgpu-256-9bfe20d/turn-tail.json)
+
+`room_transform_roots` (Sol/high) подготовил `f2b87ac`.
+Изменён только GPU timing. При submitted slots native
+Drop вызывает один wait с лимитом 250 мс перед `Finish`.
+В summary записываются `shutdown_poll` и
+`shutdown_poll_timeout_ms`. `fmt`, strict Clippy,
+239 release tests и frozen ordinary build прошли.
+[Сборка](../../../artifacts/room-transform-roots/gpu-timing-shutdown/manifest.json)
+`transform_roots_measurement` (Sol/high) запустил
+шесть кругов 256 м на `f2b87ac`, viewer PID 31564.
+
+Шесть кругов `f2b87ac` 256 м завершены. Viewer и
+PresentMon exit 0. Подтверждены 12 плеч, 324,460 с
+по смещению и 33 608/33 608 кадров Game/Render/GPU.
+0 holds/drops, полное terrain coverage, 97 mip,
+3 mesh slots и 2 183 группы. Warm полный readback
+2,751–3,403 с по launch QPC. Foreground 27 830
+принятых кадров, app p95/p99 9,272/10,475 мс,
+Render 8,656 мс p95, GPU 3,988 мс p95, PresentMon
+8,350/8,373 мс. Background 5 580 кадров, uncertain
+198. Классификация учитывает разрывы. WDDM 591,656 /
+214,582 МиБ без изменения на 166 хвостовых выборках.
+WS/private наклон +0,83/+1,10 МиБ/мин. Плато RAM
+остаётся открытым. `shutdown_poll=completed`, предел
+250 мс. Последняя строка 33 847 входит в принятое
+движение и сохранила обе GPU метки. Все 33 847
+GPU результатов имеют `ok`. Интегрирован `1106be6`,
+исходники, данные, lock и инструменты совпадают с
+`f2b87ac`. [Длительный прогон](../../../artifacts/room-transform-roots/static-cells-256/long-current/report.json)
+
+Для следующей оптимизации разделены два измеряемых
+участка. Типовой хвост требует фактических draw/bind
+команд opaque и shadow, а не количества видимых
+ECS сущностей. На развороте из полных 4,941 мс mesh
+collect, интервалы потоков producer покрывают 1,196 мс,
+после последнего producer — 3,737 мс. Там находятся
+drain канала, таблица экземпляров, culling и reextract.
+Сначала фиксируем числа успешных prepared (insert/update),
+removed/reextract и длительность каждого drain. Затем
+изолированный A/B передачи результата одним пакетом на
+worker с тем же порядком фаз применения, если подтверждён
+существенный drain. Удержание невидимых mesh inputs
+требует отдельной проверки lifetime и памяти. В нативной
+приёмке сравниваем render coverage, stable IDs, снимки,
+рабочий набор и чётко определённый кадр разворота.
+[Разбор trace](../../../artifacts/room-transform-roots/render-wgpu-256-9bfe20d/turn-tail.json)
