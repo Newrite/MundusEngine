@@ -73,6 +73,7 @@ impl PreparedPlacements {
         records: Vec<Placement>,
         world: &mundus_world::WorldIndex,
         slots: &crate::ModelSlots,
+        editor: bool,
     ) -> Self {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.placement_index").entered();
@@ -105,7 +106,11 @@ impl PreparedPlacements {
             .collect();
         Self {
             records,
-            index: PlacementIndex::new(subjects),
+            index: if editor {
+                PlacementIndex::authoring(subjects)
+            } else {
+                PlacementIndex::new(subjects)
+            },
         }
     }
 }
@@ -217,6 +222,17 @@ impl Resident {
     fn covered(&self) -> bool {
         self.terrain.is_none() || self.coverage_ready
     }
+    fn ready_view(&self) -> Option<RoomView> {
+        match self.preparation {
+            Preparation::Ready(view)
+                if self.covered() && self.revision == self.requested_revision =>
+            {
+                Some(view)
+            }
+            _ => None,
+        }
+    }
+
     fn draws(&self) -> impl Iterator<Item = &DrawAsset> {
         self.assets.iter().chain(self.terrain_draws.values())
     }
@@ -296,6 +312,14 @@ pub struct Stream {
     pub requested: u32,
 }
 
+/// The published room and camera ownership used to interpret a pick ray.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlacementPickContext {
+    root: Entity,
+    revision: u64,
+    camera: Entity,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct StartupMeshCoverage {
     pub ready: bool,
@@ -357,10 +381,42 @@ impl Stream {
 
     pub fn ready(&self, space: &str) -> bool {
         self.aperture_ready
-            && self.resident.get(space).is_some_and(|r| {
-                r.preparation.ready() && r.covered() && r.revision == r.requested_revision
-            })
+            && self
+                .resident
+                .get(space)
+                .and_then(Resident::ready_view)
+                .is_some()
     }
+
+    pub(crate) fn placement_pick_context(
+        &self,
+        space: &str,
+        main_camera: Entity,
+    ) -> Option<PlacementPickContext> {
+        let room = self.resident.get(space)?;
+        if !self.aperture_ready || !room.index.is_pickable() {
+            return None;
+        }
+        (room.ready_view()?.camera == main_camera).then_some(PlacementPickContext {
+            root: room.root,
+            revision: room.revision,
+            camera: main_camera,
+        })
+    }
+
+    pub(crate) fn pick_placement(
+        &self,
+        space: &str,
+        context: PlacementPickContext,
+        ray: Ray3d,
+        max_distance: f32,
+    ) -> Option<usize> {
+        if self.placement_pick_context(space, context.camera)? != context {
+            return None;
+        }
+        self.resident.get(space)?.index.pick(ray, max_distance)
+    }
+
     pub(crate) fn startup_mesh_coverage(
         &self,
         space: &str,
@@ -1303,7 +1359,7 @@ fn prepare(
     .map(|(layout, data)| Arc::new(PageSource::new(layout, data, scene.grass_patches, bounds)));
     Ok(PreparedRoom {
         static_batches: batches::BatchPlan::default(),
-        placements: PreparedPlacements::new(scene.placements, index, slots),
+        placements: PreparedPlacements::new(scene.placements, index, slots, editor),
         objects,
         sun: scene.sun,
         water_count,

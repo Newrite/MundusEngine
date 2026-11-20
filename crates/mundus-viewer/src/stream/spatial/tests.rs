@@ -366,3 +366,201 @@ fn every_subtree_bound_encloses_its_exact_maximum() {
         }
     }
 }
+
+#[test]
+fn placement_ray_picks_no_slot_primitives_and_resolves_closest_and_equal_hits() {
+    let make = || {
+        (0..24)
+            .map(|ordinal| {
+                let center = match ordinal {
+                    0 | 8 | 11 => Vec3::new(0.0, 0.0, -6.0),
+                    2 => Vec3::new(0.0, 0.0, -8.0),
+                    _ => Vec3::new(3.0 + ordinal as f32, 0.0, -6.0),
+                };
+                let mut s = subject(0, Transform::from_translation(center), Vec3::splat(2.0));
+                if ordinal == 0 || ordinal >= 10 {
+                    s.texture = None;
+                    s.mesh = None;
+                }
+                s
+            })
+            .collect()
+    };
+    let runtime = PlacementIndex::new(make());
+    let authoring = PlacementIndex::authoring(make());
+    let ray = Ray3d::new(Vec3::ZERO, Dir3::NEG_Z);
+    assert!(!runtime.is_pickable());
+    assert_eq!(runtime.pick(ray, 8.0), None);
+    assert!(authoring.is_pickable());
+    assert_eq!(authoring.pick(ray, 5.0), Some(0));
+    assert_eq!(authoring.pick(ray, 5.0_f32.next_down()), None);
+    assert_eq!(
+        authoring.pick(Ray3d::new(Vec3::new(0.0, 0.0, -6.0), Dir3::Y), 0.0),
+        Some(0)
+    );
+    for ordinal in 0..24 {
+        assert_eq!(
+            runtime.subject(ordinal).bounds.center,
+            authoring.subject(ordinal).bounds.center
+        );
+    }
+    assert_eq!(runtime.groups.len() + 1, authoring.groups.len());
+    assert_eq!(runtime.groups[0].root, authoring.groups[0].root);
+    assert_eq!(runtime.groups[0].subjects, authoring.groups[0].subjects);
+    for (a, b) in runtime.nodes.iter().zip(&authoring.nodes) {
+        assert_eq!(a.bounds, b.bounds);
+        assert_eq!(a.right, b.right);
+    }
+}
+
+#[test]
+fn placement_ray_handles_parallel_boundaries_and_unbounded_nodes() {
+    let mut subjects = (0..9)
+        .map(|ordinal| {
+            let x = if ordinal == 0 {
+                0.0
+            } else {
+                ordinal as f32 * 4.0
+            };
+            subject(0, Transform::from_xyz(x, 0.0, -6.0), Vec3::splat(2.0))
+        })
+        .collect::<Vec<_>>();
+    subjects.push(subject(
+        0,
+        Transform::from_xyz(f32::MAX, 0.0, -6.0),
+        Vec3::splat(f32::MAX),
+    ));
+    let index = PlacementIndex::authoring(subjects);
+    assert!(!index.nodes[0].bounds[0].is_finite());
+    for signed_zero in [0.0, -0.0] {
+        let parallel = Dir3::new(Vec3::new(signed_zero, 0.0, -1.0)).unwrap();
+        let tangent = Ray3d::new(Vec3::new(1.0, 1.0, 0.0), parallel);
+        assert_eq!(index.pick(tangent, 5.0), Some(0));
+        assert_eq!(index.pick(tangent, f32::NAN), None);
+        assert_eq!(index.pick(tangent, -1.0), None);
+        let outside = Ray3d::new(Vec3::new(1.0_f32.next_up(), 1.0, 0.0), parallel);
+        assert_eq!(index.pick(outside, f32::INFINITY), None);
+    }
+    assert_eq!(index.pick(Ray3d::new(Vec3::ZERO, Dir3::Z), 12.0), None);
+    assert_eq!(index.pick(Ray3d::new(Vec3::NAN, Dir3::X), 12.0), None);
+}
+
+#[test]
+fn placement_ray_computes_distances_beyond_f32_coordinate_differences() {
+    let index = PlacementIndex::authoring(vec![
+        subject(0, Transform::from_xyz(3.0e38, 0.0, 0.0), Vec3::ZERO),
+        subject(0, Transform::from_xyz(2.0e38, 0.0, 0.0), Vec3::ZERO),
+    ]);
+    let ray = Ray3d::new(Vec3::new(-2.0e38, 0.0, 0.0), Dir3::X);
+    assert_eq!(index.pick(ray, f32::MAX), None);
+    assert_eq!(index.pick(ray, f32::INFINITY), Some(1));
+}
+
+// Independent face intersection oracle over the original authored order.
+fn flat_pick(bounds: &[[Vec3; 2]], ray: Ray3d, limit: f32) -> Option<usize> {
+    let origin = ray.origin.as_dvec3();
+    let direction = ray.direction.as_dvec3();
+    let mut best = None;
+    let mut nearest = f64::from(limit);
+    for (ordinal, &[min, max]) in bounds.iter().enumerate() {
+        if !min.is_finite() || !max.is_finite() {
+            continue;
+        }
+        let min = min.as_dvec3();
+        let max = max.as_dvec3();
+        let contains = |point: DVec3| point.cmpge(min).all() && point.cmple(max).all();
+        if contains(origin) {
+            return Some(ordinal);
+        }
+        for axis in 0..3 {
+            if direction[axis] == 0.0 {
+                continue;
+            }
+            let face = if direction[axis] > 0.0 { min } else { max };
+            let distance = (face[axis] - origin[axis]) / direction[axis];
+            if distance < 0.0 || distance > nearest || (distance == nearest && best.is_some()) {
+                continue;
+            }
+            let mut point = origin + direction * distance;
+            point[axis] = face[axis];
+            if contains(point) {
+                nearest = distance;
+                best = Some(ordinal);
+            }
+        }
+    }
+    best
+}
+
+#[test]
+#[ignore = "200k placement CPU measurement"]
+fn placement_ray_200k_matches_flat_oracle() {
+    use std::time::Instant;
+
+    const PLACEMENTS: usize = 200_000;
+    const RAYS: usize = 120;
+    let center = |i| {
+        Vec3::new(
+            (i % 500) as f32 * 4.0,
+            ((i / 500) % 40) as f32 * 4.0,
+            (i / 20_000) as f32 * 4.0,
+        )
+    };
+    let authored: Vec<_> = (0..PLACEMENTS)
+        .map(|ordinal| {
+            let mut s = subject(
+                ordinal % 11,
+                Transform::from_translation(center(ordinal)),
+                Vec3::splat(2.0),
+            );
+            if ordinal % 5 == 0 {
+                s.texture = None;
+                s.mesh = None;
+            }
+            s
+        })
+        .collect();
+    let bounds: Vec<_> = authored.iter().map(|s| s.bounds.world_bounds()).collect();
+    let start = Instant::now();
+    let index = PlacementIndex::authoring(authored);
+    let build = start.elapsed();
+    let rays: Vec<_> = (0..RAYS)
+        .map(|i| {
+            let position = center((i * 5713) % PLACEMENTS);
+            let offset = match i % 3 {
+                0 => Vec3::new(0.0, 0.0, -1.5),
+                1 => Vec3::new(1.5, 0.0, -1.5),
+                _ => Vec3::splat(-2.0),
+            };
+            let direction = if i % 3 == 2 {
+                Dir3::new(-offset).unwrap()
+            } else {
+                Dir3::Z
+            };
+            Ray3d::new(position + offset, direction)
+        })
+        .collect();
+    let start = Instant::now();
+    let actual: Vec<_> = rays.iter().map(|&ray| index.pick(ray, 50.0)).collect();
+    let bvh = start.elapsed();
+    let start = Instant::now();
+    let expected: Vec<_> = rays
+        .iter()
+        .map(|&ray| flat_pick(&bounds, ray, 50.0))
+        .collect();
+    let flat = start.elapsed();
+    assert_eq!(actual, expected);
+    let mut tested = 0;
+    for (&ray, result) in rays.iter().zip(&actual) {
+        assert_eq!(index.pick_with(ray, 50.0, &mut || tested += 1), *result);
+    }
+    let hits = actual.iter().flatten().count();
+    assert_eq!(hits, 80);
+    assert!(tested < PLACEMENTS);
+    eprintln!(
+        "{PLACEMENTS} authored placements, {} nodes, {} groups, {RAYS} rays ({hits} hits): build {build:?}, BVH {bvh:?} ({tested} subject bounds), flat {flat:?} ({} subject bounds)",
+        index.nodes.len(),
+        index.groups.len(),
+        PLACEMENTS * RAYS,
+    );
+}

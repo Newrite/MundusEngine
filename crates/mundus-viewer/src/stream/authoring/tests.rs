@@ -686,3 +686,93 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
             .any(|l| l.starts_with(&format!("refresh,6,{main},")) && l.contains(",resident,0,0,"))
     );
 }
+
+#[test]
+fn placement_ray_uses_ready_authoring_admission_and_refresh_for_owned_view() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = tempfile::tempdir().unwrap();
+    let index = mundus_world::WorldIndex::from_bytes(
+        &fs::read(fixture.join(mundus_world::WORLD_INDEX_KEY)).unwrap(),
+    )
+    .unwrap();
+    let main = &index.spawn.space;
+    let mut app = test_app(&fixture, layer.path(), &index);
+    until(&mut app, &|s| s.resident.contains_key(main));
+    let (ordinal, mut pose) = {
+        let editor = app.world().resource::<Editor>();
+        let (ordinal, record) = editor
+            .world
+            .scene(main)
+            .unwrap()
+            .placements
+            .iter()
+            .enumerate()
+            .find(|(_, record)| record.id == "portal-lintel")
+            .unwrap();
+        (ordinal, record.pose)
+    };
+    let camera = Entity::PLACEHOLDER;
+    let wrong_camera = app.world_mut().spawn_empty().id();
+    let original_ray = Ray3d::new(pose.translation.into(), Dir3::Z);
+    assert!(
+        app.world()
+            .resource::<Stream>()
+            .placement_pick_context(main, camera)
+            .is_none()
+    );
+    app.world_mut()
+        .resource_mut::<Stream>()
+        .mark_test_view_ready(main);
+    let context = {
+        let stream = app.world().resource::<Stream>();
+        assert!(stream.placement_pick_context(main, wrong_camera).is_none());
+        let context = stream.placement_pick_context(main, camera).unwrap();
+        assert_eq!(
+            stream.pick_placement(main, context, original_ray, 0.0),
+            Some(ordinal)
+        );
+        context
+    };
+
+    pose.translation[2] += 1.0;
+    assert!(
+        app.world_mut()
+            .resource_mut::<Editor>()
+            .world
+            .set_placement_pose(main, "portal-lintel", pose)
+            .unwrap()
+    );
+    app.world_mut()
+        .resource_mut::<Stream>()
+        .placement_changed(main);
+    let stream = app.world().resource::<Stream>();
+    assert!(stream.placement_pick_context(main, camera).is_none());
+    assert_eq!(
+        stream.pick_placement(main, context, original_ray, 0.0),
+        None
+    );
+
+    until(&mut app, &|s| {
+        s.placement_pick_context(main, camera).is_some()
+    });
+    let stream = app.world().resource::<Stream>();
+    let refreshed = stream.placement_pick_context(main, camera).unwrap();
+    let moved_ray = Ray3d::new(pose.translation.into(), Dir3::Z);
+    assert_ne!(context, refreshed);
+    assert_eq!(stream.pick_placement(main, context, moved_ray, 0.0), None);
+    assert_eq!(
+        stream.pick_placement(main, refreshed, original_ray, 0.0),
+        None
+    );
+    assert_eq!(
+        stream.pick_placement(main, refreshed, moved_ray, 0.0),
+        Some(ordinal)
+    );
+
+    let mut stream = app.world_mut().resource_mut::<Stream>();
+    stream.resident.get_mut(main).unwrap().root = wrong_camera;
+    assert_eq!(stream.pick_placement(main, refreshed, moved_ray, 0.0), None);
+    let room = stream.resident.get_mut(main).unwrap();
+    room.index = PlacementIndex::new(Vec::new());
+    assert!(stream.placement_pick_context(main, camera).is_none());
+}
