@@ -429,6 +429,7 @@ mod tests {
                 atmosphere: scenic.then_some(crate::config::ExteriorAtmosphere {
                     exposure_ev100: 12.5,
                 }),
+                ..default()
             });
             world.run_system_once(setup).unwrap();
             let surface = world.resource::<Surface>();

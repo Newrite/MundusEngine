@@ -43,6 +43,8 @@ pub struct Overrides {
     camera_far_meters: Option<f32>,
     #[serde(deserialize_with = "optional_object")]
     exterior_atmosphere: Option<ExteriorAtmosphere>,
+    #[serde(deserialize_with = "optional_object")]
+    exterior_water: Option<ExteriorWater>,
     #[serde(deserialize_with = "object")]
     terrain_colors: BTreeMap<u16, [f32; 3]>,
     #[serde(deserialize_with = "specified")]
@@ -152,6 +154,7 @@ pub enum MeshAttachments {
 pub struct ExteriorView {
     pub camera_far_meters: Option<f32>,
     pub atmosphere: Option<ExteriorAtmosphere>,
+    pub water: Option<ExteriorWater>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -164,6 +167,24 @@ impl Default for ExteriorAtmosphere {
     fn default() -> Self {
         Self {
             exposure_ev100: 13.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExteriorWater {
+    pub roughness: f32,
+    pub broad_wave_slope: f32,
+    pub ripple_slope: f32,
+}
+
+impl Default for ExteriorWater {
+    fn default() -> Self {
+        Self {
+            roughness: 0.24,
+            broad_wave_slope: 0.24,
+            ripple_slope: 0.18,
         }
     }
 }
@@ -275,6 +296,7 @@ impl Overrides {
             exterior_view: ExteriorView {
                 camera_far_meters: self.camera_far_meters.or(file.camera_far_meters),
                 atmosphere: self.exterior_atmosphere.or(file.exterior_atmosphere),
+                water: self.exterior_water.or(file.exterior_water),
             },
             terrain_colors,
             load_delay: Duration::from_millis(
@@ -326,6 +348,17 @@ impl Overrides {
                     "exterior_atmosphere.exposure_ev100 must produce a finite positive exposure"
                         .into(),
                 );
+            }
+        }
+        if let Some(water) = settings.exterior_view.water {
+            for (field, value) in [
+                ("roughness", water.roughness),
+                ("broad_wave_slope", water.broad_wave_slope),
+                ("ripple_slope", water.ripple_slope),
+            ] {
+                if !(0.0..=1.0).contains(&value) {
+                    return Err(format!("exterior_water.{field} must be between 0 and 1").into());
+                }
             }
         }
         for (id, color) in &settings.terrain_colors {
@@ -425,12 +458,14 @@ mod tests {
         let legacy = parse(b"{}").unwrap();
         assert!(legacy.exterior_view.camera_far_meters.is_none());
         assert!(legacy.exterior_view.atmosphere.is_none());
+        assert!(legacy.exterior_view.water.is_none());
         assert!(legacy.terrain_colors.is_empty());
 
         let scenic = parse(
             br#"{
             "camera_far_meters": 4500.0,
             "exterior_atmosphere": {},
+            "exterior_water": {"roughness": 0.3, "ripple_slope": 0.2},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]}
         }"#,
         )
@@ -442,6 +477,13 @@ mod tests {
         );
         assert_eq!(scenic.terrain_colors[&0], [0.31, 0.43, 0.22]);
         assert_eq!(scenic.terrain_colors[&5], [0.41, 0.42, 0.40]);
+        let water = scenic.exterior_view.water.unwrap();
+        assert_eq!(water.roughness, 0.3);
+        assert_eq!(
+            water.broad_wave_slope,
+            ExteriorWater::default().broad_wave_slope
+        );
+        assert_eq!(water.ripple_slope, 0.2);
 
         for invalid in [
             r#"{"camera_far_meters":0.08}"#,
@@ -450,6 +492,9 @@ mod tests {
             r#"{"exterior_atmosphere":null}"#,
             r#"{"exterior_atmosphere":[]}"#,
             r#"{"exterior_atmosphere":{"exposure_ev100":1000.0}}"#,
+            r#"{"exterior_water":null}"#,
+            r#"{"exterior_water":{"ripple_slope":-0.1}}"#,
+            r#"{"exterior_water":{"roughness":1.1}}"#,
             r#"{"terrain_colors":{"65536":[0,0,0]}}"#,
             r#"{"terrain_colors":{"1":[0,1.1,0]}}"#,
         ] {

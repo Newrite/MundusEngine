@@ -5,8 +5,8 @@ use mundus_world::{GrassPatch, Terrain, TerrainSample};
 fn exterior_water_preserves_base_normals_and_filters_all_mip_levels() {
     use bevy::image::ImageFilterMode;
 
-    let legacy = water_normal_image(false);
-    let exterior = water_normal_image(true);
+    let legacy = water_normal_image(false, None);
+    let exterior = water_normal_image(true, None);
     let size = exterior.texture_descriptor.size;
     assert_eq!(
         (size.width, size.height, size.depth_or_array_layers),
@@ -63,6 +63,50 @@ fn exterior_water_preserves_base_normals_and_filters_all_mip_levels() {
     }
     assert_eq!(start, bytes.len());
     assert!(decode(&bytes[start - 4..]).distance(Vec3::Z) < 0.009);
+}
+
+#[test]
+fn configured_water_blends_independent_periodic_wave_bands() {
+    use std::f32::consts::TAU;
+
+    let water = ExteriorWater::default();
+    let flat = ExteriorWater {
+        broad_wave_slope: 0.0,
+        ripple_slope: 0.0,
+        ..water
+    };
+    let (u, v) = (0.21, 0.33);
+    assert_eq!(exterior_water_normal(u, v, flat), Vec3::Z);
+    let broad = exterior_water_normal(
+        u,
+        v,
+        ExteriorWater {
+            ripple_slope: 0.0,
+            ..water
+        },
+    );
+    let ripple = exterior_water_normal(
+        u,
+        v,
+        ExteriorWater {
+            broad_wave_slope: 0.0,
+            ..water
+        },
+    );
+    let full = exterior_water_normal(u, v, water);
+    assert!(full.distance(broad) > 0.01 && full.distance(ripple) > 0.01);
+    assert!(full.distance(exterior_water_normal(u + TAU, v, water)) < 1e-5);
+    assert!(full.distance(exterior_water_normal(u, v + TAU, water)) < 1e-5);
+
+    let image = water_normal_image(false, Some(water));
+    assert_eq!((image.width(), image.height()), (128, 128));
+    assert_eq!(image.texture_descriptor.mip_level_count, 8);
+    assert_eq!(
+        image.data.as_ref().unwrap().len(),
+        (0..8)
+            .map(|level| (128 >> level) * (128 >> level) * 4)
+            .sum::<usize>()
+    );
 }
 
 fn grass(

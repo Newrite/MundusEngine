@@ -9,6 +9,8 @@ use bevy::{
 };
 use mundus_world::{GrassPatchIndex, GrassPatchOverlap, Sun, TerrainSurface, WaterSurface};
 
+use crate::config::{ExteriorView, ExteriorWater};
+
 #[derive(Resource, Default)]
 pub struct EnvironmentControls {
     pub scripted_seconds: Option<f32>,
@@ -102,18 +104,30 @@ impl FromWorld for WaterNormals {
     fn from_world(world: &mut World) -> Self {
         // Exterior lighting is opt-in and can show large, minified bodies of water.
         // Keep the original single-level sampling for the legacy appearance.
-        let exterior = world
-            .get_resource::<crate::config::ExteriorView>()
-            .is_some_and(|view| view.atmosphere.is_some());
+        let view = world
+            .get_resource::<ExteriorView>()
+            .copied()
+            .unwrap_or_default();
         Self(
             world
                 .resource_mut::<Assets<Image>>()
-                .add(water_normal_image(exterior)),
+                .add(water_normal_image(view.atmosphere.is_some(), view.water)),
         )
     }
 }
 
-fn water_normal_image(mipmapped: bool) -> Image {
+fn exterior_water_normal(u: f32, v: f32, water: ExteriorWater) -> Vec3 {
+    // Integer wave vectors make each direction periodic across the authored
+    // metre-scale tile. The coefficients control slope, so selecting a shorter
+    // wavelength does not implicitly make a wave steeper.
+    let wave = |x, z, phase| Vec2::new(x, z).normalize() * (x * u + z * v + phase).cos();
+    let broad = wave(1.0, 2.0, 0.0) * 0.60 + wave(3.0, -1.0, 0.6) * 0.40;
+    let ripple = wave(12.0, 7.0, 1.3) * 0.55 + wave(8.0, -15.0, 2.1) * 0.45;
+    let slope = broad * water.broad_wave_slope + ripple * water.ripple_slope;
+    Vec3::new(-slope.x, -slope.y, 1.0).normalize()
+}
+
+fn water_normal_image(atmosphere: bool, water: Option<ExteriorWater>) -> Image {
     fn texel(normal: Vec3) -> [u8; 4] {
         let [r, g, b] = normal
             .to_array()
@@ -122,16 +136,21 @@ fn water_normal_image(mipmapped: bool) -> Image {
     }
 
     // Different integer frequencies give the tangent-space ripples a seamless tile.
-    const SIZE: u32 = 64;
-    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    let mut means = Vec::with_capacity(if mipmapped { (SIZE * SIZE) as usize } else { 0 });
-    for z in 0..SIZE {
-        for x in 0..SIZE {
-            let u = std::f32::consts::TAU * x as f32 / SIZE as f32;
-            let v = std::f32::consts::TAU * z as f32 / SIZE as f32;
-            let a = (u + 2.0 * v).cos();
-            let b = (3.0 * u - v).cos();
-            let n = Vec3::new(0.28 * a + 0.30 * b, 0.56 * a - 0.10 * b, 1.0).normalize();
+    let mipmapped = atmosphere || water.is_some();
+    let side = if water.is_some() { 128 } else { 64 };
+    let mut pixels = Vec::with_capacity((side * side * 4) as usize);
+    let mut means = Vec::with_capacity(if mipmapped { (side * side) as usize } else { 0 });
+    for z in 0..side {
+        for x in 0..side {
+            let u = std::f32::consts::TAU * x as f32 / side as f32;
+            let v = std::f32::consts::TAU * z as f32 / side as f32;
+            let n = if let Some(water) = water {
+                exterior_water_normal(u, v, water)
+            } else {
+                let a = (u + 2.0 * v).cos();
+                let b = (3.0 * u - v).cos();
+                Vec3::new(0.28 * a + 0.30 * b, 0.56 * a - 0.10 * b, 1.0).normalize()
+            };
             pixels.extend(texel(n));
             if mipmapped {
                 means.push(n);
@@ -140,7 +159,7 @@ fn water_normal_image(mipmapped: bool) -> Image {
     }
 
     let mut mip_count = 1;
-    let mut size = SIZE as usize;
+    let mut size = side as usize;
     while mipmapped && size > 1 {
         let mut lower = Vec::with_capacity((size / 2).pow(2));
         for z in (0..size).step_by(2) {
@@ -160,8 +179,8 @@ fn water_normal_image(mipmapped: bool) -> Image {
 
     let mut image = Image::new_uninit(
         Extent3d {
-            width: SIZE,
-            height: SIZE,
+            width: side,
+            height: side,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
