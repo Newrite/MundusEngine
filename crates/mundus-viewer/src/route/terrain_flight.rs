@@ -346,6 +346,10 @@ impl TerrainFlightRoute {
         self.recorded_rows
     }
 
+    pub(crate) fn recorded_at(&self) -> Option<Instant> {
+        self.last_frame
+    }
+
     pub(crate) fn camera(&self) -> Pose {
         pose(self.path.eye(self.path.west.x, Leg(1), self.pitch))
     }
