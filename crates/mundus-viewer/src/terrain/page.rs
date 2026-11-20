@@ -747,6 +747,15 @@ mod tests {
                 else {
                     panic!("expected positions");
                 };
+                let Some(VertexAttributeValues::Float32x3(normals)) =
+                    mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+                else {
+                    panic!("expected normals");
+                };
+                assert!(normals[vertices..].iter().all(|normal| {
+                    let normal = Vec3::from_array(*normal);
+                    normal.y > 0.0 && normal.is_normalized()
+                }));
                 positions[vertices..]
                     .as_chunks::<9>()
                     .0

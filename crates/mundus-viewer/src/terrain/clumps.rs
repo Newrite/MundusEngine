@@ -129,8 +129,10 @@ pub(super) fn emit(
                     .min(footprint * 0.97);
                 let clump = make_clump(root, radius, tint, seed);
                 if clump.faces.iter().all(|face| {
+                    let normal = (face[1] - face[0]).cross(face[2] - face[0]);
                     face.iter().all(|p| world_bounds.contains(p.to_array()))
-                        && (face[1] - face[0]).cross(face[2] - face[0]).y > 0.0
+                        && normal.y > 0.0
+                        && normal.try_normalize().is_some()
                 }) {
                     written += 1;
                     visit(clump);
