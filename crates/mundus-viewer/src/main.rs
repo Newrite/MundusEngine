@@ -12,8 +12,8 @@ mod stream;
 mod terrain;
 mod texture;
 
-use bevy::{app::AppExit, prelude::*};
-use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
+use bevy::{app::AppExit, camera::CameraUpdateSystems, prelude::*, transform::TransformSystems};
+use bevy_egui::{EguiPlugin, EguiPostUpdateSet, EguiPrimaryContextPass};
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{Portal, Pose, Space, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex};
 use std::{
@@ -514,6 +514,15 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         if edit_route.is_none() && large_edit_route.is_none() && authoring_route.is_none() {
             app.add_plugins(EguiPlugin::default())
                 .add_systems(EguiPrimaryContextPass, editor::panel);
+            if output.is_none() && capture_spawn.is_none() {
+                app.add_systems(
+                    PostUpdate,
+                    editor::viewport_pick::pick
+                        .after(CameraUpdateSystems)
+                        .after(TransformSystems::Propagate)
+                        .after(EguiPostUpdateSet::ProcessOutput),
+                );
+            }
         }
     }
     if let Some(route) = edit_route {
