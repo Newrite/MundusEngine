@@ -238,7 +238,7 @@ mod tests {
                 });
             }
         }
-        let placements = PreparedPlacements::new(records, &index.0, &index.2);
+        let placements = PreparedPlacements::new(records, &index.0, &index.2, false);
         let stride = StaticMeshInstances::instance_stride();
         let build =
             |cap, bytes| BatchPlan::build(&placements, &index.0, &index.2, origin, cap, bytes);
