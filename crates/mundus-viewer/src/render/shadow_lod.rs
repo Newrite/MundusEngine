@@ -25,7 +25,8 @@ use bevy::{
 struct Candidates {
     policy: StaticShadowLod,
     camera_sun: Option<(Entity, Entity)>,
-    assets: Vec<RigidShadowLevels>,
+    assets: Vec<(usize, RigidShadowLevels)>,
+    capture_frame: Option<u64>,
 }
 
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
@@ -38,6 +39,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
             assets: Vec::with_capacity(policy.mesh_ids.len()),
             policy,
             camera_sun: None,
+            capture_frame: None,
         })
         .init_resource::<StaticMeshShadowLods>()
         .add_systems(ExtractSchedule, extract)
@@ -55,10 +57,15 @@ fn extract(
     pilot: Extract<Res<Pilot>>,
     stream: Extract<Res<Stream>>,
     meshes: Extract<Res<MeshStream>>,
+    capture: Extract<Option<Res<crate::spawn_capture::SpawnCapture>>>,
     mut candidates: ResMut<Candidates>,
 ) {
     let c = &mut *candidates;
     c.assets.clear();
+    c.capture_frame = capture
+        .as_ref()
+        .and_then(|c| c.requested_frame())
+        .filter(|&frame| frame == meshes.frame());
     c.camera_sun = surface
         .as_ref()
         .and_then(|s| Some((s.main_camera, stream.exterior_sun(&pilot.space)?)));
@@ -67,7 +74,8 @@ fn extract(
             c.policy
                 .mesh_ids
                 .iter()
-                .filter_map(|id| meshes.rigid_shadow_levels(id)),
+                .enumerate()
+                .filter_map(|(i, id)| Some((i, meshes.rigid_shadow_levels(id)?))),
         );
     }
 }
@@ -152,12 +160,33 @@ fn prepare(
             continue;
         };
         choices.begin(Some(entity));
-        for levels in &c.assets {
+        for (i, levels) in &c.assets {
             select(
                 levels,
                 texel,
                 c.policy.max_error_texels,
-                |source, target| choices.try_insert(source, target, &meshes, &allocator),
+                |source, target| {
+                    let accepted = choices.try_insert(source, target, &meshes, &allocator);
+                    if accepted && let Some(frame) = c.capture_frame {
+                        let error = |id| {
+                            levels
+                                .iter()
+                                .flatten()
+                                .find(|(mesh, _)| *mesh == id)
+                                .unwrap()
+                                .1
+                        };
+                        info!(
+                            "spawn capture shadow mesh_frame={frame} mesh={} cascade=3 source={} effective={} source_error_m={} target_error_m={} texel_m={texel}",
+                            c.policy.mesh_ids[*i],
+                            crate::geometry::handle_text(source),
+                            crate::geometry::handle_text(target),
+                            error(source),
+                            error(target)
+                        );
+                    }
+                    accepted
+                },
             );
         }
         break;

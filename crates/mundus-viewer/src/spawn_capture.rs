@@ -36,7 +36,7 @@ pub(crate) struct SpawnCapture {
 
 enum Progress {
     Settling(u8),
-    Capturing,
+    Capturing(u64),
     Finished,
 }
 
@@ -113,14 +113,17 @@ fn request_capture(
             coverage.overview.confirmed_owners,
         );
     }
-    capture.progress = Progress::Capturing;
+    let frame = meshes.frame();
+    capture.progress = Progress::Capturing(frame);
+    info!("spawn capture request mesh_frame={frame}");
     commands.spawn(Screenshot::primary_window()).observe(
-        |mut screenshot: On<ScreenshotCaptured>,
-         mut capture: ResMut<SpawnCapture>,
-         mut exit: MessageWriter<AppExit>| {
+        move |mut screenshot: On<ScreenshotCaptured>,
+              mut capture: ResMut<SpawnCapture>,
+              mut exit: MessageWriter<AppExit>| {
             let image = std::mem::take(&mut screenshot.image);
             match capture.receive(image) {
                 Ok(true) => {
+                    info!("spawn capture receipt mesh_frame={frame}");
                     info!("spawn capture saved: {}", capture.path.display());
                     exit.write(AppExit::Success);
                 }
@@ -138,8 +141,15 @@ fn request_capture(
 }
 
 impl SpawnCapture {
+    pub(crate) fn requested_frame(&self) -> Option<u64> {
+        match self.progress {
+            Progress::Capturing(frame) => Some(frame),
+            _ => None,
+        }
+    }
+
     fn receive(&mut self, image: Image) -> Result<bool, Box<dyn Error>> {
-        if !matches!(self.progress, Progress::Capturing) {
+        if self.requested_frame().is_none() {
             return Ok(false);
         }
         self.progress = Progress::Finished;
@@ -179,7 +189,7 @@ mod tests {
             path,
             wait_for_terrain: false,
             started: Instant::now(),
-            progress: Progress::Capturing,
+            progress: Progress::Capturing(1),
             complete: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -211,7 +221,7 @@ mod tests {
         assert!(!capture.receive(visible(42)).unwrap());
         assert!(!path.exists());
 
-        capture.progress = Progress::Capturing;
+        capture.progress = Progress::Capturing(2);
         assert!(capture.receive(visible(42)).unwrap());
         let png = std::fs::read(&path).unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
