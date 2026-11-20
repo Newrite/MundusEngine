@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io,
+    num::NonZeroU32,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -9,7 +10,8 @@ use crate::environment::{self, WaterFlow, WaterNormals};
 use crate::texture::SubjectBounds;
 mod demand;
 use crate::{
-    Pilot, SceneIndex, editor::Editor, geometry::MeshStream, portal, render::Surface, transform,
+    Pilot, SceneIndex, config::DEFAULT_STATIC_MESH_BATCH_CELL_METERS, editor::Editor,
+    geometry::MeshStream, portal, render::Surface, transform,
 };
 use bevy::{
     app::AppExit,
@@ -338,6 +340,7 @@ pub struct Stream {
     inflight: Option<Load>,
     resident: BTreeMap<String, Resident>,
     pub(crate) static_mesh_batch_gpu_bytes: u64,
+    pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
     held_skins: HashMap<String, HeldSkins>,
@@ -379,6 +382,7 @@ impl Stream {
             inflight: None,
             resident: BTreeMap::new(),
             static_mesh_batch_gpu_bytes: 0,
+            static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
             skin_settings: default(),
             skin_seconds: 0.0,
             held_skins: default(),
@@ -1482,6 +1486,7 @@ pub fn stream_spaces(
     } else {
         0
     };
+    let cell_meters = stream.static_mesh_batch_cell_meters;
     let delay = stream.delay;
     info!("request {name}");
     stream.requested += 1;
@@ -1506,6 +1511,7 @@ pub fn stream_spaces(
                         &index,
                         &slots,
                         space.bounds.min,
+                        cell_meters,
                         capacity,
                         bytes,
                     );

@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use super::PreparedPlacements;
 use crate::{ModelSlots, transform};
 use bevy::{
@@ -36,6 +38,7 @@ impl BatchPlan {
         world: &WorldIndex,
         slots: &ModelSlots,
         origin: [f32; 3],
+        cell_meters: NonZeroU32,
         capacity: u32,
         bytes: u64,
     ) -> Self {
@@ -47,6 +50,7 @@ impl BatchPlan {
         }
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.static_mesh_batches").entered();
+        let cell_meters = f64::from(cell_meters.get());
         let mut candidates = Vec::new();
         for (ordinal, p) in placements.records.iter().enumerate() {
             let subject = placements.index.subject(ordinal);
@@ -56,7 +60,7 @@ impl BatchPlan {
                 continue;
             }
             let cell = std::array::from_fn(|i| {
-                ((f64::from(p.pose.translation[i]) - f64::from(origin[i])) / 128.0).floor()
+                ((f64::from(p.pose.translation[i]) - f64::from(origin[i])) / cell_meters).floor()
             });
             // At this scale adjacent integer cells cease to be distinguishable in f64.
             if cell
@@ -166,12 +170,21 @@ fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<Aabb> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SceneIndex;
+    use crate::{SceneIndex, config::DEFAULT_STATIC_MESH_BATCH_CELL_METERS};
     use mundus_world::{Placement, Pose};
     use std::{collections::BTreeMap, sync::Arc};
 
     #[test]
     fn partition_preserves_ordinals_materials_bounds_and_limits() {
+        for cell_meters in [
+            DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
+            NonZeroU32::new(256).unwrap(),
+        ] {
+            assert_partition(cell_meters);
+        }
+    }
+
+    fn assert_partition(cell_meters: NonZeroU32) {
         let mut world = WorldIndex::from_bytes(include_bytes!(
             "../../../../data/portal-lab/world/portal-lab/index.json"
         ))
@@ -221,6 +234,7 @@ mod tests {
             .extend([tinted, painted, masked, blended, skinned]);
         let index = SceneIndex::new(Arc::new(world));
         let origin = [-200., -96., 230.];
+        let edge = cell_meters.get() as f32;
         let mut records = Vec::new();
         let mut expected: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for i in 0..260 {
@@ -229,9 +243,9 @@ mod tests {
                 ("color", "tinted", 5, [2., 0., 0.]),
                 ("texture", "other-paint", 2, [2., 0., 0.]),
                 ("mesh", "obelisk", 2, [2., 0., 0.]),
-                ("x", "sculpture", 2, [128., 0., 0.]),
-                ("y", "sculpture", 3, [2., 128., 0.]),
-                ("z", "sculpture", 1, [2., 0., 128.]),
+                ("x", "sculpture", 2, [edge, 0., 0.]),
+                ("y", "sculpture", 3, [2., edge, 0.]),
+                ("z", "sculpture", 1, [2., 0., edge]),
                 ("primitive", "courtyard-floor", 2, [2., 0., 0.]),
                 ("masked", "masked", 3, [2., 0., 0.]),
                 ("blended", "blended", 3, [2., 0., 0.]),
@@ -256,8 +270,17 @@ mod tests {
         let placements = PreparedPlacements::new(records, &index.0, &index.2, false).unwrap();
         assert_eq!(placements.pose_bytes, 3 * 8 * 64 * 2);
         let stride = StaticMeshInstances::instance_stride();
-        let build =
-            |cap, bytes| BatchPlan::build(&placements, &index.0, &index.2, origin, cap, bytes);
+        let build = |cap, bytes| {
+            BatchPlan::build(
+                &placements,
+                &index.0,
+                &index.2,
+                origin,
+                cell_meters,
+                cap,
+                bytes,
+            )
+        };
         for cap in [3, 255, 1024] {
             let plan = build(cap, u64::MAX);
             let mut observed = vec![Vec::new(); plan.groups.len()];
