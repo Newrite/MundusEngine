@@ -6,10 +6,11 @@ pub(crate) mod viewport_depth;
 use bevy::{
     asset::embedded_asset,
     camera::{
-        RenderTarget,
+        Exposure, Hdr, RenderTarget,
         visibility::{NoFrustumCulling, RenderLayers},
     },
-    pbr::SkipUnusedSkinnedMeshBindGroups,
+    light::{Atmosphere, AtmosphereEnvironmentMapLight, atmosphere::ScatteringMedium},
+    pbr::{AtmosphereSettings, SkipUnusedSkinnedMeshBindGroups},
     prelude::*,
     render::{
         ExtractSchedule, RenderApp,
@@ -23,6 +24,7 @@ use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
 
 use crate::{
     Pilot, SceneIndex,
+    config::ExteriorView,
     editor::Editor,
     portal::{self, MAIN_NEAR},
     stream::{self, Stream},
@@ -127,6 +129,8 @@ fn setup(
     editor: Option<Res<Editor>>,
     viewport_depth: Option<Res<viewport_depth::ViewportDepth>>,
     settings: Option<ResMut<EguiGlobalSettings>>,
+    exterior: Res<ExteriorView>,
+    mut scattering: ResMut<Assets<ScatteringMedium>>,
 ) {
     let size = window.physical_size().max(UVec2::ONE);
     let image = images.add(target(size));
@@ -147,10 +151,15 @@ fn setup(
         ))
         .id();
     let color = Color::srgb(0.10, 0.16, 0.23);
-    let projection = Projection::Perspective(PerspectiveProjection {
+    let portal_projection = PerspectiveProjection {
         near: MAIN_NEAR,
         ..default()
-    });
+    };
+    let mut main_projection = portal_projection.clone();
+    if let Some(far) = exterior.camera_far_meters {
+        main_projection.far = far;
+    }
+    let main_far = main_projection.far;
     let mut main_camera = Camera3d::default();
     if viewport_depth.is_some() {
         main_camera.depth_texture_usages = (TextureUsages::from(main_camera.depth_texture_usages)
@@ -164,7 +173,7 @@ fn setup(
             clear_color: color.into(),
             ..default()
         },
-        projection.clone(),
+        Projection::Perspective(main_projection),
         transform(pilot.pose),
         RenderLayers::layer(0),
         Msaa::Off,
@@ -178,6 +187,23 @@ fn setup(
     if editor.is_some() {
         main_eye.insert(PrimaryEguiContext);
     }
+    if let Some(atmosphere) = exterior.atmosphere {
+        main_eye.insert((
+            Hdr,
+            Exposure {
+                ev100: atmosphere.exposure_ev100,
+            },
+            Tonemapping::AcesFitted,
+            DebandDither::Enabled,
+            AtmosphereSettings {
+                aerial_view_lut_max_distance: main_far,
+                ..default()
+            },
+            AtmosphereEnvironmentMapLight::default(),
+        ));
+        let medium = scattering.add(ScatteringMedium::earth(256, 256));
+        main_eye.commands_mut().spawn(Atmosphere::earth(medium));
+    }
     let main_camera = main_eye.id();
     let portal_camera = commands
         .spawn((
@@ -189,7 +215,7 @@ fn setup(
                 clear_color: color.into(),
                 ..default()
             },
-            projection,
+            Projection::Perspective(portal_projection),
             RenderTarget::Image(image.into()),
             RenderLayers::none(),
             Msaa::Off,
@@ -379,7 +405,77 @@ pub fn update_views(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::camera::CameraProjection;
+    use bevy::{camera::CameraProjection, ecs::system::RunSystemOnce};
+
+    #[test]
+    fn exterior_hdr_and_far_plane_apply_only_to_the_main_eye() {
+        let legacy_far = PerspectiveProjection::default().far;
+        for scenic in [false, true] {
+            let mut world = World::new();
+            world.init_resource::<Assets<Mesh>>();
+            world.init_resource::<Assets<Image>>();
+            world.init_resource::<Assets<Aperture>>();
+            world.init_resource::<Assets<ScatteringMedium>>();
+            world.spawn((Window::default(), PrimaryWindow));
+            world.insert_resource(Pilot {
+                space: "yard".into(),
+                pose: crate::pose(Transform::IDENTITY),
+                open: false,
+                crossings: 0,
+                blocked: 0,
+            });
+            world.insert_resource(ExteriorView {
+                camera_far_meters: scenic.then_some(4500.0),
+                atmosphere: scenic.then_some(crate::config::ExteriorAtmosphere {
+                    exposure_ev100: 12.5,
+                }),
+            });
+            world.run_system_once(setup).unwrap();
+            let surface = world.resource::<Surface>();
+            let (main, portal) = (surface.main_camera, surface.portal_camera);
+            let far = |entity| {
+                let Projection::Perspective(projection) = world.get::<Projection>(entity).unwrap()
+                else {
+                    panic!("expected perspective camera");
+                };
+                assert_eq!(projection.near, MAIN_NEAR);
+                projection.far
+            };
+            assert_eq!(far(main), if scenic { 4500.0 } else { legacy_far });
+            assert_eq!(far(portal), legacy_far);
+            assert_eq!(world.get::<Hdr>(main).is_some(), scenic);
+            assert!(world.get::<Hdr>(portal).is_none());
+            assert!(world.get::<AtmosphereSettings>(portal).is_none());
+            assert!(matches!(
+                world.get::<Tonemapping>(portal),
+                Some(Tonemapping::None)
+            ));
+            if scenic {
+                assert!(matches!(
+                    world.get::<Tonemapping>(main),
+                    Some(Tonemapping::AcesFitted)
+                ));
+                assert_eq!(world.get::<Exposure>(main).unwrap().ev100, 12.5);
+                assert_eq!(
+                    world
+                        .get::<AtmosphereSettings>(main)
+                        .unwrap()
+                        .aerial_view_lut_max_distance,
+                    4500.0
+                );
+            } else {
+                assert!(matches!(
+                    world.get::<Tonemapping>(main),
+                    Some(Tonemapping::None)
+                ));
+                assert!(world.get::<AtmosphereSettings>(main).is_none());
+            }
+            assert_eq!(
+                world.query::<&Atmosphere>().iter(&world).count(),
+                usize::from(scenic)
+            );
+        }
+    }
 
     #[test]
     fn portal_target_preserves_the_render_descriptor_without_host_pixels() {

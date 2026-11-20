@@ -178,12 +178,15 @@ impl Cores {
     }
 }
 
+type TerrainColors = BTreeMap<u16, [f32; 4]>;
+
 struct Room {
     live: live::LiveRoom,
     near_changed: bool,
     root: Entity,
     revision: u64,
     source: Arc<PageSource>,
+    colors: Option<Arc<TerrainColors>>,
     material: Handle<StandardMaterial>,
     pages: BTreeMap<usize, Draw>,
     failed_coarse: BTreeSet<[u32; 2]>,
@@ -389,6 +392,7 @@ pub(crate) struct TerrainStream {
     overview: overview::Overview,
     vfs: Arc<Vfs>,
     budgets: Budgets,
+    colors: Option<Arc<TerrainColors>>,
     delay: Duration,
     rooms: BTreeMap<Arc<str>, Room>,
     job: Option<Job>,
@@ -424,6 +428,7 @@ impl TerrainStream {
             overview: overview::Overview::new(overview_budgets, evidence)?,
             vfs,
             budgets,
+            colors: None,
             delay,
             rooms: default(),
             job: None,
@@ -441,6 +446,18 @@ impl TerrainStream {
             trace,
         })
     }
+    pub(crate) fn with_colors(mut self, colors: BTreeMap<u16, [f32; 3]>) -> Self {
+        if !colors.is_empty() {
+            self.colors = Some(Arc::new(
+                colors
+                    .into_iter()
+                    .map(|(id, [r, g, b])| (id, Color::srgb(r, g, b).to_linear().to_f32_array()))
+                    .collect(),
+            ));
+        }
+        self
+    }
+
     pub(crate) fn update_duration(&self) -> Duration {
         self.update_duration
     }
@@ -703,6 +720,7 @@ impl TerrainStream {
                         root,
                         revision,
                         source: source.clone(),
+                        colors: self.colors.clone(),
                         material: materials.add(StandardMaterial {
                             perceptual_roughness: 0.85,
                             ..default()
@@ -1168,13 +1186,15 @@ impl TerrainStream {
             .as_ref()
             .and_then(|s| s.as_ref().ok())
             .map(|s| s.source_hash());
-        let source = self.rooms[&r.space].source.clone();
+        let room = &self.rooms[&r.space];
+        let source = room.source.clone();
+        let colors = room.colors.clone();
         let (vfs, delay, request) = (self.vfs.clone(), self.delay, r.clone());
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            source.build(vfs, &request, snapshot)
+            source.build(vfs, &request, snapshot, colors.as_deref())
         });
         self.note("request", &r, None, 0, GrassCounts::default())?;
         self.job = Some(Job {

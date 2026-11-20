@@ -61,6 +61,7 @@ impl Fixture {
                 root,
                 revision: 0,
                 source,
+                colors: None,
                 material: materials.add(StandardMaterial::default()),
                 eye: Some(Vec2::ZERO),
                 main: true,
@@ -792,7 +793,7 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
         cost: source.cost([0, 0], TerrainLod::Fine),
     };
     let vfs = Arc::new(Vfs::new(vec![]));
-    let (built, read) = source.build(vfs.clone(), &request, None);
+    let (built, read) = source.build(vfs.clone(), &request, None, None);
     let built = built.unwrap();
     assert_eq!(read, 0);
     assert_eq!(built.bytes, request.cost.gpu);
@@ -810,7 +811,7 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
             (32 * 3, Color::srgb(0.0, 1.0, 0.0)),
         ],
     );
-    let (direct, _) = direct.build(vfs, &request, None);
+    let (direct, _) = direct.build(vfs, &request, None, None);
     let direct = direct.unwrap();
     assert_eq!(built.grass.len(), direct.grass.len());
     for ((indexed, _), (direct, _)) in built.grass.iter().zip(&direct.grass) {

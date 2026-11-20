@@ -469,13 +469,17 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         settings.load_delay,
         output.map(|dir| (dir, settings.mesh_attachments)),
     )?)
-    .insert_resource(terrain::TerrainStream::new(
-        vfs.clone(),
-        settings.terrain,
-        settings.terrain_overview,
-        settings.load_delay,
-        output,
-    )?)
+    .insert_resource(
+        terrain::TerrainStream::new(
+            vfs.clone(),
+            settings.terrain,
+            settings.terrain_overview,
+            settings.load_delay,
+            output,
+        )?
+        .with_colors(settings.terrain_colors),
+    )
+    .insert_resource(settings.exterior_view)
     .insert_resource(SceneIndex::new(index))
     .insert_resource(stream)
     .add_plugins(plugins)

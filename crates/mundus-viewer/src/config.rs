@@ -1,10 +1,15 @@
-use bevy::window::{PresentMode, WindowResolution};
+use bevy::{
+    camera::Exposure,
+    prelude::Resource,
+    window::{PresentMode, WindowResolution},
+};
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use std::{
-    error::Error, fmt, fs, marker::PhantomData, num::NonZeroU32, path::Path, time::Duration,
+    collections::BTreeMap, error::Error, fmt, fs, marker::PhantomData, num::NonZeroU32, path::Path,
+    time::Duration,
 };
 
 use crate::residency::Budgets;
@@ -34,6 +39,12 @@ pub struct Overrides {
     pub terrain_overview: BudgetOverrides,
     #[serde(deserialize_with = "object")]
     pub window: WindowOverrides,
+    #[serde(deserialize_with = "specified")]
+    camera_far_meters: Option<f32>,
+    #[serde(deserialize_with = "optional_object")]
+    exterior_atmosphere: Option<ExteriorAtmosphere>,
+    #[serde(deserialize_with = "object")]
+    terrain_colors: BTreeMap<u16, [f32; 3]>,
     #[serde(deserialize_with = "specified")]
     pub load_delay_ms: Option<u64>,
     #[serde(deserialize_with = "object")]
@@ -137,6 +148,26 @@ pub enum MeshAttachments {
     Placements,
 }
 
+#[derive(Clone, Copy, Default, Resource)]
+pub struct ExteriorView {
+    pub camera_far_meters: Option<f32>,
+    pub atmosphere: Option<ExteriorAtmosphere>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExteriorAtmosphere {
+    pub exposure_ev100: f32,
+}
+
+impl Default for ExteriorAtmosphere {
+    fn default() -> Self {
+        Self {
+            exposure_ev100: 13.0,
+        }
+    }
+}
+
 pub struct Settings {
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
@@ -149,6 +180,8 @@ pub struct Settings {
     pub terrain_overview: Budgets,
     pub resolution: WindowResolution,
     pub present_mode: PresentMode,
+    pub exterior_view: ExteriorView,
+    pub terrain_colors: BTreeMap<u16, [f32; 3]>,
     pub load_delay: Duration,
     pub tracy: bool,
     pub gpu_frame_timing: bool,
@@ -178,6 +211,8 @@ impl Overrides {
     ) -> Result<Settings, Box<dyn Error>> {
         let file = path.map(Self::read).transpose()?.unwrap_or_default();
         let defaults = SkinSettings::default();
+        let mut terrain_colors = file.terrain_colors;
+        terrain_colors.extend(self.terrain_colors);
         let settings = Settings {
             skin: SkinSettings {
                 pose_bytes: self
@@ -237,6 +272,11 @@ impl Overrides {
                 .present_mode
                 .map(PresentMode::from)
                 .unwrap_or_default(),
+            exterior_view: ExteriorView {
+                camera_far_meters: self.camera_far_meters.or(file.camera_far_meters),
+                atmosphere: self.exterior_atmosphere.or(file.exterior_atmosphere),
+            },
+            terrain_colors,
             load_delay: Duration::from_millis(
                 self.load_delay_ms
                     .or(file.load_delay_ms)
@@ -265,6 +305,40 @@ impl Overrides {
             )
             .into());
         }
+        if settings
+            .exterior_view
+            .camera_far_meters
+            .is_some_and(|far| !far.is_finite() || far <= crate::portal::MAIN_NEAR)
+        {
+            return Err(format!(
+                "camera_far_meters must be finite and greater than {}",
+                crate::portal::MAIN_NEAR
+            )
+            .into());
+        }
+        if let Some(atmosphere) = settings.exterior_view.atmosphere {
+            let exposure = Exposure {
+                ev100: atmosphere.exposure_ev100,
+            }
+            .exposure();
+            if !exposure.is_finite() || exposure <= 0.0 {
+                return Err(
+                    "exterior_atmosphere.exposure_ev100 must produce a finite positive exposure"
+                        .into(),
+                );
+            }
+        }
+        for (id, color) in &settings.terrain_colors {
+            if color
+                .iter()
+                .any(|component| !(0.0..=1.0).contains(component))
+            {
+                return Err(format!(
+                    "terrain_colors.{id} must contain three sRGB components from 0 to 1"
+                )
+                .into());
+            }
+        }
         if settings.startup_coverage && !terrain_flight_route {
             return Err("profiling.startup_coverage requires --terrain-flight-route".into());
         }
@@ -292,6 +366,14 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+fn optional_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    object(deserializer).map(Some)
 }
 
 // Serde's derived struct deserializers also accept positional arrays.
@@ -333,6 +415,46 @@ mod tests {
                 options.flight_evidence.is_some(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn exterior_settings_are_opt_in_and_validate_perspective_and_palette() {
+        let parse = |json: &[u8]| -> Result<Settings, Box<dyn Error>> {
+            Overrides::from_json(json)?.resolve(None, false, false)
+        };
+        let legacy = parse(b"{}").unwrap();
+        assert!(legacy.exterior_view.camera_far_meters.is_none());
+        assert!(legacy.exterior_view.atmosphere.is_none());
+        assert!(legacy.terrain_colors.is_empty());
+
+        let scenic = parse(
+            br#"{
+            "camera_far_meters": 4500.0,
+            "exterior_atmosphere": {},
+            "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(scenic.exterior_view.camera_far_meters, Some(4500.0));
+        assert_eq!(
+            scenic.exterior_view.atmosphere.unwrap().exposure_ev100,
+            13.0
+        );
+        assert_eq!(scenic.terrain_colors[&0], [0.31, 0.43, 0.22]);
+        assert_eq!(scenic.terrain_colors[&5], [0.41, 0.42, 0.40]);
+
+        for invalid in [
+            r#"{"camera_far_meters":0.08}"#,
+            r#"{"camera_far_meters":null}"#,
+            r#"{"camera_far_meters":1e50}"#,
+            r#"{"exterior_atmosphere":null}"#,
+            r#"{"exterior_atmosphere":[]}"#,
+            r#"{"exterior_atmosphere":{"exposure_ev100":1000.0}}"#,
+            r#"{"terrain_colors":{"65536":[0,0,0]}}"#,
+            r#"{"terrain_colors":{"1":[0,1.1,0]}}"#,
+        ] {
+            assert!(parse(invalid.as_bytes()).is_err(), "accepted {invalid}");
+        }
     }
 
     #[test]
