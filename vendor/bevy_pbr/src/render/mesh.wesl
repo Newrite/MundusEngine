@@ -67,6 +67,8 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
 @if(VERTEX_POSITIONS)
     out.position = position_world_to_clip(out.world_position.xyz);
+@if(MUNDUS_GRASS_BLADE_FADE)
+    out.position = mesh_functions::mundus_blade_clip_position(vertex.uv, out.position);
 
 @if(VERTEX_UVS_A)
     out.uv = vertex.uv;

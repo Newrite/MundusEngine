@@ -232,6 +232,8 @@ impl Default for ExteriorShadows {
 pub struct TerrainGrass {
     pub strength: f32,
     pub patch_size_meters: f32,
+    #[serde(deserialize_with = "specified")]
+    pub blade_fade_meters: Option<[f32; 2]>,
 }
 
 impl Default for TerrainGrass {
@@ -239,6 +241,7 @@ impl Default for TerrainGrass {
         Self {
             strength: 0.8,
             patch_size_meters: 96.0,
+            blade_fade_meters: None,
         }
     }
 }
@@ -484,6 +487,13 @@ impl Overrides {
             if !grass.patch_size_meters.is_finite() || grass.patch_size_meters <= 0.0 {
                 return Err("terrain_grass.patch_size_meters must be finite and positive".into());
             }
+            if let Some([start, end]) = grass.blade_fade_meters
+                && (!start.is_finite() || !end.is_finite() || start < 0.0 || end <= start)
+            {
+                return Err(
+                    "terrain_grass.blade_fade_meters requires finite 0 <= start < end".into(),
+                );
+            }
         }
         if settings.startup_coverage && !terrain_flight_route {
             return Err("profiling.startup_coverage requires --terrain-flight-route".into());
@@ -693,6 +703,10 @@ mod tests {
             r#"{"terrain_grass":null}"#,
             r#"{"terrain_grass":{"strength":1.1}}"#,
             r#"{"terrain_grass":{"patch_size_meters":0}}"#,
+            r#"{"terrain_grass":{"blade_fade_meters":null}}"#,
+            r#"{"terrain_grass":{"blade_fade_meters":[52,52]}}"#,
+            r#"{"terrain_grass":{"blade_fade_meters":[-1,112]}}"#,
+            r#"{"terrain_grass":{"blade_fade_meters":[52,1e80]}}"#,
         ] {
             assert!(parse(invalid.as_bytes()).is_err(), "accepted {invalid}");
         }

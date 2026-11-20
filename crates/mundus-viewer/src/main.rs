@@ -476,6 +476,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     stream.terrain_clumps = settings
         .terrain_grass
         .is_some_and(|grass| grass.strength > 0.0);
+    stream.terrain_blade_fade = settings
+        .terrain_grass
+        .and_then(|grass| grass.blade_fade_meters)
+        .map(|range| (range, settings.terrain_detail_radius_meters));
     stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
     stream.static_mesh_batch_cell_meters = settings.static_mesh_batch_cell_meters;
     stream.skin_settings = settings.skin;

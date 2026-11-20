@@ -121,6 +121,7 @@ fn grass(
         [[0.; 2], [1.; 2]],
         [0; 2],
         crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE,
+        false,
         |xz| terrain.surface_at(xz),
         publish,
     )
@@ -138,6 +139,47 @@ fn patch() -> GrassPatch {
         color: [0.1, 0.4, 0.2],
         terrain_materials: vec![],
     }
+}
+
+#[test]
+fn opt_in_grass_anchors_repeat_per_blade_and_follow_the_material_mask() {
+    let mut patch = patch();
+    patch.terrain_materials = vec![7];
+    let patches = GrassPatchIndex::new(vec![patch]);
+    let counts = super::grass(
+        &patches,
+        [[0.0; 2], [1.0; 2]],
+        [0; 2],
+        100,
+        true,
+        |[x, _]| {
+            Some(TerrainSurface {
+                height: 0.0,
+                material: if x < 0.5 { 7 } else { 2 },
+            })
+        },
+        |mesh, _| {
+            let Some(bevy::mesh::VertexAttributeValues::Float32x2(anchors)) =
+                mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+            else {
+                panic!("expected opt-in world-space blade roots");
+            };
+            let vertices = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            let anchors = anchors.as_chunks::<3>();
+            assert!(anchors.1.is_empty());
+            for (roots, points) in anchors.0.iter().zip(vertices.as_chunks::<3>().0) {
+                assert_eq!(roots, &[roots[0]; 3]);
+                assert!(roots[0][0] < 0.5);
+                assert!((roots[0][0] - (points[0][0] + points[1][0]) * 0.5).abs() < 1e-6);
+                assert!((roots[0][1] - (points[0][2] + points[1][2]) * 0.5).abs() < 1e-6);
+            }
+        },
+    );
+    assert!((1..counts.candidates).contains(&counts.blades));
 }
 
 fn terrain() -> Terrain {

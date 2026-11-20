@@ -121,7 +121,7 @@ impl Buffer {
 }
 struct Uploaded {
     surface: Buffer,
-    grass: Vec<(Buffer, Handle<StandardMaterial>)>,
+    grass: Vec<(Buffer, SurfaceMaterial)>,
     counts: GrassCounts,
 }
 impl Uploaded {
@@ -216,6 +216,7 @@ struct PrefetchHeading {
 enum SurfaceMaterial {
     Standard(Handle<StandardMaterial>),
     Grass(Handle<grass::GrassMaterial>),
+    FadingBlades(Handle<grass::FadingBladeMaterial>),
 }
 
 impl SurfaceMaterial {
@@ -223,6 +224,7 @@ impl SurfaceMaterial {
         match self {
             Self::Standard(handle) => handle.id().untyped(),
             Self::Grass(handle) => handle.id().untyped(),
+            Self::FadingBlades(handle) => handle.id().untyped(),
         }
     }
 
@@ -230,6 +232,7 @@ impl SurfaceMaterial {
         match self {
             Self::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
             Self::Grass(handle) => entity.insert(MeshMaterial3d(handle.clone())),
+            Self::FadingBlades(handle) => entity.insert(MeshMaterial3d(handle.clone())),
         };
     }
 }
@@ -473,6 +476,7 @@ pub(crate) struct TerrainStream {
     admission_dirty: bool,
     update_duration: Duration,
     grass_materials: HashMap<[u32; 4], Weak<StrongHandle>>,
+    fading_blade_materials: HashMap<[u32; 6], Weak<StrongHandle>>,
     trace: Option<BufWriter<File>>,
 }
 impl TerrainStream {
@@ -517,6 +521,7 @@ impl TerrainStream {
             admission_dirty: true,
             update_duration: Duration::ZERO,
             grass_materials: default(),
+            fading_blade_materials: default(),
             trace,
         })
     }
@@ -819,6 +824,8 @@ impl TerrainStream {
             self.admission_dirty = true;
             self.needs_work = true;
             self.grass_materials
+                .retain(|_, handle| handle.strong_count() > 0);
+            self.fading_blade_materials
                 .retain(|_, handle| handle.strong_count() > 0);
         }
         for name in gone {
@@ -1133,15 +1140,14 @@ impl TerrainStream {
                     .grass
                     .iter()
                     .map(|(g, mat)| {
-                        commands
-                            .spawn((
-                                ChildOf(p.entity),
-                                Mesh3d(g.mesh.clone()),
-                                MeshMaterial3d(mat.clone()),
-                                Transform::IDENTITY,
-                                layers.clone(),
-                            ))
-                            .id()
+                        let mut entity = commands.spawn((
+                            ChildOf(p.entity),
+                            Mesh3d(g.mesh.clone()),
+                            Transform::IDENTITY,
+                            layers.clone(),
+                        ));
+                        mat.insert(&mut entity);
+                        entity.id()
                     })
                     .collect();
                 p.fine = Some(Fine {
@@ -1222,14 +1228,29 @@ impl TerrainStream {
         stream: &mut Stream,
         meshes: &mut Assets<Mesh>,
         materials: &mut Assets<StandardMaterial>,
+        mut fading_blades: Option<&mut Assets<grass::FadingBladeMaterial>>,
         commands: &mut Commands,
     ) -> io::Result<()> {
         if let Some(job) = self.job.take() {
-            self.job = self.poll_job(job, stream, meshes, materials, commands)?;
+            self.job = self.poll_job(
+                job,
+                stream,
+                meshes,
+                materials,
+                fading_blades.as_deref_mut(),
+                commands,
+            )?;
         }
         for _ in 0..self.coarse_jobs.len() {
             let job = self.coarse_jobs.pop_front().expect("bounded coarse job");
-            if let Some(job) = self.poll_job(job, stream, meshes, materials, commands)? {
+            if let Some(job) = self.poll_job(
+                job,
+                stream,
+                meshes,
+                materials,
+                fading_blades.as_deref_mut(),
+                commands,
+            )? {
                 self.coarse_jobs.push_back(job);
             }
         }
@@ -1242,6 +1263,7 @@ impl TerrainStream {
         stream: &mut Stream,
         meshes: &mut Assets<Mesh>,
         materials: &mut Assets<StandardMaterial>,
+        fading_blades: Option<&mut Assets<grass::FadingBladeMaterial>>,
         commands: &mut Commands,
     ) -> io::Result<Option<Job>> {
         job.stale |= !self.wants_job(&job);
@@ -1273,6 +1295,16 @@ impl TerrainStream {
                             r.space, r.coord, built.counts.unrepresentable
                         );
                     }
+                    let mut fading_blades = self.rooms[&r.space]
+                        .source
+                        .blade_fade()
+                        .filter(|_| r.lod == TerrainLod::Fine)
+                        .map(|range| {
+                            fading_blades.map(|assets| (range, assets)).ok_or_else(|| {
+                                io::Error::other("missing opt-in grass fade material assets")
+                            })
+                        })
+                        .transpose()?;
                     job.stage = Stage::Uploading {
                         buffers: Uploaded {
                             surface: Buffer::new(built.mesh, meshes),
@@ -1280,15 +1312,31 @@ impl TerrainStream {
                                 .grass
                                 .into_iter()
                                 .map(|(m, mat)| {
-                                    let key =
+                                    let [r, g, b, a] =
                                         mat.base_color.to_srgba().to_f32_array().map(f32::to_bits);
-                                    let shared = crate::stream::shared_asset(
-                                        &mut self.grass_materials,
-                                        key,
-                                        materials,
-                                        || mat,
-                                    );
-                                    (Buffer::new(m, meshes), shared)
+                                    let material = if let Some(([start, end], assets)) =
+                                        &mut fading_blades
+                                    {
+                                        SurfaceMaterial::FadingBlades(crate::stream::shared_asset(
+                                            &mut self.fading_blade_materials,
+                                            [r, g, b, a, start.to_bits(), end.to_bits()],
+                                            *assets,
+                                            || bevy::pbr::ExtendedMaterial {
+                                                base: mat,
+                                                extension: grass::BladeFade {
+                                                    limits: Vec4::new(*start, *end, 0.0, 0.0),
+                                                },
+                                            },
+                                        ))
+                                    } else {
+                                        SurfaceMaterial::Standard(crate::stream::shared_asset(
+                                            &mut self.grass_materials,
+                                            [r, g, b, a],
+                                            materials,
+                                            || mat,
+                                        ))
+                                    };
+                                    (Buffer::new(m, meshes), material)
                                 })
                                 .collect(),
                             counts: built.counts,
@@ -1718,6 +1766,7 @@ pub(crate) fn update(
     editor: Option<Res<Editor>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut fading_blades: Option<ResMut<Assets<grass::FadingBladeMaterial>>>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -1744,7 +1793,13 @@ pub(crate) fn update(
             if std::mem::take(&mut terrain.needs_work) {
                 terrain.reconcile(&mut stream, &mut commands)?;
             }
-            terrain.poll(&mut stream, &mut meshes, &mut materials, &mut commands)?;
+            terrain.poll(
+                &mut stream,
+                &mut meshes,
+                &mut materials,
+                fading_blades.as_deref_mut(),
+                &mut commands,
+            )?;
             for (space, room) in &terrain.rooms {
                 stream.set_coverage(space, room.covered());
             }
@@ -1822,6 +1877,9 @@ pub(crate) fn observe_gpu(
         if released_grass {
             stream
                 .grass_materials
+                .retain(|_, material| material.strong_count() > 0);
+            stream
+                .fading_blade_materials
                 .retain(|_, material| material.strong_count() > 0);
         }
         Ok(())

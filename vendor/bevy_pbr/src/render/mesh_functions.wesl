@@ -11,6 +11,33 @@ import package::render::{
 import bevy_render::maths::{affine3_to_square, mat2x4_f32_to_mat3x3_unpack};
 import bevy_render::mesh::metadata_types::MeshMetadata;
 
+@if(MUNDUS_GRASS_BLADE_FADE)
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> mundus_blade_fade: vec4<f32>;
+
+@if(MUNDUS_GRASS_BLADE_FADE)
+fn mundus_blade_clip_position(root_xz: vec2<f32>, clip: vec4<f32>) -> vec4<f32> {
+    // All three vertices carry the identical authored root in UV0. Shadow
+    // cascades use the owning camera's LOD view position as in the main pass.
+    let delta = root_xz - view.lod_view_world_position.xz;
+    let d2 = dot(delta, delta);
+    let start = mundus_blade_fade.x;
+    let end = mundus_blade_fade.y;
+    let outside = vec4<f32>(2.0, 0.0, 0.0, 1.0);
+    if d2 >= end * end {
+        return outside;
+    }
+    if d2 <= start * start {
+        return clip;
+    }
+    let root = bitcast<vec2<u32>>(root_xz);
+    var hash = root.x * 0x9e3779b1u ^ root.y * 0x85ebca77u;
+    hash = (hash ^ (hash >> 16u)) * 0x7feb352du;
+    hash = (hash ^ (hash >> 15u)) * 0x846ca68bu;
+    let sample = f32((hash ^ (hash >> 16u)) >> 8u) * (1.0 / 16777216.0);
+    let loss = smoothstep(start, end, sqrt(d2));
+    return select(clip, outside, sample < loss);
+}
+
 @if(!MESHLET_MESH_MATERIAL_PASS)
 fn get_world_from_local(instance_index: u32) -> mat4x4<f32> {
     return affine3_to_square(mesh[instance_index].world_from_local);

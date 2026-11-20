@@ -45,7 +45,7 @@ fn fine_grass_keeps_the_standard_draw_after_render_only_extraction() {
         request,
         buffers: Uploaded {
             surface: Buffer::new(Mesh::from(Cuboid::default()), &mut f.meshes),
-            grass: vec![(buffer, material)],
+            grass: vec![(buffer, SurfaceMaterial::Standard(material))],
             counts: default(),
         },
     };
@@ -267,6 +267,7 @@ impl Fixture {
                 &mut self.rooms,
                 &mut self.meshes,
                 &mut self.materials,
+                None,
                 &mut self.world.commands(),
             )
             .unwrap();

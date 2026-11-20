@@ -319,6 +319,7 @@ pub fn grass(
     bounds: [[f32; 2]; 2],
     coord: [u32; 2],
     limit: usize,
+    include_anchors: bool,
     surface_at: impl Fn([f32; 2]) -> Option<TerrainSurface>,
     mut publish: impl FnMut(Mesh, StandardMaterial),
 ) -> GrassCounts {
@@ -346,6 +347,7 @@ pub fn grass(
         }
         let mut positions = Vec::with_capacity(count * 3);
         let mut normals = Vec::with_capacity(count * 3);
+        let mut anchors = include_anchors.then(|| Vec::with_capacity(count * 3));
         let mut random = BladeRandom(
             patch.seed
                 ^ (u64::from(coord[0]) << 32 | u64::from(coord[1]))
@@ -384,18 +386,24 @@ pub fn grass(
             };
             positions.extend(vertices.map(|p| p.to_array()));
             normals.extend([normal.as_vec3().to_array(); 3]);
+            if let Some(anchors) = &mut anchors {
+                anchors.extend([[x, z]; 3]);
+            }
         }
         if positions.is_empty() {
             return;
         }
         counts.blades += positions.len() / 3;
         counts.meshes += 1;
-        let mesh = Mesh::new(
+        let mut mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
         )
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        if let Some(anchors) = anchors {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, anchors);
+        }
         let [r, g, b] = patch.color;
         publish(
             mesh,

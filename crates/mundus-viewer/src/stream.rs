@@ -353,6 +353,7 @@ pub struct Stream {
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
     pub(crate) terrain_clumps: bool,
+    pub(crate) terrain_blade_fade: Option<([f32; 2], f32)>,
     held_skins: HashMap<String, HeldSkins>,
     retiring_skins: Vec<RetiringSkins>,
     /// Changes when the placement inputs visible to demand are published or removed.
@@ -396,6 +397,7 @@ impl Stream {
             skin_settings: default(),
             skin_seconds: 0.0,
             terrain_clumps: false,
+            terrain_blade_fade: None,
             held_skins: default(),
             retiring_skins: default(),
             placement_revision: 0,
@@ -1149,9 +1151,11 @@ pub fn stream_spaces(
                             && room.grass_patch_count > 0
                             && let Some(source) = &mut room.terrain
                         {
-                            Arc::get_mut(source)
-                                .expect("unpublished terrain source")
-                                .enable_clumps();
+                            let source = Arc::get_mut(source).expect("unpublished terrain source");
+                            source.enable_clumps();
+                            if let Some((range, detail_radius)) = stream.terrain_blade_fade {
+                                source.enable_blade_fade(range, detail_radius);
+                            }
                         }
                         let required = room.placements.pose_bytes;
                         let available = stream.available_pose_bytes();

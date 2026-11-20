@@ -14,7 +14,8 @@
   },
   "terrain_grass": {
     "strength": 0.8,
-    "patch_size_meters": 96.0
+    "patch_size_meters": 96.0,
+    "blade_fade_meters": [52.0, 112.0]
   },
   "terrain_colors": {
     "0": [0.23, 0.37, 0.13],

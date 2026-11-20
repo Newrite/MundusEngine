@@ -37,6 +37,7 @@ pub(crate) struct PageSource {
     data: PageData,
     patches: GrassPatchIndex,
     clumps: bool,
+    blade_fade: Option<[f32; 2]>,
     pub bounds: Bounds,
     pub full_coarse_gpu: u128,
     coarse: [[Cost; 2]; 2],
@@ -63,6 +64,7 @@ impl PageSource {
             data,
             patches: GrassPatchIndex::new(patches),
             clumps: false,
+            blade_fade: None,
             bounds,
             full_coarse_gpu: 0,
             coarse: default(),
@@ -96,6 +98,25 @@ impl PageSource {
         }
         self.coarse_gpu += clumps::RESERVATION;
         self.full_coarse_gpu += u128::from(self.page_count()) * u128::from(clumps::RESERVATION);
+    }
+
+    pub(crate) fn enable_blade_fade(&mut self, range: [f32; 2], detail_radius: f32) {
+        let cap = if self.local() {
+            detail_radius.min((2.0 * self.page_width()) as f32)
+        } else {
+            detail_radius
+        };
+        let [start, end] = range;
+        let end_cap = end.min(cap);
+        self.blade_fade = Some([start * (end_cap / end), end_cap]);
+    }
+
+    pub(super) fn blade_fade(&self) -> Option<[f32; 2]> {
+        self.blade_fade
+    }
+
+    fn blade_bytes(&self) -> u64 {
+        GRASS_BLADE_BYTES + u64::from(self.blade_fade.is_some()) * (3 * 8)
     }
 
     fn clump_grid(&self, tile: TerrainTile) -> Option<(clumps::Grid, Bounds)> {
@@ -187,7 +208,7 @@ impl PageSource {
             read,
             gpu: vertices * 40
                 + triangles * 12
-                + if lod == TerrainLod::Coarse {
+                + if lod == TerrainLod::Coarse || self.blade_fade.is_some() {
                     self.clump_reservation(0)
                 } else {
                     0
@@ -209,7 +230,7 @@ impl PageSource {
             self.layout.page_bounds(coord).expect("valid page"),
             grass_limit,
         );
-        cost.gpu += grass as u64 * GRASS_BLADE_BYTES;
+        cost.gpu += grass as u64 * self.blade_bytes();
         cost
     }
     pub(super) fn build(
@@ -286,6 +307,7 @@ impl PageSource {
                 self.layout.page_bounds(r.coord).expect("valid page"),
                 r.coord,
                 grass_limit,
+                self.blade_fade.is_some(),
                 |xz| self.layout.fine_surface_at(r.coord, &page, xz),
                 |mesh, material| grass.push((mesh, material)),
             )
@@ -298,10 +320,10 @@ impl PageSource {
         };
         let grid = self.page_clump_grid(tile, r.lod);
         let (mesh, surface_bytes, clumps) = surface_mesh(page, appearance, &self.patches, grid);
-        if r.lod == TerrainLod::Coarse {
+        if r.lod == TerrainLod::Coarse || self.blade_fade.is_some() {
             self.note_clumps(&r.space, tile, clumps);
         }
-        let bytes = surface_bytes + counts.blades as u64 * GRASS_BLADE_BYTES;
+        let bytes = surface_bytes + counts.blades as u64 * self.blade_bytes();
         if bytes > r.cost.gpu {
             return Err("terrain page exceeded its GPU reservation".into());
         }
@@ -318,9 +340,10 @@ impl PageSource {
         tile: TerrainTile,
         lod: TerrainLod,
     ) -> Option<(clumps::Grid, Bounds)> {
-        match lod {
-            TerrainLod::Coarse => self.clump_grid(tile),
-            TerrainLod::Fine => None,
+        if lod == TerrainLod::Coarse || self.blade_fade.is_some() {
+            self.clump_grid(tile)
+        } else {
+            None
         }
     }
 
@@ -811,5 +834,52 @@ mod tests {
                 .filter(|point| point.x < 64.0 && point.y < 64.0)
                 .all(|point| contains(&coarse, *point))
         );
+        let previous = source.fine_cost([0, 0], 17);
+        let mut request = Request {
+            digest: None,
+            space: "meadow".into(),
+            root: Entity::PLACEHOLDER,
+            revision: 0,
+            generation: 0,
+            edit_epoch: 0,
+            coord: [0, 0],
+            lod: TerrainLod::Fine,
+            view: "main",
+            cost: previous,
+        };
+        let plain = source
+            .build_meshes(
+                page([0, 0], TerrainLod::Fine),
+                &request,
+                Some(&appearance),
+                17,
+            )
+            .unwrap();
+        source.enable_blade_fade([52.0, 112.0], 112.0);
+        assert_eq!(source.blade_fade(), Some([52.0, 112.0]));
+        request.cost = source.fine_cost([0, 0], 17);
+        assert_eq!(
+            request.cost.gpu - previous.gpu,
+            clumps::RESERVATION + 17 * 24
+        );
+        assert!(source.page_clump_grid(first, TerrainLod::Fine).is_some());
+        let faded = source
+            .build_meshes(
+                page([0, 0], TerrainLod::Fine),
+                &request,
+                Some(&appearance),
+                17,
+            )
+            .unwrap();
+        assert_eq!(faded.counts.blades, plain.counts.blades);
+        assert!(faded.mesh.count_vertices() > plain.mesh.count_vertices());
+        let added_clump_vertices = faded.mesh.count_vertices() - plain.mesh.count_vertices();
+        assert_eq!(
+            faded.bytes - plain.bytes,
+            (added_clump_vertices / clumps::VERTICES_PER_CLUMP) as u64 * clumps::BYTES_PER_CLUMP
+                + faded.counts.blades as u64 * 24
+        );
+        source.enable_blade_fade([52.0, 112.0], 56.0);
+        assert_eq!(source.blade_fade(), Some([26.0, 56.0]));
     }
 }

@@ -2,12 +2,19 @@ use bevy::{
     asset::{RenderAssetUsages, embedded_asset},
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     material::OpaqueRendererMethod,
-    pbr::{ExtendedMaterial, MaterialExtension, PreparedMaterial},
+    mesh::MeshVertexBufferLayoutRef,
+    pbr::{
+        ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
+        PreparedMaterial,
+    },
     prelude::*,
     render::{
         erased_render_asset::ErasedRenderAssets,
         render_asset::RenderAssets,
-        render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat},
+        render_resource::{
+            AsBindGroup, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError,
+            TextureDimension, TextureFormat,
+        },
         texture::GpuImage,
     },
     shader::ShaderRef,
@@ -16,6 +23,28 @@ use bevy::{
 use crate::config::TerrainGrass;
 
 pub(super) type GrassMaterial = ExtendedMaterial<StandardMaterial, GrassExtension>;
+pub(crate) type FadingBladeMaterial = ExtendedMaterial<StandardMaterial, BladeFade>;
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub(crate) struct BladeFade {
+    #[uniform(100)]
+    pub limits: Vec4,
+}
+
+impl MaterialExtension for BladeFade {
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor
+            .vertex
+            .shader_defs
+            .push("MUNDUS_GRASS_BLADE_FADE".into());
+        Ok(())
+    }
+}
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 pub(super) struct GrassExtension {
@@ -42,6 +71,9 @@ impl Surface {
     pub fn install(app: &mut App, style: TerrainGrass) -> Self {
         embedded_asset!(app, "grass.wesl");
         app.add_plugins(MaterialPlugin::<GrassMaterial>::default());
+        if style.blade_fade_meters.is_some() {
+            app.add_plugins(MaterialPlugin::<FadingBladeMaterial>::default());
+        }
         let texture = app.world_mut().resource_mut::<Assets<Image>>().add(atlas());
         let material =
             app.world_mut()
