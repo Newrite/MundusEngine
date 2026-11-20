@@ -1,11 +1,12 @@
-//! Generate deterministic World V6 exterior data for renderer and streaming measurements.
+//! Generate deterministic exterior data for renderer and streaming measurements.
 //! Use the same options with `--placements 5000` and `--placements 200000` for a placement-count comparison.
 
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::io::{self, BufReader, BufWriter, Write};
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 
 use glam::{Mat3, Quat, Vec3};
 use mundus_vfs::{Mount, Vfs};
@@ -22,6 +23,7 @@ const SCENE_KEY: &str = "world/exterior-stress/scene.json";
 const PORTAL_LAB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/portal-lab");
 const ALPHA_LAB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/alpha-lab");
 const MESHES: [&str; 2] = ["obelisk", "sculpture"];
+const SKINNED_PROP: &str = "skinned-prop";
 const LATTICE_TEXTURE: &str = "jade-lattice";
 const LATTICE_TEXTURE_SIZE: u32 = 128;
 const ALPHA_BLOCK_SIZE: u32 = 16;
@@ -35,7 +37,16 @@ const Y_BOUNDS: [f32; 2] = [-96.0, 96.0];
 const WATER_Y: f32 = -6.0;
 const PATTERN_SIZE: u32 = 8;
 
-const USAGE: &str = "streaming_stress_corpus <new-dir> [--seed N] [--width N] [--depth N]\n    [--spacing METERS] [--placements N] [--textures N] [--texture-size N] [--alpha-mixed]\n    Defaults: seed 7331, 1025×1025 samples, 2 m, 200000 placements, 96 textures at 512×512.\n    Write a loose authoring mount to <new-dir>/source. Texture size must be a power of two (at least 8).\n    --alpha-mixed replaces one non-landmark per group of 16 with an alpha panel when its seeded slot exists. Every eighth group uses blend.";
+const USAGE: &str = "\
+streaming_stress_corpus <new-dir> [--seed N] [--width N] [--depth N]
+    [--spacing METERS] [--placements N] [--textures N] [--texture-size N] [--alpha-mixed]
+    [--skinned-placements N --skinned-mesh <convert-mesh-output-dir>]
+    Defaults: seed 7331, 1025×1025 samples, 2 m, 200000 placements, 96 textures at 512×512.
+    Write a loose authoring mount to <new-dir>/source. Texture size must be a power of two (at least 8).
+    --alpha-mixed replaces one non-landmark per group of 16 with an alpha panel when its seeded slot exists. Every eighth group uses blend.
+    --skinned-placements N replaces exactly N ordinary mesh props. Landmarks and alpha panels stay in place.
+    --skinned-mesh supplies a skinned convert-mesh product whose rest geometry starts at local Y=0.
+    The mesh pivot is placed at terrain height. Both skin options are required together and N must be positive.";
 
 #[derive(Clone, Copy)]
 struct Preset {
@@ -279,7 +290,7 @@ fn value_noise(seed: u64, [x, z]: [f32; 2]) -> f32 {
     near * (1.0 - v) + far * v
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Prop {
     Landmark,
     Obelisk,
@@ -288,6 +299,14 @@ enum Prop {
 
 impl Prop {
     const ALL: [Self; 3] = [Self::Landmark, Self::Obelisk, Self::Sculpture];
+
+    fn mesh(index: u32) -> Self {
+        if index.is_multiple_of(4) {
+            Self::Sculpture
+        } else {
+            Self::Obelisk
+        }
+    }
 
     fn id(self, texture: u32) -> String {
         let name = match self {
@@ -323,7 +342,7 @@ impl Prop {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AlphaPanel {
     Masked,
     Blended,
@@ -346,6 +365,12 @@ impl AlphaPanel {
     fn at(seed: u64, index: u32) -> Option<Self> {
         let (selected, panel) = Self::in_block(seed, index / ALPHA_BLOCK_SIZE);
         (selected == index).then_some(panel)
+    }
+
+    fn count(seed: u64, props: u32) -> u32 {
+        let blocks = props / ALPHA_BLOCK_SIZE;
+        let (selected, _) = Self::in_block(seed, blocks);
+        blocks + u32::from(selected < props)
     }
 
     fn id(self) -> &'static str {
@@ -377,14 +402,106 @@ impl AlphaPanel {
     }
 }
 
+struct SkinnedOptions<'a> {
+    count: NonZeroU32,
+    mesh_product: &'a Path,
+}
+
+#[derive(Clone, Copy)]
+struct SkinnedSelection {
+    count: NonZeroU32,
+    eligible: u32,
+}
+
+impl SkinnedSelection {
+    fn new(preset: Preset, count: NonZeroU32) -> Result<Self, Box<dyn Error>> {
+        let props = preset.placements.saturating_sub(preset.textures);
+        let panels = if preset.alpha_mixed {
+            AlphaPanel::count(preset.seed, props)
+        } else {
+            0
+        };
+        let eligible = props - panels;
+        if count.get() > eligible {
+            return Err(format!(
+                "--skinned-placements requests {count} placements but only {eligible} ordinary mesh props are eligible"
+            )
+            .into());
+        }
+        Ok(Self { count, eligible })
+    }
+
+    fn contains(self, seed: u64, rank: u32) -> bool {
+        let count = u64::from(self.count.get());
+        let eligible = u64::from(self.eligible);
+        let rank = u64::from(rank);
+        // Select one rank per equal-sized stratum. A seeded offset keeps the selection from
+        // coinciding with the repeating density zones and mesh types.
+        let slot = ((rank + 1) * count - 1) / eligible;
+        let start = slot * eligible / count;
+        let end = (slot + 1) * eligible / count;
+        rank == start + mix(seed ^ slot ^ 0xc7b7_2f69_0613_02dd) % (end - start)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacementKind {
+    Textured(Prop),
+    Panel(AlphaPanel),
+    Skinned,
+}
+
+impl PlacementKind {
+    fn id(self, texture: u32) -> String {
+        match self {
+            Self::Textured(prop) => prop.id(texture),
+            Self::Panel(panel) => panel.id().into(),
+            Self::Skinned => SKINNED_PROP.into(),
+        }
+    }
+
+    fn ground_offset(self, mesh_offsets: [f32; 2]) -> f32 {
+        match self {
+            Self::Textured(prop) => prop.ground_offset(mesh_offsets),
+            Self::Panel(_) => PANEL_SIZE[1] * 0.5,
+            Self::Skinned => 0.0,
+        }
+    }
+}
+
+fn placement_kinds(
+    preset: Preset,
+    skinned: Option<SkinnedSelection>,
+) -> impl Iterator<Item = PlacementKind> {
+    let mut eligible_rank = 0;
+    (0..preset.placements).map(move |index| {
+        let Some(mesh_index) = index.checked_sub(preset.textures) else {
+            return PlacementKind::Textured(Prop::Landmark);
+        };
+        if preset.alpha_mixed
+            && let Some(panel) = AlphaPanel::at(preset.seed, mesh_index)
+        {
+            return PlacementKind::Panel(panel);
+        }
+        let rank = eligible_rank;
+        eligible_rank += 1;
+        if skinned.is_some_and(|selection| selection.contains(preset.seed, rank)) {
+            PlacementKind::Skinned
+        } else {
+            PlacementKind::Textured(Prop::mesh(mesh_index))
+        }
+    })
+}
+
 struct Placements<'a> {
     exterior: &'a Exterior,
     terrain: &'a Terrain,
     mesh_offsets: [f32; 2],
+    skinned: Option<SkinnedSelection>,
 }
 
 impl Placements<'_> {
-    fn placement(&self, index: u32) -> Option<Placement> {
+    fn placement(&self, index: u32, kind: PlacementKind) -> Option<Placement> {
         let scene = self.exterior;
         let [width, depth] = scene.extent;
         let textures = scene.preset.textures;
@@ -392,22 +509,16 @@ impl Placements<'_> {
         let x_roll = unit(key);
         let z_roll = unit(mix(key ^ 0x5828_35c5_0425_a66b));
         let zones = DENSE_CENTERS.len() as u64;
-        let (prop, texture, x, z) = if index < textures {
+        let (texture, x, z) = if index < textures {
             let zone = (u64::from(index) * zones / u64::from(textures)) as usize;
             let center = DENSE_CENTERS[zone];
             (
-                Prop::Landmark,
                 index,
                 width * (center + (2.0 * x_roll - 1.0) * DENSE_HALF_WIDTH),
                 scene.route_z + (2.0 * z_roll - 1.0) * 43.0_f32.min(depth * 0.18),
             )
         } else {
             let mesh_index = index - textures;
-            let prop = if mesh_index.is_multiple_of(4) {
-                Prop::Sculpture
-            } else {
-                Prop::Obelisk
-            };
             let zone = (u64::from(mesh_index) / 8 % zones) as usize;
             let dense = mesh_index % 8 != 7;
             let (x, z) = if dense {
@@ -426,7 +537,7 @@ impl Placements<'_> {
             let start = zone * u64::from(textures) / zones;
             let end = (zone + 1) * u64::from(textures) / zones;
             let texture = (start + mix(key ^ 0x31b5_99a0_aa14_59e1) % (end - start).max(1)) as u32;
-            (prop, texture, x, z)
+            (texture, x, z)
         };
 
         let x = x.clamp(PROP_MARGIN, width - PROP_MARGIN);
@@ -438,19 +549,7 @@ impl Placements<'_> {
             z
         }
         .clamp(PROP_MARGIN, depth - PROP_MARGIN);
-        let panel = if scene.preset.alpha_mixed {
-            index
-                .checked_sub(textures)
-                .and_then(|mesh_index| AlphaPanel::at(scene.preset.seed, mesh_index))
-        } else {
-            None
-        };
-        let ground_offset = if panel.is_some() {
-            PANEL_SIZE[1] * 0.5
-        } else {
-            prop.ground_offset(self.mesh_offsets)
-        };
-        let y = self.terrain.surface_at([x, z])?.height + ground_offset;
+        let y = self.terrain.surface_at([x, z])?.height + kind.ground_offset(self.mesh_offsets);
         let quarter_turns = (key >> 37 & 3) as usize;
         let rotation = [
             Quat::IDENTITY,
@@ -475,10 +574,7 @@ impl Placements<'_> {
                 translation: [x, y, z],
                 rotation,
             },
-            base: match panel {
-                Some(panel) => panel.id().into(),
-                None => prop.id(texture),
-            },
+            base: kind.id(texture),
             marker: None,
             origin: None,
         })
@@ -489,8 +585,8 @@ impl Serialize for Placements<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let count = self.exterior.preset.placements;
         let mut sequence = serializer.serialize_seq(Some(count as usize))?;
-        for index in 0..count {
-            let placement = self.placement(index).ok_or_else(|| {
+        for (index, kind) in (0..count).zip(placement_kinds(self.exterior.preset, self.skinned)) {
+            let placement = self.placement(index, kind).ok_or_else(|| {
                 serde::ser::Error::custom(format!("prop-{index:010} missed the terrain"))
             })?;
             sequence.serialize_element(&placement)?;
@@ -639,8 +735,44 @@ fn load_lattice_template() -> Result<(Vfs, TextureAsset), Box<dyn Error>> {
     Ok((library, texture))
 }
 
-fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
+fn load_skinned_mesh(product: &Path) -> Result<(MeshAsset, Vec<u8>), Box<dyn Error>> {
+    let mut asset: MeshAsset =
+        serde_json::from_reader(BufReader::new(File::open(product.join("mesh.json"))?))?;
+    asset.validate()?;
+    if asset.skin.is_none() {
+        return Err("--skinned-mesh must be a skinned convert-mesh product".into());
+    }
+    let library = Vfs::new(vec![Mount::loose(&product.join("payload"))?]);
+    let range = asset.range(0).expect("validated skinned LOD");
+    let bytes = library
+        .read_range_exact_measured(&asset.key, range.clone(), range.end)?
+        .bytes;
+    let geometry = asset.decode_lod(0, &bytes)?;
+    let rest_bottom = geometry
+        .vertices
+        .iter()
+        .map(|vertex| vertex.position[1])
+        .fold(f32::INFINITY, f32::min);
+    if rest_bottom != 0.0 {
+        return Err("--skinned-mesh rest geometry must have its bottom at local Y=0".into());
+    }
+    asset.key = format!("world/{WORLD}/meshes/{}.mesh", asset.id);
+    Ok((asset, bytes))
+}
+
+fn generate(
+    root: &Path,
+    preset: Preset,
+    skinned_options: Option<SkinnedOptions<'_>>,
+) -> Result<(), Box<dyn Error>> {
     let exterior = Exterior::new(preset)?;
+    let selection = skinned_options
+        .as_ref()
+        .map(|options| SkinnedSelection::new(preset, options.count))
+        .transpose()?;
+    let skinned = skinned_options
+        .map(|options| load_skinned_mesh(options.mesh_product))
+        .transpose()?;
     let mut texture_bytes = TextureLayout::new(preset.texture_size, preset.texture_size)
         .and_then(|layout| layout.byte_len().checked_mul(u64::from(preset.textures)))
         .ok_or("unique texture byte total overflows")?;
@@ -651,7 +783,7 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
         mesh.key = format!("world/{WORLD}/meshes/{}.mesh", mesh.id);
         mesh
     });
-    let mesh_bytes: u64 = meshes.iter().map(|mesh| mesh.byte_len().unwrap()).sum();
+    let mut meshes = Vec::from(meshes);
     let mut textures: Vec<_> = (0..preset.textures)
         .map(|slot| texture_asset(slot, preset.texture_size))
         .collect();
@@ -682,6 +814,23 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
             .checked_add(lattice_bytes)
             .ok_or("unique texture byte total overflows")?;
     }
+    if let Some((mesh, _)) = &skinned {
+        base_objects.push(BaseObject {
+            id: SKINNED_PROP.into(),
+            geometry: BaseGeometry::Mesh {
+                mesh: mesh.id.clone(),
+            },
+            color: [0.94, 0.52, 0.19],
+            alpha: BaseAlpha::Opaque {},
+            base_color_texture: None,
+            origin: None,
+        });
+        meshes.push(mesh.clone());
+    }
+    let mesh_bytes = meshes
+        .iter()
+        .try_fold(0u64, |total, mesh| total.checked_add(mesh.byte_len()?))
+        .ok_or("unique mesh byte total overflows")?;
     let index = WorldIndex {
         version: WORLD_FORMAT_VERSION,
         representation: WorldRepresentation::Authoring,
@@ -698,7 +847,7 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
         portals: Vec::new(),
         textures,
         base_objects,
-        meshes: Vec::from(meshes),
+        meshes,
     };
     WorldIndex::from_bytes(&serde_json::to_vec(&index)?)?;
 
@@ -707,6 +856,11 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
     for (template, mesh) in templates.iter().zip(&index.meshes) {
         let mut payload = create_record(&source, &mesh.key)?;
         library.copy_exact_to(&template.key, mesh.byte_len().unwrap(), &mut payload)?;
+        payload.flush()?;
+    }
+    if let Some((mesh, bytes)) = skinned {
+        let mut payload = create_record(&source, &mesh.key)?;
+        payload.write_all(&bytes)?;
         payload.flush()?;
     }
     for (slot, texture) in index
@@ -740,6 +894,7 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
             exterior: &exterior,
             terrain: &terrain,
             mesh_offsets,
+            skinned: selection,
         },
         sun: Sun {
             direction: [0.58, -0.78, -0.36],
@@ -754,26 +909,16 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
     write_record(&source, SCENE_KEY, &scene)?;
     write_record(&source, WORLD_INDEX_KEY, &index)?;
 
-    let landmarks = preset.placements.min(preset.textures);
-    let props = preset.placements - landmarks;
-    let mut sculptures = props.div_ceil(4);
-    let mut obelisks = props - sculptures;
-    let (mut masked, mut blended) = (0, 0);
-    if preset.alpha_mixed {
-        for block in 0..props.div_ceil(ALPHA_BLOCK_SIZE) {
-            let (selected, panel) = AlphaPanel::in_block(preset.seed, block);
-            if selected >= props {
-                break;
-            }
-            if selected.is_multiple_of(4) {
-                sculptures -= 1;
-            } else {
-                obelisks -= 1;
-            }
-            match panel {
-                AlphaPanel::Masked => masked += 1,
-                AlphaPanel::Blended => blended += 1,
-            }
+    let (mut landmarks, mut obelisks, mut sculptures) = (0u32, 0u32, 0u32);
+    let (mut masked, mut blended, mut skinned) = (0u32, 0u32, 0u32);
+    for kind in placement_kinds(preset, selection) {
+        match kind {
+            PlacementKind::Textured(Prop::Landmark) => landmarks += 1,
+            PlacementKind::Textured(Prop::Obelisk) => obelisks += 1,
+            PlacementKind::Textured(Prop::Sculpture) => sculptures += 1,
+            PlacementKind::Panel(AlphaPanel::Masked) => masked += 1,
+            PlacementKind::Panel(AlphaPanel::Blended) => blended += 1,
+            PlacementKind::Skinned => skinned += 1,
         }
     }
     let scene_bytes = fs::metadata(source.join(SCENE_KEY))?.len();
@@ -793,6 +938,9 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
             "masked_panel_instances={masked} blended_panel_instances={blended} mask_texture_size={LATTICE_TEXTURE_SIZE}"
         );
     }
+    if selection.is_some() {
+        println!("skinned_instances={skinned}");
+    }
     Ok(())
 }
 
@@ -806,6 +954,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let mut preset = Preset::default();
+    let mut skinned_count = None;
+    let mut mesh_product = None;
     while let Some(flag) = args.next() {
         if flag == "--alpha-mixed" {
             preset.alpha_mixed = true;
@@ -814,6 +964,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let value = args
             .next()
             .ok_or_else(|| format!("{flag:?} requires a value"))?;
+        if flag == "--skinned-mesh" {
+            mesh_product = Some(PathBuf::from(value));
+            continue;
+        }
         let value = value.to_str().ok_or("option values must be UTF-8")?;
         match flag.to_str() {
             Some("--seed") => preset.seed = value.parse()?,
@@ -823,16 +977,131 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some("--placements") => preset.placements = value.parse()?,
             Some("--textures") => preset.textures = value.parse()?,
             Some("--texture-size") => preset.texture_size = value.parse()?,
+            Some("--skinned-placements") => skinned_count = Some(value.parse::<NonZeroU32>()?),
             _ => return Err(format!("unknown option {flag:?}\n{USAGE}").into()),
         }
     }
-    generate(Path::new(&root), preset)
+    let skinned_options = match (skinned_count, mesh_product.as_deref()) {
+        (None, None) => None,
+        (Some(count), Some(mesh_product)) => Some(SkinnedOptions {
+            count,
+            mesh_product,
+        }),
+        _ => return Err("--skinned-placements and --skinned-mesh must be used together".into()),
+    };
+    generate(Path::new(&root), preset, skinned_options)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use mundus_world::SpaceScene;
+
+    #[test]
+    fn skin_selection_spreads_exact_count_across_eligible_placements() {
+        let preset = Preset {
+            placements: 156,
+            textures: 12,
+            alpha_mixed: true,
+            ..Preset::default()
+        };
+        let selection = SkinnedSelection::new(preset, NonZeroU32::new(27).unwrap()).unwrap();
+        let scan = || placement_kinds(preset, Some(selection)).collect::<Vec<_>>();
+        let mixed = scan();
+        let original = placement_kinds(preset, None).collect::<Vec<_>>();
+        assert_eq!(mixed, scan());
+
+        let mut eligible_rank = 0;
+        let mut selected = Vec::new();
+        for (before, after) in original.into_iter().zip(mixed) {
+            if matches!(
+                before,
+                PlacementKind::Textured(Prop::Obelisk | Prop::Sculpture)
+            ) {
+                if after == PlacementKind::Skinned {
+                    selected.push(eligible_rank);
+                } else {
+                    assert_eq!(before, after);
+                }
+                eligible_rank += 1;
+            } else {
+                assert_eq!(before, after);
+            }
+        }
+        assert_eq!(eligible_rank, 135);
+        assert_eq!(selected.len(), 27);
+        for (slot, rank) in selected.into_iter().enumerate() {
+            assert!((5 * slot..5 * (slot + 1)).contains(&rank));
+        }
+    }
+
+    #[test]
+    fn skin_selection_rejects_more_placements_than_are_eligible() {
+        let preset = Preset {
+            placements: 28,
+            textures: 12,
+            alpha_mixed: true,
+            ..Preset::default()
+        };
+        assert!(SkinnedSelection::new(preset, NonZeroU32::new(15).unwrap()).is_ok());
+        assert!(SkinnedSelection::new(preset, NonZeroU32::new(16).unwrap()).is_err());
+        assert!(
+            SkinnedSelection::new(
+                Preset {
+                    placements: 10,
+                    ..preset
+                },
+                NonZeroU32::new(1).unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn skin_replacements_keep_original_poses_on_the_terrain() {
+        let preset = Preset {
+            dimensions: [129, 81],
+            placements: 156,
+            textures: 12,
+            alpha_mixed: true,
+            ..Preset::default()
+        };
+        let exterior = Exterior::new(preset).unwrap();
+        let terrain = exterior.terrain().unwrap();
+        let original = Placements {
+            exterior: &exterior,
+            terrain: &terrain,
+            mesh_offsets: [0.65, 0.5],
+            skinned: None,
+        };
+        let mixed = Placements {
+            skinned: Some(SkinnedSelection::new(preset, NonZeroU32::new(27).unwrap()).unwrap()),
+            ..original
+        };
+        let read = |placements: &Placements<'_>| -> Vec<Placement> {
+            serde_json::from_slice(&serde_json::to_vec(placements).unwrap()).unwrap()
+        };
+        let original = read(&original);
+        let mixed = read(&mixed);
+        assert_eq!(original.len(), mixed.len());
+        let mut count = 0;
+        for (before, after) in original.iter().zip(mixed) {
+            if after.base != SKINNED_PROP {
+                assert_eq!(before, &after);
+                continue;
+            }
+            count += 1;
+            let [x, y, z] = after.pose.translation;
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.pose.rotation, before.pose.rotation);
+            assert_eq!(
+                [x, z],
+                [before.pose.translation[0], before.pose.translation[2]]
+            );
+            assert_eq!(y, terrain.surface_at([x, z]).unwrap().height);
+        }
+        assert_eq!(count, 27);
+    }
 
     #[test]
     fn mixed_alpha_replaces_only_selected_non_landmarks_in_place() {
@@ -847,18 +1116,19 @@ mod tests {
             placements: 156,
             ..Preset::default()
         };
-        generate(&opaque, preset).unwrap();
+        generate(&opaque, preset, None).unwrap();
         let preset = Preset {
             alpha_mixed: true,
             ..preset
         };
-        generate(&mixed, preset).unwrap();
+        generate(&mixed, preset, None).unwrap();
         generate(
             &short,
             Preset {
                 placements: 43,
                 ..preset
             },
+            None,
         )
         .unwrap();
 
@@ -967,13 +1237,14 @@ mod tests {
             placements: 30,
             ..Preset::default()
         };
-        generate(&low, preset).unwrap();
+        generate(&low, preset, None).unwrap();
         generate(
             &high,
             Preset {
                 placements: 61,
                 ..preset
             },
+            None,
         )
         .unwrap();
 
