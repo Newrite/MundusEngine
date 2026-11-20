@@ -26,6 +26,9 @@ fn invalid_config_fails_before_opening_the_world() {
         (r#"{"path":"missing-pack"}"#, "unknown field"),
         (r#"{"mesh":{"gpu_byte":4}}"#, "unknown field"),
         (r#"{"profiling":{"typo":true}}"#, "unknown field"),
+        (r#"{"static_mesh_batch_cell_meters":0}"#, "nonzero"),
+        (r#"{"static_mesh_batch_cell_meters":null}"#, "invalid type"),
+        (r#"{"static_mesh_batch_cell_meters":256.5}"#, "invalid type"),
         (r#"{"window":{"resolution":[0,600]}}"#, "nonzero"),
         (
             r#"{"window":{"resolution":[960,600,3]}}"#,

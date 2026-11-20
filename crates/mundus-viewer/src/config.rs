@@ -9,6 +9,8 @@ use std::{
 
 use crate::residency::Budgets;
 
+pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32::new(128).unwrap();
+
 type Resolution = [NonZeroU32; 2];
 
 #[derive(Default, Deserialize)]
@@ -20,6 +22,8 @@ pub struct Overrides {
     pub texture_read_ahead: Option<bool>,
     #[serde(deserialize_with = "specified")]
     pub static_mesh_batch_gpu_bytes: Option<u64>,
+    #[serde(deserialize_with = "specified")]
+    static_mesh_batch_cell_meters: Option<NonZeroU32>,
     #[serde(deserialize_with = "object")]
     pub mesh: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -137,6 +141,7 @@ pub struct Settings {
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
     pub static_mesh_batch_gpu_bytes: u64,
+    pub static_mesh_batch_cell_meters: NonZeroU32,
     pub texture: Budgets,
     pub texture_read_ahead: bool,
     pub mesh: Budgets,
@@ -199,6 +204,9 @@ impl Overrides {
                 .static_mesh_batch_gpu_bytes
                 .or(file.static_mesh_batch_gpu_bytes)
                 .unwrap_or_default(),
+            static_mesh_batch_cell_meters: file
+                .static_mesh_batch_cell_meters
+                .unwrap_or(DEFAULT_STATIC_MESH_BATCH_CELL_METERS),
             texture: self.texture.resolve(file.texture),
             texture_read_ahead: self
                 .texture_read_ahead
@@ -377,6 +385,7 @@ mod tests {
             &path,
             r#"{
                 "static_mesh_batch_gpu_bytes": 67108864,
+                "static_mesh_batch_cell_meters": 256,
                 "texture_read_ahead": false,
                 "texture": {"gpu_bytes": 10, "read_bytes": 11},
                 "mesh": {"gpu_bytes": 20, "read_bytes": 21},
@@ -407,6 +416,7 @@ mod tests {
         let file_only = resolve_args(config.clone().into_iter());
         assert!(!file_only.texture_read_ahead);
         assert_eq!(file_only.static_mesh_batch_gpu_bytes, 64 << 20);
+        assert_eq!(file_only.static_mesh_batch_cell_meters.get(), 256);
         assert_eq!(file_only.resolution.physical_size().to_array(), [800, 450]);
         assert_eq!(file_only.resolution.scale_factor_override(), Some(1.0));
         assert_eq!(file_only.load_delay, Duration::from_millis(45));
@@ -481,6 +491,7 @@ mod tests {
         let settings = resolve_args(std::iter::empty());
         assert!(settings.texture_read_ahead);
         assert_eq!(settings.static_mesh_batch_gpu_bytes, 0);
+        assert_eq!(settings.static_mesh_batch_cell_meters.get(), 128);
         assert_eq!(
             (
                 settings.terrain_overview.gpu_bytes,
