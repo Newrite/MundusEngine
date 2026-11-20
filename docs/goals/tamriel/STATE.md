@@ -5291,3 +5291,66 @@ pages, 13 seam samples, 7 exact edges. Reopen и pack
 у разворота. Порог App 8,33 мс, устойчивое private RAM
 и полномасштабный целевой импорт остаются открыты.
 Отдельный size-profile готовится с того же b4e8457.
+
+На exact 8383658 редакторский нативный reopen/pack и
+виджет уже проверены. Для отдельной проверки живой
+GPU-публикации используем существующий production
+`--terrain-edit-route` из Portal Lab, обычный режим
+и `--expect-terrain-edit-hold --terrain-gpu-bytes 25000`.
+Сохранённые authored fixture и signed viewer фиксируем.
+Требуем один атомарный seam swap после ack обеих страниц,
+старые handles и непрерывное покрытие до публикации,
+обычный изменённый и held неизменный контрольный кадр,
+видимый bounded reserve, отдельные сохранённые слои.
+Действующий независимый verify_portal_lab_terrain_edit.py
+остаётся мерилом. Задержка 180 мс нужна для воспроизведения
+in-flight, этот прогон не задаёт PERF. Текущий size viewer
+PID 30288 старт 13:21:09,391 UTC, sidecar smoke прошёл.
+Live/held запускаются только после release этого слота.
+
+Live terrain и held на обычном 8383658 прошли. На кадре
+377 epoch 4 GPU-ready опубликовал одновременно обе страницы
+(1,0)/(1,1) mesh 63/64, superseded epoch отброшен, шесть
+страниц оставались видимы. 13 440 пикселей сада изменились,
+terrain reserve peak 183 048 B. Held сохранил старые handles
+39/43, 23 280/25 000 B и 0 изменившихся пикселей. Оба
+слоя содержат те же 109 samples и совпадают побайтно.
+[Live terrain](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/prepared-skin-live-terrain/live-8383658-1/report.json)
+
+Size-profile b3231828 — 55 144 exact joins, 54 883 covered
+movements, 22 плеча, 0 holds, 97/3/2183. Общий clock
+bucket snapshot pMax 38,5 µs. Один устойчивый переход
+row 17 022 / accepted 16 790 W6 x1934,7643, 142,838 с.
+Устойчивое изменение уровня bin19 −622 592 B/−1 request,
+bin20 +1 245 184 B/+1 request, net +622 592 B. Результат
+одинаков по 32/80/160-row окнам относительно предыдущего
+и следующего одноимённого плеча. В соседней строке есть
+временные выделения: bin19 дважды теряет ещё 524 288 B
+на строках 17 035 и 17 070. Смена уровня сохраняется
+до последней строки. Scratch HAL точно 88 800 B в переходе.
+[Size-profile guard](../../../artifacts/room-transform-roots/current-vulkan-pool/size-profile/run/report.json)
+
+Следующий узкий диагностический ребёнок b3231828.
+Записываем с запуска только операции с точными размерами
+622 592 и 1 245 184 B, старый/новый адрес/размер и success
+для realloc, thread и shared-clock before/after. Win32
+RtlCaptureStackBackTrace пишет return addresses в caller
+stack array фиксированного размера. Нет Rust heap, I/O или
+locks в recorder. Таблица bounded OnceLock слотов, отдельные
+reserved/completed/overflow показатели. Дамп только вне
+allocator на финальном route cutoff. Размерные суммы и raw
+CSV продолжают писаться как прежде. Только diagnostic
+feature, прежние HAL/pack/preset, new exact PE/PDB+CodeView
+и реальный image base, no Tracy.
+
+Самопроверка. Настоящий System alloc/realloc/free выбранных
+размеров проверяет stack, результат и scope. Тест малой
+таблицы ловит переполнение и недописанный слот. Из native
+нужен тот же устойчивый size shift, успешная операция с
+одним старым/новым размером либо отдельно сверенные рождения
+и освобождения, локальный clock и lifetime до следующего
+соответствующего среза. Само совпадение размеров без stack
+и подтверждённой жизни не определяет владельца.
+
+[Разложение по классам и остаток измерения](../../../artifacts/room-transform-roots/current-vulkan-pool/size-profile/analysis/results/RESULTS.md) ·
+[Win32 CaptureStackBackTrace](https://learn.microsoft.com/en-us/windows/win32/debug/capturestackbacktrace)
