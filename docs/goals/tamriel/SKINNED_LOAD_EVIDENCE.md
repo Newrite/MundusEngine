@@ -43,3 +43,14 @@ storage buffer и 5 000 различных staged поз. Все экземпл�
 GPU- и CPU-подготовки. Компилятор ассетов для skinned meshes и ветки
 в exterior здесь ещё не задействованы.
 [Сводка и хеши](../../../artifacts/skinned-load/validation-01/verified-summary.json) · [5 000 веток](../../../artifacts/skinned-load/validation-01/gpu-5000/pose-b.png) · [Кадр без тени](../../../artifacts/skinned-load/validation-01/gpu-5000/pose-b-no-shadow.png)
+
+После строгого Clippy изменили только пример. На `a1fd2b4c4b2110c590d7d6561b13989ed22d7684`
+прошли `fmt`, 197 release-тестов workspace со всеми targets и
+release Clippy с `-D warnings`. Все четыре нативных запуска повторены.
+Все 12 PNG совпали с первым набором побайтно, счётчики групп,
+смещения и буферы совпали. Для 5 000 экземпляров собрано 172 пары
+GPU из 180 CPU-интервалов. p95 App Update 2,0977 мс, система поз
+0,4474 мс, GPU opaque 0,3113 мс и GPU ранняя тень 0,1843 мс.
+Исходники интегрированного `d17ec83c11b2a72b6f4a5f4ad69ddfa51e6c1648`
+совпадают с проверенным коммитом.
+[Повторная проверка](../../../artifacts/skinned-load/validation-02/final/verified-summary.json) · [Лог release-тестов](../../../artifacts/skinned-load/validation-02/final/workspace-tests.log) · [Лог Clippy](../../../artifacts/skinned-load/validation-02/final/clippy.log)
