@@ -61,6 +61,8 @@ pub struct Overrides {
     exterior_water: Option<ExteriorWater>,
     #[serde(deserialize_with = "optional_object")]
     exterior_shadows: Option<ExteriorShadows>,
+    #[serde(deserialize_with = "specified")]
+    static_shadow_lod: Option<StaticShadowLod>,
     #[serde(deserialize_with = "object")]
     terrain_colors: BTreeMap<u16, [f32; 3]>,
     #[serde(deserialize_with = "optional_object")]
@@ -258,7 +260,15 @@ impl Default for TerrainGrass {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticShadowLod {
+    pub mesh_ids: Vec<String>,
+    pub max_error_texels: f32,
+}
+
 pub struct Settings {
+    pub static_shadow_lod: Option<StaticShadowLod>,
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
     pub static_mesh_batch_gpu_bytes: u64,
@@ -389,6 +399,7 @@ impl Overrides {
                 water: self.exterior_water.or(file.exterior_water),
                 shadows: self.exterior_shadows.or(file.exterior_shadows),
             },
+            static_shadow_lod: self.static_shadow_lod.or(file.static_shadow_lod),
             terrain_colors,
             terrain_grass: self.terrain_grass.or(file.terrain_grass),
             load_delay: Duration::from_millis(
@@ -471,6 +482,24 @@ impl Overrides {
                 if !(0.0..=1.0).contains(&value) {
                     return Err(format!("exterior_water.{field} must be between 0 and 1").into());
                 }
+            }
+        }
+        if let Some(lod) = &settings.static_shadow_lod {
+            if !lod.max_error_texels.is_finite() || lod.max_error_texels <= 0.0 {
+                return Err(
+                    "static_shadow_lod.max_error_texels must be finite and positive".into(),
+                );
+            }
+            let mut ids = std::collections::HashSet::new();
+            if lod.mesh_ids.is_empty()
+                || lod
+                    .mesh_ids
+                    .iter()
+                    .any(|id| id.trim().is_empty() || !ids.insert(id))
+            {
+                return Err(
+                    "static_shadow_lod.mesh_ids requires distinct nonempty mesh IDs".into(),
+                );
             }
         }
         if let Some(shadows) = settings.exterior_view.shadows {
@@ -632,6 +661,37 @@ mod tests {
                 options.flight_evidence.is_some(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn static_shadow_lod_requires_explicit_ids_and_positive_error() {
+        let parse = |json: &str| -> Result<_, Box<dyn Error>> {
+            Ok(Overrides::from_json(json.as_bytes())?
+                .resolve(None, false, false)?
+                .static_shadow_lod)
+        };
+        assert!(parse("{}").unwrap().is_none());
+        let policy =
+            parse(r#"{"static_shadow_lod":{"mesh_ids":["foliage"],"max_error_texels":0.5}}"#)
+                .unwrap()
+                .unwrap();
+        assert_eq!(policy.mesh_ids, ["foliage"]);
+        assert_eq!(policy.max_error_texels, 0.5);
+        for (ids, budget) in [
+            ("[]", "1"),
+            (r#"[""]"#, "1"),
+            (r#"["a","a"]"#, "1"),
+            (r#"["a"]"#, "0"),
+            (r#"["a"]"#, "-1"),
+            (r#"["a"]"#, "1e100"),
+        ] {
+            assert!(
+                parse(&format!(
+                    r#"{{"static_shadow_lod":{{"mesh_ids":{ids},"max_error_texels":{budget}}}}}"#
+                ))
+                .is_err()
+            );
+        }
     }
 
     #[test]

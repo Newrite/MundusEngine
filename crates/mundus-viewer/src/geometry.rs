@@ -90,6 +90,8 @@ pub(crate) struct SpatialLods {
     diameter: f32,
 }
 
+pub(crate) type RigidShadowLevels = [Option<(AssetId<Mesh>, f32)>; 3];
+
 impl SpatialLods {
     pub fn handles(&self) -> [Option<AssetId<Mesh>>; 3] {
         self.levels.map(|level| level.map(|(_, handle, _)| handle))
@@ -337,6 +339,15 @@ impl MeshStream {
             levels,
             diameter: mesh_diameter(asset),
         }
+    }
+
+    pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
+        let slot = *self.slots.get(id)?;
+        (self.demand.contains_key(&slot) && self.index.meshes[slot].skin.is_none()).then(|| {
+            self.spatial_lods(slot)
+                .levels
+                .map(|entry| entry.map(|(_, id, error)| (id, error)))
+        })
     }
 
     pub fn confirmed_handle(&self, tier: Tier) -> &Handle<Mesh> {

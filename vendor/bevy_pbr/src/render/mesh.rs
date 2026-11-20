@@ -1,4 +1,6 @@
 mod static_instances;
+mod shadow_lods;
+pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
 
 use crate::contact_shadows::ContactShadows;
@@ -4690,6 +4692,50 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
 }
 
 pub struct DrawMesh;
+
+/// Shadow-only geometry override. The source material and model bind groups
+/// have already been bound by the prepass command tuple.
+pub struct DrawShadowMesh;
+
+impl RenderCommand<Shadow> for DrawShadowMesh {
+    type Param = (
+        <DrawMesh as RenderCommand<Shadow>>::Param,
+        Option<SRes<StaticMeshShadowLods>>,
+        SRes<RenderMaterialInstances>,
+    );
+    type ViewQuery = (Entity, Has<PreprocessBindGroups>);
+    type ItemQuery = ();
+
+    fn render<'w>(
+        item: &Shadow,
+        (view, preprocess): ROQueryItem<Self::ViewQuery>,
+        _: Option<()>,
+        (params, lods, materials): SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        DrawMesh::render_geometry(
+            item,
+            preprocess,
+            params,
+            pass,
+            |source, meshes, allocator| {
+                let lods = lods?;
+                if item.bin_key.asset_id != source.untyped() {
+                    return None;
+                }
+                lods.replacement(
+                    view,
+                    source,
+                    &materials,
+                    item.main_entity(),
+                    meshes,
+                    allocator,
+                )
+            },
+        )
+    }
+}
+
 impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
     type Param = (
         SRes<RenderAssets<RenderMesh>>,
@@ -4708,6 +4754,20 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         item: &P,
         has_preprocess_bind_group: ROQueryItem<Self::ViewQuery>,
         _item_query: Option<()>,
+        params: SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render_geometry(item, has_preprocess_bind_group, params, pass, |_, _, _| {
+            None
+        })
+    }
+}
+
+impl DrawMesh {
+    #[inline]
+    fn render_geometry<'w, P: PhaseItem>(
+        item: &P,
+        has_preprocess_bind_group: bool,
         (
             meshes,
             mesh_instances,
@@ -4717,8 +4777,13 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
             preprocess_pipelines,
             preprocessing_support,
             static_instances,
-        ): SystemParamItem<'w, '_, Self::Param>,
+        ): SystemParamItem<'w, '_, <Self as RenderCommand<P>>::Param>,
         pass: &mut TrackedRenderPass<'w>,
+        replacement: impl FnOnce(
+            AssetId<Mesh>,
+            &'w RenderAssets<RenderMesh>,
+            &'w MeshAllocator,
+        ) -> Option<ShadowDrawGeometry<'w>>,
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
@@ -4739,31 +4804,35 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         let Some(mesh_asset_id) = mesh_instances.mesh_asset_id(item.main_entity()) else {
             return RenderCommandResult::Skip;
         };
-        let Some(gpu_mesh) = meshes.get(mesh_asset_id) else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(vertex_buffer_slice) = mesh_allocator.mesh_vertex_slice(&mesh_asset_id) else {
-            return RenderCommandResult::Skip;
-        };
-
-        pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(..));
-
-        let batch_range = match static_instances.into_inner().draw(item, Some(mesh_asset_id)) {
-            static_instances::Draw::Ordinary => item.batch_range().clone(),
+        // Only a ready physical instance range can use an alternate. Its model
+        // headers, original mesh identity, and instance offsets stay paired.
+        let (alternate, batch_range) = match static_instances
+            .into_inner()
+            .draw(item, Some(mesh_asset_id))
+        {
+            static_instances::Draw::Ordinary => (None, item.batch_range().clone()),
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
-            static_instances::Draw::Ready(_, range) => range,
+            static_instances::Draw::Ready(_, range) => {
+                (replacement(mesh_asset_id, meshes, mesh_allocator), range)
+            }
         };
+        let Some(geometry) =
+            alternate.or_else(|| ShadowDrawGeometry::get(mesh_asset_id, meshes, mesh_allocator))
+        else {
+            return RenderCommandResult::Skip;
+        };
+        let vertex_buffer_slice = geometry.vertex;
+        pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(..));
 
         // Draw either directly or indirectly, as appropriate. If we're in
         // indirect mode, we can additionally multi-draw. (We can't multi-draw
         // in direct mode because `wgpu` doesn't expose that functionality.)
-        match &gpu_mesh.buffer_info {
+        match &geometry.mesh.buffer_info {
             RenderMeshBufferInfo::Indexed {
                 index_format,
                 count,
             } => {
-                let Some(index_buffer_slice) = mesh_allocator.mesh_index_slice(&mesh_asset_id)
-                else {
+                let Some(index_buffer_slice) = geometry.index else {
                     return RenderCommandResult::Skip;
                 };
 

@@ -576,6 +576,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             .chain(),
     );
     terrain::install_grass(&mut app);
+    if let Some(policy) = settings.static_shadow_lod {
+        render::shadow_lod::install(&mut app, policy);
+    }
     #[cfg(feature = "tracy")]
     if settings.tracy {
         render::turn_probe::install(&mut app);

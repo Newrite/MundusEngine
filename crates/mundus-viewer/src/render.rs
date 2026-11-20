@@ -1,4 +1,5 @@
 pub(crate) mod gpu_frame_timing;
+pub(crate) mod shadow_lod;
 #[cfg(feature = "tracy")]
 pub(crate) mod turn_probe;
 pub(crate) mod viewport_depth;
