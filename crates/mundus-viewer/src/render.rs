@@ -155,11 +155,11 @@ fn setup(
         near: MAIN_NEAR,
         ..default()
     };
-    let mut main_projection = portal_projection.clone();
-    if let Some(far) = exterior.camera_far_meters {
-        main_projection.far = far;
-    }
-    let main_far = main_projection.far;
+    let main_far = exterior.main_far();
+    let main_projection = PerspectiveProjection {
+        far: main_far,
+        ..portal_projection.clone()
+    };
     let mut main_camera = Camera3d::default();
     if viewport_depth.is_some() {
         main_camera.depth_texture_usages = (TextureUsages::from(main_camera.depth_texture_usages)

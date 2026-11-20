@@ -1204,7 +1204,10 @@ pub fn stream_spaces(
                                 if let Some(sun) = &room.sun {
                                     sun_entity = Some(
                                         parent
-                                            .spawn((environment::sunlight(sun), layers.clone()))
+                                            .spawn((
+                                                environment::sunlight(sun, exterior),
+                                                layers.clone(),
+                                            ))
                                             .id(),
                                     );
                                 }

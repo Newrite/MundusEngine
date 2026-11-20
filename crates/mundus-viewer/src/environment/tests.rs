@@ -322,7 +322,6 @@ fn centimetre_water_faces_have_a_unit_orthogonal_basis_and_large_flow_preserves_
 
 #[test]
 fn cascade_bounds_remain_within_the_viewer_projection_range() {
-    use bevy::light::CascadeShadowConfig;
     let mut world = World::new();
     for (authored, expected) in [
         (f32::from_bits(1), crate::portal::MAIN_NEAR),
@@ -336,10 +335,45 @@ fn cascade_bounds_remain_within_the_viewer_projection_range() {
             shadows: true,
             shadow_distance: authored,
         };
-        let entity = world.spawn(sunlight(&sun));
+        let entity = world.spawn(sunlight(&sun, ExteriorView::default()));
         assert_eq!(
             entity.get::<CascadeShadowConfig>().unwrap().bounds.last(),
             Some(&expected)
         );
     }
+}
+
+#[test]
+fn exterior_shadow_cascades_respect_authored_range_and_main_far() {
+    use crate::config::ExteriorShadows;
+
+    let shadows = ExteriorShadows::default();
+    let exterior = ExteriorView {
+        camera_far_meters: Some(4800.0),
+        shadows: Some(shadows),
+        ..default()
+    };
+    let bounds = shadow_cascades(6000.0, exterior).bounds;
+    assert_eq!(bounds.len(), shadows.cascade_count);
+    if shadows.cascade_count > 1 {
+        assert_eq!(bounds[0], 40.0);
+    }
+    assert!(bounds.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(bounds.last(), Some(&4800.0));
+    assert_eq!(
+        shadow_cascades(4200.0, exterior).bounds.last(),
+        Some(&4200.0)
+    );
+    assert_eq!(shadow_cascades(20.0, exterior).bounds, [20.0]);
+    let almost_first = shadows.first_cascade_far_meters.next_up();
+    assert_eq!(
+        shadow_cascades(almost_first, exterior).bounds,
+        [almost_first]
+    );
+
+    let legacy = ExteriorView {
+        shadows: None,
+        ..exterior
+    };
+    assert_eq!(shadow_cascades(6000.0, legacy).bounds, [10.0, 1000.0]);
 }

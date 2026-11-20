@@ -1,5 +1,5 @@
 use bevy::{
-    camera::Exposure,
+    camera::{Exposure, PerspectiveProjection},
     prelude::Resource,
     window::{PresentMode, WindowResolution},
 };
@@ -45,6 +45,8 @@ pub struct Overrides {
     exterior_atmosphere: Option<ExteriorAtmosphere>,
     #[serde(deserialize_with = "optional_object")]
     exterior_water: Option<ExteriorWater>,
+    #[serde(deserialize_with = "optional_object")]
+    exterior_shadows: Option<ExteriorShadows>,
     #[serde(deserialize_with = "object")]
     terrain_colors: BTreeMap<u16, [f32; 3]>,
     #[serde(deserialize_with = "specified")]
@@ -155,6 +157,14 @@ pub struct ExteriorView {
     pub camera_far_meters: Option<f32>,
     pub atmosphere: Option<ExteriorAtmosphere>,
     pub water: Option<ExteriorWater>,
+    pub shadows: Option<ExteriorShadows>,
+}
+
+impl ExteriorView {
+    pub fn main_far(self) -> f32 {
+        self.camera_far_meters
+            .unwrap_or_else(|| PerspectiveProjection::default().far)
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -185,6 +195,22 @@ impl Default for ExteriorWater {
             roughness: 0.24,
             broad_wave_slope: 0.24,
             ripple_slope: 0.18,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExteriorShadows {
+    pub cascade_count: usize,
+    pub first_cascade_far_meters: f32,
+}
+
+impl Default for ExteriorShadows {
+    fn default() -> Self {
+        Self {
+            cascade_count: bevy::pbr::MAX_CASCADES_PER_LIGHT,
+            first_cascade_far_meters: 40.0,
         }
     }
 }
@@ -297,6 +323,7 @@ impl Overrides {
                 camera_far_meters: self.camera_far_meters.or(file.camera_far_meters),
                 atmosphere: self.exterior_atmosphere.or(file.exterior_atmosphere),
                 water: self.exterior_water.or(file.exterior_water),
+                shadows: self.exterior_shadows.or(file.exterior_shadows),
             },
             terrain_colors,
             load_delay: Duration::from_millis(
@@ -359,6 +386,24 @@ impl Overrides {
                 if !(0.0..=1.0).contains(&value) {
                     return Err(format!("exterior_water.{field} must be between 0 and 1").into());
                 }
+            }
+        }
+        if let Some(shadows) = settings.exterior_view.shadows {
+            let max_cascades = bevy::pbr::MAX_CASCADES_PER_LIGHT;
+            if !(1..=max_cascades).contains(&shadows.cascade_count) {
+                return Err(format!(
+                    "exterior_shadows.cascade_count must be between 1 and {max_cascades}"
+                )
+                .into());
+            }
+            if !shadows.first_cascade_far_meters.is_finite()
+                || shadows.first_cascade_far_meters <= crate::portal::MAIN_NEAR
+            {
+                return Err(format!(
+                    "exterior_shadows.first_cascade_far_meters must be finite and greater than {}",
+                    crate::portal::MAIN_NEAR
+                )
+                .into());
             }
         }
         for (id, color) in &settings.terrain_colors {
@@ -459,6 +504,7 @@ mod tests {
         assert!(legacy.exterior_view.camera_far_meters.is_none());
         assert!(legacy.exterior_view.atmosphere.is_none());
         assert!(legacy.exterior_view.water.is_none());
+        assert!(legacy.exterior_view.shadows.is_none());
         assert!(legacy.terrain_colors.is_empty());
 
         let scenic = parse(
@@ -466,6 +512,7 @@ mod tests {
             "camera_far_meters": 4500.0,
             "exterior_atmosphere": {},
             "exterior_water": {"roughness": 0.3, "ripple_slope": 0.2},
+            "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]}
         }"#,
         )
@@ -484,6 +531,19 @@ mod tests {
             ExteriorWater::default().broad_wave_slope
         );
         assert_eq!(water.ripple_slope, 0.2);
+        let shadows = scenic.exterior_view.shadows.unwrap();
+        assert_eq!(shadows.cascade_count, 1);
+        assert_eq!(shadows.first_cascade_far_meters, 50.0);
+        let default_shadows = parse(br#"{"exterior_shadows":{}}"#)
+            .unwrap()
+            .exterior_view
+            .shadows
+            .unwrap();
+        assert_eq!(
+            default_shadows.cascade_count,
+            bevy::pbr::MAX_CASCADES_PER_LIGHT
+        );
+        assert_eq!(default_shadows.first_cascade_far_meters, 40.0);
 
         for invalid in [
             r#"{"camera_far_meters":0.08}"#,
@@ -495,6 +555,10 @@ mod tests {
             r#"{"exterior_water":null}"#,
             r#"{"exterior_water":{"ripple_slope":-0.1}}"#,
             r#"{"exterior_water":{"roughness":1.1}}"#,
+            r#"{"exterior_shadows":null}"#,
+            r#"{"exterior_shadows":{"cascade_count":0}}"#,
+            r#"{"exterior_shadows":{"cascade_count":5}}"#,
+            r#"{"exterior_shadows":{"first_cascade_far_meters":0}}"#,
             r#"{"terrain_colors":{"65536":[0,0,0]}}"#,
             r#"{"terrain_colors":{"1":[0,1.1,0]}}"#,
         ] {

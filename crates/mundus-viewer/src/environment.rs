@@ -1,7 +1,7 @@
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
-    light::CascadeShadowConfigBuilder,
+    light::{CascadeShadowConfig, CascadeShadowConfigBuilder},
     math::{Affine2, DVec3},
     mesh::Indices,
     prelude::*,
@@ -20,21 +20,48 @@ pub struct EnvironmentControls {
 #[derive(Component)]
 pub struct AuthoredShadows(bool);
 
-pub fn sunlight(sun: &Sun) -> impl Bundle {
-    let [r, g, b] = sun.color;
-    // Both viewer cameras share the perspective culling far plane. Keep a
-    // sub-near authored range representable in Bevy's f32 cascade projection.
-    let distance = sun.shadow_distance.clamp(
-        crate::portal::MAIN_NEAR,
-        PerspectiveProjection::default().far,
+fn shadow_cascades(shadow_distance: f32, exterior: ExteriorView) -> CascadeShadowConfig {
+    let (camera_far, cascade_count, first_cascade_far) = exterior.shadows.map_or_else(
+        || (PerspectiveProjection::default().far, 2, 10.0),
+        |shadows| {
+            (
+                exterior.main_far(),
+                shadows.cascade_count,
+                shadows.first_cascade_far_meters,
+            )
+        },
     );
-    let cascades = CascadeShadowConfigBuilder {
-        num_cascades: if distance > 10.0 { 2 } else { 1 },
+    let distance = shadow_distance.clamp(crate::portal::MAIN_NEAR, camera_far);
+    let mut cascades = CascadeShadowConfigBuilder {
+        num_cascades: if distance > first_cascade_far {
+            cascade_count
+        } else {
+            1
+        },
         minimum_distance: 0.0,
         maximum_distance: distance,
-        first_cascade_far_bound: 10.0,
+        first_cascade_far_bound: first_cascade_far,
         ..default()
-    };
+    }
+    .build();
+    if exterior.shadows.is_some() {
+        // Bevy's geometric spacing can round past the camera far plane or produce
+        // coincident splits when the range barely extends beyond the first cascade.
+        *cascades.bounds.last_mut().unwrap() = distance;
+        if cascades
+            .bounds
+            .windows(2)
+            .any(|pair| pair[0].partial_cmp(&pair[1]) != Some(std::cmp::Ordering::Less))
+        {
+            cascades.bounds.truncate(1);
+            cascades.bounds[0] = distance;
+        }
+    }
+    cascades
+}
+
+pub fn sunlight(sun: &Sun, exterior: ExteriorView) -> impl Bundle {
+    let [r, g, b] = sun.color;
     (
         DirectionalLight {
             color: Color::srgb(r, g, b),
@@ -49,7 +76,7 @@ pub fn sunlight(sun: &Sun) -> impl Bundle {
                 .as_vec3(),
             Vec3::Y,
         ),
-        cascades.build(),
+        shadow_cascades(sun.shadow_distance, exterior),
         AuthoredShadows(sun.shadows),
     )
 }
