@@ -40,7 +40,9 @@ use bevy::{
 };
 pub(crate) use demand::{PlacementDemand, update_placement_demand};
 use mundus_vfs::Vfs;
-use mundus_world::{BaseGeometry, LoadedAuthoringScene, Placement, Primitive, SpaceScene, Sun};
+use mundus_world::{
+    BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, Primitive, SpaceScene, Sun,
+};
 use spatial::{PlacementIndex, PlacementSubject};
 
 mod authoring;
@@ -956,6 +958,7 @@ pub fn stream_spaces(
                                     let subject = room.placements.index.subject(batch.first);
                                     let mat = shared.material(
                                         base.color,
+                                        base.alpha,
                                         subject.texture,
                                         &mut materials,
                                     );
@@ -991,6 +994,7 @@ pub fn stream_spaces(
                                         let base = &index.0.base_objects[base_slot];
                                         let mat = shared.material(
                                             base.color,
+                                            base.alpha,
                                             subject.texture,
                                             &mut materials,
                                         );
@@ -1004,6 +1008,9 @@ pub fn stream_spaces(
                                                 record: p.clone(),
                                             },
                                         ));
+                                        if matches!(base.alpha, BaseAlpha::Blend { .. }) {
+                                            entity.insert(NotShadowCaster);
+                                        }
                                         let draw = assets.len();
                                         let mesh = match &base.geometry {
                                             BaseGeometry::Primitive { primitive } => {
@@ -1305,12 +1312,26 @@ fn prepare(
     })
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum AlphaKey {
+    Opaque,
+    Mask(u32),
+    Blend(u32),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MaterialKey {
+    color: [u32; 3],
+    texture: Option<usize>,
+    alpha: AlphaKey,
+}
+
 // Non-owning indices let room/entity handles control asset lifetime. A new
 // room can acquire a live shared asset or recreate one after the last unload.
 #[derive(Default)]
 pub struct PlacementAssets {
     primitives: HashMap<usize, Weak<StrongHandle>>,
-    materials: HashMap<([u32; 3], Option<usize>), Weak<StrongHandle>>,
+    materials: HashMap<MaterialKey, Weak<StrongHandle>>,
 }
 
 /// All placements clone the same Bevy strong handle. Reacquiring an
@@ -1350,13 +1371,32 @@ impl PlacementAssets {
     fn material(
         &mut self,
         color: [f32; 3],
+        alpha: BaseAlpha,
         texture: Option<usize>,
         assets: &mut Assets<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
-        let key = (color.map(f32::to_bits), texture);
+        let (alpha, alpha_mode, opacity) = match alpha {
+            BaseAlpha::Opaque {} => (AlphaKey::Opaque, AlphaMode::Opaque, 1.0),
+            BaseAlpha::Mask { cutoff } => (
+                AlphaKey::Mask(cutoff.to_bits()),
+                AlphaMode::Mask(cutoff),
+                1.0,
+            ),
+            BaseAlpha::Blend { opacity } => (
+                AlphaKey::Blend(opacity.to_bits()),
+                AlphaMode::Blend,
+                opacity,
+            ),
+        };
+        let key = MaterialKey {
+            color: color.map(f32::to_bits),
+            texture,
+            alpha,
+        };
         let [r, g, b] = color;
         shared_asset(&mut self.materials, key, assets, || StandardMaterial {
-            base_color: Color::srgb(r, g, b),
+            base_color: Color::srgba(r, g, b, opacity),
+            alpha_mode,
             base_color_texture: texture.map(|_| Handle::default()),
             perceptual_roughness: 0.85,
             ..default()
@@ -1373,13 +1413,42 @@ mod tests {
         let mut shared = PlacementAssets::default();
         let mut assets = Assets::<StandardMaterial>::default();
         let handles: Vec<_> = (0..=u16::MAX)
-            .map(|_| shared.material([1.; 3], None, &mut assets))
+            .map(|_| shared.material([1.; 3], BaseAlpha::default(), None, &mut assets))
             .collect();
         let id = handles[0].id();
         assert!(handles.iter().all(|h| h.id() == id));
         assert_eq!(assets.len(), 1);
         drop(handles);
-        assert_ne!(shared.material([1.; 3], None, &mut assets).id(), id);
+        assert_ne!(
+            shared
+                .material([1.; 3], BaseAlpha::default(), None, &mut assets)
+                .id(),
+            id
+        );
+    }
+
+    #[test]
+    fn placement_material_cache_separates_alpha_modes_and_parameters() {
+        let mut shared = PlacementAssets::default();
+        let mut assets = Assets::<StandardMaterial>::default();
+        let mut handles = Vec::new();
+        for (alpha, mode, opacity) in [
+            (BaseAlpha::default(), AlphaMode::Opaque, 1.0),
+            (BaseAlpha::Mask { cutoff: 0.5 }, AlphaMode::Mask(0.5), 1.0),
+            (BaseAlpha::Mask { cutoff: 0.7 }, AlphaMode::Mask(0.7), 1.0),
+            (BaseAlpha::Blend { opacity: 0.5 }, AlphaMode::Blend, 0.5),
+            (BaseAlpha::Blend { opacity: 1.0 }, AlphaMode::Blend, 1.0),
+        ] {
+            let handle = shared.material([1.; 3], alpha, Some(0), &mut assets);
+            let again = shared.material([1.; 3], alpha, Some(0), &mut assets);
+            assert_eq!(handle.id(), again.id());
+            assert!(!handles.contains(&handle));
+            let material = assets.get(&handle).unwrap();
+            assert_eq!(material.alpha_mode, mode);
+            assert_eq!(material.base_color.alpha(), opacity);
+            assert!(material.base_color_texture.is_some());
+            handles.push(handle);
+        }
     }
 
     #[test]

@@ -572,6 +572,7 @@ fn generate(root: &Path, preset: Preset) -> Result<(), Box<dyn Error>> {
                 id: prop.id(slot as u32),
                 geometry: prop.geometry(),
                 color: [1.0; 3],
+                alpha: Default::default(),
                 base_color_texture: Some(texture.id.clone()),
                 origin: None,
             })
