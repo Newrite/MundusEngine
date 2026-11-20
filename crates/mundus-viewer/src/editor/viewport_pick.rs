@@ -476,6 +476,11 @@ fn viewport_sample(
 }
 
 fn projected_entry_depth<C>(view: &View<C>, ray: Ray3d, distance: f64) -> Option<f32> {
+    // The Bevy ray starts on the near plane. Its f32 world origin can round to
+    // either side of that plane, but a zero BVH entry is exactly at depth one.
+    if distance == 0. {
+        return Some(1.);
+    }
     let camera = view.transform.affine();
     let camera_from_world = camera.matrix3.as_dmat3().inverse();
     // Keep the BVH's f64 entry and subtract the camera translation before adding it.
@@ -483,8 +488,8 @@ fn projected_entry_depth<C>(view: &View<C>, ray: Ray3d, distance: f64) -> Option
     let offset = ray.origin.as_dvec3() - camera.translation.as_dvec3();
     let relative_hit = offset + ray.direction.as_dvec3() * distance;
     let clip = view.clip_from_view.as_dmat4() * (camera_from_world * relative_hit).extend(1.);
-    let depth = (clip.z / clip.w) as f32;
-    (clip.w > 0. && depth > 0. && depth <= depth_with_tolerance(1.)).then_some(depth.min(1.))
+    let depth = clip.z / clip.w;
+    (clip.w > 0. && depth.is_finite() && depth > 0.).then_some(depth.min(1.) as f32)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,6 +632,29 @@ mod depth_tests {
         for invalid in [None, Some(f32::NAN), Some(-0.1), Some(1.1)] {
             assert_eq!(depth_outcome(entry, invalid), DepthOutcome::Invalid);
         }
+    }
+
+    #[test]
+    fn translated_camera_preserves_near_plane_intersections() {
+        let (mut camera, mut view) = test_view();
+        let projection = PerspectiveProjection {
+            near: crate::portal::MAIN_NEAR,
+            aspect_ratio: 100. / 70.,
+            ..default()
+        };
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        view.view.clip_from_view = camera.clip_from_view();
+        view.view.near = projection.near;
+        view.view.transform = GlobalTransform::from_translation(Vec3::Z * 500.);
+        let ray = camera
+            .viewport_to_world(&view.view.transform, view.view.viewport.center())
+            .unwrap();
+
+        assert_eq!(projected_entry_depth(&view.view, ray, 0.), Some(1.));
+        assert_eq!(projected_entry_depth(&view.view, ray, 0.000_001), Some(1.));
+        let farther = projected_entry_depth(&view.view, ray, 0.002).unwrap();
+        assert!(farther < 1.);
+        assert_eq!(depth_outcome(1., Some(1.)), DepthOutcome::Accepted);
     }
 
     #[test]
