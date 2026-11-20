@@ -55,7 +55,8 @@ impl Surface {
                     },
                     extension: GrassExtension {
                         tufts: texture.clone(),
-                        // The default puts the same atlas over 48 m and 8 m.
+                        // Default middle and fine tiles are 48 m and 8 m. The
+                        // shader also resolves a broader 192 m stand pattern.
                         tile_meters: Vec4::new(
                             (style.patch_size_meters * 0.5).max(1.0),
                             (style.patch_size_meters / 12.0).max(0.125),
@@ -112,22 +113,22 @@ fn atlas() -> Image {
     for z in 0..TUFTS_PER_SIDE {
         for x in 0..TUFTS_PER_SIDE {
             let center = Vec2::new(x as f32 + unit(), z as f32 + unit()) * cell;
-            let radius = cell * (0.20 + 0.21 * unit());
+            let radius = cell * (0.30 + 0.22 * unit());
             let (sin, cos) = (unit() * std::f32::consts::TAU).sin_cos();
             let forward = Vec2::new(cos, sin);
             stamp(&mut field, center, radius * 1.6, 0, |offset| {
-                let az = Vec2::new(offset.dot(forward) * 0.70, offset.perp_dot(forward));
+                let az = Vec2::new(offset.dot(forward) * 0.68, offset.perp_dot(forward));
                 let falloff = (1.0 - az.length_squared() / radius.powi(2)).max(0.0);
                 falloff * falloff
             });
 
             // Narrow, curved taper strokes fan away from one tuft, with a
             // larger dark footprint under the stems for the aerial view.
-            for _ in 0..(6 + (unit() * 8.0) as usize) {
+            for _ in 0..(10 + (unit() * 10.0) as usize) {
                 let angle = (unit() - 0.5) * 3.4;
                 let direction = Vec2::from_angle(angle).rotate(forward);
                 let length = radius * (0.65 + unit() * 0.78);
-                let half_width = 0.55 + unit() * 0.95;
+                let half_width = 0.72 + unit() * 1.02;
                 let curvature = (unit() - 0.5) * 3.0;
                 stamp(&mut field, center, length + 2.0, 1, |offset| {
                     let t = offset.dot(direction) / length;
@@ -243,6 +244,8 @@ mod tests {
         let bytes = image.data.unwrap();
         assert_eq!(bytes.len(), 349_524);
         let (base, _) = bytes[..256 * 256 * 4].as_chunks::<4>();
+        let coarse_start = texel_count(256, 4) * 4;
+        let (coarse, _) = bytes[coarse_start..coarse_start + 16 * 16 * 4].as_chunks::<4>();
         for channel in [0, 1] {
             let min = base.iter().map(|pixel| pixel[channel]).min();
             let max = base.iter().map(|pixel| pixel[channel]).max();
@@ -253,6 +256,12 @@ mod tests {
                 .sum::<u32>() as f64
                 / f64::from(256 * 256);
             assert!((f64::from(bytes[bytes.len() - 4 + channel]) - mean).abs() < 1.0);
+            let lo = coarse.iter().map(|pixel| pixel[channel]).min().unwrap();
+            let hi = coarse.iter().map(|pixel| pixel[channel]).max().unwrap();
+            assert!(
+                hi - lo >= 48,
+                "channel {channel} lost canopy contrast at mip 4"
+            );
         }
         assert!(
             bytes[bytes.len() - 2..]

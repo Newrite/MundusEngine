@@ -128,7 +128,7 @@ pub(super) fn emit(
                     .map(|i| (point[i] - grid.bounds[0][i]).min(grid.bounds[1][i] - point[i]))
                     .fold(f32::INFINITY, f32::min);
                 let radius = (grid.step as f32 * 0.27)
-                    .min(0.71 + 0.67 * f32::from(grid.level))
+                    .min(1.00 + 0.64 * f32::from(grid.level))
                     .min(footprint * 0.97);
                 if let Some(clump) = make_clump(root, radius, tint, seed, world_bounds) {
                     written += 1;
@@ -160,7 +160,7 @@ fn patch_tint(
             best = Some(patch.color);
         }
     });
-    (unit(seed, 2) < strength * (density / (density + 7.0)))
+    (unit(seed, 2) < strength * (density / (density + 2.5)))
         .then_some(best)
         .flatten()
 }
@@ -182,12 +182,12 @@ fn make_clump(
         let leaf = vertex % 4;
         let heading = angle + leaf as f32 * std::f32::consts::FRAC_PI_2;
         if vertex < 4 {
-            Vec3::new(root.x, base_y, root.z) + outward(heading) * (radius * 0.19)
+            Vec3::new(root.x, base_y, root.z) + outward(heading) * (radius * 0.26)
         } else {
             let lane = 3 * leaf as u64 + 4;
             let bend = heading + std::f32::consts::FRAC_PI_4 + (unit(seed, lane) - 0.5) * 0.8;
             let reach = radius * (0.48 + 0.52 * unit(seed, lane + 1));
-            let height = radius.min(1.2) * (0.46 + 0.29 * unit(seed, lane + 2));
+            let height = radius.min(1.2) * (0.43 + 0.24 * unit(seed, lane + 2));
             root + outward(bend) * reach + Vec3::Y * height
         }
     });
@@ -227,4 +227,29 @@ fn unit(seed: u64, lane: u64) -> f32 {
     hash = (hash ^ (hash >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     hash = (hash ^ (hash >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     ((hash ^ (hash >> 31)) >> 40) as f32 / 16_777_216.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn middle_clump_preserves_top_facing_leaf_area_in_its_storage_budget() {
+        let bounds = Bounds {
+            min: [-4.0; 3],
+            max: [4.0; 3],
+        };
+        let clump = make_clump(Vec3::ZERO, 1.0, [0.24, 0.5, 0.15], 0, bounds).unwrap();
+        let area: f32 = INDICES
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[a, b, c]| {
+                let [a, b, c] = [a, b, c].map(|i| clump.positions[i as usize]);
+                (b - a).cross(c - a).y * 0.5
+            })
+            .sum();
+        assert!(area >= 0.25);
+        assert_eq!(RESERVATION, 94_208);
+    }
 }
