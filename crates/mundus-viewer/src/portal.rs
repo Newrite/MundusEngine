@@ -269,7 +269,7 @@ pub fn advance(
             hit.destination_space,
             Vec3::from_array(destination.translation),
         ));
-        terrain.request_steps((&pilot.space, intersection), exit_demand);
+        terrain.request_steps((&pilot.space, intersection), exit_demand, None);
         if !stream.covered_at(&terrain, &pilot.space, intersection) {
             return;
         }
@@ -301,7 +301,8 @@ pub fn advance(
             pilot.blocked += 1;
         }
     } else {
-        terrain.request_steps((&pilot.space, eye.translation), None);
+        let delta = eye.translation.xz() - Vec3::from_array(previous).xz();
+        terrain.request_steps((&pilot.space, eye.translation), None, Some(delta));
         if stream.covered_at(&terrain, &pilot.space, eye.translation) {
             pilot.pose = proposed;
         }

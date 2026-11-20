@@ -117,6 +117,7 @@ impl Fixture {
         self.terrain.job = Some(Job {
             request,
             stale: false,
+            directional: false,
             stage: Stage::Uploading {
                 buffers: Uploaded {
                     surface: Buffer::new(Mesh::from(Cuboid::default()), &mut self.meshes),
@@ -200,6 +201,128 @@ impl Fixture {
 }
 
 #[test]
+fn directional_batches_warm_only_the_adjacent_core_and_discard_on_reverse() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.terrain.coarse_job_limit = 4;
+    let eye = Vec3::splat(49.);
+    let source = f.terrain.rooms["yard"].source.clone();
+    f.terrain.rooms.get_mut("yard").unwrap().eye = Some(eye.xz());
+    f.terrain.admit_views("yard").unwrap();
+    for coord in source.window([3, 3], 1) {
+        f.upload_at(coord, 0, true);
+        f.poll();
+    }
+    f.terrain
+        .request_steps(("yard", eye + Vec3::X), None, Some(Vec2::X));
+    f.terrain.begin_update();
+    f.schedule();
+    let coords = |terrain: &TerrainStream| {
+        terrain
+            .coarse_jobs
+            .iter()
+            .map(|j| j.request.coord)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(coords(&f.terrain), vec![[5, 2], [5, 3], [5, 4]]);
+    assert!(f.terrain.coarse_jobs.iter().all(|job| job.directional));
+    assert_eq!(
+        f.terrain.flight_coverage("yard", Vec3::new(65., 49., 49.)),
+        Some((9, 6))
+    );
+
+    f.terrain
+        .request_steps(("yard", eye - Vec3::X), None, Some(Vec2::NEG_X));
+    f.terrain.begin_update();
+    f.ready_coarse_uploads();
+    f.poll();
+    assert_eq!(f.terrain.counts("yard"), (9, 0));
+    assert_eq!(f.terrain.retired.len(), 3);
+    let reserved = f.terrain.reserved;
+    f.release();
+    assert!(f.terrain.reserved < reserved);
+    f.schedule();
+    assert_eq!(coords(&f.terrain), vec![[1, 2], [1, 3], [1, 4]]);
+}
+
+#[test]
+fn in_flight_prefetch_is_promoted_only_by_real_step_coverage() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.terrain.coarse_job_limit = 4;
+    let eye = Vec3::splat(49.);
+    let desired = Vec3::new(65., 49., 49.);
+    let source = f.terrain.rooms["yard"].source.clone();
+    f.terrain.rooms.get_mut("yard").unwrap().eye = Some(eye.xz());
+    f.terrain.admit_views("yard").unwrap();
+    for coord in source.window([3, 3], 1) {
+        f.upload_at(coord, 0, true);
+        f.poll();
+    }
+    f.terrain
+        .request_steps(("yard", eye + Vec3::X), None, Some(Vec2::X));
+    f.terrain.begin_update();
+    f.schedule();
+    f.ready_coarse_uploads();
+    for job in f.terrain.coarse_jobs.iter_mut().skip(1) {
+        let Stage::Uploading { ready, .. } = &mut job.stage else {
+            unreachable!()
+        };
+        *ready = false;
+    }
+    f.poll();
+    assert_eq!(f.terrain.flight_coverage("yard", desired), Some((9, 7)));
+    // A real step needs the outstanding jobs even without a directional hint.
+    f.terrain.request_steps(("yard", desired), None, None);
+    f.terrain.begin_update();
+    f.terrain.admit_views("yard").unwrap();
+    f.schedule();
+    assert_eq!(f.terrain.coarse_jobs.len(), 2);
+    f.ready_coarse_uploads();
+    f.poll();
+    assert_eq!(f.terrain.flight_coverage("yard", desired), Some((9, 9)));
+    assert!(f.terrain.retired.is_empty());
+}
+
+#[test]
+fn mandatory_coarse_precedes_prefetch_and_mapped_portals_supply_no_heading() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.terrain.coarse_job_limit = 4;
+    let eye = Vec3::splat(49.);
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.eye = Some(eye.xz());
+    f.terrain.admit_views("yard").unwrap();
+    f.terrain
+        .request_steps(("yard", eye + Vec3::X), None, Some(Vec2::X));
+    f.terrain.begin_update();
+    f.schedule();
+    assert_eq!(f.terrain.coarse_jobs.len(), 4);
+    assert!(f.terrain.coarse_jobs.iter().all(|job| !job.directional));
+    f.terrain.request_steps(
+        ("yard", eye + Vec3::X),
+        Some(("portal-exit", Vec3::splat(99.))),
+        Some(Vec2::X),
+    );
+    assert!(f.terrain.prefetch_heading.is_none());
+}
+
+#[test]
+fn stationary_update_expires_the_direction_without_changing_mandatory_coverage() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.terrain.coarse_job_limit = 4;
+    let eye = Vec3::splat(49.);
+    f.terrain.rooms.get_mut("yard").unwrap().eye = Some(eye.xz());
+    f.terrain
+        .request_steps(("yard", eye + Vec3::X), None, Some(Vec2::X));
+    assert!(f.terrain.prefetch_heading.is_some());
+    f.terrain.begin_update();
+    assert!(f.terrain.prefetch_heading.is_some());
+    f.terrain.begin_update();
+    assert!(f.terrain.prefetch_heading.is_none());
+    f.terrain
+        .request_steps(("yard", eye), None, Some(Vec2::ZERO));
+    assert!(f.terrain.prefetch_heading.is_none());
+}
+
+#[test]
 fn parallel_coarse_keeps_mandatory_coverage_ahead_of_optional_fine() {
     let mut f = Fixture::grid(64, 64, false);
     f.terrain.coarse_job_limit = 4;
@@ -214,7 +337,7 @@ fn parallel_coarse_keeps_mandatory_coverage_ahead_of_optional_fine() {
     // A previously allowed fine upload cannot hold the mandatory coarse slots.
     f.upload_at([3, 3], 0, false);
     f.terrain.job.as_mut().unwrap().request.lod = TerrainLod::Fine;
-    f.terrain.request_steps(("yard", target), None);
+    f.terrain.request_steps(("yard", target), None, None);
     f.terrain.admit_views("yard").unwrap();
     f.schedule();
     f.schedule();
@@ -370,6 +493,7 @@ fn terrain_spawn_capture_waits_for_the_visible_gpu_confirmed_fine_page() {
     f.terrain.job = Some(Job {
         request,
         stale: false,
+        directional: false,
         stage: Stage::Uploading {
             buffers: Uploaded {
                 surface: Buffer::new(Mesh::from(Cuboid::default()), &mut f.meshes),
@@ -407,6 +531,7 @@ fn canceled_upload_stays_stale_if_the_eye_returns_before_gpu_confirmation() {
     f.terrain.job = Some(Job {
         request,
         stale: false,
+        directional: false,
         stage: Stage::Uploading {
             buffers: Uploaded {
                 surface: Buffer::new(Mesh::from(Cuboid::default()), &mut f.meshes),
@@ -774,7 +899,7 @@ fn adjacent_handoffs_reclaim_the_wrong_edge_and_keep_the_current_core_under_pres
             .copied()
             .collect::<Vec<_>>();
         assert_ne!(f.terrain.flight_coverage("yard", to), Some((9, 9)));
-        f.terrain.request_steps(("yard", to), None);
+        f.terrain.request_steps(("yard", to), None, None);
         f.terrain.admit_views("yard").unwrap();
         for _ in 0..35 {
             assert_eq!(f.terrain.flight_coverage("yard", from), Some((9, 9)));
