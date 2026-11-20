@@ -4,7 +4,7 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::{RenderTarget, ScalingMode, primitives::Aabb},
     core_pipeline::core_3d::Opaque3d,
-    diagnostic::DiagnosticsStore,
+    diagnostic::{DiagnosticPath, DiagnosticsStore},
     light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, NotShadowCaster},
     mesh::{
         Indices, PrimitiveTopology, VertexAttributeValues,
@@ -50,6 +50,12 @@ const JOINT_Y: [f32; 4] = [0.0, 0.56, 1.14, 1.70];
 const WARM_FRAMES: u32 = 24;
 const SETTLED_PROBES: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(150);
+const TIMING_SETTLE_FRAMES: u32 = 8;
+const MAX_READBACK_ATTEMPTS: u32 = 4;
+const MAIN_GPU_PATH: DiagnosticPath =
+    DiagnosticPath::const_new("render/main_opaque_pass_3d/elapsed_gpu");
+const SHADOW_GPU_PATH: DiagnosticPath =
+    DiagnosticPath::const_new("render/per_view_shadow_pass/elapsed_gpu");
 
 #[derive(Resource)]
 struct Config {
@@ -287,6 +293,15 @@ impl Stage {
     fn shadows(self) -> bool {
         self != Self::NoShadow
     }
+
+    fn proof_index(self) -> usize {
+        match self {
+            Self::PoseA => 0,
+            Self::PoseB => 1,
+            Self::NoShadow => 2,
+            _ => unreachable!("only proof stages attempt a readback"),
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -303,12 +318,14 @@ struct Run {
     samples: Vec<Sample>,
     main_gpu: Vec<f64>,
     shadow_gpu: Vec<f64>,
-    main_gpu_seen: Option<Instant>,
-    shadow_gpu_seen: Option<Instant>,
+    gpu_seen: Option<Instant>,
+    gpu_unusable_publications: u32,
     proofs: Vec<RenderProof>,
     images: Vec<Vec<u8>>,
-    capture: Option<Result<Vec<u8>, String>>,
+    capture: Option<Result<Option<Vec<u8>>, String>>,
     pending: bool,
+    retry_after_frame: u32,
+    clear_readbacks: [u32; 3],
 }
 
 #[derive(Default)]
@@ -322,7 +339,7 @@ struct Probe {
 #[derive(Serialize, Clone)]
 struct ViewProof {
     branch_instances: usize,
-    direct_branch_batches: usize,
+    queued_direct_bins: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -505,12 +522,14 @@ fn setup(
         samples: Vec::new(),
         main_gpu: Vec::new(),
         shadow_gpu: Vec::new(),
-        main_gpu_seen: None,
-        shadow_gpu_seen: None,
+        gpu_seen: None,
+        gpu_unusable_publications: 0,
         proofs: Vec::new(),
         images: Vec::new(),
         capture: None,
         pending: false,
+        retry_after_frame: 0,
+        clear_readbacks: [0; 3],
     });
 }
 
@@ -641,28 +660,28 @@ fn verify_prepared(
         }
         let mut main = ViewProof {
             branch_instances: 0,
-            direct_branch_batches: 0,
+            queued_direct_bins: 0,
         };
         let mut batched_entities = HashSet::with_capacity(scene.models.len());
         for ((set, bin), data) in &phase.batchable_meshes {
-            if bin.asset_id == scene.mesh.untyped() && !data.is_empty() {
+            if bin.asset_id == scene.mesh.untyped() && !data.entities().is_empty() {
                 if pipelines.get_render_pipeline(set.pipeline).is_none() {
                     return Err("main branch pipeline is not ready".to_owned());
                 }
                 main.branch_instances += data.entities().len();
-                main.direct_branch_batches += 1;
+                main.queued_direct_bins += 1;
                 batched_entities.extend(data.entities().keys().copied());
             }
         }
         if main.branch_instances != scene.models.len()
-            || main.direct_branch_batches != 1
+            || main.queued_direct_bins != 1
             || batched_entities != expected_entities
         {
             return Err(format!(
-                "expected one prepared main batch for {} rigs, got {} in {}",
+                "expected one queued main bin for {} rigs, got {} in {}",
                 scene.models.len(),
                 main.branch_instances,
-                main.direct_branch_batches
+                main.queued_direct_bins
             ));
         }
 
@@ -683,15 +702,15 @@ fn verify_prepared(
             }
             let mut cascade = ViewProof {
                 branch_instances: 0,
-                direct_branch_batches: 0,
+                queued_direct_bins: 0,
             };
             for ((set, bin), data) in &phase.batchable_meshes {
-                if bin.asset_id == scene.mesh.untyped() && !data.is_empty() {
+                if bin.asset_id == scene.mesh.untyped() && !data.entities().is_empty() {
                     if pipelines.get_render_pipeline(set.pipeline).is_none() {
                         return Err("shadow branch pipeline is not ready".to_owned());
                     }
                     cascade.branch_instances += data.entities().len();
-                    cascade.direct_branch_batches += 1;
+                    cascade.queued_direct_bins += 1;
                     if !data
                         .entities()
                         .keys()
@@ -707,10 +726,9 @@ fn verify_prepared(
                 cascades.push(cascade);
             }
         }
-        if probe.stage.shadows() && (cascades.len() != 1 || cascades[0].direct_branch_batches != 1)
-        {
+        if probe.stage.shadows() && (cascades.len() != 1 || cascades[0].queued_direct_bins != 1) {
             return Err(
-                "expected one prepared branch batch in the directional shadow cascade".to_owned(),
+                "expected one queued branch bin in the directional shadow cascade".to_owned(),
             );
         }
         if !probe.stage.shadows() && !cascades.is_empty() {
@@ -748,20 +766,54 @@ fn animate(run: Option<ResMut<Run>>, mut joints: Query<(&WindJoint, &mut Transfo
     run.previous_animation = started.elapsed();
 }
 
-fn collect_pass(store: &DiagnosticsStore, name: &str, seen: &mut Option<Instant>) -> Option<f64> {
-    let measurement = store
-        .iter()
-        .filter(|diagnostic| {
-            let path = diagnostic.path().as_str();
-            path.ends_with("/elapsed_gpu") && path.split('/').any(|component| component == name)
-        })
-        .filter_map(|diagnostic| diagnostic.measurement())
-        .max_by_key(|measurement| measurement.time)?;
-    if seen.is_some_and(|last| measurement.time <= last) {
+enum GpuPublication {
+    Paired { main_ms: f64, early_shadow_ms: f64 },
+    Unusable,
+}
+
+fn collect_gpu(store: &DiagnosticsStore, seen: &mut Option<Instant>) -> Option<GpuPublication> {
+    let main = store.get(&MAIN_GPU_PATH);
+    let shadow = store.get(&SHADOW_GPU_PATH);
+    let published = [main, shadow]
+        .into_iter()
+        .flatten()
+        .filter_map(|diagnostic| diagnostic.measurement().map(|sample| sample.time))
+        .max()?;
+    if seen.is_some_and(|last| published <= last) {
         return None;
     }
-    *seen = Some(measurement.time);
-    (measurement.value.is_finite() && measurement.value > 0.0).then_some(measurement.value)
+    *seen = Some(published);
+    let (Some(main), Some(shadow)) = (main, shadow) else {
+        return Some(GpuPublication::Unusable);
+    };
+    let mut main = main
+        .measurements()
+        .filter(|sample| sample.time == published);
+    let mut shadow = shadow
+        .measurements()
+        .filter(|sample| sample.time == published);
+    // The pinned graph explicitly orders the early wrapper before the late
+    // wrapper. They share a diagnostic path and one publication stamp. Without
+    // occlusion culling the late wrapper encloses no cascade draw.
+    let (Some(main_ms), Some(early_shadow_ms), Some(_late)) = (
+        main.next().map(|sample| sample.value),
+        shadow.next().map(|sample| sample.value),
+        shadow.next(),
+    ) else {
+        return Some(GpuPublication::Unusable);
+    };
+    if main.next().is_some()
+        || shadow.next().is_some()
+        || ![main_ms, early_shadow_ms]
+            .into_iter()
+            .all(|ms| ms.is_finite() && ms > 0.0)
+    {
+        return Some(GpuPublication::Unusable);
+    }
+    Some(GpuPublication::Paired {
+        main_ms,
+        early_shadow_ms,
+    })
 }
 
 fn advance(
@@ -791,17 +843,20 @@ fn advance(
         run.tick += 1;
         if run.age >= WARM_FRAMES && settled(&run).is_some() {
             run.stage = Stage::Measure;
-            // Ignore already-published asynchronous diagnostics from warmup.
-            let _ = collect_pass(&diagnostics, "main_opaque_pass_3d", &mut run.main_gpu_seen);
-            let _ = collect_pass(
-                &diagnostics,
-                "per_view_shadow_pass",
-                &mut run.shadow_gpu_seen,
-            );
+            run.age = 0;
+            let _ = collect_gpu(&diagnostics, &mut run.gpu_seen);
         }
         return;
     }
     if run.stage == Stage::Measure {
+        let publication = collect_gpu(&diagnostics, &mut run.gpu_seen);
+        if run.age < TIMING_SETTLE_FRAMES {
+            // Exclude the render/diagnostic handoff immediately after warmup.
+            // These observations are still asynchronous and have no CPU row ID.
+            run.age += 1;
+            run.tick += 1;
+            return;
+        }
         let row = Sample {
             frame: run.frame - 1,
             animation_tick: run.tick,
@@ -809,17 +864,16 @@ fn advance(
             previous_animation_system_ms: run.previous_animation.as_secs_f64() * 1000.0,
         };
         run.samples.push(row);
-        if let Some(value) =
-            collect_pass(&diagnostics, "main_opaque_pass_3d", &mut run.main_gpu_seen)
-        {
-            run.main_gpu.push(value);
-        }
-        if let Some(value) = collect_pass(
-            &diagnostics,
-            "per_view_shadow_pass",
-            &mut run.shadow_gpu_seen,
-        ) {
-            run.shadow_gpu.push(value);
+        match publication {
+            Some(GpuPublication::Paired {
+                main_ms,
+                early_shadow_ms,
+            }) => {
+                run.main_gpu.push(main_ms);
+                run.shadow_gpu.push(early_shadow_ms);
+            }
+            Some(GpuPublication::Unusable) => run.gpu_unusable_publications += 1,
+            None => {}
         }
         run.tick += 1;
         if run.samples.len() >= config.frames as usize {
@@ -831,13 +885,26 @@ fn advance(
     }
 
     if let Some(result) = run.capture.take() {
-        let Ok(bytes) = result else {
+        let Ok(readback) = result else {
             error!("skin proof image readback failed: {result:?}");
             exit.write(AppExit::error());
             return;
         };
-        run.images.push(bytes);
         run.pending = false;
+        let Some(bytes) = readback else {
+            let stage = run.stage;
+            let attempts = &mut run.clear_readbacks[stage.proof_index()];
+            *attempts += 1;
+            if *attempts >= MAX_READBACK_ATTEMPTS {
+                error!("{stage:?} exhausted readback attempts with uniform RGB");
+                exit.write(AppExit::error());
+                return;
+            }
+            run.proofs.pop();
+            run.retry_after_frame = run.frame + SETTLED_PROBES;
+            return;
+        };
+        run.images.push(bytes);
         match run.stage {
             Stage::PoseA => {
                 run.stage = Stage::PoseB;
@@ -869,7 +936,7 @@ fn advance(
     }
 
     run.age += 1;
-    if run.pending {
+    if run.pending || run.frame < run.retry_after_frame {
         return;
     }
     let Some(proof) = settled(&run) else { return };
@@ -889,14 +956,25 @@ fn advance(
                 if rgb.dimensions() != (WIDTH, HEIGHT) {
                     return Err("readback dimensions differ".into());
                 }
+                if !has_rgb_variance(rgb.as_raw()) {
+                    return Ok(None);
+                }
                 rgb.save(&destination)?;
-                Ok::<_, Box<dyn Error>>(rgb.into_raw())
+                Ok::<_, Box<dyn Error>>(Some(rgb.into_raw()))
             })()
             .map_err(|error| error.to_string());
             run.capture = Some(result);
         });
     run.proofs.push(proof);
     run.pending = true;
+}
+
+fn has_rgb_variance(pixels: &[u8]) -> bool {
+    let mut colors = pixels.chunks_exact(3);
+    let Some(first) = colors.next() else {
+        return false;
+    };
+    colors.any(|pixel| pixel != first)
 }
 
 fn settled(run: &Run) -> Option<RenderProof> {
@@ -953,25 +1031,31 @@ fn publish_result(config: &Config, run: &Run) -> Result<(), Box<dyn Error>> {
             !green(a) && !green(b) && a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) >= 8)
         })
         .count();
-    let shadow_samples = run.shadow_gpu.len();
-    let main_samples = run.main_gpu.len();
+    let gpu_pairs = run.main_gpu.len();
+    let minimum_pairs = (config.frames as usize).div_ceil(2);
     let passed = silhouette_delta >= 8
         && ground_shadow_delta >= 8
-        && shadow_samples > 0
-        && main_samples > 0
+        && gpu_pairs == run.shadow_gpu.len()
+        && gpu_pairs >= minimum_pairs
         && run.samples.len() == config.frames as usize;
     let report = serde_json::json!({
         "passed": passed, "rigs": config.rigs, "joint_entities": u64::from(config.rigs) * JOINT_Y.len() as u64,
         "dimensions": [WIDTH, HEIGHT], "requested_preprocess": if config.cpu_preprocess { "cpu" } else { "gpu" },
         "render_proofs": run.proofs, "branch_silhouette_changed_pixels": silhouette_delta,
         "non_green_pixels_changed_when_shadows_disabled": ground_shadow_delta,
+        "clear_readbacks_by_proof_stage": run.clear_readbacks,
         "cpu_app_update_interval_ms": distribution(run.samples.iter().map(|row| row.update_interval_ms)),
         "cpu_animation_system_ms": distribution(run.samples.iter().map(|row| row.previous_animation_system_ms)),
         "async_gpu_main_opaque_ms": distribution(run.main_gpu.iter().copied()),
-        "async_gpu_per_view_shadow_ms": distribution(run.shadow_gpu.iter().copied()),
+        "async_gpu_early_per_view_shadow_ms": distribution(run.shadow_gpu.iter().copied()),
         "async_gpu_main_opaque_samples_ms": run.main_gpu,
-        "async_gpu_per_view_shadow_samples_ms": run.shadow_gpu,
-        "coverage": "Direct Bevy binned batch and settled readback proof. GPU pass samples arrive asynchronously and are not paired to CPU rows.",
+        "async_gpu_early_per_view_shadow_samples_ms": run.shadow_gpu,
+        "async_gpu_sample_coverage": {
+            "paired_publications": gpu_pairs, "minimum": minimum_pairs,
+            "interval_rows": run.samples.len(), "unusable_publications": run.gpu_unusable_publications,
+            "initial_updates_discarded": TIMING_SETTLE_FRAMES
+        },
+        "coverage": "Queued direct bins with ready pipelines and settled readbacks. GPU pass pairs share a diagnostic publication stamp; CPU row identity is unavailable.",
     });
     serde_json::to_writer_pretty(File::create(config.directory.join("report.json"))?, &report)?;
     if passed {
@@ -984,6 +1068,12 @@ fn publish_result(config: &Config, run: &Run) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_clear_is_rejected_before_proof_pixels() {
+        assert!(!has_rgb_variance(&[4, 80, 120, 4, 80, 120]));
+        assert!(has_rgb_variance(&[4, 80, 120, 4, 81, 120]));
+    }
 
     #[test]
     fn branch_has_bounded_weighted_vertices_and_distinct_pose_phases() {
