@@ -1,6 +1,7 @@
 pub(crate) mod gpu_frame_timing;
 #[cfg(feature = "tracy")]
 pub(crate) mod turn_probe;
+pub(crate) mod viewport_depth;
 
 use bevy::{
     asset::embedded_asset,
@@ -123,6 +124,7 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<Aperture>>,
     editor: Option<Res<Editor>>,
+    viewport_depth: Option<Res<viewport_depth::ViewportDepth>>,
     settings: Option<ResMut<EguiGlobalSettings>>,
 ) {
     let size = window.physical_size().max(UVec2::ONE);
@@ -148,9 +150,15 @@ fn setup(
         near: MAIN_NEAR,
         ..default()
     });
+    let mut main_camera = Camera3d::default();
+    if viewport_depth.is_some() {
+        main_camera.depth_texture_usages = (TextureUsages::from(main_camera.depth_texture_usages)
+            | TextureUsages::TEXTURE_BINDING)
+            .into();
+    }
     let mut main_eye = commands.spawn((
         MainEye,
-        Camera3d::default(),
+        main_camera,
         Camera {
             clear_color: color.into(),
             ..default()
