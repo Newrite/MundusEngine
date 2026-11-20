@@ -1,11 +1,13 @@
-use super::{Request, TerrainColors};
+use super::{Request, TerrainAppearance};
 use crate::{
+    config::TerrainGrass,
     environment::{self, GrassCounts},
     residency,
 };
 use bevy::camera::primitives::{Aabb, MeshAabb};
 use bevy::{
-    asset::RenderAssetUsages, mesh::Indices, prelude::*, render::render_resource::PrimitiveTopology,
+    asset::RenderAssetUsages, math::VectorSpace, mesh::Indices, prelude::*,
+    render::render_resource::PrimitiveTopology,
 };
 use mundus_vfs::Vfs;
 use mundus_world::{
@@ -157,7 +159,7 @@ impl PageSource {
         vfs: Arc<Vfs>,
         r: &Request,
         snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
-        colors: Option<&TerrainColors>,
+        appearance: Option<&TerrainAppearance>,
         grass_limit: usize,
     ) -> (Result<Built, String>, u64) {
         let page = match &self.data {
@@ -196,7 +198,7 @@ impl PageSource {
         };
         (
             page.0
-                .and_then(|page| self.build_meshes(page, r, colors, grass_limit)),
+                .and_then(|page| self.build_meshes(page, r, appearance, grass_limit)),
             page.1,
         )
     }
@@ -204,7 +206,7 @@ impl PageSource {
         &self,
         page: TerrainPage,
         r: &Request,
-        colors: Option<&TerrainColors>,
+        appearance: Option<&TerrainAppearance>,
         grass_limit: usize,
     ) -> Result<Built, String> {
         #[cfg(feature = "tracy")]
@@ -232,7 +234,7 @@ impl PageSource {
         } else {
             GrassCounts::default()
         };
-        let (mesh, surface_bytes) = surface_mesh(page, colors);
+        let (mesh, surface_bytes) = surface_mesh(page, appearance, &self.patches);
         let bytes = surface_bytes + counts.blades as u64 * GRASS_BLADE_BYTES;
         if bytes > r.cost.gpu {
             return Err("terrain page exceeded its GPU reservation".into());
@@ -267,7 +269,7 @@ impl PageSource {
         key: super::cover::CoverTile,
         cost: Cost,
         snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
-        colors: Option<&TerrainColors>,
+        appearance: Option<&TerrainAppearance>,
     ) -> OverviewRead {
         let tile = key.tile;
         let mut read_bytes = Some(0);
@@ -306,7 +308,7 @@ impl PageSource {
             {
                 return Err(format!("terrain tile {tile:?} is outside space {space}"));
             }
-            let (mesh, bytes) = surface_mesh(page, colors);
+            let (mesh, bytes) = surface_mesh(page, appearance, &self.patches);
             if bytes > cost.gpu {
                 return Err("overview exceeded its GPU reservation".into());
             }
@@ -324,19 +326,33 @@ impl PageSource {
     }
 }
 
-fn surface_mesh(page: TerrainPage, palette: Option<&TerrainColors>) -> (Mesh, u64) {
+fn surface_mesh(
+    page: TerrainPage,
+    appearance: Option<&TerrainAppearance>,
+    patches: &GrassPatchIndex,
+) -> (Mesh, u64) {
     let mut positions = Vec::with_capacity(page.vertices.len());
     let mut normals = Vec::with_capacity(page.vertices.len());
     let mut colors = Vec::with_capacity(page.vertices.len());
+    let grass = appearance.and_then(|appearance| appearance.grass);
     for v in page.vertices {
         positions.push(v.position);
         normals.push(v.normal);
-        let override_color = palette
-            .and_then(|palette| palette.get(&v.material))
+        let override_color = appearance
+            .and_then(|appearance| appearance.colors.get(&v.material))
             .copied();
-        colors.push(override_color.unwrap_or_else(|| {
+        let base_color = override_color.unwrap_or_else(|| {
             let hue = (f32::from(v.material) * 137.508 + 107.) % 360.;
             Color::hsl(hue, 0.42, 0.43).to_linear().to_f32_array()
+        });
+        colors.push(grass.map_or(base_color, |style| {
+            turf_color(
+                patches,
+                style,
+                [v.position[0], v.position[2]],
+                v.material,
+                base_color,
+            )
         }));
     }
     let bytes = positions.len() as u64 * 40 + page.indices.len() as u64 * 4;
@@ -351,6 +367,70 @@ fn surface_mesh(page: TerrainPage, palette: Option<&TerrainColors>) -> (Mesh, u6
     (mesh, bytes)
 }
 
+fn turf_color(
+    patches: &GrassPatchIndex,
+    style: TerrainGrass,
+    xz: [f32; 2],
+    material: u16,
+    base: [f32; 4],
+) -> [f32; 4] {
+    // Blend across authored rectangular edges, including when they coincide
+    // with the terrain grid. Sample the same footprint for every LOD.
+    let bounds = [xz.map(|x| x - 16.0), xz.map(|x| x + 16.0)];
+    let mut density_area = 0.0;
+    let mut color = [0.0; 3];
+    patches.for_each_clip(bounds, |clip| {
+        let patch = clip.patch;
+        if patch.terrain_materials.is_empty()
+            || patch.terrain_materials.binary_search(&material).is_ok()
+        {
+            // An authored density of 12 blades/m² gives half coverage.
+            let weight = clip.population / (12.0 + f64::from(patch.density));
+            density_area += weight;
+            for (channel, tint) in color.iter_mut().zip(patch.color) {
+                *channel += weight * f64::from(tint);
+            }
+        }
+    });
+    if density_area == 0.0 {
+        return base;
+    }
+
+    let footprint = (f64::from(bounds[1][0]) - f64::from(bounds[0][0]))
+        * (f64::from(bounds[1][1]) - f64::from(bounds[0][1]));
+    let weight = style.strength * (density_area / footprint).min(1.0) as f32;
+    let [r, g, b] = color.map(|channel| (channel / density_area).clamp(0.0, 1.0) as f32);
+    let fine = turf_noise(xz, f64::from(style.patch_size_meters), 0);
+    let broad = turf_noise(xz, 3.5 * f64::from(style.patch_size_meters), 1);
+    let brightness = 0.63 + 0.64 * (0.38 * fine + 0.62 * broad);
+    let tint = Color::srgb(r, g, b).to_linear().to_f32_array();
+    let mut result = base;
+    for channel in 0..3 {
+        let tint = (brightness * tint[channel]).min(1.0);
+        result[channel] = VectorSpace::lerp(base[channel], tint, weight);
+    }
+    result
+}
+
+fn turf_noise(xz: [f32; 2], cell_size: f64, seed: u32) -> f32 {
+    let [x, z] = xz.map(|axis| f64::from(axis) / cell_size);
+    let [cell_x, cell_z] = [x.floor(), z.floor()];
+    let smooth = |value| value * value * (3.0 - 2.0 * value);
+    let u = smooth((x - cell_x) as f32);
+    let v = smooth((z - cell_z) as f32);
+    let sample = |dx, dz| {
+        // Hash the world lattice corners. Adjacent cells share edge values.
+        let x = (cell_x as i64 as u32).wrapping_add(dx);
+        let z = (cell_z as i64 as u32).wrapping_add(dz);
+        let mut hash = x.wrapping_mul(0x9E37_79B1) ^ z.wrapping_mul(0x85EB_CA77) ^ seed;
+        hash = (hash ^ (hash >> 16)).wrapping_mul(0x7FEB_352D);
+        hash = (hash ^ (hash >> 15)).wrapping_mul(0x846C_A68B);
+        ((hash ^ (hash >> 16)) >> 8) as f32 / 16_777_215.0
+    };
+    let row = |z| VectorSpace::lerp(sample(0, z), sample(1, z), u);
+    VectorSpace::lerp(row(0), row(1), v)
+}
+
 pub(super) struct Built {
     pub mesh: Mesh,
     pub grass: Vec<(Mesh, StandardMaterial)>,
@@ -362,7 +442,25 @@ pub(super) struct Built {
 mod tests {
     use super::*;
     use bevy::mesh::VertexAttributeValues;
-    use mundus_world::TerrainVertex;
+    use mundus_world::{TerrainSample, TerrainVertex};
+
+    fn colors(mesh: &Mesh) -> &[[f32; 4]] {
+        let Some(VertexAttributeValues::Float32x4(values)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("expected linear RGBA vertex colors");
+        };
+        values
+    }
+
+    fn color_at(mesh: &Mesh, position: [f32; 3]) -> [f32; 4] {
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected terrain positions");
+        };
+        let at = positions.iter().position(|p| *p == position).unwrap();
+        colors(mesh)[at]
+    }
 
     #[test]
     fn terrain_palette_changes_exact_material_ids_without_changing_mesh_size() {
@@ -380,23 +478,100 @@ mod tests {
         };
         let meadow = Color::srgb(0.31, 0.43, 0.22).to_linear().to_f32_array();
         let rock = Color::srgb(0.41, 0.42, 0.40).to_linear().to_f32_array();
-        let palette = TerrainColors::from([(2, meadow), (7, rock)]);
-        let (legacy, legacy_bytes) = surface_mesh(page.clone(), None);
-        let (scenic, scenic_bytes) = surface_mesh(page, Some(&palette));
-        let colors = |mesh: &Mesh| {
-            let Some(VertexAttributeValues::Float32x4(values)) =
-                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
-            else {
-                panic!("expected linear RGBA vertex colors");
-            };
-            [values[0], values[1], values[2]]
+        let appearance = TerrainAppearance {
+            colors: [(2, meadow), (7, rock)].into(),
+            ..default()
         };
+        let patches = GrassPatchIndex::new(Vec::new());
+        let (legacy, legacy_bytes) = surface_mesh(page.clone(), None, &patches);
+        let (scenic, scenic_bytes) = surface_mesh(page, Some(&appearance), &patches);
         assert_eq!(legacy_bytes, scenic_bytes);
         let legacy = colors(&legacy);
-        assert_eq!(colors(&scenic), [meadow, legacy[1], rock]);
+        assert_eq!(colors(&scenic), &[meadow, legacy[1], rock]);
         let fallback = Color::hsl((5.0 * 137.508 + 107.0) % 360.0, 0.42, 0.43)
             .to_linear()
             .to_f32_array();
         assert_eq!(legacy[1], fallback);
+    }
+
+    #[test]
+    fn authored_turf_colors_agree_on_page_seams_and_overview_samples() {
+        let terrain = Terrain {
+            origin: [-128.0, -64.0],
+            spacing: 8.0,
+            dimensions: [33, 33],
+            samples: (0..33 * 33)
+                .map(|sample| TerrainSample {
+                    height: 0.0,
+                    material: if sample % 33 > 18 { 2 } else { 1 },
+                })
+                .collect(),
+        };
+        let layout = TerrainLayout::from(&terrain);
+        let base = [0.08, 0.12, 0.07, 1.0];
+        let mut appearance = TerrainAppearance {
+            colors: [(1, base), (2, base)].into(),
+            grass: Some(TerrainGrass::default()),
+        };
+        let patch = GrassPatch {
+            id: "valley".into(),
+            min: [-80.0, -60.0],
+            max: [64.0, 56.0],
+            density: 24.0,
+            seed: 0,
+            blade_height: [0.22, 0.6],
+            blade_width: 0.035,
+            color: [0.24, 0.53, 0.14],
+            terrain_materials: vec![1],
+        };
+        // Exercise the indexed path with distant irrelevant patches.
+        let patches = GrassPatchIndex::new(
+            std::iter::once(patch.clone())
+                .chain((0..12).map(|i| GrassPatch {
+                    id: format!("distant-{i}"),
+                    min: [1000.0 + 128.0 * i as f32, 1000.0],
+                    max: [1100.0 + 128.0 * i as f32, 1100.0],
+                    ..patch.clone()
+                }))
+                .collect(),
+        );
+        let fine = layout
+            .build_page(&terrain, [0, 0], TerrainLod::Fine)
+            .unwrap();
+        let coarse = layout
+            .build_page(&terrain, [1, 0], TerrainLod::Coarse)
+            .unwrap();
+        let overview = layout
+            .build_tile(&terrain, layout.overview_root().unwrap(), 0)
+            .unwrap();
+        let (near_mesh, before_tint) = surface_mesh(fine.clone(), Some(&appearance), &patches);
+        let (next_page, _) = surface_mesh(coarse, Some(&appearance), &patches);
+        let (far_mesh, _) = surface_mesh(overview, Some(&appearance), &patches);
+        let seam = color_at(&near_mesh, [0.0, 0.0, 0.0]);
+        assert!(seam[1] > base[1] && seam[3] == base[3]);
+        assert_eq!(seam, color_at(&next_page, [0.0, 0.0, 0.0]));
+        assert_eq!(seam, color_at(&far_mesh, [0.0, 0.0, 0.0]));
+        let interior = color_at(&near_mesh, [-64.0, 0.0, 0.0]);
+        assert!((seam[1] - interior[1]).abs() > 0.01);
+        assert_eq!(interior, color_at(&far_mesh, [-64.0, 0.0, 0.0]));
+        let patch_edge = color_at(&near_mesh, [-80.0, 0.0, 0.0]);
+        assert!(
+            patch_edge
+                .into_iter()
+                .all(|value| (0.0..=1.0).contains(&value))
+        );
+        assert!(base[1] < patch_edge[1] && patch_edge[1] < interior[1]);
+        assert_eq!(color_at(&near_mesh, [-128.0, 0.0, 0.0]), base);
+        assert_eq!(color_at(&far_mesh, [32.0, 0.0, 0.0]), base);
+
+        appearance.grass = None;
+        let (plain, plain_bytes) = surface_mesh(fine, Some(&appearance), &patches);
+        assert_eq!(before_tint, plain_bytes);
+        assert_eq!(near_mesh.indices(), plain.indices());
+        assert_eq!(
+            near_mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+            plain.attribute(Mesh::ATTRIBUTE_POSITION)
+        );
+        assert_eq!(color_at(&plain, [0.0, 0.0, 0.0]), base);
     }
 }

@@ -56,6 +56,8 @@ pub struct Overrides {
     exterior_shadows: Option<ExteriorShadows>,
     #[serde(deserialize_with = "object")]
     terrain_colors: BTreeMap<u16, [f32; 3]>,
+    #[serde(deserialize_with = "optional_object")]
+    terrain_grass: Option<TerrainGrass>,
     #[serde(deserialize_with = "specified")]
     pub load_delay_ms: Option<u64>,
     #[serde(deserialize_with = "object")]
@@ -222,6 +224,22 @@ impl Default for ExteriorShadows {
     }
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerrainGrass {
+    pub strength: f32,
+    pub patch_size_meters: f32,
+}
+
+impl Default for TerrainGrass {
+    fn default() -> Self {
+        Self {
+            strength: 0.8,
+            patch_size_meters: 96.0,
+        }
+    }
+}
+
 pub struct Settings {
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
@@ -238,6 +256,7 @@ pub struct Settings {
     pub present_mode: PresentMode,
     pub exterior_view: ExteriorView,
     pub terrain_colors: BTreeMap<u16, [f32; 3]>,
+    pub terrain_grass: Option<TerrainGrass>,
     pub load_delay: Duration,
     pub tracy: bool,
     pub gpu_frame_timing: bool,
@@ -343,6 +362,7 @@ impl Overrides {
                 shadows: self.exterior_shadows.or(file.exterior_shadows),
             },
             terrain_colors,
+            terrain_grass: self.terrain_grass.or(file.terrain_grass),
             load_delay: Duration::from_millis(
                 self.load_delay_ms
                     .or(file.load_delay_ms)
@@ -441,6 +461,14 @@ impl Overrides {
                     "terrain_colors.{id} must contain three sRGB components from 0 to 1"
                 )
                 .into());
+            }
+        }
+        if let Some(grass) = settings.terrain_grass {
+            if !(0.0..=1.0).contains(&grass.strength) {
+                return Err("terrain_grass.strength must be between 0 and 1".into());
+            }
+            if !grass.patch_size_meters.is_finite() || grass.patch_size_meters <= 0.0 {
+                return Err("terrain_grass.patch_size_meters must be finite and positive".into());
             }
         }
         if settings.startup_coverage && !terrain_flight_route {
@@ -570,6 +598,7 @@ mod tests {
         assert!(legacy.exterior_view.water.is_none());
         assert!(legacy.exterior_view.shadows.is_none());
         assert!(legacy.terrain_colors.is_empty());
+        assert!(legacy.terrain_grass.is_none());
 
         let scenic = parse(
             br#"{
@@ -577,7 +606,8 @@ mod tests {
             "exterior_atmosphere": {},
             "exterior_water": {"roughness": 0.3, "ripple_slope": 0.2},
             "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
-            "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]}
+            "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]},
+            "terrain_grass": {"patch_size_meters": 108.0}
         }"#,
         )
         .unwrap();
@@ -588,6 +618,9 @@ mod tests {
         );
         assert_eq!(scenic.terrain_colors[&0], [0.31, 0.43, 0.22]);
         assert_eq!(scenic.terrain_colors[&5], [0.41, 0.42, 0.40]);
+        let turf = scenic.terrain_grass.unwrap();
+        assert_eq!(turf.patch_size_meters, 108.0);
+        assert_eq!(turf.strength, TerrainGrass::default().strength);
         let water = scenic.exterior_view.water.unwrap();
         assert_eq!(water.roughness, 0.3);
         assert_eq!(
@@ -625,6 +658,9 @@ mod tests {
             r#"{"exterior_shadows":{"first_cascade_far_meters":0}}"#,
             r#"{"terrain_colors":{"65536":[0,0,0]}}"#,
             r#"{"terrain_colors":{"1":[0,1.1,0]}}"#,
+            r#"{"terrain_grass":null}"#,
+            r#"{"terrain_grass":{"strength":1.1}}"#,
+            r#"{"terrain_grass":{"patch_size_meters":0}}"#,
         ] {
             assert!(parse(invalid.as_bytes()).is_err(), "accepted {invalid}");
         }

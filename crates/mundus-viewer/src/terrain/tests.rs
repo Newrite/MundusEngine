@@ -63,7 +63,7 @@ impl Fixture {
                 root,
                 revision: 0,
                 source,
-                colors: None,
+                appearance: None,
                 material: materials.add(StandardMaterial::default()),
                 eye: Some(Vec2::ZERO),
                 main: true,

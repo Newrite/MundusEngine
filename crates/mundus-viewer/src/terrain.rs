@@ -180,13 +180,19 @@ impl Cores {
 
 type TerrainColors = BTreeMap<u16, [f32; 4]>;
 
+#[derive(Default)]
+struct TerrainAppearance {
+    colors: TerrainColors,
+    grass: Option<crate::config::TerrainGrass>,
+}
+
 struct Room {
     live: live::LiveRoom,
     near_changed: bool,
     root: Entity,
     revision: u64,
     source: Arc<PageSource>,
-    colors: Option<Arc<TerrainColors>>,
+    appearance: Option<Arc<TerrainAppearance>>,
     material: Handle<StandardMaterial>,
     pages: BTreeMap<usize, Draw>,
     failed_coarse: BTreeSet<[u32; 2]>,
@@ -394,7 +400,7 @@ pub(crate) struct TerrainStream {
     budgets: Budgets,
     grass_candidates_per_page: usize,
     detail_radius_meters: f32,
-    colors: Option<Arc<TerrainColors>>,
+    appearance: Option<Arc<TerrainAppearance>>,
     delay: Duration,
     rooms: BTreeMap<Arc<str>, Room>,
     job: Option<Job>,
@@ -434,7 +440,7 @@ impl TerrainStream {
             budgets,
             grass_candidates_per_page,
             detail_radius_meters,
-            colors: None,
+            appearance: None,
             delay,
             rooms: default(),
             job: None,
@@ -452,14 +458,20 @@ impl TerrainStream {
             trace,
         })
     }
-    pub(crate) fn with_colors(mut self, colors: BTreeMap<u16, [f32; 3]>) -> Self {
-        if !colors.is_empty() {
-            self.colors = Some(Arc::new(
-                colors
+    pub(crate) fn with_appearance(
+        mut self,
+        colors: BTreeMap<u16, [f32; 3]>,
+        grass: Option<crate::config::TerrainGrass>,
+    ) -> Self {
+        let grass = grass.filter(|grass| grass.strength > 0.0);
+        if !colors.is_empty() || grass.is_some() {
+            self.appearance = Some(Arc::new(TerrainAppearance {
+                colors: colors
                     .into_iter()
                     .map(|(id, [r, g, b])| (id, Color::srgb(r, g, b).to_linear().to_f32_array()))
                     .collect(),
-            ));
+                grass,
+            }));
         }
         self
     }
@@ -738,7 +750,7 @@ impl TerrainStream {
                         root,
                         revision,
                         source: source.clone(),
-                        colors: self.colors.clone(),
+                        appearance: self.appearance.clone(),
                         material: materials.add(StandardMaterial {
                             perceptual_roughness: 0.85,
                             ..default()
@@ -1206,14 +1218,14 @@ impl TerrainStream {
             .map(|s| s.source_hash());
         let room = &self.rooms[&r.space];
         let source = room.source.clone();
-        let colors = room.colors.clone();
+        let appearance = room.appearance.clone();
         let grass_limit = self.grass_candidates_per_page;
         let (vfs, delay, request) = (self.vfs.clone(), self.delay, r.clone());
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            source.build(vfs, &request, snapshot, colors.as_deref(), grass_limit)
+            source.build(vfs, &request, snapshot, appearance.as_deref(), grass_limit)
         });
         self.note("request", &r, None, 0, GrassCounts::default())?;
         self.job = Some(Job {

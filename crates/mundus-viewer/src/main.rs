@@ -524,7 +524,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             settings.load_delay,
             output,
         )?
-        .with_colors(settings.terrain_colors),
+        .with_appearance(settings.terrain_colors, settings.terrain_grass),
     )
     .insert_resource(settings.exterior_view)
     .insert_resource(SceneIndex::new(index))
