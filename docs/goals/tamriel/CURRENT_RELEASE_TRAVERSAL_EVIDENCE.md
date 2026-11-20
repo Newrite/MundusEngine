@@ -1,4 +1,4 @@
-# Запуск, длительный маршрут и редактор на 41f61aa8
+# Запуск, длительный маршрут и редактор
 
 Замеры закреплены за исходниками
 `41f61aa8b23cfd5bd8ceb03876e074d0bc4da8af`.
@@ -184,3 +184,38 @@ owners и 2 mesh LOD. Верхняя граница старта до полно
 `report.json` SHA-256
 `552E4B9BA0283D7EBD2F8DB0642F8868FFE214FF9308F0BFD405C82C78A643FD`.
 Сопоставление соседних CPU кадров воспроизводит `handoff.py`.
+
+## Обычный release 71edc86
+
+Чистый `71edc865a6c665abe9bee1e1e4d44cc7d40fe5ae`, Rust 1.99.1,
+Bevy 0.20.1. Один и тот же обычный viewer использован для native
+editor reopen, контрольного pack, edited pack и длительного пролёта.
+Viewer SHA-256 `FD6FDFC1DC6973FC6772E57C0AD22C462094E99956014A7D41ADFC4A76F64EB1`.
+[Команда сборки, Cargo.lock и хеши](../../../artifacts/current-71edc86/build/receipt.json)
+
+### Редактор и repack
+
+Production egui test выбирает размещения через список. Перенос
+`portal-jamb-west` проходит Undo/Redo, `sculpture-west` сохраняет
+ID, base `sculpture` и marker `Inspectable` при переносе X
+с −2,2 до −1,7 м. Height, Smooth и Paint меняют обе стороны шва.
+Paint проходит Undo/Redo. Save записывает V7 в приватный слой.
+Интерактивный ray pick остаётся открытым.
+
+Новый loose editor и штатный packed viewer независимо подтвердили
+шесть точек pose/identity и проходы в обе стороны через портал.
+Сверщик проверил 1 734 высоты и материала вершин, две изменённые
+страницы, 13 изменённых граничных семплов и семь точных швов.
+ROI 310×190 совпал в reopen и pack. Свежий исходный pack того же
+viewer дал 10 225 отличающихся пикселей. Подмена reopen исходным
+кадром отклонена. Все семь файлов исходника и их приватные копии
+сохранили SHA-256.
+
+| Cook | Scenes built/reused | Pages built/reused | Pack entries reused/written | Payload written, B |
+| --- | ---: | ---: | ---: | ---: |
+| После сохранения слоя | 1 / 1 | 4 / 8 | 13 / 6 | 35 199 |
+| Повтор без изменений | 0 / 2 | 0 / 12 | 19 / 0 | 0 |
+
+Все 13 команд завершились с кодом 0. Повтор сохранил хеш active
+index. SHA-256 отчёта `FAEB5B971E09F16215BF99DECAE60C6CFADB4A47459773D328DE80550143D571`.
+[Проверка данных и кадра](../../../artifacts/current-71edc86/editor/run-71edc86-1/report.json) · [Команды](../../../artifacts/current-71edc86/editor/run-71edc86-1/commands.jsonl)
