@@ -35,7 +35,7 @@ fn mundus_tuft_vertex(encoded: vec3<f32>, model: mat4x4<f32>) -> MundusTuftVerte
     var out: MundusTuftVertex;
     out.normal = vec3(0.,1.,0.);
     let index = u32(encoded.x);
-    let slot = index / 32u;
+    let slot = index / 64u;
     // All vertices of an unused slot coincide and rasterize no fragments.
     if slot >= arrayLength(&mundus_roots) { return out; }
     let root = mundus_roots[slot];
@@ -55,7 +55,7 @@ fn mundus_tuft_vertex(encoded: vec3<f32>, model: mat4x4<f32>) -> MundusTuftVerte
     let center = x_axis * encoded.y + z_axis * encoded.z;
     let direction = normalize(center);
     let side = vec2(-direction.y,direction.x);
-    let blade = (index & 31u) / 4u;
+    let blade = (index & 63u) / 4u;
     let corner = index & 3u;
     let fraction = fract(f32(blade) * 0.618034 + f32(hash & 255u) / 256.);
     let height = mix(root.low, root.high, fraction);

@@ -235,6 +235,7 @@ impl Default for ExteriorShadows {
 #[serde(default, deny_unknown_fields)]
 pub struct TerrainGrass {
     pub compact_tufts: bool,
+    pub compact_blades_per_tuft: u8,
     pub filtered_canopy: bool,
     pub strength: f32,
     pub patch_size_meters: f32,
@@ -246,6 +247,7 @@ impl Default for TerrainGrass {
     fn default() -> Self {
         Self {
             compact_tufts: false,
+            compact_blades_per_tuft: 8,
             filtered_canopy: false,
             strength: 0.8,
             patch_size_meters: 96.0,
@@ -493,9 +495,13 @@ impl Overrides {
             }
         }
         if let Some(grass) = settings.terrain_grass {
+            if !matches!(grass.compact_blades_per_tuft, 8 | 12) {
+                return Err("terrain_grass.compact_blades_per_tuft must be 8 or 12".into());
+            }
             if grass.strength > 0.0
                 && grass.compact_tufts
-                && settings.terrain.gpu_bytes < crate::terrain::compact::TEMPLATE_BYTES
+                && settings.terrain.gpu_bytes
+                    < crate::terrain::compact::template_bytes(grass.compact_blades_per_tuft)
             {
                 return Err("terrain GPU budget cannot fit shared compact grass templates".into());
             }
@@ -667,7 +673,7 @@ mod tests {
             "exterior_water": {"roughness": 0.3, "ripple_slope": 0.2},
             "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]},
-            "terrain_grass": {"patch_size_meters": 108.0, "filtered_canopy": true}
+            "terrain_grass": {"patch_size_meters": 108.0, "filtered_canopy": true, "compact_blades_per_tuft": 12}
         }"#,
         )
         .unwrap();
@@ -679,6 +685,8 @@ mod tests {
         assert_eq!(scenic.terrain_colors[&0], [0.31, 0.43, 0.22]);
         assert_eq!(scenic.terrain_colors[&5], [0.41, 0.42, 0.40]);
         let turf = scenic.terrain_grass.unwrap();
+        assert_eq!(turf.compact_blades_per_tuft, 12);
+        assert_eq!(TerrainGrass::default().compact_blades_per_tuft, 8);
         assert!(turf.filtered_canopy);
         assert!(!TerrainGrass::default().filtered_canopy);
         assert_eq!(turf.patch_size_meters, 108.0);
@@ -722,6 +730,8 @@ mod tests {
             r#"{"terrain_colors":{"1":[0,1.1,0]}}"#,
             r#"{"terrain_grass":null}"#,
             r#"{"terrain_grass":{"strength":1.1}}"#,
+            r#"{"terrain_grass":{"compact_blades_per_tuft":9}}"#,
+            r#"{"terrain":{"gpu_bytes":8000000,"read_bytes":1048576},"terrain_grass":{"compact_tufts":true,"compact_blades_per_tuft":12}}"#,
             r#"{"terrain_grass":{"patch_size_meters":0}}"#,
             r#"{"terrain_grass":{"blade_fade_meters":null}}"#,
             r#"{"terrain_grass":{"blade_fade_meters":[52,52]}}"#,

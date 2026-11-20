@@ -27,10 +27,11 @@ use bevy::{
 use mundus_world::{Bounds, GrassPatchIndex, TerrainLayout, TerrainPage};
 use std::{any::TypeId, sync::Arc};
 
-const BLADES: usize = 8;
 pub(super) const MAX_ROOTS: usize = (4 * TerrainLayout::PAGE_CELLS).pow(2) as usize;
 const RECORD_BYTES: u64 = size_of::<[u32; 8]>() as u64;
-pub(crate) const TEMPLATE_BYTES: u64 = (MAX_ROOTS * 2 - 1) as u64 * (BLADES * 3 * 40) as u64;
+pub(crate) fn template_bytes(blades: u8) -> u64 {
+    (MAX_ROOTS * 2 - 1) as u64 * u64::from(blades) * 3 * 40
+}
 fn draw_bytes(count: usize) -> u64 {
     if count == 0 {
         0
@@ -72,30 +73,37 @@ pub(crate) struct Templates {
     meshes: Vec<Buffer>,
 }
 impl Templates {
-    pub(super) fn install(app: &mut App) -> Arc<Self> {
+    pub(super) fn install(app: &mut App, blades: u8) -> Arc<Self> {
         app.add_plugins(MaterialPlugin::<TuftMaterial>::default());
         let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
         let meshes = (0..=MAX_ROOTS.ilog2())
-            .map(|power| Buffer::new(template(1 << power), &mut meshes))
+            .map(|power| Buffer::new(template(1 << power, blades), &mut meshes))
             .collect();
-        info!(target: "mundus_grass_compact", event="templates", bytes=TEMPLATE_BYTES, max_roots=MAX_ROOTS);
+        info!(target: "mundus_grass_compact", event="templates", bytes=template_bytes(blades), blades, max_roots=MAX_ROOTS);
         Arc::new(Self { meshes })
     }
 }
 
-fn template(slots: usize) -> Mesh {
-    let vertices = slots * BLADES * 3;
+fn template(slots: usize, blades: u8) -> Mesh {
+    let vertices = slots * usize::from(blades) * 3;
     let mut positions = Vec::with_capacity(vertices);
     let mut normals = Vec::with_capacity(vertices);
     let mut colors = Vec::with_capacity(vertices);
     for slot in 0..slots {
-        for blade in 0..BLADES {
+        for blade in 0..usize::from(blades) {
             // An irregular spiral within one rooted tuft. The shader scales these
             // ground offsets and erects each triangle on the sampled terrain plane.
             let axis = Vec2::from_angle(blade as f32 * 2.4 + 0.22);
-            let offset = axis * (0.09 + 0.33 * (blade as f32 / 7.0).sqrt());
+            // Four additional directions fill the gaps between the original eight.
+            // Reuse alternating radial bands to keep every base inside the same bound.
+            let band = if blade < 8 {
+                blade
+            } else {
+                (blade - 8) * 2 + 1
+            };
+            let offset = axis * (0.09 + 0.33 * (band as f32 / 7.0).sqrt());
             for corner in 0..3 {
-                positions.push([(slot * 32 + blade * 4 + corner) as f32, offset.x, offset.y]);
+                positions.push([(slot * 64 + blade * 4 + corner) as f32, offset.x, offset.y]);
                 normals.push([-axis.x, 0.35, -axis.y]);
                 let shade = if corner == 2 {
                     0.94 + 0.02 * (blade % 4) as f32
@@ -155,9 +163,7 @@ impl Page {
     }
     pub(super) fn upload(self, assets: &mut UploadAssets) -> Draw {
         let count = self.records.len();
-        let template = self.templates.meshes[count.next_power_of_two().ilog2() as usize]
-            .mesh
-            .clone();
+        let template = &self.templates.meshes[count.next_power_of_two().ilog2() as usize];
         let roots = assets.roots.add(ShaderBuffer::new(
             self.records,
             RenderAssetUsages::RENDER_WORLD,
@@ -175,7 +181,8 @@ impl Page {
             },
         });
         Draw {
-            template,
+            template: template.mesh.clone(),
+            template_vertices: template.vertices,
             roots,
             material,
             bounds: self.bounds,
@@ -255,6 +262,7 @@ fn encode_slope(slope: Vec2) -> (u32, Vec2) {
 }
 
 pub(super) struct Draw {
+    template_vertices: u32,
     template: Handle<Mesh>,
     roots: Handle<ShaderBuffer>,
     material: Handle<TuftMaterial>,
@@ -301,11 +309,10 @@ impl Draw {
             return Err("compact grass storage size mismatch".into());
         }
         let template_id = self.template.id();
-        let vertices = self.count.next_power_of_two() * BLADES * 3;
         let Some(template) = meshes.get(template_id) else {
             return Ok(false);
         };
-        if template.vertex_count != vertices as u32 {
+        if template.vertex_count != self.template_vertices {
             return Err("compact grass template size mismatch".into());
         }
         let group = gpu
@@ -319,7 +326,7 @@ impl Draw {
         Ok(group.is_some_and(|slab| slab.bind_group().is_some())
             && allocator
                 .mesh_vertex_slice(&template_id)
-                .is_some_and(|v| v.range.len() >= vertices))
+                .is_some_and(|v| v.range.len() >= self.template_vertices as usize))
     }
 }
 
@@ -361,7 +368,7 @@ mod tests {
             bounds: Aabb::from_min_max(Vec3::ZERO, Vec3::ONE),
             geometry: Vec4::ZERO,
             templates: Arc::new(Templates {
-                meshes: vec![Buffer::new(template(1), &mut meshes)],
+                meshes: vec![Buffer::new(template(1, 8), &mut meshes)],
             }),
         };
         let mut state = bevy::ecs::system::SystemState::<UploadAssets>::new(&mut world);
@@ -464,27 +471,49 @@ mod tests {
     }
 
     #[test]
-    fn shared_templates_address_local_slots_and_owner_swaps_replace_the_child() {
-        let mut total = 0;
-        for power in 0..=MAX_ROOTS.ilog2() {
-            let slots = 1usize << power;
-            let mesh = template(slots);
-            let positions = mesh
-                .attribute(Mesh::ATTRIBUTE_POSITION)
-                .unwrap()
-                .as_float3()
-                .unwrap();
-            assert_eq!(positions.len(), slots * BLADES * 3);
-            assert_eq!(positions.last().unwrap()[0] as usize / 32, slots - 1);
-            total += positions.len() as u64 * 40;
+    fn both_template_banks_fit_their_reservations_and_preserve_original_blades() {
+        for (blades, expected_bytes) in [(8u8, 7_863_360), (12, 11_795_040)] {
+            let mut bytes = 0;
+            for power in 0..=MAX_ROOTS.ilog2() {
+                let slots = 1usize << power;
+                let mesh = template(slots, blades);
+                let positions = mesh
+                    .attribute(Mesh::ATTRIBUTE_POSITION)
+                    .unwrap()
+                    .as_float3()
+                    .unwrap();
+                assert_eq!(positions.len(), slots * usize::from(blades) * 3);
+                for (i, &[encoded, x, z]) in positions.iter().enumerate() {
+                    let id = encoded as usize;
+                    let blade = i / 3 % usize::from(blades);
+                    assert_eq!(id / 64, i / (3 * usize::from(blades)));
+                    assert_eq!((id & 63) / 4, blade);
+                    assert_eq!(id & 3, i % 3);
+                    assert!(Vec2::new(x, z).length() <= 0.420_001);
+                    if blade < 8 {
+                        let axis = Vec2::from_angle(blade as f32 * 2.4 + 0.22);
+                        assert_eq!(
+                            Vec2::new(x, z),
+                            axis * (0.09 + 0.33 * (blade as f32 / 7.0).sqrt())
+                        );
+                    }
+                }
+                bytes += positions.len() as u64 * 40;
+            }
+            assert_eq!(bytes, expected_bytes);
+            assert_eq!(bytes, template_bytes(blades));
         }
-        assert_eq!(total, TEMPLATE_BYTES);
+    }
+
+    #[test]
+    fn owner_swaps_replace_the_compact_child() {
         let mut meshes = Assets::<Mesh>::default();
-        let mut owner = Buffer::new(template(1), &mut meshes);
+        let mut owner = Buffer::new(template(1, 8), &mut meshes);
         owner.compact = Some(Box::new(Draw {
             roots: Handle::default(),
             material: Handle::default(),
-            template: meshes.add(template(1)),
+            template: meshes.add(template(1, 8)),
+            template_vertices: 24,
             bounds: Aabb::from_min_max(Vec3::ZERO, Vec3::ONE),
             count: 1,
         }));
