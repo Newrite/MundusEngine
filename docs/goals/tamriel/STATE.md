@@ -5111,3 +5111,93 @@ CSV rows через bounded cursor и подключает collector на
 подтверждаются только в native. Сборка и исходные данные
 сохраняют точный 2771939, 11 laps и 12% collector guard.
 [Независимый heap отчёт](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/analysis/RESULTS.md)
+
+Медиана Game в эксперименте снизилась 3,683→2,114 и
+3,693→2,097 мс. Это создаёт неверное впечатление при просмотре
+одной медианы. p99 Game вырос 4,577→8,187 и 4,576→8,389,
+поэтому параллельная замена целиком остаётся в экспериментальной
+ветке. Проверяем имеющиеся контракты decoded SkinRig, чтобы
+оценить предварительную нормализацию неизменяемых ключей
+и rest rotation один раз на ассет. Любая такая оптимизация
+снова требует побитового сравнения и проверки хвостов.
+Ни формат, ни принятую схему параллельности на основании
+одной медианы не меняем.
+
+Запущен один второй причинный capture с исправленным 30k
+trigger, 2771939 viewer PID 34576, старт 12:46:48,999 UTC.
+Две полные запечатанные записи подтвердили threshold raw rows
+30236/30242 и контрольный запас >1500 accepted движений
+даже с simulated buffering. Нативный spare проверяется
+по QPC TCP bounds. 12% cap и clean hardware сохранены.
+
+Пока идёт count-trigger, в отдельном worktree можно
+реализовать узкий последовательный кандидат. В существующем
+decode worker после проверки и исходных inverse binds потребляем
+сырой SkinRig и один раз нормализуем rest и ключи in-place,
+передаём его как отдельный immutable runtime type без serde.
+Интервал, вычисление fraction, slerp и его final normalize
+переиспользуются из одной реализации с разным преобразованием
+двух endpoint Quat. Установку joint берём из уже нормализованного
+rest без второго normalize. Bind poses, bounds, phase, loop
+math, serial iteration и условие Transform write совпадают.
+
+Самопроверка. Сырые записи и схема неизменны. Ни одна
+rotation key array не дублируется при владении. CPU тест
+сопоставляет raw и prepared rotation bits, включая крайние,
+отрицательные и большие clocks, endpoints и antipodal keys,
+а existing authoring fixture ловит повторный ChangeTick.
+Только после exact release и native p95/p99 с одинаковыми
+позами/фокусом принимаем решение. В текущем memory окне
+только код, чтение и diff, без Cargo/GPU.
+
+Count-trigger native guard 2771939 подтвердил 44 004 строк /
+43 744 accepted, 22 плеча, 589,100 с covered motion, 0 holds,
+тот же pack и 97/3/2183. Conservative QPC upper около
+30 086 accepted, запас ≥1566 до прежних 31 652. Реальный
+единственный устойчивый рост начался ещё до handoff:
+строка 24 225 / 23 981 accepted, начало E11 около x116,119
+после западного разворота. К предыдущему одноимённому плечу
++642 334 / +632 745 / +621 309 B на 32/80/160 строках.
+В фактическом окне Tracy W14 finish→E19 midpoint максимумы
++89 369 / +68 859,5 / +46 345 B. Нет материала, чтобы
+приписать прежнюю прибавку конкретному стеку. Exact shift
+в новом прогоне меняется сильнее, чем время подключения
+по прежним наблюдениям. 62 encoders освободились,
+barrier vectors 107 936 B на всех cuts.
+
+Raw trace 526 485 993 B, 33 557 220 lifetimes. PowerShell
+сжал вложенные поля курсора при записи receipt, поэтому
+верификатор восстановил exact raw row/QPC и сохранил оригинал.
+Широкая погрешность QPC origin 6,776 с делает узкие Windows
+private окна несопоставимыми. Срезы живых Rust bytes сохранены.
+[Count-trigger report](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/count-trigger/run/report.json)
+
+Два захвата показывают изменение фазы и count, поэтому
+следующий контроль — один полный, дешёвый профиль live
+requested bytes по классам размера с запуском двигателя.
+Сначала сверяем размеры и число аллокаций у известных
+переходов и размер/частоту диагностической добавки.
+Узкие разрешённые stack classes выбираем только после
+size evidence. Счётчики и фильтр остаются диагностикой.
+
+Определения обычного отчёта. Game это elapsed First→метка
+после Last в главном ECS-мире, включая ожидания внутри систем.
+App это record-to-record interval в terrain_flight, включая
+время между обновлениями и межкадровый render handoff.
+Фактические интервалы показа идут отдельным полем PresentMon.
+
+Последовательный кандидат 838365850941d05204042546bbec662b84533c71
+от ec11007 собран и остаётся в изолированном worktree.
+Focused world и viewer gates прошли, workspace release
+240/0/1, strict Clippy и форматирование прошли. Обычный
+viewer SHA 18503d31da794a774457487eb170ee4e1200997b58d5cfa833a33a69abd09052.
+В отдельном CPU-only replay входы сверены со всеми 13
+файлами подписанного pack. 5000 стабильных placement IDs,
+4 track, 64 часов дали 1 280 000 побайтно одинаковых
+quaternion результатов. В четырёх чередованиях медианная
+стоимость pose 1,82033→1,68430 мс, парные выигрыши
+0,125–0,148 мс. Здесь измерено только плотное serial
+sampling. Приёмка App/Render/present ждёт обычных полётов.
+Goal API active, полный импорт не предъявлен.
+[CPU replay](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/prepared-skin-cpu/report.json) ·
+[Release receipt](../../../artifacts/room-transform-roots/current-vulkan-pool/late-attribution/prepared-skin-build/manifest.json)
