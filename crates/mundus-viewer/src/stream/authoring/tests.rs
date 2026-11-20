@@ -3,6 +3,225 @@ use crate::{Source, open_inputs};
 use std::{fs, path::Path, time::Instant};
 
 #[test]
+fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_release() {
+    use bevy::{
+        ecs::world::CommandQueue,
+        mesh::{VertexAttributeValues, skinning::SkinnedMesh},
+        transform::TransformPlugin,
+    };
+    use mundus_world::{
+        Pose, RotationKey, RotationTrack, SkinJoint, SkinLayout, SkinPlayback, SkinRig,
+    };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = tempfile::tempdir().unwrap();
+    let mut index = mundus_world::WorldIndex::from_bytes(
+        &fs::read(fixture.join(mundus_world::WORLD_INDEX_KEY)).unwrap(),
+    )
+    .unwrap();
+    let slot = index
+        .meshes
+        .iter()
+        .position(|m| m.id == "sculpture")
+        .unwrap();
+    let joint_count = 129;
+    index.meshes[slot].skin = Some(SkinLayout {
+        joint_count,
+        rig_bytes: 1,
+    });
+    index.meshes[slot].lods.truncate(1);
+    let rig = Arc::new(SkinRig {
+        joints: (0..joint_count)
+            .map(|i| SkinJoint {
+                parent: (i > 0).then_some(0),
+                rest: Pose {
+                    translation: if i == 0 {
+                        [0.3, 0.5, 0.1]
+                    } else {
+                        [0.0, 0.3, 0.0]
+                    },
+                    rotation: Quat::from_rotation_x(0.2).to_array(),
+                },
+            })
+            .collect(),
+        playback: SkinPlayback::Spread { seed: 42 },
+        duration: 2.0,
+        tracks: vec![RotationTrack {
+            joint: 1,
+            keys: [(0.0, 0.0), (1.0, 1.0), (2.0, 0.0)]
+                .map(|(time, angle)| RotationKey {
+                    time,
+                    rotation: Quat::from_rotation_z(angle).to_array(),
+                })
+                .into(),
+        }],
+    });
+    let main = index.spawn.space.clone();
+    let target = index.portals[0].endpoints(&main).unwrap().1.space.clone();
+    let mut app = test_app(&fixture, layer.path(), &index);
+    app.add_plugins(TransformPlugin)
+        .insert_resource(Time::<Real>::default())
+        .insert_resource(crate::skin::SkinClock(0.25))
+        .add_systems(Update, crate::skin::animate.after(stream_spaces));
+    let per_rig = crate::skin::pose_bytes(joint_count);
+    app.world_mut().resource_mut::<Stream>().skin_settings = crate::config::SkinSettings {
+        pose_bytes: 2 * per_rig,
+        joints_per_update: bevy::pbr::MAX_JOINTS,
+    };
+    until(&mut app, &|s| s.resident.contains_key(&main));
+    let mut geometry = MeshStream::new(
+        Arc::new(Vfs::new(vec![])),
+        Arc::new(index),
+        default(),
+        Duration::ZERO,
+        None,
+    )
+    .unwrap();
+    geometry.publish_test_lod(&mut app.world_mut().resource_mut::<Assets<Mesh>>(), slot, 0);
+    let mesh = geometry.selected(slot).unwrap().1.clone();
+    {
+        let mut assets = app.world_mut().resource_mut::<Assets<Mesh>>();
+        let mut weighted = assets.get_mut(&mesh).unwrap();
+        let n = weighted.count_vertices();
+        weighted.insert_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            VertexAttributeValues::Uint16x4(vec![[0; 4]; n]),
+        );
+        weighted.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1.0, 0.0, 0.0, 0.0]; n]);
+    }
+    geometry.set_test_skin(
+        slot,
+        0,
+        crate::geometry::PreparedSkin {
+            rig: rig.clone(),
+            inverse_bindposes: default(),
+        },
+    );
+    let mut bind = |app: &mut App| {
+        let mut queue = CommandQueue::default();
+        app.world_mut()
+            .resource_scope(|world, mut stream: Mut<Stream>| {
+                stream.bind_geometry(&mut geometry, &mut Commands::new(&mut queue, world))
+            });
+        queue.apply(app.world_mut());
+    };
+    let ids = {
+        let room = &app.world().resource::<Stream>().resident[&main];
+        room.mesh_groups[&slot]
+            .draws
+            .iter()
+            .map(|&i| room.assets[i].0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids.len(), 2);
+    for installed in 0..=2 {
+        for (i, draw) in ids.iter().enumerate() {
+            let world = app.world();
+            assert_eq!(world.get::<Mesh3d>(*draw).is_some(), i < installed);
+            assert_eq!(world.get::<SkinnedMesh>(*draw).is_some(), i < installed);
+            assert!(world.get::<NoAutoAabb>(*draw).is_some());
+        }
+        if installed < 2 {
+            bind(&mut app);
+            app.update();
+        }
+    }
+    let [first, second] = [ids[0], ids[1]];
+    let joints = app
+        .world()
+        .get::<SkinnedMesh>(first)
+        .unwrap()
+        .joints
+        .clone();
+    let other = &app.world().get::<SkinnedMesh>(second).unwrap().joints;
+    let world = app.world();
+    assert_ne!(
+        world.get::<Transform>(joints[1]).unwrap().rotation,
+        world.get::<Transform>(other[1]).unwrap().rotation
+    );
+    let expected_root = |w: &World| {
+        w.get::<GlobalTransform>(first)
+            .unwrap()
+            .transform_point(Vec3::from_array(rig.joints[0].rest.translation))
+    };
+    assert!(
+        world
+            .get::<GlobalTransform>(joints[0])
+            .unwrap()
+            .translation()
+            .abs_diff_eq(expected_root(world), 1e-5)
+    );
+    let entry = world
+        .get::<PlacementIdentity>(first)
+        .unwrap()
+        .record
+        .clone();
+    let mut edited = entry.pose;
+    edited.translation[0] += 0.25;
+    edited.rotation = Quat::from_rotation_y(0.3).to_array();
+    assert!(
+        app.world_mut()
+            .resource_mut::<Editor>()
+            .world
+            .set_placement_pose(&main, &entry.id, edited)
+            .unwrap()
+    );
+    app.world_mut()
+        .resource_mut::<Stream>()
+        .placement_changed(&main);
+    until(&mut app, &|s| {
+        s.resident[&main].revision == s.resident[&main].requested_revision
+    });
+    assert_eq!(
+        app.world().get::<SkinnedMesh>(first).unwrap().joints,
+        joints
+    );
+    assert!(
+        app.world()
+            .get::<GlobalTransform>(joints[0])
+            .unwrap()
+            .translation()
+            .abs_diff_eq(expected_root(app.world()), 1e-5)
+    );
+    let rotation = app.world().get::<Transform>(joints[1]).unwrap().rotation;
+    app.world_mut().resource_mut::<crate::skin::SkinClock>().0 = 0.75;
+    app.update();
+    assert_ne!(
+        app.world().get::<Transform>(joints[1]).unwrap().rotation,
+        rotation
+    );
+    app.world_mut().resource_mut::<Pilot>().open = true;
+    until(&mut app, &|s| s.held_skins.contains_key(&target));
+    let requested = app.world().resource::<Stream>().requested;
+    for _ in 0..12 {
+        app.update();
+    }
+    assert_eq!(app.world().resource::<Stream>().requested, requested);
+    {
+        let mut pilot = app.world_mut().resource_mut::<Pilot>();
+        pilot.space = target.clone();
+        pilot.open = false;
+    }
+    app.update();
+    assert!(app.world().get_entity(first).is_err());
+    assert!(
+        joints
+            .iter()
+            .all(|&joint| app.world().get_entity(joint).is_err())
+    );
+    let mut stream = app.world_mut().resource_mut::<Stream>();
+    assert_eq!(stream.available_pose_bytes(), 0);
+    stream.acknowledge_skin_release(|e| e == first);
+    assert_eq!(stream.available_pose_bytes(), 0);
+    stream.acknowledge_skin_release(|_| false);
+    assert_eq!(stream.available_pose_bytes(), u128::from(2 * per_rig));
+    until(&mut app, &|s| s.resident.contains_key(&target));
+    assert_eq!(
+        app.world().resource::<Stream>().resident[&target].pose_bytes,
+        per_rig
+    );
+}
+
+#[test]
 fn grouped_binding_skips_unchanged_handles_and_rebinds_reopened_entities() {
     use bevy::ecs::world::CommandQueue;
 

@@ -6,6 +6,7 @@ mod portal;
 mod render;
 mod residency;
 mod route;
+mod skin;
 mod spawn_capture;
 mod startup_coverage;
 mod stream;
@@ -428,6 +429,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     let mut app = App::new();
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
     stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
+    stream.skin_settings = settings.skin;
     if let (Some(dir), Some(editor)) = (output, &author) {
         std::fs::create_dir_all(dir)?;
         stream.trace_authoring(dir, editor)?;
@@ -495,6 +497,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
                 .run_if(not(resource_exists::<spawn_capture::SpawnCapture>)),
             portal::advance,
             stream::stream_spaces,
+            skin::animate,
             environment::update,
             render::update_views,
             stream::update_placement_demand,
