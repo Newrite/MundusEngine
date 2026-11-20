@@ -105,6 +105,8 @@ impl FlightProfile {
         FlightCamera {
             profile: self,
             pitch,
+            altitude: None,
+            sweep_rise: None,
         }
     }
 }
@@ -113,6 +115,16 @@ impl FlightProfile {
 pub(crate) struct FlightCamera {
     profile: FlightProfile,
     pitch: FlightPitch,
+    altitude: Option<f32>,
+    sweep_rise: Option<f32>,
+}
+
+impl FlightCamera {
+    pub(crate) fn with_height(mut self, altitude: Option<f32>, sweep_rise: Option<f32>) -> Self {
+        self.altitude = altitude;
+        self.sweep_rise = sweep_rise;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -148,35 +160,57 @@ struct FlightPath {
 }
 
 impl FlightPath {
-    fn new(space: &Space, layout: TerrainLayout) -> Option<Self> {
+    fn new(
+        space: &Space,
+        layout: TerrainLayout,
+        camera: FlightCamera,
+    ) -> Result<Self, &'static str> {
+        const INVALID_PATH: &str = "terrain flight needs at least eight terrain columns and five rows inside the spawn space";
         let [columns, rows] = layout.page_counts();
         if columns < 8 || rows < 5 {
-            return None;
+            return Err(INVALID_PATH);
         }
         let page_center = |column| {
             let [min, max] = layout.page_bounds([column, rows / 2])?;
             Some(Vec2::from_array(min).midpoint(Vec2::from_array(max)))
         };
-        let first = page_center(3)?;
-        let last = page_center(columns - 4)?;
+        let first = page_center(3).ok_or(INVALID_PATH)?;
+        let last = page_center(columns - 4).ok_or(INVALID_PATH)?;
         let page_width = layout.spacing * TerrainLayout::PAGE_CELLS as f32;
-        let y = f32::midpoint(space.bounds.min[1], space.bounds.max[1]) + page_width * 1.75;
-        let y = y.min(space.bounds.max[1]);
+        let [min_y, max_y] = [space.bounds.min[1], space.bounds.max[1]];
+        let y = camera
+            .altitude
+            .unwrap_or_else(|| (f32::midpoint(min_y, max_y) + page_width * 1.75).min(max_y));
+        if camera.altitude.is_some() && (!y.is_finite() || !(min_y..=max_y).contains(&y)) {
+            return Err(
+                "--flight-altitude must be finite and inside the spawn space's vertical bounds",
+            );
+        }
+        let rise = camera.sweep_rise.unwrap_or(SWEEP_MAX_RISE);
+        if camera.sweep_rise.is_some()
+            && (!rise.is_finite()
+                || rise <= 0.0
+                || f64::from(y) + f64::from(rise) > f64::from(max_y))
+        {
+            return Err(
+                "--flight-sweep-rise must be positive, finite and fit below the room ceiling",
+            );
+        }
         let west = Vec3::new(first.x, y, first.y);
         let east = Vec3::new(last.x, y, last.y);
         if !space.bounds.contains(west.to_array())
             || !space.bounds.contains(east.to_array())
             || west.x >= east.x
         {
-            return None;
+            return Err(INVALID_PATH);
         }
 
-        Some(Self {
+        Ok(Self {
             west,
             east: east.x,
             // Leave room for rounding near the edge of a large coordinate system.
             max_step: page_width * 0.45,
-            sweep_top: (west.y + SWEEP_MAX_RISE).min(space.bounds.max[1]),
+            sweep_top: (y + rise).min(max_y),
         })
     }
 
@@ -350,8 +384,7 @@ impl TerrainFlightRoute {
         let layout = scene
             .terrain_pages
             .ok_or("terrain flight spawn space needs a compiled terrain layout")?;
-        let path = FlightPath::new(space, layout)
-            .ok_or("terrain flight needs at least eight terrain columns and five rows inside the spawn space")?;
+        let path = FlightPath::new(space, layout, camera)?;
         let layout_prepare_ms = ms(layout_started.elapsed());
         fs::create_dir_all(directory)?;
         let mut setup = serde_json::json!({
@@ -360,6 +393,12 @@ impl TerrainFlightRoute {
         });
         if camera.profile == FlightProfile::Sweep {
             setup["profile"] = serde_json::json!("sweep");
+        }
+        if let Some(altitude) = camera.altitude {
+            setup["altitude_meters"] = serde_json::json!(altitude);
+        }
+        if let Some(rise) = camera.sweep_rise {
+            setup["sweep_rise_meters"] = serde_json::json!(rise);
         }
         fs::write(
             directory.join("flight_setup.json"),
@@ -906,7 +945,8 @@ mod tests {
     #[test]
     fn flight_corpus_path_crosses_58_columns_away_from_the_edges() {
         let (space, layout) = corpus();
-        let path = FlightPath::new(&space, layout).expect("valid corpus path");
+        let path = FlightPath::new(&space, layout, FlightProfile::default().with_pitch(None))
+            .expect("valid corpus path");
         assert_eq!(path.west, Vec3::new(28., 14., 260.));
         assert_eq!(path.east, 484.);
         assert_eq!(path.midpoint(), 256.);
@@ -947,7 +987,8 @@ mod tests {
     #[test]
     fn flight_pitch_preserves_legacy_orientation_and_faces_the_horizon_in_both_legs() {
         let (space, layout) = corpus();
-        let path = FlightPath::new(&space, layout).unwrap();
+        let path =
+            FlightPath::new(&space, layout, FlightProfile::default().with_pitch(None)).unwrap();
         for leg in [Leg(1), Leg(2)] {
             let legacy = Transform::from_translation(path.west)
                 .looking_to(Vec3::new(leg.sign(), -1.6, 0.0), Vec3::Y);
@@ -977,7 +1018,8 @@ mod tests {
     #[test]
     fn sweep_camera_is_repeatable_bounded_and_looks_to_both_sides() {
         let (space, layout) = corpus();
-        let path = FlightPath::new(&space, layout).unwrap();
+        let path =
+            FlightPath::new(&space, layout, FlightProfile::default().with_pitch(None)).unwrap();
         let camera = FlightProfile::Sweep.with_pitch(Some("0".parse().unwrap()));
         let at = |fraction: f32, leg| {
             let x = path.west.x + fraction * (path.east - path.west.x);
@@ -1010,12 +1052,31 @@ mod tests {
 
         let mut tall_space = space;
         tall_space.bounds.max[1] = 256.;
-        let tall_path = FlightPath::new(&tall_space, layout).unwrap();
+        let tall_path = FlightPath::new(&tall_space, layout, camera).unwrap();
         let top = tall_path
             .eye(tall_path.midpoint(), Leg(1), camera)
             .translation
             .y;
         assert_eq!(top - tall_path.west.y, 40.);
+    }
+
+    #[test]
+    fn flight_height_overrides_stay_inside_authored_bounds() {
+        let (space, layout) = corpus();
+        let sweep = FlightProfile::Sweep.with_pitch(None);
+        let new = |altitude, sweep_rise| {
+            FlightPath::new(&space, layout, sweep.with_height(altitude, sweep_rise))
+        };
+        let path = new(Some(-12.), Some(30.)).unwrap();
+        let view = sweep.with_height(Some(-12.), Some(30.));
+        assert_eq!(path.eye(path.west.x, Leg(1), view).translation.y, -12.);
+        assert_eq!(path.eye(path.midpoint(), Leg(1), view).translation.y, 18.);
+        assert_eq!(path.eye(path.east, Leg(2), view).translation.y, -12.);
+        assert!(new(Some(-33.), None).is_err());
+        assert!(new(Some(33.), None).is_err());
+        assert!(new(Some(12.), Some(21.)).is_err());
+        assert!(new(Some(12.), Some(f32::INFINITY)).is_err());
+        assert_eq!(new(Some(12.), None).unwrap().sweep_top, 32.);
     }
 
     #[test]
@@ -1050,11 +1111,13 @@ mod tests {
             base_objects: Vec::new(),
             meshes: Vec::new(),
         };
-        for (subdir, camera, expected_pitch, profile) in [
+        for (subdir, camera, expected_pitch, profile, height, rise) in [
             (
                 "level",
                 FlightProfile::Straight.with_pitch(Some("0".parse().unwrap())),
                 0.0,
+                None,
+                None,
                 None,
             ),
             (
@@ -1062,12 +1125,26 @@ mod tests {
                 FlightProfile::default().with_pitch(None),
                 f64::from(-1.6_f32).atan().to_degrees(),
                 None,
+                None,
+                None,
             ),
             (
                 "sweep",
                 FlightProfile::Sweep.with_pitch(None),
                 -12.0,
                 Some("sweep"),
+                None,
+                None,
+            ),
+            (
+                "sweep-height",
+                FlightProfile::Sweep
+                    .with_pitch(None)
+                    .with_height(Some(-12.), Some(30.)),
+                -12.0,
+                Some("sweep"),
+                Some(-12.),
+                Some(30.),
             ),
         ] {
             let output = temp.path().join(subdir);
@@ -1083,7 +1160,22 @@ mod tests {
                 profile
             );
             assert!(setup["layout_prepare_ms"].as_f64().unwrap() >= 0.0);
-            assert_eq!(route.camera().translation, [28., 14., 260.]);
+            assert_eq!(
+                setup
+                    .get("altitude_meters")
+                    .and_then(serde_json::Value::as_f64),
+                height
+            );
+            assert_eq!(
+                setup
+                    .get("sweep_rise_meters")
+                    .and_then(serde_json::Value::as_f64),
+                rise
+            );
+            assert_eq!(
+                route.camera().translation,
+                [28., height.unwrap_or(14.) as f32, 260.]
+            );
         }
     }
 }

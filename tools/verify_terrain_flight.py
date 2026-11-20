@@ -6,6 +6,11 @@
 >>> y, forward = sweep_camera(FIRST_X, 2, 0.0)
 >>> y, forward
 (14, (-1.0, 0.0, 0.0))
+>>> y, _ = sweep_camera(256, 1, 0.0, altitude=-12, sweep_rise=30)
+>>> y
+18.0
+>>> at_flight_altitude(256, -12, "straight", altitude=-12)
+True
 """
 
 import argparse
@@ -25,7 +30,8 @@ FULL_COARSE_BYTES = 15_892_480
 POSE = ("x", "y", "z", "qx", "qy", "qz", "qw")
 DEFAULT_PITCH = math.degrees(math.atan(-1.6))
 SWEEP_PITCH = -12.0
-SWEEP_TOP = 32.0
+FLIGHT_MIN_Y, FLIGHT_MAX_Y = -32.0, 32.0
+DEFAULT_SWEEP_RISE = 40.0
 
 
 def require(condition, message):
@@ -52,27 +58,30 @@ def readback(folder, point, size):
         require(any(low != high for low, high in extrema), f"{name}: clear-only readback")
 
 
-def sweep_camera(x, leg, pitch):
+def sweep_camera(x, leg, pitch, *, altitude=FLIGHT_Y, sweep_rise=None, first_x=FIRST_X,
+                 last_x=LAST_X, ceiling=FLIGHT_MAX_Y):
+    """Return expected Y and forward vector using independently specified route bounds."""
     sign = 1.0 if leg == 0 or leg % 2 else -1.0
-    yaw, y = 0.0, FLIGHT_Y
-    if FIRST_X < x < LAST_X:
-        phase = math.pi * (x - FIRST_X) / (LAST_X - FIRST_X)
+    yaw, y = 0.0, altitude
+    if first_x < x < last_x:
+        phase = math.pi * (x - first_x) / (last_x - first_x)
         yaw = math.radians(-55 * math.sin(3 * phase))
         pitch += min(8, (90 - abs(pitch)) * 0.5) * math.sin(4 * phase)
-        y += (SWEEP_TOP - FLIGHT_Y) * math.sin(phase) ** 2
+        rise = min(DEFAULT_SWEEP_RISE, ceiling - altitude) if sweep_rise is None else sweep_rise
+        y += rise * math.sin(phase) ** 2
     pitch = math.radians(pitch)
     horizontal = math.cos(pitch)
     return y, (sign * horizontal * math.cos(yaw), math.sin(pitch), horizontal * math.sin(yaw))
 
 
-def at_flight_altitude(x, y, profile):
+def at_flight_altitude(x, y, profile, *, altitude=FLIGHT_Y, sweep_rise=None):
     if profile == "straight":
-        return y == FLIGHT_Y
-    expected, _ = sweep_camera(x, 0, 0.0)
+        return y == FLIGHT_Y if altitude == FLIGHT_Y else math.isclose(y, altitude, rel_tol=1e-7, abs_tol=1e-6)
+    expected, _ = sweep_camera(x, 0, 0.0, altitude=altitude, sweep_rise=sweep_rise)
     return math.isclose(y, expected, rel_tol=0, abs_tol=1e-5)
 
 
-def verify_events(folder, laps, size, minimum_seconds, profile="straight"):
+def verify_events(folder, laps, size, minimum_seconds, profile="straight", *, altitude=FLIGHT_Y, sweep_rise=None):
     events = list(read_rows(folder / "flight_events.csv"))
     completed_leg = 2 * laps
     path = [("startup_ready", 0, FIRST_X), ("readback", 0, FIRST_X)]
@@ -87,7 +96,8 @@ def verify_events(folder, laps, size, minimum_seconds, profile="straight"):
     for row, (event, leg, x) in zip(events, path, strict=True):
         require(
             (row["event"], int(row["leg"]), float(row["x"])) == (event, leg, x)
-            and float(row["z"]) == FLIGHT_Z and at_flight_altitude(x, float(row["y"]), profile),
+            and float(row["z"]) == FLIGHT_Z
+            and at_flight_altitude(x, float(row["y"]), profile, altitude=altitude, sweep_rise=sweep_rise),
             f"unexpected event at leg {leg}: {row}",
         )
         require(row["direction"] == (direction(leg) if leg else ""), f"{event}: wrong direction")
@@ -167,7 +177,8 @@ def verify_heading(rotation, forward, frame):
             f"frame {frame}: expected camera forward {forward}, got {actual} from {rotation}")
 
 
-def verify_frames(folder, laps, gpu_budget, expect_holds, pitch=DEFAULT_PITCH, profile="straight"):
+def verify_frames(folder, laps, gpu_budget, expect_holds, pitch=DEFAULT_PITCH, profile="straight", *,
+                  altitude=FLIGHT_Y, sweep_rise=None):
     radians = math.radians(pitch)
     east = (math.cos(radians), math.sin(radians), 0.0)
     west = (-east[0], east[1], 0.0)
@@ -194,7 +205,8 @@ def verify_frames(folder, laps, gpu_budget, expect_holds, pitch=DEFAULT_PITCH, p
         for value in (before, proposed, actual):
             require(
                 all(map(math.isfinite, value)) and FIRST_X <= value[0] <= LAST_X
-                and value[2] == FLIGHT_Z and at_flight_altitude(value[0], value[1], profile),
+                and value[2] == FLIGHT_Z
+                and at_flight_altitude(value[0], value[1], profile, altitude=altitude, sweep_rise=sweep_rise),
                 f"frame {frame}: pose left the terrain flight path",
             )
         leg = int(row["leg"])
@@ -202,7 +214,7 @@ def verify_frames(folder, laps, gpu_budget, expect_holds, pitch=DEFAULT_PITCH, p
         forward = east if leg == 0 or leg % 2 else west
         if profile == "sweep":
             # The motion guard applies the proposed rotation even when translation is held.
-            _, forward = sweep_camera(proposed[0], leg, pitch)
+            _, forward = sweep_camera(proposed[0], leg, pitch, altitude=altitude, sweep_rise=sweep_rise)
             verify_heading(proposed[3:], forward, frame)
         verify_heading(actual[3:], forward, frame)
         last_leg = leg
@@ -270,6 +282,16 @@ def percentiles(samples):
     return ", ".join(f"{name}={value:.3f}" for name, value in zip(("p50", "p95", "p99", "max"), values))
 
 
+def verify_optional_setting(metadata, name, expected):
+    if expected is None:
+        require(name not in metadata, f"flight_setup.json: {name} present without the matching verifier option")
+        return
+    recorded = metadata.get(name)
+    require(type(recorded) in (int, float) and math.isfinite(recorded)
+            and math.isclose(recorded, expected, rel_tol=1e-7, abs_tol=1e-6),
+            f"flight_setup.json: expected {name} {expected}, got {recorded}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
@@ -279,6 +301,8 @@ def main():
     parser.add_argument("--profile", choices=("straight", "sweep"), default="straight")
     parser.add_argument("--pitch", type=float, metavar="DEGREES",
                         help="expected pitch center (defaults: straight atan(-1.6), sweep -12 degrees)")
+    parser.add_argument("--altitude", type=float, metavar="METERS", help="expected explicit baseline altitude")
+    parser.add_argument("--sweep-rise", type=float, metavar="METERS", help="expected explicit sweep peak rise")
     parser.add_argument("--minimum-seconds", type=float, default=0)
     parser.add_argument("--expect-holds", action="store_true")
     args = parser.parse_args()
@@ -289,6 +313,12 @@ def main():
         pitch = SWEEP_PITCH if args.profile == "sweep" else DEFAULT_PITCH
     if not -90 < pitch < 90:
         parser.error("--pitch must be finite and strictly between -90 and 90 degrees")
+    altitude = FLIGHT_Y if args.altitude is None else args.altitude
+    if not FLIGHT_MIN_Y <= altitude <= FLIGHT_MAX_Y:
+        parser.error("--altitude must be finite and inside the fixture's vertical bounds")
+    if args.sweep_rise is not None and (args.profile != "sweep"
+                                       or not 0 < args.sweep_rise <= FLIGHT_MAX_Y - altitude):
+        parser.error("--sweep-rise needs sweep and must be positive, finite and fit below the fixture ceiling")
     try:
         setup = args.folder / "flight_setup.json"
         if setup.exists():
@@ -299,12 +329,16 @@ def main():
                     f"flight_setup.json: expected pitch {pitch}, got {recorded}")
             require(metadata.get("profile", "straight") == args.profile,
                     f"flight_setup.json: expected profile {args.profile}")
+            verify_optional_setting(metadata, "altitude_meters", args.altitude)
+            verify_optional_setting(metadata, "sweep_rise_meters", args.sweep_rise)
         else:
-            require(args.profile == "straight", "sweep flight is missing flight_setup.json")
+            require(args.profile == "straight" and args.altitude is None and args.sweep_rise is None,
+                    "flight_setup.json is required for sweep or explicit height controls")
         size = tuple(map(int, args.resolution.split("x")))
         require(len(size) == 2 and all(value > 0 for value in size), "expected a positive WxH resolution")
-        ready, capture, rolling = verify_events(args.folder, args.laps, size, args.minimum_seconds, args.profile)
-        verify_frames(args.folder, args.laps, args.gpu_budget, args.expect_holds, pitch, args.profile)
+        height = {"altitude": altitude, "sweep_rise": args.sweep_rise}
+        ready, capture, rolling = verify_events(args.folder, args.laps, size, args.minimum_seconds, args.profile, **height)
+        verify_frames(args.folder, args.laps, args.gpu_budget, args.expect_holds, pitch, args.profile, **height)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"terrain flight verification failed: {error}\n")
     print(f"startup confirmed at {ready:.3f} ms, first readback at {capture:.3f} ms, flight {rolling:.3f} s")

@@ -125,7 +125,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Add --capture-spawn-wait-terrain to require settled, visible fine terrain and the confirmed overview.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Add --capture-spawn-wait-terrain to require settled, visible fine terrain and the confirmed overview.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12).\nUse --flight-altitude METERS to set the route's baseline world height inside the room. With sweep, --flight-sweep-rise METERS overrides the peak rise, which must fit under the room ceiling (default up to 40 m).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -201,6 +201,8 @@ struct LaunchOptions {
     flight_speed: Option<f32>,
     flight_pitch: Option<route::FlightPitch>,
     flight_profile: Option<route::FlightProfile>,
+    flight_altitude: Option<f32>,
+    flight_sweep_rise: Option<f32>,
     expect_terrain_edit_hold: bool,
     config_path: Option<PathBuf>,
     overrides: config::Overrides,
@@ -261,6 +263,8 @@ fn parse_args(
             "--flight-speed" => options.flight_speed = Some(text()?.parse()?),
             "--flight-pitch" => options.flight_pitch = Some(text()?.parse()?),
             "--flight-profile" => options.flight_profile = Some(text()?.parse()?),
+            "--flight-altitude" => options.flight_altitude = Some(text()?.parse()?),
+            "--flight-sweep-rise" => options.flight_sweep_rise = Some(text()?.parse()?),
             "--config" => options.config_path = Some(PathBuf::from(value)),
             "--resolution" => {
                 options.overrides.window.resolution = Some(config::parse_resolution(text()?)?)
@@ -286,6 +290,27 @@ fn parse_args(
     }
     if options.flight_profile.is_some() && options.flight_evidence.is_none() {
         return Err("--flight-profile requires --terrain-flight-route".into());
+    }
+    if (options.flight_altitude.is_some() || options.flight_sweep_rise.is_some())
+        && options.flight_evidence.is_none()
+    {
+        return Err(
+            "--flight-altitude and --flight-sweep-rise require --terrain-flight-route".into(),
+        );
+    }
+    if options
+        .flight_altitude
+        .is_some_and(|altitude| !altitude.is_finite())
+    {
+        return Err("--flight-altitude must be finite".into());
+    }
+    if let Some(rise) = options.flight_sweep_rise {
+        if options.flight_profile != Some(route::FlightProfile::Sweep) {
+            return Err("--flight-sweep-rise requires --flight-profile sweep".into());
+        }
+        if !rise.is_finite() || rise <= 0.0 {
+            return Err("--flight-sweep-rise must be positive and finite".into());
+        }
     }
     if options.capture_spawn_wait_terrain && options.capture_spawn.is_none() {
         return Err("--capture-spawn-wait-terrain requires --capture-spawn".into());
@@ -327,6 +352,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         flight_speed,
         flight_pitch,
         flight_profile,
+        flight_altitude,
+        flight_sweep_rise,
         expect_terrain_edit_hold,
         config_path,
         overrides,
@@ -406,7 +433,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
                 &index,
                 flight_laps,
                 flight_speed,
-                flight_profile.unwrap_or_default().with_pitch(flight_pitch),
+                flight_profile
+                    .unwrap_or_default()
+                    .with_pitch(flight_pitch)
+                    .with_height(flight_altitude, flight_sweep_rise),
                 started,
             )
         })
@@ -655,6 +685,47 @@ mod tests {
                 "capture accepted with {flag}"
             );
         }
+    }
+
+    #[test]
+    fn flight_height_cli_rejects_invalid_and_unsupported_overrides() {
+        let flight = ["--terrain-flight-route", "flight"];
+        let parse = |args: &[&str]| parse_args(args.iter().copied().map(OsString::from));
+        for flags in [
+            ["--flight-altitude", "NaN"],
+            ["--flight-altitude", "inf"],
+            ["--flight-sweep-rise", "12"],
+            ["--flight-sweep-rise", "0"],
+        ] {
+            assert!(parse(&[flight, flags].concat()).is_err());
+        }
+        assert!(parse(&["--flight-altitude", "88"]).is_err());
+        for value in ["0", "-10", "inf", "NaN"] {
+            assert!(
+                parse(
+                    &[
+                        flight,
+                        ["--flight-profile", "sweep"],
+                        ["--flight-sweep-rise", value]
+                    ]
+                    .concat(),
+                )
+                .is_err()
+            );
+        }
+        let options = parse(
+            &[
+                flight,
+                ["--flight-profile", "sweep"],
+                ["--flight-altitude", "-12"],
+                ["--flight-sweep-rise", "30"],
+            ]
+            .concat(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(options.flight_altitude, Some(-12.));
+        assert_eq!(options.flight_sweep_rise, Some(30.));
     }
 
     #[test]
