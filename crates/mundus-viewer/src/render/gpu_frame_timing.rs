@@ -1,6 +1,7 @@
 //! Opt-in terrain-flight CPU timeline and GPU queue timestamps.
 use crate::route::TerrainFlightRoute;
 use bevy::{
+    pbr::StaticMeshUploadStats,
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
@@ -165,14 +166,16 @@ pub(crate) fn install(app: &mut App, directory: &Path) -> io::Result<JoinHandle<
     let csv = BufWriter::new(File::create(directory.join("gpu_frame_timing.csv"))?);
     let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
     let timeline_csv = BufWriter::new(File::create(directory.join("frame_timeline.csv"))?);
+    let uploads = BufWriter::new(File::create(directory.join("static_model_uploads.csv"))?);
     let (jobs, receiver) = sync_channel(128);
     let writer = thread::Builder::new()
         .name("gpu-timing-writer".into())
-        .spawn(move || writer::run(receiver, csv, summary, timeline_csv))?;
+        .spawn(move || writer::run(receiver, csv, summary, timeline_csv, uploads))?;
     let clock = Clock::new();
     let extracted_row = Arc::new(AtomicU64::new(0));
     timeline::install(app, clock, extracted_row.clone(), jobs.clone());
     app.sub_app_mut(RenderApp)
+        .init_resource::<StaticMeshUploadStats>()
         .insert_resource(Timing {
             queries: None,
             period_ns: 0.,
@@ -266,9 +269,12 @@ fn extract_row(
     route: Extract<Res<TerrainFlightRoute>>,
     game: Extract<Res<GameTimeline>>,
     mut timing: ResMut<Timing>,
+    mut uploads: ResMut<StaticMeshUploadStats>,
 ) {
     let at = timing.timeline.clock.now();
     timing.observe_extract(route.recorded_rows(), game.snapshot, at);
+    // A partial or repeated render epoch cannot reuse the preceding prepare.
+    uploads.prepare_cpu = None;
 }
 
 fn render_before_extract_commands(mut timing: ResMut<Timing>) {
@@ -278,10 +284,11 @@ fn render_before_extract_commands(mut timing: ResMut<Timing>) {
     }
 }
 
-fn render_after_post_cleanup(mut timing: ResMut<Timing>) {
+fn render_after_post_cleanup(mut timing: ResMut<Timing>, uploads: Res<StaticMeshUploadStats>) {
     let at = timing.timeline.clock.now();
     if let Some(mut frame) = timing.timeline.frame.take() {
         frame.render_after_post_cleanup = Some(at);
+        frame.static_uploads = *uploads;
         timing.offer_frame(frame);
     }
 }

@@ -132,12 +132,34 @@ struct Prepared {
     bind_group: Arc<BindGroup>,
 }
 
+// Exclusive attribution across invalidations since the last write. The first
+// applicable reason in this order wins, including across pending asset frames.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UploadReason {
+    Initial,
+    PageRange,
+    MeshSource,
+    MaterialSource,
+    OtherSource,
+    Unavailable,
+    BindingKey,
+}
+
 struct Group {
     poses: Arc<[Affine3A]>,
     source: Source,
     page: PageKey,
     range: core::ops::Range<u32>,
-    prepared: Option<Prepared>,
+    prepared: Result<Prepared, UploadReason>,
+}
+
+impl Group {
+    fn invalidate(&mut self, reason: UploadReason) {
+        if matches!(&self.prepared, Err(old) if *old <= reason) {
+            return;
+        }
+        self.prepared = Err(reason);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -196,11 +218,66 @@ pub struct StaticMeshInstanceBuffers {
     bytes: u64,
 }
 
+/// Optional render-world measurements for the last static model page prepare.
+/// Reason byte counts partition the payload bytes of actual queue writes.
+#[derive(Resource, Default, Clone, Copy)]
+pub struct StaticMeshUploadStats {
+    pub prepare_cpu: Option<core::time::Duration>,
+    pub write_calls: u64,
+    pub instances: u64,
+    pub bytes: u64,
+    pub initial_bytes: u64,
+    pub page_range_bytes: u64,
+    pub mesh_source_bytes: u64,
+    pub material_source_bytes: u64,
+    pub other_source_bytes: u64,
+    pub unavailable_bytes: u64,
+    pub binding_key_bytes: u64,
+}
+
+struct PrepareMeasurement<'a> {
+    stats: &'a mut StaticMeshUploadStats,
+    started: bevy_platform::time::Instant,
+}
+
+impl<'a> PrepareMeasurement<'a> {
+    fn begin(stats: &'a mut StaticMeshUploadStats) -> Self {
+        *stats = StaticMeshUploadStats::default();
+        Self {
+            stats,
+            started: bevy_platform::time::Instant::now(),
+        }
+    }
+
+    fn record(&mut self, instances: usize, bytes: usize, reason: UploadReason) {
+        let stats = &mut *self.stats;
+        stats.write_calls += 1;
+        stats.instances += instances as u64;
+        stats.bytes += bytes as u64;
+        let category = match reason {
+            UploadReason::Initial => &mut stats.initial_bytes,
+            UploadReason::PageRange => &mut stats.page_range_bytes,
+            UploadReason::MeshSource => &mut stats.mesh_source_bytes,
+            UploadReason::MaterialSource => &mut stats.material_source_bytes,
+            UploadReason::OtherSource => &mut stats.other_source_bytes,
+            UploadReason::Unavailable => &mut stats.unavailable_bytes,
+            UploadReason::BindingKey => &mut stats.binding_key_bytes,
+        };
+        *category += bytes as u64;
+    }
+}
+
+impl Drop for PrepareMeasurement<'_> {
+    fn drop(&mut self) {
+        self.stats.prepare_cpu = Some(self.started.elapsed());
+    }
+}
+
 impl StaticMeshInstanceBuffers {
     /// Returns the number of instances prepared for this entity generation and exact mesh.
     pub fn instance_count(&self, entity: MainEntity, mesh: AssetId<Mesh>) -> Option<u32> {
         let group = self.groups.get(&entity)?;
-        (group.prepared.is_some() && group.source.mesh == Some(mesh))
+        (group.prepared.is_ok() && group.source.mesh == Some(mesh))
             .then_some(group.poses.len() as u32)
     }
 
@@ -215,7 +292,7 @@ impl StaticMeshInstanceBuffers {
         };
         if matches!(item.extra_index(), PhaseItemExtraIndex::None)
             && group.source.mesh == mesh
-            && let Some(prepared) = &group.prepared
+            && let Ok(prepared) = &group.prepared
         {
             return Draw::Ready(&prepared.bind_group, group.range.clone());
         }
@@ -283,14 +360,20 @@ pub(super) fn extract(
             Entry::Occupied(mut entry) => {
                 let group = entry.get_mut();
                 if group.page != page || group.range != range {
-                    group.prepared = None;
+                    group.invalidate(UploadReason::PageRange);
                     release_page(pages, group.page, entity, bytes);
                     retain_page(pages, page, instances);
                     group.page = page;
                     group.range = range;
                 }
                 if group.source != source || !Arc::ptr_eq(&group.poses, &instances.poses) {
-                    group.prepared = None;
+                    group.invalidate(if group.source.mesh != source.mesh {
+                        UploadReason::MeshSource
+                    } else if group.source.material != source.material {
+                        UploadReason::MaterialSource
+                    } else {
+                        UploadReason::OtherSource
+                    });
                     group.source = source;
                     group.poses = instances.poses.clone();
                 }
@@ -302,7 +385,7 @@ pub(super) fn extract(
                     poses: instances.poses.clone(),
                     page,
                     range,
-                    prepared: None,
+                    prepared: Err(UploadReason::Initial),
                 });
             }
         }
@@ -352,6 +435,7 @@ fn encoded_uniforms(poses: &[Affine3A], source: &Source, binding: Binding) -> Ve
 
 pub(super) fn prepare(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
+    mut stats: Option<ResMut<StaticMeshUploadStats>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     meshes: Res<RenderAssets<RenderMesh>>,
@@ -362,6 +446,7 @@ pub(super) fn prepare(
     cache: Res<PipelineCache>,
     mut bindings: Local<BindingCache>,
 ) {
+    let mut measurement = stats.as_deref_mut().map(PrepareMeasurement::begin);
     if buffers.groups.is_empty() {
         return;
     }
@@ -374,7 +459,7 @@ pub(super) fn prepare(
     } = &mut *buffers;
     for (&entity, group) in groups.iter_mut() {
         let Some((mesh, material)) = group.source.mesh.zip(group.source.material) else {
-            group.prepared = None;
+            group.invalidate(UploadReason::Unavailable);
             continue;
         };
         // Spatial groups commonly share the same mesh and material. Read slab
@@ -405,17 +490,17 @@ pub(super) fn prepare(
             })
         });
         let Some(ResolvedBinding { key, metadata }) = binding else {
-            group.prepared = None;
+            group.invalidate(UploadReason::Unavailable);
             continue;
         };
-        if group.prepared.as_ref().is_some_and(|p| p.key == *key) {
+        if group.prepared.as_ref().is_ok_and(|p| p.key == *key) {
             continue;
         }
         let page = pages
             .get_mut(&group.page)
             .expect("extracted static group owns a page");
         if page.count > capacity {
-            group.prepared = None;
+            group.invalidate(UploadReason::Unavailable);
             continue;
         }
         let storage = page.buffer.get_or_insert_with(|| {
@@ -436,6 +521,15 @@ pub(super) fn prepare(
         let encoded = encoded_uniforms(&group.poses, &group.source, *key);
         assert_eq!(encoded.len() as u64, group.range.len() as u64 * stride);
         queue.write_buffer(storage, offset, &encoded);
+        if let Some(measurement) = &mut measurement {
+            let reason = group
+                .prepared
+                .as_ref()
+                .err()
+                .copied()
+                .unwrap_or(UploadReason::BindingKey);
+            measurement.record(group.range.len(), encoded.len(), reason);
+        }
         let binding = page.bindings.entry(key.metadata_buffer).or_default();
         let bind_group = binding.upgrade().unwrap_or_else(|| {
             let bind_group = Arc::new(pipeline.mesh_layouts.model_only(
@@ -454,7 +548,7 @@ pub(super) fn prepare(
             mesh = ?mesh, metadata = ?key.metadata_buffer, metadata_index = ?key.metadata_index,
             first_vertex = key.first_vertex, material_slot = ?key.material_slot,
             binding = ?bind_group.id(), "static model page");
-        group.prepared = Some(Prepared {
+        group.prepared = Ok(Prepared {
             key: *key,
             bind_group,
         });

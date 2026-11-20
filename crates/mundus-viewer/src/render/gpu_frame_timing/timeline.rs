@@ -1,6 +1,7 @@
 //! CPU marks for the opt-in terrain-flight timing stream.
 use super::writer::Job;
 use crate::route::TerrainFlightRoute;
+use bevy::pbr::StaticMeshUploadStats;
 use bevy::{app::MainScheduleOrder, ecs::schedule::ScheduleLabel, prelude::*};
 use std::{
     io::{self, Write},
@@ -235,6 +236,7 @@ pub(super) struct Frame {
     pub(super) graph_after_submit_set: Option<u64>,
     pub(super) render_after_post_cleanup: Option<u64>,
     pub(super) gpu_request: &'static str,
+    pub(super) static_uploads: StaticMeshUploadStats,
 }
 
 impl Frame {
@@ -247,6 +249,7 @@ impl Frame {
             graph_after_submit_set: None,
             render_after_post_cleanup: None,
             gpu_request: "not_attempted",
+            static_uploads: StaticMeshUploadStats::default(),
         }
     }
 
@@ -266,7 +269,30 @@ impl Frame {
         }
     }
 
-    pub(super) fn write(&self, csv: &mut impl Write) -> io::Result<()> {
+    pub(super) fn write(&self, csv: &mut impl Write, uploads: &mut impl Write) -> io::Result<()> {
+        if self.extracted.is_some() {
+            let stats = &self.static_uploads;
+            if let Some(cpu) = stats.prepare_cpu {
+                writeln!(
+                    uploads,
+                    "{},prepared,{},{},{},{},{},{},{},{},{},{},{}",
+                    self.game.row,
+                    cpu.as_nanos(),
+                    stats.write_calls,
+                    stats.instances,
+                    stats.bytes,
+                    stats.initial_bytes,
+                    stats.page_range_bytes,
+                    stats.mesh_source_bytes,
+                    stats.material_source_bytes,
+                    stats.other_source_bytes,
+                    stats.unavailable_bytes,
+                    stats.binding_key_bytes,
+                )?;
+            } else {
+                writeln!(uploads, "{},prepare_unobserved,,,,,,,,,,,", self.game.row)?;
+            }
+        }
         write!(
             csv,
             "frame,{},{},{},{},{},{}",
@@ -298,6 +324,10 @@ pub(super) const HEADER: &str = "record_type,flight_row,render_status,gpu_reques
     render_before_extract_commands_ns,graph_before_begin_ns,graph_after_submit_set_ns,\
     render_after_post_cleanup_ns,game_rows,extract_observed,extract_zero,extract_repeated,\
     extract_mismatch,game_writer_dropped,render_writer_dropped";
+
+pub(super) const UPLOAD_HEADER: &str = "flight_row,status,static_prepare_cpu_ns,write_calls,\
+    instances_written,bytes_written,initial_bytes,page_range_bytes,mesh_source_bytes,\
+    material_source_bytes,other_source_bytes,unavailable_bytes,binding_key_bytes";
 
 pub(super) fn write_summary(
     csv: &mut impl Write,
@@ -368,7 +398,18 @@ mod tests {
         assert!(!render.extract(4, game.snapshot, 180));
 
         let mut csv = Vec::new();
-        frame.write(&mut csv).unwrap();
+        let mut uploads = Vec::new();
+        frame.static_uploads = StaticMeshUploadStats {
+            prepare_cpu: Some(Duration::from_nanos(12)),
+            write_calls: 2,
+            instances: 3,
+            bytes: 528,
+            mesh_source_bytes: 176,
+            binding_key_bytes: 352,
+            ..default()
+        };
+        frame.write(&mut csv, &mut uploads).unwrap();
+        assert_eq!(uploads, b"1,prepared,12,2,3,528,0,0,176,0,0,0,352\n");
         let data = String::from_utf8(csv).unwrap();
         assert!(data.starts_with("frame,1,complete,not_attempted,20,30,40,50,60,70,80,90,"));
         assert_eq!(
@@ -382,7 +423,15 @@ mod tests {
         };
         assert!(game.last.is_none());
         let mut render = render.finish();
-        assert_eq!(render.last.take().unwrap().game.row.get(), 3);
+        let last = render.last.take().unwrap();
+        let mut uploads = Vec::new();
+        last.write(&mut io::sink(), &mut uploads).unwrap();
+        let data = String::from_utf8(uploads).unwrap();
+        assert!(data.starts_with("3,prepare_unobserved,"));
+        assert_eq!(
+            data.trim_end().split(',').count(),
+            UPLOAD_HEADER.split(',').count()
+        );
         let mut csv = Vec::new();
         write_summary(&mut csv, game, render).unwrap();
         let data = String::from_utf8(csv).unwrap();
@@ -423,7 +472,22 @@ mod tests {
                 assert!(jobs.try_send(finish).is_ok());
             }
             let (mut gpu, mut summary, mut timeline) = (Vec::new(), Vec::new(), Vec::new());
-            super::super::writer::run(receiver, &mut gpu, &mut summary, &mut timeline).unwrap();
+            let mut uploads = Vec::new();
+            super::super::writer::run(
+                receiver,
+                &mut gpu,
+                &mut summary,
+                &mut timeline,
+                &mut uploads,
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(uploads)
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                [UPLOAD_HEADER]
+            );
             assert_eq!(
                 gpu,
                 b"flight_row,status,submitted,begin_tick,end_tick,period_ns\n"
