@@ -1,7 +1,7 @@
 use super::{PREFIX, SunHorizon, project::Face};
 use crate::{
-    BaseGeometry, Bounds, GrassPatchIndex, MeshAsset, PlacementPages, TerrainLayout, TerrainLod,
-    TerrainPage, TerrainTile, WorldError, WorldIndex, invalid, resource_io,
+    Bounds, GrassPatchIndex, MeshAsset, PlacementPages, Sun, TerrainLayout, TerrainLod,
+    TerrainPage, TerrainTile, WaterSurface, WorldError, WorldIndex, invalid, resource_io,
 };
 use glam::{DVec3, Vec3};
 use mundus_vfs::Vfs;
@@ -12,7 +12,7 @@ struct Baker<'a> {
     layout: TerrainLayout,
     space: &'a str,
     faces: [Face; 2],
-    patches: GrassPatchIndex,
+    patches: &'a GrassPatchIndex,
     max_reach: f64,
 }
 
@@ -129,123 +129,163 @@ pub fn bake(
     bin_meters: f32,
     output_bytes: u64,
 ) -> Result<SunHorizon, WorldError> {
-    let input = vfs
-        .packed_input_digest(PREFIX)
-        .ok_or_else(|| invalid("sun horizon requires immutable packed inputs"))?;
-    let world = Arc::new(WorldIndex::from_bytes(
-        &vfs.read(crate::WORLD_INDEX_KEY)
-            .map_err(|e| resource_io(crate::WORLD_INDEX_KEY, e))?,
-    )?);
-    if world
-        .spaces
-        .iter()
-        .map(|s| &s.scene)
-        .chain(world.meshes.iter().map(|m| &m.key))
-        .chain(world.textures.iter().map(|t| &t.key))
-        .any(|k| k.starts_with(PREFIX))
-    {
-        return Err(invalid(
-            "authoritative world asset occupies the sun horizon namespace",
-        ));
+    SunHorizonSource::new(vfs, name)?.bake(coord, bin_meters, output_bytes)
+}
+
+/// Immutable inputs shared by outgoing sunlight certificates for one packed space.
+/// Terrain and placement payloads are read along each requested page's corridor.
+pub struct SunHorizonSource<'a> {
+    vfs: &'a Vfs,
+    name: &'a str,
+    input: [u8; 32],
+    bounds: Bounds,
+    pages: PlacementPages,
+    layout: TerrainLayout,
+    sun: Sun,
+    to: DVec3,
+    patches: GrassPatchIndex,
+    max_reach: f64,
+    water: Vec<WaterSurface>,
+    validated_meshes: HashSet<String>,
+}
+
+impl<'a> SunHorizonSource<'a> {
+    pub fn new(vfs: &'a Vfs, name: &'a str) -> Result<Self, WorldError> {
+        let input = vfs
+            .packed_input_digest(PREFIX)
+            .ok_or_else(|| invalid("sun horizon requires immutable packed inputs"))?;
+        let world = Arc::new(WorldIndex::from_bytes(
+            &vfs.read(crate::WORLD_INDEX_KEY)
+                .map_err(|e| resource_io(crate::WORLD_INDEX_KEY, e))?,
+        )?);
+        if world
+            .spaces
+            .iter()
+            .map(|s| &s.scene)
+            .chain(world.meshes.iter().map(|m| &m.key))
+            .chain(world.textures.iter().map(|t| &t.key))
+            .any(|k| k.starts_with(PREFIX))
+        {
+            return Err(invalid(
+                "authoritative world asset occupies the sun horizon namespace",
+            ));
+        }
+        let space = world
+            .space(name)
+            .ok_or_else(|| invalid("unknown sun horizon space"))?;
+        if world.portals.iter().any(|p| p.endpoints(name).is_some()) {
+            return Err(invalid(
+                "open portal transport has no exterior sun certificate",
+            ));
+        }
+        let pages = PlacementPages::read(vfs, world.clone(), name)?;
+        let layout = *pages
+            .terrain_layout()
+            .ok_or_else(|| invalid("sun horizon requires paged terrain"))?;
+        let env = pages.read_metadata()?;
+        let sun = env.sun.ok_or_else(|| invalid("missing authored sun"))?;
+        let to = (-Vec3::from_array(sun.direction).normalize()).as_dvec3();
+        if !to.is_finite() || to.y <= 0. {
+            return Err(invalid("invalid sun direction"));
+        }
+        let max_reach = env
+            .grass_patches
+            .iter()
+            .map(|g| 4. * (f64::from(g.blade_height[1]) + f64::from(g.blade_width)))
+            .fold(0., f64::max);
+        Ok(Self {
+            vfs,
+            name,
+            input,
+            bounds: space.bounds,
+            pages,
+            layout,
+            sun,
+            to,
+            patches: GrassPatchIndex::new(env.grass_patches),
+            max_reach,
+            water: env.water_surfaces,
+            validated_meshes: HashSet::new(),
+        })
     }
-    let space = world
-        .space(name)
-        .ok_or_else(|| invalid("unknown sun horizon space"))?;
-    if world.portals.iter().any(|p| p.endpoints(name).is_some()) {
-        return Err(invalid(
-            "open portal transport has no exterior sun certificate",
-        ));
-    }
-    let pages = PlacementPages::read(vfs, world.clone(), name)?;
-    let layout = *pages
-        .terrain_layout()
-        .ok_or_else(|| invalid("sun horizon requires paged terrain"))?;
-    let rect = layout
-        .page_bounds(coord)
-        .ok_or_else(|| invalid("invalid sun horizon page"))?;
-    let env = pages.read_metadata()?;
-    let sun = env.sun.ok_or_else(|| invalid("missing authored sun"))?;
-    let to = (-Vec3::from_array(sun.direction).normalize()).as_dvec3();
-    if !to.is_finite() || to.y <= 0. || !bin_meters.is_finite() || bin_meters <= 0. {
-        return Err(invalid("invalid sun direction or interval width"));
-    }
-    let width = (f64::from(rect[1][0]) - f64::from(rect[0][0]))
-        .max(f64::from(rect[1][1]) - f64::from(rect[0][1]));
-    let bins = (width / f64::from(bin_meters)).ceil() as usize;
-    if bins == 0 || (bins as u64).saturating_mul(8) > output_bytes || bins > (1 << 24) {
-        return Err(invalid(
-            "sun horizon interval table exceeds byte budget or shader address range",
-        ));
-    }
-    let max_reach = env
-        .grass_patches
-        .iter()
-        .map(|g| 4. * (f64::from(g.blade_height[1]) + f64::from(g.blade_width)))
-        .fold(0., f64::max);
-    let mut baker = Baker {
-        vfs,
-        layout,
-        space: name,
-        faces: std::array::from_fn(|s| Face::new(s, rect, space.bounds, to, bins)),
-        patches: GrassPatchIndex::new(env.grass_patches),
-        max_reach,
-    };
-    baker.visit(
-        layout
-            .overview_root()
-            .ok_or_else(|| invalid("missing terrain root"))?,
-    )?;
-    for water in env.water_surfaces {
-        for tri in water.triangles {
-            let pts = tri.map(|i| Vec3::from_array(water.vertices[i as usize]).as_dvec3());
-            for face in &mut baker.faces {
-                face.polygon(&pts);
+
+    pub fn bake(
+        &mut self,
+        coord: [u32; 2],
+        bin_meters: f32,
+        output_bytes: u64,
+    ) -> Result<SunHorizon, WorldError> {
+        if !bin_meters.is_finite() || bin_meters <= 0. {
+            return Err(invalid("invalid sun horizon interval width"));
+        }
+        let layout = self.layout;
+        let rect = layout
+            .page_bounds(coord)
+            .ok_or_else(|| invalid("invalid sun horizon page"))?;
+        let width = (f64::from(rect[1][0]) - f64::from(rect[0][0]))
+            .max(f64::from(rect[1][1]) - f64::from(rect[0][1]));
+        let bins = (width / f64::from(bin_meters)).ceil() as usize;
+        if bins == 0 || (bins as u64).saturating_mul(8) > output_bytes || bins > (1 << 24) {
+            return Err(invalid(
+                "sun horizon interval table exceeds byte budget or shader address range",
+            ));
+        }
+        let mut baker = Baker {
+            vfs: self.vfs,
+            layout,
+            space: self.name,
+            faces: std::array::from_fn(|s| Face::new(s, rect, self.bounds, self.to, bins)),
+            patches: &self.patches,
+            max_reach: self.max_reach,
+        };
+        baker.visit(
+            layout
+                .overview_root()
+                .ok_or_else(|| invalid("missing terrain root"))?,
+        )?;
+        for water in &self.water {
+            for tri in &water.triangles {
+                let pts = tri.map(|i| Vec3::from_array(water.vertices[i as usize]).as_dvec3());
+                for face in &mut baker.faces {
+                    face.polygon(&pts);
+                }
             }
         }
-    }
-    let geometry = world.geometry_lookup();
-    let mut validated_meshes = HashSet::new();
-    for p in pages.pages() {
-        let b = p.bounds;
-        if !baker.intersects([
-            [b.min[0].into(), b.min[2].into()],
-            [b.max[0].into(), b.max[2].into()],
-        ]) {
-            continue;
-        }
-        for placement in pages.read_page(p.id)? {
-            // Validate each contributing page's referenced mesh payloads. LOD
-            // decoding checks positions and the animated envelope against the
-            // same descriptor that supplies the placement's conservative roof.
-            let base = geometry
-                .base(&world, &placement.base)
-                .ok_or_else(|| invalid("missing caster base"))?;
-            if let BaseGeometry::Mesh { mesh } = &base.geometry
-                && validated_meshes.insert(mesh.as_str())
-            {
-                validate_caster(
-                    vfs,
-                    geometry
-                        .mesh(&world, mesh)
-                        .ok_or_else(|| invalid("missing caster mesh"))?,
-                )?;
+        for p in self.pages.pages() {
+            let b = p.bounds;
+            if !baker.intersects([
+                [b.min[0].into(), b.min[2].into()],
+                [b.max[0].into(), b.max[2].into()],
+            ]) {
+                continue;
             }
-            baker.caster(pages.placement_bounds(&placement)?);
+            for placement in self.pages.read_page(p.id)? {
+                // Validate each contributing page's referenced mesh payloads. LOD
+                // decoding checks positions and the animated envelope against the
+                // same descriptor that supplies the placement's conservative roof.
+                if let Some(mesh) = self.pages.placement_mesh(&placement)?
+                    && !self.validated_meshes.contains(&mesh.id)
+                {
+                    validate_caster(self.vfs, mesh)?;
+                    self.validated_meshes.insert(mesh.id.clone());
+                }
+                baker.caster(self.pages.placement_bounds(&placement)?);
+            }
         }
+        let heights = baker.faces.map(Face::finish);
+        if !heights.iter().flatten().all(|v| v.is_finite()) {
+            return Err(invalid("unrepresentable horizon height"));
+        }
+        Ok(SunHorizon {
+            version: 1,
+            input: self.input,
+            space: self.name.to_owned(),
+            coord,
+            rect,
+            sun_direction: self.sun.direction,
+            heights,
+        })
     }
-    let heights = baker.faces.map(Face::finish);
-    if !heights.iter().flatten().all(|v| v.is_finite()) {
-        return Err(invalid("unrepresentable horizon height"));
-    }
-    Ok(SunHorizon {
-        version: 1,
-        input,
-        space: name.to_owned(),
-        coord,
-        rect,
-        sun_direction: sun.direction,
-        heights,
-    })
 }
 
 fn validate_caster(vfs: &Vfs, mesh: &MeshAsset) -> Result<(), WorldError> {
