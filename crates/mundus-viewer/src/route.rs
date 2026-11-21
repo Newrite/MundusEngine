@@ -1,5 +1,7 @@
 mod authoring_residency;
 mod batch;
+mod coarse_draw;
+mod depth_motion;
 mod geometry;
 mod large_terrain_edit;
 mod terrain;
@@ -45,7 +47,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Step {
     Spawn,
     TerrainStartup,

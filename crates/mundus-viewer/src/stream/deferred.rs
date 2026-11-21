@@ -14,6 +14,34 @@ use bevy::{
     render::mesh::allocator::MeshAllocator,
 };
 
+pub(super) fn report_ready(
+    draws: &PlacementDraws,
+    materials: &ErasedRenderAssets<PreparedMaterial>,
+    space: &str,
+    camera: Entity,
+) {
+    let mut opaque = 0u64;
+    let mut masked = 0u64;
+    for (i, &count) in draws.static_draws.counts.iter().enumerate() {
+        let material = draws.assets[draws.static_draws.start + i].2;
+        let Some(material) = materials.get(material.untyped()) else {
+            continue;
+        };
+        if material.properties.render_method == OpaqueRendererMethod::Deferred {
+            match material.properties.render_phase_type {
+                RenderPhaseType::Opaque => opaque += u64::from(count),
+                RenderPhaseType::AlphaMask => masked += u64::from(count),
+                _ => {}
+            }
+        }
+    }
+    if opaque != 0 || masked != 0 {
+        info!(
+            "deferred_static_ready space={space} camera={camera:?} opaque_instances={opaque} masked_instances={masked}"
+        );
+    }
+}
+
 #[derive(SystemParam)]
 pub struct DeferredReadiness<'w, 's> {
     views: Query<

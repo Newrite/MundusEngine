@@ -45,7 +45,7 @@ use std::{
 
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 360;
-const USAGE: &str = "usage: raster-irradiance NEW_OUTPUT_DIR [--dlaa]";
+const USAGE: &str = "usage: raster-irradiance NEW_OUTPUT_DIR [--dlaa] [--deferred]";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 enum Stage {
@@ -65,6 +65,7 @@ enum Stage {
 
 #[derive(Resource)]
 struct Proof {
+    deferred: bool,
     #[cfg(feature = "dlaa")]
     dlaa: bool,
     directory: PathBuf,
@@ -138,11 +139,17 @@ fn suppress(
 fn main() -> Result<AppExit, Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let directory: PathBuf = args.next().ok_or(USAGE)?.into();
-    let enable_dlaa = match args.next() {
-        None => false,
-        Some(flag) if flag == "--dlaa" && args.next().is_none() => true,
-        _ => return Err(USAGE.into()),
-    };
+    let mut enable_dlaa = false;
+    let mut deferred = false;
+    for flag in args {
+        if flag == "--dlaa" && !enable_dlaa {
+            enable_dlaa = true
+        } else if flag == "--deferred" && !deferred {
+            deferred = true
+        } else {
+            return Err(USAGE.into());
+        }
+    }
     if enable_dlaa && !cfg!(feature = "dlaa") {
         return Err("--dlaa requires --features dlaa".into());
     }
@@ -182,6 +189,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         StreamedTerrainPlugin,
     ))
     .insert_resource(Proof {
+        deferred,
         #[cfg(feature = "dlaa")]
         dlaa: enable_dlaa,
         directory,
@@ -248,7 +256,7 @@ fn setup(
     mut patches: ResMut<PatchMeshes>,
     mut terrain_materials: ResMut<Assets<SurfaceMaterial>>,
     device: Res<bevy::render::renderer::RenderDevice>,
-    #[cfg(feature = "dlaa")] proof: Res<Proof>,
+    proof: Res<Proof>,
     #[cfg(feature = "dlaa")] ngx: Option<Res<bevy::anti_alias::dlss::DlssSuperResolutionSupported>>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -297,6 +305,11 @@ fn setup(
     ));
     let source_image = white.id();
     let material = materials.add(StandardMaterial {
+        opaque_render_method: if proof.deferred {
+            bevy::material::OpaqueRendererMethod::Deferred
+        } else {
+            bevy::material::OpaqueRendererMethod::Forward
+        },
         base_color: Color::linear_rgb(0.65, 0.65, 0.65),
         base_color_texture: Some(white),
         perceptual_roughness: 1.,
@@ -332,6 +345,7 @@ fn setup(
         let camera = commands
             .spawn((
                 Camera3d::default(),
+                bevy::render::view::NoIndirectDrawing,
                 Camera {
                     order: layer as isize,
                     ..default()
@@ -347,6 +361,11 @@ fn setup(
                 environment.clone(),
             ))
             .id();
+        if proof.deferred {
+            commands
+                .entity(camera)
+                .insert(bevy::core_pipeline::prepass::DeferredPrepass);
+        }
         #[cfg(feature = "dlaa")]
         if proof.dlaa && layer == 0 {
             commands.entity(camera).insert(dlaa::native::<
@@ -358,6 +377,9 @@ fn setup(
         commands.spawn((
             Mesh3d(mesh.clone()),
             MeshMaterial3d(material.clone()),
+            bevy::render::batching::NoAutomaticBatching,
+            bevy::pbr::StaticMeshInstances::new(vec![bevy::math::Affine3A::IDENTITY].into())
+                .unwrap(),
             Transform::from_xyz(0., 0., -0.025),
             RenderLayers::layer(layer),
         ));
@@ -436,8 +458,8 @@ fn capture(
     }
     if let [Some(layer0), Some(layer1)] = proof.pixels {
         println!(
-            "{:?} layer0={layer0:?} layer1={layer1:?} (mesh, terrain mean sRGB8)",
-            proof.stage
+            "{:?} layer0={layer0:?} layer1={layer1:?} (rigid_deferred={}, forward terrain, mean sRGB8)",
+            proof.stage, proof.deferred
         );
         let (owner, other) = if proof.stage == Stage::Lit {
             (layer0, layer1)
@@ -462,10 +484,7 @@ fn capture(
                 |((own, neighbor), full_red)| !valid_pixel(proof.stage, own, neighbor, full_red),
             )
         {
-            error!(
-                "forward raster coverage readback failed in {:?}",
-                proof.stage
-            );
+            error!("raster coverage readback failed in {:?}", proof.stage);
             exit.write(AppExit::error());
             return;
         }

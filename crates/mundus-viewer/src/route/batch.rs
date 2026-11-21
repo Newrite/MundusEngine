@@ -59,6 +59,8 @@ impl BatchProbe {
 }
 
 pub(crate) fn install_render_proof(app: &mut App) {
+    super::coarse_draw::install(app);
+    super::depth_motion::install(app);
     let probe = BatchProbe::default();
     app.insert_resource(probe.clone());
     app.sub_app_mut(RenderApp)

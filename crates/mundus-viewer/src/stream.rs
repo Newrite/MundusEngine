@@ -1476,6 +1476,9 @@ pub fn gpu_readiness(
                             room.placements.pose_bytes, skins.current_staging_buffer.len()*size_of::<Mat4>(), skins.current_buffer.size(), skins.prev_buffer.size());
                     }
                     room.placements.log_batches("gpu_ready", name);
+                    if mixed {
+                        deferred::report_ready(&room.placements, &materials, name, view.camera);
+                    }
                     room.preparation = Preparation::Ready(view);
                     for (entity, _, _) in room.draws() {
                         world.entity_mut(entity).remove::<NoFrustumCulling>();
@@ -1494,6 +1497,9 @@ pub fn gpu_readiness(
                             && placement_ready(view, &page.draws)?
                         {
                             page.preparation = Preparation::Ready(view);
+                            if mixed {
+                                deferred::report_ready(&page.draws, &materials, name, view.camera);
+                            }
                             for (entity, _, _) in page.draws.draws() {
                                 world.entity_mut(entity).remove::<NoFrustumCulling>();
                             }
