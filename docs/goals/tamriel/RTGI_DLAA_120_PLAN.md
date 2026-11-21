@@ -58,7 +58,7 @@ Game, Render, GPU и PresentMon с маршрутом. Флаги качеств
 
 ## Порядок работ
 
-- [ ] Убрать измеренное повторное кодирование instance poses при смене
+- [x] Убрать измеренное повторное кодирование instance poses при смене
   LOD. Переиспользовать позиции, сохранить правильные geometry metadata,
   диапазоны и binding для main, indirect и shadow draw. Добавить
   регрессию смены ready LOD и check headless. Повторить первый кадр
