@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+allocator-mimalloc = ["dep:mimalloc"]
 tracy = ["bevy/trace_tracy", "dep:tracy-client"]
 
 [dependencies]
@@ -14,6 +15,7 @@ bevy = { version = "=0.20.1", default-features = false, features = ["3d", "keybo
 bevy_water = { path = "../../vendor/bevy_water", version = "=0.20.0", default-features = false }
 bevy_egui = { version = "=0.43.1", default-features = false, features = ["render", "default_fonts"] }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
+mimalloc = { version = "=0.1.52", optional = true, default-features = false }
 mundus-vfs = { path = "../mundus-vfs" }
 mundus-world = { path = "../mundus-world" }
 serde = { version = "1", features = ["derive"] }
