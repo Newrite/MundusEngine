@@ -342,7 +342,7 @@ pub(super) fn paged(
 ) -> Result<Room, String> {
     let start = Instant::now();
     let mut total = 0u64;
-    for &i in &input.pages {
+    for &i in input.pages.iter() {
         total = total
             .checked_add(input.source.pages()[i].byte_len())
             .ok_or("ray page byte overflow")?;
@@ -358,7 +358,7 @@ pub(super) fn paged(
     };
     let mut placements = Vec::new();
     let mut decoded = 0;
-    for &slot in &input.pages {
+    for &slot in input.pages.iter() {
         let records = input
             .source
             .read_page(input.source.pages()[slot].id)

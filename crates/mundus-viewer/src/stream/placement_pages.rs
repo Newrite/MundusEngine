@@ -8,21 +8,13 @@ use crate::frame_budget::FrameBudget;
 use mundus_world::{Bounds, PlacementPage};
 
 impl Stream {
-    /// Look up the actual shared raster material in the admitted page set.
-    pub(crate) fn opaque_page_material(
+    /// The two raster paths may hold distinct physical material handles.
+    pub(crate) fn ray_material_candidates(
         &self,
-        space: &str,
-        root: Entity,
-        pages: impl Iterator<Item = PlacementPageId>,
         texture: usize,
         color: [f32; 3],
-    ) -> Option<AssetId<StandardMaterial>> {
-        let room = self.resident.get(space)?;
-        if room.root != root {
-            return None;
-        }
-        let resident = &room.pages.as_ref()?.resident;
-        let candidates = [false, true].map(|deferred| {
+    ) -> [Option<AssetId<StandardMaterial>>; 2] {
+        [false, true].map(|deferred| {
             let key = MaterialKey {
                 color: color.map(f32::to_bits),
                 texture: Some(texture),
@@ -35,14 +27,7 @@ impl Stream {
                 )
                 .id(),
             )
-        });
-        let bindings = pages
-            .filter_map(|id| resident.get(&id))
-            .filter(|p| p.preparation.ready())
-            .flat_map(|p| &p.draws.texture_bindings)
-            .filter(|b| b.slot == texture)
-            .map(|b| b.material);
-        unique_raster_material(candidates, bindings)
+        })
     }
 
     pub(crate) fn placement_environment(
@@ -59,16 +44,101 @@ impl Stream {
         pages.environment.as_ref()
     }
 
-    /// The draw root changes when a page is released and re-admitted.
-    pub(crate) fn placement_page_draw(
-        &self,
+    /// Register this exact ready draw lifetime before exposing its raster bindings.
+    pub(crate) fn watch_ray_page(
+        &mut self,
         space: &str,
         root: Entity,
         id: PlacementPageId,
-    ) -> Option<Entity> {
-        let room = self.resident.get(space)?;
-        let page = room.pages.as_ref()?.resident.get(&id)?;
-        (room.root == root && page.preparation.ready()).then_some(page.draws.root)
+        set: &RayPageSet,
+    ) -> Option<RayDraw<'_>> {
+        let room = self.resident.get_mut(space)?;
+        let page = room.pages.as_mut()?.resident.get_mut(&id)?;
+        let Preparation::Ready(view) = page.preparation else {
+            return None;
+        };
+        if room.root != root || !set.current() || !page.draws.ray_watch.request(view, set) {
+            return None;
+        }
+        Some(RayDraw(&page.draws.texture_bindings))
+    }
+}
+
+pub(crate) struct RayDraw<'a>(&'a [TextureBinding]);
+
+impl RayDraw<'_> {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn material(&self, offset: usize, texture: usize) -> Option<AssetId<StandardMaterial>> {
+        let binding = &self.0[offset];
+        (binding.slot == texture).then_some(binding.material)
+    }
+}
+
+/// One generation for the selected main-eye pages. A new set always has a fresh
+/// identity. The owner and render world can check the entire set in constant time.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct RayPageSet(Arc<AtomicBool>);
+
+impl RayPageSet {
+    pub fn current(&self) -> bool {
+        !self.0.load(Ordering::Acquire)
+    }
+    pub fn invalidate(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// A page has at most one registration and never keeps withdrawn work alive.
+#[derive(Default)]
+pub(super) struct RayDrawWatch {
+    set: Weak<AtomicBool>,
+    acknowledgement: Option<Preparation>,
+}
+
+impl RayDrawWatch {
+    fn request(&mut self, view: RoomView, set: &RayPageSet) -> bool {
+        if self.set.as_ptr() != Arc::as_ptr(&set.0) {
+            self.revoke_set();
+            self.set = Arc::downgrade(&set.0);
+        }
+        let state = self.acknowledgement.get_or_insert(Preparation::Unassigned);
+        state.assign(view, false);
+        state.ready()
+    }
+    pub(super) fn pending(&self) -> bool {
+        self.acknowledgement.is_some_and(|a| !a.ready())
+            && self
+                .set
+                .upgrade()
+                .is_some_and(|revoked| !revoked.load(Ordering::Acquire))
+    }
+    pub(super) fn check(&mut self) -> Option<RoomView> {
+        self.acknowledgement.as_mut()?.check()
+    }
+    pub(super) fn confirm(&mut self, view: RoomView) {
+        self.acknowledgement = Some(Preparation::Ready(view));
+    }
+    pub(super) fn invalidate(&mut self) {
+        self.revoke_set();
+        self.acknowledgement = None;
+    }
+    fn revoke_set(&mut self) {
+        let set = std::mem::take(&mut self.set);
+        // An as-yet unacknowledged draw has contributed nothing to a scanned
+        // prefix. Only an admitted binding can invalidate those earlier pages.
+        if self.acknowledgement.is_some_and(Preparation::ready)
+            && let Some(set) = set.upgrade()
+        {
+            set.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for RayDrawWatch {
+    fn drop(&mut self) {
+        self.revoke_set();
     }
 }
 
@@ -99,6 +169,33 @@ pub(super) struct PageDraws {
     pub preparation: Preparation,
 }
 
+impl PageDraws {
+    pub(super) fn assign(&mut self, view: RoomView, reactivated: bool) -> bool {
+        let changed = self.preparation.assign(view, reactivated);
+        if changed {
+            self.draws.ray_watch.invalidate();
+        }
+        changed
+    }
+
+    pub(super) fn confirm_ray(
+        &mut self,
+        view: RoomView,
+        extracted: impl Fn(Entity) -> Option<AssetId<Mesh>>,
+    ) -> bool {
+        if !matches!(self.preparation, Preparation::Ready(raster) if raster == view)
+            || !self
+                .draws
+                .draws()
+                .all(|(entity, expected, _)| expected.is_some() && extracted(entity) == expected)
+        {
+            return false;
+        }
+        self.draws.ray_watch.confirm(view);
+        true
+    }
+}
+
 pub(super) struct PreparedPage {
     pub placements: PreparedPlacements,
     pub batches: batches::BatchPlan,
@@ -114,36 +211,6 @@ struct PageRequest {
     space: String,
     generation: Entity,
     id: PlacementPageId,
-}
-
-// Forward and deferred handles may have independently rebound samplers.
-// Only trust a unique material actually published by the selected pages.
-fn unique_raster_material(
-    candidates: [Option<AssetId<StandardMaterial>>; 2],
-    bindings: impl Iterator<Item = AssetId<StandardMaterial>>,
-) -> Option<AssetId<StandardMaterial>> {
-    if candidates == [None, None] {
-        return None;
-    }
-    let mut matched = bindings.filter(|id| candidates.contains(&Some(*id)));
-    let material = matched.next()?;
-    (candidates.contains(&None) || matched.all(|other| other == material)).then_some(material)
-}
-
-#[test]
-fn ray_albedo_uses_only_an_unambiguous_resident_raster_handle() {
-    let mut assets = Assets::<StandardMaterial>::default();
-    let [a, b, c] = std::array::from_fn(|_| assets.add(StandardMaterial::default()));
-    let ids = [Some(a.id()), Some(b.id())];
-    assert_eq!(
-        unique_raster_material(ids, [c.id(), b.id(), b.id()].into_iter()),
-        Some(b.id())
-    );
-    assert_eq!(
-        unique_raster_material(ids, [a.id(), b.id()].into_iter()),
-        None
-    );
-    assert_eq!(unique_raster_material(ids, [c.id()].into_iter()), None);
 }
 
 struct PageLoad {
