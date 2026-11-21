@@ -155,5 +155,27 @@ four states. The allocator dependencies appeared only in the two selected
 viewer states. Bevy's `trace_tracy` appeared only in the two Tracy states.
 Allocator override and `trace_tracy_memory` were absent throughout, and
 the cooker graph contained no mimalloc dependency. Viewer formatting and
-the Git whitespace check passed. Linking, executable checks and timed
-native runs remain pending in the integrated build.
+the Git whitespace check passed. On `89a6dfd`, all three measured release
+binaries linked and passed the CLI smoke. A release check also passed
+with both mimalloc and Tracy enabled.
+
+## Native result on the exterior sweep
+
+System and mimalloc each completed two 19.584 km flights on the same
+3440×1440 Vulkan pack. Their PresentMon display p50/p95/p99 was about
+41.66/75.00/91.66 ms in all four runs. Balanced common foreground bins
+put mimalloc's paired median Game delta at +0.026 ms and App at
+−0.953 ms. One System run was foreground in 89 of 135 process samples.
+The balanced calculation used only shared complete foreground position
+bins. The raw PresentMon quantiles cover each process's full lap.
+
+System peak working set was 1378.6/1377.8 MiB and sampled private
+bytes were 2233.8/2234.9 MiB. Mimalloc measured 1578.8/1612.4 MiB
+and 2672.0/2676.5 MiB respectively. Dedicated WDDM high water was about
+935.7 MiB in all runs. Full startup readback was 7.335/7.310 s with
+System and 7.127/7.076 s with mimalloc. Keep System for the measured
+viewer profile. The extra resident memory bought a small startup
+improvement and no detectable gain in presentation quantiles. The
+optional feature is available for a future CPU-bound profile. The
+secondary 960×600 profile was outside this comparison.
+[Paired measurements](../../../artifacts/coastal-highlands/performance-ab/89a6dfd5e48ce52c1feb57753a7c2a82e3a56a98/balanced-A-B/summary.json)

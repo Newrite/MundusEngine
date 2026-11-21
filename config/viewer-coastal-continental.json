@@ -49,6 +49,7 @@
   "static_mesh_batch_spatial_lod": true,
   "terrain_detail_radius_meters": 112.0,
   "terrain_coarse_jobs": 4,
+  "terrain_publish_before_motion": true,
   "terrain": {
     "gpu_bytes": 268435456,
     "read_bytes": 50331648

@@ -7930,3 +7930,72 @@ Opt-in `allocator-mimalloc` вошёл в `89a6dfd`. С этого source commit
 отдельный opt-in эксперимент. Страницы остаются под общей GPU
 резервацией, inactive cache не держит draw owner, совпадение и
 сброс проверяются по room root/revision/generation и editor state.
+
+На нативном `89a6dfd` A1/P1 прошли одинаковые 19,584 км. При ранней
+публикации 46 → 2 удержания, 3,868 → 0,160 с интервалов ожидания, 20
+ранних подключений на 14 принятых строках. В двух оставшихся удержаниях
+недостающие страницы записаны как uploaded, подтверждение render
+resources пришло позже. PresentMon p95/p99 75,00/91,66 → 66,67/83,34
+мс. В 296 общих 64-метровых foreground-бинах медиана парной разницы
+App −1,081 мс и GPU Graph −1,196 мс. Это одна пара.
+[Парное сравнение](../../../artifacts/coastal-highlands/performance-ab/89a6dfd5e48ce52c1feb57753a7c2a82e3a56a98/A1-vs-P1/summary.json)
+
+В A1/B1 mimalloc повторил PresentMon p50/p95/p99 41,66/75,00/91,66 мс.
+По 297 полным бинам Game −0,010 мс, App −0,247 мс по медиане парных
+разниц. Coarse/full readback 3,982/7,335 → 3,796/7,127 с, peak working
+set +200,2 МиБ, peak sampled private +438,2 МиБ. WDDM dedicated
+сопоставим. Пара не даёт основания включать mimalloc по умолчанию на
+этом GPU-bound маршруте. Сборочный флаг позволяет повторить сравнение
+при CPU-bound нагрузке и с Tracy.
+[Парное сравнение](../../../artifacts/coastal-highlands/performance-ab/89a6dfd5e48ce52c1feb57753a7c2a82e3a56a98/A1-vs-B1/summary.json)
+
+Обратная серия `B2, P2, A2` завершилась на тех же бинарниках. В A1/A2
+46/57 остановок и 3,868/4,487 с, в P1/P2 2/3 и 0,160/0,247 с.
+20 ранних attach на 14 принятых строках повторились. Длительность
+полёта 121,964/122,611 → 118,220/118,311 с. При равном весе 172 общих
+foreground-бинов с принятым движением интервалы показа сопоставимы во
+всех плечах. Снижение хвоста полного пролёта отражает, в частности,
+более редкие остановки. A2 имел фокус в 89 из 135 системных проб,
+поэтому парные вычисления ограничены общими позициями с полным фокусом.
+[Стриминг](TERRAIN_HOLD_EVIDENCE.md) ·
+[Сопоставленные PresentMon интервалы](../../../artifacts/coastal-highlands/performance-ab/89a6dfd5e48ce52c1feb57753a7c2a82e3a56a98/balanced-A-P/focused-display.json)
+
+Обе пары System/mimalloc не показали изменения PresentMon p95/p99
+около 75/91,66 мс. Пик private у System 2233,8/2234,9 МиБ, у
+mimalloc 2672,0/2676,5 МиБ. Пик working set вырос на 200–235 МиБ.
+WDDM dedicated около 935,7 МиБ во всех шести обычных прогонах.
+Оставляем System для этого профиля. Результат относится к Vulkan
+3440×1440 на RTX 4070. CPU-bound профиль в эту серию не входил.
+[Выбор и методика](VIEWER_ALLOCATOR_PLAN.md)
+
+TA/M на одном Tracy release `89a6dfd` сопоставил 305 foreground-бинов.
+Медиана парного изменения целевого C3 −0,092 мс, total shadows +0,019 мс,
+GPU Graph +0,448 мс. Переключатель активен на всех 426 sampled C3 views
+M1 и ни на одном другом. В 249 общих C3 workload-бинах медианная
+разница masked triangles и instances равна нулю. Стартовый целевой
+кадр изменился на 59 359 пикселей более чем на 4 уровня канала.
+Оставляем alpha-mask. Альтернатива для C3 сначала измеряет долю
+безопасных попаданий в кэш. Один частный слой Depth32Float 2048² стоит
+номинально 16 МиБ. Вариант сохраняет его матрицу вместе с глубиной и
+учитывает, что main и portal могут по очереди использовать один
+физический слой массива. Нативный замер кэша теней ещё впереди.
+[Сопоставленные проходы](../../../artifacts/coastal-highlands/performance-ab/89a6dfd5e48ce52c1feb57753a7c2a82e3a56a98/TA1-vs-M1/pass-summary.json) ·
+[План C3](C3_SHADOW_CACHE_PLAN.md)
+
+Повторное использование inactive coarse pages реализовано в
+`79ab889` изолированного checkout, 199 headless тестов прошли и один
+пропущен. Replay вошёл в `cef1a2a`. Нативное сравнение дополнительного
+кэша оставлено отдельным экспериментом. После раннего attach
+подтверждённый остаток ожидания в этом профиле составляет 0,160–0,247 с
+за весь маршрут, поэтому бюджет 1 МиБ для этого кэша не включён.
+[План и runtime-ветка](../../../.worktrees/streaming-tracy/docs/goals/tamriel/TERRAIN_HOLD_EVIDENCE.md)
+
+Ранняя публикация включена в штатном
+`config/viewer-coastal-continental.json`. Release `89a6dfd` на
+неизменённом pack прошёл полные 19,584 км с этим профилем. Replay
+подтвердил покрытие всех строк, 13 ранних attach на 11 принятых строках
+и одно удержание 85,730 мс до render confirmation. Viewer и PresentMon
+завершились с кодом 0. Этот прогон проверяет рабочий профиль отдельно
+от диагностической A/P серии.
+[Штатный пролёт](../../../artifacts/coastal-highlands/performance-ab/89a6dfd5e48ce52c1feb57753a7c2a82e3a56a98/continental-preset/measurement.json) ·
+[Проверка покрытия](../../../artifacts/coastal-highlands/performance-ab/89a6dfd5e48ce52c1feb57753a7c2a82e3a56a98/continental-preset/terrain-hold-replay.json)
