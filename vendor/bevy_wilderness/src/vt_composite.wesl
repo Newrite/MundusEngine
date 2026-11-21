@@ -1,0 +1,414 @@
+// Composites the terrain splat into one rectangle of a texture-clipmap level:
+// albedo + cavity into the first target, octahedral normal + roughness + packed
+// material ids into the second. Drawn as a fullscreen triangle clipped by the
+// viewport to the rectangle's slots in the level's array layer; see `vt.rs`.
+//
+// A fragment's world XZ is linear in its framebuffer position (`draw`), so the
+// derivatives the layer samples take span one level texel (plus the height it
+// climbs, on a side projection): every level is prefiltered at its own density.
+
+@group(0) @binding(0) var heightmap_texture: texture_2d<f32>;
+@group(0) @binding(1) var albedo_array: texture_2d_array<f32>;
+@group(0) @binding(2) var albedo_sampler: sampler;
+@group(0) @binding(3) var normal_array: texture_2d_array<f32>;
+@group(0) @binding(4) var normal_sampler: sampler;
+@group(0) @binding(5) var orm_array: texture_2d_array<f32>;
+@group(0) @binding(6) var orm_sampler: sampler;
+@group(0) @binding(7) var<uniform> params: TerrainParams;
+@group(0) @binding(8) var<uniform> terrain: CompositeTerrain;
+@group(0) @binding(9) var mask_texture: texture_2d<f32>;
+@group(1) @binding(0) var<uniform> draw: CompositeDraw;
+
+struct TerrainParams {
+    tiling_scale: vec4<f32>,
+    height_blend: vec4<f32>,
+    roughness: vec4<f32>,
+    normal_strength: vec4<f32>,
+    slope_min: vec4<f32>,
+    slope_max: vec4<f32>,
+    slope_blend: vec4<f32>,
+    height_min: vec4<f32>,
+    height_max: vec4<f32>,
+    height_range_blend: vec4<f32>,
+    cavity_min: vec4<f32>,
+    cavity_max: vec4<f32>,
+    cavity_blend: vec4<f32>,
+    // Negative = no mask rule.
+    mask_channel: vec4<f32>,
+    mask_min: vec4<f32>,
+    mask_max: vec4<f32>,
+    mask_blend: vec4<f32>,
+    // Per mask channel: albedo multiplier (rgb), strength (w).
+    mask_tint: array<vec4<f32>, 4>,
+    // Per mask channel: ramp start (x), end (y).
+    mask_tint_range: array<vec4<f32>, 4>,
+    layer_count: u32,
+}
+
+// Matches `CompositeTerrain` in `vt/render.rs`.
+struct CompositeTerrain {
+    minmax: vec2<f32>,
+    // Heightmap texel size, metres.
+    texel_size: f32,
+    // 1 = looping terrain: heightmap reads wrap toroidally.
+    looping: u32,
+    // 0 = no masks: the mask binding holds a stand-in, and reads are 0.
+    has_masks: u32,
+}
+
+// Matches `CompositeDraw` in `vt/render.rs`.
+struct CompositeDraw {
+    // World XZ of framebuffer (0, 0) in this layer for this draw.
+    origin: vec2<f32>,
+    // The level's texel size, metres.
+    texel: f32,
+    _pad: f32,
+}
+
+fn band(x: f32, lo: f32, hi: f32, blend: f32) -> f32 {
+    let up = smoothstep(lo - blend, lo, x);
+    let down = 1.0 - smoothstep(hi, hi + blend, x);
+    return up * down;
+}
+
+const MAX_LAYERS: u32 = 4u;
+
+struct SplatResult {
+    color: vec3<f32>,
+    normal: vec3<f32>,
+    roughness: f32,
+    // Top-2 layer ids + blend, packed into 8 bits (2+2+4); the main pass
+    // unpacks it to blend per-material detail.
+    material_id: f32,
+    // Each layer's share after the height blend, summing to 1: filterable, for
+    // the main pass to draw the materials itself up close.
+    weights: vec4<f32>,
+}
+
+fn heightmap_uv(world_xz: vec2<f32>) -> vec2<f32> {
+    let texture_size = vec2<f32>(textureDimensions(heightmap_texture));
+    return world_xz / (texture_size * terrain.texel_size) + 0.5;
+}
+
+fn load_height_texel(p: vec2<i32>, size: vec2<i32>) -> f32 {
+    var idx = clamp(p, vec2(0), size - 1);
+    if terrain.looping != 0u {
+        idx = ((p % size) + size) % size;
+    }
+    return textureLoad(heightmap_texture, idx, 0).r;
+}
+
+fn height_bilinear(uv: vec2<f32>) -> f32 {
+    let tex_size = vec2<i32>(textureDimensions(heightmap_texture));
+    let pos = uv * vec2<f32>(tex_size);
+    let p0 = vec2<i32>(floor(pos));
+    let f = pos - floor(pos);
+    let h00 = load_height_texel(p0, tex_size);
+    let h10 = load_height_texel(p0 + vec2(1, 0), tex_size);
+    let h01 = load_height_texel(p0 + vec2(0, 1), tex_size);
+    let h11 = load_height_texel(p0 + vec2(1, 1), tex_size);
+    return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+}
+
+// The masks cover the heightmap's extent at their own resolution. Read with
+// textureLoad, so by hand: bilinear, wrapping on looping terrain.
+fn mask_at(world_xz: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(mask_texture));
+    let pos = heightmap_uv(world_xz) * vec2<f32>(size) - 0.5;
+    let p0 = vec2<i32>(floor(pos));
+    let f = pos - floor(pos);
+    let m00 = load_mask_texel(p0, size);
+    let m10 = load_mask_texel(p0 + vec2(1, 0), size);
+    let m01 = load_mask_texel(p0 + vec2(0, 1), size);
+    let m11 = load_mask_texel(p0 + vec2(1, 1), size);
+    return mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
+}
+
+fn load_mask_texel(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+    var idx = clamp(p, vec2(0), size - 1);
+    if terrain.looping != 0u {
+        idx = ((p % size) + size) % size;
+    }
+    return textureLoad(mask_texture, idx, 0);
+}
+
+fn terrain_height(world_xz: vec2<f32>) -> f32 {
+    let h = height_bilinear(heightmap_uv(world_xz));
+    return h * (terrain.minmax.y - terrain.minmax.x) + terrain.minmax.x;
+}
+
+// Central differences across `step` metres. A coarse level passes its own texel
+// size, so its normal is the slope averaged over the texel rather than a point
+// sample of the full-resolution heightmap, which would alias.
+fn geo_normal(world_xz: vec2<f32>, step: f32) -> vec3<f32> {
+    let h_r = terrain_height(world_xz + vec2(step, 0.0));
+    let h_l = terrain_height(world_xz - vec2(step, 0.0));
+    let h_t = terrain_height(world_xz + vec2(0.0, step));
+    let h_b = terrain_height(world_xz - vec2(0.0, step));
+    let dh_dx = (h_r - h_l) / (2.0 * step);
+    let dh_dy = (h_t - h_b) / (2.0 * step);
+    return normalize(vec3(-dh_dx, 1.0, -dh_dy));
+}
+
+// Curvature as a depression angle: <0.5 concave, >0.5 convex, 0.5 flat.
+fn cavity_at(world_xz: vec2<f32>, origin_h: f32) -> f32 {
+    const CAVITY_RING_TAPS = 8;
+    const CAVITY_SATURATION = 0.2679;  // tan(15°)
+    let r = max(2.0 * terrain.texel_size, 16.0);
+    var ring = 0.0;
+    for (var k = 0; k < CAVITY_RING_TAPS; k++) {
+        let a = f32(k) * (6.2831853 / f32(CAVITY_RING_TAPS));
+        ring += terrain_height(world_xz + vec2<f32>(cos(a), sin(a)) * r);
+    }
+    let depression = (ring / f32(CAVITY_RING_TAPS) - origin_h) / r;
+    return clamp(0.5 - 0.5 * depression / CAVITY_SATURATION, 0.0, 1.0);
+}
+
+// --- Stochastic hex tiling (Mikkelsen) ---
+
+fn hex_hash(p: vec2<f32>) -> vec2<f32> {
+    let r = vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3)));
+    return fract(sin(r) * 43758.5453);
+}
+
+fn triangle_grid(
+    uv: vec2<f32>,
+    w: ptr<function, vec3<f32>>,
+    v1: ptr<function, vec2<f32>>,
+    v2: ptr<function, vec2<f32>>,
+    v3: ptr<function, vec2<f32>>,
+) {
+    // Cells span ~1 texture repeat: smaller ones speckle under minification,
+    // larger ones show repetition.
+    let skewed = vec2<f32>(uv.x - 0.57735027 * uv.y, 1.15470054 * uv.y);
+    let base = floor(skewed);
+    let f = fract(skewed);
+    let fz = 1.0 - f.x - f.y;
+    let s = step(0.0, -fz);
+    let s2 = 2.0 * s - 1.0;
+    *w = vec3<f32>(-fz * s2, s - f.y * s2, s - f.x * s2);
+    *v1 = base + vec2<f32>(s, s);
+    *v2 = base + vec2<f32>(s, 1.0 - s);
+    *v3 = base + vec2<f32>(1.0 - s, s);
+}
+
+fn hex_sample(
+    tex: texture_2d_array<f32>,
+    samp: sampler,
+    layer: u32,
+    uv: vec2<f32>,
+    ddx: vec2<f32>,
+    ddy: vec2<f32>,
+) -> vec4<f32> {
+    var w: vec3<f32>;
+    var v1: vec2<f32>;
+    var v2: vec2<f32>;
+    var v3: vec2<f32>;
+    triangle_grid(uv, &w, &v1, &v2, &v3);
+    // Per-cell offsets break implicit derivatives, hence the explicit ones.
+    let c1 = textureSampleGrad(tex, samp, uv + hex_hash(v1), layer, ddx, ddy);
+    let c2 = textureSampleGrad(tex, samp, uv + hex_hash(v2), layer, ddx, ddy);
+    let c3 = textureSampleGrad(tex, samp, uv + hex_hash(v3), layer, ddx, ddy);
+    // Sharpened weights keep transitions crisp (no ghosting).
+    let ws = pow(w, vec3<f32>(7.0)) + vec3<f32>(1e-6);
+    let wn = ws / (ws.x + ws.y + ws.z);
+    return c1 * wn.x + c2 * wn.y + c3 * wn.z;
+}
+
+// --- Biplanar projection ---
+// Layer textures project along whichever of X, Y and Z the surface faces most,
+// so cliffs don't smear a top-down projection down their faces. Weights are
+// zero below |n| = 0.5 on an axis, so at most two projections are sampled
+// except in a sliver around the diagonal; flat ground pays for the top one only.
+// Mirrored in `terrain.wesl` for the near overlay: keep the two in step, or the
+// overlay won't line up with the surface it details.
+
+const BIPLANAR_SHARPNESS: f32 = 4.0;
+
+fn projection_weights(n: vec3<f32>) -> vec3<f32> {
+    let w = pow(clamp((abs(n) - 0.5) * 2.0, vec3(0.0), vec3(1.0)), vec3(BIPLANAR_SHARPNESS));
+    return w / (w.x + w.y + w.z);
+}
+
+// Columns: the world directions of a projection's u and v, then its axis. The
+// side projections run v down the world, so textures stand upright on cliffs.
+fn projection_basis(k: u32) -> mat3x3<f32> {
+    if k == 0u {
+        return mat3x3<f32>(vec3(0.0, 0.0, 1.0), vec3(0.0, -1.0, 0.0), vec3(1.0, 0.0, 0.0));
+    }
+    if k == 1u {
+        return mat3x3<f32>(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0));
+    }
+    return mat3x3<f32>(vec3(1.0, 0.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0));
+}
+
+// Whiteout blend of a tangent-space normal (x along the projection's u, y along
+// its v) onto the surface normal `n`. Correct on either side of the axis, so the
+// side projections need no mirroring.
+fn whiteout(tn: vec3<f32>, n: vec3<f32>, b: mat3x3<f32>) -> vec3<f32> {
+    return b[0] * (tn.x + dot(n, b[0]))
+        + b[1] * (tn.y + dot(n, b[1]))
+        + b[2] * (abs(tn.z) * dot(n, b[2]));
+}
+
+fn splat_terrain(
+    p: vec3<f32>,
+    dp_dx: vec3<f32>,
+    dp_dy: vec3<f32>,
+    normal: vec3<f32>,
+    cavity: f32,
+) -> SplatResult {
+    let slope = acos(clamp(normal.y, -1.0, 1.0));
+    let height = p.y;
+
+    var w = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var masks = vec4<f32>(0.0);
+    if terrain.has_masks != 0u {
+        masks = mask_at(p.xz);
+    }
+    for (var i = 0u; i < MAX_LAYERS; i++) {
+        if i >= params.layer_count {
+            continue;
+        }
+        w[i] = band(slope, params.slope_min[i], params.slope_max[i], params.slope_blend[i])
+             * band(height, params.height_min[i], params.height_max[i], params.height_range_blend[i])
+             * band(cavity, params.cavity_min[i], params.cavity_max[i], params.cavity_blend[i]);
+        let ch = params.mask_channel[i];
+        if ch >= 0.0 {
+            w[i] *= band(masks[u32(ch)], params.mask_min[i], params.mask_max[i], params.mask_blend[i]);
+        }
+    }
+
+    let wsum = w[0] + w[1] + w[2] + w[3];
+    if wsum < 1e-4 {
+        w[0] = 1.0;
+    } else {
+        for (var i = 0u; i < MAX_LAYERS; i++) {
+            w[i] = w[i] / wsum;
+        }
+    }
+
+    let pw = projection_weights(normal);
+    var colors = array<vec3<f32>, 4>();
+    var normals = array<vec3<f32>, 4>();
+    var orms = array<vec3<f32>, 4>();
+    var scores = array<f32, 4>();
+    var maxs = -1e9;
+    for (var i = 0u; i < MAX_LAYERS; i++) {
+        // A layer the rules exclude can't win the height blend below, so its
+        // samples are skipped.
+        if w[i] <= 1e-4 {
+            scores[i] = -1e9;
+            continue;
+        }
+        var a = vec4<f32>(0.0);
+        var n = vec3<f32>(0.0);
+        var o = vec3<f32>(0.0);
+        for (var k = 0u; k < 3u; k++) {
+            if pw[k] <= 0.0 {
+                continue;
+            }
+            let b = projection_basis(k);
+            let puv = vec2<f32>(dot(p, b[0]), dot(p, b[1]));
+            let pdx = vec2<f32>(dot(dp_dx, b[0]), dot(dp_dx, b[1]));
+            let pdy = vec2<f32>(dot(dp_dy, b[0]), dot(dp_dy, b[1]));
+            let s = 1.0 / params.tiling_scale[i];
+            a += hex_sample(albedo_array, albedo_sampler, i, puv * s, pdx * s, pdy * s) * pw[k];
+            let tn = hex_sample(normal_array, normal_sampler, i, puv * s, pdx * s, pdy * s).xyz * 2.0 - 1.0;
+            n += whiteout(vec3<f32>(tn.xy * params.normal_strength[i], tn.z), normal, b) * pw[k];
+            o += hex_sample(orm_array, orm_sampler, i, puv * s, pdx * s, pdy * s).rgb * pw[k];
+        }
+        colors[i] = a.rgb;
+        normals[i] = normalize(n);
+        orms[i] = o;
+        scores[i] = w[i] + a.a * params.height_blend[i];
+        maxs = max(maxs, scores[i]);
+    }
+
+    const TRANSITION = 0.2;
+    var rgb = vec3<f32>(0.0);
+    var nsum = vec3<f32>(0.0);
+    var orm = vec3<f32>(0.0);
+    var rough = 0.0;
+    var bsum = 0.0;
+    var shares = vec4<f32>(0.0);
+    var b0 = -1.0;
+    var i0 = 0u;
+    var b1 = -1.0;
+    var i1 = 0u;
+    for (var i = 0u; i < MAX_LAYERS; i++) {
+        let b = max(0.0, scores[i] - (maxs - TRANSITION));
+        rgb += colors[i] * b;
+        nsum += normals[i] * b;
+        orm += orms[i] * b;
+        rough += params.roughness[i] * b;
+        bsum += b;
+        shares[i] = b;
+        if b > b0 {
+            b1 = b0; i1 = i0;
+            b0 = b; i0 = i;
+        } else if b > b1 {
+            b1 = b; i1 = i;
+        }
+    }
+    let inv = 1.0 / max(bsum, 1e-4);
+    rgb *= inv;
+    orm *= inv;
+
+    var tint = vec3<f32>(1.0);
+    for (var c = 0u; c < 4u; c++) {
+        let t = params.mask_tint[c];
+        let r = params.mask_tint_range[c];
+        tint *= mix(vec3<f32>(1.0), t.rgb, smoothstep(r.x, r.y, masks[c]) * t.w);
+    }
+
+    var out: SplatResult;
+    out.color = rgb * tint;
+    out.normal = normalize(nsum);
+    out.roughness = (rough * inv) * orm.g;
+    // The blend `t2` (0..1) maps to a detail-normal lerp of 0..0.5 in the main pass.
+    let t2 = clamp(2.0 * b1 / max(b0 + b1, 1e-4), 0.0, 1.0);
+    let q = floor(t2 * 15.0 + 0.5);
+    out.material_id = (f32(i0) + f32(i1) * 4.0 + q * 16.0) / 255.0;
+    out.weights = shares * inv;
+    return out;
+}
+
+fn oct_wrap(v: vec2<f32>) -> vec2<f32> {
+    return (1.0 - abs(v.yx)) * select(vec2(-1.0), vec2(1.0), v >= vec2(0.0));
+}
+
+fn oct_encode(n: vec3<f32>) -> vec2<f32> {
+    let m = abs(n.x) + abs(n.y) + abs(n.z);
+    var v = n.xy / m;
+    v = select(oct_wrap(v), v, n.z >= 0.0);
+    return v * 0.5 + 0.5;
+}
+
+@vertex
+fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32(index >> 1u), f32(index & 1u)) * 2.0;
+    return vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+}
+
+struct CompositeOutput {
+    @location(0) albedo: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) weights: vec4<f32>,
+}
+
+@fragment
+fn fragment(@builtin(position) position: vec4<f32>) -> CompositeOutput {
+    let world_xz = draw.origin + position.xy * draw.texel;
+    let height = terrain_height(world_xz);
+    let cavity = cavity_at(world_xz, height);
+    let normal = geo_normal(world_xz, max(draw.texel, terrain.texel_size));
+    // Derivatives in uniform control flow, for the layer samples' mip selection.
+    let p = vec3<f32>(world_xz.x, height, world_xz.y);
+    let splat = splat_terrain(p, dpdx(p), dpdy(p), normal, cavity);
+    var out: CompositeOutput;
+    out.albedo = vec4<f32>(splat.color, cavity);
+    out.normal = vec4<f32>(oct_encode(splat.normal), splat.roughness, splat.material_id);
+    out.weights = splat.weights;
+    return out;
+}
