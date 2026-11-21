@@ -208,7 +208,7 @@ struct Draw {
     coarse: Allocation,
     fine: Option<Fine>,
     entity: Entity,
-    fine_cost: Option<Cost>,
+    fine_demand: Option<page::FineDemand>,
     bounds: [Vec2; 2],
     held: bool,
     failed: bool,
@@ -451,7 +451,12 @@ impl Room {
                 let Some(draw) = self.pages.get(&i) else {
                     continue;
                 };
-                if draw.fine.is_none() && !draw.failed && !self.edits.contains(coord) {
+                let needs_detail = draw.fine.as_ref().is_none_or(|fine| {
+                    draw.fine_demand.is_some_and(|demand| {
+                        fine.allocation.request.cost.grass_candidates < demand.authored_candidates
+                    })
+                });
+                if needs_detail && !draw.failed && !self.edits.contains(coord) {
                     let distance = self.distance(coord);
                     if distance <= radius {
                         candidates.push((distance, i));
@@ -517,7 +522,6 @@ pub(crate) struct TerrainStream {
     overview: overview::Overview,
     vfs: Arc<Vfs>,
     budgets: Budgets,
-    grass_candidates_per_page: usize,
     detail_radius_meters: f32,
     edit_capture_budget_us: NonZeroU64,
     live_capture_after: Option<Arc<str>>,
@@ -551,7 +555,6 @@ impl TerrainStream {
         vfs: Arc<Vfs>,
         budgets: Budgets,
         overview_budgets: Budgets,
-        grass_candidates_per_page: usize,
         detail_radius_meters: f32,
         delay: Duration,
         evidence: Option<&Path>,
@@ -567,7 +570,6 @@ impl TerrainStream {
             overview: overview::Overview::new(overview_budgets, evidence)?,
             vfs,
             budgets,
-            grass_candidates_per_page,
             detail_radius_meters,
             edit_capture_budget_us: crate::config::DEFAULT_TERRAIN_EDIT_CAPTURE_BUDGET_US,
             live_capture_after: None,
@@ -1222,7 +1224,7 @@ impl TerrainStream {
                         coarse: a,
                         fine: None,
                         entity,
-                        fine_cost: None,
+                        fine_demand: None,
                         bounds: [min.into(), max.into()],
                         held: false,
                         failed: false,
@@ -1257,11 +1259,17 @@ impl TerrainStream {
                         entity.id()
                     })
                     .collect();
-                p.fine = Some(Fine {
+                let replaced = p.fine.replace(Fine {
                     allocation: a,
                     grass_entities,
                 });
                 p.held = false;
+                if let Some(old) = replaced {
+                    for entity in old.grass_entities {
+                        commands.entity(entity).despawn();
+                    }
+                    self.retire(old.allocation, "retire")?;
+                }
             }
         }
         self.note("attach", &r, Some(id), 0, counts)
@@ -1545,13 +1553,12 @@ impl TerrainStream {
         let room = &self.rooms[&r.space];
         let source = room.source.clone();
         let appearance = room.appearance.clone();
-        let grass_limit = self.grass_candidates_per_page;
         let (vfs, delay, request) = (self.vfs.clone(), self.delay, r.clone());
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            source.build(vfs, &request, snapshot, appearance.as_deref(), grass_limit)
+            source.build(vfs, &request, snapshot, appearance.as_deref())
         });
         self.note("request", &r, None, 0, GrassCounts::default())?;
         Ok(Job {
@@ -1792,6 +1799,12 @@ impl TerrainStream {
             }
             return self.make_coarse_space(r.cost.gpu, stream, commands);
         }
+        // Releases already in flight can fund a larger replacement. Wait for their ACK
+        // instead of rebuilding the same reduced page on every individual release.
+        let retiring: u64 = self.retired.iter().map(|r| r.request.cost.gpu).sum();
+        let replacement_gpu = (free + retiring)
+            .saturating_sub(gpu_headroom)
+            .min(self.device_limit);
         for name in order {
             let room = &self.rooms[&name];
             if !room.allowed || room.failed || !room.ready {
@@ -1800,16 +1813,26 @@ impl TerrainStream {
             for (_, i) in room.detail_candidates(radius) {
                 let room = self.rooms.get_mut(&name).expect("admitted room");
                 let page = room.pages.get_mut(&i).expect("resident page");
+                let demand = *page
+                    .fine_demand
+                    .get_or_insert_with(|| room.source.fine_demand(page.coarse.request.coord));
+                let cost = demand.reserve(optional_gpu.min(self.device_limit));
+                if let Some(fine) = &page.fine {
+                    // Rebuild an existing draw only when its full target fits alongside it.
+                    let target = demand.reserve(replacement_gpu);
+                    if cost.grass_candidates < target.grass_candidates
+                        || cost.grass_candidates <= fine.allocation.request.cost.grass_candidates
+                    {
+                        continue;
+                    }
+                }
                 let r = Request {
                     digest: None,
                     generation: 0,
                     edit_epoch: 0,
                     lod: TerrainLod::Fine,
                     view: if room.main { "main" } else { "portal" },
-                    cost: *page.fine_cost.get_or_insert_with(|| {
-                        room.source
-                            .fine_cost(page.coarse.request.coord, self.grass_candidates_per_page)
-                    }),
+                    cost,
                     ..page.coarse.request.clone()
                 };
                 if r.cost.read <= optional_read

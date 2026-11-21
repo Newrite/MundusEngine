@@ -98,7 +98,6 @@ impl Fixture {
             vfs.clone(),
             Budgets::default(),
             Budgets::default(),
-            crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE,
             crate::config::DEFAULT_TERRAIN_DETAIL_RADIUS_METERS,
             Duration::ZERO,
             None,
@@ -532,7 +531,8 @@ fn read_or_gpu_pressure_holds_the_confirmed_coarse_handle_without_a_job() {
         let pinned = draw.coarse.request.cost.gpu;
         let fine_cost = f.terrain.rooms["yard"]
             .source
-            .fine_cost([0, 0], f.terrain.grass_candidates_per_page);
+            .fine_demand([0, 0])
+            .reserve(f.terrain.device_limit);
         if constrain_read {
             f.terrain.budgets.read_bytes = fine_cost.read - 1;
         } else {
@@ -564,7 +564,8 @@ fn terrain_spawn_capture_waits_for_the_visible_gpu_confirmed_fine_page() {
         lod: TerrainLod::Fine,
         cost: room
             .source
-            .fine_cost([0, 0], f.terrain.grass_candidates_per_page),
+            .fine_demand([0, 0])
+            .reserve(f.terrain.device_limit),
         ..room.pages[&0].coarse.request.clone()
     };
     f.terrain.reserved += request.cost.gpu;
@@ -601,7 +602,8 @@ fn canceled_upload_stays_stale_if_the_eye_returns_before_gpu_confirmation() {
         lod: TerrainLod::Fine,
         cost: f.terrain.rooms["yard"]
             .source
-            .fine_cost([0, 0], f.terrain.grass_candidates_per_page),
+            .fine_demand([0, 0])
+            .reserve(f.terrain.device_limit),
         ..draw.coarse.request.clone()
     };
     let pinned = f.terrain.reserved;
@@ -1137,74 +1139,92 @@ fn terrain_detail_radius_selects_fine_pages_and_yields_to_scripted_overrides() {
     assert_eq!(candidates(&f.terrain), 3);
 }
 
-#[test]
-fn grass_limit_charges_the_whole_fine_page_before_building() {
-    use mundus_world::{GrassPatch, Terrain, TerrainSample};
-
-    IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(1).build());
-    for limit in [0, 114_688] {
-        let mut f = Fixture::new(1, false);
-        f.terrain.grass_candidates_per_page = limit;
-        let room = f.terrain.rooms.get_mut("yard").unwrap();
-        let terrain = Terrain {
-            spacing: 4.0,
-            origin: [0.; 2],
-            dimensions: [17; 2],
-            samples: vec![
-                TerrainSample {
-                    height: 0.,
-                    material: 1
-                };
-                17 * 17
-            ],
-        };
-        let patch = GrassPatch {
-            id: "meadow".into(),
-            min: [0.; 2],
-            max: [64.; 2],
-            density: 40.,
-            seed: 7,
-            blade_height: [0.1, 0.2],
-            blade_width: 0.03,
-            color: [0.2, 0.4, 0.1],
-            terrain_materials: vec![1],
-        };
-        room.source = Arc::new(PageSource::new(
-            (&terrain).into(),
-            PageData::Authoring(terrain),
-            vec![patch],
-            room.source.bounds,
-        ));
-        let expected_bytes = room.source.fine_cost([0, 0], 0).gpu + limit as u64 * 72;
-        f.upload(0, 0, true);
+fn wait_for_fine_upload(f: &mut Fixture) {
+    let start = std::time::Instant::now();
+    while matches!(f.terrain.job.as_ref().unwrap().stage, Stage::Reading(_)) {
         f.poll();
-        let coarse_bytes = f.terrain.reserved;
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::yield_now();
+    }
+}
+
+fn dense_grass_fixture(material: u16) -> Fixture {
+    use mundus_world::{GrassPatch, Terrain, TerrainSample};
+    let mut f = Fixture::new(1, false);
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    let terrain = Terrain {
+        spacing: 4.0,
+        origin: [0.; 2],
+        dimensions: [17; 2],
+        samples: vec![
+            TerrainSample {
+                height: 0.,
+                material: 1
+            };
+            17 * 17
+        ],
+    };
+    let patch = GrassPatch {
+        id: "meadow".into(),
+        min: [0.; 2],
+        max: [64.; 2],
+        density: 40.,
+        seed: 7,
+        blade_height: [0.1, 0.2],
+        blade_width: 0.03,
+        color: [0.2, 0.4, 0.1],
+        terrain_materials: vec![material],
+    };
+    room.source = Arc::new(PageSource::new(
+        (&terrain).into(),
+        PageData::Authoring(terrain),
+        vec![patch],
+        room.source.bounds,
+    ));
+    f.upload(0, 0, true);
+    f.poll();
+    f
+}
+
+#[test]
+fn fine_surface_then_grass_use_only_whole_affordable_candidates() {
+    let authored = 64 * 64 * 40;
+    for (pool_blades, device_blades) in [
+        (0, authored),
+        (123, authored),
+        (authored, 124),
+        (authored, authored),
+    ] {
+        let mut f = dense_grass_fixture(1);
+        let demand = f.terrain.rooms["yard"].source.fine_demand([0, 0]);
+        let base = demand.reserve(0).gpu;
+        let pinned = f.terrain.reserved;
         let coarse = f.terrain.binding("yard", [0, 0]);
-        f.terrain.budgets.gpu_bytes = coarse_bytes + expected_bytes - 1;
-        f.terrain
-            .schedule(&mut f.rooms, &mut f.world.commands(), None)
-            .unwrap();
+        f.terrain.budgets.gpu_bytes = pinned + base - 1;
+        f.schedule();
         assert!(f.terrain.held_page("yard", [0, 0]));
         assert!(f.terrain.job.is_none());
-        assert_eq!(f.terrain.reserved, coarse_bytes);
+        assert_eq!(f.terrain.reserved, pinned);
         assert_eq!(f.terrain.binding("yard", [0, 0]), coarse);
 
-        f.terrain.budgets.gpu_bytes += 1;
-        f.terrain
-            .schedule(&mut f.rooms, &mut f.world.commands(), None)
-            .unwrap();
+        let available = base + pool_blades as u64 * 72 + 71;
+        f.terrain.budgets.gpu_bytes = pinned + available;
+        f.terrain.device_limit = base + device_blades as u64 * 72 + 71;
+        f.schedule();
         let job = f.terrain.job.take().unwrap();
-        assert_eq!(job.request.lod, TerrainLod::Fine);
-        assert_eq!(job.request.cost.gpu, expected_bytes);
-        assert_eq!(f.terrain.reserved, f.terrain.budgets.gpu_bytes);
+        let expected = pool_blades.min(device_blades);
+        let bytes = base + expected as u64 * 72;
+        assert_eq!(job.request.cost.grass_candidates, expected);
+        assert_eq!(job.request.cost.gpu, bytes);
+        assert_eq!(f.terrain.reserved, pinned + bytes);
         let Stage::Reading(task) = job.stage else {
-            panic!("expected a page worker");
+            panic!("expected a page worker")
         };
         let built = block_on(task).0.unwrap();
-        assert_eq!(built.bytes, expected_bytes);
+        assert_eq!(built.bytes, bytes);
         assert_eq!(
             (built.counts.candidates, built.counts.blades),
-            (limit, limit)
+            (expected, expected)
         );
         assert_eq!(
             built
@@ -1212,9 +1232,87 @@ fn grass_limit_charges_the_whole_fine_page_before_building() {
                 .iter()
                 .map(|(mesh, _)| mesh.count_vertices())
                 .sum::<usize>(),
-            limit * 3
+            expected * 3
         );
     }
+}
+
+#[test]
+fn partial_grass_is_replaced_only_after_full_upload_and_retired_after_ack() {
+    let mut f = dense_grass_fixture(1);
+    let demand = f.terrain.rooms["yard"].source.fine_demand([0, 0]);
+    let small = demand.reserve(demand.reserve(0).gpu + 72 * 3);
+    let full = demand.reserve(f.terrain.device_limit);
+    let pinned = f.terrain.reserved;
+    f.terrain.budgets.gpu_bytes = pinned + small.gpu;
+    f.schedule();
+    wait_for_fine_upload(&mut f);
+    f.confirm();
+    let old = f.terrain.binding("yard", [0, 0]);
+    f.world.flush();
+    let old_grass = f.terrain.rooms["yard"].pages[&0]
+        .fine
+        .as_ref()
+        .unwrap()
+        .grass_entities[0];
+    assert!(f.world.get_entity(old_grass).is_ok());
+
+    f.terrain.budgets.gpu_bytes = pinned + small.gpu + full.gpu;
+    // A second allocation is still waiting for render-world release.
+    let mut request = f.terrain.rooms["yard"].pages[&0].coarse.request.clone();
+    f.terrain.reserved += request.cost.gpu;
+    request.generation += 10;
+    f.terrain.retired.push(Retired {
+        request,
+        ids: vec![],
+        compact: None,
+        counts: default(),
+    });
+    f.schedule();
+    assert!(f.terrain.job.is_none());
+    f.release();
+    f.schedule();
+    assert_eq!(f.terrain.reserved, f.terrain.budgets.gpu_bytes);
+    assert_eq!(
+        f.terrain
+            .job
+            .as_ref()
+            .unwrap()
+            .request
+            .cost
+            .grass_candidates,
+        163_840
+    );
+    wait_for_fine_upload(&mut f);
+    assert_eq!(f.terrain.binding("yard", [0, 0]), old);
+    f.confirm();
+    f.world.flush();
+    assert!(f.world.get_entity(old_grass).is_err());
+    assert_ne!(f.terrain.binding("yard", [0, 0]), old);
+    assert_eq!(f.terrain.retired.len(), 1);
+    assert_eq!(f.terrain.reserved, pinned + small.gpu + full.gpu);
+    f.release();
+    assert_eq!(f.terrain.reserved, pinned + full.gpu);
+    f.schedule();
+    assert!(f.terrain.job.is_none());
+}
+
+#[test]
+fn terrain_mask_releases_unused_grass_reservation_without_triggering_rebuilds() {
+    let mut f = dense_grass_fixture(2);
+    let pinned = f.terrain.reserved;
+    let demand = f.terrain.rooms["yard"].source.fine_demand([0, 0]);
+    let base = demand.reserve(0).gpu;
+    f.schedule();
+    assert_eq!(f.terrain.reserved, pinned + base + 163_840 * 72);
+    wait_for_fine_upload(&mut f);
+    assert_eq!(f.terrain.reserved, pinned + base);
+    f.confirm();
+    let page = f.terrain.rooms["yard"].pages[&0].fine.as_ref().unwrap();
+    assert_eq!(page.allocation.request.cost.grass_candidates, 163_840);
+    assert_eq!(page.allocation.buffers.counts.blades, 0);
+    f.schedule();
+    assert!(f.terrain.job.is_none());
 }
 
 #[test]
@@ -1270,7 +1368,6 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
         bounds,
     );
     let source = PageSource::new(layout, PageData::Authoring(terrain), patches, bounds);
-    let limit = crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE;
     let request = Request {
         space: "yard".into(),
         digest: None,
@@ -1281,10 +1378,10 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
         coord: [0, 0],
         lod: TerrainLod::Fine,
         view: "main",
-        cost: source.fine_cost([0, 0], limit),
+        cost: source.fine_demand([0, 0]).reserve(1 << 20),
     };
     let vfs = Arc::new(Vfs::new(vec![]));
-    let (built, read) = source.build(vfs.clone(), &request, None, None, limit);
+    let (built, read) = source.build(vfs.clone(), &request, None, None);
     let built = built.unwrap();
     assert_eq!(read, 0);
     assert_eq!(built.bytes, request.cost.gpu);
@@ -1302,7 +1399,7 @@ fn fine_page_grass_reservation_matches_ordered_worker_output() {
             (32 * 3, Color::srgb(0.0, 1.0, 0.0)),
         ],
     );
-    let (direct, _) = direct.build(vfs, &request, None, None, limit);
+    let (direct, _) = direct.build(vfs, &request, None, None);
     let direct = direct.unwrap();
     assert_eq!(built.grass.len(), direct.grass.len());
     for ((indexed, _), (direct, _)) in built.grass.iter().zip(&direct.grass) {

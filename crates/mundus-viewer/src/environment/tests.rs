@@ -120,7 +120,7 @@ fn grass(
         &GrassPatchIndex::new(patches),
         [[0.; 2], [1.; 2]],
         [0; 2],
-        crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE,
+        128,
         false,
         |xz| terrain.surface_at(xz),
         publish,
@@ -247,6 +247,49 @@ fn deterministic_grass_follows_surface_and_material_edits() {
 }
 
 #[test]
+fn grass_meshes_split_at_representable_draws_without_losing_the_remainder() {
+    for anchors in [false, true] {
+        let capacity = super::blade_mesh_batches(usize::MAX, anchors)
+            .next()
+            .unwrap();
+        assert!(u32::try_from(capacity * 3).is_ok());
+        assert!(capacity * super::blade_bytes(anchors) <= isize::MAX as usize);
+        assert_eq!(
+            super::blade_mesh_batches(capacity + 3, anchors).collect::<Vec<_>>(),
+            [capacity, 3]
+        );
+        assert_eq!(super::blade_mesh_batches(0, anchors).next(), None);
+    }
+}
+
+#[test]
+fn reserving_the_rounded_population_preserves_authored_patch_allocation() {
+    let mut a = patch();
+    a.density = 1.5;
+    let mut b = patch();
+    b.density = 1.9;
+    b.seed += 1;
+    let patches = GrassPatchIndex::new(vec![a, b]);
+    let terrain = terrain();
+    let generate = |limit| {
+        let mut batches = Vec::new();
+        super::grass(
+            &patches,
+            [[0.; 2], [1.; 2]],
+            [0; 2],
+            limit,
+            false,
+            |xz| terrain.surface_at(xz),
+            |mesh, _| batches.push(positions(&mesh).to_vec()),
+        );
+        batches
+    };
+    let rounded = generate(3);
+    assert_eq!(rounded.iter().map(Vec::len).collect::<Vec<_>>(), [6, 3]);
+    assert_eq!(rounded, generate(usize::MAX));
+}
+
+#[test]
 fn extreme_densities_share_the_page_candidate_budget_before_sampling() {
     let mut dense = patch();
     dense.density = f32::MAX;
@@ -254,7 +297,7 @@ fn extreme_densities_share_the_page_candidate_budget_before_sampling() {
     let counts = grass(vec![dense.clone(), dense], &terrain(), |mesh, _| {
         sizes.push(mesh.count_vertices());
     });
-    let limit = crate::config::DEFAULT_GRASS_CANDIDATES_PER_PAGE;
+    let limit = 128;
     assert_eq!(counts.candidates, limit);
     assert_eq!(counts.blades, counts.candidates);
     assert_eq!(counts.meshes, 2);

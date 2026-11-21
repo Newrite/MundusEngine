@@ -16,9 +16,6 @@ use mundus_world::{
 };
 use std::sync::Arc;
 
-// Three vertices, each with an f32 position and normal.
-const GRASS_BLADE_BYTES: u64 = 3 * (12 + 12);
-
 pub(super) struct OverviewMesh {
     pub compact: Option<compact::Page>,
     pub mesh: Mesh,
@@ -52,6 +49,36 @@ pub(super) struct Cost {
     pub logical: u64,
     pub read: u64,
     pub gpu: u64,
+    pub grass_candidates: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FineDemand {
+    surface: Cost,
+    pub authored_candidates: usize,
+    blade_bytes: u64,
+}
+
+impl FineDemand {
+    /// The surface is mandatory. Only whole optional blades use its remaining bytes.
+    pub fn reserve(self, available: u64) -> Cost {
+        let capacity = available.saturating_sub(self.surface.gpu) / self.blade_bytes;
+        let candidates = self
+            .authored_candidates
+            .min(usize::try_from(capacity).unwrap_or(usize::MAX));
+        let blade_bytes = (candidates as u64)
+            .checked_mul(self.blade_bytes)
+            .expect("grass capacity was derived from available bytes");
+        Cost {
+            gpu: self
+                .surface
+                .gpu
+                .checked_add(blade_bytes)
+                .expect("blades fit in bytes remaining after the surface"),
+            grass_candidates: candidates,
+            ..self.surface
+        }
+    }
 }
 
 impl PageSource {
@@ -121,7 +148,7 @@ impl PageSource {
     }
 
     fn blade_bytes(&self) -> u64 {
-        GRASS_BLADE_BYTES + u64::from(self.blade_fade.is_some()) * (3 * 8)
+        environment::blade_bytes(self.blade_fade.is_some()) as u64
     }
 
     fn clump_grid(&self, tile: TerrainTile) -> Option<(clumps::Grid, Bounds)> {
@@ -212,6 +239,7 @@ impl PageSource {
         Cost {
             logical,
             read,
+            grass_candidates: 0,
             gpu: vertices * 40
                 + triangles * 12
                 + if lod == TerrainLod::Coarse || self.blade_fade.is_some() {
@@ -233,15 +261,13 @@ impl PageSource {
             0
         }
     }
-    pub(super) fn fine_cost(&self, coord: [u32; 2], grass_limit: usize) -> Cost {
-        let mut cost = self.surface_cost(coord, TerrainLod::Fine);
-        let grass = environment::grass_candidates(
-            &self.patches,
-            self.layout.page_bounds(coord).expect("valid page"),
-            grass_limit,
-        );
-        cost.gpu += grass as u64 * self.blade_bytes();
-        cost
+    pub(super) fn fine_demand(&self, coord: [u32; 2]) -> FineDemand {
+        let bounds = self.layout.page_bounds(coord).expect("valid page");
+        FineDemand {
+            surface: self.surface_cost(coord, TerrainLod::Fine),
+            authored_candidates: self.patches.clipped(bounds).total_population().round() as usize,
+            blade_bytes: self.blade_bytes(),
+        }
     }
     pub(super) fn build(
         &self,
@@ -249,7 +275,6 @@ impl PageSource {
         r: &Request,
         snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
         appearance: Option<&TerrainAppearance>,
-        grass_limit: usize,
     ) -> (Result<Built, String>, u64) {
         let page = match &self.data {
             PageData::Editor => (
@@ -287,7 +312,7 @@ impl PageSource {
         };
         (
             page.0
-                .and_then(|page| self.build_meshes(page, r, appearance, grass_limit)),
+                .and_then(|page| self.build_meshes(page, r, appearance)),
             page.1,
         )
     }
@@ -296,7 +321,6 @@ impl PageSource {
         page: TerrainPage,
         r: &Request,
         appearance: Option<&TerrainAppearance>,
-        grass_limit: usize,
     ) -> Result<Built, String> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.terrain.mesh").entered();
@@ -316,7 +340,7 @@ impl PageSource {
                 &self.patches,
                 self.layout.page_bounds(r.coord).expect("valid page"),
                 r.coord,
-                grass_limit,
+                r.cost.grass_candidates,
                 self.blade_fade.is_some(),
                 |xz| self.layout.fine_surface_at(r.coord, &page, xz),
                 |mesh, material| grass.push((mesh, material)),
@@ -404,7 +428,12 @@ impl PageSource {
         };
         // A triangulated disk has fewer than two triangles per vertex.
         let gpu = logical / 18 * (40 + 2 * 12) + self.clump_reservation(tile.level);
-        Some(Cost { logical, read, gpu })
+        Some(Cost {
+            logical,
+            read,
+            gpu,
+            grass_candidates: 0,
+        })
     }
 
     fn note_grass(
@@ -808,8 +837,8 @@ mod tests {
             clumps::RESERVATION
         );
         assert_eq!(
-            source.fine_cost([0, 0], 0).gpu,
-            legacy.fine_cost([0, 0], 0).gpu
+            source.fine_demand([0, 0]).surface.gpu,
+            legacy.fine_demand([0, 0]).surface.gpu
         );
         assert!(source.page_clump_grid(first, TerrainLod::Fine).is_none());
         assert_eq!(
@@ -893,7 +922,8 @@ mod tests {
                 .filter(|point| point.x < 64.0 && point.y < 64.0)
                 .all(|point| contains(&coarse, *point))
         );
-        let previous = source.fine_cost([0, 0], 17);
+        let demand = source.fine_demand([0, 0]);
+        let previous = demand.reserve(demand.surface.gpu + 17 * 72);
         let mut request = Request {
             digest: None,
             space: "meadow".into(),
@@ -907,28 +937,19 @@ mod tests {
             cost: previous,
         };
         let plain = source
-            .build_meshes(
-                page([0, 0], TerrainLod::Fine),
-                &request,
-                Some(&appearance),
-                17,
-            )
+            .build_meshes(page([0, 0], TerrainLod::Fine), &request, Some(&appearance))
             .unwrap();
         source.enable_blade_fade([52.0, 112.0], 112.0);
         assert_eq!(source.blade_fade(), Some([52.0, 112.0]));
-        request.cost = source.fine_cost([0, 0], 17);
+        let demand = source.fine_demand([0, 0]);
+        request.cost = demand.reserve(demand.surface.gpu + 17 * 96);
         assert_eq!(
             request.cost.gpu - previous.gpu,
             clumps::RESERVATION + 17 * 24
         );
         assert!(source.page_clump_grid(first, TerrainLod::Fine).is_some());
         let faded = source
-            .build_meshes(
-                page([0, 0], TerrainLod::Fine),
-                &request,
-                Some(&appearance),
-                17,
-            )
+            .build_meshes(page([0, 0], TerrainLod::Fine), &request, Some(&appearance))
             .unwrap();
         assert_eq!(faded.counts.blades, plain.counts.blades);
         assert!(faded.mesh.count_vertices() > plain.mesh.count_vertices());
