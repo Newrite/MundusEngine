@@ -642,6 +642,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if let Some(policy) = settings.static_shadow_lod {
         render::shadow_lod::install(&mut app, policy);
     }
+    if let Some(budget) = settings.static_group_hiz_budget {
+        render::static_group_hiz::install(&mut app, budget);
+    }
     #[cfg(feature = "tracy")]
     if settings.tracy {
         render::turn_probe::install(&mut app);

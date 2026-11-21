@@ -1,5 +1,6 @@
 pub(crate) mod gpu_frame_timing;
 pub(crate) mod shadow_lod;
+pub(crate) mod static_group_hiz;
 #[cfg(feature = "tracy")]
 pub(crate) mod turn_probe;
 pub(crate) mod viewport_depth;
@@ -161,6 +162,7 @@ fn setup(
     mut materials: ResMut<Assets<Aperture>>,
     editor: Option<Res<Editor>>,
     viewport_depth: Option<Res<viewport_depth::ViewportDepth>>,
+    static_hiz: Option<Res<static_group_hiz::Settings>>,
     settings: Option<ResMut<EguiGlobalSettings>>,
     exterior: Res<ExteriorView>,
     mut scattering: ResMut<Assets<ScatteringMedium>>,
@@ -194,7 +196,7 @@ fn setup(
         ..portal_projection.clone()
     };
     let mut main_camera = Camera3d::default();
-    if viewport_depth.is_some() {
+    if viewport_depth.is_some() || static_hiz.is_some() {
         main_camera.depth_texture_usages = (TextureUsages::from(main_camera.depth_texture_usages)
             | TextureUsages::TEXTURE_BINDING)
             .into();

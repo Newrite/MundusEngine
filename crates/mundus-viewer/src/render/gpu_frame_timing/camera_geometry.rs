@@ -18,8 +18,9 @@ use bevy::{
         system::{ReadOnlySystemParam, SystemParamItem, lifetimeless::SRes},
     },
     pbr::{
-        DrawDepthOnlyPrepass, DrawMaterial, DrawPrepass, PendingMeshMaterialQueues,
-        PendingPrepassMeshMaterialQueues, RenderMeshInstances, StaticMeshInstanceBuffers,
+        DrawDepthOnlyPrepass, DrawMaterial, DrawPrepass, DrawStaticIndexedMaterial,
+        PendingMeshMaterialQueues, PendingPrepassMeshMaterialQueues, RenderMeshInstances,
+        StaticIndexedDraws, StaticMeshInstanceBuffers,
     },
     prelude::*,
     render::{
@@ -159,6 +160,7 @@ type DrawInputs = (
     SRes<RenderMeshInstances>,
     SRes<RenderAssets<RenderMesh>>,
     SRes<StaticMeshInstanceBuffers>,
+    Option<SRes<StaticIndexedDraws>>,
 );
 
 // The stock tuple returns Skip even when a preceding bind/pipeline command rejects the
@@ -173,9 +175,14 @@ impl<P: CameraPhase, C: RenderCommand<P>> RenderCommand<P> for Measured<C> {
         item: &P,
         (view, view_entity): ROQueryItem<'w, '_, Self::ViewQuery>,
         entity: Option<ROQueryItem<'w, '_, Self::ItemQuery>>,
-        (params, capture, (entities, meshes, buffers)): SystemParamItem<'w, '_, Self::Param>,
+        (params, capture, (entities, meshes, buffers, indirect)): SystemParamItem<
+            'w,
+            '_,
+            Self::Param,
+        >,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
+        let before = indirect.as_ref().map(|draws| draws.issued());
         let result = C::render(item, view, entity, params, pass);
         if capture.view.map(|v| v.0) != Some(view_entity) {
             return result;
@@ -183,6 +190,11 @@ impl<P: CameraPhase, C: RenderCommand<P>> RenderCommand<P> for Measured<C> {
         let start = Instant::now();
         let mut phase = capture.phases[P::INDEX].lock().unwrap();
         phase.observe(&result, || {
+            // The existing direct receipt cannot infer an indirect count from the
+            // original model range. GPU readback owns these per-frame arguments.
+            if before != indirect.as_ref().map(|draws| draws.issued()) {
+                return None;
+            }
             let id = entities.mesh_asset_id(item.main_entity())?;
             let mesh = meshes.get(id)?;
             let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
@@ -227,13 +239,16 @@ impl<P: CameraPhase> Commands<P> {
     }
 }
 
-fn register<P, C>(world: &mut World)
+fn register<P, C, Registered: 'static>(world: &mut World)
 where
     P: CameraPhase,
     C: RenderCommand<P> + Send + Sync + 'static,
     C::Param: ReadOnlySystemParam,
 {
-    let id = world.resource::<DrawFunctions<P>>().read().id::<C>();
+    let id = world
+        .resource::<DrawFunctions<P>>()
+        .read()
+        .id::<Registered>();
     let measured = RenderCommandState::<P, Measured<C>>::new(world);
     let mut commands = world.get_resource_or_insert_with(|| Commands::<P> {
         alternate: Vec::new(),
@@ -244,11 +259,16 @@ where
 pub(super) fn install(app: &mut App) {
     let render = app.sub_app_mut(RenderApp);
     let world = render.world_mut();
-    register::<Opaque3d, DrawMaterial>(world);
-    register::<AlphaMask3d, DrawMaterial>(world);
-    register::<Opaque3dPrepass, DrawPrepass>(world);
-    register::<Opaque3dPrepass, DrawDepthOnlyPrepass>(world);
-    register::<AlphaMask3dPrepass, DrawPrepass>(world);
+    if world.contains_resource::<StaticIndexedDraws>() {
+        register::<Opaque3d, DrawStaticIndexedMaterial, DrawMaterial>(world);
+        register::<AlphaMask3d, DrawStaticIndexedMaterial, DrawMaterial>(world);
+    } else {
+        register::<Opaque3d, DrawMaterial, DrawMaterial>(world);
+        register::<AlphaMask3d, DrawMaterial, DrawMaterial>(world);
+    }
+    register::<Opaque3dPrepass, DrawPrepass, DrawPrepass>(world);
+    register::<Opaque3dPrepass, DrawDepthOnlyPrepass, DrawDepthOnlyPrepass>(world);
+    register::<AlphaMask3dPrepass, DrawPrepass, DrawPrepass>(world);
     render
         .init_resource::<MainCamera>()
         .init_resource::<Capture>()
@@ -479,7 +499,7 @@ mod tests {
         let stock_id = functions.write().add_with::<DrawMaterial, _>(stock);
         let other_id = functions.write().add_with::<(), _>(other);
         world.insert_resource(functions);
-        register::<Opaque3d, DrawMaterial>(&mut world);
+        register::<Opaque3d, DrawMaterial, DrawMaterial>(&mut world);
         world.resource_scope(|world, mut commands: Mut<Commands<Opaque3d>>| {
             let functions = world.resource::<DrawFunctions<Opaque3d>>();
             let address = |id: DrawFunctionId| {

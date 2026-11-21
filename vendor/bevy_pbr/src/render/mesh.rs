@@ -67,8 +67,9 @@ use bevy_render::{
     mesh::{allocator::MeshAllocator, RenderMesh, RenderMeshBufferInfo},
     render_asset::RenderAssets,
     render_phase::{
-        BinnedRenderPhasePlugin, InputUniformIndex, PhaseItem, PhaseItemExtraIndex, RenderCommand,
-        RenderCommandResult, SortedRenderPhasePlugin, TrackedRenderPass,
+        BinnedRenderPhasePlugin, CachedRenderPipelinePhaseItem, InputUniformIndex, PhaseItem,
+        PhaseItemExtraIndex, RenderCommand, RenderCommandResult, SortedRenderPhasePlugin,
+        TrackedRenderPass,
     },
     render_resource::*,
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
@@ -4694,6 +4695,78 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
 
 pub struct DrawMesh;
 
+/// An optional, current-view source of indexed arguments for model-only static
+/// groups. The normal command has already bound the pipeline, material, model
+/// and vertex/index slabs. Unknown commands keep their original direct range.
+pub trait StaticIndexedDrawSource: Send + Sync + 'static {
+    fn arguments(&self, draw: StaticIndexedDraw) -> Option<(&Buffer, u64)>;
+}
+
+#[derive(Resource)]
+pub struct StaticIndexedDraws {
+    pub source: Box<dyn StaticIndexedDrawSource>,
+    issued: AtomicU64,
+}
+impl StaticIndexedDraws {
+    pub fn new(source: Box<dyn StaticIndexedDrawSource>) -> Self {
+        Self { source, issued: AtomicU64::new(0) }
+    }
+    /// Advances only when the ready mesh command chooses indexed-indirect arguments.
+    pub fn issued(&self) -> u64 {
+        self.issued.load(Ordering::Relaxed)
+    }
+}
+
+pub struct StaticIndexedDraw {
+    pub view: Entity,
+    pub phase: TypeId,
+    pub pipeline: CachedRenderPipelineId,
+    pub entity: MainEntity,
+    pub mesh: AssetId<Mesh>,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub instances: core::ops::Range<u32>,
+}
+
+/// The main material command can consume a per-view indirect instance count.
+pub struct DrawMaterialMesh;
+
+impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
+    type Param = (
+        <DrawMesh as RenderCommand<P>>::Param,
+        Option<SRes<StaticIndexedDraws>>,
+    );
+    type ViewQuery = (Entity, Has<PreprocessBindGroups>);
+    type ItemQuery = ();
+
+    fn render<'w>(
+        item: &P,
+        (view, preprocess): ROQueryItem<Self::ViewQuery>,
+        _: Option<()>,
+        (params, source): SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let source = source.map(|s| s.into_inner());
+        DrawMesh::render_geometry(
+            item, preprocess, params, pass,
+            |_, _, _| None,
+            |mesh, first_index, index_count, instances| {
+                let phase = TypeId::of::<P>();
+                if phase != TypeId::of::<Opaque3d>() && phase != TypeId::of::<AlphaMask3d>() {
+                    return None;
+                }
+                let source = source?;
+                let args = source.source.arguments(StaticIndexedDraw {
+                    view, phase, pipeline: item.cached_pipeline(), entity: item.main_entity(),
+                    mesh, first_index, index_count, instances,
+                })?;
+                source.issued.fetch_add(1, Ordering::Relaxed);
+                Some(args)
+            },
+        )
+    }
+}
+
 /// Shadow-only geometry override. The source material and model bind groups
 /// have already been bound by the prepass command tuple.
 pub struct DrawShadowMesh;
@@ -4733,6 +4806,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
                     allocator,
                 )
             },
+            |_, _, _, _| None,
         )
     }
 }
@@ -4758,9 +4832,11 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         params: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        Self::render_geometry(item, has_preprocess_bind_group, params, pass, |_, _, _| {
-            None
-        })
+        Self::render_geometry(
+            item, has_preprocess_bind_group, params, pass,
+            |_, _, _| None,
+            |_, _, _, _| None,
+        )
     }
 }
 
@@ -4785,6 +4861,7 @@ impl DrawMesh {
             &'w RenderAssets<RenderMesh>,
             &'w MeshAllocator,
         ) -> Option<ShadowDrawGeometry<'w>>,
+        indirect: impl FnOnce(AssetId<Mesh>, u32, u32, core::ops::Range<u32>) -> Option<(&'w Buffer, u64)>,
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
@@ -4832,6 +4909,7 @@ impl DrawMesh {
             (0, vertex_buffer_slice.range)
         };
         pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(vertex_offset..));
+        let static_group = static_range.is_some();
         let batch_range = static_range.unwrap_or_else(|| item.batch_range().clone());
 
         // Draw either directly or indirectly, as appropriate. If we're in
@@ -4850,12 +4928,14 @@ impl DrawMesh {
 
                 match item.extra_index() {
                     PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
-                        pass.draw_indexed(
-                            index_buffer_slice.range.start
-                                ..(index_buffer_slice.range.start + *count),
-                            vertices.start as i32,
-                            batch_range.clone(),
-                        );
+                        let first = index_buffer_slice.range.start;
+                        if static_group && vertices.start == 0
+                            && let Some((arguments, offset)) = indirect(mesh_asset_id, first, *count, batch_range.clone())
+                        {
+                            pass.draw_indexed_indirect(arguments, offset);
+                        } else {
+                            pass.draw_indexed(first..(first + *count), vertices.start as i32, batch_range.clone());
+                        }
                     }
                     PhaseItemExtraIndex::IndirectParametersIndex {
                         range: indirect_parameters_range,

@@ -95,6 +95,8 @@ pub struct Overrides {
     exterior_shadows: Option<ExteriorShadows>,
     #[serde(deserialize_with = "specified")]
     static_shadow_lod: Option<StaticShadowLod>,
+    #[serde(deserialize_with = "specified")]
+    static_group_hiz_budget_us: Option<NonZeroU64>,
     #[serde(deserialize_with = "object")]
     terrain_colors: BTreeMap<u16, [f32; 3]>,
     #[serde(deserialize_with = "optional_object")]
@@ -311,6 +313,7 @@ pub struct Settings {
     pub ray_irradiance: Option<crate::rtgi::Settings>,
     pub dlaa: bool,
     pub static_shadow_lod: Option<StaticShadowLod>,
+    pub static_group_hiz_budget: Option<Duration>,
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
     pub static_mesh_batch_gpu_bytes: u64,
@@ -484,6 +487,10 @@ impl Overrides {
                 shadows: self.exterior_shadows.or(file.exterior_shadows),
             },
             static_shadow_lod: self.static_shadow_lod.or(file.static_shadow_lod),
+            static_group_hiz_budget: self
+                .static_group_hiz_budget_us
+                .or(file.static_group_hiz_budget_us)
+                .map(|us| Duration::from_micros(us.get())),
             terrain_colors,
             terrain_grass: self.terrain_grass.or(file.terrain_grass),
             load_delay: Duration::from_millis(

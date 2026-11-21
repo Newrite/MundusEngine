@@ -238,6 +238,17 @@ impl DepthStencilAttachment {
         self.depth_stencil_view_attachment.get_attachment(store)
     }
 
+    /// A stored depth pass has consumed this frame's explicit clear. Sampling
+    /// this attachment now observes the depth that its next pass will load.
+    pub fn has_current_depth(&self) -> bool {
+        match &self.depth_stencil_view_attachment.depth_stencil_data {
+            DepthStencilData::DepthOnly { depth_clear_value: Some(_), depth_is_first_call }
+            | DepthStencilData::DepthStencil { depth_clear_value: Some(_), depth_is_first_call, .. } =>
+                !depth_is_first_call.load(Ordering::Relaxed),
+            _ => false,
+        }
+    }
+
     /// Marks this depth attachment as unused this frame so that it'll be
     /// cleared at first use.
     pub fn prepare_for_new_frame(&self) {
