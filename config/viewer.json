@@ -3,6 +3,7 @@
     "gpu_bytes": 67108864,
     "read_bytes": 16777216
   },
+  "mesh_schedule_budget_us": 1000,
   "mesh": {
     "gpu_bytes": 67108864,
     "read_bytes": 16777216

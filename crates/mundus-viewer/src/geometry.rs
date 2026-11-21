@@ -7,13 +7,15 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{self, BufWriter, Write},
+    num::NonZeroU64,
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
-    config::MeshAttachments,
+    config::{DEFAULT_MESH_SCHEDULE_BUDGET_US, MeshAttachments},
+    frame_budget::FrameBudget,
     stream::{PlacementDemand, Stream},
     texture::Budgets,
 };
@@ -190,6 +192,8 @@ pub struct MeshStream {
     held: BTreeMap<usize, usize>,
     failed_detail: BTreeMap<usize, usize>,
     budgets: Budgets,
+    schedule_budget: Duration,
+    ready_deferred: bool,
     max_buffer_size: Option<u64>,
     delay: Duration,
     frame: u64,
@@ -242,6 +246,8 @@ impl MeshStream {
             held: default(),
             failed_detail: default(),
             budgets,
+            schedule_budget: Duration::from_micros(DEFAULT_MESH_SCHEDULE_BUDGET_US.get()),
+            ready_deferred: false,
             max_buffer_size: None,
             delay,
             frame: 0,
@@ -252,7 +258,11 @@ impl MeshStream {
     }
 
     pub fn settled(&self) -> bool {
-        self.job.is_none() && self.retired.is_empty()
+        self.job.is_none() && self.retired.is_empty() && !self.ready_deferred
+    }
+    pub fn with_schedule_budget(mut self, micros: NonZeroU64) -> Self {
+        self.schedule_budget = Duration::from_micros(micros.get());
+        self
     }
     pub fn with_retained_detail_budget(mut self, bytes: u64) -> Self {
         self.retained_budget = bytes;
@@ -461,7 +471,7 @@ impl MeshStream {
             .values()
             .map(|l| l.allocation.bytes)
             .chain(std::iter::once(self.retained_bytes))
-            .chain(self.shadow.loaded.values().map(|l| l.allocation.bytes))
+            .chain(std::iter::once(self.shadow.loaded_bytes))
             .chain(self.retired.iter().map(|(r, _)| r.bytes))
             .chain(self.job.iter().map(|j| j.allocation.bytes))
             .sum()
@@ -571,9 +581,10 @@ impl MeshStream {
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
 
-    fn reconcile(&mut self) {
-        self.reconcile_shadow();
-        self.reconcile_retained();
+    fn reconcile_with_budget(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
+        self.ready_deferred = false;
+        self.reconcile_shadow(budget);
+        self.reconcile_retained(budget);
         let remove: Vec<_> = self
             .live
             .keys()
@@ -720,26 +731,39 @@ impl MeshStream {
         }
     }
 
-    fn schedule(&mut self) {
+    fn schedule_with_budget(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
         if self.max_buffer_size.is_none() || self.job.is_some() || !self.retired.is_empty() {
             return;
         }
         let free = self.budgets.gpu_bytes - self.reserved();
-        let shadow_bytes = self
-            .shadow
-            .loaded
-            .values()
-            .map(|l| l.allocation.bytes)
-            .sum::<u64>();
-        let reclaimable = free + self.retained_bytes + shadow_bytes;
-        let mut order: Vec<_> = self.demand.iter().map(|(&slot, d)| (slot, *d)).collect();
-        order.sort_unstable_by_key(|(slot, d)| {
-            (self.active(*slot).is_some(), d.main.is_none(), *slot)
-        });
+        let mut order: Vec<_> = self
+            .demand
+            .iter()
+            .map(|(&slot, &d)| ((self.active(slot).is_some(), d.main.is_none(), slot), d))
+            .collect();
+        order.sort_unstable_by_key(|(priority, _)| *priority);
         let mut waiting_for_coarse = false;
-        for (slot, d) in order {
+        for ((_, _, slot), d) in order {
+            // Transfers preserve the physical reservation but can change which
+            // detail handles are reclaimable for the next candidate.
+            let shadow_bytes = self.shadow.loaded_bytes;
+            let reclaimable = free + self.retained_bytes + shadow_bytes;
             let current = self.active(slot).map(|l| l.allocation.tier);
             let coarse = self.coarse(slot);
+            // Cold coverage may start a real read alongside deferred handle
+            // swaps. Keep their confirmed targets safe from pressure eviction.
+            if self.ready_deferred {
+                if current.is_some() {
+                    break; // All remaining slots already have visible coverage.
+                }
+                let (_, required, _) = self.range_size(Tier {
+                    slot,
+                    level: coarse,
+                });
+                if required > free {
+                    continue;
+                }
+            }
             let wanted = if current.is_some() { d.level() } else { coarse };
             if self.failed_detail.get(&slot) == Some(&wanted) {
                 continue;
@@ -853,30 +877,44 @@ impl MeshStream {
                 .get(&slot)
                 .is_some_and(|l| l.allocation.tier == tier)
             {
-                self.promote_shadow(slot);
-                return;
-            }
-            if self
+                self.transfer_ready(slot, Self::promote_shadow, budget);
+            } else if self
                 .retained
                 .get(&slot)
                 .is_some_and(|r| r.loaded.allocation.tier == tier)
             {
-                self.reuse_detail(slot);
-                return;
-            }
-            let bytes = self.range_size(tier).1;
-            if bytes > free {
-                if shadow_bytes > 0 {
-                    self.release_shadow_bytes(bytes - free);
+                self.transfer_ready(slot, Self::reuse_detail, budget);
+            } else {
+                let bytes = self.range_size(tier).1;
+                if bytes > free {
+                    if shadow_bytes > 0 {
+                        self.release_shadow_bytes(bytes - free);
+                    } else {
+                        self.release_retained_bytes(bytes - free);
+                    }
                 } else {
-                    self.release_retained_bytes(bytes - free);
+                    self.start(tier, wanted, shadow::Owner::Visible);
                 }
                 return;
             }
-            self.start(tier, wanted, shadow::Owner::Visible);
-            return;
+            if self.ready_deferred || !self.retired.is_empty() {
+                return;
+            }
         }
         self.schedule_shadow(free);
+    }
+
+    fn transfer_ready(
+        &mut self,
+        slot: usize,
+        transfer: fn(&mut Self, usize),
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
+    ) {
+        let done = budget.run(|| {
+            transfer(self, slot);
+            Some(())
+        });
+        self.ready_deferred |= done.is_none();
     }
 
     fn fall_back(&mut self, detail: Tier) {
@@ -1083,15 +1121,16 @@ pub fn update(
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.geometry").entered();
     geometry.frame += 1;
+    let mut budget = FrameBudget::new(geometry.schedule_budget, Instant::now);
     if let Err(err) = geometry.collect(&projected).and_then(|()| {
-        geometry.reconcile();
+        geometry.reconcile_with_budget(&mut budget);
         geometry.poll(&mut meshes, &mut inverse_bindposes)
     }) {
         error!("mesh streaming: {err}");
         exit.write(AppExit::error());
         return;
     }
-    geometry.schedule();
+    geometry.schedule_with_budget(&mut budget);
     if let Err(err) = stream.bind_geometry(&mut geometry, &projected, &mut commands) {
         error!("mesh draw LOD trace: {err}");
         exit.write(AppExit::error());
