@@ -8024,3 +8024,35 @@ big_space, семь источников по экосистеме и актуа
   на двух независимых root. Точность и streaming имеют разные границы
   ответственности. Runtime-решение привязано к порогу точности целевого
   мира, порталам и проверке объёма instance reupload при rebase.
+
+## Реализация 120 FPS с RTGI и DLAA
+
+Старт на `bba898c`. Исходная сцена — packed Coastal Continental,
+3440×1440 Vulkan на RTX 4070. Проверяем 8,33 мс при нативном DLAA и
+реальном RTGI, включая развороты и движение у земли. Цель остаётся
+активной до сквозной нативной приёмки.
+[План и условия проверки](RTGI_DLAA_120_PLAN.md)
+
+Основной профиль — растровое прямое освещение, отдельные тени и
+отражения, диффузный RTGI с ограниченной рабочей областью. Solari и
+path tracing — эталоны малой сцены. Warhorse подтверждает программный
+SVOGI в Kingdom Come: Deliverance II. В официальном патче есть правки
+и обновления SVOTI при переключении камеры, и отдельного SSR.
+Публичные 3–4 мс Crytek относятся к AO и отражённому свету солнца в
+low-spec режиме на Xbox One. Стоимость конкретного прохода KCD II
+этими данными не установлена.
+[Интервью Warhorse](https://wccftech.com/kingdom-come-deliverance-2-qa-half-of-the-voiced-lines-arent-related-to-the-story-at-all/) ·
+[Патч 1.2](https://www.deepsilver.com/games/kingdom-come-deliverance-ii/news/patch-12) ·
+[Документация Crytek](https://www.cryengine.com/docs/static/engines/cryengine-5/categories/23756816/pages/25535599)
+
+На стенде ранее проверены Vulkan ray queries, непрямой свет от
+внеэкранной геометрии и alpha cutoff кандидатного пересечения. Этот
+тест покрывает отдельные лучи. Для следующего эксперимента нужны
+запись и чтение проб, обновление рабочей области и GPU timestamp.
+[Исходный тест и ответы GPU](../../../artifacts/performance-research-a2715bc/rtgi-capability/GEOMETRY_PROOF.md)
+
+Локально проверены заголовки и линковочная библиотека официального
+NVIDIA DLSS SDK v310.9.1 и Vulkan-Headers v1.4.363. Сборка
+DLAA и эталона Solari идёт отдельно. Параллельно готовятся
+разделение instance poses и статических LOD bindings, диагностика
+переиспользования C3, cooked placement pages и сравнение методов GI.
