@@ -164,24 +164,26 @@ impl PlacementDemand {
         }
         for (space, room) in &stream.resident {
             let is_main = space == main_space;
-            for (&slot, group) in &room.mesh_groups {
-                self.meshes.entry(slot).or_default().add(is_main, 0);
-                if group.spatial_count > 0 {
-                    self.spatial_meshes.insert(slot);
-                }
-            }
-            if is_main {
-                self.project(&room.index, main, true, true);
-            }
-            if let Some((target, view)) = portal
-                && target == space
-            {
-                if view.prefetch {
-                    for &slot in &room.texture_slots {
-                        self.textures.entry(slot).or_default().add(false, 1);
+            for draws in room.draw_sets() {
+                for (&slot, group) in &draws.mesh_groups {
+                    self.meshes.entry(slot).or_default().add(is_main, 0);
+                    if group.spatial_count > 0 {
+                        self.spatial_meshes.insert(slot);
                     }
-                } else {
-                    self.project(&room.index, view, false, active && !is_main);
+                }
+                if is_main {
+                    self.project(&draws.index, main, true, true);
+                }
+                if let Some((target, view)) = portal
+                    && target == space
+                {
+                    if view.prefetch {
+                        for &slot in &draws.texture_slots {
+                            self.textures.entry(slot).or_default().add(false, 1);
+                        }
+                    } else {
+                        self.project(&draws.index, view, false, active && !is_main);
+                    }
                 }
             }
         }

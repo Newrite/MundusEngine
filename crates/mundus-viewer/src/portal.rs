@@ -221,7 +221,7 @@ pub fn fly(
 
 pub fn advance(
     index: Res<SceneIndex>,
-    stream: Res<Stream>,
+    mut stream: ResMut<Stream>,
     mut terrain: ResMut<crate::terrain::TerrainStream>,
     mut pilot: ResMut<Pilot>,
     mut motion: ResMut<Motion>,
@@ -269,6 +269,7 @@ pub fn advance(
             hit.destination_space,
             Vec3::from_array(destination.translation),
         ));
+        stream.request_placement_step((&pilot.space, intersection), exit_demand);
         terrain.request_steps((&pilot.space, intersection), exit_demand, None);
         if !stream.covered_at(&terrain, &pilot.space, intersection) {
             return;
@@ -302,6 +303,7 @@ pub fn advance(
         }
     } else {
         let delta = eye.translation.xz() - Vec3::from_array(previous).xz();
+        stream.request_placement_step((&pilot.space, eye.translation), None);
         terrain.request_steps((&pilot.space, eye.translation), None, Some(delta));
         if stream.covered_at(&terrain, &pilot.space, eye.translation) {
             pilot.pose = proposed;
