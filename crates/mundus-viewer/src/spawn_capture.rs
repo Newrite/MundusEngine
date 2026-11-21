@@ -25,6 +25,16 @@ use crate::{
 const SETTLED_FRAMES: u8 = 4;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Count consecutive Updates with all the visual capture dependencies confirmed.
+pub(crate) fn settled_for_capture(frames: &mut u8, ready: bool) -> bool {
+    if !ready {
+        *frames = 0;
+        return false;
+    }
+    *frames = frames.saturating_add(1).min(SETTLED_FRAMES);
+    *frames == SETTLED_FRAMES
+}
+
 #[derive(Resource)]
 pub(crate) struct SpawnCapture {
     path: PathBuf,
@@ -99,18 +109,13 @@ fn request_capture(
     let Progress::Settling(frames) = &mut capture.progress else {
         return;
     };
-    if !(stream.ready(&pilot.space)
+    let ready = stream.ready(&pilot.space)
         && ray_ready
         && textures.settled()
         && meshes.settled()
         && (!wait_for_terrain
-            || terrain.spawn_capture_ready(&pilot.space, Vec3::from_array(pilot.pose.translation))))
-    {
-        *frames = 0;
-        return;
-    }
-    *frames += 1;
-    if *frames < SETTLED_FRAMES {
+            || terrain.spawn_capture_ready(&pilot.space, Vec3::from_array(pilot.pose.translation)));
+    if !settled_for_capture(frames, ready) {
         return;
     }
     #[cfg(feature = "dlaa")]
@@ -235,6 +240,17 @@ mod tests {
             TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::default(),
         )
+    }
+
+    #[test]
+    fn visual_capture_requires_four_consecutive_settled_updates() {
+        let mut frames = 0;
+        for ready in [true, true, true, false, true, true, true] {
+            assert!(!settled_for_capture(&mut frames, ready));
+        }
+        assert!(settled_for_capture(&mut frames, true));
+        assert!(settled_for_capture(&mut frames, true));
+        assert!(!settled_for_capture(&mut frames, false));
     }
 
     #[test]

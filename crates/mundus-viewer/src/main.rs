@@ -462,6 +462,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             )
             .map(|mut route| {
                 route.first_turn_only = settings.flight_first_turn_only;
+                route.settled_startup_capture = settings.flight_settled_startup_capture;
                 route
             })
         })

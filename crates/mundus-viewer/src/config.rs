@@ -200,6 +200,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     flight_first_turn_only: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    flight_settled_startup_capture: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     shadow_mask_bypass_cascade: Option<u32>,
     #[serde(deserialize_with = "specified")]
     startup_coverage: Option<bool>,
@@ -342,6 +344,7 @@ pub struct Settings {
     pub camera_geometry_workload: bool,
     pub c3_reuse_diagnostics: bool,
     pub flight_first_turn_only: bool,
+    pub flight_settled_startup_capture: bool,
     pub shadow_mask_bypass_cascade: Option<u32>,
     pub startup_coverage: bool,
 }
@@ -522,6 +525,11 @@ impl Overrides {
                 .flight_first_turn_only
                 .or(file.profiling.flight_first_turn_only)
                 .unwrap_or(false),
+            flight_settled_startup_capture: self
+                .profiling
+                .flight_settled_startup_capture
+                .or(file.profiling.flight_settled_startup_capture)
+                .unwrap_or(false),
             tracy: self
                 .profiling
                 .tracy
@@ -648,6 +656,17 @@ impl Overrides {
         }
         if settings.startup_coverage && !terrain_flight_route {
             return Err("profiling.startup_coverage requires --terrain-flight-route".into());
+        }
+        if settings.flight_settled_startup_capture && !terrain_flight_route {
+            return Err(
+                "profiling.flight_settled_startup_capture requires --terrain-flight-route".into(),
+            );
+        }
+        if settings.flight_settled_startup_capture && settings.startup_coverage {
+            return Err(
+                "profiling.flight_settled_startup_capture requires profiling.startup_coverage to be off"
+                    .into(),
+            );
         }
         if settings.gpu_frame_timing && !terrain_flight_route {
             return Err("profiling.gpu_frame_timing requires --terrain-flight-route".into());
@@ -1050,6 +1069,35 @@ mod tests {
         ] {
             assert!(parse(invalid.as_bytes()).is_err(), "accepted {invalid}");
         }
+    }
+
+    #[test]
+    fn settled_startup_capture_is_opt_in_and_separate_from_staged_coverage() {
+        let on = || {
+            Overrides::from_json(br#"{"profiling":{"flight_settled_startup_capture":true}}"#)
+                .unwrap()
+        };
+        assert!(
+            !Overrides::default()
+                .resolve(None, false, true)
+                .unwrap()
+                .flight_settled_startup_capture
+        );
+        assert!(
+            on().resolve(None, false, true)
+                .unwrap()
+                .flight_settled_startup_capture
+        );
+        assert!(on().resolve(None, false, false).is_err());
+        let conflict = Overrides::from_json(
+            br#"{"profiling":{"flight_settled_startup_capture":true,"startup_coverage":true}}"#,
+        )
+        .unwrap();
+        assert!(conflict.resolve(None, false, true).is_err());
+        assert!(
+            Overrides::from_json(br#"{"profiling":{"flight_settled_startup_capture":null}}"#)
+                .is_err()
+        );
     }
 
     #[test]
