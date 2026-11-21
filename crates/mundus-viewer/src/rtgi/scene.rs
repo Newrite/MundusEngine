@@ -227,8 +227,10 @@ pub(super) fn load(
             .map(|(e, _)| (e.pose, p.frame_half_size))
     });
     let count = scene.placements.len() + portals.clone().count();
-    if count == 0 || count > settings.max_instances as usize {
-        return Err("room instance count outside ray budget".into());
+    // Vulkan's instance custom index has 24 bits; the selected device can
+    // impose a lower TLAS capacity, checked before any acceleration build.
+    if count == 0 || count > (1 << 24) {
+        return Err("room geometry cannot be addressed by a TLAS instance index".into());
     }
     let atlas_bytes = settings.grid.into_iter().map(u64::from).product::<u64>() * 48;
     let remaining = settings
@@ -360,7 +362,7 @@ mod tests {
             read(
                 "observatory",
                 Settings {
-                    max_instances: 1,
+                    geometry_bytes: 4096,
                     ..Default::default()
                 }
             )

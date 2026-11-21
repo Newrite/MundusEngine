@@ -1,6 +1,7 @@
 //! A room-owned, static diffuse bounce field for immutable mounted rigid scenes.
 mod gpu;
 mod scene;
+mod view;
 
 use crate::{Pilot, SceneIndex, render::MainEye, stream::Stream};
 use bevy::{
@@ -30,7 +31,6 @@ pub(crate) struct Settings {
     rays_per_probe: u32,
     build_budget_us: u64,
     gpu_budget_us: u64,
-    max_instances: u32,
     geometry_bytes: u64,
     scene_read_bytes: u64,
 }
@@ -42,7 +42,6 @@ impl Default for Settings {
             rays_per_probe: 32,
             build_budget_us: 600,
             gpu_budget_us: 300,
-            max_instances: 1024,
             geometry_bytes: 16 << 20,
             scene_read_bytes: 1 << 20,
         }
@@ -62,12 +61,11 @@ impl Settings {
         }
         if self.build_budget_us == 0
             || self.gpu_budget_us == 0
-            || !(1..=0xff_ffff).contains(&self.max_instances)
             || self.geometry_bytes == 0
             || self.geometry_bytes > u64::from(u32::MAX)
             || self.scene_read_bytes == 0
         {
-            return Err("invalid ray_irradiance scheduling, instance or byte budget");
+            return Err("invalid ray_irradiance scheduling or byte budget");
         }
         Ok(())
     }
@@ -169,11 +167,15 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     })
     .init_resource::<Dispatch>()
     .add_plugins(ExtractResourcePlugin::<Dispatch>::default())
+    .init_resource::<view::Published>()
+    .add_plugins(ExtractResourcePlugin::<view::Published>::default())
     .add_systems(Startup, verify_device)
+    .add_systems(PostStartup, view::retain_layout)
     .add_systems(PostUpdate, drive.before(TransformSystems::Propagate));
     app.sub_app_mut(RenderApp)
         .add_systems(RenderStartup, gpu::init)
-        .add_systems(RenderGraph, gpu::update.before(camera_driver));
+        .add_systems(RenderGraph, gpu::update.before(camera_driver))
+        .add_systems(RenderGraph, view::observe.after(camera_driver));
 }
 
 fn atlas(images: &mut Assets<Image>, [x, y, z]: [u32; 3]) -> Handle<Image> {
@@ -202,6 +204,7 @@ fn drive(
     index: Res<SceneIndex>,
     eye: Query<(Entity, &RenderLayers), With<MainEye>>,
     mut images: ResMut<Assets<Image>>,
+    mut published: ResMut<view::Published>,
 ) {
     // Compare the inexpensive stable fields without allocating an owner every frame.
     let layers = stream.layers(&pilot.space);
@@ -223,10 +226,11 @@ fn drive(
         _ => false,
     };
     if !same {
-        if let Some(e) = rt.published.take() {
-            commands.entity(e).despawn();
-        }
         if let Some(o) = rt.owner.take() {
+            if let Some(e) = rt.published.take() {
+                commands.entity(e).despawn();
+            }
+            published.0 = None;
             info!(
                 "ray_irradiance withdraw space={} room_revision={} generation={} crossing={}",
                 o.space, o.revision, rt.serial, o.crossing
@@ -292,7 +296,7 @@ fn drive(
     match result {
         Ok(()) => {
             let lo = Vec3::from_array(job.room.bounds.min);
-            let hi = Vec3::from_array(job.room.bounds.max);
+            let extent = Vec3::from_array(job.room.bounds.max) - lo;
             rt.published = Some(
                 commands
                     .spawn((
@@ -303,10 +307,11 @@ fn drive(
                         },
                         bevy::pbr::IrradianceVolumeCoverage,
                         job.owner.layers.clone(),
-                        Transform::from_translation(lo + (hi - lo) * 0.5).with_scale(hi - lo),
+                        Transform::from_translation(lo + extent * 0.5).with_scale(extent),
                     ))
                     .id(),
             );
+            published.0 = Some((job.owner.clone(), job.id, job.atlas.id()));
             info!(
                 "ray_irradiance publish space={} room_revision={} generation={} crossing={} eye={:?} layers={:?}",
                 job.owner.space,
