@@ -8,7 +8,8 @@
   },
   "exterior_shadows": {
     "cascade_count": 4,
-    "first_cascade_far_meters": 40.0
+    "first_cascade_far_meters": 40.0,
+    "c3_receiver_culling": true
   },
   "static_shadow_lod": {
     "mesh_ids": [
@@ -17,10 +18,15 @@
       "alpine-snag-crown",
       "coast-spruce-crown",
       "highland-fir-crown",
-      "valley-oak-crown"
+      "valley-oak-crown",
+      "valley-oak-trunk",
+      "woody-alder-trunk",
+      "coast-spruce-trunk",
+      "silver-birch-trunk"
     ],
     "max_error_texels": 0.5,
-    "prefetch_gpu_bytes": 131072
+    "prefetch_gpu_bytes": 131072,
+    "retain_ready_tiers": true
   },
   "terrain_grass": {
     "radius_meters": 112.0,
@@ -47,6 +53,7 @@
   "static_mesh_batch_gpu_bytes": 100663296,
   "static_mesh_batch_cell_meters": 128,
   "static_mesh_batch_spatial_lod": true,
+  "placement_page_apply_budget_us": 3000,
   "terrain_detail_radius_meters": 112.0,
   "terrain_coarse_jobs": 4,
   "terrain_publish_before_motion": true,
