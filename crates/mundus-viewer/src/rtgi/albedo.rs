@@ -101,31 +101,28 @@ pub(super) fn install(app: &mut App) {
         .add_plugins(ExtractResourcePlugin::<Raster>::default());
     app.sub_app_mut(RenderApp)
         .insert_resource(Enabled)
-        .add_systems(
-            Render,
-            (confirm, suppress_stale_volume)
-                .chain()
-                .in_set(RenderSystems::PrepareMeshes),
-        );
+        .add_systems(Render, confirm.in_set(RenderSystems::PrepareMeshes));
 }
 
-fn suppress_stale_volume(
+pub(super) fn suppress_stale_volume(
     published: Res<super::view::Published>,
-    raster: Res<Raster>,
+    raster: Option<Res<Raster>>,
     mut views: Query<&mut bevy::pbr::RenderViewLightProbes<bevy::light::IrradianceVolume>>,
 ) {
     let Some(volume) = &published.volume else {
         return;
     };
-    let Some(expected) = volume.owner.albedo else {
-        return;
-    };
-    if raster.current() == Some(expected) && !published.rejected(volume.generation) {
+    let draws_current = volume.owner.draws_current();
+    let material_current = volume
+        .owner
+        .albedo
+        .is_none_or(|expected| raster.as_ref().and_then(|r| r.current()) == Some(expected));
+    if draws_current && material_current && !published.rejected(volume.generation) {
         return;
     }
     if published.reject(volume.generation) {
         info!(
-            "ray_irradiance reject_raster_binding generation={} atlas={:?}",
+            "ray_irradiance reject_raster_binding generation={} atlas={:?} draws_current={draws_current} material_current={material_current}",
             volume.generation, volume.atlas
         );
     }
@@ -136,7 +133,7 @@ fn suppress_stale_volume(
     }
 }
 
-fn confirm(
+pub(super) fn confirm(
     rt: Res<Raster>,
     images: Res<RenderAssets<GpuImage>>,
     materials: Res<ErasedRenderAssets<PreparedMaterial>>,
@@ -336,6 +333,7 @@ mod tests {
             let probe = world.spawn_empty().id();
             let eye = world.spawn_empty().id();
             let owner = Owner {
+                draws: None,
                 albedo: Some(expected),
                 uncertain_caster: None,
                 exterior_revision: 1,

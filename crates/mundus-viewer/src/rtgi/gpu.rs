@@ -195,6 +195,7 @@ fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, Stri
 )]
 pub(super) fn update(
     dispatch: Res<Dispatch>,
+    publication: Res<super::view::Published>,
     device: Res<RenderDevice>,
     pipeline: Option<Res<Pipeline>>,
     queue: Res<RenderQueue>,
@@ -203,7 +204,11 @@ pub(super) fn update(
     mut cache: Local<Cache>,
     mut ctx: RenderContext,
 ) {
-    let Some(job) = &dispatch.0 else {
+    let Some(job) = dispatch
+        .0
+        .as_ref()
+        .filter(|j| j.owner.dispatch_current(&publication, j.id))
+    else {
         cache.build = None;
         cache.trace = None;
         return;

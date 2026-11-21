@@ -4,7 +4,7 @@
 use crate::{
     Pilot, SceneIndex,
     frame_budget::FrameBudget,
-    stream::Stream,
+    stream::{RayPageSet, Stream},
     terrain::{
         TerrainStream,
         ray::{TerrainRayGeometry, TerrainRayKey, TerrainRaySources},
@@ -98,19 +98,153 @@ pub(super) struct Input {
     pub material: Option<AssetId<StandardMaterial>>,
     pub source: Arc<PlacementPages>,
     pub environment: Arc<super::environment::Environment>,
-    pub pages: Vec<usize>,
+    pub pages: Arc<Vec<usize>>,
+    pub draws: RayPageSet,
     pub region: Region,
     pub terrain: Option<(TerrainRayKey, Arc<TerrainRayGeometry>)>,
 }
 
 struct Plan {
     root: Entity,
+    crossing: u32,
+    room_revision: u64,
     region: Region,
     source: Arc<PlacementPages>,
     cursor: usize,
-    pages: Vec<usize>,
-    draws: Vec<Entity>,
+    pages: Arc<Vec<usize>>,
+    admission: Admission,
     failed: bool,
+}
+
+#[derive(Default)]
+struct Admission {
+    set: RayPageSet,
+    page: usize,
+    binding: usize,
+    material: MaterialMatch,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.set.invalidate();
+    }
+}
+
+#[derive(Default)]
+enum MaterialMatch {
+    #[default]
+    Empty,
+    Unique(AssetId<StandardMaterial>),
+    Ambiguous,
+}
+
+impl MaterialMatch {
+    fn record(&mut self, id: AssetId<StandardMaterial>) {
+        match self {
+            Self::Empty => *self = Self::Unique(id),
+            Self::Unique(previous) if *previous != id => *self = Self::Ambiguous,
+            _ => {}
+        }
+    }
+    fn unique(&self) -> Option<AssetId<StandardMaterial>> {
+        if let Self::Unique(id) = self {
+            Some(*id)
+        } else {
+            None
+        }
+    }
+}
+
+struct Slice<Clock> {
+    clock: Clock,
+    start: Instant,
+    limit: Duration,
+    first: bool,
+}
+
+impl<Clock: FnMut() -> Instant> Slice<Clock> {
+    fn new(limit: Duration, mut clock: Clock) -> Self {
+        Self {
+            start: clock(),
+            clock,
+            limit,
+            first: true,
+        }
+    }
+    fn remaining(&mut self) -> Duration {
+        self.limit
+            .saturating_sub((self.clock)().saturating_duration_since(self.start))
+    }
+    fn available(&mut self) -> bool {
+        // Allow an indivisible first operation even on an overscheduled frame.
+        std::mem::take(&mut self.first) || !self.remaining().is_zero()
+    }
+}
+
+impl Plan {
+    fn advance(
+        &mut self,
+        stream: &mut Stream,
+        space: &str,
+        bytes: u64,
+        material: Option<super::albedo::Selection>,
+        slice: &mut Slice<impl FnMut() -> Instant>,
+    ) -> Result<bool, Status> {
+        if !self.admission.set.current() {
+            self.admission = Admission::default();
+        }
+        while let Some(page) = self.source.pages().get(self.cursor) {
+            if !slice.available() {
+                return Ok(false);
+            }
+            if overlaps(self.region.domain, page.bounds) {
+                if (self.pages.len() + 1) as u64 * 32 > bytes {
+                    self.failed = true;
+                    return Err(Status::MetadataBudget);
+                }
+                Arc::get_mut(&mut self.pages)
+                    .expect("manifest is private until complete")
+                    .push(self.cursor);
+            }
+            self.cursor += 1;
+        }
+        let admission = &mut self.admission;
+        if admission.page == self.pages.len() {
+            return Ok(true);
+        }
+        let candidates = material.map(|s| stream.ray_material_candidates(s.texture, s.color));
+        while let Some(&slot) = self.pages.get(admission.page) {
+            if !slice.available() {
+                return Ok(false);
+            }
+            let page = stream
+                .watch_ray_page(
+                    space,
+                    self.root,
+                    self.source.pages()[slot].id,
+                    &admission.set,
+                )
+                .ok_or(Status::PlacementUnconfirmed(slot))?;
+            if let (Some(s), Some(candidates)) = (material, candidates) {
+                while admission.binding < page.len()
+                    && !matches!(admission.material, MaterialMatch::Ambiguous)
+                {
+                    if let Some(id) = page.material(admission.binding, s.texture)
+                        && candidates.contains(&Some(id))
+                    {
+                        admission.material.record(id);
+                    }
+                    admission.binding += 1;
+                    if admission.binding < page.len() && !slice.available() {
+                        return Ok(false);
+                    }
+                }
+            }
+            admission.page += 1;
+            admission.binding = 0;
+        }
+        Ok(true)
+    }
 }
 
 #[derive(Default, Resource)]
@@ -129,6 +263,7 @@ enum Status {
     PlacementUnconfirmed(usize),
     TerrainGeometry,
     Admitted,
+    MetadataBudget,
 }
 
 impl Exterior {
@@ -165,7 +300,7 @@ fn sun_matches(
 pub(super) fn update(
     mut state: ResMut<Exterior>,
     rt: Res<super::Runtime>,
-    stream: Res<Stream>,
+    mut stream: ResMut<Stream>,
     terrain: Res<TerrainStream>,
     sources: Res<TerrainRaySources>,
     meshes: Res<Assets<Mesh>>,
@@ -181,7 +316,10 @@ pub(super) fn update(
     )>,
     roots: Query<(&Transform, &GlobalTransform), Without<ChildOf>>,
 ) {
-    let Some((root, source)) = stream.placement_page_source(&pilot.space) else {
+    let Some((root, source)) = stream
+        .placement_page_source(&pilot.space)
+        .map(|(r, s)| (r, s.clone()))
+    else {
         if state.plan.take().is_some() {
             state.ready = None;
             state.serial += 1;
@@ -233,11 +371,14 @@ pub(super) fn update(
         return;
     };
     let state = &mut *state;
-    if state
-        .plan
-        .as_ref()
-        .is_none_or(|p| p.root != root || p.region != region || !Arc::ptr_eq(&p.source, source))
-    {
+    let room_revision = stream.room_revision(&pilot.space);
+    if state.plan.as_ref().is_none_or(|p| {
+        p.root != root
+            || p.region != region
+            || p.crossing != pilot.crossings
+            || p.room_revision != room_revision
+            || !Arc::ptr_eq(&p.source, &source)
+    }) {
         state.serial += 1;
         state.ready = None;
         if receiver.is_some() {
@@ -257,11 +398,13 @@ pub(super) fn update(
         }
         state.plan = Some(Plan {
             root,
+            crossing: pilot.crossings,
+            room_revision,
             region,
             source: source.clone(),
             cursor: 0,
-            pages: Vec::new(),
-            draws: Vec::new(),
+            pages: Arc::default(),
+            admission: Admission::default(),
             failed: false,
         });
     }
@@ -269,46 +412,44 @@ pub(super) fn update(
     if plan.failed {
         return;
     }
-    let start = Instant::now();
-    let limit = Duration::from_micros(settings.build_budget_us);
-    while let Some(page) = source.pages().get(plan.cursor) {
-        if overlaps(region.domain, page.bounds) {
-            if (plan.pages.len() + 1) as u64 * 32 > settings.geometry_bytes {
-                plan.failed = true;
-                warn!(
-                    "ray_irradiance selection exceeds geometry metadata budget space={}",
-                    pilot.space
-                );
-                return;
-            }
-            plan.pages.push(plan.cursor);
-        }
-        plan.cursor += 1;
-        if start.elapsed() >= limit {
-            return;
-        }
-    }
+    let mut slice = Slice::new(
+        Duration::from_micros(settings.build_budget_us),
+        Instant::now,
+    );
     let page = region
         .coord
         .and_then(|coord| terrain.ray_page_at(&pilot.space, root, coord));
-    let page_draw =
-        |slot: usize| stream.placement_page_draw(&pilot.space, root, source.pages()[slot].id);
     let current = region.coord.is_none()
         || (page.is_some() && terrain.ray_layout(&pilot.space, root) == layout);
     if let Some(input) = &state.ready {
         let matching_page = page.as_ref().map(|p| &p.key) == input.terrain.as_ref().map(|(k, _)| k);
-        if current
-            && matching_page
-            && plan
-                .pages
-                .iter()
-                .zip(&plan.draws)
-                .all(|(&slot, &draw)| start.elapsed() < limit && page_draw(slot) == Some(draw))
-        {
+        if current && matching_page && input.draws.current() {
             return;
         }
         state.ready = None;
         state.serial += 1;
+    }
+    match plan.advance(
+        &mut stream,
+        &pilot.space,
+        settings.geometry_bytes,
+        rt.material,
+        &mut slice,
+    ) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(status) => {
+            if status == Status::MetadataBudget {
+                warn!(
+                    "ray_irradiance selection exceeds geometry metadata budget space={}",
+                    pilot.space
+                );
+            }
+            if receiver.is_some() {
+                state.status(status, &pilot.space);
+            }
+            return;
+        }
     }
     if !current {
         if receiver.is_some() {
@@ -316,20 +457,7 @@ pub(super) fn update(
         }
         return;
     }
-    plan.draws.clear();
-    for &slot in &plan.pages {
-        if start.elapsed() >= limit {
-            return;
-        }
-        let Some(draw) = page_draw(slot) else {
-            if receiver.is_some() {
-                state.status(Status::PlacementUnconfirmed(slot), &pilot.space);
-            }
-            return;
-        };
-        plan.draws.push(draw);
-    }
-    let Some(environment) = stream.placement_environment(&pilot.space, root, source) else {
+    let Some(environment) = stream.placement_environment(&pilot.space, root, &source) else {
         plan.failed = true;
         warn!(
             "ray_irradiance fallback space={} reason=environment_bounds_unavailable",
@@ -338,8 +466,10 @@ pub(super) fn update(
         return;
     };
     let captured = if let Some(page) = page {
-        let remaining = limit.checked_sub(start.elapsed()).filter(|t| !t.is_zero());
-        let Some(remaining) = remaining else { return };
+        if !slice.available() {
+            return;
+        }
+        let remaining = slice.remaining();
         let mut budget = FrameBudget::new(remaining, Instant::now);
         let Some(data) = sources.capture(&page, &meshes, &mut budget) else {
             if receiver.is_some() {
@@ -374,15 +504,8 @@ pub(super) fn update(
         bytes.1
     );
     state.ready = Some(Arc::new(Input {
-        material: rt.material.and_then(|s| {
-            stream.opaque_page_material(
-                &pilot.space,
-                root,
-                plan.pages.iter().map(|&i| source.pages()[i].id),
-                s.texture,
-                s.color,
-            )
-        }),
+        material: plan.admission.material.unique(),
+        draws: plan.admission.set.clone(),
         source: source.clone(),
         environment: environment.clone(),
         pages: plan.pages.clone(),
@@ -397,6 +520,131 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::placement_page_tests::{acknowledge, cooked_ray_pages, reprepare, retire};
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn ray_albedo_requires_one_actual_raster_binding() {
+        let mut assets = Assets::<StandardMaterial>::default();
+        let [a, b] = std::array::from_fn(|_| assets.add(StandardMaterial::default()));
+        let mut selected = MaterialMatch::default();
+        assert_eq!(selected.unique(), None);
+        selected.record(a.id());
+        selected.record(a.id());
+        assert_eq!(selected.unique(), Some(a.id()));
+        selected.record(b.id());
+        selected.record(a.id());
+        assert_eq!(selected.unique(), None);
+    }
+
+    #[test]
+    fn cooked_selected_draws_resume_validate_and_withdraw_independently() {
+        use super::super::{
+            Owner,
+            albedo::suppress_stale_volume,
+            view::{Published, Volume},
+        };
+        let (_scratch, mut app, space) = cooked_ray_pages();
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        let (root, source) = stream.placement_page_source(&space).unwrap();
+        let bounds = Bounds {
+            min: [-11., -1., -1.],
+            max: [11., 7., 13.],
+        };
+        let mut plan = Plan {
+            root,
+            crossing: 0,
+            room_revision: 0,
+            region: Region {
+                domain: bounds,
+                field: bounds,
+                coord: None,
+            },
+            source: source.clone(),
+            cursor: 0,
+            pages: Arc::default(),
+            admission: default(),
+            failed: false,
+        };
+        let mut now = Instant::now();
+        let mut step = |plan: &mut Plan, stream: &mut Stream| {
+            let mut slice = Slice::new(Duration::from_micros(1), || {
+                let stamp = now;
+                now += Duration::from_micros(2);
+                stamp
+            });
+            plan.advance(stream, &space, 1 << 20, None, &mut slice)
+        };
+        for _ in 0..plan.source.pages().len() {
+            assert_eq!(step(&mut plan, &mut stream), Ok(false));
+        }
+        assert_eq!(plan.pages.len(), 2);
+        assert_eq!(plan.admission.page, 0);
+        assert_eq!(step(&mut plan, &mut stream), Ok(false));
+        assert_eq!(plan.admission.page, 1);
+        let first_slot = plan.pages[0];
+        let first = plan.source.pages()[first_slot].id;
+        let far = plan
+            .source
+            .pages()
+            .iter()
+            .find(|p| p.bounds.contains([5000., 1., 3.]))
+            .unwrap()
+            .id;
+        let retired = plan.admission.set.clone();
+        reprepare(&mut stream, &space, first);
+        assert!(!retired.current());
+        assert_eq!(
+            step(&mut plan, &mut stream),
+            Err(Status::PlacementUnconfirmed(first_slot))
+        );
+        assert_eq!(plan.admission.page, 0);
+        acknowledge(&mut stream, &space, first);
+        assert_eq!(step(&mut plan, &mut stream), Ok(false));
+        let current = plan.admission.set.clone();
+        reprepare(&mut stream, &space, far);
+        retire(&mut stream, &space, far);
+        assert!(current.current());
+        assert_eq!(step(&mut plan, &mut stream), Ok(true));
+        assert!(current.current());
+        assert!(!retired.current());
+        // A ready generation survives future (expired) slices without rescanning.
+        assert_eq!(step(&mut plan, &mut stream), Ok(true));
+        let owner = Owner {
+            draws: Some(current),
+            albedo: None,
+            uncertain_caster: None,
+            exterior_revision: 1,
+            space: space.clone(),
+            revision: 0,
+            crossing: 0,
+            layers: RenderLayers::layer(1),
+            eye: root,
+        };
+        let mut published = Published::default();
+        published.volume = Some(Volume {
+            owner: owner.clone(),
+            generation: 7,
+            atlas: default(),
+            probe: root,
+        });
+        published.expected = Some(7);
+        published.acknowledge(7);
+        assert!(published.capture_ready() && owner.dispatch_current(&published, 7));
+        retire(&mut stream, &space, first);
+        assert!(!published.capture_ready());
+        assert!(!owner.dispatch_current(&published, 7));
+        let mut render = World::new();
+        render.insert_resource(published);
+        render.run_system_once(suppress_stale_volume).unwrap();
+        let p = render.resource::<Published>();
+        p.acknowledge(7);
+        assert!(p.rejected(7));
+        assert_eq!(
+            step(&mut plan, &mut stream),
+            Err(Status::PlacementUnconfirmed(first_slot))
+        );
+    }
 
     #[test]
     fn sun_must_match_authored_local_and_global_pose_and_illuminance() {

@@ -59,8 +59,10 @@ pub(super) struct Volume {
 
 impl Published {
     pub(crate) fn capture_ready(&self) -> bool {
-        self.expected
-            .is_some_and(|id| id == self.rendered.load(Ordering::Acquire) && !self.rejected(id))
+        self.volume.as_ref().is_none_or(|v| v.owner.draws_current())
+            && self
+                .expected
+                .is_some_and(|id| id == self.rendered.load(Ordering::Acquire) && !self.rejected(id))
     }
     pub(super) fn rejected(&self, id: u64) -> bool {
         id <= self.rejected.load(Ordering::Acquire)

@@ -19,7 +19,7 @@ use bevy::{
     light::IrradianceVolume,
     prelude::*,
     render::{
-        RenderApp, RenderPlugin, RenderStartup,
+        Render, RenderApp, RenderPlugin, RenderStartup, RenderSystems,
         extract_resource::{ExtractResource, ExtractResourcePlugin},
         renderer::{RenderAdapter, RenderDevice, RenderGraph},
         settings::{WgpuSettings, WgpuSettingsPriority},
@@ -147,8 +147,9 @@ fn verify_device(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Owner {
+    draws: Option<crate::stream::RayPageSet>,
     albedo: Option<albedo::Binding>,
     uncertain_caster: Option<usize>,
     exterior_revision: u64,
@@ -157,6 +158,17 @@ struct Owner {
     crossing: u32,
     layers: RenderLayers,
     eye: Entity,
+}
+
+impl Owner {
+    fn draws_current(&self) -> bool {
+        self.draws
+            .as_ref()
+            .is_none_or(crate::stream::RayPageSet::current)
+    }
+    fn dispatch_current(&self, published: &view::Published, generation: u64) -> bool {
+        self.draws_current() && !published.rejected(generation)
+    }
 }
 
 #[derive(Resource, Clone, Default, ExtractResource)]
@@ -228,6 +240,12 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     );
     app.sub_app_mut(RenderApp)
         .add_systems(RenderStartup, gpu::init)
+        .add_systems(
+            Render,
+            albedo::suppress_stale_volume
+                .after(albedo::confirm)
+                .in_set(RenderSystems::PrepareMeshes),
+        )
         .add_systems(RenderGraph, gpu::update.before(camera_driver))
         .add_systems(RenderGraph, view::observe.after(camera_driver));
 }
@@ -272,7 +290,7 @@ fn drive(
     let layers = stream.layers(&pilot.space);
     let paged = stream.placement_page_source(&pilot.space).is_some();
     let admitted = if paged {
-        exterior.ready.is_some()
+        exterior.ready.as_ref().is_some_and(|p| p.draws.current())
     } else {
         stream.ready(&pilot.space)
     };
@@ -314,6 +332,7 @@ fn drive(
     };
     if !same {
         if let Some(o) = rt.owner.take() {
+            published.reject(rt.serial);
             if let Some(e) = rt.published.take() {
                 commands.entity(e).despawn();
             }
@@ -329,6 +348,14 @@ fn drive(
         if let Some(e) = camera {
             published.expected = Some(rt.serial);
             rt.owner = Some(Owner {
+                draws: paged.then(|| {
+                    exterior
+                        .ready
+                        .as_ref()
+                        .expect("admitted exterior")
+                        .draws
+                        .clone()
+                }),
                 albedo,
                 uncertain_caster,
                 exterior_revision,

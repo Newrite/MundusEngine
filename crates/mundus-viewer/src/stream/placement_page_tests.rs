@@ -4,8 +4,7 @@ use mundus_vfs::Mount;
 use mundus_world::{CookOptions, Pose, WORLD_INDEX_KEY, WorldIndex};
 use std::{fs, path::Path};
 
-#[test]
-fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
+fn cooked_viewer(template_id: &str) -> (tempfile::TempDir, App, String) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let scratch = tempfile::tempdir().unwrap();
     let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
@@ -23,7 +22,7 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
     let template = scene
         .placements
         .iter()
-        .find(|p| p.id == "basin-orb")
+        .find(|p| p.id == template_id)
         .unwrap();
     let placement = |id: &str, x: f32| Placement {
         id: id.into(),
@@ -81,7 +80,12 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
         .init_resource::<Assets<StandardMaterial>>()
         .init_resource::<Assets<StandardWaterMaterial>>();
     app.world_mut().spawn((Window::default(), PrimaryWindow));
+    (scratch, app, space)
+}
 
+#[test]
+fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
+    let (_scratch, mut app, space) = cooked_viewer("basin-orb");
     until(&mut app, |world| {
         world.resource::<Stream>().resident.contains_key(&space)
     });
@@ -137,6 +141,155 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
             .iter()
             .any(|id| id.ends_with("-orb"))
     );
+}
+
+pub(crate) fn cooked_ray_pages() -> (tempfile::TempDir, App, String) {
+    let (scratch, mut app, space) = cooked_viewer("basin-orb");
+    until(&mut app, |w| placement_ids(w).len() == 2);
+    app.world_mut()
+        .resource_mut::<Stream>()
+        .request_placement_step((&space, Vec3::new(5000., 1., 3.)), None);
+    until(&mut app, |w| placement_ids(w).len() == 3);
+    let mut stream = app.world_mut().resource_mut::<Stream>();
+    stream.mark_test_view_ready(&space);
+    let room = stream.resident.get_mut(&space).unwrap();
+    for page in room.pages.as_mut().unwrap().resident.values_mut() {
+        page.preparation = room.preparation;
+        if let Preparation::Ready(view) = room.preparation {
+            page.draws.ray_watch.confirm(view);
+        }
+    }
+    (scratch, app, space)
+}
+
+pub(crate) fn reprepare(stream: &mut Stream, space: &str, id: PlacementPageId) {
+    let room = stream.resident.get_mut(space).unwrap();
+    let Preparation::Ready(view) = room.preparation else {
+        panic!("test view unprepared")
+    };
+    let p = room.pages.as_mut().unwrap().resident.get_mut(&id).unwrap();
+    assert!(p.assign(view, true));
+}
+
+pub(crate) fn acknowledge(stream: &mut Stream, space: &str, id: PlacementPageId) {
+    let room = stream.resident.get_mut(space).unwrap();
+    let page = room.pages.as_mut().unwrap().resident.get_mut(&id).unwrap();
+    page.preparation = room.preparation;
+    if let Preparation::Ready(view) = room.preparation {
+        page.draws.ray_watch.confirm(view);
+    }
+}
+
+pub(crate) fn retire(stream: &mut Stream, space: &str, id: PlacementPageId) {
+    stream
+        .resident
+        .get_mut(space)
+        .unwrap()
+        .pages
+        .as_mut()
+        .unwrap()
+        .resident
+        .remove(&id)
+        .unwrap();
+}
+
+#[test]
+fn rebinding_an_admitted_cooked_draw_revokes_the_ray_set_before_queued_commands_apply() {
+    use bevy::ecs::world::CommandQueue;
+    let (_scratch, mut app, space) = cooked_viewer("sculpture-west");
+    until(&mut app, |w| placement_ids(w).len() == 2);
+    let world = app.world_mut();
+    let index = world.resource::<SceneIndex>();
+    let slot = index.2.meshes["sculpture"];
+    let mut geometry = MeshStream::new(
+        Arc::new(Vfs::new(Vec::new())),
+        index.0.clone(),
+        default(),
+        Duration::ZERO,
+        None,
+    )
+    .unwrap();
+    let mut bind = |world: &mut World, level| {
+        geometry.publish_test_lod(&mut world.resource_mut::<Assets<Mesh>>(), slot, level);
+        let mut commands = CommandQueue::default();
+        world.resource_scope(|w, mut s: Mut<Stream>| {
+            s.bind_geometry(
+                &mut geometry,
+                &PlacementDemand::default(),
+                &mut Commands::new(&mut commands, w),
+            )
+            .unwrap();
+        });
+        commands
+    };
+    bind(world, 2).apply(world);
+    let (id, root, view, draw, coarse, set) = {
+        let mut stream = world.resource_mut::<Stream>();
+        stream.mark_test_view_ready(&space);
+        let room = stream.resident.get_mut(&space).unwrap();
+        let (id, page) = room
+            .pages
+            .as_mut()
+            .unwrap()
+            .resident
+            .iter_mut()
+            .next()
+            .unwrap();
+        let id = *id;
+        page.preparation = room.preparation;
+        let Preparation::Ready(view) = page.preparation else {
+            unreachable!()
+        };
+        let (entity, Some(coarse), _) = page.draws.assets[0] else {
+            panic!("coarse mesh unbound")
+        };
+        let root = room.root;
+        let set = RayPageSet::default();
+        assert!(page.confirm_ray(view, |_| Some(coarse)));
+        assert!(stream.watch_ray_page(&space, root, id, &set).is_some());
+        (id, root, view, entity, coarse, set)
+    };
+    assert_eq!(world.get::<Mesh3d>(draw).unwrap().id(), coarse);
+    let mut commands = bind(world, 0);
+    assert!(!set.current());
+    assert_eq!(world.get::<Mesh3d>(draw).unwrap().id(), coarse);
+    let pending = RayPageSet::default();
+    {
+        let mut stream = world.resource_mut::<Stream>();
+        assert!(stream.watch_ray_page(&space, root, id, &pending).is_none());
+        let page = stream
+            .resident
+            .get_mut(&space)
+            .unwrap()
+            .pages
+            .as_mut()
+            .unwrap()
+            .resident
+            .get_mut(&id)
+            .unwrap();
+        assert!(page.preparation.ready());
+        assert!(page.draws.ray_watch.check().is_none()); // one extraction must pass
+        assert_eq!(page.draws.ray_watch.check(), Some(view));
+        assert!(!page.confirm_ray(view, |_| Some(coarse)));
+        assert!(stream.watch_ray_page(&space, root, id, &pending).is_none());
+    }
+    commands.apply(world);
+    assert_ne!(world.get::<Mesh3d>(draw).unwrap().id(), coarse);
+    world.resource_scope(|w, mut stream: Mut<Stream>| {
+        let page = stream
+            .resident
+            .get_mut(&space)
+            .unwrap()
+            .pages
+            .as_mut()
+            .unwrap()
+            .resident
+            .get_mut(&id)
+            .unwrap();
+        assert!(page.confirm_ray(view, |entity| w.get::<Mesh3d>(entity).map(|m| m.id())));
+        assert!(stream.watch_ray_page(&space, root, id, &pending).is_some());
+        assert!(!set.current());
+    });
 }
 
 fn until(app: &mut App, mut complete: impl FnMut(&mut World) -> bool) {
