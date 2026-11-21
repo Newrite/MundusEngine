@@ -333,6 +333,7 @@ impl MotionSample {
 #[derive(Resource)]
 pub(crate) struct TerrainFlightRoute {
     pub(crate) first_turn_only: bool,
+    pub(crate) settled_startup_capture: bool,
     path: FlightPath,
     camera: FlightCamera,
     directory: PathBuf,
@@ -347,7 +348,8 @@ pub(crate) struct TerrainFlightRoute {
     recorded_rows: u64,
     first_return_row: Option<u64>,
     last_progress: Instant,
-    startup_ready: bool,
+    startup_ready: Option<Duration>,
+    startup_capture_frames: u8,
     capture_pending: bool,
     screenshot_save: Option<Task<Result<(), String>>>,
     sample: Option<MotionSample>,
@@ -434,6 +436,7 @@ impl TerrainFlightRoute {
             path,
             camera,
             first_turn_only: false,
+            settled_startup_capture: false,
             directory: directory.to_owned(),
             trace,
             events,
@@ -446,7 +449,8 @@ impl TerrainFlightRoute {
             recorded_rows: 0,
             first_return_row: None,
             last_progress: Instant::now(),
-            startup_ready: false,
+            startup_ready: None,
+            startup_capture_frames: 0,
             capture_pending: false,
             screenshot_save: None,
             sample: None,
@@ -502,9 +506,9 @@ impl TerrainFlightRoute {
         commands: &mut Commands,
         at: Vec3,
         target: Option<&mut crate::startup_coverage::StartupCoverage>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if self.capture_pending || self.screenshot_save.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let leg = self.phase.leg();
         let name = leg.map_or_else(
@@ -547,7 +551,7 @@ impl TerrainFlightRoute {
                 }
             },
         );
-        Ok(())
+        Ok(true)
     }
 
     fn capture(
@@ -685,6 +689,7 @@ impl TerrainFlightRoute {
         camera: Transform,
         room_ready: bool,
         terrain: &TerrainStream,
+        capture_assets_ready: bool,
         mut probe: Option<&mut crate::startup_coverage::StartupCoverage>,
     ) -> Result<bool, Box<dyn Error>> {
         let sample = self.sample.take().ok_or("missing flight motion sample")?;
@@ -763,23 +768,42 @@ impl TerrainFlightRoute {
             }
         }
         match self.phase {
-            Phase::Startup if room_ready && coverage.ready() => {
-                if !self.startup_ready {
-                    self.startup_ready = true;
-                    if let Some(probe) = probe {
-                        probe.coarse_ready(ms(self.started.elapsed()))?;
-                    }
-                    self.event(
-                        "startup_ready",
-                        self.started.elapsed(),
-                        None,
-                        camera.translation,
-                        UVec2::ZERO,
-                    )?;
+            Phase::Startup => {
+                let motion_ready = room_ready && coverage.ready();
+                let capture_ready = !self.settled_startup_capture
+                    || crate::spawn_capture::settled_for_capture(
+                        &mut self.startup_capture_frames,
+                        motion_ready
+                            && capture_assets_ready
+                            && terrain.spawn_capture_ready(&self.space, camera.translation),
+                    );
+                if !motion_ready {
+                    return Ok(false);
                 }
-                self.request_capture(commands, camera.translation, None)?;
+                let now = self.started.elapsed();
+                let startup_ready = if let Some(ready) = self.startup_ready {
+                    ready
+                } else {
+                    self.startup_ready = Some(now);
+                    if let Some(probe) = probe {
+                        probe.coarse_ready(ms(now))?;
+                    }
+                    self.event("startup_ready", now, None, camera.translation, UVec2::ZERO)?;
+                    now
+                };
+                if !capture_ready {
+                    return Ok(false);
+                }
+                if self.request_capture(commands, camera.translation, None)?
+                    && self.settled_startup_capture
+                {
+                    info!(
+                        elapsed_ms = ms(now),
+                        capture_wait_ms = ms(now.saturating_sub(startup_ready)),
+                        "terrain flight startup capture requested"
+                    );
+                }
             }
-            Phase::Startup => {}
             Phase::Flying { leg, captured } => {
                 if !room_ready || !coverage.ready() {
                     return Err("rendered camera lost its confirmed terrain coverage".into());
@@ -941,6 +965,7 @@ pub(crate) fn record(
             **camera,
             stream.ready(&pilot.space),
             &terrain,
+            meshes.settled() && textures.settled(),
             probe.as_deref_mut(),
         )
     } else {

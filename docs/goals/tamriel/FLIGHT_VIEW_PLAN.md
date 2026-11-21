@@ -39,3 +39,13 @@ Tsushima (стр. 69, 73–75 и 94) связывает culling и поток к
 working set / WDDM. В startup полёта входит чтение сцены для path.
 Оно записывается отдельно. Точный startup без маршрута работает
 при авторском ракурсе. Файлы прогреваются хешированием до замера.
+
+При `profiling.flight_settled_startup_capture` первый readback ждёт
+подтверждённых mesh, texture, visible fine terrain и overview на
+неизменном стартовом ракурсе. Запрос следует после четырёх
+последовательных готовых обновлений, как у `--capture-spawn-wait-terrain`.
+Событие `startup_ready` измеряет готовность к движению. Отдельная
+запись `startup capture requested` сообщает `capture_wait_ms` от этой
+готовности до запроса изображения. По умолчанию первый readback
+по-прежнему допускает coarse terrain. Задать оба режима одновременно
+с `profiling.startup_coverage` нельзя.
