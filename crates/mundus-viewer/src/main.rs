@@ -518,6 +518,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     stream.static_mesh_batch_spatial_lod = settings.static_mesh_batch_spatial_lod;
     stream.placement_page_apply_budget =
         std::time::Duration::from_micros(settings.placement_page_apply_budget_us.get());
+    stream.placement_page_jobs = settings.placement_page_jobs;
+    stream.placement_page_read_bytes = settings.placement_page_read_bytes.get();
     if let Some(dir) = output.filter(|_| settings.static_mesh_batch_spatial_lod) {
         stream.trace_draw_lods(dir)?;
     }
