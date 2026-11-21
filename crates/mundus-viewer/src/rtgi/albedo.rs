@@ -1,6 +1,11 @@
 //! One opted-in cooked material. Ray shading borrows the raster mip tail.
 use crate::{SceneIndex, texture::TextureStream};
-use bevy::{math::Affine2, mesh::UvChannel, prelude::*, render::render_resource::TextureId};
+use bevy::{
+    math::Affine2,
+    mesh::UvChannel,
+    prelude::*,
+    render::render_resource::{SamplerId, TextureId, TextureViewId},
+};
 use bevy::{
     pbr::PreparedMaterial,
     render::{
@@ -22,7 +27,7 @@ use std::{
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(RenderApp)]
 pub(super) struct Raster {
-    requested: Option<Binding>,
+    requested: Option<Candidate>,
     unavailable: Option<(AssetId<StandardMaterial>, bool)>,
     prepared: Arc<Mutex<Option<Binding>>>,
 }
@@ -52,8 +57,10 @@ impl Raster {
     }
 
     pub fn current(&self) -> Option<Binding> {
-        self.requested
-            .filter(|candidate| Some(*candidate) == *self.prepared.lock().unwrap())
+        self.prepared
+            .lock()
+            .unwrap()
+            .filter(|binding| Some(binding.candidate) == self.requested)
     }
 }
 
@@ -87,7 +94,7 @@ pub(super) fn report(
     }
     info!(
         "ray_irradiance albedo_hit generation={generation} texture={:?} source_mip={} sampled={sampled} lit={lit} first_lit_triangle={tri} bary={bary:?} uv={uv:?} albedo={albedo:?} cosine={cosine} incident={incident:?}",
-        b.gpu, b.mip
+        b.candidate.gpu, b.candidate.mip
     );
     Ok(())
 }
@@ -107,7 +114,7 @@ fn confirm(
     allocators: Res<MaterialBindGroupAllocators>,
     device: Res<RenderDevice>,
 ) {
-    let pair = rt.requested.and_then(|b| {
+    let next = rt.requested.and_then(|b| {
         let image = images.get(b.image)?;
         if image.texture.id() != b.gpu
             || !image.had_data
@@ -120,12 +127,20 @@ fn confirm(
         let pair = allocators
             .get(&TypeId::of::<StandardMaterial>())?
             .sampled_texture_2d(material.binding, 1, 2)?;
-        (pair == (image.texture_view.id(), image.sampler.id())).then_some((b, pair))
+        (pair == (image.texture_view.id(), image.sampler.id())).then_some(Binding {
+            candidate: b,
+            view: pair.0,
+            sampler: pair.1,
+        })
     });
     let mut prepared = rt.prepared.lock().unwrap();
-    let next = pair.map(|(b, _)| b);
     if *prepared != next {
-        if let Some((b, (view, sampler))) = pair {
+        if let Some(Binding {
+            candidate: b,
+            view,
+            sampler,
+        }) = next
+        {
             info!(
                 "ray_irradiance albedo_raster material={:?} source_mip={} image={:?} texture={:?} view={view:?} sampler={sampler:?}",
                 b.material, b.mip, b.image, b.gpu
@@ -146,11 +161,18 @@ pub(super) struct Selection {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Binding {
+pub(super) struct Candidate {
     pub material: AssetId<StandardMaterial>,
     pub image: AssetId<Image>,
     pub gpu: TextureId,
     pub mip: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Binding {
+    pub candidate: Candidate,
+    pub view: TextureViewId,
+    pub sampler: SamplerId,
 }
 
 impl Selection {
@@ -189,7 +211,7 @@ impl Selection {
         id: AssetId<StandardMaterial>,
         textures: &TextureStream,
         materials: &Assets<StandardMaterial>,
-    ) -> Option<Binding> {
+    ) -> Option<Candidate> {
         let (image, gpu, mip) = textures.confirmed_tail(self.texture)?;
         let mat = materials.get(id)?;
         let [r, g, b] = self.color;
@@ -205,7 +227,7 @@ impl Selection {
             && mat.metallic == 0.
             && mat.metallic_roughness_texture.is_none()
             && mat.normal_map_texture.is_none())
-        .then_some(Binding {
+        .then_some(Candidate {
             material: id,
             image,
             gpu,
@@ -221,32 +243,55 @@ mod tests {
     #[test]
     fn replacing_resident_gpu_tail_under_the_same_image_id_revokes_the_sample() {
         let fine = Binding {
-            material: AssetId::default(),
-            image: AssetId::default(),
-            gpu: TextureId::new(),
-            mip: 0,
+            candidate: Candidate {
+                material: AssetId::default(),
+                image: AssetId::default(),
+                gpu: TextureId::new(),
+                mip: 0,
+            },
+            view: TextureViewId::new(),
+            sampler: SamplerId::new(),
         };
         let coarse = Binding {
-            gpu: TextureId::new(),
-            mip: 3,
+            candidate: Candidate {
+                gpu: TextureId::new(),
+                mip: 3,
+                ..fine.candidate
+            },
             ..fine
         };
         let mut raster = Raster {
-            requested: Some(fine),
+            requested: Some(fine.candidate),
             ..default()
         };
         assert!(raster.current().is_none());
         *raster.prepared.lock().unwrap() = Some(fine);
         assert_eq!(raster.current(), Some(fine));
-        raster.requested = Some(coarse);
+        raster.requested = Some(coarse.candidate);
         assert!(raster.current().is_none());
         *raster.prepared.lock().unwrap() = Some(coarse);
         assert_eq!(raster.current(), Some(coarse));
         raster.requested = None;
         assert!(raster.current().is_none());
-        raster.requested = Some(fine);
+        raster.requested = Some(fine.candidate);
         assert!(raster.current().is_none());
         *raster.prepared.lock().unwrap() = Some(fine);
         assert_eq!(raster.current(), Some(fine));
+        // A prepared view or sampler can change while the image and mip IDs
+        // stay equal. Both must invalidate the field owner on their own.
+        for rebound in [
+            Binding {
+                view: TextureViewId::new(),
+                ..fine
+            },
+            Binding {
+                sampler: SamplerId::new(),
+                ..fine
+            },
+        ] {
+            *raster.prepared.lock().unwrap() = Some(rebound);
+            assert_ne!(raster.current(), Some(fine));
+            assert_eq!(raster.current(), Some(rebound));
+        }
     }
 }
