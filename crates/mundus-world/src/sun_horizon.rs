@@ -2,7 +2,7 @@
 mod bake;
 mod project;
 use crate::{Bounds, Record, Sun, TerrainLayout, WorldError, decode, encode, invalid};
-pub use bake::bake;
+pub use bake::{SunHorizonSource, bake};
 use serde::{Deserialize, Serialize};
 
 pub const PREFIX: &str = "sun-horizon/";
