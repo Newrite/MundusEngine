@@ -50,6 +50,25 @@ $world = 'local-data/coastal-highlands/loose-continental-grounded/world'
 python tools/study_c3_reuse.py "$capture/ordinary/route" "$capture/flight-config.json" "$world/coastal-highlands/scene.json" "$world/portal-lab/index.json"
 ```
 
+## CPU heightfield witness for the far sun
+
+The registered 5° mountain and forest poses use the grounded pack's fine terrain. The CPU study reads their actual 17×17 packed f32 height grids, at 4 m vertex spacing and 64 m per page. It touched 774 unique pages. The direct reference walks every crossed grid edge and cell diagonal. For the fine-page triangulation the ray clearance is linear between successive crossings, so a crossing inside each interval and the maximum grazing height can be solved directly. The independent ceiling model follows the Wilderness shader's bilinear source interpolation, 4 m first step, 1.02 step growth, 256-step cap, 6000 m range and finite-map clamp. It models an origin-adjusted 2048² RGBA16F field over 10.24 km (5 m texels), then filters four quantized columns and applies the shader's distance-scaled penumbra. The packed space minimum supplies a conservative storage bias. Arithmetic outside storage conversion uses CPU double precision. This is a reference against the fine surface. The current overview, coarse active cuts, skirts, missing coverage, and rendering hardware can produce different results. [Replay](../../../tools/study_heightfield_sun.py) · [Numeric results](../../../artifacts/coastal-highlands/heightfield-sun-study/result.json) · [Pinned terrain, trunk and camera identity](../../../artifacts/coastal-highlands/shadow-mask-cost/low-sun-fixed/prepared.json)
+
+| Receiver at ground +0.50 m | Exact direct terrain ray | Exact grazing height | Sampled field | Height error |
+| --- | --- | ---: | ---: | ---: |
+| Valley at (5380, 5615) | First intersection 2571.02 m up-sun, controlling ridge at 3457.50 m | 1141.234 m | 1138.750 m | −2.484 m |
+| Forest at (3850.13, 5964.87) | Clear to terrain boundary at 4693.88 m | 149.671 m | 149.673 m | +0.002 m |
+| Two metres inside west terrain boundary | Clear to boundary at 2.44 m | −108.652 m | −108.563 m | +0.090 m |
+| Forest after a 100 m high, 16 m radius in-memory bump 128 m up-sun | First intersection at 119.86 m | 204.085 m | 183.341 m | −20.744 m |
+
+All 50 preselected neighbourhood columns (5×5 per witness at 32 m intervals) agreed on hard sun for ground +0.50 m. Maximum absolute grazing-height error was 8.473 m around the mountain and 0.099 m around the forest. At one metre below the valley's exact grazing height the direct ray is occluded, the field's point-sun test is lit, and its soft visibility is 0.569. The 5 m field also lost 19.39 m beyond the unfiltered march error on the edited narrow peak. Undo reproduced the original stored and filtered forest result. Temporarily withholding the controlling ridge page (39,56) returned unknown from both study paths. The forest terrain being lit is the deliberate control for the independently witnessed opaque oak triangle, which still has to shadow this receiver. The finite world, 6 km march and FP16 field are study settings; count off-domain and unfetched pages separately.
+
+For a streamed implementation, key the field by space generation, actual world origin/extent and sun direction. Publish field tiles against the same fine/coarse/overview surface revisions as their producer. An edit invalidates downstream receiver tiles whose up-sun sweep intersects the edited page, including the filter border. Preserve the previous matched surface/field generation during edit staging or use a working classical shadow fallback until the new pair is valid. The clipped terrain path currently supplies unit visibility to terrain lighting. Standard meshes and participating fog need the same world-to-field transform, validity and sample for sun attenuation; the ground can use the filtered ground channel and lift. Use terrain and object visibility once each. Skinned foliage, alpha silhouettes, overhangs and constructed geometry still require independent casters. A shared valid terrain field could also supply sun visibility at a diffuse probe's hit. Native publication latency, memory, GPU timings, combined object/terrain depth, atmosphere and DLAA remain unmeasured. [Wilderness bake](../../../vendor/bevy_wilderness/src/bake.wesl) · [Field sampling](../../../vendor/bevy_wilderness/src/sun_shadow.wesl) · [Streamed terrain lighting](../../../vendor/bevy_wilderness/src/terrain.wesl) · [Editor publication](../../../crates/mundus-viewer/src/terrain/edit.rs)
+
+```powershell
+python tools/study_heightfield_sun.py artifacts/coastal-highlands/shadow-mask-cost/low-sun-fixed
+```
+
 ## Acceptance
 
 | Test | Positive and negative controls |
