@@ -1128,12 +1128,11 @@ impl TerrainStream {
         self.note("downgrade", &r, Some(id), 0, GrassCounts::default())
     }
     fn next_resident_page(&self, after: Option<&ResidentPage>) -> Option<ResidentPage> {
-        if let Some((name, index)) = after {
-            if let Some(room) = self.rooms.get(name)
-                && let Some((&next, _)) = room.pages.range((Excluded(index), Unbounded)).next()
-            {
-                return Some((name.clone(), next));
-            }
+        if let Some((name, index)) = after
+            && let Some(room) = self.rooms.get(name)
+            && let Some((&next, _)) = room.pages.range((Excluded(index), Unbounded)).next()
+        {
+            return Some((name.clone(), next));
         }
         let start = after.map_or(Unbounded, |(name, _)| Excluded(name));
         self.rooms

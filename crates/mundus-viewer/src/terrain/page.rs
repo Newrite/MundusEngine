@@ -357,7 +357,7 @@ impl PageSource {
             &page,
             grid,
             appearance,
-            (r.lod == TerrainLod::Fine)
+            (r.lod == TerrainLod::Fine && counts.blades != 0)
                 .then_some(self.blade_fade)
                 .flatten(),
         );
