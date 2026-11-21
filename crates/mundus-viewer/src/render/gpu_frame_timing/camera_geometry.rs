@@ -107,11 +107,11 @@ struct Phase {
     cpu: Duration,
 }
 
-struct DrawInput {
-    mesh: AssetId<Mesh>,
-    indices: u32,
-    batch: u32,
-    grouped: Option<u32>,
+pub(super) struct DrawInput {
+    pub(super) mesh: AssetId<Mesh>,
+    pub(super) indices: u32,
+    pub(super) batch: u32,
+    pub(super) grouped: Option<u32>,
 }
 
 impl Phase {
@@ -207,29 +207,26 @@ impl<P: CameraPhase, C: RenderCommand<P>> RenderCommand<P> for Measured<C> {
                 return None;
             }
             let batch = item.batch_range();
-            let grouped = buffers.instance_count(item.main_entity(), id);
+            let input = DrawInput {
+                mesh: id,
+                indices: count,
+                batch: batch.end - batch.start,
+                grouped: buffers.instance_count(item.main_entity(), id),
+            };
             if let Some(witness) = witness
                 && witness.active()
             {
                 witness.record(
                     P::INDEX,
                     item.main_entity(),
-                    id,
                     materials
                         .instances
                         .get(&item.main_entity())
                         .map(|m| m.asset_id),
-                    count,
-                    batch.end - batch.start,
-                    grouped,
+                    &input,
                 );
             }
-            Some(DrawInput {
-                mesh: id,
-                indices: count,
-                batch: batch.end - batch.start,
-                grouped,
-            })
+            Some(input)
         });
         phase.cpu += start.elapsed();
         result

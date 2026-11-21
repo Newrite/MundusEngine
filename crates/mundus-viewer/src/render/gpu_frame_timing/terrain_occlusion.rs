@@ -4,7 +4,7 @@ mod connected;
 mod raster;
 pub(super) mod runtime;
 use self::raster::{Projection, Raster};
-use super::{Timing, timeline::Frame};
+use super::{Timing, camera_geometry::DrawInput, timeline::Frame};
 use crate::{
     Pilot,
     frame_budget::FrameBudget,
@@ -107,11 +107,13 @@ impl Census {
         &self,
         phase: usize,
         entity: MainEntity,
-        mesh: AssetId<Mesh>,
         material: Option<UntypedAssetId>,
-        indices: u32,
-        batch: u32,
-        grouped: Option<u32>,
+        &DrawInput {
+            mesh,
+            indices,
+            batch,
+            grouped,
+        }: &DrawInput,
     ) {
         let Some(s) = self.sample.as_ref() else {
             return;
@@ -186,14 +188,19 @@ type GroupQuery = (
     &'static GlobalTransform,
     &'static Aabb,
 );
+type CameraProjection = (
+    &'static ExtractedView,
+    Option<&'static TemporalJitter>,
+    Option<&'static MainPassResolutionOverride>,
+);
 fn current_page<'a>(
     terrain: &'a TerrainStream,
     space: &str,
-    parent: &ChildOf,
-    mesh: &Mesh3d,
-    material: &MeshMaterial3d<SurfaceMaterial>,
-    transform: &GlobalTransform,
-    aabb: &Aabb,
+    (parent, _, mesh, material, transform, aabb): bevy::ecs::query::ROQueryItem<
+        '_,
+        '_,
+        TerrainQuery,
+    >,
     materials: &Assets<SurfaceMaterial>,
 ) -> Option<(crate::terrain::ray::TerrainRayPage<'a>, AssetId<Image>)> {
     if *transform != GlobalTransform::IDENTITY {
@@ -228,6 +235,10 @@ fn group_bounds(transform: &GlobalTransform, aabb: &Aabb) -> Option<[Vec3; 2]> {
     let pad = (center.abs() + half + Vec3::ONE) * (64. * f32::EPSILON) + 0.01;
     Some([center - half - pad, center + half + pad])
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The extraction system reads the pilot, route, published terrain and both tracked asset stores from the main world"
+)]
 fn extract(
     mut census: ResMut<Census>,
     route: Extract<Res<TerrainFlightRoute>>,
@@ -262,19 +273,10 @@ fn extract(
         candidate_pages: 0,
     };
     let mut budget = FrameBudget::new(Duration::from_millis(20), Instant::now);
-    for (parent, e, mesh, material, transform, aabb) in &pages {
+    for draw @ (_, e, mesh, ..) in &pages {
         // Only the ingested, identity-transformed raster patch is certified. Stale
         // material/mesh/texture handles, custom shading and a missing cut fail open.
-        let Some((page, samples)) = current_page(
-            &terrain,
-            &pilot.space,
-            parent,
-            mesh,
-            material,
-            transform,
-            aabb,
-            &materials,
-        ) else {
+        let Some((page, samples)) = current_page(&terrain, &pilot.space, draw, &materials) else {
             continue;
         };
         sample.candidate_pages += 1;
@@ -313,14 +315,7 @@ fn extract(
 fn prepare(
     mut census: ResMut<Census>,
     timing: Res<Timing>,
-    views: Query<
-        (
-            &ExtractedView,
-            Option<&TemporalJitter>,
-            Option<&MainPassResolutionOverride>,
-        ),
-        With<NoIndirectDrawing>,
-    >,
+    views: Query<CameraProjection, With<NoIndirectDrawing>>,
 ) {
     let Some(s) = census.sample.as_mut() else {
         return;
@@ -401,11 +396,8 @@ pub(super) fn write(frame: &Frame, out: &mut impl Write) -> io::Result<()> {
             continue;
         }
         let t = &s.terrain[entity];
-        for idx in t.geometry.indices.chunks_exact(3) {
-            raster.insert(
-                [idx[0], idx[1], idx[2]]
-                    .map(|i| Vec3::from_array(t.geometry.positions[i as usize])),
-            );
+        for idx in t.geometry.indices.as_chunks::<3>().0 {
+            raster.insert(idx.map(|i| Vec3::from_array(t.geometry.positions[i as usize])));
         }
         used += 1;
         line(
