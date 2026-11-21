@@ -21,6 +21,17 @@ use std::{
     sync::{Arc, Weak},
 };
 
+#[cfg(feature = "grass")]
+use bevy::{
+    asset::uuid_handle,
+    render::{render_resource::encase::StorageBuffer, storage::ShaderBuffer},
+};
+#[cfg(feature = "grass")]
+use bevy_grass::{FarGrass, GrassSettings, GrassStyle, GrassWindFrame, GrassWindSystems};
+
+#[cfg(feature = "grass")]
+const FAR_GRASS_BUFFER: Handle<ShaderBuffer> = uuid_handle!("b1dbacb9-29c8-4687-8639-4fc556a8599b");
+
 pub struct StreamedTerrainPlugin;
 
 impl Plugin for StreamedTerrainPlugin {
@@ -30,6 +41,8 @@ impl Plugin for StreamedTerrainPlugin {
         load_shader_library!(app, "sun_shadow.wesl");
         app.init_resource::<PatchMeshes>()
             .add_plugins(MaterialPlugin::<SurfaceMaterial>::default());
+        #[cfg(feature = "grass")]
+        app.add_systems(Update, sync_far_grass.after(GrassWindSystems::Sample));
     }
 }
 
@@ -39,6 +52,40 @@ pub type SurfaceMaterial = ExtendedMaterial<StandardMaterial, StreamedSurface>;
 pub struct StreamedSurface {
     #[texture(104, sample_type = "u_int", visibility(vertex))]
     pub samples: Handle<Image>,
+    #[cfg(feature = "grass")]
+    #[storage(105, read_only, visibility(fragment))]
+    far: Handle<ShaderBuffer>,
+    #[cfg(feature = "grass")]
+    #[texture(106, visibility(fragment))]
+    #[sampler(107, visibility(fragment))]
+    gusts: Handle<Image>,
+}
+
+/// Update the contents of one fixed-size buffer shared by every streamed patch.
+/// Bevy reuses its GPU binding whenever the buffer size and usage stay constant.
+#[cfg(feature = "grass")]
+fn sync_far_grass(
+    wind: Res<GrassWindFrame>,
+    settings: Res<GrassSettings>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+) {
+    if !wind.is_changed() && !settings.is_changed() {
+        return;
+    }
+    let uniform = FarGrass::new(&GrassStyle::MEADOW).uniform(&wind, &settings);
+    let mut data = StorageBuffer::new(Vec::new());
+    data.write(&uniform)
+        .expect("far grass is a fixed-size storage uniform");
+    let bytes = data.into_inner();
+    if let Some(mut buffer) = buffers.get_mut(&FAR_GRASS_BUFFER) {
+        buffer.clear();
+        buffer.extend_from_slice(&bytes);
+    } else {
+        let _ = buffers.insert(
+            &FAR_GRASS_BUFFER,
+            ShaderBuffer::new(bytes, RenderAssetUsages::default()),
+        );
+    }
 }
 
 fn shader() -> ShaderRef {
@@ -75,6 +122,8 @@ impl MaterialExtension for StreamedSurface {
             .chain(desc.fragment.iter_mut().map(|f| &mut f.shader_defs))
         {
             defs.push("WILDERNESS_STREAMED".into());
+            #[cfg(feature = "grass")]
+            defs.push("WILDERNESS_GRASS".into());
             if shades {
                 defs.push("WILDERNESS_SHADE".into());
             }
@@ -270,6 +319,10 @@ impl Page {
             },
             extension: StreamedSurface {
                 samples: samples.clone(),
+                #[cfg(feature = "grass")]
+                far: FAR_GRASS_BUFFER,
+                #[cfg(feature = "grass")]
+                gusts: FarGrass::GUSTS,
             },
         });
         (geometry, samples, material)

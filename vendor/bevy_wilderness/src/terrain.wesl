@@ -4,6 +4,8 @@ import bevy_pbr::render::mesh_functions;
 import bevy_pbr::render::view_transformations::position_world_to_clip;
 import bevy_pbr::render::mesh_view_bindings::view;
 import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_visibility_at, MIN_PENUMBRA};
+@if(WILDERNESS_STREAMED && WILDERNESS_GRASS && !PREPASS_PIPELINE)
+import bevy_grass::shaders::far::{FarGrass, grass_far_color};
 
 // Fragment-shading machinery, gated to the pipelines that shade (the forward
 // fragment and the deferred g-buffer fragment). Depth-only pipelines — the
@@ -266,6 +268,12 @@ fn coarse_height_at(xz: vec2<f32>, cell: f32, fine: f32) -> f32 {
 // grass coverage, row 1 the source normal halo, row 2 the authored albedo.
 @if(WILDERNESS_STREAMED)
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var streamed_samples: texture_2d<u32>;
+
+@if(WILDERNESS_STREAMED && WILDERNESS_GRASS && !PREPASS_PIPELINE) {
+    @group(constants::MATERIAL_BIND_GROUP) @binding(105) var<storage, read> grass_far: FarGrass;
+    @group(constants::MATERIAL_BIND_GROUP) @binding(106) var grass_gusts: texture_2d<f32>;
+    @group(constants::MATERIAL_BIND_GROUP) @binding(107) var grass_gust_sampler: sampler;
+}
 
 @if(WILDERNESS_STREAMED)
 fn streamed_position(grid: vec3<f32>, height: u32) -> vec3<f32> {
@@ -862,7 +870,15 @@ fn fragment(input: StreamedVertexOutput, @builtin(front_facing) is_front: bool) 
     @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     in.instance_index = input.instance_index;
     var pbr = pbr_input_from_standard_material(in, is_front);
-    pbr.material.base_color = vec4(input.albedo * (1.0 - input.cover.a) + input.cover.rgb, 1.0);
+    var color = input.albedo;
+    @if(WILDERNESS_GRASS) {
+        if input.cover.a > 0.0 {
+            var far = grass_far;
+            far.color = vec4(input.cover.rgb / input.cover.a, input.cover.a);
+            color = grass_far_color(input.world_position.xyz, view.world_position, color, far, grass_gusts, grass_gust_sampler);
+        }
+    }
+    pbr.material.base_color = vec4(color, 1.0);
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr, terrain_apply_lighting(pbr, 1.0, no_baked_light()));
     return out;

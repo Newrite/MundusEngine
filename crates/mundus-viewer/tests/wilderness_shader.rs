@@ -34,7 +34,7 @@ fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
     });
     let vendor = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor");
     let mut files = Vec::new();
-    for package in ["bevy_render", "bevy_pbr", "bevy_wilderness"] {
+    for package in ["bevy_render", "bevy_pbr", "bevy_wilderness", "bevy_grass"] {
         let root = vendor.join(package).join("src");
         shader_sources(&root, &root, package, &mut files);
     }
@@ -57,6 +57,15 @@ fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
         (
             "forward",
             &["WILDERNESS_SHADE", "SHADOW_FILTER_METHOD_HARDWARE_2X2"],
+            2,
+        ),
+        (
+            "forward with far grass",
+            &[
+                "WILDERNESS_SHADE",
+                "WILDERNESS_GRASS",
+                "SHADOW_FILTER_METHOD_HARDWARE_2X2",
+            ],
             2,
         ),
         (
@@ -108,5 +117,15 @@ fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
         assert_eq!(module.entry_points.len(), entries, "{name}");
+        if name == "forward with far grass" {
+            for binding in [105, 106, 107] {
+                assert!(
+                    module.global_variables.iter().any(|(_, var)| var
+                        .binding
+                        .is_some_and(|b| b.group == 3 && b.binding == binding)),
+                    "far grass lacks material binding {binding}",
+                );
+            }
+        }
     }
 }
