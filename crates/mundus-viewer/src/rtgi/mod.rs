@@ -306,7 +306,6 @@ fn drive(
                     }));
                 }
                 Err(reason) => {
-                    published.acknowledge(id);
                     info!(
                         "ray_irradiance fallback space={} room_revision={} generation={} reason={reason}",
                         owner.space, owner.revision, id
