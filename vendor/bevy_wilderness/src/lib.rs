@@ -1,0 +1,119 @@
+use bevy::{asset::embedded_asset, pbr::ExtendedMaterial, prelude::*, shader::load_shader_library};
+
+mod baked_light;
+mod clipmap;
+#[cfg(feature = "dev-controls")]
+mod dev_controls;
+mod height_fog;
+mod heightfield;
+mod holes;
+mod material;
+mod mesh;
+mod quality;
+mod rvt;
+pub mod streamed;
+mod sun_shadow;
+mod texture;
+mod vt;
+mod vt_render;
+
+pub use baked_light::{BakedLightRegion, MAX_BAKED_LIGHT_REGIONS, TerrainBakedLight};
+pub use clipmap::{
+    CavityRule, Clipmap, ClipmapReady, DetailConfig, HeightRule, MaskRule, MaskTint, MAX_TERRAIN_LAYERS, SlopeRule, TerrainLayer, TerrainMasks,
+};
+#[cfg(feature = "editing")]
+pub use clipmap::{ClipmapStamp, RebakeRequested};
+pub use height_fog::{HeightFog, HeightFogParams};
+pub use holes::{HoleShape, MAX_HOLES};
+/// Public under `editing` so editor crates reuse the world↔texel + bilinear math
+/// that must stay in sync with the shaders (docs/architecture.md).
+#[cfg(feature = "editing")]
+pub use heightfield::Heightfield;
+pub use quality::{InlineFog, TerrainDebugView, TerrainFog, TerrainQuality};
+pub use sun_shadow::{SunShadowParams, TerrainSunShadow};
+pub use texture::{build_terrain_array, load_terrain_array};
+
+use clipmap::{init_clipmaps, init_grids, retag_png_heightmaps, update_grids};
+use material::GridMaterial;
+use rvt::{BakeMaterial, drive_rvt_bake, init_rvt, warn_late_quality, warn_unbaked_terrain};
+
+pub struct ClipmapPlugin;
+
+impl Plugin for ClipmapPlugin {
+    fn build(&self, app: &mut App) {
+        // Imported by terrain.wesl and by any material of yours.
+        load_shader_library!(app, "fog_functions.wesl");
+        // Sampling for the baked sun shadow-ceiling field, imported by game
+        // materials that want terrain shadow on their own meshes.
+        load_shader_library!(app, "sun_shadow.wesl");
+        embedded_asset!(app, "terrain.wesl");
+        embedded_asset!(app, "bake.wesl");
+        embedded_asset!(app, "vt_composite.wesl");
+
+        app.add_plugins(MaterialPlugin::<
+            ExtendedMaterial<StandardMaterial, GridMaterial>,
+        >::default())
+            .add_plugins(MaterialPlugin::<BakeMaterial>::default())
+            .add_plugins(vt_render::VtRenderPlugin)
+            .init_resource::<TerrainFog>()
+            .init_resource::<TerrainQuality>()
+            .init_resource::<InlineFog>()
+            .init_resource::<TerrainDebugView>()
+            .add_observer(vt::cancel_removed_clipmap)
+            .add_systems(
+                PreUpdate,
+                (
+                    // PNG heightmaps arrive tagged R16Uint; retag before
+                    // anything reads the image (see the system's docs).
+                    // ⚠️ Must run *after* bevy applies freshly loaded assets
+                    // (`handle_internal_asset_events`, which is
+                    // `ambiguous_with_all`) — without the explicit ordering
+                    // the load-frame image can slip past the retag and reach
+                    // consumers still tagged Uint.
+                    retag_png_heightmaps
+                        .after(bevy::asset::AssetTrackingSystems)
+                        .before(init_clipmaps),
+                    init_clipmaps,
+                    init_grids,
+                ),
+            )
+            .add_systems(
+                Update,
+                (
+                    update_grids,
+                    clipmap::sync_holes,
+                    clipmap::sync_sun_shadow_params,
+                    clipmap::sync_baked_light,
+                    init_rvt,
+                    drive_rvt_bake,
+                    // After `drive_rvt_bake` and before `mark_clipmap_ready`, so a
+                    // rebake's re-armed flags are seen in the frame they change.
+                    vt::update_vt.after(drive_rvt_bake),
+                    vt::mark_clipmap_ready.after(vt::update_vt),
+                    quality::apply_terrain_fog,
+                    quality::apply_terrain_debug_view,
+                    warn_unbaked_terrain,
+                    warn_late_quality,
+                ),
+            );
+
+        // Editable-terrain API (docs/architecture.md): consume RebakeRequested before
+        // init_rvt so a re-armed bake re-spawns its cameras the same frame.
+        #[cfg(feature = "editing")]
+        app.init_resource::<clipmap::ClayShadowState>().add_systems(
+            Update,
+            (
+                rvt::process_rebake_requests.before(init_rvt),
+                clipmap::sync_editable_materials,
+                clipmap::sync_clay_flag,
+                clipmap::sync_clay_shadows,
+                clipmap::sync_stamp_preview,
+            ),
+        );
+
+        // Demo debug-view keybind (V). Off by default so the library ships no
+        // input systems; enable `dev-controls`.
+        #[cfg(feature = "dev-controls")]
+        app.add_systems(Update, (dev_controls::debug_cycle_view, vt::log_vt_stats));
+    }
+}
