@@ -34,7 +34,7 @@ pub(super) const CADENCE: u64 = 8;
 const MAX_VIEWS: usize = 32;
 const MAX_MESH_ROWS: usize = 512;
 
-pub(super) const HEADER: &str = "flight_row,record_type,view_kind,camera,light_kind,light,subview,shadow_view,texel_size,far_bound,direct,occlusion,phase_present,pending_entities,batchable_bins,multidraw_sets,nonmesh_bins,mesh_handle,queued,ready_static,instances,indexed_triangles,unready_static,unsupported_static,other_unbatchable,omitted_mesh_bins,omitted_views,effective_mesh_handle,source_indexed_triangles,replaced_static,replaced_instances,standard_mask_instances,standard_mask_indexed_triangles,mask_bypass,outside_receiver_groups,outside_receiver_instances,outside_receiver_triangles,receiver_tested_groups,receiver_test_cpu_ns";
+pub(super) const HEADER: &str = "flight_row,record_type,view_kind,camera,light_kind,light,subview,shadow_view,texel_size,far_bound,direct,occlusion,phase_present,pending_entities,batchable_bins,multidraw_sets,nonmesh_bins,mesh_handle,queued,ready_static,instances,indexed_triangles,unready_static,unsupported_static,other_unbatchable,omitted_mesh_bins,omitted_views,effective_mesh_handle,source_indexed_triangles,replaced_static,replaced_instances,standard_mask_instances,standard_mask_indexed_triangles,mask_bypass,outside_receiver_groups,outside_receiver_instances,outside_receiver_triangles,receiver_tested_groups,receiver_test_cpu_ns,receiver_filtered_groups";
 
 #[derive(Resource, Default)]
 struct CameraRoles {
@@ -115,7 +115,7 @@ impl Counts {
 }
 
 struct ViewSample {
-    footprint: Option<(u32, std::time::Duration)>,
+    footprint: Option<(u32, std::time::Duration, u32)>,
     role: &'static str,
     camera: Option<Entity>,
     kind: &'static str,
@@ -271,7 +271,7 @@ fn observe(
             f.view == Some(id) && direct && !occlusion && phase.is_some() && fixed_filter
         });
         let mut row = ViewSample {
-            footprint: footprint.map(|f| (f.tested, f.cpu)),
+            footprint: footprint.map(|f| (f.tested, f.cpu, f.filtered)),
             role,
             camera,
             kind,
@@ -493,11 +493,15 @@ fn record(
         opt(view
             .filter(|_| mesh.is_none())
             .and_then(|v| v.footprint)
-            .map(|(count, _)| count)),
+            .map(|(count, _, _)| count)),
         opt(view
             .filter(|_| mesh.is_none())
             .and_then(|v| v.footprint)
-            .map(|(_, cpu)| cpu.as_nanos())),
+            .map(|(_, cpu, _)| cpu.as_nanos())),
+        opt(view
+            .filter(|_| mesh.is_none())
+            .and_then(|v| v.footprint)
+            .map(|(_, _, n)| n)),
     ];
     writeln!(out, "{}", fields.join(","))
 }
@@ -598,7 +602,7 @@ mod tests {
                 frame.shadows = Some(Box::new(Sample {
                     omitted_views: 0,
                     views: vec![ViewSample {
-                        footprint: Some((3, std::time::Duration::from_nanos(150))),
+                        footprint: Some((3, std::time::Duration::from_nanos(150), 1)),
                         role: "main",
                         camera: Some(Entity::PLACEHOLDER),
                         kind: "directional",
@@ -640,9 +644,9 @@ mod tests {
         assert_eq!(&rows[2][18..25], &rows[3][18..25]);
         assert_eq!(
             &rows[3][28..],
-            ["81", "2", "9", "7", "21", "true", "1", "2", "6", "", ""]
+            ["81", "2", "9", "7", "21", "true", "1", "2", "6", "", "", ""]
         );
-        assert_eq!(&rows[2][37..], ["3", "150"]);
+        assert_eq!(&rows[2][37..], ["3", "150", "1"]);
         assert!(rows[2][27].is_empty());
         assert_eq!(rows[3][27], handle_text(AssetId::<Mesh>::default()));
     }

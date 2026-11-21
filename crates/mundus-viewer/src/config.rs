@@ -243,6 +243,7 @@ impl Default for ExteriorWater {
 pub struct ExteriorShadows {
     pub cascade_count: usize,
     pub first_cascade_far_meters: f32,
+    pub c3_receiver_culling: bool,
 }
 
 impl Default for ExteriorShadows {
@@ -250,6 +251,7 @@ impl Default for ExteriorShadows {
         Self {
             cascade_count: bevy::pbr::MAX_CASCADES_PER_LIGHT,
             first_cascade_far_meters: 40.0,
+            c3_receiver_culling: false,
         }
     }
 }

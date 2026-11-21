@@ -600,6 +600,13 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         }
     }
     app.add_plugins(bevy_wilderness::streamed::StreamedTerrainPlugin);
+    let cull_receivers = settings
+        .exterior_view
+        .shadows
+        .is_some_and(|s| s.c3_receiver_culling);
+    if cull_receivers || settings.c3_reuse_diagnostics {
+        render::gpu_frame_timing::install_c3_receivers(&mut app, cull_receivers);
+    }
     grass::install(
         &mut app,
         settings.terrain_grass.unwrap_or_default(),

@@ -24,6 +24,7 @@ use std::{
 };
 
 mod c3_reuse;
+pub(crate) use c3_reuse::install_c3_receivers;
 mod shadows;
 mod timeline;
 mod writer;

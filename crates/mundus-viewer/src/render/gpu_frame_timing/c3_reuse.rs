@@ -164,29 +164,18 @@ fn extract(
         >,
     >,
     lights: Extract<
-        Query<(
-            &DirectionalLight,
-            &GlobalTransform,
-            &CascadeShadowConfig,
-            &Cascades,
-        )>,
+        Query<
+            (
+                &DirectionalLight,
+                &GlobalTransform,
+                &CascadeShadowConfig,
+                &Cascades,
+            ),
+            Without<OcclusionCulling>,
+        >,
     >,
-    mut changes: Extract<Changes>,
     mut out: ResMut<Extracted>,
 ) {
-    // Deliberately global for these publications: a streaming asset may affect
-    // the retained footprint even while its group is outside the camera.
-    out.publication = [
-        !changes.meshes.is_empty(),
-        !changes.materials.is_empty(),
-        !changes.images.is_empty(),
-        !changes.groups.is_empty(),
-        !changes.removed.is_empty(),
-    ];
-    changes.meshes.clear();
-    changes.materials.clear();
-    changes.images.clear();
-    changes.removed.clear();
     out.geometry = (|| {
         let camera = surface.as_ref()?.main_camera;
         let sun = stream.exterior_sun(&pilot.space)?;
@@ -207,9 +196,15 @@ fn extract(
         let corners = projection
             .get_frustum_corners(-split[0], -split[1])
             .map(|p| transform.transform_point(Vec3::from(p)));
+        // The ordinary viewer and DLAA both render at native resolution. A
+        // scaled camera requires its internal pixel footprint for the jitter bound.
+        let viewport = view.physical_viewport_size()?;
+        if view.computed.target_info.as_ref()?.physical_size != viewport {
+            return None;
+        }
         let owner = Owner {
             view: RetainedViewEntity::new(sun.into(), Some(camera.into()), 3),
-            viewport: view.physical_viewport_size()?,
+            viewport,
             size: map.size.try_into().ok()?,
             rotation: sun_transform.rotation(),
             projection: projection.get_clip_from_view(),
@@ -220,6 +215,21 @@ fn extract(
         };
         Geometry::from_cascade(owner, corners, cascades.cascades.get(&camera)?.get(3)?)
     })();
+}
+
+fn publication(mut changes: Extract<Changes>, mut out: ResMut<Extracted>) {
+    // A streaming asset may affect the retained footprint even when its group is off camera.
+    out.publication = [
+        !changes.meshes.is_empty(),
+        !changes.materials.is_empty(),
+        !changes.images.is_empty(),
+        !changes.groups.is_empty(),
+        !changes.removed.is_empty(),
+    ];
+    changes.meshes.clear();
+    changes.materials.clear();
+    changes.images.clear();
+    changes.removed.clear();
 }
 
 #[derive(Default)]
@@ -402,11 +412,20 @@ fn observe(
     frame.c3_reuse = Some(Box::new(observation));
 }
 
-pub(super) fn install(app: &mut App) {
-    app.sub_app_mut(RenderApp)
+pub(crate) fn install_c3_receivers(app: &mut App, cull: bool) {
+    let render = app.sub_app_mut(RenderApp);
+    render
         .init_resource::<Extracted>()
         .init_resource::<FootprintSample>()
-        .add_systems(ExtractSchedule, (extract, footprint::sample.after(extract)))
+        .add_systems(ExtractSchedule, (extract, footprint::sample.after(extract)));
+    if cull {
+        footprint::install_culling(render);
+    }
+}
+
+pub(super) fn install(app: &mut App) {
+    app.sub_app_mut(RenderApp)
+        .add_systems(ExtractSchedule, publication)
         .add_systems(
             Render,
             observe
