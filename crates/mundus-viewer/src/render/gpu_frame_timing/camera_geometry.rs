@@ -51,7 +51,7 @@ const NAMES: [&str; 4] = [
     "early_prepass_alpha_mask",
 ];
 
-trait CameraPhase: BinnedPhaseItem {
+pub(super) trait CameraPhase: BinnedPhaseItem {
     const INDEX: usize;
     fn function(key: &Self::BatchSetKey) -> DrawFunctionId;
 }
@@ -257,11 +257,19 @@ where
     C::Param: ReadOnlySystemParam,
 {
     let id = world.resource::<DrawFunctions<P>>().read().id::<C>();
-    let measured = RenderCommandState::<P, Measured<C>>::new(world);
+    let measured: Box<dyn Draw<P>> =
+        if world.contains_resource::<super::terrain_occlusion::runtime::Runtime>() {
+            Box::new(RenderCommandState::<
+                P,
+                Measured<super::terrain_occlusion::runtime::Filtered<C>>,
+            >::new(world))
+        } else {
+            Box::new(RenderCommandState::<P, Measured<C>>::new(world))
+        };
     let mut commands = world.get_resource_or_insert_with(|| Commands::<P> {
         alternate: Vec::new(),
     });
-    commands.alternate.push((id, Box::new(measured)));
+    commands.alternate.push((id, measured));
 }
 
 pub(super) fn install(app: &mut App) {

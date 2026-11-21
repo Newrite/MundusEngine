@@ -1,6 +1,8 @@
 //! Observational occlusion proof from the same frame's published Wilderness terrain
 //! and successful stock camera draws. Writer-side rasterization never changes visibility.
+mod connected;
 mod raster;
+pub(super) mod runtime;
 use self::raster::{Projection, Raster};
 use super::{Timing, timeline::Frame};
 use crate::{
@@ -147,7 +149,8 @@ impl Census {
 fn retain_sources(app: &mut App) {
     app.world_mut()
         .get_resource_or_insert_with(|| TerrainRaySources::new(WITNESS_BYTES));
-    app.insert_resource(WitnessGeometry(TerrainRaySources::new(WITNESS_BYTES)));
+    app.world_mut()
+        .get_resource_or_insert_with(|| WitnessGeometry(TerrainRaySources::new(WITNESS_BYTES)));
 }
 pub(super) fn install(app: &mut App) {
     retain_sources(app);
@@ -183,6 +186,48 @@ type GroupQuery = (
     &'static GlobalTransform,
     &'static Aabb,
 );
+fn current_page<'a>(
+    terrain: &'a TerrainStream,
+    space: &str,
+    parent: &ChildOf,
+    mesh: &Mesh3d,
+    material: &MeshMaterial3d<SurfaceMaterial>,
+    transform: &GlobalTransform,
+    aabb: &Aabb,
+    materials: &Assets<SurfaceMaterial>,
+) -> Option<(crate::terrain::ray::TerrainRayPage<'a>, AssetId<Image>)> {
+    if *transform != GlobalTransform::IDENTITY {
+        return None;
+    }
+    let layout = terrain.ray_layout(space, parent.parent())?;
+    let width = f64::from(layout.spacing) * f64::from(TerrainLayout::PAGE_CELLS);
+    let center = [aabb.center.x, aabb.center.z];
+    let coord = std::array::from_fn(|i| {
+        ((f64::from(center[i]) - f64::from(layout.origin[i])) / width).floor() as u32
+    });
+    let page = terrain.ray_page_at(space, parent.parent(), coord)?;
+    let mat = materials.get(material.id())?;
+    let samples = mat.extension.samples.id();
+    (page.key.material == material.id()
+        && mat.base.alpha_mode == AlphaMode::Opaque
+        && mat.base.cull_mode == Some(Face::Back)
+        && mat.base.depth_bias == 0.
+        && page.matches_draw(mesh.id(), samples))
+    .then_some((page, samples))
+}
+fn group_bounds(transform: &GlobalTransform, aabb: &Aabb) -> Option<[Vec3; 2]> {
+    let center = Vec3::from(aabb.center);
+    let half = Vec3::from(aabb.half_extents);
+    if *transform != GlobalTransform::IDENTITY
+        || !center.is_finite()
+        || !half.is_finite()
+        || half.min_element() < 0.
+    {
+        return None;
+    }
+    let pad = (center.abs() + half + Vec3::ONE) * (64. * f32::EPSILON) + 0.01;
+    Some([center - half - pad, center + half + pad])
+}
 fn extract(
     mut census: ResMut<Census>,
     route: Extract<Res<TerrainFlightRoute>>,
@@ -220,31 +265,18 @@ fn extract(
     for (parent, e, mesh, material, transform, aabb) in &pages {
         // Only the ingested, identity-transformed raster patch is certified. Stale
         // material/mesh/texture handles, custom shading and a missing cut fail open.
-        if *transform != GlobalTransform::IDENTITY {
-            continue;
-        }
-        let Some(layout) = terrain.ray_layout(&pilot.space, parent.parent()) else {
-            continue;
-        };
-        let width = f64::from(layout.spacing) * f64::from(TerrainLayout::PAGE_CELLS);
-        let coord = [aabb.center.x, aabb.center.z];
-        let coord = std::array::from_fn(|i| {
-            ((f64::from(coord[i]) - f64::from(layout.origin[i])) / width).floor() as u32
-        });
-        let Some(page) = terrain.ray_page_at(&pilot.space, parent.parent(), coord) else {
+        let Some((page, samples)) = current_page(
+            &terrain,
+            &pilot.space,
+            parent,
+            mesh,
+            material,
+            transform,
+            aabb,
+            &materials,
+        ) else {
             continue;
         };
-        let Some(mat) = materials.get(material.id()) else {
-            continue;
-        };
-        if page.key.material != material.id()
-            || mat.base.alpha_mode != AlphaMode::Opaque
-            || mat.base.cull_mode != Some(Face::Back)
-            || mat.base.depth_bias != 0.
-            || !page.matches_draw(mesh.id(), mat.extension.samples.id())
-        {
-            continue;
-        }
         sample.candidate_pages += 1;
         let Some(geometry) = witness.0.capture(&page, &meshes, &mut budget) else {
             continue;
@@ -254,26 +286,20 @@ fn extract(
             TerrainDraw {
                 key: page.key,
                 mesh: mesh.id(),
-                samples: mat.extension.samples.id(),
+                samples,
                 geometry,
             },
         );
     }
     for (entity, mesh, mat, transform, aabb) in &groups {
-        if *transform != GlobalTransform::IDENTITY {
+        let Some([min, max]) = group_bounds(transform, aabb) else {
             continue;
-        }
-        let center = Vec3::from(aabb.center);
-        let half = Vec3::from(aabb.half_extents);
-        if !center.is_finite() || !half.is_finite() || half.min_element() < 0. {
-            continue;
-        }
-        let pad = (center.abs() + half + Vec3::ONE) * (64. * f32::EPSILON) + 0.01;
+        };
         sample.groups.insert(
             entity.into(),
             Group {
-                min: center - half - pad,
-                max: center + half + pad,
+                min,
+                max,
                 mesh: mesh.id(),
                 material: mat.id().untyped(),
             },
@@ -314,9 +340,17 @@ fn prepare(
     else {
         return;
     };
+    s.projection = view_projection(view, jitter, resolution);
+}
+
+fn view_projection(
+    view: &ExtractedView,
+    jitter: Option<&TemporalJitter>,
+    resolution: Option<&MainPassResolutionOverride>,
+) -> Option<Projection> {
     let size = resolution.map_or(view.viewport.zw(), |r| r.0);
     if size.min_element() == 0 {
-        return;
+        return None;
     }
     let mut projection = view.clip_from_view;
     let inv = view.world_from_view.to_matrix().inverse();
@@ -326,9 +360,8 @@ fn prepare(
     } else {
         view.clip_from_world.unwrap_or_else(|| projection * inv)
     };
-    if clip.is_finite() {
-        s.projection = Some(Projection { matrix: clip, size })
-    }
+    clip.is_finite()
+        .then_some(Projection { matrix: clip, size })
 }
 
 fn finish(mut census: ResMut<Census>, mut timing: ResMut<Timing>) {

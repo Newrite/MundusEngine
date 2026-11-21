@@ -27,6 +27,7 @@ mod c3_reuse;
 mod camera_geometry;
 mod terrain_occlusion;
 pub(crate) use c3_reuse::install_c3_receivers;
+pub(crate) use terrain_occlusion::runtime::install as install_terrain_occlusion;
 mod shadows;
 mod timeline;
 mod writer;
@@ -191,6 +192,10 @@ pub(crate) fn install(
         })
         .transpose()?;
     let (jobs, receiver) = sync_channel(128);
+    let has_filter = app
+        .sub_app(RenderApp)
+        .world()
+        .contains_resource::<terrain_occlusion::runtime::Runtime>();
     let camera_csv = camera_geometry_workload
         .then(|| -> io::Result<_> {
             Ok((
@@ -200,6 +205,12 @@ pub(crate) fn install(
                 terrain_occlusion_witness
                     .then(|| {
                         File::create(directory.join("terrain-occlusion.jsonl")).map(BufWriter::new)
+                    })
+                    .transpose()?,
+                has_filter
+                    .then(|| {
+                        File::create(directory.join("terrain-occlusion-cost.csv"))
+                            .map(BufWriter::new)
                     })
                     .transpose()?,
             ))
