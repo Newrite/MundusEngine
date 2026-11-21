@@ -1,0 +1,48 @@
+import unittest
+
+from analyze_terrain_holds import Pages, replay
+
+
+def event(name, generation, frame=1, x=0):
+    return dict(event=name, lod="coarse", edit_epoch="0", generation=generation,
+                frame=frame, page_x=x, page_z=0, space="yard")
+
+
+def lifecycle(x):
+    return [event(step, x + 1, x=x) for step in ("request", "read", "uploaded", "gpu_ready")]
+
+
+def row(leg, guard, coarse, have):
+    return dict(space="yard", leg=leg, guard=guard, coarse=coarse, proposed_x=1, proposed_z=0,
+                proposed_required=3, proposed_confirmed=have, actual_x=0, actual_z=0,
+                required=2, confirmed=2, room_ready_before="true", frame_interval_ms=12)
+
+
+class GuardReplayTests(unittest.TestCase):
+    def test_guard_precedes_same_row_publication(self):
+        rows = [row(0, "startup", 2, 0), row(1, "held", 3, 2)]
+        events = [*lifecycle(0), event("attach", 1), *lifecycle(1), event("attach", 2, x=1),
+                  *lifecycle(2), event("attach", 3, frame=2, x=2)]
+        result = replay(rows, events, (0, 0), 1, (3, 1))
+        self.assertEqual(result["held_rows_all_missing_gpu_ready_and_attached_this_update"], 1)
+        self.assertEqual(result["holds"][0]["missing"], [{"page": (2, 0), "pending": {3: "gpu_ready"},
+                                                         "resident_after_update": 3}])
+        with self.assertRaisesRegex(ValueError, "proposed coverage"):
+            replay([rows[0], {**rows[1], "proposed_confirmed": 3}], events, (0, 0), 1, (3, 1))
+        with self.assertRaisesRegex(ValueError, "resident count"):
+            replay([{**rows[0], "coarse": 3}, rows[1]], events, (0, 0), 1, (3, 1))
+
+    def test_release_of_old_allocation_preserves_replacement(self):
+        pages = Pages()
+        for e in [*lifecycle(0), event("attach", 1), event("retire", 1), event("request", 2),
+                  event("gpu_release", 1)]:
+            pages.event(e)
+        self.assertEqual(pages.pending[(0, 0)], {2: "request"})
+        with self.assertRaisesRegex(ValueError, "uploaded"):
+            pages.event(event("uploaded", 2))
+        with self.assertRaisesRegex(ValueError, "gpu_ready"):
+            pages.event(event("gpu_ready", 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
