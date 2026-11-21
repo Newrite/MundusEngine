@@ -1,0 +1,89 @@
+enable wgpu_ray_query;
+
+struct Params {
+    origin: vec3f, samples: u32,
+    extent: vec3f, ray_length: f32,
+    to_sun: vec3f, pad0: u32,
+    sun_irradiance: vec3f, pad1: u32,
+    first: u32, end: u32, pad2: u32, pad3: u32,
+}
+struct Surface {
+    albedo: vec3f, kind: u32,
+    first_face: u32, pad0: u32, pad1: u32, pad2: u32,
+}
+struct Counters {
+    hits: atomic<u32>, known: atomic<u32>, lit: atomic<u32>, occluded: atomic<u32>,
+    covered_lobes: atomic<u32>, lit_lobes: atomic<u32>, max_radiance: atomic<u32>, unknown: atomic<u32>,
+}
+@group(0) @binding(0) var scene: acceleration_structure;
+@group(0) @binding(1) var atlas: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(2) var<uniform> p: Params;
+@group(0) @binding(3) var<storage, read> surfaces: array<Surface>;
+@group(0) @binding(4) var<storage, read> face_normals: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> counts: Counters;
+
+// Return incident radiance and whether it is known for this room's one-bounce
+// estimator. A portal can admit unknown geometry on either segment.
+fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
+    var q: ray_query;
+    rayQueryInitialize(&q, scene, RayDesc(0u, 0xffu, 0.001, p.ray_length, origin, direction));
+    while rayQueryProceed(&q) {}
+    let hit = rayQueryGetCommittedIntersection(&q);
+    if hit.kind == RAY_QUERY_INTERSECTION_NONE { return vec4f(0.0); }
+    atomicAdd(&counts.hits, 1u);
+    let surface = surfaces[hit.instance_custom_data];
+    if surface.kind != 0u { return vec4f(0.0); }
+    // Poses are rigid, so object_to_world transforms a geometric normal without scaling.
+    let n = hit.object_to_world * vec4f(face_normals[surface.first_face + hit.primitive_index].xyz, 0.0);
+    let ndl = max(0.0, dot(n, p.to_sun));
+    if dot(n, -direction) <= 0.0 { return vec4f(0.0); }
+    if ndl == 0.0 { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    let pos = origin + hit.t * direction + 0.002 * n;
+    rayQueryInitialize(&q, scene, RayDesc(0u, 0xffu, 0.001, p.ray_length, pos, p.to_sun));
+    while rayQueryProceed(&q) {}
+    let shadow = rayQueryGetCommittedIntersection(&q);
+    if shadow.kind != RAY_QUERY_INTERSECTION_NONE {
+        if surfaces[shadow.instance_custom_data].kind == 2u { return vec4f(0.0); }
+        atomicAdd(&counts.occluded, 1u);
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    atomicAdd(&counts.lit, 1u);
+    return vec4f(surface.albedo * p.sun_irradiance * (ndl / 3.14159265), 1.0);
+}
+
+@compute @workgroup_size(64)
+fn update(@builtin(global_invocation_id) dispatch_id: vec3u) {
+    let grid = textureDimensions(atlas) / vec3u(1, 2, 3);
+    let index = p.first + dispatch_id.x;
+    if index >= p.end { return; }
+    let id = vec3u(index % grid.x, index / grid.x % grid.y, index / (grid.x * grid.y));
+    let pos = p.origin + (vec3f(id) + 0.5) / vec3f(grid) * p.extent;
+    var lobes: array<vec4f, 6>;
+    var weights: array<f32, 6>;
+    // A deterministic spherical Fibonacci quadrature keeps a stationary room stable.
+    for (var i = 0u; i < p.samples; i++) {
+        let y = 1.0 - 2.0 * (f32(i) + 0.5) / f32(p.samples);
+        let r = sqrt(max(0.0, 1.0 - y*y));
+        let angle = 2.39996323 * f32(i);
+        let dir = vec3f(cos(angle)*r, y, sin(angle)*r);
+        let value = sample_bounce(pos, dir);
+        if value.a > 0.0 { atomicAdd(&counts.known, 1u); }
+        else { atomicAdd(&counts.unknown, 1u); }
+        for (var axis = 0u; axis < 3u; axis++) {
+            let lobe = 2u*axis + select(0u, 1u, dir[axis] < 0.0);
+            let weight = abs(dir[axis]);
+            lobes[lobe] += value * weight;
+            weights[lobe] += weight;
+        }
+    }
+    for (var lobe = 0u; lobe < 6u; lobe++) {
+        // Normalize by all ray weights. Unknown segments yield zero premultiplied
+        // RGB and alpha, retaining the consumer's environment diffuse there.
+        var result = lobes[lobe] / max(weights[lobe], 1e-6);
+        if !all(result.rgb <= vec3f(65504.0)) { result = vec4f(0.0); }
+        let peak = max(result.r, max(result.g, result.b));
+        if result.a > 0.0 { atomicAdd(&counts.covered_lobes, 1u); }
+        if peak > 0.0 { atomicAdd(&counts.lit_lobes, 1u); atomicMax(&counts.max_radiance, bitcast<u32>(peak)); }
+        textureStore(atlas, id + vec3u(0, (lobe%2u)*grid.y, (lobe/2u)*grid.z), result);
+    }
+}

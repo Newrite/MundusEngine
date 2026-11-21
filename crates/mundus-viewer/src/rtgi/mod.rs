@@ -1,0 +1,344 @@
+//! A room-owned, static diffuse bounce field for immutable mounted rigid scenes.
+mod gpu;
+mod scene;
+mod view;
+
+use crate::{Pilot, SceneIndex, render::MainEye, stream::Stream};
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::visibility::RenderLayers,
+    core_pipeline::schedule::camera_driver,
+    image::ImageSampler,
+    light::IrradianceVolume,
+    prelude::*,
+    render::{
+        RenderApp, RenderPlugin, RenderStartup,
+        extract_resource::{ExtractResource, ExtractResourcePlugin},
+        renderer::{RenderAdapter, RenderDevice, RenderGraph},
+        settings::{WgpuSettings, WgpuSettingsPriority},
+    },
+    tasks::{IoTaskPool, Task, block_on, poll_once},
+    transform::TransformSystems,
+};
+use mundus_vfs::Vfs;
+use serde::Deserialize;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Settings {
+    grid: [u32; 3],
+    rays_per_probe: u32,
+    build_budget_us: u64,
+    gpu_budget_us: u64,
+    geometry_bytes: u64,
+    scene_read_bytes: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            grid: [6, 3, 6],
+            rays_per_probe: 32,
+            build_budget_us: 600,
+            gpu_budget_us: 300,
+            geometry_bytes: 16 << 20,
+            scene_read_bytes: 1 << 20,
+        }
+    }
+}
+
+impl Settings {
+    pub(super) fn validate(self) -> Result<(), &'static str> {
+        if self.grid.iter().any(|&n| n == 0 || n > 128) || !(8..=256).contains(&self.rays_per_probe)
+        {
+            return Err(
+                "ray_irradiance requires positive grid dimensions up to 128 and 8..=256 rays per probe",
+            );
+        }
+        if self.grid.into_iter().map(u64::from).product::<u64>() * 48 > self.geometry_bytes {
+            return Err("ray_irradiance atlas exceeds geometry_bytes");
+        }
+        if self.build_budget_us == 0
+            || self.gpu_budget_us == 0
+            || self.geometry_bytes == 0
+            || self.geometry_bytes > u64::from(u32::MAX)
+            || self.scene_read_bytes == 0
+        {
+            return Err("invalid ray_irradiance scheduling or byte budget");
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn render_plugin() -> RenderPlugin {
+    // Functionality negotiates this adapter's own feature/limit intersection.
+    // Forcing unsupported features in WgpuSettings panics inside request_device.
+    let w = WgpuSettings {
+        backends: Some(wgpu::Backends::VULKAN),
+        priority: WgpuSettingsPriority::Functionality,
+        ..default()
+    };
+    RenderPlugin {
+        render_creation: w.into(),
+        ..default()
+    }
+}
+
+fn device_support(device: &RenderDevice, adapter: &RenderAdapter) -> bool {
+    let limits = device.limits();
+    let fmt = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+    device.features().contains(
+        wgpu::Features::EXPERIMENTAL_RAY_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+    ) && limits.max_acceleration_structures_per_shader_stage > 0
+        && limits.max_blas_geometry_count > 0
+        && limits.max_tlas_instance_count > 0
+        && limits.max_blas_primitive_count > 0
+        && fmt
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+        && fmt
+            .allowed_usages
+            .contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
+}
+
+fn verify_device(
+    device: Res<RenderDevice>,
+    adapter: Res<RenderAdapter>,
+    rt: Res<Runtime>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if !device_support(&device, &adapter) {
+        error!(
+            "ray_irradiance requires Vulkan ray queries, acceleration structures, encoder timestamps and a writable filterable RGBA16F volume"
+        );
+        exit.write(AppExit::error());
+        return;
+    }
+    let [x, y, z] = rt.settings.grid;
+    if [x, y * 2, z * 3].into_iter().max().unwrap() > device.limits().max_texture_dimension_3d {
+        error!("ray_irradiance atlas exceeds the selected GPU 3D texture limit");
+        exit.write(AppExit::error());
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Owner {
+    space: String,
+    revision: u64,
+    crossing: u32,
+    layers: RenderLayers,
+    eye: Entity,
+}
+
+#[derive(Resource, Clone, Default, ExtractResource)]
+#[extract_app(RenderApp)]
+struct Dispatch(Option<Arc<Job>>);
+
+struct Job {
+    id: u64,
+    owner: Owner,
+    settings: Settings,
+    room: scene::Room,
+    atlas: Handle<Image>,
+    receipt: Arc<Mutex<Option<Result<(), String>>>>,
+}
+
+#[derive(Resource)]
+struct Runtime {
+    vfs: Arc<Vfs>,
+    settings: Settings,
+    owner: Option<Owner>,
+    serial: u64,
+    load: Option<(u64, Task<Result<scene::Room, String>>)>,
+    published: Option<Entity>,
+}
+
+pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    app.insert_resource(Runtime {
+        vfs,
+        settings,
+        owner: None,
+        serial: 0,
+        load: None,
+        published: None,
+    })
+    .init_resource::<Dispatch>()
+    .add_plugins(ExtractResourcePlugin::<Dispatch>::default())
+    .init_resource::<view::Published>()
+    .add_plugins(ExtractResourcePlugin::<view::Published>::default())
+    .add_systems(Startup, verify_device)
+    .add_systems(PostStartup, view::retain_layout)
+    .add_systems(PostUpdate, drive.before(TransformSystems::Propagate));
+    app.sub_app_mut(RenderApp)
+        .add_systems(RenderStartup, gpu::init)
+        .add_systems(RenderGraph, gpu::update.before(camera_driver))
+        .add_systems(RenderGraph, view::observe.after(camera_driver));
+}
+
+fn atlas(images: &mut Assets<Image>, [x, y, z]: [u32; 3]) -> Handle<Image> {
+    let mut image = Image::new_fill(
+        wgpu::Extent3d {
+            width: x,
+            height: 2 * y,
+            depth_or_array_layers: 3 * z,
+        },
+        wgpu::TextureDimension::D3,
+        &[0; 8],
+        wgpu::TextureFormat::Rgba16Float,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.usage |= wgpu::TextureUsages::STORAGE_BINDING;
+    image.sampler = ImageSampler::linear();
+    images.add(image)
+}
+
+fn drive(
+    mut commands: Commands,
+    mut rt: ResMut<Runtime>,
+    mut dispatch: ResMut<Dispatch>,
+    pilot: Res<Pilot>,
+    stream: Res<Stream>,
+    index: Res<SceneIndex>,
+    eye: Query<(Entity, &RenderLayers), With<MainEye>>,
+    mut images: ResMut<Assets<Image>>,
+    mut published: ResMut<view::Published>,
+) {
+    // Compare the inexpensive stable fields without allocating an owner every frame.
+    let layers = stream.layers(&pilot.space);
+    let camera = eye
+        .single()
+        .ok()
+        .filter(|(_, l)| l.intersects(&layers) && stream.ready(&pilot.space))
+        .map(|(e, _)| e);
+    let revision = stream.room_revision(&pilot.space);
+    let same = match (&rt.owner, camera) {
+        (None, None) => true,
+        (Some(o), Some(e)) => {
+            o.eye == e
+                && o.crossing == pilot.crossings
+                && o.space == pilot.space
+                && o.revision == revision
+                && o.layers == layers
+        }
+        _ => false,
+    };
+    if !same {
+        if let Some(o) = rt.owner.take() {
+            if let Some(e) = rt.published.take() {
+                commands.entity(e).despawn();
+            }
+            published.0 = None;
+            info!(
+                "ray_irradiance withdraw space={} room_revision={} generation={} crossing={}",
+                o.space, o.revision, rt.serial, o.crossing
+            );
+        }
+        dispatch.0 = None;
+        rt.serial += 1;
+        if let Some(e) = camera {
+            rt.owner = Some(Owner {
+                space: pilot.space.clone(),
+                revision,
+                crossing: pilot.crossings,
+                layers,
+                eye: e,
+            });
+        }
+    }
+    // Keep a single load even when the player reverses direction repeatedly. Discard
+    // late results by generation before creating GPU resources.
+    if let Some((id, task)) = &mut rt.load {
+        let Some(result) = block_on(poll_once(task)) else {
+            return;
+        };
+        let id = *id;
+        rt.load = None;
+        if id == rt.serial {
+            let owner = rt
+                .owner
+                .clone()
+                .expect("generation belongs to current room");
+            match result {
+                Ok(room) => {
+                    let atlas = atlas(&mut images, rt.settings.grid);
+                    dispatch.0 = Some(Arc::new(Job {
+                        id,
+                        owner,
+                        settings: rt.settings,
+                        room,
+                        atlas,
+                        receipt: Arc::default(),
+                    }));
+                }
+                Err(reason) => info!(
+                    "ray_irradiance fallback space={} room_revision={} generation={} reason={reason}",
+                    owner.space, owner.revision, id
+                ),
+            }
+        } else if let Some(name) = rt.owner.as_ref().map(|o| o.space.clone()) {
+            start_load(&mut rt, &index, name);
+        }
+        return;
+    }
+    if !same && let Some(o) = rt.owner.clone() {
+        start_load(&mut rt, &index, o.space);
+        return;
+    }
+    let Some(job) = dispatch.0.as_ref() else {
+        return;
+    };
+    let Some(result) = job.receipt.lock().unwrap().take() else {
+        return;
+    };
+    match result {
+        Ok(()) => {
+            let lo = Vec3::from_array(job.room.bounds.min);
+            let extent = Vec3::from_array(job.room.bounds.max) - lo;
+            rt.published = Some(
+                commands
+                    .spawn((
+                        IrradianceVolume {
+                            voxels: job.atlas.clone(),
+                            intensity: 1.,
+                            ..default()
+                        },
+                        bevy::pbr::IrradianceVolumeCoverage,
+                        job.owner.layers.clone(),
+                        Transform::from_translation(lo + extent * 0.5).with_scale(extent),
+                    ))
+                    .id(),
+            );
+            published.0 = Some((job.owner.clone(), job.id, job.atlas.id()));
+            info!(
+                "ray_irradiance publish space={} room_revision={} generation={} crossing={} eye={:?} layers={:?}",
+                job.owner.space,
+                job.owner.revision,
+                job.id,
+                job.owner.crossing,
+                job.owner.eye,
+                job.owner.layers
+            );
+        }
+        Err(reason) => error!(
+            "ray_irradiance fallback space={} generation={} reason={reason}",
+            job.owner.space, job.id
+        ),
+    }
+    dispatch.0 = None;
+}
+
+fn start_load(rt: &mut Runtime, index: &SceneIndex, name: String) {
+    let space = index
+        .space(&name)
+        .expect("pilot has a validated current room")
+        .clone();
+    let (vfs, world, slots) = (rt.vfs.clone(), index.0.clone(), index.2.clone());
+    let settings = rt.settings;
+    rt.load = Some((
+        rt.serial,
+        IoTaskPool::get().spawn(async move { scene::load(&vfs, &world, &slots, &space, settings) }),
+    ));
+}

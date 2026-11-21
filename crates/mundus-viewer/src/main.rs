@@ -10,6 +10,7 @@ mod portal;
 mod render;
 mod residency;
 mod route;
+mod rtgi;
 mod skin;
 mod spawn_capture;
 mod startup_coverage;
@@ -474,6 +475,14 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         }),
         ..default()
     });
+    let plugins = if settings.ray_irradiance.is_some() {
+        if author.is_some() {
+            return Err("ray_irradiance currently requires immutable mounted geometry without editor overrides".into());
+        }
+        plugins.set(rtgi::render_plugin())
+    } else {
+        plugins
+    };
     #[cfg(feature = "tracy")]
     let plugins = plugins.set(bevy::log::LogPlugin {
         enable_tracy: settings.tracy,
@@ -637,6 +646,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
                 );
             }
         }
+    }
+    if let Some(ray) = settings.ray_irradiance {
+        rtgi::install(&mut app, vfs.clone(), ray);
     }
     if let Some(route) = edit_route {
         app.insert_resource(route)

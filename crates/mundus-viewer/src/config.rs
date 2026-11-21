@@ -35,6 +35,8 @@ type Resolution = [NonZeroU32; 2];
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Overrides {
+    #[serde(deserialize_with = "optional_object")]
+    ray_irradiance: Option<crate::rtgi::Settings>,
     #[serde(deserialize_with = "specified")]
     dlaa: Option<bool>,
     #[serde(deserialize_with = "object")]
@@ -286,6 +288,7 @@ pub struct StaticShadowLod {
 }
 
 pub struct Settings {
+    pub ray_irradiance: Option<crate::rtgi::Settings>,
     pub dlaa: bool,
     pub static_shadow_lod: Option<StaticShadowLod>,
     pub skin: SkinSettings,
@@ -346,6 +349,7 @@ impl Overrides {
         let mut terrain_colors = file.terrain_colors;
         terrain_colors.extend(self.terrain_colors);
         let settings = Settings {
+            ray_irradiance: self.ray_irradiance.or(file.ray_irradiance),
             dlaa: self.dlaa.or(file.dlaa).unwrap_or(false),
             skin: SkinSettings {
                 pose_bytes: self
@@ -478,6 +482,9 @@ impl Overrides {
                 .or(file.profiling.tracy)
                 .unwrap_or(false),
         };
+        if let Some(ray) = settings.ray_irradiance {
+            ray.validate()?;
+        }
         if settings.dlaa && !cfg!(feature = "dlaa") {
             return Err("dlaa requires a viewer built with --features dlaa".into());
         }
@@ -668,6 +675,25 @@ mod tests {
     use super::*;
     use crate::parse_args;
     use std::ffi::OsString;
+
+    #[test]
+    fn ray_irradiance_is_opt_in_and_validates_its_budgets() {
+        let resolve = |bytes: &[u8]| {
+            Overrides::from_json(bytes)
+                .unwrap()
+                .resolve(None, false, false)
+        };
+        assert!(resolve(b"{}").unwrap().ray_irradiance.is_none());
+        assert!(
+            resolve(br#"{"ray_irradiance":{}}"#)
+                .unwrap()
+                .ray_irradiance
+                .is_some()
+        );
+        assert!(resolve(br#"{"ray_irradiance":{"gpu_budget_us":0}}"#).is_err());
+        assert!(resolve(br#"{"ray_irradiance":{"geometry_bytes":100}}"#).is_err());
+        assert!(Overrides::from_json(br#"{"ray_irradiance":null}"#).is_err());
+    }
 
     #[test]
     fn dlaa_requires_an_explicit_request_and_a_native_build() {

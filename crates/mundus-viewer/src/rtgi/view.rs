@@ -1,0 +1,89 @@
+use super::Owner;
+use crate::render::{MainEye, PortalEye};
+use bevy::{
+    core_pipeline::core_3d::Opaque3d,
+    light::IrradianceVolume,
+    pbr::{MeshPipelineKey, RenderViewLightProbes, RetainLightProbeLayout, ViewKeyCache},
+    prelude::*,
+    render::{
+        RenderApp,
+        extract_resource::ExtractResource,
+        render_phase::ViewBinnedRenderPhases,
+        render_resource::{CachedPipelineState, PipelineCache},
+        view::ExtractedView,
+    },
+};
+
+pub(super) fn retain_layout(
+    mut commands: Commands,
+    cameras: Query<Entity, Or<(With<MainEye>, With<PortalEye>)>>,
+) {
+    for e in &cameras {
+        commands
+            .entity(e)
+            .insert(RetainLightProbeLayout::<IrradianceVolume>::default());
+    }
+}
+
+#[derive(Resource, Default, Clone, ExtractResource)]
+#[extract_app(RenderApp)]
+pub(super) struct Published(pub Option<(Owner, u64, AssetId<Image>)>);
+
+// A completed ray dispatch alone cannot witness the raster consumer. Check the
+// exact bound atlas, the main view's layout, and the pipelines of queued draws.
+pub(super) fn observe(
+    published: Res<Published>,
+    views: Query<(
+        &ExtractedView,
+        Option<&RenderViewLightProbes<IrradianceVolume>>,
+    )>,
+    keys: Res<ViewKeyCache>,
+    phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
+    cache: Res<PipelineCache>,
+    mut last: Local<Option<(u64, bool, bool, usize, usize)>>,
+) {
+    let Some((owner, id, atlas)) = &published.0 else {
+        return;
+    };
+    if last.is_some_and(|(seen, bound, key, bins, ready)| {
+        seen == *id && bound && key && bins > 0 && ready == bins
+    }) {
+        return;
+    }
+    let Some((view, probes)) = views
+        .iter()
+        .find(|(v, _)| v.retained_view_entity.main_entity == owner.eye.into())
+    else {
+        return;
+    };
+    let bound = probes.is_some_and(|p| p.binding_index_to_textures.contains(atlas));
+    let key = keys
+        .get(&view.retained_view_entity)
+        .is_some_and(|k| k.contains(MeshPipelineKey::IRRADIANCE_VOLUME));
+    let mut bins = 0;
+    let mut ready = 0;
+    if let Some(phase) = phases.get(&view.retained_view_entity) {
+        for batch in phase
+            .multidrawable_meshes
+            .keys()
+            .chain(phase.batchable_meshes.keys().map(|(batch, _)| batch))
+            .chain(phase.unbatchable_meshes.keys().map(|(batch, _)| batch))
+        {
+            bins += 1;
+            if matches!(
+                cache.get_render_pipeline_state(batch.pipeline),
+                CachedPipelineState::Ok(_)
+            ) {
+                ready += 1;
+            }
+        }
+    }
+    let state = (*id, bound, key, bins, ready);
+    if *last != Some(state) {
+        info!(
+            "ray_irradiance raster space={} generation={id} bound_atlas={bound} irradiance_layout={key} opaque_bins={bins} ready_bins={ready}",
+            owner.space
+        );
+        *last = Some(state);
+    }
+}

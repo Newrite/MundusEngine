@@ -2,12 +2,12 @@
 
 use bevy_app::{App, Plugin};
 use bevy_asset::AssetId;
-use bevy_camera::{visibility::VisibleEntities, Camera3d};
+use bevy_camera::{Camera3d, visibility::VisibleEntities};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
-    query::{QueryData, ReadOnlyQueryData, With},
+    query::{Has, QueryData, ReadOnlyQueryData, With},
     resource::Resource,
     schedule::IntoScheduleConfigs,
     system::{Commands, Local, Query, Res, ResMut},
@@ -15,11 +15,12 @@ use bevy_ecs::{
 use bevy_extract::extract_instances::ExtractInstancesPlugin;
 use bevy_image::Image;
 use bevy_light::{
-    cluster::ClusterVisibilityClass, EnvironmentMapLight, IrradianceVolume, LightProbe,
+    EnvironmentMapLight, IrradianceVolume, LightProbe, cluster::ClusterVisibilityClass,
 };
 use bevy_math::{Affine3A, FloatOrd, Mat4, Quat, Vec3, Vec4};
 use bevy_platform::collections::HashMap;
 use bevy_render::{
+    Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
     render_asset::RenderAssets,
     render_resource::{DynamicUniformBuffer, Sampler, ShaderType, TextureView},
     renderer::{RenderAdapter, RenderAdapterInfo, RenderDevice, RenderQueue},
@@ -27,7 +28,6 @@ use bevy_render::{
     sync_world::{MainEntity, MainEntityHashMap, RenderEntity},
     texture::{FallbackImage, GpuImage},
     view::ExtractedView,
-    Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
 use bevy_shader::load_shader_library;
 use bevy_transform::prelude::GlobalTransform;
@@ -51,6 +51,12 @@ pub mod irradiance_volume;
 /// a valid measurement of zero incoming light.
 #[derive(Component, Default, Clone, Copy)]
 pub struct IrradianceVolumeCoverage;
+
+/// Keeps the matching light-probe pipeline layout active on this camera while
+/// its probe list is empty. Streaming a probe then changes bindings without
+/// invalidating the camera's already prepared mesh pipelines.
+#[derive(Component, Default)]
+pub struct RetainLightProbeLayout<C: Component>(core::marker::PhantomData<C>);
 
 /// The maximum number of each type of light probe that each view will consider.
 ///
@@ -420,7 +426,16 @@ fn gather_light_probes<C>(
     image_assets: Res<RenderAssets<GpuImage>>,
     light_probe_query: Extract<Query<(Entity, &GlobalTransform, &LightProbe, &C, C::QueryData)>>,
     view_query: Extract<
-        Query<(RenderEntity, &GlobalTransform, &VisibleEntities, Option<&C>), With<Camera3d>>,
+        Query<
+            (
+                RenderEntity,
+                &GlobalTransform,
+                &VisibleEntities,
+                Option<&C>,
+                Has<RetainLightProbeLayout<C>>,
+            ),
+            With<Camera3d>,
+        >,
     >,
     mut view_light_probe_info: Local<Vec<LightProbeInfo<C>>>,
     mut commands: Commands,
@@ -428,7 +443,9 @@ fn gather_light_probes<C>(
     C: LightProbeComponent,
 {
     // Build up the light probes uniform and the key table.
-    for (view_entity, view_transform, visible_entities, view_component) in view_query.iter() {
+    for (view_entity, view_transform, visible_entities, view_component, retain_layout) in
+        view_query.iter()
+    {
         view_light_probe_info.clear();
         let visible_light_probes = visible_entities.get(TypeId::of::<ClusterVisibilityClass>());
         for &main_entity in visible_light_probes {
@@ -459,7 +476,7 @@ fn gather_light_probes<C>(
         render_view_light_probes.maybe_gather_light_probes(&view_light_probe_info);
 
         // Record the per-view light probes.
-        if render_view_light_probes.is_empty() {
+        if render_view_light_probes.is_empty() && !retain_layout {
             commands
                 .get_entity(view_entity)
                 .expect("View entity wasn't synced.")
