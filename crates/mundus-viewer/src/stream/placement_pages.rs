@@ -22,25 +22,27 @@ impl Stream {
             return None;
         }
         let resident = &room.pages.as_ref()?.resident;
-        let key = MaterialKey {
-            color: color.map(f32::to_bits),
-            texture: Some(texture),
-            alpha: AlphaKey::Opaque,
-        };
-        let material = Handle::<StandardMaterial>::Strong(
-            self.placement_assets.materials.get(&key)?.upgrade()?,
-        )
-        .id();
-        pages
+        let candidates = [false, true].map(|deferred| {
+            let key = MaterialKey {
+                color: color.map(f32::to_bits),
+                texture: Some(texture),
+                alpha: AlphaKey::Opaque,
+                deferred,
+            };
+            Some(
+                Handle::<StandardMaterial>::Strong(
+                    self.placement_assets.materials.get(&key)?.upgrade()?,
+                )
+                .id(),
+            )
+        });
+        let bindings = pages
             .filter_map(|id| resident.get(&id))
-            .any(|p| {
-                p.preparation.ready()
-                    && p.draws
-                        .texture_bindings
-                        .iter()
-                        .any(|b| b.slot == texture && b.material == material)
-            })
-            .then_some(material)
+            .filter(|p| p.preparation.ready())
+            .flat_map(|p| &p.draws.texture_bindings)
+            .filter(|b| b.slot == texture)
+            .map(|b| b.material);
+        unique_raster_material(candidates, bindings)
     }
 
     pub(crate) fn placement_environment(
@@ -112,6 +114,36 @@ struct PageRequest {
     space: String,
     generation: Entity,
     id: PlacementPageId,
+}
+
+// Forward and deferred handles may have independently rebound samplers.
+// Only trust a unique material actually published by the selected pages.
+fn unique_raster_material(
+    candidates: [Option<AssetId<StandardMaterial>>; 2],
+    bindings: impl Iterator<Item = AssetId<StandardMaterial>>,
+) -> Option<AssetId<StandardMaterial>> {
+    if candidates == [None, None] {
+        return None;
+    }
+    let mut matched = bindings.filter(|id| candidates.contains(&Some(*id)));
+    let material = matched.next()?;
+    (candidates.contains(&None) || matched.all(|other| other == material)).then_some(material)
+}
+
+#[test]
+fn ray_albedo_uses_only_an_unambiguous_resident_raster_handle() {
+    let mut assets = Assets::<StandardMaterial>::default();
+    let [a, b, c] = std::array::from_fn(|_| assets.add(StandardMaterial::default()));
+    let ids = [Some(a.id()), Some(b.id())];
+    assert_eq!(
+        unique_raster_material(ids, [c.id(), b.id(), b.id()].into_iter()),
+        Some(b.id())
+    );
+    assert_eq!(
+        unique_raster_material(ids, [a.id(), b.id()].into_iter()),
+        None
+    );
+    assert_eq!(unique_raster_material(ids, [c.id()].into_iter()), None);
 }
 
 struct PageLoad {
@@ -688,6 +720,7 @@ fn publish_page(
         prepared.batches,
         &index,
         stream.static_mesh_batch_spatial_lod,
+        stream.static_mesh_batch_deferred,
         &mut commands,
         &mut stream.placement_assets,
         &mut meshes,

@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use bevy::{
-    core_pipeline::core_3d::Opaque3d,
+    core_pipeline::{core_3d::Opaque3d, deferred::Opaque3dDeferred},
     pbr::StaticMeshInstanceBuffers,
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems, render_phase::ViewBinnedRenderPhases,
-        render_resource::PipelineCache, sync_world::MainEntity,
+        render_resource::PipelineCache, sync_world::MainEntity, view::RetainedViewEntity,
     },
 };
 
@@ -21,6 +21,7 @@ struct Batch {
     camera: Entity,
     mesh: AssetId<Mesh>,
     draw: Draw,
+    deferred: bool,
 }
 
 #[derive(Default)]
@@ -38,9 +39,15 @@ impl BatchProbe {
         camera: Entity,
         mesh: AssetId<Mesh>,
         draw: Draw,
+        deferred: bool,
     ) -> Option<usize> {
         let mut state = self.0.lock().ok()?;
-        let requested = Batch { camera, mesh, draw };
+        let requested = Batch {
+            camera,
+            mesh,
+            draw,
+            deferred,
+        };
         if state.requested != Some(requested) {
             *state = Observation {
                 requested: Some(requested),
@@ -67,6 +74,7 @@ pub(crate) fn install_render_proof(app: &mut App) {
 fn observe_opaque_batch(
     probe: Res<BatchProbe>,
     phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
+    deferred_phases: Res<ViewBinnedRenderPhases<Opaque3dDeferred>>,
     pipelines: Res<PipelineCache>,
     buffers: Res<StaticMeshInstanceBuffers>,
 ) {
@@ -79,27 +87,42 @@ fn observe_opaque_batch(
     if matches!(request.draw, Draw::Automatic(_)) && state.observed_instances.is_some() {
         return;
     }
-    state.observed_instances = phases.iter().find_map(|(view, phase)| {
-        if view.main_entity.id() != request.camera || view.auxiliary_entity.is_some() {
-            return None;
-        }
+    let view = RetainedViewEntity::new(request.camera.into(), None, 0);
+    state.observed_instances = phases.get(&view).and_then(|phase| {
         let placements = match request.draw {
             Draw::Automatic(placements) => placements,
             Draw::Static { entity, visible } => {
                 let entity = MainEntity::from(entity);
                 let count = buffers.instance_count(entity, request.mesh)?;
-                let mut matching = phase.unbatchable_meshes.iter().filter(|((_, bin), items)| {
-                    bin.asset_id == request.mesh.untyped() && items.entities.contains_key(&entity)
+                let forward = phase
+                    .unbatchable_meshes
+                    .iter()
+                    .find_map(|((batch, bin), items)| {
+                        (bin.asset_id == request.mesh.untyped()
+                            && items.entities.contains_key(&entity))
+                        .then_some(batch.pipeline)
+                    });
+                let deferred_phase = deferred_phases.get(&view);
+                if request.deferred && deferred_phase.is_none() {
+                    return None;
+                }
+                let deferred = deferred_phase.and_then(|phase| {
+                    phase
+                        .unbatchable_meshes
+                        .iter()
+                        .find_map(|((batch, bin), items)| {
+                            (bin.asset_id == request.mesh.untyped()
+                                && items.entities.contains_key(&entity))
+                            .then_some(batch.pipeline)
+                        })
                 });
-                return match (visible, matching.next()) {
-                    (true, Some(((batch, _), _)))
-                        if pipelines.get_render_pipeline(batch.pipeline).is_some() =>
-                    {
-                        Some(count as usize)
-                    }
-                    (false, None) => Some(count as usize),
-                    _ => None,
-                };
+                return exact_phase(
+                    visible,
+                    request.deferred,
+                    forward.map(|p| pipelines.get_render_pipeline(p).is_some()),
+                    deferred.map(|p| pipelines.get_render_pipeline(p).is_some()),
+                )
+                .then_some(count as usize);
             }
         };
         phase
@@ -114,4 +137,28 @@ fn observe_opaque_batch(
                 .then_some(items.entities().len())
             })
     });
+}
+
+fn exact_phase(
+    visible: bool,
+    expect_deferred: bool,
+    forward: Option<bool>,
+    deferred: Option<bool>,
+) -> bool {
+    match (visible, expect_deferred) {
+        (false, _) => forward.is_none() && deferred.is_none(),
+        (true, false) => forward == Some(true) && deferred.is_none(),
+        (true, true) => deferred == Some(true) && forward.is_none(),
+    }
+}
+
+#[test]
+fn static_representative_requires_exclusive_ready_expected_phase() {
+    assert!(exact_phase(true, true, None, Some(true)));
+    assert!(exact_phase(true, false, Some(true), None));
+    assert!(!exact_phase(true, true, Some(true), None));
+    assert!(!exact_phase(true, true, Some(true), Some(true)));
+    assert!(!exact_phase(true, true, None, Some(false)));
+    assert!(!exact_phase(false, true, Some(false), None));
+    assert!(exact_phase(false, true, None, None));
 }
