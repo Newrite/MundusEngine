@@ -96,3 +96,9 @@ The original PNGs are in `data/portal-lab-texture-sources`, outside the loose VF
 cargo run --locked -p mundus-cook -- texture data/portal-lab-texture-sources/mosaic.png data/portal-lab/world/portal-lab/textures/mosaic.rgba8
 cargo run --locked -p mundus-cook -- texture data/portal-lab-texture-sources/solar.png data/portal-lab/world/portal-lab/textures/solar.rgba8
 ```
+
+### Exterior sun horizons
+
+`mundus-cook sun-horizon FRESH_PACK SPACE PAGE_X PAGE_Z BIN_METERS TABLE_BYTES SOURCE_PACK [OVERLAY_PACK ...]` bakes one independently reproducible terrain-cell pack. Use the viewer's exact ordered source mounts, including any packed spawn override. Publication occurs after the bake succeeds.
+
+The version 1 record stores upper exit-height bounds across intervals on the two sun-facing sides, for the authored local-space sun direction. It includes fine and coarse terrain, all overview stitch masks, placement envelopes, grass and water. The source stamp covers every immutable mounted catalog entry outside the reserved `sun-horizon/` namespace. A loose source, changed stamp, changed sun or different cell invalidates the certificate.

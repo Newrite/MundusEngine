@@ -1,0 +1,233 @@
+use super::{PREFIX, SunHorizon, project::Face};
+use crate::{
+    Bounds, GrassPatchIndex, PlacementPages, TerrainLayout, TerrainLod, TerrainPage, TerrainTile,
+    WorldError, WorldIndex, invalid, resource_io,
+};
+use glam::{DVec3, Vec3};
+use mundus_vfs::Vfs;
+use std::{collections::HashSet, sync::Arc};
+
+struct Baker<'a> {
+    vfs: &'a Vfs,
+    layout: TerrainLayout,
+    space: &'a str,
+    faces: [Face; 2],
+    patches: GrassPatchIndex,
+    max_reach: f64,
+}
+
+impl Baker<'_> {
+    fn intersects(&self, rect: [[f64; 2]; 2]) -> bool {
+        self.faces.iter().any(|f| f.intersects(rect))
+    }
+    fn roof(&mut self, lo: [f64; 2], hi: [f64; 2], height: f64) {
+        let rect = [lo, hi];
+        if !self.intersects(rect) {
+            return;
+        }
+        let corners = [
+            [lo[0], lo[1]],
+            [hi[0], lo[1]],
+            [hi[0], hi[1]],
+            [lo[0], hi[1]],
+        ]
+        .map(|[x, z]| DVec3::new(x, height, z));
+        for face in &mut self.faces {
+            face.polygon(&corners);
+        }
+    }
+    fn caster(&mut self, b: Bounds) {
+        self.roof(
+            [b.min[0] as f64, b.min[2] as f64],
+            [b.max[0] as f64, b.max[2] as f64],
+            b.max[1] as f64,
+        );
+    }
+    fn feed_mesh(&mut self, page: &TerrainPage, mut seen: Option<&mut HashSet<[u32; 3]>>) {
+        for &tri in page.indices.as_chunks::<3>().0 {
+            if seen.as_mut().is_some_and(|s| !s.insert(tri)) {
+                continue;
+            }
+            let points =
+                tri.map(|i| Vec3::from_array(page.vertices[i as usize].position).as_dvec3());
+            for face in &mut self.faces {
+                face.polygon(&points);
+            }
+        }
+    }
+    fn bytes(&self, key: &str) -> Result<Vec<u8>, WorldError> {
+        self.vfs.read(key).map_err(|e| resource_io(key, e))
+    }
+    fn visit(&mut self, tile: TerrainTile) -> Result<(), WorldError> {
+        let Some([a, b]) = self.layout.tile_page_rect(tile) else {
+            return Ok(());
+        };
+        let lo = self.layout.page_bounds(a).unwrap()[0];
+        let hi = self.layout.page_bounds(b.map(|v| v - 1)).unwrap()[1];
+        let rect = [
+            lo.map(|n| f64::from(n) - self.max_reach),
+            hi.map(|n| f64::from(n) + self.max_reach),
+        ];
+        if !self.intersects(rect) {
+            return Ok(());
+        }
+        if tile.level == 0 {
+            let mut top = f32::NEG_INFINITY;
+            for lod in [TerrainLod::Fine, TerrainLod::Coarse] {
+                let raw = self.bytes(&TerrainLayout::key(self.space, tile.coord, lod))?;
+                let page = self.layout.decode_page(tile.coord, lod, &raw)?;
+                top = top.max(
+                    page.vertices
+                        .iter()
+                        .map(|v| v.position[1])
+                        .fold(f32::NEG_INFINITY, f32::max),
+                );
+                self.feed_mesh(&page, None);
+            }
+            // Near grass roots sample this fine/coarse heightfield. Cover the
+            // whole patch clip, its physical blade width, bend and height.
+            let faces = &mut self.faces;
+            self.patches.for_each_clip([lo, hi], |clip| {
+                let reach = 4.
+                    * (f64::from(clip.patch.blade_height[1]) + f64::from(clip.patch.blade_width));
+                let [x0, z0] = clip.min.map(|n| f64::from(n) - reach);
+                let [x1, z1] = clip.max.map(|n| f64::from(n) + reach);
+                let corners = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]]
+                    .map(|[x, z]| DVec3::new(x, f64::from(top) + reach, z));
+                for f in faces.iter_mut() {
+                    f.polygon(&corners);
+                }
+            });
+        } else {
+            // Small layouts have no cooked overview products.
+            if self.layout.requires_overview() {
+                let raw = self.bytes(&TerrainLayout::tile_key(self.space, tile))?;
+                let mut seen = HashSet::new();
+                for mask in 0..16 {
+                    self.feed_mesh(&self.layout.decode_tile(tile, mask, &raw)?, Some(&mut seen));
+                }
+            }
+            for z in 0..2 {
+                for x in 0..2 {
+                    self.visit(TerrainTile {
+                        level: tile.level - 1,
+                        coord: [tile.coord[0] * 2 + x, tile.coord[1] * 2 + z],
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads one remote corridor at a time. Missing referenced source products
+/// abort the bake; callers publish only after this returns successfully.
+pub fn bake(
+    vfs: &Vfs,
+    name: &str,
+    coord: [u32; 2],
+    bin_meters: f32,
+    output_bytes: u64,
+) -> Result<SunHorizon, WorldError> {
+    let input = vfs
+        .packed_input_digest(PREFIX)
+        .ok_or_else(|| invalid("sun horizon requires immutable packed inputs"))?;
+    let world = Arc::new(WorldIndex::from_bytes(
+        &vfs.read(crate::WORLD_INDEX_KEY)
+            .map_err(|e| resource_io(crate::WORLD_INDEX_KEY, e))?,
+    )?);
+    if world
+        .spaces
+        .iter()
+        .map(|s| &s.scene)
+        .chain(world.meshes.iter().map(|m| &m.key))
+        .chain(world.textures.iter().map(|t| &t.key))
+        .any(|k| k.starts_with(PREFIX))
+    {
+        return Err(invalid(
+            "authoritative world asset occupies the sun horizon namespace",
+        ));
+    }
+    let space = world
+        .space(name)
+        .ok_or_else(|| invalid("unknown sun horizon space"))?;
+    if world.portals.iter().any(|p| p.endpoints(name).is_some()) {
+        return Err(invalid(
+            "open portal transport has no exterior sun certificate",
+        ));
+    }
+    let pages = PlacementPages::read(vfs, world.clone(), name)?;
+    let layout = *pages
+        .terrain_layout()
+        .ok_or_else(|| invalid("sun horizon requires paged terrain"))?;
+    let rect = layout
+        .page_bounds(coord)
+        .ok_or_else(|| invalid("invalid sun horizon page"))?;
+    let env = pages.read_metadata()?;
+    let sun = env.sun.ok_or_else(|| invalid("missing authored sun"))?;
+    let to = (-Vec3::from_array(sun.direction).normalize()).as_dvec3();
+    if !to.is_finite() || to.y <= 0. || !bin_meters.is_finite() || bin_meters <= 0. {
+        return Err(invalid("invalid sun direction or interval width"));
+    }
+    let width = (f64::from(rect[1][0]) - f64::from(rect[0][0]))
+        .max(f64::from(rect[1][1]) - f64::from(rect[0][1]));
+    let bins = (width / f64::from(bin_meters)).ceil() as usize;
+    if bins == 0 || (bins as u64).saturating_mul(8) > output_bytes || bins > (1 << 24) {
+        return Err(invalid(
+            "sun horizon interval table exceeds byte budget or shader address range",
+        ));
+    }
+    let max_reach = env
+        .grass_patches
+        .iter()
+        .map(|g| 4. * (f64::from(g.blade_height[1]) + f64::from(g.blade_width)))
+        .fold(0., f64::max);
+    let mut baker = Baker {
+        vfs,
+        layout,
+        space: name,
+        faces: std::array::from_fn(|s| Face::new(s, rect, space.bounds, to, bins)),
+        patches: GrassPatchIndex::new(env.grass_patches),
+        max_reach,
+    };
+    baker.visit(
+        layout
+            .overview_root()
+            .ok_or_else(|| invalid("missing terrain root"))?,
+    )?;
+    for water in env.water_surfaces {
+        for tri in water.triangles {
+            let pts = tri.map(|i| Vec3::from_array(water.vertices[i as usize]).as_dvec3());
+            for face in &mut baker.faces {
+                face.polygon(&pts);
+            }
+        }
+    }
+    for p in pages.pages() {
+        let b = p.bounds;
+        if !baker.intersects([
+            [b.min[0].into(), b.min[2].into()],
+            [b.max[0].into(), b.max[2].into()],
+        ]) {
+            continue;
+        }
+        for placement in pages.read_page(p.id)? {
+            // Bounding the roof also covers masked, translucent and animated
+            // contents; no visibility through a remote uncertain material.
+            baker.caster(pages.placement_bounds(&placement)?);
+        }
+    }
+    let heights = baker.faces.map(Face::finish);
+    if !heights.iter().flatten().all(|v| v.is_finite()) {
+        return Err(invalid("unrepresentable horizon height"));
+    }
+    Ok(SunHorizon {
+        version: 1,
+        input,
+        space: name.to_owned(),
+        coord,
+        rect,
+        sun_direction: sun.direction,
+        heights,
+    })
+}

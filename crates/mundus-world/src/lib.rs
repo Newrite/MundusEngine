@@ -13,6 +13,7 @@ mod placement_pages;
 mod portal;
 mod records;
 mod skin;
+pub mod sun_horizon;
 mod terrain;
 mod terrain_pages;
 mod texture;
