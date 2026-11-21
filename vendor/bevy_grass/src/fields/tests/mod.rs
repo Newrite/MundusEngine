@@ -952,6 +952,7 @@ fn a_field_can_differ_from_its_style_without_a_style_of_its_own() {
             density_scale: 0.5,
             height_scale: 0.5,
             wind_scale: 0.25,
+            seed: None,
         });
     app.update();
     let now = entry_of(&app, changed);
@@ -1010,6 +1011,7 @@ fn a_field_can_differ_from_its_style_without_a_style_of_its_own() {
             density_scale: -1.0,
             height_scale: -3.0,
             wind_scale: -2.0,
+            seed: None,
         });
     app.update();
     let clamped = entry_of(&app, changed);
@@ -1178,6 +1180,7 @@ fn building_incrementally_gives_exactly_what_building_from_scratch_gives() {
             density_scale: 0.5,
             height_scale: 1.5,
             wind_scale: 0.5,
+            seed: None,
         });
     check(&mut app, "overrides added");
     app.world_mut()
@@ -1442,3 +1445,38 @@ fn a_field_on_a_ground_from_a_function_stands_on_it() {
     assert_eq!(tables.highest_ground_at(Vec2::new(-24.0, 0.0)), Some(3.0));
     assert_eq!(tables.highest_ground_at(Vec2::new(24.0, 0.0)), Some(9.0));
 }
+
+#[test]
+fn unloading_fields_releases_excess_capacity_while_the_renderer_holds_the_old_snapshot() {
+    let mut app = app();
+    let style = add_style(&mut app, GrassStyle::MEADOW);
+    let mut entities = Vec::new();
+    for _ in 0..64 {
+        entities.push(spawn_with(
+            &mut app,
+            GrassField {
+                size: Vec2::splat(16.0),
+                style: style.clone(),
+                ..Default::default()
+            },
+        ));
+    }
+    settle(&mut app);
+    let old = tables_now(&app);
+    let previous_entries = old.fields.as_ref().clone();
+    let previous_chunks = old.chunks.as_ref().clone();
+    for entity in &entities[1..] {
+        app.world_mut().despawn(*entity);
+    }
+    app.update();
+    let current = tables_now(&app);
+    assert_eq!(current.fields.len(), 1);
+    assert!(current.fields.capacity() < old.fields.len());
+    assert_eq!(*old.fields, previous_entries);
+    assert_eq!(*old.chunks, previous_chunks);
+    assert_eq!(old.slots.len(), 64);
+    assert_eq!(current.slots[0].entity, entities[0]);
+}
+
+#[cfg(feature = "rebuild-probe")]
+pub(super) mod probe;
