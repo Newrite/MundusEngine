@@ -954,6 +954,13 @@ struct Built {
     rewritten: u64,
 }
 
+/// Plans assign consecutive entries in field order.
+fn planned_entries(plans: &[Plan]) -> usize {
+    plans
+        .last()
+        .map_or(0, |plan| plan.first + 1 + plan.species.len())
+}
+
 /// Each field's entries: kept when its style, place and images are the same
 /// as when they were built, worked out again otherwise.
 fn entries_for(
@@ -961,11 +968,13 @@ fn entries_for(
     old: &FieldTables,
     changed_styles: &HashSet<AssetId<GrassStyle>>,
     changed_images: &HashSet<AssetId<Image>>,
+    capacity: usize,
+    mut write: impl FnMut(&Plan, &mut Vec<FieldGpu>),
 ) -> Built {
     let previous: HashMap<Entity, &FieldSlot> =
         old.slots.iter().map(|slot| (slot.entity, slot)).collect();
     let mut built = Built {
-        fields: Vec::with_capacity(old.fields.len()),
+        fields: Vec::with_capacity(capacity),
         slots: Vec::with_capacity(plans.len()),
         features: LookFeatures::default(),
         rewritten: 0,
@@ -984,7 +993,7 @@ fn entries_for(
                 .fields
                 .extend_from_slice(&old.fields[slot.first..slot.first + slot.entries]);
         } else {
-            built.fields.extend(field_entries(plan));
+            write(plan, &mut built.fields);
             built.rewritten += count as u64;
         }
         built.slots.push(FieldSlot {
@@ -1065,7 +1074,19 @@ pub(crate) fn rebuild(
         &mut cache,
         (chunks_same, edits_ahead),
     );
-    let built = entries_for(&plans, &old, &changed_styles, &changed_images);
+    #[cfg(all(test, feature = "rebuild-probe"))]
+    let built = tests::probe::entries(&plans, &old, &changed_styles, &changed_images);
+    #[cfg(not(all(test, feature = "rebuild-probe")))]
+    let built = entries_for(
+        &plans,
+        &old,
+        &changed_styles,
+        &changed_images,
+        planned_entries(&plans),
+        |plan, fields| {
+            fields.extend(field_entries(plan));
+        },
+    );
     drop(plans);
     drop(inputs);
     if !images.masks_same {
@@ -1169,7 +1190,7 @@ fn look_entry(
 
 /// A field's entries: its own blades first, then each species, all repeating
 /// the field's placement.
-fn field_entries(plan: &Plan) -> Vec<FieldGpu> {
+fn field_entries<'a>(plan: &'a Plan<'_>) -> impl Iterator<Item = FieldGpu> + 'a {
     let Input {
         placement,
         style,
@@ -1243,20 +1264,18 @@ fn field_entries(plan: &Plan) -> Vec<FieldGpu> {
     let looks = std::iter::once((&style.blade, 1.0, 0.0)).chain(
         plan.species
             .iter()
-            .zip(&chances)
-            .map(|(species, chance)| (&species.blade, *chance, species.clustering)),
+            .zip(chances)
+            .map(|(species, chance)| (&species.blade, chance, species.clustering)),
     );
-    looks
-        .map(|(look, chance, clustering)| {
-            let mix = Vec4::new(
-                chance,
-                clustering.clamp(0.0, 1.0),
-                (1 + plan.species.len()) as f32,
-                tallest,
-            );
-            look_entry(&field_entry, style, look, overrides, mix)
-        })
-        .collect()
+    looks.map(move |(look, chance, clustering)| {
+        let mix = Vec4::new(
+            chance,
+            clustering.clamp(0.0, 1.0),
+            (1 + plan.species.len()) as f32,
+            tallest,
+        );
+        look_entry(&field_entry, style, look, overrides, mix)
+    })
 }
 
 /// A field's chunks: the 16 m squares of it, each with the lowest and highest

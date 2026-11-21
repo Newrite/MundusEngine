@@ -55,6 +55,8 @@ features = [
 ]
 
 [features]
+rebuild-probe = ["dep:stack-allocator"]
+probe-count = ["rebuild-probe", "dep:allocation-counter"]
 avian = ["dep:avian3d"]
 debug = ["bevy/bevy_gizmos"]
 rapier = ["dep:bevy_rapier3d"]
@@ -186,6 +188,14 @@ features = ["dim3"]
 optional = true
 default-features = false
 
+[dependencies.stack-allocator]
+version = "=0.3.0"
+optional = true
+
+[dependencies.allocation-counter]
+version = "=0.8.1"
+optional = true
+
 [dependencies.bytemuck]
 version = "1"
 
@@ -271,3 +281,10 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 inherits = "release"
+
+# The fork can also run its headless rebuild tests independently.
+[workspace]
+
+[patch.crates-io]
+bevy_pbr = { path = "../bevy_pbr" }
+bevy_render = { path = "../bevy_render" }
