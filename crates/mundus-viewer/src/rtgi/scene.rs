@@ -79,7 +79,19 @@ impl Builder<'_> {
                     let total = asset.byte_len().ok_or("invalid mesh payload length")?;
                     let read_bound =
                         Vfs::range_read_bound(range.clone(), total).ok_or("invalid mesh range")?;
-                    let expanded = u64::from(asset.lods[0].indices) * 18;
+                    let indices = u64::from(asset.lods[0].indices);
+                    let corner_bytes = if self.material.is_some_and(|s| s.mesh == slot) {
+                        indices * 24
+                    } else {
+                        0
+                    };
+                    // Keep the retained UV/normal table charged while the
+                    // compressed read, decoded mesh and BLAS input coexist.
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(corner_bytes)
+                        .ok_or("rigid corner attributes exceed geometry budget")?;
+                    let expanded = indices * 18;
                     if read_bound.saturating_mul(3).saturating_add(expanded) > self.remaining {
                         return Err("mesh exceeds remaining geometry working-set budget".into());
                     }
@@ -91,17 +103,10 @@ impl Builder<'_> {
                     let g = asset
                         .decode_lod(0, &read.bytes)
                         .map_err(|e| e.to_string())?;
-                    if self.material.is_some_and(|s| s.mesh == slot) {
-                        let bytes = g
-                            .indices
-                            .len()
-                            .checked_mul(24)
-                            .ok_or("rigid corner table overflow")?;
-                        self.remaining = self
-                            .remaining
-                            .checked_sub(bytes as u64)
-                            .ok_or("rigid corner attributes exceed geometry budget")?;
-                        self.room.corners.reserve_exact(bytes);
+                    if corner_bytes != 0 {
+                        self.room.corners.reserve_exact(
+                            usize::try_from(corner_bytes).map_err(|e| e.to_string())?,
+                        );
                         for &index in &g.indices {
                             let v = g.vertices[index as usize];
                             write_floats(
@@ -593,6 +598,32 @@ mod tests {
         );
         assert!(room.products.len() < room.instances.len());
         assert_eq!(room.materials.len(), 32 * room.instances.len());
+        // The exact plain input scratch fits, but a simultaneously live
+        // selected corner table does not. Reject before any VFS payload I/O.
+        let slot = index.2.meshes["sculpture"];
+        let range = mesh.range(0).unwrap();
+        let read_bound = Vfs::range_read_bound(range, mesh.byte_len().unwrap()).unwrap();
+        let mut selected = Builder {
+            material: Some(super::super::albedo::Selection {
+                mesh: slot,
+                base: 0,
+                texture: 0,
+                color: [1.; 3],
+            }),
+            vfs: &vfs,
+            world: &index.0,
+            remaining: read_bound * 3 + u64::from(mesh.lods[0].indices) * 18,
+            keys: HashMap::new(),
+            payload_read: 0,
+            room,
+        };
+        assert!(
+            selected
+                .add(Product::Mesh(slot), index.0.spawn.pose, [1.; 3], 4)
+                .is_err()
+        );
+        assert_eq!(selected.payload_read, 0);
+        assert!(selected.room.corners.is_empty());
         assert!(
             read("courtyard", Settings::default())
                 .err()
