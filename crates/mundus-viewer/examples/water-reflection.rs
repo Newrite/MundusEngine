@@ -243,10 +243,11 @@ fn setup(
 
 fn capture(
     mut commands: Commands,
-    mut scene: ResMut<Scene>,
+    scene: Res<Scene>,
     mut proof: ResMut<Proof>,
     mut waters: ResMut<Assets<StandardWaterMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut cameras: Query<&mut Camera>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if proof.start.elapsed() > Duration::from_secs(120) {
@@ -317,34 +318,35 @@ fn capture(
                 commands
                     .entity(scene.wall)
                     .insert(Transform::from_xyz(0., 2., -5.));
-                commands.entity(scene.cameras[0]).insert((
-                    Projection::Perspective(PerspectiveProjection {
+                commands
+                    .entity(scene.cameras[0])
+                    .insert(Projection::Perspective(PerspectiveProjection {
                         near: 0.3,
                         near_clip_plane: Vec3::new(0.06, 0.03, -1.).normalize().extend(-0.3),
                         ..default()
-                    }),
-                    Camera {
-                        viewport: Some(Viewport {
-                            physical_position: UVec2::new(32, 24),
-                            physical_size: UVec2::new(448, 336),
-                            ..default()
-                        }),
-                        ..default()
-                    },
-                ));
+                    }));
+                cameras
+                    .get_mut(scene.cameras[0])
+                    .expect("main eye")
+                    .viewport = Some(Viewport {
+                    physical_position: UVec2::new(32, 24),
+                    physical_size: UVec2::new(448, 336),
+                    ..default()
+                });
             }
             6 => {
-                let target = images.add(Image::new_target_texture(
-                    640,
-                    480,
-                    wgpu::TextureFormat::Rgba8UnormSrgb,
-                    None,
-                ));
-                commands.entity(scene.cameras[0]).insert((
-                    Camera::default(),
-                    RenderTarget::Image(target.clone().into()),
-                ));
-                scene.targets[0] = target;
+                cameras
+                    .get_mut(scene.cameras[0])
+                    .expect("main eye")
+                    .viewport = None;
+                images
+                    .get_mut(&scene.targets[0])
+                    .expect("main eye target")
+                    .resize(wgpu::Extent3d {
+                        width: 640,
+                        height: 480,
+                        depth_or_array_layers: 1,
+                    });
             }
             7 => {
                 waters
