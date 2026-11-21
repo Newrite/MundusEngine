@@ -721,6 +721,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             settings.shadow_cascade_diagnostics,
             settings.c3_reuse_diagnostics,
             settings.shadow_mask_bypass_cascade,
+            settings.camera_geometry_workload,
         )?)
     } else {
         None

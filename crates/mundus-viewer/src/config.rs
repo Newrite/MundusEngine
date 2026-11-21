@@ -186,6 +186,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     shadow_cascade_diagnostics: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    camera_geometry_workload: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     c3_reuse_diagnostics: Option<bool>,
     #[serde(deserialize_with = "specified")]
     flight_first_turn_only: Option<bool>,
@@ -325,6 +327,7 @@ pub struct Settings {
     pub tracy: bool,
     pub gpu_frame_timing: bool,
     pub shadow_cascade_diagnostics: bool,
+    pub camera_geometry_workload: bool,
     pub c3_reuse_diagnostics: bool,
     pub flight_first_turn_only: bool,
     pub shadow_mask_bypass_cascade: Option<u32>,
@@ -480,6 +483,11 @@ impl Overrides {
                 .shadow_cascade_diagnostics
                 .or(file.profiling.shadow_cascade_diagnostics)
                 .unwrap_or(false),
+            camera_geometry_workload: self
+                .profiling
+                .camera_geometry_workload
+                .or(file.profiling.camera_geometry_workload)
+                .unwrap_or(false),
             shadow_mask_bypass_cascade: self
                 .profiling
                 .shadow_mask_bypass_cascade
@@ -633,6 +641,9 @@ impl Overrides {
             return Err(
                 "profiling.shadow_cascade_diagnostics requires profiling.gpu_frame_timing".into(),
             );
+        }
+        if settings.camera_geometry_workload && !settings.gpu_frame_timing {
+            return Err("profiling.camera_geometry_workload requires gpu_frame_timing".into());
         }
         if settings.c3_reuse_diagnostics && !settings.shadow_cascade_diagnostics {
             return Err(
@@ -1024,6 +1035,24 @@ mod tests {
         ] {
             assert!(Overrides::from_json(json.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn camera_geometry_workload_requires_a_timed_flight_and_defaults_off() {
+        let resolve = |json: &[u8], route| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, route)
+        };
+        assert!(
+            !resolve(br#"{"profiling":{"gpu_frame_timing":true}}"#, true)
+                .unwrap()
+                .camera_geometry_workload
+        );
+        let enabled = br#"{"profiling":{"gpu_frame_timing":true,"camera_geometry_workload":true}}"#;
+        assert!(resolve(enabled, true).unwrap().camera_geometry_workload);
+        assert!(resolve(enabled, false).is_err());
+        assert!(resolve(br#"{"profiling":{"camera_geometry_workload":true}}"#, true).is_err());
     }
 
     #[test]
