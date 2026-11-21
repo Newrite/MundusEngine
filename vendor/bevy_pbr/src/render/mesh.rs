@@ -19,7 +19,7 @@ use bevy_core_pipeline::{
     core_3d::{AlphaMask3d, Opaque3d, Transparent3d, CORE_3D_DEPTH_FORMAT},
     deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
     oit::prepare_oit_buffers,
-    prepass::MotionVectorPrepass,
+    prepass::{AlphaMask3dPrepass, MotionVectorPrepass, Opaque3dPrepass},
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_diagnostic::FrameCount;
@@ -4752,7 +4752,9 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
             |_, _, _| None,
             |mesh, first_index, index_count, instances| {
                 let phase = TypeId::of::<P>();
-                if phase != TypeId::of::<Opaque3d>() && phase != TypeId::of::<AlphaMask3d>() {
+                if phase != TypeId::of::<Opaque3d>() && phase != TypeId::of::<AlphaMask3d>()
+                    && phase != TypeId::of::<Opaque3dPrepass>() && phase != TypeId::of::<AlphaMask3dPrepass>()
+                {
                     return None;
                 }
                 let source = source?;

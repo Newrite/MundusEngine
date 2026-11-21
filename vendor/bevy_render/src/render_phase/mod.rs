@@ -1187,6 +1187,33 @@ where
         Ok(())
     }
 
+    /// Visits the exact prepared direct batch ranges in the same order as render.
+    /// A false return stops traversal. Indirect sets have no direct instance range.
+    pub fn visit_direct_batches_while(
+        &self,
+        mut visit: impl FnMut(&BPI::BatchSetKey, &BPI::BinKey, &BinnedRenderPhaseBatch) -> bool,
+    ) {
+        match &self.batch_sets {
+            BinnedRenderPhaseBatchSets::DynamicUniforms(sets) => {
+                for ((key, bin), set) in self.batchable_meshes.keys().zip(sets) {
+                    for batch in set {
+                        if !visit(key, bin, batch) {
+                            return;
+                        }
+                    }
+                }
+            }
+            BinnedRenderPhaseBatchSets::Direct(batches) => {
+                for ((key, bin), batch) in self.batchable_meshes.keys().zip(batches) {
+                    if !visit(key, bin, batch) {
+                        return;
+                    }
+                }
+            }
+            BinnedRenderPhaseBatchSets::MultidrawIndirect(_) => {}
+        }
+    }
+
     /// Renders all batchable meshes queued in this phase.
     fn render_batchable_meshes<'w>(
         &self,

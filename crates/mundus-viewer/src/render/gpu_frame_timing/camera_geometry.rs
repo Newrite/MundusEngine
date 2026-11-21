@@ -18,9 +18,9 @@ use bevy::{
         system::{ReadOnlySystemParam, SystemParamItem, lifetimeless::SRes},
     },
     pbr::{
-        DrawDepthOnlyPrepass, DrawMaterial, DrawPrepass, DrawStaticIndexedMaterial,
-        PendingMeshMaterialQueues, PendingPrepassMeshMaterialQueues, RenderMeshInstances,
-        StaticIndexedDraws, StaticMeshInstanceBuffers,
+        DrawDepthOnlyPrepass, DrawMaterial, DrawMaterialMesh, DrawPrepass,
+        DrawStaticIndexedMaterial, PendingMeshMaterialQueues, PendingPrepassMeshMaterialQueues,
+        RenderMeshInstances, StaticIndexedDraws, StaticMeshInstanceBuffers,
     },
     prelude::*,
     render::{
@@ -266,9 +266,17 @@ pub(super) fn install(app: &mut App) {
         register::<Opaque3d, DrawMaterial, DrawMaterial>(world);
         register::<AlphaMask3d, DrawMaterial, DrawMaterial>(world);
     }
-    register::<Opaque3dPrepass, DrawPrepass, DrawPrepass>(world);
-    register::<Opaque3dPrepass, DrawDepthOnlyPrepass, DrawDepthOnlyPrepass>(world);
-    register::<AlphaMask3dPrepass, DrawPrepass, DrawPrepass>(world);
+    if world.contains_resource::<crate::render::static_group_hiz::seed::Seed>() {
+        register::<Opaque3dPrepass, DrawPrepass<DrawMaterialMesh>, DrawPrepass>(world);
+        register::<Opaque3dPrepass, DrawDepthOnlyPrepass<DrawMaterialMesh>, DrawDepthOnlyPrepass>(
+            world,
+        );
+        register::<AlphaMask3dPrepass, DrawPrepass<DrawMaterialMesh>, DrawPrepass>(world);
+    } else {
+        register::<Opaque3dPrepass, DrawPrepass, DrawPrepass>(world);
+        register::<Opaque3dPrepass, DrawDepthOnlyPrepass, DrawDepthOnlyPrepass>(world);
+        register::<AlphaMask3dPrepass, DrawPrepass, DrawPrepass>(world);
+    }
     render
         .init_resource::<MainCamera>()
         .init_resource::<Capture>()

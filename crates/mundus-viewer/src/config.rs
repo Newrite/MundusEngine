@@ -98,6 +98,8 @@ pub struct Overrides {
     static_shadow_lod: Option<StaticShadowLod>,
     #[serde(deserialize_with = "specified")]
     static_group_hiz_budget_us: Option<NonZeroU64>,
+    #[serde(deserialize_with = "specified")]
+    static_group_hiz_terrain_seed: Option<bool>,
     #[serde(deserialize_with = "object")]
     terrain_colors: BTreeMap<u16, [f32; 3]>,
     #[serde(deserialize_with = "optional_object")]
@@ -315,6 +317,7 @@ pub struct Settings {
     pub dlaa: bool,
     pub static_shadow_lod: Option<StaticShadowLod>,
     pub static_group_hiz_budget: Option<Duration>,
+    pub static_group_hiz_terrain_seed: bool,
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
     pub static_mesh_batch_gpu_bytes: u64,
@@ -497,6 +500,10 @@ impl Overrides {
                 .static_group_hiz_budget_us
                 .or(file.static_group_hiz_budget_us)
                 .map(|us| Duration::from_micros(us.get())),
+            static_group_hiz_terrain_seed: self
+                .static_group_hiz_terrain_seed
+                .or(file.static_group_hiz_terrain_seed)
+                .unwrap_or(false),
             terrain_colors,
             terrain_grass: self.terrain_grass.or(file.terrain_grass),
             load_delay: Duration::from_millis(
