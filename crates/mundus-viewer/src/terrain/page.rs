@@ -371,7 +371,7 @@ impl PageSource {
                 page,
                 grid,
                 &self.patches,
-                appearance?.grass?.strength,
+                appearance?.grass?,
                 bounds,
                 fade,
                 templates.clone(),

@@ -160,16 +160,22 @@ pub(super) struct Page {
 impl Page {
     pub(super) fn build(
         page: &TerrainPage,
-        grid: clumps::Grid,
+        mut grid: clumps::Grid,
         patches: &GrassPatchIndex,
-        strength: f32,
+        style: crate::config::TerrainGrass,
         world: Bounds,
         fade: Option<[f32; 2]>,
         templates: Arc<Templates>,
     ) -> Option<Self> {
         let [start, end] = fade.unwrap_or([0.0; 2]);
-        let scale = 1.0 + 0.6 * f32::from(grid.level());
-        let (records, bounds) = roots_on_surface(page, &grid, patches, strength, world, scale)?;
+        grid.card_cell_coverage = style.compact_tuft_card_cell_coverage && grid.level() > 0;
+        let scale = if grid.card_cell_coverage {
+            f32::from(1u8 << grid.level())
+        } else {
+            1.0 + 0.6 * f32::from(grid.level())
+        };
+        let (records, bounds) =
+            roots_on_surface(page, &grid, patches, style.strength, world, scale)?;
         Some(Self {
             records,
             bounds,
@@ -251,7 +257,13 @@ fn roots_on_surface(
         };
         let (packed_slope, slope) = encode_slope(slope);
         let width = (width * (2.8 * scale)).min(0.32);
-        let radius = 0.43 * scale + 0.5 * width + 0.42 * heights[1];
+        let radius = if grid.card_cell_coverage {
+            // Same half-span and lean bound as the masked card vertex shader. An
+            // unclamped cell span here would pinch short grass near patch edges.
+            (0.42 * scale).min(4.3 * width) + 0.42 * heights[1]
+        } else {
+            0.43 * scale + 0.5 * width + 0.42 * heights[1]
+        };
         let horizontal = (root.xz() - min.max(Vec2::from_array(patch_min)))
             .min(max.min(Vec2::from_array(patch_max)) - root.xz())
             .min_element();
@@ -500,6 +512,97 @@ mod tests {
             assert_eq!([root[4], root[5]].map(f32::from_bits), narrow.blade_height);
         }
         assert!(bounds.min().x >= narrow.min[0] - 1e-4 && bounds.max().z <= narrow.max[1] + 1e-4);
+        let page = layout
+            .build_page(&terrain, [0; 2], TerrainLod::Fine)
+            .unwrap();
+        let patches = GrassPatchIndex::new(vec![narrow.clone()]);
+        let templates = Arc::new(Templates {
+            mask: Some(Handle::default()),
+            meshes: vec![],
+            diffuse_transmission: 0.2,
+        });
+        let level_zero = |enabled| {
+            Page::build(
+                &page,
+                clumps::Grid::new(layout, [[0; 2], [16; 2]], [[0.; 2], [64.; 2]], 0, true),
+                &patches,
+                crate::config::TerrainGrass {
+                    compact_tufts: true,
+                    compact_tuft_cards: true,
+                    compact_tuft_card_cell_coverage: enabled,
+                    ..default()
+                },
+                world,
+                Some([52., 112.]),
+                templates.clone(),
+            )
+            .unwrap()
+        };
+        let old = level_zero(false);
+        let new = level_zero(true);
+        assert_eq!(old.records, new.records);
+        assert_eq!(old.geometry, new.geometry);
+        assert_eq!(old.bounds.min(), new.bounds.min());
+        assert_eq!(old.bounds.max(), new.bounds.max());
+        for level in 1..=clumps::MAX_LEVEL {
+            let scale = f32::from(1u8 << level);
+            let mut grid =
+                clumps::Grid::new(layout, [[0; 2], [16; 2]], [[0.; 2], [64.; 2]], level, true);
+            grid.card_cell_coverage = true;
+            let samples = |grid: &clumps::Grid| {
+                let mut points = Vec::new();
+                grid.visit(&page, |root, _, seed, material| {
+                    points.push((root.x.to_bits(), root.z.to_bits(), seed, material));
+                });
+                points
+            };
+            let mut whole = samples(&grid);
+            let mut split = Vec::new();
+            for (left, right) in [(0, 7), (7, 16)] {
+                let mut part = clumps::Grid::new(
+                    layout,
+                    [[left, 0], [right, 16]],
+                    [[left as f32 * 4., 0.], [right as f32 * 4., 64.]],
+                    level,
+                    true,
+                );
+                part.card_cell_coverage = true;
+                split.extend(samples(&part));
+            }
+            whole.sort_unstable();
+            split.sort_unstable();
+            assert_eq!(whole, split);
+            let (roots, bounds) =
+                roots_on_surface(&page, &grid, &patches, 1., world, scale).unwrap();
+            let mut widest = 0.0_f32;
+            for root in roots {
+                let [x, y, z] = [root[0], root[1], root[2]].map(f32::from_bits);
+                assert_eq!(terrain.surface_at([x, z]).unwrap().material, 1);
+                let width = f32::from_bits(root[6]);
+                assert_eq!(width, (narrow.blade_width * (2.8 * scale)).min(0.32));
+                assert_eq!([root[4], root[5]].map(f32::from_bits), narrow.blade_height);
+                let fit = f32::from(root[3].to_le_bytes()[3]) / 255.0;
+                let half_span = (0.42 * scale).min(4.3 * width);
+                widest = widest.max(half_span * fit);
+                for azimuth in 0..12 {
+                    let direction = Vec2::from_angle(azimuth as f32 * std::f32::consts::TAU / 12.0);
+                    for h in [0.0, narrow.blade_height[1]] {
+                        for side in [-half_span, half_span] {
+                            let dxz = (direction.perp() * side + direction * (0.41 * h)) * fit;
+                            let corner = Vec3::new(x + dxz.x, y + 0.125 * dxz.x + h, z + dxz.y);
+                            assert!(corner.cmpge(Vec3::from(bounds.min()) - 1e-5).all());
+                            assert!(corner.cmple(Vec3::from(bounds.max()) + 1e-5).all());
+                            assert!(corner.xz().cmpge(Vec2::from(narrow.min)).all());
+                            assert!(corner.xz().cmple(Vec2::from(narrow.max)).all());
+                        }
+                    }
+                }
+            }
+            let previous_scale = 1. + 0.6 * f32::from(level);
+            let previous_half_span = (0.42 * previous_scale)
+                .min(4.3 * (narrow.blade_width * (2.8 * previous_scale)).min(0.32));
+            assert!(widest > previous_half_span);
+        }
         terrain.samples.iter_mut().for_each(|s| s.material = 2);
         assert!(collect(&terrain, patch).is_none());
     }

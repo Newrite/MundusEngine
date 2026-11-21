@@ -12,6 +12,7 @@ pub const BYTES_PER_CLUMP: u64 = VERTICES_PER_CLUMP as u64 * 40 + INDICES.len() 
 pub const RESERVATION: u64 = MAX_PER_TILE as u64 * BYTES_PER_CLUMP;
 
 pub(super) struct Grid {
+    pub(super) card_cell_coverage: bool,
     origin: [f64; 2],
     bounds: [[f32; 2]; 2],
     step: f64,
@@ -37,6 +38,7 @@ impl Grid {
             * (1 << level);
         let subdivisions = if compact { 4 } else { 1 };
         Self {
+            card_cell_coverage: false,
             subdivisions,
             origin: layout.origin.map(f64::from),
             bounds,
@@ -55,12 +57,25 @@ impl Grid {
         }
     }
 
-    fn point(&self, cell: [u64; 2]) -> ([f32; 2], u64) {
-        let [x, z] = cell.map(|i| i * u64::from(self.stride));
+    fn point(&self, mut cell: [u64; 2]) -> ([f32; 2], u64) {
+        let mut stride = u64::from(self.stride);
+        let mut step = self.step;
+        if self.card_cell_coverage {
+            // Pick one actual child at every LOD. Neighbours and different tile
+            // partitions reach the same level-zero root, seed and density test.
+            for level in (1..=self.level).rev() {
+                let [x, z] = cell.map(|i| i * stride);
+                let quadrant = hash(compact_seed(x, z), 4 + u64::from(level)) >> 62;
+                cell = [cell[0] * 2 + (quadrant & 1), cell[1] * 2 + (quadrant >> 1)];
+                stride /= 2;
+                step *= 0.5;
+            }
+        }
+        let [x, z] = cell.map(|i| i * stride);
         let seed = if self.subdivisions == 1 {
             x << 32 | z
         } else {
-            x.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ z
+            compact_seed(x, z)
         };
         let base_step = self.step / f64::from(1 << self.level);
         let point = std::array::from_fn(|axis| {
@@ -70,7 +85,7 @@ impl Grid {
             } else {
                 0.08 + 0.84 * noise
             };
-            (self.origin[axis] + cell[axis] as f64 * self.step + jitter * base_step) as f32
+            (self.origin[axis] + cell[axis] as f64 * step + jitter * base_step) as f32
         });
         (point, seed)
     }
@@ -271,16 +286,72 @@ fn make_clump(
     })
 }
 
+fn compact_seed(x: u64, z: u64) -> u64 {
+    x.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ z
+}
+
 fn unit(seed: u64, lane: u64) -> f32 {
+    (hash(seed, lane) >> 40) as f32 / 16_777_216.0
+}
+
+fn hash(seed: u64, lane: u64) -> u64 {
     let mut hash = seed.wrapping_add(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(lane + 1));
     hash = (hash ^ (hash >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     hash = (hash ^ (hash >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    ((hash ^ (hash >> 31)) >> 40) as f32 / 16_777_216.0
+    hash ^ (hash >> 31)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coarse_card_cells_select_existing_children_across_all_four_quadrants() {
+        for spacing in [2.5, 4.0, 7.0] {
+            let layout = TerrainLayout {
+                origin: [-317.5, 1.25],
+                spacing,
+                dimensions: [1025; 2],
+            };
+            let make = |level, enabled| {
+                let mut grid = Grid::new(
+                    layout,
+                    [[0; 2], [1024; 2]],
+                    [[-1000.; 2], [9000.; 2]],
+                    level,
+                    true,
+                );
+                grid.card_cell_coverage = enabled;
+                grid
+            };
+            let original = make(0, false);
+            let mut child = make(0, true);
+            for level in 1..=MAX_LEVEL {
+                let parent = make(level, true);
+                let mut counts = [0; 4];
+                for z in 0..32 {
+                    for x in 0..32 {
+                        let target = parent.point([x, z]);
+                        let mut matches = 0;
+                        for quadrant in 0..4u64 {
+                            let cell = [2 * x + (quadrant & 1), 2 * z + (quadrant >> 1)];
+                            let candidate = child.point(cell);
+                            if level == 1 {
+                                assert_eq!(candidate, original.point(cell));
+                            }
+                            if candidate == target {
+                                counts[quadrant as usize] += 1;
+                                matches += 1;
+                            }
+                        }
+                        assert_eq!(matches, 1);
+                    }
+                }
+                assert!(counts.iter().all(|n| (180..330).contains(n)), "{counts:?}");
+                child = parent;
+            }
+        }
+    }
 
     #[test]
     fn middle_clump_preserves_top_facing_leaf_area_in_its_storage_budget() {

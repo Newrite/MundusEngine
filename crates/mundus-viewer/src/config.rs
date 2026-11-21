@@ -240,6 +240,7 @@ impl Default for ExteriorShadows {
 pub struct TerrainGrass {
     pub compact_tufts: bool,
     pub compact_tuft_cards: bool,
+    pub compact_tuft_card_cell_coverage: bool,
     pub card_diffuse_transmission: f32,
     pub strength: f32,
     pub patch_size_meters: f32,
@@ -252,6 +253,7 @@ impl Default for TerrainGrass {
         Self {
             compact_tufts: false,
             compact_tuft_cards: false,
+            compact_tuft_card_cell_coverage: false,
             card_diffuse_transmission: 0.0,
             strength: 0.8,
             patch_size_meters: 96.0,
@@ -540,6 +542,9 @@ impl Overrides {
             if grass.card_diffuse_transmission > 0.0 && !grass.compact_tuft_cards {
                 return Err("card_diffuse_transmission requires compact_tuft_cards".into());
             }
+            if grass.compact_tuft_card_cell_coverage && !grass.compact_tuft_cards {
+                return Err("compact_tuft_card_cell_coverage requires compact_tuft_cards".into());
+            }
             if grass.compact_tuft_cards && !grass.compact_tufts {
                 return Err("compact_tuft_cards requires compact_tufts".into());
             }
@@ -757,7 +762,7 @@ mod tests {
             "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]},
             "terrain_grass": {"patch_size_meters": 108.0, "compact_tufts": true,
-                              "compact_tuft_cards": true, "card_diffuse_transmission": 0.2}
+                              "compact_tuft_cards": true, "compact_tuft_card_cell_coverage": true, "card_diffuse_transmission": 0.2}
         }"#,
         )
         .unwrap();
@@ -769,6 +774,8 @@ mod tests {
         assert_eq!(scenic.terrain_colors[&0], [0.31, 0.43, 0.22]);
         assert_eq!(scenic.terrain_colors[&5], [0.41, 0.42, 0.40]);
         let turf = scenic.terrain_grass.unwrap();
+        assert!(turf.compact_tuft_card_cell_coverage);
+        assert!(!TerrainGrass::default().compact_tuft_card_cell_coverage);
         assert_eq!(turf.card_diffuse_transmission, 0.2);
         assert_eq!(TerrainGrass::default().card_diffuse_transmission, 0.0);
         assert_eq!(turf.patch_size_meters, 108.0);
@@ -813,6 +820,7 @@ mod tests {
             r#"{"terrain_grass":null}"#,
             r#"{"terrain_grass":{"strength":1.1}}"#,
             r#"{"terrain_grass":{"compact_tuft_cards":true}}"#,
+            r#"{"terrain_grass":{"compact_tufts":true,"compact_tuft_card_cell_coverage":true}}"#,
             r#"{"terrain_grass":{"card_diffuse_transmission":0.2}}"#,
             r#"{"terrain_grass":{"compact_tufts":true,"compact_tuft_cards":true,"card_diffuse_transmission":-0.01}}"#,
             r#"{"terrain_grass":{"compact_tufts":true,"compact_tuft_cards":true,"card_diffuse_transmission":1.01}}"#,
