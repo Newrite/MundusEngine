@@ -27,20 +27,21 @@ use bevy::{
     ecs::system::SystemParam,
     light::NotShadowCaster,
     pbr::{
-        ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, Shadow,
-        SpecializedMaterialPipelineCache, StaticMeshInstanceBuffers, StaticMeshInstances,
+        ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
+        PreprocessPipelines, Shadow, SpecializedMaterialPipelineCache, StaticMeshInstanceBuffers,
+        StaticMeshInstances,
     },
     prelude::*,
     render::{
         MainWorld,
-        batching::NoAutomaticBatching,
+        batching::{NoAutomaticBatching, gpu_preprocessing::GpuPreprocessingSupport},
         erased_render_asset::ErasedRenderAssets,
         mesh::RenderMesh,
         render_asset::RenderAssets,
         render_phase::ViewBinnedRenderPhases,
         render_resource::{CachedPipelineState, CachedRenderPipelineId, PipelineCache},
         renderer::RenderDevice,
-        sync_world::MainEntity,
+        sync_world::{MainEntity, RenderEntity},
         view::RetainedViewEntity,
     },
     shader::ShaderCacheError,
@@ -1303,6 +1304,20 @@ impl SunReadiness<'_, '_> {
     }
 }
 
+/// DrawMesh skips even direct draws until GPU mesh preprocessing and the
+/// current eye's bind groups are ready. CPU preprocessing has no such gate.
+fn drawable_eyes(
+    cameras: [Entity; 2],
+    gpu_pipelines_loaded: Option<bool>,
+    has_bind_groups: impl Fn(Entity) -> bool,
+) -> [Option<Entity>; 2] {
+    cameras.map(|eye| {
+        gpu_pipelines_loaded
+            .is_none_or(|loaded| loaded && has_bind_groups(eye))
+            .then_some(eye)
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Readiness inspects the actual mesh, material, skin, instance and light render resources"
@@ -1315,6 +1330,9 @@ pub fn gpu_readiness(
     pipelines: Res<PipelineCache>,
     specialized: Res<SpecializedMaterialPipelineCache>,
     sunlight: SunReadiness,
+    preprocessing: Option<Res<PreprocessPipelines>>,
+    support: Res<GpuPreprocessingSupport>,
+    bound_views: Query<(), With<PreprocessBindGroups>>,
     buffers: Option<Res<StaticMeshInstanceBuffers>>,
 ) {
     #[cfg(feature = "tracy")]
@@ -1339,7 +1357,21 @@ pub fn gpu_readiness(
         return;
     };
     let (main, aperture) = (surface.main_camera, surface.entity);
+    let drawable = drawable_eyes(
+        [main, surface.portal_camera],
+        preprocessing
+            .as_ref()
+            .map(|p| p.pipelines_are_loaded(&pipelines, &support)),
+        |eye| {
+            main_world
+                .get::<RenderEntity>(eye)
+                .is_some_and(|r| bound_views.contains(r.id()))
+        },
+    );
     let draw_ready = |camera: Entity, mesh: Entity| -> Result<bool, String> {
+        if !drawable.contains(&Some(camera)) {
+            return Ok(false);
+        }
         let view = RetainedViewEntity::new(camera.into(), None, 0);
         let Some(id) = specialized
             .get(&view)
@@ -2319,6 +2351,27 @@ impl PlacementAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_draw_readiness_matches_cpu_fallback_and_gpu_view_ownership() {
+        let mut world = World::new();
+        let cameras = [world.spawn_empty().id(), world.spawn_empty().id()];
+        assert_eq!(
+            drawable_eyes(cameras, None, |_| panic!(
+                "CPU path does not need GPU bind groups"
+            )),
+            cameras.map(Some)
+        );
+        assert_eq!(drawable_eyes(cameras, Some(false), |_| true), [None, None]);
+        assert_eq!(
+            drawable_eyes(cameras, Some(true), |e| e == cameras[1]),
+            [None, Some(cameras[1])]
+        );
+        assert_eq!(
+            drawable_eyes(cameras, Some(true), |e| e == cameras[0]),
+            [Some(cameras[0]), None]
+        );
+    }
 
     #[test]
     fn repeated_placements_share_one_handle_and_release_it_together() {
