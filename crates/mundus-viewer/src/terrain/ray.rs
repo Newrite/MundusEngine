@@ -38,6 +38,7 @@ impl Drop for Charge {
 }
 
 pub(super) struct RasterSamples {
+    retained_at: Instant,
     rows: streamed::SurfaceSamples,
     _charge: Charge,
 }
@@ -72,6 +73,12 @@ pub(crate) struct TerrainRayPage<'a> {
     surface: &'a Buffer,
 }
 impl<'a> TerrainRayPage<'a> {
+    /// Images and materials are allocated for each page after its immutable
+    /// rows are retained. The shared patch mesh can be substantially older.
+    pub(crate) fn asset_origins(&self) -> Option<[Instant; 3]> {
+        let retained = self.surface.ray.as_ref()?.retained_at;
+        Some([self.surface.geometry.created_at, retained, retained])
+    }
     pub(super) fn new(
         space: &Arc<str>,
         room: &Room,
@@ -135,6 +142,7 @@ impl TerrainRaySources {
         let bytes = rows.bytes() as u64;
         self.raw.fetch_add(bytes, Ordering::Relaxed);
         RasterSamples {
+            retained_at: Instant::now(),
             rows,
             _charge: Charge {
                 counter: self.raw.clone(),
@@ -150,6 +158,16 @@ impl TerrainRaySources {
         page: &TerrainRayPage,
         meshes: &Assets<Mesh>,
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
+    ) -> Option<Arc<TerrainRayGeometry>> {
+        self.capture_while(page, meshes, budget, || true)
+    }
+
+    pub(crate) fn capture_while(
+        &self,
+        page: &TerrainRayPage,
+        meshes: &Assets<Mesh>,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
+        mut allowed: impl FnMut() -> bool,
     ) -> Option<Arc<TerrainRayGeometry>> {
         let surface = page.surface;
         let samples = &surface.ray.as_ref()?.rows;
@@ -180,14 +198,24 @@ impl TerrainRaySources {
             let mut positions = Vec::with_capacity(ordinals.len());
             let mut albedo = Vec::with_capacity(ordinals.len());
             for (i, &ordinal) in ordinals.iter().enumerate() {
+                if i % 64 == 0 && !allowed() {
+                    return None;
+                }
                 let (p, color) = samples.vertex(i, ordinal)?;
                 positions.push(p);
                 albedo.push(color);
             }
+            let mut captured_indices = Vec::with_capacity(indices.len());
+            for chunk in indices.chunks(1024) {
+                if !allowed() {
+                    return None;
+                }
+                captured_indices.extend_from_slice(chunk);
+            }
             Some(Arc::new(TerrainRayGeometry {
                 positions: positions.into_boxed_slice(),
                 albedo: albedo.into_boxed_slice(),
-                indices: indices.as_slice().into(),
+                indices: captured_indices.into_boxed_slice(),
                 _charge: charge,
             }))
         })

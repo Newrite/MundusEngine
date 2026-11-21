@@ -39,6 +39,65 @@ pub trait Draw<P: PhaseItem>: Send + Sync + 'static {
         view: Entity,
         item: &P,
     ) -> Result<(), DrawError>;
+
+    /// Executes the draw once and reports whether its command chain confirmed
+    /// success. Uninstrumented custom draws provide no execution certificate.
+    fn draw_and_report<'w>(
+        &mut self,
+        world: &'w World,
+        pass: &mut TrackedRenderPass<'w>,
+        view: Entity,
+        item: &P,
+    ) -> Result<bool, DrawError> {
+        self.draw(world, pass, view, item).map(|()| false)
+    }
+}
+
+/// Optional view-local interception of binned mesh draws. Returning false
+/// restores ordinary dispatch for every remaining mesh in this phase/view.
+pub trait BinnedMeshDraw<P: PhaseItem>: Send + Sync + 'static {
+    fn active(&self, world: &World, view: Entity) -> bool;
+    fn draw<'w>(
+        &self,
+        stock: &mut dyn Draw<P>,
+        world: &'w World,
+        pass: &mut TrackedRenderPass<'w>,
+        view: Entity,
+        item: &P,
+    ) -> Result<bool, DrawError>;
+}
+
+#[derive(Resource)]
+pub struct BinnedMeshDrawFilter<P: PhaseItem>(pub Box<dyn BinnedMeshDraw<P>>);
+
+pub(super) struct MeshDispatch<'a, P: PhaseItem>(Option<&'a dyn BinnedMeshDraw<P>>);
+impl<'a, P: PhaseItem> MeshDispatch<'a, P> {
+    pub(super) fn new(world: &'a World, view: Entity) -> Self {
+        Self(
+            world
+                .get_resource::<BinnedMeshDrawFilter<P>>()
+                .map(|r| r.0.as_ref())
+                .filter(|f| f.active(world, view)),
+        )
+    }
+    #[inline]
+    pub(super) fn draw<'w>(
+        &mut self,
+        stock: &mut dyn Draw<P>,
+        world: &'w World,
+        pass: &mut TrackedRenderPass<'w>,
+        view: Entity,
+        item: &P,
+    ) -> Result<(), DrawError> {
+        if let Some(filter) = self.0 {
+            if !filter.draw(stock, world, pass, view, item)? {
+                self.0 = None;
+            }
+            Ok(())
+        } else {
+            stock.draw(world, pass, view, item)
+        }
+    }
 }
 
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -326,6 +385,16 @@ where
         view: Entity,
         item: &P,
     ) -> Result<(), DrawError> {
+        self.draw_and_report(world, pass, view, item).map(drop)
+    }
+
+    fn draw_and_report<'w>(
+        &mut self,
+        world: &'w World,
+        pass: &mut TrackedRenderPass<'w>,
+        view: Entity,
+        item: &P,
+    ) -> Result<bool, DrawError> {
         let param = self.state.get(world).unwrap();
         let view = match self.view.get_manual(world, view) {
             Ok(view) => view,
@@ -333,14 +402,15 @@ where
                 QueryEntityError::NotSpawned(_) => return Err(DrawError::ViewEntityNotFound),
                 QueryEntityError::QueryDoesNotMatch(_, _)
                 | QueryEntityError::AliasedMutability(_) => {
-                    return Err(DrawError::InvalidViewQuery)
+                    return Err(DrawError::InvalidViewQuery);
                 }
             },
         };
 
         let entity = self.entity.get_manual(world, item.entity()).ok();
         match C::render(item, view, entity, param, pass) {
-            RenderCommandResult::Success | RenderCommandResult::Skip => Ok(()),
+            RenderCommandResult::Success => Ok(true),
+            RenderCommandResult::Skip => Ok(false),
             RenderCommandResult::Failure(reason) => Err(DrawError::RenderCommandFailure(reason)),
         }
     }

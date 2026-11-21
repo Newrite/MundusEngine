@@ -1180,8 +1180,9 @@ where
             // locks.
         }
 
-        self.render_batchable_meshes(render_pass, world, view)?;
-        self.render_unbatchable_meshes(render_pass, world, view)?;
+        let mut dispatch = MeshDispatch::new(world, view);
+        self.render_batchable_meshes(render_pass, world, view, &mut dispatch)?;
+        self.render_unbatchable_meshes(render_pass, world, view, &mut dispatch)?;
         self.render_non_meshes(render_pass, world, view)?;
 
         Ok(())
@@ -1193,6 +1194,7 @@ where
         render_pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
+        dispatch: &mut MeshDispatch<'_, BPI>,
     ) -> Result<(), DrawError> {
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
@@ -1228,7 +1230,13 @@ where
                             continue;
                         };
 
-                        draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                        dispatch.draw(
+                            draw_function,
+                            world,
+                            render_pass,
+                            view,
+                            &binned_phase_item,
+                        )?;
                     }
                 }
             }
@@ -1252,7 +1260,7 @@ where
                         continue;
                     };
 
-                    draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                    dispatch.draw(draw_function, world, render_pass, view, &binned_phase_item)?;
                 }
             }
 
@@ -1301,7 +1309,7 @@ where
                         continue;
                     };
 
-                    draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                    dispatch.draw(draw_function, world, render_pass, view, &binned_phase_item)?;
                 }
             }
         }
@@ -1315,6 +1323,7 @@ where
         render_pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
+        dispatch: &mut MeshDispatch<'_, BPI>,
     ) -> Result<(), DrawError> {
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
@@ -1367,7 +1376,7 @@ where
                     continue;
                 };
 
-                draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                dispatch.draw(draw_function, world, render_pass, view, &binned_phase_item)?;
             }
         }
         Ok(())

@@ -254,15 +254,7 @@ where
     C::Param: ReadOnlySystemParam,
 {
     let id = world.resource::<DrawFunctions<P>>().read().id::<C>();
-    let measured: Box<dyn Draw<P>> =
-        if world.contains_resource::<super::terrain_occlusion::runtime::Runtime>() {
-            Box::new(RenderCommandState::<
-                P,
-                Measured<super::terrain_occlusion::runtime::Filtered<C>>,
-            >::new(world))
-        } else {
-            Box::new(RenderCommandState::<P, Measured<C>>::new(world))
-        };
+    let measured: Box<dyn Draw<P>> = Box::new(RenderCommandState::<P, Measured<C>>::new(world));
     let mut commands = world.get_resource_or_insert_with(|| Commands::<P> {
         alternate: Vec::new(),
     });

@@ -151,6 +151,8 @@ pub struct PatchMeshes(HashMap<PatchShape, Weak<PatchMesh>>);
 
 pub struct PatchMesh {
     pub handle: Handle<Mesh>,
+    /// Creation of this shared mesh, including when a later page reuses it.
+    pub created_at: std::time::Instant,
     pub vertices: u32,
     pub indices: u32,
 }
@@ -348,6 +350,7 @@ impl Page {
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| {
                 let geometry = Arc::new(PatchMesh {
+                    created_at: std::time::Instant::now(),
                     handle: meshes.add(build_streamed_patch(
                         &self.shape.points,
                         &self.shape.indices,

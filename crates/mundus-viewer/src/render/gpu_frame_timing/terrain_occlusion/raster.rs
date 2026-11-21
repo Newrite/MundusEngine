@@ -1,7 +1,7 @@
 //! A certificate covers a continuous screen rectangle. Every cell used by a group
 //! has one front-facing opaque triangle containing all four corners with a pixel
 //! guard. Reverse-Z is bounded using the farthest triangle vertex; holes stay open.
-use bevy::math::{DVec2, DVec3, Mat4, UVec2, Vec3};
+use bevy::math::{DMat4, DVec2, DVec3, Mat4, UVec2, Vec3};
 const CELL: u32 = 8;
 const PIXEL_GUARD: f64 = 1.0;
 const DEPTH_GUARD: f64 = 2.0e-7;
@@ -78,6 +78,53 @@ impl Triangle {
 pub(super) struct Projection {
     pub matrix: Mat4,
     pub size: UVec2,
+}
+
+/// Interval enclosure of an entire group in homogeneous clip space. Moving
+/// the matrix's absolute value out of the draw loop avoids eight repeated
+/// projections. Independent numerator/denominator extrema enlarge the bound.
+pub(super) struct BoundsProjection {
+    matrix: DMat4,
+    absolute: DMat4,
+    pixels: DVec2,
+}
+impl BoundsProjection {
+    pub fn new(projection: Projection) -> Self {
+        let matrix = projection.matrix.as_dmat4();
+        Self {
+            matrix,
+            absolute: DMat4::from_cols(
+                matrix.x_axis.abs(),
+                matrix.y_axis.abs(),
+                matrix.z_axis.abs(),
+                matrix.w_axis.abs(),
+            ),
+            pixels: projection.size.as_dvec2(),
+        }
+    }
+    pub fn bounds(&self, [low, high]: [Vec3; 2]) -> Option<(Rect, f64)> {
+        let lo = low.as_dvec3();
+        let hi = high.as_dvec3();
+        let center = (lo + hi) * 0.5;
+        let radius = (hi - lo) * 0.5;
+        let clip = self.matrix * center.extend(1.);
+        let extent = self.absolute * radius.extend(0.);
+        // Enclose GPU f32 matrix products, sums and division, including
+        // cancellation on a translated camera. Input endpoints are exact f32s.
+        let error =
+            (self.absolute * lo.abs().max(hi.abs()).extend(1.)) * (32. * f64::from(f32::EPSILON));
+        let min = clip - extent - error;
+        let max = clip + extent + error;
+        if !min.is_finite() || !max.is_finite() || min.w <= 0. || min.z <= 0. || max.z >= min.w {
+            return None;
+        }
+        let low = (min.truncate().truncate() / min.w).min(min.truncate().truncate() / max.w);
+        let high = (max.truncate().truncate() / min.w).max(max.truncate().truncate() / max.w);
+        let low = (low + 1.) * (self.pixels * 0.5) - PIXEL_GUARD;
+        let high = (high + 1.) * (self.pixels * 0.5) + PIXEL_GUARD;
+        (low.cmpge(DVec2::ZERO).all() && high.cmplt(self.pixels).all())
+            .then_some((Rect { low, high }, max.z / min.w))
+    }
 }
 
 impl Projection {
@@ -293,6 +340,46 @@ mod tests {
             point(x + 19., 8., depth),
             point(x + 5.5, 40., depth),
         ]);
+    }
+    #[test]
+    fn interval_projection_encloses_translated_camera_corners_and_rejects_clipping() {
+        use bevy::{
+            camera::{CameraProjection, PerspectiveProjection},
+            prelude::Transform,
+        };
+        let camera = Transform::from_xyz(10., 1., 33.).looking_at(Vec3::new(2., 0., -20.), Vec3::Y);
+        let perspective = PerspectiveProjection {
+            fov: 1.,
+            aspect_ratio: 1.5,
+            near: 0.1,
+            ..Default::default()
+        };
+        let proj = Projection {
+            matrix: perspective.get_clip_from_view() * camera.to_matrix().inverse(),
+            size: UVec2::new(3440, 1440),
+        };
+        let intervals = BoundsProjection::new(proj);
+        for x in [-4., 2., 8.] {
+            let low = Vec3::new(x, -2., -20.);
+            let high = low + Vec3::new(5., 4., 3.);
+            let corners = std::array::from_fn(|i| {
+                Vec3::new(
+                    if i & 1 == 0 { low.x } else { high.x },
+                    if i & 2 == 0 { low.y } else { high.y },
+                    if i & 4 == 0 { low.z } else { high.z },
+                )
+            });
+            let (exact, z) = proj.bounds(corners).unwrap();
+            let (bound, near) = intervals.bounds([low, high]).unwrap();
+            assert!(
+                bound.low.cmple(exact.low).all() && bound.high.cmpge(exact.high).all() && near >= z
+            );
+        }
+        assert!(
+            intervals
+                .bounds([Vec3::new(9., 0., 32.), Vec3::new(11., 2., 34.)])
+                .is_none()
+        );
     }
     #[test]
     fn separate_terrain_triangles_cover_a_group_only_if_every_cell_has_one_witness() {

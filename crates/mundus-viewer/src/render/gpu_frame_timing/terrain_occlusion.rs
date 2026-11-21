@@ -1,5 +1,6 @@
 //! Observational occlusion proof from the same frame's published Wilderness terrain
 //! and successful stock camera draws. Writer-side rasterization never changes visibility.
+mod budget;
 mod connected;
 mod raster;
 pub(super) mod runtime;
