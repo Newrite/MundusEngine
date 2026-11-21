@@ -98,7 +98,7 @@ pub(super) fn run(
         if let Some(out) = costs {
             writeln!(
                 out,
-                "flight_row,phase_index,extract_ns,coverage_build_ns,bounds_test_ns,completed_pages,aborted_pages,activated_pages,tested_groups,filtered_groups,filtered_triangle_inputs,activation_ns,setup_ns,total_optional_ns,budget_ns,draw_dispatch_ns,draw_filter_calls,current_group_bounds,current_terrain_sources"
+                "flight_row,phase_index,extract_ns,coverage_build_ns,bounds_test_ns,completed_pages,aborted_pages,activated_pages,tested_groups,filtered_groups,filtered_triangle_inputs,activation_ns,setup_ns,total_optional_ns,budget_ns,draw_dispatch_ns,draw_filter_calls,current_group_bounds,current_terrain_sources,ranking_ns,family_activation_ns,nonempty_pages,proved_groups"
             )?;
         }
     }
