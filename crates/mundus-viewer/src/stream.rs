@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::environment::{self, WaterFlow, WaterNormals};
+use crate::environment;
 use crate::texture::SubjectBounds;
 mod demand;
 use crate::{
@@ -45,6 +45,7 @@ use bevy::{
     tasks::{IoTaskPool, Task, block_on, poll_once},
     window::PrimaryWindow,
 };
+use bevy_water::water::material::StandardWaterMaterial;
 pub(crate) use demand::{PlacementDemand, update_placement_demand};
 use mundus_vfs::Vfs;
 use mundus_world::{
@@ -64,13 +65,6 @@ type TerrainChanges = (
     BTreeSet<[u32; 2]>,
     Vec<mundus_world::TerrainSampleChange>,
 );
-
-struct Object {
-    mesh: Mesh,
-    material: StandardMaterial,
-    water: Option<WaterFlow>,
-    transform: Transform,
-}
 
 struct PreparedPlacements {
     records: Vec<Placement>,
@@ -148,9 +142,8 @@ impl PreparedPlacements {
 struct PreparedRoom {
     static_batches: batches::BatchPlan,
     placements: PreparedPlacements,
-    objects: Vec<Object>,
+    water: Vec<(Mesh, StandardWaterMaterial)>,
     sun: Option<Sun>,
-    water_count: usize,
     grass_patch_count: usize,
     terrain: Option<Arc<crate::terrain::PageSource>>,
 }
@@ -208,13 +201,14 @@ impl Preparation {
 }
 
 type DrawAsset = (Entity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>);
-type TerrainDrawAsset = (Entity, Option<AssetId<Mesh>>, UntypedAssetId);
+type RenderDrawAsset = (Entity, Option<AssetId<Mesh>>, UntypedAssetId);
 
 struct Resident {
     pose_bytes: u64,
     static_draws: StaticDraws,
     terrain: Option<Arc<crate::terrain::PageSource>>,
-    terrain_draws: BTreeMap<Entity, TerrainDrawAsset>,
+    terrain_draws: BTreeMap<Entity, RenderDrawAsset>,
+    water_draws: Vec<RenderDrawAsset>,
     coverage_ready: bool,
     sun: Option<Entity>,
     index: PlacementIndex,
@@ -284,11 +278,12 @@ impl Resident {
         }
     }
 
-    fn draws(&self) -> impl Iterator<Item = TerrainDrawAsset> + '_ {
+    fn draws(&self) -> impl Iterator<Item = RenderDrawAsset> + '_ {
         self.assets
             .iter()
             .map(|&(entity, mesh, material)| (entity, mesh, material.untyped()))
             .chain(self.terrain_draws.values().copied())
+            .chain(self.water_draws.iter().copied())
     }
 }
 
@@ -978,6 +973,7 @@ impl Stream {
                 static_draws: StaticDraws::default(),
                 terrain: Some(source),
                 terrain_draws: default(),
+                water_draws: default(),
                 coverage_ready: false,
                 sun: None,
                 index: PlacementIndex::new(Vec::new()),
@@ -1190,7 +1186,7 @@ pub fn stream_spaces(
     window: Single<&Window, With<PrimaryWindow>>,
     mut editor: Option<ResMut<Editor>>,
     mut stream: ResMut<Stream>,
-    water_normals: Res<WaterNormals>,
+    mut water_materials: ResMut<Assets<StandardWaterMaterial>>,
     exterior: Option<Res<ExteriorView>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1347,7 +1343,8 @@ pub fn stream_spaces(
                             return;
                         }
                         event = "install";
-                        let mut assets = Vec::with_capacity(room.objects.len());
+                        let mut assets = Vec::new();
+                        let mut water_draws = Vec::with_capacity(room.water.len());
                         let mut texture_bindings = Vec::new();
                         let mut material_pairs = std::collections::HashSet::new();
                         let mut mesh_groups = BTreeMap::<usize, MeshGroup>::new();
@@ -1376,27 +1373,21 @@ pub fn stream_spaces(
                                             .id(),
                                     );
                                 }
-                                for mut obj in room.objects {
-                                    let mesh = meshes.add(obj.mesh);
-                                    if obj.water.is_some() {
-                                        obj.material.normal_map_texture =
-                                            Some(water_normals.0.clone());
-                                        if let Some(water) = exterior.water {
-                                            obj.material.perceptual_roughness = water.roughness;
-                                        }
+                                for (mesh, mut material) in room.water {
+                                    if let Some(water) = exterior.water {
+                                        material.base.perceptual_roughness = water.roughness;
                                     }
-                                    let mat = materials.add(obj.material);
-                                    let ids = (mesh.id(), mat.id());
-                                    let mut entity = parent.spawn((
+                                    let mesh = meshes.add(mesh);
+                                    let material = water_materials.add(material);
+                                    let ids = (mesh.id(), material.id().untyped());
+                                    let entity = parent.spawn((
                                         Mesh3d(mesh),
-                                        MeshMaterial3d(mat),
-                                        obj.transform,
+                                        MeshMaterial3d(material),
+                                        Transform::IDENTITY,
                                         layers.clone(),
+                                        NotShadowCaster,
                                     ));
-                                    if let Some(flow) = obj.water {
-                                        entity.insert((NotShadowCaster, flow));
-                                    }
-                                    assets.push((entity.id(), Some(ids.0), ids.1));
+                                    water_draws.push((entity.id(), Some(ids.0), ids.1));
                                 }
                                 static_draws.start = assets.len();
                                 for batch in room.static_batches.groups {
@@ -1564,7 +1555,7 @@ pub fn stream_spaces(
                         info!(
                             "publish {} water_surfaces={} grass_patches={} sun={} authored_shadows={}",
                             load.space,
-                            room.water_count,
+                            water_draws.len(),
                             room.grass_patch_count,
                             room.sun.is_some(),
                             room.sun.as_ref().is_some_and(|s| s.shadows)
@@ -1574,6 +1565,7 @@ pub fn stream_spaces(
                             static_draws,
                             terrain: room.terrain,
                             terrain_draws: default(),
+                            water_draws,
                             coverage_ready: false,
                             sun: sun_entity,
                             index: room.placements.index,
@@ -1783,17 +1775,11 @@ fn prepare(
 ) -> Result<PreparedRoom, String> {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.worker.room.prepare").entered();
-    let mut objects = Vec::new();
-    let water_count = scene.water_surfaces.len();
-    for surface in scene.water_surfaces {
-        let (mesh, material, flow) = environment::water(surface)?;
-        objects.push(Object {
-            mesh,
-            material,
-            water: Some(flow),
-            transform: Transform::IDENTITY,
-        });
-    }
+    let water = scene
+        .water_surfaces
+        .into_iter()
+        .map(environment::water)
+        .collect::<Result<_, _>>()?;
     let grass_patch_count = scene.grass_patches.len();
     use crate::terrain::{PageData, PageSource};
     let terrain = match (scene.terrain_pages, scene.terrain) {
@@ -1813,9 +1799,8 @@ fn prepare(
     Ok(PreparedRoom {
         static_batches: batches::BatchPlan::default(),
         placements: PreparedPlacements::new(scene.placements, index, slots, editor)?,
-        objects,
+        water,
         sun: scene.sun,
-        water_count,
         grass_patch_count,
         terrain,
     })
@@ -2063,6 +2048,7 @@ mod tests {
                     sun: None,
                     terrain: None,
                     terrain_draws: default(),
+                    water_draws: default(),
                     coverage_ready: false,
                     index: PlacementIndex::new(Vec::new()),
                     texture_slots: Vec::new(),

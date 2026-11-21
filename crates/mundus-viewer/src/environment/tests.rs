@@ -1,116 +1,6 @@
 use super::*;
 use mundus_world::{GrassPatch, Terrain, TerrainSample};
 
-#[test]
-fn exterior_water_preserves_base_normals_and_filters_all_mip_levels() {
-    use bevy::image::ImageFilterMode;
-
-    let legacy = water_normal_image(false, None);
-    let exterior = water_normal_image(true, None);
-    let size = exterior.texture_descriptor.size;
-    assert_eq!(
-        (size.width, size.height, size.depth_or_array_layers),
-        (64, 64, 1)
-    );
-    assert_eq!(legacy.texture_descriptor.mip_level_count, 1);
-    assert_eq!(exterior.texture_descriptor.mip_level_count, 7);
-    assert_eq!(
-        exterior.texture_descriptor.usage,
-        legacy.texture_descriptor.usage
-    );
-    assert_eq!(
-        exterior.texture_descriptor.format,
-        TextureFormat::Rgba8Unorm
-    );
-    assert_eq!(exterior.asset_usage, RenderAssetUsages::RENDER_WORLD);
-    let ImageSampler::Descriptor(sampler) = &exterior.sampler else {
-        panic!("water uses a repeat sampler");
-    };
-    assert_eq!(sampler.address_mode_u, ImageAddressMode::Repeat);
-    assert_eq!(sampler.address_mode_v, ImageAddressMode::Repeat);
-    assert_eq!(sampler.min_filter, ImageFilterMode::Linear);
-    assert_eq!(sampler.mag_filter, ImageFilterMode::Linear);
-    assert_eq!(sampler.mipmap_filter, ImageFilterMode::Linear);
-
-    let bytes = exterior.data.as_deref().unwrap();
-    let base_bytes = 64 * 64 * 4;
-    assert_eq!(legacy.data.as_deref().unwrap(), &bytes[..base_bytes]);
-    let first = Vec3::new(0.28 + 0.30, 0.56 - 0.10, 1.0).normalize();
-    assert_eq!(
-        &bytes[..3],
-        &first
-            .to_array()
-            .map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8)
-    );
-    let decode =
-        |p: &[u8]| Vec3::from_array([p[0], p[1], p[2]].map(|v| f32::from(v) * (2.0 / 255.0) - 1.0));
-    let mean = [0, 4, 64 * 4, 65 * 4]
-        .into_iter()
-        .map(|i| decode(&bytes[i..]))
-        .sum::<Vec3>()
-        .normalize();
-    assert!(decode(&bytes[base_bytes..]).distance(mean) < 0.016);
-
-    let mut start = 0;
-    for side in [64, 32, 16, 8, 4, 2, 1] {
-        let end = start + side * side * 4;
-        let (texels, remainder) = bytes[start..end].as_chunks::<4>();
-        assert!(remainder.is_empty());
-        for p in texels {
-            let n = decode(p);
-            assert!((n.length() - 1.0).abs() < 0.009 && n.z > 0.0);
-            assert_eq!(p[3], 255);
-        }
-        start = end;
-    }
-    assert_eq!(start, bytes.len());
-    assert!(decode(&bytes[start - 4..]).distance(Vec3::Z) < 0.009);
-}
-
-#[test]
-fn configured_water_blends_independent_periodic_wave_bands() {
-    use std::f32::consts::TAU;
-
-    let water = ExteriorWater::default();
-    let flat = ExteriorWater {
-        broad_wave_slope: 0.0,
-        ripple_slope: 0.0,
-        ..water
-    };
-    let (u, v) = (0.21, 0.33);
-    assert_eq!(exterior_water_normal(u, v, flat), Vec3::Z);
-    let broad = exterior_water_normal(
-        u,
-        v,
-        ExteriorWater {
-            ripple_slope: 0.0,
-            ..water
-        },
-    );
-    let ripple = exterior_water_normal(
-        u,
-        v,
-        ExteriorWater {
-            broad_wave_slope: 0.0,
-            ..water
-        },
-    );
-    let full = exterior_water_normal(u, v, water);
-    assert!(full.distance(broad) > 0.01 && full.distance(ripple) > 0.01);
-    assert!(full.distance(exterior_water_normal(u + TAU, v, water)) < 1e-5);
-    assert!(full.distance(exterior_water_normal(u, v + TAU, water)) < 1e-5);
-
-    let image = water_normal_image(false, Some(water));
-    assert_eq!((image.width(), image.height()), (128, 128));
-    assert_eq!(image.texture_descriptor.mip_level_count, 8);
-    assert_eq!(
-        image.data.as_ref().unwrap().len(),
-        (0..8)
-            .map(|level| (128 >> level) * (128 >> level) * 4)
-            .sum::<usize>()
-    );
-}
-
 fn grass(
     patches: Vec<GrassPatch>,
     terrain: &Terrain,
@@ -305,7 +195,7 @@ fn extreme_densities_share_the_page_candidate_budget_before_sampling() {
 }
 
 #[test]
-fn sloped_water_keeps_authored_triangles_and_wraps_uv_motion() {
+fn sloped_water_keeps_authored_geometry_and_maps_to_upstream_water() {
     let surface = WaterSurface {
         id: "run".into(),
         vertices: vec![[5.0, 0.4, 1.0], [5.0, 0.6, 3.0], [8.0, 0.6, 3.0]],
@@ -315,22 +205,49 @@ fn sloped_water_keeps_authored_triangles_and_wraps_uv_motion() {
         flow: [1.0, -0.5],
         wave_scale: 2.0,
     };
-    let (mesh, material, flow) = water(surface.clone()).unwrap();
+    let (mesh, material) = water(surface.clone()).unwrap();
     assert_eq!(positions(&mesh), surface.vertices);
     assert_eq!(
         mesh.indices().unwrap().iter().collect::<Vec<_>>(),
         [0, 1, 2]
     );
-    assert!(mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
-    assert_eq!(material.alpha_mode, AlphaMode::Blend);
-    assert_eq!(material.base_color.alpha(), surface.opacity);
-    assert_eq!(flow.uv_transform(0.0), Affine2::IDENTITY);
-    assert_eq!(flow.uv_transform(1.0).translation, Vec2::new(0.5, 0.25));
-    assert_eq!(flow.uv_transform(4.0), flow.uv_transform(0.0));
+    let normals = mesh
+        .attribute(Mesh::ATTRIBUTE_NORMAL)
+        .unwrap()
+        .as_float3()
+        .unwrap();
+    let Some(bevy::mesh::VertexAttributeValues::Float32x2(wave_coordinates)) =
+        mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+    else {
+        panic!("expected wave coordinates");
+    };
+    assert_eq!(
+        wave_coordinates,
+        &[[50.0, 10.0], [50.0, 30.0], [80.0, 30.0]]
+    );
+    assert!(!<StandardWaterMaterial as Material>::enable_prepass());
+    assert!(!<StandardWaterMaterial as Material>::enable_shadows());
+    let expected = Vec3::new(0.0, 1.0, -0.1).normalize();
+    assert!(
+        normals
+            .iter()
+            .all(|&n| Vec3::from(n).abs_diff_eq(expected, 1e-6))
+    );
+    assert_eq!(material.base.alpha_mode, AlphaMode::Blend);
+    assert!(material.base.double_sided);
+    assert_eq!(material.base.base_color, Color::srgba(0.1, 0.3, 0.4, 0.65));
+    assert_eq!(material.extension.flow, Some(Vec2::new(10.0, -5.0)));
+    assert!(
+        material
+            .extension
+            .wave_dir_b
+            .abs_diff_eq(Vec2::new(1.0, -0.5).normalize(), 1e-6)
+    );
+    assert_eq!(material.extension.wave_time_override, None);
 
     let mut unrepresentable = surface;
     unrepresentable.wave_scale = f32::from_bits(1);
-    assert!(matches!(water(unrepresentable), Err(e) if e.contains("GPU UV range")));
+    assert!(matches!(water(unrepresentable), Err(e) if e.contains("GPU wave coordinate range")));
 }
 
 #[test]
@@ -377,8 +294,9 @@ fn unrepresentable_grass_is_counted_and_never_uploaded() {
 }
 
 #[test]
-fn centimetre_water_faces_have_a_unit_orthogonal_basis_and_large_flow_preserves_phase() {
-    use bevy::mesh::VertexAttributeValues;
+fn centimetre_water_faces_stay_sloped_and_scripted_phase_updates_live_materials() {
+    use bevy::ecs::system::RunSystemOnce;
+
     let surface = WaterSurface {
         id: "ripple".into(),
         vertices: vec![[1.0, 0.0, 1.0], [1.0, 0.004, 1.01], [1.01, 0.001, 1.0]],
@@ -386,27 +304,36 @@ fn centimetre_water_faces_have_a_unit_orthogonal_basis_and_large_flow_preserves_
         color: [1.0; 3],
         opacity: 0.5,
         wave_scale: 3.0,
-        flow: [2.0_f32.powi(64), 0.0],
+        flow: [0.0; 2],
     };
-    let (mesh, _, flow) = water(surface).unwrap();
+    let (mesh, material) = water(surface).unwrap();
     let normals = mesh
         .attribute(Mesh::ATTRIBUTE_NORMAL)
         .unwrap()
         .as_float3()
         .unwrap();
-    let VertexAttributeValues::Float32x4(tangents) =
-        mesh.attribute(Mesh::ATTRIBUTE_TANGENT).unwrap()
-    else {
-        panic!("invalid tangent format")
-    };
-    for (normal, tangent) in normals.iter().zip(tangents) {
+    assert!(normals.iter().all(|normal| {
         let n = Vec3::from(*normal);
-        let t = Vec4::from(*tangent);
-        assert!(n.is_normalized() && n.y > 0.0 && n.z < -0.1);
-        assert!(t.truncate().is_normalized() && n.dot(t.truncate()).abs() < 1e-6);
-        assert_eq!(t.w, -1.0);
+        n.is_normalized() && n.y > 0.0 && n.z < -0.1
+    }));
+    assert_eq!(material.extension.flow, Some(Vec2::ZERO));
+
+    let mut world = World::new();
+    world.init_resource::<EnvironmentControls>();
+    world.init_resource::<Assets<StandardWaterMaterial>>();
+    let handle = world
+        .resource_mut::<Assets<StandardWaterMaterial>>()
+        .add(material);
+    world.spawn(MeshMaterial3d(handle.clone()));
+    for expected in [Some(0.0), Some(1.75), None] {
+        world.resource_mut::<EnvironmentControls>().scripted_seconds = expected;
+        world.run_system_once(update).unwrap();
+        let material = world
+            .resource::<Assets<StandardWaterMaterial>>()
+            .get(&handle)
+            .unwrap();
+        assert_eq!(material.extension.wave_time_override, expected);
     }
-    assert_eq!(flow.uv_transform(1.0).translation.x, 2.0 / 3.0);
 }
 
 #[test]

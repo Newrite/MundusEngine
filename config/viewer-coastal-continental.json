@@ -4,9 +4,7 @@
     "exposure_ev100": 13.4
   },
   "exterior_water": {
-    "roughness": 0.24,
-    "broad_wave_slope": 0.24,
-    "ripple_slope": 0.18
+    "roughness": 0.24
   },
   "exterior_shadows": {
     "cascade_count": 4,
