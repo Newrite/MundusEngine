@@ -14,10 +14,9 @@ use bevy::{
     },
 };
 
-pub(super) fn retain_layout(
-    mut commands: Commands,
-    cameras: Query<Entity, Or<(With<MainEye>, With<PortalEye>)>>,
-) {
+type ViewerCameras = Or<(With<MainEye>, With<PortalEye>)>;
+
+pub(super) fn retain_layout(mut commands: Commands, cameras: Query<Entity, ViewerCameras>) {
     for e in &cameras {
         commands
             .entity(e)
@@ -28,6 +27,15 @@ pub(super) fn retain_layout(
 #[derive(Resource, Default, Clone, ExtractResource)]
 #[extract_app(RenderApp)]
 pub(super) struct Published(pub Option<(Owner, u64, AssetId<Image>)>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RasterReceipt {
+    generation: u64,
+    atlas_bound: bool,
+    layout_active: bool,
+    bins: usize,
+    ready: usize,
+}
 
 // A completed ray dispatch alone cannot witness the raster consumer. Check the
 // exact bound atlas, the main view's layout, and the pipelines of queued draws.
@@ -40,13 +48,17 @@ pub(super) fn observe(
     keys: Res<ViewKeyCache>,
     phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
     cache: Res<PipelineCache>,
-    mut last: Local<Option<(u64, bool, bool, usize, usize)>>,
+    mut last: Local<Option<RasterReceipt>>,
 ) {
     let Some((owner, id, atlas)) = &published.0 else {
         return;
     };
-    if last.is_some_and(|(seen, bound, key, bins, ready)| {
-        seen == *id && bound && key && bins > 0 && ready == bins
+    if last.is_some_and(|receipt| {
+        receipt.generation == *id
+            && receipt.atlas_bound
+            && receipt.layout_active
+            && receipt.bins > 0
+            && receipt.ready == receipt.bins
     }) {
         return;
     }
@@ -78,7 +90,13 @@ pub(super) fn observe(
             }
         }
     }
-    let state = (*id, bound, key, bins, ready);
+    let state = RasterReceipt {
+        generation: *id,
+        atlas_bound: bound,
+        layout_active: key,
+        bins,
+        ready,
+    };
     if *last != Some(state) {
         info!(
             "ray_irradiance raster space={} generation={id} bound_atlas={bound} irradiance_layout={key} opaque_bins={bins} ready_bins={ready}",

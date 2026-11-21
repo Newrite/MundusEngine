@@ -195,6 +195,10 @@ fn atlas(images: &mut Assets<Image>, [x, y, z]: [u32; 3]) -> Handle<Image> {
     images.add(image)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy injects the mounted scene, camera, and publication resources independently"
+)]
 fn drive(
     mut commands: Commands,
     mut rt: ResMut<Runtime>,

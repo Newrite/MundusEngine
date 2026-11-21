@@ -140,7 +140,7 @@ fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, Stri
         })
         || [job.room.normals.len(), job.room.materials.len()]
             .into_iter()
-            .any(|n| n as u64 > limits.max_storage_buffer_binding_size as u64)
+            .any(|n| n as u64 > limits.max_storage_buffer_binding_size)
     {
         return Err("room exceeds enabled GPU ray limits".into());
     }

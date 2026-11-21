@@ -125,9 +125,8 @@ impl Builder<'_> {
                 u32::try_from(self.room.normals.len() / 16).map_err(|e| e.to_string())?;
             let mut vertices = Vec::with_capacity(vertex_bytes);
             self.room.normals.reserve(face_bytes);
-            for triangle in indices.chunks_exact(3) {
-                let [a, b, c] =
-                    std::array::from_fn(|i| Vec3::from_array(positions[triangle[i] as usize]));
+            for &triangle in indices.as_chunks::<3>().0 {
+                let [a, b, c] = triangle.map(|index| Vec3::from_array(positions[index as usize]));
                 for p in [a, b, c] {
                     write_floats(&mut vertices, p.to_array());
                 }
