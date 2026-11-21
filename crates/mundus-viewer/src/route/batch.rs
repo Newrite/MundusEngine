@@ -52,6 +52,14 @@ impl BatchProbe {
 }
 
 pub(crate) fn install_render_proof(app: &mut App) {
+    if std::env::var_os("MUNDUS_PORTAL_LAB_LEGACY_MESH_GATE").is_some() {
+        app.insert_resource(super::LegacyMeshGate);
+        info!("portal_mesh_gate_witness legacy=true");
+    } else {
+        info!("portal_mesh_gate_witness legacy=false");
+    }
+    super::coarse_draw::install(app);
+    super::depth_motion::install(app);
     let probe = BatchProbe::default();
     app.insert_resource(probe.clone());
     app.sub_app_mut(RenderApp)

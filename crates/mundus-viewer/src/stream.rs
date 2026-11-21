@@ -1357,6 +1357,7 @@ pub fn gpu_readiness(
         return;
     };
     let (main, aperture) = (surface.main_camera, surface.entity);
+    let legacy_witness = main_world.contains_resource::<crate::route::LegacyMeshGate>();
     let drawable = drawable_eyes(
         [main, surface.portal_camera],
         preprocessing
@@ -1369,7 +1370,7 @@ pub fn gpu_readiness(
         },
     );
     let draw_ready = |camera: Entity, mesh: Entity| -> Result<bool, String> {
-        if !drawable.contains(&Some(camera)) {
+        if !legacy_witness && !drawable.contains(&Some(camera)) {
             return Ok(false);
         }
         let view = RetainedViewEntity::new(camera.into(), None, 0);
