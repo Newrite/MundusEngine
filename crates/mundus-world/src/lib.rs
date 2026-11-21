@@ -9,6 +9,7 @@ mod authoring;
 mod environment;
 mod grass_patch_index;
 mod mesh;
+mod placement_pages;
 mod portal;
 mod records;
 mod skin;
@@ -17,12 +18,13 @@ mod terrain_pages;
 mod texture;
 
 pub use authoring::{
-    AuthoringSceneRequest, CookProduct, EditorChange, LoadedAuthoringScene, UserLayer, WorldEditor,
-    cook_cached_to, cook_to,
+    AuthoringSceneRequest, CookOptions, CookProduct, EditorChange, LoadedAuthoringScene, UserLayer,
+    WorldEditor, cook_cached_to, cook_to,
 };
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
+pub use placement_pages::{PlacementPage, PlacementPageId, PlacementPages};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{
     BaseAlpha, BaseGeometry, BaseObject, Bounds, Placement, PlacementMarker, Primitive, Space,

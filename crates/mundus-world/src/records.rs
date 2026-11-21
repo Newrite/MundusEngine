@@ -456,7 +456,7 @@ impl SpaceScene {
         Ok(scene)
     }
 
-    fn validate(&self) -> Result<(), WorldError> {
+    pub(crate) fn validate(&self) -> Result<(), WorldError> {
         validate_id(&self.space)?;
         let mut placement_ids = HashSet::new();
         for placement in &self.placements {
@@ -564,41 +564,98 @@ impl Placement {
         find_base: impl Fn(&str) -> Option<&'a BaseObject>,
         find_mesh: impl Fn(&str) -> Option<&'a MeshAsset>,
     ) -> Result<(), WorldError> {
-        if !pose.is_valid() {
-            return Err(invalid(format!(
-                "invalid pose for {}/{}",
-                space.id, self.id
-            )));
-        }
-        let base = find_base(&self.base).ok_or_else(|| {
-            invalid(format!(
-                "placement {}/{} references unknown base object {:?}",
-                space.id, self.id, self.base
-            ))
-        })?;
+        let base = self.base_at(pose, space, find_base)?;
         let fits = match &base.geometry {
             BaseGeometry::Primitive { primitive } => {
-                let position = pose.position();
-                let half_extents = primitive.half_extents(pose.orientation());
-                let min = position - half_extents;
-                let max = position + half_extents;
-                space.bounds.contains(min.to_array()) && space.bounds.contains(max.to_array())
+                let bounds = primitive.bounds_at(pose);
+                space.bounds.contains(bounds.min) && space.bounds.contains(bounds.max)
             }
             BaseGeometry::Mesh { mesh } => find_mesh(mesh)
                 .ok_or_else(|| unknown_mesh(base, mesh))?
                 .fits(space.bounds, pose)?,
         };
         if !fits {
+            return Err(self.outside_space(space));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bounds_in_space<'a>(
+        &self,
+        space: &Space,
+        find_base: impl Fn(&str) -> Option<&'a BaseObject>,
+        find_mesh: impl Fn(&str) -> Option<&'a MeshAsset>,
+    ) -> Result<Bounds, WorldError> {
+        let pose = self.pose;
+        let base = self.base_at(pose, space, find_base)?;
+        match &base.geometry {
+            BaseGeometry::Primitive { primitive } => {
+                let bounds = primitive.bounds_at(pose);
+                if space.bounds.contains(bounds.min) && space.bounds.contains(bounds.max) {
+                    Ok(bounds)
+                } else {
+                    Err(self.outside_space(space))
+                }
+            }
+            BaseGeometry::Mesh { mesh } => {
+                let mut min = Vec3::splat(f32::INFINITY);
+                let mut max = Vec3::splat(f32::NEG_INFINITY);
+                for corner in find_mesh(mesh)
+                    .ok_or_else(|| unknown_mesh(base, mesh))?
+                    .placement_corners(pose)?
+                {
+                    if !space.bounds.contains(corner.to_array()) {
+                        return Err(self.outside_space(space));
+                    }
+                    min = min.min(corner);
+                    max = max.max(corner);
+                }
+                Ok(Bounds {
+                    min: min.to_array(),
+                    max: max.to_array(),
+                })
+            }
+        }
+    }
+
+    fn base_at<'a>(
+        &self,
+        pose: Pose,
+        space: &Space,
+        find_base: impl Fn(&str) -> Option<&'a BaseObject>,
+    ) -> Result<&'a BaseObject, WorldError> {
+        if !pose.is_valid() {
             return Err(invalid(format!(
-                "placement {}/{} extends outside its space",
+                "invalid pose for {}/{}",
                 space.id, self.id
             )));
         }
-        Ok(())
+        find_base(&self.base).ok_or_else(|| {
+            invalid(format!(
+                "placement {}/{} references unknown base object {:?}",
+                space.id, self.id, self.base
+            ))
+        })
+    }
+
+    fn outside_space(&self, space: &Space) -> WorldError {
+        invalid(format!(
+            "placement {}/{} extends outside its space",
+            space.id, self.id
+        ))
     }
 }
 
 impl Primitive {
+    fn bounds_at(self, pose: Pose) -> Bounds {
+        let position = pose.position();
+        let half_extents = self.half_extents(pose.orientation());
+        Bounds {
+            min: (position - half_extents).to_array(),
+            max: (position + half_extents).to_array(),
+        }
+    }
+
     fn is_valid(self) -> bool {
         let positive = |value: f32| value.is_finite() && value > 0.0;
         match self {

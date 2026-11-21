@@ -3,6 +3,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
+use crate::placement_pages;
 use crate::records::{GeometryLookup, present};
 use crate::{
     BaseGeometry, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Terrain, TerrainBrush,
@@ -23,7 +24,13 @@ pub fn cook_to(
     write: impl FnMut(&str, &[u8]) -> io::Result<()>,
     stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
 ) -> Result<(), WorldError> {
-    cook(read, write, stage_payload, None)
+    CookOptions::default().cook_to(read, write, stage_payload)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CookOptions {
+    /// Emit an independently readable placement page index and pages for each space.
+    pub placement_pages: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,13 +55,40 @@ pub fn cook_cached_to(
     read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     write: impl FnMut(&str, &[u8]) -> io::Result<()>,
     stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
-    mut cache: impl FnMut(
+    cache: impl FnMut(
         CookProduct,
         [u8; 32],
         &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
     ) -> Result<Vec<u8>, WorldError>,
 ) -> Result<(), WorldError> {
-    cook(read, write, stage_payload, Some(&mut cache))
+    CookOptions::default().cook_cached_to(read, write, stage_payload, cache)
+}
+
+impl CookOptions {
+    /// Stage world products as described in [`cook_to`].
+    pub fn cook_to(
+        self,
+        read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+        write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+        stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
+    ) -> Result<(), WorldError> {
+        cook(read, write, stage_payload, None, self)
+    }
+
+    /// Stage world products while reusing verified cache entries as in [`cook_cached_to`].
+    pub fn cook_cached_to(
+        self,
+        read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+        write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+        stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
+        mut cache: impl FnMut(
+            CookProduct,
+            [u8; 32],
+            &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
+        ) -> Result<Vec<u8>, WorldError>,
+    ) -> Result<(), WorldError> {
+        cook(read, write, stage_payload, Some(&mut cache), self)
+    }
 }
 
 fn cook(
@@ -62,8 +96,13 @@ fn cook(
     mut write: impl FnMut(&str, &[u8]) -> io::Result<()>,
     mut stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
     mut cache: Option<&mut ProductCache<'_>>,
+    options: CookOptions,
 ) -> Result<(), WorldError> {
     let (mut index, mut edits) = read_header(&mut read)?;
+    if options.placement_pages {
+        placement_pages::check_namespace(&index)
+            .map_err(|error| resource_validation(WORLD_INDEX_KEY, error))?;
+    }
     edits
         .apply_portals(&mut index)
         .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
@@ -86,6 +125,7 @@ fn cook(
             compile()?
         };
         write(key, &product).map_err(|error| resource_io(key, error))?;
+        drop(product);
 
         if let (Some(terrain), Some(layout)) = (&terrain, &scene.terrain_pages) {
             for coord in layout.pages() {
@@ -132,6 +172,9 @@ fn cook(
                 .map_err(|error| resource_validation(&key, error))?;
                 write(&key, &bytes).map_err(|error| resource_io(&key, error))?;
             }
+        }
+        if options.placement_pages {
+            placement_pages::write_pages(scene, &index, space, &geometry, &mut write)?;
         }
     }
     for texture in &index.textures {
