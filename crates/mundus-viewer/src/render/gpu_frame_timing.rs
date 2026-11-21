@@ -24,6 +24,7 @@ use std::{
 };
 
 mod c3_reuse;
+mod camera_geometry;
 pub(crate) use c3_reuse::install_c3_receivers;
 mod shadows;
 mod timeline;
@@ -171,6 +172,7 @@ pub(crate) fn install(
     shadow_diagnostics: bool,
     c3_diagnostics: bool,
     mask_bypass_cascade: Option<u32>,
+    camera_geometry_workload: bool,
 ) -> io::Result<JoinHandle<io::Result<()>>> {
     let csv = BufWriter::new(File::create(directory.join("gpu_frame_timing.csv"))?);
     let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
@@ -187,12 +189,28 @@ pub(crate) fn install(
         })
         .transpose()?;
     let (jobs, receiver) = sync_channel(128);
+    let camera_csv = camera_geometry_workload
+        .then(|| File::create(directory.join("camera-geometry-workload.csv")).map(BufWriter::new))
+        .transpose()?;
     let writer = thread::Builder::new()
         .name("gpu-timing-writer".into())
-        .spawn(move || writer::run(receiver, csv, summary, timeline_csv, uploads, shadow_csv))?;
+        .spawn(move || {
+            writer::run(
+                receiver,
+                csv,
+                summary,
+                timeline_csv,
+                uploads,
+                shadow_csv,
+                camera_csv,
+            )
+        })?;
     let clock = Clock::new();
     let extracted_row = Arc::new(AtomicU64::new(0));
     timeline::install(app, clock, extracted_row.clone(), jobs.clone());
+    if camera_geometry_workload {
+        camera_geometry::install(app);
+    }
     if shadow_diagnostics {
         shadows::install(app, mask_bypass_cascade);
         if c3_diagnostics {
