@@ -139,7 +139,7 @@ def check_proof(folder, expected, requested, reopened, inherited, inherited_samp
         elif event == "cancel-drained":
             require(int(row["discarded"]) == 1 and camera == "courtyard", "cancellation did not drain")
         elif event in {"undo-before", "redo-before"}:
-            require(camera == "courtyard" and not row["seam_meshes"], "history subject was resident")
+            require(camera == "courtyard" and not row["seam_materials"], "history subject was resident")
             before[event.split("-")[0]] = row
         elif event in {"undo-after", "redo-after"}:
             start = before[event.split("-")[0]]
@@ -157,14 +157,14 @@ def check_proof(folder, expected, requested, reopened, inherited, inherited_samp
             else:
                 height, material = expected[space]
                 wanted = (0 if event in {"visit", "undo-revisit"} else height, material)
-            meshes = row["seam_meshes"].split("|")
-            require(sample(row) == wanted and len(meshes) == 4 and all(meshes)
-                    and len(set(meshes)) == 4, f"{event} {space}: wrong sample or seam bindings")
+            materials = row["seam_materials"].split("|")
+            require(sample(row) == wanted and len(materials) == 4 and all(materials)
+                    and len(set(materials)) == 4, f"{event} {space}: wrong sample or seam bindings")
             if event == "visit":
-                before[space] = meshes
+                before[space] = materials
             elif event == "edited":
-                require(all(a != b for a, b in zip(meshes, before[space], strict=True)),
-                        f"{space}: not all four GPU-confirmed seam meshes were replaced")
+                require(all(a != b for a, b in zip(materials, before[space], strict=True)),
+                        f"{space}: not all four GPU-confirmed seam materials were replaced")
     print(f"{folder.name}: startup ready/readback at {trace[1]['elapsed_ms']}/"
           f"{trace[2]['elapsed_ms']} ms")
     return trace[-1]

@@ -1972,6 +1972,7 @@ name = "bevy_wilderness"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "bevy_grass",
 ]
 
 [[package]]

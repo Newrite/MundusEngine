@@ -11,8 +11,11 @@ exclude = ["assets/*"]
 
 [dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["3d"] }
+bevy_grass = { version = "=0.20.6", path = "../bevy_grass", optional = true }
 
 [features]
+# Upstream far-grass lighting and wind for the streamed terrain surface.
+grass = ["dep:bevy_grass"]
 # Demo A/B keybinds (B/N/V) for the AO/bent-normal experiment. Off by default so
 # the library ships no input systems; the `basic` example enables it.
 dev-controls = []

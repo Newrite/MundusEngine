@@ -24,7 +24,7 @@ ROOT_LEVEL = 6
 # render.rs uses sRGB (0.10, 0.16, 0.23), with no MSAA, tonemapping or dithering.
 CLEAR = (26, 41, 59)
 OVERVIEW_FIELDS = (
-    "frame,event,space,view,generation,level,tile_x,tile_z,stitch_mask,mesh_handle,"
+    "frame,event,space,view,generation,level,tile_x,tile_z,stitch_mask,material_handle,"
     "tile_gpu_bytes,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_confirmed_bytes,"
     "read_reserved_bytes,gpu_budget,read_budget,active_tiles,target_tiles,visible_near,"
     "visible_overview,resident_near,active_keys,near_keys,overview_keys"
@@ -122,7 +122,7 @@ def verify_draws(active, visible, near_visible, near_resident):
     require(visible == active - near_tiles, "visible overview draws disagree with active ownership")
 
 
-def mesh_sizes(tile):
+def surface_sizes(tile):
     tile_span(tile)
     require(tile.level or not tile.stitch, "level-0 overview mesh cannot be stitched")
     cells = 32 if tile.level else 16
@@ -132,13 +132,16 @@ def mesh_sizes(tile):
     # every other boundary point from both V and B; its vertex bytes remain.
     skipped = (cells // 2) * tile.stitch.bit_count()
     triangles = 2 * vertices - boundary - skipped - 2
-    return 18 * vertices, 40 * vertices + 12 * triangles
+    # Each sample reserves 48 bytes of GPU data and 12 bytes for the shared
+    # grid vertex. The shared grid has three u32 indices per triangle.
+    return 18 * vertices, 60 * vertices + 12 * triangles
 
 
 class OverviewTrace:
     def __init__(self, gpu_budget, read_budget):
         self.budgets = gpu_budget, read_budget
         self.reading = {}
+        self.read_results = {}
         self.uploading = {}
         self.ready = {}
         self.ready_tiles = Counter()
@@ -167,9 +170,8 @@ class OverviewTrace:
         require((row["space"], row["view"]) == (SPACE, "main"), "unexpected overview space or view")
         generation = int(row["generation"])
         require(generation > 0, f"{event}: invalid generation")
-        pending_resize = 0
         if row["level"]:
-            pending_resize = self.apply_tile(row, event, generation)
+            self.apply_tile(row, event, generation)
         else:
             require(event in {"target", "publish", "ownership", "hold"}, f"unexpected overview event {event}")
             self.hold_count += event == "hold"
@@ -182,9 +184,10 @@ class OverviewTrace:
         reserved = int(row["gpu_reserved_bytes"])
         reading = int(row["read_reserved_bytes"])
         require(confirmed == self.confirmed_bytes, f"{event}: overview confirmed bytes disagree with GPU lifecycle")
-        # A read row precedes its upload-size adjustment. All allocator-confirmed
-        # bytes remain charged through retirement until the matching release.
-        accounted = confirmed + self.inflight_read_gpu + self.inflight_upload_gpu + pending_resize
+        # Read reservations cover pending results until upload resizes the
+        # charge. Confirmed allocations stay charged through GPU retirement.
+        pending = sum(gpu for gpu, _ in self.read_results.values())
+        accounted = confirmed + self.inflight_read_gpu + pending + self.inflight_upload_gpu
         require(accounted <= reserved <= gpu_budget, f"{event}: invalid overview GPU reservation")
         if event in {"target", "hold", "publish"}:
             # The sole fixture room has no admitted queued jobs at these boundaries.
@@ -196,20 +199,21 @@ class OverviewTrace:
     def apply_tile(self, row, event, generation):
         tile = Tile(*(int(row[field]) for field in ("level", "tile_x", "tile_z", "stitch_mask")))
         key = generation, tile
-        handle = row["mesh_handle"]
+        handle = row["material_handle"]
         gpu = int(row["tile_gpu_bytes"])
         logical = int(row["logical_bytes"])
         read = int(row["payload_bytes_read"])
-        expected_logical, actual_gpu = mesh_sizes(tile)
+        expected_logical, actual_gpu = surface_sizes(tile)
         require(gpu >= actual_gpu and logical == expected_logical, f"{event} {tile}: invalid costs")
         if event not in {"request", "read", "discard"}:
-            require(gpu == actual_gpu, f"{event} {tile}: wrong GPU mesh size")
+            require(gpu == actual_gpu, f"{event} {tile}: wrong GPU surface size")
         require(read == (logical if event == "read" else 0), f"{event} {tile}: expected one cooked payload read")
         require(bool(handle) == (event not in {"request", "read", "discard"}),
-                f"{event} {tile}: invalid mesh handle")
+                f"{event} {tile}: invalid material handle")
         allocation = key, gpu, logical
         if event == "request":
-            require(key not in self.reading and key not in self.uploading, f"{tile}: duplicate request")
+            require(key not in self.reading and key not in self.read_results and key not in self.uploading,
+                    f"{tile}: duplicate request")
             self.reading[key] = gpu, logical
             self.inflight_read_gpu += gpu
             self.inflight_read_bytes += logical
@@ -217,24 +221,28 @@ class OverviewTrace:
             require(self.reading.pop(key, None) == (gpu, logical), f"{tile}: read without the matching request")
             self.inflight_read_gpu -= gpu
             self.inflight_read_bytes -= logical
-            self.uploading[key] = gpu, logical
-            self.inflight_upload_gpu += actual_gpu
+            self.read_results[key] = gpu, logical
             if tile.level > 0:
                 self.read_far.add(tile)
-            return gpu - actual_gpu
         elif event == "discard":
-            require(self.uploading.pop(key, None) == (gpu, logical), f"{tile}: discard without a matching read")
-            self.inflight_upload_gpu -= actual_gpu
+            require(self.read_results.pop(key, None) == (gpu, logical),
+                    f"{tile}: discard without a matching read")
+        elif event == "uploaded":
+            estimate, requested_logical = self.read_results.pop(key, (0, 0))
+            require(gpu <= estimate and logical == requested_logical,
+                    f"{tile}: upload without a matching read reservation")
+            self.uploading[key] = handle, gpu, logical
+            self.inflight_upload_gpu += gpu
         elif event == "gpu_ready":
-            estimate, requested_logical = self.uploading.pop(key, (0, 0))
-            require(gpu <= estimate and logical == requested_logical, f"{tile}: GPU ready without a matching read")
-            self.inflight_upload_gpu -= actual_gpu
+            require(self.uploading.pop(key, None) == (handle, gpu, logical),
+                    f"{tile}: GPU ready without a matching upload")
+            self.inflight_upload_gpu -= gpu
             require(handle not in self.ready and handle not in self.retired, f"{tile}: duplicate GPU handle")
             self.ready[handle] = allocation
             self.ready_tiles[tile] += 1
             self.confirmed_bytes += gpu
         elif event == "show":
-            require(self.ready.get(handle) == allocation and tile not in self.visible, f"{tile}: show without a unique ready mesh")
+            require(self.ready.get(handle) == allocation and tile not in self.visible, f"{tile}: show without a unique ready surface")
             self.visible[tile] = handle
             if tile.level > 0:
                 self.shown_far.add(tile)
@@ -243,10 +251,10 @@ class OverviewTrace:
                     self.reloaded_far.add(tile)
         elif event == "hide":
             require(self.ready.get(handle) == allocation and self.visible.pop(tile, None) == handle,
-                    f"{tile}: hide without its shown mesh")
+                    f"{tile}: hide without its shown surface")
         elif event == "retire":
             require(self.ready.pop(handle, None) == allocation and self.visible.get(tile) != handle,
-                    f"{tile}: retire without a hidden GPU-confirmed mesh")
+                    f"{tile}: retire without a hidden GPU-confirmed surface")
             self.retired[handle] = allocation
             self.ready_tiles[tile] -= 1
             if not self.ready_tiles[tile]:
@@ -259,7 +267,6 @@ class OverviewTrace:
                 self.released_far.add(tile)
         else:
             raise ValueError(f"unexpected overview event {event}")
-        return 0
 
     def snapshot(self, row, near):
         event = row["event"]

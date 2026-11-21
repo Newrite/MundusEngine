@@ -65,7 +65,7 @@ def verify_residency(trace_path, counts, limited, authoring):
         peak_gpu = max(peak_gpu, reserve)
         require(0 <= reserve <= int(row["gpu_budget"]), "terrain GPU reservation exceeded its limit")
         generation = row["revision"], row["generation"], coord, lod
-        handle = row["mesh_handle"]
+        handle = row["material_handle"]
         if event == "request":
             require(int(row["start"]) == 0 and int(row["end"]) == logical, "terrain request read outside its page")
             bound, budget = int(row["read_bound"]), int(row["read_budget"])
@@ -85,7 +85,7 @@ def verify_residency(trace_path, counts, limited, authoring):
             require(handle and handle not in live, "duplicate or missing terrain GPU allocation")
             live[handle] = (coord, lod)
         elif event in {"attach", "downgrade"}:
-            require(live.get(handle) == (coord, lod), "terrain view selected a mesh before GPU preparation")
+            require(live.get(handle) == (coord, lod), "terrain view selected a surface before GPU preparation")
             if lod == "coarse":
                 coarse_start.add(coord)
             elif not fine_requested:

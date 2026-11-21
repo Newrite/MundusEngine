@@ -6,8 +6,6 @@ The workspace selects `vendor/bevy_pbr` through its Cargo registry patch. This i
 
 `StaticMeshInstances` opts one opaque, rigid standard-material mesh into multiple native PBR instances. Its transforms are local to the entity. Callers provide enclosing bounds, check device capacity and select direct drawing on each camera and shadow view. The component requires `NoAutoAabb` and `NoAutomaticBatching`. Extraction keeps the full main-entity generation, and render preparation encodes standard mesh uniforms with the current material slot and mesh metadata. The regular main, portal and shadow draw commands bind this model buffer and draw its instance count when ready. The render-world `StaticMeshInstanceBuffers` reports prepared counts for exact meshes and total instance storage bytes. Validate both indexed and non-indexed meshes, room retirement, LOD replacement and portal/shadow readbacks when updating these hooks.
 
-`MUNDUS_GRASS_BLADE_FADE` is enabled by the viewer’s fading blade material. Both the forward mesh and prepass vertex shaders use the shared clip-position predicate. UV0 contains one world-space XZ root copied to every vertex of a blade. The predicate uses the LOD camera position for the main, depth and directional shadow views. Recheck a real Vulkan grass capture when updating either vertex entry point.
-
 To inspect the local source delta, compare against the pristine source tree from the registry import.
 
 ```sh
@@ -15,3 +13,11 @@ git diff 50090c3101580e6b644b57e98f4ec006faa45a90 HEAD:vendor/bevy_pbr/src
 ```
 
 When upgrading Bevy, verify the new published archive against its registry checksum, import the upstream files as a separate commit, and check whether upstream already performs this lookup. If the local change is still needed, reapply it to the verified source and record the new upstream revision, checksum and pristine tree here. Validate the locked ordinary and Tracy builds, then repeat the horizon flight and portal readbacks.
+
+# Exterior renderers
+
+- `bevy_wilderness` is based on revision `324ef095dd759e49ad4f0c3431a6892584760d4d`. Its streamed terrain plug-in uses the upstream grid builder and terrain shader on indexed, independently resident pages. [Upstream source](https://github.com/stevesloan/bevy_wilderness/tree/324ef095dd759e49ad4f0c3431a6892584760d4d)
+- `bevy_water` 0.20.0 is based on revision `8968963c40cd011fa6c85cffc2ce508b8545b017`. Its water material renders finite authored surfaces. The published crate SHA-256 is `ca0ac215ef93ff22443af4e0102853ebc3214f9c0a1c14689b3ee628127b8f2`. [Upstream source](https://github.com/Neopallium/bevy_water/tree/8968963c40cd011fa6c85cffc2ce508b8545b017)
+- `bevy_grass` 0.20.6 is based on revision `6e93deb85e623bcbd2b0212ba11e22c893f4446b`. Its GPU pass renders fields from authored placement data. The published crate SHA-256 is `54ff7d7dec21b801fc3a147e4005448b6c011d7142045d9e57af8e4ed1929b07`. [Upstream source](https://github.com/GEMI/bevy-grass/tree/6e93deb85e623bcbd2b0212ba11e22c893f4446b)
+
+The viewer uses these path dependencies with the workspace's Bevy version and patches. Check each fork's provenance when updating it. Verify the ordinary and Tracy builds, then rerun the horizon flight, portal views and terrain editor round trip.

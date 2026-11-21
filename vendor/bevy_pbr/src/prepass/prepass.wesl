@@ -78,15 +78,6 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex_no_morph.instance_index);
 
-@if(MUNDUS_COMPACT_TUFT) {
-    let tuft = mesh_functions::mundus_tuft_vertex(vertex.position, mesh_world_from_local);
-    vertex.position = tuft.position;
-    @if(VERTEX_NORMALS && NORMAL_PREPASS_OR_DEFERRED_PREPASS)
-    vertex.normal = tuft.normal;
-    @if(VERTEX_COLORS)
-    vertex.color = vec4(vertex.color.rgb * tuft.tint, vertex.color.a);
-}
-
 @if(SKINNED)
     // Use vertex_no_morph.instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
     // See https://github.com/gfx-rs/naga/issues/2416
@@ -100,8 +91,6 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
     out.position = position_world_to_clip(out.world_position.xyz);
-@if(MUNDUS_GRASS_BLADE_FADE)
-    out.position = mesh_functions::mundus_blade_clip_position(vertex.uv, out.position);
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {
     out.unclipped_depth = out.position.z;
     out.position.z = min(out.position.z, 1.0); // Clamp depth to avoid clipping
@@ -144,8 +133,6 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     // Take morph targets into account.
 @if(MORPH_TARGETS && HAS_PREVIOUS_MORPH)
     let prev_vertex = morph_prev_vertex(uncompressed_vertex_no_morph, vertex_no_morph.instance_index);
-@elif(MUNDUS_COMPACT_TUFT)
-    let prev_vertex = vertex;
 @elif(MORPH_TARGETS)
     let prev_vertex = uncompressed_vertex_no_morph;
 @else   // MORPH_TARGETS

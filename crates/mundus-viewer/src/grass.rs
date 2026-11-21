@@ -8,10 +8,10 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use bevy_grass::{
-    FarGrassUniform, GrassStats, GrassSystems,
+    GrassStats, GrassSystems,
     prelude::{
-        FarGrass, FarGrassPlugin, GrassField, GrassFieldOverrides, GrassGround, GrassPlugin,
-        GrassSettings, GrassStyle, GrassWindFrame,
+        FarGrassPlugin, GrassField, GrassFieldOverrides, GrassGround, GrassPlugin, GrassSettings,
+        GrassStyle,
     },
 };
 use mundus_world::{GrassPatch, GrassPatchIndex, TerrainLayout, TerrainPage};
@@ -268,7 +268,7 @@ pub(crate) fn build_page(
             fields.push(field);
         }
     });
-    (!fields.is_empty()).then(|| Page {
+    (!fields.is_empty()).then_some(Page {
         stats: PageStats {
             fields: fields.len(),
             map_bytes: bytes,
@@ -336,10 +336,6 @@ pub(crate) fn far_cover(patches: &GrassPatchIndex, xz: [f32; 2], material: u16) 
     let amount = (coverage / footprint).min(1.0);
     let [r, g, b] = tint.map(|channel| (channel * amount / coverage) as f32);
     [r, g, b, amount as f32]
-}
-
-pub(crate) fn far_uniform(wind: &GrassWindFrame, settings: &GrassSettings) -> FarGrassUniform {
-    FarGrass::new(&GrassStyle::MEADOW).uniform(wind, settings)
 }
 
 #[cfg(test)]
@@ -411,8 +407,10 @@ mod tests {
                 .data
                 .as_ref()
                 .unwrap()
-                .chunks_exact(4)
-                .all(|bytes| { f32::from_le_bytes(bytes.try_into().unwrap()) == 4.0 })
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&bytes| f32::from_le_bytes(bytes) == 4.0)
         );
         for sample in &mut terrain.samples {
             sample.material = 9;

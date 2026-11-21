@@ -33,7 +33,7 @@ EYES = {
 OWNER_FIELDS = {
     ("coarse", 0, 31, 32, 0): "west_coarse",
     ("coarse", 0, 32, 32, 0): "east_coarse",
-    ("overview", *FAR): "far_mesh",
+    ("overview", *FAR): "far_material",
 }
 POSE_FIELDS = ("x", "y", "z", "qx", "qy", "qz", "qw")
 
@@ -231,7 +231,7 @@ def verify_capture_window(frames, requested, readback, checkpoint):
         require(frame["checkpoint"] == checkpoint and phase(frame) == phase_for(checkpoint),
                 f"{checkpoint}: readback joined to the wrong edit phase")
         verify_pose(frame, view)
-        ids = ("far_mesh",) if view == "far" else ("west_fine", "east_fine")
+        ids = ("far_material",) if view == "far" else ("west_fine", "east_fine")
         visible = ("far_visible",) if view == "far" else ("west_visible", "east_visible")
         require(all(frame[field] and frame[field] == frames[first][field] for field in ids)
                 and all(frame[field] == "true" for field in visible),
@@ -461,7 +461,7 @@ class Ledgers:
 
     def near_step(self, row, replacements):
         self.budget(0, row)
-        event, lod, handle = (row[key] for key in ("event", "lod", "mesh_handle"))
+        event, lod, handle = (row[key] for key in ("event", "lod", "material_handle"))
         coord = int(row["page_x"]), int(row["page_z"])
         identity = lod, coord
         self.allocation(0, event, handle, identity, int(row['page_gpu_bytes']))
@@ -482,7 +482,7 @@ class Ledgers:
 
     def overview_step(self, row):
         self.budget(1, row)
-        event, handle = row["event"], row["mesh_handle"]
+        event, handle = row["event"], row["material_handle"]
         if row["level"]:
             tile = Tile(*(int(row[key]) for key in ("level", "tile_x", "tile_z", "stitch_mask")))
             self.allocation(1, event, handle, tile, int(row['tile_gpu_bytes']))
@@ -508,10 +508,10 @@ class Ledgers:
 
     def verify_replacement_frame(self, frame, near, overview, replacements):
         near_events = {(row["event"], row["lod"], int(row["page_x"]), int(row["page_z"]),
-                        row["mesh_handle"]) for row in near}
+                        row["material_handle"]) for row in near}
         far_events = {
             (row["event"], Tile(*(int(row[key]) for key in ("level", "tile_x", "tile_z", "stitch_mask"))),
-             row["mesh_handle"]) for row in overview if row["level"]
+             row["material_handle"]) for row in overview if row["level"]
         }
         for (kind, level, x, z, mask), tx in replacements.items():
             old, new = tx["old_handle"], tx["new_handle"]
@@ -579,7 +579,7 @@ class Ledgers:
                 binding = frame[f"{prefix}_fine"]
                 require(not binding or self.fine.get(coord) == binding,
                         f"frame {number}: wrong {prefix} fine mesh")
-            require(not frame["far_mesh"] or self.far.get(FAR) == frame["far_mesh"],
+            require(not frame["far_material"] or self.far.get(FAR) == frame["far_material"],
                     f"frame {number}: wrong far overview mesh")
             if number in capture_frames:
                 require(FAR in self.overview_draws and set(SEAM) <= self.near_draws,
@@ -612,7 +612,7 @@ def verify_authored_heights(frames, heights, mode, input_type, edited):
                 "required", "confirmed", "coarse", "fine", "near_reserved", "overview_reserved"
             ))
             or any(row[field] for field in (
-                "west_coarse", "east_coarse", "west_fine", "east_fine", "far_mesh"
+                "west_coarse", "east_coarse", "west_fine", "east_fine", "far_material"
             ))
             or any(row[field] != "false" for field in ("west_visible", "east_visible", "far_visible"))
         ):

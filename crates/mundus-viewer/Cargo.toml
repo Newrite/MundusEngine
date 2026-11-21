@@ -8,7 +8,7 @@ tracy = ["bevy/trace_tracy", "dep:tracy-client"]
 
 [dependencies]
 bevy_grass = { path = "../../vendor/bevy_grass", version = "=0.20.6", default-features = false }
-bevy_wilderness = { path = "../../vendor/bevy_wilderness" }
+bevy_wilderness = { path = "../../vendor/bevy_wilderness", features = ["grass"] }
 wgpu = { version = "=30.0.2", default-features = false }
 bevy = { version = "=0.20.1", default-features = false, features = ["3d", "keyboard", "mouse"] }
 bevy_water = { path = "../../vendor/bevy_water", version = "=0.20.0", default-features = false }

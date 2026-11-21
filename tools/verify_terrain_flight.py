@@ -135,20 +135,20 @@ class Residency:
         if row["lod"] != "coarse" or row["space"] != SPACE:
             return
         coord = int(row["page_x"]), int(row["page_z"])
-        allocation = coord, row["generation"], row["mesh_handle"]
+        allocation = coord, row["generation"], row["material_handle"]
         event = row["event"]
         if event == "gpu_ready":
             self.ready.add(allocation)
         elif event == "attach":
             require(coord not in self.live, f"{coord}: coarse attach while already resident")
-            require(allocation in self.ready and row["mesh_handle"], f"{coord}: attach lacked GPU confirmation")
+            require(allocation in self.ready and row["material_handle"], f"{coord}: attach lacked GPU confirmation")
             self.live[coord] = allocation
             self.ready.remove(allocation)
             if coord in self.released_coordinates:
                 self.reloaded.add(coord)
             require(len(self.live) <= WINDOW_PAGES, "coarse allocations exceeded the 5x5 window")
         elif event == "retire":
-            require(self.live.pop(coord, None) == allocation, f"{coord}: retired the wrong coarse mesh")
+            require(self.live.pop(coord, None) == allocation, f"{coord}: retired the wrong coarse surface")
             self.retired.add(allocation)
         elif event == "gpu_release":
             self.ready.discard(allocation)

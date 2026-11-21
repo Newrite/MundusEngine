@@ -144,7 +144,7 @@ fn viewport_click_completes_before_later_panel_hover_in_the_same_batch() {
     let ctx = context.get_mut();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500., 500.));
     for _ in 0..3 {
-        let _ = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
                 events: vec![egui::Event::PointerMoved(egui::pos2(
@@ -161,6 +161,7 @@ fn viewport_click_completes_before_later_panel_hover_in_the_same_batch() {
                     });
             },
         );
+        output.textures_delta.clear();
     }
 
     let mut app = App::new();

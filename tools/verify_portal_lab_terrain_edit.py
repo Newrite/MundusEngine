@@ -40,30 +40,31 @@ def verify_allocations(rows, held):
         reserve = int(row["gpu_reserved_bytes"])
         require(0 <= reserve <= int(row["gpu_budget"]), "terrain reservation exceeded its budget")
         peak = max(peak, reserve)
-        event, epoch, mesh = row["event"], int(row["edit_epoch"]), row["mesh_handle"]
+        event, epoch, material = row["event"], int(row["edit_epoch"]), row["material_handle"]
         coord = page(row)
         if event == "attach" and row["lod"] == "coarse" and not epoch:
-            initial.setdefault(coord, mesh)
+            initial.setdefault(coord, material)
         if event.startswith("edit_"):
             require(epoch > 0 and coord in DIRTY_PAGES, f"edit unexpectedly targeted {coord}")
         if event == "edit_dirty":
             dirty_epochs.add(epoch)
         elif event == "gpu_ready" and epoch:
-            staged[epoch, coord] = mesh
+            staged[epoch, coord] = material
         elif event == "discard" and epoch:
             discarded.add(epoch)
         elif event == "edit_hold":
             budget_holds.append(row)
         elif event == "edit_publish":
-            require(mesh and mesh == staged.get((epoch, coord)), "edit bound a mesh without GPU confirmation")
-            require(mesh != initial.get(coord), "edit rebound an old coarse mesh")
+            require(material and material == staged.get((epoch, coord)),
+                    "edit bound a surface without GPU confirmation")
+            require(material != initial.get(coord), "edit rebound an old coarse surface")
             published.append(row)
     require(len(initial) == 6, "live editor was missing initial coarse coverage")
     require(dirty_epochs, "no real terrain edits were observed")
     if held:
         require({page(row) for row in budget_holds} == DIRTY_PAGES and not published,
                 "constrained budget did not hold the entire dirty group")
-        require(all(row["mesh_handle"] == initial[page(row)] for row in budget_holds),
+        require(all(row["material_handle"] == initial[page(row)] for row in budget_holds),
                 "constrained edit dropped an original coarse handle")
     else:
         final = max(dirty_epochs)
@@ -94,9 +95,11 @@ def verify_frames(rows, held):
             current = row[key].split("|")
             last = previous[key].split("|")
             require(len(current) == 5 and all(current), f"{coord}: missing terrain mesh or material binding")
-            require((current[0], current[3]) == (before[0], before[3]), f"{coord}: terrain entity or material was rebuilt")
+            require(current[0] == before[0], f"{coord}: terrain entity was rebuilt")
+            if current[4].lower() == "coarse":
+                require(current[1] == current[3], f"{coord}: incorrect visible coarse material")
             if coord not in DIRTY_PAGES:
-                require(current[1:3] == before[1:3], f"{coord}: unaffected mesh binding changed")
+                require(current[1] == before[1], f"{coord}: unaffected coarse material changed")
             if current[1] != last[1]:
                 changed.add(coord)
         if changed:
