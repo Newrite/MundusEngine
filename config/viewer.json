@@ -9,7 +9,7 @@
   },
   "skin": {
     "pose_bytes": 33554432,
-    "joints_per_update": 2048
+    "install_budget_us": 1000
   },
   "terrain": {
     "gpu_bytes": 67108864,

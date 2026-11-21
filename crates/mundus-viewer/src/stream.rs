@@ -3,7 +3,7 @@ use std::{
     io,
     num::NonZeroU32,
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::environment::{self, WaterFlow, WaterNormals};
@@ -382,6 +382,7 @@ pub struct Stream {
     pub(crate) terrain_clumps: bool,
     pub(crate) tuft_templates: Option<Arc<crate::terrain::compact::Templates>>,
     pub(crate) terrain_blade_fade: Option<([f32; 2], f32)>,
+    skin_installs: crate::skin::InstallQueue,
     held_skins: HashMap<String, HeldSkins>,
     retiring_skins: Vec<RetiringSkins>,
     /// Changes when the placement inputs visible to demand are published or removed.
@@ -446,6 +447,7 @@ impl Stream {
             terrain_clumps: false,
             tuft_templates: None,
             terrain_blade_fade: None,
+            skin_installs: default(),
             held_skins: default(),
             retiring_skins: default(),
             placement_revision: 0,
@@ -661,6 +663,7 @@ impl Stream {
         }
         room.log_batches("release", name);
         if room.pose_bytes != 0 {
+            self.skin_installs.release(name);
             let draws: Vec<_> = room
                 .mesh_groups
                 .values()
@@ -741,9 +744,48 @@ impl Stream {
         projected: &PlacementDemand,
         commands: &mut Commands,
     ) -> io::Result<()> {
+        self.bind_geometry_timed(geometry, projected, commands, Instant::now)
+    }
+
+    fn bind_geometry_timed(
+        &mut self,
+        geometry: &mut MeshStream,
+        projected: &PlacementDemand,
+        commands: &mut Commands,
+        clock: impl FnMut() -> Instant,
+    ) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.bind").entered();
-        let mut joints_left = self.skin_settings.joints_per_update;
+        let mut budget = crate::frame_budget::FrameBudget::new(
+            Duration::from_micros(self.skin_settings.install_budget_us.get()),
+            clock,
+        );
+        self.skin_installs.run(&mut budget, |name, slot| {
+            use crate::skin::InstallStep;
+            let Some((_, mesh)) = geometry.selected(slot) else {
+                return InstallStep::WaitingForMesh;
+            };
+            let prepared = geometry
+                .selected_skin(slot)
+                .expect("validated weighted mesh has a prepared rig");
+            let room = self.resident.get_mut(name).expect("admitted skin group");
+            let group = room
+                .mesh_groups
+                .get_mut(&slot)
+                .expect("admitted skin group");
+            let cursor = group.installed_skins.as_mut().expect("weighted group");
+            let placement = &room.placements[group.members[*cursor]];
+            let (entity, current, _) = &mut room.assets[placement.draw];
+            let phase = prepared.rig.phase_seconds(name, &placement.record.id);
+            crate::skin::install(commands, *entity, mesh, prepared, phase, self.skin_seconds);
+            *current = Some(mesh.id());
+            *cursor += 1;
+            if *cursor == group.members.len() {
+                InstallStep::Finished
+            } else {
+                InstallStep::More
+            }
+        });
         if let Some(trace) = &mut self.draw_lod_trace {
             trace.release(geometry.frame())?;
         }
@@ -810,34 +852,10 @@ impl Stream {
                     continue;
                 }
                 let (_, mesh) = geometry.selected(slot).expect("confirmed group");
-                if let Some(cursor) = &mut group.installed_skins
+                if let Some(installed) = group.installed_skins
                     && group.bound.is_none()
                 {
-                    let prepared = geometry
-                        .selected_skin(slot)
-                        .expect("validated weighted mesh has a prepared rig");
-                    let joints = prepared.rig.joints().len();
-                    let end = group
-                        .members
-                        .len()
-                        .min(cursor.saturating_add(joints_left / joints));
-                    for &i in &group.members[*cursor..end] {
-                        let p = &room.placements[i];
-                        let (entity, current, _) = &mut room.assets[p.draw];
-                        let phase = prepared.rig.phase_seconds(name, &p.record.id);
-                        crate::skin::install(
-                            commands,
-                            *entity,
-                            mesh,
-                            prepared,
-                            phase,
-                            self.skin_seconds,
-                        );
-                        *current = Some(id);
-                    }
-                    joints_left -= (end - *cursor) * joints;
-                    *cursor = end;
-                    if end < group.members.len() {
+                    if installed != group.members.len() {
                         continue;
                     }
                 } else {
@@ -1579,7 +1597,17 @@ pub fn stream_spaces(
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             stream.release_room(&load.space, previous, &mut commands);
                         }
-                        stream.resident[&load.space].log_batches("install", &load.space);
+                        let stream = &mut *stream;
+                        let room = &stream.resident[&load.space];
+                        if room.pose_bytes != 0 {
+                            stream.skin_installs.admit(
+                                &space_id,
+                                room.mesh_groups.iter().filter_map(|(&slot, group)| {
+                                    group.installed_skins.map(|_| slot)
+                                }),
+                            );
+                        }
+                        room.log_batches("install", &load.space);
                         stream.placement_revision += 1;
                     }
                     Err(err) => {

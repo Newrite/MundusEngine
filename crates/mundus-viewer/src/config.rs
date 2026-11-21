@@ -97,20 +97,20 @@ pub struct SkinOverrides {
     #[serde(deserialize_with = "specified")]
     pose_bytes: Option<u64>,
     #[serde(deserialize_with = "specified")]
-    joints_per_update: Option<usize>,
+    install_budget_us: Option<NonZeroU64>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct SkinSettings {
     pub pose_bytes: u64,
-    pub joints_per_update: usize,
+    pub install_budget_us: NonZeroU64,
 }
 
 impl Default for SkinSettings {
     fn default() -> Self {
         Self {
             pose_bytes: 32 << 20,
-            joints_per_update: 2048,
+            install_budget_us: NonZeroU64::new(1_000).unwrap(),
         }
     }
 }
@@ -339,11 +339,11 @@ impl Overrides {
                     .pose_bytes
                     .or(file.skin.pose_bytes)
                     .unwrap_or(defaults.pose_bytes),
-                joints_per_update: self
+                install_budget_us: self
                     .skin
-                    .joints_per_update
-                    .or(file.skin.joints_per_update)
-                    .unwrap_or(defaults.joints_per_update),
+                    .install_budget_us
+                    .or(file.skin.install_budget_us)
+                    .unwrap_or(defaults.install_budget_us),
             },
             mesh_attachments: self
                 .profiling
@@ -456,13 +456,6 @@ impl Overrides {
         if settings.grass_candidates_per_page > MAX_GRASS_CANDIDATES_PER_PAGE {
             return Err(format!(
                 "grass_candidates_per_page must be at most {MAX_GRASS_CANDIDATES_PER_PAGE}"
-            )
-            .into());
-        }
-        if settings.skin.joints_per_update < bevy::pbr::MAX_JOINTS {
-            return Err(format!(
-                "skin.joints_per_update must be at least {}",
-                bevy::pbr::MAX_JOINTS
             )
             .into());
         }
@@ -876,17 +869,26 @@ mod tests {
     }
 
     #[test]
-    fn skin_settings_allow_zero_residency_and_require_one_whole_rig_per_update() {
+    fn skin_install_budget_is_positive_and_pose_residency_can_be_zero() {
         let parse = |bytes: &[u8]| {
             Overrides::from_json(bytes)
                 .unwrap()
                 .resolve(None, false, false)
+                .unwrap()
+                .skin
         };
-        let zero = parse(br#"{"skin":{"pose_bytes":0,"joints_per_update":256}}"#).unwrap();
-        assert_eq!(zero.skin.pose_bytes, 0);
-        assert_eq!(zero.skin.joints_per_update, bevy::pbr::MAX_JOINTS);
-        assert!(parse(br#"{"skin":{"joints_per_update":255}}"#).is_err());
-        assert!(Overrides::from_json(br#"{"skin":{"pose_bytes":null}}"#).is_err());
+        assert_eq!(parse(b"{}").install_budget_us.get(), 1_000);
+        let settings = parse(br#"{"skin":{"pose_bytes":0,"install_budget_us":1}}"#);
+        assert_eq!(settings.pose_bytes, 0);
+        assert_eq!(settings.install_budget_us.get(), 1);
+        for json in [
+            r#"{"skin":{"install_budget_us":0}}"#,
+            r#"{"skin":{"install_budget_us":null}}"#,
+            r#"{"skin":{"joints_per_update":256}}"#,
+            r#"{"skin":{"pose_bytes":null}}"#,
+        ] {
+            assert!(Overrides::from_json(json.as_bytes()).is_err());
+        }
     }
 
     #[test]

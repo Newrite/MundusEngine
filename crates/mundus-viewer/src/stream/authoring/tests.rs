@@ -68,7 +68,7 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     let per_rig = crate::skin::pose_bytes(joint_count);
     app.world_mut().resource_mut::<Stream>().skin_settings = crate::config::SkinSettings {
         pose_bytes: 2 * per_rig,
-        joints_per_update: bevy::pbr::MAX_JOINTS,
+        install_budget_us: std::num::NonZeroU64::new(1_000).unwrap(),
     };
     until(&mut app, &|s| s.resident.contains_key(&main));
     let mut geometry = MeshStream::new(
@@ -99,15 +99,20 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
             inverse_bindposes: default(),
         },
     );
+    let mut now = Instant::now();
     let mut bind = |app: &mut App| {
         let mut queue = CommandQueue::default();
         app.world_mut()
             .resource_scope(|world, mut stream: Mut<Stream>| {
                 stream
-                    .bind_geometry(
+                    .bind_geometry_timed(
                         &mut geometry,
                         &PlacementDemand::default(),
                         &mut Commands::new(&mut queue, world),
+                        || {
+                            now += Duration::from_micros(1_500);
+                            now
+                        },
                     )
                     .unwrap();
             });
@@ -123,6 +128,9 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     };
     assert_eq!(ids.len(), 2);
     for installed in 0..=2 {
+        let group = &app.world().resource::<Stream>().resident[&main].mesh_groups[&slot];
+        assert_eq!(group.installed_skins, Some(installed));
+        assert_eq!(group.bound.is_some(), installed == 2);
         for (i, draw) in ids.iter().enumerate() {
             let world = app.world();
             assert_eq!(world.get::<Mesh3d>(*draw).is_some(), i < installed);
