@@ -543,7 +543,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .with_edit_capture_budget(settings.terrain_edit_capture_budget_us)
         .with_residency_budget(settings.terrain_residency_budget_us)
         .with_overview_stall_timeout(settings.terrain_overview_stall_timeout_ms)
-        .with_appearance(settings.terrain_colors, settings.terrain_grass),
+        .with_appearance(settings.terrain_colors),
     )
     .insert_resource(settings.exterior_view)
     .insert_resource(SceneIndex::new(index))
@@ -579,7 +579,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         )
             .chain(),
     );
-    terrain::install_grass(&mut app);
+    app.add_plugins(bevy_wilderness::streamed::StreamedTerrainPlugin);
     if let Some(policy) = settings.static_shadow_lod {
         render::shadow_lod::install(&mut app, policy);
     }

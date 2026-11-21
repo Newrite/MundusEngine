@@ -919,14 +919,21 @@ impl Stream {
         room.terrain_draws.remove(&entity);
     }
 
-    pub(crate) fn bind_terrain_lod(&mut self, space: &str, entity: Entity, mesh: AssetId<Mesh>) {
-        self.resident
+    pub(crate) fn bind_terrain_lod(
+        &mut self,
+        space: &str,
+        entity: Entity,
+        mesh: AssetId<Mesh>,
+        material: UntypedAssetId,
+    ) {
+        let draw = self
+            .resident
             .get_mut(space)
             .expect("current terrain room")
             .terrain_draws
             .get_mut(&entity)
-            .expect("bound terrain page")
-            .1 = Some(mesh);
+            .expect("bound terrain page");
+        *draw = (entity, Some(mesh), material);
     }
 
     pub(crate) fn set_coverage(&mut self, space: &str, covered: bool) {

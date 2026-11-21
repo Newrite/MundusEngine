@@ -77,7 +77,7 @@ impl TerrainStream {
         })
     }
 
-    pub fn coarse_binding(&self, space: &str, coord: [u32; 2]) -> Option<AssetId<Mesh>> {
+    pub fn coarse_binding(&self, space: &str, coord: [u32; 2]) -> Option<AssetId<SurfaceMaterial>> {
         Some(
             self.rooms
                 .get(space)?
@@ -85,7 +85,7 @@ impl TerrainStream {
                 .coarse
                 .buffers
                 .surface
-                .mesh
+                .material
                 .id(),
         )
     }
@@ -160,7 +160,7 @@ impl TerrainStream {
                 let coarse = &room.page(*coord).expect("dirty resident page").coarse;
                 let mut r = coarse.request.clone();
                 r.edit_epoch = room.edits.epoch;
-                (r, coarse.buffers.surface.mesh.id())
+                (r, coarse.buffers.surface.material.id())
             })
             .collect();
         for (r, id) in rows {
@@ -323,7 +323,7 @@ impl TerrainStream {
         commands: &mut Commands,
     ) -> io::Result<()> {
         let r = a.request.clone();
-        let id = a.buffers.surface.mesh.id();
+        let id = a.buffers.surface.material.id();
         self.note("edit_staged", &r, Some(id), 0, a.buffers.counts)?;
         let room = self.rooms.get_mut(&r.space).expect("editing room");
         let reservation = room.source.coarse_cost(r.coord).gpu;
@@ -342,23 +342,17 @@ impl TerrainStream {
             let room = self.rooms.get_mut(&r.space).expect("editing room");
             let i = room.source.index(coord).expect("dirty coordinate");
             let p = room.pages.get_mut(&i).expect("resident edited page");
-            let mesh = &a.buffers.surface.mesh;
-            let id = mesh.id();
-            a.buffers.surface.bind_compact(
-                &mut p.compact_entity,
-                p.entity,
-                stream.layers(&r.space),
-                commands,
-            );
-            commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
-            stream.bind_terrain_lod(&r.space, p.entity, id);
+            let buffer = &a.buffers.surface;
+            let id = buffer.material.id();
+            commands.entity(p.entity).insert(buffer.draw());
+            buffer.rebind(&r.space, p.entity, stream);
             p.held = false;
             p.failed = false;
             let fine = p.fine.take();
             let mut old = std::mem::replace(&mut p.coarse, a);
             let published = p.coarse.request.clone();
             if let Some(f) = fine {
-                for entity in f.grass_entities {
+                if let Some(entity) = f.grass_entity {
                     commands.entity(entity).despawn();
                 }
                 self.retire(f.allocation, "retire")?;

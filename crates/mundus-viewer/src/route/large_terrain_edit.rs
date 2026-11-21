@@ -228,7 +228,7 @@ impl LargeTerrainEditRoute {
         )?);
         writeln!(
             frames,
-            "frame,elapsed_ms,frame_interval_ms,checkpoint,x,y,z,qx,qy,qz,qw,room_ready,required,confirmed,coarse,fine,near_reserved,near_budget,overview_reserved,overview_budget,epoch,published,phase,near_height,far_height,west_coarse,east_coarse,west_fine,east_fine,far_mesh,west_visible,east_visible,far_visible,terrain_update_ms"
+            "frame,elapsed_ms,frame_interval_ms,checkpoint,x,y,z,qx,qy,qz,qw,room_ready,required,confirmed,coarse,fine,near_reserved,near_budget,overview_reserved,overview_budget,epoch,published,phase,near_height,far_height,west_coarse,east_coarse,west_fine,east_fine,far_material,west_visible,east_visible,far_visible,terrain_update_ms"
         )?;
         let mut events = BufWriter::new(File::create(
             directory.join("large-terrain-edit-events.csv"),
@@ -356,8 +356,8 @@ impl LargeTerrainEditRoute {
 
 #[derive(Default)]
 struct Binding {
-    coarse: Option<AssetId<Mesh>>,
-    draw: Option<AssetId<Mesh>>,
+    coarse: Option<AssetId<bevy_wilderness::streamed::SurfaceMaterial>>,
+    draw: Option<AssetId<bevy_wilderness::streamed::SurfaceMaterial>>,
     visible: bool,
 }
 
@@ -399,14 +399,14 @@ impl Frame {
 #[derive(SystemParam)]
 pub(crate) struct Observation<'w, 's> {
     camera: Single<'w, 's, (&'static Transform, &'static VisibleEntities), With<MainEye>>,
-    draws: Query<'w, 's, &'static Mesh3d>,
+    draws: Query<'w, 's, &'static MeshMaterial3d<bevy_wilderness::streamed::SurfaceMaterial>>,
 }
 
 impl Observation<'_, '_> {
     fn binding(
         &self,
-        coarse: Option<AssetId<Mesh>>,
-        draw: Option<(Entity, AssetId<Mesh>)>,
+        coarse: Option<AssetId<bevy_wilderness::streamed::SurfaceMaterial>>,
+        draw: Option<(Entity, AssetId<bevy_wilderness::streamed::SurfaceMaterial>)>,
     ) -> Binding {
         let (_, visible) = *self.camera;
         let draw = draw.filter(|&(entity, mesh)| {

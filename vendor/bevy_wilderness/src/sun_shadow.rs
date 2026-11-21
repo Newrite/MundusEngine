@@ -83,6 +83,7 @@ impl SunShadowParams {
     }
 
     /// The target was blanked (a resize): stop sampling it until it re-bakes.
+    #[cfg(feature = "editing")]
     pub(crate) fn invalidate(&mut self) {
         self.valid = 0.0;
     }

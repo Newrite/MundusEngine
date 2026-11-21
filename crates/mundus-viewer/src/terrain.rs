@@ -1,10 +1,6 @@
 mod bootstrap;
-mod clumps;
-pub(crate) mod compact;
 mod cover;
 pub(crate) mod edit;
-mod grass;
-pub(crate) use grass::GrassMaterial;
 mod live;
 mod overview;
 mod page;
@@ -15,7 +11,7 @@ mod tests;
 use page::{Built, Cost};
 pub(crate) use page::{PageData, PageSource};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{self, BufWriter, Write},
     num::NonZeroU64,
@@ -26,15 +22,23 @@ use std::{
 };
 
 use crate::{
-    Pilot, editor::Editor, environment::GrassCounts, frame_budget::FrameBudget,
-    geometry::handle_text, render::Surface, residency::Budgets, stream::Stream,
+    Pilot,
+    editor::Editor,
+    frame_budget::FrameBudget,
+    geometry::handle_text,
+    grass::{self, PageStats},
+    render::Surface,
+    residency::Budgets,
+    stream::Stream,
 };
 use bevy::{
     app::AppExit,
-    asset::{StrongHandle, UntypedAssetId},
+    camera::visibility::NoAutoAabb,
     camera::{primitives::Aabb, visibility::NoFrustumCulling},
-    ecs::system::EntityCommands,
+    ecs::system::SystemParam,
+    pbr::PreparedMaterial,
     prelude::*,
+    render::erased_render_asset::ErasedRenderAssets,
     render::{
         MainWorld,
         mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
@@ -45,6 +49,7 @@ use bevy::{
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
+use bevy_wilderness::streamed::{self, PatchMesh, PatchMeshes, SurfaceMaterial};
 use mundus_vfs::Vfs;
 use mundus_world::TerrainLod;
 
@@ -78,138 +83,150 @@ impl Request {
     }
 }
 
-struct PageAssets<'a, 'w> {
+struct PageAssets<'a> {
     meshes: &'a mut Assets<Mesh>,
-    compact: Option<&'a mut compact::UploadAssets<'w>>,
+    cache: &'a mut PatchMeshes,
+    images: &'a mut Assets<Image>,
+    materials: &'a mut Assets<SurfaceMaterial>,
 }
-impl PageAssets<'_, '_> {
-    fn surface(&mut self, mesh: Mesh, page: Option<compact::Page>) -> io::Result<Buffer> {
-        let mut buffer = Buffer::new(mesh, self.meshes);
-        if let Some(page) = page {
-            let assets = self
-                .compact
-                .as_deref_mut()
-                .ok_or_else(|| io::Error::other("missing opt-in compact grass assets"))?;
-            buffer.compact = Some(Box::new(page.upload(assets)));
+
+impl PageAssets<'_> {
+    fn surface(&mut self, page: streamed::Page) -> Buffer {
+        let bounds = page.bounds;
+        let (geometry, samples, material) =
+            page.upload(self.cache, self.meshes, self.images, self.materials);
+        Buffer {
+            geometry,
+            samples,
+            material,
+            bounds,
         }
-        Ok(buffer)
     }
 }
 
-struct Buffer {
-    compact: Option<Box<compact::Draw>>,
-    mesh: Handle<Mesh>,
-    vertices: u32,
-    indices: Option<u32>,
+#[derive(SystemParam)]
+pub(crate) struct Gpu<'w> {
+    materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
+    images: Res<'w, RenderAssets<GpuImage>>,
 }
+
+struct Buffer {
+    geometry: Arc<PatchMesh>,
+    samples: Handle<Image>,
+    material: Handle<SurfaceMaterial>,
+    bounds: Aabb,
+}
+
 impl Buffer {
-    fn new(mesh: Mesh, assets: &mut Assets<Mesh>) -> Self {
-        Self {
-            compact: None,
-            vertices: mesh.count_vertices() as u32,
-            indices: mesh.indices().map(|i| i.len() as u32),
-            mesh: assets.add(mesh),
-        }
+    fn draw(&self) -> impl Bundle {
+        (
+            Mesh3d(self.geometry.handle.clone()),
+            MeshMaterial3d(self.material.clone()),
+            NoAutoAabb,
+            self.bounds,
+        )
     }
-    fn bind_compact(
-        &self,
-        child: &mut Option<Entity>,
-        parent: Entity,
-        layers: bevy::camera::visibility::RenderLayers,
-        commands: &mut Commands,
-    ) {
-        if let Some(old) = child.take() {
-            commands.entity(old).despawn();
-        }
-        if let Some(ids) = self.compact_ids() {
-            ids.note("bind", self.mesh.id());
-        }
-        *child = self
-            .compact
-            .as_ref()
-            .map(|draw| draw.spawn(parent, layers, commands));
+
+    fn rebind(&self, space: &str, entity: Entity, stream: &mut Stream) {
+        stream.bind_terrain_lod(
+            space,
+            entity,
+            self.geometry.handle.id(),
+            self.material.id().untyped(),
+        );
     }
-    fn compact_ids(&self) -> Option<compact::Ids> {
-        self.compact.as_deref().map(compact::Draw::ids)
-    }
+
     fn ready(
         &self,
-        gpu: &compact::Gpu,
+        gpu: &Gpu,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> Result<bool, String> {
-        Ok(self.uploaded(meshes, allocator)?
-            && self
-                .compact
-                .as_ref()
-                .map_or(Ok(true), |d| d.ready(gpu, meshes, allocator))?)
-    }
-    fn uploaded(
-        &self,
-        meshes: &RenderAssets<RenderMesh>,
-        allocator: &MeshAllocator,
-    ) -> Result<bool, String> {
-        let id = self.mesh.id();
-        let (Some(render), Some(vertices)) = (meshes.get(id), allocator.mesh_vertex_slice(&id))
-        else {
+        let id = self.geometry.handle.id();
+        let (Some(render), Some(vertices), Some(indices), Some(samples), Some(_)) = (
+            meshes.get(id),
+            allocator.mesh_vertex_slice(&id),
+            allocator.mesh_index_slice(&id),
+            gpu.images.get(self.samples.id()),
+            gpu.materials.get(self.material.id()),
+        ) else {
             return Ok(false);
         };
-        if render.vertex_count != self.vertices || vertices.range.len() < self.vertices as usize {
-            return Err("unexpected terrain vertex allocation".into());
-        }
-        if let Some(count) = self.indices {
-            let Some(slice) = allocator.mesh_index_slice(&id) else {
-                return Ok(false);
-            };
-            if !matches!(render.buffer_info,RenderMeshBufferInfo::Indexed{count:n,index_format:IndexFormat::Uint32} if n==count)
-                || slice.range.len() < count as usize
-            {
-                return Err("unexpected terrain index allocation".into());
-            }
-        }
-        if self.indices.is_none() && !matches!(render.buffer_info, RenderMeshBufferInfo::NonIndexed)
+        if render.vertex_count != self.geometry.vertices
+            || vertices.range.len() < self.geometry.vertices as usize
+            || !matches!(render.buffer_info, RenderMeshBufferInfo::Indexed { count,index_format: IndexFormat::Uint32 } if count == self.geometry.indices)
+            || indices.range.len() < self.geometry.indices as usize
+            || samples.texture_descriptor.size.width != self.geometry.vertices
+            || samples.texture_descriptor.size.height != 3
+            || samples.texture_descriptor.format
+                != bevy::render::render_resource::TextureFormat::Rgba32Uint
         {
-            return Err("unexpected indexed grass allocation".into());
+            return Err("unexpected Wilderness terrain GPU allocation".into());
         }
         Ok(true)
     }
-}
-struct Uploaded {
-    surface: Buffer,
-    grass: Vec<(Buffer, SurfaceMaterial)>,
-    counts: GrassCounts,
-}
-impl Uploaded {
-    fn confirmed(
-        &self,
-        meshes: &RenderAssets<RenderMesh>,
-        allocator: &MeshAllocator,
-        gpu: &compact::Gpu,
-    ) -> Result<bool, String> {
-        let materials = &gpu.materials;
-        let mut ready = self.surface.ready(gpu, meshes, allocator)?;
-        for (grass, material) in &self.grass {
-            ready &= materials.get(material.id()).is_some();
-            ready &= grass.uploaded(meshes, allocator)?;
+
+    fn retirement(&self) -> RetiredSurface {
+        RetiredSurface {
+            geometry: Arc::downgrade(&self.geometry),
+            mesh: self.geometry.handle.id(),
+            samples: self.samples.id(),
+            material: self.material.id(),
         }
-        Ok(ready)
     }
 }
+
+struct RetiredSurface {
+    geometry: Weak<PatchMesh>,
+    mesh: AssetId<Mesh>,
+    samples: AssetId<Image>,
+    material: AssetId<SurfaceMaterial>,
+}
+
+impl RetiredSurface {
+    fn released(
+        &self,
+        gpu: &Gpu,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+    ) -> bool {
+        gpu.images.get(self.samples).is_none()
+            && gpu.materials.get(self.material).is_none()
+            && (self.geometry.strong_count() != 0
+                || (meshes.get(self.mesh).is_none()
+                    && allocator.mesh_vertex_slice(&self.mesh).is_none()
+                    && allocator.mesh_index_slice(&self.mesh).is_none()))
+    }
+}
+
+struct Uploaded {
+    surface: Buffer,
+    grass: Option<grass::Page>,
+    counts: PageStats,
+}
+
+fn spawn_grass(
+    In((page, parent, layers)): In<(grass::Page, Entity, bevy::camera::visibility::RenderLayers)>,
+    mut commands: Commands,
+    mut assets: grass::GrassAssets,
+) {
+    page.spawn(&mut commands, &mut assets, parent, layers);
+}
+
 struct Allocation {
     request: Request,
     buffers: Uploaded,
 }
 struct Fine {
     allocation: Allocation,
-    grass_entities: Vec<Entity>,
+    grass_entity: Option<Entity>,
 }
 struct Draw {
-    compact_entity: Option<Entity>,
     visible: bool,
     coarse: Allocation,
     fine: Option<Fine>,
     entity: Entity,
-    fine_demand: Option<page::FineDemand>,
+    fine_cost: Option<Cost>,
     bounds: [Vec2; 2],
     held: bool,
     failed: bool,
@@ -261,37 +278,12 @@ type TerrainColors = BTreeMap<u16, [f32; 4]>;
 #[derive(Default)]
 struct TerrainAppearance {
     colors: TerrainColors,
-    grass: Option<crate::config::TerrainGrass>,
 }
 
 struct PrefetchHeading {
     root: Entity,
     step: [i32; 2],
     frame: u64,
-}
-
-enum SurfaceMaterial {
-    Standard(Handle<StandardMaterial>),
-    Grass(Handle<grass::GrassMaterial>),
-    FadingBlades(Handle<grass::FadingBladeMaterial>),
-}
-
-impl SurfaceMaterial {
-    fn id(&self) -> UntypedAssetId {
-        match self {
-            Self::Standard(handle) => handle.id().untyped(),
-            Self::Grass(handle) => handle.id().untyped(),
-            Self::FadingBlades(handle) => handle.id().untyped(),
-        }
-    }
-
-    fn insert(&self, entity: &mut EntityCommands) {
-        match self {
-            Self::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            Self::Grass(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-            Self::FadingBlades(handle) => entity.insert(MeshMaterial3d(handle.clone())),
-        };
-    }
 }
 
 struct DirectOverviewStep {
@@ -307,7 +299,6 @@ struct Room {
     revision: u64,
     source: Arc<PageSource>,
     appearance: Option<Arc<TerrainAppearance>>,
-    material: SurfaceMaterial,
     pages: BTreeMap<usize, Draw>,
     failed_coarse: BTreeSet<[u32; 2]>,
     target: Option<Cell>,
@@ -456,11 +447,7 @@ impl Room {
                 let Some(draw) = self.pages.get(&i) else {
                     continue;
                 };
-                let needs_detail = draw.fine.as_ref().is_none_or(|fine| {
-                    draw.fine_demand.is_some_and(|demand| {
-                        fine.allocation.request.cost.grass_candidates < demand.authored_candidates
-                    })
-                });
+                let needs_detail = draw.fine.is_none();
                 if needs_detail && !draw.failed && !self.edits.contains(coord) {
                     let distance = self.distance(coord);
                     if distance <= radius {
@@ -503,10 +490,9 @@ struct Job {
     stage: Stage,
 }
 struct Retired {
-    compact: Option<compact::Ids>,
+    surface: RetiredSurface,
     request: Request,
-    ids: Vec<AssetId<Mesh>>,
-    counts: GrassCounts,
+    counts: PageStats,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -558,8 +544,6 @@ pub(crate) struct TerrainStream {
     coarse_recovery: Option<CoarseRecovery>,
     live_capture_after: Option<Arc<str>>,
     appearance: Option<Arc<TerrainAppearance>>,
-    grass_surface: Option<grass::Surface>,
-    shared_grass_bytes: u64,
     delay: Duration,
     rooms: BTreeMap<Arc<str>, Room>,
     job: Option<Job>,
@@ -578,8 +562,6 @@ pub(crate) struct TerrainStream {
     needs_work: bool,
     admission_dirty: bool,
     update_duration: Duration,
-    grass_materials: HashMap<[u32; 4], Weak<StrongHandle>>,
-    fading_blade_materials: HashMap<[u32; 6], Weak<StrongHandle>>,
     trace: Option<BufWriter<File>>,
 }
 impl TerrainStream {
@@ -594,7 +576,7 @@ impl TerrainStream {
         let trace = evidence.map(|dir| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("terrain.csv"))?);
-            writeln!(out, "frame,event,space,page_x,page_z,lod,revision,generation,view,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,grass_blades,start,end,read_bound,page_gpu_bytes,grass_candidates,grass_meshes,edit_epoch")?;
+            writeln!(out, "frame,event,space,page_x,page_z,lod,revision,generation,view,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,material_handle,grass_fields,start,end,read_bound,page_gpu_bytes,grass_map_bytes,grass_covered_texels,edit_epoch")?;
             Ok(out)
         }).transpose()?;
         Ok(Self {
@@ -611,8 +593,6 @@ impl TerrainStream {
             coarse_recovery: None,
             live_capture_after: None,
             appearance: None,
-            grass_surface: None,
-            shared_grass_bytes: 0,
             delay,
             rooms: default(),
             job: None,
@@ -629,8 +609,6 @@ impl TerrainStream {
             needs_work: true,
             admission_dirty: true,
             update_duration: Duration::ZERO,
-            grass_materials: default(),
-            fading_blade_materials: default(),
             trace,
         })
     }
@@ -655,19 +633,13 @@ impl TerrainStream {
         self
     }
 
-    pub(crate) fn with_appearance(
-        mut self,
-        colors: BTreeMap<u16, [f32; 3]>,
-        grass: Option<crate::config::TerrainGrass>,
-    ) -> Self {
-        let grass = grass.filter(|grass| grass.strength > 0.0);
-        if !colors.is_empty() || grass.is_some() {
+    pub(crate) fn with_appearance(mut self, colors: BTreeMap<u16, [f32; 3]>) -> Self {
+        if !colors.is_empty() {
             self.appearance = Some(Arc::new(TerrainAppearance {
                 colors: colors
                     .into_iter()
                     .map(|(id, [r, g, b])| (id, Color::srgb(r, g, b).to_linear().to_f32_array()))
                     .collect(),
-                grass,
             }));
         }
         self
@@ -859,20 +831,26 @@ impl TerrainStream {
             && self.startup_coverage(space, eye).ready
     }
 
-    pub fn binding(&self, space: &str, coord: [u32; 2]) -> Option<(Entity, AssetId<Mesh>)> {
+    pub fn binding(
+        &self,
+        space: &str,
+        coord: [u32; 2],
+    ) -> Option<(Entity, AssetId<SurfaceMaterial>)> {
         let p = self.rooms.get(space)?.page(coord)?;
         let a = p.fine.as_ref().map_or(&p.coarse, |f| &f.allocation);
-        Some((p.entity, a.buffers.surface.mesh.id()))
+        Some((p.entity, a.buffers.surface.material.id()))
     }
-    pub fn grass(&self, space: &str) -> (usize, usize, usize) {
+    pub fn grass(&self, space: &str) -> PageStats {
         self.rooms
             .get(space)
             .into_iter()
-            .flat_map(|r| r.pages.values())
+            .flat_map(|room| room.pages.values())
+            .filter(|p| p.visible)
             .filter_map(|p| p.fine.as_ref())
-            .map(|f| f.allocation.buffers.counts)
-            .fold((0, 0, 0), |(c, b, m), n| {
-                (c + n.candidates, b + n.blades, m + n.meshes)
+            .map(|fine| fine.allocation.buffers.counts)
+            .fold(PageStats::default(), |mut total, page| {
+                total += page;
+                total
             })
     }
     pub fn flush(&mut self) -> io::Result<()> {
@@ -892,9 +870,9 @@ impl TerrainStream {
         &mut self,
         event: &str,
         r: &Request,
-        id: Option<AssetId<Mesh>>,
+        id: Option<AssetId<SurfaceMaterial>>,
         read: u64,
-        counts: GrassCounts,
+        counts: PageStats,
     ) -> io::Result<()> {
         if let Some(out) = &mut self.trace {
             let lod = match r.lod {
@@ -916,39 +894,29 @@ impl TerrainStream {
                 self.budgets.gpu_bytes,
                 self.budgets.read_bytes,
                 id.map(handle_text).unwrap_or_default(),
-                counts.blades,
+                counts.fields,
                 r.cost.logical,
                 r.cost.read,
                 r.cost.gpu,
-                counts.candidates,
-                counts.meshes,
+                counts.map_bytes,
+                counts.covered_texels,
                 r.edit_epoch
             )?;
         }
         Ok(())
     }
     fn retire(&mut self, a: Allocation, event: &str) -> io::Result<()> {
-        let id = a.buffers.surface.mesh.id();
+        let id = a.buffers.surface.material.id();
         let counts = a.buffers.counts;
-        let ids = std::iter::once(id)
-            .chain(a.buffers.grass.iter().map(|(g, _)| g.mesh.id()))
-            .collect();
         self.note(event, &a.request, Some(id), 0, counts)?;
         self.retired.push(Retired {
-            compact: a.buffers.surface.compact_ids(),
+            surface: a.buffers.surface.retirement(),
             request: a.request,
-            ids,
             counts,
         });
         Ok(())
     }
-    fn sync_rooms(
-        &mut self,
-        stream: &Stream,
-        pilot: &Pilot,
-        surface: &Surface,
-        materials: &mut Assets<StandardMaterial>,
-    ) -> io::Result<()> {
+    fn sync_rooms(&mut self, stream: &Stream, pilot: &Pilot, surface: &Surface) -> io::Result<()> {
         let gone: Vec<_> = self
             .rooms
             .iter()
@@ -962,10 +930,6 @@ impl TerrainStream {
         if !gone.is_empty() {
             self.admission_dirty = true;
             self.needs_work = true;
-            self.grass_materials
-                .retain(|_, handle| handle.strong_count() > 0);
-            self.fading_blade_materials
-                .retain(|_, handle| handle.strong_count() > 0);
         }
         for name in gone {
             self.cancel_live(&name)?;
@@ -998,15 +962,6 @@ impl TerrainStream {
                         revision,
                         source: source.clone(),
                         appearance: self.appearance.clone(),
-                        material: self.grass_surface.as_ref().map_or_else(
-                            || {
-                                SurfaceMaterial::Standard(materials.add(StandardMaterial {
-                                    perceptual_roughness: 0.85,
-                                    ..default()
-                                }))
-                            },
-                            |grass| SurfaceMaterial::Grass(grass.material.clone()),
-                        ),
                         pages: BTreeMap::new(),
                         failed_coarse: default(),
                         target: None,
@@ -1064,7 +1019,7 @@ impl TerrainStream {
     }
 
     fn admit_views(&mut self, main: &str) -> io::Result<()> {
-        let budget = u128::from(self.budgets.gpu_bytes - self.shared_grass_bytes);
+        let budget = u128::from(self.budgets.gpu_bytes);
         let main_bytes = self
             .rooms
             .get(main)
@@ -1112,24 +1067,18 @@ impl TerrainStream {
             .get_mut(&index)
             .expect("resident page");
         let detail = page.fine.take().expect("active detail");
-        for entity in detail.grass_entities {
+        if let Some(entity) = detail.grass_entity {
             commands.entity(entity).despawn();
         }
-        page.coarse.buffers.surface.bind_compact(
-            &mut page.compact_entity,
-            page.entity,
-            stream.layers(space),
-            commands,
-        );
-        let mesh = &page.coarse.buffers.surface.mesh;
-        commands.entity(page.entity).insert(Mesh3d(mesh.clone()));
+        let buffer = &page.coarse.buffers.surface;
+        commands.entity(page.entity).insert(buffer.draw());
         if page.visible {
-            stream.bind_terrain_lod(space, page.entity, mesh.id());
+            buffer.rebind(space, page.entity, stream);
         }
         let r = page.coarse.request.clone();
-        let id = mesh.id();
+        let id = buffer.material.id();
         self.retire(detail.allocation, "retire")?;
-        self.note("downgrade", &r, Some(id), 0, GrassCounts::default())
+        self.note("downgrade", &r, Some(id), 0, PageStats::default())
     }
     fn next_resident_page(&self, after: Option<&ResidentPage>) -> Option<ResidentPage> {
         if let Some((name, index)) = after
@@ -1315,42 +1264,32 @@ impl TerrainStream {
         let r = a.request.clone();
         let room = self.rooms.get_mut(&r.space).expect("current room");
         let layers = stream.layers(&r.space);
-        let mesh = &a.buffers.surface.mesh;
-        let id = mesh.id();
+        let buffer = &a.buffers.surface;
+        let id = buffer.material.id();
         let counts = a.buffers.counts;
         match r.lod {
             TerrainLod::Coarse => {
                 room.near_changed = true;
                 let [min, max] = room.source.layout.page_bounds(r.coord).expect("valid page");
-                let aabb = Aabb::from_min_max(
-                    Vec3::new(min[0], room.source.bounds.min[1], min[1]),
-                    Vec3::new(max[0], room.source.bounds.max[1], max[1]),
-                );
-                let mut entity = commands.spawn((
-                    ChildOf(room.root),
-                    Mesh3d(mesh.clone()),
-                    Transform::IDENTITY,
-                    layers.clone(),
-                    aabb,
-                ));
-                room.material.insert(&mut entity);
-                let entity = entity.id();
-                if stream.bind_coarse(&r.space, entity, id, room.material.id()) {
+                let entity = commands
+                    .spawn((
+                        ChildOf(room.root),
+                        buffer.draw(),
+                        Transform::IDENTITY,
+                        layers.clone(),
+                    ))
+                    .id();
+                if stream.bind_coarse(&r.space, entity, buffer.geometry.handle.id(), id.untyped()) {
                     commands.entity(entity).insert(NoFrustumCulling);
                 }
-                let mut compact_entity = None;
-                a.buffers
-                    .surface
-                    .bind_compact(&mut compact_entity, entity, layers, commands);
                 room.pages.insert(
                     room.source.index(r.coord).expect("valid page"),
                     Draw {
-                        compact_entity,
                         visible: true,
                         coarse: a,
                         fine: None,
                         entity,
-                        fine_demand: None,
+                        fine_cost: None,
                         bounds: [min.into(), max.into()],
                         held: false,
                         failed: false,
@@ -1360,39 +1299,30 @@ impl TerrainStream {
             TerrainLod::Fine => {
                 let i = room.source.index(r.coord).expect("valid page");
                 let p = room.pages.get_mut(&i).expect("resident page");
-                a.buffers.surface.bind_compact(
-                    &mut p.compact_entity,
-                    p.entity,
-                    layers.clone(),
-                    commands,
-                );
-                commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
+                commands.entity(p.entity).insert(buffer.draw());
                 if p.visible {
-                    stream.bind_terrain_lod(&r.space, p.entity, id);
+                    buffer.rebind(&r.space, p.entity, stream);
                 }
-                let grass_entities = a
-                    .buffers
-                    .grass
-                    .iter()
-                    .map(|(g, mat)| {
-                        let mut entity = commands.spawn((
+                let mut a = a;
+                let grass_entity = a.buffers.grass.take().map(|grass| {
+                    let parent = commands
+                        .spawn((
                             ChildOf(p.entity),
-                            Mesh3d(g.mesh.clone()),
                             Transform::IDENTITY,
-                            layers.clone(),
-                        ));
-                        mat.insert(&mut entity);
-                        entity.id()
-                    })
-                    .collect();
+                            Visibility::Inherited,
+                        ))
+                        .id();
+                    commands.run_system_cached_with(spawn_grass, (grass, parent, layers));
+                    parent
+                });
                 let replaced = p.fine.replace(Fine {
                     allocation: a,
-                    grass_entities,
+                    grass_entity,
                 });
                 p.held = false;
                 self.coarse_recovery = None;
                 if let Some(old) = replaced {
-                    for entity in old.grass_entities {
+                    if let Some(entity) = old.grass_entity {
                         commands.entity(entity).despawn();
                     }
                     self.retire(old.allocation, "retire")?;
@@ -1469,30 +1399,14 @@ impl TerrainStream {
         &mut self,
         stream: &mut Stream,
         pages: &mut PageAssets,
-        materials: &mut Assets<StandardMaterial>,
-        mut fading_blades: Option<&mut Assets<grass::FadingBladeMaterial>>,
         commands: &mut Commands,
     ) -> io::Result<()> {
         if let Some(job) = self.job.take() {
-            self.job = self.poll_job(
-                job,
-                stream,
-                pages,
-                materials,
-                fading_blades.as_deref_mut(),
-                commands,
-            )?;
+            self.job = self.poll_job(job, stream, pages, commands)?;
         }
         for _ in 0..self.coarse_jobs.len() {
             let job = self.coarse_jobs.pop_front().expect("bounded coarse job");
-            if let Some(job) = self.poll_job(
-                job,
-                stream,
-                pages,
-                materials,
-                fading_blades.as_deref_mut(),
-                commands,
-            )? {
+            if let Some(job) = self.poll_job(job, stream, pages, commands)? {
                 self.coarse_jobs.push_back(job);
             }
         }
@@ -1504,8 +1418,6 @@ impl TerrainStream {
         mut job: Job,
         stream: &mut Stream,
         pages: &mut PageAssets,
-        materials: &mut Assets<StandardMaterial>,
-        fading_blades: Option<&mut Assets<grass::FadingBladeMaterial>>,
         commands: &mut Commands,
     ) -> io::Result<Option<Job>> {
         job.stale |= !self.wants_job(&job);
@@ -1513,11 +1425,11 @@ impl TerrainStream {
         match &mut job.stage {
             Stage::Reading(task) => {
                 if let Some((result, read)) = block_on(poll_once(task)) {
-                    self.note("read", r, None, read, GrassCounts::default())?;
+                    self.note("read", r, None, read, PageStats::default())?;
                     if job.stale {
                         self.record_discard(r);
                         self.reserved -= r.cost.gpu;
-                        self.note("discard", r, None, 0, GrassCounts::default())?;
+                        self.note("discard", r, None, 0, PageStats::default())?;
                         return Ok(None);
                     }
                     let built = match result {
@@ -1525,63 +1437,23 @@ impl TerrainStream {
                         Err(e) => {
                             self.reserved -= r.cost.gpu;
                             self.fail_request(r, &e)?;
-                            self.note("failed", r, None, 0, GrassCounts::default())?;
+                            self.note("failed", r, None, 0, PageStats::default())?;
                             return Ok(None);
                         }
                     };
                     self.reserved -= r.cost.gpu - built.bytes;
                     r.cost.gpu = built.bytes;
-                    if built.counts.unrepresentable > 0 {
-                        warn!(
-                            "terrain {} {:?}: skipped {} unrepresentable grass blades",
-                            r.space, r.coord, built.counts.unrepresentable
-                        );
-                    }
-                    let mut fading_blades = self.rooms[&r.space]
-                        .source
-                        .blade_fade()
-                        .filter(|_| r.lod == TerrainLod::Fine)
-                        .map(|range| {
-                            fading_blades.map(|assets| (range, assets)).ok_or_else(|| {
-                                io::Error::other("missing opt-in grass fade material assets")
-                            })
-                        })
-                        .transpose()?;
+                    let counts = built
+                        .grass
+                        .as_ref()
+                        .map_or_else(PageStats::default, |g| g.stats());
+                    let surface = pages.surface(built.surface);
+                    self.note("uploaded", r, Some(surface.material.id()), 0, counts)?;
                     job.stage = Stage::Uploading {
                         buffers: Uploaded {
-                            surface: pages.surface(built.mesh, built.compact)?,
-                            grass: built
-                                .grass
-                                .into_iter()
-                                .map(|(m, mat)| {
-                                    let [r, g, b, a] =
-                                        mat.base_color.to_srgba().to_f32_array().map(f32::to_bits);
-                                    let material = if let Some(([start, end], assets)) =
-                                        &mut fading_blades
-                                    {
-                                        SurfaceMaterial::FadingBlades(crate::stream::shared_asset(
-                                            &mut self.fading_blade_materials,
-                                            [r, g, b, a, start.to_bits(), end.to_bits()],
-                                            *assets,
-                                            || bevy::pbr::ExtendedMaterial {
-                                                base: mat,
-                                                extension: grass::BladeFade {
-                                                    limits: Vec4::new(*start, *end, 0.0, 0.0),
-                                                },
-                                            },
-                                        ))
-                                    } else {
-                                        SurfaceMaterial::Standard(crate::stream::shared_asset(
-                                            &mut self.grass_materials,
-                                            [r, g, b, a],
-                                            materials,
-                                            || mat,
-                                        ))
-                                    };
-                                    (Buffer::new(m, pages.meshes), material)
-                                })
-                                .collect(),
-                            counts: built.counts,
+                            surface,
+                            grass: built.grass,
+                            counts,
                         },
                         ready: false,
                     };
@@ -1621,21 +1493,18 @@ impl TerrainStream {
         mut job: Job,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
-        gpu: &compact::Gpu,
+        gpu: &Gpu,
     ) -> io::Result<Option<Job>> {
         if let Stage::Uploading { buffers, ready } = &mut job.stage
             && !*ready
         {
-            match buffers.confirmed(meshes, allocator, gpu) {
+            match buffers.surface.ready(gpu, meshes, allocator) {
                 Ok(true) => {
                     *ready = true;
-                    if let Some(ids) = buffers.surface.compact_ids() {
-                        ids.note("gpu_ready", buffers.surface.mesh.id());
-                    }
                     self.note(
                         "gpu_ready",
                         &job.request,
-                        Some(buffers.surface.mesh.id()),
+                        Some(buffers.surface.material.id()),
                         0,
                         buffers.counts,
                     )?;
@@ -1687,7 +1556,7 @@ impl TerrainStream {
             }
             source.build(vfs, &request, snapshot, appearance.as_deref())
         });
-        self.note("request", &r, None, 0, GrassCounts::default())?;
+        self.note("request", &r, None, 0, PageStats::default())?;
         Ok(Job {
             request: r,
             stale: false,
@@ -1934,12 +1803,6 @@ impl TerrainStream {
             }
             return self.make_coarse_space(r.cost.gpu, recovery.take(), budget, stream, commands);
         }
-        // Releases already in flight can fund a larger replacement. Wait for their ACK
-        // instead of rebuilding the same reduced page on every individual release.
-        let retiring: u64 = self.retired.iter().map(|r| r.request.cost.gpu).sum();
-        let replacement_gpu = (free + retiring)
-            .saturating_sub(gpu_headroom)
-            .min(self.device_limit);
         for name in order {
             let room = &self.rooms[&name];
             if !room.allowed || room.failed || !room.ready {
@@ -1948,19 +1811,9 @@ impl TerrainStream {
             for (_, i) in room.detail_candidates(radius) {
                 let room = self.rooms.get_mut(&name).expect("admitted room");
                 let page = room.pages.get_mut(&i).expect("resident page");
-                let demand = *page
-                    .fine_demand
-                    .get_or_insert_with(|| room.source.fine_demand(page.coarse.request.coord));
-                let cost = demand.reserve(optional_gpu.min(self.device_limit));
-                if let Some(fine) = &page.fine {
-                    // Rebuild an existing draw only when its full target fits alongside it.
-                    let target = demand.reserve(replacement_gpu);
-                    if cost.grass_candidates < target.grass_candidates
-                        || cost.grass_candidates <= fine.allocation.request.cost.grass_candidates
-                    {
-                        continue;
-                    }
-                }
+                let cost = *page
+                    .fine_cost
+                    .get_or_insert_with(|| room.source.fine_cost(page.coarse.request.coord));
                 let r = Request {
                     digest: None,
                     generation: 0,
@@ -1979,7 +1832,7 @@ impl TerrainStream {
                 }
                 if !page.held {
                     page.held = true;
-                    self.note("hold", &r, None, 0, GrassCounts::default())?;
+                    self.note("hold", &r, None, 0, PageStats::default())?;
                 }
             }
         }
@@ -2063,9 +1916,9 @@ pub(crate) fn update(
     surface: Res<Surface>,
     editor: Option<Res<Editor>>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut compact: Option<compact::UploadAssets>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut fading_blades: Option<ResMut<Assets<grass::FadingBladeMaterial>>>,
+    mut cache: ResMut<PatchMeshes>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<SurfaceMaterial>>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -2075,12 +1928,14 @@ pub(crate) fn update(
     terrain.begin_update();
     let mut pages = PageAssets {
         meshes: &mut meshes,
-        compact: compact.as_mut(),
+        cache: &mut cache,
+        images: &mut images,
+        materials: &mut materials,
     };
     let result = (|| -> io::Result<()> {
         let radius = terrain.radius();
         terrain.needs_work |= terrain.evaluated_radius.replace(radius) != Some(radius);
-        terrain.sync_rooms(&stream, &pilot, &surface, &mut materials)?;
+        terrain.sync_rooms(&stream, &pilot, &surface)?;
         for (space, (epoch, dirty, samples)) in std::mem::take(&mut stream.terrain_changes) {
             if terrain
                 .rooms
@@ -2107,13 +1962,7 @@ pub(crate) fn update(
                     recovery.revisit = true;
                 }
             }
-            terrain.poll(
-                &mut stream,
-                &mut pages,
-                &mut materials,
-                fading_blades.as_deref_mut(),
-                &mut commands,
-            )?;
+            terrain.poll(&mut stream, &mut pages, &mut commands)?;
             for (space, room) in &terrain.rooms {
                 stream.set_coverage(space, room.covered());
             }
@@ -2155,8 +2004,7 @@ pub(crate) fn observe_gpu(
     mut world: ResMut<MainWorld>,
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
-    gpu: compact::Gpu,
-    images: Res<RenderAssets<GpuImage>>,
+    gpu: Gpu,
     device: Res<RenderDevice>,
 ) {
     #[cfg(feature = "tracy")]
@@ -2165,11 +2013,6 @@ pub(crate) fn observe_gpu(
     let limit = device.limits().max_buffer_size;
     stream.needs_work |= stream.device_limit != limit;
     stream.device_limit = limit;
-    if let Some(grass) = &mut stream.grass_surface
-        && !grass.confirm(&images, &gpu.materials)
-    {
-        return;
-    }
     let result = (|| -> io::Result<()> {
         stream
             .overview
@@ -2183,64 +2026,27 @@ pub(crate) fn observe_gpu(
                 stream.coarse_jobs.push_back(job);
             }
         }
-        let mut released_grass = false;
         for i in (0..stream.retired.len()).rev() {
             if stream.retired[i]
-                .compact
-                .as_ref()
-                .is_none_or(|ids| ids.released(&gpu))
-                && stream.retired[i].ids.iter().all(|id| {
-                    meshes.get(*id).is_none()
-                        && allocator.mesh_vertex_slice(id).is_none()
-                        && allocator.mesh_index_slice(id).is_none()
-                })
+                .surface
+                .released(&gpu, &meshes, &allocator)
             {
                 let old = stream.retired.swap_remove(i);
-                if let Some(ids) = &old.compact {
-                    ids.note("gpu_release", old.ids[0]);
-                }
-                released_grass |= old.counts.meshes > 0;
                 stream.reserved -= old.request.cost.gpu;
                 stream.needs_work = true;
-                stream.note("gpu_release", &old.request, Some(old.ids[0]), 0, old.counts)?;
+                stream.note(
+                    "gpu_release",
+                    &old.request,
+                    Some(old.surface.material),
+                    0,
+                    old.counts,
+                )?;
             }
-        }
-        if released_grass {
-            stream
-                .grass_materials
-                .retain(|_, material| material.strong_count() > 0);
-            stream
-                .fading_blade_materials
-                .retain(|_, material| material.strong_count() > 0);
         }
         Ok(())
     })();
     if let Err(e) = result {
         error!("terrain GPU residency: {e}");
         world.write_message(AppExit::error());
-    }
-}
-
-pub(crate) fn install_grass(app: &mut App) {
-    let style = app
-        .world()
-        .resource::<TerrainStream>()
-        .appearance
-        .as_ref()
-        .and_then(|appearance| appearance.grass);
-    if let Some(style) = style {
-        let mut mask = None;
-        if style.compact_tufts {
-            let templates = compact::Templates::install(app, style);
-            mask = templates.mask.as_ref().map(Handle::id);
-            app.world_mut().resource_mut::<Stream>().tuft_templates = Some(templates);
-            let mut stream = app.world_mut().resource_mut::<TerrainStream>();
-            stream.shared_grass_bytes = compact::shared_bytes(style.compact_tuft_cards);
-            stream.reserved += stream.shared_grass_bytes;
-        }
-        let surface = grass::Surface::install(app, style, mask);
-        app.world_mut()
-            .resource_mut::<TerrainStream>()
-            .grass_surface = Some(surface);
     }
 }

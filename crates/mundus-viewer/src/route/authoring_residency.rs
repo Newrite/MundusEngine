@@ -27,7 +27,7 @@ const SAMPLE: [u32; 2] = [16, 16];
 const SEAM: [[u32; 2]; 4] = [[0, 0], [1, 0], [0, 1], [1, 1]];
 const HISTORY_FRAMES: u64 = 3;
 
-type SeamMeshes = [AssetId<Mesh>; 4];
+type SeamMaterials = [AssetId<bevy_wilderness::streamed::SurfaceMaterial>; 4];
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -36,7 +36,7 @@ enum Step {
     CancelRequest,
     CancelReturn { discarded: u32 },
     Visit,
-    Edited { before: SeamMeshes },
+    Edited { before: SeamMaterials },
     AwayUndo,
     HoldUndo { requested: u32, frame: u64 },
     ReturnUndo,
@@ -97,7 +97,7 @@ impl AuthoringResidencyRoute {
         )?);
         writeln!(
             events,
-            "frame,elapsed_ms,event,camera,subject,requests,discarded,resident_scenes,resident_terrain_bytes,coarse,fine,height_bits,material,seam_meshes"
+            "frame,elapsed_ms,event,camera,subject,requests,discarded,resident_scenes,resident_terrain_bytes,coarse,fine,height_bits,material,seam_materials"
         )?;
         writeln!(
             events,
@@ -138,10 +138,10 @@ impl AuthoringResidencyRoute {
             world.editor.world.resident_terrain_sample_bytes(),
         )?;
         if let Some(view) = view {
-            let meshes = view.meshes.map(handle_text).join("|");
+            let materials = view.materials.map(handle_text).join("|");
             writeln!(
                 self.events,
-                "{:08x},{},{meshes}",
+                "{:08x},{},{materials}",
                 view.sample.height.to_bits(),
                 view.sample.material,
             )
@@ -196,7 +196,7 @@ fn height_delta(number: usize) -> f32 {
 #[derive(Clone, Copy)]
 struct AnnexView {
     sample: TerrainSample,
-    meshes: SeamMeshes,
+    materials: SeamMaterials,
 }
 
 #[derive(SystemParam)]
@@ -247,7 +247,7 @@ impl RouteWorld<'_, '_> {
         };
         Ok(Some(AnnexView {
             sample,
-            meshes: [a, b, c, d],
+            materials: [a, b, c, d],
         }))
     }
 
@@ -401,7 +401,7 @@ fn record_step(
                     return Err(format!("height brush made no change in {annex}").into());
                 }
                 route.step = Step::Edited {
-                    before: view.meshes,
+                    before: view.materials,
                 };
             }
         }
@@ -418,7 +418,7 @@ fn record_step(
                 return Err(format!("terrain edit failed in {annex}").into());
             }
             let swapped = view
-                .meshes
+                .materials
                 .into_iter()
                 .zip(before)
                 .filter(|(now, old)| now != old)
@@ -432,7 +432,7 @@ fn record_step(
             }
             if swapped != SEAM.len() {
                 return Err(format!(
-                    "terrain edit did not replace all four seam meshes in {annex}"
+                    "terrain edit did not replace all four seam materials in {annex}"
                 )
                 .into());
             }
