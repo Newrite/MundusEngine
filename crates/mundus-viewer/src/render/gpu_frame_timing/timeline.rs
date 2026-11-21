@@ -239,6 +239,7 @@ pub(super) struct Frame {
     pub(super) static_uploads: StaticMeshUploadStats,
     pub(super) shadows: Option<Box<super::shadows::Sample>>,
     pub(super) camera_geometry: Option<Box<super::camera_geometry::Sample>>,
+    pub(super) terrain_occlusion: Option<Box<super::terrain_occlusion::Sample>>,
     pub(super) c3_reuse: Option<Box<super::c3_reuse::Observation>>,
     pub(super) first_return: bool,
 }
@@ -256,6 +257,7 @@ impl Frame {
             static_uploads: StaticMeshUploadStats::default(),
             shadows: None,
             camera_geometry: None,
+            terrain_occlusion: None,
             c3_reuse: None,
             first_return: false,
         }
@@ -496,7 +498,7 @@ mod tests {
                 &mut timeline,
                 &mut uploads,
                 None::<(io::Sink, Option<io::Sink>)>,
-                None::<io::Sink>,
+                None::<(io::Sink, Option<io::Sink>)>,
             )
             .unwrap();
             assert_eq!(

@@ -159,6 +159,8 @@ type DrawInputs = (
     SRes<RenderMeshInstances>,
     SRes<RenderAssets<RenderMesh>>,
     SRes<StaticMeshInstanceBuffers>,
+    Option<SRes<super::terrain_occlusion::Census>>,
+    SRes<bevy::pbr::RenderMaterialInstances>,
 );
 
 // The stock tuple returns Skip even when a preceding bind/pipeline command rejects the
@@ -173,7 +175,11 @@ impl<P: CameraPhase, C: RenderCommand<P>> RenderCommand<P> for Measured<C> {
         item: &P,
         (view, view_entity): ROQueryItem<'w, '_, Self::ViewQuery>,
         entity: Option<ROQueryItem<'w, '_, Self::ItemQuery>>,
-        (params, capture, (entities, meshes, buffers)): SystemParamItem<'w, '_, Self::Param>,
+        (params, capture, (entities, meshes, buffers, witness, materials)): SystemParamItem<
+            'w,
+            '_,
+            Self::Param,
+        >,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let result = C::render(item, view, entity, params, pass);
@@ -201,11 +207,28 @@ impl<P: CameraPhase, C: RenderCommand<P>> RenderCommand<P> for Measured<C> {
                 return None;
             }
             let batch = item.batch_range();
+            let grouped = buffers.instance_count(item.main_entity(), id);
+            if let Some(witness) = witness
+                && witness.active()
+            {
+                witness.record(
+                    P::INDEX,
+                    item.main_entity(),
+                    id,
+                    materials
+                        .instances
+                        .get(&item.main_entity())
+                        .map(|m| m.asset_id),
+                    count,
+                    batch.end - batch.start,
+                    grouped,
+                );
+            }
             Some(DrawInput {
                 mesh: id,
                 indices: count,
                 batch: batch.end - batch.start,
-                grouped: buffers.instance_count(item.main_entity(), id),
+                grouped,
             })
         });
         phase.cpu += start.elapsed();

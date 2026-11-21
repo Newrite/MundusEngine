@@ -196,6 +196,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     camera_geometry_workload: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    terrain_occlusion_witness: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     c3_reuse_diagnostics: Option<bool>,
     #[serde(deserialize_with = "specified")]
     flight_first_turn_only: Option<bool>,
@@ -340,6 +342,7 @@ pub struct Settings {
     pub gpu_frame_timing: bool,
     pub shadow_cascade_diagnostics: bool,
     pub camera_geometry_workload: bool,
+    pub terrain_occlusion_witness: bool,
     pub c3_reuse_diagnostics: bool,
     pub flight_first_turn_only: bool,
     pub shadow_mask_bypass_cascade: Option<u32>,
@@ -508,6 +511,11 @@ impl Overrides {
                 .camera_geometry_workload
                 .or(file.profiling.camera_geometry_workload)
                 .unwrap_or(false),
+            terrain_occlusion_witness: self
+                .profiling
+                .terrain_occlusion_witness
+                .or(file.profiling.terrain_occlusion_witness)
+                .unwrap_or(false),
             shadow_mask_bypass_cascade: self
                 .profiling
                 .shadow_mask_bypass_cascade
@@ -670,6 +678,11 @@ impl Overrides {
         }
         if settings.camera_geometry_workload && !settings.gpu_frame_timing {
             return Err("profiling.camera_geometry_workload requires gpu_frame_timing".into());
+        }
+        if settings.terrain_occlusion_witness && !settings.camera_geometry_workload {
+            return Err(
+                "profiling.terrain_occlusion_witness requires camera_geometry_workload".into(),
+            );
         }
         if settings.c3_reuse_diagnostics && !settings.shadow_cascade_diagnostics {
             return Err(
