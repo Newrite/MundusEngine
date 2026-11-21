@@ -71,4 +71,17 @@ The native paired test passed exact output comparison on every size transition. 
 
 The entries above are medians of per-process percentiles. Rotation balances run positions but gives some pairs the same predecessor frequently. The stress median changed direction between the contended and quiet runs even though all three lists overflowed in both. The small case cut three heap requests, and its p99 increased in the quiet set. Keep the direct writer in the viewer. The arena remains a separately reproducible experiment with no established frame-time benefit.
 
-Run the preceding commands at the experiment revision with `--features rebuild-probe,scoped-rebuild` for timing or `--features probe-count,scoped-rebuild` for counts. Raw logs preserved with this experiment include `scoped-count.log`, `scoped-fields-tests.log`, `scoped-samples-1.log` through `scoped-samples-5.log` (contended) and `quiet-scoped-1.log` through `quiet-scoped-5.log`.
+The worktree at `F:/MundusEngine/.worktrees/environment-render` holds both sets of local results under `artifacts/grass-allocator/`. The `9acd894/` directory contains the first timing run, allocation counts, viewer check and default field tests. The `4e587e3/` directory contains `scoped-count.log`, `scoped-fields-tests.log`, five contended `scoped-samples-*.log` and five `quiet-scoped-*.log` captures.
+
+Use Rust 1.100 on Windows and a clean checkout of `codex/grass-borrowed-scratch-experiment` containing `4e587e3` to reproduce the scoped test.
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path $PWD 'target/grass-scoped-probe'
+$manifest = 'vendor/bevy_grass/Cargo.toml'
+cargo test --manifest-path $manifest --release -j 2 --lib --features scoped-rebuild fields::tests:: -- --test-threads=1
+cargo test --manifest-path $manifest --release -j 2 --lib --features probe-count,scoped-rebuild fields::tests::probe::dirty_rebuild -- --ignored --nocapture --test-threads=1
+$env:MUNDUS_GRASS_RAW = '1'
+foreach ($run in 1..5) {
+    cargo test --manifest-path $manifest --release -j 2 --lib --features rebuild-probe,scoped-rebuild fields::tests::probe::dirty_rebuild -- --ignored --nocapture --test-threads=1
+}
+```
