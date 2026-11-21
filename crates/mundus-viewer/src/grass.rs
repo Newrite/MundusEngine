@@ -8,10 +8,10 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use bevy_grass::{
-    FarGrassUniform, GrassStats, GrassSystems,
+    GrassStats, GrassSystems,
     prelude::{
-        FarGrass, FarGrassPlugin, GrassField, GrassFieldOverrides, GrassGround, GrassPlugin,
-        GrassSettings, GrassStyle, GrassWindFrame,
+        FarGrassPlugin, GrassField, GrassFieldOverrides, GrassGround, GrassPlugin, GrassSettings,
+        GrassStyle,
     },
 };
 use mundus_world::{GrassPatch, GrassPatchIndex, TerrainLayout, TerrainPage};
@@ -336,10 +336,6 @@ pub(crate) fn far_cover(patches: &GrassPatchIndex, xz: [f32; 2], material: u16) 
     let amount = (coverage / footprint).min(1.0);
     let [r, g, b] = tint.map(|channel| (channel * amount / coverage) as f32);
     [r, g, b, amount as f32]
-}
-
-pub(crate) fn far_uniform(wind: &GrassWindFrame, settings: &GrassSettings) -> FarGrassUniform {
-    FarGrass::new(&GrassStyle::MEADOW).uniform(wind, settings)
 }
 
 #[cfg(test)]
