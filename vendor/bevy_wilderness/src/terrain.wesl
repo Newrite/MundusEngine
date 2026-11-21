@@ -1,5 +1,7 @@
 @if(WILDERNESS_STREAMED)
 import bevy_pbr::render::mesh_bindings::mesh;
+@if(WILDERNESS_STREAMED && WILDERNESS_SHADE && IRRADIANCE_VOLUME)
+import bevy_pbr::light_probe::irradiance_volume::sample_irradiance_volumes;
 import bevy_pbr::render::mesh_functions;
 import bevy_pbr::render::view_transformations::position_world_to_clip;
 import bevy_pbr::render::mesh_view_bindings::view;
@@ -586,11 +588,16 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
             spec_occ *= saturate(luminance / dev.baked.sky_luminance);
         }
     }
-    @if(ENVIRONMENT_MAP) {
-    let env = environment_map::environment_map_light(&li, &ranges, false);
+    var diffuse_coverage = select(0.0, 1.0, baked.found);
+    @if(WILDERNESS_STREAMED && IRRADIANCE_VOLUME)
     if !baked.found {
-        indirect += env.diffuse * diffuse_occ;
+        let sample = sample_irradiance_volumes(in.world_position.xyz, in.N, &ranges);
+        indirect += sample.rgb * diffuse_color * diffuse_occ;
+        diffuse_coverage = sample.a;
     }
+    @if(ENVIRONMENT_MAP) {
+    let env = environment_map::environment_map_light(&li, &ranges, diffuse_coverage >= 1.0);
+    indirect += env.diffuse * diffuse_occ * (1.0 - diffuse_coverage);
     indirect += env.specular * spec_occ;
     }
     if !baked.found {

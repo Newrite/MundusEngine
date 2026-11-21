@@ -8,7 +8,8 @@ mod field;
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     camera::{Exposure, Hdr, RenderTarget, visibility::RenderLayers},
-    light::{GlobalAmbientLight, IrradianceVolume},
+    light::{EnvironmentMapLight, GlobalAmbientLight, IrradianceVolume},
+    pbr::IrradianceVolumeCoverage,
     prelude::*,
     render::{
         RenderPlugin,
@@ -20,6 +21,9 @@ use bevy::{
     },
     window::ExitCondition,
     winit::WinitPlugin,
+};
+use bevy_wilderness::streamed::{
+    Page, PatchMeshes, Sample, StreamedTerrainPlugin, SurfaceMaterial,
 };
 use field::Field;
 use image::GenericImageView;
@@ -40,8 +44,12 @@ enum Stage {
     Lit,
     OtherOwner,
     Stale,
+    Empty,
+    Legacy,
+    Partial,
     Replaced,
     DirectOff,
+    Specular,
 }
 
 #[derive(Resource)]
@@ -53,13 +61,15 @@ struct Proof {
     stage: Stage,
     frames: u32,
     requested: bool,
-    pixels: [Option<[f64; 3]>; 2],
+    pixels: [Option<[[f64; 3]; 2]>; 2],
+    full_red: [f64; 2],
 }
 
 #[derive(Resource)]
 struct Fixture {
     volume: Entity,
     targets: [Handle<Image>; 2],
+    blue_specular: Handle<Image>,
 }
 
 fn main() -> Result<AppExit, Box<dyn Error>> {
@@ -103,6 +113,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         ScheduleRunnerPlugin::run_loop(Duration::from_millis(8)),
     ))
     .add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin)
+    .add_plugins((
+        bevy_grass::GrassPlugin::default(),
+        bevy_grass::FarGrassPlugin,
+        StreamedTerrainPlugin,
+    ))
     .insert_resource(Proof {
         #[cfg(feature = "dlaa")]
         dlaa: enable_dlaa,
@@ -112,6 +127,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         frames: 0,
         requested: false,
         pixels: [None; 2],
+        full_red: [0.0; 2],
     })
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(GlobalAmbientLight::NONE)
@@ -133,11 +149,32 @@ fn probe(field: &Field) -> IrradianceVolume {
     }
 }
 
+fn cubemap(images: &mut Assets<Image>, color: [u8; 4]) -> Handle<Image> {
+    let mut image = Image::new_fill(
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 6,
+        },
+        wgpu::TextureDimension::D2,
+        &color,
+        wgpu::TextureFormat::Rgba8Unorm,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_view_descriptor = Some(wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        ..default()
+    });
+    images.add(image)
+}
+
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut patches: ResMut<PatchMeshes>,
+    mut terrain_materials: ResMut<Assets<SurfaceMaterial>>,
     device: Res<bevy::render::renderer::RenderDevice>,
     #[cfg(feature = "dlaa")] proof: Res<Proof>,
     #[cfg(feature = "dlaa")] ngx: Option<Res<bevy::anti_alias::dlss::DlssSuperResolutionSupported>>,
@@ -161,19 +198,45 @@ fn setup(
         return;
     }
     let atlas = Field::new(&mut images);
+    let environment = EnvironmentMapLight {
+        diffuse_map: cubemap(&mut images, [0, 96, 0, 255]),
+        specular_map: cubemap(&mut images, [0, 0, 0, 255]),
+        intensity: 1.0,
+        ..default()
+    };
     let volume = commands
         .spawn((
             Transform::from_scale(Vec3::new(3., 3., 0.4)),
             RenderLayers::layer(0),
+            IrradianceVolumeCoverage,
         ))
         .id();
     let mesh = meshes.add(Cuboid::new(2., 2., 0.05));
     let material = materials.add(StandardMaterial {
         base_color: Color::linear_rgb(0.65, 0.65, 0.65),
         perceptual_roughness: 1.,
-        reflectance: 0.,
+        reflectance: 0.5,
         ..default()
     });
+    // Place a displaced Wilderness patch in front of the upper half of the
+    // mesh. The distinct red albedo proves the terrain pixel came from it.
+    let page = Page::new(
+        [[-0.7, -0.23], [-0.7, 0.23], [0.7, -0.23], [0.7, 0.23]].map(|[x, z]| Sample {
+            position: [x, 0.0, z],
+            normal: [0.0, 1.0, 0.0],
+            albedo: [0.28, 0.65, 0.65],
+            far_cover: [0.0; 4],
+        }),
+        vec![0, 1, 2, 2, 1, 3],
+    )
+    .expect("valid planar terrain fixture");
+    let bounds = page.bounds;
+    let (terrain, _, terrain_material) = page.upload(
+        &mut patches,
+        &mut meshes,
+        &mut images,
+        &mut terrain_materials,
+    );
     let targets = std::array::from_fn(|layer| {
         let target = images.add(Image::new_target_texture(
             WIDTH,
@@ -196,6 +259,7 @@ fn setup(
                 Exposure { ev100: 0. },
                 RenderLayers::layer(layer),
                 Hdr,
+                environment.clone(),
             ))
             .id();
         #[cfg(feature = "dlaa")]
@@ -212,6 +276,14 @@ fn setup(
             Transform::from_xyz(0., 0., -0.025),
             RenderLayers::layer(layer),
         ));
+        commands.spawn((
+            Mesh3d(terrain.handle.clone()),
+            MeshMaterial3d(terrain_material.clone()),
+            Transform::from_xyz(0., 0.60, 0.025)
+                .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            bounds,
+            RenderLayers::layer(layer),
+        ));
         target
     });
     commands.spawn((
@@ -224,7 +296,12 @@ fn setup(
         RenderLayers::from_layers(&[0, 1]),
     ));
     commands.insert_resource(atlas);
-    commands.insert_resource(Fixture { volume, targets });
+    let blue_specular = cubemap(&mut images, [0, 0, 255, 255]);
+    commands.insert_resource(Fixture {
+        volume,
+        targets,
+        blue_specular,
+    });
 }
 
 fn capture(
@@ -233,6 +310,7 @@ fn capture(
     field: Option<ResMut<Field>>,
     mut proof: ResMut<Proof>,
     mut sun: Query<&mut DirectionalLight>,
+    mut environments: Query<&mut EnvironmentMapLight, With<Camera3d>>,
     diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -253,12 +331,12 @@ fn capture(
             return;
         }
     }
-    if proof.frames == 0 && matches!(proof.stage, Stage::Lit | Stage::Replaced) {
+    if proof.frames == 0 && matches!(proof.stage, Stage::Lit | Stage::Empty) {
         commands.entity(fixture.volume).insert(probe(&field));
     }
     if let [Some(layer0), Some(layer1)] = proof.pixels {
         println!(
-            "{:?} layer0={layer0:?} layer1={layer1:?} (mean sRGB8)",
+            "{:?} layer0={layer0:?} layer1={layer1:?} (mesh, terrain mean sRGB8)",
             proof.stage
         );
         let (owner, other) = if proof.stage == Stage::Lit {
@@ -266,16 +344,18 @@ fn capture(
         } else {
             (layer1, layer0)
         };
-        let red = match proof.stage {
-            Stage::Lit | Stage::OtherOwner => owner[0] > other[0] + 20.,
-            _ => owner[0] < 3.,
-        };
-        let direct = match proof.stage {
-            Stage::DirectOff => owner[2] < 3. && other[2] < 3.,
-            _ => owner[2] > 12. && other[2] > 12. && (owner[2] - other[2]).abs() < 3.,
-        };
-        if !red || !direct || other[0] >= 3. {
-            error!("forward raster readback failed in {:?}", proof.stage);
+        if proof.stage == Stage::Lit {
+            proof.full_red = owner.map(|pixel| srgb_to_linear(pixel[0]));
+        }
+        if (proof.stage == Stage::Lit && owner[0][0] < owner[1][0] + 20.0)
+            || owner.into_iter().zip(other).zip(proof.full_red).any(
+                |((own, neighbor), full_red)| !valid_pixel(proof.stage, own, neighbor, full_red),
+            )
+        {
+            error!(
+                "forward raster coverage readback failed in {:?}",
+                proof.stage
+            );
             exit.write(AppExit::error());
             return;
         }
@@ -296,6 +376,27 @@ fn capture(
             }
             Stage::Stale => {
                 field.generation += 1;
+                field.ready_columns = 0;
+                Stage::Empty
+            }
+            Stage::Empty => {
+                // Legacy baked textures ignore alpha, including zero alpha.
+                commands
+                    .entity(fixture.volume)
+                    .remove::<IrradianceVolumeCoverage>();
+                Stage::Legacy
+            }
+            Stage::Legacy => {
+                commands
+                    .entity(fixture.volume)
+                    .insert(IrradianceVolumeCoverage);
+                field.generation += 1;
+                field.ready_columns = 1;
+                Stage::Partial
+            }
+            Stage::Partial => {
+                field.generation += 1;
+                field.ready_columns = 2;
                 field.emitter_present = false;
                 Stage::Replaced
             }
@@ -306,6 +407,12 @@ fn capture(
                 Stage::DirectOff
             }
             Stage::DirectOff => {
+                for mut environment in &mut environments {
+                    environment.specular_map = fixture.blue_specular.clone();
+                }
+                Stage::Specular
+            }
+            Stage::Specular => {
                 exit.write(AppExit::Success);
                 return;
             }
@@ -351,7 +458,7 @@ fn capture(
             move |mut event: On<ScreenshotCaptured>,
                   mut proof: ResMut<Proof>,
                   mut exit: MessageWriter<AppExit>| {
-                let result = (|| -> Result<[f64; 3], Box<dyn Error>> {
+                let result = (|| -> Result<[[f64; 3]; 2], Box<dyn Error>> {
                     let img = std::mem::take(&mut event.image)
                         .try_into_dynamic()?
                         .to_rgb8();
@@ -363,14 +470,15 @@ fn capture(
                             .directory
                             .join(format!("{:?}-layer{layer}.png", proof.stage)),
                     )?;
-                    let mut means = [0.; 3];
-                    for (_, _, pixel) in img.view(WIDTH / 2 - 16, HEIGHT / 2 - 16, 32, 32).pixels()
-                    {
-                        for (sum, value) in means.iter_mut().zip(pixel.0) {
-                            *sum += f64::from(value) / 1024.;
+                    Ok([HEIGHT / 2, HEIGHT / 4].map(|y| {
+                        let mut means = [0.; 3];
+                        for (_, _, pixel) in img.view(WIDTH / 2 - 16, y - 16, 32, 32).pixels() {
+                            for (sum, value) in means.iter_mut().zip(pixel.0) {
+                                *sum += f64::from(value) / 1024.;
+                            }
                         }
-                    }
-                    Ok(means)
+                        means
+                    }))
                 })();
                 match result {
                     Ok(means) => proof.pixels[layer] = Some(means),
@@ -382,4 +490,36 @@ fn capture(
             },
         );
     }
+}
+
+fn srgb_to_linear(code: f64) -> f64 {
+    let v = code / 255.;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn valid_pixel(stage: Stage, owner: [f64; 3], other: [f64; 3], full_red: f64) -> bool {
+    let [red, green, blue] = owner;
+    let direct = if stage == Stage::DirectOff {
+        blue < 3.0 && other[2] < 3.0
+    } else {
+        blue > 12.0 && (blue - other[2]).abs() < 3.0
+    };
+    let diffuse = match stage {
+        Stage::Lit | Stage::OtherOwner => red > 20.0 && green < 3.0,
+        Stage::Stale | Stage::Empty => red < 3.0 && (green - other[1]).abs() < 3.0,
+        Stage::Partial => {
+            // A 32x32 patch centered on x=0 samples both columns equally.
+            // The ratio is linear radiance, measured through an sRGB8 target.
+            (0.45..0.55).contains(&(srgb_to_linear(red) / full_red))
+                && (0.45..0.55).contains(&(srgb_to_linear(green) / srgb_to_linear(other[1])))
+        }
+        Stage::Legacy | Stage::Replaced | Stage::DirectOff | Stage::Specular => {
+            red < 3.0 && green < 3.0
+        }
+    };
+    direct && diffuse && other[0] < 3.0 && other[1] > 20.0
 }

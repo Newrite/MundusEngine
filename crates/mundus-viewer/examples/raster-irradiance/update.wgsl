@@ -2,6 +2,7 @@ enable wgpu_ray_query;
 
 @group(0) @binding(0) var scene: acceleration_structure;
 @group(0) @binding(1) var atlas: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(2) var<uniform> ready_columns: u32;
 
 // One deterministic quadrature direction towards a broad, off-camera luminous
 // triangle. Each probe writes the six cosine-projected ambient-cube lobes.
@@ -21,7 +22,8 @@ fn update(@builtin(global_invocation_id) id: vec3u) {
         for (var sign = 0u; sign < 2u; sign++) {
             let cosine = max(0.0, direction[axis] * select(1.0, -1.0, sign == 1u));
             let texel = id + vec3u(0, sign * n.y, axis * n.z);
-            textureStore(atlas, texel, vec4f(radiance * cosine, 1.0));
+            let coverage = select(0.0, 1.0, id.x < ready_columns);
+            textureStore(atlas, texel, vec4f(radiance * cosine * coverage, coverage));
         }
     }
 }
