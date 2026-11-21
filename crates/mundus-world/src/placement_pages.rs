@@ -223,6 +223,23 @@ impl PlacementPages {
         load().map_err(|error| resource_validation(&key, error))
     }
 
+    /// Payload bytes needed to read water and grass from this immutable snapshot.
+    pub fn environment_byte_len(&self) -> u64 {
+        self.index
+            .environment
+            .as_ref()
+            .map_or(0, |env| env.byte_len)
+    }
+
+    /// Conservative world-space geometry bounds, using the same lookup as page validation.
+    pub fn placement_bounds(&self, placement: &Placement) -> Result<Bounds, WorldError> {
+        placement.bounds_in_space(
+            &self.world.spaces[self.space_slot],
+            |id| self.geometry.base(&self.world, id),
+            |id| self.geometry.mesh(&self.world, id),
+        )
+    }
+
     pub fn placement_count(&self) -> u64 {
         self.index.placement_count
     }
