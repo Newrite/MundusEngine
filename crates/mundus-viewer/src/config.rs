@@ -20,6 +20,7 @@ use std::{
 use crate::residency::Budgets;
 
 pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32::new(128).unwrap();
+pub(crate) const DEFAULT_MESH_SCHEDULE_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
 pub(crate) const DEFAULT_GRASS_CANDIDATES_PER_PAGE: usize = 32_768;
 pub(crate) const DEFAULT_TERRAIN_DETAIL_RADIUS_METERS: f32 = 6.5;
 pub(crate) const DEFAULT_TERRAIN_EDIT_CAPTURE_BUDGET_US: NonZeroU64 =
@@ -44,6 +45,8 @@ pub struct Overrides {
     static_mesh_batch_spatial_lod: Option<bool>,
     #[serde(deserialize_with = "specified")]
     mesh_retained_detail_bytes: Option<u64>,
+    #[serde(deserialize_with = "specified")]
+    mesh_schedule_budget_us: Option<NonZeroU64>,
     #[serde(deserialize_with = "object")]
     pub mesh: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -286,6 +289,7 @@ pub struct Settings {
     pub static_mesh_batch_cell_meters: NonZeroU32,
     pub static_mesh_batch_spatial_lod: bool,
     pub mesh_retained_detail_bytes: u64,
+    pub mesh_schedule_budget_us: NonZeroU64,
     pub texture: Budgets,
     pub texture_read_ahead: bool,
     pub mesh: Budgets,
@@ -369,6 +373,10 @@ impl Overrides {
                 .or(file.texture_read_ahead)
                 .unwrap_or(true),
             mesh: self.mesh.resolve(file.mesh),
+            mesh_schedule_budget_us: self
+                .mesh_schedule_budget_us
+                .or(file.mesh_schedule_budget_us)
+                .unwrap_or(DEFAULT_MESH_SCHEDULE_BUDGET_US),
             terrain: self.terrain.resolve(file.terrain),
             terrain_coarse_jobs: self
                 .terrain_coarse_jobs
@@ -721,6 +729,21 @@ mod tests {
         }
         for value in ["-1", "1024.5", "1e100", "null"] {
             assert!(parse(&format!(r#"{{"terrain_detail_radius_meters":{value}}}"#)).is_err());
+        }
+    }
+
+    #[test]
+    fn mesh_schedule_budget_accepts_only_positive_microseconds() {
+        let parse = |json: &[u8]| -> Result<_, Box<dyn Error>> {
+            Ok(Overrides::from_json(json)?
+                .resolve(None, false, false)?
+                .mesh_schedule_budget_us
+                .get())
+        };
+        assert_eq!(parse(b"{}").unwrap(), 1_000);
+        assert_eq!(parse(br#"{"mesh_schedule_budget_us":27}"#).unwrap(), 27);
+        for value in ["0", "-1", "1.5", "null"] {
+            assert!(parse(format!(r#"{{"mesh_schedule_budget_us":{value}}}"#).as_bytes()).is_err());
         }
     }
 

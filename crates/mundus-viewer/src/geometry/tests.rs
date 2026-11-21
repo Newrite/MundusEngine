@@ -63,6 +63,14 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
 }
 
 impl MeshStream {
+    fn reconcile(&mut self) {
+        self.reconcile_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
+    }
+
+    fn schedule(&mut self) {
+        self.schedule_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
+    }
+
     pub(crate) fn update_test_demand(&mut self, projected: &PlacementDemand) {
         self.collect(projected).unwrap();
         self.reconcile();
@@ -280,6 +288,95 @@ fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_p
             }
         }
     }
+}
+
+#[test]
+fn exact_and_intermediate_ready_swaps_share_time_and_resume_with_the_same_handles() {
+    let mut s = stream().with_retained_detail_budget(1 << 20);
+    let mut meshes = Assets::default();
+    let mut middle = Vec::new();
+    for slot in 0..4 {
+        if slot != 0 {
+            let mut asset = s.index.meshes[0].clone();
+            asset.id = format!("mesh-{slot}");
+            Arc::make_mut(&mut s.index).meshes.push(asset);
+        }
+        s.demand.insert(
+            slot,
+            Demand {
+                main: Some(1),
+                spatial: true,
+                ..default()
+            },
+        );
+        s.confirm_test_lod(&mut meshes, slot, 2);
+        middle.push(s.confirm_test_lod(&mut meshes, slot, 1));
+        s.demand.get_mut(&slot).unwrap().main = Some(2);
+    }
+    s.reconcile();
+    let reserved = s.reserved();
+    let generation = s.generation;
+    // Slot 0 is an exact reversal. Slots 1–3 can improve to the retained
+    // intermediate without a read even though LOD0 exceeds the read budget.
+    s.budgets.read_bytes = 0;
+    for (&slot, d) in &mut s.demand {
+        d.main = Some(usize::from(slot == 0));
+    }
+    for advanced in [2, 4] {
+        let mut now = Instant::now();
+        let mut budget = FrameBudget::new(Duration::from_micros(1_000), || {
+            now += Duration::from_micros(600);
+            now
+        });
+        s.reconcile_with_budget(&mut budget);
+        s.schedule_with_budget(&mut budget);
+        assert_eq!(budget.completed, 2);
+        for (slot, &id) in middle.iter().enumerate() {
+            assert_eq!(s.selected(slot).unwrap().1.id() == id, slot < advanced);
+        }
+        assert_eq!(s.settled(), advanced == 4);
+        assert!(s.job.is_none() && s.retired.is_empty());
+        assert_eq!((s.reserved(), s.generation), (reserved, generation));
+    }
+}
+
+#[test]
+fn deferred_exact_swaps_leave_free_capacity_available_to_cold_coarse() {
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut s = stream().with_retained_detail_budget(1 << 20);
+    let mut meshes = Assets::default();
+    for slot in 0..3 {
+        if slot != 0 {
+            let asset = s.index.meshes[0].clone();
+            Arc::make_mut(&mut s.index).meshes.push(asset);
+        }
+        s.demand.insert(
+            slot,
+            Demand {
+                main: Some(2),
+                spatial: true,
+                ..default()
+            },
+        );
+        if slot != 2 {
+            s.confirm_test_lod(&mut meshes, slot, 2);
+            s.confirm_test_lod(&mut meshes, slot, 1);
+        }
+    }
+    s.reconcile();
+    for slot in 0..2 {
+        s.demand.get_mut(&slot).unwrap().main = Some(1);
+    }
+    let mut now = Instant::now();
+    let mut budget = FrameBudget::new(Duration::from_micros(1), || {
+        now += Duration::from_micros(2);
+        now
+    });
+    s.reconcile_with_budget(&mut budget);
+    assert!(s.ready_deferred);
+    s.schedule_with_budget(&mut budget);
+    let cold = s.job.as_ref().unwrap().allocation.tier;
+    assert_eq!((cold.slot, cold.level), (2, 2));
 }
 
 #[test]

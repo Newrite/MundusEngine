@@ -1,4 +1,4 @@
-use super::{Loaded, MeshStream, RetainedDetail, Tier};
+use super::{FrameBudget, Instant, Loaded, MeshStream, RetainedDetail, Tier};
 
 impl MeshStream {
     fn take_retained(&mut self, slot: usize) -> Loaded {
@@ -103,7 +103,7 @@ impl MeshStream {
         self.held.remove(&slot);
     }
 
-    pub(super) fn reconcile_retained(&mut self) {
+    pub(super) fn reconcile_retained(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
         // A room or batch admission change can remove the last spatial draw
         // independently of the slot's requested level.
         let changes: Vec<_> = self
@@ -121,7 +121,7 @@ impl MeshStream {
             // A prior promotion may displace an older standby to stay under cap.
             if self.retained.contains_key(&slot) {
                 if reuse {
-                    self.reuse_detail(slot);
+                    self.transfer_ready(slot, Self::reuse_detail, budget);
                 } else {
                     let old = self.take_retained(slot);
                     self.demote_or_retire(old, "retire_retained");

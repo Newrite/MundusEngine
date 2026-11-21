@@ -33,6 +33,7 @@ pub(super) struct Prefetch {
     slots: Vec<usize>,
     pub(super) wanted: BTreeMap<usize, usize>,
     pub(super) loaded: BTreeMap<usize, Loaded>,
+    pub(super) loaded_bytes: u64,
     pub(super) failed: BTreeMap<usize, usize>,
     pub(super) admit: bool,
 }
@@ -156,11 +157,7 @@ impl MeshStream {
         if self.shadow.budget == 0 {
             return 0;
         }
-        self.shadow
-            .loaded
-            .values()
-            .map(|l| l.allocation.bytes)
-            .sum::<u64>()
+        self.shadow.loaded_bytes
             + self
                 .job
                 .iter()
@@ -188,11 +185,13 @@ impl MeshStream {
         let (r, id) = (loaded.allocation, loaded.mesh.id());
         let previous = self.shadow.loaded.insert(r.tier.slot, loaded);
         debug_assert!(previous.is_none());
+        self.shadow.loaded_bytes += r.bytes;
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
 
     pub(super) fn promote_shadow(&mut self, slot: usize) {
         let mut next = self.shadow.loaded.remove(&slot).expect("shadow allocation");
+        self.shadow.loaded_bytes -= next.allocation.bytes;
         next.allocation.owner = Owner::Visible;
         // The ownership event is written after insertion so total reservation
         // includes this same physical buffer throughout the exchange.
@@ -200,7 +199,7 @@ impl MeshStream {
         self.held.remove(&slot);
     }
 
-    pub(super) fn reconcile_shadow(&mut self) {
+    pub(super) fn reconcile_shadow(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
         if self.shadow.loaded.is_empty() {
             return;
         }
@@ -215,10 +214,11 @@ impl MeshStream {
             }
         }
         for slot in promote {
-            self.promote_shadow(slot);
+            self.transfer_ready(slot, Self::promote_shadow, budget);
         }
         for slot in retire {
             let loaded = self.shadow.loaded.remove(&slot).unwrap();
+            self.shadow.loaded_bytes -= loaded.allocation.bytes;
             self.retire(loaded, "shadow_retire");
         }
     }
@@ -229,6 +229,7 @@ impl MeshStream {
                 break;
             };
             bytes = bytes.saturating_sub(l.allocation.bytes);
+            self.shadow.loaded_bytes -= l.allocation.bytes;
             self.retire(l, "shadow_retire");
         }
     }
