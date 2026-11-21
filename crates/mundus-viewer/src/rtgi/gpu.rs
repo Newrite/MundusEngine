@@ -1,0 +1,388 @@
+use super::{
+    Dispatch, Job,
+    scene::{Geometry, Product, linear, write_floats},
+};
+use bevy::{
+    prelude::*,
+    render::{
+        render_asset::RenderAssets,
+        renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQueue},
+        texture::GpuImage,
+    },
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
+use wgpu::util::DeviceExt;
+mod batches;
+
+const TIMED_BLAS: u32 = (wgpu::QUERY_SET_MAX_QUERIES - 2) / 2;
+
+struct Build {
+    serial: u64,
+    next: usize,
+    created: u32,
+    timestamp: wgpu::QuerySet,
+    upload_us: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    meshes: HashMap<Product, wgpu::Blas>,
+    build: Option<Build>,
+    trace: Option<batches::Trace>,
+    submitted: u64,
+}
+
+fn buffer(
+    device: &wgpu::Device,
+    name: &str,
+    bytes: &[u8],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(name),
+        contents: bytes,
+        usage,
+    })
+}
+
+fn build_mesh(
+    raw: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    product: &Geometry,
+    build: &mut Build,
+) -> wgpu::Blas {
+    let start = Instant::now();
+    let vertices = buffer(
+        raw,
+        "room ray vertices",
+        &product.vertices,
+        wgpu::BufferUsages::BLAS_INPUT,
+    );
+    build.upload_us += start.elapsed().as_micros() as u64;
+    let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: wgpu::VertexFormat::Float32x3,
+        vertex_count: (product.vertices.len() / 12) as u32,
+        index_format: None,
+        index_count: None,
+        flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+    };
+    let blas = raw.create_blas(
+        &wgpu::CreateBlasDescriptor {
+            label: Some("room rigid product"),
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        },
+        wgpu::BlasGeometrySizeDescriptors::Triangles {
+            descriptors: vec![size.clone()],
+        },
+    );
+    if build.created < TIMED_BLAS {
+        encoder.write_timestamp(&build.timestamp, 2 * build.created);
+    }
+    encoder.build_acceleration_structures(
+        [wgpu::BlasBuildEntry {
+            blas: &blas,
+            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                size: &size,
+                vertex_buffer: &vertices,
+                first_vertex: 0,
+                vertex_stride: 12,
+                index_buffer: None,
+                first_index: None,
+                transform_buffer: None,
+                transform_buffer_offset: None,
+            }]),
+        }]
+        .iter(),
+        [],
+    );
+    if build.created < TIMED_BLAS {
+        encoder.write_timestamp(&build.timestamp, 2 * build.created + 1);
+    }
+    build.created += 1;
+    blas
+}
+
+#[derive(Resource)]
+pub(super) struct Pipeline(wgpu::ComputePipeline);
+
+pub(super) fn init(mut commands: Commands, device: Res<RenderDevice>, adapter: Res<RenderAdapter>) {
+    if !super::device_support(&device, &adapter) {
+        return;
+    }
+    let raw = device.wgpu_device();
+    let shader = raw.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("room ray irradiance"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("trace.wgsl").into()),
+    });
+    commands.insert_resource(Pipeline(raw.create_compute_pipeline(
+        &wgpu::ComputePipelineDescriptor {
+            label: Some("trace room diffuse bounce"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("update"),
+            compilation_options: default(),
+            cache: None,
+        },
+    )));
+}
+
+fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, String> {
+    let limits = raw.limits();
+    if job.room.instances.len() > limits.max_tlas_instance_count as usize
+        || job.room.products.iter().any(|g| {
+            g.vertices.len() / 36 > limits.max_blas_primitive_count as usize
+                || g.vertices.len() as u64 > limits.max_buffer_size
+        })
+        || [job.room.normals.len(), job.room.materials.len()]
+            .into_iter()
+            .any(|n| n as u64 > limits.max_storage_buffer_binding_size as u64)
+    {
+        return Err("room exceeds enabled GPU ray limits".into());
+    }
+    let keys: HashSet<_> = job.room.products.iter().map(|g| g.key).collect();
+    cache.meshes.retain(|key, _| keys.contains(key));
+    let count = ((keys.len() - cache.meshes.len()) as u32).min(TIMED_BLAS) * 2 + 2;
+    Ok(Build {
+        serial: job.id,
+        next: 0,
+        created: 0,
+        upload_us: 0,
+        timestamp: raw.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("room ray build and trace"),
+            ty: wgpu::QueryType::Timestamp,
+            count,
+        }),
+    })
+}
+
+pub(super) fn update(
+    dispatch: Res<Dispatch>,
+    device: Res<RenderDevice>,
+    pipeline: Option<Res<Pipeline>>,
+    queue: Res<RenderQueue>,
+    images: Res<RenderAssets<GpuImage>>,
+    mut cache: Local<Cache>,
+    mut ctx: RenderContext,
+) {
+    let Some(job) = &dispatch.0 else {
+        cache.build = None;
+        cache.trace = None;
+        return;
+    };
+    if cache.submitted == job.id {
+        return;
+    }
+    let Some(pipeline) = pipeline else {
+        return;
+    };
+    let Some(image) = images.get(job.atlas.id()) else {
+        return;
+    };
+    let raw = device.wgpu_device();
+    if let Some(mut trace) = cache.trace.take().filter(|t| t.serial() == job.id) {
+        let encoder = ctx.command_encoder();
+        match trace.step(job, raw, encoder, &queue, &pipeline.0) {
+            Ok(false) => cache.trace = Some(trace),
+            Ok(true) => {
+                finish(raw, encoder, &queue, job, trace);
+                cache.submitted = job.id;
+            }
+            Err(error) => {
+                *job.receipt.lock().unwrap() = Some(Err(error));
+                cache.submitted = job.id;
+            }
+        }
+        return;
+    }
+    let mut build = match cache.build.take().filter(|b| b.serial == job.id) {
+        Some(build) => build,
+        None => match begin(job, raw, &mut cache) {
+            Ok(build) => build,
+            Err(reason) => {
+                *job.receipt.lock().unwrap() = Some(Err(reason));
+                cache.submitted = job.id;
+                return;
+            }
+        },
+    };
+    let start = Instant::now();
+    let encoder = ctx.command_encoder();
+    while let Some(product) = job.room.products.get(build.next) {
+        cache
+            .meshes
+            .entry(product.key)
+            .or_insert_with(|| build_mesh(raw, encoder, product, &mut build));
+        build.next += 1;
+        if start.elapsed().as_micros() >= u128::from(job.settings.build_budget_us) {
+            cache.build = Some(build);
+            return;
+        }
+    }
+    let upload = Instant::now();
+    let mut tlas = raw.create_tlas(&wgpu::CreateTlasDescriptor {
+        label: Some("room ray placements"),
+        max_instances: job.room.instances.len() as u32,
+        flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+    });
+    for (i, instance) in job.room.instances.iter().enumerate() {
+        let mesh = &cache.meshes[&job.room.products[instance.product].key];
+        tlas[i] = Some(wgpu::TlasInstance::new(
+            mesh,
+            instance.transform,
+            i as u32,
+            0xff,
+        ));
+    }
+    let room = &job.room;
+    let lo = Vec3::from_array(room.bounds.min);
+    let extent = Vec3::from_array(room.bounds.max) - lo;
+    let mut params = Vec::with_capacity(64);
+    write_floats(&mut params, lo.to_array());
+    params.extend_from_slice(&job.settings.rays_per_probe.to_le_bytes());
+    write_floats(&mut params, extent.extend(extent.length() + 0.1).to_array());
+    write_floats(
+        &mut params,
+        (-Vec3::from_array(room.sun.direction).normalize())
+            .extend(0.)
+            .to_array(),
+    );
+    write_floats(
+        &mut params,
+        (Vec3::from_array(linear(room.sun.color)) * room.sun.illuminance)
+            .extend(0.)
+            .to_array(),
+    );
+    params.extend_from_slice(&[0; 16]);
+    let params = buffer(
+        raw,
+        "ray field grid and sun",
+        &params,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    );
+    let materials = buffer(
+        raw,
+        "ray instance surfaces",
+        &room.materials,
+        wgpu::BufferUsages::STORAGE,
+    );
+    let normals = buffer(
+        raw,
+        "ray triangle normals",
+        &room.normals,
+        wgpu::BufferUsages::STORAGE,
+    );
+    let counts = buffer(
+        raw,
+        "ray field coverage receipt",
+        &[0; 32],
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let bindings = [
+        tlas.as_binding(),
+        wgpu::BindingResource::TextureView(&image.texture_view),
+        params.as_entire_binding(),
+        materials.as_entire_binding(),
+        normals.as_entire_binding(),
+        counts.as_entire_binding(),
+    ];
+    let entries = bindings
+        .into_iter()
+        .enumerate()
+        .map(|(i, resource)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource,
+        })
+        .collect::<Vec<_>>();
+    let group = raw.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("room ray resources"),
+        layout: &pipeline.0.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    build.upload_us += upload.elapsed().as_micros() as u64;
+    let base = build.created.min(TIMED_BLAS) * 2;
+    encoder.write_timestamp(&build.timestamp, base);
+    encoder.build_acceleration_structures([], [&tlas]);
+    encoder.write_timestamp(&build.timestamp, base + 1);
+    cache.trace = Some(batches::Trace::new(raw, build, group, params, counts));
+}
+
+fn finish(
+    raw: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    queue: &RenderQueue,
+    job: &Job,
+    trace: batches::Trace,
+) {
+    let first_us = trace.first_us;
+    let max_probes = trace.max_probes;
+    let (build, trace_us, batches, peak_us) =
+        (trace.build, trace.total_us, trace.batches, trace.peak_us);
+    let n = build.created.min(TIMED_BLAS);
+    let times = u64::from(n * 2 + 2) * 8;
+    let resolve = raw.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("room ray query resolve"),
+        size: times,
+        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read = raw.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("room ray receipt readback"),
+        size: times + 32,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.resolve_query_set(&build.timestamp, 0..n * 2 + 2, &resolve, 0);
+    encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, times);
+    encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, 32);
+    let mapped = read.clone();
+    let receipt = Arc::clone(&job.receipt);
+    let owner = job.owner.clone();
+    let serial = job.id;
+    let rays = job.settings.grid.into_iter().product::<u32>() * job.settings.rays_per_probe;
+    let instance_count = job.room.instances.len();
+    let created = build.created;
+    let reused = job.room.products.len() - created as usize;
+    let upload_us = build.upload_us;
+    let ms = f64::from(queue.get_timestamp_period()) / 1e6;
+    let gpu_budget_us = job.settings.gpu_budget_us;
+    encoder.map_buffer_on_submit(&read, wgpu::MapMode::Read, .., move |result| {
+        let outcome = result.map_err(|e| e.to_string()).and_then(|()| {
+            let data = mapped.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+            let tick = |i: usize| u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
+            let n = n as usize;
+            let blas_ticks = (0..n).map(|i| tick(2 * i + 1).wrapping_sub(tick(2 * i))).sum::<u64>();
+            let blas_ms = blas_ticks as f64 * ms;
+            let tlas_ms = tick(2 * n + 1).wrapping_sub(tick(2 * n)) as f64 * ms;
+            let [hits, known, lit, occluded, covered_lobes, lit_lobes, peak, unknown] =
+                std::array::from_fn(|i| {
+                    let offset = times as usize + i * 4;
+                    u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+                });
+            drop(data);
+            mapped.unmap();
+            let max_radiance = f32::from_bits(peak);
+            info!(
+                "ray_irradiance gpu space={} room_revision={} generation={serial} crossing={} \
+                 blas_new={created} blas_reused={reused} blas_timed={n} tlas_instances={instance_count} \
+                 cpu_upload_us={upload_us} blas_ms={blas_ms:.4} tlas_ms={tlas_ms:.4} \
+                 gpu_budget_us={gpu_budget_us} trace_us={trace_us:.2} batches={batches} \
+                 peak_batch_us={peak_us:.2} first_probe_us={first_us:.2} max_batch_probes={max_probes} \
+                 primary_rays={rays} hits={hits} known={known} unknown={unknown} sun_visible={lit} \
+                 sun_occluded={occluded} covered_lobes={covered_lobes} lit_lobes={lit_lobes} \
+                 max_radiance={max_radiance}",
+                owner.space, owner.revision, owner.crossing
+            );
+            if known + unknown != rays || !max_radiance.is_finite() {
+                return Err("GPU ray count or radiance receipt is invalid".into());
+            }
+            Ok(())
+        });
+        *receipt.lock().unwrap() = Some(outcome);
+    });
+}
