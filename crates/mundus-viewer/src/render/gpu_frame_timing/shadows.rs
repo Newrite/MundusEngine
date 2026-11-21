@@ -7,8 +7,8 @@ use bevy::{
     pbr::{
         ExtractedDirectionalLight, LightEntity, PendingShadowQueues, PreparedMaterial,
         PrepassViewBindGroup, PreprocessBindGroups, PreprocessPipelines, RenderMaterialInstances,
-        RenderMeshInstances, Shadow, ShadowView, StaticMeshInstanceBuffers, StaticMeshShadowLods,
-        ViewLightEntities,
+        RenderMeshInstances, Shadow, ShadowMaskBypass, ShadowView, StaticMeshInstanceBuffers,
+        StaticMeshShadowLods, ViewLightEntities,
     },
     prelude::*,
     render::{
@@ -22,7 +22,7 @@ use bevy::{
         render_phase::ViewBinnedRenderPhases,
         render_resource::{PipelineCache, PrimitiveTopology},
         sync_world::MainEntity,
-        view::{ExtractedView, NoIndirectDrawing, ViewUniformOffset},
+        view::{ExtractedView, NoIndirectDrawing, RetainedViewEntity, ViewUniformOffset},
     },
 };
 use std::{
@@ -34,14 +34,33 @@ const CADENCE: u64 = 8;
 const MAX_VIEWS: usize = 32;
 const MAX_MESH_ROWS: usize = 512;
 
-pub(super) const HEADER: &str = "flight_row,record_type,view_kind,camera,light_kind,light,subview,shadow_view,texel_size,far_bound,direct,occlusion,phase_present,pending_entities,batchable_bins,multidraw_sets,nonmesh_bins,mesh_handle,queued,ready_static,instances,indexed_triangles,unready_static,unsupported_static,other_unbatchable,omitted_mesh_bins,omitted_views,effective_mesh_handle,source_indexed_triangles,replaced_static,replaced_instances";
+pub(super) const HEADER: &str = "flight_row,record_type,view_kind,camera,light_kind,light,subview,shadow_view,texel_size,far_bound,direct,occlusion,phase_present,pending_entities,batchable_bins,multidraw_sets,nonmesh_bins,mesh_handle,queued,ready_static,instances,indexed_triangles,unready_static,unsupported_static,other_unbatchable,omitted_mesh_bins,omitted_views,effective_mesh_handle,source_indexed_triangles,replaced_static,replaced_instances,standard_mask_instances,standard_mask_indexed_triangles,mask_bypass";
 
 #[derive(Resource, Default)]
 struct CameraRoles {
     active: Option<(Entity, Entity)>,
 }
 
-pub(super) fn install(app: &mut App) {
+pub(super) fn install(app: &mut App, mask_bypass_cascade: Option<u32>) {
+    if let Some(cascade) = mask_bypass_cascade {
+        app.sub_app_mut(RenderApp)
+            .init_resource::<ShadowMaskBypass>()
+            .add_systems(
+                ExtractSchedule,
+                move |surface: Extract<Option<Res<Surface>>>,
+                      pilot: Extract<Res<crate::Pilot>>,
+                      stream: Extract<Res<crate::stream::Stream>>,
+                      mut bypass: ResMut<ShadowMaskBypass>| {
+                    bypass.view = surface.as_ref().and_then(|s| {
+                        Some(RetainedViewEntity::new(
+                            stream.exterior_sun(&pilot.space)?.into(),
+                            Some(s.main_camera.into()),
+                            cascade,
+                        ))
+                    });
+                },
+            );
+    }
     app.sub_app_mut(RenderApp)
         .init_resource::<CameraRoles>()
         .add_systems(ExtractSchedule, extract_cameras)
@@ -66,6 +85,8 @@ struct Counts {
     source_triangles: u64,
     replaced: u64,
     replaced_instances: u64,
+    mask_instances: u64,
+    mask_triangles: u64,
     unready: u64,
     unsupported: u64,
     other: u64,
@@ -79,6 +100,8 @@ impl Counts {
         self.source_triangles += rhs.source_triangles;
         self.replaced += rhs.replaced;
         self.replaced_instances += rhs.replaced_instances;
+        self.mask_instances += rhs.mask_instances;
+        self.mask_triangles += rhs.mask_triangles;
         self.unready += rhs.unready;
         self.unsupported += rhs.unsupported;
         self.other += rhs.other;
@@ -92,6 +115,7 @@ struct ViewSample {
     light: Entity,
     subview: u32,
     shadow: Entity,
+    mask_bypass: bool,
     texel_size: Option<f32>,
     far_bound: Option<f32>,
     direct: bool,
@@ -122,6 +146,7 @@ struct Phases<'w> {
     pipelines: Res<'w, PipelineCache>,
     allocator: Res<'w, MeshAllocator>,
     shadow_lods: Option<Res<'w, StaticMeshShadowLods>>,
+    mask_bypass: Option<Res<'w, ShadowMaskBypass>>,
     preprocessing: Option<Res<'w, PreprocessPipelines>>,
     support: Res<'w, GpuPreprocessingSupport>,
     prepass: Res<'w, PrepassViewBindGroup>,
@@ -133,22 +158,26 @@ struct Phases<'w> {
 impl Phases<'_> {
     // The depth-only opaque command binds an empty group. The material prepass
     // must be able to bind the current material even if its bin survived a reload.
-    fn material_ready(&self, entity: MainEntity, expected: Option<u32>) -> bool {
+    // Returns whether the prepared draw uses a StandardMaterial mask.
+    fn ready_mask(&self, entity: MainEntity, expected: Option<u32>) -> Option<bool> {
         let Some(expected) = expected else {
-            return true;
+            // StandardMaterial uses its own prepass shader, including in the bypass.
+            return Some(false);
         };
-        let Some(instance) = self.material_instances.instances.get(&entity) else {
-            return false;
-        };
-        let Some(material) = self.materials.get(instance.asset_id) else {
-            return false;
-        };
-        material.binding.group.0 == expected
+        let instance = self.material_instances.instances.get(&entity)?;
+        let material = self.materials.get(instance.asset_id)?;
+        let ready = material.binding.group.0 == expected
             && self
                 .material_groups
                 .get(&instance.asset_id.type_id())
                 .and_then(|allocator| allocator.get(material.binding.group))
-                .is_some_and(|group| group.bind_group().is_some())
+                .is_some_and(|group| group.bind_group().is_some());
+        ready.then(|| {
+            ShadowMaskBypass::eligible_material(
+                instance.asset_id.type_id(),
+                material.properties.alpha_mode,
+            )
+        })
     }
 }
 
@@ -236,6 +265,8 @@ fn observe(
             light: id.main_entity.id(),
             subview: id.subview_index,
             shadow,
+            mask_bypass: kind == "directional"
+                && phases.mask_bypass.as_ref().and_then(|b| b.view) == Some(id),
             texel_size,
             far_bound,
             direct,
@@ -290,10 +321,12 @@ fn observe(
                             bin_counts.unready += 1;
                         } else if !direct || occlusion || triangles.is_none() {
                             bin_counts.unsupported += 1;
-                        } else if let Some(triangles) = triangles.filter(|_| {
-                            inputs_ready
-                                && phases.material_ready(entity, batch.material_bind_group_index)
-                        }) {
+                        } else if inputs_ready
+                            && let (Some(triangles), Some(masked)) = (
+                                triangles,
+                                phases.ready_mask(entity, batch.material_bind_group_index),
+                            )
+                        {
                             let n = u64::from(instances);
                             let alternate = phases.shadow_lods.as_ref().and_then(|lods| {
                                 lods.replacement(
@@ -317,6 +350,10 @@ fn observe(
                             counts.instances += n;
                             counts.triangles += n * effective_triangles;
                             counts.source_triangles += n * triangles;
+                            if masked {
+                                counts.mask_instances += n;
+                                counts.mask_triangles += n * effective_triangles;
+                            }
                         } else {
                             bin_counts.unready += 1;
                         }
@@ -423,6 +460,9 @@ fn record(
         opt(counts.map(|c| c.source_triangles)),
         opt(counts.map(|c| c.replaced)),
         opt(counts.map(|c| c.replaced_instances)),
+        opt(counts.map(|c| c.mask_instances)),
+        opt(counts.map(|c| c.mask_triangles)),
+        opt(view.map(|v| v.mask_bypass)),
     ];
     writeln!(out, "{}", fields.join(","))
 }
@@ -432,6 +472,68 @@ mod tests {
     use super::*;
     use crate::render::gpu_frame_timing::timeline::{Clock, RenderTimeline, Snapshot};
     use std::sync::{Arc, atomic::AtomicU64};
+
+    #[test]
+    fn shadow_mask_bypass_preserves_other_alpha_modes_and_custom_materials() {
+        use std::any::TypeId;
+        let standard = TypeId::of::<StandardMaterial>();
+        assert!(ShadowMaskBypass::eligible_material(
+            standard,
+            AlphaMode::Mask(0.45)
+        ));
+        assert!(!ShadowMaskBypass::eligible_material(
+            TypeId::of::<crate::render::Aperture>(),
+            AlphaMode::Mask(0.45)
+        ));
+        for alpha in [
+            AlphaMode::Opaque,
+            AlphaMode::Blend,
+            AlphaMode::AlphaToCoverage,
+            AlphaMode::Premultiplied,
+            AlphaMode::Add,
+            AlphaMode::Multiply,
+        ] {
+            assert!(!ShadowMaskBypass::eligible_material(standard, alpha));
+        }
+    }
+
+    #[test]
+    fn shadow_mask_bypass_respecializes_old_and_new_owners_only_on_change() {
+        use bevy::{
+            pbr::{LightKeyCache, check_views_lights_need_specialization},
+            render::camera::DirtySpecializations,
+        };
+        let mut app = App::new();
+        app.init_resource::<LightKeyCache>()
+            .init_resource::<DirtySpecializations>()
+            .init_resource::<ViewBinnedRenderPhases<Shadow>>()
+            .add_systems(Update, check_views_lights_need_specialization);
+        let sun = app.world_mut().spawn_empty().id().into();
+        let mut target =
+            || RetainedViewEntity::new(sun, Some(app.world_mut().spawn_empty().id().into()), 3);
+        let first = target();
+        let second = target();
+        for (view, expected) in [
+            (Some(first), vec![first]),
+            (Some(first), vec![]),
+            (Some(second), vec![first, second]),
+            (None, vec![second]),
+        ] {
+            app.world_mut()
+                .resource_mut::<DirtySpecializations>()
+                .views
+                .clear();
+            if view.is_some() {
+                app.insert_resource(ShadowMaskBypass { view });
+            } else {
+                app.world_mut().remove_resource::<ShadowMaskBypass>();
+            }
+            app.update();
+            let dirty = &app.world().resource::<DirtySpecializations>().views;
+            assert_eq!(dirty.len(), expected.len());
+            assert!(expected.iter().all(|view| dirty.contains(view)));
+        }
+    }
 
     #[test]
     fn sparse_csv_separates_unobserved_views_and_physical_mesh_workload() {
@@ -449,6 +551,8 @@ mod tests {
                     source_triangles: 81,
                     replaced: 2,
                     replaced_instances: 9,
+                    mask_instances: 7,
+                    mask_triangles: 21,
                     unready: 1,
                     unsupported: 3,
                     other: 4,
@@ -462,6 +566,7 @@ mod tests {
                         light: Entity::PLACEHOLDER,
                         subview: 2,
                         shadow: Entity::PLACEHOLDER,
+                        mask_bypass: true,
                         texel_size: Some(0.25),
                         far_bound: Some(64.),
                         direct: true,
@@ -494,7 +599,7 @@ mod tests {
         assert_eq!(rows[3][17], handle_text(AssetId::<Mesh>::default()));
         assert_eq!(&rows[3][18..25], ["10", "2", "9", "27", "1", "3", "4"]);
         assert_eq!(&rows[2][18..25], &rows[3][18..25]);
-        assert_eq!(&rows[3][28..], ["81", "2", "9"]);
+        assert_eq!(&rows[3][28..], ["81", "2", "9", "7", "21", "true"]);
         assert!(rows[2][27].is_empty());
         assert_eq!(rows[3][27], handle_text(AssetId::<Mesh>::default()));
     }

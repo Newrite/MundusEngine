@@ -167,6 +167,7 @@ pub(crate) fn install(
     app: &mut App,
     directory: &Path,
     shadow_diagnostics: bool,
+    mask_bypass_cascade: Option<u32>,
 ) -> io::Result<JoinHandle<io::Result<()>>> {
     let csv = BufWriter::new(File::create(directory.join("gpu_frame_timing.csv"))?);
     let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
@@ -183,7 +184,7 @@ pub(crate) fn install(
     let extracted_row = Arc::new(AtomicU64::new(0));
     timeline::install(app, clock, extracted_row.clone(), jobs.clone());
     if shadow_diagnostics {
-        shadows::install(app);
+        shadows::install(app, mask_bypass_cascade);
     }
     app.sub_app_mut(RenderApp)
         .init_resource::<StaticMeshUploadStats>()

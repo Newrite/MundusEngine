@@ -177,6 +177,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     shadow_cascade_diagnostics: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    shadow_mask_bypass_cascade: Option<u32>,
+    #[serde(deserialize_with = "specified")]
     startup_coverage: Option<bool>,
 }
 
@@ -304,6 +306,7 @@ pub struct Settings {
     pub tracy: bool,
     pub gpu_frame_timing: bool,
     pub shadow_cascade_diagnostics: bool,
+    pub shadow_mask_bypass_cascade: Option<u32>,
     pub startup_coverage: bool,
 }
 
@@ -446,6 +449,10 @@ impl Overrides {
                 .shadow_cascade_diagnostics
                 .or(file.profiling.shadow_cascade_diagnostics)
                 .unwrap_or(false),
+            shadow_mask_bypass_cascade: self
+                .profiling
+                .shadow_mask_bypass_cascade
+                .or(file.profiling.shadow_mask_bypass_cascade),
             tracy: self
                 .profiling
                 .tracy
@@ -563,6 +570,17 @@ impl Overrides {
         }
         if settings.gpu_frame_timing && !terrain_flight_route {
             return Err("profiling.gpu_frame_timing requires --terrain-flight-route".into());
+        }
+        if let Some(index) = settings.shadow_mask_bypass_cascade {
+            let count = settings
+                .exterior_view
+                .shadows
+                .map_or(2, |s| s.cascade_count);
+            if !settings.shadow_cascade_diagnostics || index as usize >= count {
+                return Err(format!(
+                    "profiling.shadow_mask_bypass_cascade requires shadow_cascade_diagnostics and a cascade index below {count}"
+                ).into());
+            }
         }
         if settings.shadow_cascade_diagnostics && !settings.gpu_frame_timing {
             return Err(
@@ -928,6 +946,32 @@ mod tests {
         assert!(on().resolve(None, false, true).unwrap().gpu_frame_timing);
         assert!(on().resolve(None, false, false).is_err());
         assert!(Overrides::from_json(br#"{"profiling":{"gpu_frame_timing":null}}"#).is_err());
+    }
+
+    #[test]
+    fn shadow_mask_bypass_requires_a_measured_flight_and_existing_cascade() {
+        let parse = |index: &str, diagnostic, route| -> Result<Settings, Box<dyn Error>> {
+            let json = format!(
+                r#"{{"exterior_shadows":{{"cascade_count":4}},"profiling":{{"gpu_frame_timing":true,"shadow_cascade_diagnostics":{diagnostic},"shadow_mask_bypass_cascade":{index}}}}}"#
+            );
+            Overrides::from_json(json.as_bytes())?.resolve(None, false, route)
+        };
+        assert_eq!(
+            parse("3", true, true).unwrap().shadow_mask_bypass_cascade,
+            Some(3)
+        );
+        assert!(parse("3", false, true).is_err());
+        assert!(parse("3", true, false).is_err());
+        for invalid in ["4", "-1", "null", "1.5"] {
+            assert!(parse(invalid, true, true).is_err());
+        }
+        assert!(
+            Overrides::default()
+                .resolve(None, false, false)
+                .unwrap()
+                .shadow_mask_bypass_cascade
+                .is_none()
+        );
     }
 
     #[test]

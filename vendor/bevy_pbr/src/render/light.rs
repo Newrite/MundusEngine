@@ -2367,12 +2367,34 @@ pub struct SpecializedShadowMaterialViewPipelineCache {
     map: MainEntityHashMap<(CachedRenderPipelineId, DrawFunctionId, bool)>,
 }
 
+/// Profiling control that treats StandardMaterial alpha masks as solid coverage
+/// in one directional shadow view. Camera and material identities stay intact.
+#[derive(Resource, Default)]
+pub struct ShadowMaskBypass {
+    pub view: Option<RetainedViewEntity>,
+}
+
+impl ShadowMaskBypass {
+    /// Materials whose shadow samples are included in the diagnostic.
+    pub fn eligible_material(material_type: TypeId, alpha: AlphaMode) -> bool {
+        material_type == TypeId::of::<StandardMaterial>() && matches!(alpha, AlphaMode::Mask(_))
+    }
+}
+
 pub fn check_views_lights_need_specialization(
     view_light_entities: Query<(&LightEntity, &ExtractedView)>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     mut light_key_cache: ResMut<LightKeyCache>,
     mut dirty_specializations: ResMut<DirtySpecializations>,
+    bypass: Option<Res<ShadowMaskBypass>>,
+    mut previous_bypass: Local<Option<RetainedViewEntity>>,
 ) {
+    let target = bypass.and_then(|b| b.view);
+    if target != *previous_bypass {
+        dirty_specializations.views.extend(*previous_bypass);
+        dirty_specializations.views.extend(target);
+        *previous_bypass = target;
+    }
     for (light_entity, extracted_view_light) in &view_light_entities {
         if !shadow_render_phases.contains_key(&extracted_view_light.retained_view_entity) {
             continue;
@@ -2424,6 +2446,7 @@ pub struct PendingShadowQueues(pub PendingQueues);
 
 #[derive(SystemParam)]
 pub(crate) struct SpecializeShadowsSystemParam<'w, 's> {
+    mask_bypass: Option<Res<'w, ShadowMaskBypass>>,
     render_meshes: Res<'w, RenderAssets<RenderMesh>>,
     render_mesh_instances: Res<'w, RenderMeshInstances>,
     render_materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
@@ -2449,6 +2472,7 @@ pub(crate) fn specialize_shadows(
 
     {
         let SpecializeShadowsSystemParam {
+            mask_bypass,
             render_meshes,
             render_mesh_instances,
             render_materials,
@@ -2465,6 +2489,9 @@ pub(crate) fn specialize_shadows(
 
         for (light_entity, extracted_view_light) in &view_light_entities {
             all_shadow_views.insert(extracted_view_light.retained_view_entity);
+            let bypass_mask = matches!(light_entity, LightEntity::Directional { .. })
+                && mask_bypass.as_ref().and_then(|b| b.view)
+                    == Some(extracted_view_light.retained_view_entity);
 
             if !shadow_render_phases.contains_key(&extracted_view_light.retained_view_entity) {
                 continue;
@@ -2583,6 +2610,15 @@ pub(crate) fn specialize_shadows(
                 }
 
                 mesh_key |= match material.properties.alpha_mode {
+                    alpha
+                        if bypass_mask
+                            && ShadowMaskBypass::eligible_material(
+                                material_instance.asset_id.type_id(),
+                                alpha,
+                            ) =>
+                    {
+                        MeshPipelineKey::NONE
+                    }
                     AlphaMode::Mask(_)
                     | AlphaMode::Blend
                     | AlphaMode::Premultiplied
