@@ -80,6 +80,7 @@ impl MaterialExtension for TuftExtension {
 
 pub(crate) struct Templates {
     pub(super) mask: Option<Handle<Image>>,
+    pub(super) surface_mask_fraction: Option<f32>,
     diffuse_transmission: f32,
     meshes: Vec<Buffer>,
 }
@@ -87,11 +88,21 @@ impl Templates {
     pub(super) fn install(app: &mut App, style: crate::config::TerrainGrass) -> Arc<Self> {
         let cards = style.compact_tuft_cards;
         app.add_plugins(MaterialPlugin::<TuftMaterial>::default());
-        let mask = cards.then(|| {
-            app.world_mut()
-                .resource_mut::<Assets<Image>>()
-                .add(cards::image())
-        });
+        let image = cards.then(cards::image);
+        let surface_mask_fraction =
+            image
+                .as_ref()
+                .filter(|_| style.surface_grass_coverage)
+                .map(|image| {
+                    let pixels = (cards::SIDE * cards::SIDE) as usize;
+                    let rgba = image.data.as_ref().expect("initialized card mask");
+                    rgba[..pixels * 4]
+                        .chunks_exact(4)
+                        .filter(|p| p[3] >= 128)
+                        .count() as f32
+                        / pixels as f32
+                });
+        let mask = image.map(|image| app.world_mut().resource_mut::<Assets<Image>>().add(image));
         let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
         let meshes = (0..=MAX_ROOTS.ilog2())
             .map(|power| {
@@ -107,6 +118,7 @@ impl Templates {
         info!(target: "mundus_grass_compact", event="templates", bytes=shared_bytes(cards), cards, diffuse_transmission=style.card_diffuse_transmission, max_roots=MAX_ROOTS);
         Arc::new(Self {
             mask,
+            surface_mask_fraction,
             meshes,
             diffuse_transmission: style.card_diffuse_transmission,
         })
@@ -182,6 +194,21 @@ impl Page {
     }
     pub(super) fn count(&self) -> usize {
         self.records.len()
+    }
+    /// Expected opaque face area of the three crossed cards in the accepted, fitted draw.
+    pub(super) fn card_areas(&self) -> impl Iterator<Item = (Vec2, f64)> + '_ {
+        let opacity = self.templates.surface_mask_fraction.unwrap_or(0.);
+        self.records.iter().map(move |r| {
+            let [low, high, width] = [r[4], r[5], r[6]].map(f32::from_bits);
+            let fit = (r[3] >> 24) as f32 / 255.;
+            let span = 2. * (0.42 * self.geometry.z).min(4.3 * width) * fit;
+            // Cards sample the upper 24% of the authored height interval.
+            let mean_height = low + 0.88 * (high - low);
+            (
+                Vec2::new(f32::from_bits(r[0]), f32::from_bits(r[2])),
+                3. * f64::from(span) * f64::from(mean_height) * f64::from(opacity),
+            )
+        })
     }
     pub(super) fn upload(self, assets: &mut UploadAssets) -> Draw {
         let count = self.records.len();
@@ -394,6 +421,104 @@ mod tests {
     use mundus_world::{GrassPatch, Terrain, TerrainLod, TerrainSample};
 
     #[test]
+    fn accepted_card_area_uses_the_fitted_span_height_and_current_mask() {
+        let record = |x: f32, fit: u8| {
+            [
+                x.to_bits(),
+                0,
+                4f32.to_bits(),
+                u32::from(fit) << 24,
+                1f32.to_bits(),
+                2f32.to_bits(),
+                0.25f32.to_bits(),
+                0,
+            ]
+        };
+        let page = Page {
+            records: vec![record(5., 255), record(13., 128)],
+            bounds: Aabb::from_min_max(Vec3::ZERO, Vec3::splat(16.)),
+            geometry: Vec4::new(0., 0., 1., 0.),
+            templates: Arc::new(Templates {
+                mask: Some(Handle::default()),
+                surface_mask_fraction: Some(0.4),
+                diffuse_transmission: 0.2,
+                meshes: vec![],
+            }),
+        };
+        let a: Vec<_> = page.card_areas().collect();
+        assert_eq!(a[0].0, Vec2::new(5., 4.));
+        assert!((a[0].1 - 3. * 0.84 * 1.88 * 0.4).abs() < 1e-6);
+        assert!((a[1].1 / a[0].1 - 128. / 255.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn surface_uv_reservations_include_actual_vertices_at_each_owner() {
+        use crate::terrain::{PageData, PageSource};
+        use mundus_world::TerrainTile;
+        let layout = TerrainLayout {
+            origin: [0.; 2],
+            spacing: 4.,
+            dimensions: [36, 39],
+        };
+        let bounds = Bounds {
+            min: [0.; 3],
+            max: [160.; 3],
+        };
+        let source = |fraction: Option<f32>| {
+            let mut source = PageSource::new(layout, PageData::Cooked, vec![], bounds);
+            source.enable_grass_geometry(Some(Arc::new(Templates {
+                mask: Some(Handle::default()),
+                diffuse_transmission: 0.2,
+                surface_mask_fraction: fraction,
+                meshes: vec![],
+            })));
+            source
+        };
+        let (off, mut on) = (source(None), source(Some(0.5)));
+        let mut extra = 0u128;
+        for coord in layout.pages() {
+            let cost = |source: &PageSource, lod| match lod {
+                TerrainLod::Coarse => source.coarse_cost(coord),
+                TerrainLod::Fine => source.fine_cost(coord, 0),
+            };
+            for lod in [TerrainLod::Coarse, TerrainLod::Fine] {
+                let before = cost(&off, lod);
+                let after = cost(&on, lod);
+                let bytes = before.logical / 18 * 8;
+                assert_eq!(after.gpu - before.gpu, bytes);
+                assert_eq!(after.read, before.read);
+                if lod == TerrainLod::Coarse {
+                    extra += u128::from(bytes);
+                }
+            }
+        }
+        assert_eq!(on.full_coarse_gpu - off.full_coarse_gpu, extra);
+        let tile = TerrainTile {
+            level: 1,
+            coord: [0, 0],
+        };
+        let (a, b) = (
+            off.overview_cost(tile).unwrap(),
+            on.overview_cost(tile).unwrap(),
+        );
+        assert_eq!(b.gpu - a.gpu, a.logical / 18 * 8);
+
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        let mesh = Handle::default();
+        on.enable_blade_fade([52., 112.], 56.);
+        on.replace_surface(entity, &mesh, TerrainLod::Fine, &mut world.commands());
+        world.flush();
+        assert_eq!(
+            world.get::<bevy::mesh::MeshTag>(entity).unwrap().value,
+            56f32.to_bits()
+        );
+        on.replace_surface(entity, &mesh, TerrainLod::Coarse, &mut world.commands());
+        world.flush();
+        assert!(world.get::<bevy::mesh::MeshTag>(entity).is_none());
+    }
+
+    #[test]
     fn upload_inserts_roots_and_dependent_material_in_the_same_update() {
         let mut world = World::new();
         world.init_resource::<Assets<ShaderBuffer>>();
@@ -404,6 +529,7 @@ mod tests {
             bounds: Aabb::from_min_max(Vec3::ZERO, Vec3::ONE),
             geometry: Vec4::ZERO,
             templates: Arc::new(Templates {
+                surface_mask_fraction: None,
                 mask: Some(Handle::default()),
                 diffuse_transmission: 0.2,
                 meshes: vec![Buffer::new(cards::template(1), &mut meshes)],

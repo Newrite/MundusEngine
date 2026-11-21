@@ -2,6 +2,7 @@ mod bootstrap;
 mod clumps;
 pub(crate) mod compact;
 mod cover;
+mod coverage;
 pub(crate) mod edit;
 mod grass;
 pub(crate) use grass::GrassMaterial;
@@ -1054,13 +1055,8 @@ impl TerrainStream {
         stream: &mut Stream,
         commands: &mut Commands,
     ) -> io::Result<()> {
-        let page = self
-            .rooms
-            .get_mut(space)
-            .expect("current room")
-            .pages
-            .get_mut(&index)
-            .expect("resident page");
+        let room = self.rooms.get_mut(space).expect("current room");
+        let page = room.pages.get_mut(&index).expect("resident page");
         let detail = page.fine.take().expect("active detail");
         for entity in detail.grass_entities {
             commands.entity(entity).despawn();
@@ -1072,7 +1068,8 @@ impl TerrainStream {
             commands,
         );
         let mesh = &page.coarse.buffers.surface.mesh;
-        commands.entity(page.entity).insert(Mesh3d(mesh.clone()));
+        room.source
+            .replace_surface(page.entity, mesh, TerrainLod::Coarse, commands);
         if page.visible {
             stream.bind_terrain_lod(space, page.entity, mesh.id());
         }
@@ -1238,7 +1235,8 @@ impl TerrainStream {
                     layers.clone(),
                     commands,
                 );
-                commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
+                room.source
+                    .replace_surface(p.entity, mesh, TerrainLod::Fine, commands);
                 if p.visible {
                     stream.bind_terrain_lod(&r.space, p.entity, id);
                 }

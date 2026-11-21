@@ -15,6 +15,27 @@ fn rotate_xz(xz: vec2<f32>, c: f32, s: f32) -> vec2<f32> {
     return vec2(c * xz.x + s * xz.y, -s * xz.x + c * xz.y);
 }
 
+// Only the opt-in surface mesh supplies UV0. Each moment is opaque leaf
+// face area per square meter of ground in the displayed owner.
+@if(VERTEX_UVS_A)
+fn missing_cover(in: VertexOutput, head_on: f32) -> f32 {
+    let deficit = max(in.uv.x - in.uv.y, 0.0);
+    if deficit <= 0.0 { return 0.0; }
+    let end = bitcast<f32>(bevy_pbr::render::mesh_functions::get_tag(in.instance_index));
+    // Negative marks unfaded Fine grass. Default tag zero is coarse/overview.
+    if end < 0.0 { return 0.0; }
+    var fade = 1.0;
+    if end > 0.0 {
+        let eye = bevy_pbr::render::mesh_view_bindings::view.lod_view_world_position.xz;
+        let start = tile_meters.z * (end / tile_meters.w);
+        fade = smoothstep(start, end, distance(in.world_position.xz, eye));
+    }
+    // Average projected width of a randomly oriented upright face is 2/pi.
+    // Limit the grazing path once the ground and blades substantially overlap.
+    let path = sqrt(max(1.0 - head_on * head_on, 0.0)) / max(head_on, 0.1);
+    return 1.0 - exp(-0.63662 * path * fade * deficit);
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in, is_front);
@@ -38,6 +59,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let exposed = 1.0 - coverage;
         let canopy = (1.0 - exposed * exposed * exposed)
             * mix(0.32, 1.0, unresolved_blades) * mix(0.65, 1.0, grazing);
+        @if(VERTEX_UVS_A)
+        let missing = missing_cover(in, head_on) * unresolved_blades;
         var reflectance = mix(0.63, 0.21, grazing);
         let relative_footprint = footprint / tile_meters.x;
         let mid_weight = 1.0 - smoothstep(0.17, 0.43, relative_footprint);
@@ -46,7 +69,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 tufts, tuft_sampler, xz / tile_meters.x, dx / tile_meters.x, dy / tile_meters.x,
             );
             reflectance += mid_weight * (0.52 * (mid.g - 0.14) - 0.28 * (mid.r - 0.18));
-            let slope = (mid.ba * 2.0 - 1.0) * (canopy * mid_weight * 0.24);
+            var slope = (mid.ba * 2.0 - 1.0) * (canopy * mid_weight * 0.24);
+            @if(VERTEX_UVS_A)
+            if missing > 0.0 {
+                slope += (mid.ba * 2.0 - 1.0) * (missing * mid_weight * 0.24);
+            }
             let nudge = vec3(-slope.x, 0.0, -slope.y);
             pbr.N = normalize(pbr.N + nudge - pbr.N * dot(pbr.N, nudge));
             pbr.material.perceptual_roughness = mix(
@@ -80,7 +107,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
         }
         let gain = mix(1.0, clamp(reflectance, 0.13, 1.08), canopy);
-        let color = pbr.material.base_color.rgb * gain;
+        var color = pbr.material.base_color.rgb * gain;
+        @if(VERTEX_UVS_A)
+        if missing > 0.0 {
+            // Preserve the authored turf hue of dry and green meadows alike.
+            // Exposed ground approaches a self-shaded leaf bed continuously;
+            // reuse the filtered atlas lighting without adding a frequency.
+            let turf = pbr.material.base_color.rgb;
+            let peak = max(max(turf.r, turf.g), max(turf.b, 0.0001));
+            let leaf = turf * mix(vec3(1.0), turf / peak, 0.5);
+            color = mix(color, leaf * clamp(reflectance, 0.13, 1.0), missing);
+        }
         pbr.material.base_color = vec4(color, pbr.material.base_color.a);
     }
     apply_decals(&pbr);

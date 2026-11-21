@@ -324,7 +324,8 @@ impl TerrainStream {
                 stream.layers(&r.space),
                 commands,
             );
-            commands.entity(p.entity).insert(Mesh3d(mesh.clone()));
+            room.source
+                .replace_surface(p.entity, mesh, TerrainLod::Coarse, commands);
             stream.bind_terrain_lod(&r.space, p.entity, id);
             p.held = false;
             p.failed = false;

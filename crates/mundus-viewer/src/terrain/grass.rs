@@ -76,6 +76,10 @@ impl Surface {
             app.add_plugins(MaterialPlugin::<FadingBladeMaterial>::default());
         }
         let texture = app.world_mut().resource_mut::<Assets<Image>>().add(atlas());
+        let [start, end] = style
+            .blade_fade_meters
+            .filter(|_| style.surface_grass_coverage)
+            .unwrap_or_default();
         let material =
             app.world_mut()
                 .resource_mut::<Assets<GrassMaterial>>()
@@ -93,8 +97,8 @@ impl Surface {
                         tile_meters: Vec4::new(
                             (style.patch_size_meters * 0.5).max(1.0),
                             (style.patch_size_meters / 12.0).max(0.125),
-                            0.0,
-                            0.0,
+                            start,
+                            end,
                         ),
                     },
                 });

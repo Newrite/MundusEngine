@@ -684,7 +684,8 @@ impl TerrainStream {
                             stream.layers(name),
                             commands,
                         );
-                        commands.entity(page.entity).insert(Mesh3d(mesh.clone()));
+                        r.source
+                            .replace_surface(page.entity, &mesh, TerrainLod::Coarse, commands);
                         if page.visible {
                             stream.bind_terrain_lod(name, page.entity, mesh.id());
                         }
