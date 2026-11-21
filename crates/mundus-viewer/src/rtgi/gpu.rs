@@ -143,6 +143,7 @@ fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, Stri
             job.room.materials.len(),
             job.room.terrain_colors.len(),
             job.room.unknown.len(),
+            job.room.horizon.len(),
         ]
         .into_iter()
         .any(|n| n as u64 > limits.max_storage_buffer_binding_size)
@@ -279,7 +280,8 @@ pub(super) fn update(
         );
     }
     params.extend_from_slice(&((room.unknown.len() / 32) as u32).to_le_bytes());
-    params.extend_from_slice(&[0; 12]);
+    params.extend_from_slice(&((room.horizon.len() / 8) as u32).to_le_bytes());
+    params.extend_from_slice(&[0; 8]);
     let params = buffer(
         raw,
         "ray field grid and sun",
@@ -301,7 +303,7 @@ pub(super) fn update(
     let counts = buffer(
         raw,
         "ray field coverage receipt",
-        &[0; 64],
+        &[0; 72],
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
     let colors = buffer(
@@ -324,6 +326,16 @@ pub(super) fn update(
         },
         wgpu::BufferUsages::STORAGE,
     );
+    let horizon = buffer(
+        raw,
+        "remote sun exit heights",
+        if room.horizon.is_empty() {
+            &[0; 4]
+        } else {
+            &room.horizon
+        },
+        wgpu::BufferUsages::STORAGE,
+    );
     let bindings = [
         tlas.as_binding(),
         wgpu::BindingResource::TextureView(&image.texture_view),
@@ -333,6 +345,7 @@ pub(super) fn update(
         counts.as_entire_binding(),
         colors.as_entire_binding(),
         unknown.as_entire_binding(),
+        horizon.as_entire_binding(),
     ];
     let entries = bindings
         .into_iter()
@@ -376,13 +389,13 @@ fn finish(
     });
     let read = raw.create_buffer(&wgpu::BufferDescriptor {
         label: Some("room ray receipt readback"),
-        size: times + 64,
+        size: times + 72,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     encoder.resolve_query_set(&build.timestamp, 0..n * 2 + 2, &resolve, 0);
     encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, times);
-    encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, 64);
+    encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, 72);
     let mapped = read.clone();
     let receipt = Arc::clone(&job.receipt);
     let owner = job.owner.clone();
@@ -405,7 +418,7 @@ fn finish(
             let tlas_ms = tick(2 * n + 1).wrapping_sub(tick(2 * n)) as f64 * ms;
             let [hits, known, lit, occluded, covered_lobes, lit_lobes, peak, unknown,
                  terrain_hits,rigid_hits,boundary_unknown,region_unknown,
-                 terrain_known,rigid_known,terrain_lit,rigid_lit] =
+                 terrain_known,rigid_known,terrain_lit,rigid_lit,far_terrain_lit,far_rigid_lit] =
                 std::array::from_fn(|i| {
                     let offset = times as usize + i * 4;
                     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
@@ -423,12 +436,13 @@ fn finish(
                  sun_occluded={occluded} covered_lobes={covered_lobes} lit_lobes={lit_lobes} \
                  max_radiance={max_radiance} terrain_hits={terrain_hits} rigid_hits={rigid_hits} \
                  terrain_known={terrain_known} rigid_known={rigid_known} terrain_lit={terrain_lit} rigid_lit={rigid_lit} \
-                 boundary_unknown={boundary_unknown} region_unknown={region_unknown} unknown_boxes={unknown_boxes}",
+                 boundary_unknown={boundary_unknown} region_unknown={region_unknown} unknown_boxes={unknown_boxes} \
+                 far_terrain_lit={far_terrain_lit} far_rigid_lit={far_rigid_lit}",
                 owner.space, owner.revision, owner.crossing
             );
             if known + unknown != rays || terrain_known + rigid_known != known
                 || terrain_lit + rigid_lit != lit || terrain_hits + rigid_hits != hits
-                || !max_radiance.is_finite() {
+                || far_terrain_lit > terrain_lit || far_rigid_lit > rigid_lit || !max_radiance.is_finite() {
                 return Err("GPU ray count or radiance receipt is invalid".into());
             }
             Ok(covered_lobes > 0)

@@ -2,6 +2,7 @@
 pub(crate) mod environment;
 mod exterior;
 mod gpu;
+mod horizon;
 mod scene;
 mod view;
 pub(crate) use view::Published;
@@ -25,7 +26,7 @@ use bevy::{
 };
 use mundus_vfs::Vfs;
 use serde::Deserialize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -37,6 +38,7 @@ pub(crate) struct Settings {
     geometry_bytes: u64,
     scene_read_bytes: u64,
     field_meters: f32,
+    far_sun: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +51,7 @@ impl Default for Settings {
             geometry_bytes: 16 << 20,
             scene_read_bytes: 1 << 20,
             field_meters: 64.,
+            far_sun: false,
         }
     }
 }
@@ -100,6 +103,7 @@ fn device_support(device: &RenderDevice, adapter: &RenderAdapter) -> bool {
             | wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
     ) && limits.max_acceleration_structures_per_shader_stage > 0
+        && limits.max_storage_buffers_per_shader_stage >= 6
         && limits.max_blas_geometry_count > 0
         && limits.max_tlas_instance_count > 0
         && limits.max_blas_primitive_count > 0
@@ -119,7 +123,7 @@ fn verify_device(
 ) {
     if !device_support(&device, &adapter) {
         error!(
-            "ray_irradiance requires Vulkan ray queries, acceleration structures, encoder timestamps and a writable filterable RGBA16F volume"
+            "ray_irradiance requires Vulkan ray queries, acceleration structures, six shader storage buffers, encoder timestamps and a writable filterable RGBA16F volume"
         );
         exit.write(AppExit::error());
         return;
@@ -157,6 +161,7 @@ struct Job {
 #[derive(Resource)]
 struct Runtime {
     vfs: Arc<Vfs>,
+    packed_stamp: Arc<OnceLock<Option<[u8; 32]>>>,
     settings: Settings,
     owner: Option<Owner>,
     serial: u64,
@@ -173,6 +178,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     .init_resource::<exterior::Exterior>()
     .insert_resource(Runtime {
         vfs,
+        packed_stamp: Arc::default(),
         settings,
         owner: None,
         serial: 0,
@@ -386,11 +392,12 @@ fn start_load(
         .clone();
     let (vfs, world, slots) = (rt.vfs.clone(), index.0.clone(), index.2.clone());
     let settings = rt.settings;
+    let stamp = rt.packed_stamp.clone();
     rt.load = Some((
         rt.serial,
         IoTaskPool::get().spawn(async move {
             match paged {
-                Some(input) => scene::paged(&vfs, &world, &slots, &space, settings, &input),
+                Some(input) => scene::paged(&vfs, &world, &slots, &space, settings, &input, &stamp),
                 None => scene::load(&vfs, &world, &slots, &space, settings),
             }
         }),
