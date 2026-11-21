@@ -7,6 +7,7 @@ use std::{
 };
 
 use bevy::{camera::visibility::VisibleEntities, ecs::system::SystemParam, prelude::*};
+use bevy_wilderness::streamed::SurfaceMaterial;
 use mundus_world::TerrainLod;
 
 use crate::{render::Surface, terrain::TerrainStream};
@@ -62,14 +63,14 @@ impl TerrainView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Binding {
     lod: TerrainLod,
-    mesh: AssetId<Mesh>,
+    material: AssetId<SurfaceMaterial>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Observation {
     pages: [Binding; PAGES.len()],
     held: usize,
-    grass: (usize, usize, usize),
+    grass: crate::grass::PageStats,
 }
 
 impl Observation {
@@ -85,7 +86,7 @@ impl Observation {
 pub(crate) struct Terrain<'w, 's> {
     stream: Option<ResMut<'w, TerrainStream>>,
     surface: Option<Res<'w, Surface>>,
-    meshes: Query<'w, 's, &'static Mesh3d>,
+    materials: Query<'w, 's, &'static MeshMaterial3d<SurfaceMaterial>>,
     visibility: Query<'w, 's, &'static VisibleEntities>,
 }
 
@@ -152,16 +153,16 @@ impl Terrain<'_, '_> {
                 (false, TerrainLod::Coarse) | (true, TerrainLod::Fine) => {}
                 _ => return Ok(None),
             }
-            let Some((entity, mesh)) = stream.binding(space, coord) else {
+            let Some((entity, material)) = stream.binding(space, coord) else {
                 return Ok(None);
             };
             if !self
-                .meshes
+                .materials
                 .get(entity)
-                .is_ok_and(|bound| bound.id() == mesh)
+                .is_ok_and(|bound| bound.id() == material)
             {
                 return Err(format!(
-                    "{view:?}: wrong terrain mesh binding for page {coord:?}"
+                    "{view:?}: wrong terrain material binding for page {coord:?}"
                 ));
             }
             if SHARED_EDGE.contains(&coord)
@@ -169,11 +170,12 @@ impl Terrain<'_, '_> {
             {
                 return Ok(None);
             }
-            pages[index] = Some(Binding { lod, mesh });
+            pages[index] = Some(Binding { lod, material });
         }
-        let grass @ (candidates, blades, meshes) = stream.grass(space);
-        if (fine == 0 && grass != (0, 0, 0))
-            || (fine != 0 && (candidates == 0 || blades == 0 || meshes == 0))
+        let grass = stream.grass(space);
+        if (fine == 0 && grass != default())
+            || (fine != 0
+                && (grass.fields == 0 || grass.map_bytes == 0 || grass.covered_texels == 0))
         {
             return Err(format!(
                 "{view:?}: {fine} fine pages have grass counts {grass:?}"
@@ -205,7 +207,7 @@ impl TerrainProof {
         let mut trace = BufWriter::new(File::create(directory.join("terrain-route.csv"))?);
         writeln!(
             trace,
-            "elapsed_ms,view,coarse,fine,held,grass_candidates,grass_blades,grass_meshes,0-0,1-0,2-0,0-1,1-1,2-1"
+            "elapsed_ms,view,coarse,fine,held,grass_fields,grass_map_bytes,grass_covered_texels,0-0,1-0,2-0,0-1,1-1,2-1"
         )?;
         Ok(Self {
             started: false,
@@ -230,7 +232,7 @@ impl TerrainProof {
                     for (index, (before, after)) in
                         mixed.pages.iter().zip(observed.pages).enumerate()
                     {
-                        if (before.lod == after.lod) != (before.mesh == after.mesh) {
+                        if (before.lod == after.lod) != (before.material == after.material) {
                             return Err(format!(
                                 "{view:?}: wrong mesh swap on terrain page {:?}",
                                 PAGES[index]
@@ -241,12 +243,15 @@ impl TerrainProof {
             }
         }
         let fine = observed.fine_count();
-        let (candidates, blades, meshes) = observed.grass;
+        let grass = observed.grass;
         let mut line = format!(
-            "{:.3},{view:?},{},{fine},{},{candidates},{blades},{meshes}",
+            "{:.3},{view:?},{},{fine},{},{},{},{}",
             elapsed.as_secs_f64() * 1000.,
             PAGES.len() - fine,
-            observed.held
+            observed.held,
+            grass.fields,
+            grass.map_bytes,
+            grass.covered_texels,
         );
         for page in observed.pages {
             line.push_str(match page.lod {

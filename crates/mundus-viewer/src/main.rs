@@ -3,6 +3,7 @@ mod editor;
 mod environment;
 mod frame_budget;
 mod geometry;
+mod grass;
 mod portal;
 mod render;
 mod residency;
@@ -474,13 +475,6 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     });
     let mut app = App::new();
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
-    stream.terrain_clumps = settings
-        .terrain_grass
-        .is_some_and(|grass| grass.strength > 0.0);
-    stream.terrain_blade_fade = settings
-        .terrain_grass
-        .and_then(|grass| grass.blade_fade_meters)
-        .map(|range| (range, settings.terrain_detail_radius_meters));
     stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
     stream.static_mesh_batch_cell_meters = settings.static_mesh_batch_cell_meters;
     stream.static_mesh_batch_spatial_lod = settings.static_mesh_batch_spatial_lod;
@@ -543,7 +537,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .with_edit_capture_budget(settings.terrain_edit_capture_budget_us)
         .with_residency_budget(settings.terrain_residency_budget_us)
         .with_overview_stall_timeout(settings.terrain_overview_stall_timeout_ms)
-        .with_appearance(settings.terrain_colors, settings.terrain_grass),
+        .with_appearance(settings.terrain_colors),
     )
     .insert_resource(settings.exterior_view)
     .insert_resource(SceneIndex::new(index))
@@ -579,7 +573,12 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         )
             .chain(),
     );
-    terrain::install_grass(&mut app);
+    grass::install(
+        &mut app,
+        settings.terrain_grass.unwrap_or_default(),
+        settings.terrain_detail_radius_meters,
+        output.is_some() || capture_spawn.is_some(),
+    );
     if let Some(policy) = settings.static_shadow_lod {
         render::shadow_lod::install(&mut app, policy);
     }

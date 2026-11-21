@@ -104,13 +104,16 @@ fn request_capture(
         let coverage =
             terrain.startup_coverage(&pilot.space, Vec3::from_array(pilot.pose.translation));
         let (_, fine) = terrain.counts(&pilot.space);
-        let (_, blades, grass_meshes) = terrain.grass(&pilot.space);
+        let grass = terrain.grass(&pilot.space);
         info!(
-            "spawn capture terrain ready space={} near={}/{} overview_owners={} fine={fine} grass_blades={blades} grass_meshes={grass_meshes}",
+            "spawn capture terrain ready space={} near={}/{} overview_owners={} fine={fine} grass_fields={} grass_map_bytes={} grass_covered_texels={}",
             pilot.space,
             coverage.near_confirmed,
             coverage.near_required,
             coverage.overview.confirmed_owners,
+            grass.fields,
+            grass.map_bytes,
+            grass.covered_texels,
         );
     }
     let frame = meshes.frame();

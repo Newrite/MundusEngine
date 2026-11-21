@@ -152,6 +152,7 @@ struct PreparedRoom {
     sun: Option<Sun>,
     water_count: usize,
     grass_patch_count: usize,
+    flat_grass: Option<crate::grass::Page>,
     terrain: Option<Arc<crate::terrain::PageSource>>,
 }
 
@@ -379,9 +380,6 @@ pub struct Stream {
     draw_lod_trace: Option<DrawLodTrace>,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
-    pub(crate) terrain_clumps: bool,
-    pub(crate) tuft_templates: Option<Arc<crate::terrain::compact::Templates>>,
-    pub(crate) terrain_blade_fade: Option<([f32; 2], f32)>,
     skin_installs: crate::skin::InstallQueue,
     held_skins: HashMap<String, HeldSkins>,
     retiring_skins: Vec<RetiringSkins>,
@@ -444,9 +442,6 @@ impl Stream {
             draw_lod_trace: None,
             skin_settings: default(),
             skin_seconds: 0.0,
-            terrain_clumps: false,
-            tuft_templates: None,
-            terrain_blade_fade: None,
             skin_installs: default(),
             held_skins: default(),
             retiring_skins: default(),
@@ -1194,6 +1189,7 @@ pub fn stream_spaces(
     exterior: Option<Res<ExteriorView>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut grass: Option<crate::grass::GrassAssets>,
     mut shared: Local<PlacementAssets>,
     device: Option<Res<RenderDevice>>,
     mut exit: MessageWriter<AppExit>,
@@ -1292,18 +1288,8 @@ pub fn stream_spaces(
                         stream.placement_revision += 1;
                         event = "refresh";
                     }
-                    Ok(LoadedRoom::Admission(mut room, authoring)) => {
+                    Ok(LoadedRoom::Admission(room, authoring)) => {
                         let exterior = exterior.as_deref().copied().unwrap_or_default();
-                        if stream.terrain_clumps
-                            && room.grass_patch_count > 0
-                            && let Some(source) = &mut room.terrain
-                        {
-                            let source = Arc::get_mut(source).expect("unpublished terrain source");
-                            source.enable_grass_geometry(stream.tuft_templates.clone());
-                            if let Some((range, detail_radius)) = stream.terrain_blade_fade {
-                                source.enable_blade_fade(range, detail_radius);
-                            }
-                        }
                         let required = room.placements.pose_bytes;
                         let available = stream.available_pose_bytes();
                         if required > available {
@@ -1561,6 +1547,14 @@ pub fn stream_spaces(
                                 debug_assert!(skinned_bounds.next().is_none());
                             })
                             .id();
+                        if let Some(page) = room.flat_grass {
+                            if let Some(assets) = grass.as_mut() {
+                                page.spawn(&mut commands, assets, root, layers.clone());
+                            } else {
+                                error!("grass assets are unavailable for {}", load.space);
+                                exit.write(AppExit::error());
+                            }
+                        }
                         info!(
                             "publish {} water_surfaces={} grass_patches={} sun={} authored_shadows={}",
                             load.space,
@@ -1808,8 +1802,25 @@ fn prepare(
         (None, Some(terrain)) => Some(((&terrain).into(), PageData::Authoring(terrain))),
         (None, None) => None,
         (Some(_), Some(_)) => return Err("conflicting terrain representations".into()),
-    }
-    .map(|(layout, data)| Arc::new(PageSource::new(layout, data, scene.grass_patches, bounds)));
+    };
+    let (terrain, flat_grass) = match terrain {
+        Some((layout, data)) => (
+            Some(Arc::new(PageSource::new(
+                layout,
+                data,
+                scene.grass_patches,
+                bounds,
+            ))),
+            None,
+        ),
+        None => (
+            None,
+            crate::grass::flat_room(
+                &scene.grass_patches,
+                0.0_f32.clamp(bounds.min[1], bounds.max[1]),
+            ),
+        ),
+    };
     Ok(PreparedRoom {
         static_batches: batches::BatchPlan::default(),
         placements: PreparedPlacements::new(scene.placements, index, slots, editor)?,
@@ -1817,6 +1828,7 @@ fn prepare(
         sun: scene.sun,
         water_count,
         grass_patch_count,
+        flat_grass,
         terrain,
     })
 }

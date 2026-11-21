@@ -25,10 +25,9 @@
     "prefetch_gpu_bytes": 131072
   },
   "terrain_grass": {
-    "compact_tufts": true,
-    "strength": 0.8,
-    "patch_size_meters": 96.0,
-    "blade_fade_meters": [52.0, 112.0]
+    "radius_meters": 112.0,
+    "density_scale": 1.0,
+    "instance_gpu_bytes": 24000000
   },
   "terrain_colors": {
     "0": [0.23, 0.37, 0.13],
