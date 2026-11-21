@@ -122,6 +122,11 @@ impl Slabs {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "Bevy injects the route, render state, and exact caster query independently"
+)]
 pub(super) fn sample(
     route: Extract<Option<Res<crate::route::TerrainFlightRoute>>>,
     capture: Extract<Option<Res<crate::spawn_capture::SpawnCapture>>>,
@@ -206,6 +211,10 @@ pub(super) fn install_culling(render: &mut SubApp) {
     );
 }
 
+#[expect(
+    clippy::type_complexity,
+    reason = "The camera query spells out the supported main-view rendering modes"
+)]
 fn filter(
     mut out: ResMut<FootprintSample>,
     geometry: Res<Extracted>,

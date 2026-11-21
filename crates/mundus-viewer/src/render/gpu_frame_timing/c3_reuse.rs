@@ -124,6 +124,10 @@ struct Extracted {
     publication: [bool; 5],
 }
 
+#[expect(
+    clippy::type_complexity,
+    reason = "The query enumerates the components whose changes invalidate caster identity"
+)]
 #[derive(SystemParam)]
 struct Changes<'w, 's> {
     meshes: MessageReader<'w, 's, AssetEvent<Mesh>>,
@@ -147,6 +151,10 @@ struct Changes<'w, 's> {
     removed: RemovedComponents<'w, 's, StaticMeshInstances>,
 }
 
+#[expect(
+    clippy::type_complexity,
+    reason = "The extracted queries declare the camera and directional light constraints"
+)]
 fn extract(
     surface: Extract<Option<Res<Surface>>>,
     pilot: Extract<Res<Pilot>>,
@@ -540,7 +548,7 @@ mod tests {
             .get_frustum_corners(-split[0], -split[1])
             .map(|c| camera_pose.transform_point(c.into()));
         let g = Geometry::from_cascade(owner, corners, cascade).unwrap();
-        assert_eq!(cascade.texel_size, 6.076171875);
+        assert_eq!(cascade.texel_size, 12_444.0 / 2048.0);
         let valley = g
             .producer
             .transform_point3(Vec3::new(5380., 93.68132, 5615.));
