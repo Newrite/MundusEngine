@@ -25,8 +25,12 @@ use bevy::{
         mesh::{RenderMesh, RenderMeshBufferInfo},
         render_asset::RenderAssets,
         render_phase::{
-            BinnedMeshDraw, BinnedMeshDrawFilter, Draw, DrawError, DrawFunctionId, DrawFunctions,
-            PhaseItemExtraIndex, TrackedRenderPass,
+            BinnedMeshDraw, BinnedMeshDrawFilter, CachedRenderPipelinePhaseItem, Draw, DrawError,
+            DrawFunctionId, DrawFunctions, PhaseItemExtraIndex, TrackedRenderPass,
+        },
+        render_resource::{
+            CompareFunction, DepthBiasState, FrontFace, PipelineCache, PolygonMode,
+            PrimitiveTopology,
         },
     },
 };
@@ -180,7 +184,10 @@ struct Filter {
     standard: DrawFunctionId,
     alternate: Option<DrawFunctionId>,
 }
-fn wrap<P: CameraPhase, C: 'static>(world: &mut World, alternate: Option<DrawFunctionId>) {
+fn wrap<P: CameraPhase + CachedRenderPipelinePhaseItem, C: 'static>(
+    world: &mut World,
+    alternate: Option<DrawFunctionId>,
+) {
     let standard = world.resource::<DrawFunctions<P>>().read().id::<C>();
     world.insert_resource(BinnedMeshDrawFilter::<P>(Box::new(Filter {
         standard,
@@ -567,7 +574,7 @@ impl Epoch {
         elapsed
     }
 }
-impl<P: CameraPhase> BinnedMeshDraw<P> for Filter {
+impl<P: CameraPhase + CachedRenderPipelinePhaseItem> BinnedMeshDraw<P> for Filter {
     fn active(&self, world: &World, view: Entity) -> bool {
         let start = Instant::now();
         let rt = world.resource::<Runtime>();
@@ -602,22 +609,27 @@ impl<P: CameraPhase> BinnedMeshDraw<P> for Filter {
                     // Readiness and material lookups are needed only for a
                     // candidate which the current terrain could actually hide.
                     if e.hidden(P::INDEX, id, bounds, deadline)
-                        && let Some((instances, render_mesh)) = ready_group(world,id)
+                        && let Some((instances, render_mesh)) = ready_group(world, id)
+                        && compatible_pipeline(world, item, false)
                         && Instant::now() < deadline
                     {
                         skip = true;
                         e.stats.filtered[P::INDEX] += 1;
-                        if e.timed && let RenderMeshBufferInfo::Indexed {count,..}=render_mesh.buffer_info {
-                            e.stats.triangles[P::INDEX] += u64::from(count/3)*u64::from(instances);
+                        if e.timed
+                            && let RenderMeshBufferInfo::Indexed { count, .. } =
+                                render_mesh.buffer_info
+                        {
+                            e.stats.triangles[P::INDEX] +=
+                                u64::from(count / 3) * u64::from(instances);
                         }
                     }
-                } else if matches!(P::INDEX,0|2) && item.batch_range().len()==1
-                    && let Some(page)=rt.pages.get(&id)
-                    && world.resource::<RenderMeshInstances>().mesh_asset_id(id)==Some(page.terrain.mesh)
-                    && world.resource::<RenderMaterialInstances>().instances.get(&id).is_some_and(|m|m.asset_id==page.terrain.key.material.untyped())
-                    && world.resource::<RenderAssets<RenderMesh>>().get(page.terrain.mesh).is_some_and(|m|matches!(m.buffer_info,RenderMeshBufferInfo::Indexed{count,..} if count as usize==page.terrain.geometry.indices.len()))
+                } else if matches!(P::INDEX, 0 | 2)
+                    && item.batch_range().len() == 1
+                    && let Some(page) = rt.pages.get(&id)
+                    && terrain_binding_matches(world, id, &page.terrain)
+                    && compatible_pipeline(world, item, true)
                 {
-                    terrain=Some(page);
+                    terrain = Some(page);
                 }
             }
             let elapsed = e.end_draw_work(P::INDEX, start, &rt.enabled);
@@ -664,9 +676,84 @@ fn ready_group(world: &World, id: MainEntity) -> Option<(u32, &RenderMesh)> {
     .then_some((count, rendered))
 }
 
+fn terrain_binding_matches(world: &World, id: MainEntity, draw: &TerrainDraw) -> bool {
+    let mesh = world.resource::<RenderMeshInstances>().mesh_asset_id(id);
+    let material = world
+        .resource::<RenderMaterialInstances>()
+        .instances
+        .get(&id);
+    let asset = world.resource::<RenderAssets<RenderMesh>>().get(draw.mesh);
+    mesh == Some(draw.mesh) && material.is_some_and(|m| m.asset_id == draw.key.material.untyped())
+        && asset.is_some_and(|m| matches!(m.buffer_info,
+            RenderMeshBufferInfo::Indexed { count, .. } if count as usize == draw.geometry.indices.len()))
+}
+
+fn unbiased_reverse_depth(compare: Option<CompareFunction>, bias: DepthBiasState) -> bool {
+    matches!(
+        compare,
+        Some(CompareFunction::Greater | CompareFunction::GreaterEqual)
+    ) && bias.constant == 0
+        && bias.slope_scale == 0.
+        && bias.clamp == 0.
+}
+
+fn compatible_pipeline<P: CachedRenderPipelinePhaseItem>(
+    world: &World,
+    item: &P,
+    occluder: bool,
+) -> bool {
+    let cache = world.resource::<PipelineCache>();
+    let id = item.cached_pipeline();
+    if cache.get_render_pipeline(id).is_none() {
+        return false;
+    }
+    let descriptor = cache.get_render_pipeline_descriptor(id);
+    let Some(depth) = &descriptor.depth_stencil else {
+        return false;
+    };
+    // Validate the pipeline bound by SetItemPipeline. A material edit may
+    // already be extracted while this phase still references an earlier key.
+    unbiased_reverse_depth(depth.depth_compare, depth.bias)
+        && !depth.stencil.is_enabled()
+        && (!occluder
+            || (depth.depth_write_enabled == Some(true)
+                && descriptor.primitive.topology == PrimitiveTopology::TriangleList
+                && descriptor.primitive.polygon_mode == PolygonMode::Fill
+                && descriptor.primitive.front_face == FrontFace::Ccw
+                && descriptor.primitive.cull_mode == Some(Face::Back)
+                && descriptor.multisample.mask == u64::MAX
+                && !descriptor.multisample.alpha_to_coverage_enabled))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hardware_depth_bias_or_unconditional_depth_test_cannot_hide_a_group() {
+        let unbiased = DepthBiasState::default();
+        assert!(unbiased_reverse_depth(
+            Some(CompareFunction::GreaterEqual),
+            unbiased
+        ));
+        assert!(!unbiased_reverse_depth(
+            Some(CompareFunction::Always),
+            unbiased
+        ));
+        assert!(!unbiased_reverse_depth(
+            Some(CompareFunction::Greater),
+            DepthBiasState {
+                constant: 1,
+                ..unbiased
+            }
+        ));
+        assert!(!unbiased_reverse_depth(
+            Some(CompareFunction::Greater),
+            DepthBiasState {
+                slope_scale: 1.,
+                ..unbiased
+            }
+        ));
+    }
     #[test]
     fn interrupted_current_view_scan_recovers_and_never_admits_a_previous_camera() {
         let first: Vec<_> = (0..96).collect();
