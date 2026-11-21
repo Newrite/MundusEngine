@@ -1,0 +1,27 @@
+# Visible spatial use of ready shadow LODs
+
+The archived Coastal turn recorded four already-confirmed middle tiers unavailable to visible spatial selection. A fresh replay matched all 9,516 decisions for their rigid batches. The current group error bound permits those middle tiers on 40,650–97,280 submitted instances in the replay range. The allocations already account for 110,688 B of mesh data. The replay and exact input hashes are in `artifacts/coastal-highlands/turn-lod-replay/6155c72/TURN_LOD_EVIDENCE.md`.
+
+- Opt in through `static_shadow_lod.visible_spatial_budget_us`. The current main room, camera and sun define the scope for an already-confirmed target from retained shadow residency.
+- The existing visible palette supplies the required baseline. A shadow-owned middle tier is an optional choice between active and pinned coarse when it meets the same group error and improves on the baseline. Resolve the exact tier and handle while attaching, including for the trace's allocation generation.
+- Mandatory binding revalidates only existing shared choices and restores rejected bindings before extraction. A newly available shared tier does not invalidate the base palette. A separate ordered system charges each optional lookup, miss, no-op and physical `Mesh3d` edit to the allowance. Its cursor advances across page, mesh slot and draw without restarting as the camera moves. A complete pass at a stable revision pauses the scan.
+- Follow existing owner and allocator lifetime. Sharing clones the strong mesh handle into the production `Mesh3d` binding and requests no new tier. Render acknowledgement still retires allocations after both vertex and index slices vanish. Visible draw identity is common to main and early-depth rendering.
+- Verify real `Mesh3d` handle swaps, a stationary partial apply and resume, and repair on exact scope or target loss. Compare the scoped startup observer with actual bindings.
+
+The opt-in budget measures game-world scan work and immediate ECS mutation. Each step can overrun the remaining allowance. The stage logs `work_ns`, measured `ecs_ns`, receipt flush time and total stage time with the geometry frame number. Enable `mundus_viewer::stream::shared_spatial=debug` for these logs. The optional detail ledger writes one `shared_attach_group` event per bound draw even when ordinary attachment diagnostics request per-placement rows. The existing draw LOD ledger still identifies each physical binding and the existing ordinary attachment events retain their meaning.
+
+Render preparation and GPU costs are outside the apply allowance. Compare `static_model_uploads.csv`, `frame_timeline.csv`, `gpu_frame_timing.csv`, camera workloads and per-cascade workloads in a matched native pair. Join to the recorded geometry frame and flight row. The same physical `Mesh3d` affects C0–C2 caster geometry as well as the camera and early depth. C3 can continue to pick a separate alternate. Native visual acceptance before any preset enablement includes low-sun contact shadows and cascade transitions in matched poses. This is an experimental opt-in.
+
+The config requires a positive shadow prefetch byte limit and the retained-ready policy, which supplies the room, camera and sun scope.
+
+The headless fixture runs the production placement binding and startup coverage methods. With a fake elapsed allowance, one middle-tier binding lands and the next Update continues after a camera move. Misses, completion and revisits of unchanged bindings each consume a scan step. The nearer group and direct mesh use the active level, and the parked room uses its own ordinary binding. A light identity change invalidates the old generation before coverage can accept it, then both physical draws restore the base handle. A new shadow allocation can bind under its new generation. Removing the target detaches it again. The attachment trace records the shadow allocation owner and no requests.
+
+Native capture, render cost and the low-sun cascade comparison are separate acceptance.
+
+## Verification and native controls
+
+The locked offline viewer bin suite passed 233 tests with two ignored. Formatting and strict bins/tests Clippy passed. The physical-binding test covers a moving-view cursor, a charged threshold miss and no-op, same-pose owner retirement, parked-room isolation, target withdrawal, and acceptance of the owning room's exact physical handle by the route's shared validator. Placement tracing uses one distinct group record for each optional attachment.
+
+The archived B1 turn's four affected L0 handles account for 547,476 C1 inputs and 32,596,088 C2 inputs, with no C0 rows for those four handles at that sample. The archive does not identify which of those submitted casters could use the shared tier. See `near-cascade-baseline.json` in the replay directory.
+
+The replay directory includes `near-cascade-probe-poses.json`, with six camera positions each for the original low-sun forest and mountain receivers. It brackets the 20% overlap before C0/C1, C1/C2, and C2/C3 and samples clearance against the pinned fine terrain. Use the same binary and low-sun overlay for both arms. Verify that the shared handles actually reached the affected shadow pass before judging pixel parity. Compare registered receiver and nearby lit crops, trunk contact and both sides of each boundary. Render preparation, cascade workloads and native visual evidence remain open.

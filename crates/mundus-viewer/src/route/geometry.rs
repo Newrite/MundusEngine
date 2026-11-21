@@ -132,6 +132,8 @@ impl Geometry<'_, '_> {
             .mesh_placement(key.space, key.id)
             .ok_or_else(|| format!("missing bound placement {}/{}", key.space, key.id))?;
         let crate::stream::BoundPlacement {
+            room,
+            mesh_slot,
             record,
             entity,
             mesh,
@@ -170,15 +172,12 @@ impl Geometry<'_, '_> {
             ));
         }
         let stream = self.runtime()?;
-        let lod = stream
-            .draw_level(key.base, lod_pixels)
-            .ok_or_else(|| format!("missing GPU LOD for {}/{}", key.space, key.id))?;
-        if mesh != render_mesh.id()
-            || material != render_material.id()
-            || stream.handle(key.base, lod) != Some(mesh)
-        {
+        if mesh != render_mesh.id() || material != render_material.id() {
             return Err(format!("wrong GPU binding for {}/{}", key.space, key.id));
         }
+        let lod = stream
+            .bound_draw_level(mesh_slot, room, lod_pixels, render_mesh.id())
+            .ok_or_else(|| format!("wrong GPU LOD for {}/{}", key.space, key.id))?;
         let surface = self.surface()?;
         Ok(Binding {
             key,

@@ -1,5 +1,5 @@
 //! Low-priority geometry for the main exterior's last directional cascade.
-//! No shadow-owned handle is visible to camera or portal LOD selection.
+//! An opt-in lets the owning room's visible rigid batches share confirmed tiers.
 use super::*;
 use crate::{
     Pilot,
@@ -45,6 +45,8 @@ pub(super) struct Prefetch {
     error_texels: f32,
     slots: Vec<usize>,
     retain_ready: bool,
+    pub(super) visible_spatial_budget: Option<Duration>,
+    visible_epoch: u64,
     view: Option<ShadowView>,
     pub(super) wanted: BTreeMap<usize, usize>,
     pub(super) loaded: BTreeMap<usize, ShadowAllocation>,
@@ -66,10 +68,21 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
         .collect();
     meshes.shadow.budget = policy.prefetch_gpu_bytes;
     meshes.shadow.retain_ready = policy.retain_ready_tiers;
+    meshes.shadow.visible_spatial_budget = policy
+        .visible_spatial_budget_us
+        .map(|micros| Duration::from_micros(micros.get()));
     if meshes.shadow.slots.is_empty() {
         return;
     }
     meshes.shadow.error_texels = policy.max_error_texels;
+    if policy.visible_spatial_budget_us.is_some() {
+        app.add_systems(
+            Update,
+            crate::stream::apply_shared_spatial_lods
+                .after(super::update)
+                .before(crate::terrain::update),
+        );
+    }
     app.add_systems(
         Update,
         update_view
@@ -158,10 +171,13 @@ fn update_view(
 
 impl Prefetch {
     fn set_target(&mut self, slot: usize, target: Option<usize>, main_draw: bool) {
-        if let Some(level) = target {
-            self.wanted.insert(slot, level);
+        let previous = if let Some(level) = target {
+            self.wanted.insert(slot, level)
         } else {
-            self.wanted.remove(&slot);
+            self.wanted.remove(&slot)
+        };
+        if previous != target {
+            self.visible_epoch += 1;
         }
         if self.retain_ready
             && let Some(allocation) = self.loaded.get_mut(&slot)
@@ -175,12 +191,35 @@ impl Prefetch {
         (!self.retain_ready || (self.view.is_some() && self.view == entry.view))
             .then_some(&entry.loaded)
     }
+
+    pub(super) fn visible_scope(&self) -> Option<(Entity, u64, Duration)> {
+        if self.loaded.is_empty() {
+            return None;
+        }
+        Some((
+            self.view?.room,
+            self.visible_epoch,
+            self.visible_spatial_budget?,
+        ))
+    }
+
+    pub(super) fn visible_tier(&self, slot: usize, room: Entity) -> Option<&Loaded> {
+        self.visible_spatial_budget?;
+        let view = self.view?;
+        let entry = self.loaded.get(&slot)?;
+        (view.room == room
+            && entry.view == Some(view)
+            && entry.loaded.allocation.owner == Owner::Shadow
+            && self.wanted.get(&slot) == Some(&entry.loaded.allocation.tier.level))
+        .then_some(&entry.loaded)
+    }
 }
 
 impl MeshStream {
     fn set_shadow_view(&mut self, owner: Option<ShadowView>) {
         if self.shadow.view != owner {
             self.shadow.view = owner;
+            self.shadow.visible_epoch += 1;
             self.shadow.failed.clear();
             if let Some(job) = &mut self.job
                 && job.allocation.owner == Owner::Shadow
@@ -257,6 +296,7 @@ impl MeshStream {
         );
         debug_assert!(previous.is_none());
         self.shadow.loaded_bytes += r.bytes;
+        self.shadow.visible_epoch += 1;
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
 
@@ -268,6 +308,7 @@ impl MeshStream {
             .expect("shadow allocation")
             .loaded;
         self.shadow.loaded_bytes -= next.allocation.bytes;
+        self.shadow.visible_epoch += 1;
         next.allocation.owner = Owner::Visible;
         // The ownership event is written after insertion so total reservation
         // includes this same physical buffer throughout the exchange.
@@ -308,6 +349,7 @@ impl MeshStream {
             .loaded;
         let bytes = loaded.allocation.bytes;
         self.shadow.loaded_bytes -= bytes;
+        self.shadow.visible_epoch += 1;
         self.retire(loaded, "shadow_retire");
         bytes
     }
@@ -379,6 +421,54 @@ impl MeshStream {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl MeshStream {
+    pub(crate) fn configure_test_spatial_shadow(
+        &mut self,
+        room: Entity,
+        camera: Entity,
+        sun: Entity,
+        budget: Duration,
+    ) {
+        self.shadow.retain_ready = true;
+        self.shadow.budget = 1 << 16;
+        self.shadow.visible_spatial_budget = Some(budget);
+        self.set_shadow_view(Some(ShadowView { room, camera, sun }));
+    }
+
+    pub(crate) fn publish_test_spatial_shadow(
+        &mut self,
+        meshes: &mut Assets<Mesh>,
+        slot: usize,
+        level: usize,
+    ) -> (AssetId<Mesh>, u64) {
+        self.shadow.set_target(slot, Some(level), true);
+        self.generation += 1;
+        let tier = Tier { slot, level };
+        let mesh = meshes.add(Cuboid::default());
+        let id = mesh.id();
+        self.publish_shadow(
+            Loaded {
+                allocation: Reservation {
+                    tier,
+                    generation: self.generation,
+                    bytes: self.range_size(tier).1,
+                    origin: Owner::Shadow,
+                    owner: Owner::Shadow,
+                },
+                mesh,
+                skin: None,
+            },
+            "shadow_publish",
+        );
+        (id, self.generation)
+    }
+
+    pub(crate) fn clear_test_spatial_shadow_target(&mut self, slot: usize) {
+        self.shadow.set_target(slot, None, true);
     }
 }
 
