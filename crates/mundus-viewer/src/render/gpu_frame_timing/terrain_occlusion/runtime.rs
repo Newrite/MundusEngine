@@ -1,19 +1,21 @@
 //! Main-camera direct rendering. Only a successful terrain draw in this pass family
 //! activates current coverage. Shadow and other camera command registrations stay stock.
 use super::{
+    budget::Budget,
     connected::{Coverage, Grid, Topology},
-    raster::Rect,
+    raster::{BoundsProjection, Rect},
     *,
 };
 use crate::render::gpu_frame_timing::camera_geometry::CameraPhase;
 use bevy::{
+    camera::visibility::VisibleEntities,
+    mesh::{morph::MorphWeights, skinning::SkinnedMesh},
+    render::sync_world::MainEntityHashMap,
+};
+use bevy::{
     core_pipeline::{
         core_3d::{AlphaMask3d, Opaque3d},
         prepass::{AlphaMask3dPrepass, Opaque3dPrepass},
-    },
-    ecs::{
-        query::ROQueryItem,
-        system::{ReadOnlySystemParam, SystemParamItem, lifetimeless::SRes},
     },
     pbr::{
         DrawDepthOnlyPrepass, DrawMaterial, DrawPrepass, RenderMaterialInstances,
@@ -23,24 +25,35 @@ use bevy::{
         mesh::{RenderMesh, RenderMeshBufferInfo},
         render_asset::RenderAssets,
         render_phase::{
-            DrawFunctions, PhaseItemExtraIndex, RenderCommand, RenderCommandResult,
-            RenderCommandState, TrackedRenderPass,
+            BinnedMeshDraw, BinnedMeshDrawFilter, Draw, DrawError, DrawFunctionId, DrawFunctions,
+            PhaseItemExtraIndex, TrackedRenderPass,
         },
     },
 };
-use std::{any::TypeId, marker::PhantomData};
+use std::{
+    any::TypeId,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 #[derive(Default, Clone, Copy)]
 pub(in crate::render::gpu_frame_timing) struct Stats {
     pub extract: Duration,
     pub build: Duration,
     pub test: Duration,
+    pub dispatch: Duration,
+    pub activation: Duration,
+    pub setup: Duration,
+    pub total: Duration,
+    pub limit: Duration,
     pub completed: u32,
     pub exhausted: u32,
     pub activated: [u32; 2],
     pub tested: [u32; 4],
     pub filtered: [u32; 4],
     pub triangles: [u64; 4],
+    pub calls: [u32; 4],
+    pub verified_groups: usize,
+    pub verified_pages: usize,
 }
 impl Stats {
     pub(in crate::render::gpu_frame_timing) fn write(
@@ -51,7 +64,7 @@ impl Stats {
         for i in 0..4 {
             writeln!(
                 out,
-                "{row},{i},{},{},{},{},{},{},{},{},{}",
+                "{row},{i},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 self.extract.as_nanos(),
                 self.build.as_nanos(),
                 self.test.as_nanos(),
@@ -60,7 +73,15 @@ impl Stats {
                 self.activated[i / 2],
                 self.tested[i],
                 self.filtered[i],
-                self.triangles[i]
+                self.triangles[i],
+                self.activation.as_nanos(),
+                self.setup.as_nanos(),
+                self.total.as_nanos(),
+                self.limit.as_nanos(),
+                self.dispatch.as_nanos(),
+                self.calls[i],
+                self.verified_groups,
+                self.verified_pages,
             )?;
         }
         Ok(())
@@ -68,7 +89,7 @@ impl Stats {
 }
 struct Source {
     terrain: TerrainDraw,
-    topology: Topology,
+    topology: Arc<Topology>,
 }
 struct Ready {
     coverage: Option<Coverage>,
@@ -77,10 +98,11 @@ struct Ready {
 #[derive(Default)]
 struct Epoch {
     projection: Option<Projection>,
+    bounds_projection: Option<BoundsProjection>,
     grid: Grid,
     pages: HashMap<MainEntity, Ready>,
-    projected: HashMap<MainEntity, Option<(Rect, f64)>>,
-    remaining: Duration,
+    projected: MainEntityHashMap<Option<(Rect, f64)>>,
+    budget: Budget,
     stats: Stats,
     timed: bool,
 }
@@ -91,11 +113,14 @@ pub(in crate::render::gpu_frame_timing) struct Runtime {
     camera: Option<RetainedViewEntity>,
     view: Option<Entity>,
     pages: HashMap<MainEntity, Source>,
-    groups: HashMap<MainEntity, [Vec3; 2]>,
-    modified_assets: std::collections::HashSet<UntypedAssetId>,
+    groups: MainEntityHashMap<[Vec3; 2]>,
+    group_cursor: usize,
+    page_cursor: usize,
+    modified_assets: [std::collections::HashSet<UntypedAssetId>; 3],
+    lost_before: [Option<Instant>; 3],
     capture_frame: Option<u64>,
     epoch: Mutex<Epoch>,
-    extract_cost: Duration,
+    enabled: AtomicU8,
 }
 pub(crate) fn install(app: &mut App, budget: Duration) {
     app.world_mut()
@@ -109,19 +134,23 @@ pub(crate) fn install(app: &mut App, budget: Duration) {
             view: None,
             pages: default(),
             groups: default(),
+            group_cursor: 0,
+            page_cursor: 0,
             modified_assets: default(),
+            lost_before: [None; 3],
             capture_frame: None,
             epoch: default(),
-            extract_cost: Duration::ZERO,
+            enabled: AtomicU8::new(0),
         })
         .add_systems(
             ExtractSchedule,
             (
-                asset_changes::<Mesh>,
-                asset_changes::<Image>,
-                asset_changes::<SurfaceMaterial>,
-                extract_groups,
+                reset,
+                asset_changes::<Mesh, 0>,
+                asset_changes::<Image, 1>,
+                asset_changes::<SurfaceMaterial, 2>,
                 extract_pages,
+                extract_groups,
             )
                 .chain(),
         )
@@ -138,80 +167,148 @@ pub(crate) fn install(app: &mut App, budget: Duration) {
                 .before(RenderSystems::Cleanup),
         );
     let world = render.world_mut();
-    wrap::<Opaque3d, DrawMaterial>(world);
-    wrap::<AlphaMask3d, DrawMaterial>(world);
-    wrap::<Opaque3dPrepass, DrawPrepass>(world);
-    wrap::<Opaque3dPrepass, DrawDepthOnlyPrepass>(world);
-    wrap::<AlphaMask3dPrepass, DrawPrepass>(world);
+    wrap::<Opaque3d, DrawMaterial>(world, None);
+    wrap::<AlphaMask3d, DrawMaterial>(world, None);
+    let depth_only = world
+        .resource::<DrawFunctions<Opaque3dPrepass>>()
+        .read()
+        .id::<DrawDepthOnlyPrepass>();
+    wrap::<Opaque3dPrepass, DrawPrepass>(world, Some(depth_only));
+    wrap::<AlphaMask3dPrepass, DrawPrepass>(world, None);
 }
-fn wrap<P: CameraPhase, C: RenderCommand<P> + Send + Sync + 'static>(world: &mut World)
-where
-    C::Param: ReadOnlySystemParam,
-{
-    let command = RenderCommandState::<P, Filtered<C>>::new(world);
-    let mut funcs = world.resource::<DrawFunctions<P>>().write();
-    let id = funcs.id::<C>();
-    funcs.draw_functions[id.0 as usize] = Box::new(command);
+struct Filter {
+    standard: DrawFunctionId,
+    alternate: Option<DrawFunctionId>,
+}
+fn wrap<P: CameraPhase, C: 'static>(world: &mut World, alternate: Option<DrawFunctionId>) {
+    let standard = world.resource::<DrawFunctions<P>>().read().id::<C>();
+    world.insert_resource(BinnedMeshDrawFilter::<P>(Box::new(Filter {
+        standard,
+        alternate,
+    })));
 }
 
-type BoundsChanges = (
-    With<StaticMeshInstances>,
-    With<MeshMaterial3d<StandardMaterial>>,
-    Or<(
-        Added<StaticMeshInstances>,
-        Changed<Aabb>,
-        Changed<GlobalTransform>,
-        Added<MeshMaterial3d<StandardMaterial>>,
-    )>,
-);
+fn reset(mut rt: ResMut<Runtime>) {
+    let start = Instant::now();
+    let limit = rt.budget;
+    rt.enabled.store(0, Ordering::Relaxed);
+    rt.view = None;
+    rt.camera = None;
+    rt.groups.clear();
+    let epoch = rt.epoch.get_mut().unwrap();
+    epoch.pages.clear();
+    epoch.projected.clear();
+    epoch.budget = Budget {
+        limit,
+        spent: Duration::ZERO,
+    };
+    epoch.stats = Stats { limit, ..default() };
+    epoch.stats.setup = epoch.budget.charge(start, Instant::now());
+}
 
-fn asset_changes<A: Asset>(
+fn asset_changes<A: Asset, const SLOT: usize>(
     mut rt: ResMut<Runtime>,
     mut changes: Extract<MessageReader<AssetEvent<A>>>,
 ) {
+    let start = Instant::now();
+    let limit = rt.budget / 8;
+    let deadline = rt.epoch.get_mut().unwrap().budget.deadline(start, limit);
     let mut unused = Vec::new();
-    for event in changes.read() {
+    let mut lost = false;
+    for (i, event) in changes.read().enumerate() {
+        if i.is_multiple_of(32) && deadline.is_none_or(|d| Instant::now() >= d) {
+            lost = true;
+            break;
+        }
         match event {
             AssetEvent::Modified { id } | AssetEvent::Removed { id } => {
-                rt.modified_assets.insert(id.untyped());
+                rt.modified_assets[SLOT].insert(id.untyped());
             }
-            AssetEvent::Unused { id } => {
-                unused.push(id.untyped());
-            }
+            AssetEvent::Unused { id } => unused.push(id.untyped()),
             _ => {}
         }
     }
-    // Assets::remove_dropped emits Unused followed by Removed for the same
-    // generation. Retire that generation after processing both messages.
-    for id in unused {
-        rt.modified_assets.remove(&id);
+    if lost {
+        // Unknown mutations disqualify *all* earlier assets of this type.
+        // Only assets whose publisher recorded a later creation can recover.
+        rt.lost_before[SLOT] = Some(Instant::now());
+        rt.modified_assets[SLOT].clear();
+        changes.clear();
     }
+    for id in unused {
+        rt.modified_assets[SLOT].remove(&id);
+    }
+    let epoch = rt.epoch.get_mut().unwrap();
+    epoch.stats.extract += epoch.budget.charge(start, Instant::now());
 }
+
+type RigidGroup = (
+    With<StaticMeshInstances>,
+    With<MeshMaterial3d<StandardMaterial>>,
+    Without<SkinnedMesh>,
+    Without<MorphWeights>,
+);
+
+fn scan_visible<T>(
+    items: &[T],
+    cursor: &mut usize,
+    mut allowed: impl FnMut() -> bool,
+    mut visit: impl FnMut(&T),
+) {
+    if items.is_empty() {
+        return;
+    }
+    let first = *cursor % items.len();
+    let mut checked = 0;
+    for item in items[first..].iter().chain(&items[..first]) {
+        if checked % 32 == 0 && !allowed() {
+            break;
+        }
+        visit(item);
+        checked += 1;
+    }
+    *cursor = (first + checked) % items.len();
+}
+
+fn source_observed(origins: [Instant; 3], lost: [Option<Instant>; 3]) -> bool {
+    origins
+        .into_iter()
+        .zip(lost)
+        .all(|(created, lost)| lost.is_none_or(|t| created > t))
+}
+
 fn extract_groups(
     mut rt: ResMut<Runtime>,
-    changed: Extract<Query<(Entity, &GlobalTransform, &Aabb), BoundsChanges>>,
-    mut groups: Extract<RemovedComponents<StaticMeshInstances>>,
-    mut bounds: Extract<RemovedComponents<Aabb>>,
-    mut transforms: Extract<RemovedComponents<GlobalTransform>>,
-    mut materials: Extract<RemovedComponents<MeshMaterial3d<StandardMaterial>>>,
+    views: Extract<Query<&VisibleEntities>>,
+    groups: Extract<Query<(&GlobalTransform, &Aabb), RigidGroup>>,
 ) {
     let start = Instant::now();
-    for e in groups
-        .read()
-        .chain(bounds.read())
-        .chain(transforms.read())
-        .chain(materials.read())
+    let ceiling = rt.budget / 4;
+    let deadline = rt.epoch.get_mut().unwrap().budget.deadline(start, ceiling);
+    if let Some(deadline) = deadline
+        && let Some(visible) = rt.camera.and_then(|c| views.get(c.main_entity.id()).ok())
     {
-        rt.groups.remove(&e.into());
+        let ids = visible.get(TypeId::of::<Mesh3d>());
+        let Runtime {
+            group_cursor,
+            groups: out,
+            ..
+        } = &mut *rt;
+        scan_visible(
+            ids,
+            group_cursor,
+            || Instant::now() < deadline,
+            |&id| {
+                if let Ok((t, b)) = groups.get(id)
+                    && let Some(bounds) = group_bounds(t, b)
+                {
+                    out.insert(id.into(), bounds);
+                }
+            },
+        );
     }
-    for (e, t, b) in &changed {
-        if let Some(bounds) = group_bounds(t, b) {
-            rt.groups.insert(e.into(), bounds);
-        } else {
-            rt.groups.remove(&e.into());
-        }
-    }
-    rt.extract_cost = start.elapsed();
+    let epoch = rt.epoch.get_mut().unwrap();
+    epoch.stats.extract += epoch.budget.charge(start, Instant::now());
 }
 #[expect(
     clippy::too_many_arguments,
@@ -237,20 +334,33 @@ fn extract_pages(
         .as_ref()
         .map(|s| RetainedViewEntity::new(s.main_camera.into(), None, 0));
     let mut old = std::mem::take(&mut rt.pages);
-    let limit = rt.budget / 4;
+    let limit = rt.budget / 6;
+    let deadline = rt.epoch.get_mut().unwrap().budget.deadline(start, limit);
+    let mut topologies = HashMap::new();
     let mut budget = FrameBudget::new(limit, Instant::now);
+    let mut missing = Vec::new();
     for draw @ (_, e, mesh, ..) in &pages {
+        if deadline.is_none_or(|d| Instant::now() >= d) {
+            break;
+        }
         let Some((page, samples)) = current_page(&terrain, &pilot.space, draw, &materials) else {
             continue;
         };
         let id = e.into();
+        let Some(origins) = page.asset_origins() else {
+            continue;
+        };
+        if !source_observed(origins, rt.lost_before) {
+            continue;
+        }
         if [
             mesh.id().untyped(),
             samples.untyped(),
             page.key.material.untyped(),
         ]
         .iter()
-        .any(|id| rt.modified_assets.contains(id))
+        .zip(&rt.modified_assets)
+        .any(|(id, modified)| modified.contains(id))
         {
             continue;
         }
@@ -259,22 +369,46 @@ fn extract_pages(
             && previous.terrain.samples == samples
             && previous.terrain.mesh == mesh.id()
         {
+            topologies.insert(mesh.id(), Arc::clone(&previous.topology));
             rt.pages.insert(id, previous);
             continue;
         }
-        if start.elapsed() >= limit && budget.completed != 0 {
-            continue;
-        }
-        let Some(geometry) = rt.source.capture(&page, &meshes, &mut budget) else {
+        missing.push((id, mesh.id(), samples, page));
+    }
+    // Revalidate the current cut before spending time on a costly cache miss.
+    // Rotate incomplete admissions across extractions; source geometry has
+    // no camera-dependent visibility and is checked against the cut on reuse.
+    let count = missing.len();
+    if count > 0 {
+        let first = rt.page_cursor % count;
+        missing.rotate_left(first);
+        rt.page_cursor = first;
+    }
+    for (id, mesh, samples, page) in missing {
+        let Some(deadline) = deadline.filter(|d| Instant::now() < *d) else {
+            break;
+        };
+        rt.page_cursor = (rt.page_cursor + 1) % count;
+        let Some(geometry) = rt
+            .source
+            .capture_while(&page, &meshes, &mut budget, || Instant::now() < deadline)
+        else {
             continue;
         };
-        let topology = Topology::new(&geometry.indices);
+        let topology = if let Some(t) = topologies.get(&mesh) {
+            Arc::clone(t)
+        } else {
+            let Some(t) = Topology::build(&geometry.indices, || Instant::now() < deadline) else {
+                continue;
+            };
+            Arc::clone(topologies.entry(mesh).or_insert_with(|| Arc::new(t)))
+        };
         rt.pages.insert(
             id,
             Source {
                 terrain: TerrainDraw {
                     key: page.key,
-                    mesh: mesh.id(),
+                    mesh,
                     samples,
                     geometry,
                 },
@@ -282,29 +416,26 @@ fn extract_pages(
             },
         );
     }
-    rt.extract_cost += start.elapsed();
+    drop(old);
+    drop(topologies);
+    let epoch = rt.epoch.get_mut().unwrap();
+    epoch.stats.extract += epoch.budget.charge(start, Instant::now());
 }
 fn begin(
     mut rt: ResMut<Runtime>,
     timing: Option<Res<Timing>>,
     views: Query<(Entity, CameraProjection), With<NoIndirectDrawing>>,
 ) {
-    rt.view = None;
+    let start = Instant::now();
     let current = views
         .iter()
         .find(|(_, (v, _, _))| Some(v.retained_view_entity) == rt.camera)
         .and_then(|(e, (v, jitter, res))| Some((e, view_projection(v, jitter, res)?)));
-    let budget = rt.budget.saturating_sub(rt.extract_cost);
-    let extract = rt.extract_cost;
     let capture = rt.capture_frame.is_some();
+    let verified = (rt.groups.len(), rt.pages.len());
     rt.view = current.map(|p| p.0);
     let epoch = rt.epoch.get_mut().unwrap();
-    epoch.stats = Stats {
-        extract,
-        ..default()
-    };
-    epoch.pages.clear();
-    epoch.projected.clear();
+    (epoch.stats.verified_groups, epoch.stats.verified_pages) = verified;
     epoch.timed = capture
         || timing
             .as_ref()
@@ -312,28 +443,47 @@ fn begin(
             .is_some_and(|f| {
                 f.first_return || f.row().is_multiple_of(super::super::shadows::CADENCE)
             });
-    epoch.remaining = budget;
     epoch.projection = current.map(|p| p.1);
-    if let Some((_, p)) = current {
-        epoch.grid.begin(p.size);
+    epoch.bounds_projection = epoch.projection.map(BoundsProjection::new);
+    let ready = current.is_some_and(|(_, p)| {
+        epoch
+            .budget
+            .deadline(start, epoch.budget.limit)
+            .is_some_and(|deadline| epoch.grid.begin_while(p.size, || Instant::now() < deadline))
+    });
+    epoch.stats.setup += epoch.budget.charge(start, Instant::now());
+    if ready
+        && epoch.budget.spent < epoch.budget.limit
+        && !rt.groups.is_empty()
+        && !rt.pages.is_empty()
+    {
+        rt.enabled.store(0b1111, Ordering::Relaxed);
     }
 }
 fn finish(mut rt: ResMut<Runtime>, timing: Option<ResMut<Timing>>) {
+    let start = Instant::now();
     let capture_frame = rt.capture_frame;
     let epoch = rt.epoch.get_mut().unwrap();
+    epoch.stats.total = epoch.budget.spent;
     if !epoch.timed {
         return;
     }
     if let Some(frame) = capture_frame {
         info!(
-            "spawn capture terrain occlusion mesh_frame={frame} completed={} aborted={} tested={:?} filtered={:?} triangles={:?}",
+            "spawn capture terrain occlusion mesh_frame={frame} completed={} aborted={} tested={:?} filtered={:?} triangles={:?} verified_groups={} verified_pages={} optional_us={} budget_us={}",
             epoch.stats.completed,
             epoch.stats.exhausted,
             epoch.stats.tested,
             epoch.stats.filtered,
-            epoch.stats.triangles
+            epoch.stats.triangles,
+            epoch.stats.verified_groups,
+            epoch.stats.verified_pages,
+            epoch.stats.total.as_micros(),
+            epoch.stats.limit.as_micros()
         );
     }
+    epoch.stats.setup += epoch.budget.charge(start, Instant::now());
+    epoch.stats.total = epoch.budget.spent;
     if let Some(mut t) = timing
         && let Some(f) = t.timeline.frame.as_mut()
     {
@@ -341,25 +491,28 @@ fn finish(mut rt: ResMut<Runtime>, timing: Option<ResMut<Timing>>) {
     }
 }
 impl Epoch {
-    fn activate(&mut self, family: usize, id: MainEntity, source: &Source) {
+    fn activate(&mut self, family: usize, id: MainEntity, source: &Source, deadline: Instant) {
         let Some(p) = self.projection else { return };
         if !self.pages.contains_key(&id) {
-            if self.remaining.is_zero() {
-                return;
-            }
+            // Leave elapsed time for candidate testing. Completed page coverage
+            // is shared between passes; activation always requires this pass's draw.
             let start = Instant::now();
-            let Some(deadline) = start.checked_add(self.remaining) else {
+            let Some(left) = (self.budget.limit / 3).checked_sub(self.stats.build) else {
                 return;
             };
+            let stop = start
+                .checked_add(left)
+                .map_or(deadline, |d| deadline.min(d));
+            if start >= stop {
+                return;
+            }
             let g = &source.terrain.geometry;
-            let coverage =
-                self.grid
-                    .certify(p, &g.positions, &g.indices, &source.topology, deadline);
-            let elapsed = start.elapsed();
-            self.remaining = self.remaining.saturating_sub(elapsed);
-            self.stats.build += elapsed;
+            let coverage = self
+                .grid
+                .certify(p, &g.positions, &g.indices, &source.topology, stop);
+            self.stats.build += start.elapsed();
             if coverage.is_some() {
-                self.stats.completed += 1
+                self.stats.completed += 1;
             } else {
                 self.stats.exhausted += 1;
             }
@@ -374,88 +527,182 @@ impl Epoch {
         let page = self.pages.get_mut(&id).unwrap();
         if page.active & (1 << family) == 0
             && let Some(c) = &page.coverage
+            && self.grid.activate(family, c, || Instant::now() < deadline)
         {
-            self.grid.activate(family, c);
             page.active |= 1 << family;
             self.stats.activated[family] += 1;
         }
     }
-    fn hidden(&mut self, phase: usize, id: MainEntity, bounds: [Vec3; 2]) -> bool {
+    fn hidden(
+        &mut self,
+        phase: usize,
+        id: MainEntity,
+        bounds: [Vec3; 2],
+        deadline: Instant,
+    ) -> bool {
         let family = phase / 2;
         if !self.grid.has_depth[family] {
             return false;
         }
-        let t = self.timed.then(Instant::now);
         self.stats.tested[phase] += 1;
-        let p = self.projection.unwrap();
-        let rect = self.projected.entry(id).or_insert_with(|| {
-            p.bounds(std::array::from_fn(|i| {
-                Vec3::new(
-                    bounds[i & 1].x,
-                    bounds[(i >> 1) & 1].y,
-                    bounds[(i >> 2) & 1].z,
-                )
-            }))
-        });
-        let hidden = rect.is_some_and(|(r, z)| self.grid.hidden(family, r, z));
-        if let Some(t) = t {
-            self.stats.test += t.elapsed()
+        let start = self.timed.then(Instant::now);
+        let p = self.bounds_projection.as_ref().unwrap();
+        let rect = self.projected.entry(id).or_insert_with(|| p.bounds(bounds));
+        let hidden =
+            rect.is_some_and(|(r, z)| self.grid.hidden(family, r, z, || Instant::now() < deadline));
+        if let Some(start) = start {
+            self.stats.test += start.elapsed();
         }
         hidden
     }
-}
-pub(in crate::render::gpu_frame_timing) struct Filtered<C>(PhantomData<C>);
-impl<P: CameraPhase, C: RenderCommand<P>> RenderCommand<P> for Filtered<C> {
-    type Param = (
-        C::Param,
-        SRes<Runtime>,
-        SRes<RenderMeshInstances>,
-        SRes<RenderMaterialInstances>,
-        SRes<StaticMeshInstanceBuffers>,
-        SRes<RenderAssets<RenderMesh>>,
-    );
-    type ViewQuery = (C::ViewQuery, Entity);
-    type ItemQuery = C::ItemQuery;
-    fn render<'w>(
-        item: &P,
-        (view, entity): ROQueryItem<'w, '_, Self::ViewQuery>,
-        object: Option<ROQueryItem<'w, '_, Self::ItemQuery>>,
-        (c, rt, meshes, materials, groups, render): SystemParamItem<'w, '_, Self::Param>,
-        pass: &mut TrackedRenderPass<'w>,
-    ) -> RenderCommandResult {
-        if rt.view != Some(entity) || !matches!(item.extra_index(), PhaseItemExtraIndex::None) {
-            return C::render(item, view, object, c, pass);
-        }
-        let id = item.main_entity();
-        if let Some(&bounds) = rt.groups.get(&id)
-            && let Some(mesh) = meshes.mesh_asset_id(id)
-            && let Some(instances) = groups.instance_count(id, mesh)
-            && materials
-                .instances
-                .get(&id)
-                .is_some_and(|m| m.asset_id.type_id() == TypeId::of::<StandardMaterial>())
+    fn end_draw_work(&mut self, phase: usize, start: Instant, enabled: &AtomicU8) -> Duration {
+        let elapsed = self.budget.charge(start, Instant::now());
+        if self
+            .budget
+            .remaining(self.budget.draw_ceiling(phase))
+            .is_zero()
         {
-            let mut epoch = rt.epoch.lock().unwrap();
-            if epoch.hidden(P::INDEX, id, bounds) {
-                epoch.stats.filtered[P::INDEX] += 1;
-                if epoch.timed
-                    && let Some(mesh) = render.get(mesh)
-                    && let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info
+            enabled.fetch_and(!(1 << phase), Ordering::Relaxed);
+        }
+        elapsed
+    }
+}
+impl<P: CameraPhase> BinnedMeshDraw<P> for Filter {
+    fn active(&self, world: &World, view: Entity) -> bool {
+        let start = Instant::now();
+        let rt = world.resource::<Runtime>();
+        let mut epoch = rt.epoch.lock().unwrap();
+        let elapsed = epoch.end_draw_work(P::INDEX, start, &rt.enabled);
+        epoch.stats.setup += elapsed;
+        rt.view == Some(view) && rt.enabled.load(Ordering::Relaxed) & (1 << P::INDEX) != 0
+    }
+    fn draw<'w>(
+        &self,
+        stock: &mut dyn Draw<P>,
+        world: &'w World,
+        pass: &mut TrackedRenderPass<'w>,
+        view: Entity,
+        item: &P,
+    ) -> Result<bool, DrawError> {
+        let bit = 1 << P::INDEX;
+        let start = Instant::now();
+        let rt = world.resource::<Runtime>();
+        let id = item.main_entity();
+        let mut skip = false;
+        let mut terrain = None;
+        {
+            let mut e = rt.epoch.lock().unwrap();
+            e.stats.calls[P::INDEX] += 1;
+            if (item.draw_function() == self.standard
+                || Some(item.draw_function()) == self.alternate)
+                && matches!(item.extra_index(), PhaseItemExtraIndex::None)
+                && let Some(deadline) = e.budget.deadline(start, e.budget.draw_ceiling(P::INDEX))
+            {
+                if let Some(&bounds) = rt.groups.get(&id) {
+                    // Readiness and material lookups are needed only for a
+                    // candidate which the current terrain could actually hide.
+                    if e.hidden(P::INDEX, id, bounds, deadline)
+                        && let Some((instances, render_mesh)) = ready_group(world,id)
+                        && Instant::now() < deadline
+                    {
+                        skip = true;
+                        e.stats.filtered[P::INDEX] += 1;
+                        if e.timed && let RenderMeshBufferInfo::Indexed {count,..}=render_mesh.buffer_info {
+                            e.stats.triangles[P::INDEX] += u64::from(count/3)*u64::from(instances);
+                        }
+                    }
+                } else if matches!(P::INDEX,0|2) && item.batch_range().len()==1
+                    && let Some(page)=rt.pages.get(&id)
+                    && world.resource::<RenderMeshInstances>().mesh_asset_id(id)==Some(page.terrain.mesh)
+                    && world.resource::<RenderMaterialInstances>().instances.get(&id).is_some_and(|m|m.asset_id==page.terrain.key.material.untyped())
+                    && world.resource::<RenderAssets<RenderMesh>>().get(page.terrain.mesh).is_some_and(|m|matches!(m.buffer_info,RenderMeshBufferInfo::Indexed{count,..} if count as usize==page.terrain.geometry.indices.len()))
                 {
-                    epoch.stats.triangles[P::INDEX] += u64::from(count / 3) * u64::from(instances);
+                    terrain=Some(page);
                 }
-                return RenderCommandResult::Skip;
             }
+            let elapsed = e.end_draw_work(P::INDEX, start, &rt.enabled);
+            e.stats.dispatch += elapsed;
         }
-        let result = C::render(item, view, object, c, pass);
-        // Stock direct, unbatched terrain in this exact family already encoded its
-        // draw. Alpha can consume the coverage from that family's opaque stage.
-        if matches!(P::INDEX,0|2) && matches!(result,RenderCommandResult::Success) && item.batch_range().len()==1
-            && let Some(page)=rt.pages.get(&id) && meshes.mesh_asset_id(id)==Some(page.terrain.mesh)
-            && materials.instances.get(&id).is_some_and(|m|m.asset_id==page.terrain.key.material.untyped())
-            && render.get(page.terrain.mesh).is_some_and(|mesh|matches!(mesh.buffer_info,RenderMeshBufferInfo::Indexed{count,..} if count as usize==page.terrain.geometry.indices.len())) {
-            rt.epoch.lock().unwrap().activate(P::INDEX/2,id,page);
+        if skip {
+            return Ok(rt.enabled.load(Ordering::Relaxed) & bit != 0);
         }
-        result
+        if let Some(page) = terrain
+            && rt.enabled.load(Ordering::Relaxed) & bit != 0
+        {
+            if !stock.draw_and_report(world, pass, view, item)? {
+                return Ok(true);
+            }
+            let start = Instant::now();
+            let mut e = rt.epoch.lock().unwrap();
+            let built = e.stats.build;
+            if let Some(deadline) = e.budget.deadline(start, e.budget.draw_ceiling(P::INDEX)) {
+                e.activate(P::INDEX / 2, id, page, deadline);
+            }
+            let elapsed = e.end_draw_work(P::INDEX, start, &rt.enabled);
+            let building = e.stats.build.saturating_sub(built);
+            e.stats.activation += elapsed.saturating_sub(building);
+        } else {
+            stock.draw(world, pass, view, item)?;
+        }
+        Ok(rt.enabled.load(Ordering::Relaxed) & bit != 0)
+    }
+}
+
+fn ready_group(world: &World, id: MainEntity) -> Option<(u32, &RenderMesh)> {
+    let mesh = world.resource::<RenderMeshInstances>().mesh_asset_id(id)?;
+    let count = world
+        .resource::<StaticMeshInstanceBuffers>()
+        .instance_count(id, mesh)?;
+    let material = world
+        .resource::<RenderMaterialInstances>()
+        .instances
+        .get(&id)?;
+    let rendered = world.resource::<RenderAssets<RenderMesh>>().get(mesh)?;
+    (material.asset_id.type_id() == TypeId::of::<StandardMaterial>()
+        && !rendered.has_morph_targets()
+        && !rendered.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX))
+    .then_some((count, rendered))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interrupted_current_view_scan_recovers_and_never_admits_a_previous_camera() {
+        let first: Vec<_> = (0..96).collect();
+        let mut cursor = 0;
+        let mut seen = Vec::new();
+        let mut clock = 0;
+        scan_visible(
+            &first,
+            &mut cursor,
+            || {
+                clock += 1;
+                clock == 1
+            },
+            |&id| seen.push(id),
+        );
+        assert_eq!(seen, first[..32]);
+        seen.clear();
+        let second: Vec<_> = (200..296).collect();
+        scan_visible(&second, &mut cursor, || false, |&id| seen.push(id));
+        assert!(seen.is_empty());
+        scan_visible(&second, &mut cursor, || true, |&id| seen.push(id));
+        assert_eq!(seen[0], 232);
+        seen.sort_unstable();
+        assert_eq!(seen, second);
+    }
+    #[test]
+    fn asset_event_overflow_rejects_shared_old_meshes_and_recovers_on_republication() {
+        let old = Instant::now();
+        let lost = old + Duration::from_millis(1);
+        let new = lost + Duration::from_millis(1);
+        assert!(!source_observed([old, new, new], [Some(lost), None, None]));
+        assert!(!source_observed([new, old, new], [None, Some(lost), None]));
+        assert!(source_observed(
+            [old, new, new],
+            [None, Some(lost), Some(lost)]
+        ));
+        assert!(source_observed([new; 3], [Some(lost); 3]));
     }
 }
