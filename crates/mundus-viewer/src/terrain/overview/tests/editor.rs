@@ -123,7 +123,9 @@ impl Harness {
                 &mut self.f.rooms,
                 &mut PageAssets {
                     meshes: &mut self.f.meshes,
-                    compact: None,
+                    cache: &mut self.f.cache,
+                    images: &mut self.f.images,
+                    materials: &mut self.f.materials,
                 },
                 &mut self.f.world.commands(),
                 Some(&self.editor),
@@ -189,10 +191,10 @@ impl Harness {
         );
         self.notify();
     }
-    fn near(&self) -> AssetId<Mesh> {
+    fn near(&self) -> AssetId<SurfaceMaterial> {
         self.f.terrain.coarse_binding("yard", [0, 0]).unwrap()
     }
-    fn fallback(&self) -> AssetId<Mesh> {
+    fn fallback(&self) -> AssetId<SurfaceMaterial> {
         self.f.terrain.overview.rooms["yard"].1.assets[&CoverTile {
             tile: TerrainTile {
                 level: 0,
@@ -201,7 +203,7 @@ impl Harness {
             stitch_mask: 0,
         }]
             .buffer
-            .mesh
+            .material
             .id()
     }
     fn status(&self) -> crate::terrain::edit::TerrainEditStatus {
@@ -374,7 +376,12 @@ fn either_budget_holds_both_bindings_and_returning_demand_reads_the_committed_so
             std::thread::yield_now();
         }
         assert!(observed);
-        assert!(h.f.terrain.retired.iter().any(|r| r.ids.contains(&old.0)));
+        assert!(
+            h.f.terrain
+                .retired
+                .iter()
+                .any(|r| r.surface.material == old.0)
+        );
         assert!(
             h.f.terrain
                 .overview
@@ -467,9 +474,7 @@ fn request_page(h: &mut Harness, coord: Cell, lod: mundus_world::TerrainLod) {
         coord,
         lod,
         cost: match lod {
-            mundus_world::TerrainLod::Fine => {
-                room.source.fine_demand(coord).reserve(t.device_limit)
-            }
+            mundus_world::TerrainLod::Fine => room.source.fine_cost(coord),
             mundus_world::TerrainLod::Coarse => room.source.coarse_cost(coord),
         },
         edit_epoch: 0,
@@ -495,7 +500,12 @@ fn fine_only_paint_downgrades_in_the_same_commit_and_keeps_coarse_fallback_handl
     h.until(true, |s| s.status().published == 1);
     assert_eq!((h.near(), h.fallback()), old);
     assert_eq!(h.f.terrain.binding("yard", [0, 0]).unwrap().1, old.0);
-    assert!(h.f.terrain.retired.iter().any(|r| r.ids.contains(&fine)));
+    assert!(
+        h.f.terrain
+            .retired
+            .iter()
+            .any(|r| r.surface.material == fine)
+    );
 }
 
 #[test]
@@ -516,7 +526,7 @@ fn a_delayed_nonresident_page_survives_publication_only_if_its_source_digest_mat
         else {
             unreachable!()
         };
-        let id = buffers.surface.mesh.id();
+        let id = buffers.surface.material.id();
         h.paint(if retained { [24, 8] } else { [19, 3] }, 6);
         let start = std::time::Instant::now();
         while h.status().published != 1 {
@@ -531,5 +541,72 @@ fn a_delayed_nonresident_page_survives_publication_only_if_its_source_digest_mat
             h.f.terrain.coarse_binding("yard", [1, 0]),
             (!retained).then_some(id)
         );
+    }
+}
+
+#[test]
+fn brush_publishes_identical_wilderness_samples_on_both_sides_of_a_page_seam() {
+    let mut h = Harness::new();
+    let color = [0.48, 0.28, 0.125, 1.0];
+    h.f.terrain.rooms.get_mut("yard").unwrap().appearance =
+        Some(Arc::new(crate::terrain::TerrainAppearance {
+            colors: [(9, color)].into_iter().collect(),
+        }));
+    request_page(&mut h, [1, 0], mundus_world::TerrainLod::Coarse);
+    h.until(true, |h| {
+        h.f.terrain.coarse_binding("yard", [1, 0]).is_some()
+    });
+    assert!(
+        h.editor
+            .world
+            .apply_terrain_brush(
+                "yard",
+                TerrainBrush {
+                    center: [16.0, 8.0],
+                    radius: 0.25,
+                    edit: TerrainEdit::Height { delta: 3.5 }
+                }
+            )
+            .unwrap()
+    );
+    h.notify();
+    h.paint([16, 8], 9);
+    h.until(true, |h| h.status().published == 2);
+    let room = &h.f.terrain.rooms["yard"];
+    let [left, right] =
+        [[0, 0], [1, 0]].map(|coord| &room.page(coord).unwrap().coarse.buffers.surface);
+    assert!(Arc::ptr_eq(&left.geometry, &right.geometry));
+    assert_ne!(left.material.id(), right.material.id());
+    for buffer in [left, right] {
+        let material = h.f.materials.get(&buffer.material).unwrap();
+        let image = h.f.images.get(&material.extension.samples).unwrap();
+        let mesh = h.f.meshes.get(&buffer.geometry.handle).unwrap();
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        let data = image.data.as_ref().unwrap();
+        let width = image.width() as usize;
+        let sample = |x: usize, row: usize, channel: usize| {
+            let offset = ((row * width + x) * 4 + channel) * 4;
+            f32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+        };
+        let index = positions
+            .iter()
+            .position(|grid| {
+                sample(grid[0] as usize, 0, 0) == 16.0 && sample(grid[2] as usize, 0, 2) == 8.0
+            })
+            .unwrap();
+        assert_eq!(sample(index, 0, 1), 3.5);
+        assert_eq!(
+            [
+                sample(index, 2, 0),
+                sample(index, 2, 1),
+                sample(index, 2, 2)
+            ],
+            color[..3]
+        );
+        assert_eq!(buffer.bounds.max().y, 3.5);
     }
 }

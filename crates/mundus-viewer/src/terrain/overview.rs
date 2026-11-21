@@ -1,11 +1,11 @@
 use super::{
-    Buffer, Cell, Cost, PageAssets, Room, compact,
+    Buffer, Cell, Cost, Gpu, PageAssets, RetiredSurface, Room, SurfaceMaterial,
     cover::{CoverTile, select_cover},
     in_radius,
 };
 use crate::{geometry::handle_text, residency::Budgets, stream::Stream};
 use bevy::{
-    camera::{primitives::Aabb, visibility::NoFrustumCulling},
+    camera::visibility::NoFrustumCulling,
     prelude::*,
     render::{
         mesh::{RenderMesh, allocator::MeshAllocator},
@@ -46,17 +46,15 @@ struct Ticket {
 }
 
 struct Allocation {
-    compact_entity: Option<Entity>,
     ticket: Ticket,
     buffer: Buffer,
-    bounds: Aabb,
     entity: Option<Entity>,
 }
 
 struct Retired {
-    compact: Option<compact::Ids>,
+    surface: RetiredSurface,
     ticket: Ticket,
-    id: AssetId<Mesh>,
+    id: AssetId<SurfaceMaterial>,
     confirmed_bytes: u64,
 }
 
@@ -64,7 +62,6 @@ enum Stage {
     Reading(Task<super::page::OverviewRead>),
     Uploading {
         buffer: Buffer,
-        bounds: Aabb,
         result: Option<Result<(), String>>,
     },
 }
@@ -187,7 +184,7 @@ impl Ledger {
         &mut self,
         event: &str,
         t: &Ticket,
-        id: Option<AssetId<Mesh>>,
+        id: Option<AssetId<SurfaceMaterial>>,
         read: u64,
     ) -> io::Result<()> {
         if let Some(out) = &mut self.trace {
@@ -269,10 +266,10 @@ impl Ledger {
     }
 
     fn retire(&mut self, allocation: Allocation) -> io::Result<()> {
-        let id = allocation.buffer.mesh.id();
+        let id = allocation.buffer.material.id();
         self.note("retire", &allocation.ticket, Some(id), 0)?;
         self.retired.push(Retired {
-            compact: allocation.buffer.compact_ids(),
+            surface: allocation.buffer.retirement(),
             confirmed_bytes: allocation.ticket.cost.gpu,
             ticket: allocation.ticket,
             id,
@@ -429,7 +426,7 @@ impl Overview {
     pub(super) fn new(budget: Budgets, dir: Option<&Path>) -> io::Result<Self> {
         let trace = dir.map(|dir| -> io::Result<_> {
             let mut out = BufWriter::new(File::create(dir.join("terrain_overview.csv"))?);
-            writeln!(out, "frame,event,space,view,generation,level,tile_x,tile_z,stitch_mask,mesh_handle,tile_gpu_bytes,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_confirmed_bytes,read_reserved_bytes,gpu_budget,read_budget,active_tiles,target_tiles,visible_near,visible_overview,resident_near,active_keys,near_keys,overview_keys")?;
+            writeln!(out, "frame,event,space,view,generation,level,tile_x,tile_z,stitch_mask,material_handle,tile_gpu_bytes,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_confirmed_bytes,read_reserved_bytes,gpu_budget,read_budget,active_tiles,target_tiles,visible_near,visible_overview,resident_near,active_keys,near_keys,overview_keys")?;
             Ok(out)
         }).transpose()?;
         Ok(Self {
@@ -513,7 +510,7 @@ impl Overview {
                     self.ledger.note(
                         "hide",
                         &allocation.ticket,
-                        Some(allocation.buffer.mesh.id()),
+                        Some(allocation.buffer.material.id()),
                         0,
                     )?;
                 }
@@ -569,7 +566,7 @@ impl Overview {
                     for (_, mut a) in std::mem::take(&mut cut.assets) {
                         if let Some(e) = a.entity.take() {
                             self.ledger
-                                .note("hide", &a.ticket, Some(a.buffer.mesh.id()), 0)?;
+                                .note("hide", &a.ticket, Some(a.buffer.material.id()), 0)?;
                             stream.unbind_coarse(space, e);
                             commands.entity(e).despawn();
                         }
@@ -591,7 +588,7 @@ impl Overview {
                         let mut a = cut.assets.remove(key).unwrap();
                         if let Some(e) = a.entity.take() {
                             self.ledger
-                                .note("hide", &a.ticket, Some(a.buffer.mesh.id()), 0)?;
+                                .note("hide", &a.ticket, Some(a.buffer.material.id()), 0)?;
                             stream.unbind_coarse(space, e);
                             commands.entity(e).despawn();
                         }
@@ -863,9 +860,11 @@ impl Overview {
                         {
                             cut.note_progress(job.ticket.key, self.update_time);
                         }
+                        let buffer = pages.surface(built.surface);
+                        self.ledger
+                            .note("uploaded", &job.ticket, Some(buffer.material.id()), 0)?;
                         job.stage = Stage::Uploading {
-                            buffer: pages.surface(built.mesh, built.compact)?,
-                            bounds: built.bounds,
+                            buffer,
                             result: None,
                         };
                         upload_slots -= 1;
@@ -901,7 +900,6 @@ impl Overview {
             let job = self.jobs.remove(i);
             let Stage::Uploading {
                 buffer,
-                bounds,
                 result: Some(result),
             } = job.stage
             else {
@@ -912,18 +910,16 @@ impl Overview {
                     self.fail(&job.ticket, &error)?;
                 }
                 self.ledger.retired.push(Retired {
-                    compact: buffer.compact_ids(),
-                    id: buffer.mesh.id(),
+                    surface: buffer.retirement(),
+                    id: buffer.material.id(),
                     ticket: job.ticket,
                     confirmed_bytes: 0,
                 });
                 continue;
             }
             let allocation = Allocation {
-                compact_entity: None,
                 ticket: job.ticket,
                 buffer,
-                bounds,
                 entity: None,
             };
             if job.stale {
@@ -975,16 +971,19 @@ impl Overview {
             }
             draw.visible = visible;
             if visible {
-                let mesh = draw
+                let buffer = &draw
                     .fine
                     .as_ref()
                     .map_or(&draw.coarse, |f| &f.allocation)
                     .buffers
-                    .surface
-                    .mesh
-                    .id();
+                    .surface;
                 commands.entity(draw.entity).insert(Visibility::Inherited);
-                if stream.bind_coarse(space, draw.entity, mesh, room.material.id()) {
+                if stream.bind_coarse(
+                    space,
+                    draw.entity,
+                    buffer.geometry.handle.id(),
+                    buffer.material.id().untyped(),
+                ) {
                     commands.entity(draw.entity).insert(NoFrustumCulling);
                 }
             } else {
@@ -1000,35 +999,32 @@ impl Overview {
             let a = cut.assets.get_mut(key).expect("complete GPU cut");
             match (visible, a.entity) {
                 (true, None) => {
-                    let mut entity = commands.spawn((
-                        ChildOf(room.root),
-                        Mesh3d(a.buffer.mesh.clone()),
-                        Transform::IDENTITY,
-                        stream.layers(space),
-                        a.bounds,
-                    ));
-                    room.material.insert(&mut entity);
-                    let entity = entity.id();
-                    if stream.bind_coarse(space, entity, a.buffer.mesh.id(), room.material.id()) {
+                    let entity = commands
+                        .spawn((
+                            ChildOf(room.root),
+                            a.buffer.draw(),
+                            Transform::IDENTITY,
+                            stream.layers(space),
+                        ))
+                        .id();
+                    if stream.bind_coarse(
+                        space,
+                        entity,
+                        a.buffer.geometry.handle.id(),
+                        a.buffer.material.id().untyped(),
+                    ) {
                         commands.entity(entity).insert(NoFrustumCulling);
                     }
-                    a.buffer.bind_compact(
-                        &mut a.compact_entity,
-                        entity,
-                        stream.layers(space),
-                        commands,
-                    );
                     a.entity = Some(entity);
                     self.ledger
-                        .note("show", &a.ticket, Some(a.buffer.mesh.id()), 0)?;
+                        .note("show", &a.ticket, Some(a.buffer.material.id()), 0)?;
                 }
                 (false, Some(entity)) => {
                     stream.unbind_coarse(space, entity);
                     commands.entity(entity).despawn();
-                    a.compact_entity = None; // Despawning the owner also despawns its child.
                     a.entity = None;
                     self.ledger
-                        .note("hide", &a.ticket, Some(a.buffer.mesh.id()), 0)?;
+                        .note("hide", &a.ticket, Some(a.buffer.material.id()), 0)?;
                 }
                 _ => {}
             }
@@ -1041,7 +1037,7 @@ impl Overview {
         now: Instant,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
-        gpu: &compact::Gpu,
+        gpu: &Gpu,
     ) -> io::Result<()> {
         for job in &mut self.jobs {
             let Stage::Uploading { buffer, result, .. } = &mut job.stage else {
@@ -1053,12 +1049,9 @@ impl Overview {
             match buffer.ready(gpu, meshes, allocator) {
                 Ok(false) => continue,
                 Ok(true) => {
-                    if let Some(ids) = buffer.compact_ids() {
-                        ids.note("gpu_ready", buffer.mesh.id());
-                    }
                     self.ledger.confirmed += job.ticket.cost.gpu;
                     self.ledger
-                        .note("gpu_ready", &job.ticket, Some(buffer.mesh.id()), 0)?;
+                        .note("gpu_ready", &job.ticket, Some(buffer.material.id()), 0)?;
                     if !job.stale
                         && job.ticket.edit_epoch == 0
                         && let Some((_, cut)) = self.rooms.get_mut(&job.ticket.space)
@@ -1073,17 +1066,10 @@ impl Overview {
         for i in (0..self.ledger.retired.len()).rev() {
             let id = self.ledger.retired[i].id;
             if self.ledger.retired[i]
-                .compact
-                .as_ref()
-                .is_none_or(|ids| ids.released(gpu))
-                && meshes.get(id).is_none()
-                && allocator.mesh_vertex_slice(&id).is_none()
-                && allocator.mesh_index_slice(&id).is_none()
+                .surface
+                .released(gpu, meshes, allocator)
             {
                 let r = self.ledger.retired.swap_remove(i);
-                if let Some(ids) = &r.compact {
-                    ids.note("gpu_release", r.id);
-                }
                 self.ledger.reserved -= r.ticket.cost.gpu;
                 self.ledger.confirmed -= r.confirmed_bytes;
                 self.ledger.note("gpu_release", &r.ticket, Some(id), 0)?;

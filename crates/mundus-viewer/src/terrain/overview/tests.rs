@@ -1,5 +1,6 @@
 use super::*;
 use crate::terrain::{PageData, PageSource, tests::Fixture};
+use bevy::camera::primitives::Aabb;
 use mundus_world::{Terrain, TerrainSample};
 mod editor;
 
@@ -50,7 +51,9 @@ fn tick(f: &mut Fixture) {
             &mut f.rooms,
             &mut PageAssets {
                 meshes: &mut f.meshes,
-                compact: None,
+                cache: &mut f.cache,
+                images: &mut f.images,
+                materials: &mut f.materials,
             },
             &mut f.world.commands(),
             None,
@@ -233,7 +236,7 @@ fn pending_refinement_exchanges_owners_atomically_and_eviction_restores_its_own_
         .next()
         .unwrap()
         .buffer
-        .mesh
+        .material
         .id();
     let (near, near_mesh) = f.terrain.binding("yard", [0, 0]).unwrap();
     assert_eq!(f.world.get::<Visibility>(near), Some(&Visibility::Hidden));
@@ -247,7 +250,7 @@ fn pending_refinement_exchanges_owners_atomically_and_eviction_restores_its_own_
     let cut = &f.terrain.overview.rooms["yard"].1;
     assert_eq!(cut.active.len(), 1);
     assert_eq!(
-        cut.assets[cut.active.first().unwrap()].buffer.mesh.id(),
+        cut.assets[cut.active.first().unwrap()].buffer.material.id(),
         root_mesh
     );
     assert_eq!(f.rooms.terrain_draw_count("yard"), 1);
@@ -270,7 +273,7 @@ fn pending_refinement_exchanges_owners_atomically_and_eviction_restores_its_own_
         Some(&Visibility::Inherited)
     );
     assert!(cut.assets[&key].entity.is_none());
-    let fallback = cut.assets[&key].buffer.mesh.id();
+    let fallback = cut.assets[&key].buffer.material.id();
     assert_ne!(fallback, near_mesh);
     assert!(
         f.terrain
@@ -295,7 +298,13 @@ fn pending_refinement_exchanges_owners_atomically_and_eviction_restores_its_own_
     tick(&mut f);
     let cut = &f.terrain.overview.rooms["yard"].1;
     let entity = cut.assets[&key].entity.unwrap();
-    assert_eq!(f.world.get::<Mesh3d>(entity).unwrap().id(), fallback);
+    assert_eq!(
+        f.world
+            .get::<MeshMaterial3d<SurfaceMaterial>>(entity)
+            .unwrap()
+            .id(),
+        fallback
+    );
     assert!(f.world.get_entity(near).is_err());
     assert_eq!(f.rooms.terrain_draw_count("yard"), cut.active.len());
     f.terrain.overview.flush().unwrap();
@@ -324,7 +333,12 @@ fn pending_refinement_exchanges_owners_atomically_and_eviction_restores_its_own_
     assert!(refined.2.split('|').all(|k| k != "0:0:0:0"));
     assert_eq!(evicted.1, "");
     assert_eq!(evicted.0, evicted.2);
-    assert!(f.terrain.retired.iter().any(|r| r.ids.contains(&near_mesh)));
+    assert!(
+        f.terrain
+            .retired
+            .iter()
+            .any(|r| r.surface.material == near_mesh)
+    );
 }
 
 #[test]
@@ -335,7 +349,7 @@ fn failed_or_over_budget_target_leaves_the_root_gpu_binding_in_place() {
         let overview = &mut f.terrain.overview;
         let root = overview.rooms["yard"].1.assets.values().next().unwrap();
         let entity = root.entity.unwrap();
-        let id = root.buffer.mesh.id();
+        let id = root.buffer.material.id();
         let reserved = overview.ledger.reserved;
         if fail {
             // The read must fail on the missing cooked product.
@@ -369,7 +383,13 @@ fn failed_or_over_budget_target_leaves_the_root_gpu_binding_in_place() {
         }
         assert_eq!(f.terrain.overview.rooms["yard"].1.active.len(), 1);
         assert_eq!(f.terrain.overview.ledger.reserved, reserved);
-        assert_eq!(f.world.get::<Mesh3d>(entity).unwrap().id(), id);
+        assert_eq!(
+            f.world
+                .get::<MeshMaterial3d<SurfaceMaterial>>(entity)
+                .unwrap()
+                .id(),
+            id
+        );
         assert_eq!(f.rooms.terrain_draw_count("yard"), 1);
     }
 }
@@ -396,7 +416,7 @@ fn teleport_cannot_revive_an_obsolete_upload_and_shared_tiles_keep_their_meshes(
         .jobs
         .iter()
         .find_map(|j| match &j.stage {
-            Stage::Uploading { buffer, .. } if j.ticket.key == origin => Some(buffer.mesh.id()),
+            Stage::Uploading { buffer, .. } if j.ticket.key == origin => Some(buffer.material.id()),
             _ => None,
         })
         .unwrap();
@@ -420,7 +440,7 @@ fn teleport_cannot_revive_an_obsolete_upload_and_shared_tiles_keep_their_meshes(
     );
     until(&mut f, true, |o| o.rooms["yard"].1.active.len() > 1);
     let cut = &f.terrain.overview.rooms["yard"].1;
-    assert_ne!(cut.assets[&origin].buffer.mesh.id(), old);
+    assert_ne!(cut.assets[&origin].buffer.material.id(), old);
     assert!(
         f.terrain
             .overview
@@ -432,7 +452,7 @@ fn teleport_cannot_revive_an_obsolete_upload_and_shared_tiles_keep_their_meshes(
     let old_assets: BTreeMap<_, _> = cut
         .assets
         .iter()
-        .map(|(k, a)| (*k, a.buffer.mesh.id()))
+        .map(|(k, a)| (*k, a.buffer.material.id()))
         .collect();
     let old_cut = cut.active.clone();
     f.terrain.rooms.get_mut("yard").unwrap().eye = Some(Vec2::new(55., 0.));
@@ -440,7 +460,7 @@ fn teleport_cannot_revive_an_obsolete_upload_and_shared_tiles_keep_their_meshes(
     let cut = &f.terrain.overview.rooms["yard"].1;
     assert!(cut.active.intersection(&old_cut).count() > 0);
     for k in cut.active.intersection(&old_cut) {
-        assert_eq!(old_assets[k], cut.assets[k].buffer.mesh.id());
+        assert_eq!(old_assets[k], cut.assets[k].buffer.material.id());
     }
 }
 
@@ -492,7 +512,9 @@ fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
                 .overview
                 .poll(&mut PageAssets {
                     meshes: &mut f.meshes,
-                    compact: None,
+                    cache: &mut f.cache,
+                    images: &mut f.images,
+                    materials: &mut f.materials,
                 })
                 .unwrap();
             assert!(

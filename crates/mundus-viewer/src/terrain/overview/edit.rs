@@ -19,7 +19,7 @@ impl TerrainStream {
         &self,
         space: &str,
         tile: TerrainTile,
-    ) -> Option<(Entity, AssetId<Mesh>, u8)> {
+    ) -> Option<(Entity, AssetId<SurfaceMaterial>, u8)> {
         let cut = &self.overview.rooms.get(space)?.1;
         // A proposal can carry a second stitch mask for the same spatial tile.
         cut.assets
@@ -32,7 +32,7 @@ impl TerrainStream {
                     stitch_mask: 15,
                 },
             )
-            .find_map(|(k, a)| Some((a.entity?, a.buffer.mesh.id(), k.stitch_mask)))
+            .find_map(|(k, a)| Some((a.entity?, a.buffer.material.id(), k.stitch_mask)))
     }
 }
 
@@ -59,7 +59,7 @@ impl Overview {
                 owners.insert(
                     Product::Far(*key),
                     Owner {
-                        mesh: a.buffer.mesh.id(),
+                        material: a.buffer.material.id(),
                         digest: a.ticket.digest.expect("editor tile snapshot"),
                         cost: room
                             .source
@@ -91,10 +91,10 @@ impl Overview {
         &self,
         root: Entity,
         key: CoverTile,
-    ) -> Option<AssetId<Mesh>> {
+    ) -> Option<AssetId<SurfaceMaterial>> {
         self.edit_ready
             .get(&(root, key))
-            .map(|a| a.buffer.mesh.id())
+            .map(|a| a.buffer.material.id())
     }
     pub(in crate::terrain) fn start_edit(
         &mut self,
@@ -156,21 +156,12 @@ impl Overview {
         let old = cut.assets.get_mut(&key).expect("current owner");
         new.entity = old.entity;
         if let Some(entity) = new.entity {
-            new.compact_entity = old.compact_entity.take();
-            new.buffer.bind_compact(
-                &mut new.compact_entity,
-                entity,
-                stream.layers(space),
-                commands,
-            );
             self.ledger
-                .note("hide", &old.ticket, Some(old.buffer.mesh.id()), 0)?;
-            commands
-                .entity(entity)
-                .insert((Mesh3d(new.buffer.mesh.clone()), new.bounds));
-            stream.bind_terrain_lod(space, entity, new.buffer.mesh.id());
+                .note("hide", &old.ticket, Some(old.buffer.material.id()), 0)?;
+            commands.entity(entity).insert(new.buffer.draw());
+            new.buffer.rebind(space, entity, stream);
             self.ledger
-                .note("show", &new.ticket, Some(new.buffer.mesh.id()), 0)?;
+                .note("show", &new.ticket, Some(new.buffer.material.id()), 0)?;
         }
         self.ledger.retire(std::mem::replace(old, new))
     }

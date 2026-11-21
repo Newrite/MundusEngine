@@ -28,7 +28,7 @@ use crate::{
     pose,
     render::Surface,
     stream::{PlacementIdentity, Stream},
-    terrain::{GrassMaterial, TerrainStream, edit::TerrainEditStatus},
+    terrain::{TerrainStream, edit::TerrainEditStatus},
     texture::TextureStream,
 };
 
@@ -68,7 +68,7 @@ struct Draw {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Page {
     draw: Draw,
-    coarse: AssetId<Mesh>,
+    coarse: AssetId<bevy_wilderness::streamed::SurfaceMaterial>,
     lod: TerrainLod,
 }
 
@@ -84,7 +84,7 @@ type DrawQuery = (
     &'static Mesh3d,
     AnyOf<(
         &'static MeshMaterial3d<StandardMaterial>,
-        &'static MeshMaterial3d<GrassMaterial>,
+        &'static MeshMaterial3d<bevy_wilderness::streamed::SurfaceMaterial>,
     )>,
     &'static ChildOf,
     Option<&'static PlacementIdentity>,
@@ -114,15 +114,15 @@ impl Observation<'_, '_> {
         }
         let mut pages = Vec::with_capacity(PAGES.len());
         for coord in PAGES {
-            let (entity, mesh) = terrain.binding(SPACE, coord)?;
+            let (entity, expected) = terrain.binding(SPACE, coord)?;
             let (_, attached, materials, child, _) = self.draws.get(entity).ok()?;
-            let material = match materials {
-                (Some(standard), None) => standard.id().untyped(),
-                (None, Some(grass)) => grass.id().untyped(),
-                _ => return None,
+            let (None, Some(wilderness)) = materials else {
+                return None;
             };
+            let material = wilderness.id().untyped();
+            let mesh = attached.id();
             if child.parent() != root
-                || attached.id() != mesh
+                || wilderness.id() != expected
                 || (SHARED_EDGE.contains(&coord)
                     && !visible.get(TypeId::of::<Mesh3d>()).contains(&entity))
             {
@@ -176,7 +176,7 @@ pub(crate) struct TerrainEditRoute {
     baseline: Option<Coverage>,
     initial_height: f32,
     issued: u64,
-    handoff: Option<[AssetId<Mesh>; SHARED_EDGE.len()]>,
+    handoff: Option<[AssetId<bevy_wilderness::streamed::SurfaceMaterial>; SHARED_EDGE.len()]>,
     capture_pending: bool,
     readback: Option<Result<Readback, String>>,
     before: Option<Readback>,
@@ -298,8 +298,16 @@ impl TerrainEditRoute {
         for page in coverage.pages {
             write!(
                 self.trace,
-                ",\"{:?}|{:?}|{:?}|{:?}|{:?}\"",
-                page.draw.entity, page.coarse, page.draw.mesh, page.draw.material, page.lod,
+                ",\"{:?}|{}|{}|{}|{:?}\"",
+                page.draw.entity,
+                crate::geometry::handle_text(page.coarse),
+                crate::geometry::handle_text(page.draw.mesh),
+                crate::geometry::handle_text(
+                    page.draw
+                        .material
+                        .typed::<bevy_wilderness::streamed::SurfaceMaterial>()
+                ),
+                page.lod,
             )?;
         }
         writeln!(self.trace)
@@ -323,15 +331,13 @@ impl TerrainEditRoute {
         let mut changed = 0;
         for ((coord, old), new) in PAGES.into_iter().zip(baseline.pages).zip(coverage.pages) {
             if SHARED_EDGE.contains(&coord) {
-                if old.draw.entity != new.draw.entity || old.draw.material != new.draw.material {
-                    return Err(format!(
-                        "page {coord:?} lost its original entity or material"
-                    ));
+                if old.draw.entity != new.draw.entity {
+                    return Err(format!("page {coord:?} lost its original entity"));
                 }
                 if old.coarse != new.coarse {
                     changed += 1;
                 } else if new != old
-                    && (new.lod != TerrainLod::Coarse || new.draw.mesh != old.coarse)
+                    && (new.lod != TerrainLod::Coarse || new.draw.material != old.coarse.untyped())
                 {
                     return Err(format!(
                         "page {coord:?} changed its visible binding before handoff"
@@ -346,10 +352,9 @@ impl TerrainEditRoute {
         match (changed, self.handoff) {
             (0, None) if published == 0 => {}
             (2, None) if !self.expect_hold && self.issued == COMMANDS && published == COMMANDS => {
-                if !seam
-                    .iter()
-                    .all(|page| page.lod == TerrainLod::Coarse && page.draw.mesh == page.coarse)
-                {
+                if !seam.iter().all(|page| {
+                    page.lod == TerrainLod::Coarse && page.draw.material == page.coarse.untyped()
+                }) {
                     return Err(
                         "edited pages did not bind confirmed coarse meshes at handoff".into(),
                     );

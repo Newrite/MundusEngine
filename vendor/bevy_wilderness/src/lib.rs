@@ -5,6 +5,7 @@ mod clipmap;
 #[cfg(feature = "dev-controls")]
 mod dev_controls;
 mod height_fog;
+#[cfg(any(feature = "editing", test))]
 mod heightfield;
 mod holes;
 mod material;

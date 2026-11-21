@@ -3,7 +3,11 @@ use super::*;
 use mundus_world::{
     Terrain, TerrainGeometrySnapshot, TerrainSample, TerrainSampleChange, TerrainTile,
 };
-use std::{collections::VecDeque, path::PathBuf, time::Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    time::Instant,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Product {
@@ -62,7 +66,7 @@ impl Room {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Owner {
-    pub mesh: AssetId<Mesh>,
+    pub material: AssetId<SurfaceMaterial>,
     pub digest: [u8; 32],
     pub cost: Cost,
 }
@@ -253,7 +257,12 @@ pub(super) fn open_trace(dir: Option<&Path>) -> io::Result<Option<Trace>> {
     }).transpose()
 }
 
-type ProductEvent = (Product, AssetId<Mesh>, Option<AssetId<Mesh>>, [u8; 32]);
+type ProductEvent = (
+    Product,
+    AssetId<SurfaceMaterial>,
+    Option<AssetId<SurfaceMaterial>>,
+    [u8; 32],
+);
 
 impl TerrainStream {
     fn live_event(
@@ -375,7 +384,7 @@ impl TerrainStream {
                 owners.insert(
                     Product::Near(coord, a.request.lod),
                     Owner {
-                        mesh: a.buffers.surface.mesh.id(),
+                        material: a.buffers.surface.material.id(),
                         digest: a.request.digest.expect("editor geometry source digest"),
                         cost: if a.request.lod == TerrainLod::Coarse {
                             room.source.coarse_cost(coord)
@@ -500,7 +509,7 @@ impl TerrainStream {
         self.live_event(
             name,
             event,
-            Some((product, old.mesh, None, hash)),
+            Some((product, old.material, None, hash)),
             memo.len() - reads,
         )?;
         Ok(true)
@@ -623,7 +632,7 @@ impl TerrainStream {
                     .live
                     .staged
                     .get(&c)
-                    .map(|a| a.buffers.surface.mesh.id()),
+                    .map(|a| a.buffers.surface.material.id()),
                 Product::Far(key) => self.overview.staged_edit(room.root, key),
             };
             if let Some(id) = id {
@@ -631,7 +640,7 @@ impl TerrainStream {
                 self.live_event(
                     name,
                     "gpu_ready",
-                    Some((k, p.owners[&k].mesh, Some(id), hash)),
+                    Some((k, p.owners[&k].material, Some(id), hash)),
                     0,
                 )?;
             }
@@ -652,36 +661,37 @@ impl TerrainStream {
         // All owner handles were revalidated in this Update. No ECS extraction can interleave.
         let root = self.rooms[name].root;
         for (&k, &hash) in &p.changed {
-            let old = p.owners[&k].mesh;
+            let old = p.owners[&k].material;
             let new = match k {
                 Product::Near(coord, TerrainLod::Fine) => {
                     let i = self.rooms[name].source.index(coord).unwrap();
                     self.downgrade(name, i, stream, commands)?;
-                    self.rooms[name].pages[&i].coarse.buffers.surface.mesh.id()
+                    self.rooms[name].pages[&i]
+                        .coarse
+                        .buffers
+                        .surface
+                        .material
+                        .id()
                 }
                 Product::Near(coord, TerrainLod::Coarse) => {
                     let r = self.rooms.get_mut(name).unwrap();
                     let a = r.live.staged.remove(&coord).unwrap();
-                    let mesh = a.buffers.surface.mesh.clone();
+                    let id = a.buffers.surface.material.id();
                     let page = r.pages.get_mut(&r.source.index(coord).unwrap()).unwrap();
                     if page.fine.is_none() {
-                        a.buffers.surface.bind_compact(
-                            &mut page.compact_entity,
-                            page.entity,
-                            stream.layers(name),
-                            commands,
-                        );
-                        commands.entity(page.entity).insert(Mesh3d(mesh.clone()));
+                        commands
+                            .entity(page.entity)
+                            .insert(a.buffers.surface.draw());
                         if page.visible {
-                            stream.bind_terrain_lod(name, page.entity, mesh.id());
+                            a.buffers.surface.rebind(name, page.entity, stream);
                         }
                     }
                     let mut old = std::mem::replace(&mut page.coarse, a);
                     old.request.edit_epoch = r.live.epoch;
                     let published = page.coarse.request.clone();
                     self.retire(old, "edit_retire")?;
-                    self.note("edit_publish", &published, Some(mesh.id()), 0, default())?;
-                    mesh.id()
+                    self.note("edit_publish", &published, Some(id), 0, default())?;
+                    id
                 }
                 Product::Far(key) => {
                     let id = self.overview.staged_edit(root, key).unwrap();
