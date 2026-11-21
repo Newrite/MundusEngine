@@ -463,6 +463,14 @@ pub(super) struct ResolvedBinding {
 
 type BindingCache = HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>), Option<ResolvedBinding>>;
 
+fn needs_vertex_decode_metadata(compression: MeshAttributeCompressionFlags) -> bool {
+    compression.intersects(
+        MeshAttributeCompressionFlags::COMPRESS_POSITION
+            | MeshAttributeCompressionFlags::COMPRESS_UV0
+            | MeshAttributeCompressionFlags::COMPRESS_UV1,
+    )
+}
+
 const MAX_UPLOAD_BYTES: u64 = 1024 * 1024;
 
 struct PendingUpload {
@@ -671,11 +679,19 @@ pub(super) fn prepare(
             if asset.indexed() {
                 allocator.mesh_index_slice(&mesh)?;
             }
-            let metadata = allocator.mesh_metadata_slice(&mesh);
-            let metadata_slab = allocator.mesh_slabs(&mesh)?.metadata_slab_id;
-            if metadata_slab.is_some() && metadata.is_none() {
-                return None;
-            }
+            // Extraction also stores ordinary position AABBs in the metadata
+            // slab. Only compressed positions/UVs read that slab in standard
+            // forward, deferred and shadow shaders. Keep their readiness gate.
+            let metadata =
+                if needs_vertex_decode_metadata(asset.layout.0.get_attribute_compression()) {
+                    let slice = allocator.mesh_metadata_slice(&mesh);
+                    if slice.is_none() && allocator.mesh_slabs(&mesh)?.metadata_slab_id.is_some() {
+                        return None;
+                    }
+                    slice
+                } else {
+                    None
+                };
             let metadata_buffer = metadata
                 .as_ref()
                 .map_or(&fallback.buffer, |slice| slice.buffer);
@@ -754,6 +770,52 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_lod_aabbs_do_not_require_a_vertex_decode_binding() {
+        use MeshAttributeCompressionFlags as Flags;
+        use bevy_asset::RenderAssetUsages;
+        use bevy_mesh::{MeshCompressionArgs, MeshVertexBufferLayouts};
+
+        let mut layouts = MeshVertexBufferLayouts::default();
+        for (compression, expected) in [
+            (Flags::empty(), false),
+            (Flags::COMPRESS_NORMAL | Flags::COMPRESS_TANGENT, false),
+            (Flags::COMPRESS_POSITION, true),
+            (Flags::COMPRESS_UV0, true),
+            (Flags::COMPRESS_UV1, true),
+        ] {
+            let uvs = vec![[0., 0.], [1., 0.], [0., 1.]];
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::RENDER_WORLD,
+            )
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            )
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 0., 1.]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1., 0., 0., 1.]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs.clone())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uvs)
+            .compressed_mesh(&MeshCompressionArgs {
+                compress_attributes: compression,
+                ..MeshCompressionArgs::none()
+            })
+            .unwrap();
+            let extracted = mesh.take_gpu_data().unwrap();
+            if compression.is_empty() {
+                // Real render-only Coastal LODs each acquire their own metadata
+                // slab entry for these bounds even without vertex compression.
+                assert!(extracted.final_aabb.is_some());
+            }
+            let layout = extracted.get_mesh_vertex_buffer_layout(&mut layouts);
+            assert_eq!(
+                needs_vertex_decode_metadata(layout.0.get_attribute_compression()),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn resident_lod_change_rebinds_valid_rows_after_readiness_gap() {

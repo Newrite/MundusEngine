@@ -66,6 +66,7 @@ struct Vertex {
 // The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
 // See https://github.com/gfx-rs/naga/issues/2416
 fn decompress_vertex(vertex_in: Vertex, instance_index: u32) -> UncompressedVertex {
+@if(VERTEX_POSITIONS_COMPRESSED || (VERTEX_UVS_A && VERTEX_UVS_A_COMPRESSED) || (VERTEX_UVS_B && VERTEX_UVS_B_COMPRESSED))
     let mesh_metadata = package::render::mesh_functions::get_metadata(instance_index);
     var uncompressed_vertex: UncompressedVertex;
     uncompressed_vertex.instance_index = instance_index;
