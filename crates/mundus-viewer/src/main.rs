@@ -659,6 +659,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             &mut app,
             directory,
             settings.shadow_cascade_diagnostics,
+            settings.shadow_mask_bypass_cascade,
         )?)
     } else {
         None
