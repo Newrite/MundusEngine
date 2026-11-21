@@ -1,6 +1,7 @@
 mod config;
 mod editor;
 mod environment;
+mod frame_budget;
 mod geometry;
 mod portal;
 mod render;

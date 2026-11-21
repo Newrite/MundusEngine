@@ -171,36 +171,23 @@ impl LiveRoom {
 }
 
 struct CaptureBudget<C> {
-    now: C,
-    limit: Duration,
-    spent: Duration,
-    snapshots: usize,
+    time: crate::frame_budget::FrameBudget<C>,
     first_room: Option<Arc<str>>,
 }
 
 impl<C: FnMut() -> Instant> CaptureBudget<C> {
     fn new(limit: Duration, now: C) -> Self {
         Self {
-            now,
-            limit,
-            spent: Duration::ZERO,
-            snapshots: 0,
+            time: crate::frame_budget::FrameBudget::new(limit, now),
             first_room: None,
         }
     }
 
     fn run<T>(&mut self, room: &Arc<str>, capture: impl FnOnce() -> Option<T>) -> Option<T> {
-        // The first snapshot makes progress even when a whole snapshot costs more than the limit.
-        if self.snapshots != 0 && self.spent >= self.limit {
-            return None;
-        }
-        let start = (self.now)();
-        let result = capture()?;
-        self.spent += (self.now)().saturating_duration_since(start);
-        if self.snapshots == 0 {
+        let result = self.time.run(capture)?;
+        if self.first_room.is_none() {
             self.first_room = Some(room.clone());
         }
-        self.snapshots += 1;
         Some(result)
     }
 }
@@ -461,14 +448,14 @@ impl TerrainStream {
         if let Some(room) = captures.first_room {
             self.live_capture_after = Some(room);
         }
-        if captures.snapshots != 0
+        if captures.time.completed != 0
             && let Some(trace) = &mut self.live_trace
         {
             trace.capture_update(
                 self.frame,
-                captures.limit,
-                captures.spent,
-                captures.snapshots,
+                captures.time.limit,
+                captures.time.spent,
+                captures.time.completed,
             )?;
         }
         Ok(())
@@ -764,15 +751,21 @@ mod tests {
 
         let mut first = CaptureBudget::new(limit, clock);
         visit(&mut first);
-        assert_eq!((first.snapshots, first.spent.as_micros()), (4, 1_100));
+        assert_eq!(
+            (first.time.completed, first.time.spent.as_micros()),
+            (4, 1_100)
+        );
 
         let mut second = CaptureBudget::new(limit, clock);
         visit(&mut second);
-        assert_eq!((second.snapshots, second.spent.as_micros()), (2, 20));
+        assert_eq!(
+            (second.time.completed, second.time.spent.as_micros()),
+            (2, 20)
+        );
 
         let mut third = CaptureBudget::new(limit, clock);
         visit(&mut third);
-        assert_eq!((third.snapshots, third.spent.as_micros()), (0, 0));
+        assert_eq!((third.time.completed, third.time.spent.as_micros()), (0, 0));
     }
 
     #[test]
@@ -792,7 +785,7 @@ mod tests {
             for name in names {
                 capture_queue(&mut budget, &name, queues.get_mut(&name).unwrap(), &now);
             }
-            assert_eq!(budget.snapshots, 1);
+            assert_eq!(budget.time.completed, 1);
             assert_eq!(budget.first_room.as_deref(), Some(expected));
             after = budget.first_room;
         }
