@@ -7,7 +7,7 @@ count on every row; an incompatible schedule or layout must fail the replay.
 """
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 import csv
 import json
 from math import floor, isfinite
@@ -67,9 +67,66 @@ def window(row, prefix, origin, width, counts):
     return [(x, z) for z in cells[1] for x in cells[0]]
 
 
-def replay(flight, terrain, origin, width, counts):
+class RetentionReplay:
+    """Replay retire-to-request reuse on the recorded single immutable local room."""
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.cached = OrderedDict()
+        self.bytes = self.peak = self.peak_combined = 0
+        self.candidate = set()
+        self.hits = self.requests = self.hit_logical_bytes = 0
+        self.held = Counter()
+        self.additional = Counter()
+        self.unrequested_or_ineligible = Counter()
+
+    def event(self, row):
+        if row["lod"] == "coarse":
+            coord = int(row["page_x"]), int(row["page_z"])
+            gen = int(row["generation"])
+            if row["event"] == "request":
+                self.requests += 1
+                if coord in self.cached:
+                    self.candidate.add(gen)
+                    self.bytes -= self.cached.pop(coord)
+                    self.hits += 1
+                    self.hit_logical_bytes += int(row["logical_bytes"])
+            elif row["event"] in ("attach", "discard", "failed"):
+                self.candidate.discard(gen)
+            elif row["event"] == "retire":
+                size = int(row["page_gpu_bytes"])
+                self.bytes -= self.cached.pop(coord, 0)
+                if 0 < size <= self.capacity:
+                    self.cached[coord] = size
+                    self.bytes += size
+                    while self.bytes > self.capacity:
+                        self.bytes -= self.cached.popitem(last=False)[1]
+        self.peak = max(self.peak, self.bytes)
+        self.peak_combined = max(self.peak_combined, self.bytes + int(row["gpu_reserved_bytes"]))
+
+    def guard(self, leg, blockers):
+        eligible = bool(blockers) and all(b["page"] in self.cached or
+                                           self.candidate.intersection(b["pending"]) for b in blockers)
+        if eligible:
+            self.held[leg] += 1
+            if any(set(b["pending"].values()) != {"gpu_ready"} for b in blockers):
+                self.additional[leg] += 1
+        else:
+            self.unrequested_or_ineligible[leg] += 1
+
+    def report(self):
+        return dict(capacity_bytes=self.capacity, peak_idle_bytes=self.peak,
+                    peak_baseline_reserved_plus_idle_bytes=self.peak_combined, requests=self.requests,
+                    prior_allocation_hits=self.hits, hit_logical_bytes=self.hit_logical_bytes,
+                    held_rows_with_prior_allocation_by_leg=dict(self.held),
+                    eligible_holds_with_unconfirmed_page_by_leg=dict(self.additional),
+                    other_held_rows_by_leg=dict(self.unrequested_or_ineligible))
+
+
+def replay(flight, terrain, origin, width, counts, retention_bytes=0):
     require(len(origin) == len(counts) == 2 and all(map(isfinite, origin)) and
             isfinite(width) and width > 0 and min(counts) > 0, "invalid page grid")
+    require(retention_bytes >= 0, "negative retention budget")
+    retention = RetentionReplay(retention_bytes) if retention_bytes else None
     pages = Pages()
     events = iter(terrain)
     event = next(events, None)
@@ -87,6 +144,8 @@ def replay(flight, terrain, origin, width, counts):
             require(event["event"] == "attach" and event["lod"] == "coarse" and event["space"] == space,
                     f"row {i}: unexpected pre-motion event")
             pages.event(event)
+            if retention:
+                retention.event(event)
             early.add((int(event["page_x"]), int(event["page_z"])))
             early_attachments += 1
             event = next(events, None)
@@ -104,6 +163,8 @@ def replay(flight, terrain, origin, width, counts):
                     pending = pages.pending.get(cell, {})
                     stages.update([",".join(sorted(pending.values())) or "unrequested"])
                     blockers.append({"page": cell, "pending": dict(pending)})
+                if retention:
+                    retention.guard(int(row["leg"]), blockers)
                 require(missing or row["room_ready_before"] == "false", f"row {i}: unexplained hold")
                 holds.append({"flight_row": i, "leg": int(row["leg"]), "room_ready_before": row["room_ready_before"],
                               "interval_ms": float(row["frame_interval_ms"]), "missing": blockers})
@@ -116,6 +177,8 @@ def replay(flight, terrain, origin, width, counts):
             require(event.get("before_motion", "false") == "false", f"row {i}: invalid or out-of-order motion phase")
             if event["space"] == space:
                 pages.event(event)
+                if retention:
+                    retention.event(event)
             event = next(events, None)
         if blockers:
             for blocker in blockers:
@@ -131,7 +194,8 @@ def replay(flight, terrain, origin, width, counts):
             require(len(core) == int(row["required"]) == int(row["confirmed"]) and
                     all(c in pages.resident for c in core), f"row {i}: actual eye lacks confirmed coverage")
     require(space is not None and event is None, "empty flight or unjoined terrain frame")
-    return {"held_rows": len(holds), "held_recorder_intervals_ms": sum(h["interval_ms"] for h in holds),
+    return {**({"retention_replay": retention.report()} if retention else {}),
+            "held_rows": len(holds), "held_recorder_intervals_ms": sum(h["interval_ms"] for h in holds),
             "pre_motion_attachments": early_attachments, "accepted_rows_with_pre_motion_attachments": accepted_early_rows,
             "missing_page_observations_by_last_event": dict(stages),
             "held_rows_all_missing_gpu_ready": fully_prepared,
@@ -144,12 +208,13 @@ def main():
     p.add_argument("--origin", nargs=2, type=float, required=True, metavar=("X", "Z"))
     p.add_argument("--page-width", type=float, required=True)
     p.add_argument("--page-counts", nargs=2, type=int, required=True, metavar=("COLUMNS", "ROWS"))
+    p.add_argument("--retained-coarse-bytes", type=int, default=0, help="replay inactive cooked coarse allocation reuse")
     args = p.parse_args()
     try:
         with (args.route / "flight.csv").open(encoding="utf-8-sig", newline="") as flight, \
              (args.route / "terrain.csv").open(encoding="utf-8-sig", newline="") as terrain:
             result = replay(csv.DictReader(flight, strict=True), csv.DictReader(terrain, strict=True),
-                            args.origin, args.page_width, args.page_counts)
+                            args.origin, args.page_width, args.page_counts, args.retained_coarse_bytes)
         print(json.dumps(result, indent=2, allow_nan=False))
     except (OSError, ValueError, KeyError, csv.Error) as exc:
         p.exit(1, f"terrain hold replay: {exc}\n")

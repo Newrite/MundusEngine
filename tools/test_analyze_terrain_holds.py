@@ -1,6 +1,6 @@
 import unittest
 
-from analyze_terrain_holds import Pages, replay
+from analyze_terrain_holds import Pages, RetentionReplay, replay
 
 
 def event(name, generation, frame=1, x=0):
@@ -42,6 +42,22 @@ class GuardReplayTests(unittest.TestCase):
         self.assertEqual(result["held_rows"], 0)
         with self.assertRaisesRegex(ValueError, "unexpected pre-motion event"):
             replay(rows, [*events[:-1], {**events[-1], "event": "request"}], (0, 0), 1, (3, 1))
+
+    def test_retention_replay_counts_only_prior_retired_allocations_within_budget(self):
+        replay = RetentionReplay(10)
+        def emit(step, gen, x):
+            replay.event({**event(step, gen, x=x), "logical_bytes": "3", "page_gpu_bytes": "6",
+                          "gpu_reserved_bytes": "20"})
+        emit("retire", 1, 0)
+        emit("retire", 2, 1)
+        emit("request", 3, 0)
+        emit("request", 4, 1)
+        replay.guard(2, [{"page": (1, 0), "pending": {4: "uploaded"}}])
+        replay.guard(2, [{"page": (0, 0), "pending": {3: "gpu_ready"}}])
+        self.assertEqual((replay.hits, replay.bytes, replay.peak), (1, 0, 6))
+        self.assertEqual(replay.report()["eligible_holds_with_unconfirmed_page_by_leg"], {2: 1})
+        emit("discard", 4, 1)
+        self.assertFalse(replay.candidate)
 
     def test_release_of_old_allocation_preserves_replacement(self):
         pages = Pages()
