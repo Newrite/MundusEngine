@@ -487,8 +487,8 @@ fn assemble(
                 Product::Mesh(i)
             }
         };
-        // Opaque textured surfaces fully occlude sunlight. Until hit UV sampling
-        // is available, their reflected radiance is unknown, not a flat tint.
+        // Every opaque surface occludes sunlight. Textured diffuse requires
+        // the confirmed raster material and its indexed hit attributes.
         b.add(
             key,
             p.pose,

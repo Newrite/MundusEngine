@@ -223,10 +223,11 @@ pub(super) fn update(
         if raster.as_deref().and_then(super::albedo::Raster::current) != Some(binding) {
             return;
         }
-        let Some(image) = images
-            .get(binding.image)
-            .filter(|im| im.texture.id() == binding.gpu)
-        else {
+        let Some(image) = images.get(binding.candidate.image).filter(|im| {
+            im.texture.id() == binding.candidate.gpu
+                && im.texture_view.id() == binding.view
+                && im.sampler.id() == binding.sampler
+        }) else {
             return;
         };
         let Some(pipe) = pipeline.textured.as_ref() else {
