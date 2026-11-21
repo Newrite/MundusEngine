@@ -1,10 +1,12 @@
-//! One asynchronous opaque-depth sample from the editor camera after its main pass.
+//! One asynchronous opaque-depth sample from the main camera after its main pass.
 use super::MainEye;
 use bevy::{
+    camera::MainPassResolutionOverride,
     core_pipeline::{Core3d, Core3dSystems},
     prelude::*,
     render::{
         ExtractSchedule, MainWorld, RenderApp,
+        camera::TemporalJitter,
         renderer::{RenderContext, RenderQueue, ViewQuery},
         view::{ExtractedView, RetainedViewEntity, ViewDepthStencilTexture, ViewTarget},
     },
@@ -15,13 +17,21 @@ use std::sync::{Arc, OnceLock};
 struct Request {
     id: u64,
     camera: Entity,
-    pixel: UVec2,
+    location: Location,
+}
+
+#[derive(Clone, Copy)]
+enum Location {
+    Physical(UVec2),
+    Viewport(Vec2),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct DepthResult {
     pub id: u64,
     pub depth: Option<f32>,
+    /// Reconstructed from the projection, jitter and pose of the sampled frame.
+    pub world: Option<Vec3>,
 }
 
 #[derive(Resource, Default)]
@@ -33,9 +43,21 @@ pub(crate) struct ViewportDepth {
 
 impl ViewportDepth {
     pub(crate) fn submit(&mut self, camera: Entity, pixel: UVec2) -> u64 {
+        self.request(camera, Location::Physical(pixel))
+    }
+
+    pub(crate) fn submit_viewport(&mut self, camera: Entity, uv: Vec2) -> u64 {
+        self.request(camera, Location::Viewport(uv))
+    }
+
+    fn request(&mut self, camera: Entity, location: Location) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         let id = self.sequence;
-        self.latest = Some(Request { id, camera, pixel });
+        self.latest = Some(Request {
+            id,
+            camera,
+            location,
+        });
         self.result = None;
         id
     }
@@ -83,6 +105,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
         main.resource_mut::<ViewportDepth>().finish(DepthResult {
             id: missed.id,
             depth: None,
+            world: None,
         });
     }
     if let Some(slot) = &requests.in_flight {
@@ -99,6 +122,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
             main.resource_mut::<ViewportDepth>().finish(DepthResult {
                 id: request.id,
                 depth: None,
+                world: None,
             });
         }
     }
@@ -161,8 +185,15 @@ impl DepthSampler {
     }
 }
 
+type SampleView = (
+    &'static ExtractedView,
+    &'static ViewDepthStencilTexture,
+    Option<&'static TemporalJitter>,
+    Option<&'static MainPassResolutionOverride>,
+);
+
 fn sample(
-    view: ViewQuery<(&ExtractedView, &ViewDepthStencilTexture), With<ViewTarget>>,
+    view: ViewQuery<SampleView, With<ViewTarget>>,
     mut requests: ResMut<RenderRequests>,
     mut sampler: Local<Option<DepthSampler>>,
     queue: Res<RenderQueue>,
@@ -171,13 +202,20 @@ fn sample(
     let Some(request) = requests.pending else {
         return;
     };
-    let (view, depth) = view.into_inner();
+    let (view, depth, jitter, resolution) = view.into_inner();
     if view.retained_view_entity != RetainedViewEntity::new(request.camera.into(), None, 0) {
         return;
     }
-    let pixel = request.pixel;
     let texture = depth.texture();
     let viewport_min = view.viewport.xy();
+    let size = resolution.map_or(view.viewport.zw(), |r| r.0);
+    if size.min_element() == 0 {
+        return;
+    }
+    let pixel = match request.location {
+        Location::Physical(pixel) => pixel,
+        Location::Viewport(uv) => viewport_min + (uv * size.as_vec2()).as_uvec2(),
+    };
     if texture.format() != wgpu::TextureFormat::Depth32Float
         || texture.sample_count() != 1
         || !texture
@@ -186,7 +224,7 @@ fn sample(
         || pixel.x >= texture.width()
         || pixel.y >= texture.height()
         || !pixel.cmpge(viewport_min).all()
-        || !(pixel - viewport_min).cmplt(view.viewport.zw()).all()
+        || !(pixel - viewport_min).cmplt(size).all()
     {
         return;
     }
@@ -232,6 +270,13 @@ fn sample(
         request.id, pixel.x, pixel.y
     );
     let readback = sampler.readback.clone();
+    let ndc =
+        (((pixel - viewport_min).as_vec2() + 0.5) / size.as_vec2() * 2. - 1.) * Vec2::new(1., -1.);
+    let mut projection = view.clip_from_view;
+    if let Some(jitter) = jitter {
+        jitter.jitter_projection(&mut projection, size.as_vec2());
+    }
+    let world_from_clip = view.world_from_view.to_matrix() * projection.inverse();
     encoder.map_buffer_on_submit(&sampler.readback, wgpu::MapMode::Read, .., move |mapped| {
         let depth = mapped.ok().and_then(|()| {
             let value = readback
@@ -252,6 +297,10 @@ fn sample(
         let _ = slot.set(DepthResult {
             id: request.id,
             depth,
+            world: depth.and_then(|z| {
+                let p = world_from_clip.project_point3(ndc.extend(z));
+                (z > 0. && p.is_finite()).then_some(p)
+            }),
         });
     });
 }
@@ -269,18 +318,21 @@ mod tests {
         depth.finish(DepthResult {
             id: first,
             depth: Some(0.5),
+            world: None,
         });
         assert!(depth.take_result().is_none());
         depth.clear();
         depth.finish(DepthResult {
             id: second,
             depth: Some(0.25),
+            world: None,
         });
         assert!(depth.take_result().is_none());
         let last = submit(&mut depth);
         depth.finish(DepthResult {
             id: last,
             depth: None,
+            world: None,
         });
         let unavailable = depth.take_result().unwrap();
         assert_eq!(unavailable.id, last);

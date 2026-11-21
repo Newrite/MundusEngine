@@ -118,6 +118,29 @@ pub(super) struct Exterior {
     plan: Option<Plan>,
     pub serial: u64,
     pub ready: Option<Arc<Input>>,
+    status: Option<Status>,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Status {
+    AwaitingDepth,
+    Scanning,
+    TerrainUnconfirmed,
+    PlacementUnconfirmed(usize),
+    TerrainGeometry,
+    Admitted,
+}
+
+impl Exterior {
+    fn status(&mut self, status: Status, space: &str) {
+        if self.status.as_ref() != Some(&status) {
+            info!(
+                "ray_irradiance receiver_status space={space} revision={} phase={status:?}",
+                self.serial
+            );
+            self.status = Some(status);
+        }
+    }
 }
 
 fn sun_matches(
@@ -147,6 +170,7 @@ pub(super) fn update(
     sources: Res<TerrainRaySources>,
     meshes: Res<Assets<Mesh>>,
     pilot: Res<Pilot>,
+    receiver: Option<Res<super::receiver::Receiver>>,
     index: Res<SceneIndex>,
     suns: Query<(
         &ChildOf,
@@ -193,15 +217,18 @@ pub(super) fn update(
     }
     let world = index.space(&pilot.space).unwrap().bounds;
     let layout = source.terrain_layout().copied();
-    let Some(region) = Region::new(
-        world,
-        Vec3::from_array(pilot.pose.translation),
-        settings.field_meters,
-        layout,
-    ) else {
+    let focus = match &receiver {
+        Some(receiver) => receiver.target(),
+        None => Some(Vec3::from_array(pilot.pose.translation)),
+    };
+    let Some(region) = focus.and_then(|p| Region::new(world, p, settings.field_meters, layout))
+    else {
         if state.plan.take().is_some() {
             state.ready = None;
             state.serial += 1;
+        }
+        if receiver.is_some() {
+            state.status(Status::AwaitingDepth, &pilot.space);
         }
         return;
     };
@@ -213,6 +240,21 @@ pub(super) fn update(
     {
         state.serial += 1;
         state.ready = None;
+        if receiver.is_some() {
+            state.status = None;
+            state.status(Status::Scanning, &pilot.space);
+            info!(
+                "ray_irradiance receiver_region space={} revision={} crossing={} eye={:?} receiver={:?} coord={:?} field_min={:?} field_max={:?}",
+                pilot.space,
+                state.serial,
+                pilot.crossings,
+                pilot.pose.translation,
+                focus.unwrap().to_array(),
+                region.coord,
+                region.field.min,
+                region.field.max
+            );
+        }
         state.plan = Some(Plan {
             root,
             region,
@@ -269,6 +311,9 @@ pub(super) fn update(
         state.serial += 1;
     }
     if !current {
+        if receiver.is_some() {
+            state.status(Status::TerrainUnconfirmed, &pilot.space);
+        }
         return;
     }
     plan.draws.clear();
@@ -276,7 +321,12 @@ pub(super) fn update(
         if start.elapsed() >= limit {
             return;
         }
-        let Some(draw) = page_draw(slot) else { return };
+        let Some(draw) = page_draw(slot) else {
+            if receiver.is_some() {
+                state.status(Status::PlacementUnconfirmed(slot), &pilot.space);
+            }
+            return;
+        };
         plan.draws.push(draw);
     }
     let Some(environment) = stream.placement_environment(&pilot.space, root, source) else {
@@ -292,6 +342,9 @@ pub(super) fn update(
         let Some(remaining) = remaining else { return };
         let mut budget = FrameBudget::new(remaining, Instant::now);
         let Some(data) = sources.capture(&page, &meshes, &mut budget) else {
+            if receiver.is_some() {
+                state.status(Status::TerrainGeometry, &pilot.space);
+            }
             return;
         };
         let bounds = page.bounds();
@@ -336,6 +389,9 @@ pub(super) fn update(
         region,
         terrain: captured,
     }));
+    if receiver.is_some() {
+        state.status(Status::Admitted, &pilot.space);
+    }
 }
 
 #[cfg(test)]

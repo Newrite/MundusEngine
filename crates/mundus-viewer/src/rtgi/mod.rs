@@ -5,6 +5,7 @@ mod exterior;
 mod gpu;
 mod horizon;
 mod raster_binding;
+mod receiver;
 mod scene;
 mod view;
 pub(crate) use view::Published;
@@ -42,6 +43,7 @@ pub(crate) struct Settings {
     field_meters: f32,
     far_sun: bool,
     rigid_albedo_material: Option<String>,
+    receiver: Option<receiver::Settings>,
 }
 
 impl Default for Settings {
@@ -56,12 +58,18 @@ impl Default for Settings {
             field_meters: 64.,
             far_sun: false,
             rigid_albedo_material: None,
+            receiver: None,
         }
     }
 }
 
 impl Settings {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
+        if self.receiver.is_some_and(|settings| !settings.valid()) {
+            return Err(
+                "invalid ray_irradiance receiver viewport_uv, sample_period_ms or max_age_ms",
+            );
+        }
         if self.grid.iter().any(|&n| n == 0 || n > 128) || !(8..=256).contains(&self.rays_per_probe)
         {
             return Err(
@@ -177,6 +185,11 @@ struct Runtime {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    if settings.receiver.is_some() {
+        crate::render::viewport_depth::install(app);
+        app.init_resource::<receiver::Receiver>()
+            .add_systems(PostUpdate, receiver::update.before(exterior::update));
+    }
     let material = settings.rigid_albedo_material.as_deref().and_then(|id| {
         albedo::Selection::resolve(app.world().resource::<SceneIndex>(), id)
             .inspect_err(|e| warn!("ray_irradiance albedo_unknown reason={e}"))
