@@ -8033,15 +8033,17 @@ big_space, семь источников по экосистеме и актуа
 активной до сквозной нативной приёмки.
 [План и условия проверки](RTGI_DLAA_120_PLAN.md)
 
-Основной профиль — растровое прямое освещение, отдельные тени и
-отражения, диффузный RTGI с ограниченной рабочей областью. Solari и
-path tracing — эталоны малой сцены. Warhorse подтверждает программный
-SVOGI в Kingdom Come: Deliverance II. В официальном патче есть правки
-и обновления SVOTI при переключении камеры, и отдельного SSR.
+Основной профиль использует растровое прямое освещение, отдельные
+тени и отражения, диффузный RTGI с ограниченной рабочей областью.
+Solari и path tracing служат эталонами малой сцены. Технический FAQ
+Deep Silver подтверждает Voxel Cone Tracing в Kingdom Come: Deliverance II,
+Warhorse уточняет доработанную SVOGI. В официальном патче есть правки
+обновления SVOTI при переключении камеры и отдельного SSR.
 Публичные 3–4 мс Crytek относятся к AO и отражённому свету солнца в
 low-spec режиме на Xbox One. Стоимость конкретного прохода KCD II
 этими данными не установлена.
-[Интервью Warhorse](https://wccftech.com/kingdom-come-deliverance-2-qa-half-of-the-voiced-lines-arent-related-to-the-story-at-all/) ·
+[Технический FAQ](https://www.deepsilver.com/games/kingdom-come-deliverance-ii/news/technical-faq) ·
+[Интервью Warhorse](https://wccftech.com/kingdom-come-deliverance-2-dev-60fps-on-consoles-is-not-out-of-reach-game-will-support-voxel-based-gi/) ·
 [Патч 1.2](https://www.deepsilver.com/games/kingdom-come-deliverance-ii/news/patch-12) ·
 [Документация Crytek](https://www.cryengine.com/docs/static/engines/cryengine-5/categories/23756816/pages/25535599)
 
@@ -8318,3 +8320,30 @@ Graph. Медиана парных разниц −6,704 мс, для восто
 После объединения C3 с RTGI и размещениями проверили формат,
 строгий Clippy всех targets viewer и 216 тестов без ошибок.
 Один прежний benchmark остаётся ignored.
+
+Следующий срез с `3a6427d` проверяет действующие renderer и pack.
+В `codex/streamed-exterior-rtgi` источник поля собирает растровый
+terrain cut и допущенные placement pages текущего пространства.
+Отдельная ветка `codex/ray-alpha-material-input` проверяет настоящий
+cutoff и mip кроны Coastal на существующем GPU-ресурсе текстуры.
+В `codex/coastal-crown-lod` проверяется промежуточная геометрия крон
+с сохранением UV и силуэта маски. `codex/camera-geometry-workload`
+замеряет фактические входы draw в opaque и prepass. Измерение
+`codex/coastal-paged-native` сравнивает legacy и cooked pages на том
+же бинарнике и одних смонтированных ассетах.
+[План наружной геометрии](RTGI_DLAA_120_PLAN.md#наружная-геометрия-и-следующий-gpu-ab-с-3a6427d)
+
+На `3a6427d` повторили полный 19,584 км пролёт в порядке B→A
+на RTX 4070 Vulkan с нативным DLAA 3440×1440 и выключенным RTGI.
+Оба запуска использовали один release и один pack. Отсечение C3
+ускорило 243 из 275 парных foreground-участков. Медиана парной
+разницы GPU Graph −7,008 мс, на восток −8,327 мс и на запад
+−1,924 мс. GPU Graph p95 по общим участкам 88,065→83,806 мс.
+Связанные по времени маршрута выборки PresentMon дали p95 интервала
+показа 91,661→83,335 мс. Привязка PresentMon не использует точный
+ID кадра двигателя. На первом обратном кадре 108,466→104,239 мс,
+275,365→243,169 млн входных треугольников C3. CPU-отбор на этом
+кадре занял 1,045 мс. RTGI и тест на 120 FPS ещё впереди.
+[Парное сравнение](../../../artifacts/coastal-highlands/c3-native-dlaa/3a6427d/A1-vs-B1/paired-summary.json) ·
+[PresentMon](../../../artifacts/coastal-highlands/c3-native-dlaa/3a6427d/A1-vs-B1/focused-display.json) ·
+[Бинарник, фокус, память и телеметрия](../../../artifacts/coastal-highlands/c3-native-dlaa/3a6427d/A1-vs-B1/native-receipt.json)
