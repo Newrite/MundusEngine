@@ -379,11 +379,12 @@ terrain cut. На 12975021 сравнили свет в фиксированны
 ### Дальний каскад теней крон
 
 В `config/viewer-coastal-continental.json` поле `static_shadow_lod`
-задаёт три cooked mesh ID и предел ошибки 0,5 texel. На C3
-основного солнца движок может взять более грубый резидентный
-LOD этих крон. Исходные материал и диапазон инстансов служат
-обоим вариантам. Выбор автоматически возвращается к исходному
-мешу без подходящего GPU-ресурса.
+задаёт шесть cooked mesh ID, предел ошибки 0,5 texel и бюджет
+предзагрузки 128 КиБ. На C3 основного солнца движок может взять
+более грубый резидентный LOD этих крон. Исходные материал и
+диапазон инстансов служат обоим вариантам. Если готового меша
+ещё нет, используется исходный. MeshStream готовит промежуточные
+LOD после видимой геометрии и нужных порталу мешей.
 
 На 44707067 сравнили два порядка обычных пролётов и Tracy
 с одинаковыми масками травы и 0,20 diffuse transmission.
@@ -403,6 +404,17 @@ Portal Lab на том же viewer сохранены 109 правок terrain,
 проверены швы после cook и по одному проходу в обе стороны.
 [Пролёт из пресета](../../../artifacts/coastal-highlands/shadow-cascade-proof/configured-4470706-1/report.json) ·
 [Редактор и pack](../../../artifacts/coastal-highlands/shadow-cascade-proof/configured-4470706-1/editor-roundtrip/report.json)
+
+На 5799c9e отдельно проверили расширение с промежуточными L1
+при тех же шести ID. В 21 сопоставленном Tracy-бине C3 GPU p50
+32,084→19,973 мс. На обычном A/B исходника b729de89 p95 GPU Graph
+58,09→47,01 мс. У исправленной обычной сборки с ON p95 46,97 мс,
+теплый target readback 6,39 с. Три L1 заняли 91 904 B в пике,
+после полного маршрута резерв вернулся к нулю. Свежий редактор
+сохранил 109 samples и прошёл оба packed crossing.
+[Трасса](../../../artifacts/coastal-highlands/shadow-cascade-proof/prefetch-5799c9e-1-on/patched-tracy-pair.json) ·
+[Обычный пролёт](../../../artifacts/coastal-highlands/shadow-cascade-proof/prefetch-5799c9e-1-on/ordinary/prefetch-report.json) ·
+[Редактор и pack](../../../artifacts/coastal-highlands/shadow-cascade-proof/prefetch-5799c9e-1-on/editor-roundtrip/report.json)
 
 ## Объединение записей статических экземпляров
 

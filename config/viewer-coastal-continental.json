@@ -13,8 +13,16 @@
     "first_cascade_far_meters": 40.0
   },
   "static_shadow_lod": {
-    "mesh_ids": ["woody-alder-crown", "silver-birch-crown", "alpine-snag-crown"],
-    "max_error_texels": 0.5
+    "mesh_ids": [
+      "woody-alder-crown",
+      "silver-birch-crown",
+      "alpine-snag-crown",
+      "coast-spruce-crown",
+      "highland-fir-crown",
+      "valley-oak-crown"
+    ],
+    "max_error_texels": 0.5,
+    "prefetch_gpu_bytes": 131072
   },
   "terrain_grass": {
     "compact_tufts": true,
