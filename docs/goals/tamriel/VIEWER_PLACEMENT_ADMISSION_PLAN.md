@@ -33,3 +33,11 @@ The 3a6427d release acknowledged 734 of 1,480 required pages before the 30-secon
 - When a worker finishes, make its page available independently of earlier jobs. Compare the room root generation before accepting the result and again before publication. Cancel or release abandoned work and leave confirmed draw ownership intact.
 - Apply the ready queue under the measured elapsed ECS allowance. A whole page may overrun it, and subsequent updates repay the overrun. Track worker read and validation, placement preparation and actual ECS apply separately.
 - Keep required caster coverage and test the same native startup and first-turn route. The earlier sample is available in `artifacts/coastal-highlands/paged-native/3a6427d`.
+
+## Coastal publication pacing follow-up
+
+A pose-specific color and four-cascade caster probe at Coastal's 18 km view distance needed 1,395 of 1,480 pages at the fixed flight start. The monotonic union reached the full catalog at the first turn. Keep the conservative all-caster cut until there is a view-transition contract with meaningful savings.
+
+The elapsed publication allowance now pays carry exactly. An overrun of 41 µs leaves 459 µs for the next Update under the 500 µs default. Updates with no remaining allowance defer publication. Page reads and Render acknowledgement keep their existing budgets and ownership.
+
+With frozen release `29dfe02` on RTX 4070 Vulkan at 3440 × 1440, a single-config A/B changed only `placement_page_apply_budget_us` from 500 to 3000. Room metadata publication to complete GPU acknowledgement fell from 22.295 s to 7.435 s, with all 1,480 pages confirmed in both runs. Both settled screenshots had zero pixels that differed by more than eight levels in any RGB channel. These runs measured the existing configuration knob on the old release. The exact carry fix is verified separately. Raw evidence is in `artifacts/coastal-highlands/view-placement-demand/933c08c`.

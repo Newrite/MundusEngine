@@ -498,7 +498,7 @@ fn owns(
 pub(super) fn poll(
     stream: &mut Stream,
     main: &str,
-    defer_apply: bool,
+    apply_allowance: Option<Duration>,
     commands: &mut Commands,
     exit: &mut MessageWriter<AppExit>,
 ) {
@@ -547,9 +547,11 @@ pub(super) fn poll(
         .ready
         .retain(|page| owns(&stream.resident, &stream.failed, &page.request));
     stream.discarded += (before - stream.page_work.ready.len()) as u32;
-    if !defer_apply && !stream.page_work.ready.is_empty() {
+    if let Some(allowance) = apply_allowance
+        && !stream.page_work.ready.is_empty()
+    {
         let main = main.to_owned();
-        commands.queue(move |world: &mut World| apply_ready(world, &main));
+        commands.queue(move |world: &mut World| apply_ready(world, &main, allowance));
     }
 }
 
@@ -559,10 +561,9 @@ struct PublishPage {
     prepared: PreparedPage,
 }
 
-fn apply_ready(world: &mut World, main: &str) {
+fn apply_ready(world: &mut World, main: &str, allowance: Duration) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.apply.placement_pages").entered();
-    let allowance = world.resource::<Stream>().placement_page_apply_budget;
     let mut frame = FrameBudget::new(allowance, Instant::now);
     while frame
         .run(|| {

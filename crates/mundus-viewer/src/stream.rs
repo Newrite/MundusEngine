@@ -1588,14 +1588,13 @@ pub fn stream_spaces(
             .is_some_and(|sun| shadow_override.unwrap_or(sun.shadows));
         pages.demand(eye, attempted, far, aspect, shadows);
     }
-    let defer_page_apply = !stream.page_apply_debt.is_zero();
-    stream.page_apply_debt = stream
-        .page_apply_debt
-        .saturating_sub(stream.placement_page_apply_budget);
+    let page_allowance = stream.placement_page_apply_budget;
+    let page_allowance =
+        crate::frame_budget::repay_frame_debt(&mut stream.page_apply_debt, page_allowance);
     placement_pages::poll(
         &mut stream,
         &pilot.space,
-        defer_page_apply,
+        page_allowance,
         &mut commands,
         &mut exit,
     );
