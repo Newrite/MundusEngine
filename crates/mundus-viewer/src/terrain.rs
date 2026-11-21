@@ -1135,7 +1135,7 @@ impl TerrainStream {
         }
         let start = after.map_or(Unbounded, |(name, _)| Excluded(name));
         self.rooms
-            .range((start, Unbounded))
+            .range::<Arc<str>, _>((start, Unbounded))
             .find_map(|(name, room)| Some((name.clone(), *room.pages.first_key_value()?.0)))
     }
 
