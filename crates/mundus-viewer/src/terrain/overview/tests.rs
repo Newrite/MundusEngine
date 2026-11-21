@@ -100,6 +100,72 @@ fn until(f: &mut Fixture, confirm: bool, done: impl Fn(&Overview) -> bool) {
 }
 
 #[test]
+fn ray_sources_follow_confirmed_overview_ownership_and_memory_limits() {
+    use crate::{
+        frame_budget::FrameBudget,
+        terrain::ray::{TerrainRaySources, TerrainRayTile},
+    };
+    let mut f = fixture_grid(16, 9);
+    let sources = TerrainRaySources::new(1 << 20);
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    let root = room.root;
+    room.ray_sources = Some(sources.clone());
+    let coord = [15, 8];
+    assert_eq!(
+        f.terrain.ray_layout("yard", root).unwrap().page_counts(),
+        [16, 9]
+    );
+    assert!(f.terrain.ray_page_at("yard", root, coord).is_none());
+    until(&mut f, false, |o| {
+        o.jobs
+            .iter()
+            .any(|j| matches!(j.stage, Stage::Uploading { .. }))
+    });
+    assert!(
+        f.terrain.ray_page_at("yard", root, coord).is_none(),
+        "unconfirmed upload"
+    );
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);
+    let page = f.terrain.ray_page_at("yard", root, coord).unwrap();
+    assert_eq!(page.bounds().max().y, 0.0);
+    let geometry_bytes = page.geometry_bytes();
+    let coarse_key = page.key.clone();
+    assert!(matches!(coarse_key.tile, TerrainRayTile::Overview { .. }));
+    let mut budget = FrameBudget::new(Duration::ZERO, Instant::now);
+    let geometry = sources.capture(&page, &f.meshes, &mut budget).unwrap();
+    assert!(
+        sources.capture(&page, &f.meshes, &mut budget).is_none(),
+        "time is exhausted"
+    );
+    assert_eq!(sources.resident_bytes().1, geometry_bytes);
+    let pin = geometry.clone();
+    drop(geometry);
+    assert_eq!(sources.resident_bytes().1, geometry_bytes);
+    drop(pin);
+    assert_eq!(sources.resident_bytes().1, 0);
+    assert!(sources.resident_bytes().0 > 0);
+    let tight = TerrainRaySources::new(geometry_bytes - 1);
+    assert!(
+        tight
+            .capture(
+                &page,
+                &f.meshes,
+                &mut FrameBudget::new(Duration::MAX, Instant::now)
+            )
+            .is_none()
+    );
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() > 1);
+    assert_ne!(
+        f.terrain.ray_page_at("yard", root, coord).unwrap().key,
+        coarse_key
+    );
+    f.terrain.rooms.get_mut("yard").unwrap().allowed = false;
+    assert!(f.terrain.ray_page_at("yard", root, coord).is_none());
+    drop(f);
+    assert_eq!(sources.resident_bytes(), (0, 0));
+}
+
+#[test]
 fn next_reads_overlap_unacknowledged_uploads_and_wait_when_both_stages_are_full() {
     let mut f = fixture_grid(16, 9);
     until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);

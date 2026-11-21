@@ -155,6 +155,38 @@ pub struct PatchMesh {
     pub indices: u32,
 }
 
+/// The two immutable RGBA32Uint rows needed to reconstruct the streamed
+/// vertex shader's position and linear albedo using the shared patch mesh.
+pub struct SurfaceSamples {
+    rows: Box<[u8]>,
+}
+impl SurfaceSamples {
+    pub fn bytes(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn vertex(&self, index: usize, ordinal: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+        let count = self.rows.len() / 32;
+        let [x, _, z] = ordinal;
+        if index >= count
+            || !(0.0..count as f32).contains(&x)
+            || !(0.0..count as f32).contains(&z)
+            || x.fract() != 0.0
+            || z.fract() != 0.0
+        {
+            return None;
+        }
+        let read = |texel: usize, channel: usize| {
+            let offset = 16 * texel + 4 * channel;
+            f32::from_le_bytes(self.rows[offset..offset + 4].try_into().unwrap())
+        };
+        Some((
+            [read(x as usize, 0), read(index, 1), read(z as usize, 2)],
+            std::array::from_fn(|channel| read(count + index, channel)),
+        ))
+    }
+}
+
 pub struct Page {
     shape: PatchShape,
     samples: Image,
@@ -280,6 +312,22 @@ impl Page {
             samples,
             bounds,
         })
+    }
+
+    /// Call on the page-building worker before moving the unchanged image into Bevy.
+    pub fn surface_samples(&self) -> SurfaceSamples {
+        let row_bytes = self.shape.points.len() * 16;
+        let image = self
+            .samples
+            .data
+            .as_deref()
+            .expect("freshly built streamed surface");
+        let mut rows = Vec::with_capacity(2 * row_bytes);
+        rows.extend_from_slice(&image[..row_bytes]);
+        rows.extend_from_slice(&image[2 * row_bytes..]);
+        SurfaceSamples {
+            rows: rows.into_boxed_slice(),
+        }
     }
 
     pub fn bytes(&self) -> u64 {
