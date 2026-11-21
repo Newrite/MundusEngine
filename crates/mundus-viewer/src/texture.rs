@@ -1,8 +1,10 @@
+mod tail_image;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "tracy")]
 mod trace_file;
 mod view;
+use tail_image::image_from_tail;
 
 #[cfg(not(feature = "tracy"))]
 use std::fs::File as TraceFile;
@@ -17,12 +19,11 @@ use std::{
 
 use bevy::{
     app::AppExit,
-    asset::RenderAssetUsages,
     prelude::*,
     render::{
         MainWorld,
         render_asset::RenderAssets,
-        render_resource::{Extent3d, TextureDimension, TextureFormat, TextureId},
+        render_resource::{TextureFormat, TextureId},
         renderer::RenderDevice,
         texture::GpuImage,
     },
@@ -602,22 +603,6 @@ impl TextureStream {
             }
         }
     }
-}
-
-fn image_from_tail(tail: MipTail, data: Vec<u8>) -> Image {
-    let mut image = Image::new_uninit(
-        Extent3d {
-            width: tail.width,
-            height: tail.height,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.texture_descriptor.mip_level_count = tail.mip_count;
-    image.data = Some(data);
-    image
 }
 
 pub fn update(

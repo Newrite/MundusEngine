@@ -82,7 +82,10 @@ fn tail_image_owns_exact_non_square_mips_and_both_views_choose_finer_level() {
         ),
         (63, 31, tail.mip_count)
     );
-    assert_eq!(image.asset_usage, RenderAssetUsages::RENDER_WORLD);
+    assert_eq!(
+        image.asset_usage,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD
+    );
     let mut demand = Demand::default();
     demand.add(true, 30, 3);
     demand.add(false, 120, 1);
