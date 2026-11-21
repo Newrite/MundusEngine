@@ -7558,3 +7558,24 @@ GPU draw и слоты реально выполняющихся задач сл
 для GPU-подтверждённой замены. Исходная авторская плотность
 остаётся входом задачи. Строгий Clippy, fmt и 214 release
 тестов, один существующий benchmark ignored.
+
+Нативный ordinary release c72058e прошёл один исходный sweep
+19,584 км. Положительный контроль использовал 2 МиБ mesh cache.
+107 переиспользований были сопоставлены с исходной GPU-ready
+генерацией и действующей draw binding. 635 уникальных страниц
+near прошли освобождение и повторный допуск. Все 5148 overview
+retire получили точный GPU release в 2–4 кадра, peak near/overview
+остались ниже физически зарезервированной ёмкости. Нативный
+skinned Portal Lab прошёл два пересечения и подтвердил риги
+до и после освобождения courtyard.
+`artifacts/coastal-highlands/frame-budget/shared-elapsed-budget-smoke/run-c72058e6-2`.
+
+Финальный fcaf1b3 начисляет время на полное снятие каждой
+приостановленной editor room до poll. Недоснятая комната
+остаётся целой до следующего Update. Строгий Clippy, fmt,
+215 release tests passed и один прежний ignored. Точный
+native editor smoke повторил 109 сохранённых samples побайтно,
+четыре epoch, один discard и 13 702 изменившихся pixels.
+Артефакт `shared-elapsed-budget-smoke/editor-fcaf1b34-1/report.json`.
+Все проверочные процессы остановились. Это отдельная миграция
+во время паузы Goal. Полный Goal через неё не принят.
