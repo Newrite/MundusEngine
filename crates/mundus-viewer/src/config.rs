@@ -22,6 +22,10 @@ use crate::residency::Budgets;
 pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32::new(128).unwrap();
 pub(crate) const DEFAULT_MESH_SCHEDULE_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
 pub(crate) const DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US: NonZeroU64 = NonZeroU64::new(500).unwrap();
+pub(crate) const DEFAULT_PLACEMENT_PAGE_READ_BYTES: NonZeroU64 =
+    NonZeroU64::new(4 * 1024 * 1024).unwrap();
+pub(crate) const DEFAULT_PLACEMENT_PAGE_JOBS: usize = 8;
+const MAX_PLACEMENT_PAGE_JOBS: usize = 32;
 pub(crate) const DEFAULT_TERRAIN_DETAIL_RADIUS_METERS: f32 = 6.5;
 pub(crate) const DEFAULT_TERRAIN_RESIDENCY_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
 pub(crate) const DEFAULT_TERRAIN_OVERVIEW_STALL_TIMEOUT_MS: NonZeroU64 =
@@ -55,6 +59,10 @@ pub struct Overrides {
     mesh_schedule_budget_us: Option<NonZeroU64>,
     #[serde(deserialize_with = "specified")]
     placement_page_apply_budget_us: Option<NonZeroU64>,
+    #[serde(deserialize_with = "specified")]
+    placement_page_read_bytes: Option<NonZeroU64>,
+    #[serde(deserialize_with = "specified")]
+    placement_page_jobs: Option<usize>,
     #[serde(deserialize_with = "object")]
     pub mesh: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -305,6 +313,8 @@ pub struct Settings {
     pub mesh_retained_detail_bytes: u64,
     pub mesh_schedule_budget_us: NonZeroU64,
     pub placement_page_apply_budget_us: NonZeroU64,
+    pub placement_page_read_bytes: NonZeroU64,
+    pub placement_page_jobs: usize,
     pub texture: Budgets,
     pub texture_read_ahead: bool,
     pub mesh: Budgets,
@@ -403,6 +413,14 @@ impl Overrides {
                 .placement_page_apply_budget_us
                 .or(file.placement_page_apply_budget_us)
                 .unwrap_or(DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US),
+            placement_page_read_bytes: self
+                .placement_page_read_bytes
+                .or(file.placement_page_read_bytes)
+                .unwrap_or(DEFAULT_PLACEMENT_PAGE_READ_BYTES),
+            placement_page_jobs: self
+                .placement_page_jobs
+                .or(file.placement_page_jobs)
+                .unwrap_or(DEFAULT_PLACEMENT_PAGE_JOBS),
             terrain: self.terrain.resolve(file.terrain),
             terrain_coarse_jobs: self
                 .terrain_coarse_jobs
@@ -508,6 +526,12 @@ impl Overrides {
         }
         if !(0.0..=1024.0).contains(&settings.terrain_detail_radius_meters) {
             return Err("terrain_detail_radius_meters must be between 0 and 1024".into());
+        }
+        if !(1..=MAX_PLACEMENT_PAGE_JOBS).contains(&settings.placement_page_jobs) {
+            return Err(format!(
+                "placement_page_jobs must be between 1 and {MAX_PLACEMENT_PAGE_JOBS}"
+            )
+            .into());
         }
         if !(1..=MAX_TERRAIN_COARSE_JOBS).contains(&settings.terrain_coarse_jobs) {
             return Err(format!(
@@ -858,6 +882,30 @@ mod tests {
         );
         for value in ["0", "-1", "1.5", "null"] {
             assert!(parse(&format!(r#"{{"placement_page_apply_budget_us":{value}}}"#)).is_err());
+        }
+    }
+
+    #[test]
+    fn placement_page_reader_settings_bound_parallelism_and_payload() {
+        let parse = |json: &str| -> Result<(usize, u64), Box<dyn Error>> {
+            let settings = Overrides::from_json(json.as_bytes())?.resolve(None, false, false)?;
+            Ok((
+                settings.placement_page_jobs,
+                settings.placement_page_read_bytes.get(),
+            ))
+        };
+        assert_eq!(parse("{}").unwrap(), (8, 4 * 1024 * 1024));
+        assert_eq!(
+            parse(r#"{"placement_page_jobs":3,"placement_page_read_bytes":32000}"#).unwrap(),
+            (3, 32000)
+        );
+        for config in [
+            r#"{"placement_page_jobs":0}"#,
+            r#"{"placement_page_jobs":33}"#,
+            r#"{"placement_page_read_bytes":0}"#,
+            r#"{"placement_page_read_bytes":null}"#,
+        ] {
+            assert!(parse(config).is_err(), "{config}");
         }
     }
 

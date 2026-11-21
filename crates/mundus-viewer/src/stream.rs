@@ -64,7 +64,7 @@ mod placement_page_tests;
 mod placement_pages;
 mod spatial;
 use draw_lod::{DrawLodTrace, SpatialDraw};
-use placement_pages::{PageLoad, PageRoom};
+use placement_pages::{PageRoom, PageWork};
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
 type TerrainChanges = (
@@ -414,8 +414,10 @@ pub struct Stream {
     vfs: Arc<Vfs>,
     delay: Duration,
     inflight: Option<Load>,
-    page_load: Option<PageLoad>,
+    page_work: PageWork,
     pub(crate) placement_page_apply_budget: Duration,
+    pub(crate) placement_page_jobs: usize,
+    pub(crate) placement_page_read_bytes: u64,
     page_apply_debt: Duration,
     placement_step: Option<PlacementEyes>,
     placement_assets: PlacementAssets,
@@ -484,11 +486,13 @@ impl Stream {
             vfs,
             delay,
             inflight: None,
-            page_load: None,
+            page_work: default(),
             placement_page_apply_budget: Duration::from_micros(
                 DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US.get(),
             ),
             page_apply_debt: Duration::ZERO,
+            placement_page_jobs: crate::config::DEFAULT_PLACEMENT_PAGE_JOBS,
+            placement_page_read_bytes: crate::config::DEFAULT_PLACEMENT_PAGE_READ_BYTES.get(),
             placement_step: None,
             placement_assets: default(),
             resident: BTreeMap::new(),
@@ -1094,7 +1098,7 @@ impl Stream {
         self.inflight
             .as_ref()
             .map(|l| l.space.as_str())
-            .or_else(|| self.page_load.as_ref().map(|l| l.space.as_str()))
+            .or_else(|| self.page_work.loading())
     }
 
     pub fn layers(&self, space: &str) -> RenderLayers {
@@ -1424,7 +1428,7 @@ pub fn gpu_readiness(
                             for (entity, _, _) in page.draws.draws() {
                                 world.entity_mut(entity).remove::<NoFrustumCulling>();
                             }
-                            debug!(space = name, ?id, "placement page GPU ready");
+                            debug!(space = name, ?id, generation = ?room.root, "placement page GPU ready");
                         }
                     }
                     let ready_view = match room.preparation {
@@ -1576,15 +1580,13 @@ pub fn stream_spaces(
     stream.page_apply_debt = stream
         .page_apply_debt
         .saturating_sub(stream.placement_page_apply_budget);
-    if placement_pages::poll(
+    placement_pages::poll(
         &mut stream,
         &pilot.space,
         defer_page_apply,
         &mut commands,
         &mut exit,
-    ) {
-        return;
-    }
+    );
     let requested = stream
         .inflight
         .as_ref()
@@ -1814,9 +1816,24 @@ pub fn stream_spaces(
                     .is_some_and(|r| r.revision == r.requested_revision)
         });
     let Some(name) = next else {
-        placement_pages::schedule(&mut stream, &index, &pilot.space, target, device.as_deref());
+        if stream.placement_page_source(&pilot.space).is_some()
+            || target.is_some_and(|target| stream.placement_page_source(target).is_some())
+        {
+            let started = Instant::now();
+            let before = stream.page_work.active_reads();
+            placement_pages::schedule(&mut stream, &index, &pilot.space, target, device.as_deref());
+            let submitted = stream.page_work.active_reads() - before;
+            if submitted != 0 {
+                debug!(submitted, dispatch_us = %started.elapsed().as_micros(), "placement page dispatch");
+            }
+        }
         return;
     };
+    if !stream.page_work.is_empty() {
+        // A full room planner takes the same global static instance allowance.
+        // Drain page reservations before dispatching it.
+        return;
+    }
     let Some(space) = index.space(name) else {
         return;
     };

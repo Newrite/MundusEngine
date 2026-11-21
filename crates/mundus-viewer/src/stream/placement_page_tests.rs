@@ -35,6 +35,7 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
     };
     scene.placements = vec![
         placement("near-orb", 0.0),
+        placement("near-west-orb", -5.0),
         placement("far-orb", 5000.0),
         placement("abandoned-orb", 10000.0),
     ];
@@ -82,9 +83,15 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
     app.world_mut().spawn((Window::default(), PrimaryWindow));
 
     until(&mut app, |world| {
-        placement_ids(world).iter().any(|id| id == "near-orb")
+        world.resource::<Stream>().resident.contains_key(&space)
     });
-    assert_eq!(placement_ids(app.world_mut()), ["near-orb"]);
+    app.world_mut().run_system_once(stream_spaces).unwrap();
+    assert_eq!(app.world().resource::<Stream>().page_work.active_reads(), 2);
+    until(&mut app, |world| placement_ids(world).len() >= 2);
+    assert_eq!(
+        placement_ids(app.world_mut()),
+        ["near-orb", "near-west-orb"]
+    );
     let generation = app.world().resource::<Stream>().resident[&space].root;
     {
         let mut stream = app.world_mut().resource_mut::<Stream>();
@@ -95,8 +102,10 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
         );
         let room = stream.resident.get_mut(&space).unwrap();
         let pages = room.pages.as_mut().unwrap();
-        assert_eq!(pages.resident.len(), 1);
-        pages.resident.values_mut().next().unwrap().preparation = room.preparation;
+        assert_eq!(pages.resident.len(), 2);
+        for page in pages.resident.values_mut() {
+            page.preparation = room.preparation;
+        }
         assert!(stream.ready(&space));
         stream.request_placement_step((&space, Vec3::new(5000.0, 1.0, 3.0)), None);
     }
@@ -104,15 +113,22 @@ fn cooked_viewer_publishes_near_placements_without_the_legacy_scene() {
     until(&mut app, |world| {
         placement_ids(world).iter().any(|id| id == "far-orb")
     });
-    assert_eq!(placement_ids(app.world_mut()), ["far-orb", "near-orb"]);
+    assert_eq!(
+        placement_ids(app.world_mut()),
+        ["far-orb", "near-orb", "near-west-orb"]
+    );
     {
         let mut stream = app.world_mut().resource_mut::<Stream>();
         assert_eq!(stream.resident[&space].root, generation);
         stream.request_placement_step((&space, Vec3::new(10000.0, 1.0, 3.0)), None);
     }
     app.world_mut().run_system_once(stream_spaces).unwrap();
-    let stale = app.world().resource::<Stream>().page_load.as_ref().unwrap();
-    assert_eq!(stale.generation, generation);
+    assert!(
+        app.world()
+            .resource::<Stream>()
+            .page_work
+            .reading(generation)
+    );
     app.world_mut().resource_mut::<Pilot>().space = "observatory".into();
     until(&mut app, |world| world.resource::<Stream>().discarded == 1);
     assert!(app.world().get_entity(generation).is_err());
