@@ -3,7 +3,7 @@ use super::*;
 use mundus_world::{
     Terrain, TerrainGeometrySnapshot, TerrainSample, TerrainSampleChange, TerrainTile,
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, path::PathBuf, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Product {
@@ -170,11 +170,85 @@ impl LiveRoom {
     }
 }
 
-pub(super) fn open_trace(dir: Option<&Path>) -> io::Result<Option<BufWriter<File>>> {
+struct CaptureBudget<C> {
+    now: C,
+    limit: Duration,
+    spent: Duration,
+    snapshots: usize,
+}
+
+impl<C: FnMut() -> Instant> CaptureBudget<C> {
+    fn new(limit: Duration, now: C) -> Self {
+        Self {
+            now,
+            limit,
+            spent: Duration::ZERO,
+            snapshots: 0,
+        }
+    }
+
+    fn run<T>(&mut self, capture: impl FnOnce() -> Option<T>) -> Option<T> {
+        // The first snapshot makes progress even when a whole snapshot costs more than the limit.
+        if self.snapshots != 0 && self.spent >= self.limit {
+            return None;
+        }
+        let start = (self.now)();
+        let result = capture()?;
+        self.spent += (self.now)().saturating_duration_since(start);
+        self.snapshots += 1;
+        Some(result)
+    }
+}
+
+pub(super) struct Trace {
+    edits: BufWriter<File>,
+    captures: Option<BufWriter<File>>,
+    capture_path: PathBuf,
+}
+
+impl Trace {
+    fn capture_update(
+        &mut self,
+        frame: u64,
+        limit: Duration,
+        spent: Duration,
+        snapshots: usize,
+    ) -> io::Result<()> {
+        let out = match &mut self.captures {
+            Some(out) => out,
+            empty @ None => {
+                let mut out = BufWriter::new(File::create(&self.capture_path)?);
+                writeln!(out, "frame,budget_us,spent_ns,snapshots,overrun_ns")?;
+                empty.insert(out)
+            }
+        };
+        writeln!(
+            out,
+            "{frame},{},{},{snapshots},{}",
+            limit.as_micros(),
+            spent.as_nanos(),
+            spent.saturating_sub(limit).as_nanos()
+        )
+    }
+
+    pub(super) fn flush(&mut self) -> io::Result<()> {
+        self.edits.flush()?;
+        if let Some(out) = &mut self.captures {
+            out.flush()?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn open_trace(dir: Option<&Path>) -> io::Result<Option<Trace>> {
     dir.map(|dir| {
-        let mut out=BufWriter::new(File::create(dir.join("terrain_live_edit.csv"))?);
-        writeln!(out,"frame,event,space,epoch,published,kind,level,x,z,mask,old_handle,new_handle,source_hash,near_reserved,near_budget,overview_reserved,overview_budget,sample_reads")?;
-        Ok(out)
+        let mut edits = BufWriter::new(File::create(dir.join("terrain_live_edit.csv"))?);
+        writeln!(edits, "frame,event,space,epoch,published,kind,level,x,z,mask,old_handle,new_handle,source_hash,near_reserved,near_budget,overview_reserved,overview_budget,sample_reads")?;
+        Ok(Trace {
+            edits,
+            captures: None,
+            capture_path: dir.join("terrain_live_capture.csv"),
+        })
     }).transpose()
 }
 
@@ -190,9 +264,10 @@ impl TerrainStream {
     ) -> io::Result<()> {
         let (far, far_limit) = self.overview_reservation();
         let frame = self.frame();
-        let Some(out) = &mut self.live_trace else {
+        let Some(trace) = &mut self.live_trace else {
             return Ok(());
         };
+        let out = &mut trace.edits;
         let live = &self.rooms[name].live;
         write!(
             out,
@@ -320,6 +395,20 @@ impl TerrainStream {
         stream: &mut Stream,
         commands: &mut Commands,
     ) -> io::Result<()> {
+        self.advance_live_with_clock(editor, stream, commands, Instant::now)
+    }
+
+    pub(in crate::terrain) fn advance_live_with_clock(
+        &mut self,
+        editor: &Editor,
+        stream: &mut Stream,
+        commands: &mut Commands,
+        now: impl FnMut() -> Instant,
+    ) -> io::Result<()> {
+        let mut captures = CaptureBudget::new(
+            Duration::from_micros(self.edit_capture_budget_us.get()),
+            now,
+        );
         let names: Vec<_> = self
             .rooms
             .iter()
@@ -346,13 +435,69 @@ impl TerrainStream {
             if room.live.before.is_empty() {
                 plan.inspect.clear();
             }
-            let result = self.prepare_live(&name, &mut plan, editor, stream, commands);
+            let result =
+                self.prepare_live(&name, &mut plan, editor, stream, commands, &mut captures);
             if self.rooms[&name].live.epoch != self.rooms[&name].live.published {
                 self.rooms.get_mut(&name).unwrap().live.plan = Some(plan);
             }
             result?;
         }
+        if captures.snapshots != 0
+            && let Some(trace) = &mut self.live_trace
+        {
+            trace.capture_update(
+                self.frame,
+                captures.limit,
+                captures.spent,
+                captures.snapshots,
+            )?;
+        }
         Ok(())
+    }
+
+    fn capture_live_product(
+        &mut self,
+        name: &str,
+        plan: &mut Plan,
+        terrain: &Terrain,
+        memo: &mut HashMap<Cell, Option<TerrainSample>>,
+        product: Product,
+    ) -> io::Result<bool> {
+        let reads = memo.len();
+        let snapshot = product.capture(&self.rooms[name].source.layout, |c| {
+            *memo.entry(c).or_insert_with(|| terrain.sample(c))
+        });
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                warn!("terrain edit {name}: {error}");
+                self.rooms.get_mut(name).unwrap().live.phase = EditPhase::Failed;
+                self.live_event(name, "failed", None, memo.len() - reads)?;
+                return Ok(false);
+            }
+        };
+        let hash = snapshot.source_hash();
+        plan.verified.insert(product, hash);
+        let Some(&old) = plan.owners.get(&product) else {
+            self.live_event(name, "verify_pending", None, memo.len() - reads)?;
+            return Ok(true);
+        };
+        let event = if old.digest == hash {
+            "unchanged"
+        } else {
+            plan.changed.insert(product, hash);
+            if !matches!(product, Product::Near(_, TerrainLod::Fine)) {
+                plan.queued.insert(product, Arc::new(snapshot));
+            }
+            "changed"
+        };
+        self.live_event(
+            name,
+            event,
+            Some((product, old.mesh, None, hash)),
+            memo.len() - reads,
+        )?;
+        Ok(true)
     }
 
     fn prepare_live(
@@ -362,12 +507,12 @@ impl TerrainStream {
         editor: &Editor,
         stream: &mut Stream,
         commands: &mut Commands,
+        captures: &mut CaptureBudget<impl FnMut() -> Instant>,
     ) -> io::Result<()> {
         let Some(terrain) = editor.world.scene(name).and_then(|s| s.terrain.as_ref()) else {
             return Err(io::Error::other("missing live terrain"));
         };
-        // A reader lives for one bounded batch. Adjacent products can share exact source coordinates.
-        const CAPTURES_PER_UPDATE: usize = 2;
+        // Adjacent products in this room's batch share exact source coordinates.
         let mut memo = HashMap::new();
         let room = &self.rooms[name];
         let mut unpublished = BTreeSet::new();
@@ -388,48 +533,17 @@ impl TerrainStream {
         }
         p.verified
             .retain(|k, _| p.owners.contains_key(k) || unpublished.contains(k));
-        for _ in 0..CAPTURES_PER_UPDATE {
-            let Some(k) = p.inspect.pop_front().or_else(|| {
-                unpublished
-                    .iter()
-                    .find(|k| !p.verified.contains_key(k))
-                    .copied()
-            }) else {
-                break;
-            };
-            let reads = memo.len();
-            let snapshot = k.capture(&self.rooms[name].source.layout, |c| {
-                *memo.entry(c).or_insert_with(|| terrain.sample(c))
-            });
-            let snapshot = match snapshot {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("terrain edit {name}: {e}");
-                    self.rooms.get_mut(name).unwrap().live.phase = EditPhase::Failed;
-                    return self.live_event(name, "failed", None, memo.len() - reads);
-                }
-            };
-            let hash = snapshot.source_hash();
-            p.verified.insert(k, hash);
-            let Some(&old) = p.owners.get(&k) else {
-                self.live_event(name, "verify_pending", None, memo.len() - reads)?;
-                continue;
-            };
-            let event = if old.digest == hash {
-                "unchanged"
-            } else {
-                p.changed.insert(k, hash);
-                if !matches!(k, Product::Near(_, TerrainLod::Fine)) {
-                    p.queued.insert(k, Arc::new(snapshot));
-                }
-                "changed"
-            };
-            self.live_event(
-                name,
-                event,
-                Some((k, old.mesh, None, hash)),
-                memo.len() - reads,
-            )?;
+        let mut pending = unpublished.iter().copied();
+        while let Some(result) = captures.run(|| {
+            let k = p
+                .inspect
+                .pop_front()
+                .or_else(|| pending.find(|k| !p.verified.contains_key(k)))?;
+            Some(self.capture_live_product(name, p, terrain, &mut memo, k))
+        }) {
+            if !result? {
+                return Ok(());
+            }
         }
         if !p.inspect.is_empty() || unpublished.iter().any(|k| !p.verified.contains_key(k)) {
             return Ok(());
@@ -592,5 +706,43 @@ impl TerrainStream {
         room.live.phase = EditPhase::Idle;
         self.needs_work = true;
         self.live_event(name, "commit", None, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_budget_is_shared_across_room_batches_and_resets_each_update() {
+        let now = std::cell::Cell::new(Instant::now());
+        let clock = || now.get();
+        let limit = Duration::from_micros(1_000);
+        let mut yard = VecDeque::from([200, 200]);
+        let mut field = VecDeque::from([200, 500, 10, 10]);
+        let mut visit = |budget: &mut CaptureBudget<_>| {
+            for room in [&mut yard, &mut field] {
+                while budget
+                    .run(|| {
+                        let cost = Duration::from_micros(room.pop_front()?);
+                        now.set(now.get() + cost);
+                        Some(())
+                    })
+                    .is_some()
+                {}
+            }
+        };
+
+        let mut first = CaptureBudget::new(limit, clock);
+        visit(&mut first);
+        assert_eq!((first.snapshots, first.spent.as_micros()), (4, 1_100));
+
+        let mut second = CaptureBudget::new(limit, clock);
+        visit(&mut second);
+        assert_eq!((second.snapshots, second.spent.as_micros()), (2, 20));
+
+        let mut third = CaptureBudget::new(limit, clock);
+        visit(&mut third);
+        assert_eq!((third.snapshots, third.spent.as_micros()), (0, 0));
     }
 }

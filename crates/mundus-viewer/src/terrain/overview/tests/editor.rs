@@ -97,6 +97,10 @@ impl Harness {
     }
 
     fn tick(&mut self, confirm: bool) {
+        self.tick_with_clock(confirm, std::time::Instant::now);
+    }
+
+    fn tick_with_clock(&mut self, confirm: bool, clock: impl FnMut() -> std::time::Instant) {
         if confirm {
             acknowledge(&mut self.f);
             if let Some(job) = &mut self.f.terrain.job
@@ -124,10 +128,11 @@ impl Harness {
                 Some(&self.editor),
             )
             .unwrap();
-        t.advance_live(
+        t.advance_live_with_clock(
             &self.editor,
             &mut self.f.rooms,
             &mut self.f.world.commands(),
+            clock,
         )
         .unwrap();
         self.f.world.flush();
@@ -201,6 +206,45 @@ impl Harness {
     fn status(&self) -> crate::terrain::edit::TerrainEditStatus {
         self.f.terrain.edit_status("yard").unwrap()
     }
+}
+
+#[test]
+fn expensive_snapshots_resume_next_update_and_admit_when_capture_finishes() {
+    let mut h = Harness::new();
+    let old = (h.near(), h.fallback());
+    h.paint([8, 8], 3);
+
+    let tick_one = |h: &mut Harness| {
+        let mut next = std::time::Instant::now();
+        h.tick_with_clock(false, move || {
+            let now = next;
+            next += Duration::from_micros(1_100);
+            now
+        });
+    };
+    tick_one(&mut h);
+    assert!(h.f.terrain.job.is_none());
+    assert!(
+        !h.f.terrain
+            .overview
+            .edit_inflight(h.f.terrain.rooms["yard"].root)
+    );
+    assert_eq!(h.status().published, 0);
+    assert_eq!((h.near(), h.fallback()), old);
+
+    tick_one(&mut h);
+    assert!(h.f.terrain.job.is_some());
+    assert!(
+        h.f.terrain
+            .overview
+            .edit_inflight(h.f.terrain.rooms["yard"].root)
+    );
+    assert_eq!(h.status().published, 0);
+    assert_eq!((h.near(), h.fallback()), old);
+
+    h.until(true, |s| s.status().published == 1);
+    assert_ne!(h.near(), old.0);
+    assert_ne!(h.fallback(), old.1);
 }
 
 #[test]
