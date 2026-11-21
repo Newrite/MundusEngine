@@ -11,6 +11,7 @@ use crate::{geometry::handle_text, render::Surface};
 use bevy::{
     core_pipeline::{
         core_3d::{AlphaMask3d, Opaque3d},
+        deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
         prepass::{AlphaMask3dPrepass, Opaque3dPrepass},
     },
     ecs::{
@@ -45,11 +46,13 @@ use std::{
 };
 
 pub(super) const HEADER: &str = "flight_row,phase,record,view_status,mesh_handle,queued_mesh_entities,unsupported_custom_mesh_entities,nonmesh_entities,multidraw_sets,ready_draws,ordinary_instances,static_instances,indexed_triangles,skipped_draws,failed_draws,unsupported_draws,observer_cpu_ns,pending_main_view_materials,pending_prepass_view_materials";
-const NAMES: [&str; 4] = [
+const NAMES: [&str; 6] = [
     "opaque",
     "alpha_mask",
     "early_prepass_opaque",
     "early_prepass_alpha_mask",
+    "deferred_opaque",
+    "deferred_alpha_mask",
 ];
 
 trait CameraPhase: BinnedPhaseItem {
@@ -70,6 +73,8 @@ phase!(Opaque3d, 0);
 phase!(AlphaMask3d, 1);
 phase!(Opaque3dPrepass, 2);
 phase!(AlphaMask3dPrepass, 3);
+phase!(Opaque3dDeferred, 4);
+phase!(AlphaMask3dDeferred, 5);
 
 #[derive(Default)]
 struct Inputs {
@@ -142,7 +147,7 @@ pub(super) struct Sample {
     status: &'static str,
     pending_main: Option<usize>,
     pending_prepass: Option<usize>,
-    phases: [Phase; 4],
+    phases: [Phase; NAMES.len()],
     setup: Duration,
 }
 
@@ -153,7 +158,7 @@ struct MainCamera(Option<RetainedViewEntity>);
 struct Capture {
     sample: Option<Sample>,
     view: Option<(Entity, RetainedViewEntity)>,
-    phases: [Mutex<Phase>; 4],
+    phases: [Mutex<Phase>; NAMES.len()],
 }
 
 type DrawInputs = (
@@ -277,6 +282,8 @@ pub(super) fn install(app: &mut App) {
         register::<Opaque3dPrepass, DrawDepthOnlyPrepass, DrawDepthOnlyPrepass>(world);
         register::<AlphaMask3dPrepass, DrawPrepass, DrawPrepass>(world);
     }
+    register::<Opaque3dDeferred, DrawPrepass, DrawPrepass>(world);
+    register::<AlphaMask3dDeferred, DrawPrepass, DrawPrepass>(world);
     render
         .init_resource::<MainCamera>()
         .init_resource::<Capture>()
@@ -297,6 +304,8 @@ pub(super) fn install(app: &mut App) {
                     arm::<AlphaMask3d>,
                     arm::<Opaque3dPrepass>,
                     arm::<AlphaMask3dPrepass>,
+                    arm::<Opaque3dDeferred>,
+                    arm::<AlphaMask3dDeferred>,
                 ),
             )
                 .chain()
@@ -312,6 +321,8 @@ pub(super) fn install(app: &mut App) {
                     disarm::<AlphaMask3d>,
                     disarm::<Opaque3dPrepass>,
                     disarm::<AlphaMask3dPrepass>,
+                    disarm::<Opaque3dDeferred>,
+                    disarm::<AlphaMask3dDeferred>,
                 ),
                 finish,
             )
@@ -583,6 +594,9 @@ mod tests {
                     .record(6, 1, Some(12));
                 phase.skipped = 2;
                 phase.unsupported = 1;
+                let masked = &mut sample.phases[AlphaMask3dDeferred::INDEX];
+                masked.present = true;
+                masked.inputs.record(9, 1, Some(4));
                 frame.camera_geometry = Some(Box::new(sample));
             }
             write(&frame, &mut csv).unwrap();
@@ -592,7 +606,7 @@ mod tests {
             .lines()
             .map(|r| r.split(',').collect::<Vec<_>>())
             .collect();
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 9);
         assert!(
             rows.iter().all(|r| r.len() == HEADER.split(',').count()),
             "{rows:?}"
@@ -610,5 +624,11 @@ mod tests {
             &rows[6][..4],
             ["9", "early_prepass_alpha_mask", "phase", "absent"]
         );
+        assert_eq!(&rows[7][..4], ["9", "deferred_opaque", "phase", "absent"]);
+        assert_eq!(
+            &rows[8][..4],
+            ["9", "deferred_alpha_mask", "phase", "present"]
+        );
+        assert_eq!(&rows[8][9..13], ["1", "0", "4", "12"]);
     }
 }
