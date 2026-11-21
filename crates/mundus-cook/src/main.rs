@@ -143,10 +143,7 @@ fn require_fresh_destination(destination: &Path) -> io::Result<()> {
         Err(error) => Err(error),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!(
-                "destination already exists: {}",
-                destination.display()
-            ),
+            format!("destination already exists: {}", destination.display()),
         )),
     }
 }
