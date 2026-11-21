@@ -55,6 +55,7 @@ features = [
 ]
 
 [features]
+scoped-rebuild = ["dep:stack-allocator", "stack-allocator/alloc"]
 rebuild-probe = ["dep:stack-allocator"]
 probe-count = ["rebuild-probe", "dep:allocation-counter"]
 avian = ["dep:avian3d"]

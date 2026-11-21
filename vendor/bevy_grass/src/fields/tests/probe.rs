@@ -99,6 +99,12 @@ fn same(a: &FieldTables, b: &FieldTables) {
 #[test]
 #[ignore = "release experiment; run separately with --nocapture"]
 fn dirty_rebuild() {
+    println!(
+        "SCRATCH_BYTES,field_row,{},input,{},plan,{}",
+        size_of::<FieldInputs>(),
+        size_of::<Input>(),
+        size_of::<Plan>()
+    );
     let mut app = app();
     let meadow = add_style(&mut app, GrassStyle::MEADOW);
     // All 16 entries force the 2 KiB hybrid buffer onto its fallback.

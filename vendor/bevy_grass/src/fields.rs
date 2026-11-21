@@ -711,63 +711,56 @@ impl Plan<'_> {
     }
 }
 
-/// Reads each field with its style, mask and heightmap, or `None` while any of
-/// them has not loaded (or a mesh ground has not been baked), so a field
-/// never appears at the wrong density or height and then jumps. An edited
-/// field's mask is its edit layer.
-fn gather<'a>(
-    sorted: &[FieldInputs<'a>],
+/// Resolves the field and its assets atomically; missing inputs retry on the next pass.
+fn field_input<'a>(
+    (entity, field, transform, visibility, layers, overrides): &FieldInputs<'a>,
     styles: &'a Assets<GrassStyle>,
     images: &'a Assets<Image>,
     grounds: &MeshGrounds,
     edits: &'a EditLayers,
-) -> Option<Vec<Input<'a>>> {
-    let mut inputs = Vec::with_capacity(sorted.len());
-    for (entity, field, transform, visibility, layers, overrides) in sorted {
-        let layer = edits.layer_of(*entity, field);
-        let mask = match &field.density_map {
-            Some(handle) => {
-                let image = images.get(handle)?;
-                Some(MaskInput {
-                    key: MaskKey::Image(handle.id()),
-                    size: image.size(),
-                    image: Some(image),
-                    edited: layer
-                        .filter(|layer| layer.size == image.size())
-                        .map(|layer| layer.words.as_slice()),
-                })
-            }
-            None => layer.map(|layer| MaskInput {
-                key: MaskKey::Edited(*entity),
-                size: layer.size,
-                image: None,
-                edited: Some(layer.words.as_slice()),
-            }),
-        };
-        let height = match &field.ground {
-            GrassGround::Flat => None,
-            GrassGround::Heightmap {
-                image,
-                height_scale,
-            } => Some((image.id(), images.get(image)?, *height_scale)),
-            // A baked ground is in the mesh's units, which the transform's Y
-            // scale turns into metres, as it does for the mesh itself.
-            GrassGround::Mesh { .. } => {
-                let image = grounds.image(*entity)?;
-                Some((image.id(), images.get(image)?, transform.scale().y))
-            }
-        };
-        inputs.push(Input {
-            entity: *entity,
-            placement: Placement::of(field, transform, **visibility, *layers),
-            overrides: overrides.copied().unwrap_or_default(),
-            style_id: field.style.id(),
-            style: styles.get(&field.style)?,
-            mask,
-            height,
-        });
-    }
-    Some(inputs)
+) -> Option<Input<'a>> {
+    let layer = edits.layer_of(*entity, field);
+    let mask = match &field.density_map {
+        Some(handle) => {
+            let image = images.get(handle)?;
+            Some(MaskInput {
+                key: MaskKey::Image(handle.id()),
+                size: image.size(),
+                image: Some(image),
+                edited: layer
+                    .filter(|layer| layer.size == image.size())
+                    .map(|layer| layer.words.as_slice()),
+            })
+        }
+        None => layer.map(|layer| MaskInput {
+            key: MaskKey::Edited(*entity),
+            size: layer.size,
+            image: None,
+            edited: Some(layer.words.as_slice()),
+        }),
+    };
+    let height = match &field.ground {
+        GrassGround::Flat => None,
+        GrassGround::Heightmap {
+            image,
+            height_scale,
+        } => Some((image.id(), images.get(image)?, *height_scale)),
+        // A baked ground is in the mesh's units, which the transform's Y
+        // scale turns into metres, as it does for the mesh itself.
+        GrassGround::Mesh { .. } => {
+            let image = grounds.image(*entity)?;
+            Some((image.id(), images.get(image)?, transform.scale().y))
+        }
+    };
+    Some(Input {
+        entity: *entity,
+        placement: Placement::of(field, transform, **visibility, *layers),
+        overrides: overrides.copied().unwrap_or_default(),
+        style_id: field.style.id(),
+        style: styles.get(&field.style)?,
+        mask,
+        height,
+    })
 }
 
 /// What the limits left out.
@@ -778,12 +771,15 @@ struct Dropped {
 }
 
 /// Which entries each field gets, and where its images sit in the tables.
-fn plan<'a>(inputs: &'a [Input<'a>], binding_bytes: u64) -> (Vec<Plan<'a>>, Dropped) {
+fn plan<'a>(
+    inputs: &'a [Input<'a>],
+    binding_bytes: u64,
+    mut accept: impl FnMut(Plan<'a>),
+) -> Dropped {
     let max_entries = (binding_bytes / FieldGpu::min_size().get()).min(u64::from(u32::MAX));
     let max_chunks = (binding_bytes / ChunkGpu::min_size().get()).min(u64::from(u32::MAX));
     // The mask offset addresses halfwords and the height offset addresses words.
     let max_scene_words = (binding_bytes / 4).min(u64::from(u32::MAX) / 2);
-    let mut plans = Vec::with_capacity(inputs.len());
     let mut dropped = Dropped::default();
     let (mut entry_cursor, mut mask_words, mut height_texels, mut chunks) =
         (0u64, 0u64, 0u64, 0u64);
@@ -817,7 +813,7 @@ fn plan<'a>(inputs: &'a [Input<'a>], binding_bytes: u64) -> (Vec<Plan<'a>>, Drop
             dropped.fields += 1;
             continue;
         }
-        plans.push(Plan {
+        accept(Plan {
             input,
             species,
             first: entry_cursor as usize,
@@ -835,7 +831,7 @@ fn plan<'a>(inputs: &'a [Input<'a>], binding_bytes: u64) -> (Vec<Plan<'a>>, Drop
             dropped.fields,
         );
     }
-    (plans, dropped)
+    dropped
 }
 
 /// The masks and heightmaps of the tables, kept while the same images are used
@@ -1011,6 +1007,30 @@ fn entries_for(
     built
 }
 
+#[cfg(feature = "scoped-rebuild")]
+pub(crate) type RebuildScratch = stack_allocator::HybridAllocator<8192, std::alloc::Global>;
+
+/// Reset after all three borrowed lists have dropped, including pending-asset exits.
+#[cfg(feature = "scoped-rebuild")]
+struct ScratchScope<'a>(&'a mut RebuildScratch);
+
+#[cfg(feature = "scoped-rebuild")]
+impl Drop for ScratchScope<'_> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
+}
+
+#[cfg(feature = "scoped-rebuild")]
+fn scratch_vec<'a, T>(scope: &'a ScratchScope<'_>, capacity: usize) -> Vec<T, &'a RebuildScratch> {
+    Vec::with_capacity_in(capacity, &*scope.0)
+}
+
+#[cfg(not(feature = "scoped-rebuild"))]
+fn scratch_vec<T>(_: &(), capacity: usize) -> Vec<T> {
+    Vec::with_capacity(capacity)
+}
+
 /// Brings the tables up to date with what changed, building only what that
 /// needs, once every input has loaded.
 ///
@@ -1035,6 +1055,7 @@ pub(crate) fn rebuild(
     (mut cache, mut edits): (ResMut<PackedImages>, ResMut<EditLayers>),
     mut stats: ResMut<GrassStats>,
     device: Option<Res<RenderDevice>>,
+    #[cfg(feature = "scoped-rebuild")] mut scratch: Local<RebuildScratch>,
 ) {
     if !dirty.rebuild() {
         if dirty.access {
@@ -1043,12 +1064,22 @@ pub(crate) fn rebuild(
         }
         return;
     }
-    let mut sorted: Vec<_> = fields.iter().collect();
+    #[cfg(feature = "scoped-rebuild")]
+    let scope = ScratchScope(&mut scratch);
+    #[cfg(not(feature = "scoped-rebuild"))]
+    let scope = ();
+    let rows = fields.iter();
+    let mut sorted = scratch_vec(&scope, rows.size_hint().0);
+    sorted.extend(rows);
     sorted.sort_by_key(|(entity, ..)| *entity);
     let edits_ahead = edits.ahead;
-    let Some(inputs) = gather(&sorted, &styles, &images, &grounds, &edits) else {
-        return;
-    };
+    let mut inputs = scratch_vec(&scope, sorted.len());
+    for row in &sorted {
+        let Some(input) = field_input(row, &styles, &images, &grounds, &edits) else {
+            return;
+        };
+        inputs.push(input);
+    }
     // This pass reads every field's visibility too, and takes care of
     // everything that changed.
     let changed_styles = std::mem::take(&mut dirty.styles);
@@ -1065,7 +1096,8 @@ pub(crate) fn rebuild(
     let binding_bytes = limits
         .max_storage_buffer_binding_size
         .min(limits.max_buffer_size);
-    let (plans, dropped) = plan(&inputs, binding_bytes);
+    let mut plans = scratch_vec(&scope, inputs.len());
+    let dropped = plan(&inputs, binding_bytes, |p| plans.push(p));
     let (chunks, chunks_same) = chunks_for(&plans, &old, &changed_images, &mut cache);
     let images = images_for(
         &plans,
