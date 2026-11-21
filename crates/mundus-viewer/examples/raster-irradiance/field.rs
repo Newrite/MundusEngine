@@ -20,6 +20,8 @@ pub(super) struct Field {
     pub atlas: Handle<Image>,
     pub generation: u32,
     pub emitter_present: bool,
+    /// Number of valid X columns in the two-column probe field.
+    pub ready_columns: u32,
     completed: Arc<Mutex<Result<u32, String>>>,
 }
 
@@ -42,6 +44,7 @@ impl Field {
             atlas: images.add(image),
             generation: 1,
             emitter_present: true,
+            ready_columns: 2,
             completed: Arc::new(Mutex::new(Ok(0))),
         }
     }
@@ -195,6 +198,11 @@ fn update(
     });
     encoder.build_acceleration_structures([], [&g.tlas]);
     encoder.write_timestamp(&times, 1);
+    let ready_columns = raw.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("published probe columns"),
+        contents: &field.ready_columns.to_le_bytes(),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
     let group = raw.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("probe scene and raster atlas"),
         layout: &g.pipeline.get_bind_group_layout(0),
@@ -206,6 +214,10 @@ fn update(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::TextureView(&image.texture_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: ready_columns.as_entire_binding(),
             },
         ],
     });

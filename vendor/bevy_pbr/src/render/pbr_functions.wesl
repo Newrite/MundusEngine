@@ -687,28 +687,28 @@ fn apply_pbr_lighting(
     // 2. Irradiance volume
     // 3. Environment map (lowest)
     //
-    // When we find a source of diffuse indirect lighting, we stop accumulating
-    // any more diffuse indirect light. This avoids double-counting if, for
-    // example, both lightmaps and irradiance volumes are present.
+    // Higher-priority sources supply their covered share of the diffuse
+    // term. A lightmap covers the entire fragment. Runtime irradiance can
+    // leave part of the diffuse term to the environment while probes update.
 
     var indirect_light = vec3(0.0f);
-    var found_diffuse_indirect = false;
+    var indirect_diffuse_coverage = 0.0;
 
 @if(LIGHTMAP) {
     indirect_light += in.lightmap_light * diffuse_color;
-    found_diffuse_indirect = true;
+    indirect_diffuse_coverage = 1.0;
 }
 
     @if(IRRADIANCE_VOLUME)
     // Irradiance volume light (indirect)
-    if (!found_diffuse_indirect) {
-        let irradiance_volume_light = irradiance_volume::irradiance_volume_light(
+    if (indirect_diffuse_coverage == 0.0) {
+        let sample = irradiance_volume::sample_irradiance_volumes(
             in.world_position.xyz,
             in.N,
             &clusterable_object_index_ranges,
         );
-        indirect_light += irradiance_volume_light * diffuse_color * diffuse_occlusion;
-        found_diffuse_indirect = true;
+        indirect_light += sample.rgb * diffuse_color * diffuse_occlusion;
+        indirect_diffuse_coverage = sample.a;
     }
 
     // Environment map light (indirect)
@@ -735,10 +735,10 @@ fn apply_pbr_lighting(
     let environment_light = environment_map::environment_map_light(
         environment_map_lighting_input,
         &clusterable_object_index_ranges,
-        found_diffuse_indirect,
+        indirect_diffuse_coverage >= 1.0,
     );
 
-    indirect_light += environment_light.diffuse * diffuse_occlusion;
+    indirect_light += environment_light.diffuse * diffuse_occlusion * (1.0 - indirect_diffuse_coverage);
     if (!use_ssr) {
         indirect_light += environment_light.specular * specular_occlusion;
     }

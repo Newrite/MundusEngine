@@ -45,6 +45,13 @@ pub mod environment_map;
 pub mod generate;
 pub mod irradiance_volume;
 
+/// Marks an irradiance volume whose ambient-cube texels store coverage in alpha.
+/// Each RGB lobe must already be multiplied by its coverage before filtering.
+/// Uncovered samples use the previous diffuse source. An opaque black texel is
+/// a valid measurement of zero incoming light.
+#[derive(Component, Default, Clone, Copy)]
+pub struct IrradianceVolumeCoverage;
+
 /// The maximum number of each type of light probe that each view will consider.
 ///
 /// Because the fragment shader does a linear search through the list for each
@@ -240,6 +247,8 @@ bitflags! {
         /// See the comments in [`bevy_light::NoParallaxCorrection`] for more
         /// information.
         const ENABLE_PARALLAX_CORRECTION = 2;
+        /// The irradiance atlas stores premultiplied RGB and coverage in alpha.
+        const IRRADIANCE_VOLUME_COVERAGE = 4;
     }
 }
 
