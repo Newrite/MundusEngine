@@ -23,6 +23,7 @@ struct VertexPullParams {
     index_offset: u32,
     vertex_stride: u32,
     position_offset: u32,
+    first_vertex: u32,
 }
 
 @group(3) @binding(0) var<storage, read> vertex_data: array<u32>;
@@ -64,7 +65,7 @@ fn vertex(
 ) -> WireframeVertexOutput {
     var out: WireframeVertexOutput;
 
-    let first_vertex = mesh[instance_index].first_vertex_index;
+    let first_vertex = vp_params.first_vertex;
     let draw_id = vertex_index - first_vertex;
     let corner = draw_id % 3u;
     let tri_base = draw_id - corner;

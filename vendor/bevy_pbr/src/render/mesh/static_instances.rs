@@ -1,6 +1,11 @@
 //! Direct, model-only PBR draws for repeated static opaque or alpha-masked meshes.
+//!
+//! Each page holds the standard model rows. Direct draws bind the selected mesh
+//! at the vertex stream origin, so switching resident geometry can reuse the
+//! same rows. The selected assets must resolve on every frame. A change to the
+//! material slot or metadata index rewrites the rows. Changing only the
+//! metadata buffer needs a new bind group.
 use super::*;
-use alloc::sync::Weak;
 use bevy_camera::visibility::NoAutoAabb;
 use bevy_math::Affine3A;
 use bevy_render::erased_render_asset::ErasedRenderAssets;
@@ -110,26 +115,44 @@ impl StaticMeshInstances {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy)]
 struct Source {
     mesh: Option<AssetId<Mesh>>,
     material: Option<AssetId<StandardMaterial>>,
+    model: ModelProperties,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ModelProperties {
     transform: Affine3A,
     flags: u32,
     tag: Option<u32>,
 }
 
+/// Fields from the selected assets that are actually encoded in each row.
+/// The direct static vertex stream starts at the selected mesh's first vertex.
+#[derive(Clone, Copy, PartialEq)]
+struct RowBinding {
+    metadata_index: u32,
+    material_slot: MaterialBindGroupSlot,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Binding {
-    first_vertex: u32,
-    metadata_index: Option<u32>,
+    rows: RowBinding,
     metadata_buffer: BufferId,
-    material_slot: MaterialBindGroupSlot,
 }
 
 struct Prepared {
     key: Binding,
     bind_group: Arc<BindGroup>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrepareAction {
+    Ready,
+    Rebind,
+    Upload,
 }
 
 // Exclusive attribution across invalidations since the last write. The first
@@ -150,15 +173,45 @@ struct Group {
     source: Source,
     page: PageKey,
     range: core::ops::Range<u32>,
+    // Survives a mesh/material readiness gap while this exact range is owned.
+    resident_rows: Option<RowBinding>,
     prepared: Result<Prepared, UploadReason>,
 }
 
 impl Group {
+    fn prepare_action(&self, key: Binding) -> PrepareAction {
+        if self.prepared.as_ref().is_ok_and(|p| p.key == key) {
+            PrepareAction::Ready
+        } else if self.resident_rows == Some(key.rows) {
+            PrepareAction::Rebind
+        } else {
+            PrepareAction::Upload
+        }
+    }
+
     fn invalidate(&mut self, reason: UploadReason) {
         if matches!(&self.prepared, Err(old) if *old <= reason) {
             return;
         }
         self.prepared = Err(reason);
+    }
+
+    fn update_source(&mut self, source: Source, poses: &Arc<[Affine3A]>) {
+        let pose_changed = self.source.model != source.model || !Arc::ptr_eq(&self.poses, poses);
+        if pose_changed {
+            self.resident_rows = None;
+        }
+        if self.source.mesh != source.mesh {
+            self.invalidate(UploadReason::MeshSource);
+        } else if self.source.material != source.material {
+            self.invalidate(UploadReason::MaterialSource);
+        } else if pose_changed {
+            self.invalidate(UploadReason::OtherSource);
+        } else {
+            return;
+        }
+        self.source = source;
+        self.poses = poses.clone();
     }
 }
 
@@ -174,7 +227,9 @@ struct Page {
     count: u32,
     groups: usize,
     buffer: Option<Buffer>,
-    bindings: HashMap<BufferId, Weak<BindGroup>>,
+    // Own these through prepare: even if every member changes LOD together,
+    // the same metadata slab can immediately reuse its existing bind group.
+    bindings: HashMap<BufferId, Arc<BindGroup>>,
 }
 
 fn retain_page(pages: &mut HashMap<PageKey, Page>, key: PageKey, instances: &StaticMeshInstances) {
@@ -289,7 +344,7 @@ impl StaticMeshInstanceBuffers {
         self.bytes
     }
 
-    pub(super) fn draw<P: PhaseItem>(&self, item: &P, mesh: Option<AssetId<Mesh>>) -> Draw<'_> {
+    pub(crate) fn draw<P: PhaseItem>(&self, item: &P, mesh: Option<AssetId<Mesh>>) -> Draw<'_> {
         let Some(group) = self.groups.get(&item.main_entity()) else {
             return Draw::Ordinary;
         };
@@ -303,10 +358,22 @@ impl StaticMeshInstanceBuffers {
     }
 }
 
-pub(super) enum Draw<'a> {
+pub(crate) enum Draw<'a> {
     Ordinary,
     Pending,
     Ready(&'a BindGroup, core::ops::Range<u32>),
+}
+
+/// Bind the selected mesh at the vertex stream origin. Both indexed base_vertex
+/// and non-indexed first_vertex now agree with the zero in every static row.
+pub(super) fn local_vertex_stream(
+    vertices: core::ops::Range<u32>,
+    stride: u64,
+) -> (u64, core::ops::Range<u32>) {
+    (
+        u64::from(vertices.start) * stride,
+        0..vertices.end - vertices.start,
+    )
 }
 
 pub(super) fn extract(
@@ -355,31 +422,24 @@ pub(super) fn extract(
         let source = Source {
             mesh: mesh.map(|m| m.id()),
             material: material.map(|m| m.id()),
-            transform: transform.affine(),
-            flags: flags.bits(),
-            tag: tag.map(|t| t.value),
+            model: ModelProperties {
+                transform: transform.affine(),
+                flags: flags.bits(),
+                tag: tag.map(|t| t.value),
+            },
         };
         match groups.entry(entity) {
             Entry::Occupied(mut entry) => {
                 let group = entry.get_mut();
                 if group.page != page || group.range != range {
+                    group.resident_rows = None;
                     group.invalidate(UploadReason::PageRange);
                     release_page(pages, group.page, entity, bytes);
                     retain_page(pages, page, instances);
                     group.page = page;
                     group.range = range;
                 }
-                if group.source != source || !Arc::ptr_eq(&group.poses, &instances.poses) {
-                    group.invalidate(if group.source.mesh != source.mesh {
-                        UploadReason::MeshSource
-                    } else if group.source.material != source.material {
-                        UploadReason::MaterialSource
-                    } else {
-                        UploadReason::OtherSource
-                    });
-                    group.source = source;
-                    group.poses = instances.poses.clone();
-                }
+                group.update_source(source, &instances.poses);
             }
             Entry::Vacant(entry) => {
                 retain_page(pages, page, instances);
@@ -388,6 +448,7 @@ pub(super) fn extract(
                     poses: instances.poses.clone(),
                     page,
                     range,
+                    resident_rows: None,
                     prepared: Err(UploadReason::Initial),
                 });
             }
@@ -429,10 +490,10 @@ impl UniformEncoding {
         self.uniforms.reserve_exact(count);
     }
 
-    fn append(&mut self, poses: &[Affine3A], source: &Source, binding: Binding) {
+    fn append(&mut self, poses: &[Affine3A], model: &ModelProperties, binding: RowBinding) {
         self.uniforms.extend(poses.iter().map(|pose| {
-            let world = source.transform * *pose;
-            let mut flags = MeshFlags::from_bits_retain(source.flags);
+            let world = model.transform * *pose;
+            let mut flags = MeshFlags::from_bits_retain(model.flags);
             flags.set(
                 MeshFlags::SIGN_DETERMINANT_MODEL_3X3,
                 world.matrix3.determinant().is_sign_positive(),
@@ -444,13 +505,13 @@ impl UniformEncoding {
             };
             MeshUniform::new(
                 &transforms,
-                binding.first_vertex,
+                0,
                 binding.material_slot,
                 None,
                 None,
                 None,
-                source.tag,
-                binding.metadata_index,
+                model.tag,
+                Some(binding.metadata_index),
             )
         }));
     }
@@ -528,7 +589,7 @@ impl UploadScratch {
             encoder.begin(range.len());
             for upload in run {
                 let group = &groups[&upload.entity];
-                encoder.append(&group.poses, &group.source, upload.prepared.key);
+                encoder.append(&group.poses, &group.source.model, upload.prepared.key.rows);
             }
             let storage = pages[&first.page]
                 .buffer
@@ -561,10 +622,11 @@ impl UploadScratch {
                     entity = ?upload.entity, entity_bits = upload.entity.id().to_bits(), first = upload.range.start,
                     count = upload.range.len(), page_count = page.count,
                     offset_bytes = u64::from(upload.range.start) * stride, upload_bytes = member_bytes, owned_bytes = storage.size(), total_bytes = *bytes,
-                    mesh = ?group.source.mesh.expect("ready static mesh"), metadata = ?key.metadata_buffer, metadata_index = ?key.metadata_index,
-                    first_vertex = key.first_vertex, material_slot = ?key.material_slot,
+                    mesh = ?group.source.mesh.expect("ready static mesh"), metadata = ?key.metadata_buffer, metadata_index = key.rows.metadata_index,
+                    first_vertex = 0u32, material_slot = ?key.rows.material_slot,
                     binding = ?upload.prepared.bind_group.id(), "static model page");
             }
+            group.resident_rows = Some(upload.prepared.key.rows);
             group.prepared = Ok(upload.prepared);
         }
     }
@@ -605,7 +667,7 @@ pub(super) fn prepare(
         let binding = bindings.entry((mesh, material)).or_insert_with(|| {
             let asset = meshes.get(mesh)?;
             let material = materials.get(material.untyped())?;
-            let first_vertex = allocator.mesh_vertex_slice(&mesh)?.range.start;
+            allocator.mesh_vertex_slice(&mesh)?;
             if asset.indexed() {
                 allocator.mesh_index_slice(&mesh)?;
             }
@@ -619,10 +681,11 @@ pub(super) fn prepare(
                 .map_or(&fallback.buffer, |slice| slice.buffer);
             Some(ResolvedBinding {
                 key: Binding {
-                    first_vertex,
-                    metadata_index: metadata.map(|s| s.range.start),
+                    rows: RowBinding {
+                        metadata_index: metadata.map_or(0, |s| s.range.start),
+                        material_slot: material.binding.slot,
+                    },
                     metadata_buffer: metadata_buffer.id(),
-                    material_slot: material.binding.slot,
                 },
                 metadata: metadata_buffer.clone(),
             })
@@ -631,7 +694,8 @@ pub(super) fn prepare(
             group.invalidate(UploadReason::Unavailable);
             continue;
         };
-        if group.prepared.as_ref().is_ok_and(|p| p.key == *key) {
+        let action = group.prepare_action(*key);
+        if action == PrepareAction::Ready {
             continue;
         }
         let page = pages
@@ -655,32 +719,34 @@ pub(super) fn prepare(
                 "static model page");
             buffer
         });
-        let binding = page.bindings.entry(key.metadata_buffer).or_default();
-        let bind_group = binding.upgrade().unwrap_or_else(|| {
-            let bind_group = Arc::new(pipeline.mesh_layouts.model_only(
+        let bind_group = page.bindings.entry(key.metadata_buffer).or_insert_with(|| {
+            Arc::new(pipeline.mesh_layouts.model_only(
                 &device,
                 &cache,
                 &storage.as_entire_binding(),
                 metadata,
-            ));
-            *binding = Arc::downgrade(&bind_group);
-            bind_group
+            ))
         });
-        scratch.pending.push(PendingUpload {
-            entity,
-            page: group.page,
-            range: group.range.clone(),
-            prepared: Prepared {
-                key: *key,
-                bind_group,
-            },
-        });
+        let prepared = Prepared {
+            key: *key,
+            bind_group: bind_group.clone(),
+        };
+        if action == PrepareAction::Rebind {
+            group.prepared = Ok(prepared);
+        } else {
+            scratch.pending.push(PendingUpload {
+                entity,
+                page: group.page,
+                range: group.range.clone(),
+                prepared,
+            });
+        }
     }
 
     scratch.flush(&mut buffers, &queue, stride, measurement.as_mut());
     for page in buffers.pages.values_mut() {
         page.bindings
-            .retain(|_, binding| binding.strong_count() > 0);
+            .retain(|_, binding| Arc::strong_count(binding) > 1);
     }
     bindings.clear();
 }
@@ -688,6 +754,120 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_lod_change_rebinds_valid_rows_after_readiness_gap() {
+        let first = AssetId::Uuid {
+            uuid: Uuid::from_u128(1),
+        };
+        let next = AssetId::Uuid {
+            uuid: Uuid::from_u128(2),
+        };
+        let poses: Arc<[Affine3A]> = Arc::from([Affine3A::IDENTITY; 3]);
+        let source = Source {
+            mesh: Some(first),
+            material: Some(AssetId::default()),
+            model: ModelProperties {
+                transform: Affine3A::IDENTITY,
+                flags: 0,
+                tag: Some(17),
+            },
+        };
+        let key = Binding {
+            rows: RowBinding {
+                material_slot: MaterialBindGroupSlot(2),
+                metadata_index: 3,
+            },
+            metadata_buffer: BufferId::new(),
+        };
+        let mut group = Group {
+            poses: poses.clone(),
+            source,
+            page: PageKey::Room(1),
+            range: 8..11,
+            // A previously uploaded range can outlive the asset/bind group.
+            resident_rows: Some(key.rows),
+            prepared: Err(UploadReason::Unavailable),
+        };
+        let lod = Source {
+            mesh: Some(next),
+            ..source
+        };
+        group.update_source(lod, &poses);
+        group.invalidate(UploadReason::Unavailable);
+        let new_slab = Binding {
+            metadata_buffer: BufferId::new(),
+            ..key
+        };
+        assert!(group.prepared.is_err());
+        assert_eq!(group.prepare_action(new_slab), PrepareAction::Rebind);
+        assert_eq!(group.range, 8..11);
+
+        for changed in [
+            RowBinding {
+                material_slot: MaterialBindGroupSlot(4),
+                ..key.rows
+            },
+            RowBinding {
+                metadata_index: 5,
+                ..key.rows
+            },
+        ] {
+            assert_eq!(
+                group.prepare_action(Binding {
+                    rows: changed,
+                    ..new_slab
+                }),
+                PrepareAction::Upload
+            );
+        }
+        for model in [
+            ModelProperties {
+                transform: Affine3A::from_translation(Vec3::Y),
+                ..source.model
+            },
+            ModelProperties {
+                flags: 1,
+                ..source.model
+            },
+            ModelProperties {
+                tag: Some(21),
+                ..source.model
+            },
+        ] {
+            group.source = lod;
+            group.resident_rows = Some(key.rows);
+            group.update_source(Source { model, ..source }, &poses);
+            assert_eq!(group.prepare_action(key), PrepareAction::Upload);
+        }
+        group.resident_rows = Some(key.rows);
+        group.update_source(group.source, &Arc::from([Affine3A::IDENTITY; 3]));
+        assert_eq!(group.prepare_action(key), PrepareAction::Upload);
+    }
+
+    #[test]
+    fn static_vertex_addresses_match_whole_slab_draws_across_lods() {
+        // Main and compatible shadow replacements can use different slabs/ranges.
+        for (allocated, stride) in [(119..127, 32), (23..29, 48), (0..6, 16)] {
+            let (offset, local) = local_vertex_stream(allocated.clone(), stride);
+            assert_eq!(local.start, 0);
+            // Non-indexed draws consume the entire selected allocation.
+            for (absolute, vertex) in allocated.clone().zip(local.clone()) {
+                assert_eq!(
+                    u64::from(absolute) * stride,
+                    offset + u64::from(vertex) * stride
+                );
+            }
+            assert_eq!(allocated.len(), local.len());
+            // Indexed draws still fetch the same vertex through their local indices.
+            for index in [2, 0, 4] {
+                assert_eq!(
+                    u64::from(allocated.start + index) * stride,
+                    offset + u64::from(local.start + index) * stride
+                );
+            }
+        }
+    }
 
     #[test]
     fn static_pages_hold_sparse_ranges_until_the_last_group_and_reload_separately() {
@@ -781,28 +961,22 @@ mod tests {
 
     #[test]
     fn static_upload_run_matches_independent_mesh_uniform_arrays() {
-        let source = Source {
-            mesh: None,
-            material: None,
+        let source = ModelProperties {
             transform: Affine3A::IDENTITY,
             flags: 0,
             tag: None,
         };
-        let key = Binding {
-            first_vertex: 0,
-            metadata_index: None,
-            metadata_buffer: BufferId::new(),
+        let key = RowBinding {
+            metadata_index: 0,
             material_slot: MaterialBindGroupSlot(0),
         };
-        let moved = Source {
+        let moved = ModelProperties {
             transform: Affine3A::from_translation(Vec3::Y),
             tag: Some(65),
             ..source
         };
-        let other = Binding {
-            first_vertex: 217,
-            metadata_index: Some(17),
-            metadata_buffer: BufferId::new(),
+        let other = RowBinding {
+            metadata_index: 17,
             material_slot: MaterialBindGroupSlot(3),
         };
         let poses = [Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X)];
@@ -831,13 +1005,13 @@ mod tests {
                             previous_world_from_local: world.into(),
                             flags,
                         },
-                        key.first_vertex,
+                        0,
                         key.material_slot,
                         None,
                         None,
                         None,
                         source.tag,
-                        key.metadata_index,
+                        Some(key.metadata_index),
                     )
                 })
                 .collect();

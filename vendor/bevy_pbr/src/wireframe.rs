@@ -3,7 +3,8 @@ use crate::{
     render::{PreprocessBindGroups, PreprocessPipelines},
     set_mesh_motion_vector_flags, DrawMesh, MeshPipeline, MeshPipelineKey, MeshPipelineSystems,
     RenderLightmaps, RenderMeshInstanceFlags, RenderMeshInstances, SetMeshBindGroup,
-    SetMeshViewBindGroup, SetMeshViewBindingArrayBindGroup, ViewKeyCache,
+    SetMeshViewBindGroup, SetMeshViewBindingArrayBindGroup, StaticInstanceDraw,
+    StaticMeshInstanceBuffers, ViewKeyCache,
 };
 use bevy_app::{App, Plugin, PostUpdate, Startup};
 use bevy_asset::{
@@ -404,6 +405,7 @@ pub struct WireframeVertexPullParams {
     pub index_offset: u32,
     pub vertex_stride_u32s: u32,
     pub position_offset_u32s: u32,
+    pub first_vertex: u32,
 }
 
 #[derive(Resource, Default)]
@@ -477,6 +479,7 @@ pub fn prepare_wireframe_wide_bind_groups(
                 index_offset: index_slice.range.start,
                 vertex_stride_u32s: vertex_stride_bytes / 4,
                 position_offset_u32s: position_offset_bytes / 4,
+                first_vertex: vertex_slice.range.start,
             },
             vertex_buffer: vertex_slice.buffer.clone(),
             index_buffer: index_slice.buffer.clone(),
@@ -566,6 +569,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawWireframeMeshPulled {
         SRes<PipelineCache>,
         Option<SRes<PreprocessPipelines>>,
         SRes<GpuPreprocessingSupport>,
+        SRes<StaticMeshInstanceBuffers>,
     );
     type ViewQuery = Has<PreprocessBindGroups>;
     type ItemQuery = ();
@@ -583,6 +587,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawWireframeMeshPulled {
             pipeline_cache,
             preprocess_pipelines,
             preprocessing_support,
+            static_instances,
         ): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
@@ -611,18 +616,22 @@ impl<P: PhaseItem> RenderCommand<P> for DrawWireframeMeshPulled {
             RenderMeshBufferInfo::NonIndexed => gpu_mesh.vertex_count,
         };
 
+        let batch_range = match static_instances
+            .into_inner()
+            .draw(item, Some(mesh_asset_id))
+        {
+            StaticInstanceDraw::Ordinary => item.batch_range().clone(),
+            StaticInstanceDraw::Pending => return RenderCommandResult::Skip,
+            StaticInstanceDraw::Ready(_, range) => range,
+        };
         match item.extra_index() {
             PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
-                // direct draw: use vertex range starting at first_vertex_index so
-                // the shader can recover draw_id via mesh[instance_index].first_vertex_index.
+                // The pull shader reads the physical slab from its per-mesh parameters.
                 let Some(vertex_slice) = mesh_allocator.mesh_vertex_slice(&mesh_asset_id) else {
                     return RenderCommandResult::Skip;
                 };
                 let first_vertex = vertex_slice.range.start;
-                pass.draw(
-                    first_vertex..(first_vertex + index_count),
-                    item.batch_range().clone(),
-                );
+                pass.draw(first_vertex..(first_vertex + index_count), batch_range);
             }
             PhaseItemExtraIndex::IndirectParametersIndex {
                 range: indirect_parameters_range,

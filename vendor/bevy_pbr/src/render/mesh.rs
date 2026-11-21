@@ -1,6 +1,7 @@
 mod static_instances;
 mod shadow_lods;
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
+pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
 
 use crate::contact_shadows::ContactShadows;
@@ -4804,25 +4805,34 @@ impl DrawMesh {
         let Some(mesh_asset_id) = mesh_instances.mesh_asset_id(item.main_entity()) else {
             return RenderCommandResult::Skip;
         };
-        // Only a ready physical instance range can use an alternate. Its model
-        // headers, original mesh identity, and instance offsets stay paired.
-        let (alternate, batch_range) = match static_instances
+        let static_range = match static_instances
             .into_inner()
             .draw(item, Some(mesh_asset_id))
         {
-            static_instances::Draw::Ordinary => (None, item.batch_range().clone()),
+            static_instances::Draw::Ordinary => None,
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
-            static_instances::Draw::Ready(_, range) => {
-                (replacement(mesh_asset_id, meshes, mesh_allocator), range)
-            }
+            static_instances::Draw::Ready(_, range) => Some(range),
         };
+        // Only a ready static instance range can substitute shadow geometry.
+        let alternate = static_range
+            .as_ref()
+            .and_then(|_| replacement(mesh_asset_id, meshes, mesh_allocator));
         let Some(geometry) =
             alternate.or_else(|| ShadowDrawGeometry::get(mesh_asset_id, meshes, mesh_allocator))
         else {
             return RenderCommandResult::Skip;
         };
         let vertex_buffer_slice = geometry.vertex;
-        pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(..));
+        let (vertex_offset, vertices) = if static_range.is_some() {
+            static_instances::local_vertex_stream(
+                vertex_buffer_slice.range,
+                geometry.mesh.layout.0.layout().array_stride,
+            )
+        } else {
+            (0, vertex_buffer_slice.range)
+        };
+        pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(vertex_offset..));
+        let batch_range = static_range.unwrap_or_else(|| item.batch_range().clone());
 
         // Draw either directly or indirectly, as appropriate. If we're in
         // indirect mode, we can additionally multi-draw. (We can't multi-draw
@@ -4843,7 +4853,7 @@ impl DrawMesh {
                         pass.draw_indexed(
                             index_buffer_slice.range.start
                                 ..(index_buffer_slice.range.start + *count),
-                            vertex_buffer_slice.range.start as i32,
+                            vertices.start as i32,
                             batch_range.clone(),
                         );
                     }
@@ -4913,7 +4923,7 @@ impl DrawMesh {
 
             RenderMeshBufferInfo::NonIndexed => match item.extra_index() {
                 PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
-                    pass.draw(vertex_buffer_slice.range, batch_range.clone());
+                    pass.draw(vertices, batch_range.clone());
                 }
                 PhaseItemExtraIndex::IndirectParametersIndex {
                     range: indirect_parameters_range,
