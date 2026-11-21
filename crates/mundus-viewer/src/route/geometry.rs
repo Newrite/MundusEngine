@@ -6,8 +6,8 @@ use std::{
 };
 
 use bevy::{
-    camera::visibility::VisibleEntities, ecs::system::SystemParam, pbr::StaticMeshInstances,
-    prelude::*,
+    camera::visibility::VisibleEntities, ecs::system::SystemParam, material::OpaqueRendererMethod,
+    pbr::StaticMeshInstances, prelude::*,
 };
 use mundus_world::{BaseGeometry, PlacementMarker, Pose, WorldIndex};
 
@@ -91,6 +91,7 @@ pub(crate) struct Geometry<'w, 's> {
     stream: Option<ResMut<'w, MeshStream>>,
     surface: Option<Res<'w, Surface>>,
     batch: Option<Res<'w, BatchProbe>>,
+    materials: Option<Res<'w, Assets<StandardMaterial>>>,
     visibility: Query<'w, 's, &'static VisibleEntities>,
     placements: Placements<'w, 's>,
     entities: Query<'w, 's, Entity>,
@@ -197,7 +198,12 @@ impl Geometry<'_, '_> {
 
     fn observed_instances(&self, west: Binding, draw: Draw) -> Result<Option<usize>, String> {
         let probe = self.batch.as_ref().ok_or("missing render batch probe")?;
-        let count = probe.instances(self.surface()?.main_camera, west.mesh, draw);
+        let materials = self.materials.as_ref().ok_or("missing render materials")?;
+        let Some(material) = materials.get(west.material) else {
+            return Ok(None);
+        };
+        let deferred = material.opaque_render_method == OpaqueRendererMethod::Deferred;
+        let count = probe.instances(self.surface()?.main_camera, west.mesh, draw, deferred);
         if count.is_some_and(|n| n != 2) {
             return Err(format!(
                 "expected exactly two courtyard sculpture instances, got {count:?}"
