@@ -556,6 +556,26 @@ impl GetBindingResourceId for Handle<ShaderBuffer> {
 }
 
 impl MaterialBindGroupAllocator {
+    /// Resolves a prepared material's filtering 2D texture/sampler pair. The
+    /// indices are the material's own binding numbers in both allocation modes.
+    pub fn sampled_texture_2d(
+        &self,
+        id: MaterialBindingId,
+        texture: u32,
+        sampler: u32,
+    ) -> Option<(TextureViewId, SamplerId)> {
+        if let Self::Bindless(allocator) = self {
+            let resources = &allocator.bindless_descriptor.resources;
+            if resources.get(texture as usize) != Some(&BindlessResourceType::Texture2d)
+                || resources.get(sampler as usize) != Some(&BindlessResourceType::SamplerFiltering)
+            {
+                return None;
+            }
+        }
+        self.get(id.group)?
+            .sampled_texture_2d(id.slot, texture, sampler)
+    }
+
     /// Creates a new [`MaterialBindGroupAllocator`] managing the data for a
     /// single material.
     pub fn new(
@@ -2603,6 +2623,67 @@ impl MaterialBindGroupNonBindlessAllocator {
 }
 
 impl<'a> MaterialSlab<'a> {
+    fn sampled_texture_2d(
+        &self,
+        slot: MaterialBindGroupSlot,
+        texture: u32,
+        sampler: u32,
+    ) -> Option<(TextureViewId, SamplerId)> {
+        self.bind_group()?;
+        match self.0 {
+            MaterialSlabImpl::Bindless(slab) => {
+                let index = |binding| {
+                    let binding = BindlessIndex(binding);
+                    let table = slab
+                        .bindless_index_tables
+                        .iter()
+                        .find(|t| t.index_range.contains(&binding))?;
+                    let width = *table.index_range.end - *table.index_range.start;
+                    let offset = (slot.0 as usize)
+                        .checked_mul(width as usize)?
+                        .checked_add((*binding - *table.index_range.start) as usize)?;
+                    table.buffer.values().get(offset).map(|&v| v as usize)
+                };
+                let view = slab
+                    .textures
+                    .get(&BindlessResourceType::Texture2d)?
+                    .bindings
+                    .get(index(texture)?)?
+                    .as_ref()?
+                    .resource
+                    .id();
+                let sampler = slab
+                    .samplers
+                    .get(&BindlessResourceType::SamplerFiltering)?
+                    .bindings
+                    .get(index(sampler)?)?
+                    .as_ref()?
+                    .resource
+                    .id();
+                Some((view, sampler))
+            }
+            MaterialSlabImpl::NonBindless(MaterialNonBindlessSlab::Prepared(group))
+                if slot.0 == 0 =>
+            {
+                let resource = |binding| {
+                    group
+                        .bindings
+                        .iter()
+                        .find(|(b, _)| *b == binding)
+                        .map(|(_, r)| r)
+                };
+                match (resource(texture)?, resource(sampler)?) {
+                    (
+                        OwnedBindingResource::TextureView(TextureViewDimension::D2, view),
+                        OwnedBindingResource::Sampler(wgpu::SamplerBindingType::Filtering, sampler),
+                    ) => Some((view.id(), sampler.id())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the [`BindGroup`] corresponding to this slab, if it's been
     /// prepared.
     ///

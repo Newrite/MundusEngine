@@ -54,9 +54,11 @@ pub(super) struct Room {
     pub terrain_colors: Vec<u8>,
     pub unknown: Vec<u8>,
     pub horizon: Vec<u8>,
+    pub corners: Vec<u8>,
 }
 
 struct Builder<'a> {
+    material: Option<super::albedo::Selection>,
     vfs: &'a Vfs,
     world: &'a WorldIndex,
     remaining: u64,
@@ -89,6 +91,25 @@ impl Builder<'_> {
                     let g = asset
                         .decode_lod(0, &read.bytes)
                         .map_err(|e| e.to_string())?;
+                    if self.material.is_some_and(|s| s.mesh == slot) {
+                        let bytes = g
+                            .indices
+                            .len()
+                            .checked_mul(24)
+                            .ok_or("rigid corner table overflow")?;
+                        self.remaining = self
+                            .remaining
+                            .checked_sub(bytes as u64)
+                            .ok_or("rigid corner attributes exceed geometry budget")?;
+                        self.room.corners.reserve_exact(bytes);
+                        for &index in &g.indices {
+                            let v = g.vertices[index as usize];
+                            write_floats(
+                                &mut self.room.corners,
+                                [v.uv[0], v.uv[1], v.normal[0], v.normal[1], v.normal[2], 0.],
+                            );
+                        }
+                    }
                     (
                         g.vertices.into_iter().map(|v| v.position).collect(),
                         g.indices,
@@ -285,6 +306,7 @@ pub(super) fn load(
         space,
         settings,
         Read {
+            material: None,
             placements: scene.placements,
             sun: scene.sun,
             bytes: len,
@@ -294,6 +316,11 @@ pub(super) fn load(
     )
 }
 
+pub(super) struct Sources<'a> {
+    pub stamp: &'a std::sync::OnceLock<Option<[u8; 32]>>,
+    pub material: Option<super::albedo::Selection>,
+}
+
 pub(super) fn paged(
     vfs: &Vfs,
     world: &WorldIndex,
@@ -301,7 +328,7 @@ pub(super) fn paged(
     space: &Space,
     settings: Settings,
     input: &Input,
-    packed_stamp: &std::sync::OnceLock<Option<[u8; 32]>>,
+    sources: Sources,
 ) -> Result<Room, String> {
     let start = Instant::now();
     let mut total = 0u64;
@@ -313,7 +340,7 @@ pub(super) fn paged(
     if total > settings.scene_read_bytes {
         return Err("selected placement bytes exceed scene_read_bytes".into());
     }
-    let horizon = super::horizon::read(vfs, packed_stamp, &space.id, input, settings, total);
+    let horizon = super::horizon::read(vfs, sources.stamp, &space.id, input, &settings, total);
     let settings = Settings {
         // The little-endian upload table coexists with the near-scene working set.
         geometry_bytes: settings.geometry_bytes - horizon.capacity() as u64,
@@ -354,6 +381,7 @@ pub(super) fn paged(
         space,
         settings,
         Read {
+            material: sources.material,
             placements,
             sun: input.source.sun(),
             bytes: total,
@@ -366,6 +394,7 @@ pub(super) fn paged(
 }
 
 struct Read {
+    material: Option<super::albedo::Selection>,
     placements: Vec<Placement>,
     sun: Option<Sun>,
     bytes: u64,
@@ -382,12 +411,18 @@ fn assemble(
     paged: Option<&Input>,
 ) -> Result<Room, String> {
     let Read {
+        material,
         placements,
         sun,
         bytes: len,
         start,
     } = input;
     let sun = sun.ok_or("room has no authored bounce source")?;
+    let material = material.filter(|s| {
+        placements
+            .iter()
+            .any(|p| p.base == world.base_objects[s.base].id)
+    });
     let portals = world.portals.iter().filter_map(|p| {
         p.endpoints(&space.id)
             .map(|(e, _)| (e.pose, p.frame_half_size))
@@ -406,6 +441,7 @@ fn assemble(
         .checked_sub(count as u64 * 256 + atlas_bytes)
         .ok_or("instance tables exceed geometry budget")?;
     let mut b = Builder {
+        material,
         vfs,
         world,
         remaining,
@@ -423,10 +459,12 @@ fn assemble(
             terrain_colors: Vec::new(),
             unknown: Vec::new(),
             horizon: Vec::new(),
+            corners: Vec::new(),
         },
     };
     for p in &placements {
-        let base = &world.base_objects[slots.bases[&p.base]];
+        let base_slot = slots.bases[&p.base];
+        let base = &world.base_objects[base_slot];
         if !base.alpha.is_opaque() && paged.is_none() {
             return Err("masked or blended surface lacks validated ray visibility".into());
         }
@@ -457,6 +495,8 @@ fn assemble(
             linear(base.color),
             if !base.alpha.is_opaque() {
                 2
+            } else if material.is_some_and(|s| s.base == base_slot) {
+                4
             } else {
                 u32::from(base.base_color_texture.is_some())
             },
@@ -498,6 +538,7 @@ fn assemble(
         + b.room.materials.capacity()
         + b.room.terrain_colors.capacity()
         + b.room.unknown.capacity()
+        + b.room.corners.capacity()
         + b.room.instances.capacity() * size_of::<Instance>()
         + b.room.products.capacity() * size_of::<Geometry>();
     info!(

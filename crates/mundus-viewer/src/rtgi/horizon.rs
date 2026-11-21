@@ -10,7 +10,7 @@ pub(super) fn read(
     stamp: &OnceLock<Option<[u8; 32]>>,
     space: &str,
     input: &Input,
-    settings: Settings,
+    settings: &Settings,
     placement_read: u64,
 ) -> Vec<u8> {
     if !settings.far_sun {

@@ -8,6 +8,41 @@ use crate::frame_budget::FrameBudget;
 use mundus_world::{Bounds, PlacementPage};
 
 impl Stream {
+    /// Look up the actual shared raster material in the admitted page set.
+    pub(crate) fn opaque_page_material(
+        &self,
+        space: &str,
+        root: Entity,
+        pages: impl Iterator<Item = PlacementPageId>,
+        texture: usize,
+        color: [f32; 3],
+    ) -> Option<AssetId<StandardMaterial>> {
+        let room = self.resident.get(space)?;
+        if room.root != root {
+            return None;
+        }
+        let resident = &room.pages.as_ref()?.resident;
+        let key = MaterialKey {
+            color: color.map(f32::to_bits),
+            texture: Some(texture),
+            alpha: AlphaKey::Opaque,
+        };
+        let material = Handle::<StandardMaterial>::Strong(
+            self.placement_assets.materials.get(&key)?.upgrade()?,
+        )
+        .id();
+        pages
+            .filter_map(|id| resident.get(&id))
+            .any(|p| {
+                p.preparation.ready()
+                    && p.draws
+                        .texture_bindings
+                        .iter()
+                        .any(|b| b.slot == texture && b.material == material)
+            })
+            .then_some(material)
+    }
+
     pub(crate) fn placement_environment(
         &self,
         space: &str,

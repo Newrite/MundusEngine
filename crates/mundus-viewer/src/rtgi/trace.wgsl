@@ -113,11 +113,17 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
         let uv=hit.barycentrics;
         albedo=terrain_colors[i].rgb*(1.-uv.x-uv.y)+terrain_colors[i+1u].rgb*uv.x+terrain_colors[i+2u].rgb*uv.y;
     } else {
-        if surface.kind != 0u { return vec4f(0.0); }
+        let rigid=rigid_albedo(surface,hit.primitive_index,hit.barycentrics);
+        if rigid.a==0. {return vec4f(0.);}
+        albedo=rigid.rgb;
     }
     // Poses are rigid, so object_to_world transforms a geometric normal without scaling.
-    let n = hit.object_to_world * vec4f(face_normals[surface.first_face + hit.primitive_index].xyz, 0.0);
-    let ndl = max(0.0, dot(n, p.to_sun));
+    let local_face=face_normals[surface.first_face + hit.primitive_index].xyz;
+    let n = hit.object_to_world * vec4f(local_face,0.);
+    let local_shading=shading_normal(surface,hit.primitive_index,hit.barycentrics,local_face);
+    if surface.kind==4u && dot(local_shading,local_shading)==0.{return vec4f(0.);}
+    let shading=hit.object_to_world*vec4f(local_shading,0.);
+    let ndl=select(0.,max(0.,dot(shading,p.to_sun)),dot(n,p.to_sun)>0.);
     if dot(n, -direction) <= 0.0 { return vec4f(0.0); }
     if ndl == 0.0 { return certified(vec3f(0.),terrain,false); }
     let pos = origin + hit.t * direction + 0.002 * n;
@@ -143,7 +149,9 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
         else { atomicAdd(&counts.far_rigid_lit,1u); }
     }
     atomicAdd(&counts.lit, 1u);
-    return certified(albedo * p.sun_irradiance * (ndl / 3.14159265),terrain,true);
+    let incident=albedo * p.sun_irradiance * (ndl / 3.14159265);
+    record_rigid_sample(surface,hit.primitive_index,hit.barycentrics,albedo,ndl,incident);
+    return certified(incident,terrain,true);
 }
 
 @compute @workgroup_size(64)
