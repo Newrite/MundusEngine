@@ -9,9 +9,10 @@ pub(super) struct Topology {
 }
 impl Topology {
     pub fn new(indices: &[u32]) -> Self {
-        let mut adjacent = vec![[u32::MAX; 3]; indices.len() / 3];
+        let (faces, _) = indices.as_chunks::<3>();
+        let mut adjacent = vec![[u32::MAX; 3]; faces.len()];
         let mut edges = HashMap::<(u32, u32), (usize, usize, bool, usize)>::new();
-        for (face, idx) in indices.chunks_exact(3).enumerate() {
+        for (face, idx) in faces.iter().enumerate() {
             for side in 0..3 {
                 let (a, b) = (idx[side], idx[(side + 1) % 3]);
                 let key = (a.min(b), a.max(b));
@@ -131,13 +132,12 @@ impl Grid {
             self.screen
                 .extend(chunk.iter().map(|p| projection.point(Vec3::from_array(*p))));
         }
-        for (i, face) in indices.chunks_exact(3).enumerate() {
+        let (faces, _) = indices.as_chunks::<3>();
+        for (i, face) in faces.iter().enumerate() {
             if i % 32 == 0 && Instant::now() >= deadline {
                 return None;
             }
-            let [Some(a), Some(b), Some(c)] =
-                [face[0], face[1], face[2]].map(|j| self.screen[j as usize])
-            else {
+            let [Some(a), Some(b), Some(c)] = face.map(|j| self.screen[j as usize]) else {
                 self.front.push(false);
                 continue;
             };
@@ -180,7 +180,7 @@ impl Grid {
                 }
             }
         }
-        for (i, face) in indices.chunks_exact(3).enumerate() {
+        for (i, face) in faces.iter().enumerate() {
             if i % 32 == 0 && Instant::now() >= deadline {
                 return None;
             }

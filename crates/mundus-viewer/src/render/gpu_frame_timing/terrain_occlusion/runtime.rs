@@ -213,6 +213,10 @@ fn extract_groups(
     }
     rt.extract_cost = start.elapsed();
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy injects the published terrain and asset sources separately from the camera and capture state"
+)]
 fn extract_pages(
     mut rt: ResMut<Runtime>,
     surface: Extract<Option<Res<Surface>>>,
@@ -235,17 +239,8 @@ fn extract_pages(
     let mut old = std::mem::take(&mut rt.pages);
     let limit = rt.budget / 4;
     let mut budget = FrameBudget::new(limit, Instant::now);
-    for (parent, e, mesh, mat, t, aabb) in &pages {
-        let Some((page, samples)) = current_page(
-            &terrain,
-            &pilot.space,
-            parent,
-            mesh,
-            mat,
-            t,
-            aabb,
-            &materials,
-        ) else {
+    for draw @ (_, e, mesh, ..) in &pages {
+        let Some((page, samples)) = current_page(&terrain, &pilot.space, draw, &materials) else {
             continue;
         };
         let id = e.into();
@@ -292,21 +287,13 @@ fn extract_pages(
 fn begin(
     mut rt: ResMut<Runtime>,
     timing: Option<Res<Timing>>,
-    views: Query<
-        (
-            Entity,
-            &ExtractedView,
-            Option<&TemporalJitter>,
-            Option<&MainPassResolutionOverride>,
-        ),
-        With<NoIndirectDrawing>,
-    >,
+    views: Query<(Entity, CameraProjection), With<NoIndirectDrawing>>,
 ) {
     rt.view = None;
     let current = views
         .iter()
-        .find(|(_, v, _, _)| Some(v.retained_view_entity) == rt.camera)
-        .and_then(|(e, v, jitter, res)| Some((e, view_projection(v, jitter, res)?)));
+        .find(|(_, (v, _, _))| Some(v.retained_view_entity) == rt.camera)
+        .and_then(|(e, (v, jitter, res))| Some((e, view_projection(v, jitter, res)?)));
     let budget = rt.budget.saturating_sub(rt.extract_cost);
     let extract = rt.extract_cost;
     let capture = rt.capture_frame.is_some();
