@@ -55,9 +55,12 @@ impl Stream {
         let room = self.resident.get_mut(space)?;
         let page = room.pages.as_mut()?.resident.get_mut(&id)?;
         let Preparation::Ready(view) = page.preparation else {
+            trace!(target:"mundus_viewer::rtgi::draw_ack","ray_draw_pending space={space} page={id:?} reason=raster_page");
             return None;
         };
         if room.root != root || !set.current() || !page.draws.ray_watch.request(view, set) {
+            trace!(target:"mundus_viewer::rtgi::draw_ack","ray_draw_pending space={space} page={id:?} root={:?} reason=ray_binding set_current={} room_matches={} view={view:?} acknowledgment={:?} demanded={}",
+                page.draws.root,set.current(),room.root==root,page.draws.ray_watch.acknowledgement,page.draws.ray_watch.pending());
             return None;
         }
         debug!(target: "mundus_viewer::rtgi::draw_ack",

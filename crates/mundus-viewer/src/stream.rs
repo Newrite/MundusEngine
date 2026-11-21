@@ -168,7 +168,7 @@ struct RoomView {
     shadows: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 enum Preparation {
     #[default]
     Unassigned,
@@ -1524,10 +1524,27 @@ pub fn gpu_readiness(
                         if trace_placement_draws && page.draws.ray_watch.pending()
                             && let Some(view) = page.draws.ray_watch.check()
                             && matches!(page.preparation, Preparation::Ready(raster) if raster == view)
-                            && shadows_for(view)?.is_some()
-                            && placement_ready(view, &page.draws)?
                         {
-                            page.confirm_ray(view, extracted_mesh);
+                            let shadow = shadows_for(view)?.is_some();
+                            let placement = placement_ready(view, &page.draws)?;
+                            if !(shadow && placement && page.confirm_ray(view, extracted_mesh))
+                                && bevy::log::tracing::enabled!(target:"mundus_viewer::rtgi::draw_ack",bevy::log::Level::TRACE)
+                            {
+                                for (i,(entity, mesh, material)) in page.draws.draws().enumerate() {
+                                    let instances = i.checked_sub(page.draws.static_draws.start)
+                                        .and_then(|slot|page.draws.static_draws.counts.get(slot));
+                                    let actual_instances = mesh.and_then(|m|buffers.as_ref()?.instance_count(entity.into(),m));
+                                    trace!(target:"mundus_viewer::rtgi::draw_ack",
+                                        "ray_draw_wait root={:?} draw={entity:?} shadow={shadow} page={placement} view_draw={} main_mesh={:?} expected={mesh:?} extracted={:?} gpu_mesh={} gpu_material={} inherited={:?} visible={:?} eye_visible={:?} uncull={} instances={instances:?} gpu_instances={actual_instances:?}",
+                                        page.draws.root, render_ready(view,(entity,mesh,material))?,
+                                        world.get::<Mesh3d>(entity).map(|m|m.id()),extracted_mesh(entity),
+                                        mesh.is_some_and(|m|meshes.get(m).is_some()),materials.get(material).is_some(),
+                                        world.get::<InheritedVisibility>(entity).map(|v|v.get()),world.get::<ViewVisibility>(entity).map(|v|v.get()),
+                                        world.get::<bevy::camera::visibility::VisibleEntities>(view.camera)
+                                            .map(|v|v.get(std::any::TypeId::of::<Mesh3d>()).contains(&entity)),
+                                        world.get::<NoFrustumCulling>(entity).is_some());
+                                }
+                            }
                         }
                     }
                     let ready_view = match room.preparation {
