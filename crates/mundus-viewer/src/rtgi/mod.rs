@@ -301,6 +301,7 @@ fn drive(
                             intensity: 1.,
                             ..default()
                         },
+                        bevy::pbr::IrradianceVolumeCoverage,
                         job.owner.layers.clone(),
                         Transform::from_translation(lo + (hi - lo) * 0.5).with_scale(hi - lo),
                     ))
