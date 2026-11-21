@@ -24,6 +24,8 @@ Game, Render, GPU и PresentMon с маршрутом. Флаги качеств
 интеграция NVIDIA DLSS. Исходные [стриминг](BEVY_STREAMING_AUDIT.md),
 [дальние тени](C3_SHADOW_CACHE_PLAN.md) и
 [опыт с аллокаторами](VIEWER_ALLOCATOR_PLAN.md).
+[Сравнение GI, теней и отражений](BOUNDED_GI_AND_REFLECTIONS.md) задаёт
+контрольные сцены, измерения и пределы качества первых опытов.
 
 ## Приёмка
 
