@@ -1,0 +1,317 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use mundus_vfs::{Mount, Vfs};
+use mundus_world::{
+    Bounds, PlacementPages, SpaceScene, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
+};
+
+#[test]
+fn placement_pages_are_opt_in_for_both_mounts() {
+    let fixture = fixture();
+    let scratch = tempfile::tempdir().unwrap();
+    let pack = scratch.path().join("pack");
+    let loose = scratch.path().join("loose");
+    cook(&fixture, &pack, &[], None);
+    let ordinary = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let original_keys = ordinary.keys().unwrap();
+    assert!(
+        !original_keys
+            .iter()
+            .any(|key| key.starts_with("placement-pages/"))
+    );
+
+    cook(&fixture, &pack, &["--placement-pages"], None);
+    cook(&fixture, &loose, &["--loose", "--placement-pages"], None);
+    let packed = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let loose = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
+    let keys = packed.keys().unwrap();
+    assert_eq!(keys, loose.keys().unwrap());
+    assert!(keys.iter().any(|key| key.starts_with("placement-pages/")));
+    for key in &keys {
+        assert_eq!(packed.read(key).unwrap(), loose.read(key).unwrap(), "{key}");
+    }
+    for key in &original_keys {
+        assert_eq!(
+            ordinary.read(key).unwrap(),
+            packed.read(key).unwrap(),
+            "{key}"
+        );
+    }
+    assert!(cook(&fixture, &pack, &["--placement-pages"], None).contains("written_entries: 0"));
+    cook(&fixture, &pack, &[], None);
+    assert_eq!(
+        Vfs::new(vec![Mount::packed(&pack).unwrap()])
+            .keys()
+            .unwrap(),
+        original_keys
+    );
+    // The existing mount is still a readable snapshot after republishing.
+    assert!(
+        packed
+            .read(
+                keys.iter()
+                    .find(|key| key.starts_with("placement-pages/"))
+                    .unwrap()
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_sparse_edit_crosses_cells_and_pages_load_without_scene_payload() {
+    let fixture = fixture();
+    let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
+    let scratch = tempfile::tempdir().unwrap();
+    let pack = scratch.path().join("pack");
+    let loose_root = scratch.path().join("loose");
+    let layer = scratch.path().join("layer");
+    let layer_path = layer.join(USER_LAYER_KEY);
+    fs::create_dir_all(layer_path.parent().unwrap()).unwrap();
+    let mut editor = WorldEditor::open(|key| source.read(key)).unwrap();
+    let authored = editor
+        .scene("courtyard")
+        .unwrap()
+        .placements
+        .iter()
+        .find(|row| row.id == "sculpture-west")
+        .unwrap()
+        .clone();
+    let mut edited = authored.clone();
+    assert!(authored.pose.translation[0] < 0.0);
+    edited.pose.translation[0] = 0.25;
+    assert!(
+        editor
+            .set_placement_pose("courtyard", &edited.id, edited.pose)
+            .unwrap()
+    );
+    editor
+        .write_user_layer(fs::File::create(layer_path).unwrap())
+        .unwrap();
+    cook(&fixture, &pack, &["--placement-pages"], Some(&layer));
+    cook(
+        &fixture,
+        &loose_root,
+        &["--placement-pages", "--loose"],
+        Some(&layer),
+    );
+    let packed = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let loose = Vfs::new(vec![Mount::loose(&loose_root).unwrap()]);
+    let world = world(&packed);
+    let scene_key = &world.space("courtyard").unwrap().scene;
+    let mut scene = SpaceScene::from_bytes(&packed.read(scene_key).unwrap()).unwrap();
+    let mut expected = std::mem::take(&mut scene.placements);
+    expected.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    fs::remove_file(loose_root.join(scene_key)).unwrap();
+    assert!(loose.read(scene_key).is_err());
+
+    for vfs in [&packed, &loose] {
+        let pages = PlacementPages::read(vfs, world.clone(), "courtyard").unwrap();
+        assert_eq!(pages.read_metadata().unwrap(), scene);
+        assert_eq!(pages.terrain_layout(), scene.terrain_pages.as_ref());
+        assert_eq!(pages.sun(), scene.sun);
+        assert_eq!(pages.placement_count() as usize, expected.len());
+        let mut actual = Vec::new();
+        for page in pages.pages() {
+            let rows = pages.read_page(page.id).unwrap();
+            if let Some(row) = rows.iter().find(|row| row.id == edited.id) {
+                assert_eq!(page.id.cell, [0, 0]);
+                assert_eq!(row, &edited);
+            }
+            actual.extend(rows);
+        }
+        actual.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(actual, expected);
+        assert!(actual.contains(&edited));
+
+        // The floor has its origin in the x=0 cell and extends into the negative-x cell.
+        let floor = Bounds {
+            min: [-1.0, -0.3, 5.0],
+            max: [-0.5, -0.1, 6.0],
+        };
+        assert!(pages.overlapping(floor).any(|page| page.id.cell == [0, 0]));
+        let outside = Bounds {
+            min: [50.0; 3],
+            max: [60.0; 3],
+        };
+        assert_eq!(pages.overlapping(outside).count(), 0);
+    }
+}
+
+#[test]
+fn placement_reads_do_not_require_the_environment_payload() {
+    let scratch = tempfile::tempdir().unwrap();
+    let loose = scratch.path().join("loose");
+    cook(&fixture(), &loose, &["--loose", "--placement-pages"], None);
+    let vfs = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
+    let world = world(&vfs);
+    let index_key = PlacementPages::index_key(&world.id, "courtyard");
+    let environment_key = index_key.replace("index.json", "environment.json");
+    let index: serde_json::Value = serde_json::from_slice(&vfs.read(&index_key).unwrap()).unwrap();
+    assert_eq!(index["scene"]["grass_patches"], serde_json::json!([]));
+    assert_eq!(index["scene"]["water_surfaces"], serde_json::json!([]));
+    assert!(vfs.read(&environment_key).is_ok());
+    fs::remove_file(loose.join(&environment_key)).unwrap();
+
+    let pages = PlacementPages::read(&vfs, world, "courtyard").unwrap();
+    assert!(!pages.read_page(pages.pages()[0].id).unwrap().is_empty());
+    assert!(pages.terrain_layout().is_some());
+    assert!(
+        pages
+            .read_metadata()
+            .unwrap_err()
+            .to_string()
+            .contains(&environment_key)
+    );
+}
+
+#[test]
+fn rejects_mismatched_index_and_page_payloads() {
+    let scratch = tempfile::tempdir().unwrap();
+    let loose = scratch.path().join("loose");
+    cook(&fixture(), &loose, &["--loose", "--placement-pages"], None);
+    let vfs = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
+    let world = world(&vfs);
+    let index_path = loose.join(PlacementPages::index_key(&world.id, "courtyard"));
+    let original_index = fs::read(&index_path).unwrap();
+    let pages = PlacementPages::read(&vfs, world.clone(), "courtyard").unwrap();
+    let id = pages.pages()[0].id;
+    let path = loose.join(pages.page_key(id));
+    let original_payload = fs::read(&path).unwrap();
+
+    let invalid_indices = [
+        (
+            "version",
+            serde_json::json!(0),
+            "unsupported placement page index version 0",
+        ),
+        (
+            "world",
+            serde_json::json!("other-world"),
+            "scope or metadata mismatch",
+        ),
+        (
+            "placement_count",
+            serde_json::json!(0),
+            "total does not match",
+        ),
+    ];
+    for (field, value, message) in invalid_indices {
+        let mut index: serde_json::Value = serde_json::from_slice(&original_index).unwrap();
+        index[field] = value;
+        fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+        let error = PlacementPages::read(&vfs, world.clone(), "courtyard")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    fs::write(&index_path, &original_index).unwrap();
+
+    fs::write(&path, b"short").unwrap();
+    let error = pages.read_page(id).unwrap_err();
+    assert!(error.to_string().contains("payload bytes"), "{error}");
+    fs::write(&path, vec![b' '; original_payload.len()]).unwrap();
+    let error = pages.read_page(id).unwrap_err();
+    assert!(error.to_string().contains("digest mismatch"), "{error}");
+
+    let mut altered: serde_json::Value = serde_json::from_slice(&original_payload).unwrap();
+    altered["placements"][0]["pose"]["translation"][0] = serde_json::json!(10000);
+    let altered = serde_json::to_vec(&altered).unwrap();
+    fs::write(&path, &altered).unwrap();
+    let mut index: serde_json::Value = serde_json::from_slice(&original_index).unwrap();
+    index["pages"][0]["payload"]["byte_len"] = serde_json::json!(altered.len());
+    index["pages"][0]["payload"]["digest"] =
+        serde_json::json!(blake3::hash(&altered).to_hex().as_str());
+    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    let pages = PlacementPages::read(&vfs, world, "courtyard").unwrap();
+    let error = pages.read_page(id).unwrap_err();
+    assert!(error.to_string().contains("out-of-cell pose"), "{error}");
+}
+
+#[test]
+fn dense_cells_are_sharded_deterministically_without_truncation() {
+    let fixture = Vfs::new(vec![Mount::loose(&fixture()).unwrap()]);
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    for key in fixture.keys().unwrap() {
+        let path = source.join(&key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, fixture.read(&key).unwrap()).unwrap();
+    }
+    let authoring_world = world(&fixture);
+    let scene_path = source.join(&authoring_world.space("courtyard").unwrap().scene);
+    let mut scene = SpaceScene::from_bytes(&fs::read(&scene_path).unwrap()).unwrap();
+    let mut template = scene.placements.pop().unwrap();
+    template.pose.translation[0] = -2.0;
+    template.pose.translation[2] = 8.0;
+    scene.placements = (0..2050)
+        .map(|id| {
+            let mut placement = template.clone();
+            placement.id = format!("dense-{id}");
+            placement
+        })
+        .collect();
+    let mut outputs = Vec::new();
+    for output in ["forward", "reversed"] {
+        fs::write(&scene_path, serde_json::to_vec(&scene).unwrap()).unwrap();
+        let destination = scratch.path().join(output);
+        cook(
+            &source,
+            &destination,
+            &["--loose", "--placement-pages"],
+            None,
+        );
+        outputs.push(Vfs::new(vec![Mount::loose(&destination).unwrap()]));
+        scene.placements.reverse();
+    }
+    let cooked_world = world(&outputs[0]);
+    let index_key = PlacementPages::index_key(&cooked_world.id, "courtyard");
+    assert_eq!(
+        outputs[0].read(&index_key).unwrap(),
+        outputs[1].read(&index_key).unwrap()
+    );
+    let pages = PlacementPages::read(&outputs[0], cooked_world, "courtyard").unwrap();
+    assert_eq!(pages.placement_count(), 2050);
+    let mut reloaded = Vec::new();
+    let mut counts = Vec::new();
+    for page in pages.pages() {
+        assert_eq!(page.id.cell, [-1, 0]);
+        assert_eq!(page.id.shard as usize, counts.len());
+        counts.push(page.placement_count);
+        let key = pages.page_key(page.id);
+        assert_eq!(
+            outputs[0].read(&key).unwrap(),
+            outputs[1].read(&key).unwrap()
+        );
+        reloaded.extend(pages.read_page(page.id).unwrap());
+    }
+    assert_eq!(counts, [1024, 1024, 2]);
+    scene.placements.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(reloaded, scene.placements);
+}
+
+fn world(vfs: &Vfs) -> Arc<WorldIndex> {
+    Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap())
+}
+
+fn fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab")
+}
+
+fn cook(source: &Path, destination: &Path, flags: &[&str], layer: Option<&Path>) -> String {
+    let result = Command::new(env!("CARGO_BIN_EXE_mundus-cook"))
+        .args(flags)
+        .arg(source)
+        .arg(destination)
+        .args(layer)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}

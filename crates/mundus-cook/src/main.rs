@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use mundus_vfs::{Mount, Vfs, publish, validate_key};
-use mundus_world::{USER_LAYER_KEY, cook_cached_to, cook_to};
+use mundus_world::{CookOptions, USER_LAYER_KEY};
 
 mod cache;
 mod mesh;
@@ -36,17 +36,26 @@ fn run() -> Result<(), Box<dyn Error>> {
     {
         return mesh::convert_mesh(source, destination);
     }
-    let (loose, cook_args) = match args.as_slice() {
-        [flag, rest @ ..] if flag == Path::new("--loose") => (true, rest),
-        args => (false, args),
-    };
+    let mut loose = false;
+    let mut options = CookOptions::default();
+    let mut cook_args = args.as_slice();
+    while let [flag, rest @ ..] = cook_args {
+        if flag == Path::new("--loose") {
+            loose = true;
+        } else if flag == Path::new("--placement-pages") {
+            options.placement_pages = true;
+        } else {
+            break;
+        }
+        cook_args = rest;
+    }
     let (source, destination, user_layer) = match cook_args {
         [source, destination] => (source, destination, None),
         [source, destination, user_layer] => (source, destination, Some(user_layer)),
         _ => {
             return Err(concat!(
-                "usage: mundus-cook <source-loose> <destination-pack> [user-layer]\n",
-                "       mundus-cook --loose <source-loose> <fresh-loose-destination> [user-layer]\n",
+                "usage: mundus-cook [--placement-pages] <source-loose> <destination-pack> [user-layer]\n",
+                "       mundus-cook --loose [--placement-pages] <source-loose> <fresh-loose-destination> [user-layer]\n",
                 "       mundus-cook texture <source.png> <destination.rgba8>\n",
                 "       mundus-cook mesh <source.json> <new-output-directory>",
             )
@@ -87,7 +96,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let copy = |key: &str, len| base.copy_exact_to(key, len, &mut staged_file(stage.path(), key)?);
     let start = Instant::now();
     if loose {
-        cook_to(read, write, copy)?;
+        options.cook_to(read, write, copy)?;
         require_fresh_destination(destination)?;
         fs::rename(stage.path(), destination)?;
         println!(
@@ -96,7 +105,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
     } else {
         let mut cache = ProductCache::open(destination.join(".cook-cache"))?;
-        cook_cached_to(read, write, copy, |product, key, compile| {
+        options.cook_cached_to(read, write, copy, |product, key, compile| {
             cache.product(product, key, compile)
         })?;
         let cook_time = start.elapsed();

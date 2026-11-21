@@ -127,6 +127,15 @@ impl MeshAsset {
 
     /// Check every rotated corner of the placement's actual local bounds.
     pub fn fits(&self, space_bounds: Bounds, pose: Pose) -> Result<bool, WorldError> {
+        Ok(self
+            .placement_corners(pose)?
+            .all(|corner| space_bounds.contains(corner.to_array())))
+    }
+
+    pub(crate) fn placement_corners(
+        &self,
+        pose: Pose,
+    ) -> Result<impl Iterator<Item = Vec3> + use<>, WorldError> {
         if !pose.is_valid() {
             return Err(invalid("invalid mesh placement pose"));
         }
@@ -135,11 +144,11 @@ impl MeshAsset {
         let [max_x, max_y, max_z] = bounds.max;
         let rotation = pose.orientation();
         let position = pose.position();
-        Ok([min_x, max_x].into_iter().all(|x| {
-            [min_y, max_y].into_iter().all(|y| {
-                [min_z, max_z].into_iter().all(|z| {
-                    space_bounds.contains((position + rotation * Vec3::new(x, y, z)).to_array())
-                })
+        Ok([min_x, max_x].into_iter().flat_map(move |x| {
+            [min_y, max_y].into_iter().flat_map(move |y| {
+                [min_z, max_z]
+                    .into_iter()
+                    .map(move |z| position + rotation * Vec3::new(x, y, z))
             })
         }))
     }

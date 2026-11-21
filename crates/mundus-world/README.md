@@ -14,6 +14,9 @@ Mount `data/portal-lab` as the loose authoring root. Portal Lab is an original t
 | `*.mesh` | Contiguous indexed mesh LOD ranges |
 | `terrain/{space}/{x}-{z}-{coarse|fine}.terrain` | Derived terrain page payload |
 | `terrain/{space}/overview/{level}/{x}-{z}.terrain` | Derived medium- and far-terrain tile payload |
+| `placement-pages/{scope}/index.json` | Opt-in cooked space metadata and placement page descriptors |
+| `placement-pages/{scope}/environment.json` | Optional cooked water and grass metadata |
+| `placement-pages/{scope}/{x}_{z}_{shard}.json` | One independently readable placement page |
 
 The world index and scene records declare `version: 7`. The sparse user layer declares `version: 7`. Readers validate the version for each record type and reject unknown fields. Resource names are canonical relative paths with lowercase ASCII components. A space has its own `id`, `scene` payload path, and axis-aligned `bounds` with finite, strictly increasing XYZ `min` and `max`. Space IDs and resource paths are each unique within the world. Resource paths cannot conflict as files and directories. Use record IDs matching `[a-z0-9][a-z0-9_-]*`.
 
@@ -64,6 +67,16 @@ Each brush stroke visits the grid samples whose published `sample_position` lies
 `cook_cached_to` passes the product kind, content hash, and compile callback to its cache. Scene hashes cover cooked metadata, the containing space, and the referenced base records and their mesh bounds. Terrain page hashes cover the layout, coordinates, LOD, and only the sample data used by the page, including the height halo for normals. A verified page cache hit skips tessellation. The packed cooker reports reuse separately for scenes, terrain pages, and overview tiles. Both entry points validate source data and stage every declared payload.
 
 `mundus-cook --loose SOURCE DEST [USER_LAYER]` publishes the same logical resources and bytes to a fresh loose VFS root. It builds the snapshot in a sibling staging directory and renames it into place after a successful cook.
+
+### Cooked placement pages
+
+Pass `--placement-pages` to either cook mode to emit placement pages after applying the sparse user layer. The existing world index and full scene remain available to existing consumers. The option reserves the `placement-pages/` namespace for generated resources. The scope component is the lowercase BLAKE3 hex digest of the world ID, a zero byte and the space ID.
+
+The derivative records declare version 1. The index carries terrain and sun, the total placement count, and descriptors ordered by (cell X, cell Z, shard). A separate verified resource carries water and grass when present. Each descriptor supplies a world-space geometry AABB, sorted unique base-object IDs, record count, byte length and payload digest. The cell coordinates are floor(X/256) and floor(Z/256) for the placement origin. Dense cells sort by placement ID and use consecutive shards of at most 1,024 records. Placement identity remains (space ID, placement ID), including when an edit moves it between cells.
+
+Use `PlacementPages::read` with the cooked world index from the same snapshot. It checks the descriptor index and retains the mount for independent reads. The terrain layout and sun are available immediately. Call `read_metadata` for the checked cooked scene metadata, including water and grass, with an empty placement array. `overlapping` uses the geometry bounds, including rotated offset meshes and conservative skin bounds. Pages can overlap across cell boundaries. `read_page` checks the expected length, digest, ownership, record identity and order, cell membership, bounds and dependencies before returning placements. Mesh, skin and texture resources still resolve through the existing world index and VFS.
+
+Each cook builds one page payload at a time from a validated scene. Repeat packed publication reuses unchanged resource bytes. Use the [headless probe](examples/placement_page_probe.rs) to compare full-scene and near-spawn reads, or to compare all paged placements and metadata with the corresponding cooked scene.
 
 ## Skinned mesh source and payload
 
