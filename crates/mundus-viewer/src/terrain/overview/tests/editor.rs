@@ -468,7 +468,7 @@ fn request_page(h: &mut Harness, coord: Cell, lod: mundus_world::TerrainLod) {
         lod,
         cost: match lod {
             mundus_world::TerrainLod::Fine => {
-                room.source.fine_cost(coord, t.grass_candidates_per_page)
+                room.source.fine_demand(coord).reserve(t.device_limit)
             }
             mundus_world::TerrainLod::Coarse => room.source.coarse_cost(coord),
         },

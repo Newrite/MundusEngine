@@ -50,7 +50,6 @@
   "static_mesh_batch_gpu_bytes": 100663296,
   "static_mesh_batch_cell_meters": 128,
   "static_mesh_batch_spatial_lod": true,
-  "grass_candidates_per_page": 114688,
   "terrain_detail_radius_meters": 112.0,
   "terrain_coarse_jobs": 4,
   "terrain": {

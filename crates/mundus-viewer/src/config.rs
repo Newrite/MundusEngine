@@ -21,14 +21,12 @@ use crate::residency::Budgets;
 
 pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32::new(128).unwrap();
 pub(crate) const DEFAULT_MESH_SCHEDULE_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
-pub(crate) const DEFAULT_GRASS_CANDIDATES_PER_PAGE: usize = 32_768;
 pub(crate) const DEFAULT_TERRAIN_DETAIL_RADIUS_METERS: f32 = 6.5;
 pub(crate) const DEFAULT_TERRAIN_RESIDENCY_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
 pub(crate) const DEFAULT_TERRAIN_OVERVIEW_STALL_TIMEOUT_MS: NonZeroU64 =
     NonZeroU64::new(200).unwrap();
 pub(crate) const DEFAULT_TERRAIN_EDIT_CAPTURE_BUDGET_US: NonZeroU64 =
     NonZeroU64::new(1_000).unwrap();
-const MAX_GRASS_CANDIDATES_PER_PAGE: usize = 131_072;
 const MAX_TERRAIN_COARSE_JOBS: usize = 4;
 
 type Resolution = [NonZeroU32; 2];
@@ -58,8 +56,6 @@ pub struct Overrides {
     pub terrain: BudgetOverrides,
     #[serde(deserialize_with = "specified")]
     terrain_coarse_jobs: Option<usize>,
-    #[serde(deserialize_with = "specified")]
-    grass_candidates_per_page: Option<usize>,
     #[serde(deserialize_with = "specified")]
     terrain_detail_radius_meters: Option<f32>,
     #[serde(deserialize_with = "specified")]
@@ -302,7 +298,6 @@ pub struct Settings {
     pub mesh: Budgets,
     pub terrain: Budgets,
     pub terrain_coarse_jobs: usize,
-    pub grass_candidates_per_page: usize,
     pub terrain_detail_radius_meters: f32,
     pub terrain_edit_capture_budget_us: NonZeroU64,
     pub terrain_residency_budget_us: NonZeroU64,
@@ -391,10 +386,6 @@ impl Overrides {
                 .terrain_coarse_jobs
                 .or(file.terrain_coarse_jobs)
                 .unwrap_or(1),
-            grass_candidates_per_page: self
-                .grass_candidates_per_page
-                .or(file.grass_candidates_per_page)
-                .unwrap_or(DEFAULT_GRASS_CANDIDATES_PER_PAGE),
             terrain_detail_radius_meters: self
                 .terrain_detail_radius_meters
                 .or(file.terrain_detail_radius_meters)
@@ -475,12 +466,6 @@ impl Overrides {
         if !(1..=MAX_TERRAIN_COARSE_JOBS).contains(&settings.terrain_coarse_jobs) {
             return Err(format!(
                 "terrain_coarse_jobs must be between 1 and {MAX_TERRAIN_COARSE_JOBS}"
-            )
-            .into());
-        }
-        if settings.grass_candidates_per_page > MAX_GRASS_CANDIDATES_PER_PAGE {
-            return Err(format!(
-                "grass_candidates_per_page must be at most {MAX_GRASS_CANDIDATES_PER_PAGE}"
             )
             .into());
         }
@@ -807,25 +792,6 @@ mod tests {
         }
         for value in ["0", "-1", "1.5", "1e100", "null"] {
             assert!(parse(&format!(r#"{{"terrain_edit_capture_budget_us":{value}}}"#)).is_err());
-        }
-    }
-
-    #[test]
-    fn grass_candidates_per_page_defaults_to_legacy_and_accepts_bounded_counts() {
-        let parse = |json: &str| -> Result<usize, Box<dyn Error>> {
-            Ok(Overrides::from_json(json.as_bytes())?
-                .resolve(None, false, false)?
-                .grass_candidates_per_page)
-        };
-        assert_eq!(parse("{}").unwrap(), 32_768);
-        for count in [0, 114_688, 131_072] {
-            assert_eq!(
-                parse(&format!(r#"{{"grass_candidates_per_page":{count}}}"#)).unwrap(),
-                count
-            );
-        }
-        for value in ["-1", "1.5", "131073", "null"] {
-            assert!(parse(&format!(r#"{{"grass_candidates_per_page":{value}}}"#)).is_err());
         }
     }
 
