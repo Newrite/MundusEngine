@@ -1,4 +1,7 @@
-use super::{Request, TerrainAppearance};
+use super::{
+    Request, TerrainAppearance,
+    ray::{RasterSamples, TerrainRaySources},
+};
 use crate::{grass, residency};
 use bevy::prelude::*;
 use bevy_wilderness::streamed::{Page as SurfacePage, Sample};
@@ -10,6 +13,7 @@ use mundus_world::{
 use std::sync::Arc;
 
 pub(super) struct OverviewMesh {
+    pub ray: Option<RasterSamples>,
     pub surface: SurfacePage,
     pub bytes: u64,
 }
@@ -151,6 +155,7 @@ impl PageSource {
         r: &Request,
         snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
         appearance: Option<&TerrainAppearance>,
+        ray_sources: Option<&TerrainRaySources>,
     ) -> (Result<Built, String>, u64) {
         let page = match &self.data {
             PageData::Editor => (
@@ -188,7 +193,7 @@ impl PageSource {
         };
         (
             page.0
-                .and_then(|page| self.build_meshes(page, r, appearance)),
+                .and_then(|page| self.build_meshes(page, r, appearance, ray_sources)),
             page.1,
         )
     }
@@ -197,6 +202,7 @@ impl PageSource {
         page: TerrainPage,
         r: &Request,
         appearance: Option<&TerrainAppearance>,
+        ray_sources: Option<&TerrainRaySources>,
     ) -> Result<Built, String> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.terrain.mesh").entered();
@@ -219,6 +225,7 @@ impl PageSource {
             return Err("terrain page exceeded its GPU reservation".into());
         }
         Ok(Built {
+            ray: ray_sources.map(|s| s.retain(&surface)),
             surface,
             grass,
             bytes,
@@ -275,6 +282,7 @@ impl PageSource {
         cost: Cost,
         snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
         appearance: Option<&TerrainAppearance>,
+        ray_sources: Option<&TerrainRaySources>,
     ) -> OverviewRead {
         let tile = key.tile;
         let mut read_bytes = Some(0);
@@ -318,13 +326,18 @@ impl PageSource {
             if bytes > cost.gpu {
                 return Err("overview exceeded its GPU reservation".into());
             }
-            Ok(OverviewMesh { surface, bytes })
+            Ok(OverviewMesh {
+                ray: ray_sources.map(|s| s.retain(&surface)),
+                surface,
+                bytes,
+            })
         })();
         (result, read_bytes)
     }
 }
 
 pub(super) struct Built {
+    pub ray: Option<RasterSamples>,
     pub surface: SurfacePage,
     pub grass: Option<grass::Page>,
     pub bytes: u64,
@@ -372,6 +385,7 @@ mod tests {
             },
         );
         let cost = source.overview_cost(tile).unwrap();
+        let ray_sources = TerrainRaySources::new(1 << 20);
         let (built, read) = source.build_overview(
             &vfs,
             "world",
@@ -382,8 +396,13 @@ mod tests {
             cost,
             None,
             None,
+            Some(&ray_sources),
         );
         let built = built.unwrap();
+        assert_eq!(
+            ray_sources.resident_bytes(),
+            (page.vertices.len() as u64 * 32, 0)
+        );
         assert_eq!(read, Some(cost.logical));
         assert!(built.bytes <= cost.gpu);
         let (mut meshes, mut cache, mut images, mut materials) = Default::default();
@@ -393,7 +412,7 @@ mod tests {
             images: &mut images,
             materials: &mut materials,
         }
-        .surface(built.surface);
+        .surface(built.surface, built.ray);
         let mesh = meshes.get(&buffer.geometry.handle).unwrap();
         assert_eq!(
             mesh.indices(),

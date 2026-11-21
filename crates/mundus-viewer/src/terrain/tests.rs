@@ -19,7 +19,7 @@ fn test_buffer(
         images,
         materials,
     }
-    .surface(streamed::Page::new(vertices, vec![0, 1, 2]).unwrap())
+    .surface(streamed::Page::new(vertices, vec![0, 1, 2]).unwrap(), None)
 }
 
 pub(super) struct Fixture {
@@ -79,6 +79,7 @@ impl Fixture {
         terrain.rooms.insert(
             "yard".into(),
             Room {
+                ray_sources: None,
                 live: default(),
                 near_changed: true,
                 root,

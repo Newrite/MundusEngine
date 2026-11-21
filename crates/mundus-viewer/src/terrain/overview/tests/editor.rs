@@ -486,6 +486,8 @@ fn request_page(h: &mut Harness, coord: Cell, lod: mundus_world::TerrainLod) {
 #[test]
 fn fine_only_paint_downgrades_in_the_same_commit_and_keeps_coarse_fallback_handles() {
     let mut h = Harness::new();
+    let sources = crate::terrain::ray::TerrainRaySources::new(1 << 20);
+    h.f.terrain.rooms.get_mut("yard").unwrap().ray_sources = Some(sources.clone());
     request_page(&mut h, [0, 0], mundus_world::TerrainLod::Fine);
     h.until(true, |s| {
         s.f.terrain.rooms["yard"]
@@ -496,10 +498,37 @@ fn fine_only_paint_downgrades_in_the_same_commit_and_keeps_coarse_fallback_handl
     });
     let old = (h.near(), h.fallback());
     let fine = h.f.terrain.binding("yard", [0, 0]).unwrap().1;
+    let root = h.f.terrain.rooms["yard"].root;
+    let key = h.f.terrain.ray_page_at("yard", root, [0, 0]).unwrap().key;
+    assert_eq!(key.material, fine);
+    let page = h.f.terrain.ray_page_at("yard", root, [0, 0]).unwrap();
+    let fine_geometry = sources
+        .capture(
+            &page,
+            &h.f.meshes,
+            &mut crate::frame_budget::FrameBudget::new(Duration::MAX, Instant::now),
+        )
+        .unwrap();
+    assert_eq!(terrain_ray_height(&fine_geometry, [8.5, 8.5]), Some(0.0));
+    assert!(matches!(
+        key.tile,
+        crate::terrain::ray::TerrainRayTile::Near {
+            lod: mundus_world::TerrainLod::Fine,
+            ..
+        }
+    ));
     h.paint([3, 3], 4);
     h.until(true, |s| s.status().published == 1);
     assert_eq!((h.near(), h.fallback()), old);
     assert_eq!(h.f.terrain.binding("yard", [0, 0]).unwrap().1, old.0);
+    assert_eq!(
+        h.f.terrain
+            .ray_page_at("yard", root, [0, 0])
+            .unwrap()
+            .key
+            .material,
+        old.0
+    );
     assert!(
         h.f.terrain
             .retired
@@ -547,6 +576,10 @@ fn a_delayed_nonresident_page_survives_publication_only_if_its_source_digest_mat
 #[test]
 fn brush_publishes_identical_wilderness_samples_on_both_sides_of_a_page_seam() {
     let mut h = Harness::new();
+    use crate::frame_budget::FrameBudget;
+    use crate::terrain::ray::TerrainRaySources;
+    let sources = TerrainRaySources::new(1 << 20);
+    h.f.terrain.rooms.get_mut("yard").unwrap().ray_sources = Some(sources.clone());
     let color = [0.48, 0.28, 0.125, 1.0];
     h.f.terrain.rooms.get_mut("yard").unwrap().appearance =
         Some(Arc::new(crate::terrain::TerrainAppearance {
@@ -556,6 +589,9 @@ fn brush_publishes_identical_wilderness_samples_on_both_sides_of_a_page_seam() {
     h.until(true, |h| {
         h.f.terrain.coarse_binding("yard", [1, 0]).is_some()
     });
+    let root = h.f.terrain.rooms["yard"].root;
+    let page_key = |h: &Harness, coord| h.f.terrain.ray_page_at("yard", root, coord).unwrap().key;
+    let original = page_key(&h, [1, 0]);
     assert!(
         h.editor
             .world
@@ -571,13 +607,32 @@ fn brush_publishes_identical_wilderness_samples_on_both_sides_of_a_page_seam() {
     );
     h.notify();
     h.paint([16, 8], 9);
+    h.tick(false);
+    assert_eq!(page_key(&h, [1, 0]), original);
     h.until(true, |h| h.status().published == 2);
+    let edited = page_key(&h, [1, 0]);
+    assert_ne!(edited, original);
+    assert!(
+        h.f.terrain
+            .ray_page_at("yard", Entity::PLACEHOLDER, [1, 0])
+            .is_none()
+    );
+    assert!(
+        h.f.terrain
+            .ray_page_at("yard", root, [u32::MAX, 0])
+            .is_none()
+    );
     let room = &h.f.terrain.rooms["yard"];
     let [left, right] =
         [[0, 0], [1, 0]].map(|coord| &room.page(coord).unwrap().coarse.buffers.surface);
     assert!(Arc::ptr_eq(&left.geometry, &right.geometry));
     assert_ne!(left.material.id(), right.material.id());
-    for buffer in [left, right] {
+    let mut budget = FrameBudget::new(Duration::from_secs(1), Instant::now);
+    for (coord, buffer) in [[0, 0], [1, 0]].into_iter().zip([left, right]) {
+        let page = h.f.terrain.ray_page_at("yard", root, coord).unwrap();
+        let captured = sources.capture(&page, &h.f.meshes, &mut budget).unwrap();
+        assert_eq!(sources.resident_bytes().1, page.geometry_bytes());
+        assert_eq!(terrain_ray_height(&captured, [16.0, 8.0]), Some(3.5));
         let material = h.f.materials.get(&buffer.material).unwrap();
         let image = h.f.images.get(&material.extension.samples).unwrap();
         let mesh = h.f.meshes.get(&buffer.geometry.handle).unwrap();
@@ -598,6 +653,22 @@ fn brush_publishes_identical_wilderness_samples_on_both_sides_of_a_page_seam() {
                 sample(grid[0] as usize, 0, 0) == 16.0 && sample(grid[2] as usize, 0, 2) == 8.0
             })
             .unwrap();
+        let bevy::mesh::Indices::U32(raster_indices) = mesh.indices().unwrap() else {
+            panic!("terrain topology")
+        };
+        assert_eq!(captured.indices.as_ref(), raster_indices);
+        for (i, p) in positions.iter().enumerate() {
+            assert_eq!(
+                captured.positions[i].map(f32::to_bits),
+                [
+                    sample(p[0] as usize, 0, 0),
+                    sample(i, 0, 1),
+                    sample(p[2] as usize, 0, 2)
+                ]
+                .map(f32::to_bits)
+            );
+            assert_eq!(captured.albedo[i], std::array::from_fn(|c| sample(i, 2, c)));
+        }
         assert_eq!(sample(index, 0, 1), 3.5);
         assert_eq!(
             [
@@ -609,4 +680,41 @@ fn brush_publishes_identical_wilderness_samples_on_both_sides_of_a_page_seam() {
         );
         assert_eq!(buffer.bounds.max().y, 3.5);
     }
+    assert_eq!(sources.resident_bytes().1, 0);
+    for _ in 0..2 {
+        assert!(h.editor.world.undo());
+        h.notify();
+    }
+    h.tick(false);
+    assert_eq!(page_key(&h, [1, 0]), edited);
+    h.until(true, |h| h.status().published == 4);
+    for coord in [[0, 0], [1, 0]] {
+        let page = h.f.terrain.ray_page_at("yard", root, coord).unwrap();
+        let g = sources.capture(&page, &h.f.meshes, &mut budget).unwrap();
+        assert_eq!(terrain_ray_height(&g, [16.0, 8.0]), Some(0.0));
+    }
+    assert_ne!(page_key(&h, [1, 0]), edited);
+}
+
+/// Intersect a vertical ray with the actual indexed triangles at the page seam.
+fn terrain_ray_height(
+    g: &crate::terrain::ray::TerrainRayGeometry,
+    [x, z]: [f32; 2],
+) -> Option<f32> {
+    for triangle in g.indices.as_chunks::<3>().0 {
+        let [a, b, c] = triangle.map(|i| Vec3::from_array(g.positions[i as usize]));
+        let e = (b - a).xz();
+        let f = (c - a).xz();
+        let point = Vec2::new(x, z) - a.xz();
+        let twice_area = e.perp_dot(f);
+        if twice_area == 0.0 {
+            continue;
+        }
+        let u = point.perp_dot(f) / twice_area;
+        let v = e.perp_dot(point) / twice_area;
+        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+            return Some(a.y + u * (b.y - a.y) + v * (c.y - a.y));
+        }
+    }
+    None
 }

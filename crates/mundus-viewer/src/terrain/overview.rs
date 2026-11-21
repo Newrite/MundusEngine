@@ -450,6 +450,48 @@ impl Overview {
         })
     }
 
+    pub(super) fn ray_page_at<'a>(
+        &'a self,
+        space: &Arc<str>,
+        room: &Room,
+        coord: Cell,
+    ) -> Option<super::ray::TerrainRayPage<'a>> {
+        let (root, cut) = self.rooms.get(space)?;
+        if *root != room.root {
+            return None;
+        }
+        for level in 0..=room.source.layout.overview_root()?.level {
+            let tile = TerrainTile {
+                level,
+                coord: coord.map(|v| v >> level),
+            };
+            let start = CoverTile {
+                tile,
+                stitch_mask: 0,
+            };
+            let end = CoverTile {
+                tile,
+                stitch_mask: u8::MAX,
+            };
+            if let Some(key) = cut.active.range(start..=end).next() {
+                let allocation = cut.assets.get(key)?;
+                allocation.entity?;
+                return Some(super::ray::TerrainRayPage::new(
+                    space,
+                    room,
+                    super::ray::TerrainRayTile::Overview {
+                        tile,
+                        stitch_mask: key.stitch_mask,
+                    },
+                    allocation.ticket.generation,
+                    allocation.ticket.edit_epoch,
+                    &allocation.buffer,
+                ));
+            }
+        }
+        None
+    }
+
     pub(super) fn set_stall_timeout(&mut self, timeout: Duration) {
         self.stall_timeout = timeout;
     }
@@ -804,13 +846,22 @@ impl Overview {
             ticket.cost,
         );
         let appearance = room.appearance.clone();
+        let ray_sources = room.ray_sources.clone();
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
             #[cfg(feature = "tracy")]
             let _zone = info_span!("streaming.worker.terrain_overview").entered();
-            source.build_overview(&vfs, &space, key, cost, snapshot, appearance.as_deref())
+            source.build_overview(
+                &vfs,
+                &space,
+                key,
+                cost,
+                snapshot,
+                appearance.as_deref(),
+                ray_sources.as_ref(),
+            )
         });
         self.jobs.push(Job {
             ticket,
@@ -860,7 +911,7 @@ impl Overview {
                         {
                             cut.note_progress(job.ticket.key, self.update_time);
                         }
-                        let buffer = pages.surface(built.surface);
+                        let buffer = pages.surface(built.surface, built.ray);
                         self.ledger
                             .note("uploaded", &job.ticket, Some(buffer.material.id()), 0)?;
                         job.stage = Stage::Uploading {
