@@ -101,6 +101,7 @@ pub(super) struct Input {
     pub pages: Vec<usize>,
     pub region: Region,
     pub terrain: Option<(TerrainRayKey, Arc<TerrainRayGeometry>)>,
+    pub terrain_aabb_overlaps_field: Option<bool>,
 }
 
 struct Plan {
@@ -114,10 +115,10 @@ struct Plan {
 }
 
 #[derive(Default, Resource)]
-pub(super) struct Exterior {
+pub(crate) struct Exterior {
     plan: Option<Plan>,
-    pub serial: u64,
-    pub ready: Option<Arc<Input>>,
+    pub(super) serial: u64,
+    pub(super) ready: Option<Arc<Input>>,
     status: Option<Status>,
 }
 
@@ -132,6 +133,21 @@ enum Status {
 }
 
 impl Exterior {
+    pub(crate) fn route_phase(&self) -> (&'static str, Option<[u32; 2]>) {
+        let phase = match (&self.plan, &self.status) {
+            (None, Some(Status::AwaitingDepth)) => "awaiting_depth",
+            (None, _) => "unselected",
+            (Some(plan), _) if plan.failed => "source_failed",
+            (_, Some(Status::AwaitingDepth)) => "awaiting_depth",
+            (_, Some(Status::TerrainUnconfirmed)) => "terrain_unconfirmed",
+            (_, Some(Status::PlacementUnconfirmed(_))) => "placement_unconfirmed",
+            (_, Some(Status::TerrainGeometry)) => "terrain_geometry",
+            (_, Some(Status::Admitted)) => "admitted",
+            _ => "scanning",
+        };
+        (phase, self.plan.as_ref().and_then(|plan| plan.region.coord))
+    }
+
     fn status(&mut self, status: Status, space: &str) {
         if self.status.as_ref() != Some(&status) {
             info!(
@@ -337,6 +353,7 @@ pub(super) fn update(
         );
         return;
     };
+    let mut terrain_aabb_overlaps_field = None;
     let captured = if let Some(page) = page {
         let remaining = limit.checked_sub(start.elapsed()).filter(|t| !t.is_zero());
         let Some(remaining) = remaining else { return };
@@ -348,6 +365,13 @@ pub(super) fn update(
             return;
         };
         let bounds = page.bounds();
+        terrain_aabb_overlaps_field = Some(overlaps(
+            region.field,
+            Bounds {
+                min: bounds.min().to_array(),
+                max: bounds.max().to_array(),
+            },
+        ));
         info!(
             "ray_irradiance terrain space={} tile={:?} generation={} min={:?} max={:?} vertices={} triangles={}",
             pilot.space,
@@ -388,6 +412,7 @@ pub(super) fn update(
         pages: plan.pages.clone(),
         region,
         terrain: captured,
+        terrain_aabb_overlaps_field,
     }));
     if receiver.is_some() {
         state.status(Status::Admitted, &pilot.space);

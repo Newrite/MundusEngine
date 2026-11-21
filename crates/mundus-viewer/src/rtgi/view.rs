@@ -20,9 +20,12 @@ use bevy::{
         RenderApp,
         extract_component::ComponentUniforms,
         extract_resource::ExtractResource,
+        render_asset::RenderAssets,
         render_phase::{BinnedPhaseItem, BinnedRenderPhase, ViewBinnedRenderPhases},
         render_resource::{CachedRenderPipelineId, PipelineCache},
-        view::{ExtractedView, RetainedViewEntity},
+        sync_world::MainEntity,
+        texture::GpuImage,
+        view::{ExtractedView, RetainedViewEntity, ViewTarget},
     },
 };
 use std::sync::{
@@ -55,9 +58,108 @@ pub(super) struct Volume {
     pub generation: u64,
     pub atlas: AssetId<Image>,
     pub probe: Entity,
+    pub field: mundus_world::Bounds,
+    pub terrain_aabb_overlaps_field: Option<bool>,
+}
+
+type RouteView = (
+    Entity,
+    &'static ExtractedView,
+    Option<&'static RenderViewLightProbes<IrradianceVolume>>,
+    Has<DeferredPrepass>,
+    Has<ViewTarget>,
+);
+
+#[derive(SystemParam)]
+pub(crate) struct RouteInputs<'w, 's> {
+    views: Query<'w, 's, RouteView>,
+    keys: Res<'w, ViewKeyCache>,
+    images: Res<'w, RenderAssets<GpuImage>>,
+    forward: Res<'w, ViewBinnedRenderPhases<Opaque3d>>,
+    deferred: DeferredInputs<'w, 's>,
+    cache: Res<'w, PipelineCache>,
+}
+
+fn has_draw_bins<P: BinnedPhaseItem>(phase: Option<&BinnedRenderPhase<P>>) -> bool {
+    phase.is_some_and(|phase| {
+        !phase.multidrawable_meshes.is_empty()
+            || !phase.batchable_meshes.is_empty()
+            || !phase.unbatchable_meshes.is_empty()
+    })
+}
+
+/// A single submitted render epoch. A prepared volume is only a candidate for
+/// shading, since particular pixels can miss the field or have no covered lobes.
+#[derive(Default)]
+pub(crate) struct RouteReceipt {
+    pub expected: u64,
+    pub published: u64,
+    pub acknowledged: u64,
+    pub rejected_through: u64,
+    pub target_ready: bool,
+    pub atlas_bound: bool,
+    pub irradiance_layout: bool,
+    pub forward_opaque: bool,
+    pub deferred_opaque: bool,
+    pub deferred_masked: bool,
+    pub deferred_irradiance_pipeline: Option<bool>,
+    pub receiver_inside_field: Option<bool>,
+    pub field_y: Option<[f32; 2]>,
+    pub terrain_aabb_overlaps_field: Option<bool>,
 }
 
 impl Published {
+    pub(crate) fn route_receipt(
+        &self,
+        current: &RouteInputs,
+        receiver: Option<Vec3>,
+    ) -> RouteReceipt {
+        let mut receipt = RouteReceipt {
+            expected: self.expected.unwrap_or_default(),
+            acknowledged: self.rendered.load(Ordering::Acquire),
+            rejected_through: self.rejected.load(Ordering::Acquire),
+            ..default()
+        };
+        let Some(volume) = &self.volume else {
+            return receipt;
+        };
+        receipt.published = volume.generation;
+        receipt.field_y = Some([volume.field.min[1], volume.field.max[1]]);
+        receipt.receiver_inside_field =
+            receiver.map(|point| volume.field.contains(point.to_array()));
+        receipt.terrain_aabb_overlaps_field = volume.terrain_aabb_overlaps_field;
+        if volume.generation != receipt.expected || volume.generation <= receipt.rejected_through {
+            return receipt;
+        }
+        let owner = RetainedViewEntity::new(volume.owner.eye.into(), None, 0);
+        let Some((eye, _, probes, mixed, target_ready)) = current
+            .views
+            .iter()
+            .find(|(_, view, ..)| view.retained_view_entity == owner)
+        else {
+            return receipt;
+        };
+        receipt.target_ready = target_ready;
+        receipt.atlas_bound = probes.is_some_and(|probes| {
+            probes.binding_index_to_textures.contains(&volume.atlas)
+                && probes
+                    .main_entity_to_render_light_probe_index
+                    .contains_key(&MainEntity::from(volume.probe))
+                && current.images.get(volume.atlas).is_some()
+        });
+        receipt.irradiance_layout = current
+            .keys
+            .get(&owner)
+            .is_some_and(|key| key.contains(MeshPipelineKey::IRRADIANCE_VOLUME));
+        receipt.forward_opaque = has_draw_bins(current.forward.get(&owner));
+        if mixed {
+            receipt.deferred_opaque = has_draw_bins(current.deferred.opaque.get(&owner));
+            receipt.deferred_masked = has_draw_bins(current.deferred.masked.get(&owner));
+            receipt.deferred_irradiance_pipeline =
+                Some(current.deferred.lighting_ready(eye, &current.cache));
+        }
+        receipt
+    }
     pub(crate) fn capture_ready(&self) -> bool {
         self.expected
             .is_some_and(|id| id == self.rendered.load(Ordering::Acquire) && !self.rejected(id))
@@ -75,7 +177,7 @@ impl Published {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct RasterReceipt {
+pub(crate) struct RasterReceipt {
     generation: u64,
     atlas_bound: bool,
     layout_active: bool,
@@ -137,7 +239,7 @@ type ProbeView = (
 );
 
 #[derive(SystemParam)]
-pub(super) struct DeferredInputs<'w, 's> {
+pub(crate) struct DeferredInputs<'w, 's> {
     opaque: Res<'w, ViewBinnedRenderPhases<Opaque3dDeferred>>,
     masked: Res<'w, ViewBinnedRenderPhases<AlphaMask3dDeferred>>,
     lighting: LightingViews<'w, 's>,
@@ -167,7 +269,7 @@ impl DeferredInputs<'_, '_> {
 
 // A completed ray dispatch alone cannot witness the raster consumer. Check the
 // exact bound atlas, the main view's layout, and the pipelines of queued draws.
-pub(super) fn observe(
+pub(crate) fn observe(
     published: Res<Published>,
     views: Query<ProbeView>,
     keys: Res<ViewKeyCache>,

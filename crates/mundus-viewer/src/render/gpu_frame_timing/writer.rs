@@ -72,12 +72,58 @@ fn write_row(
     writeln!(csv, ",{period}")
 }
 
+fn write_rtgi(
+    out: &mut impl Write,
+    frame: &Frame,
+    at: u64,
+    receipt: &crate::rtgi::RouteReceipt,
+) -> io::Result<()> {
+    let flag = |value| match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "",
+    };
+    write!(
+        out,
+        "{},{at},{},{},{},{},{},{},{},{},{},{},{}",
+        frame.row(),
+        receipt.expected,
+        receipt.published,
+        receipt.acknowledged,
+        receipt.rejected_through,
+        receipt.target_ready,
+        receipt.atlas_bound,
+        receipt.irradiance_layout,
+        receipt.forward_opaque,
+        receipt.deferred_opaque,
+        receipt.deferred_masked,
+        flag(receipt.deferred_irradiance_pipeline),
+    )?;
+    if let Some([min, max]) = receipt.field_y {
+        write!(out, ",{min},{max}")?;
+    } else {
+        write!(out, ",,")?;
+    }
+    write!(out, ",{}", flag(receipt.terrain_aabb_overlaps_field))?;
+    if let Some((point, age)) = frame.rtgi_receiver {
+        write!(out, ",{},{},{},{age}", point.x, point.y, point.z)?;
+    } else {
+        write!(out, ",,,,")?;
+    }
+    let (phase, coord) = frame.rtgi_exterior.unwrap_or(("", None));
+    write!(out, ",{},{phase}", flag(receipt.receiver_inside_field))?;
+    if let Some([x, z]) = coord {
+        writeln!(out, ",{x},{z}")
+    } else {
+        writeln!(out, ",,")
+    }
+}
+
 pub(super) fn run(
     receiver: Receiver<Job>,
     mut csv: impl Write,
     summary: impl Write,
-    mut timeline_csv: impl Write,
-    mut uploads: impl Write,
+    route: (impl Write, impl Write, Option<impl Write>),
     mut shadows: Option<(impl Write, Option<impl Write>)>,
     mut camera_geometry: Option<impl Write>,
 ) -> io::Result<()> {
@@ -85,7 +131,14 @@ pub(super) fn run(
         csv,
         "flight_row,status,submitted,begin_tick,end_tick,period_ns"
     )?;
+    let (mut timeline_csv, mut uploads, mut rtgi) = route;
     writeln!(timeline_csv, "{}", timeline::HEADER)?;
+    if let Some(out) = &mut rtgi {
+        writeln!(
+            out,
+            "flight_row,receipt_ns,expected_generation,published_generation,acknowledged_generation,rejected_through,target_ready,atlas_bound,irradiance_layout,forward_opaque,deferred_opaque,deferred_masked,deferred_irradiance_pipeline,field_min_y,field_max_y,terrain_aabb_overlaps_field,receiver_x,receiver_y,receiver_z,receiver_age_ns,receiver_inside_field,exterior_phase,cell_x,cell_z"
+        )?;
+    }
     writeln!(uploads, "{}", timeline::UPLOAD_HEADER)?;
     if let Some((out, reuse)) = &mut shadows {
         writeln!(out, "{}", super::shadows::HEADER)?;
@@ -105,6 +158,9 @@ pub(super) fn run(
             if let Some(reuse) = reuse {
                 super::c3_reuse::write(&frame, reuse)?;
             }
+        }
+        if let (Some(out), Some((at, receipt))) = (&mut rtgi, &frame.rtgi) {
+            write_rtgi(out, &frame, *at, receipt)?;
         }
         frame.write(&mut timeline_csv, &mut uploads)
     };
@@ -155,6 +211,9 @@ pub(super) fn run(
     )?;
     timeline_csv.flush()?;
     uploads.flush()?;
+    if let Some(out) = &mut rtgi {
+        out.flush()?;
+    }
     if let Some(out) = &mut camera_geometry {
         out.flush()?;
     }

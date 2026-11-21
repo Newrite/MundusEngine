@@ -1,5 +1,5 @@
 //! Opt-in terrain-flight CPU timeline and GPU queue timestamps.
-use crate::route::TerrainFlightRoute;
+use crate::{route::TerrainFlightRoute, rtgi};
 use bevy::{
     pbr::StaticMeshUploadStats,
     prelude::*,
@@ -178,6 +178,11 @@ pub(crate) fn install(
     let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
     let timeline_csv = BufWriter::new(File::create(directory.join("frame_timeline.csv"))?);
     let uploads = BufWriter::new(File::create(directory.join("static_model_uploads.csv"))?);
+    let rtgi_csv = app
+        .world()
+        .contains_resource::<rtgi::Published>()
+        .then(|| File::create(directory.join("rtgi-coverage.csv")).map(BufWriter::new))
+        .transpose()?;
     let shadow_csv = shadow_diagnostics
         .then(|| -> io::Result<_> {
             Ok((
@@ -199,8 +204,7 @@ pub(crate) fn install(
                 receiver,
                 csv,
                 summary,
-                timeline_csv,
-                uploads,
+                (timeline_csv, uploads, rtgi_csv),
                 shadow_csv,
                 camera_csv,
             )
@@ -249,6 +253,11 @@ pub(crate) fn install(
                 acknowledge_submission
                     .after(RenderGraphSystems::Submit)
                     .before(RenderGraphSystems::Finish),
+                record_rtgi_coverage
+                    .after(RenderGraphSystems::Submit)
+                    .after(rtgi::observe_raster_irradiance)
+                    .before(RenderGraphSystems::Finish)
+                    .run_if(resource_exists::<rtgi::Published>),
             ),
         );
     Ok(writer)
@@ -311,6 +320,8 @@ fn initialize(
 fn extract_row(
     route: Extract<Res<TerrainFlightRoute>>,
     game: Extract<Res<GameTimeline>>,
+    receiver: Extract<Option<Res<rtgi::RouteReceiver>>>,
+    exterior: Extract<Option<Res<rtgi::RouteExterior>>>,
     mut timing: ResMut<Timing>,
     mut uploads: ResMut<StaticMeshUploadStats>,
 ) {
@@ -318,6 +329,8 @@ fn extract_row(
     timing.observe_extract(route.recorded_rows(), game.snapshot, at);
     if let Some(frame) = &mut timing.timeline.frame {
         frame.first_return = route.first_return_row() == Some(frame.row());
+        frame.rtgi_receiver = receiver.as_ref().and_then(|state| state.route_sample());
+        frame.rtgi_exterior = exterior.as_ref().map(|state| state.route_phase());
     }
     // A partial or repeated render epoch cannot reuse the preceding prepare.
     uploads.prepare_cpu = None;
@@ -404,6 +417,20 @@ fn end(timing: Res<Timing>, device: Res<RenderDevice>, mut pending: ResMut<Pendi
         );
     });
     pending.push_encoder(encoder, "flight graph end");
+}
+
+fn record_rtgi_coverage(
+    mut timing: ResMut<Timing>,
+    published: Res<rtgi::Published>,
+    inputs: rtgi::RouteInputs,
+) {
+    let at = timing.timeline.clock.now();
+    if let Some(frame) = &mut timing.timeline.frame
+        && frame.graph_before_begin.is_some()
+    {
+        let receiver = frame.rtgi_receiver.map(|(point, _)| point);
+        frame.rtgi = Some((at, published.route_receipt(&inputs, receiver)));
+    }
 }
 
 fn acknowledge_submission(mut timing: ResMut<Timing>) {

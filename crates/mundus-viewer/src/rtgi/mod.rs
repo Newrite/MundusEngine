@@ -8,7 +8,9 @@ mod raster_binding;
 mod receiver;
 mod scene;
 mod view;
-pub(crate) use view::Published;
+pub(crate) use exterior::Exterior as RouteExterior;
+pub(crate) use receiver::Receiver as RouteReceiver;
+pub(crate) use view::{Published, RouteInputs, RouteReceipt, observe as observe_raster_irradiance};
 
 use crate::{Pilot, SceneIndex, render::MainEye, stream::Stream};
 use bevy::{
@@ -409,6 +411,8 @@ fn drive(
                 generation: job.id,
                 atlas: job.atlas.id(),
                 probe,
+                field: job.room.bounds,
+                terrain_aabb_overlaps_field: job.room.terrain_aabb_overlaps_field,
             });
             info!(
                 "ray_irradiance publish space={} room_revision={} generation={} crossing={} eye={:?} layers={:?}",

@@ -352,6 +352,11 @@ mod tests {
                 generation: 1,
                 atlas: AssetId::default(),
                 probe,
+                field: mundus_world::Bounds {
+                    min: [0.; 3],
+                    max: [1.; 3],
+                },
+                terrain_aabb_overlaps_field: None,
             });
             published.expected = Some(1);
             published.acknowledge(1);

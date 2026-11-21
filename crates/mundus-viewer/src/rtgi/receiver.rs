@@ -41,7 +41,7 @@ struct Owner {
 
 /// The sample age starts at submission, including GPU and extraction latency.
 #[derive(Resource, Default)]
-pub(super) struct Receiver {
+pub(crate) struct Receiver {
     owner: Option<Owner>,
     pending: Option<(u64, Instant)>,
     sample: Option<(Vec3, Instant)>,
@@ -51,6 +51,11 @@ pub(super) struct Receiver {
 impl Receiver {
     pub fn target(&self) -> Option<Vec3> {
         self.sample.map(|(p, _)| p)
+    }
+
+    pub(crate) fn route_sample(&self) -> Option<(Vec3, u64)> {
+        self.sample
+            .map(|(world, submitted)| (world, submitted.elapsed().as_nanos() as u64))
     }
 
     fn collect(&mut self, result: crate::render::viewport_depth::DepthResult) {
