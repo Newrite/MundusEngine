@@ -1,9 +1,10 @@
-//! Raster integration fixture: hardware rays write the 3D texture sampled by stock forward PBR.
+//! Hardware rays write the irradiance volume sampled by the selected stock PBR renderer.
 
 #[cfg(feature = "dlaa")]
 #[path = "../../src/dlaa.rs"]
 mod dlaa;
 mod field;
+mod gbuffer;
 #[path = "../../src/rtgi/raster_binding.rs"]
 mod raster_binding;
 
@@ -206,6 +207,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     .add_systems(Startup, setup)
     .add_systems(Update, capture);
     field::install(&mut app);
+    gbuffer::install(&mut app);
     app.init_resource::<Suppressed>()
         .add_plugins(ExtractResourcePlugin::<Suppressed>::default());
     app.sub_app_mut(RenderApp)
@@ -345,6 +347,7 @@ fn setup(
         let camera = commands
             .spawn((
                 Camera3d::default(),
+                bevy::core_pipeline::prepass::DepthPrepass,
                 bevy::render::view::NoIndirectDrawing,
                 Camera {
                     order: layer as isize,
@@ -576,19 +579,19 @@ fn capture(
     if proof.requested {
         return;
     }
-    let Some(opaque_ms) = diagnostics
-        .get(&bevy::diagnostic::DiagnosticPath::const_new(
-            "render/main_opaque_pass_3d/elapsed_gpu",
-        ))
+    let pass = if proof.deferred {
+        "render/deferred_lighting/elapsed_gpu"
+    } else {
+        "render/main_opaque_pass_3d/elapsed_gpu"
+    };
+    let Some(raster_ms) = diagnostics
+        .get(&bevy::diagnostic::DiagnosticPath::const_new(pass))
         .and_then(|d| d.value())
     else {
         return;
     };
     if proof.frames == 0 {
-        info!(
-            "latest forward opaque GPU witness {:?}: {opaque_ms} ms",
-            proof.stage
-        );
+        info!("raster pass {pass} {:?}: {raster_ms} ms", proof.stage);
     }
     #[cfg(feature = "dlaa")]
     if proof.dlaa {
