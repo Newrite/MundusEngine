@@ -8,9 +8,12 @@ use bevy::{
     render::{
         RenderApp,
         extract_resource::ExtractResource,
+        render_asset::RenderAssets,
         render_phase::ViewBinnedRenderPhases,
         render_resource::{CachedPipelineState, PipelineCache},
-        view::ExtractedView,
+        sync_world::MainEntity,
+        texture::GpuImage,
+        view::{ExtractedView, RetainedViewEntity, ViewTarget},
     },
 };
 use std::sync::{
@@ -43,9 +46,73 @@ pub(super) struct Volume {
     pub generation: u64,
     pub atlas: AssetId<Image>,
     pub probe: Entity,
+    pub field_y: [f32; 2],
+    pub terrain_aabb_overlaps_field: Option<bool>,
+}
+
+pub(crate) type RouteView = (
+    &'static ExtractedView,
+    Option<&'static RenderViewLightProbes<IrradianceVolume>>,
+    Has<ViewTarget>,
+);
+
+/// A single submitted render epoch. A prepared volume is only a candidate for
+/// shading, since particular pixels can miss the field or have no covered lobes.
+#[derive(Default)]
+pub(crate) struct RouteReceipt {
+    pub expected: u64,
+    pub published: u64,
+    pub acknowledged: u64,
+    pub rejected_through: u64,
+    pub target_ready: bool,
+    pub atlas_bound: bool,
+    pub irradiance_layout: bool,
+    pub field_y: Option<[f32; 2]>,
+    pub terrain_aabb_overlaps_field: Option<bool>,
 }
 
 impl Published {
+    pub(crate) fn route_receipt(
+        &self,
+        views: &Query<RouteView>,
+        keys: &ViewKeyCache,
+        images: &RenderAssets<GpuImage>,
+    ) -> RouteReceipt {
+        let mut receipt = RouteReceipt {
+            expected: self.expected.unwrap_or_default(),
+            acknowledged: self.rendered.load(Ordering::Acquire),
+            rejected_through: self.rejected.load(Ordering::Acquire),
+            ..default()
+        };
+        let Some(volume) = &self.volume else {
+            return receipt;
+        };
+        receipt.published = volume.generation;
+        receipt.field_y = Some(volume.field_y);
+        receipt.terrain_aabb_overlaps_field = volume.terrain_aabb_overlaps_field;
+        if volume.generation != receipt.expected || volume.generation <= receipt.rejected_through {
+            return receipt;
+        }
+        let owner = RetainedViewEntity::new(volume.owner.eye.into(), None, 0);
+        let Some((view, probes, target_ready)) = views
+            .iter()
+            .find(|(view, _, _)| view.retained_view_entity == owner)
+        else {
+            return receipt;
+        };
+        receipt.target_ready = target_ready;
+        receipt.atlas_bound = probes.is_some_and(|probes| {
+            probes.binding_index_to_textures.contains(&volume.atlas)
+                && probes
+                    .main_entity_to_render_light_probe_index
+                    .contains_key(&MainEntity::from(volume.probe))
+                && images.get(volume.atlas).is_some()
+        });
+        receipt.irradiance_layout = keys
+            .get(&view.retained_view_entity)
+            .is_some_and(|key| key.contains(MeshPipelineKey::IRRADIANCE_VOLUME));
+        receipt
+    }
     pub(crate) fn capture_ready(&self) -> bool {
         self.expected
             .is_some_and(|id| id == self.rendered.load(Ordering::Acquire) && !self.rejected(id))
@@ -63,7 +130,7 @@ impl Published {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct RasterReceipt {
+pub(crate) struct RasterReceipt {
     generation: u64,
     atlas_bound: bool,
     layout_active: bool,
@@ -73,7 +140,7 @@ pub(super) struct RasterReceipt {
 
 // A completed ray dispatch alone cannot witness the raster consumer. Check the
 // exact bound atlas, the main view's layout, and the pipelines of queued draws.
-pub(super) fn observe(
+pub(crate) fn observe(
     published: Res<Published>,
     views: Query<(
         &ExtractedView,

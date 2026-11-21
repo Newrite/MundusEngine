@@ -1,14 +1,16 @@
 //! Opt-in terrain-flight CPU timeline and GPU queue timestamps.
-use crate::route::TerrainFlightRoute;
+use crate::{route::TerrainFlightRoute, rtgi};
 use bevy::{
-    pbr::StaticMeshUploadStats,
+    pbr::{StaticMeshUploadStats, ViewKeyCache},
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
+        render_asset::RenderAssets,
         renderer::{
             PendingCommandBuffers, RenderAdapterInfo, RenderDevice, RenderGraph,
             RenderGraphSystems, RenderQueue,
         },
+        texture::GpuImage,
     },
 };
 use std::{
@@ -181,6 +183,11 @@ pub(crate) fn install(
     let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
     let timeline_csv = BufWriter::new(File::create(directory.join("frame_timeline.csv"))?);
     let uploads = BufWriter::new(File::create(directory.join("static_model_uploads.csv"))?);
+    let rtgi_csv = app
+        .world()
+        .contains_resource::<rtgi::Published>()
+        .then(|| File::create(directory.join("rtgi-coverage.csv")).map(BufWriter::new))
+        .transpose()?;
     let shadow_csv = shadow_diagnostics
         .then(|| -> io::Result<_> {
             Ok((
@@ -223,8 +230,7 @@ pub(crate) fn install(
                 receiver,
                 csv,
                 summary,
-                timeline_csv,
-                uploads,
+                (timeline_csv, uploads, rtgi_csv),
                 shadow_csv,
                 camera_csv,
             )
@@ -276,6 +282,11 @@ pub(crate) fn install(
                 acknowledge_submission
                     .after(RenderGraphSystems::Submit)
                     .before(RenderGraphSystems::Finish),
+                record_rtgi_coverage
+                    .after(RenderGraphSystems::Submit)
+                    .after(rtgi::observe_raster_irradiance)
+                    .before(RenderGraphSystems::Finish)
+                    .run_if(resource_exists::<rtgi::Published>),
             ),
         );
     Ok(writer)
@@ -431,6 +442,21 @@ fn end(timing: Res<Timing>, device: Res<RenderDevice>, mut pending: ResMut<Pendi
         );
     });
     pending.push_encoder(encoder, "flight graph end");
+}
+
+fn record_rtgi_coverage(
+    mut timing: ResMut<Timing>,
+    published: Res<rtgi::Published>,
+    views: Query<rtgi::RouteView>,
+    keys: Res<ViewKeyCache>,
+    images: Res<RenderAssets<GpuImage>>,
+) {
+    let at = timing.timeline.clock.now();
+    if let Some(frame) = &mut timing.timeline.frame
+        && frame.graph_before_begin.is_some()
+    {
+        frame.rtgi = Some((at, published.route_receipt(&views, &keys, &images)));
+    }
 }
 
 fn acknowledge_submission(mut timing: ResMut<Timing>) {

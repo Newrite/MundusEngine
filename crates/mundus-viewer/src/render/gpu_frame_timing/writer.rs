@@ -76,8 +76,7 @@ pub(super) fn run(
     receiver: Receiver<Job>,
     mut csv: impl Write,
     summary: impl Write,
-    mut timeline_csv: impl Write,
-    mut uploads: impl Write,
+    route: (impl Write, impl Write, Option<impl Write>),
     mut shadows: Option<(impl Write, Option<impl Write>)>,
     mut camera_geometry: Option<(impl Write, Option<impl Write>, Option<impl Write>)>,
 ) -> io::Result<()> {
@@ -85,7 +84,14 @@ pub(super) fn run(
         csv,
         "flight_row,status,submitted,begin_tick,end_tick,period_ns"
     )?;
+    let (mut timeline_csv, mut uploads, mut rtgi) = route;
     writeln!(timeline_csv, "{}", timeline::HEADER)?;
+    if let Some(out) = &mut rtgi {
+        writeln!(
+            out,
+            "flight_row,receipt_ns,expected_generation,published_generation,acknowledged_generation,rejected_through,target_ready,atlas_bound,irradiance_layout,field_min_y,field_max_y,terrain_aabb_overlaps_field"
+        )?;
+    }
     writeln!(uploads, "{}", timeline::UPLOAD_HEADER)?;
     if let Some((out, reuse)) = &mut shadows {
         writeln!(out, "{}", super::shadows::HEADER)?;
@@ -117,6 +123,30 @@ pub(super) fn run(
             if let Some(reuse) = reuse {
                 super::c3_reuse::write(&frame, reuse)?;
             }
+        }
+        if let (Some(out), Some((at, receipt))) = (&mut rtgi, &frame.rtgi) {
+            write!(
+                out,
+                "{},{at},{},{},{},{},{},{},{}",
+                frame.row(),
+                receipt.expected,
+                receipt.published,
+                receipt.acknowledged,
+                receipt.rejected_through,
+                receipt.target_ready,
+                receipt.atlas_bound,
+                receipt.irradiance_layout,
+            )?;
+            if let Some([min, max]) = receipt.field_y {
+                write!(out, ",{min},{max}")?;
+            } else {
+                write!(out, ",,")?;
+            }
+            write!(out, ",")?;
+            if let Some(overlap) = receipt.terrain_aabb_overlaps_field {
+                write!(out, "{overlap}")?;
+            }
+            writeln!(out)?;
         }
         frame.write(&mut timeline_csv, &mut uploads)
     };
@@ -167,6 +197,9 @@ pub(super) fn run(
     )?;
     timeline_csv.flush()?;
     uploads.flush()?;
+    if let Some(out) = &mut rtgi {
+        out.flush()?;
+    }
     if let Some((out, witness, costs)) = &mut camera_geometry {
         out.flush()?;
         if let Some(out) = costs {

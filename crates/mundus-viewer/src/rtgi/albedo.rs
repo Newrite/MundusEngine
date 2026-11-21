@@ -352,6 +352,8 @@ mod tests {
                 generation: 1,
                 atlas: AssetId::default(),
                 probe,
+                field_y: [0., 1.],
+                terrain_aabb_overlaps_field: None,
             });
             published.expected = Some(1);
             published.acknowledge(1);

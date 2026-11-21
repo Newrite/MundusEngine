@@ -101,6 +101,7 @@ pub(super) struct Input {
     pub pages: Vec<usize>,
     pub region: Region,
     pub terrain: Option<(TerrainRayKey, Arc<TerrainRayGeometry>)>,
+    pub terrain_aabb_overlaps_field: Option<bool>,
 }
 
 struct Plan {
@@ -287,6 +288,7 @@ pub(super) fn update(
         );
         return;
     };
+    let mut terrain_aabb_overlaps_field = None;
     let captured = if let Some(page) = page {
         let remaining = limit.checked_sub(start.elapsed()).filter(|t| !t.is_zero());
         let Some(remaining) = remaining else { return };
@@ -295,6 +297,13 @@ pub(super) fn update(
             return;
         };
         let bounds = page.bounds();
+        terrain_aabb_overlaps_field = Some(overlaps(
+            region.field,
+            Bounds {
+                min: bounds.min().to_array(),
+                max: bounds.max().to_array(),
+            },
+        ));
         info!(
             "ray_irradiance terrain space={} tile={:?} generation={} min={:?} max={:?} vertices={} triangles={}",
             pilot.space,
@@ -335,6 +344,7 @@ pub(super) fn update(
         pages: plan.pages.clone(),
         region,
         terrain: captured,
+        terrain_aabb_overlaps_field,
     }));
 }
 
