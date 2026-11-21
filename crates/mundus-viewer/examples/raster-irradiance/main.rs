@@ -4,17 +4,25 @@
 #[path = "../../src/dlaa.rs"]
 mod dlaa;
 mod field;
+#[path = "../../src/rtgi/raster_binding.rs"]
+mod raster_binding;
 
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     camera::{Exposure, Hdr, RenderTarget, visibility::RenderLayers},
     light::{EnvironmentMapLight, GlobalAmbientLight, IrradianceVolume},
-    pbr::{IrradianceVolumeCoverage, RenderViewLightProbes},
+    pbr::{IrradianceVolumeCoverage, PreparedMaterial, RenderViewLightProbes},
     prelude::*,
     render::{
         Render, RenderApp, RenderPlugin, RenderSystems,
+        erased_render_asset::ErasedRenderAssets,
         extract_resource::{ExtractResource, ExtractResourcePlugin},
+        material_bind_groups::MaterialBindGroupAllocators,
+        render_asset::RenderAssets,
+        render_resource::Sampler,
+        renderer::RenderDevice,
         settings::{Backends, WgpuSettings},
+        texture::GpuImage,
         view::{
             DebandDither, Tonemapping,
             screenshot::{Screenshot, ScreenshotCaptured},
@@ -44,6 +52,7 @@ enum Stage {
     #[default]
     Lit,
     OtherOwner,
+    BeforeRebind,
     RejectedBinding,
     Stale,
     Empty,
@@ -65,27 +74,64 @@ struct Proof {
     requested: bool,
     pixels: [Option<[[f64; 3]; 2]>; 2],
     full_red: [f64; 2],
+    baked_reference: [[f64; 3]; 2],
 }
 
 #[derive(Resource)]
 struct Fixture {
     volume: Entity,
+    baked: Entity,
+    source: MaterialSource,
     targets: [Handle<Image>; 2],
     blue_specular: Handle<Image>,
 }
 
+#[derive(Clone, Copy)]
+struct MaterialSource {
+    image: AssetId<Image>,
+    material: AssetId<StandardMaterial>,
+}
+
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(RenderApp)]
-struct Suppressed(Option<(Entity, AssetId<Image>)>);
+struct Suppressed(Option<(Entity, AssetId<Image>, MaterialSource)>);
 
 fn suppress(
     target: Res<Suppressed>,
     mut views: Query<&mut RenderViewLightProbes<IrradianceVolume>>,
+    mut images: ResMut<RenderAssets<GpuImage>>,
+    materials: Res<ErasedRenderAssets<PreparedMaterial>>,
+    allocators: Res<MaterialBindGroupAllocators>,
+    device: Res<RenderDevice>,
+    mut original: Local<Option<(AssetId<Image>, Sampler)>>,
 ) {
-    if let Some((entity, atlas)) = target.0 {
-        for mut probes in &mut views {
-            probes.suppress_coverage_volume(entity.into(), atlas);
+    let Some((entity, atlas, source)) = target.0 else {
+        if let Some((id, sampler)) = original.take() {
+            images.get_mut(id).unwrap().sampler = sampler;
         }
+        return;
+    };
+    let image = images.get_mut(source.image).unwrap();
+    if original.is_none() {
+        let before = raster_binding::prepared_pair(source.material, image, &materials, &allocators)
+            .expect("the original prepared material must sample the image");
+        let replacement = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let sampler = std::mem::replace(&mut image.sampler, replacement);
+        info!(
+            "in-place ray albedo rejection image={:?} texture={:?} view={:?} prepared_sampler={:?} current_sampler={:?}",
+            source.image,
+            image.texture.id(),
+            before.0,
+            before.1,
+            image.sampler.id()
+        );
+        *original = Some((source.image, sampler));
+    }
+    assert!(
+        raster_binding::prepared_pair(source.material, image, &materials, &allocators).is_none()
+    );
+    for mut probes in &mut views {
+        probes.suppress_coverage_volume(entity.into(), atlas);
     }
 }
 
@@ -145,6 +191,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         requested: false,
         pixels: [None; 2],
         full_red: [0.0; 2],
+        baked_reference: [[0.0; 3]; 2],
     })
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(GlobalAmbientLight::NONE)
@@ -237,8 +284,21 @@ fn setup(
         ))
         .id();
     let mesh = meshes.add(Cuboid::new(2., 2., 0.05));
+    let white = images.add(Image::new_fill(
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        wgpu::TextureDimension::D2,
+        &[255; 4],
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    ));
+    let source_image = white.id();
     let material = materials.add(StandardMaterial {
         base_color: Color::linear_rgb(0.65, 0.65, 0.65),
+        base_color_texture: Some(white),
         perceptual_roughness: 1.,
         reflectance: 0.5,
         ..default()
@@ -322,8 +382,19 @@ fn setup(
     ));
     commands.insert_resource(atlas);
     let blue_specular = cubemap(&mut images, [0, 0, 255, 255]);
+    let baked = commands
+        .spawn((
+            Transform::from_scale(Vec3::new(3., 3., 0.4)),
+            RenderLayers::layer(0),
+        ))
+        .id();
     commands.insert_resource(Fixture {
         volume,
+        baked,
+        source: MaterialSource {
+            image: source_image,
+            material: material.id(),
+        },
         targets,
         blue_specular,
     });
@@ -376,7 +447,17 @@ fn capture(
         if proof.stage == Stage::Lit {
             proof.full_red = owner.map(|pixel| srgb_to_linear(pixel[0]));
         }
+        if proof.stage == Stage::BeforeRebind {
+            proof.baked_reference = other;
+        }
+        let baked_changed = proof.stage == Stage::RejectedBinding
+            && other
+                .into_iter()
+                .flatten()
+                .zip(proof.baked_reference.into_iter().flatten())
+                .any(|(a, b)| (a - b).abs() >= 1.);
         if (proof.stage == Stage::Lit && owner[0][0] < owner[1][0] + 20.0)
+            || baked_changed
             || owner.into_iter().zip(other).zip(proof.full_red).any(
                 |((own, neighbor), full_red)| !valid_pixel(proof.stage, own, neighbor, full_red),
             )
@@ -398,16 +479,28 @@ fn capture(
                 Stage::OtherOwner
             }
             Stage::OtherOwner => {
+                // The other eye uses the identical still-lit atlas as a baked
+                // probe through both captures. Only the owning runtime probe
+                // should lose its contribution when the source sampler changes.
+                commands.entity(fixture.baked).insert(probe(&field));
+                Stage::BeforeRebind
+            }
+            Stage::BeforeRebind => {
                 // Native DLAA accumulates history. Give that arm convergence
                 // frames; the plain raster arm rejects on the captured frame.
                 #[cfg(feature = "dlaa")]
                 if proof.dlaa {
-                    commands.insert_resource(Suppressed(Some((fixture.volume, field.atlas.id()))));
+                    commands.insert_resource(Suppressed(Some((
+                        fixture.volume,
+                        field.atlas.id(),
+                        fixture.source,
+                    ))));
                 }
                 Stage::RejectedBinding
             }
             Stage::RejectedBinding => {
                 commands.insert_resource(Suppressed(None));
+                commands.entity(fixture.baked).remove::<IrradianceVolume>();
                 // The GPU atlas stays lit. Withdraw the stale owner from PBR
                 // immediately, before the replacement has been traced.
                 commands.entity(fixture.volume).remove::<IrradianceVolume>();
@@ -495,7 +588,11 @@ fn capture(
     if proof.stage == Stage::RejectedBinding {
         // Both screenshot targets copy this frame. The still-lit atlas and its
         // original cluster slot remain present and the other owner is untouched.
-        commands.insert_resource(Suppressed(Some((fixture.volume, field.atlas.id()))));
+        commands.insert_resource(Suppressed(Some((
+            fixture.volume,
+            field.atlas.id(),
+            fixture.source,
+        ))));
     }
     for (layer, target) in fixture.targets.iter().enumerate() {
         commands.spawn(Screenshot::image(target.clone())).observe(
@@ -553,10 +650,9 @@ fn valid_pixel(stage: Stage, owner: [f64; 3], other: [f64; 3], full_red: f64) ->
         blue > 12.0 && (blue - other[2]).abs() < 3.0
     };
     let diffuse = match stage {
-        Stage::Lit | Stage::OtherOwner => red > 20.0 && green < 3.0,
-        Stage::RejectedBinding | Stage::Stale | Stage::Empty => {
-            red < 3.0 && (green - other[1]).abs() < 3.0
-        }
+        Stage::Lit | Stage::OtherOwner | Stage::BeforeRebind => red > 20.0 && green < 3.0,
+        Stage::RejectedBinding => red < 3.0 && green > 20.0,
+        Stage::Stale | Stage::Empty => red < 3.0 && (green - other[1]).abs() < 3.0,
         Stage::Partial => {
             // A 32x32 patch centered on x=0 samples both columns equally.
             // The ratio is linear radiance, measured through an sRGB8 target.
@@ -567,5 +663,10 @@ fn valid_pixel(stage: Stage, owner: [f64; 3], other: [f64; 3], full_red: f64) ->
             red < 3.0 && green < 3.0
         }
     };
-    direct && diffuse && other[0] < 3.0 && other[1] > 20.0
+    let neighbor = if matches!(stage, Stage::BeforeRebind | Stage::RejectedBinding) {
+        other[0] > 20.0 && other[1] < 3.0
+    } else {
+        other[0] < 3.0 && other[1] > 20.0
+    };
+    direct && diffuse && neighbor
 }
