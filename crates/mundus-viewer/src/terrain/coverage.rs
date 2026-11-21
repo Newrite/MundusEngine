@@ -106,8 +106,9 @@ pub(super) fn finish(
                 ],
             ];
             let mut covered = false;
-            let closed = [rect[0].map(f32::next_down), rect[1].map(f32::next_up)];
-            patches.for_each_clip(closed, |clip| {
+            // A neighbouring patch may share the triangle's edge. Only a
+            // positive-area intersection can change coverage inside its bounds.
+            patches.for_each_clip(rect, |clip| {
                 let p = clip.patch;
                 if p.density > 0.
                     && (p.terrain_materials.is_empty()
@@ -126,5 +127,51 @@ pub(super) fn finish(
                 moments[i as usize] = [0.; 2];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mundus_world::{GrassPatch, TerrainVertex};
+
+    #[test]
+    fn shared_patch_edge_preserves_surface_moments_but_positive_overlap_erodes_them() {
+        let page = TerrainPage {
+            vertices: [[1., 0., 1.], [7., 0., 1.], [7., 0., 7.]]
+                .map(|position| TerrainVertex {
+                    position,
+                    normal: [0., 1., 0.],
+                    material: 1,
+                })
+                .into(),
+            indices: vec![0, 1, 2],
+        };
+        let left = GrassPatch {
+            id: "left".into(),
+            min: [0.; 2],
+            max: [7., 8.],
+            density: 5.,
+            seed: 1,
+            blade_height: [0.2, 0.5],
+            blade_width: 0.05,
+            color: [0.2, 0.6, 0.3],
+            terrain_materials: vec![1],
+        };
+        let owner = CardArea::new(&page, None);
+        let check = |edge, expected| {
+            let right = GrassPatch {
+                id: "right".into(),
+                min: [edge, 0.],
+                max: [15., 8.],
+                ..left.clone()
+            };
+            let patches = GrassPatchIndex::new(vec![left.clone(), right]);
+            let mut moments = [[0.1, 0.]; 3];
+            finish(&page, &patches, &owner, &mut moments);
+            assert_eq!(moments, [[expected, 0.]; 3]);
+        };
+        check(7., 0.1);
+        check(7.0_f32.next_down(), 0.);
     }
 }
