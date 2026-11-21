@@ -4024,6 +4024,7 @@ name = "mundus-cook"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "glam",
  "image",
  "meshopt",
  "mundus-vfs",
