@@ -1,5 +1,5 @@
-//! Exercise the published Wilderness shader without opening an adapter or a window.
-use std::{fs, path::Path};
+//! Exercise streamed terrain and grass shaders without opening a device or a window.
+use std::{collections::HashMap, fs, path::Path};
 
 use bevy::{
     asset::{AssetId, uuid::Uuid},
@@ -26,8 +26,7 @@ fn shader_sources(root: &Path, dir: &Path, package: &str, files: &mut Vec<(Strin
     }
 }
 
-#[test]
-fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
+fn shaders() -> (ShaderCache<String, ()>, HashMap<String, AssetId<Shader>>) {
     let mut cache = ShaderCache::<String, ()>::new((), |_, source, _| match source {
         ShaderCacheSource::Wgsl(wgsl) => Ok(wgsl),
         _ => panic!("expected linked WGSL"),
@@ -38,16 +37,33 @@ fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
         let root = vendor.join(package).join("src");
         shader_sources(&root, &root, package, &mut files);
     }
-    let mut terrain = None;
+    let mut ids = HashMap::new();
     for (i, (path, text)) in files.into_iter().enumerate() {
         let id = AssetId::Uuid {
             uuid: Uuid::from_u128(i as u128 + 1),
         };
-        if path == "embedded://bevy_wilderness/terrain.wesl" {
-            terrain = Some(id);
-        }
+        ids.insert(path.clone(), id);
         cache.set_shader(id, Shader::from_wesl(text, path));
     }
+    (cache, ids)
+}
+
+fn validate(label: &str, source: &str) -> naga::Module {
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
+    module
+}
+
+#[test]
+fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
+    let (mut cache, ids) = shaders();
+    let terrain = ids["embedded://bevy_wilderness/terrain.wesl"];
     let base = [
         "WILDERNESS_STREAMED",
         "VERTEX_POSITIONS",
@@ -106,16 +122,9 @@ fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
             defs.push(ShaderDefVal::UInt(key.into(), value));
         }
         let source = cache
-            .get(pipeline, terrain.unwrap(), &defs)
+            .get(pipeline, terrain, &defs)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let module = naga::front::wgsl::parse_str(&source)
-            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
+        let module = validate(name, &source);
         assert_eq!(module.entry_points.len(), entries, "{name}");
         if name == "forward with far grass" {
             for binding in [105, 106, 107] {
@@ -127,5 +136,102 @@ fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn grass_compute_and_draw_passes_use_the_same_instance_stride() {
+    let (mut cache, ids) = shaders();
+    let base = [
+        "MESH_PIPELINE",
+        "VERTEX_OUTPUT_INSTANCE_INDEX",
+        "VIEW_PROJECTION_PERSPECTIVE",
+        "SHADOW_FILTER_METHOD_HARDWARE_2X2",
+        "GRASS_SHAPE",
+        "GRASS_VARIATION",
+        "GRASS_SHEEN",
+        "GRASS_GROUND_TINT",
+    ];
+    let stages: &[(&str, &[&str], &[&str])] = &[
+        (
+            "generate",
+            &[],
+            &["cull", "size_dispatch", "generate", "write_draw_args"],
+        ),
+        (
+            "grass",
+            &["DEPTH_PREPASS", "GRASS_TOON"],
+            &["vertex", "fragment"],
+        ),
+        (
+            "grass_prepass",
+            &["PREPASS_PIPELINE", "DEPTH_PREPASS"],
+            &["vertex"],
+        ),
+        (
+            "grass_prepass",
+            &[
+                "PREPASS_PIPELINE",
+                "NORMAL_PREPASS",
+                "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                "MOTION_VECTOR_PREPASS",
+                "MOTION_VECTOR_PREPASS_OR_DEFERRED_PREPASS",
+                "PREPASS_FRAGMENT",
+            ],
+            &["vertex", "fragment"],
+        ),
+        (
+            "grass_prepass",
+            &[
+                "PREPASS_PIPELINE",
+                "DEFERRED_PREPASS",
+                "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                "MOTION_VECTOR_PREPASS_OR_DEFERRED_PREPASS",
+                "PREPASS_FRAGMENT",
+            ],
+            &["vertex", "fragment"],
+        ),
+        ("grass_shadow", &[], &["vertex"]),
+    ];
+    for (pipeline, &(shader, features, entries)) in stages.iter().enumerate() {
+        let mut defs: Vec<ShaderDefVal> = base
+            .into_iter()
+            .chain(features.iter().copied())
+            .map(Into::into)
+            .collect();
+        for (key, value) in [
+            ("MATERIAL_BIND_GROUP", 3),
+            ("MAX_DIRECTIONAL_LIGHTS", 10),
+            ("MAX_RECT_LIGHTS", 10),
+            ("MAX_CASCADES_PER_LIGHT", 4),
+        ] {
+            defs.push(ShaderDefVal::UInt(key.into(), value));
+        }
+        defs.push(ShaderDefVal::Int(
+            "SCREEN_SPACE_SPECULAR_TRANSMISSION_BLUR_TAPS".into(),
+            4,
+        ));
+        let name = format!("embedded://bevy_grass/shaders/{shader}.wesl");
+        let source = cache
+            .get(pipeline, ids[&name], &defs)
+            .unwrap_or_else(|e| panic!("{shader} {features:?}: {e}"));
+        let module = validate(shader, &source);
+        assert!(
+            entries
+                .iter()
+                .all(|name| module.entry_points.iter().any(|ep| ep.name == *name)),
+            "{shader}: missing expected entry points {entries:?}",
+        );
+        let stride = module.types.iter().find_map(|(_, ty)| {
+            let naga::TypeInner::Array { base, stride, .. } = ty.inner else {
+                return None;
+            };
+            module.types[base]
+                .name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("PackedBlade"))
+                .then_some(stride)
+        });
+        assert_eq!(stride, Some(20), "{shader}: grass instance stride");
     }
 }
