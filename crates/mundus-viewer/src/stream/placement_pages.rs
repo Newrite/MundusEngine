@@ -4,6 +4,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mundus_world::Bounds;
 
 impl Stream {
+    pub(crate) fn placement_environment(
+        &self,
+        space: &str,
+        root: Entity,
+        source: &Arc<PlacementPages>,
+    ) -> Option<&Arc<crate::rtgi::environment::Environment>> {
+        let room = self.resident.get(space)?;
+        let pages = room.pages.as_ref()?;
+        if room.root != root || !Arc::ptr_eq(source, &pages.source) {
+            return None;
+        }
+        pages.environment.as_ref()
+    }
+
     /// The draw root changes when a page is released and re-admitted.
     pub(crate) fn placement_page_draw(
         &self,
@@ -17,8 +31,14 @@ impl Stream {
     }
 }
 
+pub(super) struct PreparedPageSource {
+    source: Arc<PlacementPages>,
+    environment: Option<Arc<crate::rtgi::environment::Environment>>,
+}
+
 pub(super) struct PageRoom {
     pub source: Arc<PlacementPages>,
+    environment: Option<Arc<crate::rtgi::environment::Environment>>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
     pub announced_view: Option<RoomView>,
     demand: Option<PageDemand>,
@@ -50,9 +70,10 @@ pub(super) struct PageLoad {
 }
 
 impl PageRoom {
-    pub(super) fn new(source: Arc<PlacementPages>) -> Self {
+    pub(super) fn new(prepared: PreparedPageSource) -> Self {
         Self {
-            source,
+            source: prepared.source,
+            environment: prepared.environment,
             resident: BTreeMap::new(),
             announced_view: None,
             demand: None,
@@ -175,6 +196,7 @@ pub(super) fn read_room(
     space: &mundus_world::Space,
     world: &Arc<mundus_world::WorldIndex>,
     slots: &crate::ModelSlots,
+    ray: Option<&crate::rtgi::environment::EnvironmentBudget>,
 ) -> Result<Option<PreparedRoom>, String> {
     if world.representation != mundus_world::WorldRepresentation::Cooked {
         return Ok(None);
@@ -189,8 +211,20 @@ pub(super) fn read_room(
         Err(error) => return Err(error.to_string()),
     };
     let metadata = pages.read_metadata().map_err(|e| e.to_string())?;
+    let environment = ray.and_then(|budget| budget.capture(&metadata, space.bounds));
+    if ray.is_some() {
+        info!(
+            "ray_irradiance environment space={} validated_payload_bytes={} retained_bytes={:?}",
+            space.id,
+            pages.environment_byte_len(),
+            environment.as_ref().map(|e| e.bytes())
+        );
+    }
     let mut room = prepare(metadata, space.bounds, false, world, slots)?;
-    room.page_source = Some(pages);
+    room.page_source = Some(PreparedPageSource {
+        source: pages,
+        environment,
+    });
     Ok(Some(room))
 }
 

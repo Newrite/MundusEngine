@@ -155,7 +155,7 @@ struct PreparedRoom {
     grass_patch_count: usize,
     flat_grass: Option<crate::grass::Page>,
     terrain: Option<Arc<crate::terrain::PageSource>>,
-    page_source: Option<Arc<PlacementPages>>,
+    page_source: Option<placement_pages::PreparedPageSource>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -403,6 +403,10 @@ struct LoadResult {
     result: Result<LoadedRoom, String>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "At most one room load is in flight; carry its prepared data directly into publication"
+)]
 enum LoadedRoom {
     Admission(PreparedRoom, Option<Box<LoadedAuthoringScene>>),
     Refresh(PreparedPlacements),
@@ -410,6 +414,7 @@ enum LoadedRoom {
 
 #[derive(Resource)]
 pub struct Stream {
+    pub(crate) ray_environment: Option<crate::rtgi::environment::EnvironmentBudget>,
     author_trace: Option<authoring::Trace>,
     vfs: Arc<Vfs>,
     delay: Duration,
@@ -480,6 +485,7 @@ impl Stream {
 
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
+            ray_environment: None,
             author_trace: None,
             vfs,
             delay,
@@ -1855,6 +1861,7 @@ pub fn stream_spaces(
         0
     };
     let cell_meters = stream.static_mesh_batch_cell_meters;
+    let ray_environment = stream.ray_environment.clone();
     let delay = stream.delay;
     info!("request {name}");
     stream.requested += 1;
@@ -1873,7 +1880,7 @@ pub fn stream_spaces(
             let result = if let Some(input) = input {
                 input.prepare(&vfs, space.bounds, &index, &slots, &mut raw_bytes)
             } else {
-                placement_pages::read_room(&vfs, &space, &index, &slots)
+                placement_pages::read_room(&vfs, &space, &index, &slots, ray_environment.as_ref())
                     .and_then(|paged| match paged {
                         Some(room) => Ok(room),
                         None => read_runtime(&vfs, &space, &index, &slots),

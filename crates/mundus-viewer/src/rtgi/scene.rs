@@ -5,7 +5,8 @@ use crate::terrain::ray::{TerrainRayGeometry, TerrainRayKey};
 use bevy::{mesh::VertexAttributeValues, prelude::*};
 use mundus_vfs::Vfs;
 use mundus_world::{
-    BaseGeometry, Bounds, PlacementPages, Pose, Primitive, Space, SpaceScene, Sun, WorldIndex,
+    BaseGeometry, Bounds, Placement, PlacementPages, Pose, Primitive, Space, SpaceScene, Sun,
+    WorldIndex,
 };
 use std::{collections::HashMap, io, time::Instant};
 
@@ -283,7 +284,8 @@ pub(super) fn load(
         space,
         settings,
         Read {
-            scene,
+            placements: scene.placements,
+            sun: scene.sun,
             bytes: len,
             start,
         },
@@ -300,16 +302,16 @@ pub(super) fn paged(
     input: &Input,
 ) -> Result<Room, String> {
     let start = Instant::now();
-    let mut total = input.source.environment_byte_len();
+    let mut total = 0u64;
     for &i in &input.pages {
         total = total
             .checked_add(input.source.pages()[i].byte_len())
             .ok_or("ray page byte overflow")?;
     }
     if total > settings.scene_read_bytes {
-        return Err("selected placement/environment bytes exceed scene_read_bytes".into());
+        return Err("selected placement bytes exceed scene_read_bytes".into());
     }
-    let mut scene = input.source.read_metadata().map_err(|e| e.to_string())?;
+    let mut placements = Vec::new();
     let mut decoded = 0;
     for &slot in &input.pages {
         let records = input
@@ -325,16 +327,17 @@ pub(super) fn paged(
                     .map_err(|e| e.to_string())?,
                 input.region.domain,
             ) {
-                scene.placements.push(p);
+                placements.push(p);
             }
         }
     }
     info!(
-        "ray_irradiance pages space={} selected={} decoded={} contributing={} payload_bytes={total} full_scene_read=false",
+        "ray_irradiance pages space={} selected={} decoded={} contributing={} payload_bytes={total} environment_record_reads=0 environment_bounds_bytes={} full_scene_read=false",
         space.id,
         input.pages.len(),
         decoded,
-        scene.placements.len()
+        placements.len(),
+        input.environment.bytes()
     );
     assemble(
         vfs,
@@ -343,7 +346,8 @@ pub(super) fn paged(
         space,
         settings,
         Read {
-            scene,
+            placements,
+            sun: input.source.sun(),
             bytes: total,
             start,
         },
@@ -352,7 +356,8 @@ pub(super) fn paged(
 }
 
 struct Read {
-    scene: SpaceScene,
+    placements: Vec<Placement>,
+    sun: Option<Sun>,
     bytes: u64,
     start: Instant,
 }
@@ -367,19 +372,19 @@ fn assemble(
     paged: Option<&Input>,
 ) -> Result<Room, String> {
     let Read {
-        scene,
+        placements,
+        sun,
         bytes: len,
         start,
     } = input;
-    let sun = scene.sun.ok_or("room has no authored bounce source")?;
+    let sun = sun.ok_or("room has no authored bounce source")?;
     let portals = world.portals.iter().filter_map(|p| {
         p.endpoints(&space.id)
             .map(|(e, _)| (e.pose, p.frame_half_size))
     });
     let portal_count = portals.clone().count();
-    let count = scene.placements.len()
-        + portal_count
-        + usize::from(paged.is_some_and(|p| p.terrain.is_some()));
+    let count =
+        placements.len() + portal_count + usize::from(paged.is_some_and(|p| p.terrain.is_some()));
     // Vulkan's instance custom index has 24 bits; the selected device can
     // impose a lower TLAS capacity, checked before any acceleration build.
     if count == 0 || count > (1 << 24) {
@@ -409,7 +414,7 @@ fn assemble(
             unknown: Vec::new(),
         },
     };
-    for p in &scene.placements {
+    for p in &placements {
         let base = &world.base_objects[slots.bases[&p.base]];
         if !base.alpha.is_opaque() && paged.is_none() {
             return Err("masked or blended surface lacks validated ray visibility".into());
@@ -450,36 +455,8 @@ fn assemble(
         if let Some((key, geometry)) = &input.terrain {
             b.terrain(key.clone(), geometry)?;
         }
-        for water in &scene.water_surfaces {
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for &point in &water.vertices {
-                lo = lo.min(point.into());
-                hi = hi.max(point.into());
-            }
-            // AUTHORED_WATER_SURFACE keeps vertex.world_position. Animated
-            // water detail only affects the fragment normal of this mesh.
-            b.unknown_box(Bounds {
-                min: lo.to_array(),
-                max: hi.to_array(),
-            })?;
-        }
-        for grass in &scene.grass_patches {
-            // Root positions stay inside the field. Conservatively enclose bent
-            // blades at every ground height; the grass pack clamps its XY bend.
-            let reach = 4.0 * (grass.blade_height[1] + grass.blade_width);
-            b.unknown_box(Bounds {
-                min: [
-                    grass.min[0] - reach,
-                    space.bounds.min[1],
-                    grass.min[1] - reach,
-                ],
-                max: [
-                    grass.max[0] + reach,
-                    space.bounds.max[1],
-                    grass.max[1] + reach,
-                ],
-            })?;
+        for &bounds in &input.environment.bounds {
+            b.unknown_box(bounds)?;
         }
     }
     // A ray reaching either side of a portal could see an adjacent scene. A
@@ -515,7 +492,7 @@ fn assemble(
     info!(
         "ray_irradiance source space={} placements={} products={} portals={portal_count} triangles={} terrain_triangles={terrain_triangles} unknown_boxes={unknown_boxes} vfs_payload_bytes={} geometry_charge_bytes={} cpu_geometry_bytes={cpu_geometry_bytes} atlas_bytes={atlas_bytes} cpu_ms={:.3}",
         space.id,
-        scene.placements.len(),
+        placements.len(),
         b.room.products.len(),
         b.room.normals.len() / 16,
         b.payload_read,
