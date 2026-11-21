@@ -65,7 +65,7 @@ def row_id(text, row_count, existing, lab):
 
 def flight_rows(stream):
     fields = ("elapsed_ms", "leg", "guard", "before_x", "actual_x")
-    route, moving = {}, set()
+    route, moving, held = {}, set(), set()
     for number, row in enumerate(csv_rows(stream, "flight.csv", fields, exact=False), 1):
         elapsed, before, actual = (float(row[k]) for k in ("elapsed_ms", "before_x", "actual_x"))
         leg = uint(row["leg"], f"flight row {number} leg")
@@ -75,8 +75,10 @@ def flight_rows(stream):
         route[number] = elapsed
         if leg > 0 and guard == "accepted" and before != actual:
             moving.add(number)
+        if leg > 0 and guard == "held":
+            held.add(number)
     require(route, "flight.csv has no data rows")
-    return route, moving
+    return route, moving, held
 
 
 def cpu_rows(stream, number):
@@ -162,7 +164,7 @@ def metric(values, route):
 
 
 def reduce_evidence(flight, timeline, gpu, gpu_summary):
-    route, moving = flight_rows(flight)
+    route, moving, held = flight_rows(flight)
     frames, summary = cpu_rows(timeline, len(route))
     samples, gpu_statuses = gpu_rows(gpu, gpu_summary, len(route))
     require(summary["extract_observed"] == gpu_summary["extracted"], "CPU and GPU extraction counts differ")
@@ -181,7 +183,7 @@ def reduce_evidence(flight, timeline, gpu, gpu_summary):
     require(known_gpu_drops <= gpu_summary["writer_full"], "missing GPU rows exceed writer drop summary")
 
     scopes = {}
-    for name, ids in (("all", route.keys()), ("accepted_movement", moving)):
+    for name, ids in (("all", route.keys()), ("accepted_movement", moving), ("held_movement", held)):
         stages = {key: [] for key in CPU_SCOPES}
         timings, joined = [], 0
         for i in sorted(ids):
@@ -248,6 +250,9 @@ def self_check():
     accepted = result["scopes"]["accepted_movement"]
     assert accepted["flight_rows"] == 3 and accepted["gpu_graph_queue"]["max_flight_row"] == 2
     assert accepted["gpu_graph_queue"]["p95_ms"] == 3 and accepted["valid_gpu_rows_with_cpu_timeline"] == 1
+    held = result["scopes"]["held_movement"]
+    assert held["flight_rows"] == 1 and held["gpu_graph_queue"] == {"n": 0}
+    assert held["cpu_stages"]["game_first_to_after_last"]["max_flight_row"] == 3
     for status, summary_period, csv_period in (("unsupported_features", 0, 0), ("invalid_period", None, "NaN"),
                                                 ("not_initialized", 0, 0)):
         unavailable = frame(2, "no_graph_submit_mark", status, 125, 130, 140, "", 160)
