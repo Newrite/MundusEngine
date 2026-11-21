@@ -3,6 +3,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mundus_world::Bounds;
 
+impl Stream {
+    /// The draw root changes when a page is released and re-admitted.
+    pub(crate) fn placement_page_draw(
+        &self,
+        space: &str,
+        root: Entity,
+        id: PlacementPageId,
+    ) -> Option<Entity> {
+        let room = self.resident.get(space)?;
+        let page = room.pages.as_ref()?.resident.get(&id)?;
+        (room.root == root && page.preparation.ready()).then_some(page.draws.root)
+    }
+}
+
 pub(super) struct PageRoom {
     pub source: Arc<PlacementPages>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
