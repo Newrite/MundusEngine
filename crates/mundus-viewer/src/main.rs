@@ -30,6 +30,10 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "allocator-mimalloc")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Resource)]
 struct SceneIndex(
     Arc<WorldIndex>,
