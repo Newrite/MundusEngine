@@ -26,6 +26,7 @@ use bevy::{
     camera::visibility::{NoAutoAabb, NoFrustumCulling, RenderLayers},
     ecs::system::SystemParam,
     light::NotShadowCaster,
+    material::OpaqueRendererMethod,
     pbr::{
         ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
         PreprocessPipelines, Shadow, SpecializedMaterialPipelineCache, StaticMeshInstanceBuffers,
@@ -59,6 +60,7 @@ use spatial::{PlacementHit, PlacementIndex, PlacementSubject};
 
 mod authoring;
 mod batches;
+mod deferred;
 mod draw_lod;
 #[cfg(test)]
 mod placement_page_tests;
@@ -431,6 +433,7 @@ pub struct Stream {
     pub(crate) static_mesh_batch_gpu_bytes: u64,
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
     pub(crate) static_mesh_batch_spatial_lod: bool,
+    pub(crate) static_mesh_batch_deferred: bool,
     draw_lod_trace: Option<DrawLodTrace>,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
@@ -512,6 +515,7 @@ impl Stream {
             static_mesh_batch_gpu_bytes: 0,
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
             static_mesh_batch_spatial_lod: false,
+            static_mesh_batch_deferred: false,
             draw_lod_trace: None,
             skin_settings: default(),
             skin_seconds: 0.0,
@@ -1242,14 +1246,19 @@ fn bind_draw_geometry(
 }
 
 fn pipeline_ready(cache: &PipelineCache, id: CachedRenderPipelineId) -> Result<bool, String> {
-    match cache.get_render_pipeline_state(id) {
+    pipeline_state_ready(cache.get_render_pipeline_state(id))
+        .map_err(|err| format!("pipeline {id:?}: {err}"))
+}
+
+fn pipeline_state_ready(state: &CachedPipelineState) -> Result<bool, String> {
+    match state {
         CachedPipelineState::Ok(_) => Ok(true),
         CachedPipelineState::Err(
             ShaderCacheError::ShaderNotLoaded(_) | ShaderCacheError::ShaderImportNotYetAvailable,
         )
         | CachedPipelineState::Queued
         | CachedPipelineState::Creating(_) => Ok(false),
-        CachedPipelineState::Err(err) => Err(format!("pipeline {id:?}: {err}")),
+        CachedPipelineState::Err(err) => Err(err.to_string()),
     }
 }
 
@@ -1333,6 +1342,7 @@ pub fn gpu_readiness(
     preprocessing: Option<Res<PreprocessPipelines>>,
     support: Res<GpuPreprocessingSupport>,
     bound_views: Query<(), With<PreprocessBindGroups>>,
+    deferred: deferred::DeferredReadiness,
     buffers: Option<Res<StaticMeshInstanceBuffers>>,
 ) {
     #[cfg(feature = "tracy")]
@@ -1368,6 +1378,7 @@ pub fn gpu_readiness(
                 .is_some_and(|r| bound_views.contains(r.id()))
         },
     );
+    let mixed = stream.static_mesh_batch_deferred;
     let draw_ready = |camera: Entity, mesh: Entity| -> Result<bool, String> {
         if !drawable.contains(&Some(camera)) {
             return Ok(false);
@@ -1384,9 +1395,18 @@ pub fn gpu_readiness(
     };
     let render_ready =
         |view: RoomView, (entity, mesh, material): RenderDrawAsset| -> Result<bool, String> {
-            Ok(mesh.is_some_and(|id| meshes.get(id).is_some())
-                && draw_ready(view.camera, entity)?
-                && materials.get(material).is_some())
+            let Some((mesh, material)) = mesh
+                .filter(|id| meshes.get(*id).is_some())
+                .zip(materials.get(material))
+            else {
+                return Ok(false);
+            };
+            if mixed && material.properties.render_method == OpaqueRendererMethod::Deferred {
+                Ok(drawable.contains(&Some(view.camera))
+                    && deferred.draw_ready(view.camera, entity, mesh, material, &pipelines)?)
+            } else {
+                draw_ready(view.camera, entity)
+            }
         };
     let placement_ready = |view: RoomView, draws: &PlacementDraws| -> Result<bool, String> {
         if draws
@@ -1424,18 +1444,23 @@ pub fn gpu_readiness(
     };
     let result =
         main_world.resource_scope(|world, mut stream: Mut<Stream>| -> Result<(), String> {
+            let copy_ready = !mixed || deferred.copy_ready(&pipelines)?;
             if !stream.aperture_ready {
                 stream.aperture_ready = draw_ready(main, aperture)?;
             }
             for (name, room) in &mut stream.resident {
                 let mut shadow_preparation = None;
-                let mut shadows_for = |view| {
+                let mut shadows_for = |view: RoomView| {
                     if let Some((previous, batches)) = shadow_preparation
                         && previous == view
                     {
                         return Ok(batches);
                     }
-                    let batches = shadow_ready(room.sun, view)?;
+                    let batches = if copy_ready && (!mixed || deferred.view_ready(view.camera, &pipelines)?) {
+                        shadow_ready(room.sun, view)?
+                    } else {
+                        None
+                    };
                     shadow_preparation = Some((view, batches));
                     Ok::<_, String>(batches)
                 };
@@ -1775,6 +1800,7 @@ pub fn stream_spaces(
                             room.static_batches,
                             &index,
                             stream.static_mesh_batch_spatial_lod,
+                            stream.static_mesh_batch_deferred,
                             &mut commands,
                             &mut stream.placement_assets,
                             &mut meshes,
@@ -1978,6 +2004,7 @@ fn spawn_placements(
     batches: batches::BatchPlan,
     index: &SceneIndex,
     spatial_lod: bool,
+    deferred: bool,
     commands: &mut Commands,
     shared: &mut PlacementAssets,
     meshes: &mut Assets<Mesh>,
@@ -2008,7 +2035,7 @@ fn spawn_placements(
         let p = &prepared.records[batch.first];
         let base = &index.0.base_objects[index.2.bases[&p.base]];
         let subject = prepared.index.subject(batch.first);
-        let mat = shared.material(base.color, base.alpha, subject.texture, materials);
+        let mat = shared.material(base.color, base.alpha, subject.texture, deferred, materials);
         let material = mat.id();
         let mut entity = commands.spawn((
             ChildOf(root),
@@ -2067,7 +2094,7 @@ fn spawn_placements(
         } else {
             let base_slot = index.2.bases[&p.base];
             let base = &index.0.base_objects[base_slot];
-            let mat = shared.material(base.color, base.alpha, subject.texture, materials);
+            let mat = shared.material(base.color, base.alpha, subject.texture, false, materials);
             let material = mat.id();
             let skin_bounds = skinned_bounds
                 .next_if(|(i, _)| *i == ordinal)
@@ -2268,6 +2295,7 @@ struct MaterialKey {
     color: [u32; 3],
     texture: Option<usize>,
     alpha: AlphaKey,
+    deferred: bool,
 }
 
 // Non-owning indices let room/entity handles control asset lifetime. A new
@@ -2317,6 +2345,7 @@ impl PlacementAssets {
         color: [f32; 3],
         alpha: BaseAlpha,
         texture: Option<usize>,
+        deferred_batch: bool,
         assets: &mut Assets<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
         let (alpha, alpha_mode, opacity) = match alpha {
@@ -2332,10 +2361,13 @@ impl PlacementAssets {
                 opacity,
             ),
         };
+        let deferred =
+            deferred_batch && matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
         let key = MaterialKey {
             color: color.map(f32::to_bits),
             texture,
             alpha,
+            deferred,
         };
         let [r, g, b] = color;
         shared_asset(&mut self.materials, key, assets, || StandardMaterial {
@@ -2343,6 +2375,11 @@ impl PlacementAssets {
             alpha_mode,
             base_color_texture: texture.map(|_| Handle::default()),
             perceptual_roughness: 0.85,
+            opaque_render_method: if deferred {
+                OpaqueRendererMethod::Deferred
+            } else {
+                OpaqueRendererMethod::Auto
+            },
             ..default()
         })
     }
@@ -2378,7 +2415,7 @@ mod tests {
         let mut shared = PlacementAssets::default();
         let mut assets = Assets::<StandardMaterial>::default();
         let handles: Vec<_> = (0..=u16::MAX)
-            .map(|_| shared.material([1.; 3], BaseAlpha::default(), None, &mut assets))
+            .map(|_| shared.material([1.; 3], BaseAlpha::default(), None, false, &mut assets))
             .collect();
         let id = handles[0].id();
         assert!(handles.iter().all(|h| h.id() == id));
@@ -2386,7 +2423,7 @@ mod tests {
         drop(handles);
         assert_ne!(
             shared
-                .material([1.; 3], BaseAlpha::default(), None, &mut assets)
+                .material([1.; 3], BaseAlpha::default(), None, false, &mut assets)
                 .id(),
             id
         );
@@ -2464,14 +2501,31 @@ mod tests {
             (BaseAlpha::Blend { opacity: 0.5 }, AlphaMode::Blend, 0.5),
             (BaseAlpha::Blend { opacity: 1.0 }, AlphaMode::Blend, 1.0),
         ] {
-            let handle = shared.material([1.; 3], alpha, Some(0), &mut assets);
-            let again = shared.material([1.; 3], alpha, Some(0), &mut assets);
+            let handle = shared.material([1.; 3], alpha, Some(0), false, &mut assets);
+            let again = shared.material([1.; 3], alpha, Some(0), false, &mut assets);
             assert_eq!(handle.id(), again.id());
             assert!(!handles.contains(&handle));
             let material = assets.get(&handle).unwrap();
             assert_eq!(material.alpha_mode, mode);
             assert_eq!(material.base_color.alpha(), opacity);
             assert!(material.base_color_texture.is_some());
+            assert_eq!(material.opaque_render_method, OpaqueRendererMethod::Auto);
+            let batch = shared.material([1.; 3], alpha, Some(0), true, &mut assets);
+            let same_batch = shared.material([1.; 3], alpha, Some(0), true, &mut assets);
+            assert_eq!(batch.id(), same_batch.id());
+            let batch_material = assets.get(&batch).unwrap();
+            assert_eq!(batch_material.alpha_mode, mode);
+            assert_eq!(batch_material.base_color.alpha(), opacity);
+            assert!(batch_material.base_color_texture.is_some());
+            if mode == AlphaMode::Blend {
+                assert_eq!(batch.id(), handle.id());
+            } else {
+                assert_ne!(batch.id(), handle.id());
+                assert_eq!(
+                    batch_material.opaque_render_method,
+                    OpaqueRendererMethod::Deferred
+                );
+            }
             handles.push(handle);
         }
     }
