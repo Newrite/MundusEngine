@@ -483,6 +483,10 @@ impl Room {
                 || (self.page(r.coord).is_some() && self.distance(r.coord) <= radius))
     }
 }
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Bounded in-flight terrain jobs own their upload inline to avoid a per-page allocation"
+)]
 enum Stage {
     Reading(Task<(Result<Built, String>, u64)>),
     Uploading { buffers: Uploaded, ready: bool },

@@ -276,7 +276,19 @@ pub(super) fn load(
     {
         return Err("terrain, grass or water lacks complete ray geometry".into());
     }
-    assemble(vfs, world, slots, space, settings, scene, len, start, None)
+    assemble(
+        vfs,
+        world,
+        slots,
+        space,
+        settings,
+        Read {
+            scene,
+            bytes: len,
+            start,
+        },
+        None,
+    )
 }
 
 pub(super) fn paged(
@@ -330,11 +342,19 @@ pub(super) fn paged(
         slots,
         space,
         settings,
-        scene,
-        total,
-        start,
+        Read {
+            scene,
+            bytes: total,
+            start,
+        },
         Some(input),
     )
+}
+
+struct Read {
+    scene: SpaceScene,
+    bytes: u64,
+    start: Instant,
 }
 
 fn assemble(
@@ -343,11 +363,14 @@ fn assemble(
     slots: &ModelSlots,
     space: &Space,
     settings: Settings,
-    scene: SpaceScene,
-    len: u64,
-    start: Instant,
+    input: Read,
     paged: Option<&Input>,
 ) -> Result<Room, String> {
+    let Read {
+        scene,
+        bytes: len,
+        start,
+    } = input;
     let sun = scene.sun.ok_or("room has no authored bounce source")?;
     let portals = world.portals.iter().filter_map(|p| {
         p.endpoints(&space.id)

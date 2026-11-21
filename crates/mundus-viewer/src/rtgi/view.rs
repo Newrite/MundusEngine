@@ -54,23 +54,6 @@ pub(super) struct RasterReceipt {
     ready: usize,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Published;
-
-    #[test]
-    fn capture_requires_the_gpu_result_of_the_current_generation() {
-        let mut state = Published::default();
-        state.expected = Some(11);
-        state.acknowledge(10);
-        assert!(!state.capture_ready());
-        state.acknowledge(11);
-        assert!(state.capture_ready());
-        state.expected = None;
-        assert!(!state.capture_ready());
-    }
-}
-
 // A completed ray dispatch alone cannot witness the raster consumer. Check the
 // exact bound atlas, the main view's layout, and the pipelines of queued draws.
 pub(super) fn observe(
@@ -140,5 +123,24 @@ pub(super) fn observe(
             owner.space
         );
         *last = Some(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Published;
+
+    #[test]
+    fn capture_requires_the_gpu_result_of_the_current_generation() {
+        let mut state = Published {
+            expected: Some(11),
+            ..Default::default()
+        };
+        state.acknowledge(10);
+        assert!(!state.capture_ready());
+        state.acknowledge(11);
+        assert!(state.capture_ready());
+        state.expected = None;
+        assert!(!state.capture_ready());
     }
 }

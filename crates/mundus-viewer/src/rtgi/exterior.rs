@@ -119,6 +119,10 @@ pub(super) struct Exterior {
 
 /// Poll confirmed draw identities before both launch and publication. Stable
 /// regions visit only the selected manifest rows, without rereading payloads.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy injects the independent raster streams, main-camera demand and the mounted world index"
+)]
 pub(super) fn update(
     mut state: ResMut<Exterior>,
     rt: Res<super::Runtime>,

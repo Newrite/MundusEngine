@@ -278,12 +278,12 @@ impl PageSource {
         &self,
         vfs: &Vfs,
         space: &str,
-        key: super::cover::CoverTile,
-        cost: Cost,
+        reservation: (super::cover::CoverTile, Cost),
         snapshot: Option<Result<Arc<TerrainGeometrySnapshot>, String>>,
         appearance: Option<&TerrainAppearance>,
         ray_sources: Option<&TerrainRaySources>,
     ) -> OverviewRead {
+        let (key, cost) = reservation;
         let tile = key.tile;
         let mut read_bytes = Some(0);
         let result = (|| {
@@ -389,11 +389,13 @@ mod tests {
         let (built, read) = source.build_overview(
             &vfs,
             "world",
-            CoverTile {
-                tile,
-                stitch_mask: mask,
-            },
-            cost,
+            (
+                CoverTile {
+                    tile,
+                    stitch_mask: mask,
+                },
+                cost,
+            ),
             None,
             None,
             Some(&ray_sources),
