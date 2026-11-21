@@ -1091,6 +1091,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bevy_grass"
+version = "0.20.6"
+dependencies = [
+ "bevy",
+ "bytemuck",
+ "ron",
+ "serde",
+]
+
+[[package]]
 name = "bevy_image"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3924,6 +3934,7 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "bevy_egui",
+ "bevy_grass",
  "bevy_water",
  "bevy_wilderness",
  "image",

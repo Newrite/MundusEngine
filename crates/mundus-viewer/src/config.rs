@@ -247,24 +247,22 @@ impl Default for ExteriorShadows {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TerrainGrass {
-    pub compact_tufts: bool,
-    pub compact_tuft_cards: bool,
-    pub card_diffuse_transmission: f32,
-    pub strength: f32,
-    pub patch_size_meters: f32,
     #[serde(deserialize_with = "specified")]
-    pub blade_fade_meters: Option<[f32; 2]>,
+    pub radius_meters: Option<f32>,
+    pub density_scale: f32,
+    pub instance_gpu_bytes: NonZeroU32,
 }
 
 impl Default for TerrainGrass {
     fn default() -> Self {
         Self {
-            compact_tufts: false,
-            compact_tuft_cards: false,
-            card_diffuse_transmission: 0.0,
-            strength: 0.8,
-            patch_size_meters: 96.0,
-            blade_fade_meters: None,
+            radius_meters: None,
+            density_scale: 1.0,
+            instance_gpu_bytes: NonZeroU32::new(
+                bevy_grass::GrassSettings::HIGH.instance_capacity
+                    * bevy_grass::GrassSettings::INSTANCE_CAPACITY_BYTES,
+            )
+            .expect("the default upstream grass buffer is nonempty"),
         }
     }
 }
@@ -539,34 +537,25 @@ impl Overrides {
             }
         }
         if let Some(grass) = settings.terrain_grass {
-            if !(0.0..=1.0).contains(&grass.card_diffuse_transmission) {
-                return Err("card_diffuse_transmission must be between 0 and 1".into());
-            }
-            if grass.card_diffuse_transmission > 0.0 && !grass.compact_tuft_cards {
-                return Err("card_diffuse_transmission requires compact_tuft_cards".into());
-            }
-            if grass.compact_tuft_cards && !grass.compact_tufts {
-                return Err("compact_tuft_cards requires compact_tufts".into());
-            }
-            if grass.strength > 0.0
-                && grass.compact_tufts
-                && settings.terrain.gpu_bytes
-                    < crate::terrain::compact::shared_bytes(grass.compact_tuft_cards)
+            if grass
+                .radius_meters
+                .is_some_and(|radius| !radius.is_finite() || radius < 1.0)
             {
-                return Err("terrain GPU budget cannot fit shared compact grass templates".into());
+                return Err("terrain_grass.radius_meters must be finite and at least 1".into());
             }
-            if !(0.0..=1.0).contains(&grass.strength) {
-                return Err("terrain_grass.strength must be between 0 and 1".into());
-            }
-            if !grass.patch_size_meters.is_finite() || grass.patch_size_meters <= 0.0 {
-                return Err("terrain_grass.patch_size_meters must be finite and positive".into());
-            }
-            if let Some([start, end]) = grass.blade_fade_meters
-                && (!start.is_finite() || !end.is_finite() || start < 0.0 || end <= start)
-            {
+            if !(0.0 < grass.density_scale && grass.density_scale <= 1.0) {
                 return Err(
-                    "terrain_grass.blade_fade_meters requires finite 0 <= start < end".into(),
+                    "terrain_grass.density_scale must be greater than 0 and at most 1".into(),
                 );
+            }
+            let bytes = grass.instance_gpu_bytes.get();
+            let instance_bytes = bevy_grass::GrassSettings::INSTANCE_CAPACITY_BYTES;
+            let max_bytes = bevy_grass::GrassSettings::MAX_INSTANCE_CAPACITY * instance_bytes;
+            if !(2 * instance_bytes..=max_bytes).contains(&bytes) || bytes % instance_bytes != 0 {
+                return Err(format!(
+                    "terrain_grass.instance_gpu_bytes must be a multiple of {instance_bytes} from {} to {max_bytes}",
+                    2 * instance_bytes,
+                ).into());
             }
         }
         if settings.startup_coverage && !terrain_flight_route {
@@ -803,8 +792,7 @@ mod tests {
             "exterior_water": {"roughness": 0.3},
             "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]},
-            "terrain_grass": {"patch_size_meters": 108.0, "compact_tufts": true,
-                              "compact_tuft_cards": true, "card_diffuse_transmission": 0.2}
+            "terrain_grass": {"radius_meters": 108.0, "density_scale": 0.8}
         }"#,
         )
         .unwrap();
@@ -815,11 +803,10 @@ mod tests {
         );
         assert_eq!(scenic.terrain_colors[&0], [0.31, 0.43, 0.22]);
         assert_eq!(scenic.terrain_colors[&5], [0.41, 0.42, 0.40]);
-        let turf = scenic.terrain_grass.unwrap();
-        assert_eq!(turf.card_diffuse_transmission, 0.2);
-        assert_eq!(TerrainGrass::default().card_diffuse_transmission, 0.0);
-        assert_eq!(turf.patch_size_meters, 108.0);
-        assert_eq!(turf.strength, TerrainGrass::default().strength);
+        let grass = scenic.terrain_grass.unwrap();
+        assert_eq!(grass.radius_meters, Some(108.0));
+        assert_eq!(grass.density_scale, 0.8);
+        assert_eq!(grass.instance_gpu_bytes.get(), 24_000_000);
         let water = scenic.exterior_view.water.unwrap();
         assert_eq!(water.roughness, 0.3);
         let shadows = scenic.exterior_view.shadows.unwrap();
@@ -853,16 +840,15 @@ mod tests {
             r#"{"terrain_colors":{"65536":[0,0,0]}}"#,
             r#"{"terrain_colors":{"1":[0,1.1,0]}}"#,
             r#"{"terrain_grass":null}"#,
-            r#"{"terrain_grass":{"strength":1.1}}"#,
-            r#"{"terrain_grass":{"compact_tuft_cards":true}}"#,
-            r#"{"terrain_grass":{"card_diffuse_transmission":0.2}}"#,
-            r#"{"terrain_grass":{"compact_tufts":true,"compact_tuft_cards":true,"card_diffuse_transmission":-0.01}}"#,
-            r#"{"terrain_grass":{"compact_tufts":true,"compact_tuft_cards":true,"card_diffuse_transmission":1.01}}"#,
-            r#"{"terrain_grass":{"patch_size_meters":0}}"#,
-            r#"{"terrain_grass":{"blade_fade_meters":null}}"#,
-            r#"{"terrain_grass":{"blade_fade_meters":[52,52]}}"#,
-            r#"{"terrain_grass":{"blade_fade_meters":[-1,112]}}"#,
-            r#"{"terrain_grass":{"blade_fade_meters":[52,1e80]}}"#,
+            r#"{"terrain_grass":{"compact_tufts":true}}"#,
+            r#"{"terrain_grass":{"radius_meters":null}}"#,
+            r#"{"terrain_grass":{"radius_meters":0.1}}"#,
+            r#"{"terrain_grass":{"radius_meters":1e80}}"#,
+            r#"{"terrain_grass":{"density_scale":0}}"#,
+            r#"{"terrain_grass":{"density_scale":1.1}}"#,
+            r#"{"terrain_grass":{"instance_gpu_bytes":40}}"#,
+            r#"{"terrain_grass":{"instance_gpu_bytes":81}}"#,
+            r#"{"terrain_grass":{"instance_gpu_bytes":128000040}}"#,
         ] {
             assert!(parse(invalid.as_bytes()).is_err(), "accepted {invalid}");
         }

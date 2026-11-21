@@ -30,8 +30,11 @@ GARDEN = (230, 290, 790, 480)
 COLUMN_SHADOW = (300, 90, 441, 202)
 PUBLICATION = re.compile(
     r"publish (\S+) water_surfaces=(\d+) grass_patches=(\d+)"
-    r"(?: grass_candidates=(\d+) grass_blades=(\d+) grass_meshes=(\d+))?"
     r" sun=(true|false) authored_shadows=(true|false)"
+)
+GRASS_GPU = re.compile(
+    r"grass GPU readings=(\d+) generated_blades=(\d+) chunk_slices=(\d+) "
+    r"overflows=(\d+) resident_fields=(\d+) dropped_fields=(\d+)"
 )
 READY = re.compile(r"GPU ready (\S+) view=(main|portal) shadows_enabled=(true|false) shadow_batches=(\d+)")
 
@@ -110,17 +113,20 @@ def check_publication(root, label):
         for stream in ("stdout", "stderr")
     )
     published = {}
-    for room, water, patches, candidates, blades, meshes, sun, shadows in PUBLICATION.findall(log):
-        counts = (int(water), int(patches), int(candidates or 0), int(blades or 0), int(meshes or 0))
-        state = (*counts, sun == "true", shadows == "true")
+    for room, water, patches, sun, shadows in PUBLICATION.findall(log):
+        state = (int(water), int(patches), sun == "true", shadows == "true")
         require(published.setdefault(room, state) == state, f"{label}: {room} changed on reload")
     require({"courtyard", "observatory"} <= published.keys(), f"{label}: missing room publication")
-    water, patches, candidates, blades, meshes, sun, shadows = published["courtyard"]
-    require(water == 2 and patches == 2, f"{label}: authored water and grass were not streamed")
-    terrain_trace = root / label / "terrain.csv"
-    if terrain_trace.is_file():
-        candidates, blades, meshes = peak_grass(terrain_trace)
-    require(0 < meshes <= blades <= candidates and sun and shadows, f"{label}: no outdoor draw data")
+    require(published["courtyard"] == (2, 2, True, True),
+            f"{label}: authored outdoor environment was not streamed")
+    fields, map_bytes, covered_texels = peak_grass(root / label / "terrain.csv")
+    require(min(fields, map_bytes, covered_texels) > 0, f"{label}: no terrain-owned grass fields")
+    samples = [tuple(map(int, sample)) for sample in GRASS_GPU.findall(log)]
+    require(any(blades > 0 and slices > 0 and fields > 0 for _, blades, slices, _, fields, _ in samples),
+            f"{label}: missing bevy-grass blade generation readback")
+    require(all(overflows == 0 and dropped == 0 for _, _, _, overflows, _, dropped in samples),
+            f"{label}: grass generation or field table overflow")
+    peak_blades = max(blades for _, blades, _, _, _, _ in samples)
     require(published["observatory"][-2:] == (True, False), f"{label}: indoor sun state differs")
     readiness = iter(READY.findall(log))
     for room, view, shadows in (
@@ -137,13 +143,13 @@ def check_publication(root, label):
             for name, camera, enabled, batches in readiness
         )
         require(found, f"{label}: missing {room} {view} readiness with shadows={shadows}")
-    return blades
+    return covered_texels, peak_blades
 
 
 def peak_grass(path):
     active = {}
     peak = (0, 0, 0)
-    fields = ("grass_candidates", "grass_blades", "grass_meshes")
+    fields = ("grass_fields", "grass_map_bytes", "grass_covered_texels")
     with path.open(encoding="utf-8", newline="") as trace:
         for row in csv.DictReader(trace):
             if row["space"] != "courtyard":
@@ -152,7 +158,7 @@ def peak_grass(path):
             if row["event"] == "attach" and row["lod"] == "fine":
                 active[page] = tuple(int(row[field]) for field in fields)
                 counts = tuple(sum(parts) for parts in zip(*active.values()))
-                if counts[1] > peak[1]:
+                if counts[2] > peak[2]:
                     peak = counts
             elif row["event"] in {"retire", "downgrade"} or (
                 row["event"] == "attach" and row["lod"] == "coarse"
@@ -172,15 +178,16 @@ def readback_hashes(folder):
 
 
 def verify(root, height_edit=False):
-    blades = {}
+    coverage = {}
     for label in ("packed", "loose", "edited"):
-        blades[label] = check_publication(root, label)
-        print(f"{label}: blades={blades[label]} {check_frames(root / label)}")
-    require(blades["packed"] == blades["loose"], "pack/loose grass counts differ")
+        coverage[label], blades = check_publication(root, label)
+        print(f"{label}: grass_covered_texels={coverage[label]} gpu_peak_blades={blades} "
+              f"{check_frames(root / label)}")
+    require(coverage["packed"] == coverage["loose"], "pack/loose grass mask coverage differs")
     if height_edit:
-        require(blades["edited"] == blades["packed"], "height-only edit changed the masked grass count")
+        require(coverage["edited"] == coverage["packed"], "height-only edit changed the grass mask")
     else:
-        require(blades["edited"] < blades["packed"], "terrain paint did not reduce masked grass")
+        require(coverage["edited"] < coverage["packed"], "terrain paint did not reduce grass mask coverage")
     packed, loose = (readback_hashes(root / label) for label in ("packed", "loose"))
     differing = {name for name in packed.keys() | loose.keys() if packed.get(name) != loose.get(name)}
     require(not differing, f"packed/loose readbacks differ: {sorted(differing)}")

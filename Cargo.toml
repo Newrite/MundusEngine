@@ -5,7 +5,7 @@ members = [
     "crates/mundus-viewer",
     "crates/mundus-world",
 ]
-exclude = ["vendor/bevy_pbr", "vendor/bevy_render", "vendor/bevy_water", "vendor/bevy_wilderness"]
+exclude = ["vendor/bevy_grass", "vendor/bevy_pbr", "vendor/bevy_render", "vendor/bevy_water", "vendor/bevy_wilderness"]
 resolver = "3"
 
 [patch.crates-io]
