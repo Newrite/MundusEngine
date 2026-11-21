@@ -361,7 +361,7 @@ impl MeshStream {
         let slot = *self.slots.get(id)?;
         (self.demand.contains_key(&slot) && self.index.meshes[slot].skin.is_none()).then(|| {
             let [a, b, c] = self.spatial_lods(slot).levels;
-            let extra = self.shadow.loaded.get(&slot).map(|l| {
+            let extra = self.shadow.confirmed(slot).map(|l| {
                 let tier = l.allocation.tier;
                 (
                     tier,
@@ -875,7 +875,7 @@ impl MeshStream {
                 .shadow
                 .loaded
                 .get(&slot)
-                .is_some_and(|l| l.allocation.tier == tier)
+                .is_some_and(|entry| entry.loaded.allocation.tier == tier)
             {
                 self.transfer_ready(slot, Self::promote_shadow, budget);
             } else if self

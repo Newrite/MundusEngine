@@ -26,13 +26,28 @@ impl Owner {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShadowView {
+    room: Entity,
+    camera: Entity,
+    sun: Entity,
+}
+
+pub(super) struct ShadowAllocation {
+    pub(super) loaded: Loaded,
+    view: Option<ShadowView>,
+    idle: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Prefetch {
     pub(super) budget: u64,
     error_texels: f32,
     slots: Vec<usize>,
+    retain_ready: bool,
+    view: Option<ShadowView>,
     pub(super) wanted: BTreeMap<usize, usize>,
-    pub(super) loaded: BTreeMap<usize, Loaded>,
+    pub(super) loaded: BTreeMap<usize, ShadowAllocation>,
     pub(super) loaded_bytes: u64,
     pub(super) failed: BTreeMap<usize, usize>,
     pub(super) admit: bool,
@@ -50,6 +65,7 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
         .filter(|&s| meshes.index.meshes[s].skin.is_none())
         .collect();
     meshes.shadow.budget = policy.prefetch_gpu_bytes;
+    meshes.shadow.retain_ready = policy.retain_ready_tiers;
     if meshes.shadow.slots.is_empty() {
         return;
     }
@@ -74,7 +90,8 @@ fn update_view(
     lights: Query<(&DirectionalLight, &CascadeShadowConfig, &Cascades)>,
 ) {
     let main = surface.main_camera;
-    let texel = stream.exterior_sun(&pilot.space).and_then(|sun| {
+    let sun = stream.exterior_sun(&pilot.space);
+    let mut texel = sun.and_then(|sun| {
         let (light, config, cascades) = lights.get(sun).ok()?;
         // Cascades are from the last completed PostUpdate; Bevy retains old
         // entries when a light is disabled. The render path checks again using
@@ -88,6 +105,19 @@ fn update_view(
         Some(cascades.cascades.get(&main)?.get(3)?.texel_size)
     });
     let meshes = &mut *meshes;
+    if meshes.shadow.retain_ready {
+        let owner = texel.and_then(|size| {
+            (size.is_finite() && size > 0.).then_some(ShadowView {
+                room: stream.ready_shadow_room(&pilot.space, main)?,
+                camera: main,
+                sun: sun?,
+            })
+        });
+        meshes.set_shadow_view(owner);
+        if owner.is_none() {
+            texel = None;
+        }
+    }
     let s = &mut meshes.shadow;
     s.admit = texel.is_some()
         && stream.loading().is_none()
@@ -96,10 +126,15 @@ fn update_view(
             .terrain_eye
             .as_ref()
             .is_none_or(|(space, _)| stream.ready(space));
-    for &slot in &s.slots {
+    for i in 0..s.slots.len() {
+        let slot = s.slots[i];
+        let main_pixels = demand.meshes.get(&slot).and_then(|d| d.main);
+        let main_draw = texel.is_some()
+            && main_pixels.is_some_and(|p| p > 0 || s.retain_ready)
+            && stream.has_static_mesh_draw(&pilot.space, slot);
         let target = texel.and_then(|texel| {
-            let pixels = demand.meshes.get(&slot)?.main?;
-            if pixels == 0 || !stream.has_static_mesh_draw(&pilot.space, slot) {
+            let pixels = main_pixels?;
+            if pixels == 0 || !main_draw {
                 return None;
             }
             let asset = &meshes.index.meshes[slot];
@@ -115,17 +150,46 @@ fn update_view(
             });
             target.filter(|&t| t != coarsest)
         });
-        if let Some(level) = target {
-            s.wanted.insert(slot, level);
-        } else {
-            s.wanted.remove(&slot);
-        }
+        s.set_target(slot, target, main_draw);
     }
     s.failed
         .retain(|slot, level| s.wanted.get(slot) == Some(level));
 }
 
+impl Prefetch {
+    fn set_target(&mut self, slot: usize, target: Option<usize>, main_draw: bool) {
+        if let Some(level) = target {
+            self.wanted.insert(slot, level);
+        } else {
+            self.wanted.remove(&slot);
+        }
+        if self.retain_ready
+            && let Some(allocation) = self.loaded.get_mut(&slot)
+        {
+            allocation.idle = target.is_none() && main_draw && allocation.view == self.view;
+        }
+    }
+
+    pub(super) fn confirmed(&self, slot: usize) -> Option<&Loaded> {
+        let entry = self.loaded.get(&slot)?;
+        (!self.retain_ready || (self.view.is_some() && self.view == entry.view))
+            .then_some(&entry.loaded)
+    }
+}
+
 impl MeshStream {
+    fn set_shadow_view(&mut self, owner: Option<ShadowView>) {
+        if self.shadow.view != owner {
+            self.shadow.view = owner;
+            self.shadow.failed.clear();
+            if let Some(job) = &mut self.job
+                && job.allocation.owner == Owner::Shadow
+            {
+                job.stale = true;
+            }
+        }
+    }
+
     pub(super) fn reject_shadow_upload(&mut self) {
         let job = self.job.as_ref().expect("pending upload");
         let r = job.allocation;
@@ -183,14 +247,26 @@ impl MeshStream {
     pub(super) fn publish_shadow(&mut self, mut loaded: Loaded, event: &str) {
         loaded.allocation.owner = Owner::Shadow;
         let (r, id) = (loaded.allocation, loaded.mesh.id());
-        let previous = self.shadow.loaded.insert(r.tier.slot, loaded);
+        let previous = self.shadow.loaded.insert(
+            r.tier.slot,
+            ShadowAllocation {
+                loaded,
+                view: self.shadow.view,
+                idle: false,
+            },
+        );
         debug_assert!(previous.is_none());
         self.shadow.loaded_bytes += r.bytes;
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
 
     pub(super) fn promote_shadow(&mut self, slot: usize) {
-        let mut next = self.shadow.loaded.remove(&slot).expect("shadow allocation");
+        let mut next = self
+            .shadow
+            .loaded
+            .remove(&slot)
+            .expect("shadow allocation")
+            .loaded;
         self.shadow.loaded_bytes -= next.allocation.bytes;
         next.allocation.owner = Owner::Visible;
         // The ownership event is written after insertion so total reservation
@@ -205,11 +281,13 @@ impl MeshStream {
         }
         let mut promote = Vec::new();
         let mut retire = Vec::new();
-        for (&slot, l) in &self.shadow.loaded {
-            let level = l.allocation.tier.level;
+        for (&slot, entry) in &self.shadow.loaded {
+            let level = entry.loaded.allocation.tier.level;
             if self.demand.get(&slot).is_some_and(|d| d.level() == level) {
                 promote.push(slot);
-            } else if self.shadow.wanted.get(&slot) != Some(&level) {
+            } else if self.shadow.confirmed(slot).is_none()
+                || (!entry.idle && self.shadow.wanted.get(&slot) != Some(&level))
+            {
                 retire.push(slot);
             }
         }
@@ -217,20 +295,51 @@ impl MeshStream {
             self.transfer_ready(slot, Self::promote_shadow, budget);
         }
         for slot in retire {
-            let loaded = self.shadow.loaded.remove(&slot).unwrap();
-            self.shadow.loaded_bytes -= loaded.allocation.bytes;
-            self.retire(loaded, "shadow_retire");
+            self.retire_shadow(slot);
         }
     }
 
+    fn retire_shadow(&mut self, slot: usize) -> u64 {
+        let loaded = self
+            .shadow
+            .loaded
+            .remove(&slot)
+            .expect("confirmed shadow allocation")
+            .loaded;
+        let bytes = loaded.allocation.bytes;
+        self.shadow.loaded_bytes -= bytes;
+        self.retire(loaded, "shadow_retire");
+        bytes
+    }
+
+    fn idle_shadow_bytes(&self) -> u64 {
+        self.shadow
+            .loaded
+            .values()
+            .filter(|entry| entry.idle)
+            .map(|entry| entry.loaded.allocation.bytes)
+            .sum()
+    }
+
     pub(super) fn release_shadow_bytes(&mut self, mut bytes: u64) {
+        if self.shadow.retain_ready {
+            let mut victims = Vec::new();
+            for (&slot, entry) in self.shadow.loaded.iter().rev().filter(|(_, e)| e.idle) {
+                if bytes == 0 {
+                    break;
+                }
+                bytes = bytes.saturating_sub(entry.loaded.allocation.bytes);
+                victims.push(slot);
+            }
+            for slot in victims {
+                self.retire_shadow(slot);
+            }
+        }
         while bytes > 0 {
-            let Some((_, l)) = self.shadow.loaded.pop_last() else {
+            let Some((&slot, _)) = self.shadow.loaded.last_key_value() else {
                 break;
             };
-            bytes = bytes.saturating_sub(l.allocation.bytes);
-            self.shadow.loaded_bytes -= l.allocation.bytes;
-            self.retire(l, "shadow_retire");
+            bytes = bytes.saturating_sub(self.retire_shadow(slot));
         }
     }
 
@@ -245,6 +354,7 @@ impl MeshStream {
             return;
         }
         let room = free.min(self.shadow.budget.saturating_sub(self.shadow_reserved()));
+        let mut idle_bytes = None;
         for (&slot, &level) in &self.shadow.wanted {
             let tier = Tier { slot, level };
             if self.confirmed(tier).is_some()
@@ -255,10 +365,224 @@ impl MeshStream {
                 continue;
             }
             let (_, bytes, read) = self.range_size(tier);
-            if bytes <= room && read <= self.budgets.read_bytes && self.device_fits(tier) {
+            if read > self.budgets.read_bytes || !self.device_fits(tier) {
+                continue;
+            }
+            if bytes <= room {
                 self.start(tier, level, Owner::Shadow);
                 return;
             }
+            if self.shadow.retain_ready
+                && bytes - room <= *idle_bytes.get_or_insert_with(|| self.idle_shadow_bytes())
+            {
+                self.release_shadow_bytes(bytes - room);
+                return;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::tasks::TaskPool;
+
+    fn view() -> ShadowView {
+        let mut world = World::new();
+        ShadowView {
+            room: world.spawn_empty().id(),
+            camera: world.spawn_empty().id(),
+            sun: world.spawn_empty().id(),
+        }
+    }
+
+    fn warm(slots: usize) -> (MeshStream, Assets<Mesh>) {
+        let mut s = super::super::tests::stream();
+        let mut assets = Assets::default();
+        s.shadow.retain_ready = true;
+        s.shadow.admit = true;
+        s.shadow.budget = 1 << 16;
+        s.set_shadow_view(Some(view()));
+        let mut asset = s.index.meshes[0].clone();
+        asset.lods.insert(
+            2,
+            mundus_world::MeshLod {
+                vertices: 6,
+                indices: 9,
+                error: 0.05,
+            },
+        );
+        Arc::make_mut(&mut s.index).meshes = vec![asset; slots];
+        for slot in 0..slots {
+            s.demand.insert(
+                slot,
+                Demand {
+                    main: Some(1),
+                    ..default()
+                },
+            );
+            s.confirm_test_lod(&mut assets, slot, 3);
+            s.confirm_test_lod(&mut assets, slot, 1);
+            s.shadow.set_target(slot, Some(1), true);
+            s.demand.get_mut(&slot).unwrap().main = Some(0);
+            s.confirm_test_lod(&mut assets, slot, 0);
+            assert!(s.shadow.confirmed(slot).is_some());
+        }
+        (s, assets)
+    }
+
+    #[test]
+    fn ready_shadow_tier_survives_main_downshift_and_returns_without_upload() {
+        let (mut s, mut assets) = warm(1);
+        let middle = s.shadow.confirmed(0).unwrap().mesh.id();
+        let bytes = s.shadow_reserved();
+        let generation = s.generation;
+        s.shadow.set_target(0, None, true);
+        s.demand.get_mut(&0).unwrap().main = Some(3);
+        s.reconcile();
+        assert_eq!(s.shadow_reserved(), bytes);
+        assert!(s.retired.iter().all(|(_, id)| *id != middle));
+        assert!(!s.spatial_lods(0).handles().contains(&Some(middle)));
+        s.shadow.set_target(0, Some(1), true);
+        s.demand.get_mut(&0).unwrap().main = Some(0);
+        s.confirm_test_lod(&mut assets, 0, 0);
+        s.reconcile();
+        let candidates = s.rigid_shadow_levels("test").unwrap();
+        assert!(candidates.iter().flatten().any(|(id, _)| *id == middle));
+        assert_eq!(
+            s.generation,
+            generation + 1,
+            "only the visible source was uploaded"
+        );
+        s.demand.get_mut(&0).unwrap().main = Some(1);
+        s.reconcile();
+        assert_eq!(s.selected(0).unwrap().1.id(), middle);
+        assert_eq!(s.shadow_reserved(), 0);
+    }
+
+    #[test]
+    fn portal_coverage_preempts_idle_before_wanted_and_waits_for_release() {
+        IoTaskPool::get_or_init(TaskPool::default);
+        let (mut s, _assets) = warm(2);
+        let idle = s.shadow.confirmed(0).unwrap().mesh.id();
+        let wanted = s.shadow.confirmed(1).unwrap().mesh.id();
+        s.shadow.set_target(0, None, true);
+        let asset = s.index.meshes[0].clone();
+        Arc::make_mut(&mut s.index).meshes.push(asset);
+        s.demand.insert(
+            2,
+            Demand {
+                portal: Some(3),
+                ..default()
+            },
+        );
+        s.budgets.gpu_bytes = s.reserved();
+        s.schedule();
+        assert_eq!(s.retired.len(), 1);
+        assert_eq!(s.retired[0].1, idle);
+        assert_eq!(s.shadow.confirmed(1).unwrap().mesh.id(), wanted);
+        assert_eq!(s.reserved(), s.budgets.gpu_bytes);
+        s.schedule();
+        assert!(s.job.is_none());
+        s.retired.clear(); // Render acknowledgement of both freed allocator slices.
+        s.schedule();
+        let tier = s.job.as_ref().unwrap().allocation.tier;
+        assert_eq!((tier.slot, tier.level), (2, 3));
+        assert!(s.reserved() <= s.budgets.gpu_bytes);
+    }
+
+    #[test]
+    fn foreign_room_or_portal_only_slot_cannot_use_retained_shadow_allocation() {
+        for portal_only in [true, false] {
+            let (mut s, _assets) = warm(1);
+            let old = s.shadow.confirmed(0).unwrap().mesh.id();
+            s.shadow.set_target(0, None, true);
+            if portal_only {
+                s.demand.insert(
+                    0,
+                    Demand {
+                        portal: Some(0),
+                        ..default()
+                    },
+                );
+                s.shadow.set_target(0, None, false);
+            } else {
+                let old_owner = s.shadow.view.unwrap();
+                s.set_shadow_view(Some(ShadowView {
+                    room: old_owner.camera,
+                    ..old_owner
+                }));
+                s.shadow.set_target(0, Some(1), true);
+                assert!(s.shadow.confirmed(0).is_none());
+            }
+            s.reconcile();
+            assert!(s.shadow.loaded.is_empty());
+            assert_eq!(s.retired[0].1, old);
+            assert!(
+                s.rigid_shadow_levels("test")
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .all(|(id, _)| *id != old)
+            );
+        }
+    }
+
+    #[test]
+    fn different_target_replaces_idle_tier_after_real_retirement() {
+        IoTaskPool::get_or_init(TaskPool::default);
+        let (mut s, _assets) = warm(1);
+        let old = s.shadow.confirmed(0).unwrap().mesh.id();
+        let bytes = s.shadow_reserved();
+        s.shadow.budget = bytes;
+        s.shadow.set_target(0, None, true);
+        s.shadow.set_target(0, Some(2), true);
+        s.reconcile();
+        s.schedule();
+        assert!(s.job.is_none());
+        assert_eq!(s.retired[0].1, old);
+        assert_eq!(s.shadow_reserved(), bytes);
+        s.retired.clear();
+        s.schedule();
+        let tier = s.job.as_ref().unwrap().allocation.tier;
+        assert_eq!((tier.slot, tier.level), (0, 2));
+        assert!(s.shadow_reserved() <= s.shadow.budget);
+    }
+
+    #[test]
+    fn new_shadow_request_can_reclaim_idle_capacity_without_evicting_wanted() {
+        IoTaskPool::get_or_init(TaskPool::default);
+        let (mut s, mut meshes) = warm(2);
+        s.shadow.budget = s.shadow_reserved();
+        let idle = s.shadow.confirmed(0).unwrap().mesh.id();
+        let wanted = s.shadow.confirmed(1).unwrap().mesh.id();
+        s.shadow.set_target(0, None, true);
+        let mesh = s.index.meshes[0].clone();
+        Arc::make_mut(&mut s.index).meshes.push(mesh);
+        s.demand.insert(
+            2,
+            Demand {
+                main: Some(0),
+                ..default()
+            },
+        );
+        s.confirm_test_lod(&mut meshes, 2, 3);
+        s.confirm_test_lod(&mut meshes, 2, 0);
+        s.shadow.set_target(2, Some(1), true);
+        s.schedule();
+        assert_eq!(s.retired.len(), 1);
+        assert_eq!(s.retired[0].1, idle);
+        assert_eq!(s.shadow.confirmed(1).unwrap().mesh.id(), wanted);
+        assert_eq!(s.shadow_reserved(), s.shadow.budget);
+        s.schedule();
+        assert!(s.job.is_none());
+        s.retired.clear();
+        s.schedule();
+        let request = s.job.as_ref().unwrap().allocation;
+        assert_eq!(
+            (request.tier.slot, request.tier.level, request.owner),
+            (2, 1, Owner::Shadow)
+        );
+        assert_eq!(s.shadow_reserved(), s.shadow.budget);
     }
 }

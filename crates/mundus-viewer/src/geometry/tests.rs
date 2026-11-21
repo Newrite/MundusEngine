@@ -2,7 +2,7 @@ use super::*;
 use bevy::tasks::TaskPool;
 use mundus_world::{Bounds, MeshLod, Pose, SpawnPoint, WORLD_FORMAT_VERSION, WorldRepresentation};
 
-fn stream() -> MeshStream {
+pub(super) fn stream() -> MeshStream {
     stream_with_evidence(None)
 }
 
@@ -63,11 +63,11 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
 }
 
 impl MeshStream {
-    fn reconcile(&mut self) {
+    pub(super) fn reconcile(&mut self) {
         self.reconcile_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
     }
 
-    fn schedule(&mut self) {
+    pub(super) fn schedule(&mut self) {
         self.schedule_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
     }
 
@@ -610,7 +610,7 @@ fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
         std::thread::yield_now();
     }
     s.poll(&mut meshes, &mut Assets::default()).unwrap();
-    let middle = s.shadow.loaded[&0].mesh.id();
+    let middle = s.shadow.confirmed(0).unwrap().mesh.id();
     assert!(
         s.rigid_shadow_levels("test")
             .unwrap()
@@ -633,7 +633,7 @@ fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
     s.shadow.wanted.insert(0, 1);
     s.demand.get_mut(&0).unwrap().main = Some(0);
     s.confirm_test_lod(&mut meshes, 0, 0);
-    assert_eq!(s.shadow.loaded[&0].mesh.id(), middle);
+    assert_eq!(s.shadow.confirmed(0).unwrap().mesh.id(), middle);
     assert_eq!(s.shadow_reserved(), bytes);
     // A different (portal) slot's cold coarse takes priority, even though the
     // main intermediate is still wanted. Bytes remain charged until release.
