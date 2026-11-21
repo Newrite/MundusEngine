@@ -19,10 +19,7 @@ use bevy::{
     },
 };
 use mundus_world::BaseGeometry;
-use std::{
-    any::TypeId,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(RenderApp)]
@@ -155,11 +152,9 @@ fn confirm(
         {
             return None;
         }
-        let material = materials.get(b.material.untyped())?;
-        let pair = allocators
-            .get(&TypeId::of::<StandardMaterial>())?
-            .sampled_texture_2d(material.binding, 1, 2)?;
-        (pair == (image.texture_view.id(), image.sampler.id())).then_some(Binding {
+        let pair =
+            super::raster_binding::prepared_pair(b.material, image, &materials, &allocators)?;
+        Some(Binding {
             candidate: b,
             view: pair.0,
             sampler: pair.1,

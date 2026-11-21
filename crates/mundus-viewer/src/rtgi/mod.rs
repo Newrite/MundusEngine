@@ -4,6 +4,7 @@ pub(crate) mod environment;
 mod exterior;
 mod gpu;
 mod horizon;
+mod raster_binding;
 mod scene;
 mod view;
 pub(crate) use view::Published;
