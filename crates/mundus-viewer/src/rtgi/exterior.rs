@@ -95,6 +95,7 @@ pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
 
 pub(super) struct Input {
     pub source: Arc<PlacementPages>,
+    pub environment: Arc<super::environment::Environment>,
     pub pages: Vec<usize>,
     pub region: Region,
     pub terrain: Option<(TerrainRayKey, Arc<TerrainRayGeometry>)>,
@@ -229,6 +230,14 @@ pub(super) fn update(
         let Some(draw) = page_draw(slot) else { return };
         plan.draws.push(draw);
     }
+    let Some(environment) = stream.placement_environment(&pilot.space, root, source) else {
+        plan.failed = true;
+        warn!(
+            "ray_irradiance fallback space={} reason=environment_bounds_unavailable",
+            pilot.space
+        );
+        return;
+    };
     let captured = if let Some(page) = page {
         let remaining = limit.checked_sub(start.elapsed()).filter(|t| !t.is_zero());
         let Some(remaining) = remaining else { return };
@@ -264,6 +273,7 @@ pub(super) fn update(
     );
     state.ready = Some(Arc::new(Input {
         source: source.clone(),
+        environment: environment.clone(),
         pages: plan.pages.clone(),
         region,
         terrain: captured,

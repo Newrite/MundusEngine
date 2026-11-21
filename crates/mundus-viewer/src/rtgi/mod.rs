@@ -1,4 +1,5 @@
 //! A room-owned, static diffuse bounce field for immutable mounted rigid scenes.
+pub(crate) mod environment;
 mod exterior;
 mod gpu;
 mod scene;
@@ -164,6 +165,8 @@ struct Runtime {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    app.world_mut().resource_mut::<Stream>().ray_environment =
+        Some(environment::EnvironmentBudget::new(settings.geometry_bytes));
     app.insert_resource(crate::terrain::ray::TerrainRaySources::new(
         settings.geometry_bytes,
     ))
