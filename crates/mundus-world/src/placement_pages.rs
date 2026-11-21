@@ -231,6 +231,24 @@ impl PlacementPages {
             .map_or(0, |env| env.byte_len)
     }
 
+    /// Mesh supplying the envelope of this placement in the validated snapshot.
+    pub(crate) fn placement_mesh(
+        &self,
+        placement: &Placement,
+    ) -> Result<Option<&crate::MeshAsset>, WorldError> {
+        let base = self
+            .geometry
+            .base(&self.world, &placement.base)
+            .ok_or_else(|| invalid("missing caster base"))?;
+        let crate::BaseGeometry::Mesh { mesh } = &base.geometry else {
+            return Ok(None);
+        };
+        self.geometry
+            .mesh(&self.world, mesh)
+            .map(Some)
+            .ok_or_else(|| invalid("missing caster mesh"))
+    }
+
     /// Conservative world-space geometry bounds, using the same lookup as page validation.
     pub fn placement_bounds(&self, placement: &Placement) -> Result<Bounds, WorldError> {
         placement.bounds_in_space(

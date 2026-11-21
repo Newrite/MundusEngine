@@ -53,6 +53,7 @@ pub struct Overrides {
     static_mesh_batch_cell_meters: Option<NonZeroU32>,
     #[serde(deserialize_with = "specified")]
     static_mesh_batch_spatial_lod: Option<bool>,
+    static_mesh_batch_deferred: Option<bool>,
     #[serde(deserialize_with = "specified")]
     mesh_retained_detail_bytes: Option<u64>,
     #[serde(deserialize_with = "specified")]
@@ -319,6 +320,7 @@ pub struct Settings {
     pub static_mesh_batch_gpu_bytes: u64,
     pub static_mesh_batch_cell_meters: NonZeroU32,
     pub static_mesh_batch_spatial_lod: bool,
+    pub static_mesh_batch_deferred: bool,
     pub mesh_retained_detail_bytes: u64,
     pub mesh_schedule_budget_us: NonZeroU64,
     pub placement_page_apply_budget_us: NonZeroU64,
@@ -409,6 +411,10 @@ impl Overrides {
                 .static_mesh_batch_cell_meters
                 .unwrap_or(DEFAULT_STATIC_MESH_BATCH_CELL_METERS),
             static_mesh_batch_spatial_lod: file.static_mesh_batch_spatial_lod.unwrap_or(false),
+            static_mesh_batch_deferred: self
+                .static_mesh_batch_deferred
+                .or(file.static_mesh_batch_deferred)
+                .unwrap_or(false),
             mesh_retained_detail_bytes: file.mesh_retained_detail_bytes.unwrap_or_default(),
             texture: self.texture.resolve(file.texture),
             texture_read_ahead: self
@@ -1364,6 +1370,14 @@ mod tests {
         let settings = resolve_args(std::iter::empty());
         assert!(settings.texture_read_ahead);
         assert_eq!(settings.static_mesh_batch_gpu_bytes, 0);
+        assert!(!settings.static_mesh_batch_deferred);
+        assert!(
+            Overrides::from_json(br#"{"static_mesh_batch_deferred":true}"#)
+                .unwrap()
+                .resolve(None, false, false)
+                .unwrap()
+                .static_mesh_batch_deferred
+        );
         assert_eq!(settings.static_mesh_batch_cell_meters.get(), 128);
         assert_eq!(settings.mesh_retained_detail_bytes, 0);
         assert_eq!(

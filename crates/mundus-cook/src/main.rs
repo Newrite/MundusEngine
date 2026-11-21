@@ -11,6 +11,7 @@ use mundus_world::{CookOptions, USER_LAYER_KEY};
 
 mod cache;
 mod mesh;
+mod sun_horizon;
 mod texture;
 use cache::ProductCache;
 
@@ -26,10 +27,13 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
-    if let [command, rest @ ..] = args.as_slice()
-        && command == Path::new("sun-horizon")
-    {
-        return sun_horizon(rest);
+    if let [command, rest @ ..] = args.as_slice() {
+        if command == Path::new("sun-horizon") {
+            return sun_horizon::run(rest, false);
+        }
+        if command == Path::new("sun-horizon-batch") {
+            return sun_horizon::run(rest, true);
+        }
     }
     if let [command, source, destination] = args.as_slice()
         && command == Path::new("texture")
@@ -133,67 +137,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// A derivative pack contains one independently resumable terrain region.
-fn sun_horizon(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
-    let [output, space, x, z, width, bytes, first, overlays @ ..] = args else {
-        return Err("usage: mundus-cook sun-horizon FRESH_PACK SPACE PAGE_X PAGE_Z BIN_METERS TABLE_BYTES SOURCE_PACK [OVERLAY_PACK ...]".into());
-    };
-    if output.exists() {
-        return Err("sun horizon output pack already exists".into());
-    }
-    let text = |p: &Path| {
-        p.to_str()
-            .ok_or("non-Unicode horizon argument")
-            .map(str::to_owned)
-    };
-    let space = text(space)?;
-    let coord = [text(x)?.parse()?, text(z)?.parse()?];
-    let mounts = std::iter::once(first)
-        .chain(overlays)
-        .map(|p| Mount::packed(p))
-        .collect::<io::Result<_>>()?;
-    let start = Instant::now();
-    let record = mundus_world::sun_horizon::bake(
-        &Vfs::new(mounts),
-        &space,
-        coord,
-        text(width)?.parse()?,
-        text(bytes)?.parse()?,
-    )?;
-    let encoded = record.to_bytes()?;
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let stage = tempfile::tempdir_in(parent)?;
-    let loose = stage.path().join("loose");
-    let key = mundus_world::sun_horizon::SunHorizon::key(&space, coord);
-    let path = loose.join(&key);
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(path, &encoded)?;
-    let packed = stage.path().join("packed");
-    publish(&Vfs::new(vec![Mount::loose(&loose)?]), &packed)?;
-    fs::rename(packed, output)?;
-    println!(
-        "sun horizon {key} intervals_per_face={} record_bytes={} bake_ms={:.3}",
-        record.heights[0].len(),
-        encoded.len(),
-        start.elapsed().as_secs_f64() * 1000.
-    );
-    Ok(())
-}
-
 fn require_fresh_destination(destination: &Path) -> io::Result<()> {
     match fs::symlink_metadata(destination) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!(
-                "loose destination already exists: {}",
-                destination.display()
-            ),
+            format!("destination already exists: {}", destination.display()),
         )),
     }
 }

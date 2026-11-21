@@ -178,6 +178,77 @@ fn overview_tiles_match_in_packed_and_loose_snapshots_and_rebuild_by_sample_depe
     assert_snapshot_eq(&revised, &edited_loose);
 }
 
+#[test]
+fn sun_horizon_batch_matches_single_pages_and_publishes_atomically() {
+    use mundus_world::sun_horizon::SunHorizon;
+    let temp = tempfile::tempdir().unwrap();
+    let dest = |name: &str| temp.path().join(name);
+    let source = dest("source");
+    write_overview_source(&source);
+    let scene_key = "world/portal-lab/overview.json";
+    let mut scene = SpaceScene::from_bytes(&fs::read(source.join(scene_key)).unwrap()).unwrap();
+    scene.sun = Some(mundus_world::Sun {
+        direction: [0.5, -1., 0.2],
+        color: [1.; 3],
+        illuminance: 1000.,
+        shadows: true,
+        shadow_distance: 100.,
+    });
+    write_json(&source, scene_key, &scene);
+    let run = || Command::new(env!("CARGO_BIN_EXE_mundus-cook"));
+    let pack = dest("source-pack");
+    successful_stdout(
+        run()
+            .arg("--placement-pages")
+            .arg(&source)
+            .arg(&pack)
+            .output()
+            .unwrap(),
+    );
+    let coords = dest("pages.json");
+    let batch = |output: &Path| {
+        run()
+            .arg("sun-horizon-batch")
+            .arg(output)
+            .arg("overview")
+            .arg(&coords)
+            .args(["2", "64"])
+            .arg(&pack)
+            .output()
+            .unwrap()
+    };
+    fs::write(&coords, "[[1,0],[0,0],[1,0]]").unwrap();
+    let overlay = dest("batch");
+    successful_stdout(batch(&overlay));
+    let result = Vfs::new(vec![Mount::packed(&overlay).unwrap()]);
+    assert_eq!(result.keys().unwrap().len(), 2);
+    for x in [0, 1] {
+        let single = dest(&format!("single-{x}"));
+        successful_stdout(
+            run()
+                .arg("sun-horizon")
+                .arg(&single)
+                .arg("overview")
+                .arg(x.to_string())
+                .args(["0", "2", "64"])
+                .arg(&pack)
+                .output()
+                .unwrap(),
+        );
+        let key = SunHorizon::key("overview", [x, 0]);
+        assert_eq!(
+            result.read(&key).unwrap(),
+            Vfs::new(vec![Mount::packed(&single).unwrap()])
+                .read(&key)
+                .unwrap()
+        );
+    }
+    let bad = dest("bad");
+    fs::write(&coords, "[[0,0],[999,999]]").unwrap();
+    assert!(!batch(&bad).status.success());
+    assert!(!bad.exists());
+}
+
 fn write_overview_source(source: &Path) -> (TerrainLayout, Terrain) {
     let [width, depth] = [83, 35];
     let terrain = Terrain {
