@@ -1361,20 +1361,31 @@ pub fn gpu_readiness(
         pipeline_ready(&pipelines, *id)
             .map_err(|err| format!("view {camera:?}, mesh {mesh:?}: {err}"))
     };
-    let render_ready =
-        |view: RoomView, (entity, mesh, material): RenderDrawAsset| -> Result<bool, String> {
-            let Some((mesh, material)) = mesh
-                .filter(|id| meshes.get(*id).is_some())
-                .zip(materials.get(material))
+    let render_ready = |view: RoomView,
+                        (entity, mesh, material): RenderDrawAsset,
+                        terrain: bool|
+     -> Result<bool, String> {
+        let Some((mesh, material)) = mesh
+            .filter(|id| meshes.get(*id).is_some())
+            .zip(materials.get(material))
+        else {
+            return Ok(false);
+        };
+        if mixed && material.properties.render_method == OpaqueRendererMethod::Deferred {
+            deferred.draw_ready(view.camera, entity, mesh, material, &pipelines)
+        } else if mixed && terrain {
+            let owner = RetainedViewEntity::new(view.camera.into(), None, 0);
+            let Some(&pipeline) = specialized
+                .get(&owner)
+                .and_then(|draws| draws.get(&MainEntity::from(entity)))
             else {
                 return Ok(false);
             };
-            if mixed && material.properties.render_method == OpaqueRendererMethod::Deferred {
-                deferred.draw_ready(view.camera, entity, mesh, material, &pipelines)
-            } else {
-                draw_ready(view.camera, entity)
-            }
-        };
+            deferred.terrain_ready(view.camera, entity, mesh, material, pipeline, &pipelines)
+        } else {
+            draw_ready(view.camera, entity)
+        }
+    };
     let placement_ready = |view: RoomView, draws: &PlacementDraws| -> Result<bool, String> {
         if draws
             .mesh_groups
@@ -1385,7 +1396,7 @@ pub fn gpu_readiness(
         }
         let mut ready = true;
         for draw in draws.draws() {
-            ready &= render_ready(view, draw)?;
+            ready &= render_ready(view, draw, false)?;
         }
         for (i, &count) in draws.static_draws.counts.iter().enumerate() {
             let (entity, mesh, _) = draws.assets[draws.static_draws.start + i];
@@ -1435,8 +1446,10 @@ pub fn gpu_readiness(
                     && room.covered()
                     && let Some(shadow_batches) = shadows_for(view)?
                     && placement_ready(view, &room.placements)?
-                    && room.terrain_draws.values().copied().chain(room.water_draws.iter().copied())
-                        .try_fold(true, |ok, draw| Ok::<_, String>(ok & render_ready(view, draw)?))?
+                    && room.terrain_draws.values().copied()
+                        .try_fold(true, |ok, draw| Ok::<_, String>(ok & render_ready(view, draw, true)?))?
+                    && room.water_draws.iter().copied()
+                        .try_fold(true, |ok, draw| Ok::<_, String>(ok & render_ready(view, draw, false)?))?
                 {
                     if room.placements.pose_bytes != 0 {
                         info!("skin_gpu_ready space={name} pose_reserved_bytes={} staging_bytes={} current_buffer_bytes={} previous_buffer_bytes={}",

@@ -1,5 +1,6 @@
 mod authoring_residency;
 mod batch;
+mod coarse_draw;
 mod depth_motion;
 mod geometry;
 mod large_terrain_edit;
