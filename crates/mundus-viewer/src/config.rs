@@ -23,6 +23,9 @@ pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32:
 pub(crate) const DEFAULT_MESH_SCHEDULE_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
 pub(crate) const DEFAULT_GRASS_CANDIDATES_PER_PAGE: usize = 32_768;
 pub(crate) const DEFAULT_TERRAIN_DETAIL_RADIUS_METERS: f32 = 6.5;
+pub(crate) const DEFAULT_TERRAIN_RESIDENCY_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
+pub(crate) const DEFAULT_TERRAIN_OVERVIEW_STALL_TIMEOUT_MS: NonZeroU64 =
+    NonZeroU64::new(200).unwrap();
 pub(crate) const DEFAULT_TERRAIN_EDIT_CAPTURE_BUDGET_US: NonZeroU64 =
     NonZeroU64::new(1_000).unwrap();
 const MAX_GRASS_CANDIDATES_PER_PAGE: usize = 131_072;
@@ -61,6 +64,10 @@ pub struct Overrides {
     terrain_detail_radius_meters: Option<f32>,
     #[serde(deserialize_with = "specified")]
     terrain_edit_capture_budget_us: Option<NonZeroU64>,
+    #[serde(deserialize_with = "specified")]
+    terrain_residency_budget_us: Option<NonZeroU64>,
+    #[serde(deserialize_with = "specified")]
+    terrain_overview_stall_timeout_ms: Option<NonZeroU64>,
     #[serde(deserialize_with = "object")]
     pub terrain_overview: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -298,6 +305,8 @@ pub struct Settings {
     pub grass_candidates_per_page: usize,
     pub terrain_detail_radius_meters: f32,
     pub terrain_edit_capture_budget_us: NonZeroU64,
+    pub terrain_residency_budget_us: NonZeroU64,
+    pub terrain_overview_stall_timeout_ms: NonZeroU64,
     pub terrain_overview: Budgets,
     pub resolution: WindowResolution,
     pub present_mode: PresentMode,
@@ -394,6 +403,14 @@ impl Overrides {
                 .terrain_edit_capture_budget_us
                 .or(file.terrain_edit_capture_budget_us)
                 .unwrap_or(DEFAULT_TERRAIN_EDIT_CAPTURE_BUDGET_US),
+            terrain_residency_budget_us: self
+                .terrain_residency_budget_us
+                .or(file.terrain_residency_budget_us)
+                .unwrap_or(DEFAULT_TERRAIN_RESIDENCY_BUDGET_US),
+            terrain_overview_stall_timeout_ms: self
+                .terrain_overview_stall_timeout_ms
+                .or(file.terrain_overview_stall_timeout_ms)
+                .unwrap_or(DEFAULT_TERRAIN_OVERVIEW_STALL_TIMEOUT_MS),
             terrain_overview: self.terrain_overview.with_defaults(
                 file.terrain_overview,
                 Budgets {
@@ -744,6 +761,31 @@ mod tests {
         assert_eq!(parse(br#"{"mesh_schedule_budget_us":27}"#).unwrap(), 27);
         for value in ["0", "-1", "1.5", "null"] {
             assert!(parse(format!(r#"{{"mesh_schedule_budget_us":{value}}}"#).as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn terrain_residency_budget_and_overview_timeout_require_positive_integers() {
+        let parse = |json: &str| -> Result<[u64; 2], Box<dyn Error>> {
+            let settings = Overrides::from_json(json.as_bytes())?.resolve(None, false, false)?;
+            Ok([
+                settings.terrain_residency_budget_us.get(),
+                settings.terrain_overview_stall_timeout_ms.get(),
+            ])
+        };
+        assert_eq!(parse("{}").unwrap(), [1_000, 200]);
+        assert_eq!(
+            parse(r#"{"terrain_residency_budget_us":1,"terrain_overview_stall_timeout_ms":350}"#)
+                .unwrap(),
+            [1, 350]
+        );
+        for key in [
+            "terrain_residency_budget_us",
+            "terrain_overview_stall_timeout_ms",
+        ] {
+            for value in ["0", "-1", "1.5", "null"] {
+                assert!(parse(&format!(r#"{{"{key}":{value}}}"#)).is_err());
+            }
         }
     }
 

@@ -115,6 +115,7 @@ impl Harness {
         t.overview
             .update(
                 t.frame,
+                Instant::now(),
                 &t.vfs,
                 t.delay,
                 t.device_limit,

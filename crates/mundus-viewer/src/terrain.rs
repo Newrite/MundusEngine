@@ -19,14 +19,15 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
     num::NonZeroU64,
+    ops::Bound::{Excluded, Unbounded},
     path::Path,
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
-    Pilot, editor::Editor, environment::GrassCounts, geometry::handle_text, render::Surface,
-    residency::Budgets, stream::Stream,
+    Pilot, editor::Editor, environment::GrassCounts, frame_budget::FrameBudget,
+    geometry::handle_text, render::Surface, residency::Budgets, stream::Stream,
 };
 use bevy::{
     app::AppExit,
@@ -511,6 +512,30 @@ pub(crate) struct StartupTerrainCoverage {
     pub overview: overview::StartupOverview,
 }
 
+// Limits outstanding retirement records while the render world is delayed.
+const RETIREMENT_BACKLOG: usize = 2 * 5 * 5;
+
+type ResidentPage = (Arc<str>, usize);
+
+#[derive(Default)]
+struct ResidencyScan {
+    after: Option<ResidentPage>,
+    requested: bool,
+}
+
+impl ResidencyScan {
+    fn pending(&self) -> bool {
+        self.requested || self.after.is_some()
+    }
+}
+
+#[derive(Default)]
+struct CoarseRecovery {
+    after: Option<ResidentPage>,
+    spare_coarse: bool,
+    revisit: bool,
+}
+
 #[derive(Resource)]
 pub(crate) struct TerrainStream {
     live_trace: Option<live::Trace>,
@@ -520,6 +545,9 @@ pub(crate) struct TerrainStream {
     grass_candidates_per_page: usize,
     detail_radius_meters: f32,
     edit_capture_budget_us: NonZeroU64,
+    residency_budget: Duration,
+    residency_scan: ResidencyScan,
+    coarse_recovery: Option<CoarseRecovery>,
     live_capture_after: Option<Arc<str>>,
     appearance: Option<Arc<TerrainAppearance>>,
     grass_surface: Option<grass::Surface>,
@@ -570,6 +598,11 @@ impl TerrainStream {
             grass_candidates_per_page,
             detail_radius_meters,
             edit_capture_budget_us: crate::config::DEFAULT_TERRAIN_EDIT_CAPTURE_BUDGET_US,
+            residency_budget: Duration::from_micros(
+                crate::config::DEFAULT_TERRAIN_RESIDENCY_BUDGET_US.get(),
+            ),
+            residency_scan: ResidencyScan::default(),
+            coarse_recovery: None,
             live_capture_after: None,
             appearance: None,
             grass_surface: None,
@@ -602,6 +635,17 @@ impl TerrainStream {
 
     pub(crate) fn with_edit_capture_budget(mut self, micros: NonZeroU64) -> Self {
         self.edit_capture_budget_us = micros;
+        self
+    }
+
+    pub(crate) fn with_residency_budget(mut self, micros: NonZeroU64) -> Self {
+        self.residency_budget = Duration::from_micros(micros.get());
+        self
+    }
+
+    pub(crate) fn with_overview_stall_timeout(mut self, millis: NonZeroU64) -> Self {
+        self.overview
+            .set_stall_timeout(Duration::from_millis(millis.get()));
         self
     }
 
@@ -1081,81 +1125,137 @@ impl TerrainStream {
         self.retire(detail.allocation, "retire")?;
         self.note("downgrade", &r, Some(id), 0, GrassCounts::default())
     }
-    fn reconcile(&mut self, stream: &mut Stream, commands: &mut Commands) -> io::Result<()> {
-        let radius = self.radius();
-        let mut downgrade = None;
-        for (name, room) in &mut self.rooms {
-            for (&i, p) in &mut room.pages {
-                let distance =
-                    room.eye
-                        .filter(|_| room.detail_visible)
-                        .map_or(f32::INFINITY, |eye| {
-                            let [min, max] = p.bounds;
-                            eye.distance(eye.clamp(min, max))
-                        });
-                if !room.allowed || distance > radius {
-                    if p.fine.is_some() {
-                        downgrade = Some((name.clone(), i));
-                        break;
-                    }
-                    p.held = false;
-                    p.failed = false;
-                }
-            }
-            if downgrade.is_some() {
-                break;
+    fn next_resident_page(&self, after: Option<&ResidentPage>) -> Option<ResidentPage> {
+        if let Some((name, index)) = after {
+            if let Some(room) = self.rooms.get(name)
+                && let Some((&next, _)) = room.pages.range((Excluded(index), Unbounded)).next()
+            {
+                return Some((name.clone(), next));
             }
         }
-        if let Some((name, i)) = downgrade {
-            self.downgrade(&name, i, stream, commands)?;
-            self.needs_work = true;
-        }
+        let start = after.map_or(Unbounded, |(name, _)| Excluded(name));
+        self.rooms
+            .range((start, Unbounded))
+            .find_map(|(name, room)| Some((name.clone(), *room.pages.first_key_value()?.0)))
+    }
+
+    fn withdraw_editor_terrain(
+        &mut self,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<()> {
         let suspended: Vec<_> = self
             .rooms
             .iter()
-            .filter(|(_, r)| !r.allowed && !r.edits.staged.is_empty())
-            .map(|(space, _)| space.clone())
+            .filter(|(_, room)| !room.allowed)
+            .map(|(name, _)| name.clone())
             .collect();
-        for space in suspended {
-            self.release_staged(&space)?;
-        }
-        let abandoned: Vec<_> = self
-            .rooms
-            .values_mut()
-            .filter(|r| !r.allowed)
-            .filter_map(|r| r.bootstrap.as_mut())
-            .flat_map(|bootstrap| std::mem::take(bootstrap).into_allocations())
-            .collect();
-        for a in abandoned {
-            self.retire(a, "discard")?;
-        }
-        // Retire one obsolete surface per update. Editor withdrawal stays atomic.
-        let evict = self.rooms.iter().find_map(|(name, room)| {
-            let key = room.pages.iter().rev().find_map(|(&i, p)| {
-                ((!room.main && !room.allowed) || !room.wants_coarse(p.coarse.request.coord))
-                    .then_some(i)
-            })?;
-            Some((name.clone(), key))
-        });
-        if let Some((name, key)) = evict {
-            if self.rooms[&name].source.is_editor() && !self.rooms[&name].source.local() {
-                self.rooms.get_mut(&name).unwrap().bootstrap = Some(default());
-                while let Some((_, page)) = self.rooms.get_mut(&name).unwrap().pages.pop_last() {
+        for name in suspended {
+            self.release_staged(&name)?;
+            let room = self.rooms.get_mut(&name).expect("suspended room");
+            if let Some(bootstrap) = &mut room.bootstrap {
+                for allocation in std::mem::take(bootstrap).into_allocations() {
+                    self.retire(allocation, "discard")?;
+                }
+            }
+            let room = self.rooms.get_mut(&name).expect("suspended room");
+            // A whole non-local authoring room and its staged edits withdraw together.
+            if !room.main
+                && room.source.is_editor()
+                && !room.source.local()
+                && !room.pages.is_empty()
+            {
+                room.bootstrap = Some(default());
+                for page in std::mem::take(&mut room.pages).into_values() {
                     self.evict(&name, page, stream, commands)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile(
+        &mut self,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<()> {
+        if !self.residency_scan.pending() {
+            return Ok(());
+        }
+        while self.retired.len() < RETIREMENT_BACKLOG {
+            let Some(step) = budget.run(|| Some(self.reconcile_page(stream, commands))) else {
+                break;
+            };
+            if !step? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_page(&mut self, stream: &mut Stream, commands: &mut Commands) -> io::Result<bool> {
+        if self.residency_scan.after.is_none() {
+            self.residency_scan.requested = false;
+        }
+        let Some((name, index)) = self.next_resident_page(self.residency_scan.after.as_ref())
+        else {
+            self.residency_scan.after = None;
+            return Ok(false);
+        };
+        let radius = self.radius();
+        let room = &self.rooms[&name];
+        let page = &room.pages[&index];
+        let coord = page.coarse.request.coord;
+        if (!room.main && !room.allowed) || !room.wants_coarse(coord) {
+            if !self.has_evict_space(room, page) {
+                self.residency_scan.requested = true;
+                return Ok(false);
+            }
+            self.evict_page(&name, index, stream, commands)?;
+            self.needs_work = true;
+        } else if !room.allowed || room.distance(coord) > radius {
+            if page.fine.is_some() {
+                self.downgrade(&name, index, stream, commands)?;
+                self.needs_work = true;
             } else {
                 let page = self
                     .rooms
                     .get_mut(&name)
                     .unwrap()
                     .pages
-                    .remove(&key)
+                    .get_mut(&index)
                     .unwrap();
-                self.evict(&name, page, stream, commands)?;
+                page.held = false;
+                page.failed = false;
             }
-            self.needs_work = true;
         }
-        Ok(())
+        self.residency_scan.after = Some((name, index));
+        Ok(true)
+    }
+
+    fn has_evict_space(&self, room: &Room, page: &Draw) -> bool {
+        let count = 1
+            + usize::from(page.fine.is_some())
+            + usize::from(room.edits.staged.contains_key(&page.coarse.request.coord));
+        count <= RETIREMENT_BACKLOG.saturating_sub(self.retired.len())
+    }
+
+    fn evict_page(
+        &mut self,
+        name: &str,
+        index: usize,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<()> {
+        let page = self
+            .rooms
+            .get_mut(name)
+            .expect("current room")
+            .pages
+            .remove(&index)
+            .expect("resident page");
+        self.evict(name, page, stream, commands)
     }
 
     fn evict(
@@ -1262,6 +1362,7 @@ impl TerrainStream {
                     grass_entities,
                 });
                 p.held = false;
+                self.coarse_recovery = None;
             }
         }
         self.note("attach", &r, Some(id), 0, counts)
@@ -1637,6 +1738,8 @@ impl TerrainStream {
         &mut self,
         order: &[Arc<str>],
         slots: usize,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
+        recovery: &mut Option<CoarseRecovery>,
         stream: &mut Stream,
         commands: &mut Commands,
     ) -> io::Result<bool> {
@@ -1678,7 +1781,7 @@ impl TerrainStream {
                 return Ok(true);
             }
             if cost.gpu > self.budgets.gpu_bytes - self.reserved {
-                self.make_coarse_space(cost.gpu, stream, commands)?;
+                self.make_coarse_space(cost.gpu, recovery.take(), budget, stream, commands)?;
                 return Ok(true);
             }
             free_read -= cost.read;
@@ -1710,13 +1813,12 @@ impl TerrainStream {
 
     fn schedule(
         &mut self,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
         stream: &mut Stream,
         commands: &mut Commands,
         editor: Option<&Editor>,
     ) -> io::Result<()> {
-        // Backpressure also bounds the render-world release scan if the device
-        // lags while the camera repeatedly abandons different terrain windows.
-        const RETIREMENT_BACKLOG: usize = 2 * 5 * 5;
+        let mut recovery = self.coarse_recovery.take();
         let parallel = self.allows_parallel_coarse(editor);
         if self.device_limit == 0
             || self.retired.len() >= RETIREMENT_BACKLOG
@@ -1739,7 +1841,14 @@ impl TerrainStream {
             let retirement_slots =
                 RETIREMENT_BACKLOG - self.retired.len() - usize::from(self.job.is_some());
             let slots = coarse_slots.min(retirement_slots);
-            if self.schedule_parallel_coarse(&order, slots, stream, commands)? || self.job.is_some()
+            if self.schedule_parallel_coarse(
+                &order,
+                slots,
+                budget,
+                &mut recovery,
+                stream,
+                commands,
+            )? || self.job.is_some()
             {
                 return Ok(());
             }
@@ -1751,7 +1860,7 @@ impl TerrainStream {
                     !self.rooms[name].main,
                 )
             });
-            if self.schedule_edits(&order, stream, commands, editor)? {
+            if self.schedule_edits(&order, budget, stream, commands, editor)? {
                 return Ok(());
             }
             order.sort_by_key(|name| !self.rooms[name].main);
@@ -1790,7 +1899,7 @@ impl TerrainStream {
             if r.cost.gpu <= free {
                 return self.start(r, editor);
             }
-            return self.make_coarse_space(r.cost.gpu, stream, commands);
+            return self.make_coarse_space(r.cost.gpu, recovery.take(), budget, stream, commands);
         }
         for name in order {
             let room = &self.rooms[&name];
@@ -1831,36 +1940,66 @@ impl TerrainStream {
     fn make_coarse_space(
         &mut self,
         requested: u64,
+        recovery: Option<CoarseRecovery>,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
         stream: &mut Stream,
         commands: &mut Commands,
     ) -> io::Result<()> {
         // Pending releases stay charged until render-world acknowledgement.
         let shortfall = requested - (self.budgets.gpu_bytes - self.reserved);
-        if self.retired.iter().map(|a| a.request.cost.gpu).sum::<u64>() >= shortfall {
-            return Ok(());
-        }
-        // New coverage may displace optional pages, one confirmed retirement per update.
-        let victim = self.rooms.iter().find_map(|(n, r)| {
-            Some((
-                n.clone(),
-                *r.pages.iter().find(|(_, p)| p.fine.is_some())?.0,
-            ))
-        });
-        if let Some((n, i)) = victim {
-            self.downgrade(&n, i, stream, commands)?;
-        } else if let Some((name, i)) = self.rooms.iter().find_map(|(name, room)| {
-            if !room.source.local() {
-                return None;
+        let mut pending: u64 = self.retired.iter().map(|a| a.request.cost.gpu).sum();
+        let mut recovery = recovery.unwrap_or_default();
+        while pending < shortfall && self.retired.len() < RETIREMENT_BACKLOG {
+            let first = self.retired.len();
+            let Some(step) =
+                budget.run(|| Some(self.recover_coarse_page(&mut recovery, stream, commands)))
+            else {
+                self.coarse_recovery = Some(recovery);
+                break;
+            };
+            if !step? {
+                break;
             }
-            let (&i, _) = room.pages.iter().find(|(_, draw)| {
-                !room.allowed || !room.cores.contains(draw.coarse.request.coord)
-            })?;
-            Some((name.clone(), i))
-        }) {
-            let draw = self.rooms.get_mut(&name).unwrap().pages.remove(&i).unwrap();
-            self.evict(&name, draw, stream, commands)?;
+            pending += self.retired[first..]
+                .iter()
+                .map(|a| a.request.cost.gpu)
+                .sum::<u64>();
         }
         Ok(())
+    }
+
+    fn recover_coarse_page(
+        &mut self,
+        recovery: &mut CoarseRecovery,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<bool> {
+        let Some((name, index)) = self.next_resident_page(recovery.after.as_ref()) else {
+            if !recovery.spare_coarse {
+                recovery.spare_coarse = true;
+                recovery.after = None;
+                return Ok(true);
+            }
+            // Changed demand can make a page we already visited disposable.
+            if recovery.revisit {
+                self.coarse_recovery = Some(CoarseRecovery::default());
+            }
+            return Ok(false);
+        };
+        let room = &self.rooms[&name];
+        let page = &room.pages[&index];
+        if !recovery.spare_coarse {
+            if page.fine.is_some() {
+                self.downgrade(&name, index, stream, commands)?;
+            }
+        } else if room.source.local()
+            && (!room.allowed || !room.cores.contains(page.coarse.request.coord))
+            && self.has_evict_space(room, page)
+        {
+            self.evict_page(&name, index, stream, commands)?;
+        }
+        recovery.after = Some((name, index));
+        Ok(true)
     }
 }
 
@@ -1904,10 +2043,21 @@ pub(crate) fn update(
                 terrain.changed(&space, epoch, dirty)?;
             }
         }
-        if terrain.needs_work || terrain.job.is_some() || !terrain.coarse_jobs.is_empty() {
-            if std::mem::take(&mut terrain.needs_work) {
-                terrain.reconcile(&mut stream, &mut commands)?;
+        let changed = std::mem::take(&mut terrain.needs_work);
+        if changed
+            || terrain.job.is_some()
+            || !terrain.coarse_jobs.is_empty()
+            || terrain.residency_scan.pending()
+            || terrain.coarse_recovery.is_some()
+        {
+            if changed {
+                terrain.withdraw_editor_terrain(&mut stream, &mut commands)?;
+                terrain.residency_scan.requested = true;
+                if let Some(recovery) = &mut terrain.coarse_recovery {
+                    recovery.revisit = true;
+                }
             }
+            let mut residency = FrameBudget::new(terrain.residency_budget, Instant::now);
             terrain.poll(
                 &mut stream,
                 &mut pages,
@@ -1918,11 +2068,18 @@ pub(crate) fn update(
             for (space, room) in &terrain.rooms {
                 stream.set_coverage(space, room.covered());
             }
-            terrain.schedule(&mut stream, &mut commands, editor.as_deref())?;
+            terrain.schedule(
+                &mut residency,
+                &mut stream,
+                &mut commands,
+                editor.as_deref(),
+            )?;
+            terrain.reconcile(&mut residency, &mut stream, &mut commands)?;
         }
         let terrain = &mut *terrain;
         terrain.overview.update(
             terrain.frame,
+            Instant::now(),
             &terrain.vfs,
             terrain.delay,
             terrain.device_limit,
@@ -1965,7 +2122,9 @@ pub(crate) fn observe_gpu(
         return;
     }
     let result = (|| -> io::Result<()> {
-        stream.overview.observe(&meshes, &allocator, &gpu)?;
+        stream
+            .overview
+            .observe(Instant::now(), &meshes, &allocator, &gpu)?;
         if let Some(job) = stream.job.take() {
             stream.job = stream.observe_job(job, &meshes, &allocator, &gpu)?;
         }
