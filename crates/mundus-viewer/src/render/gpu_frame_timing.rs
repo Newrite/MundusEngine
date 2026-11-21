@@ -23,6 +23,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+mod c3_reuse;
 mod shadows;
 mod timeline;
 mod writer;
@@ -174,7 +175,12 @@ pub(crate) fn install(
     let timeline_csv = BufWriter::new(File::create(directory.join("frame_timeline.csv"))?);
     let uploads = BufWriter::new(File::create(directory.join("static_model_uploads.csv"))?);
     let shadow_csv = shadow_diagnostics
-        .then(|| File::create(directory.join("shadow-cascade-workload.csv")).map(BufWriter::new))
+        .then(|| -> io::Result<_> {
+            Ok((
+                BufWriter::new(File::create(directory.join("shadow-cascade-workload.csv"))?),
+                BufWriter::new(File::create(directory.join("c3-reuse.csv"))?),
+            ))
+        })
         .transpose()?;
     let (jobs, receiver) = sync_channel(128);
     let writer = thread::Builder::new()
@@ -185,6 +191,7 @@ pub(crate) fn install(
     timeline::install(app, clock, extracted_row.clone(), jobs.clone());
     if shadow_diagnostics {
         shadows::install(app, mask_bypass_cascade);
+        c3_reuse::install(app);
     }
     app.sub_app_mut(RenderApp)
         .init_resource::<StaticMeshUploadStats>()

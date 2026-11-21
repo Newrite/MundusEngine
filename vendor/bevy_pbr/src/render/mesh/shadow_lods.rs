@@ -56,6 +56,19 @@ impl StaticMeshShadowLods {
         self.targets.clear();
     }
 
+    /// Prepared source and replacement mesh IDs for this shadow view. The draw
+    /// still checks the material and physical allocations before binding them.
+    pub fn candidates(
+        &self,
+        view: Entity,
+    ) -> impl Iterator<Item = (AssetId<Mesh>, AssetId<Mesh>)> + '_ {
+        (self.view == Some(view))
+            .then_some(&self.targets)
+            .into_iter()
+            .flatten()
+            .map(|(&source, &target)| (source, target))
+    }
+
     /// Register the first compatible resident alternative. The caller supplies
     /// candidates in preference order and certifies their geometric error.
     pub fn try_insert(

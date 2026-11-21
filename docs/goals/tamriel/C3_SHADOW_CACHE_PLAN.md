@@ -22,6 +22,34 @@
 
 **Blockers before an enabled path.** The viewer currently has per-camera caster visibility and per-view draw bins, but no authoritative static-depth revision across mesh, material, instance-range and editor owners. The stock C3 visibility list can omit guard-band contributors. The borrowed shared slice has no cache ownership or copy-destination usage. The existing phase renders the entire list; the two subsets require a deterministic partition preserving draw order where it affects depth. These are implementation dependencies, including the ability to use the chosen matrix before main-world light culling and to bind its matching per-view uniforms. First collect a bounded trace of hypothetical hits/misses and reasons, transform coverage, static revisions, and actual static/dynamic draws. If the sweep offers too few reusable frames even with a guard, stop before changing atlas lifetime.
 
+## Measured feasibility of a whole-space revision
+
+The ordinary and Tracy `4e522a6` captures contain full route poses, prepared static page writes by flight row, and C3 membership every eighth row. The replay used the matching grounded pack's authored sun, both 150 m/s legs, 3440×1440, 2048² depth, a 40 m first split, 5800 m final split, Bevy's 20% overlap and the viewer's default perspective projection. It counts every accepted moving row with a ready room. The box fits all eight current overlap-slice corners in light space, adds 32 stock texels on each XY and Z side, resnaps the enlarged producer, and reserves three Gaussian texels plus the light's normal and depth bias. Density changes from 6.0762 to 6.2661 m/texel. This independent double-precision reconstruction matched the captured stock texel size on all 755 sampled main C3 views. [Ordinary measurements](../../../artifacts/coastal-highlands/c3-reuse-bba898c/ordinary.json) · [Tracy measurements](../../../artifacts/coastal-highlands/c3-reuse-bba898c/tracy.json)
+
+| Accepted moving frames | Ordinary | Tracy |
+| --- | ---: | ---: |
+| Total | 3,207 | 2,873 |
+| Geometry-only candidate | 2,996 | 2,662 |
+| Observed static page write | 2,480 | 2,463 |
+| Guard miss after accounting for writes | 12 | 12 |
+| Remaining candidates | 715 (22.3%) | 398 (13.9%) |
+| Same snapped XY as prior pose | 159 | 81 |
+| Of these, depth endpoint changed by more than 1 cm | 159 | 81 |
+
+The archive write signal applies to the whole scene. Some uploads can re-encode identical poses or affect groups outside a tile. A change in sampled alpha, physical LOD or caster membership can also occur without a page write. Under this particular invalidate-on-write policy the remaining rows bound prospective reuse from above. Actual certified hits total zero. A private depth import would transfer 16 MiB per represented frame even on a refresh. Median prepared C3 membership was 14,207 rigid groups and 147 batchable bins in ordinary motion. The archive has no separate static raster, import, or dynamic overlay pass. The GPU cost of each is unknown. Keep the transient atlas. These classical sun-visibility diagnostics are independent of the indirect lighting ray scene and reflection pipeline.
+
+With flight GPU timing and shadow cascade diagnostics enabled, `c3-reuse.csv` records one gate outcome per offered flight row. The live probe uses the actual Bevy C3 matrix, full logical camera/light generations, split, viewport, light rotation and bias, and guarded producing matrix. It observes all mesh/material/image publications, changes to static group poses/source/visibility, group removals, prepared page writes and changes to the C3 prepared replacement pairs. More than 128 alternatives, missing prepare/phase/queue information or a pending queue invalidate the candidate. The probe retains one anchor and uses the flight writer's bounded channel. Join by `flight_row` for the existing every-eighth-row physical workload. Missing rows and unsupported filters require a new producer. The global publication signal may include unrelated assets. Guard-band caster collection, static/dynamic partition, allocator/texture lifetime and per-space silhouette certification remain open. The live outcome `candidate_content_uncertified` carries no permission to skip a draw.
+
+A second diagnostic evaluates each cooked mesh's coarsest tier against **every** possible authored source tier at the stricter stock half-texel limit. Seven meshes qualify, including opaque snag trunks and alpha-masked shrubs. Applying those fixed tiers to the observed ready groups while preserving the original material saves only 1.00M / 2.35M ordinary p50/p95 triangle inputs (1.16M / 2.36M Tracy). The ordinary baseline was 108.80M / 184.66M. A repeatable B config adds those IDs to the current policy and keeps geometry fallback, six-crown policy and the existing 128 KiB cap. These counts assume physical eligibility and residence. The capture provides no GPU timing or image comparison for B. [Fixed-tier B config](../../../artifacts/coastal-highlands/c3-reuse-bba898c/fixed-coarsest-B.json) · [Replay and regenerate](../../../tools/study_c3_reuse.py)
+
+From a checkout with the archived dataset, replay either capture using the matching cooked loose records. The scene SHA-256 is `3da94b897b37631788c8d468aabd08e5f8cf8e6b4806bbc824ba3e4010ac56c0` and the world index SHA-256 is `42503d84455ee88bd0468f4fa82665029b52d828c6a1d860430c271aec37f323`. Both were checked against their packed ranges. [Grounded pack identity and low-sun witnesses](../../../artifacts/coastal-highlands/shadow-mask-cost/low-sun-fixed/prepared.json)
+
+```powershell
+$capture = 'artifacts/coastal-highlands/upstream-renderer-baseline/4e522a6'
+$world = 'local-data/coastal-highlands/loose-continental-grounded/world'
+python tools/study_c3_reuse.py "$capture/ordinary/route" "$capture/flight-config.json" "$world/coastal-highlands/scene.json" "$world/portal-lab/index.json"
+```
+
 ## Acceptance
 
 | Test | Positive and negative controls |

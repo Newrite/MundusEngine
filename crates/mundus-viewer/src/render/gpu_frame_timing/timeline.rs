@@ -238,6 +238,7 @@ pub(super) struct Frame {
     pub(super) gpu_request: &'static str,
     pub(super) static_uploads: StaticMeshUploadStats,
     pub(super) shadows: Option<Box<super::shadows::Sample>>,
+    pub(super) c3_reuse: Option<Box<super::c3_reuse::Observation>>,
 }
 
 impl Frame {
@@ -252,6 +253,7 @@ impl Frame {
             gpu_request: "not_attempted",
             static_uploads: StaticMeshUploadStats::default(),
             shadows: None,
+            c3_reuse: None,
         }
     }
 
@@ -489,7 +491,7 @@ mod tests {
                 &mut summary,
                 &mut timeline,
                 &mut uploads,
-                None::<io::Sink>,
+                None::<(io::Sink, io::Sink)>,
             )
             .unwrap();
             assert_eq!(
