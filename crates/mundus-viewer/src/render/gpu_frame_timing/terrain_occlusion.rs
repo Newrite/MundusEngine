@@ -2,6 +2,7 @@
 //! and successful stock camera draws. Writer-side rasterization never changes visibility.
 mod budget;
 mod connected;
+mod priority;
 mod raster;
 pub(super) mod runtime;
 use self::raster::{Projection, Raster};

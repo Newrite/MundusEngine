@@ -36,6 +36,8 @@ use bevy::{
 };
 use std::{
     any::TypeId,
+    cmp::Reverse,
+    collections::BinaryHeap,
     sync::atomic::{AtomicU8, Ordering},
 };
 
@@ -43,13 +45,17 @@ use std::{
 pub(in crate::render::gpu_frame_timing) struct Stats {
     pub extract: Duration,
     pub build: Duration,
+    pub ranking: Duration,
     pub test: Duration,
     pub dispatch: Duration,
     pub activation: Duration,
+    pub activation_family: [Duration; 2],
     pub setup: Duration,
     pub total: Duration,
     pub limit: Duration,
     pub completed: u32,
+    pub nonempty: u32,
+    pub proved: [u32; 4],
     pub exhausted: u32,
     pub activated: [u32; 2],
     pub tested: [u32; 4],
@@ -68,7 +74,7 @@ impl Stats {
         for i in 0..4 {
             writeln!(
                 out,
-                "{row},{i},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{row},{i},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 self.extract.as_nanos(),
                 self.build.as_nanos(),
                 self.test.as_nanos(),
@@ -86,6 +92,10 @@ impl Stats {
                 self.calls[i],
                 self.verified_groups,
                 self.verified_pages,
+                self.ranking.as_nanos(),
+                self.activation_family[i / 2].as_nanos(),
+                self.nonempty,
+                self.proved[i],
             )?;
         }
         Ok(())
@@ -94,6 +104,7 @@ impl Stats {
 struct Source {
     terrain: TerrainDraw,
     topology: Arc<Topology>,
+    bounds: [Vec3; 2],
 }
 struct Ready {
     coverage: Option<Coverage>,
@@ -105,6 +116,9 @@ struct Epoch {
     bounds_projection: Option<BoundsProjection>,
     grid: Grid,
     pages: HashMap<MainEntity, Ready>,
+    // Only acknowledged stock draws for this view and family enter its heap.
+    pending: [BinaryHeap<(u32, Reverse<MainEntity>)>; 2],
+    probes: Vec<(Vec2, f32)>,
     projected: MainEntityHashMap<Option<(Rect, f64)>>,
     budget: Budget,
     stats: Stats,
@@ -118,6 +132,7 @@ pub(in crate::render::gpu_frame_timing) struct Runtime {
     view: Option<Entity>,
     pages: HashMap<MainEntity, Source>,
     groups: MainEntityHashMap<[Vec3; 2]>,
+    centers: Vec<Vec3>,
     group_cursor: usize,
     page_cursor: usize,
     modified_assets: [std::collections::HashSet<UntypedAssetId>; 3],
@@ -138,6 +153,7 @@ pub(crate) fn install(app: &mut App, budget: Duration) {
             view: None,
             pages: default(),
             groups: default(),
+            centers: Vec::with_capacity(priority::PROBES),
             group_cursor: 0,
             page_cursor: 0,
             modified_assets: default(),
@@ -202,8 +218,13 @@ fn reset(mut rt: ResMut<Runtime>) {
     rt.view = None;
     rt.camera = None;
     rt.groups.clear();
+    rt.centers.clear();
     let epoch = rt.epoch.get_mut().unwrap();
     epoch.pages.clear();
+    for heap in &mut epoch.pending {
+        heap.clear();
+    }
+    epoch.probes.clear();
     epoch.projected.clear();
     epoch.budget = Budget {
         limit,
@@ -299,8 +320,11 @@ fn extract_groups(
         let Runtime {
             group_cursor,
             groups: out,
+            centers,
             ..
         } = &mut *rt;
+        let stride = ids.len().div_ceil(priority::PROBES).max(1);
+        let mut next_probe = 0;
         scan_visible(
             ids,
             group_cursor,
@@ -310,6 +334,11 @@ fn extract_groups(
                     && let Some(bounds) = group_bounds(t, b)
                 {
                     out.insert(id.into(), bounds);
+                    if next_probe == 0 {
+                        centers.push(bounds[0].midpoint(bounds[1]));
+                        next_probe = stride;
+                    }
+                    next_probe -= 1;
                 }
             },
         );
@@ -413,6 +442,7 @@ fn extract_pages(
         rt.pages.insert(
             id,
             Source {
+                bounds: [page.bounds().min().into(), page.bounds().max().into()],
                 terrain: TerrainDraw {
                     key: page.key,
                     mesh,
@@ -441,7 +471,8 @@ fn begin(
     let capture = rt.capture_frame.is_some();
     let verified = (rt.groups.len(), rt.pages.len());
     rt.view = current.map(|p| p.0);
-    let epoch = rt.epoch.get_mut().unwrap();
+    let Runtime { centers, epoch, .. } = &mut *rt;
+    let epoch = epoch.get_mut().unwrap();
     (epoch.stats.verified_groups, epoch.stats.verified_pages) = verified;
     epoch.timed = capture
         || timing
@@ -452,13 +483,31 @@ fn begin(
             });
     epoch.projection = current.map(|p| p.1);
     epoch.bounds_projection = epoch.projection.map(BoundsProjection::new);
+    let ranking = Instant::now();
+    if let Some(p) = epoch.projection
+        && epoch
+            .budget
+            .deadline(start, epoch.budget.limit / 3)
+            .is_some_and(|stop| ranking < stop)
+    {
+        epoch.probes.extend(
+            centers
+                .iter()
+                .filter_map(|&center| priority::project(p, center)),
+        );
+    }
+    let ranking = ranking.elapsed();
+    epoch.stats.ranking += ranking;
     let ready = current.is_some_and(|(_, p)| {
         epoch
             .budget
             .deadline(start, epoch.budget.limit)
             .is_some_and(|deadline| epoch.grid.begin_while(p.size, || Instant::now() < deadline))
     });
-    epoch.stats.setup += epoch.budget.charge(start, Instant::now());
+    epoch.stats.setup += epoch
+        .budget
+        .charge(start, Instant::now())
+        .saturating_sub(ranking);
     if ready
         && epoch.budget.spent < epoch.budget.limit
         && !rt.groups.is_empty()
@@ -477,7 +526,7 @@ fn finish(mut rt: ResMut<Runtime>, timing: Option<ResMut<Timing>>) {
     }
     if let Some(frame) = capture_frame {
         info!(
-            "spawn capture terrain occlusion mesh_frame={frame} completed={} aborted={} tested={:?} filtered={:?} triangles={:?} verified_groups={} verified_pages={} optional_us={} budget_us={}",
+            "spawn capture terrain occlusion mesh_frame={frame} completed={} aborted={} tested={:?} filtered={:?} triangles={:?} verified_groups={} verified_pages={} optional_us={} budget_us={} nonempty={} proved={:?} ranking_us={} coverage_us={} activation_us={:?} query_us={} dispatch_us={} extract_us={} setup_us={}",
             epoch.stats.completed,
             epoch.stats.exhausted,
             epoch.stats.tested,
@@ -486,7 +535,16 @@ fn finish(mut rt: ResMut<Runtime>, timing: Option<ResMut<Timing>>) {
             epoch.stats.verified_groups,
             epoch.stats.verified_pages,
             epoch.stats.total.as_micros(),
-            epoch.stats.limit.as_micros()
+            epoch.stats.limit.as_micros(),
+            epoch.stats.nonempty,
+            epoch.stats.proved,
+            epoch.stats.ranking.as_micros(),
+            epoch.stats.build.as_micros(),
+            epoch.stats.activation_family.map(|d| d.as_micros()),
+            epoch.stats.test.as_micros(),
+            epoch.stats.dispatch.as_micros(),
+            epoch.stats.extract.as_micros(),
+            epoch.stats.setup.as_micros(),
         );
     }
     epoch.stats.setup += epoch.budget.charge(start, Instant::now());
@@ -498,39 +556,79 @@ fn finish(mut rt: ResMut<Runtime>, timing: Option<ResMut<Timing>>) {
     }
 }
 impl Epoch {
-    fn activate(&mut self, family: usize, id: MainEntity, source: &Source, deadline: Instant) {
-        let Some(p) = self.projection else { return };
-        if !self.pages.contains_key(&id) {
-            // Leave elapsed time for candidate testing. Completed page coverage
-            // is shared between passes; activation always requires this pass's draw.
-            let start = Instant::now();
-            let Some(left) = (self.budget.limit / 3).checked_sub(self.stats.build) else {
-                return;
-            };
-            let stop = start
-                .checked_add(left)
-                .map_or(deadline, |d| deadline.min(d));
-            if start >= stop {
-                return;
-            }
-            let g = &source.terrain.geometry;
-            let coverage = self
-                .grid
-                .certify(p, &g.positions, &g.indices, &source.topology, stop);
-            self.stats.build += start.elapsed();
-            if coverage.is_some() {
-                self.stats.completed += 1;
-            } else {
-                self.stats.exhausted += 1;
-            }
-            self.pages.insert(
-                id,
-                Ready {
-                    coverage,
-                    active: 0,
-                },
-            );
+    fn coverage_left(&self) -> Duration {
+        (self.budget.limit / 3).saturating_sub(self.stats.build + self.stats.ranking)
+    }
+    fn terrain_drawn(&mut self, family: usize, id: MainEntity, source: &Source, deadline: Instant) {
+        let start = Instant::now();
+        if start >= deadline {
+            return;
         }
+        if self.pages.contains_key(&id) {
+            self.activate(family, id, deadline);
+        } else if !self.coverage_left().is_zero()
+            && let Some(p) = self.projection
+        {
+            let score = priority::score(
+                p,
+                source.bounds,
+                source.terrain.geometry.indices.len(),
+                &self.probes,
+            );
+            self.pending[family].push((score, Reverse(id)));
+            self.stats.ranking += start.elapsed();
+        }
+    }
+    fn certify_pending(
+        &mut self,
+        family: usize,
+        sources: &HashMap<MainEntity, Source>,
+        deadline: Instant,
+    ) {
+        let Some(p) = self.projection else { return };
+        while !self.pending[family].is_empty() {
+            let start = Instant::now();
+            let left = self.coverage_left();
+            if left.is_zero() {
+                self.pending[family].clear();
+                break;
+            }
+            if start >= deadline {
+                break;
+            }
+            let (_, Reverse(id)) = self.pending[family].pop().unwrap();
+            self.stats.ranking += start.elapsed();
+            if !self.pages.contains_key(&id) {
+                let source = &sources[&id];
+                let stop = start
+                    .checked_add(left)
+                    .map_or(deadline, |d| deadline.min(d));
+                let g = &source.terrain.geometry;
+                let build = Instant::now();
+                let coverage =
+                    self.grid
+                        .certify(p, &g.positions, &g.indices, &source.topology, stop);
+                self.stats.build += build.elapsed();
+                match &coverage {
+                    Some(c) => {
+                        self.stats.completed += 1;
+                        self.stats.nonempty += u32::from(!c.is_empty());
+                    }
+                    None => self.stats.exhausted += 1,
+                }
+                self.pages.insert(
+                    id,
+                    Ready {
+                        coverage,
+                        active: 0,
+                    },
+                );
+            }
+            self.activate(family, id, deadline);
+        }
+    }
+    fn activate(&mut self, family: usize, id: MainEntity, deadline: Instant) {
+        let start = Instant::now();
         let page = self.pages.get_mut(&id).unwrap();
         if page.active & (1 << family) == 0
             && let Some(c) = &page.coverage
@@ -539,6 +637,9 @@ impl Epoch {
             page.active |= 1 << family;
             self.stats.activated[family] += 1;
         }
+        let elapsed = start.elapsed();
+        self.stats.activation += elapsed;
+        self.stats.activation_family[family] += elapsed;
     }
     fn hidden(
         &mut self,
@@ -560,6 +661,7 @@ impl Epoch {
         if let Some(start) = start {
             self.stats.test += start.elapsed();
         }
+        self.stats.proved[phase] += u32::from(hidden);
         hidden
     }
     fn end_draw_work(&mut self, phase: usize, start: Instant, enabled: &AtomicU8) -> Duration {
@@ -572,6 +674,9 @@ impl Epoch {
             enabled.fetch_and(!(1 << phase), Ordering::Relaxed);
         }
         elapsed
+    }
+    fn terrain_cost(&self) -> Duration {
+        self.stats.build + self.stats.ranking + self.stats.activation
     }
 }
 impl<P: CameraPhase + CachedRenderPipelinePhaseItem> BinnedMeshDraw<P> for Filter {
@@ -599,6 +704,7 @@ impl<P: CameraPhase + CachedRenderPipelinePhaseItem> BinnedMeshDraw<P> for Filte
         let mut terrain = None;
         {
             let mut e = rt.epoch.lock().unwrap();
+            let mut terrain_cost = Duration::ZERO;
             e.stats.calls[P::INDEX] += 1;
             if (item.draw_function() == self.standard
                 || Some(item.draw_function()) == self.alternate)
@@ -606,6 +712,11 @@ impl<P: CameraPhase + CachedRenderPipelinePhaseItem> BinnedMeshDraw<P> for Filte
                 && let Some(deadline) = e.budget.deadline(start, e.budget.draw_ceiling(P::INDEX))
             {
                 if let Some(&bounds) = rt.groups.get(&id) {
+                    if !e.pending[P::INDEX / 2].is_empty() {
+                        let previous = e.terrain_cost();
+                        e.certify_pending(P::INDEX / 2, &rt.pages, deadline);
+                        terrain_cost = e.terrain_cost() - previous;
+                    }
                     // Readiness and material lookups are needed only for a
                     // candidate which the current terrain could actually hide.
                     if e.hidden(P::INDEX, id, bounds, deadline)
@@ -633,7 +744,7 @@ impl<P: CameraPhase + CachedRenderPipelinePhaseItem> BinnedMeshDraw<P> for Filte
                 }
             }
             let elapsed = e.end_draw_work(P::INDEX, start, &rt.enabled);
-            e.stats.dispatch += elapsed;
+            e.stats.dispatch += elapsed.saturating_sub(terrain_cost);
         }
         if skip {
             return Ok(rt.enabled.load(Ordering::Relaxed) & bit != 0);
@@ -646,13 +757,13 @@ impl<P: CameraPhase + CachedRenderPipelinePhaseItem> BinnedMeshDraw<P> for Filte
             }
             let start = Instant::now();
             let mut e = rt.epoch.lock().unwrap();
-            let built = e.stats.build;
+            let previous = e.terrain_cost();
             if let Some(deadline) = e.budget.deadline(start, e.budget.draw_ceiling(P::INDEX)) {
-                e.activate(P::INDEX / 2, id, page, deadline);
+                e.terrain_drawn(P::INDEX / 2, id, page, deadline);
             }
             let elapsed = e.end_draw_work(P::INDEX, start, &rt.enabled);
-            let building = e.stats.build.saturating_sub(built);
-            e.stats.activation += elapsed.saturating_sub(building);
+            let terrain_cost = e.terrain_cost() - previous;
+            e.stats.dispatch += elapsed.saturating_sub(terrain_cost);
         } else {
             stock.draw(world, pass, view, item)?;
         }
@@ -728,6 +839,29 @@ fn compatible_pipeline<P: CachedRenderPipelinePhaseItem>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ranked_receipts_cannot_leak_across_families_or_certify_after_expiry() {
+        let p = Projection {
+            matrix: Mat4::IDENTITY,
+            size: UVec2::splat(64),
+        };
+        let mut e = Epoch {
+            projection: Some(p),
+            ..default()
+        };
+        e.budget.limit = Duration::from_secs(1);
+        let id = MainEntity::from(Entity::from_bits(1));
+        e.pending[1].push((1, Reverse(id)));
+        let sources = HashMap::new();
+        e.certify_pending(0, &sources, Instant::now() + Duration::from_secs(1));
+        assert_eq!(e.pending[1].len(), 1);
+        e.certify_pending(1, &sources, Instant::now());
+        assert_eq!(e.pending[1].len(), 1);
+        e.stats.ranking = e.budget.limit / 3;
+        e.certify_pending(1, &sources, Instant::now() + Duration::from_secs(1));
+        assert!(e.pending[1].is_empty() && e.pages.is_empty());
+        assert_eq!(e.grid.has_depth, [false; 2]);
+    }
     #[test]
     fn hardware_depth_bias_or_unconditional_depth_test_cannot_hide_a_group() {
         let unbiased = DepthBiasState::default();
