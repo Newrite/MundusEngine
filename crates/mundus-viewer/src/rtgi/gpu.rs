@@ -138,13 +138,18 @@ fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, Stri
             g.vertices.len() / 36 > limits.max_blas_primitive_count as usize
                 || g.vertices.len() as u64 > limits.max_buffer_size
         })
-        || [job.room.normals.len(), job.room.materials.len()]
-            .into_iter()
-            .any(|n| n as u64 > limits.max_storage_buffer_binding_size)
+        || [
+            job.room.normals.len(),
+            job.room.materials.len(),
+            job.room.terrain_colors.len(),
+            job.room.unknown.len(),
+        ]
+        .into_iter()
+        .any(|n| n as u64 > limits.max_storage_buffer_binding_size)
     {
         return Err("room exceeds enabled GPU ray limits".into());
     }
-    let keys: HashSet<_> = job.room.products.iter().map(|g| g.key).collect();
+    let keys: HashSet<_> = job.room.products.iter().map(|g| g.key.clone()).collect();
     cache.meshes.retain(|key, _| keys.contains(key));
     let count = ((keys.len() - cache.meshes.len()) as u32).min(TIMED_BLAS) * 2 + 2;
     Ok(Build {
@@ -215,7 +220,7 @@ pub(super) fn update(
     while let Some(product) = job.room.products.get(build.next) {
         cache
             .meshes
-            .entry(product.key)
+            .entry(product.key.clone())
             .or_insert_with(|| build_mesh(raw, encoder, product, &mut build));
         build.next += 1;
         if start.elapsed().as_micros() >= u128::from(job.settings.build_budget_us) {
@@ -245,7 +250,11 @@ pub(super) fn update(
     let mut params = Vec::with_capacity(64);
     write_floats(&mut params, lo.to_array());
     params.extend_from_slice(&job.settings.rays_per_probe.to_le_bytes());
-    write_floats(&mut params, extent.extend(extent.length() + 0.1).to_array());
+    let world_extent = Vec3::from_array(room.world.max) - Vec3::from_array(room.world.min);
+    write_floats(
+        &mut params,
+        extent.extend(world_extent.length() + 0.1).to_array(),
+    );
     write_floats(
         &mut params,
         (-Vec3::from_array(room.sun.direction).normalize())
@@ -259,6 +268,18 @@ pub(super) fn update(
             .to_array(),
     );
     params.extend_from_slice(&[0; 16]);
+    for bounds in [room.domain, room.world] {
+        write_floats(
+            &mut params,
+            Vec3::from_array(bounds.min).extend(0.).to_array(),
+        );
+        write_floats(
+            &mut params,
+            Vec3::from_array(bounds.max).extend(0.).to_array(),
+        );
+    }
+    params.extend_from_slice(&((room.unknown.len() / 32) as u32).to_le_bytes());
+    params.extend_from_slice(&[0; 12]);
     let params = buffer(
         raw,
         "ray field grid and sun",
@@ -280,8 +301,28 @@ pub(super) fn update(
     let counts = buffer(
         raw,
         "ray field coverage receipt",
-        &[0; 32],
+        &[0; 64],
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let colors = buffer(
+        raw,
+        "terrain surface colors",
+        if room.terrain_colors.is_empty() {
+            &[0; 16]
+        } else {
+            &room.terrain_colors
+        },
+        wgpu::BufferUsages::STORAGE,
+    );
+    let unknown = buffer(
+        raw,
+        "unknown caster regions",
+        if room.unknown.is_empty() {
+            &[0; 32]
+        } else {
+            &room.unknown
+        },
+        wgpu::BufferUsages::STORAGE,
     );
     let bindings = [
         tlas.as_binding(),
@@ -290,6 +331,8 @@ pub(super) fn update(
         materials.as_entire_binding(),
         normals.as_entire_binding(),
         counts.as_entire_binding(),
+        colors.as_entire_binding(),
+        unknown.as_entire_binding(),
     ];
     let entries = bindings
         .into_iter()
@@ -333,19 +376,20 @@ fn finish(
     });
     let read = raw.create_buffer(&wgpu::BufferDescriptor {
         label: Some("room ray receipt readback"),
-        size: times + 32,
+        size: times + 64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     encoder.resolve_query_set(&build.timestamp, 0..n * 2 + 2, &resolve, 0);
     encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, times);
-    encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, 32);
+    encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, 64);
     let mapped = read.clone();
     let receipt = Arc::clone(&job.receipt);
     let owner = job.owner.clone();
     let serial = job.id;
     let rays = job.settings.grid.into_iter().product::<u32>() * job.settings.rays_per_probe;
     let instance_count = job.room.instances.len();
+    let unknown_boxes = job.room.unknown.len() / 32;
     let created = build.created;
     let reused = job.room.products.len() - created as usize;
     let upload_us = build.upload_us;
@@ -359,7 +403,9 @@ fn finish(
             let blas_ticks = (0..n).map(|i| tick(2 * i + 1).wrapping_sub(tick(2 * i))).sum::<u64>();
             let blas_ms = blas_ticks as f64 * ms;
             let tlas_ms = tick(2 * n + 1).wrapping_sub(tick(2 * n)) as f64 * ms;
-            let [hits, known, lit, occluded, covered_lobes, lit_lobes, peak, unknown] =
+            let [hits, known, lit, occluded, covered_lobes, lit_lobes, peak, unknown,
+                 terrain_hits,rigid_hits,boundary_unknown,region_unknown,
+                 terrain_known,rigid_known,terrain_lit,rigid_lit] =
                 std::array::from_fn(|i| {
                     let offset = times as usize + i * 4;
                     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
@@ -375,13 +421,17 @@ fn finish(
                  peak_batch_us={peak_us:.2} first_probe_us={first_us:.2} max_batch_probes={max_probes} \
                  primary_rays={rays} hits={hits} known={known} unknown={unknown} sun_visible={lit} \
                  sun_occluded={occluded} covered_lobes={covered_lobes} lit_lobes={lit_lobes} \
-                 max_radiance={max_radiance}",
+                 max_radiance={max_radiance} terrain_hits={terrain_hits} rigid_hits={rigid_hits} \
+                 terrain_known={terrain_known} rigid_known={rigid_known} terrain_lit={terrain_lit} rigid_lit={rigid_lit} \
+                 boundary_unknown={boundary_unknown} region_unknown={region_unknown} unknown_boxes={unknown_boxes}",
                 owner.space, owner.revision, owner.crossing
             );
-            if known + unknown != rays || !max_radiance.is_finite() {
+            if known + unknown != rays || terrain_known + rigid_known != known
+                || terrain_lit + rigid_lit != lit || terrain_hits + rigid_hits != hits
+                || !max_radiance.is_finite() {
                 return Err("GPU ray count or radiance receipt is invalid".into());
             }
-            Ok(())
+            Ok(covered_lobes > 0)
         });
         *receipt.lock().unwrap() = Some(outcome);
     });

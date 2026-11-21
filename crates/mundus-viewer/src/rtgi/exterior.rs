@@ -1,0 +1,298 @@
+//! Select a camera-local certified prism from the raster-admitted placement
+//! pages and one confirmed base terrain page. The selected draw can be an
+//! overview tile; tracing is clipped to the base-page domain it certifies.
+use crate::{
+    Pilot, SceneIndex,
+    frame_budget::FrameBudget,
+    stream::Stream,
+    terrain::{
+        TerrainStream,
+        ray::{TerrainRayGeometry, TerrainRayKey, TerrainRaySources},
+    },
+};
+use bevy::prelude::*;
+use mundus_world::{Bounds, PlacementPages, TerrainLayout};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Region {
+    pub domain: Bounds,
+    pub field: Bounds,
+    coord: Option<[u32; 2]>,
+}
+
+impl Region {
+    fn new(world: Bounds, eye: Vec3, meters: f32, terrain: Option<TerrainLayout>) -> Option<Self> {
+        if !world.contains(eye.to_array()) {
+            return None;
+        }
+        let min = Vec3::from_array(world.min);
+        let max = Vec3::from_array(world.max);
+        let size = f64::from(meters);
+        let snapped = (eye.as_dvec3() / size).floor() * size;
+        let mut lo = snapped.as_vec3().max(min);
+        let mut hi = (snapped + size).as_vec3().min(max);
+        for axis in 0..3 {
+            if max[axis] - min[axis] <= meters {
+                lo[axis] = min[axis];
+                hi[axis] = max[axis];
+            } else if lo[axis] == max[axis] {
+                lo[axis] = (max[axis] - meters).max(min[axis]);
+            }
+        }
+        let mut domain_lo = lo;
+        let mut domain_hi = hi;
+        domain_lo.y = min.y;
+        domain_hi.y = max.y;
+        let mut coord = None;
+        if let Some(layout) = terrain {
+            let counts = layout.page_counts();
+            let cell = std::array::from_fn(|a| {
+                let x = f64::from(eye[[0, 2][a]]);
+                let u = (x - f64::from(layout.origin[a]))
+                    / (f64::from(layout.spacing) * f64::from(TerrainLayout::PAGE_CELLS));
+                (u.floor() as u32).min(counts[a] - 1)
+            });
+            let [a, b] = layout.page_bounds(cell)?;
+            for j in 0..2 {
+                let i = [0, 2][j];
+                if cell[j] > 0 {
+                    domain_lo[i] = domain_lo[i].max(a[j]);
+                }
+                if cell[j] + 1 < counts[j] {
+                    domain_hi[i] = domain_hi[i].min(b[j]);
+                }
+            }
+            if (0..2).all(|j| domain_hi[[0, 2][j]] >= a[j] && domain_lo[[0, 2][j]] <= b[j]) {
+                coord = Some(cell);
+            }
+            lo = lo.max(domain_lo);
+            hi = hi.min(domain_hi);
+        }
+        if (hi - lo).min_element() <= 0. {
+            return None;
+        }
+        Some(Self {
+            domain: Bounds {
+                min: domain_lo.to_array(),
+                max: domain_hi.to_array(),
+            },
+            field: Bounds {
+                min: lo.to_array(),
+                max: hi.to_array(),
+            },
+            coord,
+        })
+    }
+}
+
+pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
+    (0..3).all(|i| a.min[i] <= b.max[i] && b.min[i] <= a.max[i])
+}
+
+pub(super) struct Input {
+    pub source: Arc<PlacementPages>,
+    pub pages: Vec<usize>,
+    pub region: Region,
+    pub terrain: Option<(TerrainRayKey, Arc<TerrainRayGeometry>)>,
+}
+
+struct Plan {
+    root: Entity,
+    region: Region,
+    source: Arc<PlacementPages>,
+    cursor: usize,
+    pages: Vec<usize>,
+    draws: Vec<Entity>,
+    failed: bool,
+}
+
+#[derive(Default, Resource)]
+pub(super) struct Exterior {
+    plan: Option<Plan>,
+    pub serial: u64,
+    pub ready: Option<Arc<Input>>,
+}
+
+/// Poll confirmed draw identities before both launch and publication. Stable
+/// regions visit only the selected manifest rows, without rereading payloads.
+pub(super) fn update(
+    mut state: ResMut<Exterior>,
+    rt: Res<super::Runtime>,
+    stream: Res<Stream>,
+    terrain: Res<TerrainStream>,
+    sources: Res<TerrainRaySources>,
+    meshes: Res<Assets<Mesh>>,
+    pilot: Res<Pilot>,
+    index: Res<SceneIndex>,
+) {
+    let Some((root, source)) = stream.placement_page_source(&pilot.space) else {
+        if state.plan.take().is_some() {
+            state.ready = None;
+            state.serial += 1;
+        }
+        return;
+    };
+    let settings = rt.settings;
+    let world = index.space(&pilot.space).unwrap().bounds;
+    let layout = source.terrain_layout().copied();
+    let Some(region) = Region::new(
+        world,
+        Vec3::from_array(pilot.pose.translation),
+        settings.field_meters,
+        layout,
+    ) else {
+        if state.plan.take().is_some() {
+            state.ready = None;
+            state.serial += 1;
+        }
+        return;
+    };
+    let state = &mut *state;
+    if state
+        .plan
+        .as_ref()
+        .is_none_or(|p| p.root != root || p.region != region || !Arc::ptr_eq(&p.source, source))
+    {
+        state.serial += 1;
+        state.ready = None;
+        state.plan = Some(Plan {
+            root,
+            region,
+            source: source.clone(),
+            cursor: 0,
+            pages: Vec::new(),
+            draws: Vec::new(),
+            failed: false,
+        });
+    }
+    let plan = state.plan.as_mut().unwrap();
+    if plan.failed {
+        return;
+    }
+    let start = Instant::now();
+    let limit = Duration::from_micros(settings.build_budget_us);
+    while let Some(page) = source.pages().get(plan.cursor) {
+        if overlaps(region.domain, page.bounds) {
+            if (plan.pages.len() + 1) as u64 * 32 > settings.geometry_bytes {
+                plan.failed = true;
+                warn!(
+                    "ray_irradiance selection exceeds geometry metadata budget space={}",
+                    pilot.space
+                );
+                return;
+            }
+            plan.pages.push(plan.cursor);
+        }
+        plan.cursor += 1;
+        if start.elapsed() >= limit {
+            return;
+        }
+    }
+    let page = region
+        .coord
+        .and_then(|coord| terrain.ray_page_at(&pilot.space, root, coord));
+    let page_draw =
+        |slot: usize| stream.placement_page_draw(&pilot.space, root, source.pages()[slot].id);
+    let current = region.coord.is_none()
+        || (page.is_some() && terrain.ray_layout(&pilot.space, root) == layout);
+    if let Some(input) = &state.ready {
+        let matching_page = page.as_ref().map(|p| &p.key) == input.terrain.as_ref().map(|(k, _)| k);
+        if current
+            && matching_page
+            && plan
+                .pages
+                .iter()
+                .zip(&plan.draws)
+                .all(|(&slot, &draw)| start.elapsed() < limit && page_draw(slot) == Some(draw))
+        {
+            return;
+        }
+        state.ready = None;
+        state.serial += 1;
+    }
+    if !current {
+        return;
+    }
+    plan.draws.clear();
+    for &slot in &plan.pages {
+        if start.elapsed() >= limit {
+            return;
+        }
+        let Some(draw) = page_draw(slot) else { return };
+        plan.draws.push(draw);
+    }
+    let captured = if let Some(page) = page {
+        let remaining = limit.checked_sub(start.elapsed()).filter(|t| !t.is_zero());
+        let Some(remaining) = remaining else { return };
+        let mut budget = FrameBudget::new(remaining, Instant::now);
+        let Some(data) = sources.capture(&page, &meshes, &mut budget) else {
+            return;
+        };
+        let bounds = page.bounds();
+        info!(
+            "ray_irradiance terrain space={} tile={:?} generation={} min={:?} max={:?} vertices={} triangles={}",
+            pilot.space,
+            page.key.tile,
+            page.key.generation,
+            bounds.min(),
+            bounds.max(),
+            data.positions.len(),
+            data.indices.len() / 3
+        );
+        Some((page.key, data))
+    } else {
+        None
+    };
+    let bytes = sources.resident_bytes();
+    info!(
+        "ray_irradiance admitted space={} root={root:?} revision={} manifest_pages={} selected_pages={} base_coord={:?} terrain_raw_bytes={} terrain_positioned_bytes={}",
+        pilot.space,
+        state.serial,
+        source.pages().len(),
+        plan.pages.len(),
+        region.coord,
+        bytes.0,
+        bytes.1
+    );
+    state.ready = Some(Arc::new(Input {
+        source: source.clone(),
+        pages: plan.pages.clone(),
+        region,
+        terrain: captured,
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domains_follow_camera_without_claiming_adjacent_terrain() {
+        let world = Bounds {
+            min: [-128., -16., -128.],
+            max: [128., 256., 128.],
+        };
+        let terrain = TerrainLayout {
+            origin: [-24., -24.],
+            spacing: 1.,
+            dimensions: [49, 33],
+        };
+        let center = Region::new(world, Vec3::new(0., 8., -3.), 64., Some(terrain)).unwrap();
+        assert_eq!(center.coord, Some([1, 1]));
+        assert_eq!(center.domain.min, [0., -16., -8.]);
+        assert_eq!(center.domain.max, [8., 256., 0.]);
+        assert_eq!(center.field.max, [8., 64., 0.]);
+        let adjacent = Region::new(world, Vec3::new(9., 8., -3.), 64., Some(terrain)).unwrap();
+        assert_eq!(adjacent.coord, Some([2, 1]));
+        assert_eq!(adjacent.domain.min[0], 8.);
+        assert!(adjacent != center);
+        let outside = Region::new(world, Vec3::new(128., 8., 100.), 64., Some(terrain)).unwrap();
+        assert!(outside.coord.is_none());
+        assert_eq!(outside.field.max[0], 128.);
+        assert!(!overlaps(center.domain, outside.domain));
+    }
+}

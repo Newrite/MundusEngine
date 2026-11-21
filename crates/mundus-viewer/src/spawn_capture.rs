@@ -66,6 +66,7 @@ fn request_capture(
     mut capture: ResMut<SpawnCapture>,
     pilot: Res<Pilot>,
     streams: CaptureStreams,
+    ray: Option<Res<crate::rtgi::Published>>,
     #[cfg(feature = "dlaa")] dlaa: Query<(), With<bevy::anti_alias::dlss::Dlss>>,
     #[cfg(feature = "dlaa")] diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
@@ -90,6 +91,7 @@ fn request_capture(
         return;
     };
     if !(stream.ready(&pilot.space)
+        && ray.as_ref().is_none_or(|state| state.capture_ready())
         && textures.settled()
         && meshes.settled()
         && (!wait_for_terrain

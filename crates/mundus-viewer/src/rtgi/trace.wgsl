@@ -6,6 +6,8 @@ struct Params {
     to_sun: vec3f, pad0: u32,
     sun_irradiance: vec3f, pad1: u32,
     first: u32, end: u32, pad2: u32, pad3: u32,
+    domain_min:vec4f, domain_max:vec4f, room_min:vec4f, room_max:vec4f,
+    unknown_count:u32, pad4:u32, pad5:u32, pad6:u32,
 }
 struct Surface {
     albedo: vec3f, kind: u32,
@@ -14,6 +16,8 @@ struct Surface {
 struct Counters {
     hits: atomic<u32>, known: atomic<u32>, lit: atomic<u32>, occluded: atomic<u32>,
     covered_lobes: atomic<u32>, lit_lobes: atomic<u32>, max_radiance: atomic<u32>, unknown: atomic<u32>,
+    terrain_hits:atomic<u32>, rigid_hits:atomic<u32>, boundary_unknown:atomic<u32>, region_unknown:atomic<u32>,
+    terrain_known:atomic<u32>, rigid_known:atomic<u32>, terrain_lit:atomic<u32>, rigid_lit:atomic<u32>,
 }
 @group(0) @binding(0) var scene: acceleration_structure;
 @group(0) @binding(1) var atlas: texture_storage_3d<rgba16float, write>;
@@ -21,34 +25,94 @@ struct Counters {
 @group(0) @binding(3) var<storage, read> surfaces: array<Surface>;
 @group(0) @binding(4) var<storage, read> face_normals: array<vec4f>;
 @group(0) @binding(5) var<storage, read_write> counts: Counters;
+@group(0) @binding(6) var<storage,read> terrain_colors:array<vec4f>;
+struct Bounds {lo:vec4f,hi:vec4f}
+@group(0) @binding(7) var<storage,read> unknown_regions:array<Bounds>;
+
+// Closed intervals handle rays parallel to a slab and starts inside a region.
+fn interval(o:vec3f,d:vec3f,lo:vec3f,hi:vec3f)->vec2f {
+    var span=vec2f(0.,p.ray_length);
+    for(var i=0u;i<3u;i++){
+        if d[i]==0. {
+            if o[i]<lo[i] || o[i]>hi[i] {return vec2f(1.,-1.);}
+        } else {
+            let a=(lo[i]-o[i])/d[i];
+            let b=(hi[i]-o[i])/d[i];
+            span=vec2f(max(span.x,min(a,b)),min(span.y,max(a,b)));
+        }
+    }
+    return span;
+}
+
+fn unknown_before(o:vec3f,d:vec3f,t:f32)->bool {
+    for(var i=0u;i<p.unknown_count;i++){
+        let b=unknown_regions[i];
+        let span=interval(o,d,b.lo.xyz,b.hi.xyz);
+        if span.x<=span.y && span.x<=t {
+            atomicAdd(&counts.region_unknown,1u);
+            return true;
+        }
+    }
+    return false;
+}
 
 // Return incident radiance and whether it is known for this room's one-bounce
 // estimator. A portal can admit unknown geometry on either segment.
+fn certified(value:vec3f,terrain:bool,lit:bool)->vec4f {
+    if terrain {
+        atomicAdd(&counts.terrain_known,1u);
+        if lit {atomicAdd(&counts.terrain_lit,1u);}
+    } else {
+        atomicAdd(&counts.rigid_known,1u);
+        if lit {atomicAdd(&counts.rigid_lit,1u);}
+    }
+    return vec4f(value,1.);
+}
+
 fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
     var q: ray_query;
-    rayQueryInitialize(&q, scene, RayDesc(0u, 0xffu, 0.001, p.ray_length, origin, direction));
+    let limit=interval(origin,direction,p.domain_min.xyz,p.domain_max.xyz).y;
+    if limit<=0.001 {return vec4f(0.);}
+    rayQueryInitialize(&q, scene, RayDesc(0u, 0xffu, 0.001, limit, origin, direction));
     while rayQueryProceed(&q) {}
     let hit = rayQueryGetCommittedIntersection(&q);
     if hit.kind == RAY_QUERY_INTERSECTION_NONE { return vec4f(0.0); }
     atomicAdd(&counts.hits, 1u);
     let surface = surfaces[hit.instance_custom_data];
-    if surface.kind != 0u { return vec4f(0.0); }
+    let terrain=surface.kind==3u;
+    if terrain {atomicAdd(&counts.terrain_hits,1u);}
+    else {atomicAdd(&counts.rigid_hits,1u);}
+    if unknown_before(origin,direction,hit.t) {return vec4f(0.);}
+    var albedo=surface.albedo;
+    if terrain {
+        let i=hit.primitive_index*3u;
+        let uv=hit.barycentrics;
+        albedo=terrain_colors[i].rgb*(1.-uv.x-uv.y)+terrain_colors[i+1u].rgb*uv.x+terrain_colors[i+2u].rgb*uv.y;
+    } else {
+        if surface.kind != 0u { return vec4f(0.0); }
+    }
     // Poses are rigid, so object_to_world transforms a geometric normal without scaling.
     let n = hit.object_to_world * vec4f(face_normals[surface.first_face + hit.primitive_index].xyz, 0.0);
     let ndl = max(0.0, dot(n, p.to_sun));
     if dot(n, -direction) <= 0.0 { return vec4f(0.0); }
-    if ndl == 0.0 { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    if ndl == 0.0 { return certified(vec3f(0.),terrain,false); }
     let pos = origin + hit.t * direction + 0.002 * n;
-    rayQueryInitialize(&q, scene, RayDesc(0u, 0xffu, 0.001, p.ray_length, pos, p.to_sun));
+    if any(pos<p.domain_min.xyz) || any(pos>p.domain_max.xyz) {return vec4f(0.);}
+    let domain_exit=interval(pos,p.to_sun,p.domain_min.xyz,p.domain_max.xyz).y;
+    let room_exit=interval(pos,p.to_sun,p.room_min.xyz,p.room_max.xyz).y;
+    if domain_exit<=0.001{return vec4f(0.);}
+    rayQueryInitialize(&q, scene, RayDesc(0u, 0xffu, 0.001, domain_exit, pos, p.to_sun));
     while rayQueryProceed(&q) {}
     let shadow = rayQueryGetCommittedIntersection(&q);
+    if unknown_before(pos,p.to_sun,select(domain_exit,shadow.t,shadow.kind!=RAY_QUERY_INTERSECTION_NONE)){return vec4f(0.);}
     if shadow.kind != RAY_QUERY_INTERSECTION_NONE {
         if surfaces[shadow.instance_custom_data].kind == 2u { return vec4f(0.0); }
         atomicAdd(&counts.occluded, 1u);
-        return vec4f(0.0, 0.0, 0.0, 1.0);
+        return certified(vec3f(0.),terrain,false);
     }
+    if domain_exit<room_exit {atomicAdd(&counts.boundary_unknown,1u);return vec4f(0.);}
     atomicAdd(&counts.lit, 1u);
-    return vec4f(surface.albedo * p.sun_irradiance * (ndl / 3.14159265), 1.0);
+    return certified(albedo * p.sun_irradiance * (ndl / 3.14159265),terrain,true);
 }
 
 @compute @workgroup_size(64)
