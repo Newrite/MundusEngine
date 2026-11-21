@@ -8,8 +8,8 @@ const DEPTH_GUARD: f64 = 2.0e-7;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Rect {
-    low: DVec2,
-    high: DVec2,
+    pub(super) low: DVec2,
+    pub(super) high: DVec2,
 }
 
 impl Rect {
@@ -74,6 +74,7 @@ impl Triangle {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Projection {
     pub matrix: Mat4,
     pub size: UVec2,

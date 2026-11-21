@@ -58,6 +58,8 @@ pub struct Overrides {
     #[serde(deserialize_with = "specified")]
     mesh_schedule_budget_us: Option<NonZeroU64>,
     #[serde(deserialize_with = "specified")]
+    static_terrain_occlusion_budget_us: Option<NonZeroU64>,
+    #[serde(deserialize_with = "specified")]
     placement_page_apply_budget_us: Option<NonZeroU64>,
     #[serde(deserialize_with = "specified")]
     placement_page_read_bytes: Option<NonZeroU64>,
@@ -318,6 +320,7 @@ pub struct Settings {
     pub static_mesh_batch_spatial_lod: bool,
     pub mesh_retained_detail_bytes: u64,
     pub mesh_schedule_budget_us: NonZeroU64,
+    pub static_terrain_occlusion_budget_us: Option<NonZeroU64>,
     pub placement_page_apply_budget_us: NonZeroU64,
     pub placement_page_read_bytes: NonZeroU64,
     pub placement_page_jobs: usize,
@@ -413,6 +416,9 @@ impl Overrides {
                 .or(file.texture_read_ahead)
                 .unwrap_or(true),
             mesh: self.mesh.resolve(file.mesh),
+            static_terrain_occlusion_budget_us: self
+                .static_terrain_occlusion_budget_us
+                .or(file.static_terrain_occlusion_budget_us),
             mesh_schedule_budget_us: self
                 .mesh_schedule_budget_us
                 .or(file.mesh_schedule_budget_us)
@@ -1100,6 +1106,25 @@ mod tests {
         ] {
             assert!(Overrides::from_json(json.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn static_terrain_occlusion_requires_a_positive_explicit_budget() {
+        let resolve = |json: &[u8]| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, false)
+                .unwrap()
+                .static_terrain_occlusion_budget_us
+        };
+        assert!(resolve(b"{}").is_none());
+        assert_eq!(
+            resolve(br#"{"static_terrain_occlusion_budget_us":3000}"#)
+                .unwrap()
+                .get(),
+            3000
+        );
+        assert!(Overrides::from_json(br#"{"static_terrain_occlusion_budget_us":0}"#).is_err());
     }
 
     #[test]

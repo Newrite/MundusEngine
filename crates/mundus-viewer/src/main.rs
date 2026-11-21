@@ -675,6 +675,12 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if let Some(ray) = settings.ray_irradiance {
         rtgi::install(&mut app, vfs.clone(), ray);
     }
+    if let Some(budget) = settings.static_terrain_occlusion_budget_us {
+        render::gpu_frame_timing::install_terrain_occlusion(
+            &mut app,
+            std::time::Duration::from_micros(budget.get()),
+        );
+    }
     if let Some(route) = edit_route {
         app.insert_resource(route)
             .add_systems(Update, route::record_terrain_edit.after(route::record));
