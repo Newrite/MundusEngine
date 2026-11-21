@@ -16,6 +16,38 @@ fn packed(root: &Path) -> io::Result<Vfs> {
     Ok(Vfs::new(vec![Mount::packed(root)?]))
 }
 
+#[test]
+fn derivative_stamp_binds_content_and_order_but_ignores_only_the_derivative_namespace()
+-> io::Result<()> {
+    let temp = tempdir()?;
+    let pack = |name: &str, key: &str, data: &[u8]| -> io::Result<Mount> {
+        let src = temp.path().join(format!("{name}-source"));
+        let output = temp.path().join(name);
+        let path = src.join(key);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, data)?;
+        publish(&loose(&src)?, &output)?;
+        Mount::packed(&output)
+    };
+    let base = pack("base", "geometry/source", b"original")?;
+    let altered = pack("changed", "geometry/source", b"modified")?;
+    let derived = pack("result", "sun-horizon/tile", b"derived")?;
+    let stamp = |mounts| Vfs::new(mounts).packed_input_digest("sun-horizon/");
+    let original = stamp(vec![base.clone()]);
+    assert!(original.is_some());
+    assert_eq!(original, stamp(vec![base.clone(), derived.clone()]));
+    assert_ne!(
+        original,
+        stamp(vec![base.clone(), altered.clone(), derived])
+    );
+    assert_ne!(
+        stamp(vec![base.clone(), altered.clone()]),
+        stamp(vec![altered, base])
+    );
+    assert_eq!(None, stamp(vec![Mount::loose(temp.path())?]));
+    Ok(())
+}
+
 fn shards(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
     let mut paths = Vec::new();
     for item in fs::read_dir(root)? {

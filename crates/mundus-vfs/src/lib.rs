@@ -226,6 +226,33 @@ pub struct RangeRead {
 }
 
 impl Vfs {
+    /// Binds derived data to the verified packed catalogs in mount order. A
+    /// derivative-only mount adds no source. Mutable loose mounts have no stamp.
+    pub fn packed_input_digest(&self, derived_prefix: &str) -> Option<[u8; 32]> {
+        let mut stamp = blake3::Hasher::new_derive_key("mundus.vfs/packed-input/v1");
+        for mount in &self.mounts {
+            let Backend::Packed(catalog) = mount.backend.as_ref() else {
+                return None;
+            };
+            let mut layer = blake3::Hasher::new();
+            let mut records = 0u64;
+            for (key, entry) in catalog
+                .iter()
+                .filter(|(key, _)| !key.starts_with(derived_prefix))
+            {
+                layer.update(&(key.len() as u64).to_le_bytes());
+                layer.update(key.as_bytes());
+                layer.update(&entry.len.to_le_bytes());
+                layer.update(&entry.digest);
+                records += 1;
+            }
+            if records > 0 {
+                stamp.update(layer.finalize().as_bytes());
+            }
+        }
+        Some(*stamp.finalize().as_bytes())
+    }
+
     pub fn new(mounts: Vec<Mount>) -> Self {
         Self { mounts }
     }
