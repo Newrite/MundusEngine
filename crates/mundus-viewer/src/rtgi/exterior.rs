@@ -119,9 +119,15 @@ pub(super) struct Exterior {
     pub ready: Option<Arc<Input>>,
 }
 
-fn sun_matches(authored: Sun, pose: &Transform, light: &DirectionalLight) -> bool {
+fn sun_matches(
+    authored: Sun,
+    pose: &Transform,
+    global: &GlobalTransform,
+    light: &DirectionalLight,
+) -> bool {
     let [r, g, b] = authored.color;
-    pose.rotation == crate::environment::sun_transform(&authored).rotation
+    *pose == crate::environment::sun_transform(&authored)
+        && *global == GlobalTransform::from(*pose)
         && light.illuminance == authored.illuminance
         && light.color == Color::srgb(r, g, b)
 }
@@ -141,7 +147,14 @@ pub(super) fn update(
     meshes: Res<Assets<Mesh>>,
     pilot: Res<Pilot>,
     index: Res<SceneIndex>,
-    suns: Query<(&ChildOf, &Transform, &DirectionalLight, &RenderLayers)>,
+    suns: Query<(
+        &ChildOf,
+        &Transform,
+        &GlobalTransform,
+        &DirectionalLight,
+        &RenderLayers,
+    )>,
+    roots: Query<(&Transform, &GlobalTransform), Without<ChildOf>>,
 ) {
     let Some((root, source)) = stream.placement_page_source(&pilot.space) else {
         if state.plan.take().is_some() {
@@ -152,15 +165,19 @@ pub(super) fn update(
     };
     let settings = rt.settings;
     if settings.far_sun && source.terrain_layout().is_some() {
-        let current = source
-            .sun()
-            .zip(stream.exterior_sun(&pilot.space))
-            .and_then(|(sun, id)| Some((sun, suns.get(id).ok()?)))
-            .is_some_and(|(sun, (parent, pose, light, layers))| {
-                parent.parent() == root
-                    && sun_matches(sun, pose, light)
-                    && layers == &stream.layers(&pilot.space)
-            });
+        let identity = roots.get(root).is_ok_and(|(pose, global)| {
+            *pose == Transform::IDENTITY && *global == GlobalTransform::IDENTITY
+        });
+        let current = identity
+            && source
+                .sun()
+                .zip(stream.exterior_sun(&pilot.space))
+                .and_then(|(sun, id)| Some((sun, suns.get(id).ok()?)))
+                .is_some_and(|(sun, (parent, pose, global, light, layers))| {
+                    parent.parent() == root
+                        && sun_matches(sun, pose, global, light)
+                        && layers == &stream.layers(&pilot.space)
+                });
         if !current {
             if state.plan.take().is_some() {
                 state.ready = None;
@@ -316,7 +333,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn changed_runtime_sun_cannot_keep_the_published_generation() {
+    fn sun_must_match_authored_local_and_global_pose_and_illuminance() {
         let sun = Sun {
             direction: [0.6, -0.8, 0.],
             illuminance: 25.,
@@ -330,10 +347,12 @@ mod tests {
             color: Color::srgb(1., 0.5, 0.1),
             ..default()
         };
-        assert!(sun_matches(sun, &pose, &light));
-        assert!(!sun_matches(sun, &Transform::IDENTITY, &light));
+        let global = GlobalTransform::from(pose);
+        assert!(sun_matches(sun, &pose, &global, &light));
+        assert!(!sun_matches(sun, &pose, &GlobalTransform::IDENTITY, &light));
+        assert!(!sun_matches(sun, &Transform::IDENTITY, &global, &light));
         light.illuminance = 0.;
-        assert!(!sun_matches(sun, &pose, &light));
+        assert!(!sun_matches(sun, &pose, &global, &light));
     }
 
     #[test]
