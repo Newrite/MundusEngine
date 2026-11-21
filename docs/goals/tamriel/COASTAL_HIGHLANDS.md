@@ -11,7 +11,7 @@
 В корне репозитория выполните PowerShell-команды. Папки `dcc`, `authoring` и `loose` внутри выбранного каталога должны отсутствовать на момент первого запуска.
 
 ```powershell
-cargo +1.99.1 build --locked --offline --release -p mundus-viewer -p mundus-cook -p mundus-world --bins --example coastal_highlands
+cargo build --locked --offline --release -p mundus-viewer -p mundus-cook -p mundus-world --bins --example coastal_highlands
 $scene = 'local-data/coastal-continental-replay'
 $bin = 'target/release'
 & 'F:/Programms/Blender/blender.exe' --background --factory-startup --disable-autoexec --threads 1 --python-exit-code 5 --python tools/build_coastal_highlands_assets.py -- "$scene/dcc"

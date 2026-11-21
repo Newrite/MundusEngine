@@ -56,11 +56,11 @@ cargo run --release --locked -p mundus-cook -- --loose local-data/exterior-stres
 в обоих вариантах.
 
 ~~~powershell
-cargo +1.99.1 run --release --locked --offline -p mundus-cook -- mesh data/exterior-stress-mesh-sources/wind-bent-branch.json local-data/exterior-branch-v7
-cargo +1.99.1 run --release --locked --offline -p mundus-world --example streaming_stress_corpus -- local-data/exterior-v7-alpha --seed 7331 --placements 200000 --alpha-mixed
-cargo +1.99.1 run --release --locked --offline -p mundus-world --example streaming_stress_corpus -- local-data/exterior-v7-skin --seed 7331 --placements 200000 --alpha-mixed --skinned-placements 5000 --skinned-mesh local-data/exterior-branch-v7
-cargo +1.99.1 run --release --locked --offline -p mundus-cook -- local-data/exterior-v7-alpha/source local-data/exterior-v7-alpha/pack
-cargo +1.99.1 run --release --locked --offline -p mundus-cook -- local-data/exterior-v7-skin/source local-data/exterior-v7-skin/pack
+cargo run --release --locked --offline -p mundus-cook -- mesh data/exterior-stress-mesh-sources/wind-bent-branch.json local-data/exterior-branch-v7
+cargo run --release --locked --offline -p mundus-world --example streaming_stress_corpus -- local-data/exterior-v7-alpha --seed 7331 --placements 200000 --alpha-mixed
+cargo run --release --locked --offline -p mundus-world --example streaming_stress_corpus -- local-data/exterior-v7-skin --seed 7331 --placements 200000 --alpha-mixed --skinned-placements 5000 --skinned-mesh local-data/exterior-branch-v7
+cargo run --release --locked --offline -p mundus-cook -- local-data/exterior-v7-alpha/source local-data/exterior-v7-alpha/pack
+cargo run --release --locked --offline -p mundus-cook -- local-data/exterior-v7-skin/source local-data/exterior-v7-skin/pack
 ~~~
 
 В конфиге `skin.pose_bytes` задаёт логический суммарный резерв

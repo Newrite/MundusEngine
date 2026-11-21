@@ -6,8 +6,8 @@ Run from the repository root on the test host.
 
 ~~~powershell
 $env:CARGO_TARGET_DIR = 'F:/MundusEngine/target'
-cargo +1.99.1 test --locked --offline -j 1 -p mundus-viewer --example skinned_load
-cargo +1.99.1 build --locked --offline --release -j 1 -p mundus-viewer --example skinned_load
+cargo test --locked --offline -j 1 -p mundus-viewer --example skinned_load
+cargo build --locked --offline --release -j 1 -p mundus-viewer --example skinned_load
 $env:WGPU_BACKEND = 'vulkan'
 & "$env:CARGO_TARGET_DIR/release/examples/skinned_load.exe" 1 180 artifacts/skinned-load/gpu-1
 & "$env:CARGO_TARGET_DIR/release/examples/skinned_load.exe" 512 180 artifacts/skinned-load/gpu-512
