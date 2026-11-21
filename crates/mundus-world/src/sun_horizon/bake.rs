@@ -1,7 +1,7 @@
 use super::{PREFIX, SunHorizon, project::Face};
 use crate::{
-    Bounds, GrassPatchIndex, PlacementPages, TerrainLayout, TerrainLod, TerrainPage, TerrainTile,
-    WorldError, WorldIndex, invalid, resource_io,
+    BaseGeometry, Bounds, GrassPatchIndex, MeshAsset, PlacementPages, TerrainLayout, TerrainLod,
+    TerrainPage, TerrainTile, WorldError, WorldIndex, invalid, resource_io,
 };
 use glam::{DVec3, Vec3};
 use mundus_vfs::Vfs;
@@ -203,6 +203,8 @@ pub fn bake(
             }
         }
     }
+    let geometry = world.geometry_lookup();
+    let mut validated_meshes = HashSet::new();
     for p in pages.pages() {
         let b = p.bounds;
         if !baker.intersects([
@@ -212,8 +214,22 @@ pub fn bake(
             continue;
         }
         for placement in pages.read_page(p.id)? {
-            // Bounding the roof also covers masked, translucent and animated
-            // contents; no visibility through a remote uncertain material.
+            // Validate each contributing page's referenced mesh payloads. LOD
+            // decoding checks positions and the animated envelope against the
+            // same descriptor that supplies the placement's conservative roof.
+            let base = geometry
+                .base(&world, &placement.base)
+                .ok_or_else(|| invalid("missing caster base"))?;
+            if let BaseGeometry::Mesh { mesh } = &base.geometry
+                && validated_meshes.insert(mesh.as_str())
+            {
+                validate_caster(
+                    vfs,
+                    geometry
+                        .mesh(&world, mesh)
+                        .ok_or_else(|| invalid("missing caster mesh"))?,
+                )?;
+            }
             baker.caster(pages.placement_bounds(&placement)?);
         }
     }
@@ -230,4 +246,66 @@ pub fn bake(
         sun_direction: sun.direction,
         heights,
     })
+}
+
+fn validate_caster(vfs: &Vfs, mesh: &MeshAsset) -> Result<(), WorldError> {
+    let len = mesh
+        .byte_len()
+        .ok_or_else(|| invalid("invalid caster mesh layout"))?;
+    for level in 0..mesh.lods.len() {
+        let range = mesh
+            .range(level)
+            .ok_or_else(|| invalid("invalid caster LOD range"))?;
+        let data = vfs
+            .read_range_exact_measured(&mesh.key, range, len)
+            .map_err(|e| resource_io(&mesh.key, e))?;
+        mesh.decode_lod(level, &data.bytes)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MeshLod;
+    use mundus_vfs::Mount;
+
+    #[test]
+    fn missing_or_misbounded_caster_lod_cannot_support_a_horizon() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = Vfs::new(vec![Mount::loose(dir.path()).unwrap()]);
+        let lod = MeshLod {
+            vertices: 3,
+            indices: 3,
+            error: 0.,
+        };
+        let mesh = MeshAsset {
+            id: "slab".into(),
+            key: "slab.mesh".into(),
+            bounds: Bounds {
+                min: [0.; 3],
+                max: [1.; 3],
+            },
+            lods: vec![lod, MeshLod { error: 1., ..lod }],
+            skin: None,
+        };
+        assert!(validate_caster(&vfs, &mesh).is_err());
+        let mut bytes = Vec::new();
+        for p in [[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]] {
+            for x in p.into_iter().chain([0., 1., 0., 0., 0.]) {
+                bytes.extend_from_slice(&f32::to_le_bytes(x));
+            }
+        }
+        for index in [0u32, 1, 2] {
+            bytes.extend_from_slice(&index.to_le_bytes());
+        }
+        let other = bytes.len();
+        bytes.extend_from_within(..);
+        let file = dir.path().join(&mesh.key);
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(validate_caster(&vfs, &mesh).is_ok());
+        bytes[other..other + 4].copy_from_slice(&3f32.to_le_bytes());
+        std::fs::write(file, bytes).unwrap();
+        assert!(validate_caster(&vfs, &mesh).is_err());
+    }
 }
