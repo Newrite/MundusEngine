@@ -91,9 +91,11 @@ struct RetainedDetail {
 /// Coarse-to-fine snapshot for all physical draws of one mesh slot. Construct
 /// it once per group; no residency lookup is needed for unchanged bindings.
 pub(crate) struct SpatialLods {
-    levels: [Option<(Tier, AssetId<Mesh>, f32)>; 3],
+    levels: [Option<SpatialTier>; 3],
     diameter: f32,
 }
+
+pub(crate) type SpatialTier = (Tier, AssetId<Mesh>, f32);
 
 pub(crate) type RigidShadowLevels = [Option<(AssetId<Mesh>, f32)>; 4];
 
@@ -106,11 +108,40 @@ impl SpatialLods {
         let mut best = None;
         for &(tier, id, error) in self.levels.iter().flatten() {
             best = Some((tier, id));
-            if error * pixels as f32 <= self.diameter {
+            if self.within_error(error, pixels) {
                 break;
             }
         }
         best
+    }
+
+    fn within_error(&self, error: f32, pixels: u32) -> bool {
+        error * pixels as f32 <= self.diameter
+    }
+
+    pub(crate) fn prefer_shared(
+        &self,
+        visible: (Tier, AssetId<Mesh>),
+        pixels: u32,
+        shared: Option<SpatialTier>,
+    ) -> Option<(Tier, AssetId<Mesh>)> {
+        let (tier, id, error) = shared?;
+        (tier.level > visible.0.level && self.within_error(error, pixels)).then_some((tier, id))
+    }
+
+    fn bound_tier(
+        &self,
+        pixels: u32,
+        physical: AssetId<Mesh>,
+        shared: Option<SpatialTier>,
+    ) -> Option<Tier> {
+        let base = self.choose(pixels)?;
+        if base.1 == physical {
+            return Some(base.0);
+        }
+        self.prefer_shared(base, pixels, shared)
+            .filter(|(_, id)| *id == physical)
+            .map(|(tier, _)| tier)
     }
 }
 
@@ -268,6 +299,7 @@ impl MeshStream {
         self.retained_budget = bytes;
         self
     }
+    #[cfg(test)]
     pub fn draw_level(&self, id: &str, pixels: Option<u32>) -> Option<usize> {
         Some(
             self.selected_for_draw(*self.slots.get(id)?, pixels)?
@@ -357,6 +389,32 @@ impl MeshStream {
         }
     }
 
+    pub(crate) fn shared_spatial_scope(&self) -> Option<(Entity, u64, Duration)> {
+        self.shadow.visible_scope()
+    }
+
+    fn shared_spatial_allocation(&self, slot: usize, room: Entity) -> Option<&Loaded> {
+        let loaded = self.shadow.visible_tier(slot, room)?;
+        let tier = loaded.allocation.tier;
+        let active = self.active(slot)?.allocation.tier;
+        (self.demand.get(&slot)?.main.is_some()
+            && self.index.meshes[slot].skin.is_none()
+            && active.level < tier.level
+            && tier.level < self.coarse(slot)
+            && self.confirmed(tier).is_none())
+        .then_some(loaded)
+    }
+
+    pub(crate) fn shared_spatial_tier(&self, slot: usize, room: Entity) -> Option<SpatialTier> {
+        let loaded = self.shared_spatial_allocation(slot, room)?;
+        let tier = loaded.allocation.tier;
+        Some((
+            tier,
+            loaded.mesh.id(),
+            self.index.meshes[slot].lods[tier.level].error,
+        ))
+    }
+
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
         let slot = *self.slots.get(id)?;
         (self.demand.contains_key(&slot) && self.index.meshes[slot].skin.is_none()).then(|| {
@@ -382,6 +440,7 @@ impl MeshStream {
         &self.confirmed(tier).expect("confirmed draw tier").mesh
     }
 
+    #[cfg(test)]
     pub(crate) fn selected_for_draw(
         &self,
         slot: usize,
@@ -394,6 +453,27 @@ impl MeshStream {
         Some((tier, self.confirmed_handle(tier)))
     }
 
+    pub(crate) fn bound_draw_level(
+        &self,
+        slot: usize,
+        room: Entity,
+        pixels: Option<u32>,
+        physical: AssetId<Mesh>,
+    ) -> Option<usize> {
+        let tier = match pixels {
+            Some(pixels) => self.spatial_lods(slot).bound_tier(
+                pixels,
+                physical,
+                self.shared_spatial_tier(slot, room),
+            )?,
+            None => {
+                let (tier, handle) = self.selected(slot)?;
+                (handle.id() == physical).then_some(tier)?
+            }
+        };
+        Some(tier.level)
+    }
+
     pub(crate) fn asset_name(&self, slot: usize) -> &str {
         &self.index.meshes[slot].id
     }
@@ -404,10 +484,21 @@ impl MeshStream {
     pub(crate) fn selected_skin(&self, slot: usize) -> Option<&PreparedSkin> {
         self.active(slot)?.skin.as_ref()
     }
+    #[cfg(test)]
     pub(crate) fn startup_slot(
         &self,
         slot: usize,
         bound: Option<AssetId<Mesh>>,
+        draws: impl ExactSizeIterator<Item = (Option<u32>, Option<AssetId<Mesh>>)>,
+    ) -> StartupMeshSlot {
+        self.startup_slot_for_room(slot, bound, None, draws)
+    }
+
+    pub(crate) fn startup_slot_for_room(
+        &self,
+        slot: usize,
+        bound: Option<AssetId<Mesh>>,
+        room: Option<Entity>,
         draws: impl ExactSizeIterator<Item = (Option<u32>, Option<AssetId<Mesh>>)>,
     ) -> StartupMeshSlot {
         let selected = self.active(slot);
@@ -415,14 +506,16 @@ impl MeshStream {
         let draw_count = draws.len();
         let mut confirmed_draws_by_lod = BTreeMap::new();
         let choices = self.spatial_lods(slot);
+        let shared = room.and_then(|room| self.shared_spatial_tier(slot, room));
         for (pixels, physical) in draws {
-            let expected = match pixels {
-                Some(pixels) => choices.choose(pixels),
-                None => selected.map(|l| (l.allocation.tier, l.mesh.id())),
+            let Some(physical) = physical else { continue };
+            let bound = match pixels {
+                Some(pixels) => choices.bound_tier(pixels, physical, shared),
+                None => selected
+                    .filter(|loaded| loaded.mesh.id() == physical)
+                    .map(|loaded| loaded.allocation.tier),
             };
-            if let Some((tier, handle)) = expected
-                && Some(handle) == physical
-            {
+            if let Some(tier) = bound {
                 *confirmed_draws_by_lod.entry(tier.level).or_insert(0) += 1;
             }
         }
@@ -977,12 +1070,50 @@ impl MeshStream {
         space: &str,
         members: impl ExactSizeIterator<Item = (&'a mundus_world::Placement, AssetId<StandardMaterial>)>,
     ) {
+        if self.trace.is_some() {
+            let loaded = self.confirmed(tier).expect("attached confirmed mesh");
+            self.note_attachments(loaded.allocation, loaded.mesh.id(), space, members);
+        }
+    }
+
+    pub(crate) fn bind_shared_spatial(
+        &mut self,
+        room: Entity,
+        binding: (Tier, AssetId<Mesh>),
+        space: &str,
+        instances: usize,
+    ) -> Option<Handle<Mesh>> {
+        let (tier, id) = binding;
+        let loaded = self.shared_spatial_allocation(tier.slot, room)?;
+        if loaded.allocation.tier != tier || loaded.mesh.id() != id {
+            return None;
+        }
+        let (allocation, mesh) = (loaded.allocation, loaded.mesh.clone());
+        // A separate group event keeps placement-mode attachment rows precise
+        // without formatting every instance inside one optional operation.
+        self.note(
+            "shared_attach_group",
+            tier,
+            Some(allocation),
+            Some(id),
+            0,
+            Some(format_args!("{space},,,,,,,,,,,{instances}")),
+        );
+        Some(mesh)
+    }
+
+    fn note_attachments<'a>(
+        &mut self,
+        allocation: Reservation,
+        id: AssetId<Mesh>,
+        space: &str,
+        members: impl ExactSizeIterator<Item = (&'a mundus_world::Placement, AssetId<StandardMaterial>)>,
+    ) {
         let Some(trace) = &self.trace else { return };
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.attachment_log").entered();
-        let l = self.confirmed(tier).expect("attached confirmed mesh");
-        let generation = Some(l.allocation);
-        let id = l.mesh.id();
+        let tier = allocation.tier;
+        let generation = Some(allocation);
         match trace.attachments {
             MeshAttachments::Summary => self.note(
                 "attach_group",

@@ -305,6 +305,8 @@ pub struct StaticShadowLod {
     pub prefetch_gpu_bytes: u64,
     #[serde(default)]
     pub retain_ready_tiers: bool,
+    #[serde(default, deserialize_with = "specified")]
+    pub visible_spatial_budget_us: Option<NonZeroU64>,
 }
 
 pub struct Settings {
@@ -586,6 +588,11 @@ impl Overrides {
             return Err("exterior_water.roughness must be between 0 and 1".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if lod.visible_spatial_budget_us.is_some()
+                && (!lod.retain_ready_tiers || lod.prefetch_gpu_bytes == 0)
+            {
+                return Err("static_shadow_lod.visible_spatial_budget_us requires retain_ready_tiers and a positive prefetch_gpu_bytes".into());
+            }
             if !lod.max_error_texels.is_finite() || lod.max_error_texels <= 0.0 {
                 return Err(
                     "static_shadow_lod.max_error_texels must be finite and positive".into(),
@@ -830,6 +837,39 @@ mod tests {
                 options.flight_evidence.is_some(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn visible_spatial_shadow_tiers_require_an_opted_in_scoped_budget() {
+        let resolve = |extra: &str| {
+            let json = format!(
+                r#"{{"static_shadow_lod":{{"mesh_ids":["foliage"],"max_error_texels":0.5{extra}}}}}"#
+            );
+            Overrides::from_json(json.as_bytes())?.resolve(None, false, false)
+        };
+        assert!(
+            resolve("")
+                .unwrap()
+                .static_shadow_lod
+                .unwrap()
+                .visible_spatial_budget_us
+                .is_none()
+        );
+        let scoped = r#","retain_ready_tiers":true,"prefetch_gpu_bytes":131072"#;
+        let ready = resolve(&format!(r#"{scoped},"visible_spatial_budget_us":500"#)).unwrap();
+        assert_eq!(
+            ready
+                .static_shadow_lod
+                .unwrap()
+                .visible_spatial_budget_us
+                .unwrap()
+                .get(),
+            500
+        );
+        for value in ["0", "null", "-1"] {
+            assert!(resolve(&format!(r#"{scoped},"visible_spatial_budget_us":{value}"#)).is_err());
+        }
+        assert!(resolve(r#","visible_spatial_budget_us":500"#).is_err());
     }
 
     #[test]
