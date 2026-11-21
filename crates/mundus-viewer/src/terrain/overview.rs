@@ -856,8 +856,7 @@ impl Overview {
             source.build_overview(
                 &vfs,
                 &space,
-                key,
-                cost,
+                (key, cost),
                 snapshot,
                 appearance.as_deref(),
                 ray_sources.as_ref(),

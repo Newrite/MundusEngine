@@ -66,6 +66,7 @@ struct CaptureStreams<'w> {
     textures: Res<'w, TextureStream>,
     meshes: Res<'w, MeshStream>,
     terrain: Res<'w, terrain::TerrainStream>,
+    ray: Option<Res<'w, crate::rtgi::Published>>,
 }
 
 fn request_capture(
@@ -73,7 +74,6 @@ fn request_capture(
     mut capture: ResMut<SpawnCapture>,
     pilot: Res<Pilot>,
     streams: CaptureStreams,
-    ray: Option<Res<crate::rtgi::Published>>,
     #[cfg(feature = "dlaa")] dlaa: Query<(), With<bevy::anti_alias::dlss::Dlss>>,
     #[cfg(feature = "dlaa")] diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
@@ -92,6 +92,7 @@ fn request_capture(
         textures,
         meshes,
         terrain,
+        ray,
     } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
     let ray_ready = capture.ray_ready(ray.as_deref());
