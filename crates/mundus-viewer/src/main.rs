@@ -553,7 +553,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         scripted_seconds: output.is_some().then_some(0.0),
         ..default()
     })
-    .init_resource::<environment::WaterNormals>()
+    .add_plugins(bevy_water::water::material::WaterMaterialPlugin)
     .init_resource::<stream::PlacementDemand>()
     .add_plugins(render::PortalRenderer)
     .add_systems(

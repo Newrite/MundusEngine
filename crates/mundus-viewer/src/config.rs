@@ -220,17 +220,11 @@ impl Default for ExteriorAtmosphere {
 #[serde(default, deny_unknown_fields)]
 pub struct ExteriorWater {
     pub roughness: f32,
-    pub broad_wave_slope: f32,
-    pub ripple_slope: f32,
 }
 
 impl Default for ExteriorWater {
     fn default() -> Self {
-        Self {
-            roughness: 0.24,
-            broad_wave_slope: 0.24,
-            ripple_slope: 0.18,
-        }
+        Self { roughness: 0.24 }
     }
 }
 
@@ -492,16 +486,10 @@ impl Overrides {
                 );
             }
         }
-        if let Some(water) = settings.exterior_view.water {
-            for (field, value) in [
-                ("roughness", water.roughness),
-                ("broad_wave_slope", water.broad_wave_slope),
-                ("ripple_slope", water.ripple_slope),
-            ] {
-                if !(0.0..=1.0).contains(&value) {
-                    return Err(format!("exterior_water.{field} must be between 0 and 1").into());
-                }
-            }
+        if let Some(water) = settings.exterior_view.water
+            && !(0.0..=1.0).contains(&water.roughness)
+        {
+            return Err("exterior_water.roughness must be between 0 and 1".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
             if !lod.max_error_texels.is_finite() || lod.max_error_texels <= 0.0 {
@@ -812,7 +800,7 @@ mod tests {
             br#"{
             "camera_far_meters": 4500.0,
             "exterior_atmosphere": {},
-            "exterior_water": {"roughness": 0.3, "ripple_slope": 0.2},
+            "exterior_water": {"roughness": 0.3},
             "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]},
             "terrain_grass": {"patch_size_meters": 108.0, "compact_tufts": true,
@@ -834,11 +822,6 @@ mod tests {
         assert_eq!(turf.strength, TerrainGrass::default().strength);
         let water = scenic.exterior_view.water.unwrap();
         assert_eq!(water.roughness, 0.3);
-        assert_eq!(
-            water.broad_wave_slope,
-            ExteriorWater::default().broad_wave_slope
-        );
-        assert_eq!(water.ripple_slope, 0.2);
         let shadows = scenic.exterior_view.shadows.unwrap();
         assert_eq!(shadows.cascade_count, 1);
         assert_eq!(shadows.first_cascade_far_meters, 50.0);
@@ -861,7 +844,7 @@ mod tests {
             r#"{"exterior_atmosphere":[]}"#,
             r#"{"exterior_atmosphere":{"exposure_ev100":1000.0}}"#,
             r#"{"exterior_water":null}"#,
-            r#"{"exterior_water":{"ripple_slope":-0.1}}"#,
+            r#"{"exterior_water":{"ripple_slope":0.2}}"#,
             r#"{"exterior_water":{"roughness":1.1}}"#,
             r#"{"exterior_shadows":null}"#,
             r#"{"exterior_shadows":{"cascade_count":0}}"#,

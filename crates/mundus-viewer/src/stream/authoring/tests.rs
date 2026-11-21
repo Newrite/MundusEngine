@@ -3,6 +3,43 @@ use crate::{Source, open_inputs};
 use std::{fs, path::Path, time::Instant};
 
 #[test]
+fn authored_water_draws_publish_on_the_room_layer_and_join_gpu_readiness() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = tempfile::tempdir().unwrap();
+    let index = mundus_world::WorldIndex::from_bytes(
+        &fs::read(fixture.join(mundus_world::WORLD_INDEX_KEY)).unwrap(),
+    )
+    .unwrap();
+    let space = index.space(&index.spawn.space).unwrap();
+    let scene = SpaceScene::from_bytes(&fs::read(fixture.join(&space.scene)).unwrap()).unwrap();
+    assert_eq!(scene.water_surfaces.len(), 2);
+    let mut app = test_app(&fixture, layer.path(), &index);
+    until(&mut app, &|stream| stream.resident.contains_key(&space.id));
+
+    let world = app.world();
+    let room = &world.resource::<Stream>().resident[&space.id];
+    assert_eq!(room.water_draws.len(), scene.water_surfaces.len());
+    for ((entity, mesh, material), surface) in room.water_draws.iter().zip(&scene.water_surfaces) {
+        let draw = (*entity, *mesh, *material);
+        assert!(room.draws().any(|candidate| candidate == draw));
+        assert_eq!(
+            world.get::<RenderLayers>(*entity),
+            Some(&RenderLayers::layer(room.layer)),
+        );
+        assert!(world.get::<NotShadowCaster>(*entity).is_some());
+        let handle = world
+            .get::<MeshMaterial3d<StandardWaterMaterial>>(*entity)
+            .unwrap();
+        assert_eq!(handle.id().untyped(), *material);
+        let material = world
+            .resource::<Assets<StandardWaterMaterial>>()
+            .get(handle)
+            .unwrap();
+        assert_eq!(material.base.base_color.alpha(), surface.opacity);
+    }
+}
+
+#[test]
 fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_release() {
     use bevy::{
         ecs::world::CommandQueue,
@@ -1019,7 +1056,7 @@ fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App 
     .insert_resource(SceneIndex::new(Arc::new(index.clone())))
     .insert_resource(editor)
     .insert_resource(stream)
-    .insert_resource(WaterNormals(default()))
+    .init_resource::<Assets<StandardWaterMaterial>>()
     .init_resource::<Assets<Mesh>>()
     .init_resource::<Assets<StandardMaterial>>()
     .add_systems(Update, stream_spaces);

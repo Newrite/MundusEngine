@@ -10,6 +10,7 @@ use bevy::{
         Exposure, Hdr, RenderTarget,
         visibility::{NoFrustumCulling, RenderLayers},
     },
+    core_pipeline::prepass::DepthPrepass,
     light::{Atmosphere, AtmosphereEnvironmentMapLight, atmosphere::ScatteringMedium},
     pbr::{AtmosphereSettings, SkipUnusedSkinnedMeshBindGroups},
     prelude::*,
@@ -170,6 +171,7 @@ fn setup(
     let mut main_eye = commands.spawn((
         MainEye,
         main_camera,
+        DepthPrepass,
         Camera {
             clear_color: color.into(),
             ..default()
@@ -210,6 +212,7 @@ fn setup(
         .spawn((
             PortalEye,
             Camera3d::default(),
+            DepthPrepass,
             Camera {
                 order: -1,
                 is_active: false,
@@ -445,6 +448,8 @@ mod tests {
             };
             assert_eq!(far(main), if scenic { 4500.0 } else { legacy_far });
             assert_eq!(far(portal), legacy_far);
+            assert!(world.get::<DepthPrepass>(main).is_some());
+            assert!(world.get::<DepthPrepass>(portal).is_some());
             assert_eq!(world.get::<Hdr>(main).is_some(), scenic);
             assert!(world.get::<Hdr>(portal).is_none());
             assert!(world.get::<AtmosphereSettings>(portal).is_none());
