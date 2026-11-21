@@ -30,11 +30,11 @@ use std::{
     io::{self, Write},
 };
 
-const CADENCE: u64 = 8;
+pub(super) const CADENCE: u64 = 8;
 const MAX_VIEWS: usize = 32;
 const MAX_MESH_ROWS: usize = 512;
 
-pub(super) const HEADER: &str = "flight_row,record_type,view_kind,camera,light_kind,light,subview,shadow_view,texel_size,far_bound,direct,occlusion,phase_present,pending_entities,batchable_bins,multidraw_sets,nonmesh_bins,mesh_handle,queued,ready_static,instances,indexed_triangles,unready_static,unsupported_static,other_unbatchable,omitted_mesh_bins,omitted_views,effective_mesh_handle,source_indexed_triangles,replaced_static,replaced_instances,standard_mask_instances,standard_mask_indexed_triangles,mask_bypass";
+pub(super) const HEADER: &str = "flight_row,record_type,view_kind,camera,light_kind,light,subview,shadow_view,texel_size,far_bound,direct,occlusion,phase_present,pending_entities,batchable_bins,multidraw_sets,nonmesh_bins,mesh_handle,queued,ready_static,instances,indexed_triangles,unready_static,unsupported_static,other_unbatchable,omitted_mesh_bins,omitted_views,effective_mesh_handle,source_indexed_triangles,replaced_static,replaced_instances,standard_mask_instances,standard_mask_indexed_triangles,mask_bypass,outside_receiver_groups,outside_receiver_instances,outside_receiver_triangles,receiver_tested_groups,receiver_test_cpu_ns";
 
 #[derive(Resource, Default)]
 struct CameraRoles {
@@ -90,6 +90,9 @@ struct Counts {
     unready: u64,
     unsupported: u64,
     other: u64,
+    outside_groups: u64,
+    outside_instances: u64,
+    outside_triangles: u64,
 }
 
 impl Counts {
@@ -105,10 +108,14 @@ impl Counts {
         self.unready += rhs.unready;
         self.unsupported += rhs.unsupported;
         self.other += rhs.other;
+        self.outside_groups += rhs.outside_groups;
+        self.outside_instances += rhs.outside_instances;
+        self.outside_triangles += rhs.outside_triangles;
     }
 }
 
 struct ViewSample {
+    footprint: Option<(u32, std::time::Duration)>,
     role: &'static str,
     camera: Option<Entity>,
     kind: &'static str,
@@ -138,6 +145,7 @@ pub(super) struct Sample {
 
 #[derive(SystemParam)]
 struct Phases<'w> {
+    footprint: Option<Res<'w, super::c3_reuse::FootprintSample>>,
     phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
     pending: Res<'w, PendingShadowQueues>,
     buffers: Res<'w, StaticMeshInstanceBuffers>,
@@ -203,7 +211,7 @@ fn observe(
         .timeline
         .frame
         .as_mut()
-        .filter(|f| f.row().is_multiple_of(CADENCE))
+        .filter(|f| f.first_return || f.row().is_multiple_of(CADENCE))
     else {
         return;
     };
@@ -227,7 +235,7 @@ fn observe(
             (Some(e), Some((_, portal))) if e == portal => "portal",
             _ => "other",
         };
-        let (kind, texel_size, far_bound) = match kind {
+        let (kind, texel_size, far_bound, fixed_filter) = match kind {
             LightEntity::Directional {
                 light_entity,
                 cascade_index,
@@ -248,17 +256,22 @@ fn observe(
                     light
                         .and_then(|l| l.cascade_shadow_config.bounds.get(*cascade_index))
                         .copied(),
+                    light.is_some_and(|l| l.soft_shadow_size.is_none()),
                 )
             }
-            LightEntity::Point { .. } => ("point", None, None),
-            LightEntity::Spot { .. } => ("spot", None, None),
+            LightEntity::Point { .. } => ("point", None, None, false),
+            LightEntity::Spot { .. } => ("spot", None, None, false),
         };
         if sample.views.len() >= MAX_VIEWS {
             sample.omitted_views += 1;
             continue;
         }
         let phase = phases.phases.get(&id);
+        let footprint = phases.footprint.as_ref().filter(|f| {
+            f.view == Some(id) && direct && !occlusion && phase.is_some() && fixed_filter
+        });
         let mut row = ViewSample {
+            footprint: footprint.map(|f| (f.tested, f.cpu)),
             role,
             camera,
             kind,
@@ -350,6 +363,11 @@ fn observe(
                             counts.instances += n;
                             counts.triangles += n * effective_triangles;
                             counts.source_triangles += n * triangles;
+                            if footprint.is_some_and(|f| f.outside.contains(&entity.id())) {
+                                counts.outside_groups += 1;
+                                counts.outside_instances += n;
+                                counts.outside_triangles += n * effective_triangles;
+                            }
                             if masked {
                                 counts.mask_instances += n;
                                 counts.mask_triangles += n * effective_triangles;
@@ -387,7 +405,7 @@ fn observe(
 
 pub(super) fn write(frame: &Frame, out: &mut impl Write) -> io::Result<()> {
     let row = frame.row();
-    if !frame.extracted() || !row.is_multiple_of(CADENCE) {
+    if !frame.extracted() || (!frame.first_return && !row.is_multiple_of(CADENCE)) {
         return Ok(());
     }
     let Some(sample) = &frame.shadows else {
@@ -463,6 +481,23 @@ fn record(
         opt(counts.map(|c| c.mask_instances)),
         opt(counts.map(|c| c.mask_triangles)),
         opt(view.map(|v| v.mask_bypass)),
+        opt(counts
+            .filter(|_| view.and_then(|v| v.footprint).is_some())
+            .map(|c| c.outside_groups)),
+        opt(counts
+            .filter(|_| view.and_then(|v| v.footprint).is_some())
+            .map(|c| c.outside_instances)),
+        opt(counts
+            .filter(|_| view.and_then(|v| v.footprint).is_some())
+            .map(|c| c.outside_triangles)),
+        opt(view
+            .filter(|_| mesh.is_none())
+            .and_then(|v| v.footprint)
+            .map(|(count, _)| count)),
+        opt(view
+            .filter(|_| mesh.is_none())
+            .and_then(|v| v.footprint)
+            .map(|(_, cpu)| cpu.as_nanos())),
     ];
     writeln!(out, "{}", fields.join(","))
 }
@@ -556,10 +591,14 @@ mod tests {
                     unready: 1,
                     unsupported: 3,
                     other: 4,
+                    outside_groups: 1,
+                    outside_instances: 2,
+                    outside_triangles: 6,
                 };
                 frame.shadows = Some(Box::new(Sample {
                     omitted_views: 0,
                     views: vec![ViewSample {
+                        footprint: Some((3, std::time::Duration::from_nanos(150))),
                         role: "main",
                         camera: Some(Entity::PLACEHOLDER),
                         kind: "directional",
@@ -599,7 +638,11 @@ mod tests {
         assert_eq!(rows[3][17], handle_text(AssetId::<Mesh>::default()));
         assert_eq!(&rows[3][18..25], ["10", "2", "9", "27", "1", "3", "4"]);
         assert_eq!(&rows[2][18..25], &rows[3][18..25]);
-        assert_eq!(&rows[3][28..], ["81", "2", "9", "7", "21", "true"]);
+        assert_eq!(
+            &rows[3][28..],
+            ["81", "2", "9", "7", "21", "true", "1", "2", "6", "", ""]
+        );
+        assert_eq!(&rows[2][37..], ["3", "150"]);
         assert!(rows[2][27].is_empty());
         assert_eq!(rows[3][27], handle_text(AssetId::<Mesh>::default()));
     }

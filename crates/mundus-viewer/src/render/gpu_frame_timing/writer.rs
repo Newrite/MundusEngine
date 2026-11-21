@@ -78,7 +78,7 @@ pub(super) fn run(
     summary: impl Write,
     mut timeline_csv: impl Write,
     mut uploads: impl Write,
-    mut shadows: Option<impl Write>,
+    mut shadows: Option<(impl Write, Option<impl Write>)>,
 ) -> io::Result<()> {
     writeln!(
         csv,
@@ -86,12 +86,18 @@ pub(super) fn run(
     )?;
     writeln!(timeline_csv, "{}", timeline::HEADER)?;
     writeln!(uploads, "{}", timeline::UPLOAD_HEADER)?;
-    if let Some(out) = &mut shadows {
+    if let Some((out, reuse)) = &mut shadows {
         writeln!(out, "{}", super::shadows::HEADER)?;
+        if let Some(reuse) = reuse {
+            writeln!(reuse, "{}", super::c3_reuse::HEADER)?;
+        }
     }
     let mut write_frame = |frame: Frame| {
-        if let Some(out) = &mut shadows {
+        if let Some((out, reuse)) = &mut shadows {
             super::shadows::write(&frame, out)?;
+            if let Some(reuse) = reuse {
+                super::c3_reuse::write(&frame, reuse)?;
+            }
         }
         frame.write(&mut timeline_csv, &mut uploads)
     };
@@ -142,8 +148,11 @@ pub(super) fn run(
     )?;
     timeline_csv.flush()?;
     uploads.flush()?;
-    if let Some(out) = &mut shadows {
+    if let Some((out, reuse)) = &mut shadows {
         out.flush()?;
+        if let Some(reuse) = reuse {
+            reuse.flush()?;
+        }
     }
     csv.flush()?;
     serde_json::to_writer_pretty(summary, &final_counts.expect("GPU writer closure"))?;

@@ -447,6 +447,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
                     .with_height(flight_altitude, flight_sweep_rise),
                 started,
             )
+            .map(|mut route| {
+                route.first_turn_only = settings.flight_first_turn_only;
+                route
+            })
         })
         .transpose()?;
     let large_edit_route = large_edit_evidence
@@ -694,6 +698,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             &mut app,
             directory,
             settings.shadow_cascade_diagnostics,
+            settings.c3_reuse_diagnostics,
             settings.shadow_mask_bypass_cascade,
         )?)
     } else {

@@ -181,6 +181,10 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     shadow_cascade_diagnostics: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    c3_reuse_diagnostics: Option<bool>,
+    #[serde(deserialize_with = "specified")]
+    flight_first_turn_only: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     shadow_mask_bypass_cascade: Option<u32>,
     #[serde(deserialize_with = "specified")]
     startup_coverage: Option<bool>,
@@ -312,6 +316,8 @@ pub struct Settings {
     pub tracy: bool,
     pub gpu_frame_timing: bool,
     pub shadow_cascade_diagnostics: bool,
+    pub c3_reuse_diagnostics: bool,
+    pub flight_first_turn_only: bool,
     pub shadow_mask_bypass_cascade: Option<u32>,
     pub startup_coverage: bool,
 }
@@ -464,6 +470,16 @@ impl Overrides {
                 .profiling
                 .shadow_mask_bypass_cascade
                 .or(file.profiling.shadow_mask_bypass_cascade),
+            c3_reuse_diagnostics: self
+                .profiling
+                .c3_reuse_diagnostics
+                .or(file.profiling.c3_reuse_diagnostics)
+                .unwrap_or(false),
+            flight_first_turn_only: self
+                .profiling
+                .flight_first_turn_only
+                .or(file.profiling.flight_first_turn_only)
+                .unwrap_or(false),
             tracy: self
                 .profiling
                 .tracy
@@ -600,6 +616,14 @@ impl Overrides {
             return Err(
                 "profiling.shadow_cascade_diagnostics requires profiling.gpu_frame_timing".into(),
             );
+        }
+        if settings.c3_reuse_diagnostics && !settings.shadow_cascade_diagnostics {
+            return Err(
+                "profiling.c3_reuse_diagnostics requires shadow_cascade_diagnostics".into(),
+            );
+        }
+        if settings.flight_first_turn_only && !settings.gpu_frame_timing {
+            return Err("profiling.flight_first_turn_only requires gpu_frame_timing".into());
         }
         if settings.tracy && !cfg!(feature = "tracy") {
             return Err("Tracy profiling requires a viewer built with `cargo build --locked -p mundus-viewer --features tracy`".into());
@@ -985,6 +1009,27 @@ mod tests {
         assert!(on().resolve(None, false, true).unwrap().gpu_frame_timing);
         assert!(on().resolve(None, false, false).is_err());
         assert!(Overrides::from_json(br#"{"profiling":{"gpu_frame_timing":null}}"#).is_err());
+    }
+
+    #[test]
+    fn c3_and_first_turn_profiling_are_separate_opt_ins() {
+        let resolve = |json: &[u8]| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, true)
+        };
+        let legacy = resolve(
+            br#"{"profiling":{"gpu_frame_timing":true,"shadow_cascade_diagnostics":true}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.c3_reuse_diagnostics && !legacy.flight_first_turn_only);
+        assert!(
+            resolve(br#"{"profiling":{"gpu_frame_timing":true,"c3_reuse_diagnostics":true}}"#)
+                .is_err()
+        );
+        assert!(resolve(br#"{"profiling":{"flight_first_turn_only":true}}"#).is_err());
+        let capture=resolve(br#"{"profiling":{"gpu_frame_timing":true,"shadow_cascade_diagnostics":true,"c3_reuse_diagnostics":true,"flight_first_turn_only":true}}"#).unwrap();
+        assert!(capture.c3_reuse_diagnostics && capture.flight_first_turn_only);
     }
 
     #[test]

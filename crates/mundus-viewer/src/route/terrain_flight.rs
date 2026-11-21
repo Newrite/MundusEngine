@@ -332,6 +332,7 @@ impl MotionSample {
 
 #[derive(Resource)]
 pub(crate) struct TerrainFlightRoute {
+    pub(crate) first_turn_only: bool,
     path: FlightPath,
     camera: FlightCamera,
     directory: PathBuf,
@@ -344,6 +345,7 @@ pub(crate) struct TerrainFlightRoute {
     started: Instant,
     last_frame: Option<Instant>,
     recorded_rows: u64,
+    first_return_row: Option<u64>,
     last_progress: Instant,
     startup_ready: bool,
     capture_pending: bool,
@@ -431,6 +433,7 @@ impl TerrainFlightRoute {
         Ok(Self {
             path,
             camera,
+            first_turn_only: false,
             directory: directory.to_owned(),
             trace,
             events,
@@ -441,6 +444,7 @@ impl TerrainFlightRoute {
             started,
             last_frame: None,
             recorded_rows: 0,
+            first_return_row: None,
             last_progress: Instant::now(),
             startup_ready: false,
             capture_pending: false,
@@ -458,6 +462,10 @@ impl TerrainFlightRoute {
 
     pub(crate) fn recorded_rows(&self) -> u64 {
         self.recorded_rows
+    }
+
+    pub(crate) fn first_return_row(&self) -> Option<u64> {
+        self.first_return_row
     }
 
     pub(crate) fn recorded_at(&self) -> Option<Instant> {
@@ -682,6 +690,13 @@ impl TerrainFlightRoute {
         let sample = self.sample.take().ok_or("missing flight motion sample")?;
         let actual = pose(camera);
         let (coverage, outcome) = self.record_frame(&sample, actual, room_ready, terrain)?;
+        if self.first_return_row.is_none()
+            && matches!(self.phase.leg(), Some(Leg(2)))
+            && outcome == "accepted"
+            && actual.translation[0] < sample.before.translation[0]
+        {
+            self.first_return_row = Some(self.recorded_rows);
+        }
         if let Some(task) = &mut self.screenshot_save
             && let Some(result) = block_on(poll_once(task))
         {
@@ -778,6 +793,24 @@ impl TerrainFlightRoute {
                 }
                 if !captured && x == self.path.midpoint() {
                     self.request_capture(commands, camera.translation, None)?;
+                }
+                // Keep the entire ordinary startup, outbound flight and turn. Leave a
+                // spatial tail so GPU queries retire and the 1 Hz OS foreground
+                // sampler can bracket the first returning 128 m at 187.5 m/s.
+                let return_tail = 384_f32.min((self.path.east - self.path.west.x) * 0.25);
+                if self.first_turn_only
+                    && leg.0 == 2
+                    && outcome == "accepted"
+                    && self.path.east - x >= return_tail
+                {
+                    self.event(
+                        "first_turn_completed",
+                        self.started.elapsed(),
+                        Some(leg),
+                        camera.translation,
+                        UVec2::ZERO,
+                    )?;
+                    return Ok(true);
                 }
                 if captured && x == self.path.endpoint(leg) {
                     if leg.0 == self.legs
