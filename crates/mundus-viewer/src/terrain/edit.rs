@@ -33,6 +33,10 @@ impl Edits {
             && self.remaining.contains(&r.coord)
     }
 
+    pub(super) fn pristine(&self) -> bool {
+        self.epoch == 0
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.phase != EditPhase::Idle
     }

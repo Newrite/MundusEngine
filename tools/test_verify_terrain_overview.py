@@ -38,27 +38,28 @@ class TerrainOverviewProofTests(unittest.TestCase):
             verify_cut(MIXED_CUT - {Tile(4, 1, 0, 2)} | children)
 
     def test_retired_mesh_remains_reserved_until_release(self):
-        trace = OverviewTrace(12000, 5000)
+        trace = OverviewTrace(15000, 5000)
         base = {
             "space": SPACE, "view": "main", "generation": "1", "level": "6",
             "tile_x": "0", "tile_z": "0", "stitch_mask": "0", "logical_bytes": "3186",
-            "gpu_budget": "12000", "read_budget": "5000",
+            "gpu_budget": "15000", "read_budget": "5000",
         }
 
         def event(name, gpu, reserved, confirmed, read=0, reading=0, handle=""):
             return dict(
                 base, event=name, tile_gpu_bytes=str(gpu), gpu_reserved_bytes=str(reserved),
                 gpu_confirmed_bytes=str(confirmed), payload_bytes_read=str(read),
-                read_reserved_bytes=str(reading), mesh_handle=handle,
+                read_reserved_bytes=str(reading), material_handle=handle,
             )
 
-        trace.apply(event("request", 11328, 11328, 0, reading=3186))
-        trace.apply(event("read", 11328, 11328, 0, read=3186))
-        trace.apply(event("gpu_ready", 9768, 9768, 9768, handle="42"))
-        trace.apply(event("retire", 9768, 9768, 9768, handle="42"))
+        trace.apply(event("request", 14000, 14000, 0, reading=3186))
+        trace.apply(event("read", 14000, 14000, 0, read=3186))
+        trace.apply(event("uploaded", 13308, 13308, 0, handle="42"))
+        trace.apply(event("gpu_ready", 13308, 13308, 13308, handle="42"))
+        trace.apply(event("retire", 13308, 13308, 13308, handle="42"))
         with self.assertRaisesRegex(ValueError, "GPU reservation"):
-            trace.apply(event("hold", 9768, 0, 9768, handle="42") | {"level": ""})
-        trace.apply(event("gpu_release", 9768, 0, 0, handle="42"))
+            trace.apply(event("hold", 13308, 0, 13308, handle="42") | {"level": ""})
+        trace.apply(event("gpu_release", 13308, 0, 0, handle="42"))
 
 
 if __name__ == "__main__":

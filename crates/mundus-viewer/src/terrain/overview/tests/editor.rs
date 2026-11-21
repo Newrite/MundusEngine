@@ -439,7 +439,7 @@ fn eviction_shrinks_unfunded_seam_and_relocation_uses_current_after_commit() {
             .remove(&0)
             .unwrap();
     h.f.terrain
-        .evict("yard", p, &mut h.f.rooms, &mut h.f.world.commands())
+        .evict("yard", p, &mut h.f.rooms, &mut h.f.world.commands(), false)
         .unwrap();
     h.until(true, |s| s.status().published == 1);
     let room = &h.f.terrain.rooms["yard"];

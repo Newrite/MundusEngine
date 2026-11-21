@@ -59,6 +59,43 @@ class GuardReplayTests(unittest.TestCase):
         emit("discard", 4, 1)
         self.assertFalse(replay.candidate)
 
+        replay = RetentionReplay(12)
+        emit("retire", 1, 0)
+        emit("retire", 2, 1)
+        replay.event({**event("retire", 3, x=2), "page_gpu_bytes": 12, "gpu_reserved_bytes": 24})
+        self.assertEqual(dict(replay.cached), {(0, 0): 6, (1, 0): 6})
+
+    def test_native_cache_requires_original_generation_material_and_charge(self):
+        def emit(page, step, gen=1, handle="a", idle=0):
+            page.event({**event(step, gen), "material_handle": handle, "page_gpu_bytes": "12",
+                        "retained_coarse_bytes": idle, "gpu_reserved_bytes": 12})
+        def populated():
+            page = Pages()
+            for step in ("request", "read", "uploaded", "gpu_ready", "attach"):
+                emit(page, step)
+            emit(page, "retain", idle=12)
+            return page
+        page = populated()
+        emit(page, "attach")
+        self.assertEqual((page.reused, page.peak_retained, page.retained_bytes), (1, 12, 0))
+        emit(page, "retain", idle=12)
+        emit(page, "retire_retained")
+        self.assertEqual(page.released_retained, {1: ((0, 0), "a", 12)})
+        with self.assertRaisesRegex(ValueError, "inactive reservation mismatch"):
+            page.event({**event("hold", 2), "lod": "fine", "retained_coarse_bytes": 0,
+                        "gpu_reserved_bytes": 0})
+        emit(page, "gpu_release")
+        self.assertFalse(page.released_retained)
+        for step, gen, handle, pattern in [
+                ("attach", 2, "a", "generation, material or charge changed"),
+                ("attach", 1, "b", "generation, material or charge changed"),
+                ("request", 2, "b", "duplicate read"),
+                ("gpu_release", 1, "a", "released retained")]:
+            with self.assertRaisesRegex(ValueError, pattern):
+                emit(populated(), step, gen, handle, idle=12)
+        with self.assertRaisesRegex(ValueError, "inactive reservation mismatch"):
+            emit(populated(), "attach", idle=12)
+
     def test_release_of_old_allocation_preserves_replacement(self):
         pages = Pages()
         for e in [*lifecycle(0), event("attach", 1), event("retire", 1), event("request", 2),

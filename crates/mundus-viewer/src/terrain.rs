@@ -4,6 +4,7 @@ pub(crate) mod edit;
 mod live;
 mod overview;
 mod page;
+mod retention;
 use bootstrap::Bootstrap;
 use edit::{EditPhase, Edits};
 #[cfg(test)]
@@ -541,6 +542,7 @@ pub(crate) struct TerrainStream {
     edit_capture_budget_us: NonZeroU64,
     residency_budget: Duration,
     motion_budget: Option<FrameBudget<fn() -> Instant>>,
+    retained_coarse: retention::RetainedCoarse,
     motion_duration: Duration,
     residency_scan: ResidencyScan,
     coarse_recovery: Option<CoarseRecovery>,
@@ -578,7 +580,7 @@ impl TerrainStream {
         let trace = evidence.map(|dir| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("terrain.csv"))?);
-            writeln!(out, "frame,event,space,page_x,page_z,lod,revision,generation,view,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,material_handle,grass_fields,start,end,read_bound,page_gpu_bytes,grass_map_bytes,grass_covered_texels,edit_epoch,before_motion")?;
+            writeln!(out, "frame,event,space,page_x,page_z,lod,revision,generation,view,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,material_handle,grass_fields,start,end,read_bound,page_gpu_bytes,grass_map_bytes,grass_covered_texels,edit_epoch,before_motion,retained_coarse_bytes")?;
             Ok(out)
         }).transpose()?;
         Ok(Self {
@@ -592,6 +594,7 @@ impl TerrainStream {
                 crate::config::DEFAULT_TERRAIN_RESIDENCY_BUDGET_US.get(),
             ),
             motion_budget: None,
+            retained_coarse: default(),
             motion_duration: Duration::ZERO,
             residency_scan: ResidencyScan::default(),
             coarse_recovery: None,
@@ -817,6 +820,7 @@ impl TerrainStream {
     pub fn settled(&self) -> bool {
         self.job.is_none()
             && self.coarse_jobs.is_empty()
+            && !self.retained_coarse.flushing
             && self.retired.is_empty()
             && self.overview.settled()
             && !self.rooms.values().any(|r| {
@@ -897,7 +901,7 @@ impl TerrainStream {
             };
             writeln!(
                 out,
-                "{},{event},{},{},{},{lod},{},{},{},{},{read},{},{},{},{},{},0,{},{},{},{},{},{},{before_motion}",
+                "{},{event},{},{},{},{lod},{},{},{},{},{read},{},{},{},{},{},0,{},{},{},{},{},{},{before_motion},{}",
                 self.frame + u64::from(before_motion),
                 r.space,
                 r.coord[0],
@@ -916,7 +920,8 @@ impl TerrainStream {
                 r.cost.gpu,
                 counts.map_bytes,
                 counts.covered_texels,
-                r.edit_epoch
+                r.edit_epoch,
+                self.retained_coarse.bytes
             )?;
         }
         Ok(())
@@ -1161,7 +1166,7 @@ impl TerrainStream {
         if room.withdraws_terrain_as_room() && !room.pages.is_empty() {
             room.bootstrap = Some(default());
             for page in std::mem::take(&mut room.pages).into_values() {
-                self.evict(name, page, stream, commands)?;
+                self.evict(name, page, stream, commands, false)?;
             }
         }
         Ok(())
@@ -1205,7 +1210,7 @@ impl TerrainStream {
                 self.residency_scan.requested = true;
                 return Ok(false);
             }
-            self.evict_page(&name, index, stream, commands)?;
+            self.evict_page(&name, index, stream, commands, true)?;
             self.needs_work = true;
         } else if !room.allowed || room.distance(coord) > radius {
             if page.fine.is_some() {
@@ -1240,6 +1245,7 @@ impl TerrainStream {
         index: usize,
         stream: &mut Stream,
         commands: &mut Commands,
+        retain: bool,
     ) -> io::Result<()> {
         let page = self
             .rooms
@@ -1248,7 +1254,7 @@ impl TerrainStream {
             .pages
             .remove(&index)
             .expect("resident page");
-        self.evict(name, page, stream, commands)
+        self.evict(name, page, stream, commands, retain)
     }
 
     fn evict(
@@ -1257,6 +1263,7 @@ impl TerrainStream {
         page: Draw,
         stream: &mut Stream,
         commands: &mut Commands,
+        retain: bool,
     ) -> io::Result<()> {
         self.forget_edit_page(name, page.coarse.request.coord)?;
         self.rooms
@@ -1268,8 +1275,11 @@ impl TerrainStream {
         if let Some(f) = page.fine {
             self.retire(f.allocation, "retire")?;
         }
-        self.retire(page.coarse, "retire")?;
-        Ok(())
+        if retain && self.retained_coarse.limit != 0 {
+            self.retain_or_retire_coarse(page.coarse, stream)
+        } else {
+            self.retire(page.coarse, "retire")
+        }
     }
     fn attach(
         &mut self,
@@ -1712,6 +1722,15 @@ impl TerrainStream {
             return Ok(());
         }
         while let Some(result) = budget.run(|| {
+            let room = &self.rooms[space];
+            if !self.retained_coarse.flushing && self.retained_coarse.same_owner(room) {
+                let cached = room.source.window(center, 1).find(|coord| {
+                    self.cache_hit(room, *coord) && self.coarse_available(room, *coord)
+                });
+                if let Some(coord) = cached {
+                    return Some(self.attach_cached(coord, stream, commands, true));
+                }
+            }
             let eligible = |job: &Job| {
                 let r = &job.request;
                 !job.stale
@@ -1789,6 +1808,12 @@ impl TerrainStream {
             } else {
                 return Ok(!self.coarse_jobs.is_empty());
             };
+            if let Some(served) = self.serve_cached(&request, stream, commands, budget)? {
+                if served {
+                    continue;
+                }
+                return Ok(true);
+            }
             let cost = request.cost;
             if directional {
                 let (spare_read, spare_gpu) = self.largest_coarse_cost();
@@ -1796,6 +1821,11 @@ impl TerrainStream {
                     || cost.read > free_read.saturating_sub(spare_read)
                     || cost.gpu > (self.budgets.gpu_bytes - self.reserved).saturating_sub(spare_gpu)
                 {
+                    if cost.gpu <= self.device_limit
+                        && cost.read <= free_read.saturating_sub(spare_read)
+                    {
+                        self.reclaim_idle_for(cost.gpu.saturating_add(spare_gpu), budget)?;
+                    }
                     return Ok(!self.coarse_jobs.is_empty());
                 }
             }
@@ -1911,10 +1941,16 @@ impl TerrainStream {
                 continue;
             }
             let coarse_free = if prefetch { optional_gpu } else { free };
-            let Some(coord) = room.next_coarse(prefetch, coarse_free) else {
+            let Some(coord) = room.next_coarse(
+                prefetch,
+                coarse_free.saturating_add(self.retained_coarse.bytes),
+            ) else {
                 continue;
             };
             let r = Request::coarse(name, room, coord);
+            if self.serve_cached(&r, stream, commands, budget)?.is_some() {
+                return Ok(());
+            }
             if parallel && prefetch && r.cost.read > optional_read {
                 continue;
             }
@@ -1922,6 +1958,10 @@ impl TerrainStream {
                 return Err(io::Error::other(
                     "terrain page exceeds adapter buffer limit",
                 ));
+            }
+            if prefetch && r.cost.gpu > coarse_free {
+                self.reclaim_idle_for(r.cost.gpu.saturating_add(gpu_headroom), budget)?;
+                continue;
             }
             if r.cost.gpu <= free {
                 return self.start(r, editor);
@@ -1955,6 +1995,14 @@ impl TerrainStream {
                     page.held = false;
                     return self.start(r, editor);
                 }
+                if r.cost.read <= optional_read
+                    && r.cost.gpu <= self.device_limit
+                    && r.cost.gpu > optional_gpu
+                    && r.cost.gpu <= optional_gpu.saturating_add(self.retained_coarse.bytes)
+                {
+                    self.reclaim_idle_for(r.cost.gpu.saturating_add(gpu_headroom), budget)?;
+                    return Ok(());
+                }
                 if !page.held {
                     page.held = true;
                     self.note("hold", &r, None, 0, PageStats::default())?;
@@ -1972,6 +2020,8 @@ impl TerrainStream {
         stream: &mut Stream,
         commands: &mut Commands,
     ) -> io::Result<()> {
+        // Inactive buffers release before downgrading active Fine or evicting a spare active page.
+        self.reclaim_idle_for(requested, budget)?;
         // Pending releases stay charged until render-world acknowledgement.
         let shortfall = requested - (self.budgets.gpu_bytes - self.reserved);
         let mut pending: u64 = self.retired.iter().map(|a| a.request.cost.gpu).sum();
@@ -2023,7 +2073,7 @@ impl TerrainStream {
             && (!room.allowed || !room.cores.contains(page.coarse.request.coord))
             && self.has_evict_space(room, page)
         {
-            self.evict_page(&name, index, stream, commands)?;
+            self.evict_page(&name, index, stream, commands, false)?;
         }
         recovery.after = Some((name, index));
         Ok(true)
@@ -2085,6 +2135,9 @@ pub(crate) fn update(
         let radius = terrain.radius();
         terrain.needs_work |= terrain.evaluated_radius.replace(radius) != Some(radius);
         terrain.sync_rooms(&stream, &pilot, &surface)?;
+        if !terrain.retained_coarse.current(&terrain.rooms, &stream) {
+            terrain.retained_coarse.flushing = true;
+        }
         for (space, (epoch, dirty, samples)) in std::mem::take(&mut stream.terrain_changes) {
             if terrain
                 .rooms
@@ -2098,6 +2151,7 @@ pub(crate) fn update(
         }
         let changed = std::mem::take(&mut terrain.needs_work);
         if changed
+            || terrain.retained_coarse.flushing
             || motion_budget
                 .as_ref()
                 .is_some_and(|budget| budget.completed > 0)
@@ -2109,6 +2163,10 @@ pub(crate) fn update(
             let mut residency = motion_budget.unwrap_or_else(|| {
                 FrameBudget::new(terrain.residency_budget, Instant::now as fn() -> Instant)
             });
+            if terrain.retained_coarse.flushing {
+                let bytes = terrain.retained_coarse.bytes;
+                terrain.drain_idle_coarse(bytes, &mut residency)?;
+            }
             if changed {
                 terrain.withdraw_editor_terrain(&mut residency, &mut stream, &mut commands)?;
                 terrain.residency_scan.requested = true;

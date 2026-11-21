@@ -533,6 +533,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             settings.load_delay,
             output,
         )?
+        .with_retained_coarse_bytes(if author.is_none() {
+            settings.terrain_retained_coarse_bytes
+        } else {
+            0
+        })
         .with_coarse_jobs(settings.terrain_coarse_jobs)
         .with_edit_capture_budget(settings.terrain_edit_capture_budget_us)
         .with_residency_budget(settings.terrain_residency_budget_us)

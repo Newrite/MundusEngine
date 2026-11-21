@@ -293,7 +293,7 @@ fn pending_refinement_exchanges_owners_atomically_and_eviction_restores_its_own_
         .remove(&0)
         .unwrap();
     f.terrain
-        .evict("yard", page, &mut f.rooms, &mut f.world.commands())
+        .evict("yard", page, &mut f.rooms, &mut f.world.commands(), false)
         .unwrap();
     tick(&mut f);
     let cut = &f.terrain.overview.rooms["yard"].1;

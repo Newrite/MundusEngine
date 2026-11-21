@@ -119,6 +119,8 @@ class Residency:
         self.live = {}
         self.ready = set()
         self.retired = set()
+        self.retained = {}
+        self.reused = set()
         self.released_coordinates = set()
         self.reloaded = set()
 
@@ -141,16 +143,27 @@ class Residency:
             self.ready.add(allocation)
         elif event == "attach":
             require(coord not in self.live, f"{coord}: coarse attach while already resident")
-            require(allocation in self.ready and row["material_handle"], f"{coord}: attach lacked GPU confirmation")
+            if coord in self.retained:
+                require(self.retained.pop(coord) == allocation, f"{coord}: changed retained allocation")
+                self.reused.add(coord)
+            else:
+                require(allocation in self.ready and row["material_handle"], f"{coord}: attach lacked GPU confirmation")
+                self.ready.remove(allocation)
+                if coord in self.released_coordinates:
+                    self.reloaded.add(coord)
             self.live[coord] = allocation
-            self.ready.remove(allocation)
-            if coord in self.released_coordinates:
-                self.reloaded.add(coord)
             require(len(self.live) <= WINDOW_PAGES, "coarse allocations exceeded the 5x5 window")
+        elif event == "retain":
+            require(coord not in self.retained and self.live.pop(coord, None) == allocation, f"{coord}: invalid retained owner")
+            self.retained[coord] = allocation
+        elif event == "retire_retained":
+            require(self.retained.pop(coord, None) == allocation, f"{coord}: retirement of wrong inactive allocation")
+            self.retired.add(allocation)
         elif event == "retire":
             require(self.live.pop(coord, None) == allocation, f"{coord}: retired the wrong coarse surface")
             self.retired.add(allocation)
         elif event == "gpu_release":
+            require(self.retained.get(coord) != allocation, f"{coord}: premature release of retained allocation")
             self.ready.discard(allocation)
             if allocation in self.retired:
                 self.retired.remove(allocation)
@@ -267,11 +280,12 @@ def verify_frames(folder, laps, gpu_budget, expect_holds, pitch=DEFAULT_PITCH, p
     require(all(leg == expected_columns for leg in columns[1:]), "flight skipped terrain columns")
     require(previous_pose is not None and previous_pose[0] == FIRST_X, "flight did not return to start")
     require(not expect_holds or holds, "flight never observed a coverage hold")
-    require(residency.reloaded, "no coordinate completed coarse attach, retire, GPU release, and reattach")
+    require(residency.reloaded or residency.reused, "no previously detached coarse coordinate returned")
     require(any(terrain_times), "missing terrain update timings")
     print(f"{accepted} accepted steps, {holds} coverage holds, {len(expected_columns)} columns per leg")
     print(f"peak {peak_coarse} coarse, {peak_fine} fine, {peak_reservation} reserved bytes")
-    print(f"{len(residency.reloaded)} coordinates retired, GPU-released, and reattached")
+    print(f"{len(residency.reloaded)} coordinates retired, GPU-released, and reattached, "
+          f"{len(residency.reused)} rebound from inactive GPU ownership")
     print(f"frame interval (ms) {percentiles(frame_times)}")
     print(f"terrain update CPU (ms) {percentiles(terrain_times)}")
 

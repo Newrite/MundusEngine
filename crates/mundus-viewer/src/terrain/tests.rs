@@ -276,6 +276,205 @@ fn timed_residency_budget(unit: Duration) -> FrameBudget<impl FnMut() -> Instant
     })
 }
 
+fn cache_fixture() -> Fixture {
+    let mut f = Fixture::grid(64, 64, false);
+    f.terrain = f.terrain.with_retained_coarse_bytes(1 << 20);
+    f
+}
+
+fn evict_confirmed(f: &mut Fixture, coord: Cell, generation: u64) {
+    f.upload_at(coord, 0, true);
+    f.terrain.job.as_mut().unwrap().request.generation = generation;
+    f.poll();
+    let i = f.terrain.rooms["yard"].source.index(coord).unwrap();
+    f.terrain
+        .evict_page("yard", i, &mut f.rooms, &mut f.world.commands(), true)
+        .unwrap();
+}
+
+#[test]
+fn retained_coarse_rebinds_the_original_confirmed_allocation_in_both_schedules() {
+    for (early, parallel) in [(false, false), (false, true), (true, true)] {
+        let mut f = cache_fixture();
+        if parallel {
+            f.terrain = f.terrain.with_coarse_jobs(4);
+        }
+        let c = [0, 0];
+        f.upload_at(c, 0, true);
+        f.terrain.job.as_mut().unwrap().request.generation = 28;
+        f.poll();
+        let old = &f.terrain.rooms["yard"].page(c).unwrap().coarse;
+        let weak = Arc::downgrade(&old.buffers.surface.geometry);
+        let material = old.buffers.surface.material.id();
+        let charge = f.terrain.reserved;
+        f.terrain
+            .evict_page("yard", 0, &mut f.rooms, &mut f.world.commands(), true)
+            .unwrap();
+        assert_eq!(f.terrain.retained_coarse.bytes, charge);
+        assert_eq!(f.rooms.terrain_draw_count("yard"), 0);
+        assert!(f.terrain.rooms["yard"].page(c).is_none());
+        assert!(f.terrain.retired.is_empty());
+        let mut budget = timed_residency_budget(Duration::from_micros(1100));
+        if early {
+            f.terrain
+                .publish_motion_core(
+                    "yard",
+                    c,
+                    &mut f.rooms,
+                    &mut f.world.commands(),
+                    &mut budget,
+                )
+                .unwrap();
+        } else {
+            IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(1).build());
+            f.terrain
+                .schedule(&mut budget, &mut f.rooms, &mut f.world.commands(), None)
+                .unwrap();
+        }
+        let restored = &f.terrain.rooms["yard"].page(c).unwrap().coarse;
+        assert_eq!(restored.request.generation, 28);
+        assert_eq!(restored.buffers.surface.material.id(), material);
+        assert!(Arc::ptr_eq(
+            &weak.upgrade().unwrap(),
+            &restored.buffers.surface.geometry
+        ));
+        assert_eq!(budget.completed, 1);
+        assert_eq!(f.terrain.retained_coarse.bytes, 0);
+        assert_eq!(f.rooms.terrain_draw_count("yard"), 1);
+        assert!(f.terrain.reserved >= charge);
+        assert!(
+            f.terrain
+                .job
+                .iter()
+                .chain(&f.terrain.coarse_jobs)
+                .all(|j| j.request.coord != c)
+        );
+    }
+}
+
+#[test]
+fn retained_coarse_pressure_protects_core_and_waits_for_gpu_release() {
+    let mut f = cache_fixture();
+    evict_confirmed(&mut f, [1, 0], 1);
+    evict_confirmed(&mut f, [2, 0], 2);
+    let charge = f.terrain.reserved;
+    let page_cost = f.terrain.rooms["yard"].source.coarse_cost([2, 0]).gpu;
+    f.terrain.budgets.gpu_bytes = charge;
+    f.terrain
+        .reclaim_idle_for(page_cost, &mut test_residency_budget())
+        .unwrap();
+    assert_eq!(f.terrain.retired.len(), 1);
+    assert_eq!(f.terrain.retired[0].request.generation, 2);
+    assert!(f.terrain.cache_hit(&f.terrain.rooms["yard"], [1, 0]));
+    assert_eq!(f.terrain.reserved, charge);
+    assert_eq!(f.terrain.retained_coarse.bytes, charge - page_cost);
+    f.release();
+    assert_eq!(f.terrain.reserved, charge - page_cost);
+}
+
+#[test]
+fn retained_coarse_large_page_cannot_retire_several_thin_pages_in_one_work_unit() {
+    let mut f = cache_fixture();
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    let mut layout = room.source.layout;
+    layout.dimensions[1] -= TerrainLayout::PAGE_CELLS - 1;
+    room.source = Arc::new(PageSource::new(
+        layout,
+        PageData::Cooked,
+        vec![],
+        room.source.bounds,
+    ));
+    f.rooms
+        .register_test_terrain("yard", room.root, room.source.clone());
+    room.eye = Some(Vec2::new(32. * 16., 62. * 16.));
+    room.cores = Cores::default();
+    let full = room.source.coarse_cost([32, 62]).gpu;
+    let thin = room.source.coarse_cost([32, 63]).gpu;
+    assert!(2 * thin <= full);
+    f.terrain.retained_coarse.limit = full;
+    evict_confirmed(&mut f, [31, 63], 21);
+    evict_confirmed(&mut f, [32, 63], 22);
+    evict_confirmed(&mut f, [32, 62], 23);
+    assert_eq!(f.terrain.retained_coarse.bytes, 2 * thin);
+    assert_eq!(f.terrain.retired.len(), 1);
+    assert_eq!(f.terrain.retired[0].request.generation, 23);
+}
+
+#[test]
+fn retained_coarse_cap_and_invalid_owner_never_publish_stale_coverage() {
+    for invalid in ["revision", "source", "root", "renewed", "dirty", "edit"] {
+        let mut f = cache_fixture();
+        let coord = [0, 0];
+        evict_confirmed(&mut f, coord, 41);
+        let charge = f.terrain.reserved;
+        f.terrain.retained_coarse.limit = charge;
+        evict_confirmed(&mut f, [1, 0], 42);
+        assert_eq!(f.terrain.retained_coarse.bytes, charge);
+        assert_eq!(f.terrain.retired[0].request.generation, 42); // cap cannot evict the protected first page
+        let room = f.terrain.rooms.get_mut("yard").unwrap();
+        match invalid {
+            "revision" => room.revision += 1,
+            "source" => {
+                room.source = Fixture::grid(64, 64, false).terrain.rooms["yard"]
+                    .source
+                    .clone()
+            }
+            "root" => room.root = f.world.spawn_empty().id(),
+            "renewed" => f.rooms.register_test_terrain(
+                "yard",
+                f.world.spawn_empty().id(),
+                room.source.clone(),
+            ),
+            "dirty" => {
+                f.rooms
+                    .terrain_changes
+                    .insert("yard".into(), Default::default());
+            }
+            _ => {
+                f.terrain.changed("yard", 1, [coord].into()).unwrap();
+            }
+        }
+        assert!(
+            !f.terrain
+                .retained_coarse
+                .current(&f.terrain.rooms, &f.rooms)
+        );
+        f.terrain
+            .publish_motion_core(
+                "yard",
+                coord,
+                &mut f.rooms,
+                &mut f.world.commands(),
+                &mut test_residency_budget(),
+            )
+            .unwrap();
+        assert!(f.terrain.rooms["yard"].page(coord).is_none());
+        f.terrain.retained_coarse.flushing = true;
+        f.terrain
+            .drain_idle_coarse(charge, &mut test_residency_budget())
+            .unwrap();
+        assert_eq!(f.terrain.retained_coarse.bytes, 0);
+        assert_eq!(f.terrain.reserved, charge * 2);
+        assert_eq!(f.terrain.retired.len(), 2);
+    }
+}
+
+#[test]
+fn retained_coarse_excludes_editor_and_is_off_by_default() {
+    for editor in [false, true] {
+        let mut f = Fixture::grid(64, 64, editor);
+        if editor {
+            // A local editor room has no whole-room bootstrap (see sync_rooms).
+            f.terrain.rooms.get_mut("yard").unwrap().bootstrap = None;
+            f.terrain = f.terrain.with_retained_coarse_bytes(u64::MAX);
+        }
+        assert!(f.terrain.retained_coarse.limit <= f.terrain.budgets.gpu_bytes);
+        evict_confirmed(&mut f, [0, 0], 1);
+        assert_eq!(f.terrain.retained_coarse.bytes, 0);
+        assert_eq!(f.terrain.retired.len(), 1);
+    }
+}
+
 #[test]
 fn residency_scan_resumes_after_a_protected_prefix_and_keeps_retirements_charged() {
     let mut f = Fixture::grid(16, 16, false);

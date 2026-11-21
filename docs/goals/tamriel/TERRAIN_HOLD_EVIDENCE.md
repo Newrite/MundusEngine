@@ -110,3 +110,30 @@ Texture G1 совершил 797 запросов, 642 принятых чтен�
 ### План владения перед реализацией
 
 Сохранять только полностью подтверждённый coarse Allocation выходящей из окна страницы read-only cooked room. При снятии уничтожаются draw entity, связь со Stream и Fine/grass. Холодное владение хранит тот же Arc<PatchMesh>, image/material handles, исходные root, revision и generation, без render entity. На возврате источник и root сверяются со Stream, поколение возвращается к обычному attach. Проверить отдельно повтор при смене корня/редакции, dirty terrain и замене PageSource. Устаревшее и вытесненное владение уходит в существующий RetiredSurface: его samples, material и allocator учитываются до проверки release в Render. Вместимость холодного набора измеряется в байтах внутри общего terrain GPU budget. Под давлением новая обязательная работа получает приоритет; время действий разделяет существующий FrameBudget. Сравнить четыре независимых плеча на свежем одном бинарнике — оба выключены, только ранняя публикация, только retained coarse (1 МиБ), затем оба. Основные критерии: полная связность кадра, валидность coverage и draw ownership, генерации и releases, сокращение западных hold/повторных prepare, matched GPU/present/CPU time и мониторинг working set/WDDM physical usage.
+
+### Проверка четырёх режимов
+
+Оба ключа независимы и по умолчанию выключены. В точном сравнении A1/P1 на 89a6 ранняя публикация уже сократила held с 46 до 2 и их интервалы с 3,868 до 0,160 с. Эти два интервала включали ещё не подтверждённые GPU uploads. Поэтому оценка 33 западных строк на старом G1 применима к исходной политике. Дополнительный эффект поверх ранней публикации измеряется отдельно.
+
+Для четырёх плеч выполнить тот же `measure-route.ps1`, mount, скорость, свет, pitch, разрешение, shared terrain budget и проверки, что в команде выше. Заменить цикл по off/on и две строки настройки/имени файла следующим началом цикла. Запускать в PowerShell 7 на одном freshly built release с отдельным пустым каталогом `$parent`.
+
+```powershell
+foreach ($tag in 'base1','early1','cache1','both1','both2','cache2','early2','base2') {
+    $cfg = Get-Content -Raw "$base/flight-config.json" | ConvertFrom-Json -AsHashtable
+    $cfg.terrain_publish_before_motion = $tag -match '^(early|both)'
+    $cfg.terrain_retained_coarse_bytes = if ($tag -match '^(cache|both)') { 1048576 } else { 0 }
+    $file = "$parent/$tag.json"
+    $cfg | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM -LiteralPath $file
+    & "$base/measure-route.ps1" -Mount "$root/local-data/coastal-highlands/pack-continental-grounded" -Backend pack -SourceCommit $rev -Config $file -Pitch -4 -Altitude 250 -SweepRise 180 -Profile sweep -Speed 150 -Laps 1 -Evidence "$parent/$tag" -Viewer $viewer -PresentMon "$root/artifacts/terrain-flight-preflight/PresentMon-2.6.0-x64.exe" -TimeoutSeconds 260
+    python -B tools/analyze_terrain_holds.py "$parent/$tag/route" --origin 0 0 --page-width 64 --page-counts 160 160 --expect-retained-coarse-bytes $cfg.terrain_retained_coarse_bytes
+    if ($LASTEXITCODE) { throw "coarse replay failed on $tag" }
+    python -B tools/verify_frame_timeline.py "$parent/$tag/route"
+    if ($LASTEXITCODE) { throw "timeline failed on $tag" }
+}
+```
+
+`retain` убирает coarse draw из покрытия и передаёт тот же Allocation в inactive. Резерв остаётся общей платой за буферы. Возврат записывает `attach` на прежних generation и material_handle без нового чтения и upload. Для combined применяется и фазовый флаг `before_motion`. `retire_retained` снимает сильное владение, а `gpu_release` освобождает reservation после проверки Render. В каждой записи `retained_coarse_bytes` — подмножество `gpu_reserved_bytes`. Размер формы cooked coarse по исходной формуле поверхности меняется от 264 до 6636 байт для частичных страниц, полная 16×16 стоит 5340 байт. При заполненном inactive-кэше один выходящий draw может заменить один самый старый подходящий allocation. Если одного мало, новый draw идёт в обычное retirement. Вытеснение под давлением проходит отдельно с учётом фактического elapsed времени каждой операции. Replay воспроизводит вместимость и замену один к одному на историческом порядке запросов. Защита текущего и целевого core, изменения последующей траектории и конкурирующая новая нагрузка проверяются в живом исполнении.
+
+`tools/analyze_terrain_holds.py` на фактической записи выводит reuse по каждой ноге, количество ранних reuse, peak inactive и ожидающие GPU release в конце. Сравнить base→cache и early→both отдельно по held, p95/p99 интервалов и подходам к тем же координатам. Сверить нулевые ошибки proposed/actual coverage на каждом кадре. Изменение физических GPU committed/working set измеряет системный профилировщик отдельно от логических `page_gpu_bytes`.
+
+Headless-проверка runtime-кандидата — 199 тестов прошли, один помечен ignored. Проверены оба пути планировщика, ранний bind, бюджет и смена владельца, release, partial pages и отсутствие кэша в editor. Проверка исторического G1 после ограничения на замену один к одному сохранила 151 модельное попадание.

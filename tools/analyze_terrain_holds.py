@@ -20,18 +20,62 @@ class Pages:
     def __init__(self):
         self.pending = defaultdict(dict)
         self.resident = {}
+        self.materials = {}
         self.last_generation = 0
+        self.retained = {}
+        self.reused = self.retained_bytes = self.peak_retained = 0
+        self.released_retained = {}
+        self.releasing_bytes = 0
 
     def event(self, row):
+        self.apply(row)
+        if "retained_coarse_bytes" in row:
+            require(self.retained_bytes == int(row["retained_coarse_bytes"])
+                    and self.retained_bytes + self.releasing_bytes <= int(row["gpu_reserved_bytes"]),
+                    f"frame {row['frame']}: inactive reservation mismatch")
+
+    def apply(self, row):
         if row["lod"] != "coarse":
             return
         require(row["edit_epoch"] == "0", "live terrain edits require a separate replay")
         coord = int(row["page_x"]), int(row["page_z"])
         gen = int(row["generation"])
         event = row["event"]
+        if event == "retain":
+            require(self.resident.pop(coord, None) == gen and coord not in self.retained
+                    and self.materials.pop(coord, None) == row["material_handle"],
+                    f"{coord}: retained a nonresident or duplicate generation")
+            size = int(row["page_gpu_bytes"])
+            self.retained[coord] = (gen, row["material_handle"], size)
+            self.retained_bytes += size
+            self.peak_retained = max(self.peak_retained, self.retained_bytes)
+            return
+        if event == "retire_retained" or (event == "attach" and coord in self.retained):
+            stored = self.retained.pop(coord, None)
+            require(stored == (gen, row["material_handle"], int(row["page_gpu_bytes"])),
+                    f"{coord}: retained generation, material or charge changed")
+            self.retained_bytes -= stored[2]
+            if event == "attach":
+                require(coord not in self.resident and not self.pending.get(coord), f"{coord}: duplicate warm owner")
+                self.resident[coord] = gen
+                self.materials[coord] = stored[1]
+                self.reused += 1
+            else:
+                self.released_retained[gen] = coord, stored[1], stored[2]
+                self.releasing_bytes += stored[2]
+            return
+        if event == "gpu_release":
+            require(coord not in self.retained or self.retained[coord][0] != gen, f"{coord}: renderer released retained allocation")
+            require(self.resident.get(coord) != gen, f"{coord}: renderer released live coarse allocation")
+            retired = self.released_retained.pop(gen, None)
+            if retired:
+                require(retired == (coord, row["material_handle"], int(row["page_gpu_bytes"])),
+                        f"{coord}: mismatched retained GPU release")
+                self.releasing_bytes -= retired[2]
         if event in ("gpu_release", "downgrade"):
             return  # Neither changes coarse demand, preparation or ownership.
         if event == "retire":
+            self.materials.pop(coord, None)
             require(self.resident.pop(coord, None) == gen, f"{coord}: retirement generation mismatch")
             return
         states = self.pending[coord]
@@ -39,12 +83,14 @@ class Pages:
         stages = {"request": None, "read": "request", "uploaded": "read", "gpu_ready": "uploaded", "attach": "gpu_ready"}
         if event in stages:
             if event == "request":
+                require(coord not in self.retained, f"{coord}: duplicate read for cached allocation")
                 require(gen > self.last_generation, f"{coord}/{gen}: generation reused or out of order")
                 self.last_generation = gen
             require(previous == stages[event], f"{coord}/{gen}: {previous} -> {event}")
             if event == "attach":
                 require(coord not in self.resident, f"{coord}: overlapping coarse owners")
                 self.resident[coord] = gen
+                self.materials[coord] = row.get("material_handle")
                 del states[gen]
             else:
                 states[gen] = event
@@ -95,11 +141,12 @@ class RetentionReplay:
             elif row["event"] == "retire":
                 size = int(row["page_gpu_bytes"])
                 self.bytes -= self.cached.pop(coord, 0)
-                if 0 < size <= self.capacity:
+                shortage = max(0, self.bytes + size - self.capacity)
+                if 0 < size <= self.capacity and (not shortage or next(iter(self.cached.values()), 0) >= shortage):
+                    if shortage:
+                        self.bytes -= self.cached.popitem(last=False)[1]
                     self.cached[coord] = size
                     self.bytes += size
-                    while self.bytes > self.capacity:
-                        self.bytes -= self.cached.popitem(last=False)[1]
         self.peak = max(self.peak, self.bytes)
         self.peak_combined = max(self.peak_combined, self.bytes + int(row["gpu_reserved_bytes"]))
 
@@ -132,7 +179,8 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
     event = next(events, None)
     holds, stages = [], Counter()
     fully_prepared = same_update_publications = 0
-    early_attachments = accepted_early_rows = 0
+    early_attachments = accepted_early_rows = early_reuses = 0
+    reused_by_leg = Counter()
     space = None
     for i, row in enumerate(flight, 1):
         space = space or row["space"]
@@ -140,6 +188,7 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
         # The optional motion publisher runs before the guard. Other events for
         # this frame belong to the regular terrain update or subsequent extract.
         early = set()
+        prior_reuses = pages.reused
         while event is not None and int(event["frame"]) == i and event.get("before_motion") == "true":
             require(event["event"] == "attach" and event["lod"] == "coarse" and event["space"] == space,
                     f"row {i}: unexpected pre-motion event")
@@ -149,6 +198,7 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
             early.add((int(event["page_x"]), int(event["page_z"])))
             early_attachments += 1
             event = next(events, None)
+        early_reuses += pages.reused - prior_reuses
         moving_leg = int(row["leg"]) > 0
         blockers = []
         if moving_leg:
@@ -180,6 +230,8 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
                 if retention:
                     retention.event(event)
             event = next(events, None)
+        if pages.reused > prior_reuses:
+            reused_by_leg[int(row["leg"])] += pages.reused - prior_reuses
         if blockers:
             for blocker in blockers:
                 blocker["resident_after_update"] = pages.resident.get(blocker["page"])
@@ -194,7 +246,10 @@ def replay(flight, terrain, origin, width, counts, retention_bytes=0):
             require(len(core) == int(row["required"]) == int(row["confirmed"]) and
                     all(c in pages.resident for c in core), f"row {i}: actual eye lacks confirmed coverage")
     require(space is not None and event is None, "empty flight or unjoined terrain frame")
-    return {**({"retention_replay": retention.report()} if retention else {}),
+    return {"reused_coarse_allocations": pages.reused, "reused_coarse_allocations_by_leg": dict(reused_by_leg),
+            "pre_motion_reused_coarse_allocations": early_reuses, "peak_retained_coarse_bytes": pages.peak_retained,
+            "retained_releases_pending_at_last_frame": len(pages.released_retained),
+            **({"retention_replay": retention.report()} if retention else {}),
             "held_rows": len(holds), "held_recorder_intervals_ms": sum(h["interval_ms"] for h in holds),
             "pre_motion_attachments": early_attachments, "accepted_rows_with_pre_motion_attachments": accepted_early_rows,
             "missing_page_observations_by_last_event": dict(stages),
@@ -209,12 +264,17 @@ def main():
     p.add_argument("--page-width", type=float, required=True)
     p.add_argument("--page-counts", nargs=2, type=int, required=True, metavar=("COLUMNS", "ROWS"))
     p.add_argument("--retained-coarse-bytes", type=int, default=0, help="replay inactive cooked coarse allocation reuse")
+    p.add_argument("--expect-retained-coarse-bytes", type=int, metavar="BYTES",
+                   help="verify the measured inactive high-water mark against the configured ceiling")
     args = p.parse_args()
     try:
         with (args.route / "flight.csv").open(encoding="utf-8-sig", newline="") as flight, \
              (args.route / "terrain.csv").open(encoding="utf-8-sig", newline="") as terrain:
             result = replay(csv.DictReader(flight, strict=True), csv.DictReader(terrain, strict=True),
                             args.origin, args.page_width, args.page_counts, args.retained_coarse_bytes)
+        if args.expect_retained_coarse_bytes is not None:
+            require(0 <= result["peak_retained_coarse_bytes"] <= args.expect_retained_coarse_bytes,
+                    "inactive allocation high-water mark exceeds configured ceiling")
         print(json.dumps(result, indent=2, allow_nan=False))
     except (OSError, ValueError, KeyError, csv.Error) as exc:
         p.exit(1, f"terrain hold replay: {exc}\n")
