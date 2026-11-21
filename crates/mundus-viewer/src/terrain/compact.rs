@@ -97,7 +97,9 @@ impl Templates {
                     let pixels = (cards::SIDE * cards::SIDE) as usize;
                     let rgba = image.data.as_ref().expect("initialized card mask");
                     rgba[..pixels * 4]
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .filter(|p| p[3] >= 128)
                         .count() as f32
                         / pixels as f32

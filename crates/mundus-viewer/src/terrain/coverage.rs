@@ -85,11 +85,11 @@ pub(super) fn finish(
             ));
         }
     }
-    for indices in page.indices.chunks_exact(3) {
+    for indices in page.indices.as_chunks::<3>().0 {
         if indices.iter().all(|&i| moments[i as usize][0] == 0.) {
             continue;
         }
-        let vertices = [indices[0], indices[1], indices[2]].map(|i| page.vertices[i as usize]);
+        let vertices = indices.map(|i| page.vertices[i as usize]);
         let [a, b, c] = vertices.map(|v| v.material);
         let mut valid = a == b && b == c;
         if valid {
