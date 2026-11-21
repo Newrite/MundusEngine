@@ -12,16 +12,29 @@ enum Writer {
     Stack,
     Direct,
     DirectExact,
+    #[cfg(feature = "scoped-rebuild")]
+    Scoped,
 }
 
-const WRITERS: [Writer; 5] = [
+const WRITERS: [Writer; 5 + cfg!(feature = "scoped-rebuild") as usize] = [
     Writer::Fresh,
     Writer::Reuse,
     Writer::Stack,
     Writer::Direct,
     Writer::DirectExact,
+    #[cfg(feature = "scoped-rebuild")]
+    Writer::Scoped,
 ];
-thread_local! { static WRITER: Cell<Writer> = const { Cell::new(Writer::DirectExact) }; }
+#[cfg(feature = "scoped-rebuild")]
+const DEFAULT_WRITER: Writer = Writer::Scoped;
+#[cfg(not(feature = "scoped-rebuild"))]
+const DEFAULT_WRITER: Writer = Writer::DirectExact;
+thread_local! { static WRITER: Cell<Writer> = const { Cell::new(DEFAULT_WRITER) }; }
+
+#[cfg(feature = "scoped-rebuild")]
+pub(in crate::fields) fn uses_scoped_allocator() -> bool {
+    matches!(WRITER.get(), Writer::Scoped)
+}
 
 pub(in crate::fields) fn entries(
     plans: &[Plan],
@@ -53,6 +66,15 @@ pub(in crate::fields) fn entries(
             assert_eq!(scratch.current_offset(), 0);
             built
         }
+        #[cfg(feature = "scoped-rebuild")]
+        Writer::Scoped => entries_for(
+            plans,
+            old,
+            styles,
+            images,
+            planned_entries(plans),
+            |plan, out| out.extend(field_entries(plan)),
+        ),
         Writer::DirectExact => entries_for(
             plans,
             old,
@@ -105,6 +127,8 @@ fn dirty_rebuild() {
         size_of::<Input>(),
         size_of::<Plan>()
     );
+    #[cfg(feature = "scoped-rebuild")]
+    println!("RESERVED_PER_SYSTEM,{}", size_of::<RebuildScratch>());
     let mut app = app();
     let meadow = add_style(&mut app, GrassStyle::MEADOW);
     // All 16 entries force the 2 KiB hybrid buffer onto its fallback.

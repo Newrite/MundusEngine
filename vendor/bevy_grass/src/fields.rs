@@ -1021,9 +1021,23 @@ impl Drop for ScratchScope<'_> {
     }
 }
 
-#[cfg(feature = "scoped-rebuild")]
+#[cfg(all(feature = "scoped-rebuild", not(all(test, feature = "rebuild-probe"))))]
 fn scratch_vec<'a, T>(scope: &'a ScratchScope<'_>, capacity: usize) -> Vec<T, &'a RebuildScratch> {
     Vec::with_capacity_in(capacity, &*scope.0)
+}
+
+// Both measured backends take the same dynamic dispatch path in the comparison binary.
+#[cfg(all(test, feature = "scoped-rebuild", feature = "rebuild-probe"))]
+fn scratch_vec<'a, T>(
+    scope: &'a ScratchScope<'_>,
+    capacity: usize,
+) -> Vec<T, &'a dyn std::alloc::Allocator> {
+    let allocator: &dyn std::alloc::Allocator = if tests::probe::uses_scoped_allocator() {
+        &*scope.0
+    } else {
+        &std::alloc::Global
+    };
+    Vec::with_capacity_in(capacity, allocator)
 }
 
 #[cfg(not(feature = "scoped-rebuild"))]
