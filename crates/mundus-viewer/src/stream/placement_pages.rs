@@ -60,6 +60,8 @@ impl Stream {
         if room.root != root || !set.current() || !page.draws.ray_watch.request(view, set) {
             return None;
         }
+        debug!(target: "mundus_viewer::rtgi::draw_ack",
+            "ray_draw_selected space={space} page={id:?} camera={:?} root={:?}",view.camera,page.draws.root);
         Some(RayDraw(&page.draws.texture_bindings))
     }
 }
@@ -187,11 +189,19 @@ impl PageDraws {
             || !self
                 .draws
                 .draws()
-                .all(|(entity, expected, _)| expected.is_some() && extracted(entity) == expected)
+                .all(|(entity, expected, _)| {
+                    let gpu = extracted(entity);
+                    trace!(target: "mundus_viewer::rtgi::draw_ack",
+                        "ray_draw_binding camera={:?} root={:?} draw={entity:?} expected={expected:?} extracted={gpu:?}",
+                        view.camera, self.draws.root);
+                    expected.is_some() && gpu == expected
+                })
         {
             return false;
         }
         self.draws.ray_watch.confirm(view);
+        debug!(target: "mundus_viewer::rtgi::draw_ack",
+            "ray_draw_ack camera={:?} root={:?} confirmed_draws={}",view.camera,self.draws.root,self.draws.assets.len());
         true
     }
 }
