@@ -130,6 +130,10 @@ impl Geometry {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy injects the GPU resources and per-system state independently"
+)]
 fn update(
     field: Option<Res<Field>>,
     device: Res<RenderDevice>,

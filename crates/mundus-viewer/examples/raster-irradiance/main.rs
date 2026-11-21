@@ -168,6 +168,10 @@ fn cubemap(images: &mut Assets<Image>, color: [u8; 4]) -> Handle<Image> {
     images.add(image)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy injects the assets and resources for this fixture independently"
+)]
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -304,6 +308,10 @@ fn setup(
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Bevy system observes the GPU receipt, camera assets, and test stage"
+)]
 fn capture(
     mut commands: Commands,
     fixture: Option<Res<Fixture>>,
