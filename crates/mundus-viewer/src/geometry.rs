@@ -186,6 +186,7 @@ pub struct MeshStream {
     // The asset ID addresses the real render allocation. Dropping strong
     // main-world handles triggers Unused, which Bevy needs to free the slices.
     retired: Vec<(Reservation, AssetId<Mesh>)>,
+    retirement_revision: u64,
     job: Option<Job>,
     held: BTreeMap<usize, usize>,
     failed_detail: BTreeMap<usize, usize>,
@@ -238,6 +239,7 @@ impl MeshStream {
             retained_budget: 0,
             shadow: default(),
             retired: default(),
+            retirement_revision: 0,
             job: None,
             held: default(),
             failed_detail: default(),
@@ -568,6 +570,7 @@ impl MeshStream {
         let r = loaded.allocation;
         let id = loaded.mesh.id();
         self.retired.push((r, id));
+        self.retirement_revision += 1;
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
 
@@ -933,6 +936,12 @@ impl MeshStream {
         self.note("request", tier, Some(allocation), None, 0, None);
     }
 
+    pub(crate) fn retirement_revision(&self) -> u64 {
+        self.retirement_revision
+    }
+    pub(crate) fn retiring_handles(&self) -> impl Iterator<Item = AssetId<Mesh>> + '_ {
+        self.retired.iter().map(|(_, id)| *id)
+    }
     pub(crate) fn retiring(&self, mesh: AssetId<Mesh>) -> bool {
         self.retired.iter().any(|(_, id)| *id == mesh)
     }

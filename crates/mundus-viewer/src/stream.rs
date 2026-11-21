@@ -26,7 +26,7 @@ use bevy::{
     light::NotShadowCaster,
     pbr::{
         ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, Shadow,
-        SpecializedMaterialPipelineCache, StaticLodOutcome, StaticLodTicket,
+        SpecializedMaterialPipelineCache, StaticLodOutcome, StaticLodReceipt, StaticLodTicket,
         StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshLodRequests,
     },
     prelude::*,
@@ -305,6 +305,7 @@ struct MeshGroup {
     // Spatial rigid batches occupy the prefix. Remaining draws share the active handle.
     spatial_count: usize,
     revisit: Vec<usize>,
+    ordinary: HashMap<usize, AssetId<Mesh>>,
     view_revision: Option<(u64, bool)>,
     available_meshes: [Option<AssetId<Mesh>>; 3],
     // Placements using the shared handle. Each spatial batch owns its member list.
@@ -316,7 +317,7 @@ struct MeshGroup {
 
 struct LodTicket {
     sequence: u64,
-    promoted_from: Option<u64>,
+    promoted_from: Option<(u64, Tier)>,
     urgent: bool,
     token: Option<StaticLodTicket>,
     draw: RequestedDraw,
@@ -397,6 +398,7 @@ pub struct Stream {
     pub(crate) static_mesh_batch_spatial_lod: bool,
     draw_lod_trace: Option<DrawLodTrace>,
     lod_tickets: HashMap<Entity, LodTicket>,
+    lod_retirement_revision: u64,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
     pub(crate) terrain_clumps: bool,
@@ -462,6 +464,7 @@ impl Stream {
             static_mesh_batch_spatial_lod: false,
             draw_lod_trace: None,
             lod_tickets: default(),
+            lod_retirement_revision: 0,
             skin_settings: default(),
             skin_seconds: 0.0,
             terrain_clumps: false,
@@ -761,10 +764,9 @@ impl Stream {
     fn acknowledge_lods(
         &mut self,
         geometry: &mut MeshStream,
-        commands: &mut Commands,
-        receipts: &mut StaticMeshLodRequests,
+        receipts: impl IntoIterator<Item = StaticLodReceipt>,
     ) -> io::Result<()> {
-        for receipt in receipts.receipts() {
+        for receipt in receipts {
             let std::collections::hash_map::Entry::Occupied(mut entry) =
                 self.lod_tickets.entry(receipt.entity)
             else {
@@ -778,15 +780,24 @@ impl Stream {
                     wanted,
                     !wanted || matches!(&receipt.outcome, StaticLodOutcome::Cancelled),
                 )
-            } else if entry.get().promoted_from == Some(receipt.sequence) {
-                // The old ordinary record was revoked on promotion. Its render
-                // may already have written the same target before the boost.
+            } else if let Some((sequence, tier)) = entry.get().promoted_from
+                && sequence == receipt.sequence
+            {
+                // A priority boost can supersede a different desired tier.
+                // Its predecessor may already have written that earlier target.
                 let t = entry.get_mut();
                 t.promoted_from = None;
                 if !matches!(&receipt.outcome, StaticLodOutcome::Published(_)) {
                     continue;
                 }
-                (t.draw.clone(), false, false)
+                (
+                    RequestedDraw {
+                        tier,
+                        ..t.draw.clone()
+                    },
+                    false,
+                    false,
+                )
             } else {
                 continue;
             };
@@ -815,19 +826,12 @@ impl Stream {
             let handle = match receipt.outcome {
                 StaticLodOutcome::Published(handle) => handle,
                 StaticLodOutcome::Ordinary(handle) if wanted => {
-                    if geometry
-                        .selected_for_draw(ticket.slot, Some(lod.pixels))
-                        .is_none_or(|(_, valid)| valid.id() != handle.id())
-                    {
-                        room.mesh_groups
-                            .get_mut(&ticket.slot)
-                            .unwrap()
-                            .revisit
-                            .push(ticket.draw);
-                        continue;
-                    }
-                    commands.entity(*entity).insert(Mesh3d(handle.clone()));
-                    handle
+                    // No render publication happened. Authorize the stock bind
+                    // only if this exact target wins the new view projection.
+                    let group = room.mesh_groups.get_mut(&ticket.slot).unwrap();
+                    group.ordinary.insert(ticket.draw, handle.id());
+                    group.revisit.push(ticket.draw);
+                    continue;
                 }
                 _ => continue,
             };
@@ -859,6 +863,28 @@ impl Stream {
         Ok(())
     }
 
+    fn revisit_retiring_lods(&mut self, geometry: &MeshStream) {
+        if self.lod_tickets.is_empty() {
+            return;
+        }
+        let retiring: std::collections::HashSet<_> = geometry.retiring_handles().collect();
+        for ticket in self.lod_tickets.values().filter(|t| !t.urgent) {
+            let draw = &ticket.draw;
+            if let Some(room) = self.resident.get_mut(draw.space.as_ref())
+                && room.root == draw.root
+                && room.assets[draw.draw]
+                    .1
+                    .is_some_and(|active| retiring.contains(&active))
+            {
+                room.mesh_groups
+                    .get_mut(&draw.slot)
+                    .unwrap()
+                    .revisit
+                    .push(draw.draw);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn bind_geometry(
         &mut self,
@@ -883,7 +909,11 @@ impl Stream {
             trace.release(geometry.frame())?;
         }
         if let Some(p) = &mut publications {
-            self.acknowledge_lods(geometry, commands, p)?;
+            self.acknowledge_lods(geometry, p.receipts())?;
+            if self.lod_retirement_revision != geometry.retirement_revision() {
+                self.lod_retirement_revision = geometry.retirement_revision();
+                self.revisit_retiring_lods(geometry);
+            }
         }
         for (name, room) in &mut self.resident {
             let mut publication_space: Option<Arc<str>> = None;
@@ -921,30 +951,32 @@ impl Stream {
                                 choices.choose(lod.pixels).expect("confirmed group");
                             let (entity, current, material) = &mut room.assets[draw];
                             if let Some(p) = &mut publications
+                                && group.ordinary.remove(&draw) != Some(chosen_id)
                                 && let Some(active) = *current
                                 && (room.preparation.ready()
                                     || self.lod_tickets.contains_key(entity))
                             {
                                 let urgent = geometry.retiring(active) || !room.preparation.ready();
                                 if let Some(pending) = self.lod_tickets.get_mut(entity) {
-                                    if pending
-                                        .token
-                                        .as_ref()
-                                        .is_some_and(|ticket| ticket.mesh() != chosen_id)
-                                    {
-                                        // A render may have already acquired the old request.
-                                        // Keep its sequence and revisit the latest desire after ACK.
-                                        pending.token = None;
-                                    } else if pending.token.is_some() && urgent && !pending.urgent {
+                                    if urgent && !pending.urgent {
                                         let target = p.request(
                                             *entity,
                                             geometry.confirmed_handle(chosen).clone(),
                                             true,
                                         );
-                                        pending.promoted_from = Some(pending.sequence);
+                                        pending.promoted_from =
+                                            Some((pending.sequence, pending.draw.tier));
+                                        pending.draw.tier = chosen;
                                         pending.sequence = target.sequence;
                                         pending.token = Some(target);
                                         pending.urgent = true;
+                                    } else if pending
+                                        .token
+                                        .as_ref()
+                                        .is_some_and(|t| t.mesh() != chosen_id)
+                                    {
+                                        // A render may already have acquired this request.
+                                        pending.token = None;
                                     }
                                 } else if active != chosen_id {
                                     let target = p.request(

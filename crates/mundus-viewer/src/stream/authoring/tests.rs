@@ -649,6 +649,70 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
     geometry
         .request_test_coarse_at_capacity(app.world().resource::<SceneIndex>().2.meshes["obelisk"]);
     assert_eq!(geometry.selected(slot).unwrap().1.id(), detail_id);
+    // A queued ordinary replacement is now holding the retiring middle mesh.
+    // Even with current view and choices already cached, retirement alone
+    // must promote this ticket. The main entity remains on its old mesh.
+    {
+        let mut requests = StaticMeshLodRequests::default();
+        let mut commands = CommandQueue::default();
+        app.world_mut()
+            .resource_scope(|world, mut stream: Mut<Stream>| {
+                let entity = three[0].0;
+                let room = stream.resident.get_mut(main).unwrap();
+                let draw = room
+                    .assets
+                    .iter()
+                    .position(|(e, _, _)| *e == entity)
+                    .unwrap();
+                assert_eq!(room.assets[draw].1, Some(middle));
+                assert!(geometry.retiring(middle));
+                let saved = room.preparation;
+                room.preparation = Preparation::Ready(RoomView {
+                    camera: Entity::PLACEHOLDER,
+                    shadows: false,
+                });
+                let group = room.mesh_groups.get_mut(&slot).unwrap();
+                group.available_meshes = geometry.spatial_lods(slot).handles();
+                group.view_revision = Some((demand.revision, false));
+                assert!(group.revisit.is_empty());
+                let root = room.root;
+                let (tier, target) = geometry.selected(slot).unwrap();
+                let pending = requests.request(entity, target.clone(), false);
+                let old = pending.sequence;
+                stream.lod_tickets.insert(
+                    entity,
+                    LodTicket {
+                        sequence: old,
+                        promoted_from: None,
+                        urgent: false,
+                        token: Some(pending),
+                        draw: RequestedDraw {
+                            space: Arc::from(main.as_str()),
+                            root,
+                            draw,
+                            slot,
+                            tier,
+                        },
+                    },
+                );
+                stream
+                    .bind_geometry_with_publications(
+                        &mut geometry,
+                        &demand,
+                        &mut Commands::new(&mut commands, world),
+                        Some(&mut requests),
+                    )
+                    .unwrap();
+                let boosted = stream.lod_tickets.remove(&entity).unwrap();
+                assert!(boosted.urgent);
+                assert!(boosted.sequence > old);
+                assert_eq!(boosted.promoted_from.unwrap().0, old);
+                assert_eq!(world.get::<Mesh3d>(entity).unwrap().id(), middle);
+                let room = stream.resident.get_mut(main).unwrap();
+                room.preparation = saved;
+                room.mesh_groups.get_mut(&slot).unwrap().available_meshes = [None; 3];
+            });
+    }
     assert!(bind(&mut app, &mut geometry, &demand));
     assert_eq!(
         bindings(app.world()).map(|p| p.3),
@@ -657,6 +721,76 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
         ]
     );
     assert!(!bind(&mut app, &mut geometry, &demand));
+    // A rejected optional upload authorizes the stock path only if its tier
+    // still wins after the latest camera projection. Keep both meshes resident
+    // to isolate per-draw demand from asset residency.
+    app.world_mut()
+        .resource_mut::<Stream>()
+        .resident
+        .get_mut(main)
+        .unwrap()
+        .preparation = Preparation::Ready(RoomView {
+        camera: Entity::PLACEHOLDER,
+        shadows: false,
+    });
+    let mut requests = StaticMeshLodRequests::default();
+    let draw_entity = original[0].0;
+    let view_at = |app: &App, demand: &mut PlacementDemand, eye: Vec3| {
+        let view = TextureView::main(Transform::from_translation(eye), size);
+        assert!(demand.collect(app.world().resource::<Stream>(), main, &view, None, true));
+    };
+    let process = |app: &mut App,
+                   geometry: &mut MeshStream,
+                   demand: &PlacementDemand,
+                   requests: &mut StaticMeshLodRequests| {
+        let mut queue = CommandQueue::default();
+        app.world_mut()
+            .resource_scope(|world, mut stream: Mut<Stream>| {
+                stream
+                    .bind_geometry_with_publications(
+                        geometry,
+                        demand,
+                        &mut Commands::new(&mut queue, world),
+                        Some(requests),
+                    )
+                    .unwrap();
+            });
+        queue.apply(app.world_mut());
+    };
+    let ordinary = |app: &mut App, geometry: &mut MeshStream| {
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        let pending = &stream.lod_tickets[&draw_entity];
+        let target = geometry.confirmed_handle(pending.draw.tier).clone();
+        assert_eq!(target.id(), coarse_id);
+        let receipt = StaticLodReceipt {
+            entity: draw_entity,
+            sequence: pending.sequence,
+            outcome: StaticLodOutcome::Ordinary(target),
+        };
+        stream.acknowledge_lods(geometry, [receipt]).unwrap();
+    };
+    let distant_eye = Vec3::new(10000., 0., 30.);
+    view_at(&app, &mut demand, distant_eye);
+    process(&mut app, &mut geometry, &demand, &mut requests);
+    assert_eq!(bindings(app.world())[0].3, detail_id);
+    view_at(&app, &mut demand, Vec3::new(0., 0., 30.));
+    ordinary(&mut app, &mut geometry);
+    process(&mut app, &mut geometry, &demand, &mut requests);
+    assert_eq!(bindings(app.world())[0].3, detail_id);
+    assert!(
+        !app.world()
+            .resource::<Stream>()
+            .lod_tickets
+            .contains_key(&draw_entity)
+    );
+
+    // With unchanged far demand, exactly the same ordinary receipt installs
+    // the requested coarse mesh on the same entity.
+    view_at(&app, &mut demand, distant_eye);
+    process(&mut app, &mut geometry, &demand, &mut requests);
+    ordinary(&mut app, &mut geometry);
+    process(&mut app, &mut geometry, &demand, &mut requests);
+    assert_eq!(bindings(app.world())[0].3, coarse_id);
 }
 
 #[test]

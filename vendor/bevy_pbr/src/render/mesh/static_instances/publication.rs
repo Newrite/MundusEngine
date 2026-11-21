@@ -157,6 +157,7 @@ pub(in crate::render::mesh) struct Publisher {
     // Only one live target per draw. A priority boost may leave a revoked weak ticket.
     packets: [Packets; 2],
     pending: usize,
+    next_after_blocked: Option<usize>,
     applied: Vec<Applied>,
     finished: Vec<StaticLodReceipt>,
     exchange_cpu: Duration,
@@ -169,6 +170,7 @@ impl Publisher {
             budget,
             packets: default(),
             pending: 0,
+            next_after_blocked: None,
             applied: default(),
             finished: default(),
             exchange_cpu: Duration::ZERO,
@@ -178,6 +180,11 @@ impl Publisher {
 
     fn lane(&self) -> Option<usize> {
         let front = |i: usize| self.packets[i].front();
+        if let Some(lane) = self.next_after_blocked
+            && front(lane).is_some()
+        {
+            return Some(lane);
+        }
         match (front(0), front(1)) {
             (None, None) => None,
             (None, Some(_)) => Some(1),
@@ -199,9 +206,18 @@ impl Publisher {
 
     fn pop(&mut self) -> Request {
         let lane = self.lane().expect("nonempty publication queue");
+        if self.next_after_blocked == Some(lane) {
+            self.next_after_blocked = None;
+        }
         let request = self.packets[lane].pop();
         self.pending -= 1;
         request
+    }
+
+    fn blocked(&mut self, request: Request, retry: &mut [VecDeque<Request>; 2]) {
+        let lane = usize::from(!request.urgent);
+        self.next_after_blocked = Some(1 - lane);
+        retry[lane].push_back(request);
     }
 
     fn oldest(&self) -> Duration {
@@ -461,7 +477,7 @@ fn publish(
             });
             let Some(binding) = binding else {
                 // A transiently unavailable target must never displace a drawable source.
-                run.retry[usize::from(!request.urgent)].push_back(request);
+                p.blocked(request, &mut run.retry);
                 break;
             };
             let Some((prepared, gpu_input)) = prepare_member(
@@ -636,6 +652,35 @@ mod tests {
         assert_eq!(packets.pop().ticket, 2);
         assert_eq!(packets.pop().ticket, 1);
         assert!(packets.heads.is_empty());
+    }
+
+    #[test]
+    fn older_unavailable_urgent_cannot_take_every_single_probe_frame() {
+        let now = Instant::now();
+        let mut p = Publisher::new(Duration::from_micros(1));
+        let request = |ticket, since, urgent| Request {
+            ticket,
+            since,
+            urgent,
+            entity: Entity::PLACEHOLDER,
+            target: Weak::new(),
+        };
+        p.packets[0].push(VecDeque::from([request(1, now, true)]));
+        p.packets[1].push(VecDeque::from([request(
+            2,
+            now + Duration::from_secs(1),
+            false,
+        )]));
+        p.pending = 2;
+        let urgent = p.pop();
+        assert_eq!(urgent.ticket, 1);
+        let mut retry = Default::default();
+        p.blocked(urgent, &mut retry);
+        p.pending += retry[0].len();
+        p.packets[0].push(core::mem::take(&mut retry[0]));
+        // The deadline now admits only the first probe of the next frame.
+        assert_eq!(p.pop().ticket, 2);
+        assert_eq!(p.pop().ticket, 1);
     }
 
     #[test]
