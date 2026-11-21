@@ -13,6 +13,10 @@ use bevy::{
         view::ExtractedView,
     },
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 type ViewerCameras = Or<(With<MainEye>, With<PortalEye>)>;
 
@@ -26,7 +30,20 @@ pub(super) fn retain_layout(mut commands: Commands, cameras: Query<Entity, Viewe
 
 #[derive(Resource, Default, Clone, ExtractResource)]
 #[extract_app(RenderApp)]
-pub(super) struct Published(pub Option<(Owner, u64, AssetId<Image>)>);
+pub(crate) struct Published {
+    pub(super) volume: Option<(Owner, u64, AssetId<Image>)>,
+    pub(super) expected: Option<u64>,
+    rendered: Arc<AtomicU64>,
+}
+
+impl Published {
+    pub(crate) fn capture_ready(&self) -> bool {
+        self.expected == Some(self.rendered.load(Ordering::Acquire))
+    }
+    pub(super) fn acknowledge(&self, generation: u64) {
+        self.rendered.store(generation, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct RasterReceipt {
@@ -50,7 +67,7 @@ pub(super) fn observe(
     cache: Res<PipelineCache>,
     mut last: Local<Option<RasterReceipt>>,
 ) {
-    let Some((owner, id, atlas)) = &published.0 else {
+    let Some((owner, id, atlas)) = &published.volume else {
         return;
     };
     if last.is_some_and(|receipt| {
@@ -97,6 +114,9 @@ pub(super) fn observe(
         bins,
         ready,
     };
+    if bound && key && bins > 0 && ready == bins {
+        published.acknowledge(*id);
+    }
     if *last != Some(state) {
         info!(
             "ray_irradiance raster space={} generation={id} bound_atlas={bound} irradiance_layout={key} opaque_bins={bins} ready_bins={ready}",

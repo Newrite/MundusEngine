@@ -1,7 +1,9 @@
 //! A room-owned, static diffuse bounce field for immutable mounted rigid scenes.
+mod exterior;
 mod gpu;
 mod scene;
 mod view;
+pub(crate) use view::Published;
 
 use crate::{Pilot, SceneIndex, render::MainEye, stream::Stream};
 use bevy::{
@@ -33,6 +35,7 @@ pub(crate) struct Settings {
     gpu_budget_us: u64,
     geometry_bytes: u64,
     scene_read_bytes: u64,
+    field_meters: f32,
 }
 
 impl Default for Settings {
@@ -44,6 +47,7 @@ impl Default for Settings {
             gpu_budget_us: 300,
             geometry_bytes: 16 << 20,
             scene_read_bytes: 1 << 20,
+            field_meters: 64.,
         }
     }
 }
@@ -60,6 +64,8 @@ impl Settings {
             return Err("ray_irradiance atlas exceeds geometry_bytes");
         }
         if self.build_budget_us == 0
+            || !self.field_meters.is_finite()
+            || self.field_meters <= 0.
             || self.gpu_budget_us == 0
             || self.geometry_bytes == 0
             || self.geometry_bytes > u64::from(u32::MAX)
@@ -126,6 +132,7 @@ fn verify_device(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Owner {
+    exterior_revision: u64,
     space: String,
     revision: u64,
     crossing: u32,
@@ -143,7 +150,7 @@ struct Job {
     settings: Settings,
     room: scene::Room,
     atlas: Handle<Image>,
-    receipt: Arc<Mutex<Option<Result<(), String>>>>,
+    receipt: Arc<Mutex<Option<Result<bool, String>>>>,
 }
 
 #[derive(Resource)]
@@ -157,7 +164,11 @@ struct Runtime {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
-    app.insert_resource(Runtime {
+    app.insert_resource(crate::terrain::ray::TerrainRaySources::new(
+        settings.geometry_bytes,
+    ))
+    .init_resource::<exterior::Exterior>()
+    .insert_resource(Runtime {
         vfs,
         settings,
         owner: None,
@@ -171,7 +182,12 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     .add_plugins(ExtractResourcePlugin::<view::Published>::default())
     .add_systems(Startup, verify_device)
     .add_systems(PostStartup, view::retain_layout)
-    .add_systems(PostUpdate, drive.before(TransformSystems::Propagate));
+    .add_systems(
+        PostUpdate,
+        (exterior::update, drive)
+            .chain()
+            .before(TransformSystems::Propagate),
+    );
     app.sub_app_mut(RenderApp)
         .add_systems(RenderStartup, gpu::init)
         .add_systems(RenderGraph, gpu::update.before(camera_driver))
@@ -209,19 +225,28 @@ fn drive(
     eye: Query<(Entity, &RenderLayers), With<MainEye>>,
     mut images: ResMut<Assets<Image>>,
     mut published: ResMut<view::Published>,
+    exterior: Res<exterior::Exterior>,
 ) {
     // Compare the inexpensive stable fields without allocating an owner every frame.
     let layers = stream.layers(&pilot.space);
+    let paged = stream.placement_page_source(&pilot.space).is_some();
+    let admitted = if paged {
+        exterior.ready.is_some()
+    } else {
+        stream.ready(&pilot.space)
+    };
+    let exterior_revision = if paged { exterior.serial } else { 0 };
     let camera = eye
         .single()
         .ok()
-        .filter(|(_, l)| l.intersects(&layers) && stream.ready(&pilot.space))
+        .filter(|(_, l)| l.intersects(&layers) && admitted)
         .map(|(e, _)| e);
     let revision = stream.room_revision(&pilot.space);
     let same = match (&rt.owner, camera) {
         (None, None) => true,
         (Some(o), Some(e)) => {
             o.eye == e
+                && o.exterior_revision == exterior_revision
                 && o.crossing == pilot.crossings
                 && o.space == pilot.space
                 && o.revision == revision
@@ -234,7 +259,8 @@ fn drive(
             if let Some(e) = rt.published.take() {
                 commands.entity(e).despawn();
             }
-            published.0 = None;
+            published.volume = None;
+            published.expected = None;
             info!(
                 "ray_irradiance withdraw space={} room_revision={} generation={} crossing={}",
                 o.space, o.revision, rt.serial, o.crossing
@@ -243,7 +269,9 @@ fn drive(
         dispatch.0 = None;
         rt.serial += 1;
         if let Some(e) = camera {
+            published.expected = Some(rt.serial);
             rt.owner = Some(Owner {
+                exterior_revision,
                 space: pilot.space.clone(),
                 revision,
                 crossing: pilot.crossings,
@@ -277,18 +305,21 @@ fn drive(
                         receipt: Arc::default(),
                     }));
                 }
-                Err(reason) => info!(
-                    "ray_irradiance fallback space={} room_revision={} generation={} reason={reason}",
-                    owner.space, owner.revision, id
-                ),
+                Err(reason) => {
+                    published.acknowledge(id);
+                    info!(
+                        "ray_irradiance fallback space={} room_revision={} generation={} reason={reason}",
+                        owner.space, owner.revision, id
+                    );
+                }
             }
         } else if let Some(name) = rt.owner.as_ref().map(|o| o.space.clone()) {
-            start_load(&mut rt, &index, name);
+            start_load(&mut rt, &index, name, exterior.ready.clone());
         }
         return;
     }
     if !same && let Some(o) = rt.owner.clone() {
-        start_load(&mut rt, &index, o.space);
+        start_load(&mut rt, &index, o.space, exterior.ready.clone());
         return;
     }
     let Some(job) = dispatch.0.as_ref() else {
@@ -298,7 +329,7 @@ fn drive(
         return;
     };
     match result {
-        Ok(()) => {
+        Ok(true) => {
             let lo = Vec3::from_array(job.room.bounds.min);
             let extent = Vec3::from_array(job.room.bounds.max) - lo;
             rt.published = Some(
@@ -315,7 +346,7 @@ fn drive(
                     ))
                     .id(),
             );
-            published.0 = Some((job.owner.clone(), job.id, job.atlas.id()));
+            published.volume = Some((job.owner.clone(), job.id, job.atlas.id()));
             info!(
                 "ray_irradiance publish space={} room_revision={} generation={} crossing={} eye={:?} layers={:?}",
                 job.owner.space,
@@ -326,6 +357,13 @@ fn drive(
                 job.owner.layers
             );
         }
+        Ok(false) => {
+            published.acknowledge(job.id);
+            info!(
+                "ray_irradiance fallback space={} generation={} reason=zero_covered_lobes",
+                job.owner.space, job.id
+            );
+        }
         Err(reason) => error!(
             "ray_irradiance fallback space={} generation={} reason={reason}",
             job.owner.space, job.id
@@ -334,7 +372,12 @@ fn drive(
     dispatch.0 = None;
 }
 
-fn start_load(rt: &mut Runtime, index: &SceneIndex, name: String) {
+fn start_load(
+    rt: &mut Runtime,
+    index: &SceneIndex,
+    name: String,
+    paged: Option<Arc<exterior::Input>>,
+) {
     let space = index
         .space(&name)
         .expect("pilot has a validated current room")
@@ -343,6 +386,11 @@ fn start_load(rt: &mut Runtime, index: &SceneIndex, name: String) {
     let settings = rt.settings;
     rt.load = Some((
         rt.serial,
-        IoTaskPool::get().spawn(async move { scene::load(&vfs, &world, &slots, &space, settings) }),
+        IoTaskPool::get().spawn(async move {
+            match paged {
+                Some(input) => scene::paged(&vfs, &world, &slots, &space, settings, &input),
+                None => scene::load(&vfs, &world, &slots, &space, settings),
+            }
+        }),
     ));
 }

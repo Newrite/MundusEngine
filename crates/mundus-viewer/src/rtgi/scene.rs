@@ -1,5 +1,7 @@
 use super::Settings;
+use super::exterior::{Input, overlaps};
 use crate::ModelSlots;
+use crate::terrain::ray::{TerrainRayGeometry, TerrainRayKey};
 use bevy::{mesh::VertexAttributeValues, prelude::*};
 use mundus_vfs::Vfs;
 use mundus_world::{
@@ -7,12 +9,13 @@ use mundus_world::{
 };
 use std::{collections::HashMap, io, time::Instant};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Product {
     Box([u32; 3]),
     Cylinder(u32, u32),
     Sphere(u32),
     Mesh(usize),
+    Terrain(TerrainRayKey),
 }
 
 impl From<Primitive> for Product {
@@ -45,6 +48,10 @@ pub(super) struct Room {
     pub materials: Vec<u8>,
     pub sun: Sun,
     pub bounds: Bounds,
+    pub domain: Bounds,
+    pub world: Bounds,
+    pub terrain_colors: Vec<u8>,
+    pub unknown: Vec<u8>,
 }
 
 struct Builder<'a> {
@@ -95,7 +102,7 @@ impl Builder<'_> {
                             f32::from_bits(radius),
                             f32::from_bits(height),
                         )),
-                        Product::Mesh(_) => unreachable!(),
+                        Product::Mesh(_) | Product::Terrain(_) => unreachable!(),
                     };
                     let Some(VertexAttributeValues::Float32x3(positions)) =
                         mesh.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -112,42 +119,55 @@ impl Builder<'_> {
                     )
                 }
             };
-            // BLAS input uses one expanded float3 per corner; hit shading needs one
-            // local geometric normal per triangle. Instances share both products.
-            let vertex_bytes = indices.len() * 12;
-            let face_bytes = (indices.len() / 3) * 16;
-            // The normal table grows geometrically across products.
-            self.remaining = self
-                .remaining
-                .checked_sub((vertex_bytes + 2 * face_bytes) as u64)
-                .ok_or("geometry working-set budget exceeded")?;
-            let first_face =
-                u32::try_from(self.room.normals.len() / 16).map_err(|e| e.to_string())?;
-            let mut vertices = Vec::with_capacity(vertex_bytes);
-            self.room.normals.reserve(face_bytes);
-            for &triangle in indices.as_chunks::<3>().0 {
-                let [a, b, c] = triangle.map(|index| Vec3::from_array(positions[index as usize]));
-                for p in [a, b, c] {
-                    write_floats(&mut vertices, p.to_array());
-                }
-                write_floats(
-                    &mut self.room.normals,
-                    (b - a)
-                        .cross(c - a)
-                        .normalize_or_zero()
-                        .extend(0.)
-                        .to_array(),
-                );
-            }
-            let slot = self.room.products.len();
-            self.keys.insert(key, slot);
-            self.room.products.push(Geometry {
-                key,
-                vertices,
-                first_face,
-            });
-            slot
+            self.geometry(key, &positions, &indices)?
         };
+        self.instance(product, pose, albedo, kind);
+        Ok(())
+    }
+
+    fn geometry(
+        &mut self,
+        key: Product,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+    ) -> Result<usize, String> {
+        // BLAS input uses one expanded float3 per corner; hit shading needs one
+        // local geometric normal per triangle. Instances share both products.
+        let vertex_bytes = indices.len() * 12;
+        let face_bytes = (indices.len() / 3) * 16;
+        // The normal table grows geometrically across products.
+        self.remaining = self
+            .remaining
+            .checked_sub((vertex_bytes + 2 * face_bytes) as u64)
+            .ok_or("geometry working-set budget exceeded")?;
+        let first_face = u32::try_from(self.room.normals.len() / 16).map_err(|e| e.to_string())?;
+        let mut vertices = Vec::with_capacity(vertex_bytes);
+        self.room.normals.reserve(face_bytes);
+        for &triangle in indices.as_chunks::<3>().0 {
+            let [a, b, c] = triangle.map(|index| Vec3::from_array(positions[index as usize]));
+            for p in [a, b, c] {
+                write_floats(&mut vertices, p.to_array());
+            }
+            write_floats(
+                &mut self.room.normals,
+                (b - a)
+                    .cross(c - a)
+                    .normalize_or_zero()
+                    .extend(0.)
+                    .to_array(),
+            );
+        }
+        let slot = self.room.products.len();
+        self.keys.insert(key.clone(), slot);
+        self.room.products.push(Geometry {
+            key,
+            vertices,
+            first_face,
+        });
+        Ok(slot)
+    }
+
+    fn instance(&mut self, product: usize, pose: Pose, albedo: [f32; 3], kind: u32) {
         let matrix = crate::transform(pose)
             .to_matrix()
             .transpose()
@@ -163,6 +183,42 @@ impl Builder<'_> {
             .materials
             .extend_from_slice(&first_face.to_le_bytes());
         self.room.materials.extend_from_slice(&[0; 12]);
+    }
+
+    fn terrain(&mut self, key: TerrainRayKey, g: &TerrainRayGeometry) -> Result<(), String> {
+        let bytes = g.indices.len() as u64 * 16;
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or("terrain colors exceed geometry budget")?;
+        let slot = self.geometry(Product::Terrain(key), &g.positions, &g.indices)?;
+        for &index in &g.indices {
+            write_floats(
+                &mut self.room.terrain_colors,
+                Vec3::from_array(g.albedo[index as usize])
+                    .extend(0.)
+                    .to_array(),
+            );
+        }
+        self.instance(slot, Pose::IDENTITY, [1.; 3], 3);
+        Ok(())
+    }
+
+    fn unknown_box(&mut self, bounds: Bounds) -> Result<(), String> {
+        if overlaps(bounds, self.room.domain) {
+            self.remaining = self
+                .remaining
+                .checked_sub(64)
+                .ok_or("unknown region metadata exceeds geometry budget")?;
+            write_floats(
+                &mut self.room.unknown,
+                Vec3::from_array(bounds.min).extend(0.).to_array(),
+            );
+            write_floats(
+                &mut self.room.unknown,
+                Vec3::from_array(bounds.max).extend(0.).to_array(),
+            );
+        }
         Ok(())
     }
 }
@@ -220,12 +276,87 @@ pub(super) fn load(
     {
         return Err("terrain, grass or water lacks complete ray geometry".into());
     }
+    assemble(vfs, world, slots, space, settings, scene, len, start, None)
+}
+
+pub(super) fn paged(
+    vfs: &Vfs,
+    world: &WorldIndex,
+    slots: &ModelSlots,
+    space: &Space,
+    settings: Settings,
+    input: &Input,
+) -> Result<Room, String> {
+    let start = Instant::now();
+    let mut total = input.source.environment_byte_len();
+    for &i in &input.pages {
+        total = total
+            .checked_add(input.source.pages()[i].byte_len())
+            .ok_or("ray page byte overflow")?;
+    }
+    if total > settings.scene_read_bytes {
+        return Err("selected placement/environment bytes exceed scene_read_bytes".into());
+    }
+    let mut scene = input.source.read_metadata().map_err(|e| e.to_string())?;
+    let mut decoded = 0;
+    for &slot in &input.pages {
+        let records = input
+            .source
+            .read_page(input.source.pages()[slot].id)
+            .map_err(|e| e.to_string())?;
+        decoded += records.len();
+        for p in records {
+            if overlaps(
+                input
+                    .source
+                    .placement_bounds(&p)
+                    .map_err(|e| e.to_string())?,
+                input.region.domain,
+            ) {
+                scene.placements.push(p);
+            }
+        }
+    }
+    info!(
+        "ray_irradiance pages space={} selected={} decoded={} contributing={} payload_bytes={total} full_scene_read=false",
+        space.id,
+        input.pages.len(),
+        decoded,
+        scene.placements.len()
+    );
+    assemble(
+        vfs,
+        world,
+        slots,
+        space,
+        settings,
+        scene,
+        total,
+        start,
+        Some(input),
+    )
+}
+
+fn assemble(
+    vfs: &Vfs,
+    world: &WorldIndex,
+    slots: &ModelSlots,
+    space: &Space,
+    settings: Settings,
+    scene: SpaceScene,
+    len: u64,
+    start: Instant,
+    paged: Option<&Input>,
+) -> Result<Room, String> {
     let sun = scene.sun.ok_or("room has no authored bounce source")?;
     let portals = world.portals.iter().filter_map(|p| {
         p.endpoints(&space.id)
             .map(|(e, _)| (e.pose, p.frame_half_size))
     });
-    let count = scene.placements.len() + portals.clone().count();
+    let portal_count = portals.clone().count();
+    let count = scene.placements.len()
+        + portal_count
+        + usize::from(paged.is_some_and(|p| p.terrain.is_some()));
     // Vulkan's instance custom index has 24 bits; the selected device can
     // impose a lower TLAS capacity, checked before any acceleration build.
     if count == 0 || count > (1 << 24) {
@@ -248,12 +379,16 @@ pub(super) fn load(
             normals: Vec::new(),
             materials: Vec::with_capacity(count * 32),
             sun,
-            bounds: space.bounds,
+            bounds: paged.map_or(space.bounds, |p| p.region.field),
+            domain: paged.map_or(space.bounds, |p| p.region.domain),
+            world: space.bounds,
+            terrain_colors: Vec::new(),
+            unknown: Vec::new(),
         },
     };
     for p in &scene.placements {
         let base = &world.base_objects[slots.bases[&p.base]];
-        if !base.alpha.is_opaque() {
+        if !base.alpha.is_opaque() && paged.is_none() {
             return Err("masked or blended surface lacks validated ray visibility".into());
         }
         let key = match &base.geometry {
@@ -261,6 +396,15 @@ pub(super) fn load(
             BaseGeometry::Mesh { mesh } => {
                 let i = slots.meshes[mesh];
                 if world.meshes[i].skin.is_some() {
+                    if let Some(input) = paged {
+                        b.unknown_box(
+                            input
+                                .source
+                                .placement_bounds(p)
+                                .map_err(|e| e.to_string())?,
+                        )?;
+                        continue;
+                    }
                     return Err("skinned surface lacks ray pose".into());
                 }
                 Product::Mesh(i)
@@ -272,8 +416,48 @@ pub(super) fn load(
             key,
             p.pose,
             linear(base.color),
-            u32::from(base.base_color_texture.is_some()),
+            if !base.alpha.is_opaque() {
+                2
+            } else {
+                u32::from(base.base_color_texture.is_some())
+            },
         )?;
+    }
+    if let Some(input) = paged {
+        if let Some((key, geometry)) = &input.terrain {
+            b.terrain(key.clone(), geometry)?;
+        }
+        for water in &scene.water_surfaces {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for &point in &water.vertices {
+                lo = lo.min(point.into());
+                hi = hi.max(point.into());
+            }
+            // AUTHORED_WATER_SURFACE keeps vertex.world_position. Animated
+            // water detail only affects the fragment normal of this mesh.
+            b.unknown_box(Bounds {
+                min: lo.to_array(),
+                max: hi.to_array(),
+            })?;
+        }
+        for grass in &scene.grass_patches {
+            // Root positions stay inside the field. Conservatively enclose bent
+            // blades at every ground height; the grass pack clamps its XY bend.
+            let reach = 4.0 * (grass.blade_height[1] + grass.blade_width);
+            b.unknown_box(Bounds {
+                min: [
+                    grass.min[0] - reach,
+                    space.bounds.min[1],
+                    grass.min[1] - reach,
+                ],
+                max: [
+                    grass.max[0] + reach,
+                    space.bounds.max[1],
+                    grass.max[1] + reach,
+                ],
+            })?;
+        }
     }
     // A ray reaching either side of a portal could see an adjacent scene. A
     // conservative aperture slab excludes that sample from diffuse and sun visibility.
@@ -287,7 +471,12 @@ pub(super) fn load(
             2,
         )?;
     }
+    if b.room.instances.is_empty() {
+        return Err("no admitted ray triangles in selected region".into());
+    }
     let bytes = settings.geometry_bytes - b.remaining;
+    let terrain_triangles = b.room.terrain_colors.len() / 48;
+    let unknown_boxes = b.room.unknown.len() / 32;
     let cpu_geometry_bytes = b
         .room
         .products
@@ -296,14 +485,15 @@ pub(super) fn load(
         .sum::<usize>()
         + b.room.normals.capacity()
         + b.room.materials.capacity()
+        + b.room.terrain_colors.capacity()
+        + b.room.unknown.capacity()
         + b.room.instances.capacity() * size_of::<Instance>()
         + b.room.products.capacity() * size_of::<Geometry>();
     info!(
-        "ray_irradiance source space={} placements={} products={} portals={} triangles={} vfs_payload_bytes={} geometry_charge_bytes={} cpu_geometry_bytes={cpu_geometry_bytes} atlas_bytes={atlas_bytes} cpu_ms={:.3}",
+        "ray_irradiance source space={} placements={} products={} portals={portal_count} triangles={} terrain_triangles={terrain_triangles} unknown_boxes={unknown_boxes} vfs_payload_bytes={} geometry_charge_bytes={} cpu_geometry_bytes={cpu_geometry_bytes} atlas_bytes={atlas_bytes} cpu_ms={:.3}",
         space.id,
         scene.placements.len(),
         b.room.products.len(),
-        count - scene.placements.len(),
         b.room.normals.len() / 16,
         b.payload_read,
         bytes,
