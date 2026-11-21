@@ -478,6 +478,12 @@ impl Stream {
         resident.sun
     }
 
+    pub(crate) fn ready_shadow_room(&self, space: &str, camera: Entity) -> Option<Entity> {
+        let room = self.resident.get(space)?;
+        let view = room.ready_view()?;
+        (self.aperture_ready && view.camera == camera && view.shadows).then_some(room.root)
+    }
+
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
             author_trace: None,
