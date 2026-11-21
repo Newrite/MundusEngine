@@ -4,6 +4,7 @@ pub(crate) mod edit;
 mod live;
 mod overview;
 mod page;
+pub(crate) mod ray;
 use bootstrap::Bootstrap;
 use edit::{EditPhase, Edits};
 #[cfg(test)]
@@ -91,11 +92,12 @@ struct PageAssets<'a> {
 }
 
 impl PageAssets<'_> {
-    fn surface(&mut self, page: streamed::Page) -> Buffer {
+    fn surface(&mut self, page: streamed::Page, ray: Option<ray::RasterSamples>) -> Buffer {
         let bounds = page.bounds;
         let (geometry, samples, material) =
             page.upload(self.cache, self.meshes, self.images, self.materials);
         Buffer {
+            ray,
             geometry,
             samples,
             material,
@@ -111,6 +113,7 @@ pub(crate) struct Gpu<'w> {
 }
 
 struct Buffer {
+    ray: Option<ray::RasterSamples>,
     geometry: Arc<PatchMesh>,
     samples: Handle<Image>,
     material: Handle<SurfaceMaterial>,
@@ -293,6 +296,7 @@ struct DirectOverviewStep {
 }
 
 struct Room {
+    ray_sources: Option<ray::TerrainRaySources>,
     live: live::LiveRoom,
     near_changed: bool,
     root: Entity,
@@ -932,7 +936,13 @@ impl TerrainStream {
         });
         Ok(())
     }
-    fn sync_rooms(&mut self, stream: &Stream, pilot: &Pilot, surface: &Surface) -> io::Result<()> {
+    fn sync_rooms(
+        &mut self,
+        stream: &Stream,
+        pilot: &Pilot,
+        surface: &Surface,
+        ray_sources: Option<&ray::TerrainRaySources>,
+    ) -> io::Result<()> {
         let gone: Vec<_> = self
             .rooms
             .iter()
@@ -972,6 +982,7 @@ impl TerrainStream {
                 self.rooms.insert(
                     Arc::from(name),
                     Room {
+                        ray_sources: None,
                         live: default(),
                         near_changed: true,
                         root,
@@ -995,6 +1006,7 @@ impl TerrainStream {
                 );
             }
             let room = self.rooms.get_mut(name).expect("registered room");
+            room.ray_sources = ray_sources.cloned();
             let before = (room.main, room.eye, room.ready, room.detail_visible);
             room.main = name == pilot.space;
             let view = if room.main {
@@ -1473,7 +1485,7 @@ impl TerrainStream {
                         .grass
                         .as_ref()
                         .map_or_else(PageStats::default, |g| g.stats());
-                    let surface = pages.surface(built.surface);
+                    let surface = pages.surface(built.surface, built.ray);
                     self.note("uploaded", r, Some(surface.material.id()), 0, counts)?;
                     job.stage = Stage::Uploading {
                         buffers: Uploaded {
@@ -1575,12 +1587,19 @@ impl TerrainStream {
         let room = &self.rooms[&r.space];
         let source = room.source.clone();
         let appearance = room.appearance.clone();
+        let ray_sources = room.ray_sources.clone();
         let (vfs, delay, request) = (self.vfs.clone(), self.delay, r.clone());
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            source.build(vfs, &request, snapshot, appearance.as_deref())
+            source.build(
+                vfs,
+                &request,
+                snapshot,
+                appearance.as_deref(),
+                ray_sources.as_ref(),
+            )
         });
         self.note("request", &r, None, 0, PageStats::default())?;
         Ok(Job {
@@ -2062,6 +2081,7 @@ pub(crate) fn update(
     pilot: Res<Pilot>,
     surface: Res<Surface>,
     editor: Option<Res<Editor>>,
+    ray_sources: Option<Res<ray::TerrainRaySources>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut cache: ResMut<PatchMeshes>,
     mut images: ResMut<Assets<Image>>,
@@ -2084,7 +2104,7 @@ pub(crate) fn update(
     let result = (|| -> io::Result<()> {
         let radius = terrain.radius();
         terrain.needs_work |= terrain.evaluated_radius.replace(radius) != Some(radius);
-        terrain.sync_rooms(&stream, &pilot, &surface)?;
+        terrain.sync_rooms(&stream, &pilot, &surface, ray_sources.as_deref())?;
         for (space, (epoch, dirty, samples)) in std::mem::take(&mut stream.terrain_changes) {
             if terrain
                 .rooms
