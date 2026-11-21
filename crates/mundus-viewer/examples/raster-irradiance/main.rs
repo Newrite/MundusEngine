@@ -143,11 +143,14 @@ fn setup(
     #[cfg(feature = "dlaa")] ngx: Option<Res<bevy::anti_alias::dlss::DlssSuperResolutionSupported>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    if !device
-        .features()
-        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-    {
-        error!("The raster integration fixture requires Vulkan hardware ray queries");
+    if !device.features().contains(
+        wgpu::Features::EXPERIMENTAL_RAY_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+    ) {
+        error!(
+            "The raster integration fixture requires Vulkan hardware ray queries and command-encoder timestamps"
+        );
         exit.write(AppExit::error());
         return;
     }
@@ -241,8 +244,14 @@ fn capture(
     let (Some(fixture), Some(mut field)) = (fixture, field) else {
         return;
     };
-    if !field.ready() {
-        return;
+    match field.ready() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            error!("probe timestamp readback failed: {error}");
+            exit.write(AppExit::error());
+            return;
+        }
     }
     if proof.frames == 0 && matches!(proof.stage, Stage::Lit | Stage::Replaced) {
         commands.entity(fixture.volume).insert(probe(&field));
@@ -309,26 +318,17 @@ fn capture(
     if proof.requested {
         return;
     }
-    let atlas_timer = if field.emitter_present {
-        "render/probe_atlas_lit/elapsed_gpu"
-    } else {
-        "render/probe_atlas_empty/elapsed_gpu"
-    };
-    let gpu_ms = |path| {
-        diagnostics
-            .get(&bevy::diagnostic::DiagnosticPath::const_new(path))?
-            .value()
-    };
-    let (Some(atlas_ms), Some(build_ms), Some(opaque_ms)) = (
-        gpu_ms(atlas_timer),
-        gpu_ms("render/probe_scene_build/elapsed_gpu"),
-        gpu_ms("render/main_opaque_pass_3d/elapsed_gpu"),
-    ) else {
+    let Some(opaque_ms) = diagnostics
+        .get(&bevy::diagnostic::DiagnosticPath::const_new(
+            "render/main_opaque_pass_3d/elapsed_gpu",
+        ))
+        .and_then(|d| d.value())
+    else {
         return;
     };
     if proof.frames == 0 {
         info!(
-            "latest GPU witnesses {:?}: scene build {build_ms} ms, trace {atlas_ms} ms, opaque {opaque_ms} ms",
+            "latest forward opaque GPU witness {:?}: {opaque_ms} ms",
             proof.stage
         );
     }

@@ -5,17 +5,13 @@ use bevy::{
     prelude::*,
     render::{
         RenderApp,
-        diagnostic::RecordDiagnostics,
         extract_resource::{ExtractResource, ExtractResourcePlugin},
         render_asset::RenderAssets,
-        renderer::{RenderAdapter, RenderContext, RenderDevice, RenderGraph},
+        renderer::{RenderAdapter, RenderContext, RenderDevice, RenderGraph, RenderQueue},
         texture::GpuImage,
     },
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 #[derive(Resource, Clone, ExtractResource)]
@@ -24,7 +20,7 @@ pub(super) struct Field {
     pub atlas: Handle<Image>,
     pub generation: u32,
     pub emitter_present: bool,
-    encoded_generation: Arc<AtomicU32>,
+    completed: Arc<Mutex<Result<u32, String>>>,
 }
 
 impl Field {
@@ -46,12 +42,16 @@ impl Field {
             atlas: images.add(image),
             generation: 1,
             emitter_present: true,
-            encoded_generation: Arc::default(),
+            completed: Arc::new(Mutex::new(Ok(0))),
         }
     }
 
-    pub fn ready(&self) -> bool {
-        self.generation == self.encoded_generation.load(Ordering::Acquire)
+    pub fn ready(&self) -> Result<bool, String> {
+        self.completed
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|completed| self.generation == completed)
     }
 }
 
@@ -131,22 +131,27 @@ fn update(
     field: Option<Res<Field>>,
     device: Res<RenderDevice>,
     adapter: Res<RenderAdapter>,
+    queue: Res<RenderQueue>,
     images: Res<RenderAssets<GpuImage>>,
     mut geometry: Local<Option<Geometry>>,
+    mut submitted: Local<u32>,
     mut ctx: RenderContext,
 ) {
     let Some(field) = field else { return };
-    if field.ready() {
+    if field.generation == *submitted {
         return;
     }
     let Some(image) = images.get(field.atlas.id()) else {
         return;
     };
     let raw = device.wgpu_device();
-    let diagnostics = ctx.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = ctx.command_encoder();
-    let structures = diagnostics.time_span(encoder, "probe_scene_build");
+    let times = raw.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("probe generation build and trace timestamps"),
+        ty: wgpu::QueryType::Timestamp,
+        count: 3,
+    });
+    encoder.write_timestamp(&times, 0);
     let g =
         geometry.get_or_insert_with(|| {
             let format = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
@@ -189,7 +194,7 @@ fn update(
         )
     });
     encoder.build_acceleration_structures([], [&g.tlas]);
-    structures.end(encoder);
+    encoder.write_timestamp(&times, 1);
     let group = raw.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("probe scene and raster atlas"),
         layout: &g.pipeline.get_bind_group_layout(0),
@@ -204,14 +209,6 @@ fn update(
             },
         ],
     });
-    let update = diagnostics.time_span(
-        encoder,
-        if field.emitter_present {
-            "probe_atlas_lit"
-        } else {
-            "probe_atlas_empty"
-        },
-    );
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("update eight probes from hardware ray queries"),
         timestamp_writes: None,
@@ -220,14 +217,45 @@ fn update(
     pass.set_bind_group(0, &group, &[]);
     pass.dispatch_workgroups(1, 1, 1);
     drop(pass);
-    update.end(encoder);
-    // The camera pass follows this encoder on the same queue. No CPU readback or
-    // upload of the atlas lies between the ray query and forward material shading.
-    field
-        .encoded_generation
-        .store(field.generation, Ordering::Release);
-    info!(
-        "encoded directional atlas generation={} emitter={}",
-        field.generation, field.emitter_present
+    encoder.write_timestamp(&times, 2);
+    // A per-generation receipt cannot be overwritten by a newer frame's
+    // diagnostics. Only timestamp words cross to the CPU; PBR samples the GPU atlas.
+    let buffer = |label, usage| {
+        raw.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: 24,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let resolve = buffer(
+        "probe timestamp resolve",
+        wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
     );
+    let read = buffer(
+        "probe timestamp readback",
+        wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+    );
+    encoder.resolve_query_set(&times, 0..3, &resolve, 0);
+    encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, 24);
+    let mapped_buffer = read.clone();
+    let period_ms = f64::from(queue.get_timestamp_period()) / 1_000_000.;
+    let generation = field.generation;
+    let emitter = field.emitter_present;
+    let completed = Arc::clone(&field.completed);
+    encoder.map_buffer_on_submit(&read, wgpu::MapMode::Read, .., move |result| {
+        let result = result.map_err(|e| e.to_string()).and_then(|()| {
+            let data = mapped_buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+            let [start, built, traced] = std::array::from_fn(|i| {
+                u64::from_ne_bytes(data[i * 8..i * 8 + 8].try_into().unwrap())
+            });
+            info!("completed probe generation={generation} emitter={emitter} scene_build_ms={} trace_ms={}",
+                built.wrapping_sub(start) as f64 * period_ms, traced.wrapping_sub(built) as f64 * period_ms);
+            drop(data);
+            mapped_buffer.unmap();
+            Ok(generation)
+        });
+        *completed.lock().unwrap() = result;
+    });
+    *submitted = generation;
 }
