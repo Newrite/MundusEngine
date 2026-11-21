@@ -25,6 +25,7 @@ use std::{
 
 mod c3_reuse;
 mod camera_geometry;
+mod terrain_occlusion;
 pub(crate) use c3_reuse::install_c3_receivers;
 mod shadows;
 mod timeline;
@@ -173,6 +174,7 @@ pub(crate) fn install(
     c3_diagnostics: bool,
     mask_bypass_cascade: Option<u32>,
     camera_geometry_workload: bool,
+    terrain_occlusion_witness: bool,
 ) -> io::Result<JoinHandle<io::Result<()>>> {
     let csv = BufWriter::new(File::create(directory.join("gpu_frame_timing.csv"))?);
     let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
@@ -190,7 +192,18 @@ pub(crate) fn install(
         .transpose()?;
     let (jobs, receiver) = sync_channel(128);
     let camera_csv = camera_geometry_workload
-        .then(|| File::create(directory.join("camera-geometry-workload.csv")).map(BufWriter::new))
+        .then(|| -> io::Result<_> {
+            Ok((
+                BufWriter::new(File::create(
+                    directory.join("camera-geometry-workload.csv"),
+                )?),
+                terrain_occlusion_witness
+                    .then(|| {
+                        File::create(directory.join("terrain-occlusion.jsonl")).map(BufWriter::new)
+                    })
+                    .transpose()?,
+            ))
+        })
         .transpose()?;
     let writer = thread::Builder::new()
         .name("gpu-timing-writer".into())
@@ -210,6 +223,9 @@ pub(crate) fn install(
     timeline::install(app, clock, extracted_row.clone(), jobs.clone());
     if camera_geometry_workload {
         camera_geometry::install(app);
+    }
+    if terrain_occlusion_witness {
+        terrain_occlusion::install(app);
     }
     if shadow_diagnostics {
         shadows::install(app, mask_bypass_cascade);

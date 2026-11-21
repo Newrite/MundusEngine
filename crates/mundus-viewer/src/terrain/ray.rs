@@ -101,9 +101,19 @@ impl<'a> TerrainRayPage<'a> {
         u64::from(self.surface.geometry.vertices) * 24
             + u64::from(self.surface.geometry.indices) * 4
     }
+
+    pub(crate) fn matches_draw(&self, mesh: AssetId<Mesh>, samples: AssetId<Image>) -> bool {
+        self.surface.geometry.handle.id() == mesh && self.surface.samples.id() == samples
+    }
 }
 
 impl TerrainRaySources {
+    #[cfg(test)]
+    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+        self.limit == other.limit
+            && Arc::ptr_eq(&self.raw, &other.raw)
+            && Arc::ptr_eq(&self.positioned, &other.positioned)
+    }
     pub(crate) fn new(geometry_bytes: u64) -> Self {
         Self {
             raw: Default::default(),

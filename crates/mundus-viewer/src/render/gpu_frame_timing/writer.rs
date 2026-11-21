@@ -79,7 +79,7 @@ pub(super) fn run(
     mut timeline_csv: impl Write,
     mut uploads: impl Write,
     mut shadows: Option<(impl Write, Option<impl Write>)>,
-    mut camera_geometry: Option<impl Write>,
+    mut camera_geometry: Option<(impl Write, Option<impl Write>)>,
 ) -> io::Result<()> {
     writeln!(
         csv,
@@ -93,12 +93,15 @@ pub(super) fn run(
             writeln!(reuse, "{}", super::c3_reuse::HEADER)?;
         }
     }
-    if let Some(out) = &mut camera_geometry {
+    if let Some((out, _)) = &mut camera_geometry {
         writeln!(out, "{}", super::camera_geometry::HEADER)?;
     }
     let mut write_frame = |frame: Frame| {
-        if let Some(out) = &mut camera_geometry {
+        if let Some((out, witness)) = &mut camera_geometry {
             super::camera_geometry::write(&frame, out)?;
+            if let Some(out) = witness {
+                super::terrain_occlusion::write(&frame, out)?;
+            }
         }
         if let Some((out, reuse)) = &mut shadows {
             super::shadows::write(&frame, out)?;
@@ -155,8 +158,11 @@ pub(super) fn run(
     )?;
     timeline_csv.flush()?;
     uploads.flush()?;
-    if let Some(out) = &mut camera_geometry {
+    if let Some((out, witness)) = &mut camera_geometry {
         out.flush()?;
+        if let Some(out) = witness {
+            out.flush()?;
+        }
     }
     if let Some((out, reuse)) = &mut shadows {
         out.flush()?;
