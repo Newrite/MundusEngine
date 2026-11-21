@@ -536,7 +536,7 @@ impl Overrides {
                 .or(file.profiling.tracy)
                 .unwrap_or(false),
         };
-        if let Some(ray) = settings.ray_irradiance {
+        if let Some(ray) = &settings.ray_irradiance {
             ray.validate()?;
         }
         if settings.dlaa && !cfg!(feature = "dlaa") {

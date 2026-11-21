@@ -249,6 +249,11 @@ impl TextureStream {
         self.read.is_none() && self.upload.is_none() && self.retired.is_empty()
     }
 
+    pub(crate) fn confirmed_tail(&self, slot: usize) -> Option<(AssetId<Image>, TextureId, u32)> {
+        let resident = self.resident.get(&slot)?;
+        Some((resident.image.id(), resident.gpu, resident.tier.mip))
+    }
+
     pub fn released(&self, slot: usize) -> bool {
         !self.demands.contains_key(&slot)
             && !self.resident.contains_key(&slot)

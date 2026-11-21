@@ -108,27 +108,49 @@ fn build_mesh(
 }
 
 #[derive(Resource)]
-pub(super) struct Pipeline(wgpu::ComputePipeline);
+pub(super) struct Pipeline {
+    plain: wgpu::ComputePipeline,
+    textured: Option<wgpu::ComputePipeline>,
+}
 
-pub(super) fn init(mut commands: Commands, device: Res<RenderDevice>, adapter: Res<RenderAdapter>) {
+pub(super) fn init(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    adapter: Res<RenderAdapter>,
+    albedo: Option<Res<super::albedo::Enabled>>,
+) {
     if !super::device_support(&device, &adapter) {
         return;
     }
     let raw = device.wgpu_device();
-    let shader = raw.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("room ray irradiance"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("trace.wgsl").into()),
-    });
-    commands.insert_resource(Pipeline(raw.create_compute_pipeline(
-        &wgpu::ComputePipelineDescriptor {
+    let pipeline = |source: &'static str| {
+        let shader = raw.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("room ray irradiance"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        raw.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("trace room diffuse bounce"),
             layout: None,
             module: &shader,
             entry_point: Some("update"),
             compilation_options: default(),
             cache: None,
-        },
-    )));
+        })
+    };
+    let plain = pipeline(concat!(
+        include_str!("trace.wgsl"),
+        "\n",
+        include_str!("rigid_constant.wgsl")
+    ));
+    let textured = (albedo.is_some() && device.limits().max_storage_buffers_per_shader_stage >= 8)
+        .then(|| {
+            pipeline(concat!(
+                include_str!("trace.wgsl"),
+                "\n",
+                include_str!("rigid_texture.wgsl")
+            ))
+        });
+    commands.insert_resource(Pipeline { plain, textured });
 }
 
 fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, String> {
@@ -144,6 +166,7 @@ fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, Stri
             job.room.terrain_colors.len(),
             job.room.unknown.len(),
             job.room.horizon.len(),
+            job.room.corners.len(),
         ]
         .into_iter()
         .any(|n| n as u64 > limits.max_storage_buffer_binding_size)
@@ -166,12 +189,17 @@ fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, Stri
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "graph resources include the confirmed raster texture identity"
+)]
 pub(super) fn update(
     dispatch: Res<Dispatch>,
     device: Res<RenderDevice>,
     pipeline: Option<Res<Pipeline>>,
     queue: Res<RenderQueue>,
     images: Res<RenderAssets<GpuImage>>,
+    raster: Option<Res<super::albedo::Raster>>,
     mut cache: Local<Cache>,
     mut ctx: RenderContext,
 ) {
@@ -190,9 +218,27 @@ pub(super) fn update(
         return;
     };
     let raw = device.wgpu_device();
+    let selected = job.owner.albedo.filter(|_| !job.room.corners.is_empty());
+    let (pipeline, sampled) = if let Some(binding) = selected {
+        if raster.as_deref().and_then(super::albedo::Raster::current) != Some(binding) {
+            return;
+        }
+        let Some(image) = images
+            .get(binding.image)
+            .filter(|im| im.texture.id() == binding.gpu)
+        else {
+            return;
+        };
+        let Some(pipe) = pipeline.textured.as_ref() else {
+            return;
+        };
+        (pipe, Some(image))
+    } else {
+        (&pipeline.plain, None)
+    };
     if let Some(mut trace) = cache.trace.take().filter(|t| t.serial() == job.id) {
         let encoder = ctx.command_encoder();
-        match trace.step(job, raw, encoder, &queue, &pipeline.0) {
+        match trace.step(job, raw, encoder, &queue, pipeline) {
             Ok(false) => cache.trace = Some(trace),
             Ok(true) => {
                 finish(raw, encoder, &queue, job, trace);
@@ -336,7 +382,7 @@ pub(super) fn update(
         },
         wgpu::BufferUsages::STORAGE,
     );
-    let bindings = [
+    let mut bindings = vec![
         tlas.as_binding(),
         wgpu::BindingResource::TextureView(&image.texture_view),
         params.as_entire_binding(),
@@ -347,6 +393,24 @@ pub(super) fn update(
         unknown.as_entire_binding(),
         horizon.as_entire_binding(),
     ];
+    let texture_buffers = sampled.map(|image| {
+        let corners = buffer(raw, "rigid ray UV0 and normals", &room.corners, wgpu::BufferUsages::STORAGE);
+        let evidence = buffer(raw, "ray texture evidence", &[0;64],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        info!(
+            "ray_irradiance albedo_probe generation={} texture={:?} view={:?} sampler={:?} corner_bytes={} duplicate_texture_bytes=0",
+            job.id, image.texture.id(), image.texture_view.id(), image.sampler.id(), room.corners.len()
+        );
+        (corners, evidence, image)
+    });
+    if let Some((corners, evidence, image)) = &texture_buffers {
+        bindings.extend([
+            corners.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&image.texture_view),
+            wgpu::BindingResource::Sampler(&image.sampler),
+            evidence.as_entire_binding(),
+        ]);
+    }
     let entries = bindings
         .into_iter()
         .enumerate()
@@ -357,7 +421,7 @@ pub(super) fn update(
         .collect::<Vec<_>>();
     let group = raw.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("room ray resources"),
-        layout: &pipeline.0.get_bind_group_layout(0),
+        layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
     });
     build.upload_us += upload.elapsed().as_micros() as u64;
@@ -365,7 +429,14 @@ pub(super) fn update(
     encoder.write_timestamp(&build.timestamp, base);
     encoder.build_acceleration_structures([], [&tlas]);
     encoder.write_timestamp(&build.timestamp, base + 1);
-    cache.trace = Some(batches::Trace::new(raw, build, group, params, counts));
+    cache.trace = Some(batches::Trace::new(
+        raw,
+        build,
+        group,
+        params,
+        counts,
+        texture_buffers.map(|(_, e, _)| e),
+    ));
 }
 
 fn finish(
@@ -389,13 +460,16 @@ fn finish(
     });
     let read = raw.create_buffer(&wgpu::BufferDescriptor {
         label: Some("room ray receipt readback"),
-        size: times + 72,
+        size: times + 72 + if trace.albedo.is_some() { 64 } else { 0 },
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     encoder.resolve_query_set(&build.timestamp, 0..n * 2 + 2, &resolve, 0);
     encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, times);
     encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, 72);
+    if let Some(evidence) = &trace.albedo {
+        encoder.copy_buffer_to_buffer(evidence, 0, &read, times + 72, 64);
+    }
     let mapped = read.clone();
     let receipt = Arc::clone(&job.receipt);
     let owner = job.owner.clone();
@@ -423,6 +497,9 @@ fn finish(
                     let offset = times as usize + i * 4;
                     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
                 });
+            if let Some(bytes) = data.get(times as usize + 72..).filter(|s| s.len() == 64) {
+                super::albedo::report(bytes, serial, owner.albedo.unwrap(), rigid_hits, rigid_lit)?;
+            }
             drop(data);
             mapped.unmap();
             let max_radiance = f32::from_bits(peak);

@@ -1,4 +1,5 @@
 //! A room-owned, static diffuse bounce field for immutable mounted rigid scenes.
+mod albedo;
 pub(crate) mod environment;
 mod exterior;
 mod gpu;
@@ -28,7 +29,7 @@ use mundus_vfs::Vfs;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
     grid: [u32; 3],
@@ -39,6 +40,7 @@ pub(crate) struct Settings {
     scene_read_bytes: u64,
     field_meters: f32,
     far_sun: bool,
+    rigid_albedo_material: Option<String>,
 }
 
 impl Default for Settings {
@@ -52,12 +54,13 @@ impl Default for Settings {
             scene_read_bytes: 1 << 20,
             field_meters: 64.,
             far_sun: false,
+            rigid_albedo_material: None,
         }
     }
 }
 
 impl Settings {
-    pub(super) fn validate(self) -> Result<(), &'static str> {
+    pub(super) fn validate(&self) -> Result<(), &'static str> {
         if self.grid.iter().any(|&n| n == 0 || n > 128) || !(8..=256).contains(&self.rays_per_probe)
         {
             return Err(
@@ -137,6 +140,7 @@ fn verify_device(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Owner {
+    albedo: Option<albedo::Binding>,
     exterior_revision: u64,
     space: String,
     revision: u64,
@@ -160,6 +164,7 @@ struct Job {
 
 #[derive(Resource)]
 struct Runtime {
+    material: Option<albedo::Selection>,
     vfs: Arc<Vfs>,
     packed_stamp: Arc<OnceLock<Option<[u8; 32]>>>,
     settings: Settings,
@@ -170,6 +175,14 @@ struct Runtime {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    let material = settings.rigid_albedo_material.as_deref().and_then(|id| {
+        albedo::Selection::resolve(app.world().resource::<SceneIndex>(), id)
+            .inspect_err(|e| warn!("ray_irradiance albedo_unknown reason={e}"))
+            .ok()
+    });
+    if material.is_some() {
+        albedo::install(app);
+    }
     app.world_mut().resource_mut::<Stream>().ray_environment =
         Some(environment::EnvironmentBudget::new(settings.geometry_bytes));
     app.insert_resource(crate::terrain::ray::TerrainRaySources::new(
@@ -177,6 +190,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     ))
     .init_resource::<exterior::Exterior>()
     .insert_resource(Runtime {
+        material,
         vfs,
         packed_stamp: Arc::default(),
         settings,
@@ -235,6 +249,9 @@ fn drive(
     mut images: ResMut<Assets<Image>>,
     mut published: ResMut<view::Published>,
     exterior: Res<exterior::Exterior>,
+    textures: Res<crate::texture::TextureStream>,
+    materials: Res<Assets<StandardMaterial>>,
+    mut raster: Option<ResMut<albedo::Raster>>,
 ) {
     // Compare the inexpensive stable fields without allocating an owner every frame.
     let layers = stream.layers(&pilot.space);
@@ -251,10 +268,20 @@ fn drive(
         .filter(|(_, l)| l.intersects(&layers) && admitted)
         .map(|(e, _)| e);
     let revision = stream.room_revision(&pilot.space);
+    let albedo = raster.as_mut().and_then(|r| {
+        r.request(
+            rt.material?,
+            exterior.ready.as_ref().and_then(|p| p.material),
+            &textures,
+            &materials,
+        );
+        r.current()
+    });
     let same = match (&rt.owner, camera) {
         (None, None) => true,
         (Some(o), Some(e)) => {
             o.eye == e
+                && o.albedo == albedo
                 && o.exterior_revision == exterior_revision
                 && o.crossing == pilot.crossings
                 && o.space == pilot.space
@@ -280,6 +307,7 @@ fn drive(
         if let Some(e) = camera {
             published.expected = Some(rt.serial);
             rt.owner = Some(Owner {
+                albedo,
                 exterior_revision,
                 space: pilot.space.clone(),
                 revision,
@@ -308,7 +336,7 @@ fn drive(
                     dispatch.0 = Some(Arc::new(Job {
                         id,
                         owner,
-                        settings: rt.settings,
+                        settings: rt.settings.clone(),
                         room,
                         atlas,
                         receipt: Arc::default(),
@@ -391,13 +419,25 @@ fn start_load(
         .expect("pilot has a validated current room")
         .clone();
     let (vfs, world, slots) = (rt.vfs.clone(), index.0.clone(), index.2.clone());
-    let settings = rt.settings;
+    let settings = rt.settings.clone();
+    let material = rt.owner.as_ref().and_then(|o| o.albedo).and(rt.material);
     let stamp = rt.packed_stamp.clone();
     rt.load = Some((
         rt.serial,
         IoTaskPool::get().spawn(async move {
             match paged {
-                Some(input) => scene::paged(&vfs, &world, &slots, &space, settings, &input, &stamp),
+                Some(input) => scene::paged(
+                    &vfs,
+                    &world,
+                    &slots,
+                    &space,
+                    settings,
+                    &input,
+                    scene::Sources {
+                        stamp: &stamp,
+                        material,
+                    },
+                ),
                 None => scene::load(&vfs, &world, &slots, &space, settings),
             }
         }),

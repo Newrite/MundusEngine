@@ -3,6 +3,7 @@ use bevy::render::renderer::RenderQueue;
 use std::sync::{Arc, Mutex};
 
 pub(super) struct Trace {
+    pub albedo: Option<wgpu::Buffer>,
     pub build: Build,
     pub counts: wgpu::Buffer,
     pub batches: u32,
@@ -28,6 +29,7 @@ impl Trace {
         group: wgpu::BindGroup,
         params: wgpu::Buffer,
         counts: wgpu::Buffer,
+        albedo: Option<wgpu::Buffer>,
     ) -> Self {
         let buffer = |label, usage| {
             raw.create_buffer(&wgpu::BufferDescriptor {
@@ -38,6 +40,7 @@ impl Trace {
             })
         };
         Self {
+            albedo,
             build,
             counts,
             group,

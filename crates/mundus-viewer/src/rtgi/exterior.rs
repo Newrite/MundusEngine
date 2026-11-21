@@ -95,6 +95,7 @@ pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
 }
 
 pub(super) struct Input {
+    pub material: Option<AssetId<StandardMaterial>>,
     pub source: Arc<PlacementPages>,
     pub environment: Arc<super::environment::Environment>,
     pub pages: Vec<usize>,
@@ -163,7 +164,7 @@ pub(super) fn update(
         }
         return;
     };
-    let settings = rt.settings;
+    let settings = &rt.settings;
     if settings.far_sun && source.terrain_layout().is_some() {
         let identity = roots.get(root).is_ok_and(|(pose, global)| {
             *pose == Transform::IDENTITY && *global == GlobalTransform::IDENTITY
@@ -320,6 +321,15 @@ pub(super) fn update(
         bytes.1
     );
     state.ready = Some(Arc::new(Input {
+        material: rt.material.and_then(|s| {
+            stream.opaque_page_material(
+                &pilot.space,
+                root,
+                plan.pages.iter().map(|&i| source.pages()[i].id),
+                s.texture,
+                s.color,
+            )
+        }),
         source: source.clone(),
         environment: environment.clone(),
         pages: plan.pages.clone(),
