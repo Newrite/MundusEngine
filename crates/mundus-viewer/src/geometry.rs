@@ -1,4 +1,5 @@
 mod retention;
+pub(crate) mod shadow;
 #[cfg(test)]
 mod tests;
 
@@ -70,6 +71,8 @@ struct Reservation {
     tier: Tier,
     generation: u64,
     bytes: u64,
+    origin: shadow::Owner,
+    owner: shadow::Owner,
 }
 
 struct Loaded {
@@ -90,7 +93,7 @@ pub(crate) struct SpatialLods {
     diameter: f32,
 }
 
-pub(crate) type RigidShadowLevels = [Option<(AssetId<Mesh>, f32)>; 3];
+pub(crate) type RigidShadowLevels = [Option<(AssetId<Mesh>, f32)>; 4];
 
 impl SpatialLods {
     pub fn handles(&self) -> [Option<AssetId<Mesh>>; 3] {
@@ -179,6 +182,7 @@ pub struct MeshStream {
     retained: BTreeMap<usize, RetainedDetail>,
     retained_bytes: u64,
     retained_budget: u64,
+    shadow: shadow::Prefetch,
     // The asset ID addresses the real render allocation. Dropping strong
     // main-world handles triggers Unused, which Bevy needs to free the slices.
     retired: Vec<(Reservation, AssetId<Mesh>)>,
@@ -220,7 +224,7 @@ impl MeshStream {
         let trace = evidence.map(|(dir, attachments)| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("meshes.csv"))?);
-            writeln!(out,"frame,event,mesh,generation,main_lod,portal_lod,lod,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,space,placement,base,material_handle,x,y,z,qx,qy,qz,qw,instances")?;
+            writeln!(out,"frame,event,mesh,generation,main_lod,portal_lod,lod,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,space,placement,base,material_handle,x,y,z,qx,qy,qz,qw,instances,allocation_origin,allocation_owner,shadow_reserved_bytes,shadow_budget")?;
             Ok(MeshTrace { out, attachments })
         }).transpose()?;
         Ok(Self {
@@ -232,6 +236,7 @@ impl MeshStream {
             retained: default(),
             retained_bytes: 0,
             retained_budget: 0,
+            shadow: default(),
             retired: default(),
             job: None,
             held: default(),
@@ -280,6 +285,7 @@ impl MeshStream {
             !self.demand.contains_key(slot)
                 && self.active(*slot).is_none()
                 && !self.retained.contains_key(slot)
+                && !self.shadow.loaded.contains_key(slot)
                 && !self.retired.iter().any(|(r, _)| r.tier.slot == *slot)
                 && !self
                     .job
@@ -344,9 +350,21 @@ impl MeshStream {
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
         let slot = *self.slots.get(id)?;
         (self.demand.contains_key(&slot) && self.index.meshes[slot].skin.is_none()).then(|| {
-            self.spatial_lods(slot)
-                .levels
-                .map(|entry| entry.map(|(_, id, error)| (id, error)))
+            let [a, b, c] = self.spatial_lods(slot).levels;
+            let extra = self.shadow.loaded.get(&slot).map(|l| {
+                let tier = l.allocation.tier;
+                (
+                    tier,
+                    l.mesh.id(),
+                    self.index.meshes[slot].lods[tier.level].error,
+                )
+            });
+            let mut levels = [a, b, c, extra];
+            if extra.is_some() {
+                levels
+                    .sort_unstable_by_key(|e| std::cmp::Reverse(e.map(|(tier, _, _)| tier.level)));
+            }
+            levels.map(|entry| entry.map(|(_, id, error)| (id, error)))
         })
     }
 
@@ -443,6 +461,7 @@ impl MeshStream {
             .values()
             .map(|l| l.allocation.bytes)
             .chain(std::iter::once(self.retained_bytes))
+            .chain(self.shadow.loaded.values().map(|l| l.allocation.bytes))
             .chain(self.retired.iter().map(|(r, _)| r.bytes))
             .chain(self.job.iter().map(|j| j.allocation.bytes))
             .sum()
@@ -501,7 +520,7 @@ impl MeshStream {
         for (slot, level) in changes {
             self.held.remove(&slot);
             self.failed_detail.remove(&slot);
-            self.note("demand", Tier { slot, level }, 0, None, 0, None);
+            self.note("demand", Tier { slot, level }, None, None, 0, None);
         }
         self.check_main_budget()
     }
@@ -549,10 +568,11 @@ impl MeshStream {
         let r = loaded.allocation;
         let id = loaded.mesh.id();
         self.retired.push((r, id));
-        self.note(event, r.tier, r.generation, Some(id), 0, None);
+        self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
 
     fn reconcile(&mut self) {
+        self.reconcile_shadow();
         self.reconcile_retained();
         let remove: Vec<_> = self
             .live
@@ -579,7 +599,7 @@ impl MeshStream {
     fn note_current(&mut self, slot: usize, event: &str) {
         if let Some(l) = self.active(slot) {
             let (r, id) = (l.allocation, l.mesh.id());
-            self.note(event, r.tier, r.generation, Some(id), 0, None);
+            self.note(event, r.tier, Some(r), Some(id), 0, None);
         }
     }
 
@@ -588,31 +608,62 @@ impl MeshStream {
         meshes: &mut Assets<Mesh>,
         inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
     ) -> io::Result<()> {
+        if let Some(job) = self.job.as_mut()
+            && job.allocation.owner == shadow::Owner::Shadow
+            && self
+                .demand
+                .get(&job.allocation.tier.slot)
+                .is_some_and(|d| d.level() == job.allocation.tier.level)
+        {
+            let tier = job.allocation.tier;
+            job.allocation.owner = shadow::Owner::Visible;
+            job.wanted = tier.level;
+            job.stale = false;
+            let id = match &job.stage {
+                Stage::Reading(_) => None,
+                Stage::Uploading { mesh, .. } => Some(mesh.id()),
+            };
+            // Keep this operation charged while recording its ownership transfer.
+            let r = job.allocation;
+            self.note("shadow_promote", tier, Some(r), id, 0, None);
+        }
         let Some(mut job) = self.job.take() else {
             return Ok(());
         };
         let r = job.allocation;
         let tier = r.tier;
         // Coarse is required by every consumer, independently of its detail request.
-        job.stale |= self
-            .demand
-            .get(&tier.slot)
-            .is_none_or(|d| tier.level != self.coarse(tier.slot) && d.level() != job.wanted);
+        job.stale |= if r.owner == shadow::Owner::Shadow {
+            self.shadow.wanted.get(&tier.slot) != Some(&tier.level)
+        } else {
+            self.demand
+                .get(&tier.slot)
+                .is_none_or(|d| tier.level != self.coarse(tier.slot) && d.level() != job.wanted)
+        };
         match &mut job.stage {
             Stage::Reading(task) => {
                 if let Some((result, payload)) = block_on(poll_once(task)) {
                     if job.stale {
-                        self.note("discard_read", tier, r.generation, None, payload, None);
+                        self.note("discard_read", tier, Some(r), None, payload, None);
                         return Ok(());
                     }
                     let decoded = match result {
                         Ok(mesh) => mesh,
+                        Err(error) if r.origin == shadow::Owner::Shadow => {
+                            warn!(
+                                "optional shadow LOD {} of {} unavailable: {error}",
+                                tier.level, self.index.meshes[tier.slot].id
+                            );
+                            self.shadow.failed.insert(tier.slot, tier.level);
+                            self.note("shadow_error", tier, Some(r), None, payload, None);
+                            return Ok(());
+                        }
                         Err(error) if tier.level != self.coarse(tier.slot) => {
                             warn!(
                                 "mesh {} LOD {} unavailable: {error}",
                                 self.index.meshes[tier.slot].id, tier.level
                             );
-                            self.note("detail_error", tier, r.generation, None, payload, None);
+                            self.note("detail_error", tier, Some(r), None, payload, None);
                             self.failed_detail.insert(tier.slot, job.wanted);
                             return Ok(());
                         }
@@ -629,7 +680,7 @@ impl MeshStream {
                         ready: false,
                     };
                     self.job = Some(job);
-                    self.note("read", tier, r.generation, Some(id), payload, None);
+                    self.note("read", tier, Some(r), Some(id), payload, None);
                     return Ok(());
                 }
             }
@@ -647,9 +698,16 @@ impl MeshStream {
                     self.retire(next, "discard_gpu");
                     return Ok(());
                 }
-                self.publish_confirmed(next, false);
+                if r.owner == shadow::Owner::Shadow {
+                    self.publish_shadow(next, "shadow_publish");
+                } else {
+                    self.publish_confirmed(next, None);
+                }
                 return Ok(());
             }
+            // Keep the handle and its reservation until the renderer observes
+            // the mesh and both slabs, even when a different room supersedes it.
+            // A rigid RenderMesh prepares without asynchronous dependencies.
             Stage::Uploading { .. } => {}
         }
         self.job = Some(job);
@@ -658,7 +716,7 @@ impl MeshStream {
 
     fn hold(&mut self, tier: Tier) {
         if self.held.insert(tier.slot, tier.level) != Some(tier.level) {
-            self.note("budget_hold", tier, 0, None, 0, None);
+            self.note("budget_hold", tier, None, None, 0, None);
         }
     }
 
@@ -667,7 +725,13 @@ impl MeshStream {
             return;
         }
         let free = self.budgets.gpu_bytes - self.reserved();
-        let reclaimable = free + self.retained_bytes;
+        let shadow_bytes = self
+            .shadow
+            .loaded
+            .values()
+            .map(|l| l.allocation.bytes)
+            .sum::<u64>();
+        let reclaimable = free + self.retained_bytes + shadow_bytes;
         let mut order: Vec<_> = self.demand.iter().map(|(&slot, d)| (slot, *d)).collect();
         order.sort_unstable_by_key(|(slot, d)| {
             (self.active(*slot).is_some(), d.main.is_none(), *slot)
@@ -722,6 +786,10 @@ impl MeshStream {
                     })
                 {
                     waiting_for_coarse = true;
+                    if shadow_bytes > 0 {
+                        self.release_shadow_bytes(bytes.saturating_sub(free));
+                        return;
+                    }
                     if self.retained_bytes > 0 {
                         self.release_retained_bytes(bytes.saturating_sub(free));
                         return;
@@ -753,6 +821,13 @@ impl MeshStream {
                             && self.device_fits(Tier { slot, level }))
                         .then_some(bytes)
                     });
+                    if shadow_bytes > 0
+                        && let Some(bytes) = after_release
+                        && bytes > free
+                    {
+                        self.release_shadow_bytes(bytes - free);
+                        return;
+                    }
                     if self.retained_bytes > 0
                         && let Some(bytes) = after_release
                         && bytes > free
@@ -773,6 +848,15 @@ impl MeshStream {
             };
             self.held.remove(&slot);
             if self
+                .shadow
+                .loaded
+                .get(&slot)
+                .is_some_and(|l| l.allocation.tier == tier)
+            {
+                self.promote_shadow(slot);
+                return;
+            }
+            if self
                 .retained
                 .get(&slot)
                 .is_some_and(|r| r.loaded.allocation.tier == tier)
@@ -782,12 +866,17 @@ impl MeshStream {
             }
             let bytes = self.range_size(tier).1;
             if bytes > free {
-                self.release_retained_bytes(bytes - free);
+                if shadow_bytes > 0 {
+                    self.release_shadow_bytes(bytes - free);
+                } else {
+                    self.release_retained_bytes(bytes - free);
+                }
                 return;
             }
-            self.start(tier, wanted);
+            self.start(tier, wanted, shadow::Owner::Visible);
             return;
         }
+        self.schedule_shadow(free);
     }
 
     fn fall_back(&mut self, detail: Tier) {
@@ -796,7 +885,7 @@ impl MeshStream {
         self.note_current(detail.slot, "downgrade");
     }
 
-    fn start(&mut self, tier: Tier, wanted: usize) {
+    fn start(&mut self, tier: Tier, wanted: usize, owner: shadow::Owner) {
         let (range, bytes, bound) = self.range_size(tier);
         let vfs = self.vfs.clone();
         let index = self.index.clone();
@@ -832,6 +921,8 @@ impl MeshStream {
             tier,
             generation: self.generation,
             bytes,
+            origin: owner,
+            owner,
         };
         self.job = Some(Job {
             allocation,
@@ -839,7 +930,7 @@ impl MeshStream {
             stale: false,
             stage: Stage::Reading(task),
         });
-        self.note("request", tier, allocation.generation, None, 0, None);
+        self.note("request", tier, Some(allocation), None, 0, None);
     }
 
     pub fn attachments<'a>(
@@ -852,7 +943,7 @@ impl MeshStream {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.attachment_log").entered();
         let l = self.confirmed(tier).expect("attached confirmed mesh");
-        let generation = l.allocation.generation;
+        let generation = Some(l.allocation);
         let id = l.mesh.id();
         match trace.attachments {
             MeshAttachments::Summary => self.note(
@@ -889,7 +980,7 @@ impl MeshStream {
         &mut self,
         event: &str,
         tier: Tier,
-        generation: u64,
+        allocation: Option<Reservation>,
         mesh: Option<AssetId<Mesh>>,
         read: u64,
         attachment: Option<std::fmt::Arguments<'_>>,
@@ -900,12 +991,17 @@ impl MeshStream {
         let (range, _, bound) = self.range_size(tier);
         let bytes = range.end - range.start;
         let reserved = self.reserved();
+        let generation = allocation.map_or(0, |r| r.generation);
+        let origin = allocation.map_or("", |r| r.origin.name());
+        let owner = allocation.map_or("", |r| r.owner.name());
+        let shadow_reserved = self.shadow_reserved();
+        let shadow_budget = self.shadow.budget;
         let demand = self.demand.get(&tier.slot).copied().unwrap_or_default();
         let number = |x: Option<usize>| x.map(|x| x.to_string()).unwrap_or_default();
         let fields = attachment.unwrap_or(format_args!(",,,,,,,,,,,"));
         if let Err(e) = writeln!(
             self.trace.as_mut().expect("trace exists").out,
-            "{},{event},{},{generation},{},{},{},{},{},{bytes},{bound},{read},{reserved},{},{},{},{fields}",
+            "{},{event},{},{generation},{},{},{},{},{},{bytes},{bound},{read},{reserved},{},{},{},{fields},{origin},{owner},{shadow_reserved},{shadow_budget}",
             self.frame,
             self.index.meshes[tier.slot].id,
             number(demand.main),
@@ -1047,6 +1143,10 @@ pub fn observe_gpu(
                 || vertices.range.end - vertices.range.start < lod.vertices
                 || indices.range.end - indices.range.start < lod.indices
             {
+                if r.origin == shadow::Owner::Shadow {
+                    stream.reject_shadow_upload();
+                    return;
+                }
                 error!("GPU mesh buffers differ from requested LOD");
                 world.write_message(AppExit::error());
                 return;
@@ -1058,7 +1158,7 @@ pub fn observe_gpu(
             {
                 *ready = true;
             }
-            stream.note("gpu_ready", r.tier, r.generation, Some(id), 0, None);
+            stream.note("gpu_ready", r.tier, Some(r), Some(id), 0, None);
         }
     }
     for i in (0..stream.retired.len()).rev() {
@@ -1068,7 +1168,7 @@ pub fn observe_gpu(
             && allocator.mesh_index_slice(&id).is_none()
         {
             stream.retired.swap_remove(i);
-            stream.note("gpu_release", r.tier, r.generation, Some(id), 0, None);
+            stream.note("gpu_release", r.tier, Some(r), Some(id), 0, None);
         }
     }
 }

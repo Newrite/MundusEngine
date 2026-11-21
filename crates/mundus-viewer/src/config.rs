@@ -265,6 +265,8 @@ impl Default for TerrainGrass {
 pub struct StaticShadowLod {
     pub mesh_ids: Vec<String>,
     pub max_error_texels: f32,
+    #[serde(default)]
+    pub prefetch_gpu_bytes: u64,
 }
 
 pub struct Settings {
@@ -677,6 +679,8 @@ mod tests {
                 .unwrap();
         assert_eq!(policy.mesh_ids, ["foliage"]);
         assert_eq!(policy.max_error_texels, 0.5);
+        assert_eq!(policy.prefetch_gpu_bytes, 0);
+        assert_eq!(parse(r#"{"static_shadow_lod":{"mesh_ids":["foliage"],"max_error_texels":0.5,"prefetch_gpu_bytes":131072}}"#).unwrap().unwrap().prefetch_gpu_bytes, 131072);
         for (ids, budget) in [
             ("[]", "1"),
             (r#"[""]"#, "1"),

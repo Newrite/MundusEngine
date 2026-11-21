@@ -413,6 +413,17 @@ pub(crate) struct StartupMeshCoverage {
 }
 
 impl Stream {
+    pub(crate) fn has_static_mesh_draw(&self, space: &str, slot: usize) -> bool {
+        self.resident.get(space).is_some_and(|room| {
+            let batch =
+                room.static_draws.start..room.static_draws.start + room.static_draws.counts.len();
+            room.mesh_groups
+                .get(&slot)
+                .and_then(|g| g.draws.first())
+                .is_some_and(|draw| batch.contains(draw))
+        })
+    }
+
     pub(crate) fn exterior_sun(&self, space: &str) -> Option<Entity> {
         let resident = self.resident.get(space)?;
         resident.terrain.as_ref()?;
