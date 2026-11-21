@@ -255,6 +255,8 @@ bitflags! {
         const ENABLE_PARALLAX_CORRECTION = 2;
         /// The irradiance atlas stores premultiplied RGB and coverage in alpha.
         const IRRADIANCE_VOLUME_COVERAGE = 4;
+        /// This frame's producer rejected the volume after cluster extraction.
+        const IRRADIANCE_VOLUME_INACTIVE = 8;
     }
 }
 
@@ -276,6 +278,9 @@ where
 {
     /// The list of environment maps presented to the shader, in order.
     pub binding_index_to_textures: Vec<C::AssetId>,
+    // Preserve indices during same-frame withdrawal. Slots still used by
+    // another probe stay bound to the original view and sampler.
+    inactive_bindings: [bool; MAX_VIEW_LIGHT_PROBES],
 
     /// The reverse of `binding_index_to_cubemap`: a map from the texture ID to
     /// the index in `binding_index_to_cubemap`.
@@ -303,6 +308,39 @@ where
     /// probe. Currently, the only light probe type that supports this is the
     /// [`EnvironmentMapLight`].
     view_light_probe_info: Option<C::ViewLightProbeInfo>,
+}
+
+impl RenderViewLightProbes<IrradianceVolume> {
+    /// Excludes an exact coverage volume before uniform upload. Cluster and
+    /// texture indices remain stable for every other probe in this view.
+    pub fn suppress_coverage_volume(&mut self, main_entity: MainEntity, atlas: AssetId<Image>) {
+        let Some(&index) = self
+            .main_entity_to_render_light_probe_index
+            .get(&main_entity)
+        else {
+            return;
+        };
+        let probe = &mut self.render_light_probes[index as usize];
+        let Ok(binding) = usize::try_from(probe.texture_index) else {
+            return;
+        };
+        if probe.flags & u32::from(RenderLightProbeFlags::IRRADIANCE_VOLUME_COVERAGE.bits()) == 0
+            || self.binding_index_to_textures.get(binding) != Some(&atlas)
+        {
+            return;
+        }
+        probe.flags |= u32::from(RenderLightProbeFlags::IRRADIANCE_VOLUME_INACTIVE.bits());
+        self.inactive_bindings[binding] = !self
+            .render_light_probes
+            .iter()
+            .any(|p| p.texture_index == binding as i32 && p.irradiance_active());
+    }
+}
+
+impl RenderLightProbe {
+    fn irradiance_active(&self) -> bool {
+        self.flags & u32::from(RenderLightProbeFlags::IRRADIANCE_VOLUME_INACTIVE.bits()) == 0
+    }
 }
 
 /// A trait implemented by all components that represent light probes.
@@ -668,6 +706,7 @@ where
     fn new() -> RenderViewLightProbes<C> {
         RenderViewLightProbes {
             binding_index_to_textures: vec![],
+            inactive_bindings: [false; MAX_VIEW_LIGHT_PROBES],
             cubemap_to_binding_index: HashMap::default(),
             main_entity_to_render_light_probe_index: MainEntityHashMap::default(),
             render_light_probes: vec![],
@@ -819,4 +858,55 @@ pub(crate) fn binding_arrays_are_usable(
             WgpuFeatures::TEXTURE_BINDING_ARRAY
                 | WgpuFeatures::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
         )
+}
+
+#[cfg(test)]
+#[test]
+fn suppressing_coverage_preserves_cluster_indices_and_other_users_of_the_binding() {
+    let mut images = bevy_asset::Assets::<Image>::default();
+    let atlas = images.add(Image::default()).id();
+    let other = images.add(Image::default()).id();
+    let entity = |i| MainEntity::from(Entity::from_raw_u32(i).unwrap());
+    let mut probes = RenderViewLightProbes::<IrradianceVolume>::new();
+    probes.binding_index_to_textures.extend([atlas, other]);
+    let coverage = u32::from(RenderLightProbeFlags::IRRADIANCE_VOLUME_COVERAGE.bits());
+    for (i, (texture_index, flags)) in [(0, coverage), (0, 0), (1, coverage)]
+        .into_iter()
+        .enumerate()
+    {
+        probes
+            .main_entity_to_render_light_probe_index
+            .insert(entity(i as u32), i as u32);
+        probes.render_light_probes.push(RenderLightProbe {
+            texture_index,
+            flags,
+            ..Default::default()
+        });
+    }
+    probes.suppress_coverage_volume(entity(0), other);
+    probes.suppress_coverage_volume(entity(1), atlas);
+    assert!(
+        probes
+            .render_light_probes
+            .iter()
+            .all(RenderLightProbe::irradiance_active)
+    );
+    probes.suppress_coverage_volume(entity(0), atlas);
+    probes.suppress_coverage_volume(entity(2), other);
+    let mut uniform = LightProbesUniform::default();
+    probes.add_to_uniform(
+        &mut uniform.irradiance_volumes,
+        &mut uniform.irradiance_volume_count,
+    );
+    assert_eq!(uniform.irradiance_volume_count, 3);
+    assert!(!uniform.irradiance_volumes[0].irradiance_active());
+    assert!(uniform.irradiance_volumes[1].irradiance_active());
+    assert!(!uniform.irradiance_volumes[2].irradiance_active());
+    assert!(!probes.inactive_bindings[0]); // Baked volume shares the same atlas.
+    assert!(probes.inactive_bindings[1]);
+    assert_eq!(
+        probes.main_entity_to_render_light_probe_index[&entity(2)],
+        2
+    );
+    assert_eq!(probes.binding_index_to_textures, [atlas, other]);
 }
