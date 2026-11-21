@@ -29,6 +29,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct SpawnCapture {
     path: PathBuf,
     wait_for_terrain: bool,
+    wait_for_ray: bool,
     started: Instant,
     progress: Progress,
     complete: Arc<AtomicBool>,
@@ -40,11 +41,17 @@ enum Progress {
     Finished,
 }
 
-pub(crate) fn install(app: &mut App, path: PathBuf, wait_for_terrain: bool) -> Arc<AtomicBool> {
+pub(crate) fn install(
+    app: &mut App,
+    path: PathBuf,
+    wait_for_terrain: bool,
+    wait_for_ray: bool,
+) -> Arc<AtomicBool> {
     let complete = Arc::new(AtomicBool::new(false));
     app.insert_resource(SpawnCapture {
         path,
         wait_for_terrain,
+        wait_for_ray,
         started: Instant::now(),
         progress: Progress::Settling(0),
         complete: complete.clone(),
@@ -87,11 +94,12 @@ fn request_capture(
         terrain,
     } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
+    let ray_ready = capture.ray_ready(ray.as_deref());
     let Progress::Settling(frames) = &mut capture.progress else {
         return;
     };
     if !(stream.ready(&pilot.space)
-        && ray.as_ref().is_none_or(|state| state.capture_ready())
+        && ray_ready
         && textures.settled()
         && meshes.settled()
         && (!wait_for_terrain
@@ -157,6 +165,9 @@ fn request_capture(
 }
 
 impl SpawnCapture {
+    fn ray_ready(&self, ray: Option<&crate::rtgi::Published>) -> bool {
+        !self.wait_for_ray || ray.is_some_and(crate::rtgi::Published::capture_ready)
+    }
     pub(crate) fn requested_frame(&self) -> Option<u64> {
         match self.progress {
             Progress::Capturing(frame) => Some(frame),
@@ -204,6 +215,7 @@ mod tests {
         SpawnCapture {
             path,
             wait_for_terrain: false,
+            wait_for_ray: false,
             started: Instant::now(),
             progress: Progress::Capturing(1),
             complete: Arc::new(AtomicBool::new(false)),
@@ -222,6 +234,17 @@ mod tests {
             TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::default(),
         )
+    }
+
+    #[test]
+    fn ordinary_capture_accepts_fallback_and_explicit_ray_wait_requires_a_gpu_result() {
+        let mut capture = captured("spawn.png".into());
+        let pending = crate::rtgi::Published::default();
+        assert!(capture.ray_ready(None));
+        assert!(capture.ray_ready(Some(&pending)));
+        capture.wait_for_ray = true;
+        assert!(!capture.ray_ready(None));
+        assert!(!capture.ray_ready(Some(&pending)));
     }
 
     #[test]
