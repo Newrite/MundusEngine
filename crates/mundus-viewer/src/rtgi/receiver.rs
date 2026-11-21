@@ -1,0 +1,213 @@
+//! The rasterized surface is a scheduling hint. The page, terrain draw and ray
+//! generations are still checked independently before lighting can be published.
+use crate::{
+    Pilot,
+    render::{MainEye, viewport_depth::ViewportDepth},
+    stream::Stream,
+};
+use bevy::{camera::visibility::RenderLayers, prelude::*};
+use mundus_world::PlacementPages;
+use serde::Deserialize;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Settings {
+    viewport_uv: [f32; 2],
+    sample_period_ms: u32,
+    max_age_ms: u32,
+}
+
+impl Settings {
+    pub fn valid(self) -> bool {
+        self.viewport_uv.into_iter().all(|x| (0.0..1.).contains(&x))
+            && self.sample_period_ms > 0
+            && self.max_age_ms >= self.sample_period_ms
+    }
+}
+
+struct Owner {
+    eye: Entity,
+    root: Entity,
+    source: Arc<PlacementPages>,
+    room_revision: u64,
+    crossing: u32,
+    space: String,
+    layers: RenderLayers,
+}
+
+/// The sample age starts at submission, including GPU and extraction latency.
+#[derive(Resource, Default)]
+pub(super) struct Receiver {
+    owner: Option<Owner>,
+    pending: Option<(u64, Instant)>,
+    sample: Option<(Vec3, Instant)>,
+    scheduled: Option<Instant>,
+}
+
+impl Receiver {
+    pub fn target(&self) -> Option<Vec3> {
+        self.sample.map(|(p, _)| p)
+    }
+
+    fn collect(&mut self, result: crate::render::viewport_depth::DepthResult) {
+        if let Some((expected, submitted)) = self.pending
+            && expected == result.id
+        {
+            self.pending = None;
+            self.sample = result.world.map(|point| (point, submitted));
+        }
+    }
+}
+
+fn visible(point: Vec3, view_from_world: Mat4, projection: &Projection) -> bool {
+    let p = view_from_world.transform_point3(point);
+    let clip = projection.get_clip_from_view() * p.extend(1.);
+    clip.is_finite()
+        && clip.w > 0.
+        && clip.x.abs() <= clip.w
+        && clip.y.abs() <= clip.w
+        && (0.0..=clip.w).contains(&clip.z)
+        && -p.z <= projection.far()
+}
+
+pub(super) fn update(
+    mut receiver: ResMut<Receiver>,
+    mut depth: ResMut<ViewportDepth>,
+    rt: Res<super::Runtime>,
+    pilot: Res<Pilot>,
+    stream: Res<Stream>,
+    eyes: Query<(Entity, &Camera, &Projection, &Transform, &RenderLayers), With<MainEye>>,
+) {
+    let layers = stream.layers(&pilot.space).with(0);
+    let Some(((root, source), (eye, _, projection, pose, _))) =
+        stream.placement_page_source(&pilot.space).zip(
+            eyes.single()
+                .ok()
+                .filter(|(_, c, _, _, l)| c.is_active && **l == layers),
+        )
+    else {
+        if receiver.owner.is_some() {
+            *receiver = Receiver::default();
+            depth.clear();
+        }
+        return;
+    };
+    let revision = stream.room_revision(&pilot.space);
+    if receiver.owner.as_ref().is_none_or(|o| {
+        o.eye != eye
+            || o.root != root
+            || !Arc::ptr_eq(&o.source, source)
+            || o.room_revision != revision
+            || o.crossing != pilot.crossings
+            || o.space != pilot.space
+            || o.layers != layers
+    }) {
+        depth.clear();
+        *receiver = Receiver {
+            owner: Some(Owner {
+                eye,
+                root,
+                source: source.clone(),
+                room_revision: revision,
+                crossing: pilot.crossings,
+                space: pilot.space.clone(),
+                layers,
+            }),
+            ..default()
+        };
+    }
+    let settings = rt.settings.receiver.unwrap();
+    let now = Instant::now();
+    let max_age = Duration::from_millis(settings.max_age_ms.into());
+    let view_from_world = pose.to_matrix().inverse();
+    let result = depth.take_result();
+    if let Some(result) = result {
+        receiver.collect(result);
+    }
+    if receiver.sample.is_some_and(|(p, t)| {
+        now.duration_since(t) > max_age || !visible(p, view_from_world, projection)
+    }) {
+        receiver.sample = None;
+    }
+    if let Some(result) = result {
+        debug!(
+            "ray_irradiance receiver_sample id={} eye={:?} world={:?} depth={:?} accepted={:?} age_ms={:?}",
+            result.id,
+            pose.translation,
+            result.world,
+            result.depth,
+            receiver.target(),
+            receiver
+                .sample
+                .map(|(_, t)| now.duration_since(t).as_millis())
+        );
+    }
+    if receiver
+        .pending
+        .is_some_and(|(_, t)| now.duration_since(t) > max_age)
+    {
+        depth.clear();
+        receiver.pending = None;
+    }
+    let cadence = Duration::from_millis(settings.sample_period_ms.into());
+    if receiver.pending.is_none()
+        && receiver
+            .scheduled
+            .is_none_or(|t| now.duration_since(t) >= cadence)
+    {
+        let id = depth.submit_viewport(eye, Vec2::from_array(settings.viewport_uv));
+        receiver.pending = Some((id, now));
+        receiver.scheduled = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_readback_cannot_repopulate_a_replaced_receiver_and_sky_withdraws() {
+        use crate::render::viewport_depth::DepthResult;
+        let now = Instant::now();
+        let sample = |id| DepthResult {
+            id,
+            depth: Some(0.5),
+            world: Some(Vec3::Z),
+        };
+        let mut receiver = Receiver {
+            pending: Some((2, now)),
+            ..default()
+        };
+        receiver.collect(sample(1));
+        assert!(receiver.target().is_none());
+        receiver.collect(sample(2));
+        assert_eq!(receiver.sample, Some((Vec3::Z, now)));
+        receiver.pending = Some((3, now));
+        receiver.collect(DepthResult {
+            id: 3,
+            depth: Some(0.),
+            world: None,
+        });
+        assert!(receiver.target().is_none());
+    }
+
+    #[test]
+    fn receiver_can_survive_camera_motion_but_not_a_turn_or_the_far_plane() {
+        let projection = Projection::Perspective(PerspectiveProjection {
+            far: 100.,
+            ..default()
+        });
+        let point = Vec3::new(0., 1., -32.);
+        assert!(visible(point, Mat4::from_translation(Vec3::X), &projection));
+        assert!(!visible(
+            point,
+            Mat4::from_rotation_y(std::f32::consts::PI),
+            &projection
+        ));
+        assert!(!visible(point * 4., Mat4::IDENTITY, &projection));
+    }
+}
