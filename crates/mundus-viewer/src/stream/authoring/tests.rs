@@ -156,7 +156,7 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         queue.apply(app.world_mut());
     };
     let ids = {
-        let room = &app.world().resource::<Stream>().resident[&main];
+        let room = &app.world().resource::<Stream>().resident[&main].placements;
         room.mesh_groups[&slot]
             .draws
             .iter()
@@ -165,7 +165,9 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     };
     assert_eq!(ids.len(), 2);
     for installed in 0..=2 {
-        let group = &app.world().resource::<Stream>().resident[&main].mesh_groups[&slot];
+        let group = &app.world().resource::<Stream>().resident[&main]
+            .placements
+            .mesh_groups[&slot];
         assert_eq!(group.installed_skins, Some(installed));
         assert_eq!(group.bound.is_some(), installed == 2);
         for (i, draw) in ids.iter().enumerate() {
@@ -257,6 +259,7 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     );
     let room = &app.world().resource::<Stream>().resident[&main];
     let static_root = room.root;
+    let room = &room.placements;
     let static_draw = room
         .assets
         .iter()
@@ -264,7 +267,7 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         .unwrap()
         .0;
     let placement = room
-        .placements
+        .mesh_placements
         .iter()
         .find(|p| p.record.id == entry.id)
         .unwrap();
@@ -379,8 +382,9 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     assert_eq!(stream.available_pose_bytes(), u128::from(2 * per_rig));
     until(&mut app, &|s| s.resident.contains_key(&target));
     let target_room = &app.world().resource::<Stream>().resident[&target];
-    assert_eq!(target_room.pose_bytes, per_rig);
+    assert_eq!(target_room.pose_bytes(), per_rig);
     let static_root = target_room.root;
+    let target_room = &target_room.placements;
     let shell = target_room.assets[target_room.mesh_groups[&slot].draws[0]].0;
     assert!(app.world().get::<SkinnedMesh>(shell).is_none());
     let animated_root = app.world().get::<ChildOf>(shell).unwrap().parent();
@@ -857,7 +861,7 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
         let room = &stream.resident[&space.id];
         let mut expected_material_bindings = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let start = room.assets.len() - scene.placements.len();
+        let start = room.placements.assets.len() - scene.placements.len();
         for (ordinal, p) in scene.placements.iter().enumerate() {
             let base = &index.base_objects[model.bases[&p.base]];
             let pose = transform(p.pose);
@@ -878,7 +882,7 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
                 .as_ref()
                 .map(|id| model.textures[id]);
             if let Some(slot) = texture {
-                let material = room.assets[start + ordinal].2;
+                let material = room.placements.assets[start + ordinal].2;
                 if seen.insert((slot, material)) {
                     expected_material_bindings.push((ordinal, slot, material));
                 }
@@ -902,7 +906,8 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
             );
         }
         assert_eq!(
-            room.texture_bindings
+            room.placements
+                .texture_bindings
                 .iter()
                 .map(|b| (b.ordinal, b.slot, b.material))
                 .collect::<Vec<_>>(),
@@ -1306,6 +1311,7 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
         assert_eq!(demand.collect(stream, main, &view, None, false), rebuilt);
         let pixels = stream.resident[main]
             .placements
+            .mesh_placements
             .iter()
             .filter(|p| p.record.base == "sculpture")
             .filter_map(|p| {
@@ -1377,6 +1383,7 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
     );
     assert_eq!(
         r.placements
+            .mesh_placements
             .iter()
             .find(|p| p.record.id == id)
             .unwrap()
@@ -1486,6 +1493,6 @@ fn placement_ray_uses_ready_authoring_admission_and_refresh_for_owned_view() {
     stream.resident.get_mut(main).unwrap().root = wrong_camera;
     assert_eq!(stream.pick_placement(main, refreshed, moved_ray, 0.0), None);
     let room = stream.resident.get_mut(main).unwrap();
-    room.index = PlacementIndex::new(Vec::new());
+    room.placements.index = PlacementIndex::new(Vec::new());
     assert!(stream.placement_pick_context(main, camera).is_none());
 }

@@ -21,6 +21,7 @@ use crate::residency::Budgets;
 
 pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32::new(128).unwrap();
 pub(crate) const DEFAULT_MESH_SCHEDULE_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
+pub(crate) const DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US: NonZeroU64 = NonZeroU64::new(500).unwrap();
 pub(crate) const DEFAULT_TERRAIN_DETAIL_RADIUS_METERS: f32 = 6.5;
 pub(crate) const DEFAULT_TERRAIN_RESIDENCY_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
 pub(crate) const DEFAULT_TERRAIN_OVERVIEW_STALL_TIMEOUT_MS: NonZeroU64 =
@@ -50,6 +51,8 @@ pub struct Overrides {
     mesh_retained_detail_bytes: Option<u64>,
     #[serde(deserialize_with = "specified")]
     mesh_schedule_budget_us: Option<NonZeroU64>,
+    #[serde(deserialize_with = "specified")]
+    placement_page_apply_budget_us: Option<NonZeroU64>,
     #[serde(deserialize_with = "object")]
     pub mesh: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -292,6 +295,7 @@ pub struct Settings {
     pub static_mesh_batch_spatial_lod: bool,
     pub mesh_retained_detail_bytes: u64,
     pub mesh_schedule_budget_us: NonZeroU64,
+    pub placement_page_apply_budget_us: NonZeroU64,
     pub texture: Budgets,
     pub texture_read_ahead: bool,
     pub mesh: Budgets,
@@ -383,6 +387,10 @@ impl Overrides {
                 .mesh_schedule_budget_us
                 .or(file.mesh_schedule_budget_us)
                 .unwrap_or(DEFAULT_MESH_SCHEDULE_BUDGET_US),
+            placement_page_apply_budget_us: self
+                .placement_page_apply_budget_us
+                .or(file.placement_page_apply_budget_us)
+                .unwrap_or(DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US),
             terrain: self.terrain.resolve(file.terrain),
             terrain_coarse_jobs: self
                 .terrain_coarse_jobs
@@ -780,6 +788,24 @@ mod tests {
         assert_eq!(parse(br#"{"mesh_schedule_budget_us":27}"#).unwrap(), 27);
         for value in ["0", "-1", "1.5", "null"] {
             assert!(parse(format!(r#"{{"mesh_schedule_budget_us":{value}}}"#).as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn placement_page_apply_budget_defaults_to_500_microseconds() {
+        let parse = |json: &str| -> Result<u64, Box<dyn Error>> {
+            Ok(Overrides::from_json(json.as_bytes())?
+                .resolve(None, false, false)?
+                .placement_page_apply_budget_us
+                .get())
+        };
+        assert_eq!(parse("{}").unwrap(), 500);
+        assert_eq!(
+            parse(r#"{"placement_page_apply_budget_us":750}"#).unwrap(),
+            750
+        );
+        for value in ["0", "-1", "1.5", "null"] {
+            assert!(parse(&format!(r#"{{"placement_page_apply_budget_us":{value}}}"#)).is_err());
         }
     }
 

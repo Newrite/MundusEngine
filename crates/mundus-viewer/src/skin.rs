@@ -1,14 +1,14 @@
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use bevy::{camera::primitives::Aabb, mesh::skinning::SkinnedMesh, prelude::*};
-use mundus_world::{Bounds, Pose, PreparedSkinRig};
+use mundus_world::{Bounds, PlacementPageId, Pose, PreparedSkinRig};
 
 use crate::{frame_budget::FrameBudget, geometry::PreparedSkin, stream::Stream, transform};
 
-/// One cursor per admitted space and mesh group, rotated after each whole rig.
+/// One cursor per admitted placement owner and mesh group, rotated after each whole rig.
 #[derive(Default)]
 pub(super) struct InstallQueue {
-    groups: VecDeque<(Arc<str>, usize)>,
+    groups: VecDeque<(Arc<str>, Option<PlacementPageId>, usize)>,
 }
 
 pub(super) enum InstallStep {
@@ -18,22 +18,28 @@ pub(super) enum InstallStep {
 }
 
 impl InstallQueue {
-    pub(super) fn admit(&mut self, space: &Arc<str>, slots: impl Iterator<Item = usize>) {
-        self.groups.extend(slots.map(|slot| (space.clone(), slot)));
+    pub(super) fn admit(
+        &mut self,
+        space: &Arc<str>,
+        page: Option<PlacementPageId>,
+        slots: impl Iterator<Item = usize>,
+    ) {
+        self.groups
+            .extend(slots.map(|slot| (space.clone(), page, slot)));
     }
 
     pub(super) fn release(&mut self, space: &str) {
-        self.groups.retain(|(name, _)| name.as_ref() != space);
+        self.groups.retain(|(name, _, _)| name.as_ref() != space);
     }
 
     pub(super) fn run(
         &mut self,
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
-        mut install: impl FnMut(&str, usize) -> InstallStep,
+        mut install: impl FnMut(&str, Option<PlacementPageId>, usize) -> InstallStep,
     ) {
         let mut waiting = VecDeque::new();
-        while let Some((space, slot)) = self.groups.front() {
-            let Some(step) = budget.run(|| Some(install(space, *slot))) else {
+        while let Some((space, page, slot)) = self.groups.front() {
+            let Some(step) = budget.run(|| Some(install(space, *page, *slot))) else {
                 break;
             };
             let group = self.groups.pop_front().expect("group just visited");
@@ -162,8 +168,8 @@ mod tests {
         use std::{cell::Cell, time::Duration};
 
         let mut queue = InstallQueue::default();
-        queue.admit(&Arc::from("hall"), [0, 1].into_iter());
-        queue.admit(&Arc::from("dock"), [2].into_iter());
+        queue.admit(&Arc::from("hall"), None, [0, 1].into_iter());
+        queue.admit(&Arc::from("dock"), None, [2].into_iter());
         let mut remaining = [1, 3, 2, 1];
         let elapsed = Cell::new(Duration::ZERO);
         let start = Instant::now();
@@ -176,12 +182,12 @@ mod tests {
         .enumerate()
         {
             if frame == 1 {
-                queue.admit(&Arc::from("annex"), [3].into_iter());
+                queue.admit(&Arc::from("annex"), None, [3].into_iter());
             }
             let mut budget =
                 FrameBudget::new(Duration::from_micros(1_000), || start + elapsed.get());
             let mut installs = Vec::new();
-            queue.run(&mut budget, |space, slot| {
+            queue.run(&mut budget, |space, _, slot| {
                 if slot == 0 && frame == 0 {
                     elapsed.set(elapsed.get() + Duration::from_micros(100));
                     return InstallStep::WaitingForMesh;
