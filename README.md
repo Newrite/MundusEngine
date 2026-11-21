@@ -28,6 +28,33 @@ streaming. [Пример JSON](config/viewer.json) содержит бюджет
 cargo run --locked -p mundus-viewer -- --config config/viewer.json --pack local-data/portal-lab
 ```
 
+Для нативного DLAA на основной камере соберите viewer с `--features dlaa`
+и укажите `"dlaa": true` в конфиге. Это режим DLAA в NVIDIA NGX Super
+Resolution. При переходе через портал viewer сбрасывает его историю.
+При создании контекста и изменении размера окна в журнале выводятся
+фактические размеры рендера и вывода. Портальная камера использует
+собственное изображение. По умолчанию DLAA выключен.
+
+Нужны RTX, Vulkan, абсолютные пути `DLSS_SDK` (NVIDIA v310.9.1),
+`VULKAN_SDK` (Vulkan headers) и libclang для bindgen. Поместите
+`nvngx_dlss.dll` из `lib/Windows_x86_64/rel` SDK рядом с exe.
+Для отдельного теста Solari с Ray Reconstruction также нужна
+`nvngx_dlssd.dll` рядом с exe **примера**.
+[Инструкции и условия поставки SDK](https://github.com/bevyengine/dlss_wgpu/tree/abcb93452dc548a6f0061e106d1f058511bb02b6#downloading-the-dlss-sdk).
+
+```powershell
+cargo build --locked -p mundus-viewer --features rtgi-reference --example rtgi-reference
+.\target\debug\examples\rtgi-reference.exe artifacts\rtgi-native-reference
+```
+
+Тест создаёт новую папку и сохраняет три кадра 480×360. Перед снимком
+он ожидает GPU timestamps Solari и Ray Reconstruction. Приёмник виден
+камере, отражатель и источник доступны только трассировке. Источник
+целиком за плоскостью лицевой стороны приёмника. Тест сравнивает
+центральную область изображения с двумя отдельными запусками
+(почти погашенный источник и удалённый отражатель). Код возврата
+отражает результат всех проверок.
+
 `texture_read_ahead` разрешает читать следующий диапазон mip, пока GPU
 готовит предыдущую текстуру. По умолчанию параметр включён.
 Одновременно есть максимум одно чтение и

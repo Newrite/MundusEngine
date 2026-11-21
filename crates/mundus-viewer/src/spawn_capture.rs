@@ -66,6 +66,8 @@ fn request_capture(
     mut capture: ResMut<SpawnCapture>,
     pilot: Res<Pilot>,
     streams: CaptureStreams,
+    #[cfg(feature = "dlaa")] dlaa: Query<(), With<bevy::anti_alias::dlss::Dlss>>,
+    #[cfg(feature = "dlaa")] diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if matches!(capture.progress, Progress::Finished) {
@@ -99,6 +101,15 @@ fn request_capture(
     *frames += 1;
     if *frames < SETTLED_FRAMES {
         return;
+    }
+    #[cfg(feature = "dlaa")]
+    if !dlaa.is_empty() {
+        let Some(ms) = crate::dlaa::gpu_pass_ms(&diagnostics, "/dlss_super_resolution/elapsed_gpu")
+        else {
+            *frames = SETTLED_FRAMES - 1;
+            return;
+        };
+        info!("spawn capture confirmed native DLAA GPU pass {ms} ms");
     }
     if wait_for_terrain {
         let coverage =
