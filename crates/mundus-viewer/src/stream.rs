@@ -891,6 +891,23 @@ impl Stream {
         })
     }
 
+    pub(crate) fn owns_terrain(
+        &self,
+        space: &str,
+        root: Entity,
+        revision: u64,
+        source: &Arc<crate::terrain::PageSource>,
+    ) -> bool {
+        self.resident.get(space).is_some_and(|room| {
+            room.root == root
+                && room.revision == revision
+                && room
+                    .terrain
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, source))
+        })
+    }
+
     pub(crate) fn bind_coarse(
         &mut self,
         space: &str,

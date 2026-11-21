@@ -32,6 +32,17 @@ class GuardReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "resident count"):
             replay([{**rows[0], "coarse": 3}, rows[1]], events, (0, 0), 1, (3, 1))
 
+    def test_pre_motion_event_changes_proposed_coverage_before_the_guard(self):
+        rows = [row(0, "startup", 2, 0), row(1, "accepted", 3, 3)]
+        events = [*lifecycle(0), event("attach", 1), *lifecycle(1), event("attach", 2, x=1),
+                  *lifecycle(2), {**event("attach", 3, frame=2, x=2), "before_motion": "true"}]
+        result = replay(rows, events, (0, 0), 1, (3, 1))
+        self.assertEqual(result["pre_motion_attachments"], 1)
+        self.assertEqual(result["accepted_rows_with_pre_motion_attachments"], 1)
+        self.assertEqual(result["held_rows"], 0)
+        with self.assertRaisesRegex(ValueError, "unexpected pre-motion event"):
+            replay(rows, [*events[:-1], {**events[-1], "event": "request"}], (0, 0), 1, (3, 1))
+
     def test_release_of_old_allocation_preserves_replacement(self):
         pages = Pages()
         for e in [*lifecycle(0), event("attach", 1), event("retire", 1), event("request", 2),

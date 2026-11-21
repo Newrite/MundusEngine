@@ -540,6 +540,8 @@ pub(crate) struct TerrainStream {
     detail_radius_meters: f32,
     edit_capture_budget_us: NonZeroU64,
     residency_budget: Duration,
+    motion_budget: Option<FrameBudget<fn() -> Instant>>,
+    motion_duration: Duration,
     residency_scan: ResidencyScan,
     coarse_recovery: Option<CoarseRecovery>,
     live_capture_after: Option<Arc<str>>,
@@ -576,7 +578,7 @@ impl TerrainStream {
         let trace = evidence.map(|dir| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("terrain.csv"))?);
-            writeln!(out, "frame,event,space,page_x,page_z,lod,revision,generation,view,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,material_handle,grass_fields,start,end,read_bound,page_gpu_bytes,grass_map_bytes,grass_covered_texels,edit_epoch")?;
+            writeln!(out, "frame,event,space,page_x,page_z,lod,revision,generation,view,logical_bytes,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,material_handle,grass_fields,start,end,read_bound,page_gpu_bytes,grass_map_bytes,grass_covered_texels,edit_epoch,before_motion")?;
             Ok(out)
         }).transpose()?;
         Ok(Self {
@@ -589,6 +591,8 @@ impl TerrainStream {
             residency_budget: Duration::from_micros(
                 crate::config::DEFAULT_TERRAIN_RESIDENCY_BUDGET_US.get(),
             ),
+            motion_budget: None,
+            motion_duration: Duration::ZERO,
             residency_scan: ResidencyScan::default(),
             coarse_recovery: None,
             live_capture_after: None,
@@ -874,6 +878,18 @@ impl TerrainStream {
         read: u64,
         counts: PageStats,
     ) -> io::Result<()> {
+        self.note_phase(event, r, id, read, counts, false)
+    }
+
+    fn note_phase(
+        &mut self,
+        event: &str,
+        r: &Request,
+        id: Option<AssetId<SurfaceMaterial>>,
+        read: u64,
+        counts: PageStats,
+        before_motion: bool,
+    ) -> io::Result<()> {
         if let Some(out) = &mut self.trace {
             let lod = match r.lod {
                 TerrainLod::Coarse => "coarse",
@@ -881,8 +897,8 @@ impl TerrainStream {
             };
             writeln!(
                 out,
-                "{},{event},{},{},{},{lod},{},{},{},{},{read},{},{},{},{},{},0,{},{},{},{},{},{}",
-                self.frame,
+                "{},{event},{},{},{},{lod},{},{},{},{},{read},{},{},{},{},{},0,{},{},{},{},{},{},{before_motion}",
+                self.frame + u64::from(before_motion),
                 r.space,
                 r.coord[0],
                 r.coord[1],
@@ -1261,6 +1277,16 @@ impl TerrainStream {
         stream: &mut Stream,
         commands: &mut Commands,
     ) -> io::Result<()> {
+        self.attach_page(a, stream, commands, false)
+    }
+
+    fn attach_page(
+        &mut self,
+        a: Allocation,
+        stream: &mut Stream,
+        commands: &mut Commands,
+        before_motion: bool,
+    ) -> io::Result<()> {
         let r = a.request.clone();
         let room = self.rooms.get_mut(&r.space).expect("current room");
         let layers = stream.layers(&r.space);
@@ -1329,7 +1355,7 @@ impl TerrainStream {
                 }
             }
         }
-        self.note("attach", &r, Some(id), 0, counts)
+        self.note_phase("attach", &r, Some(id), 0, counts, before_motion)
     }
     fn fail_request(&mut self, r: &Request, error: &str) -> io::Result<()> {
         warn!("terrain {} {:?} {:?}: {error}", r.space, r.coord, r.lod);
@@ -1622,6 +1648,105 @@ impl TerrainStream {
         Some(request)
     }
 
+    fn publish_step(
+        &mut self,
+        pilot: &Pilot,
+        motion: Option<Transform>,
+        index: &crate::SceneIndex,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<()> {
+        let from = Vec3::from_array(pilot.pose.translation);
+        let Some(mut eye) = motion.filter(|eye| eye.translation != from) else {
+            return Ok(());
+        };
+        let space = &pilot.space;
+        let Some(room) = self.rooms.get(space.as_str()) else {
+            return Ok(());
+        };
+        if !stream.ready(space) || !room.source.local() || !room.source.is_cooked() {
+            return Ok(());
+        }
+        eye.translation = self.limit_step(space, from, eye.translation);
+        let center = room.source.center(eye.translation.xz());
+        if center == room.source.center(from.xz()) {
+            return Ok(());
+        }
+        let (need, have) = room.coverage(eye.translation.xz());
+        if need == have {
+            return Ok(());
+        }
+        // A validated portal's structural frame includes the opening and closed wall.
+        if index.portals(space).any(|p| {
+            p.frame_crossing(space, pilot.pose.translation, crate::pose(eye))
+                .is_some()
+        }) {
+            return Ok(());
+        }
+        let mut budget = FrameBudget::new(self.residency_budget, Instant::now as fn() -> Instant);
+        self.publish_motion_core(space, center, stream, commands, &mut budget)?;
+        self.motion_budget = Some(budget);
+        Ok(())
+    }
+
+    fn publish_motion_core(
+        &mut self,
+        space: &str,
+        center: Cell,
+        stream: &mut Stream,
+        commands: &mut Commands,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
+    ) -> io::Result<()> {
+        let Some(room) = self.rooms.get(space) else {
+            return Ok(());
+        };
+        if !room.main
+            || !room.allowed
+            || room.failed
+            || room.bootstrap.is_some()
+            || !room.source.local()
+            || !room.source.is_cooked()
+            || stream.terrain_changes.contains_key(space)
+            || !stream.owns_terrain(space, room.root, room.revision, &room.source)
+        {
+            return Ok(());
+        }
+        while let Some(result) = budget.run(|| {
+            let eligible = |job: &Job| {
+                let r = &job.request;
+                !job.stale
+                    && r.space.as_ref() == space
+                    && r.lod == TerrainLod::Coarse
+                    && r.edit_epoch == 0
+                    && in_radius(r.coord, center, 1)
+                    && matches!(&job.stage, Stage::Uploading { ready: true, .. })
+                    && self.rooms[space].missing_coarse(r.coord)
+                    && self.wants_job(job)
+            };
+            let job = if self.job.as_ref().is_some_and(eligible) {
+                self.job.take()?
+            } else {
+                let index = self.coarse_jobs.iter().position(eligible)?;
+                self.coarse_jobs.remove(index)?
+            };
+            let Stage::Uploading { buffers, .. } = job.stage else {
+                unreachable!()
+            };
+            Some(self.attach_page(
+                Allocation {
+                    request: job.request,
+                    buffers,
+                },
+                stream,
+                commands,
+                true,
+            ))
+        }) {
+            result?;
+        }
+        Ok(())
+    }
+
     fn next_mandatory_coarse(&self, order: &[Arc<str>]) -> Option<Request> {
         order.iter().find_map(|name| {
             let room = &self.rooms[name];
@@ -1905,6 +2030,28 @@ impl TerrainStream {
     }
 }
 
+/// Inputs are available, and the ordinary motion guard has not yet sampled coverage.
+pub(crate) fn publish_before_motion(
+    pilot: Res<Pilot>,
+    motion: Res<crate::portal::Motion>,
+    index: Res<crate::SceneIndex>,
+    mut terrain: ResMut<TerrainStream>,
+    mut stream: ResMut<Stream>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+) {
+    #[cfg(feature = "tracy")]
+    let _zone = info_span!("streaming.publish_before_motion.terrain").entered();
+    let start = terrain.trace.is_some().then(Instant::now);
+    if let Err(error) = terrain.publish_step(&pilot, motion.0, &index, &mut stream, &mut commands) {
+        error!("terrain motion publication: {error}");
+        exit.write(AppExit::error());
+    }
+    if let Some(start) = start {
+        terrain.motion_duration = start.elapsed();
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Terrain residency binds the admitted page to its room"
@@ -1926,6 +2073,8 @@ pub(crate) fn update(
     let _zone = info_span!("streaming.update.terrain").entered();
     let start = terrain.trace.is_some().then(std::time::Instant::now);
     terrain.begin_update();
+    let motion_budget = terrain.motion_budget.take();
+    let early_spent = std::mem::take(&mut terrain.motion_duration);
     let mut pages = PageAssets {
         meshes: &mut meshes,
         cache: &mut cache,
@@ -1949,12 +2098,17 @@ pub(crate) fn update(
         }
         let changed = std::mem::take(&mut terrain.needs_work);
         if changed
+            || motion_budget
+                .as_ref()
+                .is_some_and(|budget| budget.completed > 0)
             || terrain.job.is_some()
             || !terrain.coarse_jobs.is_empty()
             || terrain.residency_scan.pending()
             || terrain.coarse_recovery.is_some()
         {
-            let mut residency = FrameBudget::new(terrain.residency_budget, Instant::now);
+            let mut residency = motion_budget.unwrap_or_else(|| {
+                FrameBudget::new(terrain.residency_budget, Instant::now as fn() -> Instant)
+            });
             if changed {
                 terrain.withdraw_editor_terrain(&mut residency, &mut stream, &mut commands)?;
                 terrain.residency_scan.requested = true;
@@ -1993,7 +2147,7 @@ pub(crate) fn update(
         Ok(())
     })();
     if let Some(start) = start {
-        terrain.update_duration = start.elapsed();
+        terrain.update_duration = early_spent + start.elapsed();
     }
     if let Err(e) = result {
         error!("terrain streaming: {e}");

@@ -62,3 +62,37 @@ Flax проверен по локальному `examples/flaxengine`, origin `h
 2. Сравнить старую и новую сборку на одном pack, preset, viewport, пути, состоянии окна и режиме present в обоих порядках. Сверить **число и сумму** held, новую фазу события attach относительно guard, полный пробег, rendered coverage, retire/release, пик bytes, CPU и GPU p95/p99, startup и ground readback. После переноса attach потребуется записывать фазу в trace: прежний анализатор специально отвергает несовместимый порядок. Для строки, где всё ещё ждут render preparation, измерить возраст запроса и prepare/ack по тому же поколению. Увеличение read concurrency проверять только при подтверждённом ожидании чтения.
 3. Раздельно воспроизвести straight, sweep, разворот, короткий резкий шаг, смену пространства и обычный ввод. Старые native captures `e96440f` дали 64/22 удержания на straight/sweep, `a13d5d3` — 34/10. В их terrain sidecar отсутствует событие uploaded между read и gpu_ready, поэтому стадийный replay выше к ним неприменим. Маршрут `4e522a6` задаёт 150/187,5 м/с и меняет ракурс на sweep. Обычный `portal::fly` использует клавиатуру 3/9 м/с, предел delta 0,1 с и правую кнопку для мыши. Профиль полёта отключает эту систему ввода. Задержку реального нажатия до показа следует измерять отдельным инструментом. [Старые native прогоны](COASTAL_HIGHLANDS.md) · [Интерактивный ввод](../../../crates/mundus-viewer/src/portal.rs#L169)
 4. GPU-ветку проверять отдельно по теням, opaque, masked coverage и view workload, включая ground, foreground и возврат камеры. Для нового instancing/visibility path потребуется показать экономию на полной сцене после compute и compaction, корректность alpha и picking и отсутствие двойной геометрии. Для terrain clipmap нужны дополнительные результаты по upload bytes при редактировании/телепорте и сохранению авторских границ.
+
+## План эксперимента перед изменением расписания
+
+В baseline цепочка идёт от drive к guard, затем к terrain update и Extract. Экспериментальный переключатель в viewer config по умолчанию выключен. При включении ввод или flight сначала формирует предлагаемую позу. До guard Game проверяет ограниченный шаг, текущую комнату, пересечение портала и точный core новой позы, переносит готовый coarse job в настоящий draw через существующий attach. Flight снимает proposed coverage после этой публикации и до изменения позы. Ранний attach пишется с номером предстоящего terrain update и явной фазой, сохраняя прежний event и поколение для читателей полного кадра.
+
+Работа ограничена существующими serial/coarse job slots, исходными read/GPU reservations и общим elapsed-time budget для этого Update. Никаких speculative reads. Раннее завершение допускается только для готовой активной cooked local комнаты, при совпадении root/revision и отсутствии dirty/edited данных. Ready=false, stale job, неподходящая координата, замена владельца, editor, bootstrap и пересечение портала проходят прежним путём. Контроли сравнения — та же программа, одинаковые данные и настройки, отличается один boolean.
+
+### Нативная проверка изменённого порядка
+
+Собирать и запускать последовательно по выделенному владельцем GPU интервалу. Из рабочей копии текущего коммита после сборки обычного release взять полный SHA и путь именно к этой сборке. Команды ниже создают независимые папки и используют тот же сборщик PresentMon и пассивного foreground, что в двух baseline captures.
+
+```powershell
+$root = 'F:/MundusEngine'
+$base = "$root/artifacts/coastal-highlands/upstream-renderer-baseline/4e522a6"
+$rev = git rev-parse HEAD
+$viewer = (Resolve-Path target/release/mundus-viewer.exe).Path
+$parent = "$root/artifacts/coastal-highlands/pre-motion-$rev"
+New-Item -ItemType Directory -Path $parent -ErrorAction Stop | Out-Null
+$env:WGPU_BACKEND = 'vulkan'
+$env:MUNDUS_ROUTE_TRACY = '0'
+foreach ($tag in 'off1','on1','on2','off2') {
+    $cfg = Get-Content -Raw "$base/flight-config.json" | ConvertFrom-Json -AsHashtable
+    $cfg.terrain_publish_before_motion = $tag.StartsWith('on')
+    $file = "$parent/$tag.json"
+    $cfg | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM -LiteralPath $file
+    & "$base/measure-route.ps1" -Mount "$root/local-data/coastal-highlands/pack-continental-grounded" -Backend pack -SourceCommit $rev -Config $file -Pitch -4 -Altitude 250 -SweepRise 180 -Profile sweep -Speed 150 -Laps 1 -Evidence "$parent/$tag" -Viewer $viewer -PresentMon "$root/artifacts/terrain-flight-preflight/PresentMon-2.6.0-x64.exe" -TimeoutSeconds 260
+    python -B tools/analyze_terrain_holds.py "$parent/$tag/route" --origin 0 0 --page-width 64 --page-counts 160 160
+    python -B tools/verify_frame_timeline.py "$parent/$tag/route"
+}
+```
+
+У новой фазы события `attach` поле `before_motion=true` и номер текущей строки полёта. Анализатор применяет эти записи до проверки proposed core, остальные события — после неё. Включённая пара должна показать ненулевые early attachments и принятые строки с этими поколениями. Сравнивать held, интервалы показа и долю foreground по одинаковым участкам. Эти команды задают эксперимент; результаты появятся после прогона.
+
+Проверка реализации на CPU: `cargo test --locked --offline -j 4 -p mundus-viewer --bin mundus-viewer` с `CARGO_PROFILE_TEST_DEBUG=0` прошёл 194 теста, один помечен ignored. Регрессии проверяют удержание до реального bind, тот же generation при attach, устаревший запрос, заменённый room root/revision, editor epoch и dirty set, иной core, отсутствие GPU ack, пересечение портала и остаток общего бюджета. Зарезервированные байты остаются у существующего job. `cargo fmt -p mundus-viewer -- --check`, три теста фазового replay и timeline self-check прошли. Оба исходных прогона дают ноль ранних attach и прежние 35/37. Для сравнения CPU на новом бинарнике `terrain_update_ms` включает обе части Game-работы, а отдельная зона Tracy называется `streaming.publish_before_motion.terrain`. Нативный эффект переключателя пока не измерен.

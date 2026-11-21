@@ -57,6 +57,8 @@ pub struct Overrides {
     #[serde(deserialize_with = "specified")]
     terrain_coarse_jobs: Option<usize>,
     #[serde(deserialize_with = "specified")]
+    terrain_publish_before_motion: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     terrain_detail_radius_meters: Option<f32>,
     #[serde(deserialize_with = "specified")]
     terrain_edit_capture_budget_us: Option<NonZeroU64>,
@@ -292,6 +294,7 @@ pub struct Settings {
     pub mesh: Budgets,
     pub terrain: Budgets,
     pub terrain_coarse_jobs: usize,
+    pub terrain_publish_before_motion: bool,
     pub terrain_detail_radius_meters: f32,
     pub terrain_edit_capture_budget_us: NonZeroU64,
     pub terrain_residency_budget_us: NonZeroU64,
@@ -381,6 +384,10 @@ impl Overrides {
                 .terrain_coarse_jobs
                 .or(file.terrain_coarse_jobs)
                 .unwrap_or(1),
+            terrain_publish_before_motion: self
+                .terrain_publish_before_motion
+                .or(file.terrain_publish_before_motion)
+                .unwrap_or(false),
             terrain_detail_radius_meters: self
                 .terrain_detail_radius_meters
                 .or(file.terrain_detail_radius_meters)
@@ -654,6 +661,12 @@ mod tests {
                 .unwrap()
                 .resolve(None, false, false)
         };
+        assert!(!resolve(br#"{}"#).unwrap().terrain_publish_before_motion);
+        assert!(
+            resolve(br#"{"terrain_publish_before_motion":true}"#)
+                .unwrap()
+                .terrain_publish_before_motion
+        );
         assert_eq!(resolve(br#"{}"#).unwrap().terrain_coarse_jobs, 1);
         assert_eq!(
             resolve(br#"{"terrain_coarse_jobs":4}"#)
