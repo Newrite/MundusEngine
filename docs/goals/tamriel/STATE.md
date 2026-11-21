@@ -7999,3 +7999,28 @@ M1 и ни на одном другом. В 249 общих C3 workload-бина�
 от диагностической A/P серии.
 [Штатный пролёт](../../../artifacts/coastal-highlands/performance-ab/89a6dfd5e48ce52c1feb57753a7c2a82e3a56a98/continental-preset/measurement.json) ·
 [Проверка покрытия](../../../artifacts/coastal-highlands/performance-ab/89a6dfd5e48ce52c1feb57753a7c2a82e3a56a98/continental-preset/terrain-hold-replay.json)
+
+## Сверка bevy_streaming.txt на 422d236
+
+Координатор прочитал 285 строк материала и сверил оба транскрипта с
+оригиналами и версионными источниками. Независимые исполнители проверили
+big_space, семь источников по экосистеме и актуальный pipeline Mundus.
+Пять справочных репозиториев сохранены в ignored `examples/`. Хэши,
+версии, лицензии и условия применимости в [аудите](BEVY_STREAMING_AUDIT.md).
+
+- На первом кадре возврата во всех шести трассах `89a6dfd` смена LOD
+  перепривязала 17 792 draw groups и записала 67 669 536 Б за 208 writes.
+  Изменилось mesh source для 384 486 инстансов. Static Prepare CPU занял
+  51,72–64,13 мс в обычной A/P серии. Сохранённый новый replay связывает
+  один ID с Game, Render, GPU Graph и terrain. Первым проверяем раздельные
+  instance rows и метаданные выбранного LOD.
+- Room admission читает 75 397 161 Б `scene.json` с 484 108 placements.
+  Нативная TA1 трасса показала до 117,16 мс room update и 19,30 мс
+  отдельного deferred playback. Следующая проверка для cook — page
+  admission с фиксированным видимым набором и растущим дальним.
+- Риски в коде — один порог portal prefetch/retire и полный authoring
+  refresh одной правки. В аудите указаны сценарии и метрики для них.
+- Big Space `0.14.0-rc.0` с Bevy `0.20.1` собран и испытан без окна
+  на двух независимых root. Точность и streaming имеют разные границы
+  ответственности. Runtime-решение привязано к порогу точности целевого
+  мира, порталам и проверке объёма instance reupload при rebase.

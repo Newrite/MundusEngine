@@ -143,18 +143,31 @@
 
 Ограничения. Это автоматический транскрипт демонстрации на PS5. Цифры и сдвиг стадий относятся к тому сценарию. Применимость к Bevy и wgpu проверяется в исходниках и на маршруте Mundus. [Применение к Mundus](../goals/tamriel/OFFLINE_OPTIMIZATION_REVIEW.md)
 
+### 10. Стриминг мира в Bevy и два транскрипта
+
+Файл `materials/bevy_streaming.txt`, 285 строк. Строки 1–23 описывают
+чанки, задачи и точность. Строки 24–123 содержат обзор Bevy 0.17 от
+GameFromScratch, строки 124–145 называют внешние проекты. Строки 146–282
+содержат учебный пример чанкового рельефа Chris Biscardi, 283–285
+относятся к исходникам и заявке big_space. В аудите есть точные
+upstream revisions, условия применимости, headless probe и привязка
+выброса к одному кадру в шести трассах Mundus.
+[Полный аудит](../goals/tamriel/BEVY_STREAMING_AUDIT.md)
+
 ## Очерёдность чтения
 
-1. Streaming/runtime: Horizon Zero Dawn → Sunset Overdrive → Ghost of Tsushima. Разобрать отдельно выбор спроса, зависимости, I/O, активацию/освобождение, mip/LOD payloads и teleport/startup.
+1. Streaming/runtime: Horizon Zero Dawn → Sunset Overdrive → Ghost of Tsushima → bevy_streaming.txt. Разобрать отдельно выбор спроса, зависимости, I/O, активацию/освобождение, mip/LOD payloads и teleport/startup.
 2. Cooker и editor: Scaling Tools for Millions of Assets → соответствующие разделы Horizon. Общие индексы, авторские данные, поиск зависимостей и инкрементальная обработка.
 3. Terrain: geometry clipmaps; проверить seams, уровни представления и обновление после brush strokes.
 4. Rendering: GPU instancing/selection и два visibility-buffer материала. Сначала измерить обычный Bevy path; для CPU-зависимостей и command lists использовать доклад Unreal Fest, разделы 4–9.
 
 ## Локальные reference-репозитории
 
-На машине проекта найдены все 17 каталогов. Фактические Git revisions,
-файлы лицензий и проверенные контракты перечислены в
-[журнале исследования](RESEARCH.md). Таблица ниже сохраняет исходную карту.
+На машине проекта найдены все 17 исходных каталогов. Фактические Git
+revisions, файлы лицензий и проверенные контракты перечислены в
+[журнале исследования](RESEARCH.md). Пять дополнительных справочных
+checkout для Bevy перечислены в [аудите стриминга](../goals/tamriel/BEVY_STREAMING_AUDIT.md#что-переносимо-из-проектов).
+Таблица ниже сохраняет исходную карту.
 
 Следующие каталоги не были доступны внутри переданного архива. Это навигационные подсказки, не заявления о проверенной реализации, версии или лицензии.
 

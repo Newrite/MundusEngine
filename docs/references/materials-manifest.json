@@ -1,5 +1,5 @@
 {
-  "scope": "Index of the nine materials supplied for Mundus Engine. Paths are relative to the project root; originals remain in Git-ignored materials/.",
+  "scope": "Index of ten materials supplied for Mundus Engine. Paths are relative to the project root; originals remain in Git-ignored materials/.",
   "range_convention": "PDF ranges are one-based PDF leaf positions. Plain-text references use one-based line numbers. Transcript ranges may also cite video timestamps. Notes inside some slide decks use a different numbering scheme.",
   "materials": [
     {
@@ -372,13 +372,52 @@
         }
       ],
       "limitations": "This is an automatic transcript of a PS5 Unreal Engine tech demo. The reported timings and frame offsets describe that configuration. Bevy, wgpu and Windows presentation require their own source and timing evidence."
+    },
+    {
+      "filename": "bevy_streaming.txt",
+      "sha256": "a1ab8f82309ca3233d7c2c83bc4268d64071a3927586668a3d5466e3bc78bf74",
+      "line_count": 285,
+      "title": "World streaming in Bevy, project notes and two video transcripts",
+      "authors": [
+        "GameFromScratch (Bevy 0.17 transcript)",
+        "Chris Biscardi (terrain transcript)"
+      ],
+      "attribution_evidence": "The two titles and chapter sequences match the creators' video pages. The author of the surrounding notes is unspecified.",
+      "source_urls": [
+        "https://www.youtube.com/watch?v=7VuSzV_Gcsw",
+        "https://www.youtube.com/watch?v=C2YnzykOVYM",
+        "https://github.com/aevyrie/big_space/issues/35",
+        "https://github.com/aevyrie/big_space",
+        "https://github.com/ThierryBerger/bevy_awesome_prod"
+      ],
+      "ranges": [
+        "1–23 partitioning, async tasks, floating origin and LOD",
+        "24–123 GameFromScratch Bevy 0.17 overview",
+        "124–145 Bevy ecosystem projects and suggested crates",
+        "146–282 Chris Biscardi terrain walkthrough",
+        "283–285 direct links"
+      ],
+      "lessons": [
+        {
+          "range": "146–282",
+          "source": "The pinned tutorial branches generate terrain inside deferred commands. The later upstream implementation computes in Tokio and returns to ECS for publication.",
+          "mundus": "Budget deferred apply and Render Prepare separately. Preserve current generation checks when splitting IO, CPU and publish stages."
+        },
+        {
+          "range": "17–22, 124–145, 283–285",
+          "source": "The checked examples distinguish coordinate precision, visibility selection, file payloads and retention. Big Space issue #35 remains an open proposal for world streaming.",
+          "mundus": "Keep canonical space and cell ownership separate from view-relative precision. Use a measured gate before adding a floating-origin dependency."
+        }
+      ],
+      "limitations": "The surrounding notes include older APIs and assumptions the primary sources do not support. Public project descriptions cannot establish a private implementation. Current code, native trace, pinned source ledger and headless compatibility evidence are recorded in docs/goals/tamriel/BEVY_STREAMING_AUDIT.md."
     }
   ],
   "reading_priority": {
     "streaming": [
       "Streaming the world of Horizon Zero Dawn.pdf pp. 15–57, 96–104",
       "Ruskin_Elan_SunsetOverdriveStreaming.pdf pp. 124–134, 150–175",
-      "ghost_streaming_gdc2021.pdf pp. 89–109"
+      "ghost_streaming_gdc2021.pdf pp. 89–109",
+      "bevy_streaming.txt lines 1–285 with the pinned source and Mundus trace comparison"
     ],
     "cooker": [
       "Scaling+Tools+for_Marcelis_David.pdf pp. 24–32, 36–50, 59–71",
@@ -398,7 +437,7 @@
       "The Road to 60 fps in The Witcher 4 Unreal Engine 5.txt lines 45–178 for CPU/render/submit critical-path and queue overlap"
     ]
   },
-  "examples_status": "The supplied archive contained no examples directory. The project checkout has 17 local references. See docs/references/RESEARCH.md for observed revisions, license file names, and reviewed symbols. All eight local materials matched their SHA-256 values at bootstrap.",
+  "examples_status": "The supplied archive contained no examples directory. The 17 bootstrap reference checkouts are documented in docs/references/RESEARCH.md. Five additional Bevy reference checkouts are documented by remote and pinned revision in docs/goals/tamriel/BEVY_STREAMING_AUDIT.md. The eight bootstrap materials matched their SHA-256 values.",
   "cross_source_application": [
     "Instrument the prior failure points separately. Record startup index reads and first visible frame, cold and warm cook stage timings and files per second, traversal p95/p99 frame-thread I/O dispatch, publication and teardown, and CPU and GPU residency and upload counts.",
     "Preserve stable plugin/base/placement identities in the record layer, with cell and draw references to them. Run native editor selection and an authored override round trip against the same VFS and record resolver as runtime.",
