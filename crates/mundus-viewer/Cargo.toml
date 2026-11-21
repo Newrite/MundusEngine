@@ -5,6 +5,8 @@ edition = "2024"
 
 [features]
 allocator-mimalloc = ["dep:mimalloc"]
+dlaa = ["bevy/dlss"]
+rtgi-reference = ["dlaa", "bevy/bevy_solari"]
 tracy = ["bevy/trace_tracy", "dep:tracy-client"]
 
 [dependencies]
@@ -23,3 +25,7 @@ serde_json = "1"
 tempfile = "3"
 # Let the Bevy Tracy layer start the native client on demand, on loopback only.
 tracy-client = { version = "0.19", optional = true, default-features = false, features = ["manual-lifetime", "only-localhost", "ondemand"] }
+
+[[example]]
+name = "rtgi-reference"
+required-features = ["rtgi-reference"]

@@ -1,4 +1,6 @@
 mod config;
+#[cfg(feature = "dlaa")]
+mod dlaa;
 mod editor;
 mod environment;
 mod frame_budget;
@@ -478,6 +480,13 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         ..default()
     });
     let mut app = App::new();
+    #[cfg(feature = "dlaa")]
+    let plugins = if settings.dlaa {
+        app.insert_resource(dlaa::project_id());
+        plugins
+    } else {
+        plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>()
+    };
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
     stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
     stream.static_mesh_batch_cell_meters = settings.static_mesh_batch_cell_meters;
@@ -577,6 +586,15 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         )
             .chain(),
     );
+    #[cfg(feature = "dlaa")]
+    if settings.dlaa {
+        app.add_systems(PostStartup, render::enable_dlaa)
+            .add_systems(PostUpdate, render::reset_dlaa_on_crossing);
+        dlaa::observe_resolution::<bevy::anti_alias::dlss::DlssSuperResolutionFeature>(&mut app);
+        if capture_spawn.is_some() {
+            app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+        }
+    }
     app.add_plugins(bevy_wilderness::streamed::StreamedTerrainPlugin);
     grass::install(
         &mut app,

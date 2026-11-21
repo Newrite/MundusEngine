@@ -89,6 +89,37 @@ pub struct MainEye;
 #[derive(Component)]
 pub struct PortalEye;
 
+#[cfg(feature = "dlaa")]
+pub fn enable_dlaa(
+    mut commands: Commands,
+    camera: Single<Entity, With<MainEye>>,
+    supported: Option<Res<bevy::anti_alias::dlss::DlssSuperResolutionSupported>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if supported.is_none() {
+        error!("Native DLAA was requested but NVIDIA NGX Super Resolution is unavailable");
+        exit.write(AppExit::error());
+        return;
+    }
+    commands.entity(*camera).insert(crate::dlaa::native::<
+        bevy::anti_alias::dlss::DlssSuperResolutionFeature,
+    >());
+}
+
+#[cfg(feature = "dlaa")]
+pub fn reset_dlaa_on_crossing(
+    pilot: Res<Pilot>,
+    mut previous_crossings: Local<u32>,
+    mut main_eye: Query<&mut bevy::anti_alias::dlss::Dlss, With<MainEye>>,
+) {
+    if *previous_crossings != pilot.crossings {
+        *previous_crossings = pilot.crossings;
+        if let Ok(mut dlaa) = main_eye.single_mut() {
+            dlaa.reset = true;
+        }
+    }
+}
+
 #[derive(Resource)]
 pub struct Surface {
     material: Handle<Aperture>,
@@ -410,6 +441,36 @@ pub fn update_views(
 mod tests {
     use super::*;
     use bevy::{camera::CameraProjection, ecs::system::RunSystemOnce};
+
+    #[cfg(feature = "dlaa")]
+    #[test]
+    fn native_dlaa_only_targets_the_main_eye_and_resets_on_portal_crossing() {
+        use bevy::anti_alias::dlss::{Dlss, DlssPerfQualityMode, DlssSuperResolutionSupported};
+        let mut app = App::new();
+        let main = app.world_mut().spawn((Camera3d::default(), MainEye)).id();
+        let portal = app.world_mut().spawn((Camera3d::default(), PortalEye)).id();
+        app.insert_resource(DlssSuperResolutionSupported)
+            .insert_resource(Pilot {
+                space: "yard".into(),
+                pose: crate::pose(Transform::IDENTITY),
+                open: false,
+                crossings: 0,
+                blocked: 0,
+            })
+            .add_systems(PostStartup, enable_dlaa)
+            .add_systems(PostUpdate, reset_dlaa_on_crossing);
+        app.update();
+        let mut dlss = app.world_mut().get_mut::<Dlss>(main).unwrap();
+        assert_eq!(dlss.perf_quality_mode, DlssPerfQualityMode::Dlaa);
+        assert!(dlss.reset);
+        dlss.reset = false;
+        app.update();
+        assert!(!app.world().get::<Dlss>(main).unwrap().reset);
+        app.world_mut().resource_mut::<Pilot>().crossings = 1;
+        app.update();
+        assert!(app.world().get::<Dlss>(main).unwrap().reset);
+        assert!(app.world().get::<Dlss>(portal).is_none());
+    }
 
     #[test]
     fn exterior_hdr_and_far_plane_apply_only_to_the_main_eye() {
