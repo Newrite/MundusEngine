@@ -354,6 +354,10 @@ impl Room {
                 .all(|coord| self.page(coord).is_some())
         })
     }
+    fn withdraws_terrain_as_room(&self) -> bool {
+        !self.allowed && !self.main && self.source.is_editor() && !self.source.local()
+    }
+
     fn wants_coarse(&self, coord: Cell) -> bool {
         !self.source.local()
             || self.cores.contains(coord)
@@ -1130,6 +1134,7 @@ impl TerrainStream {
     fn next_resident_page(&self, after: Option<&ResidentPage>) -> Option<ResidentPage> {
         if let Some((name, index)) = after
             && let Some(room) = self.rooms.get(name)
+            && !room.withdraws_terrain_as_room()
             && let Some((&next, _)) = room.pages.range((Excluded(index), Unbounded)).next()
         {
             return Some((name.clone(), next));
@@ -1137,39 +1142,61 @@ impl TerrainStream {
         let start = after.map_or(Unbounded, |(name, _)| Excluded(name));
         self.rooms
             .range::<Arc<str>, _>((start, Unbounded))
+            .filter(|(_, room)| !room.withdraws_terrain_as_room())
             .find_map(|(name, room)| Some((name.clone(), *room.pages.first_key_value()?.0)))
     }
 
     fn withdraw_editor_terrain(
         &mut self,
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
         stream: &mut Stream,
         commands: &mut Commands,
     ) -> io::Result<()> {
         let suspended: Vec<_> = self
             .rooms
             .iter()
-            .filter(|(_, room)| !room.allowed)
+            .filter(|(_, room)| {
+                !room.allowed
+                    && (!room.edits.staged.is_empty()
+                        || room
+                            .bootstrap
+                            .as_ref()
+                            .is_some_and(Bootstrap::has_allocations)
+                        || (room.withdraws_terrain_as_room() && !room.pages.is_empty()))
+            })
             .map(|(name, _)| name.clone())
             .collect();
         for name in suspended {
-            self.release_staged(&name)?;
-            let room = self.rooms.get_mut(&name).expect("suspended room");
-            if let Some(bootstrap) = &mut room.bootstrap {
-                for allocation in std::mem::take(bootstrap).into_allocations() {
-                    self.retire(allocation, "discard")?;
-                }
+            let Some(result) =
+                budget.run(|| Some(self.withdraw_suspended_room(&name, stream, commands)))
+            else {
+                self.needs_work = true;
+                break;
+            };
+            result?;
+        }
+        Ok(())
+    }
+
+    fn withdraw_suspended_room(
+        &mut self,
+        name: &str,
+        stream: &mut Stream,
+        commands: &mut Commands,
+    ) -> io::Result<()> {
+        self.release_staged(name)?;
+        let room = self.rooms.get_mut(name).expect("suspended room");
+        if let Some(bootstrap) = &mut room.bootstrap {
+            for allocation in std::mem::take(bootstrap).into_allocations() {
+                self.retire(allocation, "discard")?;
             }
-            let room = self.rooms.get_mut(&name).expect("suspended room");
-            // A whole non-local authoring room and its staged edits withdraw together.
-            if !room.main
-                && room.source.is_editor()
-                && !room.source.local()
-                && !room.pages.is_empty()
-            {
-                room.bootstrap = Some(default());
-                for page in std::mem::take(&mut room.pages).into_values() {
-                    self.evict(&name, page, stream, commands)?;
-                }
+        }
+        let room = self.rooms.get_mut(name).expect("suspended room");
+        // A whole non-local authoring room and its staged edits withdraw together.
+        if room.withdraws_terrain_as_room() && !room.pages.is_empty() {
+            room.bootstrap = Some(default());
+            for page in std::mem::take(&mut room.pages).into_values() {
+                self.evict(name, page, stream, commands)?;
             }
         }
         Ok(())
@@ -2072,14 +2099,14 @@ pub(crate) fn update(
             || terrain.residency_scan.pending()
             || terrain.coarse_recovery.is_some()
         {
+            let mut residency = FrameBudget::new(terrain.residency_budget, Instant::now);
             if changed {
-                terrain.withdraw_editor_terrain(&mut stream, &mut commands)?;
+                terrain.withdraw_editor_terrain(&mut residency, &mut stream, &mut commands)?;
                 terrain.residency_scan.requested = true;
                 if let Some(recovery) = &mut terrain.coarse_recovery {
                     recovery.revisit = true;
                 }
             }
-            let mut residency = FrameBudget::new(terrain.residency_budget, Instant::now);
             terrain.poll(
                 &mut stream,
                 &mut pages,

@@ -24,6 +24,10 @@ impl Bootstrap {
         Some(old)
     }
 
+    pub(super) fn has_allocations(&self) -> bool {
+        self.pages.iter().any(Option::is_some)
+    }
+
     pub(super) fn into_allocations(self) -> impl Iterator<Item = Allocation> {
         self.pages.into_iter().flatten()
     }

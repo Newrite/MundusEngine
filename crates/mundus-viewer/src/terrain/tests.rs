@@ -247,7 +247,7 @@ impl Fixture {
 
     fn reconcile(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
         self.terrain
-            .withdraw_editor_terrain(&mut self.rooms, &mut self.world.commands())
+            .withdraw_editor_terrain(budget, &mut self.rooms, &mut self.world.commands())
             .unwrap();
         self.terrain.residency_scan.requested = true;
         self.terrain
@@ -891,6 +891,46 @@ fn failing_last_group_upload_keeps_both_draws_and_releases_both_replacements() {
     // A subsequent edit must retry the complete unpublished group.
     f.terrain.changed("yard", 2, [[0, 0]].into()).unwrap();
     assert!(f.terrain.rooms["yard"].edits.contains([1, 0]));
+}
+
+#[test]
+fn suspended_editor_room_retries_as_one_unit_and_empty_bootstrap_costs_nothing() {
+    let mut f = Fixture::new(2, true);
+    for x in 0..2 {
+        f.upload(x, 0, true);
+        f.poll();
+    }
+    let charged = f.terrain.reserved;
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.allowed = false;
+    room.main = false;
+    f.terrain.needs_work = false;
+    let mut spent = timed_residency_budget(Duration::from_micros(1_100));
+    assert_eq!(spent.run(|| Some(())), Some(()));
+    f.terrain
+        .withdraw_editor_terrain(&mut spent, &mut f.rooms, &mut f.world.commands())
+        .unwrap();
+    assert_eq!(f.terrain.counts("yard").0, 2);
+    assert!(f.terrain.retired.is_empty());
+    assert!(f.terrain.needs_work);
+    assert!(f.terrain.next_resident_page(None).is_none());
+
+    let mut next = timed_residency_budget(Duration::from_micros(1_100));
+    f.terrain
+        .withdraw_editor_terrain(&mut next, &mut f.rooms, &mut f.world.commands())
+        .unwrap();
+    assert_eq!(next.completed, 1);
+    assert_eq!(f.terrain.counts("yard").0, 0);
+    assert_eq!(f.terrain.retired.len(), 2);
+    assert_eq!(f.terrain.reserved, charged);
+
+    let mut empty = timed_residency_budget(Duration::from_micros(1_100));
+    f.terrain
+        .withdraw_editor_terrain(&mut empty, &mut f.rooms, &mut f.world.commands())
+        .unwrap();
+    assert_eq!(empty.completed, 0);
+    f.release();
+    assert_eq!(f.terrain.reserved, 0);
 }
 
 #[test]
