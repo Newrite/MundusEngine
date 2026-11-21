@@ -15,6 +15,7 @@
     "gpu_bytes": 67108864,
     "read_bytes": 16777216
   },
+  "terrain_edit_capture_budget_us": 1000,
   "terrain_overview": {
     "gpu_bytes": 8388608,
     "read_bytes": 1048576

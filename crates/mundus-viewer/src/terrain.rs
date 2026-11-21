@@ -18,6 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File},
     io::{self, BufWriter, Write},
+    num::NonZeroU64,
     path::Path,
     sync::{Arc, Weak},
     time::Duration,
@@ -512,12 +513,14 @@ pub(crate) struct StartupTerrainCoverage {
 
 #[derive(Resource)]
 pub(crate) struct TerrainStream {
-    live_trace: Option<BufWriter<File>>,
+    live_trace: Option<live::Trace>,
     overview: overview::Overview,
     vfs: Arc<Vfs>,
     budgets: Budgets,
     grass_candidates_per_page: usize,
     detail_radius_meters: f32,
+    edit_capture_budget_us: NonZeroU64,
+    live_capture_after: Option<Arc<str>>,
     appearance: Option<Arc<TerrainAppearance>>,
     grass_surface: Option<grass::Surface>,
     shared_grass_bytes: u64,
@@ -566,6 +569,8 @@ impl TerrainStream {
             budgets,
             grass_candidates_per_page,
             detail_radius_meters,
+            edit_capture_budget_us: crate::config::DEFAULT_TERRAIN_EDIT_CAPTURE_BUDGET_US,
+            live_capture_after: None,
             appearance: None,
             grass_surface: None,
             shared_grass_bytes: 0,
@@ -592,6 +597,11 @@ impl TerrainStream {
     }
     pub(crate) fn with_coarse_jobs(mut self, limit: usize) -> Self {
         self.coarse_job_limit = limit;
+        self
+    }
+
+    pub(crate) fn with_edit_capture_budget(mut self, micros: NonZeroU64) -> Self {
+        self.edit_capture_budget_us = micros;
         self
     }
 

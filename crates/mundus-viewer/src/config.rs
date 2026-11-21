@@ -8,7 +8,12 @@ use serde::{
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use std::{
-    collections::BTreeMap, error::Error, fmt, fs, marker::PhantomData, num::NonZeroU32, path::Path,
+    collections::BTreeMap,
+    error::Error,
+    fmt, fs,
+    marker::PhantomData,
+    num::{NonZeroU32, NonZeroU64},
+    path::Path,
     time::Duration,
 };
 
@@ -17,6 +22,8 @@ use crate::residency::Budgets;
 pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32::new(128).unwrap();
 pub(crate) const DEFAULT_GRASS_CANDIDATES_PER_PAGE: usize = 32_768;
 pub(crate) const DEFAULT_TERRAIN_DETAIL_RADIUS_METERS: f32 = 6.5;
+pub(crate) const DEFAULT_TERRAIN_EDIT_CAPTURE_BUDGET_US: NonZeroU64 =
+    NonZeroU64::new(1_000).unwrap();
 const MAX_GRASS_CANDIDATES_PER_PAGE: usize = 131_072;
 const MAX_TERRAIN_COARSE_JOBS: usize = 4;
 
@@ -49,6 +56,8 @@ pub struct Overrides {
     grass_candidates_per_page: Option<usize>,
     #[serde(deserialize_with = "specified")]
     terrain_detail_radius_meters: Option<f32>,
+    #[serde(deserialize_with = "specified")]
+    terrain_edit_capture_budget_us: Option<NonZeroU64>,
     #[serde(deserialize_with = "object")]
     pub terrain_overview: BudgetOverrides,
     #[serde(deserialize_with = "object")]
@@ -284,6 +293,7 @@ pub struct Settings {
     pub terrain_coarse_jobs: usize,
     pub grass_candidates_per_page: usize,
     pub terrain_detail_radius_meters: f32,
+    pub terrain_edit_capture_budget_us: NonZeroU64,
     pub terrain_overview: Budgets,
     pub resolution: WindowResolution,
     pub present_mode: PresentMode,
@@ -372,6 +382,10 @@ impl Overrides {
                 .terrain_detail_radius_meters
                 .or(file.terrain_detail_radius_meters)
                 .unwrap_or(DEFAULT_TERRAIN_DETAIL_RADIUS_METERS),
+            terrain_edit_capture_budget_us: self
+                .terrain_edit_capture_budget_us
+                .or(file.terrain_edit_capture_budget_us)
+                .unwrap_or(DEFAULT_TERRAIN_EDIT_CAPTURE_BUDGET_US),
             terrain_overview: self.terrain_overview.with_defaults(
                 file.terrain_overview,
                 Budgets {
@@ -714,6 +728,27 @@ mod tests {
         }
         for value in ["-1", "1024.5", "1e100", "null"] {
             assert!(parse(&format!(r#"{{"terrain_detail_radius_meters":{value}}}"#)).is_err());
+        }
+    }
+
+    #[test]
+    fn terrain_edit_capture_budget_defaults_to_one_millisecond_and_requires_positive_micros() {
+        let parse = |json: &str| -> Result<NonZeroU64, Box<dyn Error>> {
+            Ok(Overrides::from_json(json.as_bytes())?
+                .resolve(None, false, false)?
+                .terrain_edit_capture_budget_us)
+        };
+        assert_eq!(parse("{}").unwrap().get(), 1_000);
+        for value in [1, 2_500] {
+            assert_eq!(
+                parse(&format!(r#"{{"terrain_edit_capture_budget_us":{value}}}"#))
+                    .unwrap()
+                    .get(),
+                value
+            );
+        }
+        for value in ["0", "-1", "1.5", "1e100", "null"] {
+            assert!(parse(&format!(r#"{{"terrain_edit_capture_budget_us":{value}}}"#)).is_err());
         }
     }
 
