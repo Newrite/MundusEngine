@@ -7,7 +7,7 @@ struct Params {
     sun_irradiance: vec3f, pad1: u32,
     first: u32, end: u32, pad2: u32, pad3: u32,
     domain_min:vec4f, domain_max:vec4f, room_min:vec4f, room_max:vec4f,
-    unknown_count:u32, pad4:u32, pad5:u32, pad6:u32,
+    unknown_count:u32, horizon_bins:u32, pad5:u32, pad6:u32,
 }
 struct Surface {
     albedo: vec3f, kind: u32,
@@ -18,6 +18,7 @@ struct Counters {
     covered_lobes: atomic<u32>, lit_lobes: atomic<u32>, max_radiance: atomic<u32>, unknown: atomic<u32>,
     terrain_hits:atomic<u32>, rigid_hits:atomic<u32>, boundary_unknown:atomic<u32>, region_unknown:atomic<u32>,
     terrain_known:atomic<u32>, rigid_known:atomic<u32>, terrain_lit:atomic<u32>, rigid_lit:atomic<u32>,
+    far_terrain_lit:atomic<u32>, far_rigid_lit:atomic<u32>,
 }
 @group(0) @binding(0) var scene: acceleration_structure;
 @group(0) @binding(1) var atlas: texture_storage_3d<rgba16float, write>;
@@ -28,6 +29,7 @@ struct Counters {
 @group(0) @binding(6) var<storage,read> terrain_colors:array<vec4f>;
 struct Bounds {lo:vec4f,hi:vec4f}
 @group(0) @binding(7) var<storage,read> unknown_regions:array<Bounds>;
+@group(0) @binding(8) var<storage,read> horizon:array<f32>;
 
 // Closed intervals handle rays parallel to a slab and starts inside a region.
 fn interval(o:vec3f,d:vec3f,lo:vec3f,hi:vec3f)->vec2f {
@@ -54,6 +56,28 @@ fn unknown_before(o:vec3f,d:vec3f,t:f32)->bool {
         }
     }
     return false;
+}
+
+// The near query already tested every admitted caster up to this exit. Use
+// the baked supremum only for a side of the exact certified horizontal cell.
+fn remote_sun_clear(o: vec3f, t: f32) -> bool {
+    if p.horizon_bins == 0u { return false; }
+    let d = p.to_sun.xz;
+    let lo = p.domain_min.xz;
+    let hi = p.domain_max.xz;
+    let edge = select(lo, hi, d > vec2f(0.));
+    var distance = vec2f(p.ray_length + 1.);
+    for (var i = 0u; i < 2u; i++) {
+        if d[i] != 0. { distance[i] = (edge[i] - o.xz[i]) / d[i]; }
+    }
+    let side = select(0u, 1u, distance.y < distance.x);
+    if distance[side] != t || abs(distance.x - distance.y) <= 0.001 { return false; }
+    let other = 1u - side;
+    let exit = o + t * p.to_sun;
+    let u = (exit.xz[other] - lo[other]) / (hi[other] - lo[other]);
+    if u < 0. || u > 1. { return false; }
+    let bin = min(u32(u * f32(p.horizon_bins)), p.horizon_bins - 1u);
+    return exit.y > horizon[side * p.horizon_bins + bin];
 }
 
 // Return incident radiance and whether it is known for this room's one-bounce
@@ -110,7 +134,14 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
         atomicAdd(&counts.occluded, 1u);
         return certified(vec3f(0.),terrain,false);
     }
-    if domain_exit<room_exit {atomicAdd(&counts.boundary_unknown,1u);return vec4f(0.);}
+    if domain_exit < room_exit {
+        if !remote_sun_clear(pos, domain_exit) {
+            atomicAdd(&counts.boundary_unknown,1u);
+            return vec4f(0.);
+        }
+        if terrain { atomicAdd(&counts.far_terrain_lit,1u); }
+        else { atomicAdd(&counts.far_rigid_lit,1u); }
+    }
     atomicAdd(&counts.lit, 1u);
     return certified(albedo * p.sun_irradiance * (ndl / 3.14159265),terrain,true);
 }

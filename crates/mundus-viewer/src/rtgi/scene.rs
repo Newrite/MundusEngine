@@ -53,6 +53,7 @@ pub(super) struct Room {
     pub world: Bounds,
     pub terrain_colors: Vec<u8>,
     pub unknown: Vec<u8>,
+    pub horizon: Vec<u8>,
 }
 
 struct Builder<'a> {
@@ -300,6 +301,7 @@ pub(super) fn paged(
     space: &Space,
     settings: Settings,
     input: &Input,
+    packed_stamp: &std::sync::OnceLock<Option<[u8; 32]>>,
 ) -> Result<Room, String> {
     let start = Instant::now();
     let mut total = 0u64;
@@ -311,6 +313,12 @@ pub(super) fn paged(
     if total > settings.scene_read_bytes {
         return Err("selected placement bytes exceed scene_read_bytes".into());
     }
+    let horizon = super::horizon::read(vfs, packed_stamp, &space.id, input, settings, total);
+    let settings = Settings {
+        // The little-endian upload table coexists with the near-scene working set.
+        geometry_bytes: settings.geometry_bytes - horizon.capacity() as u64,
+        ..settings
+    };
     let mut placements = Vec::new();
     let mut decoded = 0;
     for &slot in &input.pages {
@@ -339,7 +347,7 @@ pub(super) fn paged(
         placements.len(),
         input.environment.bytes()
     );
-    assemble(
+    let mut room = assemble(
         vfs,
         world,
         slots,
@@ -352,7 +360,9 @@ pub(super) fn paged(
             start,
         },
         Some(input),
-    )
+    )?;
+    room.horizon = horizon;
+    Ok(room)
 }
 
 struct Read {
@@ -412,6 +422,7 @@ fn assemble(
             world: space.bounds,
             terrain_colors: Vec::new(),
             unknown: Vec::new(),
+            horizon: Vec::new(),
         },
     };
     for p in &placements {

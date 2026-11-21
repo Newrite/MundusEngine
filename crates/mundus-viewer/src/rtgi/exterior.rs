@@ -10,8 +10,9 @@ use crate::{
         ray::{TerrainRayGeometry, TerrainRayKey, TerrainRaySources},
     },
 };
+use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
-use mundus_world::{Bounds, PlacementPages, TerrainLayout};
+use mundus_world::{Bounds, PlacementPages, Sun, TerrainLayout};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -21,7 +22,7 @@ use std::{
 pub(super) struct Region {
     pub domain: Bounds,
     pub field: Bounds,
-    coord: Option<[u32; 2]>,
+    pub coord: Option<[u32; 2]>,
 }
 
 impl Region {
@@ -118,6 +119,13 @@ pub(super) struct Exterior {
     pub ready: Option<Arc<Input>>,
 }
 
+fn sun_matches(authored: Sun, pose: &Transform, light: &DirectionalLight) -> bool {
+    let [r, g, b] = authored.color;
+    pose.rotation == crate::environment::sun_transform(&authored).rotation
+        && light.illuminance == authored.illuminance
+        && light.color == Color::srgb(r, g, b)
+}
+
 /// Poll confirmed draw identities before both launch and publication. Stable
 /// regions visit only the selected manifest rows, without rereading payloads.
 #[expect(
@@ -133,6 +141,7 @@ pub(super) fn update(
     meshes: Res<Assets<Mesh>>,
     pilot: Res<Pilot>,
     index: Res<SceneIndex>,
+    suns: Query<(&ChildOf, &Transform, &DirectionalLight, &RenderLayers)>,
 ) {
     let Some((root, source)) = stream.placement_page_source(&pilot.space) else {
         if state.plan.take().is_some() {
@@ -142,6 +151,28 @@ pub(super) fn update(
         return;
     };
     let settings = rt.settings;
+    if settings.far_sun && source.terrain_layout().is_some() {
+        let current = source
+            .sun()
+            .zip(stream.exterior_sun(&pilot.space))
+            .and_then(|(sun, id)| Some((sun, suns.get(id).ok()?)))
+            .is_some_and(|(sun, (parent, pose, light, layers))| {
+                parent.parent() == root
+                    && sun_matches(sun, pose, light)
+                    && layers == &stream.layers(&pilot.space)
+            });
+        if !current {
+            if state.plan.take().is_some() {
+                state.ready = None;
+                state.serial += 1;
+                info!(
+                    "ray_irradiance fallback space={} reason=sun_owner_changed",
+                    pilot.space
+                );
+            }
+            return;
+        }
+    }
     let world = index.space(&pilot.space).unwrap().bounds;
     let layout = source.terrain_layout().copied();
     let Some(region) = Region::new(
@@ -283,6 +314,27 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_runtime_sun_cannot_keep_the_published_generation() {
+        let sun = Sun {
+            direction: [0.6, -0.8, 0.],
+            illuminance: 25.,
+            color: [1., 0.5, 0.1],
+            shadows: true,
+            shadow_distance: 128.,
+        };
+        let pose = crate::environment::sun_transform(&sun);
+        let mut light = DirectionalLight {
+            illuminance: 25.,
+            color: Color::srgb(1., 0.5, 0.1),
+            ..default()
+        };
+        assert!(sun_matches(sun, &pose, &light));
+        assert!(!sun_matches(sun, &Transform::IDENTITY, &light));
+        light.illuminance = 0.;
+        assert!(!sun_matches(sun, &pose, &light));
+    }
 
     #[test]
     fn domains_follow_camera_without_claiming_adjacent_terrain() {

@@ -60,6 +60,16 @@ fn shadow_cascades(shadow_distance: f32, exterior: ExteriorView) -> CascadeShado
     cascades
 }
 
+pub(crate) fn sun_transform(sun: &Sun) -> Transform {
+    Transform::IDENTITY.looking_to(
+        Vec3::from_array(sun.direction)
+            .as_dvec3()
+            .normalize()
+            .as_vec3(),
+        Vec3::Y,
+    )
+}
+
 pub fn sunlight(sun: &Sun, exterior: ExteriorView) -> impl Bundle {
     let [r, g, b] = sun.color;
     (
@@ -69,13 +79,7 @@ pub fn sunlight(sun: &Sun, exterior: ExteriorView) -> impl Bundle {
             shadow_maps_enabled: sun.shadows,
             ..default()
         },
-        Transform::IDENTITY.looking_to(
-            Vec3::from_array(sun.direction)
-                .as_dvec3()
-                .normalize()
-                .as_vec3(),
-            Vec3::Y,
-        ),
+        sun_transform(sun),
         shadow_cascades(sun.shadow_distance, exterior),
         AuthoredShadows(sun.shadows),
     )
