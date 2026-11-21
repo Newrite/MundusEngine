@@ -141,6 +141,7 @@ fn verify_device(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Owner {
     albedo: Option<albedo::Binding>,
+    uncertain_caster: Option<usize>,
     exterior_revision: u64,
     space: String,
     revision: u64,
@@ -268,20 +269,27 @@ fn drive(
         .filter(|(_, l)| l.intersects(&layers) && admitted)
         .map(|(e, _)| e);
     let revision = stream.room_revision(&pilot.space);
+    let page_material = exterior.ready.as_ref().and_then(|p| p.material);
+    let uncertain_caster = rt
+        .material
+        .filter(|_| {
+            paged
+                && !page_material
+                    .and_then(|id| materials.get(id))
+                    .is_some_and(albedo::opaque_caster)
+        })
+        .map(|s| s.base);
     let albedo = raster.as_mut().and_then(|r| {
-        r.request(
-            rt.material?,
-            exterior.ready.as_ref().and_then(|p| p.material),
-            &textures,
-            &materials,
-        );
+        r.request(rt.material?, page_material, &textures, &materials);
         r.current()
     });
     let same = match (&rt.owner, camera) {
         (None, None) => true,
         (Some(o), Some(e)) => {
             o.eye == e
+                && !published.rejected(rt.serial)
                 && o.albedo == albedo
+                && o.uncertain_caster == uncertain_caster
                 && o.exterior_revision == exterior_revision
                 && o.crossing == pilot.crossings
                 && o.space == pilot.space
@@ -308,6 +316,7 @@ fn drive(
             published.expected = Some(rt.serial);
             rt.owner = Some(Owner {
                 albedo,
+                uncertain_caster,
                 exterior_revision,
                 space: pilot.space.clone(),
                 revision,
@@ -368,21 +377,25 @@ fn drive(
         Ok(true) => {
             let lo = Vec3::from_array(job.room.bounds.min);
             let extent = Vec3::from_array(job.room.bounds.max) - lo;
-            rt.published = Some(
-                commands
-                    .spawn((
-                        IrradianceVolume {
-                            voxels: job.atlas.clone(),
-                            intensity: 1.,
-                            ..default()
-                        },
-                        bevy::pbr::IrradianceVolumeCoverage,
-                        job.owner.layers.clone(),
-                        Transform::from_translation(lo + extent * 0.5).with_scale(extent),
-                    ))
-                    .id(),
-            );
-            published.volume = Some((job.owner.clone(), job.id, job.atlas.id()));
+            let probe = commands
+                .spawn((
+                    IrradianceVolume {
+                        voxels: job.atlas.clone(),
+                        intensity: 1.,
+                        ..default()
+                    },
+                    bevy::pbr::IrradianceVolumeCoverage,
+                    job.owner.layers.clone(),
+                    Transform::from_translation(lo + extent * 0.5).with_scale(extent),
+                ))
+                .id();
+            rt.published = Some(probe);
+            published.volume = Some(view::Volume {
+                owner: job.owner.clone(),
+                generation: job.id,
+                atlas: job.atlas.id(),
+                probe,
+            });
             info!(
                 "ray_irradiance publish space={} room_revision={} generation={} crossing={} eye={:?} layers={:?}",
                 job.owner.space,
@@ -420,7 +433,17 @@ fn start_load(
         .clone();
     let (vfs, world, slots) = (rt.vfs.clone(), index.0.clone(), index.2.clone());
     let settings = rt.settings.clone();
-    let material = rt.owner.as_ref().and_then(|o| o.albedo).and(rt.material);
+    let material = rt.owner.as_ref().and_then(|owner| {
+        owner
+            .uncertain_caster
+            .map(scene::HitMaterial::UnknownOpacity)
+            .or_else(|| {
+                owner
+                    .albedo
+                    .and(rt.material)
+                    .map(scene::HitMaterial::Textured)
+            })
+    });
     let stamp = rt.packed_stamp.clone();
     rt.load = Some((
         rt.serial,

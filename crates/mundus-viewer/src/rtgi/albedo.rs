@@ -4,17 +4,17 @@ use bevy::{
     math::Affine2,
     mesh::UvChannel,
     prelude::*,
-    render::render_resource::{SamplerId, TextureId, TextureViewId},
+    render::render_resource::{Face, SamplerId, TextureId, TextureViewId},
 };
 use bevy::{
     pbr::PreparedMaterial,
     render::{
-        RenderApp,
+        Render, RenderApp, RenderSystems,
         erased_render_asset::ErasedRenderAssets,
         extract_resource::{ExtractResource, ExtractResourcePlugin},
         material_bind_groups::MaterialBindGroupAllocators,
         render_asset::RenderAssets,
-        renderer::{RenderDevice, RenderGraph},
+        renderer::RenderDevice,
         texture::GpuImage,
     },
 };
@@ -104,7 +104,39 @@ pub(super) fn install(app: &mut App) {
         .add_plugins(ExtractResourcePlugin::<Raster>::default());
     app.sub_app_mut(RenderApp)
         .insert_resource(Enabled)
-        .add_systems(RenderGraph, confirm.before(super::gpu::update));
+        .add_systems(
+            Render,
+            (confirm, suppress_stale_volume)
+                .chain()
+                .in_set(RenderSystems::PrepareMeshes),
+        );
+}
+
+fn suppress_stale_volume(
+    published: Res<super::view::Published>,
+    raster: Res<Raster>,
+    mut views: Query<&mut bevy::pbr::RenderViewLightProbes<bevy::light::IrradianceVolume>>,
+) {
+    let Some(volume) = &published.volume else {
+        return;
+    };
+    let Some(expected) = volume.owner.albedo else {
+        return;
+    };
+    if raster.current() == Some(expected) && !published.rejected(volume.generation) {
+        return;
+    }
+    if published.reject(volume.generation) {
+        info!(
+            "ray_irradiance reject_raster_binding generation={} atlas={:?}",
+            volume.generation, volume.atlas
+        );
+    }
+    // Gather already mapped cluster entity indices during extraction. Suppress
+    // only this producer's exact volume before PrepareResources uploads them.
+    for mut probes in &mut views {
+        probes.suppress_coverage_volume(volume.probe.into(), volume.atlas);
+    }
 }
 
 fn confirm(
@@ -175,6 +207,15 @@ pub(super) struct Binding {
     pub sampler: SamplerId,
 }
 
+pub(super) fn opaque_caster(mat: &StandardMaterial) -> bool {
+    mat.alpha_mode == AlphaMode::Opaque
+        && mat.cull_mode == Some(Face::Back)
+        && !mat.double_sided
+        && mat.depth_map.is_none()
+        && mat.diffuse_transmission == 0.
+        && mat.specular_transmission == 0.
+}
+
 impl Selection {
     pub(super) fn resolve(index: &SceneIndex, id: &str) -> Result<Self, String> {
         let base = *index
@@ -219,11 +260,10 @@ impl Selection {
         // back to unknown until its actual raster state is supported again.
         (mat.base_color_texture.as_ref()?.id() == image
             && mat.base_color == Color::srgb(r, g, b)
-            && mat.alpha_mode == AlphaMode::Opaque
+            && opaque_caster(mat)
             && mat.base_color_channel == UvChannel::Uv0
             && mat.uv_transform == Affine2::IDENTITY
             && !mat.unlit
-            && !mat.double_sided
             && mat.metallic == 0.
             && mat.metallic_roughness_texture.is_none()
             && mat.normal_map_texture.is_none())
@@ -239,6 +279,115 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_culling_parallax_or_transmission_cannot_certify_a_shadow_hit() {
+        assert!(opaque_caster(&StandardMaterial::default()));
+        for material in [
+            StandardMaterial {
+                cull_mode: None,
+                ..default()
+            },
+            StandardMaterial {
+                cull_mode: Some(Face::Front),
+                ..default()
+            },
+            StandardMaterial {
+                depth_map: Some(Handle::default()),
+                ..default()
+            },
+            StandardMaterial {
+                diffuse_transmission: 0.1,
+                ..default()
+            },
+            StandardMaterial {
+                specular_transmission: 0.1,
+                ..default()
+            },
+        ] {
+            assert!(!opaque_caster(&material));
+        }
+    }
+
+    #[test]
+    fn first_prepare_rejects_mismatching_coverage_and_a_late_receipt_cannot_restore_it() {
+        use crate::rtgi::{
+            Owner,
+            view::{Published, Volume},
+        };
+        use bevy::{camera::visibility::RenderLayers, ecs::system::RunSystemOnce};
+
+        let expected = Binding {
+            candidate: Candidate {
+                material: AssetId::default(),
+                image: AssetId::default(),
+                gpu: TextureId::new(),
+                mip: 0,
+            },
+            view: TextureViewId::new(),
+            sampler: SamplerId::new(),
+        };
+        for changed in [
+            Binding {
+                sampler: SamplerId::new(),
+                ..expected
+            },
+            Binding {
+                view: TextureViewId::new(),
+                ..expected
+            },
+        ] {
+            let mut world = World::new();
+            let probe = world.spawn_empty().id();
+            let eye = world.spawn_empty().id();
+            let owner = Owner {
+                albedo: Some(expected),
+                uncertain_caster: None,
+                exterior_revision: 1,
+                space: "room".into(),
+                revision: 1,
+                crossing: 0,
+                layers: RenderLayers::layer(1),
+                eye,
+            };
+            world.init_resource::<Published>();
+            let mut published = world.resource_mut::<Published>();
+            published.volume = Some(Volume {
+                owner: owner.clone(),
+                generation: 1,
+                atlas: AssetId::default(),
+                probe,
+            });
+            published.expected = Some(1);
+            published.acknowledge(1);
+            let raster = Raster {
+                requested: Some(expected.candidate),
+                ..default()
+            };
+            *raster.prepared.lock().unwrap() = Some(expected);
+            let prepared = raster.prepared.clone();
+            world.insert_resource(raster);
+            world.run_system_once(suppress_stale_volume).unwrap();
+            assert!(world.resource::<Published>().capture_ready());
+            *prepared.lock().unwrap() = Some(changed);
+            world.run_system_once(suppress_stale_volume).unwrap();
+            world.resource::<Published>().acknowledge(1);
+            assert!(!world.resource::<Published>().capture_ready());
+            *prepared.lock().unwrap() = Some(expected);
+            world.run_system_once(suppress_stale_volume).unwrap();
+            assert!(world.resource::<Published>().rejected(1));
+
+            let mut published = world.resource_mut::<Published>();
+            let volume = published.volume.as_mut().unwrap();
+            volume.generation = 2;
+            volume.owner.albedo = None;
+            published.expected = Some(2);
+            published.acknowledge(2);
+            *prepared.lock().unwrap() = Some(changed);
+            world.run_system_once(suppress_stale_volume).unwrap();
+            assert!(world.resource::<Published>().capture_ready());
+        }
+    }
 
     #[test]
     fn replacing_resident_gpu_tail_under_the_same_image_id_revokes_the_sample() {

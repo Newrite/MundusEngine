@@ -9,10 +9,11 @@ use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     camera::{Exposure, Hdr, RenderTarget, visibility::RenderLayers},
     light::{EnvironmentMapLight, GlobalAmbientLight, IrradianceVolume},
-    pbr::IrradianceVolumeCoverage,
+    pbr::{IrradianceVolumeCoverage, RenderViewLightProbes},
     prelude::*,
     render::{
-        RenderPlugin,
+        Render, RenderApp, RenderPlugin, RenderSystems,
+        extract_resource::{ExtractResource, ExtractResourcePlugin},
         settings::{Backends, WgpuSettings},
         view::{
             DebandDither, Tonemapping,
@@ -43,6 +44,7 @@ enum Stage {
     #[default]
     Lit,
     OtherOwner,
+    RejectedBinding,
     Stale,
     Empty,
     Legacy,
@@ -70,6 +72,21 @@ struct Fixture {
     volume: Entity,
     targets: [Handle<Image>; 2],
     blue_specular: Handle<Image>,
+}
+
+#[derive(Resource, Clone, Default, ExtractResource)]
+#[extract_app(RenderApp)]
+struct Suppressed(Option<(Entity, AssetId<Image>)>);
+
+fn suppress(
+    target: Res<Suppressed>,
+    mut views: Query<&mut RenderViewLightProbes<IrradianceVolume>>,
+) {
+    if let Some((entity, atlas)) = target.0 {
+        for mut probes in &mut views {
+            probes.suppress_coverage_volume(entity.into(), atlas);
+        }
+    }
 }
 
 fn main() -> Result<AppExit, Box<dyn Error>> {
@@ -134,6 +151,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     .add_systems(Startup, setup)
     .add_systems(Update, capture);
     field::install(&mut app);
+    app.init_resource::<Suppressed>()
+        .add_plugins(ExtractResourcePlugin::<Suppressed>::default());
+    app.sub_app_mut(RenderApp)
+        .add_systems(Render, suppress.in_set(RenderSystems::PrepareMeshes));
     #[cfg(feature = "dlaa")]
     if enable_dlaa {
         dlaa::observe_resolution::<bevy::anti_alias::dlss::DlssSuperResolutionFeature>(&mut app);
@@ -377,6 +398,16 @@ fn capture(
                 Stage::OtherOwner
             }
             Stage::OtherOwner => {
+                // Native DLAA accumulates history. Give that arm convergence
+                // frames; the plain raster arm rejects on the captured frame.
+                #[cfg(feature = "dlaa")]
+                if proof.dlaa {
+                    commands.insert_resource(Suppressed(Some((fixture.volume, field.atlas.id()))));
+                }
+                Stage::RejectedBinding
+            }
+            Stage::RejectedBinding => {
+                commands.insert_resource(Suppressed(None));
                 // The GPU atlas stays lit. Withdraw the stale owner from PBR
                 // immediately, before the replacement has been traced.
                 commands.entity(fixture.volume).remove::<IrradianceVolume>();
@@ -461,6 +492,11 @@ fn capture(
         return;
     }
     proof.requested = true;
+    if proof.stage == Stage::RejectedBinding {
+        // Both screenshot targets copy this frame. The still-lit atlas and its
+        // original cluster slot remain present and the other owner is untouched.
+        commands.insert_resource(Suppressed(Some((fixture.volume, field.atlas.id()))));
+    }
     for (layer, target) in fixture.targets.iter().enumerate() {
         commands.spawn(Screenshot::image(target.clone())).observe(
             move |mut event: On<ScreenshotCaptured>,
@@ -518,7 +554,9 @@ fn valid_pixel(stage: Stage, owner: [f64; 3], other: [f64; 3], full_red: f64) ->
     };
     let diffuse = match stage {
         Stage::Lit | Stage::OtherOwner => red > 20.0 && green < 3.0,
-        Stage::Stale | Stage::Empty => red < 3.0 && (green - other[1]).abs() < 3.0,
+        Stage::RejectedBinding | Stage::Stale | Stage::Empty => {
+            red < 3.0 && (green - other[1]).abs() < 3.0
+        }
         Stage::Partial => {
             // A 32x32 patch centered on x=0 samples both columns equally.
             // The ratio is linear radiance, measured through an sRGB8 target.

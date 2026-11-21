@@ -323,7 +323,12 @@ pub(super) fn load(
 
 pub(super) struct Sources<'a> {
     pub stamp: &'a std::sync::OnceLock<Option<[u8; 32]>>,
-    pub material: Option<super::albedo::Selection>,
+    pub material: Option<HitMaterial>,
+}
+
+pub(super) enum HitMaterial {
+    Textured(super::albedo::Selection),
+    UnknownOpacity(usize),
 }
 
 pub(super) fn paged(
@@ -399,7 +404,7 @@ pub(super) fn paged(
 }
 
 struct Read {
-    material: Option<super::albedo::Selection>,
+    material: Option<HitMaterial>,
     placements: Vec<Placement>,
     sun: Option<Sun>,
     bytes: u64,
@@ -423,11 +428,17 @@ fn assemble(
         start,
     } = input;
     let sun = sun.ok_or("room has no authored bounce source")?;
-    let material = material.filter(|s| {
-        placements
-            .iter()
-            .any(|p| p.base == world.base_objects[s.base].id)
-    });
+    let (material, uncertain_caster) = match material {
+        Some(HitMaterial::Textured(s))
+            if placements
+                .iter()
+                .any(|p| p.base == world.base_objects[s.base].id) =>
+        {
+            (Some(s), None)
+        }
+        Some(HitMaterial::UnknownOpacity(base)) => (None, Some(base)),
+        _ => (None, None),
+    };
     let portals = world.portals.iter().filter_map(|p| {
         p.endpoints(&space.id)
             .map(|(e, _)| (e.pose, p.frame_half_size))
@@ -498,7 +509,7 @@ fn assemble(
             key,
             p.pose,
             linear(base.color),
-            if !base.alpha.is_opaque() {
+            if !base.alpha.is_opaque() || uncertain_caster == Some(base_slot) {
                 2
             } else if material.is_some_and(|s| s.base == base_slot) {
                 4

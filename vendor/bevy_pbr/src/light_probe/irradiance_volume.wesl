@@ -11,6 +11,7 @@ import package::render::clustered_forward::ClusterableObjectIndexRanges;
 
 // Matches RenderLightProbeFlags::IRRADIANCE_VOLUME_COVERAGE.
 const LIGHT_PROBE_FLAG_IRRADIANCE_VOLUME_COVERAGE = 4u;
+const LIGHT_PROBE_FLAG_IRRADIANCE_VOLUME_INACTIVE = 8u;
 
 @if(IRRADIANCE_VOLUMES_ARE_USABLE)
 
@@ -41,6 +42,9 @@ fn sample_irradiance_volumes(
         // If there was no irradiance volume found, we're done.
         if (query_result.texture_index < 0) {
             break;
+        }
+        if ((query_result.flags & LIGHT_PROBE_FLAG_IRRADIANCE_VOLUME_INACTIVE) != 0u) {
+            continue;
         }
 
         // If we're lightmapped, and the irradiance volume contributes no diffuse

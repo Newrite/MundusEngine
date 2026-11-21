@@ -31,14 +31,30 @@ pub(super) fn retain_layout(mut commands: Commands, cameras: Query<Entity, Viewe
 #[derive(Resource, Default, Clone, ExtractResource)]
 #[extract_app(RenderApp)]
 pub(crate) struct Published {
-    pub(super) volume: Option<(Owner, u64, AssetId<Image>)>,
+    pub(super) volume: Option<Volume>,
     pub(super) expected: Option<u64>,
     rendered: Arc<AtomicU64>,
+    rejected: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+pub(super) struct Volume {
+    pub owner: Owner,
+    pub generation: u64,
+    pub atlas: AssetId<Image>,
+    pub probe: Entity,
 }
 
 impl Published {
     pub(crate) fn capture_ready(&self) -> bool {
-        self.expected == Some(self.rendered.load(Ordering::Acquire))
+        self.expected
+            .is_some_and(|id| id == self.rendered.load(Ordering::Acquire) && !self.rejected(id))
+    }
+    pub(super) fn rejected(&self, id: u64) -> bool {
+        id <= self.rejected.load(Ordering::Acquire)
+    }
+    pub(super) fn reject(&self, id: u64) -> bool {
+        self.rejected.fetch_max(id, Ordering::AcqRel) < id
     }
     pub(super) fn acknowledge(&self, generation: u64) {
         // Extraction and completed GPU readbacks can report different frames.
@@ -68,9 +84,18 @@ pub(super) fn observe(
     cache: Res<PipelineCache>,
     mut last: Local<Option<RasterReceipt>>,
 ) {
-    let Some((owner, id, atlas)) = &published.volume else {
+    let Some(Volume {
+        owner,
+        generation: id,
+        atlas,
+        ..
+    }) = &published.volume
+    else {
         return;
     };
+    if published.rejected(*id) {
+        return;
+    }
     if last.is_some_and(|receipt| {
         receipt.generation == *id
             && receipt.atlas_bound

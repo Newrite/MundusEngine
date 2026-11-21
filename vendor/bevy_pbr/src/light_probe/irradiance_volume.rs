@@ -150,7 +150,7 @@ use core::{num::NonZero, ops::Deref};
 use bevy_asset::AssetId;
 
 use crate::{
-    add_cubemap_texture_view, binding_arrays_are_usable, RenderLightProbeFlags,
+    binding_arrays_are_usable, RenderLightProbeFlags,
     RenderViewLightProbes, MAX_VIEW_LIGHT_PROBES,
 };
 
@@ -225,14 +225,15 @@ impl<'a> RenderViewIrradianceVolumeBindGroupEntries<'a> {
         let mut sampler = None;
 
         if let Some(irradiance_volumes) = render_view_irradiance_volumes {
-            for &cubemap_id in &irradiance_volumes.binding_index_to_textures {
-                add_cubemap_texture_view(
-                    &mut texture_views,
-                    &mut sampler,
-                    cubemap_id,
-                    images,
-                    fallback_image,
-                );
+            for (index, &id) in irradiance_volumes.binding_index_to_textures.iter().enumerate() {
+                if !irradiance_volumes.inactive_bindings[index]
+                    && let Some(image) = images.get(id)
+                {
+                    texture_views.push(&*image.texture_view);
+                    sampler.get_or_insert(&image.sampler);
+                } else {
+                    texture_views.push(&*fallback_image.d3.texture_view);
+                }
             }
         }
 
@@ -255,7 +256,10 @@ impl<'a> RenderViewIrradianceVolumeBindGroupEntries<'a> {
         fallback_image: &'a FallbackImage,
     ) -> RenderViewIrradianceVolumeBindGroupEntries<'a> {
         if let Some(irradiance_volumes) = render_view_irradiance_volumes
-            && let Some(irradiance_volume) = irradiance_volumes.render_light_probes.first()
+            && let Some(irradiance_volume) = irradiance_volumes
+                .render_light_probes
+                .iter()
+                .find(|probe| probe.irradiance_active())
             && irradiance_volume.texture_index >= 0
             && let Some(image_id) = irradiance_volumes
                 .binding_index_to_textures
