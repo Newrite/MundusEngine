@@ -10,7 +10,7 @@ use bevy::{
         Exposure, Hdr, RenderTarget,
         visibility::{NoFrustumCulling, RenderLayers},
     },
-    core_pipeline::prepass::DepthPrepass,
+    core_pipeline::prepass::{DeferredPrepass, DepthPrepass},
     light::{Atmosphere, AtmosphereEnvironmentMapLight, atmosphere::ScatteringMedium},
     pbr::{AtmosphereSettings, SkipUnusedSkinnedMeshBindGroups},
     prelude::*,
@@ -155,6 +155,7 @@ fn target(size: UVec2) -> Image {
 fn setup(
     mut commands: Commands,
     pilot: Res<Pilot>,
+    stream: Res<Stream>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
@@ -259,6 +260,13 @@ fn setup(
             NoIndirectDrawing,
         ))
         .id();
+    if stream.static_mesh_batch_deferred {
+        // A material handle is shared across views. Both eyes need the
+        // deferred phases, including the portal when its RTT is reactivated.
+        for camera in [main_camera, portal_camera] {
+            commands.entity(camera).insert(DeferredPrepass);
+        }
+    }
     commands.insert_resource(Surface {
         material,
         size,
@@ -481,6 +489,12 @@ mod tests {
             world.init_resource::<Assets<Image>>();
             world.init_resource::<Assets<Aperture>>();
             world.init_resource::<Assets<ScatteringMedium>>();
+            let mut stream = Stream::new(
+                std::sync::Arc::new(mundus_vfs::Vfs::new(vec![])),
+                std::time::Duration::ZERO,
+            );
+            stream.static_mesh_batch_deferred = scenic;
+            world.insert_resource(stream);
             world.spawn((Window::default(), PrimaryWindow));
             world.insert_resource(Pilot {
                 space: "yard".into(),
@@ -511,6 +525,9 @@ mod tests {
             assert_eq!(far(portal), legacy_far);
             assert!(world.get::<DepthPrepass>(main).is_some());
             assert!(world.get::<DepthPrepass>(portal).is_some());
+            for camera in [main, portal] {
+                assert_eq!(world.get::<DeferredPrepass>(camera).is_some(), scenic);
+            }
             assert_eq!(world.get::<Hdr>(main).is_some(), scenic);
             assert!(world.get::<Hdr>(portal).is_none());
             assert!(world.get::<AtmosphereSettings>(portal).is_none());

@@ -516,6 +516,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     stream.static_mesh_batch_gpu_bytes = settings.static_mesh_batch_gpu_bytes;
     stream.static_mesh_batch_cell_meters = settings.static_mesh_batch_cell_meters;
     stream.static_mesh_batch_spatial_lod = settings.static_mesh_batch_spatial_lod;
+    stream.static_mesh_batch_deferred = settings.static_mesh_batch_deferred;
     stream.placement_page_apply_budget =
         std::time::Duration::from_micros(settings.placement_page_apply_budget_us.get());
     stream.placement_page_jobs = settings.placement_page_jobs;
