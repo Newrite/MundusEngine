@@ -587,6 +587,16 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if settings.tracy {
         render::turn_probe::install(&mut app);
     }
+    if settings.terrain_publish_before_motion && author.is_none() {
+        app.add_systems(
+            Update,
+            terrain::publish_before_motion
+                .after(portal::fly)
+                .after(route::drive_terrain_flight)
+                .before(route::sample_flight_guard)
+                .before(portal::advance),
+        );
+    }
     if let Some(editor) = author {
         app.insert_resource(editor);
         if edit_route.is_none() && large_edit_route.is_none() && authoring_route.is_none() {
@@ -623,6 +633,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             (
                 route::drive_terrain_flight
                     .after(route::drive)
+                    .before(portal::advance),
+                route::sample_flight_guard
+                    .after(route::drive_terrain_flight)
                     .before(portal::advance),
                 route::record_terrain_flight.after(terrain::update),
             ),

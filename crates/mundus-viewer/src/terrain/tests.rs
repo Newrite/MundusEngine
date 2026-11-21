@@ -1063,15 +1063,158 @@ fn movement_waits_for_the_diagonal_edge_core_and_keeps_rotation_when_held() {
     assert_eq!(held.rotation, target.rotation.to_array());
     f.terrain = f.world.remove_resource::<TerrainStream>().unwrap();
     f.rooms = f.world.remove_resource::<Stream>().unwrap();
-    f.confirm();
+    let Stage::Uploading { ready, .. } = &mut f.terrain.job.as_mut().unwrap().stage else {
+        unreachable!()
+    };
+    *ready = true;
+    let charge = f.terrain.reserved;
     f.world.insert_resource(f.terrain);
     f.world.insert_resource(f.rooms);
+    // An unconsumed render acknowledgement cannot satisfy the ordinary movement guard.
     f.world.resource_mut::<Motion>().0 = Some(target);
+    f.world.run_system_once(advance).unwrap();
+    assert_eq!(
+        f.world.resource::<Pilot>().pose.translation,
+        start.to_array()
+    );
+    f.world
+        .init_resource::<bevy::ecs::message::Messages<AppExit>>();
+    f.world.resource_mut::<Motion>().0 = Some(target);
+    f.world.run_system_once(publish_before_motion).unwrap();
+    let terrain = f.world.resource::<TerrainStream>();
+    assert_eq!(terrain.flight_coverage("yard", proposed), Some((9, 9)));
+    assert_eq!(terrain.reserved, charge);
+    assert!(terrain.job.is_none());
+    assert_eq!(f.world.resource::<Stream>().terrain_draw_count("yard"), 9);
     f.world.run_system_once(advance).unwrap();
     assert_eq!(
         f.world.resource::<Pilot>().pose.translation,
         proposed.to_array()
     );
+}
+
+#[test]
+fn motion_publication_checks_owner_epoch_demand_and_confirmation() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.upload_at([1, 0], 0, true);
+    let publish = |f: &mut Fixture, center| {
+        f.terrain
+            .publish_motion_core(
+                "yard",
+                center,
+                &mut f.rooms,
+                &mut f.world.commands(),
+                &mut test_residency_budget(),
+            )
+            .unwrap();
+        assert!(f.terrain.job.is_some());
+        assert!(f.terrain.rooms["yard"].pages.is_empty());
+    };
+    publish(&mut f, [5, 5]); // The proposed core no longer needs the old direction.
+    f.terrain.job.as_mut().unwrap().stale = true;
+    publish(&mut f, [1, 0]);
+    f.terrain.job.as_mut().unwrap().stale = false;
+    f.terrain.job.as_mut().unwrap().request.edit_epoch = 1;
+    publish(&mut f, [1, 0]);
+    f.terrain.job.as_mut().unwrap().request.edit_epoch = 0;
+    f.terrain.rooms.get_mut("yard").unwrap().revision += 1;
+    f.terrain.job.as_mut().unwrap().request.revision += 1;
+    publish(&mut f, [1, 0]); // Authoritative Stream still owns revision 0.
+    f.terrain.rooms.get_mut("yard").unwrap().revision = 0;
+    f.terrain.job.as_mut().unwrap().request.revision = 0;
+    f.rooms
+        .terrain_changes
+        .insert("yard".into(), Default::default());
+    publish(&mut f, [1, 0]);
+    f.rooms.terrain_changes.clear();
+    let Stage::Uploading { ready, .. } = &mut f.terrain.job.as_mut().unwrap().stage else {
+        unreachable!()
+    };
+    *ready = false;
+    publish(&mut f, [1, 0]);
+    let source = f.terrain.rooms["yard"].source.clone();
+    f.rooms
+        .register_test_terrain("yard", f.world.spawn_empty().id(), source);
+    let Stage::Uploading { ready, .. } = &mut f.terrain.job.as_mut().unwrap().stage else {
+        unreachable!()
+    };
+    *ready = true;
+    publish(&mut f, [1, 0]);
+}
+
+#[test]
+fn motion_publication_leaves_portal_crossings_to_the_portal_guard() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.rooms.mark_test_view_ready("yard");
+    f.upload_at([0, 0], 0, true);
+    let mut index = mundus_world::WorldIndex::from_bytes(include_bytes!(
+        "../../../../data/portal-lab/world/portal-lab/index.json"
+    ))
+    .unwrap();
+    index.spaces[0].id = "yard".into();
+    index.portals[0].a.space = "yard".into();
+    index.portals[0].a.pose.translation = [1., 1.65, 16.];
+    let index = crate::SceneIndex::new(Arc::new(index));
+    for x in [1., 4.] {
+        let pilot = Pilot {
+            space: "yard".into(),
+            pose: crate::pose(Transform::from_xyz(x, 1.65, 17.)),
+            open: true,
+            crossings: 0,
+            blocked: 0,
+        };
+        f.terrain
+            .publish_step(
+                &pilot,
+                Some(Transform::from_xyz(x, 1.65, 15.)),
+                &index,
+                &mut f.rooms,
+                &mut f.world.commands(),
+            )
+            .unwrap();
+        assert_eq!(f.terrain.job.is_some(), x == 1.);
+    }
+}
+
+#[test]
+fn motion_publication_spends_the_shared_budget_and_retains_pending_owners() {
+    let mut f = Fixture::grid(64, 64, false);
+    f.upload_at([1, 0], 0, true);
+    let mut first = f.terrain.job.take().unwrap();
+    first.request.generation = 31;
+    f.terrain.coarse_jobs.push_back(first);
+    f.upload_at([1, 1], 0, true);
+    f.terrain.job.as_mut().unwrap().request.generation = 32;
+    let charge = f.terrain.reserved;
+    let mut budget = timed_residency_budget(Duration::from_micros(1_100));
+    f.terrain
+        .publish_motion_core(
+            "yard",
+            [1, 0],
+            &mut f.rooms,
+            &mut f.world.commands(),
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(budget.completed, 1);
+    assert_eq!(
+        f.terrain.rooms["yard"]
+            .page([1, 1])
+            .unwrap()
+            .coarse
+            .request
+            .generation,
+        32
+    );
+    assert_eq!(
+        f.terrain.coarse_jobs.front().unwrap().request.generation,
+        31
+    );
+    assert!(budget.run(|| Some(())).is_none());
+    assert_eq!(f.terrain.reserved, charge);
+    f.poll(); // Normal Update attaches the other job exactly once.
+    assert_eq!(f.rooms.terrain_draw_count("yard"), 2);
+    assert_eq!(f.terrain.reserved, charge);
 }
 
 #[test]

@@ -844,8 +844,6 @@ pub(crate) fn drive(
     mut route: ResMut<TerrainFlightRoute>,
     time: Res<Time<Real>>,
     pilot: Res<Pilot>,
-    stream: Res<Stream>,
-    terrain: Res<TerrainStream>,
     mut motion: ResMut<Motion>,
 ) {
     let before = pilot.pose;
@@ -870,11 +868,22 @@ pub(crate) fn drive(
     route.sample = Some(MotionSample {
         before,
         proposed,
-        coverage: Coverage::at(&terrain, &pilot.space, eye.translation),
-        room_ready: stream.ready(&pilot.space),
+        coverage: Coverage::default(),
+        room_ready: false,
         delta: time.delta(),
         speed,
     });
+}
+
+pub(crate) fn sample_guard(
+    mut route: ResMut<TerrainFlightRoute>,
+    pilot: Res<Pilot>,
+    stream: Res<Stream>,
+    terrain: Res<TerrainStream>,
+) {
+    let sample = route.sample.as_mut().expect("drive sampled motion");
+    sample.coverage = Coverage::at(&terrain, &pilot.space, sample.proposed.translation.into());
+    sample.room_ready = stream.ready(&pilot.space);
 }
 
 #[expect(

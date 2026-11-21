@@ -75,15 +75,26 @@ def replay(flight, terrain, origin, width, counts):
     event = next(events, None)
     holds, stages = [], Counter()
     fully_prepared = same_update_publications = 0
+    early_attachments = accepted_early_rows = 0
     space = None
     for i, row in enumerate(flight, 1):
         space = space or row["space"]
         require(row["space"] == space, f"row {i}: flight space changed")
-        # drive() samples the guard before terrain::update() on row i.
+        # The optional motion publisher runs before the guard. Other events for
+        # this frame belong to the regular terrain update or subsequent extract.
+        early = set()
+        while event is not None and int(event["frame"]) == i and event.get("before_motion") == "true":
+            require(event["event"] == "attach" and event["lod"] == "coarse" and event["space"] == space,
+                    f"row {i}: unexpected pre-motion event")
+            pages.event(event)
+            early.add((int(event["page_x"]), int(event["page_z"])))
+            early_attachments += 1
+            event = next(events, None)
         moving_leg = int(row["leg"]) > 0
         blockers = []
         if moving_leg:
             core = window(row, "proposed", origin, width, counts)
+            require(early <= set(core), f"row {i}: early attachment outside proposed core")
             missing = [c for c in core if c not in pages.resident]
             require((len(core), len(core) - len(missing)) ==
                     (int(row["proposed_required"]), int(row["proposed_confirmed"])),
@@ -97,10 +108,12 @@ def replay(flight, terrain, origin, width, counts):
                 holds.append({"flight_row": i, "leg": int(row["leg"]), "room_ready_before": row["room_ready_before"],
                               "interval_ms": float(row["frame_interval_ms"]), "missing": blockers})
             elif row["guard"] == "accepted":
+                accepted_early_rows += bool(early)
                 require(not missing and row["room_ready_before"] == "true", f"row {i}: accepted without coverage")
         while event is not None and int(event["frame"]) <= i:
             frame = int(event["frame"])
             require(frame == i, f"row {i}: unordered terrain frame {frame}")
+            require(event.get("before_motion", "false") == "false", f"row {i}: invalid or out-of-order motion phase")
             if event["space"] == space:
                 pages.event(event)
             event = next(events, None)
@@ -119,6 +132,7 @@ def replay(flight, terrain, origin, width, counts):
                     all(c in pages.resident for c in core), f"row {i}: actual eye lacks confirmed coverage")
     require(space is not None and event is None, "empty flight or unjoined terrain frame")
     return {"held_rows": len(holds), "held_recorder_intervals_ms": sum(h["interval_ms"] for h in holds),
+            "pre_motion_attachments": early_attachments, "accepted_rows_with_pre_motion_attachments": accepted_early_rows,
             "missing_page_observations_by_last_event": dict(stages),
             "held_rows_all_missing_gpu_ready": fully_prepared,
             "held_rows_all_missing_gpu_ready_and_attached_this_update": same_update_publications, "holds": holds}
