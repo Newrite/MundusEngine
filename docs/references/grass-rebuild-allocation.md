@@ -56,3 +56,32 @@ The measurements above compiled the fork's Rust test crate against the exact wor
 The direct writer still made 20 heap requests on 21 dirty fields. The sorted ECS query rows, gathered `Input` values and accepted `Plan` list each allocate at field scale. Their borrows cannot escape the invocation. A missing image, style or baked ground returns before dirty flags are cleared, allowing the next invocation to retry. This is the next shared-scope allocator experiment. Record each list's element size and capacity, then compare separate standard reservations with a single scoped hybrid for all three. Keep ordinary allocation as overflow, exercise pending-asset retry and measure whether alignment and fallback cancel the saved heap calls. For the 1,024-field mixed workload, 125 additional chance lists remain candidates for direct iteration.
 
 The VFS verifier's up-to-64-KiB buffer has one reader owner and can use a standard reusable vector. Terrain cooking should first avoid constructing temporary mesh payloads that it never serializes. Cross-frame jobs, published tables and GPU resources need completion-based ownership. Rust 1.100 smoke tests for `stack-allocator`, `bumpalo`, `bump-scope` and `blink-alloc` established API compatibility. Any broader adoption needs measurements on a specific owner and workload. [Earlier candidate audit](../goals/tamriel/STATE.md#сверка-goal-и-исследование-аллокаторов-на-59a454f)
+
+## Three borrowed lists in one scope
+
+The follow-up on `codex/grass-borrowed-scratch-experiment` (source `4e587e3`) put the sorted query rows, gathered inputs and accepted plans into one 8 KiB hybrid allocator per Bevy system. At 48/208/40 bytes per item respectively, the three lists consume 6,216 bytes for 21 fields. The allocator takes 8,200 bytes including its cursor and stays with the system between calls. The scope resets on success and pending-asset returns. Oversized lists use and free heap blocks through the allocator fallback. All published tables use the exact-capacity direct writer.
+
+The native paired test passed exact output comparison on every size transition. Thirty headless field tests passed, including missing-style retry, storage-limit handling and holding a 64-field snapshot as the live table shrinks to one. For timing, both backends went through the same test-only allocator dispatch. After a separate run with competing builds, five more processes ran on a reserved CPU lane with the renderers and compilers stopped.
+
+| Phase | System p50 / p95 / p99 µs | Scoped p50 / p95 / p99 µs | Heap calls System / scoped | Peak extra live heap bytes System / scoped |
+| --- | ---: | ---: | ---: | ---: |
+| 21 fields | 9.4 / 9.9 / 12.3 | 9.3 / 9.6 / 13.2 | 20 / 17 | 17,864 / 11,648 |
+| 1,024 fields | 875.9 / 1042.1 / 1160.1 | 887.9 / 1084.4 / 1168.6 | 161 / 161 | 1,418,668 / 1,418,668 |
+| 21 after unload | 9.3 / 9.5 / 11.1 | 9.3 / 9.4 / 10.8 | 20 / 17 | 17,864 / 11,648 |
+
+The entries above are medians of per-process percentiles. Rotation balances run positions but gives some pairs the same predecessor frequently. The stress median changed direction between the contended and quiet runs even though all three lists overflowed in both. The small case cut three heap requests, and its p99 increased in the quiet set. Keep the direct writer in the viewer. The arena remains a separately reproducible experiment with no established frame-time benefit.
+
+The current worktree at `F:/MundusEngine/.worktrees/environment-render` holds both sets under `artifacts/grass-allocator/`. The `9acd894/` directory contains `count.log`, `samples-1.log` through `samples-5.log`, the first timing run, viewer check and default field tests. The `4e587e3/` directory contains `scoped-count.log`, `scoped-fields-tests.log`, `scoped-samples-1.log` through `scoped-samples-5.log` (contended) and `quiet-scoped-1.log` through `quiet-scoped-5.log`. These are local artifacts.
+
+From a clean checkout of `codex/grass-borrowed-scratch-experiment` containing `4e587e3`, run the standalone fork with Rust 1.100 on Windows:
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path $PWD 'target/grass-scoped-probe'
+$manifest = 'vendor/bevy_grass/Cargo.toml'
+cargo test --manifest-path $manifest --release -j 2 --lib --features scoped-rebuild fields::tests:: -- --test-threads=1
+cargo test --manifest-path $manifest --release -j 2 --lib --features probe-count,scoped-rebuild fields::tests::probe::dirty_rebuild -- --ignored --nocapture --test-threads=1
+$env:MUNDUS_GRASS_RAW = '1'
+foreach ($run in 1..5) {
+    cargo test --manifest-path $manifest --release -j 2 --lib --features rebuild-probe,scoped-rebuild fields::tests::probe::dirty_rebuild -- --ignored --nocapture --test-threads=1
+}
+```
