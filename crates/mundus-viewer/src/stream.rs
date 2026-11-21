@@ -63,7 +63,11 @@ mod draw_lod;
 #[cfg(test)]
 mod placement_page_tests;
 mod placement_pages;
+mod shared_spatial;
+pub(crate) use shared_spatial::apply_shared_spatial_lods;
 mod spatial;
+#[cfg(test)]
+mod visible_shadow_tests;
 use draw_lod::{DrawLodTrace, SpatialDraw};
 use placement_pages::{PageRoom, PageWork};
 
@@ -348,6 +352,8 @@ struct MeshGroup {
     spatial_count: usize,
     view_revision: Option<(u64, bool)>,
     available_meshes: [Option<AssetId<Mesh>>; 3],
+    shared_mesh: Option<AssetId<Mesh>>,
+    shared_draws: BTreeSet<usize>,
     // Placements using the shared handle. Each spatial batch owns its member list.
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
@@ -367,6 +373,8 @@ struct HeldSkins {
 }
 
 pub(crate) struct BoundPlacement<'a> {
+    pub room: Entity,
+    pub mesh_slot: usize,
     pub record: &'a Placement,
     pub entity: Entity,
     pub mesh: AssetId<Mesh>,
@@ -439,6 +447,7 @@ pub struct Stream {
     retiring_skins: Vec<RetiringSkins>,
     /// Changes when the placement inputs visible to demand are published or removed.
     placement_revision: u64,
+    shared_spatial: shared_spatial::Scan,
     failed: HashMap<String, u64>,
     edit_epoch: u64,
     pub(crate) terrain_changes: BTreeMap<String, TerrainChanges>,
@@ -519,6 +528,7 @@ impl Stream {
             held_skins: default(),
             retiring_skins: default(),
             placement_revision: 0,
+            shared_spatial: default(),
             failed: HashMap::new(),
             edit_epoch: 0,
             terrain_changes: BTreeMap::new(),
@@ -629,9 +639,10 @@ impl Stream {
         if let Some(room) = room {
             for draws in room.draw_sets() {
                 for (&slot, group) in &draws.mesh_groups {
-                    let next = meshes.startup_slot(
+                    let next = meshes.startup_slot_for_room(
                         slot,
                         group.bound,
+                        Some(room.root),
                         group.draws.iter().map(|&d| {
                             let (entity, cached, _) = draws.assets[d];
                             let physical = physical_meshes.get(entity).ok().map(|mesh| mesh.id());
@@ -656,9 +667,9 @@ impl Stream {
         }
         // A stale projection or missing physical group cannot make a required slot disappear.
         for slot in meshes.main_slots() {
-            slots
-                .entry(slot)
-                .or_insert_with(|| meshes.startup_slot(slot, None, std::iter::empty()));
+            slots.entry(slot).or_insert_with(|| {
+                meshes.startup_slot_for_room(slot, None, None, std::iter::empty())
+            });
         }
         let slots: Vec<_> = slots.into_values().collect();
         let confirmed = slots.iter().filter(|s| s.ready()).count();
@@ -853,6 +864,8 @@ impl Stream {
                     .count()
             });
         Some(BoundPlacement {
+            room: room.root,
+            mesh_slot: draws.index.subject(p.ordinal).mesh?,
             record: &p.record,
             entity,
             mesh: mesh?,
@@ -876,13 +889,13 @@ impl Stream {
         geometry: &mut MeshStream,
         projected: &PlacementDemand,
         commands: &mut Commands,
-        clock: impl FnMut() -> Instant,
+        mut clock: impl FnMut() -> Instant,
     ) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.bind").entered();
         let mut budget = crate::frame_budget::FrameBudget::new(
             Duration::from_micros(self.skin_settings.install_budget_us.get()),
-            clock,
+            &mut clock,
         );
         self.skin_installs.run(&mut budget, |name, page, slot| {
             use crate::skin::InstallStep;
@@ -926,9 +939,11 @@ impl Stream {
         if let Some(trace) = &mut self.draw_lod_trace {
             trace.release(geometry.frame())?;
         }
+        let mut palette_changed = false;
         for (name, room) in &mut self.resident {
-            bind_draw_geometry(
-                name,
+            let identity = (name.as_str(), room.root);
+            palette_changed |= bind_draw_geometry(
+                identity,
                 &mut room.placements,
                 &mut room.preparation,
                 geometry,
@@ -938,8 +953,8 @@ impl Stream {
             )?;
             if let Some(pages) = &mut room.pages {
                 for page in pages.resident.values_mut() {
-                    bind_draw_geometry(
-                        name,
+                    palette_changed |= bind_draw_geometry(
+                        identity,
                         &mut page.draws,
                         &mut page.preparation,
                         geometry,
@@ -949,6 +964,9 @@ impl Stream {
                     )?;
                 }
             }
+        }
+        if palette_changed {
+            self.shared_spatial.palette_changed();
         }
         if let Some(trace) = &mut self.draw_lod_trace {
             trace.flush()?;
@@ -1140,14 +1158,15 @@ impl Stream {
 }
 
 fn bind_draw_geometry(
-    name: &str,
+    (name, room_root): (&str, Entity),
     room: &mut PlacementDraws,
     preparation: &mut Preparation,
     geometry: &mut MeshStream,
     projected: &PlacementDemand,
     commands: &mut Commands,
     trace: &mut Option<DrawLodTrace>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
+    let mut palette_changed = false;
     let shadows = preparation.shadows();
     let view = (projected.revision, shadows);
     let project = projected.draw_pixels(name, shadows);
@@ -1161,10 +1180,21 @@ fn bind_draw_geometry(
             let available = choices.handles();
             let detail = available[1].is_some();
             let view_changed = detail && group.view_revision != Some(view);
-            if view_changed || available != group.available_meshes {
+            let changed = view_changed || available != group.available_meshes;
+            palette_changed |= available != group.available_meshes;
+            // A new optional target cannot trigger a mandatory scan. Only
+            // already-bound shared draws need synchronous revalidation.
+            let shared = group.shared_mesh.and_then(|bound| {
+                geometry
+                    .shared_spatial_tier(slot, room_root)
+                    .filter(|(_, id, _)| *id == bound)
+            });
+            let revoked = group.shared_mesh.is_some() && shared.is_none();
+            if changed || revoked {
                 #[cfg(feature = "tracy")]
                 let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
-                for &draw in &group.draws[..group.spatial_count] {
+                let previous = group.shared_mesh;
+                let mut bind = |draw| -> io::Result<bool> {
                     let lod = room
                         .static_draws
                         .lod_mut(draw)
@@ -1172,37 +1202,60 @@ fn bind_draw_geometry(
                     if view_changed {
                         lod.pixels = project(lod);
                     }
-                    let (chosen, chosen_id) = choices.choose(lod.pixels).expect("confirmed group");
+                    let base = choices.choose(lod.pixels).expect("confirmed group");
                     let (entity, current, material) = &mut room.assets[draw];
-                    if *current == Some(chosen_id) {
-                        continue;
+                    let was_shared = previous.is_some() && *current == previous;
+                    if was_shared
+                        && choices
+                            .prefer_shared(base, lod.pixels, shared)
+                            .is_some_and(|(_, id)| *current == Some(id))
+                    {
+                        return Ok(false);
                     }
-                    *current = Some(chosen_id);
-                    commands
-                        .entity(*entity)
-                        .insert(Mesh3d(geometry.confirmed_handle(chosen).clone()));
-                    if let Some(trace) = &mut *trace {
-                        trace.bind(
-                            geometry,
+                    let (tier, id) = base;
+                    if *current != Some(id) {
+                        commands
+                            .entity(*entity)
+                            .insert(Mesh3d(geometry.confirmed_handle(tier).clone()));
+                        *current = Some(id);
+                        if let Some(trace) = &mut *trace {
+                            trace.bind(
+                                geometry,
+                                name,
+                                room.root,
+                                draw,
+                                slot,
+                                tier.level,
+                                id,
+                                lod.members.len(),
+                            )?;
+                        }
+                        geometry.attachments(
+                            tier,
                             name,
-                            room.root,
-                            draw,
-                            slot,
-                            chosen.level,
-                            chosen_id,
-                            lod.members.len(),
-                        )?;
+                            lod.members.iter().map(|&member| {
+                                (room.mesh_placements[member].record.as_ref(), *material)
+                            }),
+                        );
                     }
-                    geometry.attachments(
-                        chosen,
-                        name,
-                        lod.members.iter().map(|&member| {
-                            (room.mesh_placements[member].record.as_ref(), *material)
-                        }),
-                    );
+                    Ok(was_shared)
+                };
+                if changed {
+                    for &draw in &group.draws[..group.spatial_count] {
+                        if bind(draw)? {
+                            group.shared_draws.remove(&draw);
+                        }
+                    }
+                } else {
+                    for draw in std::mem::take(&mut group.shared_draws) {
+                        bind(draw)?;
+                    }
                 }
                 group.view_revision = detail.then_some(view);
                 group.available_meshes = available;
+                if group.shared_draws.is_empty() {
+                    group.shared_mesh = None;
+                }
             }
         }
         if group.bound == Some(id) {
@@ -1238,7 +1291,7 @@ fn bind_draw_geometry(
             }),
         );
     }
-    Ok(())
+    Ok(palette_changed)
 }
 
 fn pipeline_ready(cache: &PipelineCache, id: CachedRenderPipelineId) -> Result<bool, String> {
