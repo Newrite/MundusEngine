@@ -42,6 +42,7 @@ fn tick(f: &mut Fixture) {
     t.overview
         .update(
             t.frame,
+            Instant::now(),
             &t.vfs,
             t.delay,
             t.device_limit,
@@ -528,11 +529,13 @@ fn admitted_overview_cut_can_publish_after_several_direct_center_changes() {
 fn admitted_overview_retention_has_a_spatial_and_progress_bound() {
     let mut f = moving_proposal();
     let cut = &mut f.terrain.overview.rooms.get_mut("yard").unwrap().1;
-    let frame = f.terrain.frame;
-    cut.proposal.as_mut().unwrap().last_progress = Some(frame);
-    assert!(cut.can_finish_near([MOTION_CENTER_RADIUS, 0], frame));
-    assert!(!cut.can_finish_near([MOTION_CENTER_RADIUS + 1, 0], frame));
-    assert!(!cut.can_finish_near([1, 0], frame + MAX_UPDATES_WITHOUT_PROGRESS + 1));
+    let now = Instant::now();
+    let timeout = Duration::from_millis(200);
+    cut.proposal.as_mut().unwrap().last_progress = Some(now);
+    assert!(cut.can_finish_near([MOTION_CENTER_RADIUS, 0], now, timeout));
+    assert!(!cut.can_finish_near([MOTION_CENTER_RADIUS + 1, 0], now, timeout));
+    assert!(cut.can_finish_near([1, 0], now + timeout, timeout));
+    assert!(!cut.can_finish_near([1, 0], now + timeout + Duration::from_nanos(1), timeout));
 }
 
 #[test]

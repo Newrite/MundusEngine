@@ -222,6 +222,7 @@ impl TerrainStream {
     pub(super) fn schedule_edits(
         &mut self,
         order: &[Arc<str>],
+        budget: &mut FrameBudget<impl FnMut() -> Instant>,
         stream: &mut Stream,
         commands: &mut Commands,
         editor: Option<&Editor>,
@@ -252,28 +253,53 @@ impl TerrainStream {
                 if e.remaining_gpu <= free + retiring {
                     return Ok(true);
                 }
-                let mut reclaim = 0;
-                let mut victim = None;
-                for &coord in e.remaining.iter().chain(e.staged.keys()) {
-                    let i = room.source.index(coord).expect("dirty coordinate");
-                    if let Some(fine) = &room.pages[&i].fine {
-                        reclaim += fine.allocation.request.cost.gpu;
-                        victim = Some(i);
-                        if e.remaining_gpu <= free + retiring + reclaim {
-                            break;
+                let held = e.phase == EditPhase::Held;
+                let shortfall = e.remaining_gpu - (free + retiring);
+                let planned = budget.run(|| {
+                    let room = &self.rooms[name];
+                    let edits = &room.edits;
+                    let mut reclaim = 0;
+                    let mut victims = Vec::new();
+                    for &coord in edits.remaining.iter().chain(edits.staged.keys()) {
+                        let index = room.source.index(coord).expect("dirty coordinate");
+                        if let Some(fine) = &room.pages[&index].fine {
+                            reclaim += fine.allocation.request.cost.gpu;
+                            victims.push(index);
+                            if reclaim >= shortfall {
+                                break;
+                            }
                         }
                     }
-                }
-                if e.remaining_gpu <= free + retiring + reclaim {
-                    self.downgrade(
-                        name,
-                        victim.expect("reclaimable fine allocation"),
-                        stream,
-                        commands,
-                    )?;
+                    if reclaim < shortfall {
+                        return Some(Ok(None));
+                    }
+                    // A whole seam must be reclaimable before displacing any of its Fine draws.
+                    let first = victims.pop().expect("positive reclaim shortfall");
+                    Some(
+                        self.downgrade(name, first, stream, commands)
+                            .map(|()| Some(victims)),
+                    )
+                });
+                let Some(planned) = planned else {
+                    self.needs_work = true;
+                    return Ok(true);
+                };
+                if let Some(mut victims) = planned? {
+                    while self.retired.len() < RETIREMENT_BACKLOG {
+                        let Some(result) = budget.run(|| {
+                            let index = victims.pop()?;
+                            Some(self.downgrade(name, index, stream, commands))
+                        }) else {
+                            break;
+                        };
+                        result?;
+                    }
+                    if !victims.is_empty() {
+                        self.needs_work = true;
+                    }
                     return Ok(true);
                 }
-                if e.phase != EditPhase::Held {
+                if !held {
                     self.rooms.get_mut(name).unwrap().edits.phase = EditPhase::Held;
                     info!(
                         "terrain edit {} in {} waiting for GPU budget",

@@ -207,7 +207,12 @@ impl Fixture {
     fn service_coarse(&mut self) -> bool {
         IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(1).build());
         self.terrain
-            .schedule(&mut self.rooms, &mut self.world.commands(), None)
+            .schedule(
+                &mut test_residency_budget(),
+                &mut self.rooms,
+                &mut self.world.commands(),
+                None,
+            )
             .unwrap();
         if let Some(job) = &mut self.terrain.job {
             assert_eq!(job.request.lod, TerrainLod::Coarse);
@@ -232,7 +237,22 @@ impl Fixture {
     fn schedule(&mut self) {
         IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(1).build());
         self.terrain
-            .schedule(&mut self.rooms, &mut self.world.commands(), None)
+            .schedule(
+                &mut test_residency_budget(),
+                &mut self.rooms,
+                &mut self.world.commands(),
+                None,
+            )
+            .unwrap();
+    }
+
+    fn reconcile(&mut self, budget: &mut FrameBudget<impl FnMut() -> Instant>) {
+        self.terrain
+            .withdraw_editor_terrain(&mut self.rooms, &mut self.world.commands())
+            .unwrap();
+        self.terrain.residency_scan.requested = true;
+        self.terrain
+            .reconcile(budget, &mut self.rooms, &mut self.world.commands())
             .unwrap();
     }
 
@@ -275,6 +295,163 @@ impl Fixture {
                 &mut self.world.commands(),
             )
             .unwrap();
+    }
+}
+
+fn test_residency_budget() -> FrameBudget<fn() -> Instant> {
+    FrameBudget::new(Duration::MAX, Instant::now)
+}
+
+fn timed_residency_budget(unit: Duration) -> FrameBudget<impl FnMut() -> Instant> {
+    let mut stamp = Instant::now();
+    FrameBudget::new(Duration::from_micros(1_000), move || {
+        let now = stamp;
+        stamp += unit;
+        now
+    })
+}
+
+#[test]
+fn residency_scan_resumes_after_a_protected_prefix_and_keeps_retirements_charged() {
+    let mut f = Fixture::grid(16, 16, false);
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.eye = Some(Vec2::new(33., 1.));
+    room.cores.first = Some([2, 0]);
+    for x in 0..=4 {
+        f.upload(x, 0, true);
+        f.poll();
+    }
+    assert_eq!(f.terrain.counts("yard").0, 5);
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.eye = Some(Vec2::splat(1.));
+    room.cores.first = Some([0, 0]);
+    let initial_charge = f.terrain.reserved;
+
+    // One work unit can overrun, even when the candidate scan visits a protected page.
+    for expected_index in 0..=2 {
+        let mut budget = timed_residency_budget(Duration::from_micros(1_100));
+        f.reconcile(&mut budget);
+        assert_eq!(
+            f.terrain.residency_scan.after.as_ref().unwrap().1,
+            expected_index
+        );
+        assert_eq!(budget.completed, 1);
+        assert!(f.terrain.retired.is_empty());
+    }
+    let mut budget = timed_residency_budget(Duration::from_micros(350));
+    f.reconcile(&mut budget);
+    assert_eq!(budget.completed, 3);
+    assert_eq!(budget.spent, Duration::from_micros(1_050));
+    assert_eq!(f.terrain.counts("yard").0, 3);
+    assert_eq!(f.terrain.retired.len(), 2);
+    assert_eq!(f.terrain.reserved, initial_charge);
+    assert!(f.terrain.level("yard", [0, 0]).is_some());
+    f.release();
+    assert!(f.terrain.reserved < initial_charge);
+}
+
+#[test]
+fn coarse_recovery_gets_the_shared_time_before_optional_retirement() {
+    let mut f = Fixture::grid(16, 16, false);
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.eye = Some(Vec2::new(33., 1.));
+    room.cores.first = Some([2, 0]);
+    for x in 0..=4 {
+        f.upload(x, 0, true);
+        f.poll();
+    }
+    let room = f.terrain.rooms.get_mut("yard").unwrap();
+    room.eye = Some(Vec2::splat(1.));
+    room.cores.first = Some([0, 0]);
+    f.terrain.budgets.gpu_bytes = f.terrain.reserved;
+    f.terrain.residency_scan.requested = true;
+    f.terrain.coarse_recovery = Some(CoarseRecovery {
+        after: Some(("yard".into(), 2)),
+        spare_coarse: true,
+        revisit: false,
+    });
+
+    let mut budget = timed_residency_budget(Duration::from_micros(1_100));
+    f.terrain
+        .schedule(&mut budget, &mut f.rooms, &mut f.world.commands(), None)
+        .unwrap();
+    f.terrain
+        .reconcile(&mut budget, &mut f.rooms, &mut f.world.commands())
+        .unwrap();
+    assert_eq!(budget.completed, 1);
+    assert_eq!(f.terrain.retired.len(), 1);
+    assert!(f.terrain.residency_scan.after.is_none());
+    assert!(f.terrain.job.is_none());
+    assert_eq!(f.terrain.reserved, f.terrain.budgets.gpu_bytes);
+    assert!(f.terrain.level("yard", [0, 0]).is_some());
+    assert!(f.terrain.level("yard", [3, 0]).is_none());
+    assert!(f.terrain.level("yard", [4, 0]).is_some());
+}
+
+#[test]
+fn edit_pressure_batches_only_reclaimable_fine_and_keeps_old_coarse_until_ack() {
+    fn fixture() -> Fixture {
+        let mut f = Fixture::new(2, true);
+        for x in 0..2 {
+            f.upload(x, 0, true);
+            f.poll();
+        }
+        for x in 0..2 {
+            let coarse = &f.terrain.rooms["yard"].page([x, 0]).unwrap().coarse.request;
+            let allocation = Allocation {
+                request: Request {
+                    lod: TerrainLod::Fine,
+                    ..coarse.clone()
+                },
+                buffers: Uploaded {
+                    surface: Buffer::new(Mesh::from(Cuboid::default()), &mut f.meshes),
+                    grass: vec![],
+                    counts: default(),
+                },
+            };
+            f.terrain.reserved += allocation.request.cost.gpu;
+            f.terrain
+                .attach(allocation, &mut f.rooms, &mut f.world.commands())
+                .unwrap();
+        }
+        f.terrain.budgets.gpu_bytes = f.terrain.reserved;
+        f.terrain
+            .changed("yard", 1, [[0, 0], [1, 0]].into())
+            .unwrap();
+        f
+    }
+
+    for (unit, retired) in [(350, 2), (1_100, 1)] {
+        let mut f = fixture();
+        let old = [0, 1].map(|x| f.terrain.coarse_binding("yard", [x, 0]));
+        let charged = f.terrain.reserved;
+        let mut budget = timed_residency_budget(Duration::from_micros(unit));
+        f.terrain
+            .schedule(&mut budget, &mut f.rooms, &mut f.world.commands(), None)
+            .unwrap();
+        assert_eq!(budget.completed, retired);
+        assert_eq!(f.terrain.retired.len(), retired);
+        assert_eq!(f.terrain.reserved, charged);
+        assert!(f.terrain.job.is_none());
+
+        if retired == 1 {
+            f.terrain
+                .schedule(
+                    &mut timed_residency_budget(Duration::from_micros(unit)),
+                    &mut f.rooms,
+                    &mut f.world.commands(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(f.terrain.retired.len(), 2);
+        }
+        assert_eq!(
+            [0, 1].map(|x| f.terrain.coarse_binding("yard", [x, 0])),
+            old
+        );
+        assert!(f.terrain.job.is_none());
+        f.release();
+        assert!(f.terrain.reserved < charged);
     }
 }
 
@@ -539,7 +716,12 @@ fn read_or_gpu_pressure_holds_the_confirmed_coarse_handle_without_a_job() {
             f.terrain.budgets.gpu_bytes = pinned + fine_cost.gpu - 1;
         }
         f.terrain
-            .schedule(&mut f.rooms, &mut f.world.commands(), None)
+            .schedule(
+                &mut test_residency_budget(),
+                &mut f.rooms,
+                &mut f.world.commands(),
+                None,
+            )
             .unwrap();
         assert!(f.terrain.held_page("yard", [0, 0]));
         assert!(f.terrain.settled());
@@ -715,9 +897,7 @@ fn losing_admission_during_last_group_upload_cannot_revive_a_partial_seam() {
     let room = f.terrain.rooms.get_mut("yard").unwrap();
     room.allowed = false;
     room.main = false;
-    f.terrain
-        .reconcile(&mut f.rooms, &mut f.world.commands())
-        .unwrap();
+    f.reconcile(&mut test_residency_budget());
     f.poll();
     assert!(f.terrain.job.as_ref().unwrap().stale);
     f.terrain.rooms.get_mut("yard").unwrap().allowed = true;
@@ -752,7 +932,12 @@ fn replacement_requires_room_for_the_whole_group_even_if_one_page_fits() {
     assert_eq!(epoch, 2);
     f.terrain.changed("yard", epoch, dirty).unwrap();
     f.terrain
-        .schedule(&mut f.rooms, &mut f.world.commands(), None)
+        .schedule(
+            &mut test_residency_budget(),
+            &mut f.rooms,
+            &mut f.world.commands(),
+            None,
+        )
         .unwrap();
     let status = f.terrain.edit_status("yard").unwrap();
     assert_eq!(
@@ -801,11 +986,9 @@ fn repeated_window_traversal_keeps_page_and_draw_records_bounded_at_the_window_b
         f.terrain.admit_views("yard").unwrap();
         for _ in 0..26 {
             let before = f.terrain.counts("yard").0;
-            f.terrain
-                .reconcile(&mut f.rooms, &mut f.world.commands())
-                .unwrap();
+            f.reconcile(&mut test_residency_budget());
             let after = f.terrain.counts("yard").0;
-            assert!(before - after <= 1);
+            assert!(after <= before);
             if !f.terrain.retired.is_empty() {
                 assert_eq!(f.terrain.reserved, 25 * page_bytes);
                 assert!(f.terrain.rooms["yard"].covered());
@@ -1182,7 +1365,12 @@ fn grass_limit_charges_the_whole_fine_page_before_building() {
         let coarse = f.terrain.binding("yard", [0, 0]);
         f.terrain.budgets.gpu_bytes = coarse_bytes + expected_bytes - 1;
         f.terrain
-            .schedule(&mut f.rooms, &mut f.world.commands(), None)
+            .schedule(
+                &mut test_residency_budget(),
+                &mut f.rooms,
+                &mut f.world.commands(),
+                None,
+            )
             .unwrap();
         assert!(f.terrain.held_page("yard", [0, 0]));
         assert!(f.terrain.job.is_none());
@@ -1191,7 +1379,12 @@ fn grass_limit_charges_the_whole_fine_page_before_building() {
 
         f.terrain.budgets.gpu_bytes += 1;
         f.terrain
-            .schedule(&mut f.rooms, &mut f.world.commands(), None)
+            .schedule(
+                &mut test_residency_budget(),
+                &mut f.rooms,
+                &mut f.world.commands(),
+                None,
+            )
             .unwrap();
         let job = f.terrain.job.take().unwrap();
         assert_eq!(job.request.lod, TerrainLod::Fine);

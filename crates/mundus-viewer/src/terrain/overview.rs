@@ -21,15 +21,13 @@ use std::{
     io::{self, BufWriter, Write},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_READ_JOBS: usize = 8;
 const MAX_UPLOAD_JOBS: usize = 8;
 // Level three always splits within eight base pages of the proposal's center.
 const MOTION_CENTER_RADIUS: u32 = 8;
-// Ordinary overview reads confirmed two updates after request in the flight trace.
-const MAX_UPDATES_WITHOUT_PROGRESS: u64 = 12;
 mod edit;
 
 #[cfg(test)]
@@ -97,7 +95,7 @@ struct Proposal {
     admitted: bool,
     held_at: Option<u64>,
     oversize: bool,
-    last_progress: Option<u64>,
+    last_progress: Option<Instant>,
 }
 
 impl Cut {
@@ -139,23 +137,22 @@ impl Cut {
         continuing
     }
 
-    fn can_finish_near(&self, center: Cell, frame: u64) -> bool {
+    fn can_finish_near(&self, center: Cell, now: Instant, stall_timeout: Duration) -> bool {
         self.driver.is_some_and(|(anchor, refined)| {
             refined && in_radius(center, anchor, MOTION_CENTER_RADIUS)
         }) && self.proposal.as_ref().is_some_and(|p| {
             p.admitted
-                && (p
-                    .last_progress
-                    .is_some_and(|progress| frame - progress <= MAX_UPDATES_WITHOUT_PROGRESS)
-                    || self.complete())
+                && (p.last_progress.is_some_and(|progress| {
+                    now.saturating_duration_since(progress) <= stall_timeout
+                }) || self.complete())
         })
     }
 
-    fn note_progress(&mut self, key: CoverTile, frame: u64) {
+    fn note_progress(&mut self, key: CoverTile, now: Instant) {
         if let Some(p) = &mut self.proposal
             && p.keys.contains(&key)
         {
-            p.last_progress = Some(frame);
+            p.last_progress = Some(now);
         }
     }
     fn near_owns(&self, coord: Cell) -> bool {
@@ -290,6 +287,8 @@ pub(super) struct Overview {
     ledger: Ledger,
     rooms: BTreeMap<Arc<str>, (Entity, Cut)>,
     jobs: Vec<Job>,
+    update_time: Instant,
+    stall_timeout: Duration,
 }
 
 fn write_tile_keys<'a>(
@@ -447,7 +446,15 @@ impl Overview {
             },
             rooms: default(),
             jobs: vec![],
+            update_time: Instant::now(),
+            stall_timeout: Duration::from_millis(
+                crate::config::DEFAULT_TERRAIN_OVERVIEW_STALL_TIMEOUT_MS.get(),
+            ),
         })
+    }
+
+    pub(super) fn set_stall_timeout(&mut self, timeout: Duration) {
+        self.stall_timeout = timeout;
     }
 
     pub(super) fn settled(&self) -> bool {
@@ -474,6 +481,7 @@ impl Overview {
     pub(super) fn update(
         &mut self,
         frame: u64,
+        now: Instant,
         vfs: &Arc<Vfs>,
         delay: Duration,
         device_limit: u64,
@@ -489,6 +497,7 @@ impl Overview {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.terrain_overview").entered();
         self.ledger.frame = frame;
+        self.update_time = now;
         // Room roots own draw entities. On replacement, only asset handles need retirement.
         let gone: Vec<_> = self
             .rooms
@@ -549,7 +558,7 @@ impl Overview {
                     let refined = !cut.active.is_empty();
                     let driver = (center, refined);
                     if cut.driver != Some(driver) {
-                        if continuing && cut.can_finish_near(center, frame) {
+                        if continuing && cut.can_finish_near(center, now, self.stall_timeout) {
                             next_after_publish = Some(center);
                         } else {
                             self.retarget(space, room, &mut cut, center, device_limit)?;
@@ -695,7 +704,7 @@ impl Overview {
                     && j.ticket.root == room.root
                     && j.ticket.key == key
             }) {
-                last_progress = Some(self.ledger.frame);
+                last_progress = Some(self.update_time);
                 continue;
             }
             let Some(cost) = room.source.overview_cost(key.tile) else {
@@ -775,7 +784,7 @@ impl Overview {
                 view: if room.main { "main" } else { "portal" },
             };
             self.spawn(ticket, room, vfs, delay, snapshot)?;
-            p.last_progress = Some(self.ledger.frame);
+            p.last_progress = Some(self.update_time);
         }
         Ok(())
     }
@@ -852,7 +861,7 @@ impl Overview {
                         if job.ticket.edit_epoch == 0
                             && let Some((_, cut)) = self.rooms.get_mut(&job.ticket.space)
                         {
-                            cut.note_progress(job.ticket.key, self.ledger.frame);
+                            cut.note_progress(job.ticket.key, self.update_time);
                         }
                         job.stage = Stage::Uploading {
                             buffer: pages.surface(built.mesh, built.compact)?,
@@ -928,7 +937,7 @@ impl Overview {
                     .get_mut(&allocation.ticket.space)
                     .expect("live job")
                     .1;
-                cut.note_progress(allocation.ticket.key, self.ledger.frame);
+                cut.note_progress(allocation.ticket.key, self.update_time);
                 cut.assets.insert(allocation.ticket.key, allocation);
             }
         }
@@ -1029,6 +1038,7 @@ impl Overview {
 
     pub(super) fn observe(
         &mut self,
+        now: Instant,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
         gpu: &compact::Gpu,
@@ -1049,6 +1059,12 @@ impl Overview {
                     self.ledger.confirmed += job.ticket.cost.gpu;
                     self.ledger
                         .note("gpu_ready", &job.ticket, Some(buffer.mesh.id()), 0)?;
+                    if !job.stale
+                        && job.ticket.edit_epoch == 0
+                        && let Some((_, cut)) = self.rooms.get_mut(&job.ticket.space)
+                    {
+                        cut.note_progress(job.ticket.key, now);
+                    }
                     *result = Some(Ok(()));
                 }
                 Err(error) => *result = Some(Err(error)),

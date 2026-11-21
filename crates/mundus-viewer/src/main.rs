@@ -541,6 +541,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         )?
         .with_coarse_jobs(settings.terrain_coarse_jobs)
         .with_edit_capture_budget(settings.terrain_edit_capture_budget_us)
+        .with_residency_budget(settings.terrain_residency_budget_us)
+        .with_overview_stall_timeout(settings.terrain_overview_stall_timeout_ms)
         .with_appearance(settings.terrain_colors, settings.terrain_grass),
     )
     .insert_resource(settings.exterior_view)
