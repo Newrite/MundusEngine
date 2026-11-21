@@ -6,7 +6,7 @@
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) i: vec3<u32>) {
     let size = textureDimensions(gbuffer);
-    let p = vec2<i32>(size.x / 2u, size.y / select(2u, 4u, i.x == 1u));
+    let p = vec2<i32>(size / vec2<u32>(2u, select(2u, 4u, i.x == 1u)));
     let values = textureLoad(gbuffer, p, 0);
     let base = 6u * i.x;
     for (var k = 0u; k < 4u; k++) {

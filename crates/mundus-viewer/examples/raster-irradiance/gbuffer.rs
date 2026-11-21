@@ -10,6 +10,18 @@ use bevy::{
     },
 };
 
+#[test]
+fn stock_gbuffer_pixel_reader_validates() {
+    use wgpu::naga::{
+        front::wgsl::parse_str,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+    let module = parse_str(include_str!("gbuffer.wgsl")).unwrap();
+    Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .unwrap();
+}
+
 pub(super) fn install(app: &mut App) {
     app.sub_app_mut(RenderApp)
         .init_resource::<Shot>()
