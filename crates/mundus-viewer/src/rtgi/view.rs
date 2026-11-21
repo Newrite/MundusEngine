@@ -41,7 +41,8 @@ impl Published {
         self.expected == Some(self.rendered.load(Ordering::Acquire))
     }
     pub(super) fn acknowledge(&self, generation: u64) {
-        self.rendered.store(generation, Ordering::Release);
+        // Extraction and completed GPU readbacks can report different frames.
+        self.rendered.fetch_max(generation, Ordering::Release);
     }
 }
 
@@ -139,6 +140,8 @@ mod tests {
         state.acknowledge(10);
         assert!(!state.capture_ready());
         state.acknowledge(11);
+        assert!(state.capture_ready());
+        state.acknowledge(10);
         assert!(state.capture_ready());
         state.expected = None;
         assert!(!state.capture_ready());
