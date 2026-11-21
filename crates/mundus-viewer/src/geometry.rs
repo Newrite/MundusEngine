@@ -933,18 +933,47 @@ impl MeshStream {
         self.note("request", tier, Some(allocation), None, 0, None);
     }
 
+    pub(crate) fn retiring(&self, mesh: AssetId<Mesh>) -> bool {
+        self.retired.iter().any(|(_, id)| *id == mesh)
+    }
+
     pub fn attachments<'a>(
         &mut self,
         tier: Tier,
         space: &str,
         members: impl ExactSizeIterator<Item = (&'a mundus_world::Placement, AssetId<StandardMaterial>)>,
     ) {
+        if self.trace.is_none() {
+            return;
+        }
+        let id = self
+            .confirmed(tier)
+            .expect("attached confirmed mesh")
+            .mesh
+            .id();
+        self.attachments_at(tier, id, space, members);
+    }
+
+    pub(super) fn attachments_at<'a>(
+        &mut self,
+        tier: Tier,
+        id: AssetId<Mesh>,
+        space: &str,
+        members: impl ExactSizeIterator<Item = (&'a mundus_world::Placement, AssetId<StandardMaterial>)>,
+    ) {
         let Some(trace) = &self.trace else { return };
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.attachment_log").entered();
-        let l = self.confirmed(tier).expect("attached confirmed mesh");
-        let generation = Some(l.allocation);
-        let id = l.mesh.id();
+        let generation = self
+            .confirmed(tier)
+            .filter(|l| l.mesh.id() == id)
+            .map(|l| l.allocation)
+            .or_else(|| {
+                self.retired
+                    .iter()
+                    .find(|(r, mesh)| r.tier == tier && *mesh == id)
+                    .map(|(r, _)| *r)
+            });
         match trace.attachments {
             MeshAttachments::Summary => self.note(
                 "attach_group",
@@ -1072,11 +1101,14 @@ fn render_mesh(geometry: MeshGeometry) -> io::Result<DecodedMesh> {
 }
 
 pub fn update(
+    mut publications: Option<ResMut<bevy::pbr::StaticMeshLodRequests>>,
     mut stream: ResMut<Stream>,
     projected: Res<PlacementDemand>,
     mut geometry: ResMut<MeshStream>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
+    (mut meshes, mut inverse_bindposes): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Assets<SkinnedMeshInverseBindposes>>,
+    ),
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -1092,7 +1124,12 @@ pub fn update(
         return;
     }
     geometry.schedule();
-    if let Err(err) = stream.bind_geometry(&mut geometry, &projected, &mut commands) {
+    if let Err(err) = stream.bind_geometry_with_publications(
+        &mut geometry,
+        &projected,
+        &mut commands,
+        publications.as_deref_mut(),
+    ) {
         error!("mesh draw LOD trace: {err}");
         exit.write(AppExit::error());
     }

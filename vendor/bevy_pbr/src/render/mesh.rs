@@ -1,7 +1,10 @@
 mod static_instances;
 mod shadow_lods;
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
-pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
+pub use static_instances::{
+    StaticLodOutcome, StaticLodReceipt, StaticLodTicket, StaticLodUploadBudget, StaticMeshInstanceBuffers,
+    StaticMeshInstances, StaticMeshLodRequests, StaticMeshUploadStats,
+};
 
 use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
@@ -656,6 +659,37 @@ pub struct MeshInputUniform {
 pub struct PreviousMeshInputUniform {
     /// The model transform, an affine 4×3 matrix transposed to 3×4.
     pub world_from_local: [Vec4; 3],
+}
+
+/// Geometry fields shared by the stock GPU input and a direct static LOD publication.
+#[derive(Clone, Copy)]
+struct MeshInputGeometry {
+    first_vertex_index: u32,
+    first_index_index: u32,
+    index_count: u32,
+    metadata_index: u32,
+}
+
+impl MeshInputGeometry {
+    fn resolve(allocator: &MeshAllocator, mesh: AssetId<Mesh>) -> Self {
+        let vertex = allocator.mesh_vertex_slice(&mesh);
+        let index = allocator.mesh_index_slice(&mesh);
+        Self {
+            first_vertex_index: vertex.as_ref().map_or(0, |s| s.range.start),
+            first_index_index: index.as_ref().map_or(0, |s| s.range.start),
+            index_count: index.or(vertex).map_or(0, |s| s.range.end - s.range.start),
+            metadata_index: allocator
+                .mesh_metadata_slice(&mesh)
+                .map_or(0, |s| s.range.start),
+        }
+    }
+
+    fn apply(self, uniform: &mut MeshInputUniform) {
+        uniform.first_vertex_index = self.first_vertex_index;
+        uniform.first_index_index = self.first_index_index;
+        uniform.index_count = self.index_count;
+        uniform.metadata_index = self.metadata_index;
+    }
 }
 
 impl BufferDataInput for MeshInputUniform {
@@ -1485,23 +1519,6 @@ impl RenderMeshInstanceGpuBuilder {
         };
         self.shared.material_bindings_index = mesh_material_binding_id;
 
-        let (first_vertex_index, vertex_count) =
-            match mesh_allocator.mesh_vertex_slice(&self.shared.asset_id.into()) {
-                Some(mesh_vertex_slice) => (
-                    mesh_vertex_slice.range.start,
-                    mesh_vertex_slice.range.end - mesh_vertex_slice.range.start,
-                ),
-                None => (0, 0),
-            };
-        let (mesh_is_indexed, first_index_index, index_count) =
-            match mesh_allocator.mesh_index_slice(&self.shared.asset_id.into()) {
-                Some(mesh_index_slice) => (
-                    true,
-                    mesh_index_slice.range.start,
-                    mesh_index_slice.range.end - mesh_index_slice.range.start,
-                ),
-                None => (false, 0, 0),
-            };
         let current_skin_index = match skin_uniforms.skin_byte_offset(entity) {
             Some(skin_index) => skin_index.index(),
             None => u32::MAX,
@@ -1522,11 +1539,6 @@ impl RenderMeshInstanceGpuBuilder {
             None => u32::MAX,
         };
 
-        let metadata_index = mesh_allocator
-            .mesh_metadata_slice(&self.shared.asset_id.into())
-            .map(|mesh_metadata_slice| mesh_metadata_slice.range.start)
-            .unwrap_or(0);
-
         // Create the mesh input uniform.
         let material_slot = u32::from(self.shared.material_bindings_index.slot);
         debug_assert!(
@@ -1535,26 +1547,20 @@ impl RenderMeshInstanceGpuBuilder {
         );
         let material_and_lightmap_bind_group_slot = material_slot | ((lightmap_slot as u32) << 16);
 
-        let mesh_input_uniform = MeshInputUniform {
+        let mut mesh_input_uniform = MeshInputUniform {
             world_from_local: self.world_from_local.to_transpose(),
             lightmap_uv_rect: self.lightmap_uv_rect,
             flags: self.mesh_flags.bits(),
             previous_input_index: u32::MAX,
             timestamp: timestamp.0,
-            first_vertex_index,
-            first_index_index,
-            index_count: if mesh_is_indexed {
-                index_count
-            } else {
-                vertex_count
-            },
             current_skin_index,
             material_and_lightmap_bind_group_slot,
             tag: self.shared.tag,
             morph_descriptor_index,
-            metadata_index,
             ..Default::default()
         };
+        MeshInputGeometry::resolve(mesh_allocator, self.shared.asset_id.into())
+            .apply(&mut mesh_input_uniform);
 
         Some(RenderMeshInstanceGpuPrepared {
             shared: self.shared,

@@ -575,6 +575,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         )
             .chain(),
     );
+    if let Some(budget) = settings.static_lod_upload_budget_us {
+        app.add_plugins(bevy::pbr::StaticLodUploadBudget(
+            std::time::Duration::from_micros(u64::from(budget.get())),
+        ));
+    }
     terrain::install_grass(&mut app);
     if let Some(policy) = settings.static_shadow_lod {
         render::shadow_lod::install(&mut app, policy);

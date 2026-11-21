@@ -285,7 +285,7 @@ impl Frame {
             if let Some(cpu) = stats.prepare_cpu {
                 writeln!(
                     uploads,
-                    "{},prepared,{},{},{},{},{},{},{},{},{},{},{}",
+                    "{},prepared,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                     self.game.row,
                     cpu.as_nanos(),
                     stats.write_calls,
@@ -298,9 +298,22 @@ impl Frame {
                     stats.other_source_bytes,
                     stats.unavailable_bytes,
                     stats.binding_key_bytes,
+                    stats.lod_prepare_cpu.as_nanos(),
+                    stats.lod_overrun.as_nanos(),
+                    stats.lod_published,
+                    stats.lod_cancelled,
+                    stats.lod_ordinary,
+                    stats.lod_pending,
+                    stats.lod_oldest_age.as_nanos(),
+                    stats.lod_write_calls,
+                    stats.lod_write_bytes,
                 )?;
             } else {
-                writeln!(uploads, "{},prepare_unobserved,,,,,,,,,,,", self.game.row)?;
+                writeln!(
+                    uploads,
+                    "{},prepare_unobserved,,,,,,,,,,,,,,,,,,,,",
+                    self.game.row
+                )?;
             }
         }
         write!(
@@ -337,7 +350,9 @@ pub(super) const HEADER: &str = "record_type,flight_row,render_status,gpu_reques
 
 pub(super) const UPLOAD_HEADER: &str = "flight_row,status,static_prepare_cpu_ns,write_calls,\
     instances_written,bytes_written,initial_bytes,page_range_bytes,mesh_source_bytes,\
-    material_source_bytes,other_source_bytes,unavailable_bytes,binding_key_bytes";
+    material_source_bytes,other_source_bytes,unavailable_bytes,binding_key_bytes,\
+    lod_early_cpu_ns,lod_overrun_ns,lod_published,lod_cancelled,lod_ordinary,lod_pending,\
+    lod_oldest_age_ns,lod_write_calls,lod_write_bytes";
 
 pub(super) fn write_summary(
     csv: &mut impl Write,
@@ -419,7 +434,10 @@ mod tests {
             ..default()
         };
         frame.write(&mut csv, &mut uploads).unwrap();
-        assert_eq!(uploads, b"1,prepared,12,2,3,528,0,0,176,0,0,0,352\n");
+        assert_eq!(
+            uploads,
+            b"1,prepared,12,2,3,528,0,0,176,0,0,0,352,0,0,0,0,0,0,0,0,0\n"
+        );
         let data = String::from_utf8(csv).unwrap();
         assert!(data.starts_with("frame,1,complete,not_attempted,20,30,40,50,60,70,80,90,"));
         assert_eq!(

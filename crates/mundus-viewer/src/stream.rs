@@ -13,7 +13,7 @@ use crate::{
     Pilot, SceneIndex,
     config::{DEFAULT_STATIC_MESH_BATCH_CELL_METERS, ExteriorView},
     editor::Editor,
-    geometry::MeshStream,
+    geometry::{MeshStream, Tier},
     portal,
     render::Surface,
     transform,
@@ -26,7 +26,8 @@ use bevy::{
     light::NotShadowCaster,
     pbr::{
         ExtractedDirectionalLight, PendingShadowQueues, PreparedMaterial, Shadow,
-        SpecializedMaterialPipelineCache, StaticMeshInstanceBuffers, StaticMeshInstances,
+        SpecializedMaterialPipelineCache, StaticLodOutcome, StaticLodTicket,
+        StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshLodRequests,
     },
     prelude::*,
     render::{
@@ -303,6 +304,7 @@ struct MeshGroup {
     draws: Vec<usize>,
     // Spatial rigid batches occupy the prefix. Remaining draws share the active handle.
     spatial_count: usize,
+    revisit: Vec<usize>,
     view_revision: Option<(u64, bool)>,
     available_meshes: [Option<AssetId<Mesh>>; 3],
     // Placements using the shared handle. Each spatial batch owns its member list.
@@ -310,6 +312,23 @@ struct MeshGroup {
     bound: Option<AssetId<Mesh>>,
     /// Only skinned direct groups have a cursor. Joints are installed once.
     installed_skins: Option<usize>,
+}
+
+struct LodTicket {
+    sequence: u64,
+    promoted_from: Option<u64>,
+    urgent: bool,
+    token: Option<StaticLodTicket>,
+    draw: RequestedDraw,
+}
+
+#[derive(Clone)]
+struct RequestedDraw {
+    space: Arc<str>,
+    root: Entity,
+    draw: usize,
+    slot: usize,
+    tier: Tier,
 }
 
 struct RetiringSkins {
@@ -377,6 +396,7 @@ pub struct Stream {
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
     pub(crate) static_mesh_batch_spatial_lod: bool,
     draw_lod_trace: Option<DrawLodTrace>,
+    lod_tickets: HashMap<Entity, LodTicket>,
     pub(crate) skin_settings: crate::config::SkinSettings,
     pub(crate) skin_seconds: f64,
     pub(crate) terrain_clumps: bool,
@@ -441,6 +461,7 @@ impl Stream {
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
             static_mesh_batch_spatial_lod: false,
             draw_lod_trace: None,
+            lod_tickets: default(),
             skin_settings: default(),
             skin_seconds: 0.0,
             terrain_clumps: false,
@@ -659,6 +680,8 @@ impl Stream {
         {
             trace.releases.push((name.to_owned(), room.root));
         }
+        self.lod_tickets
+            .retain(|_, ticket| ticket.draw.root != room.root);
         room.log_batches("release", name);
         if room.pose_bytes != 0 {
             let draws: Vec<_> = room
@@ -735,11 +758,123 @@ impl Stream {
         })
     }
 
+    fn acknowledge_lods(
+        &mut self,
+        geometry: &mut MeshStream,
+        commands: &mut Commands,
+        receipts: &mut StaticMeshLodRequests,
+    ) -> io::Result<()> {
+        for receipt in receipts.receipts() {
+            let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.lod_tickets.entry(receipt.entity)
+            else {
+                continue;
+            };
+            let (ticket, wanted, revisit) = if entry.get().sequence == receipt.sequence {
+                let t = entry.remove();
+                let wanted = t.token.is_some();
+                (
+                    t.draw,
+                    wanted,
+                    !wanted || matches!(&receipt.outcome, StaticLodOutcome::Cancelled),
+                )
+            } else if entry.get().promoted_from == Some(receipt.sequence) {
+                // The old ordinary record was revoked on promotion. Its render
+                // may already have written the same target before the boost.
+                let t = entry.get_mut();
+                t.promoted_from = None;
+                if !matches!(&receipt.outcome, StaticLodOutcome::Published(_)) {
+                    continue;
+                }
+                (t.draw.clone(), false, false)
+            } else {
+                continue;
+            };
+            let Some(room) = self
+                .resident
+                .get_mut(ticket.space.as_ref())
+                .filter(|room| room.root == ticket.root)
+            else {
+                continue;
+            };
+            let (entity, current, material) = &mut room.assets[ticket.draw];
+            if *entity != receipt.entity {
+                continue;
+            }
+            let lod = room
+                .static_draws
+                .lod_mut(ticket.draw)
+                .expect("ticket belongs to a spatial draw");
+            if revisit {
+                room.mesh_groups
+                    .get_mut(&ticket.slot)
+                    .unwrap()
+                    .revisit
+                    .push(ticket.draw);
+            }
+            let handle = match receipt.outcome {
+                StaticLodOutcome::Published(handle) => handle,
+                StaticLodOutcome::Ordinary(handle) if wanted => {
+                    if geometry
+                        .selected_for_draw(ticket.slot, Some(lod.pixels))
+                        .is_none_or(|(_, valid)| valid.id() != handle.id())
+                    {
+                        room.mesh_groups
+                            .get_mut(&ticket.slot)
+                            .unwrap()
+                            .revisit
+                            .push(ticket.draw);
+                        continue;
+                    }
+                    commands.entity(*entity).insert(Mesh3d(handle.clone()));
+                    handle
+                }
+                _ => continue,
+            };
+            if *current == Some(handle.id()) {
+                continue;
+            }
+            *current = Some(handle.id());
+            if let Some(trace) = &mut self.draw_lod_trace {
+                trace.bind(
+                    geometry,
+                    &ticket.space,
+                    room.root,
+                    ticket.draw,
+                    ticket.slot,
+                    ticket.tier.level,
+                    handle.id(),
+                    lod.members.len(),
+                )?;
+            }
+            geometry.attachments_at(
+                ticket.tier,
+                handle.id(),
+                &ticket.space,
+                lod.members
+                    .iter()
+                    .map(|&i| (room.placements[i].record.as_ref(), *material)),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn bind_geometry(
         &mut self,
         geometry: &mut MeshStream,
         projected: &PlacementDemand,
         commands: &mut Commands,
+    ) -> io::Result<()> {
+        self.bind_geometry_with_publications(geometry, projected, commands, None)
+    }
+
+    pub fn bind_geometry_with_publications(
+        &mut self,
+        geometry: &mut MeshStream,
+        projected: &PlacementDemand,
+        commands: &mut Commands,
+        mut publications: Option<&mut StaticMeshLodRequests>,
     ) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.bind").entered();
@@ -747,7 +882,11 @@ impl Stream {
         if let Some(trace) = &mut self.draw_lod_trace {
             trace.release(geometry.frame())?;
         }
+        if let Some(p) = &mut publications {
+            self.acknowledge_lods(geometry, commands, p)?;
+        }
         for (name, room) in &mut self.resident {
+            let mut publication_space: Option<Arc<str>> = None;
             let shadows = room.preparation.shadows();
             let view = (projected.revision, shadows);
             let project = projected.draw_pixels(name, shadows);
@@ -761,10 +900,16 @@ impl Stream {
                     let available = choices.handles();
                     let detail = available[1].is_some();
                     let view_changed = detail && group.view_revision != Some(view);
-                    if view_changed || available != group.available_meshes {
+                    let all = view_changed || available != group.available_meshes;
+                    if all || !group.revisit.is_empty() {
                         #[cfg(feature = "tracy")]
                         let _zone = info_span!("streaming.geometry.spatial_draw_lod").entered();
-                        for &draw in &group.draws[..group.spatial_count] {
+                        let draws = if all {
+                            &group.draws[..group.spatial_count]
+                        } else {
+                            &group.revisit
+                        };
+                        for &draw in draws {
                             let lod = room
                                 .static_draws
                                 .lod_mut(draw)
@@ -775,6 +920,59 @@ impl Stream {
                             let (chosen, chosen_id) =
                                 choices.choose(lod.pixels).expect("confirmed group");
                             let (entity, current, material) = &mut room.assets[draw];
+                            if let Some(p) = &mut publications
+                                && let Some(active) = *current
+                                && (room.preparation.ready()
+                                    || self.lod_tickets.contains_key(entity))
+                            {
+                                let urgent = geometry.retiring(active) || !room.preparation.ready();
+                                if let Some(pending) = self.lod_tickets.get_mut(entity) {
+                                    if pending
+                                        .token
+                                        .as_ref()
+                                        .is_some_and(|ticket| ticket.mesh() != chosen_id)
+                                    {
+                                        // A render may have already acquired the old request.
+                                        // Keep its sequence and revisit the latest desire after ACK.
+                                        pending.token = None;
+                                    } else if pending.token.is_some() && urgent && !pending.urgent {
+                                        let target = p.request(
+                                            *entity,
+                                            geometry.confirmed_handle(chosen).clone(),
+                                            true,
+                                        );
+                                        pending.promoted_from = Some(pending.sequence);
+                                        pending.sequence = target.sequence;
+                                        pending.token = Some(target);
+                                        pending.urgent = true;
+                                    }
+                                } else if active != chosen_id {
+                                    let target = p.request(
+                                        *entity,
+                                        geometry.confirmed_handle(chosen).clone(),
+                                        urgent,
+                                    );
+                                    self.lod_tickets.insert(
+                                        *entity,
+                                        LodTicket {
+                                            sequence: target.sequence,
+                                            token: Some(target),
+                                            promoted_from: None,
+                                            urgent,
+                                            draw: RequestedDraw {
+                                                space: publication_space
+                                                    .get_or_insert_with(|| Arc::from(name.as_str()))
+                                                    .clone(),
+                                                root: room.root,
+                                                draw,
+                                                slot,
+                                                tier: chosen,
+                                            },
+                                        },
+                                    );
+                                }
+                                continue;
+                            }
                             if *current == Some(chosen_id) {
                                 continue;
                             }
@@ -802,6 +1000,7 @@ impl Stream {
                                 }),
                             );
                         }
+                        group.revisit.clear();
                         group.view_revision = detail.then_some(view);
                         group.available_meshes = available;
                     }

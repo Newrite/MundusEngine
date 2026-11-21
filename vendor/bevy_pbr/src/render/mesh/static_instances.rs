@@ -1,4 +1,10 @@
 //! Direct, model-only PBR draws for repeated static opaque or alpha-masked meshes.
+mod publication;
+pub use publication::{
+    StaticLodOutcome, StaticLodReceipt, StaticLodTicket, StaticLodUploadBudget,
+    StaticMeshLodRequests,
+};
+
 use super::*;
 use alloc::sync::Weak;
 use bevy_camera::visibility::NoAutoAabb;
@@ -177,6 +183,27 @@ struct Page {
     bindings: HashMap<BufferId, Weak<BindGroup>>,
 }
 
+fn page_binding(
+    bindings: &mut HashMap<BufferId, Weak<BindGroup>>,
+    storage: &Buffer,
+    metadata: &Buffer,
+    pipeline: &MeshPipeline,
+    device: &RenderDevice,
+    cache: &PipelineCache,
+) -> Arc<BindGroup> {
+    let slot = bindings.entry(metadata.id()).or_default();
+    slot.upgrade().unwrap_or_else(|| {
+        let group = Arc::new(pipeline.mesh_layouts.model_only(
+            device,
+            cache,
+            &storage.as_entire_binding(),
+            metadata,
+        ));
+        *slot = Arc::downgrade(&group);
+        group
+    })
+}
+
 fn retain_page(pages: &mut HashMap<PageKey, Page>, key: PageKey, instances: &StaticMeshInstances) {
     let page = pages.entry(key).or_insert_with(|| Page {
         _plan: instances.page.as_ref().map(|page| page.plan.clone()),
@@ -233,6 +260,15 @@ pub struct StaticMeshUploadStats {
     pub other_source_bytes: u64,
     pub unavailable_bytes: u64,
     pub binding_key_bytes: u64,
+    pub lod_prepare_cpu: core::time::Duration,
+    pub lod_overrun: core::time::Duration,
+    pub lod_published: u64,
+    pub lod_cancelled: u64,
+    pub lod_ordinary: u64,
+    pub lod_write_calls: u64,
+    pub lod_write_bytes: u64,
+    pub lod_pending: u64,
+    pub lod_oldest_age: core::time::Duration,
 }
 
 struct PrepareMeasurement<'a> {
@@ -267,7 +303,7 @@ impl<'a> PrepareMeasurement<'a> {
 
 impl Drop for PrepareMeasurement<'_> {
     fn drop(&mut self) {
-        self.stats.prepare_cpu = Some(self.started.elapsed());
+        self.stats.prepare_cpu = Some(self.started.elapsed() + self.stats.lod_prepare_cpu);
     }
 }
 
@@ -398,6 +434,39 @@ pub(super) fn extract(
 pub(super) struct ResolvedBinding {
     key: Binding,
     metadata: Buffer,
+}
+
+fn resolve_binding(
+    mesh: AssetId<Mesh>,
+    material: AssetId<StandardMaterial>,
+    meshes: &RenderAssets<RenderMesh>,
+    materials: &ErasedRenderAssets<PreparedMaterial>,
+    allocator: &MeshAllocator,
+    fallback: &MeshMetadataFallbackBuffer,
+) -> Option<ResolvedBinding> {
+    let asset = meshes.get(mesh)?;
+    let material = materials.get(material.untyped())?;
+    let first_vertex = allocator.mesh_vertex_slice(&mesh)?.range.start;
+    if asset.indexed() {
+        allocator.mesh_index_slice(&mesh)?;
+    }
+    let metadata = allocator.mesh_metadata_slice(&mesh);
+    let metadata_slab = allocator.mesh_slabs(&mesh)?.metadata_slab_id;
+    if metadata_slab.is_some() && metadata.is_none() {
+        return None;
+    }
+    let metadata_buffer = metadata
+        .as_ref()
+        .map_or(&fallback.buffer, |slice| slice.buffer);
+    Some(ResolvedBinding {
+        key: Binding {
+            first_vertex,
+            metadata_index: metadata.map(|s| s.range.start),
+            metadata_buffer: metadata_buffer.id(),
+            material_slot: material.binding.slot,
+        },
+        metadata: metadata_buffer.clone(),
+    })
 }
 
 type BindingCache = HashMap<(AssetId<Mesh>, AssetId<StandardMaterial>), Option<ResolvedBinding>>;
@@ -554,25 +623,44 @@ impl UploadScratch {
                 measurement.record_member(upload.range.len(), member_bytes, reason);
             }
             if tracing::enabled!(target: "mundus_static_pages", tracing::Level::DEBUG) {
-                let page = &pages[&upload.page];
-                let storage = page.buffer.as_ref().expect("ready static page");
-                let key = upload.prepared.key;
-                tracing::debug!(target: "mundus_static_pages", event = "upload", page = ?storage.id(),
-                    entity = ?upload.entity, entity_bits = upload.entity.id().to_bits(), first = upload.range.start,
-                    count = upload.range.len(), page_count = page.count,
-                    offset_bytes = u64::from(upload.range.start) * stride, upload_bytes = member_bytes, owned_bytes = storage.size(), total_bytes = *bytes,
-                    mesh = ?group.source.mesh.expect("ready static mesh"), metadata = ?key.metadata_buffer, metadata_index = ?key.metadata_index,
-                    first_vertex = key.first_vertex, material_slot = ?key.material_slot,
-                    binding = ?upload.prepared.bind_group.id(), "static model page");
+                log_upload(
+                    upload.entity,
+                    group,
+                    &upload.prepared,
+                    &pages[&upload.page],
+                    stride,
+                    *bytes,
+                );
             }
             group.prepared = Ok(upload.prepared);
         }
     }
 }
 
+fn log_upload(
+    entity: MainEntity,
+    group: &Group,
+    prepared: &Prepared,
+    page: &Page,
+    stride: u64,
+    bytes: u64,
+) {
+    let storage = page.buffer.as_ref().expect("ready static page");
+    let key = prepared.key;
+    tracing::debug!(target: "mundus_static_pages", event = "upload", page = ?storage.id(),
+        entity = ?entity, entity_bits = entity.id().to_bits(), first = group.range.start,
+        count = group.range.len(), page_count = page.count,
+        offset_bytes = u64::from(group.range.start) * stride, upload_bytes = group.range.len() as u64 * stride,
+        owned_bytes = storage.size(), total_bytes = bytes,
+        mesh = ?group.source.mesh.expect("ready static mesh"), metadata = ?key.metadata_buffer, metadata_index = ?key.metadata_index,
+        first_vertex = key.first_vertex, material_slot = ?key.material_slot,
+        binding = ?prepared.bind_group.id(), "static model page");
+}
+
 pub(super) fn prepare(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
     mut stats: Option<ResMut<StaticMeshUploadStats>>,
+    publication: Option<Res<publication::Publisher>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     meshes: Res<RenderAssets<RenderMesh>>,
@@ -585,6 +673,9 @@ pub(super) fn prepare(
     mut scratch: Local<UploadScratch>,
 ) {
     let mut measurement = stats.as_deref_mut().map(PrepareMeasurement::begin);
+    if let (Some(m), Some(p)) = (&mut measurement, publication.as_deref()) {
+        *m.stats = p.stats;
+    }
     if buffers.groups.is_empty() {
         return;
     }
@@ -603,29 +694,7 @@ pub(super) fn prepare(
         // Spatial groups commonly share the same mesh and material. Read slab
         // and asset state once per pair per frame, including pending pairs.
         let binding = bindings.entry((mesh, material)).or_insert_with(|| {
-            let asset = meshes.get(mesh)?;
-            let material = materials.get(material.untyped())?;
-            let first_vertex = allocator.mesh_vertex_slice(&mesh)?.range.start;
-            if asset.indexed() {
-                allocator.mesh_index_slice(&mesh)?;
-            }
-            let metadata = allocator.mesh_metadata_slice(&mesh);
-            let metadata_slab = allocator.mesh_slabs(&mesh)?.metadata_slab_id;
-            if metadata_slab.is_some() && metadata.is_none() {
-                return None;
-            }
-            let metadata_buffer = metadata
-                .as_ref()
-                .map_or(&fallback.buffer, |slice| slice.buffer);
-            Some(ResolvedBinding {
-                key: Binding {
-                    first_vertex,
-                    metadata_index: metadata.map(|s| s.range.start),
-                    metadata_buffer: metadata_buffer.id(),
-                    material_slot: material.binding.slot,
-                },
-                metadata: metadata_buffer.clone(),
-            })
+            resolve_binding(mesh, material, &meshes, &materials, &allocator, &fallback)
         });
         let Some(ResolvedBinding { key, metadata }) = binding else {
             group.invalidate(UploadReason::Unavailable);
@@ -655,17 +724,14 @@ pub(super) fn prepare(
                 "static model page");
             buffer
         });
-        let binding = page.bindings.entry(key.metadata_buffer).or_default();
-        let bind_group = binding.upgrade().unwrap_or_else(|| {
-            let bind_group = Arc::new(pipeline.mesh_layouts.model_only(
-                &device,
-                &cache,
-                &storage.as_entire_binding(),
-                metadata,
-            ));
-            *binding = Arc::downgrade(&bind_group);
-            bind_group
-        });
+        let bind_group = page_binding(
+            &mut page.bindings,
+            storage,
+            metadata,
+            &pipeline,
+            &device,
+            &cache,
+        );
         scratch.pending.push(PendingUpload {
             entity,
             page: group.page,
