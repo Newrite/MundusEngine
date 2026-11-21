@@ -732,6 +732,12 @@ fn apply_pbr_lighting(
     @else   // STANDARD_MATERIAL_ANISOTROPY
     let environment_map_lighting_input = &lighting_input;
 
+    @if(WATER_SCREEN_REFLECTION)
+    let environment_light = environment_map::environment_map_light_with_radiance(
+        environment_map_lighting_input, &clusterable_object_index_ranges,
+        indirect_diffuse_coverage >= 1.0, in.screen_radiance,
+    );
+    @else
     let environment_light = environment_map::environment_map_light(
         environment_map_lighting_input,
         &clusterable_object_index_ranges,

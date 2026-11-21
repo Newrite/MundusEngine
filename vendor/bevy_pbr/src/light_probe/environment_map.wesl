@@ -337,6 +337,15 @@ fn environment_map_light(
     clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
     found_diffuse_indirect: bool,
 ) -> EnvironmentMapLight {
+    return environment_map_light_with_radiance(input, clusterable_object_index_ranges, found_diffuse_indirect, vec4(0.0));
+}
+
+fn environment_map_light_with_radiance(
+    input: ptr<function, LightingInput>,
+    clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
+    found_diffuse_indirect: bool,
+    screen_radiance: vec4<f32>,
+) -> EnvironmentMapLight {
     // Unpack.
     let roughness = (*input).layers[LAYER_BASE].roughness;
     let diffuse_color = (*input).diffuse_color;
@@ -349,12 +358,15 @@ fn environment_map_light(
 
     var out: EnvironmentMapLight;
 
-    let radiances = compute_radiances(
+    var radiances = compute_radiances(
         (*input).layers[LAYER_BASE],
         clusterable_object_index_ranges,
         world_position,
         found_diffuse_indirect,
     );
+
+    @if(WATER_SCREEN_REFLECTION)
+    radiances.radiance = mix(radiances.radiance, screen_radiance.rgb, screen_radiance.a);
 
     if (all(radiances.irradiance == vec3(0.0)) && all(radiances.radiance == vec3(0.0))) {
         out.diffuse = vec3(0.0);

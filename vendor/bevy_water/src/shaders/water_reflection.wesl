@@ -1,0 +1,65 @@
+import bevy_pbr::render::mesh_view_bindings::{view, opaque_snapshot};
+import bevy_pbr::render::view_transformations::{direction_world_to_view, ndc_to_uv, position_world_to_view};
+
+// RGB is scene-linear radiance. Alpha is confidence; zero keeps the prefiltered environment.
+fn reflected_radiance(world: vec3<f32>, normal: vec3<f32>, toward_eye: vec3<f32>, roughness: f32) -> vec4<f32> {
+    let gloss = 1.0 - smoothstep(0.12, 0.36, roughness);
+    if gloss <= 0.0 || view.exposure <= 0.0 || dot(normal, toward_eye) <= 0.0 ||
+        any(textureDimensions(opaque_snapshot) < vec2<u32>(2)) { return vec4(0.0); }
+    let origin = position_world_to_view(world + normal * 0.025);
+    let dir = direction_world_to_view(reflect(-toward_eye, normal));
+    var previous_t = 0.0;
+    var previous_depth = 0.0;
+    var previous_gap = 0.0;
+    // Short deterministic rays for the pilot. Near contacts get closer samples.
+    for (var i = 1u; i <= 40u; i++) {
+        let f = f32(i) / 40.0;
+        let t = 0.04 + 32.0 * f * f;
+        let point = origin + dir * t;
+        let sample = sample_surface(point);
+        if sample.a < 0.0 { break; }
+        let gap = -point.z - sample.a;
+        if sample.a > 0.0 && gap >= 0.0 {
+            // Stop at the first obstruction. A depth jump onto an unrelated
+            // foreground occluder is not an intersection with its visible surface.
+            if previous_depth <= 0.0 || previous_gap >= 0.0 { break; }
+            var lo = previous_t;
+            var hi = t;
+            var hit = sample;
+            for (var j = 0u; j < 5u; j++) {
+                let mid = 0.5 * (lo + hi);
+                let p = origin + dir * mid;
+                let s = sample_surface(p);
+                if s.a <= 0.0 { return vec4(0.0); }
+                if -p.z >= s.a { hi = mid; hit = s; }
+                else { lo = mid; }
+            }
+            let p = origin + dir * hi;
+            let thickness = min(0.18, 0.035 + hit.a * 0.003);
+            let residual = -p.z - hit.a;
+            if !(residual >= 0.0 && residual < thickness) { break; }
+            let clip = view.clip_from_view * vec4(p, 1.0);
+            let uv = ndc_to_uv(clip.xy / clip.w);
+            let edge = min(uv, 1.0 - uv) * view.main_pass_viewport.zw;
+            let weight = gloss * smoothstep(2.0, 12.0, min(edge.x, edge.y)) *
+                (1.0 - smoothstep(thickness * 0.5, thickness, residual));
+            return vec4(hit.rgb / view.exposure, weight);
+        }
+        previous_t = t;
+        previous_depth = sample.a;
+        previous_gap = gap;
+    }
+    return vec4(0.0);
+}
+
+// Negative depth means outside this view. Zero depth is valid viewport background.
+fn sample_surface(p: vec3<f32>) -> vec4<f32> {
+    let clip = view.clip_from_view * vec4(p, 1.0);
+    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w { return vec4(0.0, 0.0, 0.0, -1.0); }
+    let uv = ndc_to_uv(clip.xy / clip.w);
+    if any(uv < vec2(0.0)) || any(uv >= vec2(1.0)) { return vec4(0.0, 0.0, 0.0, -1.0); }
+    let pixel = vec2<u32>(view.main_pass_viewport.xy + uv * view.main_pass_viewport.zw);
+    let cell = pixel / 2u;
+    if any(cell >= textureDimensions(opaque_snapshot)) { return vec4(0.0, 0.0, 0.0, -1.0); }
+    return textureLoad(opaque_snapshot, cell, 0);
+}

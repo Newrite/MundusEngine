@@ -100,6 +100,7 @@ bitflags::bitflags! {
         const DISTANCE_FOG                     = 1 << 14;
         const AREA_LIGHT_LUTS                  = 1 << 15;
         const VIEW_TRANSMISSION_TEXTURE        = 1 << 16;
+        const OPAQUE_SNAPSHOT                  = 1 << 17;
     }
 }
 
@@ -182,6 +183,9 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         }
         if value.contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE) {
             result |= MeshPipelineViewLayoutKey::VIEW_TRANSMISSION_TEXTURE;
+        }
+        if value.contains(MeshPipelineKey::OPAQUE_SNAPSHOT) {
+            result |= MeshPipelineViewLayoutKey::OPAQUE_SNAPSHOT;
         }
 
         result
@@ -412,6 +416,13 @@ fn layout_entries(
                 entries = entries.extend_with_indices(((binding as u32, *entry),));
             }
         }
+    }
+
+    if layout_key.contains(MeshPipelineViewLayoutKey::OPAQUE_SNAPSHOT) {
+        entries = entries.extend_with_indices(((
+            39,
+            texture_2d(TextureSampleType::Float { filterable: false }),
+        ),));
     }
 
     // View Transmission Texture
@@ -670,6 +681,8 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&ViewContactShadowsUniformOffset>,
             Option<&OrderIndependentTransparencySettingsOffset>,
             Has<ScreenSpaceTransmission>,
+            Has<crate::OpaqueSnapshot>,
+            Option<&crate::opaque_snapshot::SnapshotTexture>,
         ),
     )>,
     (images, fallback_image, fallback_image_zero): (
@@ -740,6 +753,8 @@ pub fn prepare_mesh_view_bind_groups(
                 view_contact_shadows_offset,
                 view_oit_settings_offset,
                 has_transmission,
+                has_snapshot,
+                snapshot_texture,
             ),
         ) in &views
         {
@@ -876,6 +891,13 @@ pub fn prepare_mesh_view_bind_groups(
                     .unwrap_or(&fallback_image_zero.sampler);
                 entries = entries
                     .extend_with_indices(((24, transmission_view), (25, transmission_sampler)));
+            }
+            if has_snapshot {
+                layout_key |= MeshPipelineViewLayoutKey::OPAQUE_SNAPSHOT;
+                let texture = snapshot_texture
+                    .map(|snapshot| &snapshot.view)
+                    .unwrap_or(&fallback_image_zero.texture_view);
+                entries = entries.extend_with_indices(((39, texture),));
             }
 
             // When using WebGL, we can't have a multisampled texture with `TEXTURE_BINDING`

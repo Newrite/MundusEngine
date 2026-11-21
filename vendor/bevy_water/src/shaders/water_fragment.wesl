@@ -33,6 +33,8 @@ import bevy_core_pipeline::oit::draw::oit_draw;
 
 import package::shaders::water_bindings;
 import package::shaders::water_functions as water_fn;
+@if(WATER_SCREEN_REFLECTION && !PREPASS_PIPELINE)
+import package::shaders::water_reflection::reflected_radiance;
 
 @fragment
 fn fragment(
@@ -129,6 +131,8 @@ fn fragment(
   var out: FragmentOutput;
 @if(!PREPASS_PIPELINE)
   if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
+    @if(WATER_SCREEN_REFLECTION)
+    pbr_input.screen_radiance = reflected_radiance(pbr_input.world_position.xyz, pbr_input.N, pbr_input.V, pbr_input.material.perceptual_roughness);
     out.color = apply_pbr_lighting(pbr_input);
   } else {
     out.color = pbr_input.material.base_color;
