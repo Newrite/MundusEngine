@@ -133,6 +133,7 @@
 //!
 //! [Why ambient cubes?]: #why-ambient-cubes
 
+use bevy_ecs::query::Has;
 use bevy_image::Image;
 use bevy_light::IrradianceVolume;
 use bevy_render::{
@@ -153,7 +154,7 @@ use crate::{
     RenderViewLightProbes, MAX_VIEW_LIGHT_PROBES,
 };
 
-use super::LightProbeComponent;
+use super::{IrradianceVolumeCoverage, LightProbeComponent};
 
 /// On WebGL and WebGPU, we must disable irradiance volumes, as otherwise we can
 /// overflow the number of texture bindings when deferred rendering is in use
@@ -300,7 +301,7 @@ impl LightProbeComponent for IrradianceVolume {
     // here.
     type ViewLightProbeInfo = ();
 
-    type QueryData = ();
+    type QueryData = Has<IrradianceVolumeCoverage>;
 
     fn id(&self, image_assets: &RenderAssets<GpuImage>) -> Option<Self::AssetId> {
         if image_assets.get(&self.voxels).is_none() {
@@ -314,12 +315,17 @@ impl LightProbeComponent for IrradianceVolume {
         self.intensity
     }
 
-    fn flags(&self, _: &Self::QueryData) -> RenderLightProbeFlags {
-        if self.affects_lightmapped_meshes {
-            RenderLightProbeFlags::AFFECTS_LIGHTMAPPED_MESH_DIFFUSE
-        } else {
-            RenderLightProbeFlags::empty()
-        }
+    fn flags(&self, has_coverage: &bool) -> RenderLightProbeFlags {
+        let mut flags = RenderLightProbeFlags::empty();
+        flags.set(
+            RenderLightProbeFlags::AFFECTS_LIGHTMAPPED_MESH_DIFFUSE,
+            self.affects_lightmapped_meshes,
+        );
+        flags.set(
+            RenderLightProbeFlags::IRRADIANCE_VOLUME_COVERAGE,
+            *has_coverage,
+        );
+        flags
     }
 
     fn create_render_view_light_probes(
