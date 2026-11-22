@@ -942,6 +942,7 @@ mod tests {
             r#"{"steps":0}"#,
             r#"{"steps":65}"#,
             r#"{"resolution":"quarter"}"#,
+            r#"{"resolution":"full","transparent_water":true}"#,
             r#"{"distance_meters":0}"#,
             r#"{"extinction_per_meter":-0.5}"#,
             r#"{"scattering_albedo":1.01}"#,

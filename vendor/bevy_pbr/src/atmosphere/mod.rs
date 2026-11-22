@@ -55,7 +55,7 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     query::{Changed, With},
-    schedule::IntoScheduleConfigs,
+    schedule::{IntoScheduleConfigs, SystemSet},
     system::{Commands, Query},
 };
 use bevy_light::{atmosphere::ScatteringMedium, Atmosphere};
@@ -209,12 +209,16 @@ impl Plugin for AtmospherePlugin {
                         .after(Core3dSystems::Prepass)
                         .before(Core3dSystems::MainPass),
                     render_sky
+                        .in_set(AtmosphericSkyPass)
                         .after(main_opaque_pass_3d)
                         .before(main_transparent_pass_3d),
                 ),
             );
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
+pub(crate) struct AtmosphericSkyPass;
 
 /// For each camera with [`AtmosphereSettings`], picks the nearest [`Atmosphere`] by world-space
 /// distance to its origin, copies it as [`ExtractedAtmosphere`], and builds [`GpuAtmosphereSettings`].

@@ -35,6 +35,7 @@ pub(super) const NEAR_DEPTH_FORMAT: TextureFormat = TextureFormat::R32Float;
 pub struct SunFogTargets {
     pub(super) medium: CachedTexture,
     pub(super) near_depth: CachedTexture,
+    pub(crate) water_prefix: Option<CachedTexture>,
     origin: UVec2,
     full_extent: UVec2,
 }
@@ -74,8 +75,12 @@ pub(super) fn prepare_targets(
         }
 
         let extent = half_extent(full_extent);
-        if previous_targets.is_none_or(|previous| previous.full_extent != full_extent) {
-            let logical_bytes = u64::from(extent.x) * u64::from(extent.y) * 12;
+        let water = sun_fog.is_some_and(|fog| fog.water_plane_height.is_some());
+        if previous_targets.is_none_or(|previous| {
+            previous.full_extent != full_extent || previous.water_prefix.is_some() != water
+        }) {
+            let bytes_per_tile = if water { 20 } else { 12 };
+            let logical_bytes = u64::from(extent.x) * u64::from(extent.y) * bytes_per_tile;
             bevy_log::info!(
                 ?entity,
                 ?full_extent,
@@ -106,6 +111,7 @@ pub(super) fn prepare_targets(
         commands.entity(entity).insert(SunFogTargets {
             medium: texture("sun_fog_half_medium", MEDIUM_FORMAT),
             near_depth: texture("sun_fog_half_depth", NEAR_DEPTH_FORMAT),
+            water_prefix: water.then(|| texture("sun_fog_water_prefix", MEDIUM_FORMAT)),
             origin,
             full_extent,
         });
@@ -113,6 +119,23 @@ pub(super) fn prepare_targets(
 }
 
 impl SunFogTargets {
+    pub(super) fn clear_water_prefix(&self, ctx: &mut RenderContext) {
+        if let Some(prefix) = &self.water_prefix {
+            ctx.command_encoder()
+                .begin_render_pass(&RenderPassDescriptor {
+                    label: Some("clear unready sun fog water prefix"),
+                    color_attachments: &[Some(attachment(
+                        &prefix.default_view,
+                        LoadOp::Clear(Color::TRANSPARENT),
+                    ))],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+        }
+    }
+
     pub(super) fn fits(&self, depth: &Texture, target: &Texture) -> bool {
         let max = self.origin + self.full_extent;
         [depth, target]
@@ -133,21 +156,26 @@ impl SunFogTargets {
         let encoder = ctx.command_encoder();
         let total_span = diagnostics.time_span(encoder, "sun_volumetric_fog");
         {
+            let colors = [
+                Some(attachment(
+                    &self.medium.default_view,
+                    LoadOp::Clear(Color {
+                        a: 1.0,
+                        ..Color::TRANSPARENT
+                    }),
+                )),
+                Some(attachment(
+                    &self.near_depth.default_view,
+                    LoadOp::Clear(Color::TRANSPARENT),
+                )),
+                self.water_prefix.as_ref().map(|texture| {
+                    attachment(&texture.default_view, LoadOp::Clear(Color::TRANSPARENT))
+                }),
+            ];
+            let color_count = 2 + usize::from(self.water_prefix.is_some());
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("sun_fog_march_half"),
-                color_attachments: &[
-                    Some(attachment(
-                        &self.medium.default_view,
-                        LoadOp::Clear(Color {
-                            a: 1.0,
-                            ..Color::TRANSPARENT
-                        }),
-                    )),
-                    Some(attachment(
-                        &self.near_depth.default_view,
-                        LoadOp::Clear(Color::TRANSPARENT),
-                    )),
-                ],
+                color_attachments: &colors[..color_count],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,

@@ -10,13 +10,14 @@ use bevy::{
 use crate::{
     config::lighting::{LightingSettings, VolumetricFogResolution, VolumetricFogSettings},
     environment::AuthoredShadows,
-    render::MainEye,
+    render::{MainEye, water::WaterBounds},
 };
 
 #[derive(Default, Resource)]
 pub(crate) struct VolumetricFogSupport {
     full_resolution: bool,
     half_resolution: bool,
+    transparent_water: bool,
 }
 
 impl VolumetricFogSupport {
@@ -55,9 +56,13 @@ pub(in crate::render) fn initialize_support(app: &mut App) {
                 && limits.max_color_attachment_bytes_per_sample >= 12
                 && supports_render_texture(wgpu::TextureFormat::Rgba16Float)
                 && supports_render_texture(wgpu::TextureFormat::R32Float);
+            let transparent_water = half_resolution
+                && limits.max_color_attachments >= 3
+                && limits.max_color_attachment_bytes_per_sample >= 24;
             VolumetricFogSupport {
                 full_resolution,
                 half_resolution,
+                transparent_water,
             }
         });
     app.insert_resource(supported);
@@ -68,6 +73,7 @@ pub(crate) struct ActiveFog {
     camera: Entity,
     sun: Entity,
     settings: VolumetricFogSettings,
+    water_plane_height: Option<f32>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -92,6 +98,9 @@ pub(crate) fn apply(
         Single<(Entity, &Camera, &Projection, &Msaa, Has<Hdr>, &RenderLayers), With<MainEye>>,
     >,
     suns: Query<(Entity, &AuthoredShadows, &DirectionalLight, &RenderLayers)>,
+    water: Query<(&WaterBounds, &RenderLayers)>,
+    other_materials: Query<(&MeshMaterial3d<StandardMaterial>, Option<&RenderLayers>)>,
+    materials: Res<Assets<StandardMaterial>>,
     mut previous: Local<EffectiveFog>,
 ) {
     let requested = settings.volumetric_fog;
@@ -119,6 +128,29 @@ pub(crate) fn apply(
                     camera: entity,
                     sun,
                     settings: requested,
+                    water_plane_height: if requested.transparent_water && support.transparent_water
+                    {
+                        let heights = water
+                            .iter()
+                            .filter(|(_, surface_layers)| surface_layers.intersects(layers))
+                            .map(|(surface, _)| surface.horizontal_height);
+                        coplanar_water(heights).filter(|_| {
+                            !other_materials.iter().any(|(handle, mesh_layers)| {
+                                mesh_layers.unwrap_or_default().intersects(layers)
+                                    && materials.get(handle).is_some_and(|material| {
+                                        matches!(
+                                            material.alpha_mode,
+                                            AlphaMode::Blend
+                                                | AlphaMode::Premultiplied
+                                                | AlphaMode::Add
+                                                | AlphaMode::Multiply
+                                        )
+                                    })
+                            })
+                        })
+                    } else {
+                        None
+                    },
                 }),
                 _ => EffectiveFog::MissingSun,
             }
@@ -161,6 +193,7 @@ pub(crate) fn apply(
                     VolumetricFogResolution::Full => SunVolumetricFogResolution::Full,
                     VolumetricFogResolution::Half => SunVolumetricFogResolution::Half,
                 },
+                water_plane_height: new.water_plane_height,
                 distance_meters: requested.distance_meters,
                 extinction_per_meter: requested.extinction_per_meter,
                 scattering_albedo: requested.scattering_albedo,
@@ -179,11 +212,27 @@ pub(crate) fn apply(
     *previous = effective;
 }
 
+fn coplanar_water(mut heights: impl Iterator<Item = Option<f32>>) -> Option<f32> {
+    let height = heights.next().flatten()?;
+    heights.all(|other| other == Some(height)).then_some(height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{config::ExteriorView, environment, render::PortalEye};
     use mundus_world::Sun;
+
+    #[test]
+    fn planar_water_requires_one_authored_height() {
+        assert_eq!(
+            coplanar_water([Some(2.0), Some(2.0)].into_iter()),
+            Some(2.0)
+        );
+        assert_eq!(coplanar_water([Some(2.0), Some(3.0)].into_iter()), None);
+        assert_eq!(coplanar_water([Some(2.0), None].into_iter()), None);
+        assert_eq!(coplanar_water([].into_iter()), None);
+    }
 
     #[test]
     fn sun_fog_follows_main_eye_and_removes_previous_space_light() {
@@ -199,9 +248,11 @@ mod tests {
             ..default()
         };
         app.insert_resource(settings)
+            .init_resource::<Assets<StandardMaterial>>()
             .insert_resource(VolumetricFogSupport {
                 full_resolution: true,
                 half_resolution: false,
+                transparent_water: false,
             })
             .add_systems(Update, apply);
         let world = app.world_mut();
@@ -259,6 +310,7 @@ mod tests {
         app.insert_resource(VolumetricFogSupport {
             full_resolution: true,
             half_resolution: true,
+            transparent_water: true,
         });
         app.update();
         let world = app.world();

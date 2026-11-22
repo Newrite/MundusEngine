@@ -135,6 +135,7 @@ pub struct VolumetricFogPipelineKey {
     /// The volumetric fog has a 3D voxel density texture.
     has_density_texture: bool,
     pass: FogPass,
+    water_prefix: bool,
 }
 
 /// The same as [`VolumetricFog`] and [`FogVolume`], but formatted for
@@ -175,6 +176,7 @@ pub struct VolumetricFogUniform {
     sun_distance: f32,
     sun_extinction: f32,
     sun_scattering_albedo: f32,
+    water_plane_height: f32,
 }
 
 /// Specifies the offset within the [`VolumetricFogUniformBuffer`] of the
@@ -311,12 +313,12 @@ pub fn extract_volumetric_fog(
     }
 }
 
-pub fn volumetric_fog(
+pub fn volumetric_fog<const BEFORE_TRANSPARENT: bool>(
     view: ViewQuery<(
         &ViewTarget,
         &ViewDepthStencilTexture,
-        &ViewVolumetricFogPipelines,
-        &ViewVolumetricFog,
+        Option<&ViewVolumetricFogPipelines>,
+        Option<&ViewVolumetricFog>,
         &MeshViewBindGroup,
         &Msaa,
         Option<&half_resolution::SunFogTargets>,
@@ -340,11 +342,27 @@ pub fn volumetric_fog(
         sun_fog_targets,
     ) = view.into_inner();
 
+    if BEFORE_TRANSPARENT != sun_fog_targets.is_some_and(|targets| targets.water_prefix.is_some()) {
+        return;
+    }
+    let clear_pending_water = |ctx: &mut RenderContext| {
+        if BEFORE_TRANSPARENT && let Some(targets) = sun_fog_targets {
+            targets.clear_water_prefix(ctx);
+        }
+    };
+    let (Some(view_volumetric_lighting_pipelines), Some(view_fog_volumes)) =
+        (view_volumetric_lighting_pipelines, view_fog_volumes)
+    else {
+        clear_pending_water(&mut ctx);
+        return;
+    };
+
     // Fetch the uniform buffer and binding.
     let (Some(textureless_pipeline), Some(volumetric_lighting_uniform_buffer_binding)) = (
         pipeline_cache.get_render_pipeline(view_volumetric_lighting_pipelines.textureless),
         volumetric_lighting_uniform_buffers.binding(),
     ) else {
+        clear_pending_water(&mut ctx);
         return;
     };
     let Some(depth_view) = view_depth_texture
@@ -352,6 +370,7 @@ pub fn volumetric_fog(
         .depth_stencil_views()
         .depth_only_view()
     else {
+        clear_pending_water(&mut ctx);
         return;
     };
 
@@ -361,9 +380,11 @@ pub fn volumetric_fog(
             view_fog_volumes.first(),
             pipeline_cache.get_render_pipeline(resolve),
         ) else {
+            clear_pending_water(&mut ctx);
             return;
         };
         if !targets.fits(view_depth_texture.texture(), view_target.main_texture()) {
+            clear_pending_water(&mut ctx);
             return;
         }
         let march_bind_group = ctx.render_device().create_bind_group(
@@ -609,13 +630,19 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
 
         let (vertex, entry_point, targets) = if key.pass == FogPass::SunHalfMarch {
             shader_defs.push("SUN_HALF_RESOLUTION".into());
+            if key.water_prefix {
+                shader_defs.push("SUN_WATER_PREFIX".into());
+            }
             (
                 self.fullscreen_shader.to_vertex_state(),
                 Some("sun_fog_half_fragment".into()),
                 [
                     half_resolution::MEDIUM_FORMAT,
                     half_resolution::NEAR_DEPTH_FORMAT,
+                    half_resolution::MEDIUM_FORMAT,
                 ]
+                .into_iter()
+                .take(2 + usize::from(key.water_prefix))
                 .map(|format| {
                     Some(ColorTargetState {
                         format,
@@ -623,7 +650,7 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
                         write_mask: ColorWrites::ALL,
                     })
                 })
-                .to_vec(),
+                .collect(),
             )
         } else {
             // Both the cube and plane share the position vertex layout.
@@ -717,6 +744,7 @@ pub fn prepare_volumetric_fog_pipelines(
             target_format: view.target_format,
             has_density_texture: false,
             pass,
+            water_prefix: sun_fog.is_some_and(|fog| fog.water_plane_height.is_some()),
         };
         let textureless_pipeline_id = pipelines.specialize(
             &pipeline_cache,
@@ -809,6 +837,7 @@ pub fn prepare_volumetric_fog_uniforms(
                 sun_distance: sun_fog.distance_meters,
                 sun_extinction: sun_fog.extinction_per_meter,
                 sun_scattering_albedo: sun_fog.scattering_albedo,
+                water_plane_height: sun_fog.water_plane_height.unwrap_or_default(),
                 ..default()
             });
             commands

@@ -102,6 +102,7 @@ bitflags::bitflags! {
         const VIEW_TRANSMISSION_TEXTURE        = 1 << 16;
         const OPAQUE_SNAPSHOT                  = 1 << 17;
         const PLANAR_WATER                     = 1 << 18;
+        const SUN_FOG_WATER                    = 1 << 19;
     }
 }
 
@@ -190,6 +191,9 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         }
         if value.contains(MeshPipelineKey::OPAQUE_SNAPSHOT) {
             result |= MeshPipelineViewLayoutKey::OPAQUE_SNAPSHOT;
+        }
+        if value.contains(MeshPipelineKey::SUN_FOG_WATER) {
+            result |= MeshPipelineViewLayoutKey::SUN_FOG_WATER;
         }
 
         result
@@ -541,6 +545,12 @@ fn layout_entries(
             (7, clustered_decal_entries[2]),
         ));
     }
+    if layout_key.contains(MeshPipelineViewLayoutKey::SUN_FOG_WATER) {
+        binding_array_entries = binding_array_entries.extend_with_indices(((
+            8,
+            texture_2d(TextureSampleType::Float { filterable: false }),
+        ),));
+    }
 
     [entries.to_vec(), binding_array_entries.to_vec()]
 }
@@ -695,6 +705,8 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&crate::opaque_snapshot::SnapshotTexture>,
             Has<crate::PlanarWaterReceiver>,
             Option<&crate::opaque_snapshot::PlanarBinding>,
+            Option<&crate::SunVolumetricFog>,
+            Option<&crate::volumetric_fog::SunFogTargets>,
         ),
     )>,
     (images, fallback_image, fallback_image_zero): (
@@ -769,6 +781,8 @@ pub fn prepare_mesh_view_bind_groups(
                 snapshot_texture,
                 has_planar,
                 planar,
+                sun_fog,
+                sun_fog_targets,
             ),
         ) in &views
         {
@@ -925,6 +939,14 @@ pub fn prepare_mesh_view_bind_groups(
                     .map(|snapshot| &snapshot.view)
                     .unwrap_or(&fallback_image_zero.texture_view);
                 entries = entries.extend_with_indices(((39, texture),));
+            }
+            if sun_fog.is_some_and(|fog| fog.water_plane_height.is_some()) {
+                layout_key |= MeshPipelineViewLayoutKey::SUN_FOG_WATER;
+                let prefix = sun_fog_targets
+                    .and_then(|targets| targets.water_prefix.as_ref())
+                    .map(|texture| &texture.default_view)
+                    .unwrap_or(&fallback_image_zero.texture_view);
+                entries_binding_array = entries_binding_array.extend_with_indices(((8, prefix),));
             }
 
             // When using WebGL, we can't have a multisampled texture with `TEXTURE_BINDING`

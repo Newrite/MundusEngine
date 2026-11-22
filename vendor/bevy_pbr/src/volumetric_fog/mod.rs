@@ -32,7 +32,7 @@
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, Assets, Handle};
 use bevy_core_pipeline::{
-    core_3d::prepare_core_3d_depth_textures,
+    core_3d::{main_opaque_pass_3d, main_transparent_pass_3d, prepare_core_3d_depth_textures},
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{component::Component, resource::Resource, schedule::IntoScheduleConfigs as _};
@@ -50,6 +50,7 @@ use render::{volumetric_fog, VolumetricFogPipeline, VolumetricFogUniformBuffer};
 use crate::{volumetric_fog::render::init_volumetric_fog_pipeline, MeshPipelineSystems};
 
 mod half_resolution;
+pub(crate) use half_resolution::SunFogTargets;
 pub mod render;
 
 /// A plugin that implements volumetric fog.
@@ -63,6 +64,9 @@ pub struct VolumetricFogPlugin;
 pub struct SunVolumetricFog {
     /// Resolution of the scattering march relative to the main pass.
     pub resolution: SunVolumetricFogResolution,
+    /// Height of the authored horizontal transparent water receiving fog.
+    /// This half-resolution mode integrates fog before water blending.
+    pub water_plane_height: Option<f32>,
     /// Maximum world-space integration length along a view ray.
     pub distance_meters: f32,
     /// Sum of absorption and scattering coefficients per meter.
@@ -133,9 +137,18 @@ impl Plugin for VolumetricFogPlugin {
             )
             .add_systems(
                 Core3d,
-                volumetric_fog
-                    .after(Core3dSystems::MainPass)
-                    .before(Core3dSystems::EarlyPostProcess),
+                (
+                    volumetric_fog::<false>
+                        .after(Core3dSystems::MainPass)
+                        .before(Core3dSystems::EarlyPostProcess),
+                    volumetric_fog::<true>
+                        .after(main_opaque_pass_3d)
+                        .after(crate::atmosphere::AtmosphericSkyPass)
+                        .after(crate::opaque_snapshot::OpaqueSnapshotPass)
+                        .after(crate::main_transmissive_pass_3d)
+                        .before(main_transparent_pass_3d)
+                        .in_set(Core3dSystems::MainPass),
+                ),
             );
     }
 }
