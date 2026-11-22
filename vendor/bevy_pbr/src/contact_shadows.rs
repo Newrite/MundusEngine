@@ -1,5 +1,7 @@
 //! Contact shadows implemented via screenspace raymarching.
 
+pub(crate) mod replay;
+
 use bevy_app::{App, Plugin};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
@@ -103,7 +105,16 @@ pub struct ContactShadowsBuffer(pub DynamicUniformBuffer<ContactShadowsUniform>)
 
 /// Opt-in frozen-input timings of the deferred contact trace.
 #[derive(Default, Resource)]
-pub struct ContactShadowTimingProbe;
+pub struct ContactShadowTimingProbe {
+    pub(crate) forward: bool,
+}
+
+impl ContactShadowTimingProbe {
+    /// Enable only forward phase replay with a compiled off reference.
+    pub fn forward() -> Self {
+        Self { forward: true }
+    }
+}
 
 impl Plugin for ContactShadowsPlugin {
     fn build(&self, app: &mut App) {
@@ -120,6 +131,7 @@ impl Plugin for ContactShadowsPlugin {
                 Render,
                 prepare_contact_shadows_settings.in_set(RenderSystems::PrepareResources),
             );
+        replay::register(render_app);
     }
 }
 

@@ -676,6 +676,15 @@ pub struct MeshViewBindGroup {
 #[doc(hidden)]
 pub struct InactiveContactOffsets(pub(crate) ArrayVec<u32, 7>);
 
+#[derive(Component)]
+#[doc(hidden)]
+pub struct ContactOffViewBinding {
+    pub(crate) on_layout: BindGroupLayoutDescriptor,
+    pub(crate) off_layout: BindGroupLayoutDescriptor,
+    pub(crate) group: BindGroup,
+    pub(crate) offsets: ArrayVec<u32, 7>,
+}
+
 /// A submission-scoped view binding for a prepared static tile receiver.
 /// The complete stock array stays in the ordinary view binding for fallback.
 /// Overlay layers use the same per-light and per-cascade indices as that array.
@@ -1135,11 +1144,40 @@ pub fn prepare_mesh_view_bind_groups(
             if let Some((slot, offset)) = inactive_contact {
                 let mut inactive = offsets.clone();
                 inactive[slot] = offset;
+                let mut view = commands.entity(entity);
+                view.insert(InactiveContactOffsets(inactive));
+                if contact_probe.as_deref().is_some_and(|probe| probe.forward) {
+                    let off = mesh_pipeline.get_view_layout(
+                        layout_key.difference(MeshPipelineViewLayoutKey::CONTACT_SHADOWS),
+                    );
+                    if off.binding_array_layout == layout.binding_array_layout
+                        && off.empty_layout == layout.empty_layout
+                    {
+                        let entries: Vec<_> = entries
+                            .iter()
+                            .filter(|entry| entry.binding != 16)
+                            .cloned()
+                            .collect();
+                        let mut off_offsets = offsets.clone();
+                        off_offsets.remove(slot);
+                        view.insert(ContactOffViewBinding {
+                            on_layout: layout.main_layout.clone(),
+                            off_layout: off.main_layout.clone(),
+                            group: render_device.create_bind_group(
+                                "contact probe off view",
+                                &pipeline_cache.get_bind_group_layout(&off.main_layout),
+                                &entries,
+                            ),
+                            offsets: off_offsets,
+                        });
+                    } else {
+                        view.remove::<ContactOffViewBinding>();
+                    }
+                }
+            } else if contact_probe.is_some() {
                 commands
                     .entity(entity)
-                    .insert(InactiveContactOffsets(inactive));
-            } else if contact_probe.is_some() {
-                commands.entity(entity).remove::<InactiveContactOffsets>();
+                    .remove::<(InactiveContactOffsets, ContactOffViewBinding)>();
             }
             commands.entity(entity).insert((MeshViewBindGroup {
                 main_offsets: offsets,

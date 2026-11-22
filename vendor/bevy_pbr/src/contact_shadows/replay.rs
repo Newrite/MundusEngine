@@ -1,0 +1,421 @@
+//! Opt-in timings of the same prepared forward phase with frozen attachments.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bevy_app::SubApp;
+use bevy_camera::{MainPassResolutionOverride, Viewport};
+use bevy_core_pipeline::{
+    core_3d::{
+        main_opaque_pass_3d, main_transparent_pass_3d, AlphaMask3d, Opaque3d, Transparent3d,
+    },
+    oit::OrderIndependentTransparencySettings,
+    schedule::{Core3d, Core3dSystems},
+};
+use bevy_diagnostic::FrameCount;
+use bevy_ecs::prelude::*;
+use bevy_light::VolumetricFog;
+use bevy_render::{
+    camera::ExtractedCamera,
+    diagnostic::RecordDiagnostics,
+    render_phase::{
+        BinnedRenderPhase, CachedRenderPipelinePhaseItem, DrawCommandCensus, DrawError, DrawReplay,
+        SortedRenderPhase, TrackedRenderPass, ViewBinnedRenderPhases, ViewSortedRenderPhases,
+    },
+    render_resource::*,
+    renderer::{RenderContext, RenderDevice, ViewQuery},
+    view::{ExtractedView, NoIndirectDrawing, ViewDepthStencilTexture, ViewTarget},
+};
+use bevy_shader::ShaderDefVal;
+use tracing::{error, info};
+
+use super::ContactShadowTimingProbe;
+use crate::{
+    atmosphere::AtmosphericSkyPass,
+    deferred::deferred_lighting,
+    main_transmissive_pass_3d,
+    opaque_snapshot::OpaqueSnapshotPass,
+    render::{ContactOffViewBinding, InactiveContactOffsets},
+    MeshViewBindGroup,
+};
+
+pub(super) fn register(app: &mut SubApp) {
+    app.add_systems(
+        Core3d,
+        (
+            replay::<false>
+                .after(deferred_lighting)
+                .before(main_opaque_pass_3d),
+            replay::<true>
+                .after(main_opaque_pass_3d)
+                .after(main_transmissive_pass_3d)
+                .after(OpaqueSnapshotPass)
+                .after(AtmosphericSkyPass)
+                .before(main_transparent_pass_3d),
+        )
+            .run_if(enabled)
+            .in_set(Core3dSystems::MainPass),
+    );
+}
+
+fn enabled(probe: Option<Res<ContactShadowTimingProbe>>) -> bool {
+    probe.as_deref().is_some_and(|probe| probe.forward)
+}
+
+type ReplayView = (
+    &'static ExtractedCamera,
+    &'static ExtractedView,
+    &'static ViewTarget,
+    &'static ViewDepthStencilTexture,
+    Option<&'static MainPassResolutionOverride>,
+    &'static MeshViewBindGroup,
+    &'static InactiveContactOffsets,
+    Option<&'static ContactOffViewBinding>,
+    Has<NoIndirectDrawing>,
+    Has<OrderIndependentTransparencySettings>,
+    Has<VolumetricFog>,
+);
+
+enum Phase<'a> {
+    Opaque(
+        &'a BinnedRenderPhase<Opaque3d>,
+        &'a BinnedRenderPhase<AlphaMask3d>,
+    ),
+    Transparent(&'a SortedRenderPhase<Transparent3d>),
+}
+
+impl Phase<'_> {
+    fn pipelines(&self) -> BTreeSet<CachedRenderPipelineId> {
+        match self {
+            Self::Opaque(opaque, alpha) => opaque
+                .multidrawable_meshes
+                .keys()
+                .map(|key| key.pipeline)
+                .chain(opaque.batchable_meshes.keys().map(|(key, _)| key.pipeline))
+                .chain(
+                    opaque
+                        .unbatchable_meshes
+                        .keys()
+                        .map(|(key, _)| key.pipeline),
+                )
+                .chain(opaque.non_mesh_items.keys().map(|(key, _)| key.pipeline))
+                .chain(alpha.multidrawable_meshes.keys().map(|key| key.pipeline))
+                .chain(alpha.batchable_meshes.keys().map(|(key, _)| key.pipeline))
+                .chain(alpha.unbatchable_meshes.keys().map(|(key, _)| key.pipeline))
+                .chain(alpha.non_mesh_items.keys().map(|(key, _)| key.pipeline))
+                .collect(),
+            Self::Transparent(phase) => phase
+                .items
+                .iter()
+                .map(|item| item.cached_pipeline())
+                .collect(),
+        }
+    }
+
+    fn draw<'w>(
+        &self,
+        pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+    ) -> Result<(), DrawError> {
+        match self {
+            Self::Opaque(opaque, alpha) => {
+                opaque.render(pass, world, view)?;
+                alpha.render(pass, world, view)
+            }
+            Self::Transparent(phase) => phase.render(pass, world, view),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Preparation {
+    variants: BTreeMap<CachedRenderPipelineId, CachedRenderPipelineId>,
+    scratch_color: Option<Scratch>,
+    scratch_depth: Option<Scratch>,
+    logged_receipt: bool,
+}
+
+struct Scratch {
+    texture: Texture,
+    view: TextureView,
+}
+
+fn scratch<'a>(
+    slot: &'a mut Option<Scratch>,
+    device: &RenderDevice,
+    source: &Texture,
+    label: &'static str,
+) -> &'a Scratch {
+    if slot.as_ref().is_some_and(|existing| {
+        existing.texture.size() != source.size() || existing.texture.format() != source.format()
+    }) {
+        *slot = None;
+    }
+    slot.get_or_insert_with(|| {
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: source.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: source.format(),
+            view_formats: &[],
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST,
+        });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        Scratch { texture, view }
+    })
+}
+
+pub(crate) fn off_variant(
+    source: &RenderPipelineDescriptor,
+    binding: &ContactOffViewBinding,
+) -> Option<RenderPipelineDescriptor> {
+    if source.layout.first()? != &binding.on_layout {
+        return None;
+    }
+    let mut disabled = source.clone();
+    disabled.layout[0] = binding.off_layout.clone();
+    let strip = |defs: &mut Vec<ShaderDefVal>| {
+        defs.retain(|def| {
+            *def != ShaderDefVal::from("CONTACT_SHADOWS")
+                && *def != ShaderDefVal::from("MATERIAL_CONTACT_RECEIVER_PLANE")
+        });
+    };
+    strip(&mut disabled.vertex.shader_defs);
+    strip(&mut disabled.fragment.as_mut()?.shader_defs);
+    disabled.label = Some("contact probe compiled off".into());
+    Some(disabled)
+}
+
+pub(crate) const MODES: [&str; 3] = ["enabled", "steps_zero", "compiled_off"];
+
+pub(crate) fn order(compiled_off: bool, even: bool) -> &'static [usize] {
+    match (compiled_off, even) {
+        (true, true) => &[0, 1, 2, 2, 1, 0],
+        (true, false) => &[2, 1, 0, 0, 1, 2],
+        (false, true) => &[0, 1, 1, 0],
+        (false, false) => &[1, 0, 0, 1],
+    }
+}
+
+fn same_draws(left: &DrawCommandCensus, right: &DrawCommandCensus) -> bool {
+    left.draws == right.draws
+        && left.pipeline_sets == right.pipeline_sets
+        && left.direct_draws == right.direct_draws
+        && left.indexed_indirect_draws == right.indexed_indirect_draws
+        && left.replay_order == right.replay_order
+}
+
+fn replay<const TRANSPARENT: bool>(
+    world: &World,
+    view: ViewQuery<ReplayView>,
+    opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
+    alpha: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
+    transparent: Res<ViewSortedRenderPhases<Transparent3d>>,
+    pipeline_cache: Res<PipelineCache>,
+    mut preparation: Local<Preparation>,
+    frame: Res<FrameCount>,
+    mut ctx: RenderContext,
+) {
+    let view_entity = view.entity();
+    let (camera, view, target, depth, override_resolution, active, inactive, off, direct, oit, fog) =
+        view.into_inner();
+    let kind = if TRANSPARENT { "transparent" } else { "opaque" };
+    let Some(diagnostics) = ctx.diagnostic_recorder() else {
+        return;
+    };
+    let color = target.main_texture();
+    let depth = depth.texture();
+    if !direct
+        || oit
+        || fog
+        || color.sample_count() != 1
+        || color.format() != target.main_texture_format()
+        || depth.sample_count() != 1
+        || depth.format() != TextureFormat::Depth32Float
+        || !color.usage().contains(TextureUsages::COPY_SRC)
+        || !depth.usage().contains(TextureUsages::COPY_SRC)
+        || !ctx.render_device().features().contains(
+            WgpuFeatures::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                | WgpuFeatures::TIMESTAMP_QUERY_INSIDE_PASSES,
+        )
+    {
+        return;
+    }
+    let retained = &view.retained_view_entity;
+    let phase = if TRANSPARENT {
+        let Some(phase) = transparent.get(retained) else {
+            return;
+        };
+        Phase::Transparent(phase)
+    } else {
+        let (Some(opaque), Some(alpha)) = (opaque.get(retained), alpha.get(retained)) else {
+            return;
+        };
+        Phase::Opaque(opaque, alpha)
+    };
+    let ids = phase.pipelines();
+    if ids.is_empty() {
+        return;
+    }
+    let expected = ids.len();
+    let mut variants = Vec::with_capacity(expected);
+    let mut material_contact = 0;
+    let mut water = 0;
+    let mut requested = 0;
+    let mut off_compatible = off.is_some();
+    for id in ids {
+        if pipeline_cache.get_render_pipeline(id).is_none() {
+            return;
+        }
+        let original = pipeline_cache.get_render_pipeline_descriptor(id);
+        if let Some(fragment) = &original.fragment {
+            let contains = |def| fragment.shader_defs.contains(&ShaderDefVal::from(def));
+            let traces = contains("CONTACT_SHADOWS") && contains("DEPTH_PREPASS");
+            requested += usize::from(traces);
+            material_contact += usize::from(traces && contains("MATERIAL_CONTACT_RECEIVER_PLANE"));
+            water += usize::from(traces && contains("AUTHORED_WATER_SURFACE"));
+        }
+        if let Some(binding) = off.filter(|_| off_compatible) {
+            if original.layout.first() != Some(&binding.on_layout) || original.fragment.is_none() {
+                off_compatible = false;
+                continue;
+            }
+            let id_off = *preparation.variants.entry(id).or_insert_with(|| {
+                let variant =
+                    off_variant(original, binding).expect("contact replay validated layout");
+                pipeline_cache.queue_render_pipeline(variant)
+            });
+            if let Some(pipeline) = pipeline_cache.get_render_pipeline(id_off) {
+                variants.push((id, pipeline));
+            }
+        }
+    }
+    // All phase pipelines must have a ready disabled variant before emitting receipts.
+    if (off_compatible && variants.len() != expected) || requested == 0 {
+        return;
+    }
+
+    let Preparation {
+        scratch_color,
+        scratch_depth,
+        logged_receipt,
+        ..
+    } = &mut *preparation;
+    let scratch_color = scratch(
+        scratch_color,
+        ctx.render_device(),
+        color,
+        "contact replay color",
+    );
+    let scratch_depth = scratch(
+        scratch_depth,
+        ctx.render_device(),
+        depth,
+        "contact replay depth",
+    );
+    let compiled_off = off.filter(|_| off_compatible);
+    let order = order(compiled_off.is_some(), frame.0.is_multiple_of(2));
+    let mut numbers = [0; 3];
+    let mut receipt = None;
+    for &mode in order {
+        let encoder = ctx.command_encoder();
+        encoder.copy_texture_to_texture(
+            color.as_image_copy(),
+            scratch_color.texture.as_image_copy(),
+            color.size(),
+        );
+        encoder.copy_texture_to_texture(
+            depth.as_image_copy(),
+            scratch_depth.texture.as_image_copy(),
+            depth.size(),
+        );
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("frozen contact replay"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &scratch_color.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &scratch_depth.view,
+                depth_ops: Some(Operations {
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let span = diagnostics.pass_span(
+            &mut pass,
+            format!("contact_replay_{kind}_{}_{}", MODES[mode], numbers[mode]),
+        );
+        numbers[mode] += 1;
+        if let Some(viewport) =
+            Viewport::from_viewport_and_override(camera.viewport.as_ref(), override_resolution)
+        {
+            pass.set_camera_viewport(&viewport);
+        }
+        if mode != 0 {
+            let (view_group, view_offsets, pipelines) = if mode == 1 {
+                (&active.main, inactive.0.as_slice(), &[][..])
+            } else {
+                let off =
+                    compiled_off.expect("compiled-off arm requires its prepared view binding");
+                (&off.group, off.offsets.as_slice(), variants.as_slice())
+            };
+            pass.set_draw_replay(DrawReplay {
+                original_view_group: active.main.id(),
+                view_group,
+                view_offsets,
+                pipelines,
+            });
+        }
+        pass.start_draw_census();
+        let result = phase.draw(&mut pass, world, view_entity);
+        let census = pass.end_draw_census().expect("contact replay census begun");
+        span.end(&mut pass);
+        if result.is_err()
+            || census.draws == 0
+            || census.draws != census.direct_draws + census.indexed_indirect_draws
+            || census.raw_accesses != 0
+            || (mode != 0 && census.replay_view_binds == 0)
+            || (mode == 2 && census.replay_pipeline_sets != census.pipeline_sets)
+            || receipt
+                .as_ref()
+                .is_some_and(|previous| !same_draws(previous, &census))
+        {
+            error!(
+                ?result,
+                ?census,
+                kind,
+                "contact replay draw sequence diverged"
+            );
+            return;
+        }
+        receipt = Some(census);
+    }
+    let encoder = ctx.command_encoder();
+    let valid = diagnostics.time_span(encoder, format!("contact_replay_{kind}_valid"));
+    valid.end(encoder);
+    if !*logged_receipt {
+        info!(
+            kind,
+            requested,
+            material_contact,
+            water,
+            compiled_off = compiled_off.is_some(),
+            ?receipt,
+            "frozen contact replay draw receipt"
+        );
+        *logged_receipt = true;
+    }
+}
