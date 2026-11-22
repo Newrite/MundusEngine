@@ -4791,34 +4791,59 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
             params,
             pass,
             |source, meshes, allocator, pipelines| {
-                if item.bin_key.asset_id != source.untyped() {
-                    return None;
-                }
-                let lod = lods.and_then(|lods| {
-                    lods.replacement(
-                        view,
-                        source,
-                        &materials,
-                        item.main_entity(),
-                        meshes,
-                        allocator,
-                    )
-                });
-                let effective = lod.as_ref().map_or(source, |g| g.id);
-                let paired = cards.and_then(|cards| {
-                    cards
-                        .into_inner()
-                        .draw(view, effective, item, &materials, &prepared, pipelines)
-                });
-                if let Some(paired) = paired {
-                    let mut geometry =
-                        lod.or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
-                    geometry.paired = Some(paired);
-                    return Some(geometry);
-                }
-                lod
+                Self::geometry_override(
+                    item,
+                    view,
+                    source,
+                    lods.as_deref(),
+                    cards.map(|cards| cards.into_inner()),
+                    &materials,
+                    &prepared,
+                    meshes,
+                    allocator,
+                    pipelines,
+                )
             },
         )
+    }
+}
+
+impl DrawShadowMesh {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn geometry_override<'w>(
+        item: &Shadow,
+        view: Entity,
+        source: AssetId<Mesh>,
+        lods: Option<&StaticMeshShadowLods>,
+        cards: Option<&'w PairedShadowCards>,
+        materials: &RenderMaterialInstances,
+        prepared: &bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>,
+        meshes: &'w RenderAssets<RenderMesh>,
+        allocator: &'w MeshAllocator,
+        pipelines: &'w PipelineCache,
+    ) -> Option<ShadowDrawGeometry<'w>> {
+        if item.bin_key.asset_id != source.untyped() {
+            return None;
+        }
+        let lod = lods.and_then(|lods| {
+            lods.replacement(
+                view,
+                source,
+                materials,
+                item.main_entity(),
+                meshes,
+                allocator,
+            )
+        });
+        let effective = lod.as_ref().map_or(source, |geometry| geometry.id);
+        let paired = cards
+            .and_then(|cards| cards.draw(view, effective, item, materials, prepared, pipelines));
+        if let Some(paired) = paired {
+            let mut geometry = lod.or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
+            geometry.paired = Some(paired);
+            return Some(geometry);
+        }
+        lod
     }
 }
 
