@@ -87,4 +87,18 @@ cargo run --release --locked --offline -p mundus-viewer --example c3_tile_stage 
 cargo run --release --locked --offline -p mundus-viewer --example c3_tile_stage -- revoked.json 6000 --revoke-before-ack
 ```
 
-The crop projection follows the fixture's stock view to provide a pixel-aligned oracle. Stable world-space projections, page draw preparation in the cooked streamer, terrain/dynamic composition and atlas publication remain separate integration steps.
+The crop projection follows the fixture's stock view to provide a pixel-aligned oracle. The fixture uses the viewer's GPU instance preprocessing with direct drawing. Each prepared draw must match its actual input slot, the direct preprocessing work item, the shadow output allocation and the submitted instance range.
+
+## Shared static atlas and cooked caster payload
+
+The atlas owns a bounded D32 texture array and its tile metadata. The catalog and atlas share the same world-aligned light grid and physical apron. Each private producing transform encloses the requested receiver interval and the conservative depth of every cooked page intersecting that light column. The activation table requires all guarded receiver tiles to be current and to cover the requested depth and filtering apron. A tile revoked after encoding remains private through GPU acknowledgement and is rejected at publication. A replaced slot stays reserved until the queue acknowledges its last receiver submission. C2 and C3 can request tables from the same atlas and catalog once the receiver error and terrain/dynamic composition gates are established.
+
+The packed payload owner groups validated authored poses once per page by rigid geometry and the exact mask texture and cutoff. Tile jobs look up only the pages indexed in their own column. A prepared CPU packet fits a separate resident-byte limit and inherits its cooked descriptor revision. The renderer supplies the physical draw and alpha generations before the column can qualify for a tile job. Records without a certified static draw leave the column pending. A source edit without complete replacement coverage revokes the snapshot including empty columns. Fixed alpha inputs use VFS range validation and complete authored mip chains. This keeps them independent of camera texture rebinding.
+
+```powershell
+cargo run --release --locked --offline -p mundus-viewer --example c3_tile_payload -- F:/MundusEngine/target/cooked-placement-pages/coastal-pack
+```
+
+The archived C3 turn exercises 130 columns with 2,773 page references and 1,424 unique packets. The packets contain 460,523 rigid poses in 10,433 groups and occupy 13,478,892 bytes. All requested records had a rigid packet. Shared mask inputs used eight textures with 11,184,800 bytes of authored mips. The verified read sample had non-opaque alpha. The 18 referenced full-detail mesh payloads total 1,816,984 bytes. The smallest verified mesh read decoded 648 indices. A candidate 160-layer 134² array has 11,491,840 nominal D32 bytes. One local optimized replay took 3.46 seconds to validate and prepare the packets, with a slowest page of 12.65 ms. This is asynchronous work. Candidate per-tile workloads reached 26,066 instances and 484 groups at p95 before finer culling. The replay checked cold, CPU-only and revoked states and exposed zero GPU tiles.
+
+The next staging gate needs physical page uploads and tighter per-tile caster bins from these packets. Measure render and update costs on the dense and empty columns before calibrating production admission. C2 quality still needs validation at its receiver pitch. Terrain horizon and the exact dynamic overlay remain on their existing paths. The viewer has no atlas receiver binding in this slice.

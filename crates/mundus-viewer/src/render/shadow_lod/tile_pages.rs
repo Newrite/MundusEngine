@@ -1,6 +1,6 @@
 //! Caster page coverage and work admission for one directional tile generation.
 
-use super::tile_coverage::{TileCoord, TileRect};
+use super::tile_coverage::{TileCoord, TileGrid, TileRect, WorldBounds};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -18,7 +18,9 @@ struct Page {
     tiles: TileRect,
     needs_alpha: bool,
     revision: u64,
+    descriptor_revision: u64,
     ready: Option<PageRevision>,
+    depth: Option<[f64; 2]>,
 }
 
 #[derive(Debug)]
@@ -35,12 +37,14 @@ pub enum CatalogError {
     UnknownPage,
     MissingAlpha,
     StalePage,
+    InvalidGridCoverage,
 }
 
 enum CatalogState {
     Building(usize),
     Complete,
     CapacityExceeded,
+    Invalidated,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +54,9 @@ pub struct PageRequest<Id> {
     revision: u64,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PageDescriptor<Id>(PageRequest<Id>);
+
 /// The streamer supplies the geometry bounds of all cooked descriptors,
 /// including pages whose data or draws have yet to become resident.
 pub struct TilePages<Id> {
@@ -58,6 +65,8 @@ pub struct TilePages<Id> {
     page_links: u64,
     link_limit: u64,
     revision: u64,
+    descriptor_revision: u64,
+    grid: Option<(Arc<TileGrid>, u32)>,
     pages: BTreeMap<Id, Page>,
     columns: BTreeMap<TileCoord, Column<Id>>,
 }
@@ -70,9 +79,45 @@ impl<Id: Copy + Ord> TilePages<Id> {
             page_links: 0,
             link_limit,
             revision: 0,
+            descriptor_revision: 0,
+            grid: None,
             pages: BTreeMap::new(),
             columns: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn with_grid(
+        expected: usize,
+        link_limit: u64,
+        grid: Arc<TileGrid>,
+        apron: u32,
+    ) -> Self {
+        Self {
+            grid: Some((grid, apron)),
+            ..Self::new(expected, link_limit)
+        }
+    }
+
+    pub(crate) fn covers_grid(&self, grid: &TileGrid, apron: u32) -> bool {
+        self.grid
+            .as_ref()
+            .is_some_and(|(owned, guard)| std::ptr::eq(&**owned, grid) && *guard == apron)
+    }
+
+    pub(crate) fn set_bounded_page(
+        &mut self,
+        id: Id,
+        bounds: WorldBounds,
+        needs_alpha: bool,
+    ) -> Result<(), CatalogError> {
+        let (grid, apron) = self
+            .grid
+            .as_ref()
+            .ok_or(CatalogError::InvalidGridCoverage)?;
+        let (tiles, depth) = grid
+            .caster_coverage(bounds, f64::from(*apron) * grid.texel_meters())
+            .map_err(|_| CatalogError::InvalidGridCoverage)?;
+        self.set_descriptor(id, tiles, needs_alpha, Some(depth))
     }
 
     /// Install an authoritative page descriptor or update both sides of a cell edit.
@@ -83,6 +128,19 @@ impl<Id: Copy + Ord> TilePages<Id> {
         tiles: TileRect,
         needs_alpha: bool,
     ) -> Result<(), CatalogError> {
+        if self.grid.is_some() {
+            return Err(CatalogError::InvalidGridCoverage);
+        }
+        self.set_descriptor(id, tiles, needs_alpha, None)
+    }
+
+    fn set_descriptor(
+        &mut self,
+        id: Id,
+        tiles: TileRect,
+        needs_alpha: bool,
+        depth: Option<[f64; 2]>,
+    ) -> Result<(), CatalogError> {
         let old = self.pages.get(&id).map_or(0, |page| page.tiles.count());
         let count = (self.page_links - old).checked_add(tiles.count());
         let Some(count) = count.filter(|&count| count <= self.link_limit) else {
@@ -92,6 +150,7 @@ impl<Id: Copy + Ord> TilePages<Id> {
         };
         self.remove_page(id);
         let revision = self.next_revision();
+        self.descriptor_revision = revision;
         for tile in tiles.iter() {
             let column = self.columns.entry(tile).or_insert_with(|| Column {
                 pages: BTreeSet::new(),
@@ -108,7 +167,9 @@ impl<Id: Copy + Ord> TilePages<Id> {
                 tiles,
                 needs_alpha,
                 revision,
+                descriptor_revision: revision,
                 ready: None,
+                depth,
             },
         );
         self.page_links = count;
@@ -122,6 +183,7 @@ impl<Id: Copy + Ord> TilePages<Id> {
         };
         self.page_links -= page.tiles.count();
         let revision = self.next_revision();
+        self.descriptor_revision = revision;
         // An empty column retains no allocation. Its old ticket is distinguished
         // from implicit empty coverage by the changed column revision.
         for tile in page.tiles.iter() {
@@ -147,6 +209,7 @@ impl<Id: Copy + Ord> TilePages<Id> {
             }
             CatalogState::Building(_) => Err(CatalogError::IncompleteCatalog),
             CatalogState::CapacityExceeded => Err(CatalogError::CoverageLimit),
+            CatalogState::Invalidated => Err(CatalogError::IncompleteCatalog),
         }
     }
 
@@ -154,6 +217,12 @@ impl<Id: Copy + Ord> TilePages<Id> {
         self.page_links
     }
 
+    /// An edit without complete replacement bounds may influence even an empty
+    /// column. Its prior catalog and every outstanding job become unusable.
+    pub(crate) fn invalidate_source(&mut self) {
+        self.state = CatalogState::Invalidated;
+        self.generation = Arc::new(());
+    }
     pub fn required_pages(
         &self,
         tile: TileCoord,
@@ -168,6 +237,19 @@ impl<Id: Copy + Ord> TilePages<Id> {
             .flat_map(|column| column.pages.iter().copied()))
     }
 
+    /// Available only from the complete grid-indexed catalog. Each depth range
+    /// includes an outward error bound for the full authored page geometry.
+    pub(crate) fn producing_depth(&self, tile: TileCoord, required: [f64; 2]) -> Option<[f64; 2]> {
+        self.grid.as_ref()?;
+        self.stamp(tile)?;
+        self.required_pages(tile)
+            .ok()?
+            .try_fold(required, |range, id| {
+                let [low, high] = self.pages.get(&id)?.depth?;
+                Some([range[0].min(low), range[1].max(high)])
+            })
+    }
+
     /// Capture a ticket for preparing the current source and material inputs.
     pub fn request_page(&self, id: Id) -> Option<PageRequest<Id>> {
         Some(PageRequest {
@@ -175,6 +257,30 @@ impl<Id: Copy + Ord> TilePages<Id> {
             generation: Arc::clone(&self.generation),
             revision: self.pages.get(&id)?.revision,
         })
+    }
+
+    pub(crate) fn page_needs_draws(&self, id: Id) -> bool {
+        self.pages.get(&id).is_some_and(|page| page.ready.is_none())
+    }
+
+    pub(crate) fn request_descriptor(&self, id: Id) -> Option<PageDescriptor<Id>> {
+        if !matches!(self.state, CatalogState::Complete) {
+            return None;
+        }
+        Some(PageDescriptor(PageRequest {
+            id,
+            generation: Arc::clone(&self.generation),
+            revision: self.pages.get(&id)?.descriptor_revision,
+        }))
+    }
+
+    pub(crate) fn descriptor_current(&self, PageDescriptor(request): &PageDescriptor<Id>) -> bool {
+        matches!(self.state, CatalogState::Complete)
+            && Arc::ptr_eq(&self.generation, &request.generation)
+            && self
+                .pages
+                .get(&request.id)
+                .is_some_and(|page| page.descriptor_revision == request.revision)
     }
 
     /// Confirm this exact prepared draw and alpha coverage publication. Until all
@@ -239,7 +345,7 @@ impl<Id: Copy + Ord> TilePages<Id> {
         if column.is_some_and(|column| column.pending != 0) {
             return None;
         }
-        let revision = column.map_or(self.revision, |column| column.revision);
+        let revision = column.map_or(self.descriptor_revision, |column| column.revision);
         Some(ColumnStamp {
             generation: Arc::clone(&self.generation),
             revision,
@@ -285,6 +391,14 @@ pub struct TileWork {
     token: Arc<()>,
     stamp: ColumnStamp,
     bytes: u64,
+}
+
+impl TileWork {
+    pub(crate) fn current<Id: Copy + Ord>(&self, catalog: &TilePages<Id>) -> bool {
+        catalog
+            .stamp(self.tile)
+            .is_some_and(|now| now.matches(&self.stamp))
+    }
 }
 
 /// Receipt for an acknowledged job. The atlas owner must also check its producing
