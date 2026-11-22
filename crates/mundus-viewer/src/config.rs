@@ -197,6 +197,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     mesh_attachments: Option<MeshAttachments>,
     #[serde(deserialize_with = "specified")]
+    rigid_lod_binding_rows: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     pub tracy: Option<bool>,
     #[serde(deserialize_with = "specified")]
     gpu_frame_timing: Option<bool>,
@@ -337,6 +339,7 @@ pub struct Settings {
     pub static_group_hiz_bulk_draw: bool,
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
+    pub rigid_lod_binding_rows: bool,
     pub static_mesh_batch_gpu_bytes: u64,
     pub static_mesh_batch_cell_meters: NonZeroU32,
     pub static_mesh_batch_spatial_lod: bool,
@@ -424,6 +427,11 @@ impl Overrides {
                 } else {
                     MeshAttachments::Placements
                 }),
+            rigid_lod_binding_rows: self
+                .profiling
+                .rigid_lod_binding_rows
+                .or(file.profiling.rigid_lod_binding_rows)
+                .unwrap_or(true),
             static_mesh_batch_gpu_bytes: self
                 .static_mesh_batch_gpu_bytes
                 .or(file.static_mesh_batch_gpu_bytes)
@@ -1407,6 +1415,7 @@ mod tests {
             resolve_args(flight.clone().into_iter()).mesh_attachments,
             MeshAttachments::Summary
         );
+        assert!(resolve_args(flight.clone().into_iter()).rigid_lod_binding_rows);
         assert_eq!(
             resolve_args(lab.clone().into_iter()).mesh_attachments,
             MeshAttachments::Placements
@@ -1414,6 +1423,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("viewer.json");
         let config = [OsString::from("--config"), path.clone().into_os_string()];
+        fs::write(&path, br#"{"profiling":{"rigid_lod_binding_rows":false}}"#).unwrap();
+        let quiet = resolve_args(config.clone().into_iter().chain(flight.clone()));
+        assert!(!quiet.rigid_lod_binding_rows);
+        assert_eq!(quiet.mesh_attachments, MeshAttachments::Summary);
+        assert!(Overrides::from_json(br#"{"profiling":{"rigid_lod_binding_rows":null}}"#).is_err());
         for (value, expected) in [
             ("placements", MeshAttachments::Placements),
             ("summary", MeshAttachments::Summary),

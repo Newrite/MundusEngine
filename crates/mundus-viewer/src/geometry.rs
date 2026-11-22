@@ -145,6 +145,7 @@ struct Job {
 struct MeshTrace {
     out: BufWriter<File>,
     attachments: MeshAttachments,
+    rigid_lod_binding_rows: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -210,7 +211,7 @@ impl MeshStream {
         index: Arc<WorldIndex>,
         budgets: Budgets,
         delay: Duration,
-        evidence: Option<(&Path, MeshAttachments)>,
+        evidence: Option<(&Path, MeshAttachments, bool)>,
     ) -> io::Result<Self> {
         let mut slots = HashMap::with_capacity(index.meshes.len());
         for (slot, mesh) in index.meshes.iter().enumerate() {
@@ -227,11 +228,11 @@ impl MeshStream {
             }
             slots.insert(mesh.id.clone(), slot);
         }
-        let trace = evidence.map(|(dir, attachments)| -> io::Result<_> {
+        let trace = evidence.map(|(dir, attachments, rigid_lod_binding_rows)| -> io::Result<_> {
             fs::create_dir_all(dir)?;
             let mut out = BufWriter::new(File::create(dir.join("meshes.csv"))?);
             writeln!(out,"frame,event,mesh,generation,main_lod,portal_lod,lod,start,end,logical_bytes,read_bound,payload_bytes_read,gpu_reserved_bytes,gpu_budget,read_budget,mesh_handle,space,placement,base,material_handle,x,y,z,qx,qy,qz,qw,instances,allocation_origin,allocation_owner,shadow_reserved_bytes,shadow_budget")?;
-            Ok(MeshTrace { out, attachments })
+            Ok(MeshTrace { out, attachments, rigid_lod_binding_rows })
         }).transpose()?;
         Ok(Self {
             vfs,
@@ -991,6 +992,9 @@ impl MeshStream {
         members: impl ExactSizeIterator<Item = (&'a mundus_world::Placement, AssetId<StandardMaterial>)>,
     ) {
         let Some(trace) = &self.trace else { return };
+        if !trace.rigid_lod_binding_rows && self.index.meshes[tier.slot].skin.is_none() {
+            return;
+        }
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.attachment_log").entered();
         let l = self.confirmed(tier).expect("attached confirmed mesh");
