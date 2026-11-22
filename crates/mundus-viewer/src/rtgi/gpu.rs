@@ -543,7 +543,7 @@ fn finish(
                 || far_terrain_lit > terrain_lit || far_rigid_lit > rigid_lit || !max_radiance.is_finite() {
                 return Err("GPU ray count or radiance receipt is invalid".into());
             }
-            Ok(covered_lobes > 0)
+            Ok(if lit_lobes > 0 { super::Coverage::Lit } else if covered_lobes > 0 { super::Coverage::Black } else { super::Coverage::Empty })
         });
         *receipt.lock().unwrap() = Some(outcome);
     });

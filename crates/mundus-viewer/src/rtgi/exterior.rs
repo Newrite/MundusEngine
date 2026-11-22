@@ -182,6 +182,30 @@ impl<Clock: FnMut() -> Instant> Slice<Clock> {
 }
 
 impl Plan {
+    fn holds_for(
+        &self,
+        demand: Region,
+        selected: &TerrainRayKey,
+        current: Option<&TerrainRayKey>,
+    ) -> bool {
+        self.region != demand
+            && self.admission.set.current()
+            && selected.root == self.root
+            && current == Some(selected)
+    }
+    fn same_owner(
+        &self,
+        root: Entity,
+        crossing: u32,
+        revision: u64,
+        source: &Arc<PlacementPages>,
+    ) -> bool {
+        self.root == root
+            && self.crossing == crossing
+            && self.room_revision == revision
+            && Arc::ptr_eq(&self.source, source)
+    }
+
     fn advance(
         &mut self,
         stream: &mut Stream,
@@ -253,6 +277,7 @@ pub(super) struct Exterior {
     pub serial: u64,
     pub ready: Option<Arc<Input>>,
     status: Option<Status>,
+    pub(super) retaining: bool,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -267,6 +292,15 @@ enum Status {
 }
 
 impl Exterior {
+    fn withdraw(&mut self) -> bool {
+        self.retaining = false;
+        if self.plan.take().is_none() {
+            return false;
+        }
+        self.ready = None;
+        self.serial += 1;
+        true
+    }
     fn status(&mut self, status: Status, space: &str) {
         if self.status.as_ref() != Some(&status) {
             info!(
@@ -300,6 +334,7 @@ pub(super) fn sun_matches(
 pub(super) fn update(
     mut state: ResMut<Exterior>,
     rt: Res<super::Runtime>,
+    published: Res<super::view::Published>,
     mut stream: ResMut<Stream>,
     terrain: Res<TerrainStream>,
     sources: Res<TerrainRaySources>,
@@ -321,10 +356,7 @@ pub(super) fn update(
         .placement_page_source(&pilot.space)
         .map(|(r, s)| (r, s.clone()))
     else {
-        if state.plan.take().is_some() {
-            state.ready = None;
-            state.serial += 1;
-        }
+        state.withdraw();
         return;
     };
     let settings = &rt.settings;
@@ -343,9 +375,7 @@ pub(super) fn update(
                         && layers == &stream.layers(&pilot.space)
                 });
         if !current {
-            if state.plan.take().is_some() {
-                state.ready = None;
-                state.serial += 1;
+            if state.withdraw() {
                 info!(
                     "ray_irradiance fallback space={} reason=sun_owner_changed",
                     pilot.space
@@ -362,10 +392,7 @@ pub(super) fn update(
     };
     let Some(region) = focus.and_then(|p| Region::new(world, p, settings.field_meters, layout))
     else {
-        if state.plan.take().is_some() {
-            state.ready = None;
-            state.serial += 1;
-        }
+        state.withdraw();
         if receiver.is_some() {
             state.status(Status::AwaitingDepth, &pilot.space);
         }
@@ -373,13 +400,46 @@ pub(super) fn update(
     };
     let state = &mut *state;
     let room_revision = stream.room_revision(&pilot.space);
-    if state.plan.as_ref().is_none_or(|p| {
-        p.root != root
-            || p.region != region
-            || p.crossing != pilot.crossings
-            || p.room_revision != room_revision
-            || !Arc::ptr_eq(&p.source, &source)
-    }) {
+    let plan = state
+        .plan
+        .as_ref()
+        .filter(|p| p.same_owner(root, pilot.crossings, room_revision, &source));
+    let retain = plan.is_some_and(|p| p.region != region)
+        && receiver.as_ref().is_some_and(|r| r.supports(state.serial))
+        && rt
+            .owner
+            .as_ref()
+            .is_some_and(|o| o.exterior_revision == state.serial && o.draws_current())
+        && !published.rejected(rt.serial)
+        && published.dark != Some(rt.serial)
+        && state.ready.as_ref().is_some_and(|i| {
+            let Some((key, _)) = &i.terrain else {
+                return false;
+            };
+            let current = i
+                .region
+                .coord
+                .and_then(|c| terrain.ray_page_at(&pilot.space, root, c));
+            terrain.ray_layout(&pilot.space, root) == layout
+                && plan.is_some_and(|p| p.holds_for(region, key, current.as_ref().map(|p| &p.key)))
+        });
+    if retain {
+        // Keep precisely this plan's registrations and world-space region. The
+        // latest receiver is reconsidered each update without registering it.
+        if !state.retaining {
+            info!(
+                "ray_irradiance retain space={} generation={} field_coord={:?} new_focus={:?}",
+                pilot.space,
+                rt.serial,
+                plan.unwrap().region.coord,
+                region.coord
+            );
+        }
+        state.retaining = true;
+        return;
+    }
+    state.retaining = false;
+    if plan.is_none_or(|p| p.region != region) {
         state.serial += 1;
         state.ready = None;
         if receiver.is_some() {
@@ -613,6 +673,41 @@ mod tests {
         assert_eq!(step(&mut plan, &mut stream), Ok(true));
         assert!(current.current());
         assert!(!retired.current());
+        let cut = TerrainRayKey {
+            space: space.as_str().into(),
+            root,
+            room_revision: 0,
+            tile: crate::terrain::ray::TerrainRayTile::Overview {
+                tile: mundus_world::TerrainTile {
+                    level: 3,
+                    coord: [1, 8],
+                },
+                stitch_mask: 4,
+            },
+            generation: 2,
+            edit_epoch: 0,
+            material: default(),
+        };
+        // A region change alone does not claim another watch on the shared
+        // page. The existing selection remains usable at its own coordinate.
+        let mut adjacent = plan.region;
+        adjacent.field.min[0] = bounds.max[0];
+        adjacent.field.max[0] += 22.;
+        assert!(plan.holds_for(adjacent, &cut, Some(&cut)));
+        assert!(!plan.holds_for(plan.region, &cut, Some(&cut)));
+        let mut replacement = cut.clone();
+        replacement.tile = crate::terrain::ray::TerrainRayTile::Overview {
+            tile: mundus_world::TerrainTile {
+                level: 3,
+                coord: [1, 8],
+            },
+            stitch_mask: 0,
+        };
+        assert!(!plan.holds_for(adjacent, &cut, Some(&replacement)));
+        replacement = cut.clone();
+        replacement.edit_epoch += 1;
+        assert!(!plan.holds_for(adjacent, &cut, Some(&replacement)));
+        assert!(!plan.holds_for(adjacent, &cut, None));
         // A ready generation survives future (expired) slices without rescanning.
         assert_eq!(step(&mut plan, &mut stream), Ok(true));
         let owner = Owner {
@@ -637,6 +732,7 @@ mod tests {
         published.acknowledge(7);
         assert!(published.capture_ready() && owner.dispatch_current(&published, 7));
         retire(&mut stream, &space, first);
+        assert!(!plan.holds_for(adjacent, &cut, Some(&cut)));
         assert!(!published.capture_ready());
         assert!(!owner.dispatch_current(&published, 7));
         let mut render = World::new();

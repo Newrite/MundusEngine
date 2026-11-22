@@ -55,10 +55,6 @@ pub(super) fn install(app: &mut App, budget: Duration) {
         })
         .add_systems(RenderStartup, retire::init)
         .add_systems(
-            ExtractSchedule,
-            extract_owner.after(crate::terrain::observe_gpu),
-        )
-        .add_systems(
             Render,
             check_texture
                 .before(super::albedo::suppress_stale_volume)
@@ -113,37 +109,107 @@ type SunDraw<'a> = (
     &'a RenderLayers,
 );
 
+pub(super) fn install_owner_check(app: &mut App) {
+    app.sub_app_mut(RenderApp).add_systems(
+        ExtractSchedule,
+        extract_owner.after(crate::terrain::observe_gpu),
+    );
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct SceneOwners<'w, 's> {
+    terrain: Res<'w, TerrainStream>,
+    stream: Res<'w, Stream>,
+    pilot: Res<'w, Pilot>,
+    eyes: Query<'w, 's, (&'static Camera, &'static RenderLayers), With<MainEye>>,
+    suns: Query<'w, 's, SunDraw<'static>>,
+    roots: Query<'w, 's, (&'static Transform, &'static GlobalTransform), Without<ChildOf>>,
+}
+
+impl SceneOwners<'_, '_> {
+    fn matches(
+        &self,
+        o: &Owner,
+        source: &Arc<PlacementPages>,
+        coord: [u32; 2],
+        key: &TerrainRayKey,
+    ) -> bool {
+        let Some((root, mounted)) = self.stream.placement_page_source(&o.space) else {
+            return false;
+        };
+        self.pilot.space == o.space
+            && self.pilot.crossings == o.crossing
+            && self.stream.room_revision(&o.space) == o.revision
+            && root == key.root
+            && Arc::ptr_eq(source, mounted)
+            && self.roots.get(root).is_ok_and(|(local, global)| {
+                *local == Transform::IDENTITY && *global == GlobalTransform::IDENTITY
+            })
+            && self
+                .terrain
+                .ray_page_at(&o.space, root, coord)
+                .is_some_and(|p| &p.key == key)
+            && self
+                .eyes
+                .get(o.eye)
+                .is_ok_and(|(camera, eye)| camera.is_active && *eye == o.layers.clone().with(0))
+            && self.stream.layers(&o.space) == o.layers
+            && o.draws_current()
+            && self
+                .stream
+                .exterior_sun(&o.space)
+                .and_then(|sun| self.suns.get(sun).ok())
+                .zip(source.sun())
+                .is_some_and(|((parent, local, global, light, layers), sun)| {
+                    parent.parent() == root
+                        && layers == &o.layers
+                        && super::exterior::sun_matches(sun, local, global, light)
+                })
+    }
+}
+
 fn extract_owner(
     published: Extract<Res<Published>>,
-    terrain: Extract<Res<TerrainStream>>,
-    stream: Extract<Res<Stream>>,
-    pilot: Extract<Res<Pilot>>,
-    eyes: Extract<Query<&RenderLayers, With<MainEye>>>,
-    suns: Extract<Query<SunDraw>>,
-    mut gate: ResMut<Gate>,
+    rt: Extract<Res<super::Runtime>>,
+    exterior: Extract<Res<super::exterior::Exterior>>,
+    scene: Extract<SceneOwners>,
+    gate: Option<ResMut<Gate>>,
 ) {
-    gate.current_owner = published.grass.as_ref().and_then(|r| {
-        let o = &r.owner;
-        let (root, source) = stream.placement_page_source(&o.space)?;
-        let key = &r.terrain;
-        let page = terrain.ray_page_at(&o.space, root, r.coord)?;
-        let (parent, local, global, light, layers) =
-            suns.get(stream.exterior_sun(&o.space)?).ok()?;
-        (pilot.space == o.space
-            && pilot.crossings == o.crossing
-            && stream.room_revision(&o.space) == o.revision
-            && root == key.root
-            && Arc::ptr_eq(&r.source, source)
-            && &page.key == key
-            && eyes
-                .get(o.eye)
-                .is_ok_and(|eye| *eye == o.layers.clone().with(0))
-            && o.draws_current()
-            && parent.parent() == root
-            && layers == &o.layers
-            && super::exterior::sun_matches(source.sun()?, local, global, light))
-        .then_some(r.generation)
+    let qualified = published.grass.as_ref().and_then(|r| {
+        scene
+            .matches(&r.owner, &r.source, r.coord, &r.terrain)
+            .then_some(r.generation)
     });
+    if let Some(mut gate) = gate {
+        gate.current_owner = qualified;
+    }
+    // Render extraction can acknowledge a different terrain cut after main
+    // scheduled this held generation. Suppress the exact volume before upload.
+    if exterior.retaining && published.expected == Some(rt.serial) {
+        let current = if published
+            .grass
+            .as_ref()
+            .is_some_and(|r| r.generation == rt.serial)
+        {
+            qualified == Some(rt.serial)
+        } else {
+            rt.owner
+                .as_ref()
+                .zip(exterior.ready.as_ref())
+                .is_some_and(|(o, i)| {
+                    i.region
+                        .coord
+                        .zip(i.terrain.as_ref())
+                        .is_some_and(|(c, (key, _))| {
+                            o.exterior_revision == exterior.serial
+                                && scene.matches(o, &i.source, c, key)
+                        })
+                })
+        };
+        if !current {
+            published.reject(rt.serial);
+        }
+    }
 }
 
 // Replaced images are removed from probe slots before uniform/bind-group
