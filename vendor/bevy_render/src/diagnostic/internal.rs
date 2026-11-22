@@ -3,7 +3,7 @@ mod open_spans;
 use alloc::{borrow::Cow, sync::Arc};
 use core::{
     ops::{DerefMut, Range},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 use std::thread::{self, ThreadId};
 
@@ -21,6 +21,7 @@ use wgpu::{
 use crate::renderer::{wgpu_wrapper, RenderAdapterInfo, RenderDevice, RenderQueue};
 
 use super::RecordDiagnostics;
+use super::raw_spans::{map_poll, tick_status, MapPoll, RawCallback, RawGpuSpan, RawGpuSpans};
 
 // buffer offset must be divisible by 256, so this constant must be divisible by 32 (=256/8)
 const MAX_TIMESTAMP_QUERIES: u32 = 256;
@@ -47,6 +48,35 @@ wgpu_wrapper!(struct WgpuDiagnosticsRecorderInternal(DiagnosticsRecorderInternal
 pub struct DiagnosticsRecorder(WgpuDiagnosticsRecorderInternal);
 
 impl DiagnosticsRecorder {
+    pub(super) fn skip_saturated_raw_frame(&mut self) -> bool {
+        if self.0.submitted_frames.len() < 8 {
+            return false;
+        }
+        // This frame's queue work has been submitted, but its read buffer has
+        // not been mapped. The next queue submission can reuse it in-order.
+        let period = self.0.timestamp_period_ns;
+        let current = self.current_frame_mut();
+        if let Some(raw) = current.raw.take() {
+            raw(RawGpuSpans::empty("recorder_inflight_limit", period));
+        }
+        current.value_buffers.clear();
+        true
+    }
+
+    /// Attach an observer to this exact frame, after queue submission and before
+    /// finishing the recorder. Ownership travels with the GPU readback buffer.
+    pub fn observe_submitted_gpu_spans(
+        &mut self,
+        callback: impl FnOnce(RawGpuSpans) + Send + Sync + 'static,
+    ) {
+        let period = self.0.timestamp_period_ns;
+        let frame = self.current_frame_mut();
+        if frame.raw.is_some() {
+            callback(RawGpuSpans::empty("already_tagged", period));
+        } else {
+            frame.raw = Some(Box::new(callback));
+        }
+    }
     /// Creates the new `DiagnosticsRecorder`.
     pub fn new(
         adapter_info: &RenderAdapterInfo,
@@ -125,11 +155,12 @@ impl DiagnosticsRecorder {
         let tracy_gpu_context = self.0.tracy_gpu_context.clone();
 
         let internal = &mut self.0;
+        let period = internal.timestamp_period_ns;
         internal
             .current_frame
             .get_mut()
             .expect("lock poisoned")
-            .finish(callback);
+            .finish(callback, period);
 
         // reuse one of the finished frames, if we can
         let new_frame = match internal.finished_frames.pop() {
@@ -232,7 +263,9 @@ struct FrameData {
     open_spans: Vec<SpanRecord>,
     closed_spans: Vec<SpanRecord>,
     value_buffers: Vec<(Buffer, Cow<'static, str>, bool)>,
-    is_mapped: Arc<AtomicBool>,
+    // 0 pending, 1 mapped, 2 terminal mapping failure.
+    map_state: Arc<AtomicU8>,
+    raw: Option<RawCallback>,
     callback: Option<Box<dyn FnOnce(RenderDiagnostics) + Send + Sync + 'static>>,
     #[cfg(feature = "tracing-tracy")]
     tracy_gpu_context: Option<tracy_client::GpuContext>,
@@ -308,7 +341,8 @@ impl FrameData {
             open_spans: Vec::new(),
             closed_spans: Vec::new(),
             value_buffers: Vec::new(),
-            is_mapped: Arc::new(AtomicBool::new(false)),
+            map_state: Arc::new(AtomicU8::new(0)),
+            raw: None,
             callback: None,
             #[cfg(feature = "tracing-tracy")]
             tracy_gpu_context,
@@ -515,8 +549,15 @@ impl FrameData {
         )
     }
 
-    fn finish(&mut self, callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static) {
+    fn finish(
+        &mut self,
+        callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static,
+        period_ns: f32,
+    ) {
         let Some(read_buffer) = &self.read_buffer else {
+            if let Some(raw) = self.raw.take() {
+                raw(RawGpuSpans::empty("no_query_buffer", period_ns));
+            }
             // we still have cpu timings, so let's use them
 
             let mut diagnostics = Vec::new();
@@ -532,7 +573,10 @@ impl FrameData {
             }
 
             for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {
-                let buffer = buffer.get_mapped_range(..).unwrap();
+                let Ok(buffer) = buffer.get_mapped_range(..) else {
+                    bevy_log::warn!("Scalar render diagnostic was not mapped: {diagnostic_path}");
+                    continue;
+                };
                 diagnostics.push(RenderDiagnostic {
                     path: DiagnosticPath::from_components(
                         core::iter::once("render")
@@ -553,14 +597,15 @@ impl FrameData {
 
         self.callback = Some(Box::new(callback));
 
-        let is_mapped = self.is_mapped.clone();
+        let map_state = self.map_state.clone();
         read_buffer.slice(..).map_async(MapMode::Read, move |res| {
             if let Err(e) = res {
                 bevy_log::warn!("Failed to download render statistics buffer: {e}");
+                map_state.store(2, Ordering::Release);
                 return;
             }
 
-            is_mapped.store(true, Ordering::Release);
+            map_state.store(1, Ordering::Release);
         });
     }
 
@@ -569,15 +614,31 @@ impl FrameData {
         let Some(read_buffer) = &self.read_buffer else {
             return true;
         };
-        if !self.is_mapped.load(Ordering::Acquire) {
-            // need to wait more
-            return false;
+        match map_poll(&self.map_state, &mut self.raw, timestamp_period_ns) {
+            MapPoll::Pending => return false,
+            MapPoll::Failed => {
+                self.callback = None;
+                self.value_buffers.clear();
+                return true;
+            }
+            MapPoll::Mapped => {}
         }
         let Some(callback) = self.callback.take() else {
             return true;
         };
 
-        let data = read_buffer.slice(..).get_mapped_range().unwrap();
+        let Ok(data) = read_buffer.slice(..).get_mapped_range() else {
+            read_buffer.unmap();
+            self.map_state.store(0, Ordering::Release);
+            self.value_buffers.clear();
+            if let Some(raw) = self.raw.take() {
+                raw(RawGpuSpans::empty(
+                    "mapped_range_error",
+                    timestamp_period_ns,
+                ));
+            }
+            return true;
+        };
 
         let timestamps = data[..(self.num_timestamps * 8) as usize]
             .as_chunks()
@@ -587,6 +648,52 @@ impl FrameData {
             .collect::<Vec<u64>>();
 
         let start = self.pipeline_statistics_buffer_offset as usize;
+        if let Some(raw) = self.raw.take() {
+            let mut result = RawGpuSpans::empty("mapped", timestamp_period_ns);
+            let mut path_bytes = 0usize;
+            for (ordinal, span) in self.closed_spans.iter().enumerate() {
+                if result.spans.len() == MAX_TIMESTAMP_QUERIES as usize {
+                    result.omitted += self.closed_spans.len() - ordinal;
+                    break;
+                }
+                let parts = &self.path_components[span.path_range.clone()];
+                let len = parts.iter().map(|s| s.len()).sum::<usize>() + parts.len();
+                // Bound delayed export payload independently of authored path lengths
+                // and of the number of CPU-only spans after timestamp exhaustion.
+                if len > 65536 - path_bytes {
+                    result.omitted += 1;
+                    continue;
+                }
+                path_bytes += len;
+                let tick = |i: Option<u32>| i.and_then(|i| timestamps.get(i as usize).copied());
+                let begin = tick(span.begin_timestamp_index);
+                let end = tick(span.end_timestamp_index);
+                let missing = if self.timestamps_query_set.is_none() {
+                    "unsupported_timestamps"
+                } else if !self.supports_timestamps_inside_encoders {
+                    "unsupported_encoder_timestamps"
+                } else if span.pass_kind.is_some() && !self.supports_timestamps_inside_passes {
+                    "unsupported_pass_timestamps"
+                } else if self.num_timestamps == MAX_TIMESTAMP_QUERIES {
+                    "timestamp_query_capacity"
+                } else {
+                    "missing_timestamp_query"
+                };
+                result.spans.push(RawGpuSpan {
+                    ordinal,
+                    path: parts.join("/"),
+                    kind: match span.pass_kind {
+                        Some(PassKind::Render) => "render",
+                        Some(PassKind::Compute) => "compute",
+                        None => "encoder",
+                    },
+                    begin,
+                    end,
+                    status: tick_status(begin, end, timestamp_period_ns, missing),
+                });
+            }
+            raw(result);
+        }
         let len = (self.num_pipeline_statistics as usize) * 40;
         let pipeline_statistics = data[start..start + len]
             .as_chunks()
@@ -608,9 +715,11 @@ impl FrameData {
 
             if let (Some(begin), Some(end)) = (span.begin_timestamp_index, span.end_timestamp_index)
             {
-                let begin = timestamps[begin as usize] as f64;
-                let end = timestamps[end as usize] as f64;
-                let value = (end - begin) * (timestamp_period_ns as f64) / 1e6;
+                let begin = timestamps[begin as usize];
+                let end = timestamps[end as usize];
+                let value = (i128::from(end) - i128::from(begin)) as f64
+                    * f64::from(timestamp_period_ns)
+                    / 1e6;
 
                 #[cfg(feature = "tracing-tracy")]
                 {
@@ -622,8 +731,9 @@ impl FrameData {
                         let mut tracy_gpu_span =
                             tracy_gpu_context.span_alloc(name, "", "", 0).unwrap();
                         tracy_gpu_span.end_zone();
-                        tracy_gpu_span.upload_timestamp_start(begin as i64);
-                        tracy_gpu_span.upload_timestamp_end(end as i64);
+                        tracy_gpu_span
+                            .upload_timestamp_start(i64::try_from(begin).unwrap_or(i64::MAX));
+                        tracy_gpu_span.upload_timestamp_end(i64::try_from(end).unwrap_or(i64::MAX));
                     }
                 }
 
@@ -674,7 +784,10 @@ impl FrameData {
         }
 
         for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {
-            let buffer = buffer.get_mapped_range(..).unwrap();
+            let Ok(buffer) = buffer.get_mapped_range(..) else {
+                bevy_log::warn!("Scalar render diagnostic was not mapped: {diagnostic_path}");
+                continue;
+            };
             diagnostics.push(RenderDiagnostic {
                 path: DiagnosticPath::from_components(
                     core::iter::once("render").chain(core::iter::once(diagnostic_path.as_ref())),
@@ -692,7 +805,7 @@ impl FrameData {
 
         drop(data);
         read_buffer.unmap();
-        self.is_mapped.store(false, Ordering::Release);
+        self.map_state.store(0, Ordering::Release);
 
         true
     }

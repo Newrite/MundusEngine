@@ -756,6 +756,16 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     } else {
         None
     };
+    let pass_writer = if settings.gpu_pass_rows {
+        let directory = flight_evidence
+            .as_deref()
+            .ok_or("missing pass timing flight directory")?;
+        Some(render::gpu_frame_timing::pass_rows::install(
+            &mut app, directory,
+        )?)
+    } else {
+        None
+    };
     let captured = capture_spawn.map(|path| {
         spawn_capture::install(
             &mut app,
@@ -772,6 +782,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     }
     if let Some(writer) = gpu_writer {
         writer.join().map_err(|_| "GPU timing writer panicked")??;
+    }
+    if let Some(writer) = pass_writer {
+        writer.join().map_err(|_| "GPU pass writer panicked")??;
     }
     Ok(exit)
 }
