@@ -23,6 +23,9 @@ pub(super) struct Settings {
     /// Zero only this runtime probe's RGB term during a paired HDR control run.
     #[serde(default)]
     hdr_mute_probe_rgb: bool,
+    /// Read the standard deferred material and exact active ambient-cube texture at both pixels.
+    #[serde(default)]
+    pub(super) hdr_deferred_probe: bool,
     pub(super) hdr_capture_phase_count: Option<std::num::NonZeroUsize>,
     max_age_ms: u32,
 }
@@ -38,7 +41,9 @@ impl Settings {
 
     pub fn valid(self) -> bool {
         self.viewport_uv.into_iter().all(|x| (0.0..1.).contains(&x))
-            && ((!self.hdr_mute_probe_rgb && self.hdr_capture_phase_count.is_none())
+            && ((!self.hdr_mute_probe_rgb
+                && !self.hdr_deferred_probe
+                && self.hdr_capture_phase_count.is_none())
                 || self.hdr_control_pixel.is_some())
             && self.sample_period_ms > 0
             && self.max_age_ms >= self.sample_period_ms
@@ -266,6 +271,7 @@ mod tests {
             max_age_ms: 1,
             hdr_control_pixel: None,
             hdr_mute_probe_rgb: false,
+            hdr_deferred_probe: false,
             hdr_capture_phase_count: None,
         };
         assert!(settings.valid());

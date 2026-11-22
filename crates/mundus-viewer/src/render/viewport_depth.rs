@@ -1,5 +1,6 @@
 //! One asynchronous opaque-depth sample from the main camera after its main pass.
 mod hdr;
+pub(crate) use hdr::DeferredProbeReadback;
 mod phases;
 use super::MainEye;
 use bevy::{
@@ -198,6 +199,7 @@ enum SampleKind {
     Editor,
     Receiver,
     Hdr,
+    DeferredHdr,
 }
 
 impl DepthSampler {
@@ -205,6 +207,12 @@ impl DepthSampler {
         let (shader, entry, input, output) = match kind {
             SampleKind::Editor => (SHADER, "main", 8, 4),
             SampleKind::Receiver => (SHADER, "receiver", 8, 8),
+            SampleKind::DeferredHdr => (
+                hdr::PROBE_SHADER,
+                "receiver",
+                hdr::PROBE_INPUT_BYTES,
+                (2 * hdr::PROBE_PIXEL_BYTES) as u64,
+            ),
             SampleKind::Hdr => (hdr::SHADER, "receiver", hdr::INPUT_BYTES, hdr::OUTPUT_BYTES),
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -258,7 +266,7 @@ fn sample(
     view: ViewQuery<SampleView>,
     hdr_inputs: HdrInputs,
     mut requests: ResMut<RenderRequests>,
-    mut samplers: Local<[Option<DepthSampler>; 3]>,
+    mut samplers: Local<[Option<DepthSampler>; 4]>,
     queue: Res<RenderQueue>,
     mut context: RenderContext,
 ) {
@@ -341,6 +349,7 @@ fn sample(
                 pixel,
                 control,
                 jitter,
+                prepass,
             ) {
                 Ok(hdr) => Some(hdr),
                 Err(reason) => {
@@ -356,7 +365,10 @@ fn sample(
         return;
     }
     let device = context.render_device().wgpu_device();
-    let kind = if hdr.is_some() {
+    let probe = hdr.as_ref().and_then(|h| h.bindings.as_ref());
+    let kind = if probe.is_some() {
+        SampleKind::DeferredHdr
+    } else if hdr.is_some() {
         SampleKind::Hdr
     } else if receiver {
         SampleKind::Receiver
@@ -394,6 +406,23 @@ fn sample(
     } else {
         &entries[..if receiver { 3 } else { 2 }]
     };
+    let probe_entries;
+    let entries = if let Some(p) = probe {
+        let mut extended = entries.to_vec();
+        for (binding, resource) in [
+            (4, wgpu::BindingResource::TextureView(&p.gbuffer)),
+            (5, wgpu::BindingResource::TextureView(&p.pass_id)),
+            (6, wgpu::BindingResource::TextureView(&p.atlas)),
+            (7, wgpu::BindingResource::Sampler(&p.sampler)),
+            (8, p.uniform_binding()),
+        ] {
+            extended.push(wgpu::BindGroupEntry { binding, resource });
+        }
+        probe_entries = extended;
+        &probe_entries[..]
+    } else {
+        entries
+    };
     let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("editor depth sample bindings"),
         layout: &sampler.layout,
@@ -405,6 +434,16 @@ fn sample(
     queue.write_buffer(&sampler.sample, 0, &coordinates);
     if let Some(hdr) = &hdr {
         queue.write_buffer(&sampler.sample, 8, &hdr.control_bytes());
+    }
+    let mut projection = view.clip_from_view;
+    if let Some(jitter) = jitter {
+        jitter.jitter_projection(&mut projection, size.as_vec2());
+    }
+    let world_from_clip = view.world_from_view.to_matrix() * projection.inverse();
+    if let Some(hdr) = &hdr
+        && hdr.bindings.is_some()
+    {
+        queue.write_buffer(&sampler.sample, 16, &hdr.probe_input(world_from_clip));
     }
     let encoder = context.command_encoder();
     {
@@ -418,7 +457,11 @@ fn sample(
     }
     encoder.copy_buffer_to_buffer(
         &sampler.sample,
-        if hdr.is_some() { hdr::INPUT_BYTES } else { 8 },
+        match kind {
+            SampleKind::DeferredHdr => hdr::PROBE_INPUT_BYTES,
+            SampleKind::Hdr => hdr::INPUT_BYTES,
+            _ => 8,
+        },
         &sampler.readback,
         0,
         sampler.readback.size(),
@@ -431,11 +474,6 @@ fn sample(
         request.id, pixel.x, pixel.y
     );
     let readback = sampler.readback.clone();
-    let mut projection = view.clip_from_view;
-    if let Some(jitter) = jitter {
-        jitter.jitter_projection(&mut projection, size.as_vec2());
-    }
-    let world_from_clip = view.world_from_view.to_matrix() * projection.inverse();
     encoder.map_buffer_on_submit(&sampler.readback, wgpu::MapMode::Read, .., move |mapped| {
         let depths = mapped.ok().and_then(|()| {
             let value = readback

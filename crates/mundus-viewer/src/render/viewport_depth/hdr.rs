@@ -1,6 +1,9 @@
 //! Optional paired pre-DLAA readings, taken from the same primary view as the receiver.
 use super::{HdrPhases, receiver_depth};
 use crate::rtgi::Published;
+use bevy::core_pipeline::prepass::ViewPrepassTextures;
+use bevy::pbr::{LightProbesBuffer, LightProbesUniform, ViewLightProbesUniformOffset};
+use bevy::render::render_resource::ShaderType;
 use bevy::{
     diagnostic::FrameCount,
     ecs::system::SystemParam,
@@ -21,9 +24,64 @@ pub(super) const INPUT_BYTES: u64 = 16;
 pub(super) const OUTPUT_BYTES: u64 = 64;
 pub(super) const SHADER: &str = include_str!("hdr.wgsl");
 
+pub(super) const PROBE_INPUT_BYTES: u64 = 96;
+pub(super) const PROBE_PIXEL_BYTES: usize = 112;
+pub(super) const PROBE_SHADER: &str = include_str!("hdr_probe.wgsl");
+
+#[derive(Resource, Default)]
+pub(crate) struct DeferredProbeReadback;
+
+pub(super) struct ProbeBindings {
+    pub gbuffer: wgpu::TextureView,
+    pub pass_id: wgpu::TextureView,
+    pub atlas: wgpu::TextureView,
+    pub sampler: wgpu::Sampler,
+    pub uniforms: wgpu::Buffer,
+    pub offset: u64,
+}
+
+impl ProbeBindings {
+    pub(super) fn uniform_binding(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.uniforms,
+            offset: self.offset,
+            size: Some(LightProbesUniform::min_size()),
+        })
+    }
+    fn new(
+        prepass: &ViewPrepassTextures,
+        image: &GpuImage,
+        extent: wgpu::Extent3d,
+        uniforms: &LightProbesBuffer,
+        offset: &ViewLightProbesUniformOffset,
+    ) -> Option<Self> {
+        let attachment = |attachment: &bevy::render::texture::ColorAttachment, format| {
+            let t = &attachment.texture.texture;
+            (t.format() == format
+                && t.size() == extent
+                && t.sample_count() == 1
+                && t.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING))
+            .then(|| (*attachment.texture.default_view).clone())
+        };
+        Some(Self {
+            gbuffer: attachment(prepass.deferred.as_ref()?, wgpu::TextureFormat::Rgba32Uint)?,
+            pass_id: attachment(
+                prepass.deferred_lighting_pass_id.as_ref()?,
+                wgpu::TextureFormat::R8Uint,
+            )?,
+            uniforms: (**uniforms.buffer()?).clone(),
+            offset: u64::from(**offset),
+            atlas: (*image.texture_view).clone(),
+            sampler: (*image.sampler).clone(),
+        })
+    }
+}
+
 #[derive(SystemParam)]
 pub(super) struct HdrInputs<'w, 's> {
     frame: Res<'w, FrameCount>,
+    deferred_probe: Option<Res<'w, DeferredProbeReadback>>,
+    uniforms: Option<Res<'w, LightProbesBuffer>>,
     phases: Option<Res<'w, HdrPhases>>,
     published: Option<Res<'w, Published>>,
     images: Option<Res<'w, RenderAssets<GpuImage>>>,
@@ -35,6 +93,7 @@ pub(super) struct HdrInputs<'w, 's> {
             &'static ExtractedCamera,
             Option<&'static RenderViewLightProbes<IrradianceVolume>>,
             Option<&'static MeshViewBindGroup>,
+            Option<&'static ViewLightProbesUniformOffset>,
         ),
     >,
 }
@@ -50,6 +109,7 @@ pub(super) struct HdrCapture {
     size: UVec2,
     pixels: [UVec2; 2],
     identity: String,
+    pub bindings: Option<ProbeBindings>,
     probe: Option<ViewCoverageProbe>,
     phase_gate: Option<(HdrPhases, u64)>,
 }
@@ -66,6 +126,7 @@ impl HdrInputs<'_, '_> {
         inside: UVec2,
         control: UVec2,
         jitter: Option<&TemporalJitter>,
+        prepass: Option<&ViewPrepassTextures>,
     ) -> Result<HdrCapture, &'static str> {
         let origin = view.viewport.xy();
         if inside == control
@@ -91,13 +152,14 @@ impl HdrInputs<'_, '_> {
         {
             return Err("attachment_samples_or_usage");
         }
-        let (camera, probes, group) = self
+        let (camera, probes, group, offset) = self
             .views
             .get(render_eye)
             .map_err(|_| "missing_extracted_camera")?;
         if !camera.hdr {
             return Err("camera_is_not_hdr");
         }
+        let mut bindings = None;
         let (identity, probe, phase_gate) = match self
             .published
             .as_deref()
@@ -112,11 +174,8 @@ impl HdrInputs<'_, '_> {
                 let probe = probes.and_then(|p| p.active_coverage_probe(entity.into(), atlas));
                 let slot = probe.map(|p| p.binding);
                 let intensity = probe.map(|p| p.intensity);
-                let texture = self
-                    .images
-                    .as_deref()
-                    .and_then(|images| images.get(atlas))
-                    .map(|i| i.texture.id());
+                let image = self.images.as_deref().and_then(|images| images.get(atlas));
+                let texture = image.map(|i| i.texture.id());
                 let binding = group.map(|g| g.binding_array.id());
                 let layout = self
                     .keys
@@ -128,6 +187,21 @@ impl HdrInputs<'_, '_> {
                 } else {
                     "view_binding_unconfirmed"
                 };
+                if self.deferred_probe.is_some()
+                    && status == "active_view_probe"
+                    && probes.is_some_and(|p| p.binding_index_to_textures.as_slice() == [atlas])
+                {
+                    // A single active atlas also proves the sampler chosen by Bevy for the view.
+                    bindings = (|| {
+                        ProbeBindings::new(
+                            prepass?,
+                            image?,
+                            color.size(),
+                            self.uniforms.as_deref()?,
+                            offset?,
+                        )
+                    })();
+                }
                 (
                     format!(
                         "volume_identity={status} generation={generation} probe={entity:?} atlas={atlas:?} probe_intensity={intensity:?} texture={texture:?} slot={slot:?} view_binding_array_group={binding:?} irradiance_layout={layout}"
@@ -151,6 +225,7 @@ impl HdrInputs<'_, '_> {
             size,
             pixels: [inside, control],
             identity,
+            bindings,
             probe,
             phase_gate,
         })
@@ -171,6 +246,19 @@ impl HdrCapture {
         bytes
     }
 
+    pub(super) fn probe_input(&self, world_from_clip: Mat4) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(PROBE_INPUT_BYTES as usize - 16);
+        for v in world_from_clip.to_cols_array().into_iter().chain([
+            self.viewport_min.x as f32,
+            self.viewport_min.y as f32,
+            self.size.x as f32,
+            self.size.y as f32,
+        ]) {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes
+    }
+
     pub(super) fn report(
         &self,
         id: u64,
@@ -180,7 +268,13 @@ impl HdrCapture {
         let mut receiver = None;
         let mut valid_pair = true;
         for (i, pixel) in self.pixels.iter().copied().enumerate() {
-            let values = decode_pixel(bytes, i)?;
+            let stride = if self.bindings.is_some() {
+                PROBE_PIXEL_BYTES
+            } else {
+                32
+            };
+            let row = bytes.get(i * stride..(i + 1) * stride)?;
+            let values = decode_pixel(row, 0)?;
             let [r, g, b, a, main, prepass] = values;
             let valid_depth = |z: f32| (0.0..=1.0).contains(&z).then_some(z);
             let depth = receiver_depth(valid_depth(main), valid_depth(prepass));
@@ -216,6 +310,22 @@ impl HdrCapture {
                 [r, g, b, a],
                 self.identity
             );
+            if self.bindings.is_some() {
+                let word =
+                    |offset: usize| u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap());
+                let rgba = |offset| {
+                    std::array::from_fn::<_, 4, _>(|k| f32::from_bits(word(offset + 4 * k)))
+                };
+                let pass_id = word(24);
+                let gain = f32::from_bits(word(28));
+                let gbuffer = std::array::from_fn::<_, 4, _>(|k| word(32 + 4 * k));
+                let normal = rgba(48);
+                let lobes = [rgba(64), rgba(80), rgba(96)];
+                info!(
+                    "viewport_hdr_probe id={id} frame={} role={role} pass_id={pass_id} gain={gain} gbuffer={gbuffer:?} normal={normal:?} lobes={lobes:?}",
+                    self.frame
+                );
+            }
             if i == 0 {
                 receiver = valid_depth(main).map(|main| (main, valid_depth(prepass)));
             }
