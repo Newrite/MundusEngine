@@ -17,7 +17,7 @@ use bevy::{
     },
     prelude::*,
     render::{
-        RenderApp,
+        Extract, ExtractSchedule, RenderApp,
         extract_component::ComponentUniforms,
         extract_resource::ExtractResource,
         render_phase::{BinnedPhaseItem, BinnedRenderPhase, ViewBinnedRenderPhases},
@@ -31,6 +31,34 @@ use std::sync::{
 };
 
 type ViewerCameras = Or<(With<MainEye>, With<PortalEye>)>;
+
+#[derive(Default, Resource)]
+pub(super) struct FlightReceiver(Option<(u64, u64, Option<Vec3>, mundus_world::Bounds)>);
+
+pub(super) fn install_flight_receipt(app: &mut App) {
+    app.sub_app_mut(RenderApp)
+        .init_resource::<FlightReceiver>()
+        .add_systems(ExtractSchedule, extract_flight_receiver);
+}
+
+fn extract_flight_receiver(
+    route: Extract<Option<Res<crate::route::TerrainFlightRoute>>>,
+    exterior: Extract<Res<super::exterior::Exterior>>,
+    receiver: Extract<Res<super::receiver::Receiver>>,
+    mut receipt: ResMut<FlightReceiver>,
+) {
+    receipt.0 = route
+        .as_ref()
+        .zip(exterior.ready.as_ref())
+        .map(|(route, input)| {
+            (
+                route.recorded_rows(),
+                exterior.serial,
+                receiver.target(),
+                input.region.field,
+            )
+        });
+}
 
 pub(super) fn retain_layout(mut commands: Commands, cameras: Query<Entity, ViewerCameras>) {
     for e in &cameras {
@@ -46,6 +74,9 @@ pub(crate) struct Published {
     pub(super) volume: Option<Volume>,
     pub(super) grass: Option<super::grass::Request>,
     pub(super) expected: Option<u64>,
+    /// A valid but unlit result still serves its own field. Once demand moves,
+    /// a dark completion yields immediately to the latest receiver.
+    pub(super) dark: Option<u64>,
     rendered: Arc<AtomicU64>,
     rejected: Arc<AtomicU64>,
 }
@@ -175,6 +206,10 @@ impl DeferredInputs<'_, '_> {
 
 // A completed ray dispatch alone cannot witness the raster consumer. Check the
 // exact bound atlas, the main view's layout, and the pipelines of queued draws.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The current raster receipt joins separately prepared view, phase, pipeline and optional flight state"
+)]
 pub(super) fn observe(
     published: Res<Published>,
     views: Query<ProbeView>,
@@ -182,6 +217,7 @@ pub(super) fn observe(
     phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
     deferred: DeferredInputs,
     cache: Res<PipelineCache>,
+    flight: Option<Res<FlightReceiver>>,
     mut last: Local<Option<RasterReceipt>>,
 ) {
     let Some(Volume {
@@ -196,7 +232,11 @@ pub(super) fn observe(
     if published.rejected(*id) {
         return;
     }
-    if last.is_some_and(|receipt| receipt.generation == *id && receipt.ready()) {
+    let row = flight
+        .as_ref()
+        .and_then(|s| s.0)
+        .filter(|(_, rev, _, _)| *rev == owner.exterior_revision);
+    if row.is_none() && last.is_some_and(|receipt| receipt.generation == *id && receipt.ready()) {
         return;
     }
     let Some((eye, view, probes, mixed)) = views.iter().find(|(_, v, ..)| {
@@ -231,6 +271,11 @@ pub(super) fn observe(
     };
     if state.ready() {
         published.acknowledge(*id);
+        if let Some((row, _, point, bounds)) = row {
+            debug!(target:"mundus_viewer::rtgi::receiver",
+                "ray_irradiance bound_receiver flight_row={row} generation={id} receiver={point:?} inside_field={} deferred_irradiance={lighting:?} deferred_opaque={opaque} deferred_masked={masked}",
+                point.is_some_and(|p|bounds.contains(p.to_array())));
+        }
     }
     if *last != Some(state) {
         info!(

@@ -187,7 +187,13 @@ struct Job {
     settings: Settings,
     room: scene::Room,
     atlas: Handle<Image>,
-    receipt: Arc<Mutex<Option<Result<bool, String>>>>,
+    receipt: Arc<Mutex<Option<Result<Coverage, String>>>>,
+}
+
+enum Coverage {
+    Empty,
+    Black,
+    Lit,
 }
 
 #[derive(Resource)]
@@ -203,6 +209,9 @@ struct Runtime {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    if settings.receiver.is_some() || settings.grass_clearance_budget_us.is_some() {
+        grass::install_owner_check(app);
+    }
     if let Some(budget) = settings.grass_clearance_budget_us {
         grass::install(
             app,
@@ -212,6 +221,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     crate::stream::ray_draws::install(app, settings.geometry_bytes);
     if settings.receiver.is_some() {
         crate::render::viewport_depth::install(app);
+        view::install_flight_receipt(app);
         app.init_resource::<receiver::Receiver>()
             .add_systems(PostUpdate, receiver::update.before(exterior::update));
     }
@@ -444,7 +454,10 @@ fn drive(
         return;
     };
     match result {
-        Ok(true) => {
+        Ok(coverage @ (Coverage::Black | Coverage::Lit)) => {
+            if matches!(coverage, Coverage::Black) {
+                published.dark = Some(job.id);
+            }
             let lo = Vec3::from_array(job.room.bounds.min);
             let extent = Vec3::from_array(job.room.bounds.max) - lo;
             let probe = commands
@@ -476,7 +489,8 @@ fn drive(
                 job.owner.layers
             );
         }
-        Ok(false) => {
+        Ok(Coverage::Empty) => {
+            published.dark = Some(job.id);
             published.acknowledge(job.id);
             info!(
                 "ray_irradiance fallback space={} generation={} reason=zero_covered_lobes",
