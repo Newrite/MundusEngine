@@ -3,10 +3,10 @@ use crate::{
     shadow_tile_replay::{GUARD_METERS, SUN_DIRECTION, TEXEL_METERS, TILE_LIMIT, receiver_corners},
     tile_coverage::{CoverageError, TileCoord, TileGrid, WorldBounds},
     tile_draws::TileCasterBatches,
-    tile_payload::{CasterGeometry, CasterKey, ShadowPageSource},
+    tile_geometry::{CasterBounds, caster_instance, local_caster_bounds},
+    tile_payload::{CasterKey, ShadowPageSource},
 };
-use bevy::math::{Affine3A, DVec3, Quat, Vec3};
-use mundus_world::{BaseGeometry, Bounds, Primitive, WorldIndex};
+use bevy::math::DVec3;
 use std::{error::Error, ops::Range, sync::Arc};
 
 const APRON: u32 = 3;
@@ -17,7 +17,7 @@ pub(super) struct Case {
     pub kind: &'static str,
     pub tile: TileCoord,
     pub projection: [[f32; 4]; 2],
-    pub bounds: Vec<Aabb>,
+    pub bounds: Vec<CasterBounds>,
     pub spans: Vec<[u32; 4]>,
     pub ranges: Vec<Range<usize>>,
     pub expected: Vec<Witness>,
@@ -29,12 +29,6 @@ pub(super) struct RasterInputs {
     pub clip: [f32; 16],
     pub keys: Vec<CasterKey>,
     pub affines: Vec<[[f32; 4]; 3]>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Aabb {
-    pub low: [f32; 3],
-    pub high: [f32; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,7 +136,8 @@ pub(super) fn cases(
             if depth_proof {
                 keys.push(key);
             }
-            let local = local_bounds(source.world(), key.geometry)?;
+            let local = local_caster_bounds(source.world(), key.geometry)
+                .ok_or("missing cooked caster bounds")?;
             let first = case.bounds.len();
             let draw = u32::try_from(case.ranges.len())?;
             for span in spans {
@@ -154,25 +149,16 @@ pub(super) fn cases(
                     u32::try_from(first)?,
                 ]);
                 for &pose in poses {
-                    let rigid = Affine3A::from_rotation_translation(
-                        Quat::from_array(pose.rotation),
-                        Vec3::from_array(pose.translation),
-                    );
-                    let world =
-                        world_bounds(local, rigid).ok_or("unrepresentable cooked caster bounds")?;
+                    let instance = caster_instance(local, pose)
+                        .ok_or("unrepresentable cooked caster bounds")?;
+                    let world = instance.bounds;
                     if depth_proof {
                         let bound =
                             WorldBounds::new(world.low.map(f64::from), world.high.map(f64::from))
                                 .ok_or("invalid projected caster bounds")?;
                         let caster_depth = grid.projected_depth(bound)?;
                         depth = [depth[0].min(caster_depth[0]), depth[1].max(caster_depth[1])];
-                        let [x, y, z] = [
-                            rigid.matrix3.x_axis,
-                            rigid.matrix3.y_axis,
-                            rigid.matrix3.z_axis,
-                        ];
-                        let t = rigid.translation;
-                        affines.push(std::array::from_fn(|row| [x[row], y[row], z[row], t[row]]));
+                        affines.push(instance.affine);
                     }
                     case.expected.push(witness(world, projection));
                     let off_camera = low_sun && outside_eye(world);
@@ -203,63 +189,7 @@ pub(super) fn cases(
     Ok(cases)
 }
 
-fn local_bounds(world: &WorldIndex, geometry: CasterGeometry) -> Result<Bounds, &'static str> {
-    let extent = match geometry {
-        CasterGeometry::Mesh(slot) => {
-            return Ok(world.meshes.get(slot).ok_or("unknown rigid mesh")?.bounds);
-        }
-        CasterGeometry::Primitive(slot) => {
-            let BaseGeometry::Primitive { primitive } = world
-                .base_objects
-                .get(slot)
-                .ok_or("unknown primitive")?
-                .geometry
-            else {
-                return Err("expected a primitive");
-            };
-            match primitive {
-                Primitive::Box { size } => Vec3::from_array(size) * 0.5,
-                Primitive::Sphere { radius } => Vec3::splat(radius),
-                Primitive::Cylinder { radius, height } => Vec3::new(radius, height * 0.5, radius),
-            }
-        }
-    };
-    Ok(Bounds {
-        min: (-extent).to_array(),
-        max: extent.to_array(),
-    })
-}
-
-fn world_bounds(local: Bounds, rigid: Affine3A) -> Option<Aabb> {
-    let t = rigid.translation.as_dvec3();
-    let mut low = t;
-    let mut high = t;
-    let mut magnitude = t.abs();
-    for (column, (a, b)) in [
-        rigid.matrix3.x_axis,
-        rigid.matrix3.y_axis,
-        rigid.matrix3.z_axis,
-    ]
-    .into_iter()
-    .zip(local.min.into_iter().zip(local.max))
-    {
-        let a = column.as_dvec3() * f64::from(a);
-        let b = column.as_dvec3() * f64::from(b);
-        low += a.min(b);
-        high += a.max(b);
-        magnitude += a.abs().max(b.abs());
-    }
-    let roundoff = magnitude * (8. * f64::from(f32::EPSILON))
-        + DVec3::splat(8. * f64::from(f32::MIN_POSITIVE));
-    let low = (low - roundoff).as_vec3().to_array().map(f32::next_down);
-    let high = (high + roundoff).as_vec3().to_array().map(f32::next_up);
-    low.into_iter()
-        .chain(high)
-        .all(f32::is_finite)
-        .then_some(Aabb { low, high })
-}
-
-fn corners(aabb: Aabb) -> impl Iterator<Item = [f64; 3]> {
+fn corners(aabb: CasterBounds) -> impl Iterator<Item = [f64; 3]> {
     (0u8..8).map(move |index| {
         std::array::from_fn(|axis| {
             f64::from(if index & (1 << axis) == 0 {
@@ -271,7 +201,7 @@ fn corners(aabb: Aabb) -> impl Iterator<Item = [f64; 3]> {
     })
 }
 
-fn witness(aabb: Aabb, projection: [[f32; 4]; 2]) -> Witness {
+fn witness(aabb: CasterBounds, projection: [[f32; 4]; 2]) -> Witness {
     let mut uncertain = false;
     for axis in projection {
         // Independent f64 corner projection. A thin tolerance only permits
@@ -299,7 +229,7 @@ fn witness(aabb: Aabb, projection: [[f32; 4]; 2]) -> Witness {
     }
 }
 
-fn outside_eye(aabb: Aabb) -> bool {
+fn outside_eye(aabb: CasterBounds) -> bool {
     let eye = DVec3::from_array(EYE);
     let inverse = bevy::math::DQuat::from_array(ROTATION)
         .normalize()

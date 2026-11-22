@@ -144,3 +144,22 @@ This control uses exact known depths in two physical layers and checks seven rec
 An opt-in PBR layout exists for a certified view. It carries the exact table, static atlas and a separate terrain/dynamic array whose layers use the stock light indices. The prototype derives the same four world-space tap positions from the directional cascade and combines a nearest reverse-Z comparison from each producing array before weighting. It keeps the complete stock depth binding for invalid taps and unavailable views. Only the hardware 2×2 policy for the selected sun and far cascades enters this hook. The viewer must publish the binding and certify the terrain/dynamic-only array before a runtime run can enter it.
 
 The read-only stream visitor obtains the source from the exact current room and placement page identities. It matches cooked ordinals, authored pose bits, current mesh and material handles and every member of a batched draw. These are candidate ownership records. Raw render buffers, alpha allocations and the per-view pass still require verification before any stock draw can be removed. Opaque mesh tiers are eligible for displacement-budget trials. Masked geometry uses the unmodified authored index path until an independent coverage result qualifies a different tier.
+
+## In-viewer caster arena warm-up
+
+The optional `static_shadow_lod.cooked_upload` policy starts preparation from the viewer's actual exterior room and cooked placement snapshot. The worker prepares one world-coordinate arena for the fixed sun. Camera motion and camera replacement leave that shared geometry resident. A room, caster snapshot or sun-direction change revokes the prior preparation and retains the old physical allocation through its last queue submission. A non-identity room, absent cooked snapshot, unsupported caster or capacity miss leaves that room on the stock path.
+
+```json
+{
+  "texel_meters": 6.076171875,
+  "tile_links": 65536,
+  "packet_bytes": 33554432,
+  "gpu_bytes": 67108864,
+  "upload_bytes_per_frame": 524288,
+  "upload_budget_us": 250
+}
+```
+
+The render queue uploads each page's affine rows and conservative bounds into shared absolute ranges. Mesh buffers and full alpha mip chains are shared by source asset. The cursor can pause between aligned buffer ranges or within a texture row. The arena becomes current after queue acknowledgement. Native warm-up records allocation CPU time and the submitted bytes and CPU time for each upload frame. Tile raster receipts and terrain/dynamic overlay costs have separate ownership.
+
+The first composition pilot retains a complete stock array for per-point fallback. If a later fast path suppresses any stock draw, the overlay-only array cannot serve that role. That change needs whole-view certification for every participating material, geometry and receiver, or an independent complete stock result for the affected view. Fog, reflection, portal and unsupported-filter consumers continue to receive their complete stock depth.

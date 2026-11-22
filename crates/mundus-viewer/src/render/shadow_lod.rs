@@ -1,5 +1,18 @@
 //! Optional rigid geometry selection for the main exterior sun's fourth cascade.
 pub(crate) mod depth_probe;
+mod tile_arena;
+#[allow(dead_code, reason = "the tile producer consumes the live atlas after uploader warm-up")]
+mod tile_coverage;
+mod tile_geometry;
+#[allow(dead_code, reason = "the raster producer consumes the acknowledged upload census")]
+mod tile_pages;
+#[allow(dead_code, reason = "the raster producer consumes the acknowledged upload census")]
+mod tile_partition;
+#[allow(dead_code, reason = "the raster producer consumes prepared current caster generations")]
+mod tile_payload;
+mod tile_runtime;
+#[allow(dead_code, reason = "the raster producer consumes the published caster arena")]
+mod tile_upload;
 use super::Surface;
 use crate::{
     Pilot,
@@ -44,6 +57,9 @@ pub(super) struct PrepareShadowLods;
 
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
     depth_probe::install(app);
+    if let Some(upload) = policy.cooked_upload {
+        tile_runtime::install(app, upload);
+    }
     crate::geometry::shadow::install(app, &policy);
     if policy.paired_mask_indices.is_some() {
         app.sub_app_mut(RenderApp)
