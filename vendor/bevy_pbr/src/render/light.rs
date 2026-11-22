@@ -3032,7 +3032,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    let time_span = diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass");
+    let mut time_span = None;
     let per_shadow = diagnostics
         .filter(|_| cfg!(feature = "trace") || world.contains_resource::<RawGpuPassSpans>());
 
@@ -3052,11 +3052,25 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root
         // views, and this shadow view isn't a root view.
-        if has_preprocess_bind_groups
+        let indirect = if has_preprocess_bind_groups
             && !has_skip_gpu_preprocess
             && !has_no_indirect_drawing
-            && let (Some(preprocess_pipelines), Some(build_indirect_parameters_metadata)) =
-                (&preprocess_pipelines, &build_indirect_parameters_metadata)
+        {
+            preprocess_pipelines
+                .as_deref()
+                .zip(build_indirect_parameters_metadata.as_deref())
+        } else {
+            None
+        };
+        if IS_LATE && !occlusion_culling && indirect.is_none() {
+            continue;
+        }
+        if diagnostics.is_some() {
+            time_span.get_or_insert_with(|| {
+                diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass")
+            });
+        }
+        if let Some((preprocess_pipelines, build_indirect_parameters_metadata)) = indirect
         {
             run_build_indirect_parameters(
                 &mut ctx,
@@ -3091,7 +3105,9 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         );
     }
 
-    time_span.end(ctx.command_encoder());
+    if let Some(time_span) = time_span {
+        time_span.end(ctx.command_encoder());
+    }
 }
 
 /// Optional functional-proof timestamp pair for a single direct shadow view.
