@@ -271,6 +271,7 @@ pub struct ExteriorWater {
     pub screen_reflections: bool,
     /// Space-local elevation of the horizontal water to capture, shared by all coplanar patches.
     pub planar_height_meters: Option<f32>,
+    pub planar_surface_shadows: bool,
 }
 
 impl Default for ExteriorWater {
@@ -279,6 +280,7 @@ impl Default for ExteriorWater {
             roughness: 0.24,
             screen_reflections: false,
             planar_height_meters: None,
+            planar_surface_shadows: false,
         }
     }
 }
@@ -649,6 +651,9 @@ impl Overrides {
             && !(0.0..=1.0).contains(&water.roughness)
         {
             return Err("exterior_water.roughness must be between 0 and 1".into());
+        }
+        if settings.exterior_view.water.is_some_and(|water| water.planar_surface_shadows && water.planar_height_meters.is_none()) {
+            return Err("exterior_water.planar_surface_shadows requires planar_height_meters".into());
         }
         if settings.exterior_view.water.is_some_and(|water| {
             (water.screen_reflections || water.planar_height_meters.is_some())
@@ -1221,6 +1226,7 @@ mod tests {
             r#"{"exterior_water":{"roughness":1.1}}"#,
             r#"{"exterior_water":{"screen_reflections":true}}"#,
             r#"{"exterior_water":{"planar_height_meters":0.0}}"#,
+            r#"{"exterior_water":{"planar_surface_shadows":true}}"#,
             r#"{"exterior_shadows":null}"#,
             r#"{"exterior_shadows":{"cascade_count":0}}"#,
             r#"{"exterior_shadows":{"cascade_count":5}}"#,

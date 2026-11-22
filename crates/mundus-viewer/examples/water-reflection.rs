@@ -25,11 +25,18 @@ use bevy::{
 use bevy_water::water::material::{StandardWaterMaterial, WaterMaterial, WaterMaterialPlugin};
 use std::{
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 #[derive(Resource)]
 struct Proof {
+    shadow_footprint: bool,
+    lit: [f32; 3],
+    shadowed: [f32; 3],
     dir: PathBuf,
     start: Instant,
     stage: usize,
@@ -58,7 +65,10 @@ struct Scene {
     black: Handle<StandardMaterial>,
 }
 
-const STAGES: [&str; 26] = [
+#[derive(Clone, Default, Resource)]
+struct ReducedMaps(Arc<AtomicUsize>);
+
+const STAGES: [&str; 30] = [
     "ibl",
     "hit",
     "occluded",
@@ -85,6 +95,10 @@ const STAGES: [&str; 26] = [
     "hybrid-recovered",
     "two-sources-ssr-reference",
     "two-sources-ssr-priority",
+    "mirror-lit-reference",
+    "mirror-shadowed-reference",
+    "mirror-shadowed-scissor",
+    "mirror-lit-scissor",
 ];
 const SIZE: (u32, u32) = (512, 384);
 const DONOR: Vec3 = Vec3::new(1.4, 6., -7.);
@@ -161,6 +175,11 @@ fn main() -> AppExit {
         OpaqueSnapshotPlugin,
     ))
     .insert_resource(Proof {
+        shadow_footprint: std::env::args()
+            .skip(2)
+            .any(|arg| arg == "--shadow-footprint"),
+        lit: [0.; 3],
+        shadowed: [0.; 3],
         dir,
         start: Instant::now(),
         stage: 0,
@@ -177,7 +196,18 @@ fn main() -> AppExit {
     .insert_resource(GlobalAmbientLight::NONE)
     .add_systems(Startup, setup)
     .add_systems(Update, capture);
-    app.sub_app_mut(RenderApp).init_schedule(SkippedMirror);
+    let coverage = ReducedMaps::default();
+    app.insert_resource(coverage.clone());
+    app.sub_app_mut(RenderApp)
+        .init_schedule(SkippedMirror)
+        .insert_resource(coverage)
+        .add_systems(
+            bevy::render::Render,
+            (|maps: Res<bevy::pbr::PlanarShadowFootprints>, witness: Res<ReducedMaps>| {
+                witness.0.store(maps.reduced_maps(), Ordering::Release);
+            })
+            .in_set(bevy::render::RenderSystems::Cleanup),
+        );
     app.run()
 }
 
@@ -397,6 +427,8 @@ fn capture(
     mut proof: ResMut<Proof>,
     mut waters: ResMut<Assets<StandardWaterMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    coverage: Res<ReducedMaps>,
     mut cameras: Query<&mut Camera>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -437,6 +469,24 @@ fn capture(
                 main[1] > other[1] + 12. && main[0] < 3. && main[2] < 3.
             }
             25 => close(main, proof.overlap_screen),
+            26 => {
+                proof.lit = main;
+                coverage.0.load(Ordering::Acquire) == 0 && main[0] > 16. && other[2] > 12.
+            }
+            27 => {
+                proof.shadowed = main;
+                coverage.0.load(Ordering::Acquire) == 0
+                    && main[0] + 12. < proof.lit[0]
+                    && other[2] > 12.
+            }
+            28 => {
+                coverage.0.load(Ordering::Acquire) > 0
+                    && close(main, proof.shadowed)
+                    && other[2] > 12.
+            }
+            29 => {
+                coverage.0.load(Ordering::Acquire) > 0 && close(main, proof.lit) && other[2] > 12.
+            }
             8..=20 | 22..=23 => {
                 let side = proof.opposite;
                 println!("opposite water ROI main {:?} other {:?}", side[0], side[1]);
@@ -684,6 +734,50 @@ fn capture(
                         revision: 2,
                         ..scene.link
                     }));
+            }
+            26 if proof.shadow_footprint => {
+                commands.entity(scene.link.eye).remove::<OpaqueSnapshot>();
+                commands
+                    .entity(scene.link.mirror)
+                    .insert(bevy::render::view::NoIndirectDrawing);
+                commands.entity(scene.occluder).insert(Visibility::Hidden);
+                commands.entity(scene.submerged).insert(Visibility::Hidden);
+                let lit = materials.add(StandardMaterial {
+                    base_color: Color::linear_rgb(1., 0., 0.),
+                    perceptual_roughness: 1.,
+                    reflectance: 0.,
+                    ..default()
+                });
+                commands
+                    .entity(scene.marker)
+                    .insert((MeshMaterial3d(lit), RenderLayers::layer(2)));
+                let to_light = Vec3::new(2.5, 0.4, 1.6);
+                commands.spawn((
+                    DirectionalLight {
+                        illuminance: 25.,
+                        shadow_maps_enabled: true,
+                        shadow_depth_bias: 0.003,
+                        ..default()
+                    },
+                    Transform::IDENTITY.looking_to(-to_light, Vec3::Y),
+                    RenderLayers::layer(2),
+                ));
+                // Displace the caster laterally so it only occludes the light, never the mirror ray.
+                commands.entity(scene.blocker).insert((
+                    Transform::from_translation(DONOR + to_light).with_scale(Vec3::splat(1.55)),
+                    RenderLayers::layer(2),
+                ));
+            }
+            27 => {
+                commands.entity(scene.blocker).insert(Visibility::Visible);
+            }
+            28 => {
+                commands
+                    .entity(scene.link.mirror)
+                    .insert(bevy::pbr::PlanarSurfaceShadows);
+            }
+            29 => {
+                commands.entity(scene.blocker).insert(Visibility::Hidden);
             }
             _ => {
                 exit.write(AppExit::Success);
