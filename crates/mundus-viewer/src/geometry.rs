@@ -1,3 +1,4 @@
+mod paired_cards;
 mod retention;
 pub(crate) mod shadow;
 #[cfg(test)]
@@ -122,6 +123,7 @@ pub(crate) struct PreparedSkin {
 struct DecodedMesh {
     mesh: Mesh,
     skin: Option<(PreparedSkinRig, SkinnedMeshInverseBindposes)>,
+    paired_indices: Option<Arc<[u32]>>,
 }
 
 enum Stage {
@@ -682,6 +684,10 @@ impl MeshStream {
                     };
                     let handle = meshes.add(decoded.mesh);
                     let id = handle.id();
+                    if self.shadow.paired_tier == Some(tier) {
+                        self.shadow.paired_indices =
+                            decoded.paired_indices.map(|indices| (id, indices));
+                    }
                     job.stage = Stage::Uploading {
                         mesh: handle,
                         skin: decoded.skin.map(|(rig, matrices)| PreparedSkin {
@@ -928,6 +934,7 @@ impl MeshStream {
         let vfs = self.vfs.clone();
         let index = self.index.clone();
         let delay = self.delay;
+        let certify = self.shadow.paired_tier == Some(tier);
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
@@ -952,7 +959,13 @@ impl MeshStream {
             let geometry = asset
                 .decode_lod(tier.level, &read.bytes)
                 .map_err(io::Error::other);
-            (geometry.and_then(render_mesh), read.payload_bytes_read)
+            let mesh = geometry.and_then(|geometry| {
+                let indices = certify.then(|| paired_cards::indices(&geometry)).flatten();
+                let mut mesh = render_mesh(geometry)?;
+                mesh.paired_indices = indices;
+                Ok(mesh)
+            });
+            (mesh, read.payload_bytes_read)
         });
         self.generation += 1;
         let allocation = Reservation {
@@ -1106,7 +1119,11 @@ fn render_mesh(geometry: MeshGeometry) -> io::Result<DecodedMesh> {
     } else {
         None
     };
-    Ok(DecodedMesh { mesh, skin })
+    Ok(DecodedMesh {
+        mesh,
+        skin,
+        paired_indices: None,
+    })
 }
 
 pub fn update(

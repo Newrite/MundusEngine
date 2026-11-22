@@ -1,5 +1,7 @@
 mod static_instances;
 mod shadow_lods;
+mod paired_cards;
+pub use paired_cards::PairedShadowCards;
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{install_static_descriptor_extraction, StaticDescriptorChanges, StaticDescriptorRows, StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
@@ -4759,7 +4761,7 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
         let source = source.map(|s| s.into_inner());
         DrawMesh::render_geometry(
             item, preprocess, params, pass,
-            |_, _, _| None,
+            |_, _, _, _| None,
             |mesh, first_index, index_count, instances, slot, index_end, index_buffer| {
                 let phase = TypeId::of::<P>();
                 if phase != TypeId::of::<Opaque3d>() && phase != TypeId::of::<AlphaMask3d>()
@@ -4789,6 +4791,8 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         <DrawMesh as RenderCommand<Shadow>>::Param,
         Option<SRes<StaticMeshShadowLods>>,
         SRes<RenderMaterialInstances>,
+        Option<SRes<PairedShadowCards>>,
+        SRes<bevy_render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>>,
     );
     type ViewQuery = (Entity, Has<PreprocessBindGroups>);
     type ItemQuery = ();
@@ -4797,7 +4801,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         item: &Shadow,
         (view, preprocess): ROQueryItem<Self::ViewQuery>,
         _: Option<()>,
-        (params, lods, materials): SystemParamItem<'w, '_, Self::Param>,
+        (params, lods, materials, cards, prepared): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         DrawMesh::render_geometry(
@@ -4805,19 +4809,33 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
             preprocess,
             params,
             pass,
-            |source, meshes, allocator| {
-                let lods = lods?;
+            |source, meshes, allocator, pipelines| {
                 if item.bin_key.asset_id != source.untyped() {
                     return None;
                 }
-                lods.replacement(
-                    view,
-                    source,
-                    &materials,
-                    item.main_entity(),
-                    meshes,
-                    allocator,
-                )
+                let lod = lods.and_then(|lods| {
+                    lods.replacement(
+                        view,
+                        source,
+                        &materials,
+                        item.main_entity(),
+                        meshes,
+                        allocator,
+                    )
+                });
+                let effective = lod.as_ref().map_or(source, |g| g.id);
+                let paired = cards.and_then(|cards| {
+                    cards
+                        .into_inner()
+                        .draw(view, effective, item, &materials, &prepared, pipelines)
+                });
+                if let Some(paired) = paired {
+                    let mut geometry =
+                        lod.or_else(|| ShadowDrawGeometry::get(source, meshes, allocator))?;
+                    geometry.paired = Some(paired);
+                    return Some(geometry);
+                }
+                lod
             },
             |_, _, _, _, _, _, _| None,
         )
@@ -4846,8 +4864,11 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         Self::render_geometry(
-            item, has_preprocess_bind_group, params, pass,
-            |_, _, _| None,
+            item,
+            has_preprocess_bind_group,
+            params,
+            pass,
+            |_, _, _, _| None,
             |_, _, _, _, _, _, _| None,
         )
     }
@@ -4873,6 +4894,7 @@ impl DrawMesh {
             AssetId<Mesh>,
             &'w RenderAssets<RenderMesh>,
             &'w MeshAllocator,
+            &'w PipelineCache,
         ) -> Option<ShadowDrawGeometry<'w>>,
         indirect: impl FnOnce(AssetId<Mesh>, u32, u32, core::ops::Range<u32>, Option<StaticDrawSlot>,u32,BufferId) -> Option<(&'w Buffer, u64)>,
     ) -> RenderCommandResult {
@@ -4904,9 +4926,14 @@ impl DrawMesh {
             static_instances::Draw::Ready(_, range, slot) => (Some(range), slot),
         };
         // Only a ready static instance range can substitute shadow geometry.
-        let alternate = static_range
-            .as_ref()
-            .and_then(|_| replacement(mesh_asset_id, meshes, mesh_allocator));
+        let alternate = static_range.as_ref().and_then(|_| {
+            replacement(
+                mesh_asset_id,
+                meshes,
+                mesh_allocator,
+                pipeline_cache.into_inner(),
+            )
+        });
         let Some(geometry) =
             alternate.or_else(|| ShadowDrawGeometry::get(mesh_asset_id, meshes, mesh_allocator))
         else {
@@ -4924,6 +4951,14 @@ impl DrawMesh {
         pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(vertex_offset..));
         let static_group = static_range.is_some();
         let batch_range = static_range.unwrap_or_else(|| item.batch_range().clone());
+
+        if let Some(cards) = geometry.paired {
+            // DrawShadowMesh is last in the stock material tuple. The tracked pass
+            // records this pipeline, so the next item's SetItemPipeline rebinds
+            // the stock pipeline if necessary.
+            cards.draw(pass, vertices.start as i32, batch_range);
+            return RenderCommandResult::Success;
+        }
 
         // Draw either directly or indirectly, as appropriate. If we're in
         // indirect mode, we can additionally multi-draw. (We can't multi-draw
