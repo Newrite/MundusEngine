@@ -195,6 +195,23 @@ impl TerrainStream {
         Some(self.ray_room(space, root)?.1.source.layout)
     }
 
+    /// An old allocation remains visible during an atomic edit. Ray jobs can consume the
+    /// editor revision only once the full resident edit (including any overview) commits.
+    pub(crate) fn committed_editor_ray_layout(
+        &self,
+        space: &str,
+        root: Entity,
+    ) -> Option<TerrainLayout> {
+        let (_, room) = self.ray_room(space, root)?;
+        let current = if room.source.local() {
+            room.live.revision_committed()
+        } else {
+            // Edits entirely outside resident draws need no replacement allocation.
+            room.bootstrap.is_none() && !room.edits.pending()
+        };
+        (room.source.is_editor() && current).then_some(room.source.layout)
+    }
+
     /// Resolve one bounded demand in base-page coordinates. A large overview tile may
     /// satisfy several coordinates with the same key. No scan of all resident pages.
     pub(crate) fn ray_page_at(

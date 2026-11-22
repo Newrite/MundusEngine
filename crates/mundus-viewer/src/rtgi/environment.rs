@@ -15,7 +15,18 @@ pub(crate) struct EnvironmentBudget {
 pub(crate) struct Environment {
     pub(super) bounds: Box<[Bounds]>,
     pub(super) water_count: usize,
-    charged: Arc<AtomicU64>,
+    _charge: Charge,
+}
+
+pub(crate) struct Charge {
+    bytes: u64,
+    used: Arc<AtomicU64>,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 impl EnvironmentBudget {
@@ -26,17 +37,25 @@ impl EnvironmentBudget {
         }
     }
 
+    pub(crate) fn reserve(&self, bytes: u64) -> Option<Charge> {
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|new| *new <= self.limit)
+            })
+            .ok()?;
+        Some(Charge {
+            bytes,
+            used: self.used.clone(),
+        })
+    }
+
     pub(crate) fn capture(&self, scene: &SpaceScene, world: Bounds) -> Option<Arc<Environment>> {
         let n = scene
             .water_surfaces
             .len()
             .checked_add(scene.grass_patches.len())?;
         let bytes = n.checked_mul(size_of::<Bounds>())? as u64;
-        self.used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|new| *new <= self.limit)
-            })
-            .ok()?;
+        let charge = self.reserve(bytes)?;
         let mut bounds = Vec::with_capacity(n);
         for water in &scene.water_surfaces {
             let mut lo = Vec3::splat(f32::INFINITY);
@@ -63,7 +82,7 @@ impl EnvironmentBudget {
         Some(Arc::new(Environment {
             bounds: bounds.into_boxed_slice(),
             water_count: scene.water_surfaces.len(),
-            charged: self.used.clone(),
+            _charge: charge,
         }))
     }
 }
@@ -71,12 +90,6 @@ impl EnvironmentBudget {
 impl Environment {
     pub(crate) fn bytes(&self) -> u64 {
         std::mem::size_of_val(&*self.bounds) as u64
-    }
-}
-
-impl Drop for Environment {
-    fn drop(&mut self) {
-        self.charged.fetch_sub(self.bytes(), Ordering::Relaxed);
     }
 }
 
