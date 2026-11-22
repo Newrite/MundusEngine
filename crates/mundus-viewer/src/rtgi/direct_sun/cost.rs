@@ -31,6 +31,7 @@ pub(super) struct Frame {
     pub(super) current: Option<u64>,
     pub(super) settled: bool,
     pub(super) proof_read: bool,
+    pub(super) hdr_gi: Option<super::proof::Gi>,
     pub(super) issued: Option<(u64, u64, [u32; 2])>,
     owner: Option<(String, u64, u32)>,
     at_extract: Option<PendingSubmitBoundary>,
@@ -108,6 +109,7 @@ fn latch(
     frame.serial += 1;
     frame.issued = None;
     frame.proof_read = false;
+    frame.hdr_gi = None;
     frame.eye = eye.single().ok();
     let owner = rt.owner.as_ref().filter(|o| {
         Some(o.eye) == frame.eye
@@ -166,7 +168,7 @@ fn submitted(
     let mut row = json!({
         "serial":frame.serial,"phase":format!("{phase:?}",phase=*phase),
         "eye":frame.eye.map(Entity::to_bits),"current_job":frame.current,"owner":frame.owner,
-        "settled":frame.settled,"proof_read":frame.proof_read,"queue":queue_state,"issued":frame.issued,
+        "settled":frame.settled,"proof_read":frame.proof_read,"hdr_gi":frame.hdr_gi,"queue":queue_state,"issued":frame.issued,
         "direct_enabled":scenes.is_some(),"private_output_bytes":output_bytes,
         "retained_shared":scene,"shared_build":gi.shared_scene,"gi_update_seen":gi.update_seen,
         "gi_expected":Stage::ALL.iter().map(|s|(s.label(),gi.expected[*s as usize])).collect::<std::collections::BTreeMap<_,_>>(),
