@@ -143,9 +143,9 @@ pub(super) fn prepare(
             pipeline
                 .temporal
                 .get_or_init(|| cache.queue_render_pipeline(pipeline.temporal_descriptor.clone()));
-            let other = snapshot_texture(&device, size);
+            let other = snapshot_texture(&device, size, "mundus.lighting/reflection/ssr_radiance");
             let uniform = device.create_buffer(&BufferDescriptor {
-                label: Some("previous SSR producer view"),
+                label: Some("mundus.lighting/reflection/ssr_history_uniform"),
                 size: ViewUniform::min_size().get(),
                 usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
                 mapped_at_creation: false,

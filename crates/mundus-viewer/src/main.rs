@@ -838,6 +838,12 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     } else {
         None
     };
+    let memory_writer = if settings.lighting_allocator {
+        let directory = flight_evidence.as_deref().ok_or("missing memory evidence directory")?;
+        Some(render::gpu_frame_timing::pass_rows::memory::install(&mut app, directory)?)
+    } else {
+        None
+    };
     let captured = capture_spawn.map(|path| {
         spawn_capture::install(
             &mut app,
@@ -859,6 +865,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     }
     if let Some(writer) = pass_writer {
         writer.join().map_err(|_| "GPU pass writer panicked")??;
+    }
+    if let Some(writer) = memory_writer {
+        writer.join().map_err(|_| "lighting memory writer panicked")??;
     }
     if let Some(proof) = atmosphere_proof {
         proof.save()?;

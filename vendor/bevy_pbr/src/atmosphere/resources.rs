@@ -425,7 +425,7 @@ pub(super) fn prepare_atmosphere_textures(
         let transmittance_lut = acquire(
             previous.map(|p| &p.transmittance_lut),
             TextureDescriptor {
-                label: Some("transmittance_lut"),
+                label: Some("mundus.lighting/atmosphere/transmittance_lut"),
                 size: lut_settings.transmittance_lut_size.to_extents(),
                 mip_level_count: 1,
                 sample_count: 1,
@@ -439,7 +439,7 @@ pub(super) fn prepare_atmosphere_textures(
         let multiscattering_lut = acquire(
             previous.map(|p| &p.multiscattering_lut),
             TextureDescriptor {
-                label: Some("multiscattering_lut"),
+                label: Some("mundus.lighting/atmosphere/multiscattering_lut"),
                 size: lut_settings.multiscattering_lut_size.to_extents(),
                 mip_level_count: 1,
                 sample_count: 1,
@@ -453,7 +453,7 @@ pub(super) fn prepare_atmosphere_textures(
         let sky_view_lut = acquire(
             previous.map(|p| &p.sky_view_lut),
             TextureDescriptor {
-                label: Some("sky_view_lut"),
+                label: Some("mundus.lighting/atmosphere/sky_view_lut"),
                 size: lut_settings.sky_view_lut_size.to_extents(),
                 mip_level_count: 1,
                 sample_count: 1,
@@ -467,7 +467,7 @@ pub(super) fn prepare_atmosphere_textures(
         let aerial_view_lut = acquire(
             previous.map(|p| &p.aerial_view_lut),
             TextureDescriptor {
-                label: Some("aerial_view_lut"),
+                label: Some("mundus.lighting/atmosphere/aerial_view_lut"),
                 size: lut_settings.aerial_view_lut_size.to_extents(),
                 mip_level_count: 1,
                 sample_count: 1,

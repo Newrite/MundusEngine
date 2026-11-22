@@ -475,7 +475,7 @@ pub fn prepare_generated_environment_map_intermediate_textures(
         let environment_map = texture_cache.get(
             &render_device,
             TextureDescriptor {
-                label: Some("intermediate_environment_map"),
+                label: Some("mundus.lighting/environment/filter_scratch"),
                 size: Extent3d {
                     width: base_size,
                     height: base_size,
@@ -1303,6 +1303,7 @@ pub fn generate_environment_map_light(
             RenderAssetUsages::all(),
         );
 
+        diffuse.texture_descriptor.label = Some("mundus.lighting/environment/diffuse");
         diffuse.texture_descriptor.usage =
             TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
 
@@ -1330,6 +1331,7 @@ pub fn generate_environment_map_light(
         );
 
         // Set up for mipmaps
+        specular.texture_descriptor.label = Some("mundus.lighting/environment/specular");
         specular.texture_descriptor.usage =
             TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
         if copy_outputs {

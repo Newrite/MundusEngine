@@ -366,12 +366,14 @@ fn update(
         let generation =
             SceneCubeGeneration::allocate(&mut images, size, center, crate::portal::MAIN_NEAR)
                 .expect("validated cubemap size");
-        let target = images.add(Image::new_target_texture(
+        let mut target = Image::new_target_texture(
             size,
             size,
             TextureFormat::Rgba16Float,
             None,
-        ));
+        );
+        target.texture_descriptor.label = Some("mundus.lighting/environment/face_target");
+        let target = images.add(target);
         let capture = SceneCubeFace {
             generation: generation.clone(),
             face: 0,

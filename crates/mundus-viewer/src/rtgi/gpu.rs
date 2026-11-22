@@ -80,7 +80,7 @@ fn build_mesh(
     };
     let blas = raw.create_blas(
         &wgpu::CreateBlasDescriptor {
-            label: Some("room rigid product"),
+            label: Some("mundus.lighting/rtgi_as/blas"),
             flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         },
@@ -381,7 +381,7 @@ pub(super) fn update(
     }
     let upload = Instant::now();
     let mut tlas = raw.create_tlas(&wgpu::CreateTlasDescriptor {
-        label: Some("room ray placements"),
+        label: Some("mundus.lighting/rtgi_as/tlas"),
         max_instances: job.room.instances.len() as u32,
         flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
         update_mode: wgpu::AccelerationStructureUpdateMode::Build,

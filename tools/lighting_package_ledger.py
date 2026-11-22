@@ -239,25 +239,11 @@ def angle(a, b):
     return math.degrees(2 * math.acos(min(1., abs(sum(x*y for x, y in zip(a, b))))))
 
 
-def ingest_route(db, route):
+def register_route(db, route):
     db.executescript("""
       CREATE TABLE route(row INTEGER PRIMARY KEY, space TEXT, elapsed REAL, motion TEXT,
         hold INTEGER, snap INTEGER DEFAULT 0, cross_start INTEGER DEFAULT 0, cross_end INTEGER DEFAULT 0,
         turn REAL, x REAL, y REAL, z REAL, qx REAL, qy REAL, qz REAL, qw REAL);
-      CREATE TABLE timeline(row INTEGER PRIMARY KEY,render_status TEXT,gpu_request TEXT);
-      CREATE TABLE graph(row INTEGER PRIMARY KEY,status TEXT,submitted TEXT,
-                         begin_tick TEXT,end_tick TEXT,period_ns TEXT);
-      CREATE TABLE view(row INT,serial INT,ordinal TEXT,role TEXT,camera TEXT,eye TEXT,generation TEXT,
-        kind TEXT,path TEXT,status TEXT,queue_id TEXT,submission_id TEXT,begin_tick TEXT,end_tick TEXT,
-        period_ns TEXT, PRIMARY KEY(row,serial,ordinal)) WITHOUT ROWID;
-      CREATE TABLE frame(row INTEGER PRIMARY KEY,serial INT UNIQUE,status TEXT,q INT,submit_id INT,
-        period REAL,gb INT,ge INT,ticks INT,pre INT,inside INT,post INT,cross_start INT,cross_end INT,
-        updates TEXT,observed TEXT,unknown TEXT,jobs TEXT,atlas_bytes INT);
-      CREATE UNIQUE INDEX confirmed_submit ON frame(q,submit_id);
-      CREATE TABLE intervals(q INT,kind TEXT,b INT,e INT);
-      CREATE INDEX scan ON intervals(q,kind,b,e);
-      CREATE TABLE execution(row INT PRIMARY KEY,b INT,e INT,period REAL,ticks INT DEFAULT 0,update_ticks INT DEFAULT 0);
-      CREATE TABLE cost(stage TEXT,elapsed REAL);
     """)
     last = None
     for row, r in enumerate(records(route/"flight.csv"), 1):
@@ -303,6 +289,26 @@ def ingest_route(db, route):
                 db.execute("UPDATE route SET snap=? WHERE row=?", (cut,a))
                 start = None
         require(start is None, "missing_hold_end")
+
+
+def ingest_route(db, route):
+    register_route(db, route)
+    db.executescript("""
+      CREATE TABLE timeline(row INTEGER PRIMARY KEY,render_status TEXT,gpu_request TEXT);
+      CREATE TABLE graph(row INTEGER PRIMARY KEY,status TEXT,submitted TEXT,
+                         begin_tick TEXT,end_tick TEXT,period_ns TEXT);
+      CREATE TABLE view(row INT,serial INT,ordinal TEXT,role TEXT,camera TEXT,eye TEXT,generation TEXT,
+        kind TEXT,path TEXT,status TEXT,queue_id TEXT,submission_id TEXT,begin_tick TEXT,end_tick TEXT,
+        period_ns TEXT, PRIMARY KEY(row,serial,ordinal)) WITHOUT ROWID;
+      CREATE TABLE frame(row INTEGER PRIMARY KEY,serial INT UNIQUE,status TEXT,q INT,submit_id INT,
+        period REAL,gb INT,ge INT,ticks INT,pre INT,inside INT,post INT,cross_start INT,cross_end INT,
+        updates TEXT,observed TEXT,unknown TEXT,jobs TEXT,atlas_bytes INT);
+      CREATE UNIQUE INDEX confirmed_submit ON frame(q,submit_id);
+      CREATE TABLE intervals(q INT,kind TEXT,b INT,e INT);
+      CREATE INDEX scan ON intervals(q,kind,b,e);
+      CREATE TABLE execution(row INT PRIMARY KEY,b INT,e INT,period REAL,ticks INT DEFAULT 0,update_ticks INT DEFAULT 0);
+      CREATE TABLE cost(stage TEXT,elapsed REAL);
+    """)
     db.executemany("INSERT INTO timeline VALUES(:flight_row,:render_status,:gpu_request)",
                    (r for r in records(route/"frame_timeline.csv") if r["record_type"] == "frame"))
     for r in records(route/"gpu_frame_timing.csv"):
@@ -471,6 +477,8 @@ def analyze(route, output):
         if path.is_file():
             with path.open("rb") as source:
                 provenance[path.name] = hashlib.file_digest(source,"sha256").hexdigest()
+    data["measurement_mode"] = "allocator_diagnostics" if (route/"lighting_allocator.jsonl").exists() else "timestamp_capture"
+    data["allocator_scan_active"] = data["measurement_mode"] == "allocator_diagnostics"
     data["route"] = str(route.resolve())
     data["source_sha256"] = provenance
     measurement = route.parent/"measurement.json"

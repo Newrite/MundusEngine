@@ -304,7 +304,12 @@ fn prepare(
         }) {
             continue;
         }
-        let texture = snapshot_texture(&device, size);
+        let label = if mirror.is_some() {
+            "mundus.lighting/reflection/planar_export"
+        } else {
+            "mundus.lighting/reflection/ssr_radiance"
+        };
+        let texture = snapshot_texture(&device, size, label);
         let view = texture.create_view(&TextureViewDescriptor::default());
         commands.entity(entity).insert(SnapshotTexture {
             texture,
@@ -316,9 +321,9 @@ fn prepare(
     }
 }
 
-fn snapshot_texture(device: &RenderDevice, size: Extent3d) -> Texture {
+fn snapshot_texture(device: &RenderDevice, size: Extent3d, label: &'static str) -> Texture {
     device.create_texture(&TextureDescriptor {
-        label: Some("view opaque radiance and linear depth"),
+        label: Some(label),
         size,
         mip_level_count: 1,
         sample_count: 1,
