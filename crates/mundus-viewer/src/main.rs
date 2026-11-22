@@ -626,7 +626,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     #[cfg(feature = "dlaa")]
     if settings.dlaa {
         app.add_systems(PostStartup, render::enable_dlaa)
-            .add_systems(PostUpdate, render::reset_dlaa_on_crossing);
+            .add_systems(PostUpdate, render::reset_dlaa_on_camera_cut);
         dlaa::observe_resolution::<bevy::anti_alias::dlss::DlssSuperResolutionFeature>(&mut app);
         if capture_spawn.is_some() {
             app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
