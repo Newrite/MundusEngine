@@ -31,6 +31,7 @@ enum Location {
     Viewport {
         uv: Vec2,
         hdr_control: Option<UVec2>,
+        after_generation: Option<u64>,
     },
 }
 
@@ -63,8 +64,16 @@ impl ViewportDepth {
         camera: Entity,
         uv: Vec2,
         hdr_control: Option<UVec2>,
+        after_generation: Option<u64>,
     ) -> u64 {
-        self.request(camera, Location::Viewport { uv, hdr_control })
+        self.request(
+            camera,
+            Location::Viewport {
+                uv,
+                hdr_control,
+                after_generation,
+            },
+        )
     }
 
     fn request(&mut self, camera: Entity, location: Location) -> u64 {
@@ -360,7 +369,9 @@ fn sample(
         }
         _ => None,
     };
-    if hdr.as_ref().is_some_and(hdr::HdrCapture::defer_duplicate) {
+    let waiting = matches!(request.location, Location::Viewport { after_generation: Some(previous), .. }
+        if !hdr.as_ref().is_some_and(|h| h.current_after(previous)));
+    if waiting || hdr.as_ref().is_some_and(hdr::HdrCapture::defer_duplicate) {
         requests.defer_for_phase = true;
         return;
     }

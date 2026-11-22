@@ -16,7 +16,8 @@ from wall_geometry import geometry
 def read_config(directory, mode, name):
     path = directory / name
     config = json.loads(path.read_bytes())
-    need(config["ray_irradiance"].pop("ray_workgroups") is (mode == "group"), f"{path}: wrong trial")
+    need(config["ray_irradiance"].pop("ray_workgroups") is (mode != "lane"), f"{path}: wrong trial")
+    need(config["ray_irradiance"].pop("adaptive_trace_batches",False) is (mode == "adaptive"), f"{path}: wrong scheduler")
     return config
 
 
@@ -51,7 +52,7 @@ def batch_receipt(batch, group, first, prior_map, index):
                 encode_to_map_us=mapped - encoded)
 
 
-def trace_jobs(path, group, samples_per_probe):
+def trace_jobs(path, group, samples_per_probe, adaptive=False):
     batches, jobs = defaultdict(list), {}
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if "ray_irradiance batch " in line:
@@ -74,17 +75,30 @@ def trace_jobs(path, group, samples_per_probe):
             total = sum(b["gpu_us"] for b in reports)
             need(reports and len(reports) == int(job["batches"]) and first * samples_per_probe == int(job["primary_rays"])
                  and abs(total - float(job["trace_us"])) <= .006, f"{path}: incomplete GPU timing for generation {g}")
+            calibration = job.get("calibrated_full_us","None")
+            prior = float(calibration[5:-1]) if calibration.startswith("Some(") else None
+            warm = adaptive and job["first_learned"] == "true"
+            if adaptive:
+                need(job["merged_final_timestamp"]=="true" and int(job["trace_timing_maps"])==len(reports)-1,
+                     f"{path}: missing combined final timing and coverage receipt")
+                if warm:
+                    need(prior is not None and 0 < 2*prior <= min(650,int(job["gpu_budget_us"]))
+                         and any(abs(prior-old["trace_us"]) < .001 for old in jobs.values())
+                         and len(reports)==1 and int(job["first_batch_probes"])==first,
+                         f"{path}: unproven whole-field dispatch or mismatched earlier queue measurement")
+                else:
+                    need(int(job["first_batch_probes"])==1, f"{path}: uncalibrated first range")
             jobs[g] = dict(space=job["space"], gpu_budget_us=int(job["gpu_budget_us"]), trace_us=total,
-                           batch_count=len(reports), peak_batch_us=max(b["gpu_us"] for b in reports),
+                           warm_full_field=warm, calibrated_full_us=prior, batch_count=len(reports), peak_batch_us=max(b["gpu_us"] for b in reports),
                            over_budget_count=sum(b["gpu_us"] > float(job["gpu_budget_us"]) for b in reports),
                            trace_result_us=int(job["trace_result_us"]), batches=reports)
     need(jobs and not batches, f"{path}: absent jobs or unfinished batch series {list(batches)}")
     return jobs
 
 
-def compare(root):
+def compare(root, adaptive=False):
     expected = geometry()
-    modes = ("lane", "group")
+    modes = ("group","adaptive") if adaptive else ("lane","group")
     binaries = set()
     jobs, recovery = {}, {}
     for fixture in ("wall", "cut"):
@@ -109,22 +123,29 @@ def compare(root):
             pair = []
             for m, d in zip(modes, dirs):
                 log = d / path
-                jobs[f"{m}/{fixture}/{path.as_posix()}"] = trace_jobs(log, m == "group", samples_per_probe)
+                run_jobs = trace_jobs(log, m != "lane", samples_per_probe, adaptive=m=="adaptive")
+                jobs[f"{m}/{fixture}/{path.as_posix()}"] = run_jobs
+                if m=="adaptive":
+                    need(any(j["warm_full_field"] for j in run_jobs.values()) == (fixture=="cut"),
+                         f"{log}: mesh fallback or calibrated box dispatch not exercised")
                 evidence = compare_wall.samples(log,gain,expected) if fixture == "wall" else compare_editor.read(log,gain,expected,cut=True)[0]
                 pair.append(evidence)
             need(pair[0] == pair[1], f"{fixture}/{path}: job, registered lobes, material, exposure or HDR differs")
     need(len(binaries) == 1 and {p for p,_ in next(iter(binaries))} == {"mundus-viewer.exe","nvngx_dlss.dll"},
          "expected the same pinned viewer and DLAA runtime in every capture")
-    return dict(optical_parity=True, binary=dict(next(iter(binaries))), recovery=recovery,
-                candidate_within_latency_budget=recovery["group"]["recovery_within_budget"], trace_jobs=jobs)
+    candidate_peak=max(j["peak_batch_us"] for path,run in jobs.items() if path.startswith(modes[1]+"/") for j in run.values())
+    return dict(optical_parity=True, candidate_peak_trace_us=candidate_peak, candidate_trace_within_650us=candidate_peak<=650, binary=dict(next(iter(binaries))), recovery=recovery,
+                candidate_within_latency_budget=recovery[modes[1]]["recovery_within_budget"], trace_jobs=jobs)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--adaptive",action="store_true")
     try:
-        report = compare(parser.parse_args().root)
+        args=parser.parse_args()
+        report = compare(args.root,args.adaptive)
     except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
         report = dict(optical_parity=False, reason=str(exc))
     print(json.dumps(report, indent=2))
-    raise SystemExit(0 if report.get("candidate_within_latency_budget") else 1)
+    raise SystemExit(0 if report.get("candidate_within_latency_budget") and report.get("candidate_trace_within_650us") else 1)

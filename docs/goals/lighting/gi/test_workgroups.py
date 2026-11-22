@@ -29,6 +29,25 @@ class WorkgroupReceipts(unittest.TestCase):
                 with self.subTest(change=old), self.assertRaises(ValueError):
                     trace_jobs(path, True, 128)
 
+    def test_warm_whole_field_matches_prior_completed_gpu_time(self):
+        with TemporaryDirectory() as root:
+            path = Path(root)/"run.log"
+            batch="ray_irradiance batch generation={} batch={} first_probe={} probes={} groups={} gpu_begin=0 gpu_end={} ns_per_tick=1 encoded_us={} mapped_us={}"
+            # Two separate submissions use monotonically increasing device ticks.
+            source="\n".join((
+                batch.format(1,1,0,1,1,1000,0,100),
+                batch.format(1,2,1,63,63,4000,150,300).replace("gpu_begin=0","gpu_begin=2000"),
+                "ray_irradiance gpu generation=1 space=wall ray_workgroups=true first_learned=false first_batch_probes=1 batches=2 primary_rays=8192 trace_us=3 gpu_budget_us=300 trace_result_us=350 merged_final_timestamp=true trace_timing_maps=1 calibrated_full_us=None",
+                batch.format(3,1,0,64,64,2000,0,100),
+                "ray_irradiance gpu generation=3 space=wall ray_workgroups=true first_learned=true first_batch_probes=64 batches=1 primary_rays=8192 trace_us=2 gpu_budget_us=300 trace_result_us=110 merged_final_timestamp=true trace_timing_maps=0 calibrated_full_us=Some(3.0)",
+            ))
+            path.write_text(source)
+            self.assertTrue(trace_jobs(path,True,128,adaptive=True)["3"]["warm_full_field"])
+            for old,new in (("Some(3.0)","Some(2.0)"),("maps=0","maps=1"),("probes=64 batches=1","probes=63 batches=1")):
+                path.write_text(source.replace(old,new))
+                with self.subTest(change=old),self.assertRaises(ValueError):
+                    trace_jobs(path,True,128,adaptive=True)
+
 
 if __name__ == "__main__":
     unittest.main()

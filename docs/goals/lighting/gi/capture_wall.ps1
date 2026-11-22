@@ -1,6 +1,6 @@
 # Native fixed-camera fixture. Run in the coordinator's exclusive GPU lane.
 param(
-    [ValidateSet('Lane','RayGroup')][string]$TraceTrial,
+    [ValidateSet('Lane','RayGroup','RayGroupAdaptive')][string]$TraceTrial,
     [Parameter(Mandatory)][string] $Viewer,
     [Parameter(Mandatory)][string] $Cook,
     [Parameter(Mandatory)][string] $OutputDirectory
@@ -18,7 +18,8 @@ $cfgMuted = Join-Path $out 'muted.json'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'wall-hdr.json') -Destination $cfgNormal
 $cfg = Get-Content -Raw -LiteralPath $cfgNormal | ConvertFrom-Json -AsHashtable
 if ($TraceTrial) {
-    $cfg.ray_irradiance.ray_workgroups = $TraceTrial -eq 'RayGroup'
+    $cfg.ray_irradiance.ray_workgroups = $TraceTrial -ne 'Lane'
+    $cfg.ray_irradiance.adaptive_trace_batches = $TraceTrial -eq 'RayGroupAdaptive'
     $cfg | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM -LiteralPath $cfgNormal
 }
 $cfg.ray_irradiance.receiver.hdr_mute_probe_rgb = $true

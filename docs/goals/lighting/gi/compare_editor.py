@@ -160,6 +160,8 @@ def latency(stage,receipt,change,audits,phase_times,successor=None):
     last_unbound=max((int(r["observed_us"])-issued for r in rows if r["active"]=="0"),default=0)
     return dict(generation=generation,from_generation=change["previous"],space=change["space"],crossing=change["crossing"],
                 first_qualified_us=first,eight_stable_us=stable,last_unbound_us=last_unbound,
+                first_compatible_draw_observed_us=min(int(r["observed_us"])-issued for r in rows if r["active"]=="1"),
+                first_qualified_encode_us=min(o["encode_us"] for o in observations),
                 target_render_frames=len(rows),passed=first<=250_000 and stable<=1_000_000,phases=observations)
 
 

@@ -37,6 +37,7 @@ pub(super) struct Cache {
     atlas_inventory: super::atlas::Inventory,
     trace: Option<batches::Trace>,
     trace_history: Arc<Mutex<batches::History<batches::Workload>>>,
+    box_history: Arc<Mutex<batches::History<batches::Boxes>>>,
     submitted: u64,
 }
 
@@ -325,6 +326,7 @@ pub(super) fn update(
                     trace,
                     clear_grass,
                     &cache.trace_history,
+                    &cache.box_history,
                     &mut recording,
                 );
                 cache.submitted = job.id;
@@ -537,6 +539,10 @@ pub(super) fn update(
     if let Some(span) = tlas_span {
         span.end(encoder);
     }
+    let boxes = batches::Boxes::for_trace(job, ray_workgroups);
+    let calibrated_us = boxes
+        .as_ref()
+        .and_then(|key| cache.box_history.lock().unwrap().full_field_us(key));
     cache.trace = Some(batches::Trace::new(
         raw,
         build,
@@ -550,6 +556,8 @@ pub(super) fn update(
         } else {
             None
         },
+        boxes,
+        calibrated_us,
     ));
 }
 
@@ -561,6 +569,7 @@ fn finish(
     trace: batches::Trace,
     clear_grass: bool,
     history: &Arc<Mutex<batches::History<batches::Workload>>>,
+    box_history: &Arc<Mutex<batches::History<batches::Boxes>>>,
     recording: &mut Recording,
 ) {
     let max_probes = trace.max_probes;
@@ -613,6 +622,8 @@ fn finish(
     if let Some(span) = transfer {
         span.end(encoder);
     }
+    let calibrated_us = trace.calibrated_us;
+    let boxes = trace.boxes.map(|key| (Arc::clone(box_history), key));
     let learned = trace
         .workload
         .map(|workload| (Arc::clone(history), workload));
@@ -676,7 +687,7 @@ fn finish(
                  terrain_known={terrain_known} rigid_known={rigid_known} terrain_lit={terrain_lit} rigid_lit={rigid_lit} \
                  boundary_unknown={boundary_unknown} region_unknown={region_unknown} unknown_boxes={unknown_boxes} \
                  far_terrain_lit={far_terrain_lit} far_rigid_lit={far_rigid_lit} grass_boxes={grass_boxes} grass_disjoint={clear_grass} \
-                 ray_workgroups={ray_workgroups} first_learned={first_learned} first_batch_probes={first_batch_probes} \
+                 ray_workgroups={ray_workgroups} first_learned={first_learned} calibrated_full_us={calibrated_us:?} first_batch_probes={first_batch_probes} \
                  trace_timing_maps={timing_maps} merged_final_timestamp={merged} \
                  trace_submit_span_us={trace_submit_span_us} trace_receipt_encode_us={trace_receipt_encode_us} \
                  trace_result_us={trace_result_us}",
@@ -686,6 +697,14 @@ fn finish(
                 || terrain_lit + rigid_lit != lit || terrain_hits + rigid_hits != hits
                 || far_terrain_lit > terrain_lit || far_rigid_lit > rigid_lit || !max_radiance.is_finite() {
                 return Err("GPU ray count or radiance receipt is invalid".into());
+            }
+            if let Some((history, boxes)) = boxes {
+                // Validate full coverage counters before admitting timing for a
+                // new class. Retain slower measurements even on later dark jobs.
+                if calibrated_us.is_some() || rigid_known > 0 && lit > 0 && occluded > 0 {
+                    let probes = boxes.probe_count();
+                    history.lock().unwrap().observe(boxes, probes, trace_us);
+                }
             }
             if let Some((history, workload)) = learned {
                 // Use the aggregate's final measured peak as well as any intermediates.

@@ -202,12 +202,11 @@ impl Route {
         }
         if !s.phases.ready(generation) {
             if self.pending.is_none() {
-                self.pending = Some(
-                    s.rt.settings
-                        .receiver
-                        .unwrap()
-                        .request_pixel(&mut s.depth, s.eye.single()?),
-                );
+                self.pending = Some(s.rt.settings.receiver.unwrap().request_pixel(
+                    &mut s.depth,
+                    s.eye.single()?,
+                    None,
+                ));
             }
             return Ok(false);
         }
@@ -291,7 +290,7 @@ impl Route {
         Ok(false)
     }
 
-    fn mark(&self, s: &mut Observation, stage: &'static str) -> Result<(), Box<dyn Error>> {
+    fn mark(&mut self, s: &mut Observation, stage: &'static str) -> Result<(), Box<dyn Error>> {
         if let Some(cut) = s.cut.as_deref_mut() {
             cut.start(
                 stage,
@@ -301,6 +300,14 @@ impl Route {
                 &s.phases,
                 s.frame.0,
             );
+            // Register one request at the mutation. Encoding waits for the
+            // actual new published image and physical view binding; a cold or
+            // retired generation performs no copy or map.
+            self.pending = Some(s.rt.settings.receiver.unwrap().request_pixel(
+                &mut s.depth,
+                s.eye.single()?,
+                self.previous,
+            ));
         }
         Ok(())
     }

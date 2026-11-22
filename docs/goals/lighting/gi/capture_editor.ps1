@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Lane','RayGroup')][string]$TraceTrial,
+    [ValidateSet('Lane','RayGroup','RayGroupAdaptive')][string]$TraceTrial,
     [Parameter(Mandatory)][string]$Viewer,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [switch]$Cut
@@ -14,7 +14,8 @@ if ($TraceTrial) {
     foreach ($name in @('normal.json','muted.json')) {
         $path = Join-Path $out $name
         $cfg = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable
-        $cfg.ray_irradiance.ray_workgroups = $TraceTrial -eq 'RayGroup'
+        $cfg.ray_irradiance.ray_workgroups = $TraceTrial -ne 'Lane'
+        $cfg.ray_irradiance.adaptive_trace_batches = $TraceTrial -eq 'RayGroupAdaptive'
         $cfg | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM -LiteralPath $path
     }
 }
