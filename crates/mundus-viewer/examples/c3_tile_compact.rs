@@ -16,6 +16,7 @@ mod shadow_tile_replay;
 )]
 #[path = "../src/render/shadow_lod/tile_coverage.rs"]
 mod tile_coverage;
+#[allow(dead_code, reason = "the fixture uses a separate packed draw witness")]
 #[path = "../src/render/shadow_lod/tile_draws.rs"]
 mod tile_draws;
 #[path = "../src/render/shadow_lod/tile_geometry.rs"]

@@ -1,7 +1,8 @@
 @group(0) @binding(0) var reference: texture_depth_2d;
 @group(0) @binding(1) var compacted: texture_depth_2d;
 @group(0) @binding(2) var opaque: texture_depth_2d;
-@group(0) @binding(3) var<storage, read_write> words: array<u32>;
+@group(0) @binding(3) var chunked: texture_depth_2d;
+@group(0) @binding(4) var<storage, read_write> words: array<u32>;
 
 @compute @workgroup_size(8, 8)
 fn compare(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -11,6 +12,8 @@ fn compare(@builtin(global_invocation_id) id: vec3<u32>) {
     let stock = bitcast<u32>(textureLoad(reference, at, 0));
     let rendered = bitcast<u32>(textureLoad(compacted, at, 0));
     let opaque_only = bitcast<u32>(textureLoad(opaque, at, 0));
+    let accumulated = bitcast<u32>(textureLoad(chunked, at, 0));
     words[id.y * size.x + id.x] =
-        u32(stock != rendered) | (u32(stock != opaque_only) << 1u) | (u32(stock != 0u) << 2u);
+        u32(stock != rendered) | (u32(stock != opaque_only) << 1u) |
+        (u32(stock != 0u) << 2u) | (u32(stock != accumulated) << 3u);
 }
