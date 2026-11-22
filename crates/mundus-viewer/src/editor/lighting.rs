@@ -3,8 +3,8 @@ use super::{Editor, publish_record};
 use crate::{
     config::{
         lighting::{
-            AmbientOcclusionQuality, AppliedAmbientOcclusion, AppliedContactShadows,
-            LightingSettings,
+            AmbientOcclusionQuality, AmbientOcclusionResolution, AppliedAmbientOcclusion,
+            AppliedContactShadows, LightingSettings,
         },
         quality::{Observation, PROFILE_KEY, Preset, QualityProfile},
     },
@@ -135,6 +135,20 @@ fn advanced(ui: &mut egui::Ui, draft: &mut LightingSettings, base: LightingSetti
                 });
         },
     );
+    field(
+        ui,
+        "VBAO resolution",
+        &mut ao.resolution,
+        base.ambient_occlusion.resolution,
+        |ui, current| {
+            egui::ComboBox::from_id_salt("ao resolution")
+                .selected_text(format!("{current:?}"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(current, AmbientOcclusionResolution::Full, "Full");
+                    ui.selectable_value(current, AmbientOcclusionResolution::Half, "Half");
+                });
+        },
+    );
     meters(
         ui,
         "AO radius",
@@ -222,8 +236,8 @@ fn show_observation(ui: &mut egui::Ui, observed: Observation) {
         AppliedAmbientOcclusion::UnsupportedDevice => ui.label("VBAO unavailable on this device"),
         AppliedAmbientOcclusion::Multisampled => ui.label("VBAO requires single-sample rendering"),
         AppliedAmbientOcclusion::Vbao(ao) => ui.label(format!(
-            "VBAO {:?} · radius {} m · thickness {} m",
-            ao.quality, ao.radius_meters, ao.thickness_meters
+            "VBAO {:?} · {:?} resolution · radius {} m · thickness {} m",
+            ao.quality, ao.resolution, ao.radius_meters, ao.thickness_meters
         )),
     };
     match observed.camera.contact_shadows {
@@ -269,6 +283,7 @@ mod tests {
         assert_eq!(original, LightingSettings::default());
         profile.base = Preset::Balanced;
         let mut requested = profile.baseline();
+        requested.ambient_occlusion.resolution = AmbientOcclusionResolution::Half;
         requested.contact_shadows.linear_steps = 21;
         let observed = Observation {
             camera: AppliedLighting {
@@ -283,6 +298,7 @@ mod tests {
         let saved = fs::read(edit.join(PROFILE_KEY)).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
         assert_eq!(json["base"], "balanced");
+        assert_eq!(json["custom"]["ambient_occlusion"]["resolution"], "half");
         assert_eq!(json["custom"]["contact_shadows"]["linear_steps"], 21);
         assert_eq!(
             json["last_applied"]["camera"]["ambient_occlusion"],
