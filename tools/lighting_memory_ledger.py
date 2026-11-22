@@ -198,7 +198,7 @@ def analyze(route, out):
         "scope":"Allocator snapshots are host observations immediately after the confirmed graphics "
             "submit. Ranges are physical suballocations indexed by block and offset only within that snapshot. "
             "Every sample includes any still-live labelled allocations, including retained generations. "
-            "Backend-only allocations outside these labels, untagged shadows/AO/AS scratch, CPU retained "
+            "Backend-only allocations outside these labels, unlabelled driver/AS scratch, shared caster resources, proof-only AO/readback targets, CPU retained "
             "generations and allocations released between samples remain uncovered. In-flight allocations "
             "are not distinguished from host-retained allocations. Device totals cover this allocator across "
             "all owners and pools. Process counters describe the whole viewer. These runs are for memory only."}

@@ -99,12 +99,12 @@ impl ArenaUploader {
             })
         };
         let affines = create(
-            "cooked sun caster affine arena",
+            "mundus.lighting/shadow/arena_affines",
             poses * 48,
             BufferUsages::STORAGE,
         );
         let bounds = create(
-            "cooked sun caster bounds arena",
+            "mundus.lighting/shadow/arena_bounds",
             poses * 32,
             BufferUsages::STORAGE,
         );
@@ -127,12 +127,12 @@ impl ArenaUploader {
         }
         for (slot, mesh) in plan.meshes {
             let vertex = create(
-                "cooked static sun mesh vertices",
+                "mundus.lighting/shadow/arena_vertices",
                 mesh.vertex.len() as u64,
                 BufferUsages::VERTEX,
             );
             let index = create(
-                "cooked static sun mesh indices",
+                "mundus.lighting/shadow/arena_indices",
                 mesh.index.len() as u64,
                 BufferUsages::INDEX,
             );
@@ -149,7 +149,7 @@ impl ArenaUploader {
         }
         for (slot, image) in plan.alpha {
             let texture = device.create_texture(&TextureDescriptor {
-                label: Some("fixed cooked sun alpha chain"),
+                label: Some("mundus.lighting/shadow/arena_alpha"),
                 size: Extent3d {
                     width: image.layout.width,
                     height: image.layout.height,

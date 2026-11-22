@@ -423,19 +423,19 @@ impl PackedTileProducer {
         let xy = [0, 1].map(|row| [0, 1, 2, 3].map(|col| matrix[4 * col + row]));
         let clip = init(
             raw,
-            "packed tile projection",
+            "mundus.lighting/shadow/stage_projection",
             floats(matrix),
             wgpu::BufferUsages::UNIFORM,
         );
         let axes = init(
             raw,
-            "packed caster clip planes",
+            "mundus.lighting/shadow/stage_planes",
             floats(xy.into_iter().flatten()),
             wgpu::BufferUsages::UNIFORM,
         );
         let spans = init(
             raw,
-            "absolute cooked pose spans",
+            "mundus.lighting/shadow/stage_spans",
             dispatch
                 .spans
                 .iter()
@@ -447,13 +447,13 @@ impl PackedTileProducer {
         );
         let indices = allocate(
             raw,
-            "compacted cooked pose indices",
+            "mundus.lighting/shadow/stage_indices",
             u64::from(dispatch.candidate_count) * 4,
             wgpu::BufferUsages::STORAGE,
         );
         let counts = allocate(
             raw,
-            "packed tile draw counts",
+            "mundus.lighting/shadow/stage_draw_counts",
             4 * dispatch.draws.len() as u64,
             wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
@@ -461,7 +461,7 @@ impl PackedTileProducer {
         );
         let indirect = init(
             raw,
-            "packed tile indexed indirect arguments",
+            "mundus.lighting/shadow/stage_indirect",
             dispatch
                 .draws
                 .iter()
@@ -575,7 +575,7 @@ fn prepare_material_bindings(
     let solid = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
-            label: Some("cooked sun opaque placeholder"),
+            label: Some("mundus.lighting/shadow/opaque_placeholder"),
             size: wgpu::Extent3d {
                 width: 1,
                 height: 1,
@@ -612,7 +612,7 @@ fn prepare_material_bindings(
         let view = texture.create_view(&Default::default());
         let params = init(
             device,
-            "fixed cooked caster cutoff",
+            "mundus.lighting/shadow/material_cutoff",
             floats([cutoff, 0., 0., 0.]),
             wgpu::BufferUsages::UNIFORM,
         );
@@ -697,13 +697,13 @@ fn map_timings(
 ) -> TileTicks {
     let resolved = allocate(
         device,
-        "cooked tile timestamp resolve",
+        "mundus.lighting/shadow/stage_timestamp_resolve",
         32,
         wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
     );
     let mapped = allocate(
         device,
-        "cooked tile timestamp readback",
+        "mundus.lighting/shadow/stage_timestamp_readback",
         32,
         wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
     );

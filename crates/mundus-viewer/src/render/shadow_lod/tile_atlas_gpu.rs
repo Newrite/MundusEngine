@@ -37,7 +37,7 @@ pub fn prepare_view_binding(
         return None;
     }
     let table = device.create_buffer_with_data(&BufferInitDescriptor {
-        label: Some("mundus_directional_tile_receiver"),
+        label: Some("mundus.lighting/shadow/receiver_table"),
         contents: table.bytes(),
         usage: BufferUsages::STORAGE,
     });
@@ -102,7 +102,7 @@ impl StaticTileAtlas {
         }
         let slots = TileAtlas::new(grid, layout, staging_bytes)?;
         let texture = device.create_texture(&TextureDescriptor {
-            label: Some("mundus_static_sun_tile_depth_atlas"),
+            label: Some("mundus.lighting/shadow/static_depth_atlas"),
             size: Extent3d {
                 width: layout.side(),
                 height: layout.side(),

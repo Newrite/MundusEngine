@@ -56,6 +56,34 @@ fn owner(label: &str) -> Option<&str> {
         | "reflection/planar_camera_target"
         | "reflection/ssr_radiance"
         | "reflection/ssr_history_uniform"
+        | "ao/depth_pyramid"
+        | "ao/full_depth_differences"
+        | "ao/full_noisy"
+        | "ao/half_samples"
+        | "ao/hilbert_lut"
+        | "ao/settings"
+        | "ao/visibility"
+        | "shadow/arena_affines"
+        | "shadow/arena_alpha"
+        | "shadow/arena_bounds"
+        | "shadow/arena_indices"
+        | "shadow/arena_vertices"
+        | "shadow/material_cutoff"
+        | "shadow/optical_overlay"
+        | "shadow/disabled_comparison"
+        | "shadow/opaque_placeholder"
+        | "shadow/receiver_table"
+        | "shadow/stage_draw_counts"
+        | "shadow/stage_indices"
+        | "shadow/stage_indirect"
+        | "shadow/stage_planes"
+        | "shadow/stage_projection"
+        | "shadow/stage_spans"
+        | "shadow/stage_timestamp_readback"
+        | "shadow/stage_timestamp_resolve"
+        | "shadow/static_depth_atlas"
+        | "shadow/stock_directional_spot_depth"
+        | "shadow/stock_point_depth"
         | "fog/medium"
         | "fog/depth"
         | "fog/water_prefix" => Some(name),
@@ -267,6 +295,27 @@ mod tests {
             Err("aliased_physical_range")
         ));
     }
+    #[test]
+    fn shared_shadow_layers_and_ao_guide_readbacks_are_not_extra_runtime_allocations() {
+        let sample = census(report(
+            &[
+                ("mundus.lighting/shadow/stock_directional_spot_depth", 0, 64),
+                ("mundus.lighting/shadow/static_depth_atlas", 64, 32),
+                ("mundus.lighting/shadow/stage_indices", 96, 16),
+                ("mundus.lighting/ao/depth_pyramid", 112, 32),
+                ("mundus.lighting/ao/half_samples", 144, 16),
+                ("ssao_center_normals_probe", 160, 8),
+                ("AO diagnostic readback", 168, 8),
+            ],
+            false,
+        ))
+        .unwrap();
+        assert_eq!(sample.owned_bytes, 160);
+        assert_eq!(sample.device_allocated_bytes, 176);
+        assert_eq!(sample.allocations.len(), 5);
+        assert!(owner("mundus_static_sun_staging_layer").is_none());
+    }
+
     #[test]
     fn inconsistent_native_membership_ranges_or_totals_are_unusable() {
         let mut bad = report(&[("unrelated", 0, 32)], false);
