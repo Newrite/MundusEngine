@@ -38,20 +38,37 @@
   ],
   "portals": [],
   "textures": [],
-  "meshes": [],
+  "meshes": [
+    {
+      "id": "receiver-panel",
+      "key": "world/portal-lab/meshes/receiver.mesh",
+      "bounds": {
+        "min": [
+          -4.0,
+          -3.0,
+          -0.25
+        ],
+        "max": [
+          4.0,
+          3.0,
+          0.25
+        ]
+      },
+      "lods": [
+        {
+          "vertices": 24,
+          "indices": 36,
+          "error": 0
+        }
+      ]
+    }
+  ],
   "base_objects": [
     {
       "id": "receiver",
       "geometry": {
-        "kind": "primitive",
-        "primitive": {
-          "shape": "box",
-          "size": [
-            8,
-            6,
-            0.5
-          ]
-        }
+        "kind": "mesh",
+        "mesh": "receiver-panel"
       },
       "color": [
         0.65,
