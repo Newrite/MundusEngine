@@ -41,6 +41,8 @@ pub(super) struct ShadowAllocation {
 
 #[derive(Default)]
 pub(super) struct Prefetch {
+    pub(super) paired_tier: Option<Tier>,
+    pub(super) paired_indices: Option<(AssetId<Mesh>, Arc<[u32]>)>,
     pub(super) budget: u64,
     error_texels: f32,
     slots: Vec<usize>,
@@ -54,6 +56,20 @@ pub(super) struct Prefetch {
 }
 
 pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
+    if let Some(card) = &policy.paired_mask_indices {
+        let mut meshes = app.world_mut().resource_mut::<MeshStream>();
+        meshes.shadow.paired_tier = meshes.slots.get(&card.mesh_id).copied().and_then(|slot| {
+            let asset = &meshes.index.meshes[slot];
+            (asset.skin.is_none() && card.level < asset.lods.len()).then_some(Tier {
+                slot,
+                level: card.level,
+            })
+        });
+        app.add_systems(
+            PostUpdate,
+            invalidate_modified_card_mesh.after(bevy::asset::AssetEventSystems),
+        );
+    }
     if policy.prefetch_gpu_bytes == 0 {
         return;
     }
@@ -76,6 +92,35 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
             .after(crate::stream::update_placement_demand)
             .before(super::update),
     );
+}
+
+fn invalidate_modified_card_mesh(
+    mut events: MessageReader<AssetEvent<Mesh>>,
+    mut meshes: ResMut<MeshStream>,
+) {
+    for event in events.read() {
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event
+            && meshes
+                .shadow
+                .paired_indices
+                .as_ref()
+                .is_some_and(|(current, _)| *current == id)
+        {
+            meshes.shadow.paired_indices = None;
+        }
+    }
+}
+
+impl MeshStream {
+    pub(crate) fn paired_shadow_indices(&self) -> Option<(AssetId<Mesh>, Arc<[u32]>)> {
+        let tier = self.shadow.paired_tier?;
+        let (id, indices) = self.shadow.paired_indices.as_ref()?;
+        let live = self.rigid_shadow_levels(&self.index.meshes[tier.slot].id)?;
+        live.iter()
+            .flatten()
+            .any(|(handle, _)| handle == id)
+            .then(|| (*id, indices.clone()))
+    }
 }
 
 type DirectView = (With<NoIndirectDrawing>, Without<OcclusionCulling>);
@@ -393,6 +438,43 @@ mod tests {
             room: world.spawn_empty().id(),
             camera: world.spawn_empty().id(),
             sun: world.spawn_empty().id(),
+        }
+    }
+
+    #[test]
+    fn paired_shadow_source_rejects_retired_modified_or_removed_mesh_ids() {
+        let (mut stream, _assets) = warm(1);
+        let tier = Tier { slot: 0, level: 3 };
+        let id = stream
+            .rigid_shadow_levels(&stream.index.meshes[0].id)
+            .unwrap()
+            .iter()
+            .flatten()
+            .last()
+            .unwrap()
+            .0;
+        stream.shadow.paired_tier = Some(tier);
+        stream.shadow.paired_indices = Some((id, Arc::from([0, 1, 2])));
+        assert_eq!(stream.paired_shadow_indices().unwrap().0, id);
+        stream.shadow.paired_indices = Some((AssetId::default(), Arc::from([0, 1, 2])));
+        assert!(stream.paired_shadow_indices().is_none());
+        let mut app = App::new();
+        app.insert_resource(stream)
+            .add_message::<AssetEvent<Mesh>>()
+            .add_systems(Update, invalidate_modified_card_mesh);
+        for event in [AssetEvent::Modified { id }, AssetEvent::Removed { id }] {
+            app.world_mut()
+                .resource_mut::<MeshStream>()
+                .shadow
+                .paired_indices = Some((id, Arc::from([0, 1, 2])));
+            app.world_mut().write_message(event);
+            app.update();
+            assert!(
+                app.world()
+                    .resource::<MeshStream>()
+                    .paired_shadow_indices()
+                    .is_none()
+            );
         }
     }
 
