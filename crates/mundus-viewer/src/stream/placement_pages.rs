@@ -95,6 +95,7 @@ impl RayPageSet {
 pub(super) struct RayDrawWatch {
     set: Weak<AtomicBool>,
     acknowledgement: Option<Preparation>,
+    proof: Option<Arc<ray_draws::Ticket>>,
 }
 
 impl RayDrawWatch {
@@ -102,6 +103,14 @@ impl RayDrawWatch {
         if self.set.as_ptr() != Arc::as_ptr(&set.0) {
             self.revoke_set();
             self.set = Arc::downgrade(&set.0);
+        }
+        if let Some(proof) = &self.proof {
+            if proof.ready() {
+                self.confirm(view);
+            } else if !proof.live() {
+                self.proof = None;
+                self.acknowledgement = None;
+            }
         }
         let state = self.acknowledgement.get_or_insert(Preparation::Unassigned);
         state.assign(view, false);
@@ -117,6 +126,11 @@ impl RayDrawWatch {
     pub(super) fn check(&mut self) -> Option<RoomView> {
         self.acknowledgement.as_mut()?.check()
     }
+    pub(super) fn ticket(&mut self) -> Arc<ray_draws::Ticket> {
+        self.proof
+            .get_or_insert_with(|| Arc::new(ray_draws::Ticket::new(self.set.clone())))
+            .clone()
+    }
     pub(super) fn confirm(&mut self, view: RoomView) {
         self.acknowledgement = Some(Preparation::Ready(view));
     }
@@ -125,6 +139,10 @@ impl RayDrawWatch {
         self.acknowledgement = None;
     }
     fn revoke_set(&mut self) {
+        if let Some(proof) = self.proof.take() {
+            proof.revoke();
+            self.acknowledgement = None;
+        }
         let set = std::mem::take(&mut self.set);
         // An as-yet unacknowledged draw has contributed nothing to a scanned
         // prefix. Only an admitted binding can invalidate those earlier pages.

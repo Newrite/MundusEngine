@@ -65,6 +65,7 @@ mod draw_lod;
 #[cfg(test)]
 pub(crate) mod placement_page_tests;
 mod placement_pages;
+pub(crate) mod ray_draws;
 mod spatial;
 use draw_lod::{DrawLodTrace, SpatialDraw};
 pub(crate) use placement_pages::RayPageSet;
@@ -266,6 +267,12 @@ impl StaticDraws {
 }
 
 impl PlacementDraws {
+    fn independent_rigid_draws(&self) -> bool {
+        self.static_draws.counts.is_empty()
+            && self.skinned_root.is_none()
+            && self.mesh_placements.len() == self.assets.len()
+    }
+
     fn empty(root: Entity) -> Self {
         Self {
             ray_watch: default(),
@@ -420,6 +427,7 @@ enum LoadedRoom {
 
 #[derive(Resource)]
 pub struct Stream {
+    pub(crate) ray_draw_allowance: Duration,
     pub(crate) ray_environment: Option<crate::rtgi::environment::EnvironmentBudget>,
     author_trace: Option<authoring::Trace>,
     vfs: Arc<Vfs>,
@@ -501,6 +509,7 @@ impl Stream {
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
             ray_environment: None,
+            ray_draw_allowance: Duration::ZERO,
             author_trace: None,
             vfs,
             delay,
@@ -1344,6 +1353,7 @@ fn drawable_eyes(
 )]
 pub fn gpu_readiness(
     mut main_world: ResMut<MainWorld>,
+    mut ray_proofs: Option<ResMut<ray_draws::Proofs>>,
     skins: Res<bevy::pbr::SkinUniforms>,
     meshes: Res<RenderAssets<RenderMesh>>,
     mesh_instances: Res<bevy::pbr::RenderMeshInstances>,
@@ -1366,6 +1376,12 @@ pub fn gpu_readiness(
     }
     let stream = main_world.resource::<Stream>();
     let trace_placement_draws = stream.ray_environment.is_some();
+    let mut ray_budget =
+        crate::frame_budget::FrameBudget::new(stream.ray_draw_allowance, Instant::now);
+    if let Some(proofs) = ray_proofs.as_deref_mut() {
+        proofs.prune(&mut main_world, &mut ray_budget);
+    }
+    let stream = main_world.resource::<Stream>();
     if stream.aperture_ready
         && stream.resident.values().all(|room| {
             room.preparation.ready()
@@ -1513,7 +1529,7 @@ pub fn gpu_readiness(
                             && placement_ready(view, &page.draws)?
                         {
                             page.preparation = Preparation::Ready(view);
-                            if trace_placement_draws {
+                            if trace_placement_draws && !page.draws.independent_rigid_draws() {
                                 page.confirm_ray(view, extracted_mesh);
                             }
                             for (entity, _, _) in page.draws.draws() {
@@ -1525,9 +1541,19 @@ pub fn gpu_readiness(
                             && let Some(view) = page.draws.ray_watch.check()
                             && matches!(page.preparation, Preparation::Ready(raster) if raster == view)
                             && shadows_for(view)?.is_some()
-                            && placement_ready(view, &page.draws)?
                         {
-                            page.confirm_ray(view, extracted_mesh);
+                            if page.draws.independent_rigid_draws() {
+                                if let Some(proofs) = ray_proofs.as_deref_mut() {
+                                    proofs.extract(world, ray_draws::Owner {
+                                        space: name, room: room.root, layer: room.layer, view,
+                                        id: *id, source: &pages.source, revision: room.revision,
+                                    }, &mut page.draws, &mut ray_budget, extracted_mesh);
+                                }
+                            } else if placement_ready(view, &page.draws)? {
+                                // Only direct mesh pages retain a cooked record for each
+                                // physical draw. Other representations keep their raster proof.
+                                page.confirm_ray(view, extracted_mesh);
+                            }
                         }
                     }
                     let ready_view = match room.preparation {
