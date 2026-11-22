@@ -6,7 +6,9 @@ use bevy::{
     },
     prelude::*,
     render::{
-        batching::gpu_preprocessing::{BatchedInstanceBuffers, PreprocessWorkItemBuffers},
+        batching::gpu_preprocessing::{
+            BatchedInstanceBuffers, PhaseBatchedInstanceBuffers, PreprocessWorkItemBuffers,
+        },
         erased_render_asset::ErasedRenderAssets,
         material_bind_groups::MaterialBindGroupAllocators,
         mesh::allocator::MeshAllocator,
@@ -24,6 +26,7 @@ use bevy::{
 use serde::Serialize;
 use std::{
     any::TypeId,
+    collections::BTreeSet,
     ops::Range,
     sync::{Arc, Mutex},
 };
@@ -36,15 +39,51 @@ use crate::{
 };
 
 #[derive(Resource, Default, Clone)]
-pub(super) struct ReportSlot(Arc<Mutex<Option<Result<Report, String>>>>);
+pub(super) struct ReportSlot(Arc<ReportState>);
+
+#[derive(Default)]
+struct ReportState {
+    outcome: Mutex<Option<Result<Report, String>>>,
+    first_gates: Mutex<BTreeSet<&'static str>>,
+}
+
+struct Gate {
+    name: &'static str,
+    detail: String,
+}
+
+impl Gate {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            detail: String::new(),
+        }
+    }
+
+    fn detail(name: &'static str, detail: String) -> Self {
+        Self { name, detail }
+    }
+}
 
 impl ReportSlot {
     pub fn take(&self) -> Option<Result<Report, String>> {
-        self.0.lock().expect("tile report slot").take()
+        self.0.outcome.lock().expect("tile report slot").take()
     }
 
     fn report(&self, value: Result<Report, String>) {
-        *self.0.lock().expect("tile report slot") = Some(value);
+        *self.0.outcome.lock().expect("tile report slot") = Some(value);
+    }
+
+    fn gate(&self, gate: Gate) {
+        if self
+            .0
+            .first_gates
+            .lock()
+            .expect("tile readiness gates")
+            .insert(gate.name)
+        {
+            info!(gate = gate.name, detail = %gate.detail, "tile staging readiness");
+        }
     }
 }
 
@@ -87,11 +126,15 @@ struct CropView {
 
 pub(super) fn prepare_crop(world: &mut World) {
     let previous = world.remove_resource::<CropView>();
-    let Some((source, view, rectangle, stock, tile)) = crop_inputs(world) else {
-        if let Some(previous) = previous {
-            world.despawn(previous.view);
+    let (source, view, rectangle, stock, tile) = match crop_inputs(world) {
+        Ok(inputs) => inputs,
+        Err(gate) => {
+            world.resource::<ReportSlot>().gate(gate);
+            if let Some(previous) = previous {
+                world.despawn(previous.view);
+            }
+            return;
         }
-        return;
     };
     let entity = if let Some(previous) = previous.filter(|old| world.get_entity(old.view).is_ok()) {
         world.entity_mut(previous.view).insert(view);
@@ -106,21 +149,36 @@ pub(super) fn prepare_crop(world: &mut World) {
         stock,
         tile,
     });
+    world
+        .resource::<ReportSlot>()
+        .gate(Gate::new("crop_view_ready"));
 }
 
-fn crop_inputs(world: &mut World) -> Option<(Entity, ExtractedView, TileCrop, Mat4, Mat4)> {
-    let scene = world.get_resource::<scene::Sources>()?;
+fn crop_inputs(world: &mut World) -> Result<(Entity, ExtractedView, TileCrop, Mat4, Mat4), Gate> {
+    let scene = world
+        .get_resource::<scene::Sources>()
+        .ok_or_else(|| Gate::new("fixture_scene_extraction"))?;
     let (camera, light) = (scene.camera, scene.light);
     let center = (STOCK_SIDE - TILE_SIDE) / 2;
-    let crop = TileCrop::new(STOCK_SIDE, center, center, TILE_SIDE)?;
+    let crop = TileCrop::new(STOCK_SIDE, center, center, TILE_SIDE)
+        .ok_or_else(|| Gate::new("fixture_crop_bounds"))?;
     let mut views = world.query_filtered::<(Entity, &ExtractedView), With<ShadowView>>();
-    let (source_id, source) = views.iter(world).find(|(_, view)| {
+    let candidate = views.iter(world).find(|(_, view)| {
         let retained = view.retained_view_entity;
         retained.main_entity.id() == light
             && retained.subview_index == 3
             && retained
                 .auxiliary_entity
                 .is_some_and(|owner| owner.id() == camera)
+    });
+    let (source_id, source) = candidate.ok_or_else(|| {
+        Gate::detail(
+            "stock_c3_view",
+            format!(
+                "camera={camera:?}, sun={light:?}, stock_views={}",
+                views.iter(world).count()
+            ),
+        )
     })?;
     let [scale, x, y] = crop.clip_remap();
     let remap = Mat4::from_cols(
@@ -138,7 +196,13 @@ fn crop_inputs(world: &mut World) -> Option<(Entity, ExtractedView, TileCrop, Ma
         || source.clip_from_view.w_axis.w != 1.
         || source.viewport != UVec4::new(0, 0, STOCK_SIDE, STOCK_SIDE)
     {
-        return None;
+        return Err(Gate::detail(
+            "stock_projection",
+            format!(
+                "viewport={:?}, clip_view={:?}",
+                source.viewport, source.clip_from_view
+            ),
+        ));
     }
     let view = ExtractedView {
         retained_view_entity: RetainedViewEntity::new(light.into(), Some(camera.into()), u32::MAX),
@@ -150,7 +214,7 @@ fn crop_inputs(world: &mut World) -> Option<(Entity, ExtractedView, TileCrop, Ma
         color_grading: source.color_grading.clone(),
         invert_culling: source.invert_culling,
     };
-    Some((source_id, view, crop, stock, tile))
+    Ok((source_id, view, crop, stock, tile))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -161,7 +225,7 @@ struct DrawGeneration {
     world_from_local: [u32; 12],
     input_index: u32,
     input_buffer: BufferId,
-    instance_buffer: BufferId,
+    instance_buffers: ShadowInstanceBuffers,
     pipeline: RenderPipelineId,
     material: Option<BindGroupId>,
     vertex: BufferId,
@@ -170,6 +234,22 @@ struct DrawGeneration {
     indices: Range<u32>,
     instances: Range<u32>,
     extra_index: PhaseItemExtraIndex,
+}
+
+/// Bevy swaps the two prepared shadow allocations in collect_buffers_for_phase.
+/// Each submitted draw still identifies its actual active allocation and range.
+#[derive(Clone, Copy, Debug, Eq)]
+struct ShadowInstanceBuffers {
+    active: BufferId,
+    standby: BufferId,
+}
+
+impl PartialEq for ShadowInstanceBuffers {
+    fn eq(&self, other: &Self) -> bool {
+        let same = self.active == other.active && self.standby == other.standby;
+        let swapped = self.active == other.standby && self.standby == other.active;
+        same || swapped
+    }
 }
 
 struct PreparedDraw {
@@ -189,69 +269,128 @@ fn prepared_draws(
     world: &World,
     scene: &scene::Sources,
     crop: CropView,
-) -> Option<(Vec<PreparedDraw>, AlphaGeneration)> {
-    let view = world.get::<ExtractedView>(crop.source)?;
-    world.get::<ViewUniformOffset>(crop.view)?;
+) -> Result<(Vec<PreparedDraw>, AlphaGeneration), Gate> {
+    let view = world
+        .get::<ExtractedView>(crop.source)
+        .ok_or_else(|| Gate::new("stock_extracted_view"))?;
+    world
+        .get::<ViewUniformOffset>(crop.view)
+        .ok_or_else(|| Gate::new("private_view_uniform"))?;
     let phase = world
         .resource::<ViewBinnedRenderPhases<Shadow>>()
-        .get(&view.retained_view_entity)?;
+        .get(&view.retained_view_entity)
+        .ok_or_else(|| Gate::new("stock_shadow_phase"))?;
     if !phase.multidrawable_meshes.is_empty()
         || !phase.unbatchable_meshes.is_empty()
         || !phase.non_mesh_items.is_empty()
     {
-        return None;
+        return Err(Gate::detail(
+            "non_direct_shadow_bins",
+            format!(
+                "multi={} unbatchable={} non_mesh={} direct_bins={}",
+                phase.multidrawable_meshes.len(),
+                phase.unbatchable_meshes.len(),
+                phase.non_mesh_items.len(),
+                phase.batchable_meshes.len()
+            ),
+        ));
     }
     let functions = world.resource::<DrawFunctions<Shadow>>().read();
     let ids = [
-        functions.get_id::<DrawDepthOnlyPrepass<DrawShadowMesh>>()?,
-        functions.get_id::<DrawPrepass<DrawShadowMesh>>()?,
+        functions
+            .get_id::<DrawDepthOnlyPrepass<DrawShadowMesh>>()
+            .ok_or_else(|| Gate::new("registered_opaque_shadow_command"))?,
+        functions
+            .get_id::<DrawPrepass<DrawShadowMesh>>()
+            .ok_or_else(|| Gate::new("registered_masked_shadow_command"))?,
     ];
     let meshes = world.resource::<RenderMeshInstances>();
     if !matches!(meshes, RenderMeshInstances::GpuBuilding(_)) {
-        return None;
+        return Err(Gate::new("gpu_mesh_instance_preprocessing"));
     }
-    let buffers = world.get_resource::<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>()?;
-    let input_buffer = buffers.current_input_buffer.buffer().buffer()?.id();
+    let buffers = world
+        .get_resource::<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>()
+        .ok_or_else(|| Gate::new("preprocessing_buffers"))?;
+    let input_buffer = buffers
+        .current_input_buffer
+        .buffer()
+        .buffer()
+        .ok_or_else(|| Gate::new("preprocessing_input_buffer"))?
+        .id();
     let shadow_buffers = buffers
         .phase_instance_buffers
-        .get(&TypeId::of::<Shadow>())?;
-    let instance_buffer = shadow_buffers.data_buffer.buffer()?.id();
-    let PreprocessWorkItemBuffers::Direct(work_items) = shadow_buffers
+        .get(&TypeId::of::<Shadow>())
+        .ok_or_else(|| Gate::new("shadow_phase_buffers"))?;
+    let instance_buffer = shadow_buffers
+        .data_buffer
+        .buffer()
+        .ok_or_else(|| Gate::new("shadow_instance_buffer"))?
+        .id();
+    let standby = world
+        .get_resource::<PhaseBatchedInstanceBuffers<Shadow, MeshUniform>>()
+        .and_then(|phase| phase.buffers.data_buffer.buffer())
+        .ok_or_else(|| Gate::new("shadow_standby_instance_buffer"))?
+        .id();
+    let instance_buffers = ShadowInstanceBuffers {
+        active: instance_buffer,
+        standby,
+    };
+    let Some(PreprocessWorkItemBuffers::Direct(work_items)) = shadow_buffers
         .work_item_buffers
-        .get(&view.retained_view_entity)?
+        .get(&view.retained_view_entity)
     else {
-        return None;
+        return Err(Gate::new("stock_direct_preprocess_buffer"));
     };
     if work_items.values().len() != 2 {
-        return None;
+        return Err(Gate::detail(
+            "stock_direct_preprocess_count",
+            format!(
+                "work_items={} direct_bins={}",
+                work_items.values().len(),
+                phase.batchable_meshes.len()
+            ),
+        ));
     }
     let material_instances = world.resource::<RenderMaterialInstances>();
     let materials = world.resource::<ErasedRenderAssets<PreparedMaterial>>();
     let allocator = world.resource::<MeshAllocator>();
     let pipelines = world.resource::<PipelineCache>();
     let allocators = world.resource::<MaterialBindGroupAllocators>();
-    let material_allocator = allocators.get(&TypeId::of::<StandardMaterial>())?;
+    let material_allocator = allocators
+        .get(&TypeId::of::<StandardMaterial>())
+        .ok_or_else(|| Gate::new("pbr_material_allocator"))?;
     let alpha = world
         .resource::<RenderAssets<GpuImage>>()
-        .get(scene.alpha)?;
+        .get(scene.alpha)
+        .ok_or_else(|| Gate::new("prepared_alpha_image"))?;
     if !alpha.had_data || alpha.texture.mip_level_count() != 1 || alpha.texture.sample_count() != 1
     {
-        return None;
+        return Err(Gate::detail(
+            "alpha_image_layout",
+            format!(
+                "has_data={} mips={} samples={}",
+                alpha.had_data,
+                alpha.texture.mip_level_count(),
+                alpha.texture.sample_count()
+            ),
+        ));
     }
     let (view, sampler) =
-        raster_binding::prepared_pair(scene.materials[1], alpha, materials, allocators)?;
+        raster_binding::prepared_pair(scene.materials[1], alpha, materials, allocators)
+            .ok_or_else(|| Gate::new("physically_bound_alpha_view_and_sampler"))?;
 
     let mut draws = Vec::with_capacity(2);
     let mut seen = [false; 2];
-    let mut valid = true;
+    let mut accepted = Ok(());
     phase.visit_direct_batches_while(|batch, bin, item| {
-        let mut accept = || -> Option<()> {
+        let mut accept = || -> Result<(), Gate> {
             let main = item.representative_entity.1;
             let i = scene
                 .casters
                 .iter()
-                .position(|&entity| entity == main.id())?;
-            let mesh = meshes.render_mesh_queue_data(main)?;
+                .position(|&entity| entity == main.id())
+                .ok_or_else(|| Gate::detail("unexpected_caster", format!("{main:?}")))?;
+            let mesh = meshes.render_mesh_queue_data(main).ok_or_else(|| Gate::new("prepared_caster_instance"))?;
             let input_index = mesh.current_uniform_index.0;
             if seen[i]
                 || batch.draw_function != ids[i]
@@ -259,37 +398,47 @@ fn prepared_draws(
                 || !matches!(item.extra_index, PhaseItemExtraIndex::None)
                 || bin.asset_id != scene.meshes[i].untyped()
                 || mesh.mesh_asset_id() != scene.meshes[i]
-                || !work_items.values().iter().any(|work| {
+            {
+                return Err(Gate::detail("direct_draw_item", format!(
+                    "caster={i} seen={} command={:?} expected={:?} range={:?} extra={:?} bin={:?} mesh={:?}",
+                    seen[i], batch.draw_function, ids[i], item.instance_range, item.extra_index,
+                    bin.asset_id, mesh.mesh_asset_id()
+                )));
+            }
+            if !work_items.values().iter().any(|work| {
                     work.input_index == input_index
                         && work.output_or_indirect_parameters_index == item.instance_range.start
                 })
             {
-                return None;
+                return Err(Gate::detail("direct_preprocess_mapping", format!(
+                    "caster={i} input={input_index} output={:?} work={:?}", item.instance_range,
+                    work_items.values().iter().map(|work| [work.input_index, work.output_or_indirect_parameters_index]).collect::<Vec<_>>()
+                )));
             }
-            let material = material_instances.instances.get(&main)?;
+            let material = material_instances.instances.get(&main).ok_or_else(|| Gate::new("caster_material_instance"))?;
             if material.asset_id != scene.materials[i].untyped() {
-                return None;
+                return Err(Gate::detail("caster_material_identity", format!("caster={i} asset={:?}", material.asset_id)));
             }
-            let prepared = materials.get(material.asset_id)?;
+            let prepared = materials.get(material.asset_id).ok_or_else(|| Gate::new("prepared_caster_material"))?;
             match (i, prepared.properties.alpha_mode) {
                 (0, AlphaMode::Opaque) => {}
                 (1, AlphaMode::Mask(cutoff)) if cutoff.to_bits() == 0.5_f32.to_bits() => {}
-                _ => return None,
+                _ => return Err(Gate::detail("caster_alpha_mode", format!("caster={i} mode={:?}", prepared.properties.alpha_mode))),
             }
             let material = if i == 1 {
                 Some(
                     material_allocator
-                        .get(prepared.binding.group)?
-                        .bind_group()?
+                        .get(prepared.binding.group).ok_or_else(|| Gate::new("mask_material_slot"))?
+                        .bind_group().ok_or_else(|| Gate::new("mask_material_bind_group"))?
                         .id(),
                 )
             } else {
                 None
             };
-            let vertex = allocator.mesh_vertex_slice(&scene.meshes[i])?;
-            let index = allocator.mesh_index_slice(&scene.meshes[i])?;
-            let pipeline = pipelines.get_render_pipeline(batch.pipeline)?.id();
-            let input = buffers.current_input_buffer.get(input_index)?;
+            let vertex = allocator.mesh_vertex_slice(&scene.meshes[i]).ok_or_else(|| Gate::new("caster_vertex_allocation"))?;
+            let index = allocator.mesh_index_slice(&scene.meshes[i]).ok_or_else(|| Gate::new("caster_index_allocation"))?;
+            let pipeline = pipelines.get_render_pipeline(batch.pipeline).ok_or_else(|| Gate::new("stock_shadow_pipeline"))?.id();
+            let input = buffers.current_input_buffer.get(input_index).ok_or_else(|| Gate::new("caster_input_uniform"))?;
             seen[i] = true;
             draws.push(PreparedDraw {
                 item: Shadow {
@@ -308,7 +457,7 @@ fn prepared_draws(
                     }),
                     input_index,
                     input_buffer,
-                    instance_buffer,
+                    instance_buffers,
                     pipeline,
                     material,
                     vertex: vertex.buffer.id(),
@@ -320,12 +469,19 @@ fn prepared_draws(
                 },
                 masked: i == 1,
             });
-            Some(())
+            Ok(())
         };
-        valid = accept().is_some();
-        valid
+        accepted = accept();
+        accepted.is_ok()
     });
-    (valid && seen == [true; 2]).then_some((
+    accepted?;
+    if seen != [true; 2] {
+        return Err(Gate::detail(
+            "direct_shadow_draw_count",
+            format!("seen={seen:?}"),
+        ));
+    }
+    Ok((
         draws,
         AlphaGeneration {
             texture: alpha.texture.id(),
@@ -362,10 +518,12 @@ pub(super) struct Staging(Mutex<Stage>);
 
 pub(super) fn probe(
     world: &World,
-    eye: ViewQuery<(&ExtractedView, &ViewShadowBindings)>,
+    eye: ViewQuery<(&ExtractedView, Option<&ViewShadowBindings>)>,
     mut ctx: RenderContext,
 ) {
+    let report = world.resource::<ReportSlot>();
     let Some(scene) = world.get_resource::<scene::Sources>() else {
+        report.gate(Gate::new("fixture_scene_extraction"));
         return;
     };
     let (eye, bindings) = eye.into_inner();
@@ -374,35 +532,52 @@ pub(super) fn probe(
     {
         return;
     }
+    report.gate(Gate::new("main_camera_render_probe"));
+    let Some(bindings) = bindings else {
+        report.gate(Gate::new("main_camera_shadow_bindings"));
+        return;
+    };
     let settings = world.resource::<Settings>();
     let mut stage = world
         .resource::<Staging>()
         .0
         .lock()
         .expect("tile staging state");
-    let report = world.resource::<ReportSlot>();
     match &mut *stage {
         Stage::Finished => {}
         Stage::Waiting(active) => {
             let ready = active.mapped.lock().expect("tile map slot").take();
             let Some(ready) = ready else {
+                report.gate(Gate::new("gpu_readback_pending"));
                 return;
             };
-            let current = world.get_resource::<CropView>().copied().and_then(|crop| {
+            let current = || -> Result<bool, Gate> {
+                let crop = world
+                    .get_resource::<CropView>()
+                    .copied()
+                    .ok_or_else(|| Gate::new("crop_view_at_acknowledgement"))?;
                 let (draws, alpha) = prepared_draws(world, scene, crop)?;
                 let bits = |matrix: Mat4| matrix.to_cols_array().map(f32::to_bits);
-                Some(
-                    active.crop.source == crop.source
-                        && bits(active.crop.stock) == bits(crop.stock)
-                        && bits(active.crop.tile) == bits(crop.tile)
-                        && alpha == active.alpha
-                        && bindings.directional_light_depth_texture.id() == active.stock
-                        && draws
-                            .iter()
-                            .map(|draw| &draw.generation)
-                            .eq(active.prepared.iter().map(|draw| &draw.generation)),
-                )
-            }) == Some(true);
+                let view_matches = active.crop.source == crop.source
+                    && bits(active.crop.stock) == bits(crop.stock)
+                    && bits(active.crop.tile) == bits(crop.tile);
+                let alpha_matches = alpha == active.alpha;
+                let depth_matches = bindings.directional_light_depth_texture.id() == active.stock;
+                let draws_match = draws
+                    .iter()
+                    .map(|draw| &draw.generation)
+                    .eq(active.prepared.iter().map(|draw| &draw.generation));
+                if !view_matches || !alpha_matches || !depth_matches || !draws_match {
+                    report.gate(Gate::detail("generation_at_acknowledgement", format!(
+                        "view={view_matches} alpha={alpha_matches} depth={depth_matches} draws={draws_match}"
+                    )));
+                }
+                Ok(view_matches && alpha_matches && depth_matches && draws_match)
+            };
+            let current = current().unwrap_or_else(|gate| {
+                report.gate(gate);
+                false
+            });
             let rebound = std::mem::take(&mut *stage);
             let Stage::Waiting(active) = rebound else {
                 unreachable!()
@@ -412,11 +587,17 @@ pub(super) fn probe(
         }
         Stage::Idle => {
             let Some(crop) = world.get_resource::<CropView>().copied() else {
+                report.gate(Gate::new("crop_view_in_render_graph"));
                 return;
             };
-            let Some((draws, alpha)) = prepared_draws(world, scene, crop) else {
-                return;
+            let (draws, alpha) = match prepared_draws(world, scene, crop) {
+                Ok(ready) => ready,
+                Err(gate) => {
+                    report.gate(gate);
+                    return;
+                }
             };
+            report.gate(Gate::new("stock_draws_prepared"));
             match submit(world, &mut ctx, bindings, settings, crop, draws, alpha) {
                 Ok(active) => *stage = Stage::Waiting(Box::new(active)),
                 Err(error) => {
