@@ -3,15 +3,17 @@ use bevy::platform::time::Instant;
 use std::time::Duration;
 
 use bevy::app::{App, Plugin};
-use bevy::camera::Camera3d;
+use bevy::camera::{Camera, Camera3d};
 use bevy::ecs::{prelude::*, system::SystemParam, world::WorldId};
 use bevy::log::trace;
 use bevy::math::{Vec2, Vec3, Vec3Swizzles};
+use bevy::platform::collections::HashSet;
 
 mod bounds;
 use bevy::render::{
     Extract, ExtractSchedule, RenderApp,
-    camera::TemporalJitter,
+    camera::{ExtractedCamera, TemporalJitter},
+    sync_world::RenderEntity,
     view::{ExtractedView, ViewUniformOffset},
 };
 use bounds::{apart, body_radius, owner_apart, pixel_width};
@@ -57,14 +59,22 @@ pub(super) struct Submission {
     world: Option<WorldId>,
     sequence: u64,
     owners: Option<u64>,
+    inactive_cameras: HashSet<Entity>,
     pub(super) prepared: bool,
     pub(super) all_views_generated: bool,
 }
 
 impl Submission {
+    fn record_camera(&mut self, camera: &Camera, entity: Entity) {
+        if !camera.is_active {
+            self.inactive_cameras.insert(entity);
+        }
+    }
+
     fn restart(&mut self, world: WorldId) -> bool {
         self.world = Some(world);
         self.owners = None;
+        self.inactive_cameras.clear();
         self.prepared = false;
         self.all_views_generated = false;
         let Some(next) = self.sequence.checked_add(1) else {
@@ -101,6 +111,7 @@ fn begin(
     stats: Extract<Res<GrassStats>>,
     budget: Res<OwnerBudget>,
     grounds: Extract<Res<MeshGrounds>>,
+    cameras: Extract<Query<(&Camera, RenderEntity), With<Camera3d>>>,
     owners: Extract<
         Query<(
             Ref<GrassField>,
@@ -179,6 +190,13 @@ fn begin(
             return;
         }
     }
+    for (camera, render_entity) in &cameras {
+        if start.elapsed() >= budget.0 {
+            trace!("grass clearance deadline while joining camera activation");
+            return;
+        }
+        frame.record_camera(camera, render_entity);
+    }
     if start.elapsed() < budget.0 {
         frame.owners = Some(tables.version);
     } else {
@@ -218,9 +236,25 @@ type BladeView = (
     Option<&'static ExtractedView>,
     Has<ViewUniformOffset>,
     Has<Camera3d>,
+    Has<ExtractedCamera>,
     Has<TemporalJitter>,
     Has<NoGrass>,
 );
+
+/// Camera3d's generic extractor also retains it for an inactive camera.
+/// camera_driver requires ExtractedCamera, the grass queue requires ExtractedView,
+/// and run_generate requires GrassViewBuffers and GrassViewBindGroups. Any
+/// remaining part of those render producers keeps this shell uncertified.
+fn dormant_shell(
+    main_inactive: bool,
+    render_camera: bool,
+    view: bool,
+    uniform: bool,
+    buffers: bool,
+    groups: bool,
+) -> bool {
+    main_inactive && !(render_camera || view || uniform || buffers || groups)
+}
 
 impl GrassDisjointness<'_, '_> {
     /// Includes all field owners and camera producers, regardless of visibility,
@@ -297,9 +331,31 @@ impl GrassDisjointness<'_, '_> {
 
         let mut any_view = false;
         let mut reach = body;
-        for (entity, buffers, groups, view, has_view_uniform, camera, jitter, disabled) in
-            &self.views
+        for (
+            entity,
+            buffers,
+            groups,
+            view,
+            has_view_uniform,
+            camera,
+            render_camera,
+            jitter,
+            disabled,
+        ) in &self.views
         {
+            if dormant_shell(
+                frame.inactive_cameras.contains(&entity),
+                render_camera,
+                view.is_some(),
+                has_view_uniform,
+                buffers.is_some(),
+                groups.is_some(),
+            ) {
+                trace!(
+                    "grass clearance dormant render shell entity={entity:?}, inactive in current main extraction and no producer state"
+                );
+                continue;
+            }
             trace!(
                 "grass clearance view render_entity={entity:?} retained={:?} camera3d={camera} disabled={disabled} buffers={} groups={} view_uniform={has_view_uniform} jitter={jitter} viewport={:?}",
                 view.map(|v| v.retained_view_entity),
@@ -420,6 +476,46 @@ fn color_width(data: &ViewUniformData, view: &ExtractedView, jitter: bool) -> Op
 #[cfg(test)]
 mod submission_tests {
     use super::*;
+
+    #[test]
+    fn inactive_camera_shell_expires_on_activation_and_never_hides_a_partial_producer() {
+        let mut world = World::new();
+        let eye = world
+            .spawn((
+                Camera3d::default(),
+                Camera {
+                    is_active: false,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let mut frame = Submission::default();
+        assert!(frame.restart(world.id()));
+        frame.record_camera(world.get::<Camera>(eye).unwrap(), eye);
+        let inactive = frame.inactive_cameras.contains(&eye);
+        assert!(dormant_shell(inactive, false, false, false, false, false));
+        for i in 0..5 {
+            let mut parts = [false; 5];
+            parts[i] = true;
+            let [camera, view, uniform, buffers, groups] = parts;
+            assert!(!dormant_shell(
+                inactive, camera, view, uniform, buffers, groups
+            ));
+        }
+        assert!(frame.restart(world.id()));
+        world.get_mut::<Camera>(eye).unwrap().is_active = true;
+        frame.record_camera(world.get::<Camera>(eye).unwrap(), eye);
+        // Even the first extraction of a reactivated view with no prepared
+        // bindings must hold the proof.
+        assert!(!dormant_shell(
+            frame.inactive_cameras.contains(&eye),
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+    }
 
     #[test]
     fn map_edits_table_swaps_and_stale_indirect_work_stay_unknown() {
