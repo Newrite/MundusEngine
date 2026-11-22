@@ -1,5 +1,8 @@
 use bevy::{
-    camera::{CameraProjection, Hdr, primitives::Sphere, visibility::RenderLayers},
+    camera::{
+        CameraProjection, Hdr, MainPassResolutionOverride, primitives::Sphere,
+        visibility::RenderLayers,
+    },
     core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
     light::{VolumetricFog, VolumetricLight},
     pbr::{MAX_CASCADES_PER_LIGHT, SunVolumetricFog, SunVolumetricFogResolution},
@@ -8,19 +11,16 @@ use bevy::{
 };
 
 use crate::{
-    config::lighting::{LightingSettings, VolumetricFogResolution, VolumetricFogSettings},
+    config::lighting::{
+        AppliedVolumetricFog, FogViewRequirement, LightingSettings, VolumetricFogCapabilities,
+        VolumetricFogObservation, VolumetricFogResolution, VolumetricFogSettings,
+        VolumetricLocalLight, VolumetricWaterPrefix,
+    },
     environment::{AuthoredShadows, AuthoredVolumetricSpot},
     render::{MainEye, water::WaterBounds},
 };
 
-#[derive(Default, Resource)]
-pub(crate) struct VolumetricFogSupport {
-    full_resolution: bool,
-    half_resolution: bool,
-    transparent_water: bool,
-}
-
-impl VolumetricFogSupport {
+impl VolumetricFogCapabilities {
     fn supports(&self, resolution: VolumetricFogResolution) -> bool {
         match resolution {
             VolumetricFogResolution::Full => self.full_resolution,
@@ -34,7 +34,7 @@ pub(in crate::render) fn initialize_support(app: &mut App) {
     let supported = world
         .get_resource::<RenderDevice>()
         .zip(world.get_resource::<RenderAdapter>())
-        .map_or_else(VolumetricFogSupport::default, |(device, adapter)| {
+        .map_or_else(VolumetricFogCapabilities::default, |(device, adapter)| {
             let limits = device.limits();
             let supports_render_texture = |format| {
                 adapter
@@ -59,17 +59,18 @@ pub(in crate::render) fn initialize_support(app: &mut App) {
             let transparent_water = half_resolution
                 && limits.max_color_attachments >= 3
                 && limits.max_color_attachment_bytes_per_sample >= 24;
-            VolumetricFogSupport {
+            VolumetricFogCapabilities {
                 full_resolution,
                 half_resolution,
                 transparent_water,
             }
         });
-    app.insert_resource(supported);
+    app.insert_resource(supported)
+        .init_resource::<VolumetricFogObservation>();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ActiveFog {
+struct ActiveFog {
     camera: Entity,
     sun: Entity,
     spot: Option<Entity>,
@@ -77,14 +78,16 @@ pub(crate) struct ActiveFog {
     water_plane_height: Option<f32>,
 }
 
-#[derive(Debug, Default, PartialEq)]
-pub(crate) enum EffectiveFog {
-    #[default]
-    Disabled,
-    UnsupportedDevice,
-    UnsupportedView,
-    MissingSun,
-    Active(ActiveFog),
+impl ActiveFog {
+    fn medium_matches(self, new: Self) -> bool {
+        self.camera == new.camera
+            && self.spot == new.spot
+            && self.water_plane_height == new.water_plane_height
+            && VolumetricFogSettings {
+                steps: new.settings.steps,
+                ..self.settings
+            } == new.settings
+    }
 }
 
 #[expect(
@@ -94,7 +97,7 @@ pub(crate) enum EffectiveFog {
 pub(crate) fn apply(
     mut commands: Commands,
     settings: Res<LightingSettings>,
-    support: Res<VolumetricFogSupport>,
+    support: Res<VolumetricFogCapabilities>,
     camera: Option<
         Single<
             (
@@ -105,6 +108,7 @@ pub(crate) fn apply(
                 &Msaa,
                 Has<Hdr>,
                 &RenderLayers,
+                Option<&MainPassResolutionOverride>,
             ),
             With<MainEye>,
         >,
@@ -117,86 +121,131 @@ pub(crate) fn apply(
     water: Query<(&WaterBounds, &RenderLayers)>,
     other_materials: Query<(&MeshMaterial3d<StandardMaterial>, Option<&RenderLayers>)>,
     materials: Res<Assets<StandardMaterial>>,
-    mut previous: Local<EffectiveFog>,
+    mut previous: Local<Option<ActiveFog>>,
+    mut observation: ResMut<VolumetricFogObservation>,
 ) {
     let requested = settings.volumetric_fog;
-    let effective = if !requested.enabled || requested.extinction_per_meter == 0.0 {
-        EffectiveFog::Disabled
-    } else if !support.supports(requested.resolution) {
-        EffectiveFog::UnsupportedDevice
-    } else if let Some(camera) = camera {
-        let (entity, camera, transform, projection, msaa, hdr, layers) = *camera;
-        if !camera.is_active
-            || !hdr
-            || *msaa != Msaa::Off
-            || !matches!(projection, Projection::Perspective(_))
-        {
-            EffectiveFog::UnsupportedView
-        } else {
-            let mut eligible = suns.iter().filter(|(_, authored, light, sun_layers)| {
-                authored.0
-                    && light.shadow_maps_enabled
-                    && light.illuminance > 0.0
-                    && layers.intersects(sun_layers)
-            });
-            match (eligible.next(), eligible.next()) {
-                (Some((sun, ..)), None) => EffectiveFog::Active(ActiveFog {
-                    camera: entity,
-                    sun,
-                    spot: if requested.local_light_budget == 1 {
-                        select_spot(
-                            projection,
-                            transform,
-                            layers,
-                            requested.distance_meters,
-                            spots.iter(),
-                        )
-                    } else {
-                        None
-                    },
-                    settings: requested,
-                    water_plane_height: if requested.transparent_water && support.transparent_water
-                    {
-                        let heights = water
-                            .iter()
-                            .filter(|(_, surface_layers)| surface_layers.intersects(layers))
-                            .map(|(surface, _)| surface.horizontal_height);
-                        coplanar_water(heights).filter(|_| {
-                            !other_materials.iter().any(|(handle, mesh_layers)| {
-                                mesh_layers.unwrap_or_default().intersects(layers)
-                                    && materials.get(handle).is_some_and(|material| {
-                                        matches!(
-                                            material.alpha_mode,
-                                            AlphaMode::Blend
-                                                | AlphaMode::Premultiplied
-                                                | AlphaMode::Add
-                                                | AlphaMode::Multiply
-                                        )
-                                    })
-                            })
-                        })
-                    } else {
-                        None
-                    },
-                }),
-                _ => EffectiveFog::MissingSun,
-            }
+    let resolve = || {
+        use AppliedVolumetricFog::*;
+        if !requested.enabled {
+            return Err(Disabled);
         }
-    } else {
-        EffectiveFog::UnsupportedView
+        if requested.extinction_per_meter == 0.0 {
+            return Err(ZeroExtinction);
+        }
+        if !support.supports(requested.resolution) {
+            return Err(UnsupportedDevice);
+        }
+        let camera = camera.ok_or(UnsupportedView(FogViewRequirement::MainCamera))?;
+        let (entity, camera, transform, projection, msaa, hdr, layers, resolution_override) =
+            *camera;
+        let unavailable = if !camera.is_active {
+            Some(FogViewRequirement::Active)
+        } else if !hdr {
+            Some(FogViewRequirement::Hdr)
+        } else if *msaa != Msaa::Off {
+            Some(FogViewRequirement::SingleSample)
+        } else if !matches!(projection, Projection::Perspective(_)) {
+            Some(FogViewRequirement::Perspective)
+        } else {
+            None
+        };
+        if let Some(requirement) = unavailable {
+            return Err(UnsupportedView(requirement));
+        }
+        let mut eligible = suns.iter().filter(|(_, authored, light, sun_layers)| {
+            authored.0
+                && light.shadow_maps_enabled
+                && light.illuminance > 0.0
+                && layers.intersects(sun_layers)
+        });
+        let (sun, ..) = eligible.next().ok_or(MissingSun)?;
+        if eligible.next().is_some() {
+            return Err(MultipleSuns);
+        }
+        let spot = (requested.local_light_budget == 1)
+            .then(|| {
+                select_spot(
+                    projection,
+                    transform,
+                    layers,
+                    requested.distance_meters,
+                    spots.iter(),
+                )
+            })
+            .flatten();
+        let local_light = match (requested.local_light_budget, spot) {
+            (0, _) => VolumetricLocalLight::Disabled,
+            (_, Some(_)) => VolumetricLocalLight::ShadowedSpot,
+            (_, None) => VolumetricLocalLight::NoEligibleSpot,
+        };
+        let heights = water
+            .iter()
+            .filter(|(_, surface_layers)| surface_layers.intersects(layers))
+            .map(|(surface, _)| surface.horizontal_height);
+        let water = water_prefix(
+            requested.transparent_water,
+            support.transparent_water,
+            heights,
+            || {
+                other_materials.iter().any(|(handle, mesh_layers)| {
+                    mesh_layers.unwrap_or_default().intersects(layers)
+                        && materials.get(handle).is_some_and(|material| {
+                            matches!(
+                                material.alpha_mode,
+                                AlphaMode::Blend
+                                    | AlphaMode::Premultiplied
+                                    | AlphaMode::Add
+                                    | AlphaMode::Multiply
+                            )
+                        })
+                })
+            },
+        );
+        let extent = resolution_override
+            .map(|override_size| override_size.0)
+            .or_else(|| camera.physical_viewport_size())
+            .filter(|extent| extent.min_element() > 0);
+        let march_pixels = extent.map(|extent| {
+            extent.to_array().map(|side| match requested.resolution {
+                VolumetricFogResolution::Full => side,
+                VolumetricFogResolution::Half => side.div_ceil(2),
+            })
+        });
+        let water_plane_height = water.plane_height();
+        let settings = VolumetricFogSettings {
+            transparent_water: water_plane_height.is_some(),
+            local_light_budget: u8::from(spot.is_some()),
+            ..requested
+        };
+        Ok((
+            ActiveFog {
+                camera: entity,
+                sun,
+                spot,
+                settings,
+                water_plane_height,
+            },
+            Active {
+                settings,
+                march_pixels,
+                water,
+                local_light,
+            },
+        ))
     };
-
-    if *previous == effective {
+    let (new, applied) = match resolve() {
+        Ok((active, applied)) => (Some(active), applied),
+        Err(applied) => (None, applied),
+    };
+    let observed = VolumetricFogObservation {
+        capabilities: *support,
+        applied,
+    };
+    let old = *previous;
+    if old == new && *observation == observed {
         return;
     }
-    let old = match *previous {
-        EffectiveFog::Active(active) => Some(active),
-        _ => None,
-    };
-    let new = match effective {
-        EffectiveFog::Active(active) => Some(active),
-        _ => None,
-    };
     if let Some(old) = old {
         if new.is_none_or(|new| new.camera != old.camera)
             && let Ok(mut camera) = commands.get_entity(old.camera)
@@ -216,24 +265,27 @@ pub(crate) fn apply(
         }
     }
     if let Some(new) = new {
-        commands.entity(new.camera).insert((
-            VolumetricFog {
-                step_count: requested.steps,
+        let settings = new.settings;
+        if old.is_none_or(|old| old.camera != new.camera || old.settings.steps != settings.steps) {
+            commands.entity(new.camera).insert(VolumetricFog {
+                step_count: settings.steps,
                 ..default()
-            },
-            SunVolumetricFog {
-                resolution: match requested.resolution {
+            });
+        }
+        if old.is_none_or(|old| !old.medium_matches(new)) {
+            commands.entity(new.camera).insert(SunVolumetricFog {
+                resolution: match settings.resolution {
                     VolumetricFogResolution::Full => SunVolumetricFogResolution::Full,
                     VolumetricFogResolution::Half => SunVolumetricFogResolution::Half,
                 },
                 water_plane_height: new.water_plane_height,
                 local_spot: new.spot,
-                distance_meters: requested.distance_meters,
-                extinction_per_meter: requested.extinction_per_meter,
-                scattering_albedo: requested.scattering_albedo,
-                anisotropy: requested.anisotropy,
-            },
-        ));
+                distance_meters: settings.distance_meters,
+                extinction_per_meter: settings.extinction_per_meter,
+                scattering_albedo: settings.scattering_albedo,
+                anisotropy: settings.anisotropy,
+            });
+        }
         if old.is_none_or(|old| old.sun != new.sun) {
             commands.entity(new.sun).insert(VolumetricLight);
         }
@@ -248,10 +300,12 @@ pub(crate) fn apply(
     }
     info!(
         ?requested,
-        ?effective,
+        effective = ?new,
+        ?observed,
         "main view sun volumetric fog settings"
     );
-    *previous = effective;
+    *previous = new;
+    observation.set_if_neq(observed);
 }
 
 fn select_spot<'a>(
@@ -306,9 +360,29 @@ fn select_spot<'a>(
         .map(|(entity, _, _)| entity)
 }
 
-fn coplanar_water(mut heights: impl Iterator<Item = Option<f32>>) -> Option<f32> {
-    let height = heights.next().flatten()?;
-    heights.all(|other| other == Some(height)).then_some(height)
+fn water_prefix(
+    enabled: bool,
+    supported: bool,
+    mut heights: impl Iterator<Item = Option<f32>>,
+    other_transparency: impl FnOnce() -> bool,
+) -> VolumetricWaterPrefix {
+    use VolumetricWaterPrefix::*;
+    if !enabled {
+        return Disabled;
+    }
+    if !supported {
+        return UnsupportedDevice;
+    }
+    let Some(first) = heights.next() else {
+        return NoWater;
+    };
+    let Some(height) = first.filter(|_| heights.all(|other| other == first)) else {
+        return IncompatiblePlanes;
+    };
+    if other_transparency() {
+        return OtherTransparentMaterials;
+    }
+    Active(height)
 }
 
 #[cfg(test)]
@@ -318,14 +392,31 @@ mod tests {
     use mundus_world::Sun;
 
     #[test]
-    fn planar_water_requires_one_authored_height() {
+    fn water_prefix_reports_why_the_plane_is_unavailable() {
+        use VolumetricWaterPrefix::*;
+        for (heights, expected) in [
+            (vec![Some(2.0), Some(2.0)], Active(2.0)),
+            (vec![Some(2.0), Some(3.0)], IncompatiblePlanes),
+            (vec![Some(2.0), None], IncompatiblePlanes),
+            (vec![], NoWater),
+        ] {
+            assert_eq!(
+                water_prefix(true, true, heights.into_iter(), || false),
+                expected
+            );
+        }
         assert_eq!(
-            coplanar_water([Some(2.0), Some(2.0)].into_iter()),
-            Some(2.0)
+            water_prefix(true, true, [Some(2.0)].into_iter(), || true),
+            OtherTransparentMaterials
         );
-        assert_eq!(coplanar_water([Some(2.0), Some(3.0)].into_iter()), None);
-        assert_eq!(coplanar_water([Some(2.0), None].into_iter()), None);
-        assert_eq!(coplanar_water([].into_iter()), None);
+        assert_eq!(
+            water_prefix(true, false, [Some(2.0)].into_iter(), || false),
+            UnsupportedDevice
+        );
+        assert_eq!(
+            water_prefix(false, true, [Some(2.0)].into_iter(), || false),
+            Disabled
+        );
     }
 
     #[test]
@@ -335,6 +426,7 @@ mod tests {
             volumetric_fog: VolumetricFogSettings {
                 enabled: true,
                 resolution: VolumetricFogResolution::Half,
+                transparent_water: true,
                 local_light_budget: 1,
                 steps: 20,
                 distance_meters: 250.0,
@@ -344,7 +436,8 @@ mod tests {
         };
         app.insert_resource(settings)
             .init_resource::<Assets<StandardMaterial>>()
-            .insert_resource(VolumetricFogSupport {
+            .init_resource::<VolumetricFogObservation>()
+            .insert_resource(VolumetricFogCapabilities {
                 full_resolution: true,
                 half_resolution: false,
                 transparent_water: false,
@@ -358,6 +451,7 @@ mod tests {
                 Hdr,
                 Msaa::Off,
                 RenderLayers::layer(1),
+                MainPassResolutionOverride(UVec2::new(1279, 719)),
             ))
             .id();
         let portal = world
@@ -420,11 +514,15 @@ mod tests {
         app.update();
         assert!(app.world().get::<SunVolumetricFog>(main).is_none());
         assert!(app.world().get::<VolumetricLight>(main_sun).is_none());
+        assert_eq!(
+            app.world().resource::<VolumetricFogObservation>().applied,
+            AppliedVolumetricFog::UnsupportedDevice
+        );
 
-        app.insert_resource(VolumetricFogSupport {
+        app.insert_resource(VolumetricFogCapabilities {
             full_resolution: true,
             half_resolution: true,
-            transparent_water: true,
+            transparent_water: false,
         });
         app.update();
         let world = app.world();
@@ -444,6 +542,46 @@ mod tests {
         assert!(world.get::<VolumetricLight>(main_sun).is_some());
         assert!(world.get::<VolumetricLight>(portal_sun).is_none());
         assert!(world.get::<VolumetricLight>(unauthored).is_none());
+        assert!(matches!(
+            world.resource::<VolumetricFogObservation>().applied,
+            AppliedVolumetricFog::Active {
+                march_pixels: Some([640, 360]),
+                water: VolumetricWaterPrefix::UnsupportedDevice,
+                local_light: VolumetricLocalLight::ShadowedSpot,
+                ..
+            }
+        ));
+        let changed = |world: &World| {
+            world
+                .entity(main)
+                .get_ref::<SunVolumetricFog>()
+                .unwrap()
+                .last_changed()
+        };
+        let medium_tick = changed(world);
+        app.world_mut()
+            .resource_mut::<LightingSettings>()
+            .volumetric_fog
+            .transparent_water = false;
+        app.update();
+        assert_eq!(changed(app.world()), medium_tick);
+        assert!(matches!(
+            app.world().resource::<VolumetricFogObservation>().applied,
+            AppliedVolumetricFog::Active {
+                water: VolumetricWaterPrefix::Disabled,
+                ..
+            }
+        ));
+        app.world_mut()
+            .resource_mut::<LightingSettings>()
+            .volumetric_fog
+            .steps = 24;
+        app.update();
+        assert_eq!(changed(app.world()), medium_tick);
+        assert_eq!(
+            app.world().get::<VolumetricFog>(main).unwrap().step_count,
+            24
+        );
 
         app.world_mut()
             .entity_mut(main)
@@ -464,5 +602,16 @@ mod tests {
         assert!(app.world().get::<VolumetricLight>(foreign_spot).is_none());
         assert!(app.world().get::<VolumetricFog>(main).is_none());
         assert!(app.world().get::<SunVolumetricFog>(main).is_none());
+        assert_eq!(
+            app.world().resource::<VolumetricFogObservation>().applied,
+            AppliedVolumetricFog::MissingSun
+        );
+
+        app.world_mut().entity_mut(main).remove::<Hdr>();
+        app.update();
+        assert_eq!(
+            app.world().resource::<VolumetricFogObservation>().applied,
+            AppliedVolumetricFog::UnsupportedView(FogViewRequirement::Hdr)
+        );
     }
 }

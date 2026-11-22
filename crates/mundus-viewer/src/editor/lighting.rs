@@ -4,7 +4,9 @@ use crate::{
     config::{
         lighting::{
             AmbientOcclusionQuality, AmbientOcclusionResolution, AppliedAmbientOcclusion,
-            AppliedContactShadows, LightingSettings,
+            AppliedContactShadows, AppliedVolumetricFog, FogViewRequirement, LightingSettings,
+            VolumetricFogObservation, VolumetricFogResolution, VolumetricFogSettings,
+            VolumetricLocalLight, VolumetricWaterPrefix,
         },
         quality::{Observation, PROFILE_KEY, Preset, QualityProfile},
     },
@@ -19,6 +21,7 @@ pub(crate) fn panel(
     editor: Res<Editor>,
     mut profile: ResMut<QualityProfile>,
     mut requested: ResMut<LightingSettings>,
+    fog: Option<Res<VolumetricFogObservation>>,
     cameras: Query<
         (
             &Camera,
@@ -38,6 +41,7 @@ pub(crate) fn panel(
             msaa_samples: msaa.samples(),
             vbao_slice_samples: ao.map(|ao| ao.quality_level.sample_counts()),
             viewport_pixels: camera.physical_viewport_size().map(|size| size.to_array()),
+            volumetric_fog: fog.as_deref().copied(),
         });
     let mut draft = *requested;
     let mut save = false;
@@ -52,6 +56,7 @@ pub(crate) fn panel(
             let base = profile.baseline();
             toggle(ui, "Ambient occlusion", &mut draft.ambient_occlusion.enabled, base.ambient_occlusion.enabled);
             toggle(ui, "Contact shadows", &mut draft.contact_shadows.enabled, base.contact_shadows.enabled);
+            toggle(ui, "Volumetric fog", &mut draft.volumetric_fog.enabled, base.volumetric_fog.enabled);
             ui.collapsing("Advanced", |ui| advanced(ui, &mut draft, base));
             let custom = draft != base;
             let reset = egui::Button::new(format!("Reset to {}", profile.base.name()));
@@ -63,6 +68,9 @@ pub(crate) fn panel(
                     show_observation(ui, observed);
                 } else {
                     ui.label("Waiting for camera configuration");
+                    if let Some(fog) = fog.as_deref() {
+                        show_fog_observation(ui, *fog);
+                    }
                 }
             });
             save = ui.button("Save lighting quality").clicked();
@@ -75,6 +83,11 @@ pub(crate) fn panel(
         });
     let edited = draft != *requested;
     if edited || old_base != profile.base {
+        if let Err(error) = draft.validate() {
+            profile.base = old_base;
+            *message = format!("Invalid lighting change · {error}");
+            return Ok(());
+        }
         requested.set_if_neq(draft);
         *message = "Unsaved lighting changes".into();
     }
@@ -186,6 +199,59 @@ fn advanced(ui: &mut egui::Ui, draft: &mut LightingSettings, base: LightingSetti
         base.contact_shadows.thickness_meters,
         f32::MAX,
     );
+    ui.collapsing("Volumetric fog", |ui| {
+        fog_advanced(ui, &mut draft.volumetric_fog, base.volumetric_fog);
+    });
+}
+
+fn fog_advanced(ui: &mut egui::Ui, fog: &mut VolumetricFogSettings, base: VolumetricFogSettings) {
+    let mut resolution = fog.resolution;
+    field(
+        ui,
+        "Fog resolution",
+        &mut resolution,
+        base.resolution,
+        |ui, value| {
+            egui::ComboBox::from_id_salt("fog resolution")
+                .selected_text(format!("{value:?}"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(value, VolumetricFogResolution::Full, "Full");
+                    ui.selectable_value(value, VolumetricFogResolution::Half, "Half");
+                });
+        },
+    );
+    if resolution != fog.resolution {
+        fog.resolution = resolution;
+        fog.transparent_water &= resolution == VolumetricFogResolution::Half;
+    }
+    toggle(
+        ui,
+        "Water fog prefix (half resolution)",
+        &mut fog.transparent_water,
+        base.transparent_water,
+    );
+    if fog.transparent_water {
+        fog.resolution = VolumetricFogResolution::Half;
+    }
+    field(ui, "Fog steps", &mut fog.steps, base.steps, |ui, value| {
+        ui.add(egui::DragValue::new(value).range(1..=64).speed(0.1));
+    });
+    meters(
+        ui,
+        "Fog integration distance",
+        &mut fog.distance_meters,
+        base.distance_meters,
+        f32::MAX,
+    );
+    field(
+        ui,
+        "Shadowed spot budget",
+        &mut fog.local_light_budget,
+        base.local_light_budget,
+        |ui, value| {
+            ui.add(egui::DragValue::new(value).range(0..=1).speed(0.1));
+        },
+    );
 }
 
 fn reset_field<T: Copy + PartialEq + Debug>(ui: &mut egui::Ui, value: &mut T, base: T) {
@@ -250,6 +316,77 @@ fn show_observation(ui: &mut egui::Ui, observed: Observation) {
             contact.linear_steps, contact.length_meters, contact.thickness_meters
         )),
     };
+    if let Some(fog) = observed.volumetric_fog {
+        show_fog_observation(ui, fog);
+    }
+}
+
+fn show_fog_observation(ui: &mut egui::Ui, fog: VolumetricFogObservation) {
+    let caps = fog.capabilities;
+    let support = |available| if available { "yes" } else { "no" };
+    ui.label(format!(
+        "Fog support · full {} · half {} · water prefix {}",
+        support(caps.full_resolution),
+        support(caps.half_resolution),
+        support(caps.transparent_water)
+    ));
+    use AppliedVolumetricFog::*;
+    let status = match fog.applied {
+        Disabled => "Volumetric fog off",
+        ZeroExtinction => "Volumetric fog inactive at zero extinction",
+        UnsupportedDevice => "The device cannot run the requested fog resolution",
+        UnsupportedView(requirement) => match requirement {
+            FogViewRequirement::MainCamera => "Volumetric fog is waiting for the main camera",
+            FogViewRequirement::Active => "Volumetric fog requires an active camera",
+            FogViewRequirement::Hdr => "Volumetric fog requires HDR",
+            FogViewRequirement::SingleSample => "Volumetric fog requires single-sample rendering",
+            FogViewRequirement::Perspective => "Volumetric fog requires perspective projection",
+        },
+        MissingSun => "Volumetric fog needs an authored shadow-casting sun",
+        MultipleSuns => "Volumetric fog supports one authored shadow-casting sun per view",
+        Active {
+            settings,
+            march_pixels,
+            water,
+            local_light,
+        } => {
+            ui.label(format!(
+                "Volumetric fog · {:?} resolution · {} steps · {} m",
+                settings.resolution, settings.steps, settings.distance_meters
+            ));
+            if let Some([width, height]) = march_pixels {
+                ui.label(format!("Fog march grid {width} × {height} px"));
+            }
+            ui.label(format!(
+                "Medium · extinction {} m⁻¹ · albedo {} · anisotropy {}",
+                settings.extinction_per_meter, settings.scattering_albedo, settings.anisotropy
+            ));
+            use VolumetricWaterPrefix as Water;
+            ui.label(match water {
+                Water::Disabled => "Water fog prefix off".into(),
+                Water::UnsupportedDevice => "Water fog prefix unavailable on this device".into(),
+                Water::NoWater => "Water fog prefix needs water in this view".into(),
+                Water::IncompatiblePlanes => {
+                    "Water fog prefix needs one shared horizontal plane".into()
+                }
+                Water::OtherTransparentMaterials => {
+                    "Water fog prefix unavailable with other transparent materials in this view"
+                        .into()
+                }
+                Water::Active(height) => format!("Water fog prefix · plane at {height} m"),
+            });
+            match local_light {
+                VolumetricLocalLight::Disabled => "Volumetric local spot off",
+                VolumetricLocalLight::NoEligibleSpot => {
+                    "Volumetric local spot needs a visible authored shadowed spotlight"
+                }
+                VolumetricLocalLight::ShadowedSpot => {
+                    "Volumetric local spot · 1 shadowed spotlight"
+                }
+            }
+        }
+    };
+    ui.label(status);
 }
 
 fn save_profile(
@@ -269,7 +406,9 @@ fn save_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::lighting::{AppliedAmbientOcclusion, AppliedLighting};
+    use crate::config::lighting::{
+        AppliedAmbientOcclusion, AppliedLighting, VolumetricFogCapabilities,
+    };
     use mundus_vfs::{Mount, Vfs};
     use std::fs;
 
@@ -285,6 +424,15 @@ mod tests {
         let mut requested = profile.baseline();
         requested.ambient_occlusion.resolution = AmbientOcclusionResolution::Half;
         requested.contact_shadows.linear_steps = 21;
+        requested.volumetric_fog = VolumetricFogSettings {
+            enabled: true,
+            resolution: VolumetricFogResolution::Half,
+            transparent_water: true,
+            local_light_budget: 1,
+            steps: 20,
+            distance_meters: 250.,
+            ..default()
+        };
         let observed = Observation {
             camera: AppliedLighting {
                 ambient_occlusion: AppliedAmbientOcclusion::UnsupportedDevice,
@@ -293,6 +441,23 @@ mod tests {
             viewport_pixels: Some([1280, 720]),
             msaa_samples: 1,
             vbao_slice_samples: None,
+            volumetric_fog: Some(VolumetricFogObservation {
+                capabilities: VolumetricFogCapabilities {
+                    full_resolution: true,
+                    half_resolution: true,
+                    transparent_water: false,
+                },
+                applied: AppliedVolumetricFog::Active {
+                    settings: VolumetricFogSettings {
+                        transparent_water: false,
+                        local_light_budget: 0,
+                        ..requested.volumetric_fog
+                    },
+                    march_pixels: Some([640, 360]),
+                    water: VolumetricWaterPrefix::UnsupportedDevice,
+                    local_light: VolumetricLocalLight::NoEligibleSpot,
+                },
+            }),
         };
         save_profile(&edit, &profile, requested, Some(observed)).unwrap();
         let saved = fs::read(edit.join(PROFILE_KEY)).unwrap();
@@ -300,6 +465,12 @@ mod tests {
         assert_eq!(json["base"], "balanced");
         assert_eq!(json["custom"]["ambient_occlusion"]["resolution"], "half");
         assert_eq!(json["custom"]["contact_shadows"]["linear_steps"], 21);
+        assert_eq!(json["custom"]["volumetric_fog"]["transparent_water"], true);
+        let fog = &json["last_applied"]["volumetric_fog"]["applied"]["active"];
+        assert_eq!(fog["settings"]["transparent_water"], false);
+        assert_eq!(fog["settings"]["local_light_budget"], 0);
+        assert_eq!(fog["water"], "unsupported_device");
+        assert_eq!(fog["local_light"], "no_eligible_spot");
         assert_eq!(
             json["last_applied"]["camera"]["ambient_occlusion"],
             "unsupported_device"
@@ -309,6 +480,8 @@ mod tests {
         assert_eq!(reopened.base, Preset::Balanced);
         assert_eq!(loaded, requested);
         assert!(loaded.ambient_occlusion.enabled);
+        assert!(loaded.volumetric_fog.transparent_water);
+        assert_eq!(loaded.volumetric_fog.local_light_budget, 1);
         let loose = Vfs::new(vec![Mount::loose(&edit).unwrap()]);
         let packed = temp.path().join("pack");
         mundus_vfs::publish(&loose, &packed).unwrap();
@@ -322,6 +495,27 @@ mod tests {
         assert_eq!(effective_requested, original);
         // Invalid edits never replace the prior file. A reset serializes the
         // preset reference, allowing later changes to the mounted catalog.
+        for volumetric_fog in [
+            VolumetricFogSettings {
+                resolution: VolumetricFogResolution::Full,
+                ..requested.volumetric_fog
+            },
+            VolumetricFogSettings {
+                local_light_budget: 2,
+                ..requested.volumetric_fog
+            },
+            VolumetricFogSettings {
+                steps: 0,
+                ..requested.volumetric_fog
+            },
+        ] {
+            let invalid = LightingSettings {
+                volumetric_fog,
+                ..requested
+            };
+            assert!(save_profile(&edit, &profile, invalid, None).is_err());
+            assert_eq!(fs::read(edit.join(PROFILE_KEY)).unwrap(), saved);
+        }
         requested.contact_shadows.length_meters = f32::NAN;
         assert!(save_profile(&edit, &profile, requested, None).is_err());
         assert_eq!(fs::read(edit.join(PROFILE_KEY)).unwrap(), saved);
