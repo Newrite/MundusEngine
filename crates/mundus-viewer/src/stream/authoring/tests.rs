@@ -6,9 +6,10 @@ use std::{fs, path::Path, time::Instant};
 fn authored_sun_updates_the_live_light_without_replacing_placement_draws() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let user = tempfile::tempdir().unwrap();
-    let index =
-        WorldIndex::from_bytes(&fs::read(source.join(mundus_world::WORLD_INDEX_KEY)).unwrap())
-            .unwrap();
+    let index = mundus_world::WorldIndex::from_bytes(
+        &fs::read(source.join(mundus_world::WORLD_INDEX_KEY)).unwrap(),
+    )
+    .unwrap();
     let space = &index.spawn.space;
     let mut app = test_app(&source, user.path(), &index);
     app.add_systems(Update, apply_sun_edits.after(stream_spaces));
