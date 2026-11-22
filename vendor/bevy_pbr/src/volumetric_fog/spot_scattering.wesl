@@ -32,6 +32,31 @@ fn spot_shadow_slice(light_index: u32) -> i32 {
     return select(-1, slice, slice >= 0 && slice < i32(textureNumLayers(directional_shadow_textures)));
     }
 
+fn spot_distance_bounds(light_index: u32, origin: vec3<f32>, ray: vec3<f32>, ray_length: f32) -> vec2<f32> {
+    let light = &clustered_lights.data[light_index];
+    let center = (*light).position_radius.xyz;
+    let radius = inverseSqrt((*light).color_inverse_square_range.w);
+    let largest = max(abs(origin), abs(center));
+    let scale = max(max(largest.x, max(largest.y, largest.z)), max(radius, ray_length));
+    // Pad the projection and sphere for f32 roundoff, including reconstruction
+    // of the sample world position. Defer to the per-sample guard at extreme scales.
+    let padding = max(0.0001, 0.000002 * scale);
+    let ray_norm_sq = dot(ray, ray);
+    if (!(scale < 1e15 && padding < radius * 0.125 && ray_norm_sq > 0.5)) {
+        return vec2(0.0, ray_length);
+    }
+    let offset = center - origin;
+    let along = dot(offset, ray) / ray_norm_sq;
+    let closest = offset - ray * along;
+    let padded_radius = radius + padding;
+    let chord_sq = padded_radius * padded_radius - dot(closest, closest);
+    if (chord_sq < 0.0) {
+        return vec2(1.0, -1.0);
+    }
+    let half_width = sqrt(chord_sq / ray_norm_sq) + padding;
+    return vec2(along - half_width, along + half_width);
+}
+
 fn sample_spot(light_index: u32, shadow_slice: i32, sample_world: vec3<f32>) -> SpotIncident {
     var result: SpotIncident;
     let light = &clustered_lights.data[light_index];

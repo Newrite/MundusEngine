@@ -49,7 +49,7 @@ import bevy_render::maths::orthonormalize;
 import package::render::clustered_forward as clustering;
 import package::render::pbr_lighting::getDistanceAttenuation;
 @if(SUN_LOCAL_SPOT)
-import package::volumetric_fog::spot_scattering::{sample_spot, spot_shadow_slice};
+import package::volumetric_fog::spot_scattering::{sample_spot, spot_distance_bounds, spot_shadow_slice};
 
 /// The GPU version of [`VolumetricFog`]. See the comments in
 /// `volumetric_fog/mod.rs` for descriptions of the fields here.
@@ -186,6 +186,21 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
         }
     }
 
+    @if(SUN_LOCAL_SPOT)
+    var spot_bounds = vec2(1.0, -1.0);
+    @if(SUN_LOCAL_SPOT)
+    if (has_spot) {
+        spot_bounds = spot_distance_bounds(volumetric_fog.local_spot_index, origin, ray_world, ray_length);
+        if (!has_sun && (spot_bounds.y < 0.0 || spot_bounds.x > ray_length)) {
+            result.medium.a = exp(-extinction * ray_length);
+            @if(SUN_WATER_PREFIX)
+            if (water_length >= 0.0) {
+                result.water.a = 1.0 + exp(-extinction * water_length);
+            }
+            return result;
+        }
+    }
+
     let step_length = ray_length / f32(steps);
     let optical_depth = extinction * step_length;
     let step_transmittance = exp(-optical_depth);
@@ -239,7 +254,7 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
             }
         }
         @if(SUN_LOCAL_SPOT)
-        if (has_spot) {
+        if (distance >= spot_bounds.x && distance <= spot_bounds.y) {
             let spot = sample_spot(volumetric_fog.local_spot_index, local_shadow_slice, point_world);
             let phase = henyey_greenstein(dot(spot.direction, ray_world));
             in_scattering += spot.radiance *
