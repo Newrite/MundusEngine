@@ -59,6 +59,8 @@ impl Baker<'_> {
             #[cfg(test)]
             attribution::terrain_triangle(tri);
         }
+        #[cfg(test)]
+        attribution::end_terrain();
     }
     fn bytes(&self, key: &str) -> Result<Vec<u8>, WorldError> {
         self.vfs.read(key).map_err(|e| resource_io(key, e))

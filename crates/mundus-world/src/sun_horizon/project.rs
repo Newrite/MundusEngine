@@ -34,6 +34,8 @@ impl Face {
         .max(0.05);
         let active = guard.is_finite() && guard < width;
         let initial = if active { bounds.min[1] } else { f32::MAX };
+        #[cfg(test)]
+        super::bake::attribution::initial_height(side, bins, initial);
         Self {
             axis,
             other,
