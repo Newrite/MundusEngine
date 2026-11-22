@@ -1,4 +1,6 @@
 //! Live controls for the viewer profile; world authoring has a separate save owner.
+pub(crate) mod proof;
+
 use super::{Editor, publish_record};
 use crate::{
     config::{
@@ -33,33 +35,26 @@ pub(crate) fn panel(
     >,
     mut message: Local<String>,
 ) -> Result {
-    let observation = cameras
-        .single()
-        .ok()
-        .map(|(camera, msaa, effective, ao)| Observation {
-            camera: effective.applied,
-            msaa_samples: msaa.samples(),
-            vbao_slice_samples: ao.map(|ao| ao.quality_level.sample_counts()),
-            viewport_pixels: camera.physical_viewport_size().map(|size| size.to_array()),
-            volumetric_fog: fog.as_deref().copied(),
-        });
+    let observation = cameras.single().ok().map(|(camera, msaa, effective, ao)| {
+        observe(camera, msaa, effective, ao, fog.as_deref().copied())
+    });
     let mut draft = *requested;
     let mut save = false;
-    let old_base = profile.base;
+    let mut base_preset = profile.base;
     egui::Window::new("Lighting quality")
         .anchor(egui::Align2::RIGHT_TOP, [-12., 12.])
         .default_width(300.)
         .default_open(false)
         .vscroll(true)
         .show(contexts.ctx_mut()?, |ui| {
-            preset_picker(ui, &mut profile, &mut draft);
-            let base = profile.baseline();
+            preset_picker(ui, &profile, &mut base_preset, &mut draft);
+            let base = profile.settings_for(base_preset);
             toggle(ui, "Ambient occlusion", &mut draft.ambient_occlusion.enabled, base.ambient_occlusion.enabled);
             toggle(ui, "Contact shadows", &mut draft.contact_shadows.enabled, base.contact_shadows.enabled);
             toggle(ui, "Volumetric fog", &mut draft.volumetric_fog.enabled, base.volumetric_fog.enabled);
             ui.collapsing("Advanced", |ui| advanced(ui, &mut draft, base));
             let custom = draft != base;
-            let reset = egui::Button::new(format!("Reset to {}", profile.base.name()));
+            let reset = egui::Button::new(format!("Reset to {}", base_preset.name()));
             if ui.add_enabled(custom, reset).clicked() {
                 draft = base;
             }
@@ -81,42 +76,83 @@ pub(crate) fn panel(
                 ui.label(message.as_str());
             }
         });
-    let edited = draft != *requested;
-    if edited || old_base != profile.base {
-        if let Err(error) = draft.validate() {
-            profile.base = old_base;
-            *message = format!("Invalid lighting change · {error}");
-            return Ok(());
-        }
-        requested.set_if_neq(draft);
-        *message = "Unsaved lighting changes".into();
-    }
-    if save {
-        // A change and a save can arrive together before the camera has been updated.
-        let applied = observation.filter(|_| !edited);
-        *message = match save_profile(&editor.directory, &profile, draft, applied) {
-            Ok(()) => format!("Saved {PROFILE_KEY}"),
-            Err(error) => format!("Save failed · {error}"),
-        };
+    let save = save.then_some((editor.directory.as_path(), observation));
+    match apply_action(&mut profile, &mut requested, base_preset, draft, save) {
+        Ok(Some(Action::Edited)) => *message = "Unsaved lighting changes".into(),
+        Ok(Some(Action::Saved)) => *message = format!("Saved {PROFILE_KEY}"),
+        Ok(None) => {}
+        Err(error) => *message = error,
     }
     Ok(())
 }
 
-fn preset_picker(ui: &mut egui::Ui, profile: &mut QualityProfile, draft: &mut LightingSettings) {
-    let custom = *draft != profile.baseline();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Edited,
+    Saved,
+}
+
+fn apply_action(
+    profile: &mut ResMut<'_, QualityProfile>,
+    requested: &mut ResMut<'_, LightingSettings>,
+    base: Preset,
+    draft: LightingSettings,
+    save: Option<(&Path, Option<Observation>)>,
+) -> Result<Option<Action>, String> {
+    let edited = draft != **requested;
+    let changed = edited || base != profile.base;
+    if changed {
+        draft
+            .validate()
+            .map_err(|error| format!("Invalid lighting change · {error}"))?;
+        profile.base = base;
+        requested.set_if_neq(draft);
+    }
+    if let Some((directory, observation)) = save {
+        // A change and a save can arrive together before the camera has been updated.
+        save_profile(directory, profile, draft, observation.filter(|_| !edited))
+            .map_err(|error| format!("Save failed · {error}"))?;
+        return Ok(Some(Action::Saved));
+    }
+    Ok(changed.then_some(Action::Edited))
+}
+
+fn observe(
+    camera: &Camera,
+    msaa: &Msaa,
+    effective: &EffectiveLighting,
+    ao: Option<&ScreenSpaceAmbientOcclusion>,
+    fog: Option<VolumetricFogObservation>,
+) -> Observation {
+    Observation {
+        camera: effective.applied,
+        msaa_samples: msaa.samples(),
+        vbao_slice_samples: ao.map(|ao| ao.quality_level.sample_counts()),
+        viewport_pixels: camera.physical_viewport_size().map(|size| size.to_array()),
+        volumetric_fog: fog,
+    }
+}
+
+fn preset_picker(
+    ui: &mut egui::Ui,
+    profile: &QualityProfile,
+    base: &mut Preset,
+    draft: &mut LightingSettings,
+) {
+    let custom = *draft != profile.settings_for(*base);
     let title = if custom {
-        format!("Custom · {}", profile.base.name())
+        format!("Custom · {}", base.name())
     } else {
-        profile.base.name().to_owned()
+        base.name().to_owned()
     };
     egui::ComboBox::from_label("Preset (provisional)")
         .selected_text(title)
         .show_ui(ui, |ui| {
             for preset in Preset::ALL {
-                let selected = !custom && profile.base == preset;
+                let selected = !custom && *base == preset;
                 if ui.selectable_label(selected, preset.name()).clicked() {
-                    profile.base = preset;
-                    *draft = profile.baseline();
+                    *base = preset;
+                    *draft = profile.settings_for(preset);
                 }
             }
         });

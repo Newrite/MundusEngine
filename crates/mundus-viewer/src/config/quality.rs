@@ -213,7 +213,11 @@ impl QualityProfile {
     }
 
     pub fn baseline(&self) -> LightingSettings {
-        self.catalog.get(self.base)
+        self.settings_for(self.base)
+    }
+
+    pub fn settings_for(&self, preset: Preset) -> LightingSettings {
+        self.catalog.get(preset)
     }
 
     pub fn record(
