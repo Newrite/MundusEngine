@@ -26,10 +26,21 @@ use bevy_render::{
 #[extract_app(RenderApp)]
 pub struct PlanarSurfaceShadows;
 
+/// Outcome of the last current-view donor proof. Counts only inspected live bins.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlanarDonorReport {
+    pub status: &'static str,
+    pub extracted: usize,
+    pub queued: usize,
+    pub bounded: usize,
+    pub depth: Option<(f32, f32)>,
+}
+
 #[derive(Resource, Default)]
 pub struct PlanarShadowFootprints {
     maps: EntityHashMap<Footprint>,
     no_donors: usize,
+    pub donor_report: PlanarDonorReport,
 }
 
 impl PlanarShadowFootprints {
@@ -86,6 +97,10 @@ pub(super) fn prepare(
 ) {
     result.maps.clear();
     result.no_donors = 0;
+    result.donor_report = PlanarDonorReport {
+        status: "inactive",
+        ..Default::default()
+    };
     if transmission.0 {
         return;
     }
@@ -111,6 +126,7 @@ pub(super) fn prepare(
             view.world_from_view.to_matrix(),
             view.clip_from_view,
             deferred,
+            &mut result.donor_report,
         )
     } else {
         Coverage::Unknown

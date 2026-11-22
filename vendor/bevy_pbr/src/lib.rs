@@ -79,7 +79,7 @@ pub use ssao::*;
 pub use ssr::*;
 pub use opaque_snapshot::{
     OpaqueSnapshot, OpaqueSnapshotPlugin, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
-    PlanarDonorBudget, PlanarShadowFootprints, PlanarSurfaceShadows, SnapshotTexture, SsrHistoryBudget, SsrHistoryPass,
+    PlanarDonorBudget, PlanarDonorReport, PlanarShadowFootprints, PlanarSurfaceShadows, SnapshotTexture, SsrHistoryBudget, SsrHistoryPass,
     WaterEyeTarget,
 };
 pub use transmission::*;

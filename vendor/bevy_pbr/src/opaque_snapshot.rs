@@ -3,7 +3,7 @@ pub(crate) mod planar_shadow_bounds;
 mod planar_donors;
 pub use planar_donors::PlanarDonorBudget;
 pub(crate) mod planar_shadows;
-pub use planar_shadows::{PlanarShadowFootprints, PlanarSurfaceShadows};
+pub use planar_shadows::{PlanarDonorReport, PlanarShadowFootprints, PlanarSurfaceShadows};
 use bevy_app::{App, Plugin};
 use bevy_asset::{AssetId, AssetServer, embedded_asset};
 use bevy_camera::{Camera3d, Camera3dDepthLoadOp, NormalizedRenderTarget};
