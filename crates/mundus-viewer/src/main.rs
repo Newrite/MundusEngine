@@ -631,6 +631,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             render::lighting::apply,
             environment::update,
             render::update_views,
+            render::lighting::volumetric_fog::apply,
             stream::update_placement_demand,
             texture::update,
             geometry::update,

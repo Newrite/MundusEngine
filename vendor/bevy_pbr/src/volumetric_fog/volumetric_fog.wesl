@@ -24,6 +24,7 @@ import package::render::mesh_view_bindings::{
     atmosphere, atmosphere_transmittance_texture, atmosphere_transmittance_sampler
 };
 import package::render::mesh_view_types::{
+    DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     DIRECTIONAL_LIGHT_FLAGS_VOLUMETRIC_BIT,
     POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     POINT_LIGHT_FLAGS_VOLUMETRIC_BIT,
@@ -66,6 +67,9 @@ struct VolumetricFog {
     scattering_asymmetry: f32,
     light_intensity: f32,
     jitter_strength: f32,
+    sun_distance: f32,
+    sun_extinction: f32,
+    sun_scattering_albedo: f32,
 }
 
 @group(1) @binding(0) var<uniform> volumetric_fog: VolumetricFog;
@@ -108,6 +112,88 @@ fn henyey_greenstein(neg_LdotV: f32) -> f32 {
     return FRAC_4_PI * (1.0 - g * g) / (denom * sqrt(denom));
 }
 
+@if(SUN_ONLY)
+@fragment
+fn sun_fog_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let required_flags = DIRECTIONAL_LIGHT_FLAGS_VOLUMETRIC_BIT | DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT;
+    var sun_index = lights.n_directional_lights;
+    for (var index = 0u; index < lights.n_directional_lights; index += 1u) {
+        let light = &lights.directional_lights[index];
+        if (((*light).flags & required_flags) == required_flags && (*light).num_cascades > 0u) {
+            sun_index = index;
+            break;
+        }
+    }
+
+    let steps = volumetric_fog.step_count;
+    let extinction = volumetric_fog.sun_extinction;
+    if (sun_index == lights.n_directional_lights || steps == 0u || extinction <= 0.0) {
+        return vec4(0.0);
+    }
+    let sun = &lights.directional_lights[sun_index];
+
+    let ndc_xy = frag_coord_to_ndc(position).xy;
+    let ray_view = normalize(position_ndc_to_view(vec3(ndc_xy, 1.0)));
+    let ray_world = normalize(direction_view_to_world(ray_view));
+    let origin = position_view_to_world(vec3(0.0));
+    let last_split = (*sun).cascades[(*sun).num_cascades - 1u].far_bound;
+    var ray_length = min(volumetric_fog.sun_distance, last_split / -ray_view.z);
+    let depth = textureLoad(depth_texture, vec2<i32>(position.xy), 0);
+    // Cleared reverse-Z is the sky. Unproject only actual opaque depth.
+    if (depth > 0.0) {
+        let position_view = position_ndc_to_view(vec3(ndc_xy, depth));
+        ray_length = min(ray_length, position_view.z / ray_view.z);
+    }
+    if (ray_length <= 0.0) {
+        return vec4(0.0);
+    }
+
+    let step_length = ray_length / f32(steps);
+    let optical_depth = extinction * step_length;
+    let step_transmittance = exp(-optical_depth);
+    // Integrate Beer transmittance analytically over a homogeneous segment.
+    // The thin-segment limit avoids cancellation when exp(-x) rounds to 1.
+    let step_opacity = select(1.0 - step_transmittance, optical_depth * (1.0 - 0.5 * optical_depth), optical_depth < 0.001);
+    let L = (*sun).direction_to_light.xyz;
+    let phase = henyey_greenstein(dot(L, ray_world));
+    let depth_offset = (*sun).shadow_depth_bias * L;
+    let sun_radiance = (*sun).color.rgb * (view.exposure * phase * volumetric_fog.sun_scattering_albedo * step_opacity);
+    var radiance = vec3(0.0);
+    var transmittance = 1.0;
+
+    for (var step = 0u; step < steps; step += 1u) {
+        let distance = (f32(step) + 0.5) * step_length;
+        let cascade = get_cascade_index(sun_index, distance * ray_view.z);
+        if (cascade < (*sun).num_cascades) {
+            let point_world = origin + ray_world * distance;
+            let light_local = world_to_directional_light_local(sun_index, cascade, vec4(point_world + depth_offset, 1.0));
+            // Unknown coverage contributes no direct scattering.
+            if (light_local.w != 0.0) {
+                let layer = i32((*sun).depth_texture_base_index + cascade);
+                let visibility = sample_shadow_map_hardware(light_local.xy, light_local.z, layer);
+                if (visibility > 0.0) {
+                    var incident = sun_radiance;
+                    @if(ATMOSPHERE) {
+                        let P_as = (atmosphere.world_to_atmosphere * vec4(point_world, 1.0)).xyz;
+                        let P_clamped = clamp_to_surface(atmosphere, P_as);
+                        let radius = length(P_clamped);
+                        let mu_light = dot(L, normalize(P_clamped));
+                        incident *= sample_transmittance_lut(radius, mu_light) *
+                            calculate_visible_sun_ratio(atmosphere, radius, mu_light, (*sun).sun_disk_angular_size);
+                    }
+                    radiance += incident * (transmittance * visibility);
+                }
+            }
+        }
+        transmittance *= step_transmittance;
+        if (transmittance < 0.001) {
+            break;
+        }
+    }
+    return vec4(radiance, 1.0 - exp(-extinction * ray_length));
+}
+
+@if(!SUN_ONLY)
 @fragment
 fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // Unpack the `volumetric_fog` settings.
@@ -219,11 +305,10 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         (Rd_world * step_size_world);
 
     for (var light_index = 0u; light_index < directional_light_count; light_index += 1u) {
-        // Volumetric lights are all sorted first, so the first time we come to
-        // a non-volumetric light, we know we've seen them all.
         let light = &lights.directional_lights[light_index];
-        if (((*light).flags & DIRECTIONAL_LIGHT_FLAGS_VOLUMETRIC_BIT) == 0) {
-            break;
+        let required_flags = DIRECTIONAL_LIGHT_FLAGS_VOLUMETRIC_BIT | DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT;
+        if (((*light).flags & required_flags) != required_flags || (*light).num_cascades == 0u) {
+            continue;
         }
 
         let L = (*light).direction_to_light.xyz;
@@ -278,6 +363,9 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
             // Prepare to sample the shadow map.
             let cascade_index = get_cascade_index(light_index, P_view.z);
+            if (cascade_index >= (*light).num_cascades) {
+                continue;
+            }
             let light_local = world_to_directional_light_local(
                 light_index,
                 cascade_index,
@@ -434,6 +522,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4(accumulated_color, 1.0 - background_alpha);
 }
 
+@if(!SUN_ONLY)
 fn fetch_point_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, frag_coord_xy: vec2<f32>) -> f32 {
     let light = &clustered_lights.data[light_id];
 
@@ -467,6 +556,7 @@ fn fetch_point_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fr
     return sample_shadow_cubemap(frag_ls * flip_z, distance_to_light, depth, light_id, frag_coord_xy);
 }
 
+@if(!SUN_ONLY)
 fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, frag_coord_xy: vec2<f32>) -> f32 {
     let light = &clustered_lights.data[light_id];
 

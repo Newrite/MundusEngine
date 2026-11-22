@@ -35,8 +35,8 @@ use bevy_core_pipeline::{
     core_3d::prepare_core_3d_depth_textures,
     schedule::{Core3d, Core3dSystems},
 };
-use bevy_ecs::{resource::Resource, schedule::IntoScheduleConfigs as _};
-use bevy_light::FogVolume;
+use bevy_ecs::{component::Component, resource::Resource, schedule::IntoScheduleConfigs as _};
+use bevy_light::{FogVolume, VolumetricFog};
 use bevy_math::{Vec2, Vec3};
 use bevy_mesh::{Mesh, Meshable};
 use bevy_render::{
@@ -54,6 +54,22 @@ pub mod render;
 /// A plugin that implements volumetric fog.
 pub struct VolumetricFogPlugin;
 
+/// Replaces local fog volumes for a perspective [`VolumetricFog`] view with
+/// one homogeneous, directional-light-only medium. The light must have an
+/// allocated shadow map in the view. The medium uses the camera depth and is
+/// bounded by both ray distance and the current cascades.
+#[derive(Clone, Copy, Component)]
+pub struct SunVolumetricFog {
+    /// Maximum world-space integration length along a view ray.
+    pub distance_meters: f32,
+    /// Sum of absorption and scattering coefficients per meter.
+    pub extinction_per_meter: f32,
+    /// Fraction of extinction due to scattering, in the range 0 to 1.
+    pub scattering_albedo: f32,
+    /// Henyey–Greenstein asymmetry parameter, strictly between -1 and 1.
+    pub anisotropy: f32,
+}
+
 #[derive(Resource)]
 pub struct FogAssets {
     plane_mesh: Handle<Mesh>,
@@ -68,7 +84,11 @@ impl Plugin for VolumetricFogPlugin {
         let plane_mesh = meshes.add(Plane3d::new(Vec3::Z, Vec2::ONE).mesh());
         let cube_mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0).mesh());
 
-        app.add_plugins(SyncComponentPlugin::<FogVolume, Self>::default());
+        app.add_plugins((
+            SyncComponentPlugin::<FogVolume, Self>::default(),
+            SyncComponentPlugin::<VolumetricFog, Self>::default(),
+            SyncComponentPlugin::<SunVolumetricFog, Self>::default(),
+        ));
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -106,5 +126,17 @@ impl Plugin for VolumetricFogPlugin {
 }
 
 impl SyncComponent<RenderApp, VolumetricFogPlugin> for FogVolume {
+    type Target = Self;
+}
+
+impl SyncComponent<RenderApp, VolumetricFogPlugin> for VolumetricFog {
+    type Target = (
+        Self,
+        render::ViewVolumetricFogPipelines,
+        render::ViewVolumetricFog,
+    );
+}
+
+impl SyncComponent<RenderApp, VolumetricFogPlugin> for SunVolumetricFog {
     type Target = Self;
 }
