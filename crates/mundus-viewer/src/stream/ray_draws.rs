@@ -21,7 +21,41 @@ const PENDING: u8 = 0;
 const READY: u8 = 1;
 const REVOKED: u8 = 2;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum MaterialMatch {
+    #[default]
+    Empty,
+    Unique(AssetId<StandardMaterial>),
+    Ambiguous,
+}
+
+impl MaterialMatch {
+    pub(crate) fn record(&mut self, id: AssetId<StandardMaterial>) {
+        match self {
+            Self::Empty => *self = Self::Unique(id),
+            Self::Unique(previous) if *previous != id => *self = Self::Ambiguous,
+            _ => {}
+        }
+    }
+    pub(crate) fn merge(&mut self, other: Self) {
+        match other {
+            Self::Empty => {}
+            Self::Unique(id) => self.record(id),
+            Self::Ambiguous => *self = Self::Ambiguous,
+        }
+    }
+
+    pub(crate) fn unique(&self) -> Option<AssetId<StandardMaterial>> {
+        if let Self::Unique(id) = self {
+            Some(*id)
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) struct Ticket {
+    pub(super) mask_material: std::sync::OnceLock<MaterialMatch>,
     state: AtomicU8,
     set: Weak<AtomicBool>,
 }
@@ -29,6 +63,7 @@ pub(super) struct Ticket {
 impl Ticket {
     pub(super) fn new(set: Weak<AtomicBool>) -> Self {
         Self {
+            mask_material: Default::default(),
             state: AtomicU8::new(PENDING),
             set,
         }
@@ -124,9 +159,8 @@ impl Guard {
             && !entity.contains::<StaticMeshInstances>()
             && !entity.contains::<SkinnedMesh>()
             && !entity.contains::<MeshMorphWeights>()
-            && base.alpha.is_opaque()
             && materials.get(self.material).is_some_and(|m| {
-                crate::rtgi::opaque_caster(m)
+                crate::rtgi::raster_caster(base.alpha, m)
                     && m.base_color == Color::srgb(r, g, b)
                     && m.base_color_texture.as_ref().map(Handle::id) == self.texture
                     && self.texture.is_some() == base.base_color_texture.is_some()
@@ -189,6 +223,8 @@ struct GpuBinding {
     material: (u32, u32),
 }
 
+type BindingState = (AlphaMode, Option<GpuBinding>);
+
 struct Page {
     ticket: Arc<Ticket>,
     space: String,
@@ -200,7 +236,8 @@ struct Page {
     revision: u64,
     crossing: u32,
     entities: Vec<Entity>,
-    bindings: HashMap<AssetsKey, Option<GpuBinding>>,
+    mask_material: MaterialMatch,
+    bindings: HashMap<AssetsKey, BindingState>,
     complete: bool,
 }
 
@@ -248,6 +285,7 @@ impl Page {
 
 #[derive(Resource)]
 pub(crate) struct Proofs {
+    masked_base: Option<usize>,
     pages: HashMap<Entity, Page>,
     geometry_bytes: u64,
     charged: u64,
@@ -261,7 +299,7 @@ pub(crate) struct Proofs {
 // Covers a tag, its entity in the pruning list and its hash-table entry.
 const DRAW_BYTES: u64 = (size_of::<Guard>()
     + 2 * size_of::<Entity>()
-    + 2 * size_of::<(AssetsKey, Option<GpuBinding>)>()) as u64;
+    + 2 * size_of::<(AssetsKey, BindingState)>()) as u64;
 
 impl Proofs {
     pub(super) fn prune(
@@ -327,6 +365,7 @@ impl Proofs {
             revision: owner.revision,
             crossing: world.resource::<Pilot>().crossings,
             entities: Vec::new(),
+            mask_material: MaterialMatch::Empty,
             bindings: HashMap::new(),
             complete: false,
         });
@@ -350,7 +389,11 @@ impl Proofs {
                     return None;
                 }
                 let index = world.resource::<SceneIndex>();
-                let base = &index.0.base_objects[*index.2.bases.get(&identity.record.base)?];
+                let slot = *index.2.bases.get(&identity.record.base)?;
+                let base = &index.0.base_objects[slot];
+                if !base.alpha.is_opaque() && self.masked_base != Some(slot) {
+                    return None;
+                }
                 let texture = if let Some(id) = &base.base_color_texture {
                     let slot = *index.2.textures.get(id)?;
                     let tail = world
@@ -383,7 +426,26 @@ impl Proofs {
                     "ray_rigid_extract page={:?} root={:?} draw={draw:?} mesh={:?} material={material:?} eye_member={:?} view_visible={:?} raster_mesh={:?} uncull={}",
                     owner.id, draws.root, guard.mesh,world.get::<VisibleEntities>(owner.view.camera).map(|v|v.get(TypeId::of::<Mesh3d>()).contains(&draw)),
                     entity.get::<ViewVisibility>().map(|v|v.get()), extracted(draw),entity.contains::<NoFrustumCulling>());
-                page.bindings.entry((guard.mesh, material)).or_default();
+                let alpha_mode = world
+                    .resource::<Assets<StandardMaterial>>()
+                    .get(material)?
+                    .alpha_mode;
+                page.bindings
+                    .entry((guard.mesh, material))
+                    .or_insert((alpha_mode, None));
+                if self.masked_base == Some(slot) {
+                    let lod0 = match &base.geometry {
+                        BaseGeometry::Mesh { mesh } => {
+                            world.resource::<MeshStream>().handle(mesh, 0)
+                        }
+                        _ => None,
+                    };
+                    if lod0 == Some(guard.mesh) {
+                        page.mask_material.record(material);
+                    } else {
+                        page.mask_material = MaterialMatch::Ambiguous;
+                    }
+                }
                 world.entity_mut(draw).insert(guard);
                 page.entities.push(draw);
                 self.charged += DRAW_BYTES;
@@ -394,13 +456,16 @@ impl Proofs {
                 return;
             }
         }
+        // The immutable receipt becomes visible alongside the ready ticket.
+        let _ = page.ticket.mask_material.set(page.mask_material);
         page.complete = true;
     }
 }
 
-pub(crate) fn install(app: &mut App, bytes: u64) {
+pub(crate) fn install(app: &mut App, bytes: u64, masked_base: Option<usize>) {
     app.sub_app_mut(RenderApp)
         .insert_resource(Proofs {
+            masked_base,
             pages: HashMap::new(),
             geometry_bytes: bytes,
             charged: 0,
@@ -460,7 +525,7 @@ pub(crate) fn prepare(
             continue;
         }
         let mut ready = true;
-        for (&(mesh, material), previous) in &mut page.bindings {
+        for (&(mesh, material), (expected_alpha, previous)) in &mut page.bindings {
             let current = (|| {
                 let geometry = meshes.get(mesh)?;
                 if geometry.has_morph_targets() || geometry.vertex_count == 0 {
@@ -474,7 +539,7 @@ pub(crate) fn prepare(
                     None
                 };
                 let material = materials.get(material.untyped())?;
-                if material.properties.alpha_mode != AlphaMode::Opaque {
+                if material.properties.alpha_mode != *expected_alpha {
                     return None;
                 }
                 groups
@@ -603,6 +668,7 @@ mod tests {
         let mut render = World::new();
         render.insert_resource(main);
         render.insert_resource(Proofs {
+            masked_base: None,
             pages: default(),
             geometry_bytes: 1 << 20,
             charged: 0,

@@ -65,18 +65,31 @@ impl Stream {
         {
             return None;
         }
-        Some(RayDraw(&page.draws.texture_bindings))
+        Some(RayDraw {
+            textures: &page.draws.texture_bindings,
+            mask_material: page
+                .draws
+                .ray_watch
+                .proof
+                .as_ref()
+                .filter(|ticket| ticket.ready())
+                .and_then(|ticket| ticket.mask_material.get().copied())
+                .unwrap_or(ray_draws::MaterialMatch::Ambiguous),
+        })
     }
 }
 
-pub(crate) struct RayDraw<'a>(&'a [TextureBinding]);
+pub(crate) struct RayDraw<'a> {
+    textures: &'a [TextureBinding],
+    pub(crate) mask_material: ray_draws::MaterialMatch,
+}
 
 impl RayDraw<'_> {
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.textures.len()
     }
     pub fn material(&self, offset: usize, texture: usize) -> Option<AssetId<StandardMaterial>> {
-        let binding = &self.0[offset];
+        let binding = &self.textures[offset];
         (binding.slot == texture).then_some(binding.material)
     }
 }

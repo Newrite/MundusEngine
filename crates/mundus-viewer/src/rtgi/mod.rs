@@ -1,6 +1,6 @@
 //! A room-owned, static diffuse bounce field for immutable mounted rigid scenes.
 mod albedo;
-pub(crate) use albedo::opaque_caster;
+pub(crate) use albedo::raster_caster;
 pub(crate) mod environment;
 mod exterior;
 mod gpu;
@@ -227,20 +227,21 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
             settings.grass_owner_snapshot,
         );
     }
-    crate::stream::ray_draws::install(app, settings.geometry_bytes);
+    let material = settings.rigid_albedo_material.as_deref().and_then(|id| {
+        albedo::Selection::resolve(app.world().resource::<SceneIndex>(), id)
+            .inspect_err(|e| warn!("ray_irradiance albedo_unknown reason={e}"))
+            .ok()
+    });
+    let masked_base = material.filter(|s| !s.alpha.is_opaque()).map(|s| s.base);
+    crate::stream::ray_draws::install(app, settings.geometry_bytes, masked_base);
     if settings.receiver.is_some() {
         crate::render::viewport_depth::install(app);
         view::install_flight_receipt(app);
         app.init_resource::<receiver::Receiver>()
             .add_systems(PostUpdate, receiver::update.before(exterior::update));
     }
-    let material = settings.rigid_albedo_material.as_deref().and_then(|id| {
-        albedo::Selection::resolve(app.world().resource::<SceneIndex>(), id)
-            .inspect_err(|e| warn!("ray_irradiance albedo_unknown reason={e}"))
-            .ok()
-    });
-    if material.is_some() {
-        albedo::install(app);
+    if let Some(selection) = material {
+        albedo::install(app, selection);
     }
     app.world_mut().resource_mut::<Stream>().ray_environment =
         Some(environment::EnvironmentBudget::new(settings.geometry_bytes));
@@ -337,11 +338,11 @@ fn drive(
     let page_material = exterior.ready.as_ref().and_then(|p| p.material);
     let uncertain_caster = rt
         .material
-        .filter(|_| {
+        .filter(|selected| {
             paged
                 && !page_material
                     .and_then(|id| materials.get(id))
-                    .is_some_and(albedo::opaque_caster)
+                    .is_some_and(|mat| albedo::raster_caster(selected.alpha, mat))
         })
         .map(|s| s.base);
     let albedo = raster.as_mut().and_then(|r| {

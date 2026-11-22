@@ -87,7 +87,7 @@ struct Admission {
     read_bound: u64,
 }
 
-// Every RGBA8 chain ends in a four-byte, 1×1 tail. With one upload at a
+// Every RGBA8 chain ends in a four-byte, 1Г—1 tail. With one upload at a
 // time, a single terminal replacement can make progress for any resident.
 const TERMINAL_BYTES: u64 = 4;
 
@@ -247,6 +247,17 @@ impl TextureStream {
 
     pub fn settled(&self) -> bool {
         self.read.is_none() && self.upload.is_none() && self.retired.is_empty()
+    }
+
+    /// Allocations that can still become this slot's sampled mip tail.
+    pub(crate) fn active_images(&self, slot: usize) -> [Option<AssetId<Image>>; 2] {
+        [
+            self.resident.get(&slot).map(|a| a.image.id()),
+            self.upload
+                .as_ref()
+                .filter(|j| j.tier.slot == slot)
+                .map(|j| j.stage.image.id()),
+        ]
     }
 
     pub(crate) fn confirmed_tail(&self, slot: usize) -> Option<(AssetId<Image>, TextureId, u32)> {
