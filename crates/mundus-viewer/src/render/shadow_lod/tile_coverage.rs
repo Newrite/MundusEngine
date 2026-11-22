@@ -1,0 +1,261 @@
+//! Conservative receiver demand and caster invalidation for a fixed directional tile grid.
+//! A footprint is a geometric bound. It carries no proof of resident or current depth.
+
+use std::{error::Error, fmt};
+
+type Point = [f64; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileCoord {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileRect {
+    min: TileCoord,
+    max: TileCoord,
+    count: u64,
+}
+
+impl TileRect {
+    pub fn count(self) -> u64 {
+        self.count
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = TileCoord> {
+        (self.min.y..=self.max.y)
+            .flat_map(move |y| (self.min.x..=self.max.x).map(move |x| TileCoord { x, y }))
+    }
+
+    pub fn overlap_count(self, other: Self) -> u64 {
+        fn overlap(a: (i32, i32), b: (i32, i32)) -> u64 {
+            (i64::from(a.1.min(b.1)) - i64::from(a.0.max(b.0)) + 1).max(0) as u64
+        }
+        overlap((self.min.x, self.max.x), (other.min.x, other.max.x))
+            * overlap((self.min.y, self.max.y), (other.min.y, other.max.y))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverageError {
+    InvalidInput,
+    OutsideGrid,
+    TileLimitExceeded { required: u64, limit: u64 },
+}
+
+impl fmt::Display for CoverageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput => f.write_str("invalid directional shadow footprint input"),
+            Self::OutsideGrid => {
+                f.write_str("directional shadow footprint is outside the tile grid")
+            }
+            Self::TileLimitExceeded { required, limit } => {
+                write!(
+                    f,
+                    "directional shadow footprint requires {required} tiles, limit {limit}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for CoverageError {}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorldBounds {
+    min: Point,
+    max: Point,
+}
+
+impl WorldBounds {
+    pub fn new(min: Point, max: Point) -> Option<Self> {
+        min.into_iter()
+            .zip(max)
+            .all(|(a, b)| a.is_finite() && b.is_finite() && a <= b)
+            .then_some(Self { min, max })
+    }
+
+    fn corners(self) -> [Point; 8] {
+        std::array::from_fn(|corner| {
+            std::array::from_fn(|axis| {
+                if corner & (1 << axis) == 0 {
+                    self.min[axis]
+                } else {
+                    self.max[axis]
+                }
+            })
+        })
+    }
+}
+
+#[derive(Debug)]
+struct LightBounds {
+    min: Point,
+    max: Point,
+}
+
+#[derive(Debug)]
+pub struct TileGrid {
+    // Positive Z points toward the sun. The grid has a fixed world origin.
+    axes: [Point; 3],
+    tile_meters: f64,
+    tile_limit: u64,
+}
+
+impl TileGrid {
+    /// `ray_direction` points from the light toward the world.
+    pub fn new(
+        ray_direction: Point,
+        texel_meters: f64,
+        tile_texels: u32,
+        tile_limit: u64,
+    ) -> Result<Self, CoverageError> {
+        let tile_meters = texel_meters * f64::from(tile_texels);
+        if !tile_meters.is_finite() || tile_meters <= 0. || tile_limit == 0 {
+            return Err(CoverageError::InvalidInput);
+        }
+        let up_sun = unit(ray_direction.map(|axis| -axis))?;
+        let reference_up = if up_sun[1].abs() > 0.999 {
+            [1., 0., 0.]
+        } else {
+            [0., 1., 0.]
+        };
+        let right = unit(cross(reference_up, up_sun))?;
+        Ok(Self {
+            axes: [right, cross(up_sun, right), up_sun],
+            tile_meters,
+            tile_limit,
+        })
+    }
+
+    /// The caller supplies the receiver volume, with cascade overlap, and a guard
+    /// for filtering, bias, jitter and upstream world-coordinate error.
+    pub fn receiver_footprint(
+        &self,
+        corners: &[Point],
+        guard_meters: f64,
+    ) -> Result<ReceiverFootprint<'_>, CoverageError> {
+        let bounds = self.project(corners, guard_meters)?;
+        Ok(ReceiverFootprint {
+            grid: self,
+            tiles: self.cover(&bounds)?,
+            bounds,
+        })
+    }
+
+    /// Tiles a caster publication can change. Invalidate both the previous and
+    /// new footprints on moves, silhouette replacements or bounds changes.
+    pub fn caster_tiles(
+        &self,
+        bounds: WorldBounds,
+        apron_meters: f64,
+    ) -> Result<TileRect, CoverageError> {
+        self.cover(&self.project(&bounds.corners(), apron_meters)?)
+    }
+
+    fn project(&self, points: &[Point], guard: f64) -> Result<LightBounds, CoverageError> {
+        if points.is_empty() || !guard.is_finite() || guard < 0. {
+            return Err(CoverageError::InvalidInput);
+        }
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for &point in points {
+            if !point.into_iter().all(f64::is_finite) {
+                return Err(CoverageError::InvalidInput);
+            }
+            for (index, axis) in self.axes.iter().enumerate() {
+                let terms = std::array::from_fn::<_, 3, _>(|i| axis[i] * point[i]);
+                let dot = terms.iter().sum::<f64>();
+                let roundoff = terms.map(f64::abs).iter().sum::<f64>() * (8. * f64::EPSILON);
+                let low = (dot - roundoff - guard).next_down();
+                let high = (dot + roundoff + guard).next_up();
+                if !low.is_finite() || !high.is_finite() {
+                    return Err(CoverageError::OutsideGrid);
+                }
+                min[index] = min[index].min(low);
+                max[index] = max[index].max(high);
+            }
+        }
+        Ok(LightBounds { min, max })
+    }
+
+    fn cover(&self, bounds: &LightBounds) -> Result<TileRect, CoverageError> {
+        fn tile(value: f64) -> Result<i32, CoverageError> {
+            let index = value.floor();
+            if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&index) {
+                Ok(index as i32)
+            } else {
+                Err(CoverageError::OutsideGrid)
+            }
+        }
+
+        let min = TileCoord {
+            x: tile((bounds.min[0] / self.tile_meters).next_down())?,
+            y: tile((bounds.min[1] / self.tile_meters).next_down())?,
+        };
+        let max = TileCoord {
+            x: tile((bounds.max[0] / self.tile_meters).next_up())?,
+            y: tile((bounds.max[1] / self.tile_meters).next_up())?,
+        };
+        let width = u64::from(max.x.abs_diff(min.x)) + 1;
+        let height = u64::from(max.y.abs_diff(min.y)) + 1;
+        let count = width
+            .checked_mul(height)
+            .ok_or(CoverageError::OutsideGrid)?;
+        if count > self.tile_limit {
+            return Err(CoverageError::TileLimitExceeded {
+                required: count,
+                limit: self.tile_limit,
+            });
+        }
+        Ok(TileRect { min, max, count })
+    }
+}
+
+#[derive(Debug)]
+pub struct ReceiverFootprint<'a> {
+    grid: &'a TileGrid,
+    tiles: TileRect,
+    bounds: LightBounds,
+}
+
+impl ReceiverFootprint<'_> {
+    pub fn tiles(&self) -> TileRect {
+        self.tiles
+    }
+
+    /// Reject only complete projected separations or wholly down-sun casters.
+    /// Up-sun distance is deliberately unbounded here. Source demand has to
+    /// certify coverage of that column from the world's spatial ownership data.
+    pub fn caster_may_reach(&self, bounds: WorldBounds) -> Result<bool, CoverageError> {
+        let caster = self.grid.project(&bounds.corners(), 0.)?;
+        Ok(caster.max[2] >= self.bounds.min[2]
+            && (0..2).all(|i| {
+                caster.max[i] >= self.bounds.min[i] && caster.min[i] <= self.bounds.max[i]
+            }))
+    }
+}
+
+fn unit(vector: Point) -> Result<Point, CoverageError> {
+    let scale = vector.map(f64::abs).into_iter().fold(0., f64::max);
+    if scale == 0. || !vector.into_iter().all(f64::is_finite) {
+        return Err(CoverageError::InvalidInput);
+    }
+    let scaled = vector.map(|axis| axis / scale);
+    let length = scaled[0].hypot(scaled[1]).hypot(scaled[2]);
+    Ok(scaled.map(|axis| axis / length))
+}
+
+fn cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[cfg(test)]
+#[path = "tile_coverage/tests.rs"]
+mod tests;
