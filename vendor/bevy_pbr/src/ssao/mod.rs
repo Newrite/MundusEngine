@@ -330,10 +330,22 @@ fn ssao(
     command_encoder.pop_debug_group();
     time_span.end(ctx.command_encoder());
     if let Some(readback) = readback {
+        let guides = match &resources.intermediate {
+            SsaoIntermediate::Half {
+                samples,
+                normal_probe: Some(normals),
+            } => Some(readback::GuideTextures {
+                depth: &resources.preprocessed_depth_texture.texture,
+                normals: &normals.texture,
+                half_samples: &samples.texture,
+            }),
+            _ => None,
+        };
         readback.capture(
             view,
             render_frame.0,
             &resources.screen_space_ambient_occlusion_texture.texture,
+            guides,
             &mut ctx,
         );
     }
@@ -359,6 +371,7 @@ struct SsaoPipelines {
     shader: Handle<Shader>,
     reconstruct_half_shader: Handle<Shader>,
     depth_format: TextureFormat,
+    capture_guides: bool,
 }
 
 impl FromWorld for SsaoPipelines {
@@ -366,6 +379,9 @@ impl FromWorld for SsaoPipelines {
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
         let pipeline_cache = world.resource::<PipelineCache>();
+        let capture_guides = world
+            .get_resource::<ScreenSpaceAmbientOcclusionReadback>()
+            .is_some_and(ScreenSpaceAmbientOcclusionReadback::guides_enabled);
 
         // Detect the depth format support
         let render_adapter = world.resource::<RenderAdapter>();
@@ -495,17 +511,26 @@ impl FromWorld for SsaoPipelines {
                 ),
             ),
         );
+        let mut resolve_entries = BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                texture_2d(TextureSampleType::Uint),
+                texture_2d(TextureSampleType::Float { filterable: false }),
+                texture_2d(TextureSampleType::Float { filterable: false }),
+                texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+            ),
+        )
+        .to_vec();
+        if capture_guides {
+            resolve_entries.push(
+                texture_storage_2d(TextureFormat::R32Uint, StorageTextureAccess::WriteOnly)
+                    .into_bind_group_layout_entry_builder()
+                    .build(4, ShaderStages::COMPUTE),
+            );
+        }
         let reconstruct_half_bind_group_layout = BindGroupLayoutDescriptor::new(
             "ssao_reconstruct_half_bind_group_layout",
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::COMPUTE,
-                (
-                    texture_2d(TextureSampleType::Uint),
-                    texture_2d(TextureSampleType::Float { filterable: false }),
-                    texture_2d(TextureSampleType::Float { filterable: false }),
-                    texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
-                ),
-            ),
+            &resolve_entries,
         );
 
         let mut shader_defs = Vec::new();
@@ -556,6 +581,7 @@ impl FromWorld for SsaoPipelines {
             shader: load_embedded_asset!(world, "ssao.wesl"),
             reconstruct_half_shader: load_embedded_asset!(world, "reconstruct_half.wesl"),
             depth_format,
+            capture_guides,
         }
     }
 }
@@ -650,7 +676,10 @@ enum SsaoIntermediate {
         ssao_noisy: CachedTexture,
         depth_differences: CachedTexture,
     },
-    Half(CachedTexture),
+    Half {
+        samples: CachedTexture,
+        normal_probe: Option<CachedTexture>,
+    },
 }
 
 fn prepare_ssao_textures(
@@ -666,6 +695,13 @@ fn prepare_ssao_textures(
             continue;
         };
         let size = physical_viewport_size.to_extents();
+        let capture_guides = pipelines.capture_guides
+            && ssao_settings.resolution == ScreenSpaceAmbientOcclusionResolution::Half;
+        let guide_usage = if capture_guides {
+            TextureUsages::COPY_SRC
+        } else {
+            TextureUsages::empty()
+        };
 
         let preprocessed_depth_texture = texture_cache.get(
             &render_device,
@@ -676,7 +712,9 @@ fn prepare_ssao_textures(
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: pipelines.depth_format,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                usage: TextureUsages::STORAGE_BINDING
+                    | TextureUsages::TEXTURE_BINDING
+                    | guide_usage,
                 view_formats: &[],
             },
         );
@@ -713,15 +751,25 @@ fn prepare_ssao_textures(
                     TextureUsages::empty(),
                 ),
             },
-            ScreenSpaceAmbientOcclusionResolution::Half => SsaoIntermediate::Half(texture(
-                "ssao_half_samples_texture",
-                ssao_settings
-                    .resolution
-                    .evaluation_size(physical_viewport_size)
-                    .to_extents(),
-                TextureFormat::Rg32Uint,
-                TextureUsages::empty(),
-            )),
+            ScreenSpaceAmbientOcclusionResolution::Half => SsaoIntermediate::Half {
+                samples: texture(
+                    "ssao_half_samples_texture",
+                    ssao_settings
+                        .resolution
+                        .evaluation_size(physical_viewport_size)
+                        .to_extents(),
+                    TextureFormat::Rg32Uint,
+                    guide_usage,
+                ),
+                normal_probe: capture_guides.then(|| {
+                    texture(
+                        "ssao_center_normals_probe",
+                        size,
+                        TextureFormat::R32Uint,
+                        TextureUsages::COPY_SRC,
+                    )
+                }),
+            },
         };
         // The steady-state texture keeps its original usage flags.
         let copy_usage = if readback.is_some() {
@@ -773,6 +821,9 @@ fn prepare_ssao_pipelines(
                 let mut shader_defs = Vec::new();
                 if pipeline.depth_format == TextureFormat::R16Float {
                     shader_defs.push("USE_R16FLOAT".into());
+                }
+                if pipeline.capture_guides {
+                    shader_defs.push("AO_GUIDES".into());
                 }
                 pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
                     label: Some("ssao_reconstruct_half_pipeline".into()),
@@ -911,7 +962,10 @@ fn prepare_ssao_bind_groups(
                     )),
                 ),
             ),
-            SsaoIntermediate::Half(samples) => (
+            SsaoIntermediate::Half {
+                samples,
+                normal_probe,
+            } => (
                 ScreenSpaceAmbientOcclusionResolution::Half,
                 render_device.create_bind_group(
                     "ssao_half_evaluation_bind_group",
@@ -925,17 +979,28 @@ fn prepare_ssao_bind_groups(
                         (6, ssao_resources.settings_buffer.as_entire_binding()),
                     )),
                 ),
-                render_device.create_bind_group(
-                    "ssao_reconstruct_half_bind_group",
-                    &pipeline_cache
-                        .get_bind_group_layout(&pipelines.reconstruct_half_bind_group_layout),
-                    &BindGroupEntries::sequential((
+                {
+                    let entries = BindGroupEntries::sequential((
                         &samples.default_view,
                         preprocessed_depth,
                         normal_view,
                         output,
-                    )),
-                ),
+                    ));
+                    let diagnostic_entries = normal_probe.as_ref().map(|normals| {
+                        let mut entries = entries.to_vec();
+                        entries.push(BindGroupEntry {
+                            binding: 4,
+                            resource: BindingResource::TextureView(&normals.default_view),
+                        });
+                        entries
+                    });
+                    render_device.create_bind_group(
+                        "ssao_reconstruct_half_bind_group",
+                        &pipeline_cache
+                            .get_bind_group_layout(&pipelines.reconstruct_half_bind_group_layout),
+                        diagnostic_entries.as_deref().unwrap_or(&entries),
+                    )
+                },
             ),
         };
 

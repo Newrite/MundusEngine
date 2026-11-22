@@ -86,7 +86,10 @@ pub(crate) fn install(
     }
     let complete = Arc::new(AtomicBool::new(false));
     let ambient_occlusion = capture_ao.then(|| {
-        let readback = ScreenSpaceAmbientOcclusionReadback::default();
+        let mut readback = ScreenSpaceAmbientOcclusionReadback::default();
+        if std::env::var("MUNDUS_CAPTURE_AO_GUIDES").as_deref() == Ok("1") {
+            readback = readback.with_guides();
+        }
         app.sub_app_mut(RenderApp).insert_resource(readback.clone());
         readback
     });
@@ -305,18 +308,34 @@ impl SpawnCapture {
         {
             return Err("invalid AO visibility capture".into());
         }
-        let mut file = File::create_new(&self.path)?;
-        file.write_all(b"MUNDUSAO")?;
-        for value in [
-            image.width,
-            image.height,
-            image.bytes_per_texel,
-            image.render_frame,
-        ] {
-            file.write_all(&value.to_le_bytes())?;
+        let write_capture =
+            |path: &std::path::Path, magic: &[u8; 8], data: &[u8]| -> std::io::Result<()> {
+                let mut file = File::create_new(path)?;
+                file.write_all(magic)?;
+                for value in [
+                    image.width,
+                    image.height,
+                    image.bytes_per_texel,
+                    image.render_frame,
+                ] {
+                    file.write_all(&value.to_le_bytes())?;
+                }
+                file.write_all(&image.mesh_frame.to_le_bytes())?;
+                file.write_all(data)
+            };
+        if let Some(guides) = &image.guides {
+            let path = self.path.with_extension("aog");
+            let guide_bytes = u64::from(image.width)
+                * u64::from(image.height)
+                * u64::from(image.bytes_per_texel + 4)
+                + u64::from(image.width.div_ceil(2)) * u64::from(image.height.div_ceil(2)) * 8;
+            if path == self.path || guides.len() as u64 != guide_bytes {
+                return Err("invalid AO guide capture".into());
+            }
+            write_capture(&path, b"MUNDAOGD", guides)?;
+            info!("spawn AO guides saved: {}", path.display());
         }
-        file.write_all(&image.mesh_frame.to_le_bytes())?;
-        file.write_all(&image.bytes)?;
+        write_capture(&self.path, b"MUNDUSAO", &image.bytes)?;
         self.progress = Progress::Finished;
         self.complete.store(true, Ordering::Relaxed);
         info!(
@@ -449,12 +468,17 @@ mod tests {
                 render_frame: 8,
                 mesh_frame: 1,
                 bytes: pixels.clone(),
+                guides: Some(vec![9; 20]),
             })
             .unwrap();
-        let bytes = std::fs::read(path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..8], b"MUNDUSAO");
         assert_eq!(&bytes[20..24], &8u32.to_le_bytes());
         assert_eq!(&bytes[24..32], &1u64.to_le_bytes());
         assert_eq!(&bytes[32..], pixels.as_slice());
+        let guides = std::fs::read(path.with_extension("aog")).unwrap();
+        assert_eq!(&guides[..8], b"MUNDAOGD");
+        assert_eq!(&guides[8..32], &bytes[8..32]);
+        assert_eq!(&guides[32..], &[9; 20]);
     }
 }

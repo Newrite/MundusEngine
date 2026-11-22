@@ -14,9 +14,13 @@ fn ssao_multibounce(visibility: f32, base_color: vec3<f32>) -> vec3<f32> {
 /// the native pixel in the 2×2 tile.
 /// Second word holds the 24 high reversed-depth bits and an 8-bit visibility.
 fn pack_half_ao_sample(encoded_normal: vec3<f32>, depth: f32, visibility: f32, offset: u32) -> vec2<u32> {
-    let normal = vec3<u32>(round(encoded_normal * 1023.0));
-    return vec2<u32>(normal.x | (normal.y << 10u) | (normal.z << 20u) | (offset << 30u),
+    return vec2<u32>(pack_ao_normal(encoded_normal) | (offset << 30u),
         (bitcast<u32>(depth) & 0xffffff00u) | u32(round(visibility * 255.0)));
+}
+
+fn pack_ao_normal(encoded_normal: vec3<f32>) -> u32 {
+    let normal = vec3<u32>(round(encoded_normal * 1023.0));
+    return normal.x | (normal.y << 10u) | (normal.z << 20u);
 }
 
 fn half_ao_sample_offset(index: u32) -> vec2<i32> {
