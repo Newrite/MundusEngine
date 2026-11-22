@@ -40,6 +40,7 @@ struct Proof {
     baseline: [f32; 3],
     reflected: [f32; 3],
     planar_red: [f32; 3],
+    overlap_screen: [f32; 3],
 }
 
 #[derive(Resource)]
@@ -57,7 +58,7 @@ struct Scene {
     black: Handle<StandardMaterial>,
 }
 
-const STAGES: [&str; 24] = [
+const STAGES: [&str; 26] = [
     "ibl",
     "hit",
     "occluded",
@@ -82,6 +83,8 @@ const STAGES: [&str; 24] = [
     "hybrid-ssr-hit",
     "hybrid-wrong-pose",
     "hybrid-recovered",
+    "two-sources-ssr-reference",
+    "two-sources-ssr-priority",
 ];
 const SIZE: (u32, u32) = (512, 384);
 const DONOR: Vec3 = Vec3::new(1.4, 6., -7.);
@@ -165,6 +168,7 @@ fn main() -> AppExit {
         baseline: [0.; 3],
         reflected: [0.; 3],
         planar_red: [0.; 3],
+        overlap_screen: [0.; 3],
     })
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(GlobalAmbientLight::NONE)
@@ -425,6 +429,11 @@ fn capture(
             5 | 6 => main[0] > proof.baseline[0] + 10. && close(other, proof.baseline),
             7 => close(main, other) && main[2] > 12. && main[0] < 3.,
             21 => main[0] > proof.baseline[0] + 10. && close(other, proof.baseline),
+            24 => {
+                proof.overlap_screen = main;
+                main[1] > other[1] + 12. && main[0] < 3. && main[2] < 3.
+            }
+            25 => close(main, proof.overlap_screen),
             8..=20 | 22..=23 => {
                 let side = proof.opposite;
                 println!("opposite water ROI main {:?} other {:?}", side[0], side[1]);
@@ -650,6 +659,28 @@ fn capture(
                 commands
                     .entity(scene.link.mirror)
                     .insert((mirror, Projection::Perspective(projection)));
+            }
+            24 => {
+                commands
+                    .entity(scene.link.eye)
+                    .remove::<PlanarWaterReceiver>();
+                let (mirror, _) =
+                    bevy_water::horizontal_mirror(eye_pose(), &fixture_projection(), 0.).unwrap();
+                // A near green wall visible only to the primary eye intersects
+                // the reflected ray before the red donor in the mirror.
+                let near = mirror.translation.lerp(DONOR, 0.4);
+                commands.entity(scene.occluder).insert((
+                    Transform::from_translation(near).with_scale(Vec3::new(0.5, 0.45, 1.)),
+                    Visibility::Visible,
+                ));
+            }
+            25 => {
+                commands
+                    .entity(scene.link.eye)
+                    .insert(PlanarWaterReceiver(PlanarWaterLink {
+                        revision: 2,
+                        ..scene.link
+                    }));
             }
             _ => {
                 exit.write(AppExit::Success);
