@@ -15,9 +15,9 @@ import package::{
     lightmap::lightmap,
 };
 
-@if(SCREEN_SPACE_AMBIENT_OCCLUSION)
+@if(SCREEN_SPACE_AMBIENT_OCCLUSION && !MATERIAL_HANDLES_SSAO)
 import package::render::mesh_view_bindings::screen_space_ambient_occlusion_texture;
-@if(SCREEN_SPACE_AMBIENT_OCCLUSION)
+@if(SCREEN_SPACE_AMBIENT_OCCLUSION && !MATERIAL_HANDLES_SSAO)
 import package::ssao::utils::ssao_multibounce;
 
 @if(MESHLET_MESH_MATERIAL_PASS)
@@ -534,7 +534,8 @@ pbr_input.material.uv_transform = uv_transform;
             @else
             diffuse_occlusion *= textureSampleBias(texture, sampler_, coords, bias.mip_bias).r;
         }
-@if(SCREEN_SPACE_AMBIENT_OCCLUSION) {
+// A material can compose screen-space visibility after resolving its own surface.
+@if(SCREEN_SPACE_AMBIENT_OCCLUSION && !MATERIAL_HANDLES_SSAO) {
         let ssao_tex_pos = vec2<i32>(in.position.xy - view.viewport.xy);
         let ssao = textureLoad(screen_space_ambient_occlusion_texture, ssao_tex_pos, 0i).r;
         let ssao_multibounce = ssao_multibounce(ssao, pbr_input.material.base_color.rgb);

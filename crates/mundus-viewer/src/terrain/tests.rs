@@ -1,6 +1,34 @@
 use super::*;
 use mundus_world::{Bounds, TerrainLayout};
 
+#[test]
+fn streamed_terrain_shader_owns_one_view_ambient_occlusion_sample() {
+    let normalize = |source: &str| source.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+    let streamed = normalize(include_str!(
+        "../../../../vendor/bevy_wilderness/src/streamed.rs"
+    ));
+    let terrain = normalize(include_str!(
+        "../../../../vendor/bevy_wilderness/src/terrain.wesl"
+    ));
+    let pbr = normalize(include_str!(
+        "../../../../vendor/bevy_pbr/src/render/pbr_fragment.wesl"
+    ));
+    assert!(streamed.contains("if !prepass {\ndefs.push(\"MATERIAL_HANDLES_SSAO\".into());"));
+    assert!(pbr.contains(
+        "@if(SCREEN_SPACE_AMBIENT_OCCLUSION && !MATERIAL_HANDLES_SSAO) {\nlet ssao_tex_pos"
+    ));
+    assert_eq!(
+        terrain
+            .matches("textureLoad(screen_space_ambient_occlusion_texture")
+            .count(),
+        1
+    );
+    assert!(terrain.contains("in.frag_coord.xy - view.viewport.xy"));
+    assert!(terrain.contains("min(diffuse_occ, screen_diffuse_occ)"));
+    assert!(terrain.contains("@else\nlet sky_diffuse_occ = diffuse_occ;"));
+    assert!(terrain.contains("@else\nindirect += flat_ambient;"));
+}
+
 fn test_buffer(
     meshes: &mut Assets<Mesh>,
     cache: &mut PatchMeshes,
