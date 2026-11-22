@@ -6,7 +6,10 @@ use bevy::{
     render::{
         ExtractSchedule, RenderApp,
         diagnostic::{DiagnosticsRecorder, RawGpuPassSpans, RawGpuSpans, RenderDiagnosticsPlugin},
-        renderer::{RenderGraph, RenderGraphSystems},
+        renderer::{
+            PendingCommandBuffers, QueueSubmitSnapshot, RenderGraph, RenderGraphSystems,
+            RenderQueue,
+        },
     },
 };
 use std::{
@@ -21,6 +24,8 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+
+mod lighting;
 
 const CAPACITY: usize = 8;
 
@@ -39,6 +44,7 @@ struct Expected(Arc<Counts>);
 struct Tag {
     row: u64,
     serial: u64,
+    submission: Result<QueueSubmitSnapshot, &'static str>,
 }
 
 struct Packet(Tag, RawGpuSpans);
@@ -95,6 +101,8 @@ struct Capture {
     sink: Sink,
     serial: u64,
     extracted: Option<Tag>,
+    at_extract: Option<Boundary>,
+    before_submit: Option<Boundary>,
 }
 
 impl Capture {
@@ -135,13 +143,20 @@ pub(crate) fn install(app: &mut App, dir: &Path) -> io::Result<JoinHandle<io::Re
             sink: Sink { tx, counts },
             serial: 0,
             extracted: None,
+            at_extract: None,
+            before_submit: None,
         })
         .add_systems(ExtractSchedule, latch.after(extract_row))
         .add_systems(
             RenderGraph,
-            submit
-                .after(RenderGraphSystems::Submit)
-                .before(RenderGraphSystems::Finish),
+            (
+                before_submit
+                    .after(RenderGraphSystems::Render)
+                    .before(RenderGraphSystems::Submit),
+                submit
+                    .after(RenderGraphSystems::Submit)
+                    .before(RenderGraphSystems::Finish),
+            ),
         );
     Ok(worker)
 }
@@ -153,9 +168,57 @@ fn count_rows(route: Res<TerrainFlightRoute>, expected: Res<Expected>) {
         .store(route.recorded_rows(), Relaxed);
 }
 
-fn latch(timing: Res<Timing>, mut capture: ResMut<Capture>) {
+#[derive(Clone, Copy)]
+struct Boundary {
+    queue: QueueSubmitSnapshot,
+    drains: u64,
+}
+
+fn boundary(queue: &RenderQueue, pending: &PendingCommandBuffers) -> Option<Boundary> {
+    Some(Boundary {
+        queue: queue.submission_snapshot()?,
+        drains: pending.observed_drains()?,
+    })
+}
+
+fn submitted_batch(
+    start: Option<Boundary>,
+    before: Option<Boundary>,
+    after: Option<Boundary>,
+) -> Result<QueueSubmitSnapshot, &'static str> {
+    let (Some(start), Some(before), Some(after)) = (start, before, after) else {
+        return Err("missing_submit_boundary");
+    };
+    if start.queue.queue_id != before.queue.queue_id
+        || before.queue.queue_id != after.queue.queue_id
+    {
+        return Err("queue_changed");
+    }
+    if start.drains != before.drains {
+        return Err("early_pending_drain");
+    }
+    if after.drains.checked_sub(before.drains) != Some(1) {
+        return Err("pending_drain_count");
+    }
+    if after.queue.submitted.checked_sub(before.queue.submitted) != Some(1) {
+        return Err("queue_submit_count");
+    }
+    Ok(after.queue)
+}
+
+fn latch(
+    timing: Res<Timing>,
+    mut capture: ResMut<Capture>,
+    mut queue: ResMut<RenderQueue>,
+    mut pending: ResMut<PendingCommandBuffers>,
+) {
     capture.close_unsubmitted();
     capture.serial += 1;
+    capture.before_submit = None;
+    capture.at_extract = Some(Boundary {
+        queue: queue.observe_submissions(),
+        drains: pending.observe_drains(),
+    });
     capture.extracted = timing
         .timeline
         .frame
@@ -164,13 +227,28 @@ fn latch(timing: Res<Timing>, mut capture: ResMut<Capture>) {
         .map(|f| Tag {
             row: f.row(),
             serial: capture.serial,
+            submission: Err("not_submitted"),
         });
 }
 
-fn submit(mut c: ResMut<Capture>, mut recorder: ResMut<DiagnosticsRecorder>) {
-    let Some(tag) = c.extracted.take() else {
+fn before_submit(
+    mut c: ResMut<Capture>,
+    queue: Res<RenderQueue>,
+    pending: Res<PendingCommandBuffers>,
+) {
+    c.before_submit = boundary(&queue, &pending);
+}
+
+fn submit(
+    mut c: ResMut<Capture>,
+    mut recorder: ResMut<DiagnosticsRecorder>,
+    queue: Res<RenderQueue>,
+    pending: Res<PendingCommandBuffers>,
+) {
+    let Some(mut tag) = c.extracted.take() else {
         return;
     };
+    tag.submission = submitted_batch(c.at_extract, c.before_submit, boundary(&queue, &pending));
     let counts = &c.sink.counts;
     if counts
         .inflight
@@ -197,11 +275,13 @@ fn write_stream(
 ) -> io::Result<()> {
     writeln!(
         csv,
-        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans"
+        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks"
     )?;
     let (mut frames, mut spans, mut max_row) = (0u64, 0u64, 0u64);
     let mut frame_status_counts = BTreeMap::<&'static str, u64>::new();
     let mut span_status_counts = BTreeMap::<&'static str, u64>::new();
+    let mut submission_counts = BTreeMap::<&'static str, u64>::new();
+    let mut environment_counts = BTreeMap::<&'static str, u64>::new();
     let mut omitted_spans = 0u64;
     for Packet(tag, result) in rx {
         ledger.seek(SeekFrom::Start(tag.row - 1))?;
@@ -217,15 +297,32 @@ fn write_stream(
         };
         *frame_status_counts.entry(frame_status).or_default() += 1;
         omitted_spans += result.omitted as u64;
+        let environment = lighting::environment_ticks(&result, tag.submission.is_ok());
+        let (queue_id, submission_id, submit_status) = match tag.submission {
+            Ok(observed) => (
+                observed.queue_id.to_string(),
+                observed.submitted.to_string(),
+                "confirmed",
+            ),
+            Err(reason) => (String::new(), String::new(), reason),
+        };
+        let environment_status = environment.as_ref().err().copied().unwrap_or("ok");
+        *submission_counts.entry(submit_status).or_default() += 1;
+        *environment_counts.entry(environment_status).or_default() += 1;
         writeln!(
             csv,
-            "{},{},frame,{},,,,,,,{},,{},{}",
+            "{},{},frame,{},,,,,,,{},,{},{},{queue_id},{submission_id},{submit_status},,{},{}",
             tag.row,
             tag.serial,
             frame_status,
             result.period_ns,
             result.spans.len(),
-            result.omitted
+            result.omitted,
+            environment_status,
+            environment
+                .ok()
+                .map(|ticks| ticks.to_string())
+                .unwrap_or_default()
         )?;
         for span in result.spans {
             spans += 1;
@@ -263,6 +360,12 @@ fn write_stream(
             } else {
                 write!(csv, ",{},,,", result.period_ns)?;
             }
+            if let Some(owner) = span.pending_owner {
+                write!(csv, ",{queue_id},{submission_id},{submit_status},")?;
+                write!(csv, "\"{}\",,", owner.replace('"', "\"\""))?;
+            } else {
+                write!(csv, ",,,unattributed,,,")?;
+            }
             writeln!(csv)?;
         }
     }
@@ -273,19 +376,29 @@ fn write_stream(
     for row in 1..=expected {
         let mut flag = [0];
         if ledger.read(&mut flag)? == 0 || flag[0] == 0 {
-            writeln!(csv, "{row},,frame,observation_gap,,,,,,,,,,")?;
+            writeln!(
+                csv,
+                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,"
+            )?;
             gaps += 1;
         }
     }
     csv.flush()?;
     frame_status_counts.insert("observation_gap", gaps);
+    *submission_counts
+        .entry("missing_submit_boundary")
+        .or_default() += gaps;
+    *environment_counts.entry("unobserved").or_default() += gaps;
     serde_json::to_writer_pretty(
         summary,
         &serde_json::json!({
             "expected_rows":expected,"reported_frames":frames,"spans":spans,"observation_gaps":gaps,
             "frame_status_counts":frame_status_counts,"span_status_counts":span_status_counts,"omitted_spans":omitted_spans,
             "writer_offers_lost":counts.writer_full.load(Relaxed),"inflight_limit":counts.inflight_full.load(Relaxed),
-            "inflight_capacity":CAPACITY,"writer_frame_queue_capacity":CAPACITY,"ordinal":"recorder close order within one submission",
+            "inflight_capacity":CAPACITY,"writer_frame_queue_capacity":CAPACITY,"ordinal":"recorder close order within one recorder frame",
+            "submission_status_counts":submission_counts,"environment_filter_status_counts":environment_counts,
+            "submission_scope":"returned calls through the observed RenderApp RenderQueue; IDs local to this capture and queue; attribution requires one nonempty pending drain and one submit in the graph submit set, with no earlier drain since extraction",
+            "environment_scope":"union of explicitly owned environment_map_filter intervals on that submission; zero means no tagged environment passes in a complete recording; other lighting, direct queue writes and readbacks remain uncovered",
             "time_scope":"nested spans overlap; duplicate paths are distinct; no inferred camera identity"
         }),
     )?;
@@ -308,6 +421,7 @@ mod tests {
             let spans = (0..2)
                 .map(|ordinal| RawGpuSpan {
                     ordinal,
+                    pending_owner: Some("environment_map_filter"),
                     path: "view/opaque".into(),
                     kind: "render",
                     begin: Some(tick),
@@ -316,7 +430,14 @@ mod tests {
                 })
                 .collect();
             tx.send(Packet(
-                Tag { row, serial },
+                Tag {
+                    row,
+                    serial,
+                    submission: Ok(QueueSubmitSnapshot {
+                        queue_id: 3,
+                        submitted: serial + 12,
+                    }),
+                },
                 RawGpuSpans {
                     status: "mapped",
                     period_ns: 0.5,
@@ -335,7 +456,7 @@ mod tests {
             .skip(1)
             .map(|l| l.split(',').collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        assert!(rows.iter().all(|r| r.len() == 14));
+        assert!(rows.iter().all(|r| r.len() == 20));
         assert_eq!(&rows[0][..4], &["3", "41", "frame", "mapped"]);
         assert_eq!(&rows[3][..4], &["1", "39", "frame", "mapped"]);
         assert_eq!(&rows[1][4..7], &["0", "render", "\"render/view/opaque\""]);
@@ -343,11 +464,62 @@ mod tests {
         assert_eq!(rows[1][7], tick.to_string());
         assert_eq!(rows[1][8], (tick + 3).to_string());
         assert_eq!(&rows[1][9..12], &["3", "0.5", "1.5"]);
+        assert_eq!(&rows[0][14..20], &["3", "53", "confirmed", "", "ok", "3"]);
+        assert_eq!(
+            &rows[1][14..18],
+            &["3", "53", "confirmed", "\"environment_map_filter\""]
+        );
         assert_eq!(&rows[6][..4], &["2", "", "frame", "observation_gap"]);
         assert_eq!(&rows[7][..4], &["4", "", "frame", "observation_gap"]);
         let json: serde_json::Value = serde_json::from_slice(&summary).unwrap();
         assert_eq!(json["reported_frames"], 2);
+        assert_eq!(json["environment_filter_status_counts"]["unobserved"], 2);
+        assert_eq!(json["submission_status_counts"]["confirmed"], 2);
         assert_eq!(json["observation_gaps"], 2);
+    }
+
+    #[test]
+    fn attribution_requires_a_single_graph_drain_and_submit_on_the_same_queue() {
+        let point = |queue_id, submitted, drains| {
+            Some(Boundary {
+                queue: QueueSubmitSnapshot {
+                    queue_id,
+                    submitted,
+                },
+                drains,
+            })
+        };
+        let start = point(7, 35, 12);
+        let before = point(7, 40, 12);
+        let after = point(7, 41, 13);
+        assert_eq!(
+            submitted_batch(start, before, after),
+            Ok(after.unwrap().queue)
+        );
+        assert_eq!(
+            submitted_batch(None, before, after),
+            Err("missing_submit_boundary")
+        );
+        assert_eq!(
+            submitted_batch(start, before, point(8, 41, 13)),
+            Err("queue_changed")
+        );
+        assert_eq!(
+            submitted_batch(start, point(7, 40, 13), after),
+            Err("early_pending_drain")
+        );
+        for drains in [12, 14] {
+            assert_eq!(
+                submitted_batch(start, before, point(7, 41, drains)),
+                Err("pending_drain_count")
+            );
+        }
+        for submitted in [40, 42] {
+            assert_eq!(
+                submitted_batch(start, before, point(7, submitted, 13)),
+                Err("queue_submit_count")
+            );
+        }
     }
 
     #[test]
@@ -360,10 +532,21 @@ mod tests {
         };
         counts.inflight.store(1, Relaxed);
         drop(Ticket {
-            tag: Some(Tag { row: 2, serial: 5 }),
+            tag: Some(Tag {
+                row: 2,
+                serial: 5,
+                submission: Err("not_submitted"),
+            }),
             sink: sink.clone(),
         });
-        sink.send(Tag { row: 3, serial: 6 }, status("not_submitted"));
+        sink.send(
+            Tag {
+                row: 3,
+                serial: 6,
+                submission: Err("not_submitted"),
+            },
+            status("not_submitted"),
+        );
         let Packet(tag, p) = rx.recv().unwrap();
         assert_eq!((tag.row, tag.serial, p.status), (2, 5, "pending_at_exit"));
         assert_eq!(counts.inflight.load(Relaxed), 0);
