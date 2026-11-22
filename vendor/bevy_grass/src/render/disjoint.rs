@@ -5,6 +5,7 @@ use std::time::Duration;
 use bevy::app::{App, Plugin};
 use bevy::camera::Camera3d;
 use bevy::ecs::{prelude::*, system::SystemParam, world::WorldId};
+use bevy::log::trace;
 use bevy::math::{Vec2, Vec3, Vec3Swizzles};
 
 mod bounds;
@@ -118,13 +119,28 @@ fn begin(
         || stats.edits.waiting != 0
         || owners.iter().len() != tables.slots.len()
     {
+        trace!(
+            "grass clearance owner-table dirty={} fields_dropped={} species_dropped={} edits_pending={} owners={} slots={} table={}",
+            dirty.pending(),
+            stats.tables.fields_dropped,
+            stats.tables.species_dropped,
+            stats.edits.waiting,
+            owners.iter().len(),
+            tables.slots.len(),
+            tables.version
+        );
         return;
     }
     for slot in tables.slots.iter() {
         if start.elapsed() >= budget.0 {
+            trace!(
+                "grass clearance owner deadline at {:?}, budget={:?}",
+                slot.entity, budget.0
+            );
             return;
         }
         let Ok((field, transform, overrides)) = owners.get(slot.entity) else {
+            trace!("grass clearance missing owner {:?}", slot.entity);
             return;
         };
         let height = match &field.ground {
@@ -132,21 +148,44 @@ fn begin(
             GrassGround::Heightmap { image, .. } => Some(image.id()),
             GrassGround::Mesh { .. } => {
                 let Some(image) = grounds.image(slot.entity) else {
+                    trace!(
+                        "grass clearance pending ground image owner={:?}",
+                        slot.entity
+                    );
                     return;
                 };
                 Some(image.id())
             }
         };
         if height != slot.height_image() {
+            trace!(
+                "grass clearance owner ground changed owner={:?} current={height:?} table={:?}",
+                slot.entity,
+                slot.height_image()
+            );
             return;
         }
-        if field.is_changed() || transform.is_changed() || overrides.is_some_and(|v| v.is_changed())
+        if field.is_changed()
+            || transform.is_changed()
+            || overrides.as_ref().is_some_and(|v| v.is_changed())
         {
+            trace!(
+                "grass clearance changed owner={:?} field={} transform={} overrides={}",
+                slot.entity,
+                field.is_changed(),
+                transform.is_changed(),
+                overrides.is_some_and(|v| v.is_changed())
+            );
             return;
         }
     }
     if start.elapsed() < budget.0 {
         frame.owners = Some(tables.version);
+    } else {
+        trace!(
+            "grass clearance deadline after owner join, budget={:?}",
+            budget.0
+        );
     }
 }
 
@@ -173,6 +212,7 @@ pub struct GrassDisjointness<'w, 's> {
 }
 
 type BladeView = (
+    Entity,
     Option<&'static GrassViewBuffers>,
     Option<&'static GrassViewBindGroups>,
     Option<&'static ExtractedView>,
@@ -195,6 +235,13 @@ impl GrassDisjointness<'_, '_> {
         let (Some(frame), Some(support), Some(grass), Some(shared)) =
             (&self.frame, &self.support, &self.extracted, &self.shared)
         else {
+            trace!(
+                "grass clearance missing resource frame={} support={} extracted={} shared={}",
+                self.frame.is_some(),
+                self.support.is_some(),
+                self.extracted.is_some(),
+                self.shared.is_some()
+            );
             return None;
         };
         if !min.is_finite()
@@ -209,12 +256,27 @@ impl GrassDisjointness<'_, '_> {
             || shared.chunk_count as usize != grass.tables.chunks.len()
             || Instant::now() >= deadline
         {
+            trace!(
+                "grass clearance submission={} domain={min:?}..{max:?} support={} owners={:?} extracted={} uploaded={} chunks={}/{} prepared={} all_views_generated={} patch_rows_pending={} expired={}",
+                frame.sequence,
+                support.is_supported(),
+                frame.owners,
+                grass.tables.version,
+                shared.uploaded_version,
+                shared.chunk_count,
+                grass.tables.chunks.len(),
+                frame.prepared,
+                frame.all_views_generated,
+                !grass.mask_patches.is_empty(),
+                Instant::now() >= deadline
+            );
             return None;
         }
 
         let mut body = 0_f32;
         for field in grass.tables.fields.iter() {
             if Instant::now() >= deadline {
+                trace!("grass clearance deadline in field scan");
                 return None;
             }
             let Some(radius) = body_radius(
@@ -224,6 +286,10 @@ impl GrassDisjointness<'_, '_> {
                 grass.wind.strength,
                 grass.wind.flutter,
             ) else {
+                trace!(
+                    "grass clearance unsupported blade shape={:?} form={:?} motion={:?} wind_strength={} flutter={}",
+                    field.shape, field.form, field.motion, grass.wind.strength, grass.wind.flutter
+                );
                 return None;
             };
             body = body.max(radius);
@@ -231,7 +297,16 @@ impl GrassDisjointness<'_, '_> {
 
         let mut any_view = false;
         let mut reach = body;
-        for (buffers, groups, view, has_view_uniform, camera, jitter, disabled) in &self.views {
+        for (entity, buffers, groups, view, has_view_uniform, camera, jitter, disabled) in
+            &self.views
+        {
+            trace!(
+                "grass clearance view render_entity={entity:?} retained={:?} camera3d={camera} disabled={disabled} buffers={} groups={} view_uniform={has_view_uniform} jitter={jitter} viewport={:?}",
+                view.map(|v| v.retained_view_entity),
+                buffers.is_some(),
+                groups.is_some(),
+                view.map(|v| v.viewport)
+            );
             let (Some(buffers), Some(groups), Some(view)) = (buffers, groups, view) else {
                 return None;
             };
@@ -242,10 +317,23 @@ impl GrassDisjointness<'_, '_> {
                 || buffers.uniform.buffer().is_none()
                 || Instant::now() >= deadline
             {
+                trace!(
+                    "grass clearance unprepared view {entity:?} draw_group={} grass_uniform={} expired={}",
+                    groups.draw.is_some(),
+                    buffers.uniform.buffer().is_some(),
+                    Instant::now() >= deadline
+                );
                 return None;
             }
             let data = buffers.uniform.get();
             let Some(pixel_width) = color_width(data, view, jitter) else {
+                trace!(
+                    "grass clearance invalid pixel bounds view={entity:?} packing={:?} height={} min_px={} projection_x={}",
+                    data.instance_origin,
+                    data.limits.w,
+                    data.min_width_px,
+                    view.clip_from_view.x_axis.x
+                );
                 return None;
             };
             // Use the sum instead of max so one pad covers blade thickness and
@@ -257,6 +345,10 @@ impl GrassDisjointness<'_, '_> {
             // Every u16 root decoded by this producer lies in its own window,
             // including root clamping, quantization and indirect bucket spill.
             if !apart(min.xz(), max.xz(), origin - half, origin + half, pad) {
+                trace!(
+                    "grass clearance packing overlap view={entity:?} packing={:?} radius={} distance_offset={} pad={pad} pixel_width={pixel_width} body={body} domain={min:?}..{max:?}",
+                    data.instance_origin, data.radius, data.distance_offset
+                );
                 return None;
             }
             any_view = true;
@@ -265,6 +357,7 @@ impl GrassDisjointness<'_, '_> {
         // radius, layer, mask, generation capacity or frustum excludes them.
         for field in grass.tables.fields.iter() {
             if Instant::now() >= deadline {
+                trace!("grass clearance deadline in field scan");
                 return None;
             }
             if !owner_apart(
@@ -275,9 +368,17 @@ impl GrassDisjointness<'_, '_> {
                 field.extent.truncate().truncate(),
                 reach,
             ) {
+                trace!(
+                    "grass clearance owner overlaps or unsupported min={:?} axis={:?} extent={:?} reach={reach} domain={min:?}..{max:?}",
+                    field.min_corner, field.axis, field.extent
+                );
                 return None;
             }
         }
+        trace!(
+            "grass clearance final any_view={any_view} expired={}",
+            Instant::now() >= deadline
+        );
         (any_view && Instant::now() < deadline).then_some(GrassAbsence {
             world: frame.world?,
             submission: frame.sequence,
