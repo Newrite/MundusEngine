@@ -50,6 +50,33 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(split_graph(m.intervals,20,65),(10,45,15,1,1))
         self.assertIsNone(category("camera_schedule", "camera_schedule", {"role":"scene_cube_face_1","generation":"","eye":"5"}))
 
+    def test_private_shadow_passes_require_physical_camera_submit_and_generation(self):
+        f = header() | {"span_count":"4"}
+        c2 = "shadow_overlay_c2"
+        c3 = "shadow_overlay_c3"
+        spans = [raw("camera_schedule","camera_schedule",0,15,100),
+                 raw("","per_view_shadow_pass",1,24,68),
+                 raw(c2,"per_view_shadow_pass/"+c2,2,30,40,"19"),
+                 raw(c3,c3,3,64,81,"19")]
+        views = {s["ordinal"]:witness(s,"main_eye") for s in spans}
+        m = packet(f,spans,views,GRAPH)
+        self.assertEqual(m.intervals,[(24,81)])
+        self.assertEqual(m.updates,[(30,40),(64,81)])
+        self.assertEqual(m.jobs,[])
+        self.assertEqual([(v["cascade"],v["atlas_generation"],v["ordinal"]) for v in m.overlays],
+                         [(2,19,2),(3,19,3)])
+        self.assertEqual(m.components[c2],[(30,40)])
+        self.assertEqual(m.components[c3],[(64,81)])
+        for key,value,error in (("job_id","","generation_or_stage"),
+                                ("submission_id","32","owner_submit_mismatch")):
+            with self.assertRaisesRegex(ValueError,error):
+                packet(f,[*spans[:3],spans[3] | {key:value}],views,GRAPH)
+        with self.assertRaisesRegex(ValueError,"unconfirmed_overlay_camera"):
+            packet(f,spans,{k:v for k,v in views.items() if k!="3"},GRAPH)
+        no_overlay=packet(f | {"span_count":"2"},spans[:2],{k:views[k] for k in ("0","1")},GRAPH)
+        self.assertEqual(no_overlay.overlays,[])
+        self.assertNotIn(c2,no_overlay.components)
+
     def test_job_submit_join_and_uncovered_stages(self):
         f = header()
         s = raw("rtgi_blas","rtgi_blas",0,17,32,"7")
