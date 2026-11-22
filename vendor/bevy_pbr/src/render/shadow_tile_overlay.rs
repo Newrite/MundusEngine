@@ -2,9 +2,9 @@
 //! An incomplete private pass is never a replacement for the stock attachment.
 use crate::{
     CORE_3D_SHADOW_MAP_FORMAT, DrawDepthOnlyPrepass, DrawPrepass, DrawShadowMesh,
-    ExtractedDirectionalLight, LightEntity, PreparedMaterial, RenderMaterialInstances,
-    RenderMeshInstances, Shadow, ShadowView, StandardMaterial, StaticInstanceDraw,
-    StaticMeshInstanceBuffers, StaticMeshShadowLods,
+    ExtractedDirectionalLight, LightEntity, PairedShadowCards, PreparedMaterial,
+    RenderMaterialInstances, RenderMeshInstances, Shadow, ShadowDrawGeometry, ShadowView,
+    StandardMaterial, StaticInstanceDraw, StaticMeshInstanceBuffers, StaticMeshShadowLods,
 };
 use bevy_asset::AssetId;
 use bevy_diagnostic::FrameCount;
@@ -156,6 +156,8 @@ pub struct OpaqueShadowDraw {
     pub entity: MainEntity,
     pub render_entity: Entity,
     pub mesh: AssetId<Mesh>,
+    /// Mesh whose physical index range is actually drawn in this view.
+    pub effective_mesh: AssetId<Mesh>,
     pub material: AssetId<StandardMaterial>,
     pub command: DrawFunctionId,
     pub cached_pipeline: CachedRenderPipelineId,
@@ -169,6 +171,26 @@ pub struct OpaqueShadowDraw {
     pub index_buffer: BufferId,
     pub index_format: IndexFormat,
     pub indices: Range<u32>,
+}
+
+impl OpaqueShadowDraw {
+    /// Inspect the actual geometry of a prepared opaque unbatchable direct item.
+    /// This read-only witness can include a stock LOD substitution. It does not
+    /// assert that any atlas contains the effective range or allow its omission.
+    pub fn resolved(
+        world: &World,
+        view: &ShadowOverlayView,
+        item: &Shadow,
+        kind: PreparedBinnedItemKind,
+        source: OpaqueShadowSource,
+    ) -> Option<Self> {
+        if kind != PreparedBinnedItemKind::Unbatchable
+            || ShadowOverlayView::prepared(world, view.view).as_ref() != Some(view)
+        {
+            return None;
+        }
+        resolved_opaque_draw(world, view, item, source, &StockCommands::get(world)?, true).ok()
+    }
 }
 
 /// One prepared phase item in exactly the order used by the stock pass.
@@ -478,6 +500,17 @@ fn opaque_draw(
     source: OpaqueShadowSource,
     stock: &StockCommands,
 ) -> Result<OpaqueShadowDraw, OpaqueShadowMismatch> {
+    resolved_opaque_draw(world, view, item, source, stock, false)
+}
+
+fn resolved_opaque_draw(
+    world: &World,
+    view: &ShadowOverlayView,
+    item: &Shadow,
+    source: OpaqueShadowSource,
+    stock: &StockCommands,
+    allow_shadow_lod: bool,
+) -> Result<OpaqueShadowDraw, OpaqueShadowMismatch> {
     use OpaqueShadowMismatch::*;
     let entity = item.main_entity();
     let mesh = source.mesh;
@@ -494,15 +527,14 @@ fn opaque_draw(
     {
         return Err(QueueItem);
     }
-    if world
-        .get_resource::<StaticMeshShadowLods>()
-        .is_some_and(|lod| {
-            lod.prepared_view() == Some(view.view) && lod.effective_candidate(mesh) != mesh
+    let lods = world.get_resource::<StaticMeshShadowLods>();
+    if !allow_shadow_lod
+        && lods.is_some_and(|lods| {
+            lods.prepared_view() == Some(view.view) && lods.effective_candidate(mesh) != mesh
         })
     {
         return Err(ShadowLod);
     }
-
     let pipelines = world.get_resource::<PipelineCache>().ok_or(Pipeline)?;
     let pipeline = pipelines
         .get_render_pipeline(key.pipeline)
@@ -540,17 +572,17 @@ fn opaque_draw(
     if instances.is_empty() || instances.len() != source.members as usize {
         return Err(ModelRange);
     }
-    let material = world
+    let material_instances = world
         .get_resource::<RenderMaterialInstances>()
-        .and_then(|materials| materials.mesh_material(entity))
         .ok_or(Material)?;
+    let material = material_instances.mesh_material(entity).ok_or(Material)?;
     if material != source.material.untyped() {
         return Err(Material);
     }
-    let material = world
+    let prepared = world
         .get_resource::<ErasedRenderAssets<PreparedMaterial>>()
-        .and_then(|materials| materials.get(material))
         .ok_or(Material)?;
+    let material = prepared.get(material).ok_or(Material)?;
     // A masked group also needs the exact bound alpha view and sampler stamp.
     if !matches!(material.properties.alpha_mode, AlphaMode::Opaque)
         || key.material_bind_group_index != reads_material.then_some(material.binding.group.0)
@@ -570,10 +602,28 @@ fn opaque_draw(
     } else {
         None
     };
-    let render_mesh = world
+    let meshes = world
         .get_resource::<RenderAssets<RenderMesh>>()
-        .and_then(|meshes| meshes.get(mesh))
         .ok_or(MeshBuffers)?;
+    let allocator = world.get_resource::<MeshAllocator>().ok_or(MeshBuffers)?;
+    let geometry = DrawShadowMesh::geometry_override(
+        item,
+        view.view,
+        mesh,
+        lods,
+        world.get_resource::<PairedShadowCards>(),
+        material_instances,
+        prepared,
+        meshes,
+        allocator,
+        pipelines,
+    )
+    .or_else(|| ShadowDrawGeometry::get(mesh, meshes, allocator))
+    .ok_or(MeshBuffers)?;
+    if !allow_shadow_lod && geometry.id != mesh {
+        return Err(ShadowLod);
+    }
+    let (render_mesh, vertex, index) = geometry.stock_indexed().ok_or(MeshBuffers)?;
     if render_mesh.has_morph_targets()
         || render_mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
         || render_mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
@@ -587,9 +637,6 @@ fn opaque_draw(
     else {
         return Err(MeshBuffers);
     };
-    let allocator = world.get_resource::<MeshAllocator>().ok_or(MeshBuffers)?;
-    let vertex = allocator.mesh_vertex_slice(&mesh).ok_or(MeshBuffers)?;
-    let index = allocator.mesh_index_slice(&mesh).ok_or(MeshBuffers)?;
     let end = index.range.start.checked_add(count).ok_or(MeshBuffers)?;
     if count == 0 || end > index.range.end {
         return Err(MeshBuffers);
@@ -598,6 +645,7 @@ fn opaque_draw(
         entity,
         render_entity: item.entity(),
         mesh,
+        effective_mesh: geometry.id,
         material: source.material,
         command: key.draw_function,
         cached_pipeline: key.pipeline,

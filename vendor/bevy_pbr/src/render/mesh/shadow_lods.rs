@@ -13,7 +13,7 @@ pub struct ShadowDrawGeometry<'a> {
 }
 
 impl<'a> ShadowDrawGeometry<'a> {
-    pub(super) fn get(
+    pub(crate) fn get(
         id: AssetId<Mesh>,
         meshes: &'a RenderAssets<RenderMesh>,
         allocator: &'a MeshAllocator,
@@ -31,6 +31,15 @@ impl<'a> ShadowDrawGeometry<'a> {
             index,
             paired: None,
         })
+    }
+
+    pub(crate) fn stock_indexed(
+        &self,
+    ) -> Option<(&RenderMesh, &MeshBufferSlice<'a>, &MeshBufferSlice<'a>)> {
+        if self.paired.is_some() {
+            return None;
+        }
+        Some((self.mesh, &self.vertex, self.index.as_ref()?))
     }
 
     /// Number of indexed triangles in the compatible alternate.
