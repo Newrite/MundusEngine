@@ -753,7 +753,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         );
     }
     if let Some(editor) = author {
-        app.insert_resource(editor);
+        app.insert_resource(editor).add_systems(
+            Update,
+            stream::apply_sun_edits
+                .after(stream::stream_spaces)
+                .before(skin::animate),
+        );
         if edit_route.is_none()
             && large_edit_route.is_none()
             && authoring_route.is_none()

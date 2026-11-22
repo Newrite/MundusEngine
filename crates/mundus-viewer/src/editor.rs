@@ -11,8 +11,8 @@ use crate::{Pilot, SceneIndex, stream::Stream, terrain::TerrainStream};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use mundus_world::{
-    EditorChange, Placement, PlacementMarker, Portal, PortalEndpoint, Pose, Space, TerrainBrush,
-    TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError,
+    EditorChange, Placement, PlacementMarker, Portal, PortalEndpoint, Pose, Space, Sun,
+    TerrainBrush, TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError,
 };
 
 pub(crate) mod lighting;
@@ -140,6 +140,13 @@ impl EndpointDraft {
     }
 }
 
+struct SunDraft {
+    space: String,
+    source: Sun,
+    direction: [f32; 3],
+    illuminance: f32,
+}
+
 #[derive(Resource)]
 pub struct Editor {
     pub world: WorldEditor,
@@ -150,6 +157,7 @@ pub struct Editor {
     placement_rows_submitted: usize,
     portal: Option<String>,
     portal_draft: Option<PortalDraft>,
+    sun_draft: Option<SunDraft>,
     brush_space: String,
     center: [f32; 2],
     radius: f32,
@@ -178,6 +186,7 @@ impl Editor {
             placement_rows_submitted: 0,
             portal: None,
             portal_draft: None,
+            sun_draft: None,
             brush_space: String::new(),
             center: [0.; 2],
             radius: 1.5,
@@ -445,10 +454,53 @@ impl Editor {
         self.feedback(result, index, stream)
     }
 
+    fn sun(&mut self, ui: &mut egui::Ui, space: &str) -> Result<bool, WorldError> {
+        let Some(source) = self.world.scene(space).and_then(|scene| scene.sun) else {
+            self.sun_draft = None;
+            return Ok(false);
+        };
+        if self
+            .sun_draft
+            .as_ref()
+            .is_none_or(|draft| draft.space != space || draft.source != source)
+        {
+            self.sun_draft = Some(SunDraft {
+                space: space.to_owned(),
+                source,
+                direction: source.direction,
+                illuminance: source.illuminance,
+            });
+        }
+        let draft = self.sun_draft.as_mut().expect("sun draft");
+        let applied = ui.collapsing("Authored sun", |ui| {
+            ui.label("Direction light travels");
+            coordinates(ui, &mut draft.direction, &["X ", "Y ", "Z "]);
+            ui.horizontal(|ui| {
+                ui.label("Illuminance");
+                ui.add(
+                    egui::DragValue::new(&mut draft.illuminance)
+                        .speed(25.)
+                        .suffix(" lx"),
+                );
+            });
+            let changed =
+                draft.direction != source.direction || draft.illuminance != source.illuminance;
+            ui.add_enabled(changed, egui::Button::new("Apply sun"))
+                .clicked()
+        });
+        if applied.body_returned == Some(true) {
+            self.world
+                .set_sun(space, draft.direction, draft.illuminance)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub(crate) fn undo(&mut self, index: &mut SceneIndex, stream: &mut Stream) -> bool {
         let changed = self.world.undo();
         if changed {
             self.portal_draft = None;
+            self.sun_draft = None;
         }
         self.feedback(Ok(changed), index, stream)
     }
@@ -457,6 +509,7 @@ impl Editor {
         let changed = self.world.redo();
         if changed {
             self.portal_draft = None;
+            self.sun_draft = None;
         }
         self.feedback(Ok(changed), index, stream)
     }
@@ -479,6 +532,7 @@ impl Editor {
                         *index = SceneIndex::new(Arc::new(self.world.index().clone()));
                     }
                     EditorChange::Placement { space } => stream.placement_changed(&space),
+                    EditorChange::Sun { space, sun } => stream.sun_changed(&space, sun),
                     EditorChange::Terrain {
                         space,
                         pages,
@@ -604,6 +658,9 @@ fn show_panel(
             editor.feedback(result, index, stream);
             ui.separator();
             let result = editor.opening(ui, space);
+            editor.feedback(result, index, stream);
+            ui.separator();
+            let result = editor.sun(ui, space);
             editor.feedback(result, index, stream);
             ui.separator();
             if let Some(brush) = editor.terrain(ui, space) {

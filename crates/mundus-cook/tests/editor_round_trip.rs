@@ -43,6 +43,120 @@ fn cooks_identical_packed_and_loose_snapshots() {
     assert!(!failed.exists());
 }
 
+#[test]
+fn authored_sun_undo_and_redo_round_trip_through_packed_and_loose_cook() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    let base = copy_fixture(&source);
+    let user = scratch.path().join("user");
+    let pack = scratch.path().join("pack");
+    let loose = scratch.path().join("loose");
+    let edit_file = user.join(USER_LAYER_KEY);
+    let quality_file = user.join("settings/lighting-quality.json");
+    let quality = br#"{"version":1,"base":"balanced"}"#;
+    fs::create_dir_all(edit_file.parent().unwrap()).unwrap();
+    fs::create_dir_all(quality_file.parent().unwrap()).unwrap();
+    fs::write(&quality_file, quality).unwrap();
+
+    let mut editor = WorldEditor::open(|key| base.read(key)).unwrap();
+    let space = "courtyard";
+    let scene_key = editor.index().space(space).unwrap().scene.clone();
+    let original = editor.scene(space).unwrap().sun.unwrap();
+    assert!(
+        !editor
+            .set_sun(space, original.direction, original.illuminance)
+            .unwrap()
+    );
+    assert!(
+        editor
+            .set_sun(space, [0.0; 3], original.illuminance)
+            .is_err()
+    );
+    assert!(
+        editor
+            .set_sun(space, original.direction, f32::INFINITY)
+            .is_err()
+    );
+    let edited = mundus_world::Sun {
+        direction: [0.2, -0.9, -0.35],
+        illuminance: 73_000.0,
+        ..original
+    };
+    assert!(
+        editor
+            .set_sun(space, edited.direction, edited.illuminance)
+            .unwrap()
+    );
+    assert_eq!(editor.scene(space).unwrap().sun, Some(edited));
+    let stale = editor.begin_scene_load(space).unwrap();
+    editor.evict_scene(space);
+    assert!(editor.undo());
+    assert!(!editor.install_scene(stale.load(|key| base.read(key)).unwrap()));
+    let restored = editor
+        .begin_scene_load(space)
+        .unwrap()
+        .load(|key| base.read(key))
+        .unwrap();
+    assert!(editor.install_scene(restored));
+    assert_eq!(editor.scene(space).unwrap().sun, Some(original));
+
+    let save = |editor: &WorldEditor| {
+        editor
+            .write_user_layer(fs::File::create(&edit_file).unwrap())
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&edit_file).unwrap()).unwrap()
+    };
+    let undone = save(&editor);
+    assert_eq!(undone["version"], USER_LAYER_FORMAT_VERSION);
+    assert_eq!(undone["suns"], serde_json::json!([]));
+    successful_stdout(cook(&source, &pack, Some(&user)));
+    let baseline = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let sun = |vfs: &Vfs| {
+        SpaceScene::from_bytes(&vfs.read(&scene_key).unwrap())
+            .unwrap()
+            .sun
+    };
+    assert_eq!(sun(&baseline), Some(original));
+
+    assert!(editor.redo());
+    let saved = save(&editor);
+    assert_eq!(
+        saved["suns"],
+        serde_json::json!([{
+            "space": space, "direction": edited.direction, "illuminance": edited.illuminance
+        }])
+    );
+    let user_mount = Vfs::new(vec![
+        Mount::loose(&source).unwrap(),
+        Mount::loose(&user).unwrap(),
+    ]);
+    let reopened = WorldEditor::open(|key| user_mount.read(key)).unwrap();
+    assert_eq!(reopened.scene(space).unwrap().sun, Some(edited));
+
+    assert_products(cook(&source, &pack, Some(&user)), 1, 1);
+    let packed = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    successful_stdout(cook_loose(&source, &loose, Some(&user)));
+    let loose = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
+    assert_snapshot_eq(&packed, &loose);
+    assert_eq!(sun(&packed), Some(edited));
+    assert_eq!(sun(&baseline), Some(original));
+    let changed = packed
+        .keys()
+        .unwrap()
+        .into_iter()
+        .filter(|key| packed.read(key).unwrap() != baseline.read(key).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(changed, [scene_key]);
+    assert_eq!(fs::read(quality_file).unwrap(), quality);
+    assert_eq!(
+        packed
+            .read("settings/lighting-quality.json")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
 fn assert_snapshot_eq(packed: &Vfs, loose: &Vfs) {
     let keys = packed.keys().unwrap();
     assert_eq!(keys, loose.keys().unwrap());
@@ -141,6 +255,7 @@ fn overview_tiles_match_in_packed_and_loose_snapshots_and_rebuild_by_sample_depe
             "portals": [],
             "placements": [],
             "terrain_samples": changes,
+            "suns": [],
         }),
     );
     let incremental = successful_stdout(cook(&source, &pack, Some(&layer)));

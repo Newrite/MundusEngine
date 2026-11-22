@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::placement_pages;
 use crate::records::{GeometryLookup, present};
 use crate::{
-    BaseGeometry, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Terrain, TerrainBrush,
-    TerrainLayout, TerrainLod, TerrainSample, TerrainSampleChange, TextureLayout,
+    BaseGeometry, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Sun, Terrain,
+    TerrainBrush, TerrainLayout, TerrainLod, TerrainSample, TerrainSampleChange, TextureLayout,
     USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError,
     WorldIndex, WorldRepresentation, decode, encode, invalid, resource_io, resource_validation,
 };
@@ -259,6 +259,10 @@ pub enum EditorChange {
     Placement {
         space: String,
     },
+    Sun {
+        space: String,
+        sun: Sun,
+    },
     Terrain {
         space: String,
         pages: BTreeSet<[u32; 2]>,
@@ -333,6 +337,11 @@ impl LoadedAuthoringScene {
                     SparseValue::new(change.before, change.after),
                 );
             }
+        }
+        if let Some(change) = self.changes.sun
+            && change.before != change.after
+        {
+            journal.sun = Some(SparseValue::new(change.before, change.after));
         }
         journal.update_baseline(self.resident.digest);
         journal
@@ -421,7 +430,7 @@ impl WorldEditor {
             .pending
             .get(space)
             .cloned()
-            .unwrap_or_else(|| Arc::new(journal.map(SceneJournal::edits).unwrap_or_default()));
+            .unwrap_or_else(|| Arc::new(journal.map(|j| j.edits(space)).unwrap_or_default()));
         Ok(AuthoringSceneRequest {
             index: Arc::clone(&self.index),
             geometry: Arc::clone(&self.geometry),
@@ -594,6 +603,39 @@ impl WorldEditor {
         Ok(true)
     }
 
+    /// Change the existing authored sun as one undoable operation.
+    pub fn set_sun(
+        &mut self,
+        space: &str,
+        direction: [f32; 3],
+        illuminance: f32,
+    ) -> Result<bool, WorldError> {
+        let before = self
+            .require_resident(space)?
+            .sun
+            .ok_or_else(|| invalid(format!("space {space} has no authored sun")))?;
+        let after = Sun {
+            direction,
+            illuminance,
+            ..before
+        };
+        after.validate(space)?;
+        if before == after {
+            return Ok(false);
+        }
+        let journal = self.journals.entry(space.to_owned()).or_default();
+        journal
+            .sun
+            .get_or_insert_with(|| SparseValue::new(before, before))
+            .history += 1;
+        journal.baseline = Some(self.scenes[space].digest);
+        self.record(Edit::Sun {
+            space: space.to_owned(),
+            change: SunChange { before, after },
+        });
+        Ok(true)
+    }
+
     pub fn apply_terrain_brush(
         &mut self,
         space: &str,
@@ -696,6 +738,7 @@ impl WorldEditor {
             portals: Vec::new(),
             placements: Vec::new(),
             terrain_samples: Vec::new(),
+            suns: Vec::new(),
         };
         layer.portals.extend(
             self.portal_originals
@@ -705,6 +748,7 @@ impl WorldEditor {
                 }),
         );
         for (space, journal) in journals {
+            layer.suns.extend(journal.sun_override(space));
             let mut placements: Vec<_> = journal
                 .placements
                 .iter()
@@ -743,6 +787,18 @@ impl WorldEditor {
         for dropped in self.redo.drain(..) {
             match dropped {
                 Edit::Portal(_) => {}
+                Edit::Sun { space, .. } => {
+                    let journal = self
+                        .journals
+                        .get_mut(&space)
+                        .expect("journal for discarded sun command");
+                    let value = journal.sun.as_mut().expect("sun history");
+                    value.history -= 1;
+                    if value.history == 0 && value.original == value.current {
+                        journal.sun = None;
+                    }
+                    journal.release_unused_baseline();
+                }
                 Edit::Placement { space, id, .. } => {
                     let journal = self
                         .journals
@@ -785,6 +841,19 @@ impl WorldEditor {
                     &change.before
                 });
                 EditorChange::Portal
+            }
+            Edit::Sun { space, change } => {
+                let sun = if forward { change.after } else { change.before };
+                let journal = self.journals.get_mut(space).expect("sun journal");
+                journal.sun.as_mut().expect("sun history").current = sun;
+                if let Some(resident) = self.scenes.get_mut(space) {
+                    resident.scene.sun = Some(sun);
+                }
+                journal.revision += 1;
+                EditorChange::Sun {
+                    space: space.clone(),
+                    sun,
+                }
             }
             Edit::Placement {
                 space,
@@ -847,6 +916,10 @@ impl WorldEditor {
 
 enum Edit {
     Portal(Box<ValueChange<Portal>>),
+    Sun {
+        space: String,
+        change: SunChange,
+    },
     Placement {
         space: String,
         id: String,
@@ -890,6 +963,7 @@ impl<T> SparseValue<T> {
 struct SceneJournal {
     revision: u64,
     baseline: Option<blake3::Hash>,
+    sun: Option<SparseValue<Sun>>,
     placements: BTreeMap<String, (usize, SparseValue<Pose>)>,
     samples: BTreeMap<[u32; 2], SparseValue<TerrainSample>>,
 }
@@ -901,13 +975,19 @@ impl SceneJournal {
     }
 
     fn release_unused_baseline(&mut self) {
-        if self.placements.is_empty() && self.samples.is_empty() {
+        if self.sun.is_none() && self.placements.is_empty() && self.samples.is_empty() {
             self.baseline = None;
         }
     }
 
-    fn edits(&self) -> SceneEdits {
+    fn sun_override(&self, space: &str) -> Option<SunOverride> {
+        let sun = self.sun.as_ref()?;
+        SunOverride::between(space, sun.original, sun.current)
+    }
+
+    fn edits(&self, space: &str) -> SceneEdits {
         SceneEdits {
+            sun: self.sun_override(space),
             placements: self
                 .placements
                 .iter()
@@ -930,17 +1010,26 @@ struct ValueChange<T> {
     after: T,
 }
 
+#[derive(Clone, Copy)]
+struct SunChange {
+    before: Sun,
+    after: Sun,
+}
+
 #[derive(Default)]
 struct SceneChanges {
+    sun: Option<SunChange>,
     placements: Vec<ValueChange<Pose>>,
     samples: Vec<TerrainSampleChange>,
 }
 
 impl SceneChanges {
     fn changes_source(&self) -> bool {
-        self.placements
-            .iter()
-            .any(|change| !same_pose(change.before, change.after))
+        self.sun.is_some_and(|change| change.before != change.after)
+            || self
+                .placements
+                .iter()
+                .any(|change| !same_pose(change.before, change.after))
             || self
                 .samples
                 .iter()
@@ -948,6 +1037,9 @@ impl SceneChanges {
     }
 
     fn apply(&self, scene: &mut SpaceScene) {
+        if let Some(change) = self.sun {
+            scene.sun = Some(change.after);
+        }
         for change in &self.placements {
             scene.placements[change.index].pose = change.after;
         }
@@ -970,10 +1062,11 @@ pub struct UserLayer {
     portals: Vec<PortalOverride>,
     placements: Vec<PlacementOverride>,
     terrain_samples: Vec<TerrainOverride>,
+    suns: Vec<SunOverride>,
 }
 
 impl UserLayer {
-    /// Serialize the V7 sparse layer in canonical authoring order.
+    /// Serialize the current sparse layer in canonical authoring order.
     pub fn write(&self, writer: impl io::Write) -> Result<(), WorldError> {
         serde_json::to_writer_pretty(writer, self).map_err(|source| WorldError::Json {
             record: Self::NAME,
@@ -1030,6 +1123,53 @@ impl PortalOverride {
             frame_half_size: base.frame_half_size,
             half_size: self.half_size.unwrap_or(base.half_size),
         })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SunOverride {
+    space: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    direction: Option<[f32; 3]>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    illuminance: Option<f32>,
+}
+
+impl SunOverride {
+    fn between(space: &str, before: Sun, after: Sun) -> Option<Self> {
+        let direction = (before.direction != after.direction).then_some(after.direction);
+        let illuminance = (before.illuminance != after.illuminance).then_some(after.illuminance);
+        (direction.is_some() || illuminance.is_some()).then(|| Self {
+            space: space.to_owned(),
+            direction,
+            illuminance,
+        })
+    }
+
+    fn validated_change(&self, scene: &SpaceScene) -> Result<SunChange, WorldError> {
+        let space = &self.space;
+        if self.direction.is_none() && self.illuminance.is_none() {
+            return Err(invalid(format!("empty sun override for space {space}")));
+        }
+        let before = scene
+            .sun
+            .ok_or_else(|| invalid(format!("space {space} has no authored sun")))?;
+        let after = Sun {
+            direction: self.direction.unwrap_or(before.direction),
+            illuminance: self.illuminance.unwrap_or(before.illuminance),
+            ..before
+        };
+        after.validate(space)?;
+        Ok(SunChange { before, after })
     }
 }
 
@@ -1100,6 +1240,15 @@ impl LayerEdits {
                 )));
             }
         }
+        for change in layer.suns {
+            let scene = edits.scenes.entry(change.space.clone()).or_default();
+            if let Some(duplicate) = scene.sun.replace(change) {
+                return Err(invalid(format!(
+                    "duplicate sun override for space {}",
+                    duplicate.space
+                )));
+            }
+        }
         let spaces: BTreeSet<_> = index.spaces.iter().map(|space| &space.id).collect();
         for space in edits.scenes.keys() {
             if !spaces.contains(space) {
@@ -1142,6 +1291,7 @@ impl LayerEdits {
 
 #[derive(Default)]
 struct SceneEdits {
+    sun: Option<SunOverride>,
     placements: BTreeMap<String, Pose>,
     samples: BTreeMap<[u32; 2], TerrainSample>,
 }
@@ -1154,7 +1304,14 @@ impl SceneEdits {
         index: &WorldIndex,
         geometry: &GeometryLookup,
     ) -> Result<SceneChanges, WorldError> {
-        let mut changes = SceneChanges::default();
+        let mut changes = SceneChanges {
+            sun: self
+                .sun
+                .as_ref()
+                .map(|sun| sun.validated_change(scene))
+                .transpose()?,
+            ..SceneChanges::default()
+        };
         if !self.placements.is_empty() {
             for (slot, placement) in scene.placements.iter().enumerate() {
                 if let Some(&after) = self.placements.get(&placement.id) {

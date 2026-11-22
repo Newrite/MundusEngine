@@ -145,6 +145,7 @@ fn prepare(root: &Path, dimensions: [u32; 2]) -> Result<(), Box<dyn Error>> {
         "portals": [],
         "placements": [],
         "terrain_samples": [{ "space": SPACE, "coordinate": EDIT, "sample": edited }],
+        "suns": [],
     });
 
     write_record(&source, SCENE_KEY, &scene)?;

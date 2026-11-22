@@ -3,6 +3,88 @@ use crate::{Source, open_inputs};
 use std::{fs, path::Path, time::Instant};
 
 #[test]
+fn authored_sun_updates_the_live_light_without_replacing_placement_draws() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let user = tempfile::tempdir().unwrap();
+    let index =
+        WorldIndex::from_bytes(&fs::read(source.join(mundus_world::WORLD_INDEX_KEY)).unwrap())
+            .unwrap();
+    let space = &index.spawn.space;
+    let mut app = test_app(&source, user.path(), &index);
+    app.add_systems(Update, apply_sun_edits.after(stream_spaces));
+    until(&mut app, &|stream| stream.resident.contains_key(space));
+
+    let original = app
+        .world()
+        .resource::<Editor>()
+        .world
+        .scene(space)
+        .unwrap()
+        .sun
+        .unwrap();
+    let edited = Sun {
+        direction: [0.2, -0.9, -0.35],
+        illuminance: 73_000.0,
+        ..original
+    };
+    let placement_state = |world: &World| {
+        let stream = world.resource::<Stream>();
+        let room = &stream.resident[space];
+        (
+            room.root,
+            room.sun,
+            room.placements.assets.clone(),
+            room.revision,
+            stream.placement_revision,
+        )
+    };
+    let before = placement_state(app.world());
+    let light = before.1.unwrap();
+    let initial_revision = app.world().resource::<Stream>().room_revision(space);
+    let change = |app: &mut App, new_value: Option<Sun>| {
+        app.world_mut()
+            .resource_scope(|world, mut stream: Mut<Stream>| {
+                world.resource_scope(|world, mut index: Mut<SceneIndex>| {
+                    let mut editor = world.resource_mut::<Editor>();
+                    if let Some(sun) = new_value {
+                        let result = editor.world.set_sun(space, sun.direction, sun.illuminance);
+                        assert!(editor.feedback(result, &mut index, &mut stream));
+                    } else {
+                        assert!(editor.undo(&mut index, &mut stream));
+                    }
+                });
+            });
+        app.update();
+    };
+    let assert_sun = |world: &World, expected: Sun| {
+        assert_eq!(
+            world.get::<DirectionalLight>(light).unwrap().illuminance,
+            expected.illuminance
+        );
+        assert_eq!(
+            world.get::<Transform>(light).unwrap().rotation,
+            environment::sun_transform(&expected).rotation
+        );
+        assert_eq!(placement_state(world), before);
+        let stream = world.resource::<Stream>();
+        assert!(stream.inflight.is_none());
+        assert_eq!(
+            stream.reflection_room(space).unwrap().1,
+            stream.room_revision(space)
+        );
+    };
+
+    change(&mut app, Some(edited));
+    assert_sun(app.world(), edited);
+    let edited_revision = app.world().resource::<Stream>().room_revision(space);
+    assert!(edited_revision > initial_revision);
+
+    change(&mut app, None);
+    assert_sun(app.world(), original);
+    assert!(app.world().resource::<Stream>().room_revision(space) > edited_revision);
+}
+
+#[test]
 fn authored_water_draws_publish_on_the_room_layer_and_join_gpu_readiness() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let layer = tempfile::tempdir().unwrap();
@@ -1106,6 +1188,7 @@ fn save_waits_for_delayed_admission_and_validates_before_the_next_request() {
     let record = json!({
         "version": mundus_world::USER_LAYER_FORMAT_VERSION, "world": index.id, "portals": [],
         "placements": [{"space": target.id, "id": p.id, "pose": p.pose}],
+        "suns": [],
         "terrain_samples": [{"space": "courtyard", "coordinate": [1,1], "sample": {"height": 0., "material": 17}}]
     });
     let path = layer.path().join(USER_LAYER_KEY);
@@ -1167,7 +1250,7 @@ fn failed_file_replacement_keeps_inherited_overlay_pending_and_rechecks_the_sour
     let mut scene = SpaceScene::from_bytes(&base_scene).unwrap();
     let placement = scene.placements.remove(0);
     let original = serde_json::to_vec(&json!({
-        "version": mundus_world::USER_LAYER_FORMAT_VERSION, "world": index.id, "portals": [], "terrain_samples": [],
+        "version": mundus_world::USER_LAYER_FORMAT_VERSION, "world": index.id, "portals": [], "terrain_samples": [], "suns": [],
         "placements": [{"space": space.id, "id": placement.id, "pose": placement.pose}]
     }))
     .unwrap();
