@@ -3,6 +3,7 @@
 
 pub(crate) mod bevy_glue;
 mod compute;
+pub(crate) mod disjoint;
 mod extract;
 #[cfg(test)]
 mod gpu_test;
@@ -90,6 +91,7 @@ impl Plugin for GrassRenderPlugin {
             .add_systems(
                 RenderGraph,
                 compute::run_generate
+                    .in_set(disjoint::GrassGeneration)
                     .before(camera_driver)
                     .run_if(platform::supported),
             );
