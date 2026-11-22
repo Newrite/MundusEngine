@@ -483,3 +483,323 @@ forward ветка. Для заявленной
 теневого тайла. Нужны единый ledger и движение с поворотами,
 порталами и стримингом. Принятие отдельных проверок не завершает
 Balanced, Hybrid или RT Quality.
+
+## Нативная проверка переноса GI и интеграция общего выпуска
+
+`70a0101` заменил два процедурных получателя оптически эквивалентным
+mesh, который проходит штатный deferred batching. Топология меша и
+попадание лучей сверены по поставленным байтам. На неизменном viewer
+`57e7a4a` новый placement-page pack прошёл восемь native captures.
+Во всех восьми зарегистрированных фазах увидели pass ID 1 и
+актуальный GPU atlas. Предсказание incident 147,38, фактическое
+146,875–148,375. Вклад светлой стены 0,0222–0,0229 в линейных
+каналах HDR. Чёрная стена дала точный ноль, внешние контроли совпали
+побитово. `a72355c` также требует физические deferred receipts для
+всех восьми фаз до сохранения. Полезный GI подтверждён на этой
+геометрии и позе. Движение, старение поля и редакторское изменение
+всё ещё проверяются отдельно.
+[Нативные кадры, хеши и редьюсер](../../../artifacts/lighting/gi/wall-mesh-57e7a4a-261123-035754-353/comparison.json).
+
+В рабочей ветке `29a73bb` — per-view exact LUT reuse, `309e366` —
+локальная cubemap-проба, `12c61ca` — SSR history. В `2b01452`,
+`e2b95ea` и `414c752` вошли упорядоченный выбор каскадов,
+общая интеграция тумана до поверхности воды и затенённый SpotLight
+из записи VFS. `d82de18` добавил raw AO readback для диагностики
+без изменения runtime shader path профиля. При объединении
+сохранены отдельные режимы ожидания fog, GI и AO.
+
+`fe3e918` маркирует actual camera schedule на той же очереди и
+submit в `gpu_view_rows.csv`. Job ID для RTGI и atmospheric
+dispatch counts сохранены в прежних данных. Это позволяет
+проверить цену полного зеркального вида и отдельно его parent
+shadow interval, не складывая также стоимость вложенных каскадов.
+`ad2197e`, `5f2f1d0` и `8939753` добавляют private directional
+atlas/payload, слияние диапазонов по точному mesh/mask ключу и
+отдельный native compact-прогон реальных cooked poses. Контроль
+5° требует сохранения перекрывающих лучей вне camera frustum.
+
+Первая общая сборка `a72355c` остановилась на borrow временного
+диагностического handle в scene cubemap face copy. `6fd9d8b`
+сохраняет handle до закрытия измеряемого интервала. Сборка и тесты
+комбинации `8939753` запущены. Подготовлены замеры пяти совместимых
+вариантов отражения, сравнение LUT на hold и snap-turn и отдельные
+проверки AO, тумана, RTGI и теневой компакции.
+[Сборка](../../../artifacts/lighting/integration-base/build-combined.ps1) ·
+[Очередь проверок качества](../../../artifacts/lighting/integration-base/run-combined-quality.ps1) ·
+[Ракурсы отражений](../../../artifacts/lighting/integration-base/native-8939753-reflections/inputs.json) ·
+[LUT A/B](../../../artifacts/lighting/atmosphere/lut-reuse-29a73bb/README.md).
+
+Выпуск `8939753` собрался за 6:14. В первой тестовой сборке
+новый инициализатор `Tag` в unit test не задавал поля RTGI и LUT.
+`2461dfe` заполнил только эти тестовые поля. Повтор дал 300
+успешных viewer-тестов, 22 world-теста и два ignored. Состав
+runtime-бинарника между ними одинаков.
+[Выпуск](../../../artifacts/lighting/integration-base/release-8939753a3c3eaa6528803836d05d1926c9e55787/binary.json) ·
+[Тесты](../../../artifacts/lighting/integration-base/release-2461dfe5b07e52e117a035769486889001eb177d/tests.log).
+
+- В объединённом выпуске прошли восемь deferred HDR-фаз GI с
+  фактическим предсказанным вкладом светлой стены 0,022217–0,022888
+  и нулём для чёрной. Контроль снаружи совпал.
+  [Повтор](../../../artifacts/lighting/integration-base/release-8939753a3c3eaa6528803836d05d1926c9e55787/quality-gi-261123-041131-532/wall/comparison.json).
+- Vulkan компакция Coastal прошла на плотных и пустых колонках.
+  Из 46 018 кандидатов остались 29 957, включая один допуск
+  на погрешность. 13 групп, 4,352 мкс чистого GPU compute.
+  При 5° из 60 535 остались 46 703, из них 37 023 вне камеры.
+  15 групп, 6,112 мкс, ноль ложных отбрасываний. Стоимость
+  raster и видимого применения ещё нужно измерить.
+  [Исходное солнце](../../../artifacts/lighting/integration-base/release-8939753a3c3eaa6528803836d05d1926c9e55787/quality-shadow-261123-041113-383/current.json) ·
+  [5°](../../../artifacts/lighting/integration-base/release-8939753a3c3eaa6528803836d05d1926c9e55787/quality-shadow-261123-041113-383/5deg.json).
+- Два water-reflection запуска сохранили по 52 кадра. Native
+  scene-probe наблюдал blue → red → blue → green при регистрации
+  и отзыве. Отдельный SSR history witness не загрузил WESL:
+  путь был продублирован, доноры не писали HDR/depth. `e9ad45b`
+  назначает тот же shader handle и требует actual temporal
+  draw в обоих примерах. Порог цвета не изменён.
+  [Лог сцены](../../../artifacts/lighting/integration-base/release-8939753a3c3eaa6528803836d05d1926c9e55787/quality-reflection-261123-041115-929/scene-probe.log) ·
+  [Исходный отказ SSR](../../../artifacts/lighting/integration-base/release-8939753a3c3eaa6528803836d05d1926c9e55787/quality-reflection-261123-041115-929/ssr-history.log).
+- Raw VBAO прочитан 10 раз, строгий image gate завершился отказом.
+  На открытом склоне high/full давал медиану 0,833 и ноль lit
+  при пороге 0,95. Предобъявленный motion gate также отверг
+  половинное разрешение на камне и левом положении alpha-slot.
+  `e625b15` исправляет ошибочное занятие углового сектора и
+  проекцию нормали. 32 сектора не зависят от radial quality;
+  три численные проверки пройдены. Нужны новые native пары
+  с исходными порогами.
+  [Raw-отчёт](../../../artifacts/lighting/ao-contact/ao-witness/report.json).
+- Пять roof captures заново подтвердили тень внутри тумана,
+  разница при открытии крыши 10,1364 кода luma слева, ноль
+  справа, совпали full и half ROI. Вода без отражений не получала
+  `WaterBounds`, поэтому prefix оставался выключенным. `bb5004c`
+  предоставляет геометрию воды обеим системам независимо.
+  Первый spot capture при EV100 13 был равномерным; туман уже
+  имел корректные GPU spans. Тот же отрицательный контроль при
+  EV100 8 дал допустимый кадр на том же viewer. Остальные
+  spotlight-сценарии ещё открыты.
+  [Roof](../../../artifacts/lighting/volumetric-media-witness/combined-8939753-roof.json) ·
+  [Water](../../../artifacts/lighting/volumetric-media-witness/combined-8939753-water.json) ·
+  [EV8](../../../artifacts/lighting/volumetric-local-only-witness/runs/ev8-probe-261123-042238-512).
+
+Пять стационарных arms на 3440×1440 с native DLAA подтвердили
+реальные queue, camera и generation. На 203 валидных planar
+строках весь зеркальный вид занял p95 6,859 мс, из них parent
+shadow 6,533 мс и export 0,017 мс. У hybrid 6,885 и 6,562 мс.
+Direct SSR export p95 0,019 мс; temporally reprojected export
+с копией uniform 0,025 мс, 377 подтверждённых кадров. Работа
+в shader воды дополнительно требует атрибуции. В planar 75
+foreground строк не вошли из-за неполных timestamps; среди
+причин поздний shadow timer с одинаковыми ненулевыми ticks
+без работы на Direct views. `1122c39` начинает этот интервал
+при наличии соответствующего вида и сохраняет реальные
+indirect и late draw затраты. `13e0a80` добавляет ограничение
+площади растеризации зеркальных теней с консервативным
+приоритетом покрытия. Нужна проверка качества и A/B времени.
+[Интервалы всех пяти arms](../../../artifacts/lighting/integration-base/native-8939753-reflections/view-cost.json).
+
+Exact LUT снизил p95 объединения stage intervals в hold
+0,306176 → 0,166912 мс, на snap маршруте 0,329728 → 0,172032 мс.
+Первые видимые поколения всегда рассчитывали все четыре этапа.
+На пяти поворотах reuse arm пересчитал aerial, остальные три
+использовались без dispatch. В 114 строках hold и 1 597 строках snap
+reuse требовал только aerial (jitter). Visual aerial equivalence
+и итоговая цена вместе с volumetrics остаются отдельными gates.
+[LUT timings и exact cut receipts](../../../artifacts/lighting/integration-base/release-8939753a3c3eaa6528803836d05d1926c9e55787/lut-ab-261123-041857-552/report.json).
+
+`230a8e9` привязал RTGI atlas к физической texture/view generation,
+перенёс начальную запись нулей на GPU и размечает её фактический
+submit. Изолированный нативный контроль нулевого readback из
+загрязнённой RGBA16F прошёл. Эту гарантию ещё предстоит проверить
+в viewer при движении и смене данных. `7b90621` подготовил
+нативный GI editor route для move, undo, redo и ручного reopen
+готового пакета с работой обычного WorldEditor. `51f9e86`
+добавил fog в общий профиль и причину fallback в редакторе.
+`75b26a8` и `1a6f88f` доставили certified-empty и native
+packed D32 comparison. Все эти изменения вошли в собираемый
+`1122c39`. Его кадры и тесты будут проведены на его собственных
+пинах.
+[Native atlas control](../../../artifacts/lighting/gi/atlas-init-1599923/native-control.log) ·
+[Нативный маршрут редактора](gi/capture_editor.ps1).
+
+
+## Проверки общего выпуска f1414d5
+
+Первая сборка остановилась на видимости `ActiveFog` в расписании
+приложения. `f1414d5` экспортирует тип в пределах viewer.
+Проверены 302 viewer-теста и 22 world-теста, 3 ignored.
+[Пин выпуска](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/binary.json) ·
+[Тесты](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/tests.log) ·
+[Коды native запусков](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/native-suite-exits.json).
+
+- Packed shadow на реальных позах Coastal совпал с неотсечённым
+  контролем до каждого из 17 956 слов D32 для обычного солнца и 5°.
+  Исключение masked крон изменило соответственно 10 230 и 8 772 слова.
+  Compute занял 4,768 и 6,272 мкс. Нативный raster одного плотного тайла
+  снизился 3,912 → 2,738 мс и 5,246 → 4,295 мс. Это измерение одной
+  растеризации. Этого недостаточно для тёплого бюджета теней
+  1,60 мс, если растеризовать такие тайлы каждый кадр. Нужны
+  удержание готовых тайлов и ограниченные обновления.
+  [Обычное солнце](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/quality-shadow-261123-043108-896/depth.json) ·
+  [Низкое солнце](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/quality-shadow-261123-043108-896/depth-5deg.json).
+- GI прошёл повторный deferred контроль восьми фаз. Отдельный
+  forward editor route также прошёл восемь фаз на фактических
+  командах move, undo и redo и повторном открытии сохранённого pack.
+  HDR вклад в исходной и восстановленной позе 0,02258–0,02295.
+  В сдвинутой, redo и повторно открытой позах вклад нулевой.
+  Требуется ещё measured time to useful light при движении, cut и
+  независимых пространствах.
+  [Deferred](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/quality-gi-261123-043209-855/wall/comparison.json) ·
+  [Editor](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/quality-gi-editor-261123-043112-490/editor/comparison.json).
+- SSR history прошёл десять реальных контрольных состояний, включая
+  движение, cut, смену пространства и отсутствие донора. Нативные
+  вода и кубическая проба прошли. Primary eye физически закодировал
+  SSR reprojection до чтения результата при water-history.
+  Дополнительный зеркальный fixture падал на Vulkan при изменении
+  `NoIndirectDrawing` у уже отрисованной камеры. Штатная камера
+  создаётся сразу в direct режиме. `faeec89` приводит fixture к
+  тому же созданию с сохранением его 30 контрольных кадров.
+  [SSR](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/quality-reflection-261123-043153-162/ssr-history.log) ·
+  [Water history](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/quality-reflection-261123-043153-162/water-history.log) ·
+  [Сбой fixture](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/quality-reflection-261123-043153-162/mirror-footprint.log).
+- VBAO прошёл все 18 статических ROI, контроль травы и движение
+  кадра в области alpha-hole. Остался отказ на движении возле
+  камня. p95 residual half 0,1982/0,2007 против full
+  0,0965/0,0947. Пороги исходного контроля сохранены. Нужны
+  исходные half guides для разделения ошибок оценки и реконструкции.
+  [Raw AO report](../../../artifacts/lighting/ao-contact/ao-corrected-witness/report.json).
+- Туман до поверхности воды прошёл три нативных gate. В затенённой
+  области слева снимаем тень и получаем 5,14 кода luma на opaque
+  и 6,28 на blended, справа ноль. Prefix и post одинаковы выше
+  воды. За непрозрачной поверхностью ошибка distance control
+  0 против 6,83 кода у post. Spot с активным солнцем прошёл
+  четыре проверки, включая +7,706 кода слева и ноль справа
+  при снятии окклюдера. Наблюдения тёплых GPU кадров около 0,72 мс
+  для half sun и 1,14 мс для half sun+spot уже выше доли 0,40 мс.
+  Это одиночные samples эффекта без полной цены атмосферы.
+  [Вода](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/quality-fog-261123-043329-045/captures/comparison.json) ·
+  [Spot](../../../artifacts/lighting/integration-base/release-f1414d576a2e6999040fd2c65208fa41b76cd239/quality-spot-261123-043344-232/captures/comparison.json).
+
+Нативный Coastal `sea-still` A/B с той же сборкой подтвердил
+названные интервалы на 262/275 кадрах в фокусе, без ошибок
+сопоставления GPU. В 275 кадрах B сужены все четыре каскада.
+Mirror p95 6,868 → 6,492 мс, вложенные тени 6,543 → 6,166 мс,
+экспорт 0,0174 мс в обеих сериях. Отождествлять уменьшение
+кадра с полным бюджетом отражений нельзя. Эффект сам остаётся
+дороже 0,70 мс. Два startup target PNG отличаются максимум
+на 3 кода канала. Это сравнение отдельных кадров DLAA,
+которые не синхронизированы по истории фильтра.
+Следующая оптимизация проверяет фактические mirror donor
+phases перед теневым raster, сохраняя штатный coverage при
+неизвестном вкладе. Для плотных отражённых видов ключевое
+общее решение остаётся атлас rigid C2/C3 с живым overlay.
+[Mirror A/B](../../../artifacts/lighting/integration-base/native-1122c39-mirror/view-cost.json).
+
+В новую общую сборку `56e2a6e` перенесены `faeec89`,
+`96da217` (независимый spot-only fog с фактической причиной
+fallback) и bounded receiver table `56e2a6e`. Получатель
+пока проверяется в изолированном GPU-примере с двумя
+отдельными слоями и проверкой отзыва. C2/C3 runtime замена
+ещё не развёрнута. Текущие следующие работы: гиды VBAO и
+motion gate, shadow donor admission, shared atlas/overlay,
+таймер полезного восстановления GI и общий GPU ledger.
+
+
+## Выпуск 56e2a6e
+
+Release DLAA собран за 5:34. Повторно прошли 302 viewer-теста
+и 22 world-теста, 3 ignored. Native RTX 4070/Vulkan подтвердил:
+
+- Все 30 image controls зеркальной камеры. В проверочной области
+  после отсечения сохранились затенённый чёрный и освещённый
+  красный 132,5. Второй вид сохранил синюю область 73,5.
+  Продолжение работы — сократить стоимость при наличии
+  сертификата фактических доноров этой камеры.
+- GPU lookup: семь точек в двух физических слоях, включая края
+  тайлов, пустую колонку и invalid projection. Все пары
+  visibility/validity совпали. Отзыв исходного каталога запретил
+  повторную публикацию таблицы. Это прямой тест GPU lookup,
+  штатный C2/C3 receiver пока ждёт production producer.
+- Туман только от SpotLight прошёл четыре проверки. При снятии
+  затенения в объёме слева восстановилось 8,1364 кода luma,
+  справа разница нулевая. Budget 0 и неподходящий источник
+  дали тот же результат, что эффект off. Half и full
+  совпали в контрольных ROI. Отдельные тёплые отсчёты
+  около 0,59 мс (half) и 1,83 мс (full) выше бюджета всего
+  пакета тумана и атмосферы 0,40 мс. План следующей проверки —
+  quarter march с прежними условиями depth/edge reconstruction.
+
+[Тесты](../../../artifacts/lighting/integration-base/release-56e2a6e4f4c0b9bacdf662831d508b0a106e8372/tests.log) ·
+[GPU lookup](../../../artifacts/lighting/integration-base/release-56e2a6e4f4c0b9bacdf662831d508b0a106e8372/quality-shadow-261123-044740-781/lookup.json) ·
+[Зеркало](../../../artifacts/lighting/integration-base/release-56e2a6e4f4c0b9bacdf662831d508b0a106e8372/quality-reflection-261123-044744-109/mirror-footprint.log) ·
+[Spot-only](../../../artifacts/lighting/integration-base/release-56e2a6e4f4c0b9bacdf662831d508b0a106e8372/quality-local-261123-044800-953/captures/comparison.json).
+
+Все 12 native прогонов AO/contact на `valley-still` завершились.
+Четыре режима и A/A в двух порядках, 107–113 подтверждённых
+GPU строк на прогон, 3440×1440 native DLAA. Dedicated SSAO
+p95 0,255–0,256 мс, из них реконструкция около 0,117 мс.
+Контрольный A/A разброс общего prepass/shading union p95
+0,599 мс превышает обе доли. Редьюсер сохранил исходы
+unresolved для применения AO и fused contact. p95 широких
+графов оставлены как контекст. Повтор той же шумной
+атрибуции не даст нужной границы. Готовится сравнение
+на тех же GPU lighting inputs. Половинный VBAO также
+сохраняет непройденный motion gate.
+[Пин серии](../../../artifacts/lighting/ao-contact/budget-corrected-56e2a6e/inputs.json) ·
+[Отчёт](../../../artifacts/lighting/ao-contact/budget-corrected-56e2a6e/report.json).
+
+
+## Общий учёт и следующая сборка 5266f03
+
+`c13883c` строит per-queue union в окнах реального времени
+исполнения, учитывает вложенность и разносит пересекающие
+окна работы. 2 983 окна трёх архивов прошли точный replay
+с сохранением исходных ticks и явно неприсвоенных границ.
+Срезы без фильтра фокуса дают нижнюю границу пакета p95
+8,740 мс на 332 planar-hold кадрах, 19,433 мс на пяти
+snap cuts с reuse LUT и 19,666 мс на 124 AO/contact
+hold кадрах. Из них выше 6 мс соответственно 332, 2 и 124.
+Непокрытые применения и расходы времени не считаются нулём.
+`bbc5d65` связывает реально отрисованную грань сцены с eye
+и поколением cubemap. Проверены пять Python тестов ledger
+и повтор всех сырых отчётов. Полная память и native RTGI
+update triplets ещё открыты.
+[Сырые отчёты и кадры ledger](../../../artifacts/lighting/package-ledger-56e2a6e/integrated-replay).
+
+- `516b6c5` сохраняет точного владельца cooked members и
+  существующие typed RTGI mask receipts. `b98ea7b`
+  связывает два массива с tap композиционной выборки.
+  При интеграции перенесли static sun bindings на 42–44
+  и layout bit 20. Opaque snapshot, planar и fog сохраняют
+  прежние привязки. Новое доказательство должно проверить
+  противоположные blockers и stock fallback.
+- `cf35e72` и `88420b6` загружают одну immutable геометрию
+  и mip chains из реального Stream snapshot через очереди.
+  Admission использует CPU deadline, bound одной операции
+  и in-flight bytes до fence. Общей кадровой квоты байт нет.
+  Смена солнца отзывает покрытие, загрузка мешей не повторяется.
+  Существующий leaf умеет только первое покрытие и safe
+  fallback при новых углах. Оно не включает замену C2/C3.
+  [Пин диагностики startup и поворотов](../../../artifacts/lighting/integration-base/native-5266f03-arena/inputs.json).
+- `e9a1ca2` записывает точные half depth/normal/visibility
+  guides в пару того же render frame. Прошлый анализ нашёл
+  десятки худших пикселей дальше 5 см от расчётного силуэта.
+  Replay отличит ошибку реконструкции от ошибки самой оценки.
+  [AO guide witness](../../../artifacts/lighting/ao-contact/ao-guide-witness/README.md).
+- `56e5498` добавил cut между двумя комнатами, полезный свет
+  и измерение задержки от смены до прочтения HDR. `5266f03`
+  добавил opt-in cooperative ray groups. Исходный lane kernel
+  остаётся по умолчанию. Проверка на одной сборке сравнит
+  ordered lobe contribution и время от смены до первого
+  и устойчивого результата при исходных 250/1000 мс.
+  [Запуск A/B](gi/capture_workgroups.ps1).
+- `903832e` добавил Quarter fog и те же правила depth resolve
+  и prefix. На 3440×1440 march использует 860×360. Вырос охват
+  проверки на thin rod и границе воды. 25 вариантов WESL и
+  odd-size вычисления прошли офлайн. Это кандидат для
+  дальнейшего бюджета, без продвижения в default.
+  [16-arm native witness](../../../artifacts/lighting/volumetric-quarter-witness/README.md).
+
+`5266f03` собирается с теми же release/DLAA флагами.
+Коммит отражения `807b802` оставлен у исполнителя до
+подтверждения draw function, pipeline и bounds реальной
+геометрии. Работа над динамическим overlay для C2/C3
+продолжается независимо. Пока полные тени, Hybrid, RT Quality
+и итоговые бюджеты пакета остаются открыты.
