@@ -1,4 +1,4 @@
-//! Opt-in timings of the same prepared forward phase with frozen attachments.
+//! Opt-in timings of prepared lighting draws with frozen attachments.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,17 +28,50 @@ use bevy_render::{
 use bevy_shader::ShaderDefVal;
 use tracing::{error, info};
 
-use super::ContactShadowTimingProbe;
 use crate::{
     atmosphere::AtmosphericSkyPass,
     deferred::deferred_lighting,
     main_transmissive_pass_3d,
     opaque_snapshot::OpaqueSnapshotPass,
-    render::{ContactOffViewBinding, InactiveContactOffsets},
+    render::{InactiveContactOffsets, MeshPipelineViewLayoutKey, ShadingOffViewBinding},
     MeshViewBindGroup,
 };
 
-pub(super) fn register(app: &mut SubApp) {
+/// Opt-in timing controls for screen-space lighting.
+#[derive(Clone, Copy, PartialEq, Eq, Resource)]
+pub enum ScreenSpaceTimingProbe {
+    /// Deferred lighting with the stock contact pipeline and zero-step control.
+    DeferredContactTrace,
+    /// Deferred and forward contact lighting, including the compiled-off arm.
+    ContactShadows,
+    /// Actual AO shading with and without the AO lookup, using the same prepass.
+    AmbientOcclusion,
+}
+
+impl ScreenSpaceTimingProbe {
+    pub(crate) fn paired(self) -> bool {
+        self != Self::DeferredContactTrace
+    }
+
+    pub(crate) fn disabled_binding(self) -> (MeshPipelineViewLayoutKey, u32) {
+        match self {
+            Self::AmbientOcclusion => (
+                MeshPipelineViewLayoutKey::SCREEN_SPACE_AMBIENT_OCCLUSION,
+                17,
+            ),
+            _ => (MeshPipelineViewLayoutKey::CONTACT_SHADOWS, 16),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::AmbientOcclusion => "ao",
+            _ => "contact",
+        }
+    }
+}
+
+pub(crate) fn register(app: &mut SubApp) {
     app.add_systems(
         Core3d,
         (
@@ -57,8 +90,8 @@ pub(super) fn register(app: &mut SubApp) {
     );
 }
 
-fn enabled(probe: Option<Res<ContactShadowTimingProbe>>) -> bool {
-    probe.as_deref().is_some_and(|probe| probe.forward)
+fn enabled(probe: Option<Res<ScreenSpaceTimingProbe>>) -> bool {
+    probe.as_deref().is_some_and(|probe| probe.paired())
 }
 
 type ReplayView = (
@@ -68,8 +101,8 @@ type ReplayView = (
     &'static ViewDepthStencilTexture,
     Option<&'static MainPassResolutionOverride>,
     &'static MeshViewBindGroup,
-    &'static InactiveContactOffsets,
-    Option<&'static ContactOffViewBinding>,
+    Option<&'static InactiveContactOffsets>,
+    Option<&'static ShadingOffViewBinding>,
     Has<NoIndirectDrawing>,
     Has<OrderIndependentTransparencySettings>,
     Has<VolumetricFog>,
@@ -129,7 +162,7 @@ impl Phase<'_> {
 
 #[derive(Default)]
 struct Preparation {
-    variants: BTreeMap<CachedRenderPipelineId, CachedRenderPipelineId>,
+    variants: BTreeMap<(&'static str, CachedRenderPipelineId), CachedRenderPipelineId>,
     scratch_color: Option<Scratch>,
     scratch_depth: Option<Scratch>,
     logged_receipt: bool,
@@ -169,7 +202,7 @@ fn scratch<'a>(
 
 pub(crate) fn off_variant(
     source: &RenderPipelineDescriptor,
-    binding: &ContactOffViewBinding,
+    binding: &ShadingOffViewBinding,
 ) -> Option<RenderPipelineDescriptor> {
     if source.layout.first()?.entries != binding.on_layout.entries {
         return None;
@@ -177,22 +210,46 @@ pub(crate) fn off_variant(
     let mut disabled = source.clone();
     disabled.layout[0] = binding.off_layout.clone();
     let strip = |defs: &mut Vec<ShaderDefVal>| {
-        defs.retain(|def| {
-            *def != ShaderDefVal::from("CONTACT_SHADOWS")
-                && *def != ShaderDefVal::from("MATERIAL_CONTACT_RECEIVER_PLANE")
+        defs.retain(|def| match binding.probe {
+            ScreenSpaceTimingProbe::AmbientOcclusion => {
+                *def != ShaderDefVal::from("SCREEN_SPACE_AMBIENT_OCCLUSION")
+            }
+            _ => {
+                *def != ShaderDefVal::from("CONTACT_SHADOWS")
+                    && *def != ShaderDefVal::from("MATERIAL_CONTACT_RECEIVER_PLANE")
+            }
         });
     };
     strip(&mut disabled.vertex.shader_defs);
     strip(&mut disabled.fragment.as_mut()?.shader_defs);
-    disabled.label = Some("contact probe compiled off".into());
+    disabled.label = Some(format!("{} probe compiled off", binding.probe.label()).into());
     Some(disabled)
+}
+
+pub(crate) fn reads_prepared_ao(fragment: &FragmentState) -> bool {
+    fragment
+        .shader_defs
+        .contains(&ShaderDefVal::from("SCREEN_SPACE_AMBIENT_OCCLUSION"))
+        && fragment
+            .shader_defs
+            .contains(&ShaderDefVal::from("DEPTH_PREPASS"))
+        && fragment
+            .shader_defs
+            .contains(&ShaderDefVal::from("NORMAL_PREPASS"))
 }
 
 pub(crate) const MODES: [&str; 3] = ["enabled", "steps_zero", "compiled_off"];
 const TERRAIN_RECEIVER: u8 = 1;
 const WATER_RECEIVER: u8 = 2;
 
-pub(crate) fn order(compiled_off: bool, even: bool) -> &'static [usize] {
+pub(crate) fn order(
+    probe: ScreenSpaceTimingProbe,
+    compiled_off: bool,
+    even: bool,
+) -> &'static [usize] {
+    if probe == ScreenSpaceTimingProbe::AmbientOcclusion {
+        return if even { &[0, 2, 2, 0] } else { &[2, 0, 0, 2] };
+    }
     match (compiled_off, even) {
         (true, true) => &[0, 1, 2, 2, 1, 0],
         (true, false) => &[2, 1, 0, 0, 1, 2],
@@ -220,8 +277,14 @@ fn replay<const TRANSPARENT: bool>(
     pipeline_cache: Res<PipelineCache>,
     mut preparation: Local<Preparation>,
     frame: Res<FrameCount>,
+    probe: Option<Res<ScreenSpaceTimingProbe>>,
     mut ctx: RenderContext,
 ) {
+    let Some(probe) = probe.as_deref().copied().filter(|probe| probe.paired()) else {
+        return;
+    };
+    let ao = probe == ScreenSpaceTimingProbe::AmbientOcclusion;
+    let label = probe.label();
     let view_entity = view.entity();
     let (camera, view, target, depth, override_resolution, active, inactive, off, direct, oit, fog) =
         view.into_inner();
@@ -231,7 +294,8 @@ fn replay<const TRANSPARENT: bool>(
     };
     let color = target.main_texture();
     let depth = depth.texture();
-    if !direct
+    if (!ao && inactive.is_none())
+        || !direct
         || oit
         || fog
         || color.sample_count() != 1
@@ -267,6 +331,7 @@ fn replay<const TRANSPARENT: bool>(
     let mut variants = Vec::with_capacity(expected);
     let mut pipeline_tags = Vec::with_capacity(expected);
     let mut requested = 0;
+    let off = off.filter(|binding| binding.probe == probe);
     let mut off_compatible = off.is_some();
     for id in ids {
         if pipeline_cache.get_render_pipeline(id).is_none() {
@@ -276,18 +341,28 @@ fn replay<const TRANSPARENT: bool>(
         let mut tags = 0;
         if let Some(fragment) = &original.fragment {
             let contains = |def| fragment.shader_defs.contains(&ShaderDefVal::from(def));
-            let traces = contains("CONTACT_SHADOWS") && contains("DEPTH_PREPASS");
+            let traces = if ao {
+                reads_prepared_ao(fragment)
+            } else {
+                contains("CONTACT_SHADOWS") && contains("DEPTH_PREPASS")
+            };
+            let terrain = if ao {
+                contains("MATERIAL_HANDLES_SSAO")
+            } else {
+                contains("MATERIAL_CONTACT_RECEIVER_PLANE")
+            };
             requested += usize::from(traces);
-            if traces && contains("MATERIAL_CONTACT_RECEIVER_PLANE") {
+            if traces && terrain {
                 tags |= TERRAIN_RECEIVER;
             }
-            if traces && contains("AUTHORED_WATER_SURFACE") {
+            if (ao || traces) && contains("AUTHORED_WATER_SURFACE") {
                 tags |= WATER_RECEIVER;
             }
         }
         pipeline_tags.push((id, tags));
         if let Some(binding) = off.filter(|_| off_compatible) {
-            let id_off = if let Some(id_off) = preparation.variants.get(&id) {
+            let cache_key = (label, id);
+            let id_off = if let Some(id_off) = preparation.variants.get(&cache_key) {
                 *id_off
             } else {
                 let Some(variant) = off_variant(original, binding) else {
@@ -295,7 +370,7 @@ fn replay<const TRANSPARENT: bool>(
                     continue;
                 };
                 let id_off = pipeline_cache.queue_render_pipeline(variant);
-                preparation.variants.insert(id, id_off);
+                preparation.variants.insert(cache_key, id_off);
                 id_off
             };
             if let Some(pipeline) = pipeline_cache.get_render_pipeline(id_off) {
@@ -304,7 +379,10 @@ fn replay<const TRANSPARENT: bool>(
         }
     }
     // All phase pipelines must have a ready disabled variant before emitting receipts.
-    if (off_compatible && variants.len() != expected) || requested == 0 {
+    if (ao && !off_compatible)
+        || (off_compatible && variants.len() != expected)
+        || (!(ao && TRANSPARENT) && requested == 0)
+    {
         return;
     }
 
@@ -318,16 +396,16 @@ fn replay<const TRANSPARENT: bool>(
         scratch_color,
         ctx.render_device(),
         color,
-        "contact replay color",
+        "lighting replay color",
     );
     let scratch_depth = scratch(
         scratch_depth,
         ctx.render_device(),
         depth,
-        "contact replay depth",
+        "lighting replay depth",
     );
     let compiled_off = off.filter(|_| off_compatible);
-    let order = order(compiled_off.is_some(), frame.0.is_multiple_of(2));
+    let order = order(probe, compiled_off.is_some(), frame.0.is_multiple_of(2));
     let mut numbers = [0; 3];
     let expected_receiver = if TRANSPARENT {
         WATER_RECEIVER
@@ -346,7 +424,7 @@ fn replay<const TRANSPARENT: bool>(
             } else {
                 "no_receiver"
             };
-            diagnostics.time_span(encoder, format!("contact_replay_{kind}_seed_{coverage}"))
+            diagnostics.time_span(encoder, format!("{label}_replay_{kind}_seed_{coverage}"))
         });
         encoder.copy_texture_to_texture(
             color.as_image_copy(),
@@ -362,7 +440,7 @@ fn replay<const TRANSPARENT: bool>(
             seed_receipt.end(encoder);
         }
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("frozen contact replay"),
+            label: Some("frozen lighting replay"),
             color_attachments: &[Some(RenderPassColorAttachment {
                 view: &scratch_color.view,
                 depth_slice: None,
@@ -386,7 +464,7 @@ fn replay<const TRANSPARENT: bool>(
         });
         let span = diagnostics.pass_span(
             &mut pass,
-            format!("contact_replay_{kind}_{}_{}", MODES[mode], numbers[mode]),
+            format!("{label}_replay_{kind}_{}_{}", MODES[mode], numbers[mode]),
         );
         numbers[mode] += 1;
         if let Some(viewport) =
@@ -396,7 +474,10 @@ fn replay<const TRANSPARENT: bool>(
         }
         let (view_group, view_offsets, pipelines) = match mode {
             0 => (&active.main, active.main_offsets.as_slice(), &[][..]),
-            1 => (&active.main, inactive.0.as_slice(), &[][..]),
+            1 => {
+                let inactive = inactive.expect("zero-step arm requires contact uniforms");
+                (&active.main, inactive.0.as_slice(), &[][..])
+            }
             _ => {
                 let off =
                     compiled_off.expect("compiled-off arm requires its prepared view binding");
@@ -412,7 +493,9 @@ fn replay<const TRANSPARENT: bool>(
         });
         pass.start_draw_census();
         let result = phase.draw(&mut pass, world, view_entity);
-        let census = pass.end_draw_census().expect("contact replay census begun");
+        let census = pass
+            .end_draw_census()
+            .expect("lighting replay census begun");
         span.end(&mut pass);
         // Prepared phase items can precede successful GPU draw preparation.
         if receipt.is_none() && result.is_ok() && census.draws == 0 {
@@ -433,7 +516,7 @@ fn replay<const TRANSPARENT: bool>(
                 ?result,
                 ?census,
                 kind,
-                "contact replay draw sequence diverged"
+                "frozen {label} replay draw sequence diverged"
             );
             return;
         }
@@ -449,7 +532,7 @@ fn replay<const TRANSPARENT: bool>(
             requested,
             compiled_off = compiled_off.is_some(),
             ?receipt,
-            "frozen contact replay draw receipt"
+            "frozen {label} replay draw receipt"
         );
         *logged_receipt = true;
     }

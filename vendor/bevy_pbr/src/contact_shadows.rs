@@ -1,6 +1,6 @@
 //! Contact shadows implemented via screenspace raymarching.
 
-pub(crate) mod replay;
+use crate::ScreenSpaceTimingProbe;
 
 use bevy_app::{App, Plugin};
 use bevy_derive::{Deref, DerefMut};
@@ -103,19 +103,6 @@ impl ExtractComponent<RenderApp> for ContactShadows {
 #[derive(Resource, Default)]
 pub struct ContactShadowsBuffer(pub DynamicUniformBuffer<ContactShadowsUniform>);
 
-/// Opt-in frozen-input timings of the deferred contact trace.
-#[derive(Default, Resource)]
-pub struct ContactShadowTimingProbe {
-    pub(crate) forward: bool,
-}
-
-impl ContactShadowTimingProbe {
-    /// Enable only forward phase replay with a compiled off reference.
-    pub fn forward() -> Self {
-        Self { forward: true }
-    }
-}
-
 impl Plugin for ContactShadowsPlugin {
     fn build(&self, app: &mut App) {
         app.register_type::<ContactShadows>()
@@ -131,7 +118,7 @@ impl Plugin for ContactShadowsPlugin {
                 Render,
                 prepare_contact_shadows_settings.in_set(RenderSystems::PrepareResources),
             );
-        replay::register(render_app);
+        crate::screen_space_timing::register(render_app);
     }
 }
 
@@ -141,9 +128,12 @@ fn prepare_contact_shadows_settings(
     mut contact_shadows_buffer: ResMut<ContactShadowsBuffer>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
-    probe: Option<Res<ContactShadowTimingProbe>>,
+    probe: Option<Res<ScreenSpaceTimingProbe>>,
 ) {
-    let per_view = 1 + usize::from(probe.is_some());
+    let measure_contact = probe
+        .as_deref()
+        .is_some_and(|mode| *mode != ScreenSpaceTimingProbe::AmbientOcclusion);
+    let per_view = 1 + usize::from(measure_contact);
     let Some(mut writer) = contact_shadows_buffer.0.get_writer(
         views.iter().len() * per_view,
         &render_device,
@@ -156,7 +146,7 @@ fn prepare_contact_shadows_settings(
         let offset = writer.write(&uniform);
         let mut view = commands.entity(entity);
         view.insert(ViewContactShadowsUniformOffset(offset));
-        if probe.is_some() {
+        if measure_contact {
             let inactive = ContactShadowsUniform {
                 linear_steps: 0,
                 ..uniform
