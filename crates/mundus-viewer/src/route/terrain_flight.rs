@@ -318,13 +318,13 @@ struct StandingHold {
 }
 
 impl StandingHold {
-    fn boundary(&mut self, observed: Instant) -> Option<&'static str> {
+    fn boundary(&mut self, observed: Instant, duration: Duration) -> Option<&'static str> {
         match self.start {
             None => {
                 self.start = Some(observed);
                 Some("hold_started")
             }
-            Some(start) if observed.duration_since(start) >= STANDING_HOLD => Some("hold_finished"),
+            Some(start) if observed.duration_since(start) >= duration => Some("hold_finished"),
             Some(_) => None,
         }
     }
@@ -397,6 +397,8 @@ pub(crate) struct TerrainFlightRoute {
     trace: BufWriter<File>,
     events: BufWriter<File>,
     standing_events: Option<BufWriter<File>>,
+    standing_hold: Duration,
+    standing_depth_after: Duration,
     space: String,
     phase: Phase,
     legs: u32,
@@ -463,8 +465,20 @@ impl TerrainFlightRoute {
         if let Some(name) = profile_name {
             setup["profile"] = serde_json::json!(name);
         }
+        let (standing_hold, standing_depth_after) = if let Some(seconds) = std::env::var_os("MUNDUS_STATIC_SUN_OPTICAL_HOLD_SECONDS") {
+            let seconds: u64 = seconds.to_str().ok_or("invalid optical hold seconds")?.parse()?;
+            if camera.profile != FlightProfile::ValleyStill || !(16..=120).contains(&seconds) {
+                return Err("the optical proof hold requires valley-still and 16–120 seconds".into());
+            }
+            (Duration::from_secs(seconds), Duration::from_secs(seconds - 6))
+        } else {
+            (STANDING_HOLD, Duration::from_secs(4))
+        };
         let standing_events = if camera.profile.is_standing() {
-            setup["hold_seconds"] = serde_json::json!(STANDING_HOLD.as_secs());
+            setup["hold_seconds"] = serde_json::json!(standing_hold.as_secs());
+            if standing_hold != STANDING_HOLD {
+                setup["depth_capture_after_seconds"] = serde_json::json!(standing_depth_after.as_secs());
+            }
             let mut file = BufWriter::new(File::create(directory.join("standing_events.csv"))?);
             writeln!(file, "flight_row,elapsed_ms,event,hold,direction,cut")?;
             Some(file)
@@ -514,6 +528,8 @@ impl TerrainFlightRoute {
             trace,
             events,
             standing_events,
+            standing_hold,
+            standing_depth_after,
             space: space.id.clone(),
             phase: Phase::Startup,
             legs: u32::from(laps.unwrap_or(DEFAULT_LAPS).get()) * 2,
@@ -546,7 +562,7 @@ impl TerrainFlightRoute {
         let elapsed = self.last_frame?.checked_duration_since(hold.start?)?;
         (self.camera.profile == FlightProfile::ValleyStill
             && hold.number == 1
-            && (Duration::from_secs(4)..STANDING_HOLD).contains(&elapsed)
+            && (self.standing_depth_after..self.standing_hold).contains(&elapsed)
             && self.recorded_rows.is_multiple_of(8))
         .then_some(self.recorded_rows)
     }
@@ -933,7 +949,7 @@ impl TerrainFlightRoute {
                     return Err("standing camera did not render its requested fixed pose".into());
                 }
                 let observed = self.last_frame.expect("recorded this flight row");
-                if let Some(event) = hold.boundary(observed) {
+                if let Some(event) = hold.boundary(observed, self.standing_hold) {
                     let cut = sample.before.rotation != actual.rotation;
                     let events = self.standing_events.as_mut().expect("standing route");
                     writeln!(
@@ -1196,12 +1212,12 @@ mod tests {
                 let eye = path.eye(path.east, hold.direction, camera);
                 assert_eq!(eye.translation, Vec3::new(path.east, 12., path.west.z));
                 let now = observed + Duration::from_secs(u64::from(number) * 13);
-                assert_eq!(hold.boundary(now), Some("hold_started"));
+                assert_eq!(hold.boundary(now, STANDING_HOLD), Some("hold_started"));
                 assert_eq!(
-                    hold.boundary(now + STANDING_HOLD - Duration::from_millis(1)),
+                    hold.boundary(now + STANDING_HOLD - Duration::from_millis(1), STANDING_HOLD),
                     None
                 );
-                assert_eq!(hold.boundary(now + STANDING_HOLD), Some("hold_finished"));
+                assert_eq!(hold.boundary(now + STANDING_HOLD, STANDING_HOLD), Some("hold_finished"));
                 eyes.push(eye);
             }
             directions.push(eyes);

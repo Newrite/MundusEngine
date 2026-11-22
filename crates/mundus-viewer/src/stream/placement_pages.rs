@@ -8,6 +8,27 @@ use crate::frame_budget::FrameBudget;
 use mundus_world::{Bounds, PlacementPage};
 
 impl Stream {
+    pub(crate) fn cooked_shadow_pages<'a>(
+        &'a self,
+        space: &str,
+        root: Entity,
+        source: &Arc<PlacementPages>,
+        camera: Entity,
+    ) -> Option<impl Iterator<Item = PlacementPageId> + 'a> {
+        let room = self.resident.get(space)?;
+        let pages = room.pages.as_ref()?;
+        let owner = RoomView { camera, shadows: true };
+        if room.root != root
+            || !Arc::ptr_eq(source, &pages.source)
+            || room.ready_view() != Some(owner)
+        {
+            return None;
+        }
+        Some(pages.resident.iter().filter_map(move |(&id, page)| {
+            matches!(page.preparation, Preparation::Ready(view) if view == owner).then_some(id)
+        }))
+    }
+
     /// This borrow names the current physical raster draws of one exact
     /// cooked page. The shadow owner still checks its own GPU source receipt
     /// and the render-world material, geometry, and instance ranges.

@@ -313,6 +313,7 @@ pub struct ExteriorShadows {
     pub cascade_count: usize,
     pub first_cascade_far_meters: f32,
     pub c3_receiver_culling: bool,
+    pub hardware_2x2_main_eye: bool,
 }
 
 impl Default for ExteriorShadows {
@@ -321,6 +322,7 @@ impl Default for ExteriorShadows {
             cascade_count: bevy::pbr::MAX_CASCADES_PER_LIGHT,
             first_cascade_far_meters: 40.0,
             c3_receiver_culling: false,
+            hardware_2x2_main_eye: false,
         }
     }
 }
@@ -388,6 +390,18 @@ pub struct CookedShadowRaster {
     pub fixed_ns: NonZeroU32,
     pub ns_per_index: f64,
     pub planning_budget_us: NonZeroU32,
+    pub receiver: Option<CookedShadowReceiver>,
+}
+
+/// Reversible surface comparison with a separately owned live shadow array.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookedShadowReceiver {
+    pub overlay_bytes: NonZeroU32,
+    pub table_bytes: NonZeroU32,
+    pub membership_budget_us: NonZeroU32,
+    pub prepare_budget_us: NonZeroU32,
+    pub overlay_budget_us: NonZeroU32,
 }
 
 /// One packed mesh tier to certify for two-sided depth-only card rendering.
@@ -759,6 +773,10 @@ impl Overrides {
                             || raster.ns_per_index <= 0.
                             || u64::from(raster.fixed_ns.get())
                                 >= 1000 * u64::from(raster.update_budget_us.get())
+                            || raster.receiver.is_some_and(|receiver| {
+                                receiver.table_bytes.get() < 144
+                                    || receiver.table_bytes.get() % 16 != 0
+                            })
                     }))
             {
                 return Err("cooked shadow uploads need a positive texel pitch, aligned copy capacity and a write bound within the time budget".into());

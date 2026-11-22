@@ -243,6 +243,9 @@ fn setup(
         DebandDither::Disabled,
         NoIndirectDrawing,
     ));
+    if exterior.shadows.is_some_and(|shadows| shadows.hardware_2x2_main_eye) {
+        main_eye.insert(bevy::light::ShadowFilteringMethod::Hardware2x2);
+    }
     if let Some(mut settings) = settings {
         settings.auto_create_primary_context = false;
     }
