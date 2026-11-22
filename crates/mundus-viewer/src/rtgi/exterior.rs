@@ -1,6 +1,7 @@
 //! Select a camera-local certified prism from the raster-admitted placement
 //! pages and one confirmed base terrain page. The selected draw can be an
 //! overview tile; tracing is clipped to the base-page domain it certifies.
+use crate::stream::ray_draws::MaterialMatch;
 use crate::{
     Pilot, SceneIndex,
     frame_budget::FrameBudget,
@@ -132,31 +133,6 @@ impl Drop for Admission {
     }
 }
 
-#[derive(Default)]
-enum MaterialMatch {
-    #[default]
-    Empty,
-    Unique(AssetId<StandardMaterial>),
-    Ambiguous,
-}
-
-impl MaterialMatch {
-    fn record(&mut self, id: AssetId<StandardMaterial>) {
-        match self {
-            Self::Empty => *self = Self::Unique(id),
-            Self::Unique(previous) if *previous != id => *self = Self::Ambiguous,
-            _ => {}
-        }
-    }
-    fn unique(&self) -> Option<AssetId<StandardMaterial>> {
-        if let Self::Unique(id) = self {
-            Some(*id)
-        } else {
-            None
-        }
-    }
-}
-
 struct Slice<Clock> {
     clock: Clock,
     start: Instant,
@@ -270,7 +246,9 @@ impl Plan {
         if admission.page == self.pages.len() {
             return Ok(true);
         }
-        let candidates = material.map(|s| stream.ray_material_candidates(s.texture, s.color));
+        let candidates = material
+            .filter(|s| s.alpha.is_opaque())
+            .map(|s| stream.ray_material_candidates(s.texture, s.color));
         while let Some(&slot) = self.pages.get(admission.page) {
             if !slice.available() {
                 return Ok(false);
@@ -284,7 +262,11 @@ impl Plan {
                     self.eye,
                 )
                 .ok_or(Status::PlacementUnconfirmed(slot))?;
-            if let (Some(s), Some(candidates)) = (material, candidates) {
+            if material.is_some_and(|s| !s.alpha.is_opaque()) {
+                // This page receipt names the material of every actual selected
+                // LOD0 draw. A batched/coarse page cannot certify mask holes.
+                admission.material.merge(page.mask_material);
+            } else if let (Some(s), Some(candidates)) = (material, candidates) {
                 while admission.binding < page.len()
                     && !matches!(admission.material, MaterialMatch::Ambiguous)
                 {

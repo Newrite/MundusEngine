@@ -11,7 +11,7 @@ struct Params {
 }
 struct Surface {
     albedo: vec3f, kind: u32,
-    first_face: u32, pad0: u32, pad1: u32, pad2: u32,
+    first_face: u32, cutoff: f32, pad1: u32, pad2: u32,
 }
 struct Counters {
     hits: atomic<u32>, known: atomic<u32>, lit: atomic<u32>, occluded: atomic<u32>,
@@ -93,14 +93,15 @@ fn certified(value:vec3f,terrain:bool,lit:bool)->vec4f {
     return vec4f(value,1.);
 }
 
+// Unknown candidates do not occlude a closer proven surface. Traversal order is
+// implementation-defined; remember the nearest ambiguous distance on the segment.
+struct SceneHit { hit: RayIntersection, unknown: bool }
 fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
-    var q: ray_query;
     let limit=interval(origin,direction,p.domain_min.xyz,p.domain_max.xyz).y;
     if limit<=0.001 {return vec4f(0.);}
-    rayQueryInitialize(&q, scene, RayDesc(0u, 0xffu, 0.001, limit, origin, direction));
-    while rayQueryProceed(&q) {}
-    let hit = rayQueryGetCommittedIntersection(&q);
-    if hit.kind == RAY_QUERY_INTERSECTION_NONE { return vec4f(0.0); }
+    let primary = closest_hit(origin, direction, limit, false);
+    let hit = primary.hit;
+    if primary.unknown || hit.kind == RAY_QUERY_INTERSECTION_NONE { return vec4f(0.0); }
     atomicAdd(&counts.hits, 1u);
     let surface = surfaces[hit.instance_custom_data];
     let terrain=surface.kind==3u;
@@ -121,7 +122,7 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
     let local_face=face_normals[surface.first_face + hit.primitive_index].xyz;
     let n = hit.object_to_world * vec4f(local_face,0.);
     let local_shading=shading_normal(surface,hit.primitive_index,hit.barycentrics,local_face);
-    if surface.kind==4u && dot(local_shading,local_shading)==0.{return vec4f(0.);}
+    if (surface.kind==4u || surface.kind==5u) && dot(local_shading,local_shading)==0.{return vec4f(0.);}
     let shading=hit.object_to_world*vec4f(local_shading,0.);
     let ndl=select(0.,max(0.,dot(shading,p.to_sun)),dot(n,p.to_sun)>0.);
     if dot(n, -direction) <= 0.0 { return vec4f(0.0); }
@@ -131,9 +132,9 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
     let domain_exit=interval(pos,p.to_sun,p.domain_min.xyz,p.domain_max.xyz).y;
     let room_exit=interval(pos,p.to_sun,p.room_min.xyz,p.room_max.xyz).y;
     if domain_exit<=0.001{return vec4f(0.);}
-    rayQueryInitialize(&q, scene, RayDesc(0u, 0xffu, 0.001, domain_exit, pos, p.to_sun));
-    while rayQueryProceed(&q) {}
-    let shadow = rayQueryGetCommittedIntersection(&q);
+    let blocker = closest_hit(pos, p.to_sun, domain_exit, true);
+    if blocker.unknown {return vec4f(0.);}
+    let shadow = blocker.hit;
     if unknown_before(pos,p.to_sun,select(domain_exit,shadow.t,shadow.kind!=RAY_QUERY_INTERSECTION_NONE)){return vec4f(0.);}
     if shadow.kind != RAY_QUERY_INTERSECTION_NONE {
         if surfaces[shadow.instance_custom_data].kind == 2u { return vec4f(0.0); }

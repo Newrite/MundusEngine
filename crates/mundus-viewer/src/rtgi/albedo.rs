@@ -9,16 +9,16 @@ use bevy::{
 use bevy::{
     pbr::PreparedMaterial,
     render::{
-        Render, RenderApp, RenderSystems,
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         erased_render_asset::ErasedRenderAssets,
         extract_resource::{ExtractResource, ExtractResourcePlugin},
         material_bind_groups::MaterialBindGroupAllocators,
-        render_asset::RenderAssets,
+        render_asset::{AssetExtractionSystems, ExtractedAssets, RenderAssets},
         renderer::RenderDevice,
         texture::GpuImage,
     },
 };
-use mundus_world::BaseGeometry;
+use mundus_world::{BaseAlpha, BaseGeometry};
 use std::sync::{Arc, Mutex};
 
 #[derive(Resource, Clone, Default, ExtractResource)]
@@ -64,6 +64,8 @@ impl Raster {
 #[derive(Resource)]
 pub(super) struct Enabled;
 
+pub(super) const EVIDENCE_BYTES: usize = 80;
+
 pub(super) fn report(
     bytes: &[u8],
     generation: u64,
@@ -71,7 +73,22 @@ pub(super) fn report(
     rigid_hits: u32,
     rigid_lit: u32,
 ) -> Result<(), String> {
+    if bytes.len() != EVIDENCE_BYTES {
+        return Err("invalid ray material evidence length".into());
+    }
     let word = |i: usize| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+    if let Some(bits) = b.candidate.mask_cutoff {
+        info!(
+            "ray_irradiance alpha_candidates generation={generation} texture={:?} mip={} cutoff={} holes={} confirmed={} mip_unknown={} side_unknown={}",
+            b.candidate.gpu,
+            b.candidate.mip,
+            f32::from_bits(bits),
+            word(16),
+            word(17),
+            word(18),
+            word(19)
+        );
+    }
     let floats = |i: usize| f32::from_bits(word(i));
     let (sampled, lit, tri) = (word(0), word(1), word(2));
     let (bary, uv) = ([floats(4), floats(5)], [floats(6), floats(7)]);
@@ -96,10 +113,89 @@ pub(super) fn report(
     Ok(())
 }
 
-pub(super) fn install(app: &mut App) {
+/// A streamed image is immutable. Bevy can re-upload Modified image content
+/// into the same physical texture and keep its view and sampler. Quarantine
+/// the two possible stream allocations until a fresh handle replaces them.
+#[derive(Resource)]
+pub(super) struct MaskImages {
+    slot: usize,
+    // Order follows TextureStream::active_images (resident, uploading).
+    tracked: [Option<MaskImage>; 2],
+}
+
+#[derive(Clone, Copy)]
+struct MaskImage {
+    id: AssetId<Image>,
+    extracted: bool,
+    changed: bool,
+}
+
+impl MaskImages {
+    fn update(
+        &mut self,
+        active: [Option<AssetId<Image>>; 2],
+        added: impl Fn(AssetId<Image>) -> bool,
+        modified: impl Fn(AssetId<Image>) -> bool,
+    ) {
+        self.tracked = active.map(|image| {
+            let id = image?;
+            let mut state = self
+                .tracked
+                .iter()
+                .flatten()
+                .find(|s| s.id == id)
+                .copied()
+                .unwrap_or(MaskImage {
+                    id,
+                    extracted: false,
+                    changed: false,
+                });
+            // Same-handle replacement can emit Added again after Remove. The
+            // first extraction alone belongs to the immutable streamed payload.
+            let uploading = added(id);
+            state.changed |= modified(id) || (uploading && state.extracted);
+            state.extracted |= uploading;
+            Some(state)
+        });
+    }
+
+    fn current(&self, id: AssetId<Image>) -> bool {
+        self.tracked
+            .iter()
+            .flatten()
+            .any(|s| s.id == id && s.extracted && !s.changed)
+    }
+}
+
+fn track_mask_images(
+    textures: Extract<Res<TextureStream>>,
+    extracted: Res<ExtractedAssets<GpuImage>>,
+    mut mask: ResMut<MaskImages>,
+) {
+    let active = textures.active_images(mask.slot);
+    mask.update(
+        active,
+        |id| extracted.added.contains(&id),
+        |id| extracted.modified.contains(&id),
+    );
+}
+
+pub(super) fn install(app: &mut App, selection: Selection) {
     app.init_resource::<Raster>()
         .add_plugins(ExtractResourcePlugin::<Raster>::default());
-    app.sub_app_mut(RenderApp)
+    let render = app.sub_app_mut(RenderApp);
+    if matches!(selection.alpha, BaseAlpha::Mask { .. }) {
+        render
+            .insert_resource(MaskImages {
+                slot: selection.texture,
+                tracked: [None; 2],
+            })
+            .add_systems(
+                ExtractSchedule,
+                track_mask_images.after(AssetExtractionSystems),
+            );
+    }
+    render
         .insert_resource(Enabled)
         .add_systems(Render, confirm.in_set(RenderSystems::PrepareMeshes));
 }
@@ -139,6 +235,9 @@ pub(super) fn confirm(
     materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     allocators: Res<MaterialBindGroupAllocators>,
     device: Res<RenderDevice>,
+    default_sampler: Res<bevy::render::texture::DefaultImageSampler>,
+    sampler_descriptor: Res<bevy::render::render_resource::DefaultImageSamplerDescriptor>,
+    mask_images: Option<Res<MaskImages>>,
 ) {
     let next = rt.requested.and_then(|b| {
         let image = images.get(b.image)?;
@@ -148,6 +247,24 @@ pub(super) fn confirm(
             || device.limits().max_storage_buffers_per_shader_stage < 8
         {
             return None;
+        }
+        if let Some(bits) = b.mask_cutoff {
+            // Integer mip sampling brackets raster's fractional LOD only for
+            // an isotropic sampler with the same minification/magnification filter.
+            let desc = sampler_descriptor.as_wgpu();
+            // A coarse-only stream tail can turn a real cutout into a solid
+            // card. Wait for the source's complete mip chain before classifying.
+            if b.mip != 0
+                || !mask_images.as_ref()?.current(b.image)
+                || image.texture_view_descriptor.is_some()
+                || image.sampler.id() != default_sampler.id()
+                || desc.anisotropy_clamp != 1
+                || desc.mag_filter != desc.min_filter
+                || materials.get(b.material.untyped())?.properties.alpha_mode
+                    != AlphaMode::Mask(f32::from_bits(bits))
+            {
+                return None;
+            }
         }
         let pair =
             super::raster_binding::prepared_pair(b.material, image, &materials, &allocators)?;
@@ -182,6 +299,7 @@ pub(super) struct Selection {
     pub mesh: usize,
     pub texture: usize,
     pub color: [f32; 3],
+    pub alpha: BaseAlpha,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,6 +308,7 @@ pub(super) struct Candidate {
     pub image: AssetId<Image>,
     pub gpu: TextureId,
     pub mip: u32,
+    pub mask_cutoff: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -199,8 +318,13 @@ pub(super) struct Binding {
     pub sampler: SamplerId,
 }
 
-pub(crate) fn opaque_caster(mat: &StandardMaterial) -> bool {
-    mat.alpha_mode == AlphaMode::Opaque
+pub(crate) fn raster_caster(alpha: BaseAlpha, mat: &StandardMaterial) -> bool {
+    let expected = match alpha {
+        BaseAlpha::Opaque {} => AlphaMode::Opaque,
+        BaseAlpha::Mask { cutoff } => AlphaMode::Mask(cutoff),
+        BaseAlpha::Blend { .. } => return false,
+    };
+    mat.alpha_mode == expected
         && mat.cull_mode == Some(Face::Back)
         && !mat.double_sided
         && mat.depth_map.is_none()
@@ -226,9 +350,9 @@ impl Selection {
             .and_then(|t| index.2.textures.get(t))
             .copied()
             .ok_or_else(|| format!("ray albedo base {id} needs a streamed base color texture"))?;
-        if !record.alpha.is_opaque() || index.0.meshes[mesh].skin.is_some() {
+        if matches!(record.alpha, BaseAlpha::Blend { .. }) || index.0.meshes[mesh].skin.is_some() {
             return Err(format!(
-                "ray albedo base {id} requires an opaque rigid mesh"
+                "ray albedo base {id} requires an opaque or alpha-masked rigid mesh"
             ));
         }
         Ok(Self {
@@ -236,6 +360,7 @@ impl Selection {
             mesh,
             texture,
             color: record.color,
+            alpha: record.alpha,
         })
     }
 
@@ -252,7 +377,7 @@ impl Selection {
         // back to unknown until its actual raster state is supported again.
         (mat.base_color_texture.as_ref()?.id() == image
             && mat.base_color == Color::srgb(r, g, b)
-            && opaque_caster(mat)
+            && raster_caster(self.alpha, mat)
             && mat.base_color_channel == UvChannel::Uv0
             && mat.uv_transform == Affine2::IDENTITY
             && !mat.unlit
@@ -264,6 +389,10 @@ impl Selection {
             image,
             gpu,
             mip,
+            mask_cutoff: match self.alpha {
+                BaseAlpha::Mask { cutoff } => Some(cutoff.to_bits()),
+                _ => None,
+            },
         })
     }
 }
@@ -273,8 +402,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn in_place_edits_stay_unknown_across_promotion_until_a_fresh_tail_is_bound() {
+        let mut images = Assets::<Image>::default();
+        let a = images.add(Image::default()).id();
+        let b = images.add(Image::default()).id();
+        let c = images.add(Image::default()).id();
+        let mut mask = MaskImages {
+            slot: 0,
+            tracked: [None; 2],
+        };
+        mask.update([Some(a), Some(b)], |_| true, |id| id == b);
+        assert!(mask.current(a));
+        assert!(!mask.current(b));
+        mask.update([Some(b), None], |_| false, |_| false);
+        assert!(!mask.current(b));
+        mask.update([Some(c), None], |_| false, |_| false);
+        assert!(!mask.current(c));
+        mask.update([Some(c), None], |id| id == c, |_| false);
+        assert!(mask.current(c));
+        mask.update([Some(c), None], |id| id == c, |_| false);
+        assert!(!mask.current(c));
+    }
+
+    #[test]
+    fn mask_requires_the_authored_cutoff_and_an_ordinary_single_sided_material() {
+        let alpha = BaseAlpha::Mask { cutoff: 0.4 };
+        let mut raster = StandardMaterial {
+            alpha_mode: AlphaMode::Mask(0.4),
+            ..default()
+        };
+        assert!(raster_caster(alpha, &raster));
+        assert!(!raster_caster(BaseAlpha::Opaque {}, &raster));
+        assert!(!raster_caster(BaseAlpha::Mask { cutoff: 0.5 }, &raster));
+        assert!(!raster_caster(BaseAlpha::Blend { opacity: 0.4 }, &raster));
+        raster.cull_mode = None;
+        assert!(!raster_caster(alpha, &raster));
+        raster.cull_mode = Some(Face::Back);
+        raster.double_sided = true;
+        assert!(!raster_caster(alpha, &raster));
+    }
+
+    #[test]
     fn changed_culling_parallax_or_transmission_cannot_certify_a_shadow_hit() {
-        assert!(opaque_caster(&StandardMaterial::default()));
+        assert!(raster_caster(
+            BaseAlpha::Opaque {},
+            &StandardMaterial::default()
+        ));
         for material in [
             StandardMaterial {
                 cull_mode: None,
@@ -297,7 +470,7 @@ mod tests {
                 ..default()
             },
         ] {
-            assert!(!opaque_caster(&material));
+            assert!(!raster_caster(BaseAlpha::Opaque {}, &material));
         }
     }
 
@@ -315,6 +488,7 @@ mod tests {
                 image: AssetId::default(),
                 gpu: TextureId::new(),
                 mip: 0,
+                mask_cutoff: None,
             },
             view: TextureViewId::new(),
             sampler: SamplerId::new(),
@@ -390,6 +564,7 @@ mod tests {
                 image: AssetId::default(),
                 gpu: TextureId::new(),
                 mip: 0,
+                mask_cutoff: None,
             },
             view: TextureViewId::new(),
             sampler: SamplerId::new(),

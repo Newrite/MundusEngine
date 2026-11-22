@@ -16,6 +16,8 @@ pub(super) enum Product {
     Cylinder(u32, u32),
     Sphere(u32),
     Mesh(usize),
+    /// Traversal exposes these triangles even when opaque and masked instances share source vertices.
+    MaskedMesh(usize),
     Terrain(TerrainRayKey),
 }
 
@@ -81,14 +83,16 @@ impl Builder<'_> {
             slot
         } else {
             let (positions, indices) = match key {
-                Product::Mesh(slot) => {
+                Product::Mesh(slot) | Product::MaskedMesh(slot) => {
                     let asset = &self.world.meshes[slot];
                     let range = asset.range(0).ok_or("invalid mesh LOD0 layout")?;
                     let total = asset.byte_len().ok_or("invalid mesh payload length")?;
                     let read_bound =
                         Vfs::range_read_bound(range.clone(), total).ok_or("invalid mesh range")?;
                     let indices = u64::from(asset.lods[0].indices);
-                    let corner_bytes = if self.material.is_some_and(|s| s.mesh == slot) {
+                    let corner_bytes = if self.material.is_some_and(|s| {
+                        s.mesh == slot && s.alpha.is_opaque() == matches!(key, Product::Mesh(_))
+                    }) {
                         indices * 24
                     } else {
                         0
@@ -138,7 +142,9 @@ impl Builder<'_> {
                             f32::from_bits(radius),
                             f32::from_bits(height),
                         )),
-                        Product::Mesh(_) | Product::Terrain(_) => unreachable!(),
+                        Product::Mesh(_) | Product::MaskedMesh(_) | Product::Terrain(_) => {
+                            unreachable!()
+                        }
                     };
                     let Some(VertexAttributeValues::Float32x3(positions)) =
                         mesh.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -218,7 +224,11 @@ impl Builder<'_> {
         self.room
             .materials
             .extend_from_slice(&first_face.to_le_bytes());
-        self.room.materials.extend_from_slice(&[0; 12]);
+        let cutoff = self.material.and_then(|s| match s.alpha {
+            mundus_world::BaseAlpha::Mask { cutoff } if kind == 5 => Some(cutoff),
+            _ => None,
+        });
+        write_floats(&mut self.room.materials, [cutoff.unwrap_or(0.), 0., 0.]);
     }
 
     fn terrain(&mut self, key: TerrainRayKey, g: &TerrainRayGeometry) -> Result<(), String> {
@@ -490,8 +500,20 @@ fn assemble(
     for p in &placements {
         let base_slot = slots.bases[&p.base];
         let base = &world.base_objects[base_slot];
-        if !base.alpha.is_opaque() && paged.is_none() {
-            return Err("masked or blended surface lacks validated ray visibility".into());
+        // Only a matching current raster binding is allowed to produce candidates.
+        let selected = material.is_some_and(|s| s.base == base_slot);
+        let masked = selected && matches!(base.alpha, mundus_world::BaseAlpha::Mask { .. });
+        if !base.alpha.is_opaque() && !masked {
+            let input = paged.ok_or("masked or blended surface lacks validated ray visibility")?;
+            // Without matched mesh LOD/pose and alpha, even the footprint of
+            // the LOD0 triangles may differ from the raster geometry.
+            b.unknown_box(
+                input
+                    .source
+                    .placement_bounds(p)
+                    .map_err(|e| e.to_string())?,
+            )?;
+            continue;
         }
         let key = match &base.geometry {
             BaseGeometry::Primitive { primitive } => (*primitive).into(),
@@ -509,7 +531,11 @@ fn assemble(
                     }
                     return Err("skinned surface lacks ray pose".into());
                 }
-                Product::Mesh(i)
+                if masked {
+                    Product::MaskedMesh(i)
+                } else {
+                    Product::Mesh(i)
+                }
             }
         };
         // Every opaque surface occludes sunlight. Textured diffuse requires
@@ -518,9 +544,11 @@ fn assemble(
             key,
             p.pose,
             linear(base.color),
-            if !base.alpha.is_opaque() || uncertain_caster == Some(base_slot) {
+            if masked {
+                5
+            } else if uncertain_caster == Some(base_slot) {
                 2
-            } else if material.is_some_and(|s| s.base == base_slot) {
+            } else if selected {
                 4
             } else {
                 u32::from(base.base_color_texture.is_some())
@@ -597,6 +625,77 @@ mod tests {
     use std::{path::Path, sync::Arc};
 
     #[test]
+    fn mask_and_opaque_instances_sharing_a_mesh_keep_distinct_blas_flags_and_one_uv_table() {
+        use mundus_world::{BaseAlpha, WORLD_INDEX_KEY};
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let vfs = Vfs::new(vec![Mount::loose(&path).unwrap()]);
+        let mut world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let base = world
+            .base_objects
+            .iter()
+            .find(|base| base.id == "sculpture")
+            .unwrap();
+        let mut mask = base.clone();
+        mask.id = "masked-sculpture".into();
+        mask.alpha = BaseAlpha::Mask { cutoff: 0.4 };
+        world.base_objects.push(mask);
+        let index = SceneIndex::new(Arc::new(world));
+        let space = index.space("observatory").unwrap();
+        let mut raster = SpaceScene::from_bytes(&vfs.read(&space.scene).unwrap()).unwrap();
+        let mut placement = raster
+            .placements
+            .iter()
+            .find(|p| p.base == "sculpture")
+            .unwrap()
+            .clone();
+        placement.base = "masked-sculpture".into();
+        raster.placements.push(placement);
+        let mesh = index.2.meshes["sculpture"];
+        let selection = super::super::albedo::Selection {
+            base: index.2.bases["masked-sculpture"],
+            mesh,
+            texture: 0,
+            color: [1.; 3],
+            alpha: BaseAlpha::Mask { cutoff: 0.4 },
+        };
+        let run = |material| {
+            assemble(
+                &vfs,
+                &index.0,
+                &index.2,
+                space,
+                Settings::default(),
+                Read {
+                    material,
+                    placements: raster.placements.clone(),
+                    sun: raster.sun,
+                    bytes: 0,
+                    start: Instant::now(),
+                },
+                None,
+            )
+        };
+        assert!(run(None).is_err());
+        assert!(run(Some(HitMaterial::UnknownOpacity(selection.base))).is_err());
+        let room = run(Some(HitMaterial::Textured(selection))).unwrap();
+        let plain = room
+            .products
+            .iter()
+            .find(|g| g.key == Product::Mesh(mesh))
+            .unwrap();
+        let masked = room
+            .products
+            .iter()
+            .find(|g| g.key == Product::MaskedMesh(mesh))
+            .unwrap();
+        assert_eq!(plain.vertices, masked.vertices);
+        assert_eq!(room.corners.len(), masked.vertices.len() / 12 * 24);
+        let surface = room.materials.chunks_exact(32).last().unwrap();
+        assert_eq!(u32::from_le_bytes(surface[12..16].try_into().unwrap()), 5);
+        assert_eq!(f32::from_le_bytes(surface[20..24].try_into().unwrap()), 0.4);
+    }
+
+    #[test]
     fn mounted_geometry_preserves_placement_transform_and_cooked_triangles() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
         let vfs = Vfs::new(vec![Mount::loose(&path).unwrap()]);
@@ -638,6 +737,7 @@ mod tests {
                 base: 0,
                 texture: 0,
                 color: [1.; 3],
+                alpha: mundus_world::BaseAlpha::Opaque {},
             }),
             vfs: &vfs,
             world: &index.0,

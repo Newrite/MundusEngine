@@ -1,3 +1,4 @@
+use super::albedo::EVIDENCE_BYTES;
 use super::{
     Dispatch, Job,
     scene::{Geometry, Product, linear, write_floats},
@@ -69,7 +70,11 @@ fn build_mesh(
         vertex_count: (product.vertices.len() / 12) as u32,
         index_format: None,
         index_count: None,
-        flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        flags: if matches!(product.key, super::scene::Product::MaskedMesh(_)) {
+            wgpu::AccelerationStructureGeometryFlags::empty()
+        } else {
+            wgpu::AccelerationStructureGeometryFlags::OPAQUE
+        },
     };
     let blas = raw.create_blas(
         &wgpu::CreateBlasDescriptor {
@@ -423,7 +428,7 @@ pub(super) fn update(
     ];
     let texture_buffers = sampled.map(|image| {
         let corners = buffer(raw, "rigid ray UV0 and normals", &room.corners, wgpu::BufferUsages::STORAGE);
-        let evidence = buffer(raw, "ray texture evidence", &[0;64],
+        let evidence = buffer(raw, "ray texture evidence", &[0;EVIDENCE_BYTES],
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
         info!(
             "ray_irradiance albedo_probe generation={} texture={:?} view={:?} sampler={:?} corner_bytes={} duplicate_texture_bytes=0",
@@ -509,7 +514,7 @@ fn finish(
         mapped_at_creation: false,
     });
     let has_albedo = trace.albedo.is_some();
-    let timing_offset = times + 72 + if has_albedo { 64 } else { 0 };
+    let timing_offset = times + 72 + if has_albedo { EVIDENCE_BYTES as u64 } else { 0 };
     let read = raw.create_buffer(&wgpu::BufferDescriptor {
         label: Some("room ray receipt readback"),
         size: timing_offset + if merged { 16 } else { 0 },
@@ -520,7 +525,7 @@ fn finish(
     encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, times);
     encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, 72);
     if let Some(evidence) = &trace.albedo {
-        encoder.copy_buffer_to_buffer(evidence, 0, &read, times + 72, 64);
+        encoder.copy_buffer_to_buffer(evidence, 0, &read, times + 72, EVIDENCE_BYTES as u64);
     }
     if merged {
         trace.copy_final_timestamp(encoder, &read, timing_offset);
@@ -607,4 +612,60 @@ fn finish(
         });
         *receipt.lock().unwrap() = Some(outcome);
     });
+}
+#[cfg(test)]
+mod tests {
+    use super::EVIDENCE_BYTES;
+    use wgpu::naga::{
+        self, AddressSpace, TypeInner,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+
+    #[test]
+    fn opaque_and_masked_shaders_match_their_device_bindings_and_ray_capability() {
+        for (shading, bindings, storage_buffers) in [
+            (include_str!("rigid_constant.wgsl"), 9, 6),
+            (include_str!("rigid_texture.wgsl"), 13, 8),
+        ] {
+            let code = format!("{}\n{shading}", include_str!("trace.wgsl"));
+            let module = naga::front::wgsl::parse_str(&code).unwrap();
+            let validate = |caps| Validator::new(ValidationFlags::all(), caps).validate(&module);
+            assert!(validate(Capabilities::empty()).is_err());
+            validate(Capabilities::RAY_QUERY).unwrap();
+            let mut slots: Vec<_> = module
+                .global_variables
+                .iter()
+                .filter_map(|(_, var)| var.binding.map(|binding| (binding.group, binding.binding)))
+                .collect();
+            slots.sort_unstable();
+            assert_eq!(slots, (0..bindings).map(|i| (0, i)).collect::<Vec<_>>());
+            let count = module
+                .global_variables
+                .iter()
+                .filter(|(_, var)| matches!(var.space, AddressSpace::Storage { .. }))
+                .count();
+            assert_eq!(count, storage_buffers);
+            let layout = |name| {
+                module
+                    .types
+                    .iter()
+                    .find_map(|(_, ty)| {
+                        if ty.name.as_deref() == Some(name)
+                            && let TypeInner::Struct { members, span } = &ty.inner
+                        {
+                            return Some((members, *span));
+                        }
+                        None
+                    })
+                    .unwrap()
+            };
+            let (surface, span) = layout("Surface");
+            assert_eq!((span, surface[3].offset), (32, 20));
+            if bindings == 13 {
+                let (counters, span) = layout("AlbedoEvidence");
+                assert_eq!(span as usize, EVIDENCE_BYTES);
+                assert_eq!(counters[counters.len() - 4].offset, 64);
+            }
+        }
+    }
 }
