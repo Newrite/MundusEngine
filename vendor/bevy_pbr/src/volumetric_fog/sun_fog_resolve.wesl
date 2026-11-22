@@ -22,9 +22,13 @@ fn depth_weight(full_depth: f32, tap_depth: f32) -> f32 {
 fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = position.xy - view.main_pass_viewport.xy;
     let scene_depth = textureLoad(opaque_depth, vec2<i32>(position.xy), 0);
-    let half_sample = pixel * 0.5 - vec2(0.5);
-    let base = vec2<i32>(floor(half_sample));
-    let fraction = fract(half_sample);
+    @if(SUN_QUARTER_RESOLUTION)
+    let tile_width = 4;
+    @else
+    let tile_width = 2;
+    let sample_pos = pixel / f32(tile_width) - vec2(0.5);
+    let base = vec2<i32>(floor(sample_pos));
+    let fraction = fract(sample_pos);
     let last_tile = vec2<i32>(textureDimensions(fog_medium)) - vec2(1);
     var sum = vec4(0.0);
     var total_weight = 0.0;
@@ -49,7 +53,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     } else {
         // The tile containing this pixel always marched up to its own nearest
         // depth. A thin occluder may shorten the adjacent background ray.
-        let home_tile = vec2<i32>(pixel) / 2;
+        let home_tile = vec2<i32>(pixel) / tile_width;
         medium = textureLoad(fog_medium, home_tile, 0);
     }
     return vec4(medium.rgb, 1.0 - clamp(medium.a, 0.0, 1.0));

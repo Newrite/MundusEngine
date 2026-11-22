@@ -1,4 +1,4 @@
-//! View-local attachments and encoding for half-resolution sun fog.
+//! View-local attachments and encoding for downsampled participating fog.
 
 use bevy_camera::MainPassResolutionOverride;
 use bevy_ecs::{
@@ -38,10 +38,12 @@ pub struct SunFogTargets {
     pub(crate) water_prefix: Option<CachedTexture>,
     origin: UVec2,
     full_extent: UVec2,
+    resolution: SunVolumetricFogResolution,
 }
 
-fn half_extent(extent: UVec2) -> UVec2 {
-    UVec2::new(extent.x.div_ceil(2), extent.y.div_ceil(2))
+fn reduced_extent(extent: UVec2, resolution: SunVolumetricFogResolution) -> UVec2 {
+    let tile_width = resolution.tile_width();
+    UVec2::new(extent.x.div_ceil(tile_width), extent.y.div_ceil(tile_width))
 }
 
 pub(super) fn prepare_targets(
@@ -64,29 +66,39 @@ pub(super) fn prepare_targets(
         let origin = UVec2::new(view.viewport.x, view.viewport.y);
         let viewport_extent = UVec2::new(view.viewport.z, view.viewport.w);
         let full_extent = resolution_override.map_or(viewport_extent, |resolution| resolution.0);
-        if *msaa != Msaa::Off
-            || full_extent.min_element() == 0
-            || !sun_fog.is_some_and(|fog| fog.resolution == SunVolumetricFogResolution::Half)
-        {
+        let fog = sun_fog.filter(|fog| {
+            *msaa == Msaa::Off
+                && full_extent.min_element() > 0
+                && fog.resolution != SunVolumetricFogResolution::Full
+        });
+        let Some(fog) = fog else {
             if previous_targets.is_some() {
                 commands.entity(entity).remove::<SunFogTargets>();
             }
             continue;
-        }
+        };
 
-        let extent = half_extent(full_extent);
-        let water = sun_fog.is_some_and(|fog| fog.water_plane_height.is_some());
+        let resolution = fog.resolution;
+        let extent = reduced_extent(full_extent, resolution);
+        let water = fog.water_plane_height.is_some();
         if previous_targets.is_none_or(|previous| {
-            previous.full_extent != full_extent || previous.water_prefix.is_some() != water
+            previous.full_extent != full_extent
+                || previous.resolution != resolution
+                || previous.water_prefix.is_some() != water
         }) {
             let bytes_per_tile = if water { 20 } else { 12 };
             let logical_bytes = u64::from(extent.x) * u64::from(extent.y) * bytes_per_tile;
+            let mode = if resolution == SunVolumetricFogResolution::Quarter {
+                "quarter"
+            } else {
+                "half"
+            };
             bevy_log::info!(
                 ?entity,
                 ?full_extent,
                 ?extent,
                 logical_bytes,
-                "sun volumetric fog half-resolution targets"
+                "sun volumetric fog {mode}-resolution targets"
             );
         }
         let mut texture = |label, format| {
@@ -109,11 +121,12 @@ pub(super) fn prepare_targets(
             )
         };
         commands.entity(entity).insert(SunFogTargets {
-            medium: texture("sun_fog_half_medium", MEDIUM_FORMAT),
-            near_depth: texture("sun_fog_half_depth", NEAR_DEPTH_FORMAT),
+            medium: texture("sun_fog_reduced_medium", MEDIUM_FORMAT),
+            near_depth: texture("sun_fog_reduced_depth", NEAR_DEPTH_FORMAT),
             water_prefix: water.then(|| texture("sun_fog_water_prefix", MEDIUM_FORMAT)),
             origin,
             full_extent,
+            resolution,
         });
     }
 }
@@ -155,6 +168,12 @@ impl SunFogTargets {
         let diagnostics = diagnostics.as_deref();
         let encoder = ctx.command_encoder();
         let total_span = diagnostics.time_span(encoder, "sun_volumetric_fog");
+        let (march_label, resolve_label) = if self.resolution == SunVolumetricFogResolution::Quarter
+        {
+            ("sun_fog_march_quarter", "sun_fog_resolve_quarter")
+        } else {
+            ("sun_fog_march_half", "sun_fog_resolve_half")
+        };
         {
             let colors = [
                 Some(attachment(
@@ -174,14 +193,14 @@ impl SunFogTargets {
             ];
             let color_count = 2 + usize::from(self.water_prefix.is_some());
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("sun_fog_march_half"),
+                label: Some(march_label),
                 color_attachments: &colors[..color_count],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let span = diagnostics.pass_span(&mut pass, "sun_fog_march_half");
+            let span = diagnostics.pass_span(&mut pass, march_label);
             let (pipeline, inputs, uniform_offset) = march;
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &view.main, &view.main_offsets);
@@ -191,14 +210,14 @@ impl SunFogTargets {
         }
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("sun_fog_resolve_half"),
+                label: Some(resolve_label),
                 color_attachments: &[Some(attachment(target.main_texture_view(), LoadOp::Load))],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let span = diagnostics.pass_span(&mut pass, "sun_fog_resolve_half");
+            let span = diagnostics.pass_span(&mut pass, resolve_label);
             let (pipeline, inputs) = resolve;
             pass.set_pipeline(pipeline);
             pass.set_viewport(
@@ -235,9 +254,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn half_targets_cover_odd_and_single_pixel_viewports() {
-        assert_eq!(half_extent(UVec2::new(3440, 1440)), UVec2::new(1720, 720));
-        assert_eq!(half_extent(UVec2::new(3441, 1441)), UVec2::new(1721, 721));
-        assert_eq!(half_extent(UVec2::ONE), UVec2::ONE);
+    fn reduced_targets_cover_odd_and_single_pixel_viewports() {
+        for (resolution, exact, odd) in [
+            (
+                SunVolumetricFogResolution::Half,
+                UVec2::new(1720, 720),
+                UVec2::new(1721, 721),
+            ),
+            (
+                SunVolumetricFogResolution::Quarter,
+                UVec2::new(860, 360),
+                UVec2::new(861, 361),
+            ),
+        ] {
+            assert_eq!(reduced_extent(UVec2::new(3440, 1440), resolution), exact);
+            assert_eq!(reduced_extent(UVec2::new(3441, 1441), resolution), odd);
+            assert_eq!(reduced_extent(UVec2::ONE, resolution), UVec2::ONE);
+        }
     }
 }
