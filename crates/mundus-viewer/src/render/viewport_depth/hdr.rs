@@ -209,7 +209,10 @@ impl HdrInputs<'_, '_> {
                     probe,
                     self.phases
                         .as_deref()
-                        .filter(|_| status == "active_view_probe")
+                        .filter(|_| {
+                            status == "active_view_probe"
+                                && (self.deferred_probe.is_none() || bindings.is_some())
+                        })
                         .map(|gate| (gate.clone(), generation)),
                 )
             }
@@ -321,6 +324,8 @@ impl HdrCapture {
                 let gbuffer = std::array::from_fn::<_, 4, _>(|k| word(32 + 4 * k));
                 let normal = rgba(48);
                 let lobes = [rgba(64), rgba(80), rgba(96)];
+                valid_pair &= self.probe.is_some_and(|p| p.intensity == gain)
+                    && deferred_sample_ready(pass_id, normal, &lobes);
                 info!(
                     "viewport_hdr_probe id={id} frame={} role={role} pass_id={pass_id} gain={gain} gbuffer={gbuffer:?} normal={normal:?} lobes={lobes:?}",
                     self.frame
@@ -337,6 +342,16 @@ impl HdrCapture {
     }
 }
 
+fn deferred_sample_ready(pass_id: u32, normal: [f32; 4], lobes: &[[f32; 4]; 3]) -> bool {
+    let [x, y, z, weight] = normal;
+    pass_id == 1
+        && ((x * x + y * y + z * z) - 1.).abs() < 1e-4
+        && (0.0..=1.0).contains(&weight)
+        && lobes
+            .iter()
+            .all(|l| l.iter().all(|v| v.is_finite()) && (0.0..=1.0).contains(&l[3]))
+}
+
 /// WGSL storage stride is 32 bytes. Color starts at zero, depth pair at 16.
 fn decode_pixel(bytes: &[u8], index: usize) -> Option<[f32; 6]> {
     let row = bytes.get(index.checked_mul(32)?..)?.get(..24)?;
@@ -349,7 +364,18 @@ fn decode_pixel(bytes: &[u8], index: usize) -> Option<[f32; 6]> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_pixel;
+    use super::{decode_pixel, deferred_sample_ready};
+
+    #[test]
+    fn deferred_phase_requires_a_written_surface_and_live_atlas() {
+        let outside = [0., 0., 1., 0.];
+        let mut lobes = [[0.; 4]; 3]; // Black donors and zero coverage are valid.
+        assert!(!deferred_sample_ready(0, outside, &lobes));
+        assert!(!deferred_sample_ready(1, [0.; 4], &lobes));
+        assert!(deferred_sample_ready(1, outside, &lobes));
+        lobes[0][3] = -1.;
+        assert!(!deferred_sample_ready(1, outside, &lobes));
+    }
 
     #[test]
     fn receiver_and_control_keep_separate_colors_and_depths() {
