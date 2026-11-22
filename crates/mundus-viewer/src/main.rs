@@ -456,18 +456,17 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if capture_spawn_wait_ray.is_some() && settings.ray_irradiance.is_none() {
         return Err("--capture-spawn-wait-ray requires ray_irradiance in the viewer config".into());
     }
-    if capture_spawn_wait_sun_fog
-        && (!settings.lighting.volumetric_fog.enabled
-            || settings.lighting.volumetric_fog.extinction_per_meter == 0.0)
-    {
-        return Err("--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into());
-    }
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
     let (quality, lighting) = config::quality::QualityProfile::open(
         &vfs,
         user_dir.as_deref(),
         settings.lighting_from_config.then_some(settings.lighting),
     )?;
+    if capture_spawn_wait_sun_fog
+        && (!lighting.volumetric_fog.enabled || lighting.volumetric_fog.extinction_per_meter == 0.0)
+    {
+        return Err("--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into());
+    }
     let index = Arc::new(match &author {
         Some(editor) => editor.world.index().clone(),
         None => WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?,

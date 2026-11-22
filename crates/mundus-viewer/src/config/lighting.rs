@@ -63,7 +63,7 @@ impl Default for ContactShadowSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct VolumetricFogSettings {
     pub enabled: bool,
@@ -75,7 +75,7 @@ pub struct VolumetricFogSettings {
     pub anisotropy: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum VolumetricFogResolution {
     #[default]
