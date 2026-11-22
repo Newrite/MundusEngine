@@ -3,10 +3,10 @@ use crate::{
     shadow_tile_replay::{GUARD_METERS, SUN_DIRECTION, TEXEL_METERS, TILE_LIMIT, receiver_corners},
     tile_coverage::{CoverageError, TileCoord, TileGrid, WorldBounds},
     tile_draws::TileCasterBatches,
-    tile_payload::{CasterGeometry, ShadowPageSource},
+    tile_payload::{CasterGeometry, CasterKey, ShadowPageSource},
 };
 use bevy::math::{Affine3A, DVec3, Quat, Vec3};
-use mundus_world::{BaseGeometry, Bounds, Pose, Primitive, WorldIndex};
+use mundus_world::{BaseGeometry, Bounds, Primitive, WorldIndex};
 use std::{error::Error, ops::Range, sync::Arc};
 
 const APRON: u32 = 3;
@@ -22,6 +22,13 @@ pub(super) struct Case {
     pub ranges: Vec<Range<usize>>,
     pub expected: Vec<Witness>,
     pub off_camera: Vec<bool>,
+    pub raster: Option<RasterInputs>,
+}
+
+pub(super) struct RasterInputs {
+    pub clip: [f32; 16],
+    pub keys: Vec<CasterKey>,
+    pub affines: Vec<[[f32; 4]; 3]>,
 }
 
 #[derive(Clone, Copy)]
@@ -46,9 +53,10 @@ pub(super) fn grid(low_sun: bool) -> Result<TileGrid, CoverageError> {
 }
 
 pub(super) fn cases(
-    source: ShadowPageSource,
+    source: &ShadowPageSource,
     grid: Arc<TileGrid>,
     low_sun: bool,
+    depth_proof: bool,
 ) -> Result<Vec<Case>, Box<dyn Error>> {
     let mut payloads = source
         .catalog(grid.clone(), APRON, 65_536, 32 << 20)
@@ -125,8 +133,15 @@ pub(super) fn cases(
             ranges: Vec::new(),
             expected: Vec::new(),
             off_camera: Vec::new(),
+            raster: None,
         };
+        let mut depth = footprint.depth();
+        let mut affines = Vec::new();
+        let mut keys = Vec::new();
         for (key, spans) in draws.draws() {
+            if depth_proof {
+                keys.push(key);
+            }
             let local = local_bounds(source.world(), key.geometry)?;
             let first = case.bounds.len();
             let draw = u32::try_from(case.ranges.len())?;
@@ -139,8 +154,26 @@ pub(super) fn cases(
                     u32::try_from(first)?,
                 ]);
                 for &pose in poses {
+                    let rigid = Affine3A::from_rotation_translation(
+                        Quat::from_array(pose.rotation),
+                        Vec3::from_array(pose.translation),
+                    );
                     let world =
-                        world_bounds(local, pose).ok_or("unrepresentable cooked caster bounds")?;
+                        world_bounds(local, rigid).ok_or("unrepresentable cooked caster bounds")?;
+                    if depth_proof {
+                        let bound =
+                            WorldBounds::new(world.low.map(f64::from), world.high.map(f64::from))
+                                .ok_or("invalid projected caster bounds")?;
+                        let caster_depth = grid.projected_depth(bound)?;
+                        depth = [depth[0].min(caster_depth[0]), depth[1].max(caster_depth[1])];
+                        let [x, y, z] = [
+                            rigid.matrix3.x_axis,
+                            rigid.matrix3.y_axis,
+                            rigid.matrix3.z_axis,
+                        ];
+                        let t = rigid.translation;
+                        affines.push(std::array::from_fn(|row| [x[row], y[row], z[row], t[row]]));
+                    }
                     case.expected.push(witness(world, projection));
                     let off_camera = low_sun && outside_eye(world);
                     let can_reach = off_camera
@@ -153,6 +186,17 @@ pub(super) fn cases(
                 }
             }
             case.ranges.push(first..case.bounds.len());
+        }
+        if depth_proof && !case.bounds.is_empty() {
+            // Reserve a depth-apron margin for the f32 vertex transformation.
+            let clip = grid
+                .tile_projection(tile, APRON, [depth[0] - 1., depth[1] + 1.])
+                .ok_or("invalid producing clip depth")?;
+            case.raster = Some(RasterInputs {
+                clip,
+                keys,
+                affines,
+            });
         }
         cases.push(case);
     }
@@ -186,11 +230,7 @@ fn local_bounds(world: &WorldIndex, geometry: CasterGeometry) -> Result<Bounds, 
     })
 }
 
-fn world_bounds(local: Bounds, pose: Pose) -> Option<Aabb> {
-    let rigid = Affine3A::from_rotation_translation(
-        Quat::from_array(pose.rotation),
-        Vec3::from_array(pose.translation),
-    );
+fn world_bounds(local: Bounds, rigid: Affine3A) -> Option<Aabb> {
     let t = rigid.translation.as_dvec3();
     let mut low = t;
     let mut high = t;

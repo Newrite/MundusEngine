@@ -174,6 +174,11 @@ impl TileGrid {
         self.tile_texels
     }
 
+    pub(crate) fn projected_depth(&self, bounds: WorldBounds) -> Result<[f64; 2], CoverageError> {
+        let projected = self.project(&bounds.corners(), 0.)?;
+        Ok([projected.min[2], projected.max[2]])
+    }
+
     pub(crate) fn tile_projection(
         &self,
         tile: TileCoord,

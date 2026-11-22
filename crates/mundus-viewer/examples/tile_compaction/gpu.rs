@@ -1,5 +1,7 @@
 use super::inputs::{Case, Witness};
+use super::raster::{self, RasterReport};
 use crate::SCRATCH_LIMIT;
+use crate::tile_payload::ShadowPageSource;
 use bevy::{prelude::default, tasks::block_on};
 use serde::Serialize;
 use std::{error::Error, sync::mpsc, time::Duration};
@@ -29,9 +31,14 @@ pub(super) struct Report {
     timestamp_period_ns: f32,
     raw_ticks: [u64; 2],
     gpu_duration_ns: f64,
+    raster: Option<RasterReport>,
 }
 
-pub(super) fn run(cases: Vec<Case>, low_sun: bool) -> Result<Vec<Report>, Box<dyn Error>> {
+pub(super) fn run(
+    cases: Vec<Case>,
+    source: &ShadowPageSource,
+    low_sun: bool,
+) -> Result<Vec<Report>, Box<dyn Error>> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -40,9 +47,13 @@ pub(super) fn run(cases: Vec<Case>, low_sun: bool) -> Result<Vec<Report>, Box<dy
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..default()
     }))?;
+    let mut features = wgpu::Features::TIMESTAMP_QUERY;
+    if cases.iter().any(|case| case.raster.is_some()) {
+        features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
+    }
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("cooked caster compaction proof"),
-        required_features: wgpu::Features::TIMESTAMP_QUERY,
+        required_features: features,
         ..default()
     }))?;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -60,7 +71,7 @@ pub(super) fn run(cases: Vec<Case>, low_sun: bool) -> Result<Vec<Report>, Box<dy
     let name = adapter.get_info().name;
     cases
         .into_iter()
-        .map(|case| dispatch(&device, &queue, &pipeline, case, low_sun, &name))
+        .map(|case| dispatch(&device, &queue, &pipeline, case, source, low_sun, &name))
         .collect()
 }
 
@@ -69,6 +80,7 @@ fn dispatch(
     queue: &wgpu::Queue,
     pipeline: &wgpu::ComputePipeline,
     case: Case,
+    source: &ShadowPageSource,
     low_sun: bool,
     adapter: &str,
 ) -> Result<Report, Box<dyn Error>> {
@@ -195,6 +207,22 @@ fn dispatch(
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(spans as u32, 1, 1);
     }
+    let raster = case
+        .raster
+        .as_ref()
+        .map(|inputs| {
+            raster::encode(
+                device,
+                queue,
+                &mut encoder,
+                source,
+                inputs,
+                &case.ranges,
+                &counts,
+                &compact,
+            )
+        })
+        .transpose()?;
     encoder.resolve_query_set(&queries, 0..2, &resolved, 0);
     encoder.copy_buffer_to_buffer(&counts, 0, &mapped, 0, count_bytes);
     encoder.copy_buffer_to_buffer(&compact, 0, &mapped, count_bytes, compact_bytes);
@@ -222,6 +250,9 @@ fn dispatch(
     let timestamp_period_ns = queue.get_timestamp_period();
     drop(raw);
     mapped.unmap();
+    let raster = raster
+        .map(|stage| stage.finish(timestamp_period_ns))
+        .transpose()?;
 
     let mut retained = vec![false; case.bounds.len()];
     let mut invalid_compact_indices = 0;
@@ -274,6 +305,7 @@ fn dispatch(
     };
     Ok(Report {
         accepted: control
+            && raster.as_ref().is_none_or(|result| result.accepted)
             && false_discards == 0
             && false_keeps == 0
             && invalid_compact_indices == 0
@@ -300,6 +332,7 @@ fn dispatch(
         timestamp_period_ns,
         raw_ticks,
         gpu_duration_ns,
+        raster,
     })
 }
 
