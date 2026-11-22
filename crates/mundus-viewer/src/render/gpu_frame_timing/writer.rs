@@ -76,7 +76,7 @@ pub(super) fn run(
     receiver: Receiver<Job>,
     mut csv: impl Write,
     summary: impl Write,
-    mut timeline_csv: impl Write,
+    (mut timeline_csv, mut phases): (impl Write, Option<impl Write>),
     mut uploads: impl Write,
     mut shadows: Option<(impl Write, Option<impl Write>)>,
     mut camera_geometry: Option<impl Write>,
@@ -86,6 +86,9 @@ pub(super) fn run(
         "flight_row,status,submitted,begin_tick,end_tick,period_ns"
     )?;
     writeln!(timeline_csv, "{}", timeline::HEADER)?;
+    if let Some(out) = &mut phases {
+        writeln!(out, "{}", super::phases::HEADER)?;
+    }
     writeln!(uploads, "{}", timeline::UPLOAD_HEADER)?;
     if let Some((out, reuse)) = &mut shadows {
         writeln!(out, "{}", super::shadows::HEADER)?;
@@ -97,6 +100,9 @@ pub(super) fn run(
         writeln!(out, "{}", super::camera_geometry::HEADER)?;
     }
     let mut write_frame = |frame: Frame| {
+        if let Some(out) = &mut phases {
+            super::phases::write(&frame, out)?;
+        }
         if let Some(out) = &mut camera_geometry {
             super::camera_geometry::write(&frame, out)?;
         }
@@ -154,6 +160,9 @@ pub(super) fn run(
         render_finished.expect("render writer closure"),
     )?;
     timeline_csv.flush()?;
+    if let Some(out) = &mut phases {
+        out.flush()?;
+    }
     uploads.flush()?;
     if let Some(out) = &mut camera_geometry {
         out.flush()?;

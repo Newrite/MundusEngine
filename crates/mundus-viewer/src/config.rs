@@ -203,6 +203,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     gpu_pass_rows: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    render_phase_timing: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     shadow_cascade_diagnostics: Option<bool>,
     #[serde(deserialize_with = "specified")]
     camera_geometry_workload: Option<bool>,
@@ -366,6 +368,7 @@ pub struct Settings {
     pub tracy: bool,
     pub gpu_frame_timing: bool,
     pub gpu_pass_rows: bool,
+    pub render_phase_timing: bool,
     pub shadow_cascade_diagnostics: bool,
     pub camera_geometry_workload: bool,
     pub c3_reuse_diagnostics: bool,
@@ -552,6 +555,11 @@ impl Overrides {
                 .gpu_pass_rows
                 .or(file.profiling.gpu_pass_rows)
                 .unwrap_or(false),
+            render_phase_timing: self
+                .profiling
+                .render_phase_timing
+                .or(file.profiling.render_phase_timing)
+                .unwrap_or(false),
             shadow_cascade_diagnostics: self
                 .profiling
                 .shadow_cascade_diagnostics
@@ -731,6 +739,9 @@ impl Overrides {
         }
         if settings.gpu_pass_rows && !settings.gpu_frame_timing {
             return Err("profiling.gpu_pass_rows requires profiling.gpu_frame_timing".into());
+        }
+        if settings.render_phase_timing && !settings.gpu_frame_timing {
+            return Err("profiling.render_phase_timing requires profiling.gpu_frame_timing".into());
         }
         if let Some(index) = settings.shadow_mask_bypass_cascade {
             let count = settings
@@ -1199,6 +1210,24 @@ mod tests {
         ] {
             assert!(Overrides::from_json(json.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn render_phase_timing_requires_a_timed_flight_and_defaults_off() {
+        let resolve = |json: &[u8], flight| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, flight)
+        };
+        assert!(
+            !resolve(br#"{"profiling":{"gpu_frame_timing":true}}"#, true)
+                .unwrap()
+                .render_phase_timing
+        );
+        assert!(resolve(br#"{"profiling":{"render_phase_timing":true}}"#, true).is_err());
+        let on = br#"{"profiling":{"gpu_frame_timing":true,"render_phase_timing":true}}"#;
+        assert!(resolve(on, true).unwrap().render_phase_timing);
+        assert!(resolve(on, false).is_err());
     }
 
     #[test]
