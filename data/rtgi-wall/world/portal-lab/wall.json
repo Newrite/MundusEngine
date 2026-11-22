@@ -1,0 +1,91 @@
+{
+  "version": 7,
+  "space": "wall",
+  "placements": [
+    {
+      "id": "inside",
+      "base": "receiver",
+      "pose": {
+        "translation": [
+          18.5,
+          3,
+          3.75
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "outside",
+      "base": "receiver",
+      "pose": {
+        "translation": [
+          10.5,
+          3,
+          3.75
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "offscreen-wall",
+      "base": "donor",
+      "pose": {
+        "translation": [
+          25.25,
+          4,
+          8.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "sun-blocker",
+      "base": "shade",
+      "pose": {
+        "translation": [
+          16.8,
+          4.75,
+          5.05
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    }
+  ],
+  "sun": {
+    "direction": [
+      0.65,
+      -0.65,
+      -0.4
+    ],
+    "color": [
+      1,
+      1,
+      1
+    ],
+    "illuminance": 24000,
+    "shadows": true,
+    "shadow_distance": 32
+  },
+  "water_surfaces": [],
+  "grass_patches": []
+}

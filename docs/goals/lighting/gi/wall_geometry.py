@@ -1,0 +1,128 @@
+"""Analytic preflight for the preregistered flat, axis-aligned wall fixture."""
+import itertools
+import json
+import math
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[4]
+SOURCE = ROOT / "data/rtgi-wall/world/portal-lab"
+CONFIG = Path(__file__).with_name("wall-hdr.json")
+
+
+def add(point, direction, distance):
+    return [x + d * distance for x, d in zip(point, direction)]
+
+
+def normalize(vector):
+    length = math.hypot(*vector)
+    return [x / length for x in vector]
+
+
+def linear(c):
+    return ((c + 0.055) / 1.055) ** 2.4 if c > 0.04045 else c / 12.92
+
+
+def intersect(origin, direction, bounds):
+    entry, exit = -math.inf, math.inf
+    for axis, (o, d, (lo, hi)) in enumerate(zip(origin, direction, bounds)):
+        if abs(d) < 1e-12:
+            if not lo <= o <= hi:
+                return None
+            continue
+        near, far = sorted(((lo - o) / d, (hi - o) / d))
+        if near > entry:
+            entry, normal = near, (axis, -math.copysign(1, d))
+        exit = min(exit, far)
+    if entry > exit or exit <= 0.001:
+        return None
+    # A back-facing exit is unknown to the actual ray integrator.
+    return (entry, normal) if entry > 0.001 else (exit, None)
+
+
+def geometry():
+    index = json.loads((SOURCE / "index.json").read_text())
+    scene = json.loads((SOURCE / "wall.json").read_text())
+    config = json.loads(CONFIG.read_text())
+    camera = index["spawn"]["pose"]["translation"]
+    assert index["spawn"]["pose"]["rotation"] == [0, 0, 0, 1]
+    bases = {b["id"]: b for b in index["base_objects"]}
+    boxes = {}
+    for p in scene["placements"]:
+        base = bases[p["base"]]
+        shape = base["geometry"]["primitive"]
+        assert shape["shape"] == "box" and p["pose"]["rotation"] == [0, 0, 0, 1]
+        boxes[p["id"]] = [(c - w / 2, c + w / 2) for c, w in zip(p["pose"]["translation"], shape["size"])]
+    sun = normalize([-x for x in scene["sun"]["direction"]])
+    width, height = config["window"]["resolution"]
+    half_y = math.tan(math.pi / 8)  # Bevy default PerspectiveProjection.
+    def eye_ray(pixel):
+        u, v = [(p + 0.5) / size for p, size in zip(pixel, (width, height))]
+        return normalize([(2*u-1)*half_y*width/height, (1-2*v)*half_y, -1])
+
+    def trace(o, d):
+        hits = [(hit[0], name, hit[1]) for name, bounds in boxes.items() if (hit := intersect(o, d, bounds))]
+        return min(hits, default=None)
+
+    receiver_cfg = config["ray_irradiance"]["receiver"]
+    pixels = [[int(n*uv) for n, uv in zip((width,height), receiver_cfg["viewport_uv"])], receiver_cfg["hdr_control_pixel"]]
+    points = []
+    for pixel, surface in zip(pixels, ("inside", "outside")):
+        d = eye_ray(pixel)
+        t, name, normal = trace(camera, d)
+        assert name == surface and normal == (2, 1)
+        points.append(add(camera, d, t))
+    # The complete donor AABB lies right of the frustum, including its farthest corner.
+    donor = boxes["offscreen-wall"]
+    assert donor[0][0] - camera[0] > (camera[2] - donor[2][0]) * half_y * width/height
+    assert trace(add(points[0], [0,0,1], 0.002), sun)[1] == "sun-blocker" and sun[2] > 0
+    donor_point = [donor[0][0] - 0.002, 4, 8.5]
+    assert sun[0] < 0 and trace(donor_point, sun) is None
+    to_donor = normalize([a-b for a,b in zip(donor_point, points[0])])
+    assert trace(add(points[0], [0,0,1], 0.002), to_donor)[1] == "offscreen-wall"
+    # Replicate the production +Z quadrature at the eight trilinear neighbours.
+    # This predicts the white-minus-black term on the receiver independently of raster.
+    world = index["spaces"][0]["bounds"]
+    size = config["ray_irradiance"]["field_meters"]
+    region = [(max(m, math.floor(p/size)*size), min(M, (math.floor(p/size)+1)*size))
+              if M-m > size else (m,M) for p,m,M in zip(points[0],world["min"],world["max"])]
+    assert all(a < p < b for p,(a,b) in zip(points[0],region))
+    assert any(p < a or b < p for p,(a,b) in zip(points[1],region))
+    grid = config["ray_irradiance"]["grid"]
+    samples = config["ray_irradiance"]["rays_per_probe"]
+    coords = [(p-a)/(b-a)*n - 0.5 for p,(a,b),n in zip(points[0],region,grid)]
+    value = 0
+    donors = 0
+    for side in itertools.product(range(2), repeat=3):
+        indices = [max(0,min(n-1,math.floor(c)+s)) for c,s,n in zip(coords,side,grid)]
+        mix = math.prod((c % 1 if s else 1-c%1) for c,s in zip(coords,side))
+        o = [a+(i+0.5)*(b-a)/n for i,(a,b),n in zip(indices,region,grid)]
+        total = direct = 0
+        for i in range(samples):
+            y = 1-2*(i+0.5)/samples
+            r = math.sqrt(1-y*y)
+            d = [math.cos(i*2.39996323)*r,y,math.sin(i*2.39996323)*r]
+            if d[2] <= 0:
+                continue
+            total += d[2]
+            hit = trace(o,d)
+            if not hit or hit[1] != "offscreen-wall" or hit[2] != (0,-1):
+                continue
+            pos=add(add(o,d,hit[0]),[-1,0,0],0.002)
+            if trace(pos,sun):
+                continue
+            exits=[(hi-pos[k])/s if s>0 else (lo-pos[k])/s for k,((lo,hi),s) in enumerate(zip(region,sun))]
+            world_exits=[(hi-pos[k])/s if s>0 else (lo-pos[k])/s for k,(lo,hi,s) in enumerate(zip(world["min"],world["max"],sun))]
+            if min(exits)+1e-6 < min(world_exits):
+                continue
+            donors += 1
+            direct += d[2] * -sun[0]
+        value += mix * direct/total
+    value *= linear(bases["donor"]["color"][0])*scene["sun"]["illuminance"]/math.pi
+    assert donors > 0 and value > 30
+    return dict(receiver=points[0], control=points[1], field=region, camera=camera, resolution=[width,height], pixels=pixels,
+                exposure=2**(-config['exterior_atmosphere']['exposure_ev100'])/1.2, primary_rays=math.prod(grid)*samples, donor_face=[-1,0,0], receiver_face=[0,0,1],
+                donor_lobe_hits=donors, predicted_plus_z_white_minus_black=value)
+
+
+if __name__ == "__main__":
+    print(json.dumps(geometry(), indent=2))
