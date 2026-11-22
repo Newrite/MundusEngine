@@ -1,4 +1,5 @@
 //! One asynchronous opaque-depth sample from the main camera after its main pass.
+mod hdr;
 use super::MainEye;
 use bevy::{
     camera::MainPassResolutionOverride,
@@ -11,6 +12,7 @@ use bevy::{
         view::{ExtractedView, RetainedViewEntity, ViewDepthStencilTexture, ViewTarget},
     },
 };
+use hdr::HdrInputs;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy)]
@@ -23,7 +25,10 @@ struct Request {
 #[derive(Clone, Copy)]
 enum Location {
     Physical(UVec2),
-    Viewport(Vec2),
+    Viewport {
+        uv: Vec2,
+        hdr_control: Option<UVec2>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -50,8 +55,13 @@ impl ViewportDepth {
         self.request(camera, Location::Physical(pixel))
     }
 
-    pub(crate) fn submit_viewport(&mut self, camera: Entity, uv: Vec2) -> u64 {
-        self.request(camera, Location::Viewport(uv))
+    pub(crate) fn submit_viewport(
+        &mut self,
+        camera: Entity,
+        uv: Vec2,
+        hdr_control: Option<UVec2>,
+    ) -> u64 {
+        self.request(camera, Location::Viewport { uv, hdr_control })
     }
 
     fn request(&mut self, camera: Entity, location: Location) -> u64 {
@@ -88,6 +98,7 @@ struct RenderRequests {
     // Remains here until the matching view actually encodes its sample this frame.
     pending: Option<Request>,
     in_flight: Option<Arc<OnceLock<DepthResult>>>,
+    unavailable: Option<&'static str>,
 }
 
 pub(crate) fn install(app: &mut App) {
@@ -106,6 +117,20 @@ pub(crate) fn install(app: &mut App) {
 fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
     // A missing camera, skipped render pass or unusable attachment must complete the click.
     if let Some(missed) = requests.pending.take() {
+        let unavailable = requests.unavailable.take();
+        if matches!(
+            missed.location,
+            Location::Viewport {
+                hdr_control: Some(_),
+                ..
+            }
+        ) {
+            warn!(
+                "viewport_hdr id={} unavailable={}",
+                missed.id,
+                unavailable.unwrap_or("main_view_not_rendered")
+            );
+        }
         main.resource_mut::<ViewportDepth>().finish(DepthResult {
             id: missed.id,
             depth: None,
@@ -156,24 +181,37 @@ struct DepthSampler {
     readback: wgpu::Buffer,
 }
 
+#[derive(Clone, Copy)]
+enum SampleKind {
+    Editor,
+    Receiver,
+    Hdr,
+}
+
 impl DepthSampler {
-    fn new(device: &wgpu::Device, receiver: bool) -> Self {
+    fn new(device: &wgpu::Device, kind: SampleKind) -> Self {
+        let (shader, entry, input, output) = match kind {
+            SampleKind::Editor => (SHADER, "main", 8, 4),
+            SampleKind::Receiver => (SHADER, "receiver", 8, 8),
+            SampleKind::Hdr => (hdr::SHADER, "receiver", hdr::INPUT_BYTES, hdr::OUTPUT_BYTES),
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("editor viewport depth"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(shader.into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("editor viewport depth"),
             layout: None,
             module: &module,
-            entry_point: Some(if receiver { "receiver" } else { "main" }),
+            entry_point: Some(entry),
             compilation_options: default(),
             cache: None,
         });
         let layout = pipeline.get_bind_group_layout(0);
         let sample = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("editor depth sample"),
-            size: 16,
+            // The shared editor/receiver WGSL struct also contains prepass depth.
+            size: (input + output).max(16),
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -181,7 +219,7 @@ impl DepthSampler {
         });
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("editor depth readback"),
-            size: if receiver { 8 } else { 4 },
+            size: output,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -195,24 +233,27 @@ impl DepthSampler {
 }
 
 type SampleView = (
+    Entity,
     &'static ExtractedView,
     &'static ViewDepthStencilTexture,
+    &'static ViewTarget,
     Option<&'static TemporalJitter>,
     Option<&'static MainPassResolutionOverride>,
     Option<&'static ViewPrepassTextures>,
 );
 
 fn sample(
-    view: ViewQuery<SampleView, With<ViewTarget>>,
+    view: ViewQuery<SampleView>,
+    hdr_inputs: HdrInputs,
     mut requests: ResMut<RenderRequests>,
-    mut samplers: Local<[Option<DepthSampler>; 2]>,
+    mut samplers: Local<[Option<DepthSampler>; 3]>,
     queue: Res<RenderQueue>,
     mut context: RenderContext,
 ) {
     let Some(request) = requests.pending else {
         return;
     };
-    let (view, depth, jitter, resolution, prepass) = view.into_inner();
+    let (view_entity, view, depth, target, jitter, resolution, prepass) = view.into_inner();
     if view.retained_view_entity != RetainedViewEntity::new(request.camera.into(), None, 0) {
         return;
     }
@@ -220,11 +261,12 @@ fn sample(
     let viewport_min = view.viewport.xy();
     let size = resolution.map_or(view.viewport.zw(), |r| r.0);
     if size.min_element() == 0 {
+        requests.unavailable = Some("empty_viewport");
         return;
     }
     let pixel = match request.location {
         Location::Physical(pixel) => pixel,
-        Location::Viewport(uv) => viewport_min + (uv * size.as_vec2()).as_uvec2(),
+        Location::Viewport { uv, .. } => viewport_min + (uv * size.as_vec2()).as_uvec2(),
     };
     if texture.format() != wgpu::TextureFormat::Depth32Float
         || texture.sample_count() != 1
@@ -236,12 +278,14 @@ fn sample(
         || !pixel.cmpge(viewport_min).all()
         || !(pixel - viewport_min).cmplt(size).all()
     {
+        requests.unavailable = Some("main_depth_format_usage_samples_or_extent");
         return;
     }
     let Some(depth_view) = depth.attachment.depth_stencil_views().depth_only_view() else {
+        requests.unavailable = Some("main_depth_view");
         return;
     };
-    let receiver = matches!(request.location, Location::Viewport(_));
+    let receiver = matches!(request.location, Location::Viewport { .. });
     let source_view = if receiver {
         // A portal draws source-plane frag_depth and destination-room color only in
         // the main pass. The copied prepass preserves the actual source geometry.
@@ -249,15 +293,61 @@ fn sample(
             .filter(|p| p.size == texture.size())
             .and_then(|p| p.depth_only_view())
         else {
+            requests.unavailable = Some("prepass_depth_format_usage_samples_or_extent");
             return;
         };
         Some(source)
     } else {
         None
     };
+    let hdr = match request.location {
+        Location::Viewport {
+            hdr_control: Some(control),
+            ..
+        } => {
+            // The ordinary receiver only needs the depth view. Inspect the
+            // actual prepass texture before binding it in the HDR diagnostic.
+            let source = prepass
+                .and_then(|p| p.depth.as_ref())
+                .map(|p| &p.texture.texture);
+            if !source.is_some_and(|t| {
+                t.format() == wgpu::TextureFormat::Depth32Float
+                    && t.size() == texture.size()
+                    && t.sample_count() == 1
+                    && t.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            }) {
+                requests.unavailable = Some("prepass_depth_format_usage_samples_or_extent");
+                return;
+            }
+            match hdr_inputs.capture(
+                request.camera,
+                view_entity,
+                view,
+                depth,
+                target,
+                size,
+                pixel,
+                control,
+                jitter,
+            ) {
+                Ok(hdr) => Some(hdr),
+                Err(reason) => {
+                    warn!("viewport_hdr id={} unavailable={reason}", request.id);
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let device = context.render_device().wgpu_device();
-    let sampler =
-        samplers[usize::from(receiver)].get_or_insert_with(|| DepthSampler::new(device, receiver));
+    let kind = if hdr.is_some() {
+        SampleKind::Hdr
+    } else if receiver {
+        SampleKind::Receiver
+    } else {
+        SampleKind::Editor
+    };
+    let sampler = samplers[kind as usize].get_or_insert_with(|| DepthSampler::new(device, kind));
     let entries = [
         wgpu::BindGroupEntry {
             binding: 0,
@@ -272,15 +362,34 @@ fn sample(
             resource: wgpu::BindingResource::TextureView(source_view.unwrap_or(depth_view)),
         },
     ];
+    let hdr_entries;
+    let entries = if hdr.is_some() {
+        let [scene, buffer, source] = entries;
+        hdr_entries = [
+            scene,
+            buffer,
+            source,
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(target.main_texture_view()),
+            },
+        ];
+        &hdr_entries[..]
+    } else {
+        &entries[..if receiver { 3 } else { 2 }]
+    };
     let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("editor depth sample bindings"),
         layout: &sampler.layout,
-        entries: &entries[..if receiver { 3 } else { 2 }],
+        entries,
     });
     let mut coordinates = [0; 8];
     coordinates[..4].copy_from_slice(&pixel.x.to_le_bytes());
     coordinates[4..].copy_from_slice(&pixel.y.to_le_bytes());
     queue.write_buffer(&sampler.sample, 0, &coordinates);
+    if let Some(hdr) = &hdr {
+        queue.write_buffer(&sampler.sample, 8, &hdr.control_bytes());
+    }
     let encoder = context.command_encoder();
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -289,11 +398,11 @@ fn sample(
         });
         pass.set_pipeline(&sampler.pipeline);
         pass.set_bind_group(0, &bindings, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
+        pass.dispatch_workgroups(if hdr.is_some() { 2 } else { 1 }, 1, 1);
     }
     encoder.copy_buffer_to_buffer(
         &sampler.sample,
-        8,
+        if hdr.is_some() { hdr::INPUT_BYTES } else { 8 },
         &sampler.readback,
         0,
         sampler.readback.size(),
@@ -306,8 +415,6 @@ fn sample(
         request.id, pixel.x, pixel.y
     );
     let readback = sampler.readback.clone();
-    let ndc =
-        (((pixel - viewport_min).as_vec2() + 0.5) / size.as_vec2() * 2. - 1.) * Vec2::new(1., -1.);
     let mut projection = view.clip_from_view;
     if let Some(jitter) = jitter {
         jitter.jitter_projection(&mut projection, size.as_vec2());
@@ -320,6 +427,9 @@ fn sample(
                 .get_mapped_range()
                 .ok()
                 .and_then(|bytes| {
+                    if let Some(capture) = &hdr {
+                        return capture.report(request.id, &bytes, world_from_clip);
+                    }
                     let read = |offset| {
                         let z = f32::from_le_bytes(bytes.get(offset..offset+4)?.try_into().ok()?);
                         (0.0..=1.0).contains(&z).then_some(z)
@@ -329,6 +439,9 @@ fn sample(
             readback.unmap();
             value
         });
+        if hdr.is_some() && depths.is_none() {
+            warn!("viewport_hdr id={} unavailable=readback_or_invalid_depth", request.id);
+        }
         let depth = depths.map(|(z, _)| z);
         let accepted = if receiver {
             let source = depths.and_then(|(_, z)| z);
@@ -343,12 +456,22 @@ fn sample(
         let _ = slot.set(DepthResult {
             id: request.id,
             depth,
-            world: accepted.and_then(|z| {
-                let p = world_from_clip.project_point3(ndc.extend(z));
-                (z > 0. && p.is_finite()).then_some(p)
-            }),
+            world: accepted.and_then(|z| opaque_world(world_from_clip, viewport_min, size, pixel, z)),
         });
     });
+}
+
+fn opaque_world(
+    world_from_clip: Mat4,
+    viewport_min: UVec2,
+    size: UVec2,
+    pixel: UVec2,
+    z: f32,
+) -> Option<Vec3> {
+    let ndc =
+        (((pixel - viewport_min).as_vec2() + 0.5) / size.as_vec2() * 2. - 1.) * Vec2::new(1., -1.);
+    let p = world_from_clip.project_point3(ndc.extend(z));
+    (z > 0. && p.is_finite()).then_some(p)
 }
 
 #[cfg(test)]

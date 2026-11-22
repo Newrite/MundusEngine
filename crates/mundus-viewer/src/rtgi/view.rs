@@ -59,6 +59,16 @@ pub(super) struct Volume {
 }
 
 impl Published {
+    /// Snapshot of the extracted publication for this eye. Qualification still
+    /// needs the current view's probe bindings, and a fragment may sample none.
+    pub(crate) fn diagnostic_volume(&self, eye: Entity) -> Option<(u64, AssetId<Image>)> {
+        let volume = self.volume.as_ref()?;
+        (volume.owner.eye == eye
+            && self.expected == Some(volume.generation)
+            && volume.owner.dispatch_current(self, volume.generation))
+        .then_some((volume.generation, volume.atlas))
+    }
+
     pub(crate) fn capture_ready(&self) -> bool {
         self.volume.as_ref().is_none_or(|v| v.owner.draws_current())
             && self

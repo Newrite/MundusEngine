@@ -18,6 +18,8 @@ use std::{
 pub(super) struct Settings {
     viewport_uv: [f32; 2],
     sample_period_ms: u32,
+    /// Also read this physical control pixel and the receiver from the pre-DLAA HDR target.
+    hdr_control_pixel: Option<[u32; 2]>,
     max_age_ms: u32,
 }
 
@@ -159,7 +161,11 @@ pub(super) fn update(
             .scheduled
             .is_none_or(|t| now.duration_since(t) >= cadence)
     {
-        let id = depth.submit_viewport(eye, Vec2::from_array(settings.viewport_uv));
+        let id = depth.submit_viewport(
+            eye,
+            Vec2::from_array(settings.viewport_uv),
+            settings.hdr_control_pixel.map(UVec2::from_array),
+        );
         receiver.pending = Some((id, now));
         receiver.scheduled = Some(now);
     }
