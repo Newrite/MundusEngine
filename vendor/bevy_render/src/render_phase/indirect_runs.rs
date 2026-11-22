@@ -30,6 +30,10 @@ pub(super) enum Change {
 /// Counts from the original command stream, scoped to one sampled view and phase.
 #[derive(Debug, Default)]
 pub struct IndexedRunSummary {
+    /// Actual private calls issued to wgpu, single and fixed-count multi respectively.
+    pub issued_calls: [u64; 2],
+    /// Number of original records addressed by the fixed-count multi calls.
+    pub multi_records: u64,
     /// Loops completed normally and loops aborted by a draw error, respectively.
     pub loops: [u64; 2],
     /// Known private indexed commands, including individually excluded commands.
@@ -54,6 +58,10 @@ pub struct IndexedRunSummary {
 
 impl IndexedRunSummary {
     pub(super) fn add(&mut self, other: Self) {
+        for (sum, add) in self.issued_calls.iter_mut().zip(other.issued_calls) {
+            *sum += add;
+        }
+        self.multi_records += other.multi_records;
         for (sum, add) in self.loops.iter_mut().zip(other.loops) {
             *sum += add;
         }
@@ -100,6 +108,12 @@ pub(super) struct IndexedRuns<Id> {
 }
 
 impl<Id: Copy + Eq> IndexedRuns<Id> {
+    pub(super) fn issued(&mut self, count: u32) {
+        self.summary.issued_calls[usize::from(count > 1)] += 1;
+        if count > 1 {
+            self.summary.multi_records += u64::from(count);
+        }
+    }
     pub(super) fn new() -> Self {
         Self {
             previous: None,
@@ -164,9 +178,156 @@ impl<Id: Copy + Eq> IndexedRuns<Id> {
     }
 }
 
+/// One contiguous sequence of five-word DrawIndexedIndirectArgs under unchanged state.
+pub(super) struct Span<B> {
+    pub buffer: B,
+    pub offset: u64,
+    pub count: u32,
+}
+
+pub(super) struct PrivateBatch<B> {
+    pending: Option<Span<B>>,
+    device_limit: u32,
+}
+
+impl<B: Copy> PrivateBatch<B> {
+    pub(super) fn new(device_limit: u32) -> Self {
+        Self {
+            pending: None,
+            device_limit,
+        }
+    }
+
+    pub(super) fn barrier(&mut self, change: Change) -> Option<Span<B>> {
+        if matches!(change, Change::RawAccess) {
+            self.device_limit = 0;
+        }
+        self.pending.take()
+    }
+
+    pub(super) fn push(
+        &mut self,
+        buffer: B,
+        offset: u64,
+        size: u64,
+        complete: bool,
+        same_buffer: impl Fn(B, B) -> bool,
+        mut issue: impl FnMut(Span<B>),
+    ) {
+        const STRIDE: u64 = 20;
+        let eligible = self.device_limit > 1
+            && complete
+            && offset.is_multiple_of(STRIDE)
+            && offset.checked_add(STRIDE).is_some_and(|end| end <= size);
+        if eligible
+            && let Some(run) = &mut self.pending
+            && run.count < self.device_limit
+            && same_buffer(run.buffer, buffer)
+            && run.offset.checked_add(u64::from(run.count) * STRIDE) == Some(offset)
+        {
+            run.count += 1;
+            return;
+        }
+        if let Some(run) = self.pending.take() {
+            issue(run);
+        }
+        let single = Span {
+            buffer,
+            offset,
+            count: 1,
+        };
+        if eligible {
+            self.pending = Some(single);
+        } else {
+            issue(single);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_batches_preserve_every_offset_order_and_backend_limit() {
+        let mut batch = PrivateBatch::new(2);
+        let mut output = Vec::new();
+        for (buffer, offset) in [(1, 0), (1, 20), (1, 40), (2, 60), (2, 20)] {
+            batch.push(buffer, offset, 100, true, |a, b| a == b, |s| output.push(s));
+        }
+        output.extend(batch.barrier(Change::PhaseEnd));
+        assert_eq!(
+            output
+                .iter()
+                .map(|s| (s.buffer, s.offset, s.count))
+                .collect::<Vec<_>>(),
+            [(1, 0, 2), (1, 40, 1), (2, 60, 1), (2, 20, 1)]
+        );
+    }
+
+    #[test]
+    fn raw_state_changes_and_errors_flush_all_preceding_commands() {
+        for change in [
+            Change::Pipeline,
+            Change::DynamicOffsets,
+            Change::ModelPage,
+            Change::Material,
+            Change::OtherBinding,
+            Change::Vertex,
+            Change::Index,
+            Change::OtherDraw,
+            Change::OtherCommand,
+            Change::Bin,
+            Change::PhaseEnd,
+            Change::RawAccess,
+        ] {
+            let mut batch = PrivateBatch::new(15);
+            let mut output = Vec::new();
+            for offset in [0, 20] {
+                batch.push(1, offset, 100, true, |a, b| a == b, |s| output.push(s));
+            }
+            output.extend(batch.barrier(change));
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].count, 2);
+            for offset in [40, 60] {
+                batch.push(1, offset, 100, true, |a, b| a == b, |s| output.push(s));
+            }
+            output.extend(batch.barrier(Change::PhaseEnd));
+            let counts = output.iter().map(|s| s.count).collect::<Vec<_>>();
+            if matches!(change, Change::RawAccess) {
+                assert_eq!(counts, [2, 1, 1]);
+            } else {
+                assert_eq!(counts, [2, 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_or_incomplete_arguments_issue_individually_without_reading_the_gpu() {
+        let last_aligned = u64::MAX - u64::MAX % 20;
+        for (limit, complete, size, offsets) in [
+            (0, true, 100, [0, 20]),
+            (1, true, 100, [0, 20]),
+            (10, false, 100, [0, 20]),
+            (10, true, 39, [0, 20]),
+            (10, true, 100, [4, 24]),
+            (10, true, u64::MAX, [last_aligned, 0]),
+        ] {
+            let mut batch = PrivateBatch::new(limit);
+            let mut output = Vec::new();
+            for offset in offsets {
+                batch.push(1, offset, size, complete, |a, b| a == b, |s| output.push(s));
+            }
+            output.extend(batch.barrier(Change::PhaseEnd));
+            assert_eq!(
+                output
+                    .iter()
+                    .map(|s| (s.offset, s.count))
+                    .collect::<Vec<_>>(),
+                [(offsets[0], 1), (offsets[1], 1)]
+            );
+        }
+    }
 
     #[test]
     fn same_mesh_different_page_and_dynamic_offsets_end_actual_runs() {

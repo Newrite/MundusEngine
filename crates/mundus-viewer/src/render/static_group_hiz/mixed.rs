@@ -1,6 +1,9 @@
 //! Measure the real deferred commands and depth attachment on selected frames.
 use super::*;
-use bevy::render::render_phase::BinnedDrawLoopTiming;
+use bevy::render::{
+    render_phase::{BinnedDrawLoopTiming, PrivateIndexedMultiDraw},
+    renderer::RenderAdapter,
+};
 use std::io::Write;
 
 #[derive(Default)]
@@ -30,7 +33,10 @@ impl StaticIndexedDrawSource for Observe {
 }
 #[derive(Resource, Default)]
 struct Sample(Option<Arc<Ready>>);
-pub(super) fn install(render: &mut bevy::app::SubApp) {
+pub(super) fn install(render: &mut bevy::app::SubApp, native_mdi: bool) {
+    if native_mdi {
+        render.add_systems(RenderStartup, configure_mdi);
+    }
     render
         .init_resource::<Sample>()
         .insert_resource(BinnedDrawLoopTiming {
@@ -56,15 +62,66 @@ pub(super) fn install(render: &mut bevy::app::SubApp) {
                 .before(Core3dSystems::MainPass),
         );
 }
+
+fn configure_mdi(mut commands: Commands, adapter: Res<RenderAdapter>) {
+    let max_count = native_mdi_limit(&adapter);
+    info!("mixed deferred private indexed MDI native_max_count={max_count}");
+    if max_count > 1 {
+        commands.insert_resource(PrivateIndexedMultiDraw {
+            view: Entity::PLACEHOLDER,
+            phases: [
+                TypeId::of::<Opaque3dDeferred>(),
+                TypeId::of::<AlphaMask3dDeferred>(),
+            ],
+            max_count,
+        });
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
+fn native_mdi_limit(adapter: &RenderAdapter) -> u32 {
+    // SAFETY: read the guard's cached adapter capabilities only. No raw handles
+    // escape the borrow or are passed back to the device.
+    let Some(vulkan) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return 0;
+    };
+    // wgpu-hal enables multiDrawIndirect whenever supported. Its Vulkan command
+    // encoder emits one vkCmdDrawIndexedIndirect up to this same physical limit.
+    if vulkan
+        .get_physical_device_features()
+        .get_core()
+        .multi_draw_indirect
+        == 0
+    {
+        return 0;
+    }
+    vulkan
+        .physical_device_capabilities()
+        .properties()
+        .limits
+        .max_draw_indirect_count
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+fn native_mdi_limit(_: &RenderAdapter) -> u32 {
+    0
+}
 type MixedEye = (
     With<DeferredPrepass>,
     With<DepthPrepass>,
     With<NoIndirectDrawing>,
 );
 // A released or portal-owned camera may never run arm/finish on the next frame.
-fn reset_observation(mut sample: ResMut<Sample>, mut loops: ResMut<BinnedDrawLoopTiming>) {
+fn reset_observation(
+    mut sample: ResMut<Sample>,
+    mut loops: ResMut<BinnedDrawLoopTiming>,
+    native: Option<ResMut<PrivateIndexedMultiDraw>>,
+) {
     sample.0 = None;
     loops.view = Entity::PLACEHOLDER;
+    if let Some(mut scope) = native {
+        scope.view = Entity::PLACEHOLDER;
+    }
 }
 
 #[cfg(test)]
@@ -73,6 +130,14 @@ fn new_extraction_disarms_a_missing_or_portal_owned_eye() {
     use bevy::ecs::system::RunSystemOnce;
     let mut world = World::new();
     let old_eye = world.spawn_empty().id();
+    world.insert_resource(PrivateIndexedMultiDraw {
+        view: old_eye,
+        phases: [
+            TypeId::of::<Opaque3dDeferred>(),
+            TypeId::of::<AlphaMask3dDeferred>(),
+        ],
+        max_count: 15,
+    });
     world.insert_resource(Sample(Some(Arc::new(Ready::default()))));
     world.insert_resource(BinnedDrawLoopTiming {
         view: old_eye,
@@ -86,6 +151,10 @@ fn new_extraction_disarms_a_missing_or_portal_owned_eye() {
     world.run_system_once(reset_observation).unwrap();
     assert!(world.resource::<Sample>().0.is_none());
     assert_eq!(
+        world.resource::<PrivateIndexedMultiDraw>().view,
+        Entity::PLACEHOLDER
+    );
+    assert_eq!(
         world.resource::<BinnedDrawLoopTiming>().view,
         Entity::PLACEHOLDER
     );
@@ -97,10 +166,14 @@ fn arm(
     mut sample: ResMut<Sample>,
     mut loops: ResMut<BinnedDrawLoopTiming>,
     mut draws: ResMut<StaticIndexedDraws>,
+    native: Option<ResMut<PrivateIndexedMultiDraw>>,
 ) {
     let eye = view.entity();
     if Some(view.into_inner().retained_view_entity) != state.eye {
         return;
+    }
+    if let Some(mut scope) = native {
+        scope.view = eye;
     }
     if !state.sample {
         return;

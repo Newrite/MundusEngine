@@ -97,6 +97,17 @@ pub struct BinnedDrawLoopTiming {
     pub indexed_runs: [std::sync::Mutex<IndexedRunSummary>; 2],
 }
 
+/// Enables native fixed-count MDI for privately verified indexed arguments in these view/phase loops.
+#[derive(Debug, Resource)]
+pub struct PrivateIndexedMultiDraw {
+    /// The armed render view for this extraction.
+    pub view: Entity,
+    /// Only these two unbatchable phases can join private draws.
+    pub phases: [core::any::TypeId; 2],
+    /// Actual native indexed-indirect draw-count limit of the active device.
+    pub max_count: u32,
+}
+
 /// Stores the rendering instructions for a single phase that uses bins in all
 /// views.
 ///
@@ -1207,7 +1218,18 @@ where
                 .map(|i| (timer, i, bevy_platform::time::Instant::now()))
         });
         if timing.is_some() { render_pass.start_indexed_runs(); }
+        let native = world.get_resource::<PrivateIndexedMultiDraw>().filter(|scope| {
+            scope.max_count > 1 &&
+                indirect_runs::sampled_phase::<BPI, _>(scope.view, view, &scope.phases).is_some()
+        });
+        if let Some(scope) = native {
+            render_pass.start_private_batch(scope.max_count);
+        }
         let result = self.render_unbatchable_meshes(render_pass, world, view);
+        // Earlier accepted commands still belong to this pass if a later draw returned an error.
+        if native.is_some() {
+            render_pass.end_private_batch();
+        }
         if let Some((timer, i, start)) = timing {
             let ns = start.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
             timer.elapsed_ns[i].fetch_add(ns, core::sync::atomic::Ordering::Relaxed);

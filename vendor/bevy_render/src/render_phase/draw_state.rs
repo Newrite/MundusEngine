@@ -1,4 +1,6 @@
-use super::indirect_runs::{Change, IndexedRunSummary, IndexedRuns, binding_change};
+use super::indirect_runs::{
+    Change, IndexedRunSummary, IndexedRuns, PrivateBatch, Span, binding_change,
+};
 use crate::{
     diagnostic::internal::{Pass, PassKind, WritePipelineStatistics, WriteTimestamp},
     render_resource::{
@@ -120,6 +122,7 @@ pub struct TrackedRenderPass<'a> {
     pass: RenderPass<'a>,
     state: DrawState,
     runs: Option<Box<IndexedRuns<BufferId>>>,
+    private_batch: Option<PrivateBatch<&'a Buffer>>,
 }
 
 impl<'a> TrackedRenderPass<'a> {
@@ -136,11 +139,17 @@ impl<'a> TrackedRenderPass<'a> {
             },
             pass,
             runs: None,
+            private_batch: None,
         }
     }
 
     #[inline]
     fn command(&mut self, change: Change) -> &mut RenderPass<'a> {
+        if let Some(batch) = &mut self.private_batch
+            && let Some(span) = batch.barrier(change)
+        {
+            Self::issue_private(&mut self.pass, &mut self.runs, span);
+        }
         if let Some(runs) = self.runs.as_mut() {
             runs.change(change);
         }
@@ -156,15 +165,41 @@ impl<'a> TrackedRenderPass<'a> {
     }
 
     pub(super) fn next_unbatchable_bin(&mut self) {
-        if let Some(runs) = self.runs.as_mut() {
-            runs.change(Change::Bin);
+        self.command(Change::Bin);
+    }
+
+    pub(super) fn start_private_batch(&mut self, device_limit: u32) {
+        self.private_batch = Some(PrivateBatch::new(device_limit));
+    }
+
+    pub(super) fn end_private_batch(&mut self) {
+        if let Some(mut batch) = self.private_batch.take()
+            && let Some(span) = batch.barrier(Change::PhaseEnd)
+        {
+            Self::issue_private(&mut self.pass, &mut self.runs, span);
+        }
+    }
+
+    #[inline]
+    fn issue_private(
+        pass: &mut RenderPass<'a>,
+        runs: &mut Option<Box<IndexedRuns<BufferId>>>,
+        span: Span<&'a Buffer>,
+    ) {
+        if let Some(runs) = runs {
+            runs.issued(span.count);
+        }
+        if span.count == 1 {
+            pass.draw_indexed_indirect(span.buffer, span.offset);
+        } else {
+            pass.multi_draw_indexed_indirect(span.buffer, span.offset, span.count);
         }
     }
 
     /// Issue the individually verified private indexed command under the original draw semantics.
     /// The sampled deferred stock tuple binds view, empty view, model and material at 0..4.
     pub fn draw_private_indexed_indirect(&mut self, buffer: &'a Buffer, offset: u64) {
-        if let Some(runs) = self.runs.as_mut() {
+        if self.runs.is_some() || self.private_batch.is_some() {
             let complete = self.state.pipeline.is_some()
                 && self
                     .state
@@ -177,11 +212,32 @@ impl<'a> TrackedRenderPass<'a> {
                     .first()
                     .is_some_and(Option::is_some)
                 && self.state.index_buffer.is_some();
-            runs.private_draw(buffer.id(), offset, complete);
+            if let Some(runs) = &mut self.runs {
+                runs.private_draw(buffer.id(), offset, complete);
+            }
+            if let Some(batch) = &mut self.private_batch {
+                batch.push(
+                    buffer,
+                    offset,
+                    buffer.size(),
+                    complete,
+                    |a, b| a.id() == b.id(),
+                    |span| Self::issue_private(&mut self.pass, &mut self.runs, span),
+                );
+                return;
+            }
         }
         #[cfg(feature = "detailed_trace")]
         trace!("draw indexed indirect: {:?} {}", buffer, offset);
-        self.pass.draw_indexed_indirect(buffer, offset);
+        Self::issue_private(
+            &mut self.pass,
+            &mut self.runs,
+            Span {
+                buffer,
+                offset,
+                count: 1,
+            },
+        );
     }
 
     /// Returns the wgpu [`RenderPass`].
