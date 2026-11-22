@@ -1,0 +1,47 @@
+# World-anchored C3 shadow tiles
+
+The current pilot keeps the first three cascades and the exact stock C3 path as the reference. The candidate for rigid far shadows is a world-anchored grid in the plane perpendicular to the sun. Each tile has a fixed texel grid. Camera movement requests and retires tiles without changing the producing projection of retained tiles. Reuse requires a complete caster column and a current source revision. The initial code provides the conservative coverage calculation and a headless replay. It leaves the stock sampler and pass untouched.
+
+## Why this candidate
+
+| Method | Evidence and decision |
+|---|---|
+| Full C3 on every refresh | The earlier fixed-valley passes measured 12.673 ms median with original indices and 11.167 ms with paired geometry. The historical `89a6dfd` moving turn measured 31.315 ms C3. A single such update exceeds the lighting package's 6 ms update-frame ceiling, before other lighting work. [Fixed-valley readbacks and timings](../../../artifacts/rtgi-120/fixed-c3-placement-proof/DEPTH.md) · [Moving pass evidence](../../../artifacts/rtgi-120/archived-pass-cohorts.json) |
+| Whole-layer guard and copy | In the 3,310 moving rows of the archived control, every stock C3 matrix changed and 437 rows passed the provisional geometry and observed-publication gates. Static silhouette validity on those rows remains open. One private D32 layer and its nominal per-frame copy both account for 16 MiB, and every miss still requires the full refresh. [Guard audit and source contracts](C3_SHADOW_CACHE_PLAN.md) |
+| Terrain horizon alone | At the prior native DLAA return, crowns and trunks accounted for 98.87% of measured effective rigid triangle inputs. The terrain input upper bound was 42,960 triangles and its GPU contribution was unmeasured. Terrain visibility remains essential at low sun. [Terrain attribution](C3_SHADOW_CACHE_PLAN.md#reverse-order-native-dlaa-check) |
+| Sun-aligned tiles and shadow-specific geometry | Smaller refresh units can retain the stable footprint under translation. Dense tiles can still be expensive. Author-specific canopy shadow geometry must preserve alpha holes, cutoff, coverage mips and culling at the selected texel pitch. Opaque trunks get an independent representation with a projected silhouette error bound. Native job cost, cache churn and receiver quality determine viability. [Epic page caching and non-Nanite constraints](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine) · [Guerrilla shadow casting meshes](https://media.gdcvault.com/gdc2018/presentations/gilbert_sanders_between_tech_and.pdf) |
+
+World-stable XY snapping incorporates the texel alignment principle of stable CSMs. The tile basis and pitch belong to the producing light generation. View origin and rotation affect demand. World-space depth remains as a separate producing interval so a change in a view's near/far projection has no effect on the tile's stored depths. [Microsoft CSM texel snapping](https://learn.microsoft.com/en-us/windows/win32/dxtecharts/cascaded-shadow-maps) · [Flax retained directional tile matrices](https://github.com/FlaxEngine/FlaxEngine/blob/533d9332f34a98f1e858203cfca390ac94538c45/Source/Engine/Renderer/Lighting/ShadowsPass.cpp#L1068-L1210)
+
+## Coverage and publication
+
+1. Project the current receiver volume, including the C2 overlap, into the sun's fixed light frame. Expand it for filter taps, depth and normal bias, jitter and coordinate error before intersecting the tile grid. The first implementation uses a conservative rectangle and enumerates it in row-major order within a caller-supplied limit. Casters use world bounds projected in the same frame. They can contribute from any distance up-sun.
+2. Source columns must come from authoritative world and placement-page ownership. Current `CascadesVisibleEntities` and `queue_shadows` describe the camera's current shadow phase. Use the `PlacementPages` index and streamed revisions to request off-camera contributors. Each completed tile must certify the full relevant producing interval, including source/effective meshes, pose, silhouette material and sampled mip generation. A camera-rebind or transient render LOD is a poor static identity. A fixed shadow-specific tier must meet the texel error limit and have its own measured residency cost.
+3. Apply placement edits, grounding changes and removals to both old and new projected bounds. Apply a silhouette publication to every affected owner. Keep source generation, exact sun basis, producing transform, tile coordinate, texel pitch, depth interval and device/atlas generation together. A missing or uncertain source invalidates coverage. A sun change requires a new generation. Each receiver domain, including portals or reflected views, has an independent coverage decision.
+4. A production job queue must reserve bounded staging bytes and admit measured work within the remaining lighting budget. Large jobs need smaller independently submitted caster groups writing into a staging tile. Publish only once all required groups finish under the same inputs. Reassess the geometry representation if one group exceeds the budget. Measure cold and worst-case turns, visible misses, oldest requested debt, invalidation fan-out, resident bytes, copy/resolve, sampling and overlay separately. A tile-count limit controls working set. GPU admission requires conservative cost bounds for jobs.
+5. Keep streamed terrain and dynamic, wind, skinned or uncertified casters in the valid raster path initially. A separate terrain visibility producer can reuse the near/far split principle of the streaming terrain work. Mundus currently has a packed, input-stamped remote horizon used by irradiance. Direct terrain visibility needs current near terrain, an accepted remote field, and edit invalidation. Validate the exact 5° ridge intersection and the separate forest trunk, then combine visibility per tap before filtering. Missing tiles use the current valid fallback. Budget failures during fallback remain visible in the report. [Streaming terrain shadows study](https://www.cs.cit.tum.de/en/cg/research/publications/2015/high-quality-shadows-for-streaming-terrain-rendering/) · [Mundus packed horizon](../../../crates/mundus-world/src/sun_horizon.rs)
+
+## Reproduce the geometry check
+
+From a checkout containing the archive, run the standalone Rust tests and example. Both use the standard library and work without the GPU:
+
+```powershell
+$tests = Join-Path $env:TEMP 'mundus-c3-tile-tests.exe'
+rustc --edition 2024 --test crates/mundus-viewer/src/render/shadow_lod/tile_coverage.rs -o $tests
+& $tests
+$trace = Join-Path $env:TEMP 'mundus-c3-tile-footprint.exe'
+rustc --edition 2024 -O crates/mundus-viewer/examples/c3_tile_footprint.rs -o $trace
+& $trace artifacts/coastal-highlands/c3-post-lod-turn/A1/route/flight.csv
+```
+
+The test uses the archived 5° terrain first hit at 2.58 km up-sun and the actual opaque trunk triangle. The terrain ray starts 0.5 m above the sampled surface point. The replay reconstructs the archived 3440 × 1440 receiver projection with the 5,800 m last split, 20% overlap, 6.076171875 m pitch and 49.2288 m guard. The input flight CSV hash is `476dc0f8851e27cc984ef2213896aa5e17902a5fd6ec629607d0f0de789d5c0d`. [Archived light and receiver reconstruction](../../../artifacts/coastal-highlands/c3-post-lod-turn/actual-footprint-witness.json)
+
+The 3,310 accepted moving rows give the following geometric demand. New tiles are measured against the preceding accepted moving row. Return is row 1958.
+
+| Tile | Active tiles p50 / p95 / p99 / max | New tiles p50 / p95 / p99 / max | Return active / new | Peak active D32 |
+|---|---:|---:|---:|---:|
+| 64² | 462 / 506 / 520 / 551 | 0 / 14 / 24 / 404 | 494 / 404 | 8.61 MiB |
+| 128² | 128 / 144 / 144 / 154 | 0 / 0 / 11 / 100 | 130 / 100 | 9.63 MiB |
+| 256² | 36 / 45 / 45 / 48 | 0 / 0 / 5 / 26 | 35 / 26 | 12.00 MiB |
+
+The 128² case is a starting point for measuring admission and caster work. The abrupt return requires 100 previously unrequested tiles relative to the last moving row, even though p95 geometric demand growth during traversal is zero. Retention, turn prefetch and a valid fallback need their own recovery measurements. The nominal bytes cover one receiver footprint. Actual cache hits and GPU times require source and material validity, staging, eviction and submitted tile and overlay work.
