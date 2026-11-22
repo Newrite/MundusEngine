@@ -3,7 +3,7 @@ use std::{
     collections::{HashSet, VecDeque},
     sync::{
         OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -113,7 +113,7 @@ pub(crate) struct CookedShadowPages<'a> {
 
 impl<'a> CookedShadowPages<'a> {
     pub fn revision(&self) -> u64 {
-        self.pages.shadow_revision
+        self.pages.shadow_revision.load(Ordering::Acquire)
     }
 
     pub fn next_page(&self, after: Option<PlacementPageId>) -> Option<PlacementPageId> {
@@ -129,15 +129,29 @@ impl<'a> CookedShadowPages<'a> {
     pub fn ready_page(&self, id: PlacementPageId) -> Option<CookedShadowPage<'a>> {
         let page = self.pages.resident.get(&id)?;
         matches!(page.preparation, Preparation::Ready(view) if view == self.owner)
-            .then_some(CookedShadowPage(page))
+            .then_some(CookedShadowPage(page, &self.pages.shadow_revision))
     }
 }
 
-pub(crate) struct CookedShadowPage<'a>(&'a PageDraws);
+pub(crate) struct CookedShadowPage<'a>(&'a PageDraws, &'a Arc<AtomicU64>);
+
+/// The prepared page owns this lease. Dropping it schedules bounded retirement
+/// of saved groups without delaying rejection of the expired identity.
+pub(crate) struct CookedShadowLease(Arc<AtomicU64>);
+
+impl Drop for CookedShadowLease {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
 
 impl CookedShadowPage<'_> {
-    pub fn lease(&self) -> Weak<()> {
-        Arc::downgrade(self.0.shadow_lease.get_or_init(|| Arc::new(())))
+    pub fn lease(&self) -> Weak<CookedShadowLease> {
+        Arc::downgrade(
+            self.0
+                .shadow_lease
+                .get_or_init(|| Arc::new(CookedShadowLease(self.1.clone()))),
+        )
     }
 
     pub fn member(&self, offset: usize) -> Option<CookedShadowMember<'_>> {
@@ -277,7 +291,7 @@ pub(super) struct PageRoom {
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
     pub announced_view: Option<RoomView>,
-    pub shadow_revision: u64,
+    shadow_revision: Arc<AtomicU64>,
     demand: Option<PageDemand>,
 }
 
@@ -293,7 +307,7 @@ type RankedPage<'a> = (bool, f64, &'a PlacementPage);
 pub(super) struct PageDraws {
     pub draws: PlacementDraws,
     pub preparation: Preparation,
-    shadow_lease: OnceLock<Arc<()>>,
+    shadow_lease: OnceLock<Arc<CookedShadowLease>>,
 }
 
 impl PageDraws {
@@ -443,13 +457,17 @@ impl PageWork {
 }
 
 impl PageRoom {
+    pub(super) fn note_shadow_ready(&self) {
+        self.shadow_revision.fetch_add(1, Ordering::Release);
+    }
+
     pub(super) fn new(prepared: PreparedPageSource) -> Self {
         Self {
             source: prepared.source,
             environment: prepared.environment,
             resident: BTreeMap::new(),
             announced_view: None,
-            shadow_revision: 0,
+            shadow_revision: Arc::new(AtomicU64::new(0)),
             demand: None,
         }
     }
@@ -974,12 +992,16 @@ mod tests {
             preparation: Preparation::Ready(view),
             shadow_lease: OnceLock::new(),
         };
-        let first = CookedShadowPage(&page).lease();
+        let revision = Arc::new(AtomicU64::new(0));
+        let first = CookedShadowPage(&page, &revision).lease();
         assert!(!page.assign(view, false));
-        assert!(CookedShadowPage(&page).lease().ptr_eq(&first));
+        assert!(CookedShadowPage(&page, &revision).lease().ptr_eq(&first));
         assert!(page.assign(view, true));
         assert_eq!(first.strong_count(), 0);
-        assert!(!CookedShadowPage(&page).lease().ptr_eq(&first));
+        assert!(!CookedShadowPage(&page, &revision).lease().ptr_eq(&first));
+        assert_eq!(revision.load(Ordering::Acquire), 1);
+        drop(page);
+        assert_eq!(revision.load(Ordering::Acquire), 2);
     }
 
     fn request(coordinate: i128) -> PageRequest {

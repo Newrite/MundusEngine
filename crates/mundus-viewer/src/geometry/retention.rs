@@ -82,6 +82,7 @@ impl MeshStream {
         let tier = r.tier;
         let id = next.mesh.id();
         let old = self.active(tier.slot).map(|l| l.allocation.tier);
+        self.mark_full_detail_change(tier);
         self.live.insert(tier, next);
         if let Some(event) = transfer {
             self.note(event, tier, Some(r), Some(id), 0, None);

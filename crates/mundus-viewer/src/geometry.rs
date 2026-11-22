@@ -200,6 +200,7 @@ pub struct MeshStream {
     delay: Duration,
     frame: u64,
     generation: u64,
+    full_detail_revision: u64,
     trace: Option<MeshTrace>,
     trace_error: Option<io::Error>,
 }
@@ -254,6 +255,7 @@ impl MeshStream {
             delay,
             frame: 0,
             generation: 0,
+            full_detail_revision: 0,
             trace,
             trace_error: None,
         })
@@ -385,7 +387,21 @@ impl MeshStream {
     }
 
     pub(crate) fn confirmed_full_detail_mesh(&self, slot: usize) -> Option<AssetId<Mesh>> {
-        self.confirmed(Tier { slot, level: 0 }).map(|loaded| loaded.mesh.id())
+        self.confirmed(Tier { slot, level: 0 })
+            .map(|loaded| loaded.mesh.id())
+    }
+
+    pub(crate) fn full_detail_revision(&self) -> u64 {
+        self.full_detail_revision
+    }
+
+    fn mark_full_detail_change(&mut self, tier: Tier) {
+        if tier.level == 0 {
+            self.full_detail_revision = self
+                .full_detail_revision
+                .checked_add(1)
+                .expect("full-detail mesh residency revision");
+        }
     }
 
     pub(crate) fn selected_for_draw(
@@ -582,6 +598,7 @@ impl MeshStream {
 
     fn retire(&mut self, loaded: Loaded, event: &str) {
         let r = loaded.allocation;
+        self.mark_full_detail_change(r.tier);
         let id = loaded.mesh.id();
         self.retired.push((r, id));
         self.note(event, r.tier, Some(r), Some(id), 0, None);
