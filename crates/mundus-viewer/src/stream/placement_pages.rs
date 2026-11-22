@@ -51,13 +51,18 @@ impl Stream {
         root: Entity,
         id: PlacementPageId,
         set: &RayPageSet,
+        eye: Option<Entity>,
     ) -> Option<RayDraw<'_>> {
         let room = self.resident.get_mut(space)?;
         let page = room.pages.as_mut()?.resident.get_mut(&id)?;
         let Preparation::Ready(view) = page.preparation else {
             return None;
         };
-        if room.root != root || !set.current() || !page.draws.ray_watch.request(view, set) {
+        if room.root != root
+            || eye.is_some_and(|eye| eye != view.camera)
+            || !set.current()
+            || !page.draws.ray_watch.request(view, set)
+        {
             return None;
         }
         Some(RayDraw(&page.draws.texture_bindings))

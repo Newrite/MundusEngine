@@ -501,6 +501,27 @@ pub(crate) fn prepare(
 }
 
 #[cfg(test)]
+pub(crate) fn pending_acknowledgement(
+    stream: &mut Stream,
+    space: &str,
+    id: mundus_world::PlacementPageId,
+) -> impl FnOnce() -> bool + use<> {
+    let page = stream
+        .resident
+        .get_mut(space)
+        .unwrap()
+        .pages
+        .as_mut()
+        .unwrap()
+        .resident
+        .get_mut(&id)
+        .unwrap();
+    let ticket = page.draws.ray_watch.ticket();
+    assert!(ticket.live() && !ticket.ready());
+    move || ticket.accept()
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::placement_page_tests::{cooked_viewer_material, until};
     use super::*;
@@ -603,7 +624,7 @@ mod tests {
                     let p = pages.resident.get_mut(&id).unwrap();
                     p.preparation = Preparation::Ready(view);
                     let revision = room.revision;
-                    assert!(stream.watch_ray_page(&space, root, id, &set).is_none());
+                    assert!(stream.watch_ray_page(&space, root, id, &set, None).is_none());
                     let pages = stream
                         .resident
                         .get_mut(&space)
