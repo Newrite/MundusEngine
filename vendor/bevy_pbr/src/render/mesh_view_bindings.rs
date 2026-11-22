@@ -46,7 +46,8 @@ use crate::{
     ScreenSpaceReflectionsUniform, ShadowSamplers, ViewClusterBindings, ViewShadowBindings,
     ViewTransmissionTexture,
     contact_shadows::{
-        ContactShadowsBuffer, ContactShadowsUniform, ViewContactShadowsUniformOffset,
+        ContactShadowTimingProbe, ContactShadowsBuffer, ContactShadowsUniform,
+        InactiveContactShadowsUniformOffset, ViewContactShadowsUniformOffset,
     },
     decal::{
         self,
@@ -671,6 +672,10 @@ pub struct MeshViewBindGroup {
     pub empty: BindGroup,
 }
 
+#[derive(Component)]
+#[doc(hidden)]
+pub struct InactiveContactOffsets(pub(crate) ArrayVec<u32, 7>);
+
 /// A submission-scoped view binding for a prepared static tile receiver.
 /// The complete stock array stays in the ordinary view binding for fallback.
 /// Overlay layers use the same per-light and per-cascade indices as that array.
@@ -719,7 +724,10 @@ pub fn prepare_mesh_view_bind_groups(
             &ViewLightProbesUniformOffset,
             Option<&ViewFogUniformOffset>,
             Option<&ViewScreenSpaceReflectionsUniformOffset>,
-            Option<&ViewContactShadowsUniformOffset>,
+            Option<(
+                &ViewContactShadowsUniformOffset,
+                Option<&InactiveContactShadowsUniformOffset>,
+            )>,
             Option<&OrderIndependentTransparencySettingsOffset>,
             Has<ScreenSpaceTransmission>,
             Has<crate::OpaqueSnapshot>,
@@ -740,9 +748,10 @@ pub fn prepare_mesh_view_bind_groups(
     tonemapping_luts: Res<TonemappingLuts>,
     light_probes_buffer: Res<LightProbesBuffer>,
     visibility_ranges: Res<RenderVisibilityRanges>,
-    (ssr_buffer, contact_shadows_buffer, oit_buffers): (
+    (ssr_buffer, contact_shadows_buffer, contact_probe, oit_buffers): (
         Res<ScreenSpaceReflectionsBuffer>,
         Res<ContactShadowsBuffer>,
+        Option<Res<ContactShadowTimingProbe>>,
         Res<OitBuffers>,
     ),
     (decals_buffer, render_decals, atmosphere_sampler, blue_noise, area_light_luts, dfg_lut): (
@@ -796,7 +805,7 @@ pub fn prepare_mesh_view_bind_groups(
                 view_light_probes_offset,
                 view_fog_offset,
                 view_ssr_offset,
-                view_contact_shadows_offset,
+                contact_offsets,
                 view_oit_settings_offset,
                 has_transmission,
                 has_snapshot,
@@ -872,7 +881,10 @@ pub fn prepare_mesh_view_bind_groups(
                 entries = entries.extend_with_indices(((15, ssr_buffer.binding().unwrap()),));
             }
 
-            if let Some(view_contact_shadows_offset) = view_contact_shadows_offset {
+            let inactive_contact = contact_offsets
+                .and_then(|(_, inactive)| inactive)
+                .map(|offset| (offsets.len(), offset.0));
+            if let Some((view_contact_shadows_offset, _)) = contact_offsets {
                 layout_key |= MeshPipelineViewLayoutKey::CONTACT_SHADOWS;
                 offsets.push(**view_contact_shadows_offset);
                 entries = entries
@@ -1120,6 +1132,15 @@ pub fn prepare_mesh_view_bind_groups(
             }
 
             let layout = mesh_pipeline.get_view_layout(layout_key);
+            if let Some((slot, offset)) = inactive_contact {
+                let mut inactive = offsets.clone();
+                inactive[slot] = offset;
+                commands
+                    .entity(entity)
+                    .insert(InactiveContactOffsets(inactive));
+            } else if contact_probe.is_some() {
+                commands.entity(entity).remove::<InactiveContactOffsets>();
+            }
             commands.entity(entity).insert((MeshViewBindGroup {
                 main_offsets: offsets,
                 main: render_device.create_bind_group(

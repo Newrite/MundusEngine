@@ -76,6 +76,10 @@ impl Plugin for PortalRenderer {
         let render_app = app.sub_app_mut(RenderApp);
         render_app.insert_resource(bevy::pbr::ReuseStandardMaterialSpecializations);
         render_app.insert_resource(SkipUnusedSkinnedMeshBindGroups);
+        if std::env::var("MUNDUS_CONTACT_TIMING_PROBE").as_deref() == Ok("1") {
+            render_app.init_resource::<bevy::pbr::ContactShadowTimingProbe>();
+            info!("frozen deferred contact timing probe enabled");
+        }
         render_app.add_systems(
             ExtractSchedule,
             (

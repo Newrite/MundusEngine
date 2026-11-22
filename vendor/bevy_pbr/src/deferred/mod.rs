@@ -1,7 +1,7 @@
 use crate::{
-    irradiance_volume::IRRADIANCE_VOLUMES_ARE_USABLE, MeshPipeline, MeshPipelineKey,
-    MeshPipelineSystems, MeshViewBindGroup, ViewKeyCache, TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
-    TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
+    irradiance_volume::IRRADIANCE_VOLUMES_ARE_USABLE, render::InactiveContactOffsets, MeshPipeline,
+    MeshPipelineKey, MeshPipelineSystems, MeshViewBindGroup, ViewKeyCache,
+    TONEMAPPING_LUT_SAMPLER_BINDING_INDEX, TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
 };
 use bevy_app::prelude::*;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle};
@@ -13,6 +13,7 @@ use bevy_core_pipeline::{
     prepass::DeferredPrepass,
     schedule::{Core3d, Core3dSystems},
 };
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
 use bevy_render::{
     camera::ExtractedCamera,
@@ -126,10 +127,12 @@ pub fn deferred_lighting(
         &ViewTarget,
         &DeferredLightingIdDepthTexture,
         &DeferredLightingPipeline,
+        Option<&InactiveContactOffsets>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     deferred_lighting_layout: Res<DeferredLightingLayout>,
     deferred_lighting_pass_id: Res<ComponentUniforms<PbrDeferredLightingDepthId>>,
+    frame: Option<Res<FrameCount>>,
     mut ctx: RenderContext,
 ) {
     let (
@@ -137,6 +140,7 @@ pub fn deferred_lighting(
         target,
         deferred_lighting_id_depth_texture,
         deferred_lighting_pipeline,
+        inactive_contact,
     ) = view.into_inner();
 
     let Some(pipeline) = pipeline_cache.get_render_pipeline(deferred_lighting_pipeline.pipeline_id)
@@ -151,6 +155,13 @@ pub fn deferred_lighting(
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
+    let inactive_contact = inactive_contact.filter(|_| {
+        diagnostics.is_some()
+            && ctx.render_device().features().contains(
+                WgpuFeatures::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                    | WgpuFeatures::TIMESTAMP_QUERY_INSIDE_PASSES,
+            )
+    });
 
     let bind_group_2 = ctx.render_device().create_bind_group(
         "deferred_lighting_layout_group_2",
@@ -184,6 +195,35 @@ pub fn deferred_lighting(
     );
     render_pass.set_bind_group(1, &mesh_view_bind_group.binding_array, &[]);
     render_pass.set_bind_group(2, &bind_group_2, &[]);
+    if let (Some(inactive), Some(frame)) = (inactive_contact, frame) {
+        let off = &inactive.0;
+        let on = &mesh_view_bind_group.main_offsets;
+        let order = if frame.0.is_multiple_of(2) {
+            [
+                ("contact_steps_off_first", off),
+                ("contact_steps_on_first", on),
+                ("contact_steps_on_second", on),
+                ("contact_steps_off_second", off),
+            ]
+        } else {
+            [
+                ("contact_steps_on_first", on),
+                ("contact_steps_off_first", off),
+                ("contact_steps_off_second", off),
+                ("contact_steps_on_second", on),
+            ]
+        };
+        // This pipeline writes color without blending and only reads the ID
+        // depth attachment. Repeat the same fullscreen draw with frozen view
+        // resources. The ordinary last draw restores the requested output.
+        for (label, offsets) in order {
+            let span = diagnostics.time_span(&mut render_pass, label);
+            render_pass.set_bind_group(0, &mesh_view_bind_group.main, offsets);
+            render_pass.draw(0..3, 0..1);
+            span.end(&mut render_pass);
+        }
+        render_pass.set_bind_group(0, &mesh_view_bind_group.main, on);
+    }
     render_pass.draw(0..3, 0..1);
     pass_span.end(&mut render_pass);
 }

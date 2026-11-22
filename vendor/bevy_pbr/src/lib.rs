@@ -32,8 +32,8 @@ pub mod gltf;
 use bevy_light::cluster::GlobalClusterSettings;
 use bevy_render::{sync_component::SyncComponent, view::RenderShadowLodOrigin};
 pub use contact_shadows::{
-    ContactShadows, ContactShadowsBuffer, ContactShadowsPlugin, ContactShadowsUniform,
-    ViewContactShadowsUniformOffset,
+    ContactShadowTimingProbe, ContactShadows, ContactShadowsBuffer, ContactShadowsPlugin,
+    ContactShadowsUniform, ViewContactShadowsUniformOffset,
 };
 pub mod decal;
 pub mod deferred;
