@@ -405,6 +405,7 @@ pub(crate) struct TerrainFlightRoute {
     last_frame: Option<Instant>,
     recorded_rows: u64,
     first_return_row: Option<u64>,
+    standing_cut_row: Option<u64>,
     last_progress: Instant,
     startup_ready: Option<Duration>,
     startup_capture_frames: u8,
@@ -522,6 +523,7 @@ impl TerrainFlightRoute {
             last_frame: None,
             recorded_rows: 0,
             first_return_row: None,
+            standing_cut_row: None,
             last_progress: Instant::now(),
             startup_ready: None,
             startup_capture_frames: 0,
@@ -561,6 +563,10 @@ impl TerrainFlightRoute {
 
     pub(crate) fn recorded_at(&self) -> Option<Instant> {
         self.last_frame
+    }
+
+    pub(crate) fn standing_cut_row(&self) -> Option<u64> {
+        self.standing_cut_row
     }
 
     pub(crate) fn camera(&self) -> Pose {
@@ -935,6 +941,9 @@ impl TerrainFlightRoute {
                 let observed = self.last_frame.expect("recorded this flight row");
                 if let Some(event) = hold.boundary(observed) {
                     let cut = sample.before.rotation != actual.rotation;
+                    if cut {
+                        self.standing_cut_row = Some(self.recorded_rows);
+                    }
                     let events = self.standing_events.as_mut().expect("standing route");
                     writeln!(
                         events,

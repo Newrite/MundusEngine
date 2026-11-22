@@ -359,6 +359,12 @@ impl MeshStream {
         }
     }
 
+    pub(crate) fn confirmed_draw_lod(&self, id: &str, level: usize) -> Option<AssetId<Mesh>> {
+        let slot = *self.slots.get(id)?;
+        self.confirmed(Tier { slot, level })
+            .map(|ready| ready.mesh.id())
+    }
+
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
         let slot = *self.slots.get(id)?;
         (self.demand.contains_key(&slot) && self.index.meshes[slot].skin.is_none()).then(|| {

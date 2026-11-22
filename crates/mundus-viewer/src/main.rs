@@ -672,6 +672,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             settings.camera_geometry_workload,
             settings.static_group_hiz_native_mdi,
             settings.static_group_hiz_bulk_draw,
+            settings.deferred_mask_issue,
         );
     }
     #[cfg(feature = "tracy")]

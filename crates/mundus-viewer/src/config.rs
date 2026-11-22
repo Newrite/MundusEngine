@@ -207,6 +207,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     camera_geometry_workload: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    deferred_mask_issue: Option<MeshLodSelection>,
+    #[serde(deserialize_with = "specified")]
     c3_reuse_diagnostics: Option<bool>,
     #[serde(deserialize_with = "specified")]
     flight_first_turn_only: Option<bool>,
@@ -316,13 +318,13 @@ pub struct StaticShadowLod {
     pub prefetch_gpu_bytes: u64,
     #[serde(default)]
     pub retain_ready_tiers: bool,
-    pub paired_mask_indices: Option<PairedMaskIndices>,
+    pub paired_mask_indices: Option<MeshLodSelection>,
 }
 
-/// One packed mesh tier to certify for two-sided depth-only card rendering.
+/// One authored mesh and its exact packed LOD.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PairedMaskIndices {
+pub struct MeshLodSelection {
     pub mesh_id: String,
     pub level: usize,
 }
@@ -368,6 +370,7 @@ pub struct Settings {
     pub gpu_pass_rows: bool,
     pub shadow_cascade_diagnostics: bool,
     pub camera_geometry_workload: bool,
+    pub deferred_mask_issue: Option<MeshLodSelection>,
     pub c3_reuse_diagnostics: bool,
     pub flight_first_turn_only: bool,
     pub flight_settled_startup_capture: bool,
@@ -562,6 +565,10 @@ impl Overrides {
                 .camera_geometry_workload
                 .or(file.profiling.camera_geometry_workload)
                 .unwrap_or(false),
+            deferred_mask_issue: self
+                .profiling
+                .deferred_mask_issue
+                .or(file.profiling.deferred_mask_issue),
             shadow_mask_bypass_cascade: self
                 .profiling
                 .shadow_mask_bypass_cascade
@@ -750,6 +757,14 @@ impl Overrides {
         }
         if settings.camera_geometry_workload && !settings.gpu_frame_timing {
             return Err("profiling.camera_geometry_workload requires gpu_frame_timing".into());
+        }
+        if let Some(target) = &settings.deferred_mask_issue
+            && (target.mesh_id.trim().is_empty()
+                || !settings.static_mesh_batch_deferred
+                || !settings.static_group_hiz_terrain_seed
+                || settings.static_group_hiz_budget.is_none())
+        {
+            return Err("profiling.deferred_mask_issue requires a mesh ID, mixed deferred and terrain-seeded static group Hi-Z".into());
         }
         if settings.c3_reuse_diagnostics && !settings.shadow_cascade_diagnostics {
             return Err(
@@ -1217,6 +1232,22 @@ mod tests {
                 .unwrap()
                 .gpu_pass_rows
         );
+    }
+
+    #[test]
+    fn deferred_mask_issue_requires_an_explicit_mesh_and_current_deferred_arguments() {
+        let parse = |bytes: &[u8]| {
+            Overrides::from_json(bytes)
+                .unwrap()
+                .resolve(None, false, true)
+        };
+        assert!(parse(b"{}").unwrap().deferred_mask_issue.is_none());
+        assert!(
+            parse(br#"{"profiling":{"deferred_mask_issue":{"mesh_id":"oak","level":0}}}"#).is_err()
+        );
+        let settings = parse(br#"{"static_mesh_batch_deferred":true,"static_group_hiz_budget_us":3000,"static_group_hiz_terrain_seed":true,"profiling":{"deferred_mask_issue":{"mesh_id":"oak","level":0}}}"#).unwrap();
+        let target = settings.deferred_mask_issue.unwrap();
+        assert_eq!((target.mesh_id.as_str(), target.level), ("oak", 0));
     }
 
     #[test]

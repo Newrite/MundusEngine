@@ -50,6 +50,7 @@ pub(super) struct Table {
 
     early_pipelines: HashSet<CachedRenderPipelineId>,
     records: Option<Arc<Vec<Receipt>>>,
+    pub(super) issue: Option<Arc<issue::Sample>>,
     costs: Arc<CpuCost>,
     sample: bool,
     calibrate_dispatch: bool,
@@ -566,6 +567,7 @@ pub(super) fn prepare(
         per_early_ns: estimate[0],
         early_pipelines,
         records: records.map(Arc::new),
+        issue: state.issue.clone(),
         costs: costs.clone(),
         sample,
         calibrate_dispatch,
@@ -622,6 +624,11 @@ pub(super) fn early(
     let proof = seed.proof.clone();
     let (args, times) = gpu.classify(&mut ctx, &seed.depth, t.work, Some(stage), t.sample);
     if let Some(records) = &t.records {
+        if stage == Stage::Deferred
+            && let Some(issue) = &t.issue
+        {
+            issue.link(args.id(), records.clone());
+        }
         plan.early_busy.store(true, Relaxed);
         readback(
             &mut ctx,
