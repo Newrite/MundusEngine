@@ -398,6 +398,7 @@ pub fn check_views_need_specialization(
             Has<ExtractedAtmosphere>,
             Has<ScreenSpaceReflectionsUniform>,
             Has<ContactShadows>,
+            Has<StaticSunTileBindings>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -417,7 +418,7 @@ pub fn check_views_need_specialization(
         projection,
         distance_fog,
         (has_environment_maps, has_irradiance_volumes),
-        (has_oit, has_atmosphere, has_ssr, has_contact_shadows),
+        (has_oit, has_atmosphere, has_ssr, has_contact_shadows, has_static_sun_tiles),
     ) in views.iter_mut()
     {
         seen_views.insert(view.retained_view_entity);
@@ -467,6 +468,9 @@ pub fn check_views_need_specialization(
 
         if has_contact_shadows {
             view_key |= MeshPipelineKey::CONTACT_SHADOWS;
+        }
+        if has_static_sun_tiles {
+            view_key |= MeshPipelineKey::STATIC_SUN_TILES;
         }
 
         if view.invert_culling {
@@ -3140,6 +3144,8 @@ bitflags::bitflags! {
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
         const LAST_FLAG                         = Self::CONTACT_SHADOWS.bits();
+        // An independent flag above the packed view fields.
+        const STATIC_SUN_TILES                   = 1 << 50;
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3304,6 +3310,12 @@ impl MeshPipelineKey {
         }
     }
 }
+
+const_assert_eq!(
+    MeshPipelineKey::STATIC_SUN_TILES.bits()
+        & (MeshPipelineKey::ALL_RESERVED_BITS.bits() | BaseMeshPipelineKey::all().bits()),
+    0
+);
 
 impl From<u64> for MeshPipelineKey {
     fn from(value: u64) -> Self {
@@ -3526,6 +3538,9 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         if key.contains(MeshPipelineKey::CONTACT_SHADOWS) {
             shader_defs.push("CONTACT_SHADOWS".into());
+        }
+        if key.contains(MeshPipelineKey::STATIC_SUN_TILES) {
+            shader_defs.push("STATIC_SUN_TILES".into());
         }
 
         if key.contains(MeshPipelineKey::OIT_ENABLED) {

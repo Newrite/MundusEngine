@@ -282,6 +282,9 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
         if key.contains(MeshPipelineKey::CONTACT_SHADOWS) {
             shader_defs.push("CONTACT_SHADOWS".into());
         }
+        if key.contains(MeshPipelineKey::STATIC_SUN_TILES) {
+            shader_defs.push("STATIC_SUN_TILES".into());
+        }
 
         if key.contains(MeshPipelineKey::HAS_PREVIOUS_SKIN) {
             shader_defs.push("HAS_PREVIOUS_SKIN".into());

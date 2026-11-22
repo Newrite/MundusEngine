@@ -12,6 +12,9 @@ import bevy_render::{
     maths::{orthonormalize, PI_2}
 };
 
+@if(STATIC_SUN_TILES && SHADOW_FILTER_METHOD_HARDWARE_2X2)
+import package::render::static_sun_tiles;
+
 const flip_z: vec3<f32> = vec3<f32>(1.0, 1.0, -1.0);
 
 fn fetch_point_shadow(
@@ -175,6 +178,36 @@ fn world_to_directional_light_local(
     return vec4(light_local, depth, 1.0);
 }
 
+@if(STATIC_SUN_TILES && SHADOW_FILTER_METHOD_HARDWARE_2X2)
+fn sample_composed_directional_taps(
+    world: vec3<f32>,
+    local: vec4<f32>,
+    clip_from_world: mat4x4<f32>,
+    texel_size: f32,
+    layer: i32,
+) -> static_sun_tiles::TileVisibility {
+    let dims = static_sun_tiles::overlay_size();
+    let subtexel = local.xy * vec2<f32>(dims) - vec2(0.5);
+    let base = vec2<i32>(floor(subtexel));
+    let t = fract(subtexel);
+    let right = normalize(vec3(clip_from_world[0].x, clip_from_world[1].x, clip_from_world[2].x));
+    let up = normalize(vec3(clip_from_world[0].y, clip_from_world[1].y, clip_from_world[2].y));
+    var sum = 0.0;
+    for (var i = 0u; i < 4u; i += 1u) {
+        let xy = vec2(i & 1u, i >> 1u);
+        let pixel = clamp(base + vec2<i32>(xy), vec2(0), vec2<i32>(dims) - vec2(1));
+        let delta = vec2<f32>(pixel) - subtexel;
+        let tap = world + (right * delta.x - up * delta.y) * texel_size;
+        let visibility = static_sun_tiles::composed_tap(tap, pixel, layer, local.z);
+        if visibility.valid == 0u {
+            return visibility;
+        }
+        let weight = select(vec2(1.0) - t, t, xy == vec2(1u));
+        sum += visibility.visible * weight.x * weight.y;
+    }
+    return static_sun_tiles::TileVisibility(sum, 1u);
+}
+
 fn sample_directional_cascade(
     light_id: u32,
     cascade_index: u32,
@@ -197,6 +230,17 @@ fn sample_directional_cascade(
 
     let array_index = i32((*light).depth_texture_base_index + cascade_index);
     let texel_size = (*cascade).texel_size;
+
+    @if(STATIC_SUN_TILES && SHADOW_FILTER_METHOD_HARDWARE_2X2) {
+        if (*light).soft_shadow_size == 0.0 && static_sun_tiles::selected(light_id, cascade_index) {
+            let composed = sample_composed_directional_taps(
+                offset_position.xyz, light_local, (*cascade).clip_from_world, texel_size, array_index,
+            );
+            if composed.valid != 0u {
+                return composed.visible;
+            }
+        }
+    }
 
     // If soft shadows are enabled, use the PCSS path.
     if ((*light).soft_shadow_size > 0.0) {
