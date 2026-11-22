@@ -43,6 +43,8 @@ pub(crate) struct Settings {
     gpu_budget_us: u64,
     /// Reuse comparable trace timing and combine the final timing and coverage readbacks.
     adaptive_trace_batches: bool,
+    /// Warm exclusive draw tickets for the latest demand while a valid field is held.
+    prewarm_successor_pages: bool,
     geometry_bytes: u64,
     scene_read_bytes: u64,
     field_meters: f32,
@@ -61,6 +63,7 @@ impl Default for Settings {
             build_budget_us: 600,
             gpu_budget_us: 300,
             adaptive_trace_batches: false,
+            prewarm_successor_pages: false,
             geometry_bytes: 16 << 20,
             scene_read_bytes: 1 << 20,
             field_meters: 64.,

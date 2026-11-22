@@ -186,6 +186,13 @@ pub(crate) fn reprepare(stream: &mut Stream, space: &str, id: PlacementPageId) {
     assert!(p.assign(view, true));
 }
 
+pub(crate) fn clear_ray_acknowledgement(stream: &mut Stream, space: &str, id: PlacementPageId) {
+    let room = stream.resident.get_mut(space).unwrap();
+    let page = room.pages.as_mut().unwrap().resident.get_mut(&id).unwrap();
+    // Ordinary raster remains prepared at exactly this view and lifetime.
+    page.draws.ray_watch.invalidate();
+}
+
 pub(crate) fn acknowledge(stream: &mut Stream, space: &str, id: PlacementPageId) {
     let room = stream.resident.get_mut(space).unwrap();
     let page = room.pages.as_mut().unwrap().resident.get_mut(&id).unwrap();
@@ -261,7 +268,11 @@ fn rebinding_an_admitted_cooked_draw_revokes_the_ray_set_before_queued_commands_
         let root = room.root;
         let set = RayPageSet::default();
         assert!(page.confirm_ray(view, |_| Some(coarse)));
-        assert!(stream.watch_ray_page(&space, root, id, &set).is_some());
+        assert!(
+            stream
+                .watch_ray_page(&space, root, id, &set, None)
+                .is_some()
+        );
         (id, root, view, entity, coarse, set)
     };
     assert_eq!(world.get::<Mesh3d>(draw).unwrap().id(), coarse);
@@ -271,7 +282,11 @@ fn rebinding_an_admitted_cooked_draw_revokes_the_ray_set_before_queued_commands_
     let pending = RayPageSet::default();
     {
         let mut stream = world.resource_mut::<Stream>();
-        assert!(stream.watch_ray_page(&space, root, id, &pending).is_none());
+        assert!(
+            stream
+                .watch_ray_page(&space, root, id, &pending, None)
+                .is_none()
+        );
         let page = stream
             .resident
             .get_mut(&space)
@@ -286,7 +301,11 @@ fn rebinding_an_admitted_cooked_draw_revokes_the_ray_set_before_queued_commands_
         assert!(page.draws.ray_watch.check().is_none()); // one extraction must pass
         assert_eq!(page.draws.ray_watch.check(), Some(view));
         assert!(!page.confirm_ray(view, |_| Some(coarse)));
-        assert!(stream.watch_ray_page(&space, root, id, &pending).is_none());
+        assert!(
+            stream
+                .watch_ray_page(&space, root, id, &pending, None)
+                .is_none()
+        );
     }
     commands.apply(world);
     assert_ne!(world.get::<Mesh3d>(draw).unwrap().id(), coarse);
@@ -302,7 +321,11 @@ fn rebinding_an_admitted_cooked_draw_revokes_the_ray_set_before_queued_commands_
             .get_mut(&id)
             .unwrap();
         assert!(page.confirm_ray(view, |entity| w.get::<Mesh3d>(entity).map(|m| m.id())));
-        assert!(stream.watch_ray_page(&space, root, id, &pending).is_some());
+        assert!(
+            stream
+                .watch_ray_page(&space, root, id, &pending, None)
+                .is_some()
+        );
         assert!(!set.current());
     });
 }

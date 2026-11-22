@@ -52,6 +52,10 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
+    pub(super) fn eye(&self) -> Option<Entity> {
+        self.owner.as_ref().map(|owner| owner.eye)
+    }
+
     pub fn target(&self) -> Option<Vec3> {
         self.sample.map(|(p, _)| p)
     }

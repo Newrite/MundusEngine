@@ -106,6 +106,8 @@ pub(super) struct Input {
 
 struct Plan {
     root: Entity,
+    /// A prewarmed plan remains bound to its original primary eye on promotion.
+    eye: Option<Entity>,
     crossing: u32,
     room_revision: u64,
     region: Region,
@@ -182,6 +184,27 @@ impl<Clock: FnMut() -> Instant> Slice<Clock> {
 }
 
 impl Plan {
+    fn new(
+        root: Entity,
+        crossing: u32,
+        room_revision: u64,
+        region: Region,
+        source: Arc<PlacementPages>,
+    ) -> Self {
+        Self {
+            root,
+            eye: None,
+            crossing,
+            room_revision,
+            region,
+            source,
+            cursor: 0,
+            pages: Arc::default(),
+            admission: Admission::default(),
+            failed: false,
+        }
+    }
+
     fn holds_for(
         &self,
         demand: Region,
@@ -206,17 +229,11 @@ impl Plan {
             && Arc::ptr_eq(&self.source, source)
     }
 
-    fn advance(
+    fn scan(
         &mut self,
-        stream: &mut Stream,
-        space: &str,
         bytes: u64,
-        material: Option<super::albedo::Selection>,
         slice: &mut Slice<impl FnMut() -> Instant>,
     ) -> Result<bool, Status> {
-        if !self.admission.set.current() {
-            self.admission = Admission::default();
-        }
         while let Some(page) = self.source.pages().get(self.cursor) {
             if !slice.available() {
                 return Ok(false);
@@ -231,6 +248,23 @@ impl Plan {
                     .push(self.cursor);
             }
             self.cursor += 1;
+        }
+        Ok(true)
+    }
+
+    fn advance(
+        &mut self,
+        stream: &mut Stream,
+        space: &str,
+        bytes: u64,
+        material: Option<super::albedo::Selection>,
+        slice: &mut Slice<impl FnMut() -> Instant>,
+    ) -> Result<bool, Status> {
+        if !self.admission.set.current() {
+            self.admission = Admission::default();
+        }
+        if !self.scan(bytes, slice)? {
+            return Ok(false);
         }
         let admission = &mut self.admission;
         if admission.page == self.pages.len() {
@@ -247,6 +281,7 @@ impl Plan {
                     self.root,
                     self.source.pages()[slot].id,
                     &admission.set,
+                    self.eye,
                 )
                 .ok_or(Status::PlacementUnconfirmed(slot))?;
             if let (Some(s), Some(candidates)) = (material, candidates) {
@@ -271,9 +306,96 @@ impl Plan {
     }
 }
 
+/// Independent registrations only. Ordinary admission checks every page again
+/// on promotion, using the same set for already warmed exclusive pages.
+struct Successor {
+    plan: Plan,
+    eye: Entity,
+    terrain: TerrainRayKey,
+    next_page: usize,
+    exclusive_ready: usize,
+}
+
+impl Successor {
+    fn matches(&self, incumbent: &Plan, region: Region, eye: Entity, key: &TerrainRayKey) -> bool {
+        self.eye == eye
+            && &self.terrain == key
+            && self.plan.region == region
+            && self.plan.same_owner(
+                incumbent.root,
+                incumbent.crossing,
+                incumbent.room_revision,
+                &incumbent.source,
+            )
+    }
+
+    fn warm(
+        &mut self,
+        incumbent: &Plan,
+        stream: &mut Stream,
+        space: &str,
+        metadata_bytes: u64,
+        slice: &mut Slice<impl FnMut() -> Instant>,
+    ) {
+        if !self.plan.admission.set.current() {
+            self.plan.admission = Admission::default();
+            self.next_page = 0;
+            self.exclusive_ready = 0;
+        }
+        let available = metadata_bytes.saturating_sub(incumbent.pages.len() as u64 * 32);
+        if self.plan.failed
+            || slice.remaining().is_zero()
+            || self.plan.scan(available, slice) != Ok(true)
+        {
+            return;
+        }
+        while let Some(&slot) = self.plan.pages.get(self.next_page) {
+            if !slice.available() {
+                return;
+            }
+            if incumbent.pages.binary_search(&slot).is_err() {
+                if stream
+                    .watch_ray_page(
+                        space,
+                        self.plan.root,
+                        self.plan.source.pages()[slot].id,
+                        &self.plan.admission.set,
+                        Some(self.eye),
+                    )
+                    .is_none()
+                {
+                    return;
+                }
+                self.exclusive_ready += 1;
+                debug!(target: "mundus_viewer::rtgi::receiver",
+                    "ray_irradiance successor_page_ready space={space} coord={:?} root={:?} crossing={} eye={:?} slot={slot}",
+                    self.plan.region.coord, self.plan.root, self.plan.crossing, self.eye);
+            }
+            self.next_page += 1;
+        }
+    }
+
+    fn promote(mut self, space: &str) -> Option<Plan> {
+        if self.plan.failed || !self.plan.admission.set.current() {
+            return None;
+        }
+        info!(
+            "ray_irradiance successor_promote space={space} coord={:?} terrain_generation={} scanned_manifest={} selected_pages={} exclusive_ready={}",
+            self.plan.region.coord,
+            self.terrain.generation,
+            self.plan.cursor,
+            self.plan.pages.len(),
+            self.exclusive_ready
+        );
+        self.plan.eye = Some(self.eye);
+        Some(self.plan)
+    }
+}
+
 #[derive(Default, Resource)]
 pub(super) struct Exterior {
     plan: Option<Plan>,
+    successor: Option<Successor>,
     pub serial: u64,
     pub ready: Option<Arc<Input>>,
     status: Option<Status>,
@@ -294,6 +416,7 @@ enum Status {
 impl Exterior {
     fn withdraw(&mut self) -> bool {
         self.retaining = false;
+        self.successor = None;
         if self.plan.take().is_none() {
             return false;
         }
@@ -360,6 +483,10 @@ pub(super) fn update(
         return;
     };
     let settings = &rt.settings;
+    let limit = Duration::from_micros(settings.build_budget_us);
+    let mut shared_slice = settings
+        .prewarm_successor_pages
+        .then(|| Slice::new(limit, Instant::now));
     if settings.far_sun && source.terrain_layout().is_some() {
         let identity = roots.get(root).is_ok_and(|(pose, global)| {
             *pose == Transform::IDENTITY && *global == GlobalTransform::IDENTITY
@@ -404,14 +531,15 @@ pub(super) fn update(
         .plan
         .as_ref()
         .filter(|p| p.same_owner(root, pilot.crossings, room_revision, &source));
-    let retain = plan.is_some_and(|p| p.region != region)
-        && receiver.as_ref().is_some_and(|r| r.supports(state.serial))
+    let anchor = receiver.as_ref().is_some_and(|r| r.supports(state.serial))
+        && published.dark != Some(rt.serial);
+    let live_incumbent = plan.is_some_and(|p| p.region != region)
+        && (anchor || state.successor.is_some())
         && rt
             .owner
             .as_ref()
             .is_some_and(|o| o.exterior_revision == state.serial && o.draws_current())
         && !published.rejected(rt.serial)
-        && published.dark != Some(rt.serial)
         && state.ready.as_ref().is_some_and(|i| {
             let Some((key, _)) = &i.terrain else {
                 return false;
@@ -423,23 +551,65 @@ pub(super) fn update(
             terrain.ray_layout(&pilot.space, root) == layout
                 && plan.is_some_and(|p| p.holds_for(region, key, current.as_ref().map(|p| &p.key)))
         });
-    if retain {
-        // Keep precisely this plan's registrations and world-space region. The
-        // latest receiver is reconsidered each update without registering it.
+    let successor_owner = if live_incumbent && settings.prewarm_successor_pages {
+        receiver
+            .as_ref()
+            .and_then(|r| r.eye())
+            .filter(|eye| rt.owner.as_ref().is_some_and(|o| o.eye == *eye))
+            .zip(
+                region
+                    .coord
+                    .and_then(|coord| terrain.ray_page_at(&pilot.space, root, coord))
+                    .map(|page| page.key),
+            )
+    } else {
+        None
+    };
+    if state.successor.as_ref().is_some_and(|s| {
+        !plan
+            .zip(successor_owner.as_ref())
+            .is_some_and(|(p, (eye, key))| s.matches(p, region, *eye, key))
+    }) {
+        state.successor = None;
+    }
+    if live_incumbent && anchor {
+        let incumbent = plan.unwrap();
         if !state.retaining {
             info!(
                 "ray_irradiance retain space={} generation={} field_coord={:?} new_focus={:?}",
-                pilot.space,
-                rt.serial,
-                plan.unwrap().region.coord,
-                region.coord
+                pilot.space, rt.serial, incumbent.region.coord, region.coord
             );
         }
         state.retaining = true;
+        if let Some((eye, key)) = successor_owner {
+            let candidate = state.successor.get_or_insert_with(|| {
+                debug!(target: "mundus_viewer::rtgi::receiver", "ray_irradiance successor_request space={} incumbent_generation={} coord={:?} terrain_generation={} eye={eye:?}",
+                    pilot.space, rt.serial, region.coord, key.generation);
+                Successor {
+                    plan: Plan::new(root, pilot.crossings, room_revision, region, source.clone()),
+                    eye,
+                    terrain: key,
+                    next_page: 0,
+                    exclusive_ready: 0,
+                }
+            });
+            let slice = shared_slice
+                .as_mut()
+                .expect("successor uses the shared elapsed allowance");
+            candidate.warm(
+                incumbent,
+                &mut stream,
+                &pilot.space,
+                settings.geometry_bytes,
+                slice,
+            );
+            stream.ray_draw_allowance = slice.remaining();
+        }
         return;
     }
     state.retaining = false;
     if plan.is_none_or(|p| p.region != region) {
+        let warmed = state.successor.take().and_then(|s| s.promote(&pilot.space));
         state.serial += 1;
         state.ready = None;
         if receiver.is_some() {
@@ -457,26 +627,15 @@ pub(super) fn update(
                 region.field.max
             );
         }
-        state.plan = Some(Plan {
-            root,
-            crossing: pilot.crossings,
-            room_revision,
-            region,
-            source: source.clone(),
-            cursor: 0,
-            pages: Arc::default(),
-            admission: Admission::default(),
-            failed: false,
-        });
+        state.plan = Some(warmed.unwrap_or_else(|| {
+            Plan::new(root, pilot.crossings, room_revision, region, source.clone())
+        }));
     }
     let plan = state.plan.as_mut().unwrap();
     if plan.failed {
         return;
     }
-    let mut slice = Slice::new(
-        Duration::from_micros(settings.build_budget_us),
-        Instant::now,
-    );
+    let mut slice = shared_slice.unwrap_or_else(|| Slice::new(limit, Instant::now));
     let page = region
         .coord
         .and_then(|coord| terrain.ray_page_at(&pilot.space, root, coord));
@@ -603,6 +762,134 @@ mod tests {
     }
 
     #[test]
+    fn successor_warms_its_exclusive_cooked_page_and_promotes_the_pending_ticket() {
+        use crate::stream::{
+            placement_page_tests::clear_ray_acknowledgement, ray_draws::pending_acknowledgement,
+        };
+
+        let (_scratch, mut app, space) = cooked_ray_pages();
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        let (root, source) = stream.placement_page_source(&space).unwrap();
+        let source = source.clone();
+        let region = |min, max| {
+            let bounds = Bounds {
+                min: [min, -5., -5.],
+                max: [max, 10., 10.],
+            };
+            Region {
+                field: bounds,
+                domain: bounds,
+                coord: None,
+            }
+        };
+        let eye = Entity::PLACEHOLDER;
+        let terrain = TerrainRayKey {
+            space: space.as_str().into(),
+            root,
+            room_revision: 0,
+            tile: crate::terrain::ray::TerrainRayTile::Near {
+                coord: [0, 0],
+                lod: mundus_world::TerrainLod::Fine,
+            },
+            generation: 2,
+            edit_epoch: 0,
+            material: default(),
+        };
+        let generous = || Slice::new(Duration::from_secs(1), Instant::now);
+        let mut incumbent = Plan::new(root, 0, 0, region(-12., 7.), source.clone());
+        assert_eq!(
+            incumbent.advance(&mut stream, &space, 1024, None, &mut generous()),
+            Ok(true)
+        );
+        let incumbent_set = incumbent.admission.set.clone();
+        let demand = region(0., 5002.);
+        let candidate = || Successor {
+            plan: Plan::new(root, 0, 0, demand, source.clone()),
+            eye,
+            terrain: terrain.clone(),
+            next_page: 0,
+            exclusive_ready: 0,
+        };
+        let far = source
+            .pages()
+            .iter()
+            .find(|p| p.bounds.contains([5000., 1., 3.]))
+            .unwrap()
+            .id;
+        clear_ray_acknowledgement(&mut stream, &space, far);
+        let mut b = candidate();
+        b.warm(
+            &incumbent,
+            &mut stream,
+            &space,
+            1024,
+            &mut Slice::new(Duration::ZERO, Instant::now),
+        );
+        assert_eq!(b.plan.cursor, 0);
+        let mut now = Instant::now();
+        let mut elapsed = Slice::new(Duration::from_micros(3), || {
+            let sample = now;
+            now += Duration::from_micros(2);
+            sample
+        });
+        b.warm(&incumbent, &mut stream, &space, 1024, &mut elapsed);
+        assert_eq!(b.plan.cursor, 1);
+        b.warm(
+            &incumbent,
+            &mut stream,
+            &space,
+            incumbent.pages.len() as u64 * 32,
+            &mut generous(),
+        );
+        assert!(b.plan.failed && incumbent_set.current());
+        let mut b = candidate();
+        b.warm(&incumbent, &mut stream, &space, 1024, &mut generous());
+        assert_eq!(b.plan.pages.len(), 2);
+        assert_eq!(
+            b.next_page, 1,
+            "shared page skipped before successor-exclusive wait"
+        );
+        let old = pending_acknowledgement(&mut stream, &space, far);
+        assert!(!b.matches(&incumbent, region(5000., 10000.), eye, &terrain));
+        assert!(!b.matches(&incumbent, demand, root, &terrain));
+        let mut edited = terrain.clone();
+        edited.edit_epoch += 1;
+        assert!(!b.matches(&incumbent, demand, eye, &edited));
+        incumbent.crossing += 1;
+        assert!(!b.matches(&incumbent, demand, eye, &terrain));
+        incumbent.crossing -= 1;
+        drop(b);
+        assert!(!old() && incumbent_set.current());
+        let mut b = candidate();
+        b.warm(&incumbent, &mut stream, &space, 1024, &mut generous());
+        assert!(pending_acknowledgement(&mut stream, &space, far)());
+        b.warm(&incumbent, &mut stream, &space, 1024, &mut generous());
+        assert_eq!(b.exclusive_ready, 1);
+        reprepare(&mut stream, &space, far);
+        assert!(incumbent_set.current() && b.promote(&space).is_none());
+        acknowledge(&mut stream, &space, far);
+        clear_ray_acknowledgement(&mut stream, &space, far);
+        let mut b = candidate();
+        b.warm(&incumbent, &mut stream, &space, 1024, &mut generous());
+        let pending = pending_acknowledgement(&mut stream, &space, far);
+        b.warm(&incumbent, &mut stream, &space, 1024, &mut generous());
+        assert!(incumbent_set.current());
+        assert_eq!(b.plan.admission.page, 0);
+        assert!(b.matches(&incumbent, demand, eye, &terrain));
+        let mut promoted = b.promote(&space).unwrap();
+        assert_eq!(promoted.eye, Some(eye));
+        drop(incumbent);
+        assert!(!incumbent_set.current() && pending());
+        assert_eq!(
+            promoted.advance(&mut stream, &space, 1024, None, &mut generous()),
+            Ok(true)
+        );
+        let selected = promoted.admission.set.clone();
+        retire(&mut stream, &space, far);
+        assert!(!selected.current());
+    }
+
+    #[test]
     fn cooked_selected_draws_resume_validate_and_withdraw_independently() {
         use super::super::{
             Owner,
@@ -618,6 +905,7 @@ mod tests {
         };
         let mut plan = Plan {
             root,
+            eye: None,
             crossing: 0,
             room_revision: 0,
             region: Region {
