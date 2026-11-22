@@ -39,6 +39,14 @@ const MAX_TERRAIN_COARSE_JOBS: usize = 4;
 
 type Resolution = [NonZeroU32; 2];
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtmosphereDiffuseFilter {
+    #[default]
+    Cosine,
+    Sh2,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Overrides {
@@ -50,6 +58,8 @@ pub struct Overrides {
     dlaa: Option<bool>,
     #[serde(deserialize_with = "specified")]
     atmosphere_environment_reuse: Option<bool>,
+    #[serde(deserialize_with = "specified")]
+    atmosphere_diffuse_filter: Option<AtmosphereDiffuseFilter>,
     #[serde(deserialize_with = "object")]
     pub texture: BudgetOverrides,
     #[serde(deserialize_with = "specified")]
@@ -340,6 +350,7 @@ pub struct Settings {
     pub ray_irradiance: Option<crate::rtgi::Settings>,
     pub dlaa: bool,
     pub atmosphere_environment_reuse: bool,
+    pub atmosphere_diffuse_filter: AtmosphereDiffuseFilter,
     pub static_shadow_lod: Option<StaticShadowLod>,
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
@@ -538,6 +549,10 @@ impl Overrides {
                 .gpu_frame_timing
                 .or(file.profiling.gpu_frame_timing)
                 .unwrap_or(false),
+            atmosphere_diffuse_filter: self
+                .atmosphere_diffuse_filter
+                .or(file.atmosphere_diffuse_filter)
+                .unwrap_or_default(),
             atmosphere_environment_reuse: self
                 .atmosphere_environment_reuse
                 .or(file.atmosphere_environment_reuse)
@@ -1290,6 +1305,28 @@ mod tests {
         };
         assert!(!resolve(b"{}").atmosphere_environment_reuse);
         assert!(resolve(br#"{"atmosphere_environment_reuse":true}"#).atmosphere_environment_reuse);
+    }
+
+    #[test]
+    fn atmosphere_sh_selection_is_independent_of_profiling_and_exact_reuse() {
+        let resolve = |json: &[u8]| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, false)
+                .unwrap()
+        };
+        assert_eq!(
+            resolve(b"{}").atmosphere_diffuse_filter,
+            AtmosphereDiffuseFilter::Cosine
+        );
+        let settings = resolve(br#"{"atmosphere_diffuse_filter":"sh2"}"#);
+        assert_eq!(
+            settings.atmosphere_diffuse_filter,
+            AtmosphereDiffuseFilter::Sh2
+        );
+        assert!(!settings.atmosphere_environment_reuse);
+        assert!(!settings.gpu_pass_rows);
+        assert!(Overrides::from_json(br#"{"atmosphere_diffuse_filter":"sh3"}"#).is_err());
     }
 
     #[test]

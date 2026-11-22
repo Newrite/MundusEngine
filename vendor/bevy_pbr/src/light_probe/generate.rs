@@ -12,11 +12,11 @@
 //! For prefiltered environment maps, see [`bevy_light::EnvironmentMapLight`].
 //! These components are intended to be added to a camera.
 use crate::atmosphere::{
-    reuse::{complete_on_queue, FilterBindings},
     AtmosphereEnvironmentReuse,
+    reuse::{FilterBindings, complete_on_queue},
 };
 use bevy_app::{App, Plugin, Update};
-use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Assets, RenderAssetUsages};
+use bevy_asset::{AssetServer, Assets, RenderAssetUsages, embedded_asset, load_embedded_asset};
 use bevy_core_pipeline::mip_generation::{
     self, DownsamplePass, DownsamplePipeline, DownsamplePipelineKey, DownsamplingConstants,
 };
@@ -31,23 +31,23 @@ use bevy_ecs::{
 use bevy_image::Image;
 use bevy_math::{Quat, UVec2, Vec2};
 use bevy_render::{
+    Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
     diagnostic::RecordDiagnostics,
     init_gpu_resource,
     render_asset::RenderAssets,
     render_resource::{
-        binding_types::*, AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor,
+        AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor,
         BindGroupLayoutEntries, CachedComputePipelineId, ComputePassDescriptor,
         ComputePipelineDescriptor, DownlevelFlags, Extent3d, FilterMode, MipmapFilterMode,
         PipelineCache, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType,
         SpecializedComputePipelines, StorageTextureAccess, Texture, TextureAspect,
         TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-        TextureView, TextureViewDescriptor, TextureViewDimension, UniformBuffer,
+        TextureView, TextureViewDescriptor, TextureViewDimension, UniformBuffer, binding_types::*,
     },
     renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQueue},
     sync_component::{SyncComponent, SyncComponentPlugin},
     sync_world::RenderEntity,
     texture::{CachedTexture, GpuImage, TextureCache},
-    Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
 };
 
 // Implementation: generate diffuse and specular cubemaps required by PBR
@@ -69,6 +69,7 @@ use bevy_shader::ShaderDefVal;
 use core::cmp::min;
 use tracing::info;
 
+use super::diffuse_sh::{self, DiffuseSh};
 use crate::Bluenoise;
 
 /// Stores the bind group layouts for the environment map generation pipelines
@@ -124,7 +125,9 @@ impl Plugin for EnvironmentMapGenerationPlugin {
                 .contains(DownlevelFlags::COMPUTE_SHADERS);
 
             if !limit_support || !downlevel_support {
-                info!("Disabling EnvironmentMapGenerationPlugin because compute is not supported on this platform. This is safe to ignore if you are not using EnvironmentMapGenerationPlugin.");
+                info!(
+                    "Disabling EnvironmentMapGenerationPlugin because compute is not supported on this platform. This is safe to ignore if you are not using EnvironmentMapGenerationPlugin."
+                );
                 return;
             }
         } else {
@@ -477,6 +480,7 @@ pub struct FilteringConstants {
 #[derive(Component)]
 pub struct GeneratorBindGroups {
     reuse_inputs: Option<(u64, FilterBindings)>,
+    sh: Option<([bevy_render::render_resource::TextureId; 2], BindGroup)>,
     pub downsampling_first: BindGroup,
     pub downsampling_second: BindGroup,
     pub radiance: Vec<BindGroup>, // One per mip level
@@ -484,9 +488,50 @@ pub struct GeneratorBindGroups {
     pub copy: BindGroup,
 }
 
+impl GeneratorBindGroups {
+    fn sh_job<'a>(
+        &'a self,
+        map: &RenderEnvironmentMap,
+        resources: Option<&DiffuseSh>,
+        cache: &'a PipelineCache,
+    ) -> Option<(
+        [&'a bevy_render::render_resource::ComputePipeline; 3],
+        &'a BindGroup,
+    )> {
+        let (images, group) = self.sh.as_ref()?;
+        if !map.owned_outputs
+            || *images
+                != [
+                    map.environment_map.texture.id(),
+                    map.diffuse_map.texture.id(),
+                ]
+        {
+            return None;
+        }
+        Some((resources?.stages(cache)?, group))
+    }
+
+    fn reuse_for(
+        &self,
+        sh: Option<(
+            [&bevy_render::render_resource::ComputePipeline; 3],
+            &BindGroup,
+        )>,
+    ) -> Option<(u64, FilterBindings)> {
+        let (epoch, mut bindings) = self.reuse_inputs?;
+        bindings.sh_pipelines = sh.map(|(stages, _)| stages.map(|p| p.id()));
+        Some((epoch, bindings))
+    }
+}
+
 /// Prepares bind groups for environment map generation pipelines
 pub fn prepare_generated_environment_map_bind_groups(
-    light_probes: Query<(Entity, &IntermediateTextures, &RenderEnvironmentMap)>,
+    light_probes: Query<(
+        Entity,
+        &IntermediateTextures,
+        &RenderEnvironmentMap,
+        Option<&crate::atmosphere::environment::AtmosphereEnvironmentMap>,
+    )>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     queue: Res<RenderQueue>,
@@ -495,6 +540,7 @@ pub fn prepare_generated_environment_map_bind_groups(
     render_images: Res<RenderAssets<GpuImage>>,
     bluenoise: Res<Bluenoise>,
     reuse: Option<Res<AtmosphereEnvironmentReuse>>,
+    sh: Option<Res<DiffuseSh>>,
     config: Res<DownsamplingConfig>,
     mut commands: Commands,
 ) {
@@ -505,17 +551,19 @@ pub fn prepare_generated_environment_map_bind_groups(
     };
 
     assert!(stbn_texture.texture_descriptor.size.width.is_power_of_two());
-    assert!(stbn_texture
-        .texture_descriptor
-        .size
-        .height
-        .is_power_of_two());
+    assert!(
+        stbn_texture
+            .texture_descriptor
+            .size
+            .height
+            .is_power_of_two()
+    );
     let noise_size_bits = UVec2::new(
         stbn_texture.texture_descriptor.size.width.trailing_zeros(),
         stbn_texture.texture_descriptor.size.height.trailing_zeros(),
     );
 
-    for (entity, textures, env_map_light) in &light_probes {
+    for (entity, textures, env_map_light, atmosphere) in &light_probes {
         // Determine mip chain based on input size
         let base_size = env_map_light.environment_map.texture_descriptor.size.width;
         let mip_count = compute_mip_count(base_size);
@@ -762,13 +810,37 @@ pub fn prepare_generated_environment_map_bind_groups(
                     source: src.texture.id(),
                     outputs: [diffuse.texture.id(), specular.texture.id()],
                     output_views: [diffuse.texture_view.id(), specular.texture_view.id()],
+                    sh_pipelines: None,
                     intermediate: textures.environment_map.texture.id(),
                     sampler: samplers.linear.id(),
                 },
             ))
         });
+        let sh = sh
+            .as_ref()
+            .filter(|_| {
+                env_map_light.owned_outputs
+                    && atmosphere.is_some_and(|owner| {
+                        owner.environment_map.id() == env_map_light.image_ids[0]
+                    })
+            })
+            .map(|sh| {
+                (
+                    [
+                        env_map_light.environment_map.texture.id(),
+                        env_map_light.diffuse_map.texture.id(),
+                    ],
+                    sh.bind(
+                        &render_device,
+                        &pipeline_cache,
+                        &textures.environment_map.default_view,
+                        &irradiance_map,
+                    ),
+                )
+            });
         commands.entity(entity).insert(GeneratorBindGroups {
             reuse_inputs,
+            sh,
             downsampling_first: downsampling_first_bind_group,
             downsampling_second: downsampling_second_bind_group,
             radiance: radiance_bind_groups,
@@ -821,6 +893,7 @@ pub fn downsampling_system(
         bevy_ecs::query::With<crate::atmosphere::environment::AtmosphereEnvironmentMap>,
     >,
     mut reuse: Option<ResMut<AtmosphereEnvironmentReuse>>,
+    sh: Option<Res<DiffuseSh>>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -853,7 +926,11 @@ pub fn downsampling_system(
         if let Some(cache) = reuse.as_deref_mut()
             && single
             && owners.contains(entity)
-            && let Some((epoch, bindings)) = bind_groups.reuse_inputs
+            && let Some((epoch, bindings)) = bind_groups.reuse_for(bind_groups.sh_job(
+                env_map_light,
+                sh.as_deref(),
+                &pipeline_cache,
+            ))
             && epoch == cache.epoch
             && let (Some(radiance), Some(irradiance)) = (
                 pipeline_cache.get_compute_pipeline(pipelines.radiance),
@@ -958,6 +1035,7 @@ pub fn downsampling_system(
 pub fn filtering_system(
     query: Query<(Entity, &GeneratorBindGroups, &RenderEnvironmentMap)>,
     mut reuse: Option<ResMut<AtmosphereEnvironmentReuse>>,
+    sh: Option<Res<DiffuseSh>>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -978,10 +1056,11 @@ pub fn filtering_system(
     let diagnostics = diagnostics.as_deref();
 
     for (entity, bind_groups, env_map_light) in &query {
+        let sh_job = bind_groups.sh_job(env_map_light, sh.as_deref(), &pipeline_cache);
         if let Some(cache) = reuse.as_deref_mut() {
             if cache.filter_matches(
                 entity,
-                bind_groups.reuse_inputs,
+                bind_groups.reuse_for(sh_job),
                 radiance_pipeline.id(),
                 irradiance_pipeline.id(),
             ) {
@@ -1027,9 +1106,16 @@ pub fn filtering_system(
             pass_span.end(&mut compute_pass);
         }
 
-        // Irradiance convolution pass
-        // Generate the diffuse environment map
-        {
+        // Both filters publish into the same diffuse array. The ordinary pipeline
+        // stays active until every SH stage is ready for this atmosphere source.
+        if let Some((stages, group)) = sh_job {
+            diffuse_sh::encode(
+                &mut ctx,
+                stages,
+                group,
+                env_map_light.diffuse_map.texture_descriptor.size.width,
+            );
+        } else {
             let mut compute_pass =
                 ctx.command_encoder()
                     .begin_compute_pass(&ComputePassDescriptor {
