@@ -1480,3 +1480,41 @@ fn unloading_fields_releases_excess_capacity_while_the_renderer_holds_the_old_sn
 
 #[cfg(feature = "rebuild-probe")]
 pub(super) mod probe;
+
+#[test]
+fn owner_snapshot_tick_scan_invalidates_until_a_full_successful_read() {
+    let mut app = app();
+    enable_owner_snapshot(&mut app);
+    let e = spawn_field(&mut app, ());
+    settle(&mut app);
+    let version = tables_now(&app).version;
+    // Same invalidation performed by the CheckChangeTicks observer. The
+    // engine's real scan threshold is over 500 million world ticks.
+    app.world_mut()
+        .resource_scope(|world, mut proof: Mut<OwnerSnapshot>| {
+            proof.invalidate(&mut world.resource_mut::<TablesDirty>());
+            assert!(!proof.matches_table(world.resource::<FieldTables>()));
+        });
+    app.world_mut()
+        .get_mut::<GrassField>(e)
+        .unwrap()
+        .density_map = Some(Handle::default());
+    app.update();
+    assert!(app.world().resource::<TablesDirty>().pending());
+    assert!(
+        !app.world()
+            .resource::<OwnerSnapshot>()
+            .matches_table(&tables_now(&app))
+    );
+    app.world_mut()
+        .get_mut::<GrassField>(e)
+        .unwrap()
+        .density_map = None;
+    app.update();
+    assert_eq!(tables_now(&app).version, version);
+    assert!(
+        app.world()
+            .resource::<OwnerSnapshot>()
+            .matches_table(&tables_now(&app))
+    );
+}

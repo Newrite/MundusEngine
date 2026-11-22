@@ -12,6 +12,7 @@ use bevy::app::{App, PostUpdate};
 use bevy::asset::{Asset, AssetEvent, AssetEventSystems, AssetId, Assets};
 use bevy::camera::visibility::{InheritedVisibility, RenderLayers, VisibilitySystems};
 use bevy::color::{ColorToComponents, LinearRgba};
+use bevy::ecs::change_detection::{CheckChangeTicks, Tick};
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::prelude::*;
 use bevy::image::Image;
@@ -155,6 +156,74 @@ pub(crate) struct FieldSlot {
     pub entries: usize,
     entry: EntryKey,
     chunk: ChunkKey,
+}
+
+/// Main-world revisions read by a successful full table build, in owner order.
+/// Kept separately because a no-op rebuild must refresh this evidence without
+/// changing the GPU table version or scheduling an upload.
+#[derive(Resource, Default)]
+pub(crate) struct OwnerSnapshot {
+    version: Option<u64>,
+    owners: Vec<(Entity, OwnerRevision)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnerRevision {
+    field: Tick,
+    transform: Tick,
+    overrides: Option<Tick>,
+}
+
+impl OwnerRevision {
+    pub(crate) fn read(
+        field: &Ref<GrassField>,
+        transform: &Ref<GlobalTransform>,
+        overrides: Option<&Ref<GrassFieldOverrides>>,
+    ) -> Self {
+        Self {
+            field: field.last_changed(),
+            transform: transform.last_changed(),
+            overrides: overrides.map(DetectChanges::last_changed),
+        }
+    }
+
+    pub(crate) fn changes(self, current: Self) -> (bool, bool, bool) {
+        (
+            self.field != current.field,
+            self.transform != current.transform,
+            self.overrides != current.overrides,
+        )
+    }
+}
+
+impl OwnerSnapshot {
+    pub(crate) fn matches_table(&self, tables: &FieldTables) -> bool {
+        self.version == Some(tables.version) && self.owners.len() == tables.slots.len()
+    }
+
+    pub(crate) fn at(&self, index: usize, entity: Entity) -> Option<OwnerRevision> {
+        let (owner, revision) = self.owners.get(index)?;
+        (*owner == entity).then_some(*revision)
+    }
+
+    fn invalidate(&mut self, dirty: &mut TablesDirty) {
+        self.version = None;
+        dirty.mark_fields();
+    }
+}
+
+pub(crate) fn enable_owner_snapshot(app: &mut App) {
+    app.world_mut().init_resource::<TablesDirty>();
+    app.world_mut().resource_mut::<TablesDirty>().mark_fields();
+    app.init_resource::<OwnerSnapshot>().add_observer(
+        |_: On<CheckChangeTicks>,
+         mut proof: ResMut<OwnerSnapshot>,
+         mut dirty: ResMut<TablesDirty>| {
+            // Bevy periodically clamps old component ticks. Re-read from the producer
+            // after that boundary instead of conflating two formerly different ticks.
+            proof.invalidate(&mut dirty);
+        },
+    );
 }
 
 impl FieldSlot {
@@ -569,11 +638,11 @@ pub(crate) fn detect_changes(
 /// What `rebuild` reads of each field.
 type FieldInputs<'a> = (
     Entity,
-    &'a GrassField,
-    &'a GlobalTransform,
+    Ref<'a, GrassField>,
+    Ref<'a, GlobalTransform>,
     &'a InheritedVisibility,
     Option<&'a RenderLayers>,
-    Option<&'a GrassFieldOverrides>,
+    Option<Ref<'a, GrassFieldOverrides>>,
 );
 
 /// Where a field is and which views draw it.
@@ -726,7 +795,7 @@ impl Plan<'_> {
 /// never appears at the wrong density or height and then jumps. An edited
 /// field's mask is its edit layer.
 fn gather<'a>(
-    sorted: &[FieldInputs<'a>],
+    sorted: &[FieldInputs<'_>],
     styles: &'a Assets<GrassStyle>,
     images: &'a Assets<Image>,
     grounds: &MeshGrounds,
@@ -770,7 +839,7 @@ fn gather<'a>(
         inputs.push(Input {
             entity: *entity,
             placement: Placement::of(field, transform, **visibility, *layers),
-            overrides: overrides.copied().unwrap_or_default(),
+            overrides: overrides.as_deref().copied().unwrap_or_default(),
             style_id: field.style.id(),
             style: styles.get(&field.style)?,
             mask,
@@ -1045,11 +1114,18 @@ pub(crate) fn rebuild(
     (mut cache, mut edits): (ResMut<PackedImages>, ResMut<EditLayers>),
     mut stats: ResMut<GrassStats>,
     device: Option<Res<RenderDevice>>,
+    mut snapshot: Option<ResMut<OwnerSnapshot>>,
 ) {
     if !dirty.rebuild() {
         if dirty.access {
             dirty.access = false;
+            let previous = tables.version;
             patch_access(&mut tables, &fields);
+            if let Some(proof) = snapshot.as_deref_mut()
+                && proof.version == Some(previous)
+            {
+                proof.version = Some(tables.version);
+            }
         }
         return;
     }
@@ -1110,7 +1186,24 @@ pub(crate) fn rebuild(
     counted.species_dropped = dropped.species;
     counted.entries_rewritten += built.rewritten;
     counted.images_read = cache.reads;
-    if !layout_changed && built.fields == *old.fields && built.slots == *old.slots {
+    let unchanged = !layout_changed && built.fields == *old.fields && built.slots == *old.slots;
+    if let Some(proof) = snapshot.as_deref_mut() {
+        if dropped.fields == 0 && dropped.species == 0 {
+            proof.owners.clear();
+            proof.owners.extend(sorted.iter().map(
+                |(entity, field, transform, _, _, overrides)| {
+                    (
+                        *entity,
+                        OwnerRevision::read(field, transform, overrides.as_ref()),
+                    )
+                },
+            ));
+            proof.version = Some(old.version + u64::from(!unchanged));
+        } else {
+            *proof = OwnerSnapshot::default();
+        }
+    }
+    if unchanged {
         // Something changed that no field shows: another style, say. There is
         // nothing to upload.
         if counted != stats.tables {

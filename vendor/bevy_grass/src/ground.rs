@@ -40,6 +40,18 @@ impl MeshGrounds {
     pub(crate) fn image(&self, entity: Entity) -> Option<&Handle<Image>> {
         self.baked.get(&entity).map(|baked| &baked.image)
     }
+
+    /// A prior bake may still be retained while its replacement mesh is loading.
+    pub(crate) fn current_image(
+        &self,
+        entity: Entity,
+        mesh: AssetId<Mesh>,
+        size: Vec2,
+        cell_size: f32,
+    ) -> Option<&Handle<Image>> {
+        let baked = self.baked.get(&entity)?;
+        (baked.key == BakeKey::new(mesh, size, cell_size)).then_some(&baked.image)
+    }
 }
 
 #[derive(Debug)]
@@ -54,6 +66,16 @@ struct BakeKey {
     mesh: AssetId<Mesh>,
     size: Vec2,
     cell_size: f32,
+}
+
+impl BakeKey {
+    fn new(mesh: AssetId<Mesh>, size: Vec2, cell_size: f32) -> Self {
+        Self {
+            mesh,
+            size: size.abs(),
+            cell_size,
+        }
+    }
 }
 
 /// Why a mesh could not be baked.
@@ -241,11 +263,7 @@ pub(crate) fn bake_mesh_grounds(
         let GrassGround::Mesh { mesh, cell_size } = &field.ground else {
             continue;
         };
-        let key = BakeKey {
-            mesh: mesh.id(),
-            size: field.size.abs(),
-            cell_size: *cell_size,
-        };
+        let key = BakeKey::new(mesh.id(), field.size, *cell_size);
         let current = grounds
             .baked
             .get(&entity)

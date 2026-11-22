@@ -51,6 +51,7 @@ pub(crate) struct Settings {
     far_sun: bool,
     /// Per-phase elapsed time for current render grass owner and bounds checks.
     grass_clearance_budget_us: Option<std::num::NonZeroU32>,
+    grass_owner_snapshot: bool,
     rigid_albedo_material: Option<String>,
     receiver: Option<receiver::Settings>,
 }
@@ -69,6 +70,7 @@ impl Default for Settings {
             field_meters: 64.,
             far_sun: false,
             grass_clearance_budget_us: None,
+            grass_owner_snapshot: false,
             rigid_albedo_material: None,
             receiver: None,
         }
@@ -222,6 +224,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
         grass::install(
             app,
             std::time::Duration::from_micros(u64::from(budget.get())),
+            settings.grass_owner_snapshot,
         );
     }
     crate::stream::ray_draws::install(app, settings.geometry_bytes);

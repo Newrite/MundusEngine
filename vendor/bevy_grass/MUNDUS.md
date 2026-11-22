@@ -18,7 +18,9 @@ grass-caster culling accuracy when two visible rooms have different suns.
 
 ## Local grass visibility for ray queries
 
-Add `GrassDisjointnessPlugin { owner_budget }` alongside `GrassPlugin` to enable the optional render-world `GrassDisjointness` system parameter. The budget is wall time per extraction for matching loaded owner identities and ground maps to the field table. The query takes its own deadline. It allocates no field, blade or mask copies.
+Add `GrassDisjointnessPlugin { owner_budget, owner_snapshot }` alongside `GrassPlugin` to enable the optional render-world `GrassDisjointness` system parameter. The budget is wall time per extraction for matching loaded owner identities and ground maps to the field table. The query takes its own deadline.
+
+The viewer enables producer revisions with `ray_irradiance.grass_owner_snapshot` (default false). With this option, each successful full table build records the entity and Bevy change ticks of its grass field, global transform and optional overrides in main-world slot order. Rebuilding identical GPU rows refreshes the CPU evidence. Access-only uploads keep their existing geometry revisions. Extraction compares each live owner with the revisions read by the producer. Removal of overrides, a late edit or a new owner requires another successful join. Bevy's periodic change-tick scan invalidates the snapshot until the producer reads the owners again. The proof holds no asset handles, blades or texture copies.
 
 In `RenderGraph`, after `GrassGeneration` and before the camera driver, call `certified_disjoint(min, max, deadline)` for the current finite world-space domain. A receipt covers that domain in its originating render world and submission. Use `is_current` immediately before publication and sampling. Requery on each new submission, including during a multi-frame trace. The caller must independently confirm its terrain cut, space, root, revision, crossing and pending edits and withdraw affected history. The receipt concerns blade geometry for the two local ray segments. Water, other casters, terrain radiance and remote sun visibility retain their own tests.
 
