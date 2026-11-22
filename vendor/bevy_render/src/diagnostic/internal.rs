@@ -20,8 +20,8 @@ use wgpu::{
 
 use crate::renderer::{wgpu_wrapper, RenderAdapterInfo, RenderDevice, RenderQueue};
 
-use super::RecordDiagnostics;
 use super::raw_spans::{map_poll, tick_status, MapPoll, RawCallback, RawGpuSpan, RawGpuSpans};
+use super::RecordDiagnostics;
 
 // buffer offset must be divisible by 256, so this constant must be divisible by 32 (=256/8)
 const MAX_TIMESTAMP_QUERIES: u32 = 256;
@@ -48,6 +48,22 @@ wgpu_wrapper!(struct WgpuDiagnosticsRecorderInternal(DiagnosticsRecorderInternal
 pub struct DiagnosticsRecorder(WgpuDiagnosticsRecorderInternal);
 
 impl DiagnosticsRecorder {
+    /// Time commands encoded by a single producer job on a pending command buffer.
+    /// Queue identity comes from the eventual drain and submission.
+    pub fn job_time_span<'a>(
+        &'a self,
+        encoder: &mut CommandEncoder,
+        owner: &'static str,
+        job_id: u64,
+    ) -> super::TimeSpanGuard<'a, Self, CommandEncoder> {
+        self.current_frame_lock()
+            .begin_time_span(encoder, owner.into(), Some((owner, job_id)));
+        super::TimeSpanGuard {
+            recorder: self,
+            marker: core::marker::PhantomData,
+        }
+    }
+
     pub(super) fn skip_saturated_raw_frame(&mut self) -> bool {
         if self.0.submitted_frames.len() < 8 {
             return false;
@@ -220,7 +236,7 @@ impl RecordDiagnostics for DiagnosticsRecorder {
 
     fn begin_time_span<E: WriteTimestamp>(&self, encoder: &mut E, span_name: Cow<'static, str>) {
         self.current_frame_lock()
-            .begin_time_span(encoder, span_name);
+            .begin_time_span(encoder, span_name, None);
     }
 
     fn end_time_span<E: WriteTimestamp>(&self, encoder: &mut E) {
@@ -245,6 +261,7 @@ impl RecordDiagnostics for DiagnosticsRecorder {
 struct SpanRecord {
     thread_id: ThreadId,
     pending_owner: Option<&'static str>,
+    job_id: Option<u64>,
     path_range: Range<usize>,
     pass_kind: Option<PassKind>,
     begin_timestamp_index: Option<u32>,
@@ -430,6 +447,7 @@ impl FrameData {
         self.open_spans.push(SpanRecord {
             thread_id,
             pending_owner: None,
+            job_id: None,
             path_range,
             pass_kind,
             begin_timestamp_index: None,
@@ -476,11 +494,20 @@ impl FrameData {
         self.value_buffers.push((dest_buffer, name, is_f32));
     }
 
-    fn begin_time_span(&mut self, encoder: &mut impl WriteTimestamp, name: Cow<'static, str>) {
+    fn begin_time_span(
+        &mut self,
+        encoder: &mut impl WriteTimestamp,
+        name: Cow<'static, str>,
+        job: Option<(&'static str, u64)>,
+    ) {
         let begin_instant = Instant::now();
         let begin_timestamp_index = self.write_timestamp(encoder, false);
 
         let span = self.open_span(None, name);
+        if let Some((owner, id)) = job {
+            span.pending_owner = Some(owner);
+            span.job_id = Some(id);
+        }
         span.begin_instant = Some(begin_instant);
         span.begin_timestamp_index = begin_timestamp_index;
     }
@@ -696,6 +723,7 @@ impl FrameData {
                 result.spans.push(RawGpuSpan {
                     ordinal,
                     pending_owner: span.pending_owner,
+                    job_id: span.job_id,
                     path: parts.join("/"),
                     kind: match span.pass_kind {
                         Some(PassKind::Render) => "render",

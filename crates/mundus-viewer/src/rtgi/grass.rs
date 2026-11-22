@@ -249,7 +249,11 @@ fn qualify(
     pipe: Res<Retire>,
     mut ctx: RenderContext,
     mut gate: ResMut<Gate>,
+    mut observation: Option<ResMut<super::timing::Frame>>,
 ) {
+    if let Some(frame) = observation.as_deref_mut() {
+        frame.retire_seen = true;
+    }
     let wanted = published.grass.as_ref().filter(|r| {
         if !r.owner.draws_current() || gate.current_owner != Some(r.generation) {
             published.reject(r.generation);
@@ -271,7 +275,15 @@ fn qualify(
         {
             return;
         }
-        pipe.encode(ctx.command_encoder(), &previous.group, previous.size);
+        let recorder = observation.as_ref().and_then(|_| ctx.diagnostic_recorder());
+        let mut recording =
+            super::timing::Recording::new(observation.as_deref_mut(), recorder.as_deref());
+        let encoder = ctx.command_encoder();
+        let retire = recording.begin(encoder, super::timing::Stage::Retire, previous.generation);
+        pipe.encode(encoder, &previous.group, previous.size);
+        if let Some(span) = retire {
+            span.end(encoder);
+        }
         published.reject(previous.generation);
         info!(
             "ray_irradiance grass_retire generation={} texture={:?} was_clear={} current_clear={certified} same_owner={same} stored_alpha=-1 view={:?} witness={:?}",

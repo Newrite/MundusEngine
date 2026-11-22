@@ -10,6 +10,7 @@ mod raster_binding;
 mod receiver;
 mod retire;
 mod scene;
+pub(crate) mod timing;
 mod view;
 pub(crate) use view::Published;
 

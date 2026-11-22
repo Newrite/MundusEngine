@@ -1,0 +1,95 @@
+//! Render-world observations of commands the RTGI systems actually encode in this update.
+use bevy::prelude::{App, Resource};
+use bevy::render::diagnostic::{DiagnosticsRecorder, TimeSpanGuard};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    Blas,
+    Tlas,
+    Trace,
+    TraceTransfer,
+    ReceiptTransfer,
+    Retire,
+}
+
+impl Stage {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Blas,
+        Self::Tlas,
+        Self::Trace,
+        Self::TraceTransfer,
+        Self::ReceiptTransfer,
+        Self::Retire,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Blas => "rtgi_blas",
+            Self::Tlas => "rtgi_tlas",
+            Self::Trace => "rtgi_trace",
+            Self::TraceTransfer => "rtgi_trace_transfer",
+            Self::ReceiptTransfer => "rtgi_receipt_transfer",
+            Self::Retire => "rtgi_retire",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Resource)]
+pub(crate) struct Frame {
+    pub(crate) enabled: bool,
+    pub(crate) update_seen: bool,
+    pub(crate) retire_required: bool,
+    pub(crate) retire_seen: bool,
+    pub(crate) range_upload_bytes: u64,
+    pub(crate) expected: [u32; Stage::ALL.len()],
+}
+
+impl Frame {
+    pub(crate) fn for_app(app: &App) -> Self {
+        let runtime = app.world().get_resource::<super::Runtime>();
+        Self {
+            enabled: runtime.is_some(),
+            retire_required: runtime
+                .is_some_and(|r| r.settings.grass_clearance_budget_us.is_some()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self {
+            enabled: self.enabled,
+            retire_required: self.retire_required,
+            ..Self::default()
+        };
+    }
+}
+
+pub(super) struct Recording<'a> {
+    frame: Option<&'a mut Frame>,
+    recorder: Option<&'a DiagnosticsRecorder>,
+}
+
+impl<'a> Recording<'a> {
+    pub(super) fn new(
+        frame: Option<&'a mut Frame>,
+        recorder: Option<&'a DiagnosticsRecorder>,
+    ) -> Self {
+        Self { frame, recorder }
+    }
+
+    pub(super) fn range_upload(&mut self, bytes: usize) {
+        if let Some(frame) = self.frame.as_mut() {
+            frame.range_upload_bytes += bytes as u64;
+        }
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        stage: Stage,
+        job: u64,
+    ) -> Option<TimeSpanGuard<'a, DiagnosticsRecorder, wgpu::CommandEncoder>> {
+        self.frame.as_mut()?.expected[stage as usize] += 1;
+        Some(self.recorder?.job_time_span(encoder, stage.label(), job))
+    }
+}

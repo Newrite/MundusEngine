@@ -1,4 +1,4 @@
-//! One opt-in copy of the existing timestamp readback. No additional GPU queries.
+//! Optional copy of the recorder timestamp readback, including opt-in producer intervals.
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// One closed recorder span. Ordinals are closure order, not GPU execution order.
@@ -7,6 +7,8 @@ pub struct RawGpuSpan {
     pub ordinal: usize,
     /// Subsystem explicitly recorded on a pending command encoder by its producer.
     pub pending_owner: Option<&'static str>,
+    /// Producer-supplied generation of the job that encoded this interval.
+    pub job_id: Option<u64>,
     pub path: String,
     pub kind: &'static str,
     pub begin: Option<u64>,
