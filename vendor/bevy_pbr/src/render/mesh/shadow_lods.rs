@@ -9,6 +9,7 @@ pub struct ShadowDrawGeometry<'a> {
     pub(super) mesh: &'a RenderMesh,
     pub(super) vertex: MeshBufferSlice<'a>,
     pub(super) index: Option<MeshBufferSlice<'a>>,
+    pub(super) paired: Option<paired_cards::CardDraw<'a>>,
 }
 
 impl<'a> ShadowDrawGeometry<'a> {
@@ -28,6 +29,7 @@ impl<'a> ShadowDrawGeometry<'a> {
             mesh,
             vertex,
             index,
+            paired: None,
         })
     }
 
@@ -50,6 +52,15 @@ pub struct StaticMeshShadowLods {
 }
 
 impl StaticMeshShadowLods {
+    /// This frame's eligible direct camera-owned cascade.
+    pub fn prepared_view(&self) -> Option<Entity> {
+        self.view
+    }
+
+    /// Geometry selected for the source before per-draw material validation.
+    pub fn effective_candidate(&self, source: AssetId<Mesh>) -> AssetId<Mesh> {
+        self.targets.get(&source).copied().unwrap_or(source)
+    }
     /// Discard last frame's eligibility, including when a camera or demand disappears.
     pub fn begin(&mut self, view: Option<Entity>) {
         self.view = view;
