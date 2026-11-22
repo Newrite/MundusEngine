@@ -67,6 +67,7 @@ impl Default for ContactShadowSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct VolumetricFogSettings {
     pub enabled: bool,
+    pub resolution: VolumetricFogResolution,
     pub steps: u32,
     pub distance_meters: f32,
     pub extinction_per_meter: f32,
@@ -74,10 +75,19 @@ pub struct VolumetricFogSettings {
     pub anisotropy: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumetricFogResolution {
+    #[default]
+    Full,
+    Half,
+}
+
 impl Default for VolumetricFogSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            resolution: VolumetricFogResolution::Full,
             steps: 12,
             distance_meters: 180.0,
             extinction_per_meter: 0.003,

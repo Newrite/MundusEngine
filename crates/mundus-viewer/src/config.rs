@@ -882,6 +882,7 @@ mod tests {
         .lighting
         .volumetric_fog;
         assert!(fog.enabled);
+        assert_eq!(fog.resolution, lighting::VolumetricFogResolution::Full);
         assert_eq!((fog.steps, fog.distance_meters), (12, 180.0));
         assert_eq!(
             (
@@ -896,6 +897,7 @@ mod tests {
             "[]",
             r#"{"steps":0}"#,
             r#"{"steps":65}"#,
+            r#"{"resolution":"quarter"}"#,
             r#"{"distance_meters":0}"#,
             r#"{"extinction_per_meter":-0.5}"#,
             r#"{"scattering_albedo":1.01}"#,
@@ -904,6 +906,14 @@ mod tests {
             let json = format!(r#"{{"lighting":{{"volumetric_fog":{invalid}}}}}"#);
             assert!(resolve(&json).is_err(), "{invalid}");
         }
+        assert_eq!(
+            resolve(r#"{"lighting":{"volumetric_fog":{"resolution":"half"}}}"#)
+                .unwrap()
+                .lighting
+                .volumetric_fog
+                .resolution,
+            lighting::VolumetricFogResolution::Half,
+        );
     }
 
     #[test]

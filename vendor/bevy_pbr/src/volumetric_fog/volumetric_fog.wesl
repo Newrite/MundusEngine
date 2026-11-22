@@ -42,7 +42,8 @@ import package::render::view_transformations::{
     direction_view_to_world,
     frag_coord_to_ndc,
     position_ndc_to_view,
-    position_view_to_world
+    position_view_to_world,
+    uv_to_ndc,
 };
 import bevy_render::maths::orthonormalize;
 import package::render::clustered_forward as clustering;
@@ -113,8 +114,7 @@ fn henyey_greenstein(neg_LdotV: f32) -> f32 {
 }
 
 @if(SUN_ONLY)
-@fragment
-fn sun_fog_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> vec4<f32> {
     let required_flags = DIRECTIONAL_LIGHT_FLAGS_VOLUMETRIC_BIT | DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT;
     var sun_index = lights.n_directional_lights;
     for (var index = 0u; index < lights.n_directional_lights; index += 1u) {
@@ -128,24 +128,22 @@ fn sun_fog_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     let steps = volumetric_fog.step_count;
     let extinction = volumetric_fog.sun_extinction;
     if (sun_index == lights.n_directional_lights || steps == 0u || extinction <= 0.0) {
-        return vec4(0.0);
+        return vec4(0.0, 0.0, 0.0, 1.0);
     }
     let sun = &lights.directional_lights[sun_index];
 
-    let ndc_xy = frag_coord_to_ndc(position).xy;
     let ray_view = normalize(position_ndc_to_view(vec3(ndc_xy, 1.0)));
     let ray_world = normalize(direction_view_to_world(ray_view));
     let origin = position_view_to_world(vec3(0.0));
     let last_split = (*sun).cascades[(*sun).num_cascades - 1u].far_bound;
     var ray_length = min(volumetric_fog.sun_distance, last_split / -ray_view.z);
-    let depth = textureLoad(depth_texture, vec2<i32>(position.xy), 0);
     // Cleared reverse-Z is the sky. Unproject only actual opaque depth.
     if (depth > 0.0) {
         let position_view = position_ndc_to_view(vec3(ndc_xy, depth));
         ray_length = min(ray_length, position_view.z / ray_view.z);
     }
     if (ray_length <= 0.0) {
-        return vec4(0.0);
+        return vec4(0.0, 0.0, 0.0, 1.0);
     }
 
     let step_length = ray_length / f32(steps);
@@ -190,7 +188,49 @@ fn sun_fog_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4
             break;
         }
     }
-    return vec4(radiance, 1.0 - exp(-extinction * ray_length));
+    return vec4(radiance, exp(-extinction * ray_length));
+}
+
+@if(SUN_ONLY && !SUN_HALF_RESOLUTION)
+@fragment
+fn sun_fog_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let depth = textureLoad(depth_texture, vec2<i32>(position.xy), 0);
+    let fog = integrate_sun_fog(frag_coord_to_ndc(position).xy, depth);
+    return vec4(fog.rgb, 1.0 - fog.a);
+}
+
+@if(SUN_HALF_RESOLUTION)
+struct SunFogHalfResolution {
+    @location(0) medium: vec4<f32>,
+    @location(1) near_depth: f32,
+}
+
+@if(SUN_HALF_RESOLUTION)
+@fragment
+fn sun_fog_half_fragment(@builtin(position) position: vec4<f32>) -> SunFogHalfResolution {
+    let viewport = view.main_pass_viewport;
+    let tile_origin = vec2<i32>(position.xy) * 2;
+    let last_pixel = vec2<i32>(viewport.zw) - vec2(1);
+    let depth_origin = vec2<i32>(viewport.xy);
+    var near_depth = 0.0;
+    var ray_sample = min(vec2<f32>(tile_origin) + vec2(1.0), viewport.zw - vec2(0.5));
+
+    // Take the maximum because the main depth uses reverse-Z. Short or odd
+    // border tiles only read pixels inside the actual main-pass viewport.
+    for (var y = 0; y < 2; y += 1) {
+        for (var x = 0; x < 2; x += 1) {
+            let pixel = tile_origin + vec2(x, y);
+            if (all(pixel <= last_pixel)) {
+                let depth = textureLoad(depth_texture, depth_origin + pixel, 0);
+                if (depth > near_depth) {
+                    near_depth = depth;
+                    ray_sample = vec2<f32>(pixel) + vec2(0.5);
+                }
+            }
+        }
+    }
+    let ndc = uv_to_ndc(ray_sample / viewport.zw);
+    return SunFogHalfResolution(integrate_sun_fog(ndc, near_depth), near_depth);
 }
 
 @if(!SUN_ONLY)

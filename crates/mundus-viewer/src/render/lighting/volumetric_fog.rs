@@ -2,40 +2,65 @@ use bevy::{
     camera::{Hdr, visibility::RenderLayers},
     core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
     light::{VolumetricFog, VolumetricLight},
-    pbr::{MAX_CASCADES_PER_LIGHT, SunVolumetricFog},
+    pbr::{MAX_CASCADES_PER_LIGHT, SunVolumetricFog, SunVolumetricFogResolution},
     prelude::*,
     render::renderer::{RenderAdapter, RenderDevice},
 };
 
 use crate::{
-    config::lighting::{LightingSettings, VolumetricFogSettings},
+    config::lighting::{LightingSettings, VolumetricFogResolution, VolumetricFogSettings},
     environment::AuthoredShadows,
     render::MainEye,
 };
 
-#[derive(Resource)]
-pub(crate) struct VolumetricFogSupport(bool);
+#[derive(Default, Resource)]
+pub(crate) struct VolumetricFogSupport {
+    full_resolution: bool,
+    half_resolution: bool,
+}
+
+impl VolumetricFogSupport {
+    fn supports(&self, resolution: VolumetricFogResolution) -> bool {
+        match resolution {
+            VolumetricFogResolution::Full => self.full_resolution,
+            VolumetricFogResolution::Half => self.half_resolution,
+        }
+    }
+}
 
 pub(in crate::render) fn initialize_support(app: &mut App) {
     let world = app.world();
     let supported = world
         .get_resource::<RenderDevice>()
         .zip(world.get_resource::<RenderAdapter>())
-        .is_some_and(|(device, adapter)| {
-            device.limits().max_texture_array_layers >= MAX_CASCADES_PER_LIGHT as u32
-                && adapter
-                    .get_downlevel_capabilities()
-                    .flags
-                    .contains(wgpu::DownlevelFlags::COMPARISON_SAMPLERS)
-                && adapter
-                    .get_texture_format_features(CORE_3D_DEPTH_FORMAT)
+        .map_or_else(VolumetricFogSupport::default, |(device, adapter)| {
+            let limits = device.limits();
+            let supports_render_texture = |format| {
+                adapter
+                    .get_texture_format_features(format)
                     .allowed_usages
                     .contains(
                         wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                     )
+            };
+            let full_resolution = limits.max_texture_array_layers >= MAX_CASCADES_PER_LIGHT as u32
+                && adapter
+                    .get_downlevel_capabilities()
+                    .flags
+                    .contains(wgpu::DownlevelFlags::COMPARISON_SAMPLERS)
+                && supports_render_texture(CORE_3D_DEPTH_FORMAT);
+            let half_resolution = full_resolution
+                && limits.max_color_attachments >= 2
+                && limits.max_color_attachment_bytes_per_sample >= 12
+                && supports_render_texture(wgpu::TextureFormat::Rgba16Float)
+                && supports_render_texture(wgpu::TextureFormat::R32Float);
+            VolumetricFogSupport {
+                full_resolution,
+                half_resolution,
+            }
         });
-    app.insert_resource(VolumetricFogSupport(supported));
+    app.insert_resource(supported);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,7 +97,7 @@ pub(crate) fn apply(
     let requested = settings.volumetric_fog;
     let effective = if !requested.enabled || requested.extinction_per_meter == 0.0 {
         EffectiveFog::Disabled
-    } else if !support.0 {
+    } else if !support.supports(requested.resolution) {
         EffectiveFog::UnsupportedDevice
     } else if let Some(camera) = camera {
         let (entity, camera, projection, msaa, hdr, layers) = *camera;
@@ -132,6 +157,10 @@ pub(crate) fn apply(
                 ..default()
             },
             SunVolumetricFog {
+                resolution: match requested.resolution {
+                    VolumetricFogResolution::Full => SunVolumetricFogResolution::Full,
+                    VolumetricFogResolution::Half => SunVolumetricFogResolution::Half,
+                },
                 distance_meters: requested.distance_meters,
                 extinction_per_meter: requested.extinction_per_meter,
                 scattering_albedo: requested.scattering_albedo,
@@ -162,6 +191,7 @@ mod tests {
         let settings = LightingSettings {
             volumetric_fog: VolumetricFogSettings {
                 enabled: true,
+                resolution: VolumetricFogResolution::Half,
                 steps: 20,
                 distance_meters: 250.0,
                 ..default()
@@ -169,7 +199,10 @@ mod tests {
             ..default()
         };
         app.insert_resource(settings)
-            .insert_resource(VolumetricFogSupport(false))
+            .insert_resource(VolumetricFogSupport {
+                full_resolution: true,
+                half_resolution: false,
+            })
             .add_systems(Update, apply);
         let world = app.world_mut();
         let main = world
@@ -223,11 +256,15 @@ mod tests {
         assert!(app.world().get::<SunVolumetricFog>(main).is_none());
         assert!(app.world().get::<VolumetricLight>(main_sun).is_none());
 
-        app.insert_resource(VolumetricFogSupport(true));
+        app.insert_resource(VolumetricFogSupport {
+            full_resolution: true,
+            half_resolution: true,
+        });
         app.update();
         let world = app.world();
         assert_eq!(world.get::<VolumetricFog>(main).unwrap().step_count, 20);
         let medium = world.get::<SunVolumetricFog>(main).unwrap();
+        assert_eq!(medium.resolution, SunVolumetricFogResolution::Half);
         assert_eq!(medium.distance_meters, 250.0);
         assert_eq!(
             medium.extinction_per_meter,

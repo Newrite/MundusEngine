@@ -82,7 +82,7 @@ pub use opaque_snapshot::{
     SnapshotTexture, WaterEyeTarget,
 };
 pub use transmission::*;
-pub use volumetric_fog::{SunVolumetricFog, VolumetricFogPlugin};
+pub use volumetric_fog::{SunVolumetricFog, SunVolumetricFogResolution, VolumetricFogPlugin};
 
 /// The PBR prelude.
 ///
