@@ -8,8 +8,11 @@ use bevy::ecs::{prelude::*, system::SystemParam, world::WorldId};
 use bevy::log::trace;
 use bevy::math::{Vec2, Vec3, Vec3Swizzles};
 use bevy::platform::collections::HashSet;
+use bevy::{asset::Assets, image::Image, mesh::Mesh};
 
 mod bounds;
+#[cfg(test)]
+mod owner_tests;
 use bevy::render::{
     Extract, ExtractSchedule, RenderApp,
     camera::{ExtractedCamera, TemporalJitter},
@@ -25,7 +28,7 @@ use super::{
 };
 use crate::{
     GrassField, GrassFieldOverrides, GrassGround, GrassStats, NoGrass,
-    fields::{FieldTables, TablesDirty},
+    fields::{self, FieldTables, OwnerRevision, OwnerSnapshot, TablesDirty},
     ground::MeshGrounds,
 };
 
@@ -34,10 +37,15 @@ pub struct GrassDisjointnessPlugin {
     /// Wall time available to join main-world owner identities to the render table.
     /// An incomplete join leaves the entire submission unknown.
     pub owner_budget: Duration,
+    /// Compare live components with the revisions read by the field-table producer.
+    pub owner_snapshot: bool,
 }
 
 #[derive(Resource)]
-struct OwnerBudget(Duration);
+struct OwnerJoin {
+    budget: Duration,
+    snapshot: bool,
+}
 
 /// The first failed condition on the submission's existing absence-proof path.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +70,8 @@ pub enum GrassWitnessReason {
     MissingOwner(Entity),
     /// This field's mesh-ground image is unavailable.
     PendingGround(Entity),
+    /// A backing style, density mask or height image is no longer loaded.
+    PendingOwnerAsset(Entity),
     /// The live ground image differs from the slot's ground image.
     ChangedGround(Entity),
     /// A component of the slot's main-world owner changed in this extraction.
@@ -148,9 +158,15 @@ pub struct GrassWitnessFailure {
 
 impl Plugin for GrassDisjointnessPlugin {
     fn build(&self, app: &mut App) {
+        if self.owner_snapshot {
+            fields::enable_owner_snapshot(app);
+        }
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render
-                .insert_resource(OwnerBudget(self.owner_budget))
+                .insert_resource(OwnerJoin {
+                    budget: self.owner_budget,
+                    snapshot: self.owner_snapshot,
+                })
                 .init_resource::<Submission>()
                 .add_systems(ExtractSchedule, begin);
         }
@@ -235,10 +251,16 @@ fn begin(
     world: WorldId,
     mut frame: ResMut<Submission>,
     tables: Extract<Res<FieldTables>>,
+    snapshot: Extract<Option<Res<OwnerSnapshot>>>,
     dirty: Extract<Res<TablesDirty>>,
     stats: Extract<Res<GrassStats>>,
-    budget: Res<OwnerBudget>,
+    join: Res<OwnerJoin>,
     grounds: Extract<Res<MeshGrounds>>,
+    assets: Extract<(
+        Res<Assets<crate::GrassStyle>>,
+        Res<Assets<Image>>,
+        Res<Assets<Mesh>>,
+    )>,
     cameras: Extract<Query<(&Camera, RenderEntity), With<Camera3d>>>,
     owners: Extract<
         Query<(
@@ -264,6 +286,8 @@ fn begin(
         Some(R::PendingEdits)
     } else if owners.iter().len() != tables.slots.len() {
         Some(R::OwnerCountMismatch)
+    } else if join.snapshot && !snapshot.as_ref().is_some_and(|s| s.matches_table(&tables)) {
+        Some(R::OwnerVersionMismatch)
     } else {
         None
     };
@@ -281,12 +305,12 @@ fn begin(
         );
         return;
     }
-    for slot in tables.slots.iter() {
-        if start.elapsed() >= budget.0 {
+    for (index, slot) in tables.slots.iter().enumerate() {
+        if start.elapsed() >= join.budget {
             frame.owner_failure = Some(R::Deadline("owner_join", Some(slot.entity)));
             trace!(
                 "grass clearance owner deadline at {:?}, budget={:?}",
-                slot.entity, budget.0
+                slot.entity, join.budget
             );
             return;
         }
@@ -298,8 +322,19 @@ fn begin(
         let height = match &field.ground {
             GrassGround::Flat => None,
             GrassGround::Heightmap { image, .. } => Some(image.id()),
-            GrassGround::Mesh { .. } => {
-                let Some(image) = grounds.image(slot.entity) else {
+            GrassGround::Mesh { mesh, cell_size } => {
+                let image = if join.snapshot {
+                    assets
+                        .2
+                        .contains(mesh.id())
+                        .then(|| {
+                            grounds.current_image(slot.entity, mesh.id(), field.size, *cell_size)
+                        })
+                        .flatten()
+                } else {
+                    grounds.image(slot.entity)
+                };
+                let Some(image) = image else {
                     frame.owner_failure = Some(R::PendingGround(slot.entity));
                     trace!(
                         "grass clearance pending ground image owner={:?}",
@@ -310,6 +345,17 @@ fn begin(
                 Some(image.id())
             }
         };
+        if join.snapshot
+            && (!assets.0.contains(field.style.id())
+                || field
+                    .density_map
+                    .as_ref()
+                    .is_some_and(|mask| !assets.1.contains(mask.id()))
+                || height.is_some_and(|id| !assets.1.contains(id)))
+        {
+            frame.owner_failure = Some(R::PendingOwnerAsset(slot.entity));
+            return;
+        }
         if height != slot.height_image() {
             frame.owner_failure = Some(R::ChangedGround(slot.entity));
             trace!(
@@ -319,41 +365,48 @@ fn begin(
             );
             return;
         }
-        if field.is_changed()
-            || transform.is_changed()
-            || overrides.as_ref().is_some_and(|v| v.is_changed())
-        {
+        let (field_changed, transform_changed, overrides_changed) = if join.snapshot {
+            let Some(revision) = snapshot.as_ref().and_then(|s| s.at(index, slot.entity)) else {
+                frame.owner_failure = Some(R::OwnerVersionMismatch);
+                return;
+            };
+            revision.changes(OwnerRevision::read(&field, &transform, overrides.as_ref()))
+        } else {
+            (
+                field.is_changed(),
+                transform.is_changed(),
+                overrides.as_ref().is_some_and(|v| v.is_changed()),
+            )
+        };
+        if field_changed || transform_changed || overrides_changed {
             frame.owner_failure = Some(R::ChangedOwner {
                 owner: slot.entity,
-                field: field.is_changed(),
-                transform: transform.is_changed(),
-                overrides: overrides.as_ref().is_some_and(|v| v.is_changed()),
+                field: field_changed,
+                transform: transform_changed,
+                overrides: overrides_changed,
             });
             trace!(
                 "grass clearance changed owner={:?} field={} transform={} overrides={}",
-                slot.entity,
-                field.is_changed(),
-                transform.is_changed(),
-                overrides.is_some_and(|v| v.is_changed())
+                slot.entity, field_changed, transform_changed, overrides_changed
             );
             return;
         }
     }
     for (camera, render_entity) in &cameras {
-        if start.elapsed() >= budget.0 {
+        if start.elapsed() >= join.budget {
             frame.owner_failure = Some(R::Deadline("camera_join", Some(render_entity)));
             trace!("grass clearance deadline while joining camera activation");
             return;
         }
         frame.record_camera(camera, render_entity);
     }
-    if start.elapsed() < budget.0 {
+    if start.elapsed() < join.budget {
         frame.owners = Some(tables.version);
     } else {
         frame.owner_failure = Some(R::Deadline("finish_join", None));
         trace!(
             "grass clearance deadline after owner join, budget={:?}",
-            budget.0
+            join.budget
         );
     }
 }

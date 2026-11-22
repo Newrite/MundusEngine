@@ -43,9 +43,10 @@ pub(super) struct Request {
     pub grass_boxes: usize,
 }
 
-pub(super) fn install(app: &mut App, budget: Duration) {
+pub(super) fn install(app: &mut App, budget: Duration, owner_snapshot: bool) {
     app.add_plugins(GrassDisjointnessPlugin {
         owner_budget: budget,
+        owner_snapshot,
     });
     app.sub_app_mut(RenderApp)
         .insert_resource(Gate {
