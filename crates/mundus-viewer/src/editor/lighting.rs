@@ -435,7 +435,52 @@ mod tests {
     use super::*;
     use crate::config::lighting::{AppliedAmbientOcclusion, AppliedLighting, VolumetricFogCapabilities};
     use mundus_vfs::{Mount, Vfs};
-    use std::fs;
+    use std::{ffi::OsString, fs, io};
+
+    #[test]
+    fn ao_capture_launch_uses_the_saved_profile_from_the_winning_mount() {
+        let temp = tempfile::tempdir().unwrap();
+        let loose = temp.path().join("saved");
+        let packed = temp.path().join("packed");
+        let override_dir = temp.path().join("override");
+        let output = temp.path().join("visibility.ao");
+        let empty = Vfs::new(vec![]);
+        let (mut profile, _) = QualityProfile::open(&empty, None, None).unwrap();
+        profile.base = Preset::Balanced;
+        save_profile(&loose, &profile, profile.baseline(), None).unwrap();
+        let saved = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
+        mundus_vfs::publish(&saved, &packed).unwrap();
+        profile.base = Preset::Low;
+        save_profile(&override_dir, &profile, profile.baseline(), None).unwrap();
+
+        let launch = |mounts: &[(&str, &Path)]| {
+            let args = [
+                OsString::from("--capture-spawn-ao"),
+                output.clone().into_os_string(),
+            ];
+            let mounts = mounts
+                .iter()
+                .flat_map(|(flag, path)| [OsString::from(*flag), path.as_os_str().to_owned()]);
+            crate::run(args.into_iter().chain(mounts)).unwrap_err()
+        };
+        // The fixture has no world index, so accepted settings can only reach
+        // the missing-world error, before building an app or creating a GPU.
+        for mount in [("--loose", loose.as_path()), ("--pack", packed.as_path())] {
+            let error = launch(&[mount]);
+            assert_eq!(
+                error.downcast_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::NotFound),
+                "{error}"
+            );
+            assert_eq!(error.to_string(), mundus_world::WORLD_INDEX_KEY);
+        }
+        let error = launch(&[("--pack", &packed), ("--loose", &override_dir)]);
+        assert_eq!(
+            error.to_string(),
+            "--capture-spawn-ao requires lighting.ambient_occlusion.enabled"
+        );
+        assert!(!output.exists());
+    }
 
     #[test]
     fn editor_save_reopens_custom_from_loose_and_packed_vfs() {

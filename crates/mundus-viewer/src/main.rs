@@ -383,6 +383,10 @@ fn parse_args(
 }
 
 fn main() -> Result<AppExit, Box<dyn Error>> {
+    run(std::env::args_os().skip(1))
+}
+
+fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> {
     let started = Instant::now();
     let Some(LaunchOptions {
         sources,
@@ -410,7 +414,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         expect_terrain_edit_hold,
         config_path,
         overrides,
-    }) = parse_args(std::env::args_os().skip(1))?
+    }) = parse_args(args)?
     else {
         println!("{USAGE}");
         return Ok(AppExit::Success);
@@ -465,9 +469,6 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         edit_evidence.is_some(),
         flight_evidence.is_some(),
     )?;
-    if capture_spawn_ao && !settings.lighting.ambient_occlusion.enabled {
-        return Err("--capture-spawn-ao requires lighting.ambient_occlusion.enabled".into());
-    }
     if capture_spawn_wait_ray.is_some() && settings.ray_irradiance.is_none() {
         return Err("--capture-spawn-wait-ray requires ray_irradiance in the viewer config".into());
     }
@@ -477,6 +478,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         user_dir.as_deref(),
         settings.lighting_from_config.then_some(settings.lighting),
     )?;
+    if capture_spawn_ao && !lighting.ambient_occlusion.enabled {
+        return Err("--capture-spawn-ao requires lighting.ambient_occlusion.enabled".into());
+    }
     if capture_spawn_wait_sun_fog
         && (!lighting.volumetric_fog.enabled || lighting.volumetric_fog.extinction_per_meter == 0.0)
     {
