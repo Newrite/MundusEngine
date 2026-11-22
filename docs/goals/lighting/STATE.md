@@ -1366,3 +1366,134 @@ profile save/reopen/pack/loose witness. Новые проходы
 оплачиваются их собственными таймерами. Общая приёмка
 Balanced, Hybrid и RT Quality остаётся открытой.
 [Новая сборка](../../../artifacts/lighting/integration-base/release-397cd604ed00542721facc037e184cefe94f0b5b/build.log).
+
+### Интеграция после 397cd60
+
+Первый выпуск остановился до линковки viewer. Ошибки
+относились к ключу `MainEntity`, публикации shadow revision
+во время mutable обхода и оставшемуся старому модулю, который
+вызывал удалённый API. `c6dff13` выводит публикацию ревизии
+за пределы обхода, использует точный ключ и удаляет обход,
+который уже был заменён кэшем и не имел вызовов.
+[Диагностика компиляции](../../../artifacts/lighting/integration-base/release-397cd604ed00542721facc037e184cefe94f0b5b/build.log).
+
+`4f6cd0b` добавляет парный RT sun capture и контроль с тем
+же GI. Снятые интервалы связываются с actual queue submit,
+camera, generation и HDR samples. Учитываются cold BLAS/TLAS
+общего GI, отдельные ray dispatch и reset, CPU/driver границы
+отчёта не расширяются. Два Python-теста, включая отказы на
+неподтверждённых и несовместимых receipts, прошли. Нативный
+парный замер требуется. Целевой выпуск
+`4f6cd0b6080a79ea30658cbd8745a14436f00d49` запущен с
+отдельным пином. После CPU suite в него последовательно
+входят физические D32 и optical ledger, contact с реально
+выданными draw, profile round trip и парный RT sun.
+[RT sun runner](rt-sun/README.md) ·
+[Следующая нативная серия](../../../artifacts/lighting/integration-base/run-4f6cd0b-quality.ps1).
+
+Дальнейшая проверка C3 использует фактический selected
+mesh/index range, включая смешанные tier одной семьи,
+с контролями неверного LOD и off-camera membership.
+Включение AO как full-budget решения ждёт matched
+проверки shader application и вклада normal prepass.
+Доля fog/atmosphere требует общего физического ledger
+со stable aerial, quarter fog и environment reuse.
+У трёх текущих Coastal pack indexes нет authored local lights.
+Spotlight остаётся отдельным проверяемым fixture.
+[Effective LOD](../../../artifacts/lighting/shadows/optical-c2c3/effective-lod.md).
+
+### Нативные проверки 4f6cd0b
+
+Release и CPU suite прошли. 331 viewer test, 22 world
+test, три ignored. Старый ray-draw fixture после
+исправления прошёл. В той же нативной серии первый
+отказ изолированных overlay C2/C3 вызван тем, что
+положительный fixture задавал cull none, тогда как
+текущий runtime строго принимает back-face culling.
+`ed98a2d` меняет только positive fixture material.
+Оба повторных физические D32 сравнения и проверки
+stale/aliased ресурсов прошли с точным новым пином.
+[CPU](../../../artifacts/lighting/integration-base/release-4f6cd0b6080a79ea30658cbd8745a14436f00d49/tests.log) ·
+[Коды первого прогона](../../../artifacts/lighting/integration-base/release-4f6cd0b6080a79ea30658cbd8745a14436f00d49/quality-261123-064258-662/exits.json) ·
+[Новые C2](../../../artifacts/lighting/integration-base/overlay-fixture-ed98a2dbb83b299c71efdaca832369acbcdbf8c1/c2.json) ·
+[Новые C3](../../../artifacts/lighting/integration-base/overlay-fixture-ed98a2dbb83b299c71efdaca832369acbcdbf8c1/c3.json).
+
+- Coastal B с новым кэшем дошёл до 21 789 групп и
+  1 480 страниц, charged 12 978 864 Б. Второй проход
+  публикации потратил суммарно 36,96 мс CPU в
+  148 updates. На 40 подготовленных кадрах два
+  слоя имели до 768 и 1 661 физически допустимых
+  исключений. Ни одна попытка не активировала выборку.
+  `CpuBudgetExhausted` остановил replay. Ledger
+  подтвердил 40 C2 и 39 частичных C3 pass, p95
+  соответственно 5,528 и 1,445 мс. Это потраченная
+  GPU работа, которая остаётся даже при успешном
+  штатном fallback. Оптическое переключение и 1,60 мс
+  по-прежнему открыты. Переподготовка полного phase
+  и повторная отрисовка являются следующими bottleneck.
+  [B](../../../artifacts/lighting/shadows/optical-c2c3/B-261123-064340-283/viewer.stderr.log) ·
+  [Physical submit ledger](../../../artifacts/lighting/integration-base/release-4f6cd0b6080a79ea30658cbd8745a14436f00d49/quality-261123-064258-662/overlay-ledger/report.json).
+- Frozen contact измерил 46 и 45 подтверждённых
+  submissions по двум порядкам с одинаковыми текущими
+  deferred, terrain и authored-water draws. Полный
+  p95 enabled vs compiled-off 0,14131 / 0,13158 мс,
+  с repeat spread 0,16230 / 0,15104. Сырые результаты
+  ниже 0,15 мс, запас до границы не доказан.
+  [Contact](../../../artifacts/lighting/integration-base/release-4f6cd0b6080a79ea30658cbd8745a14436f00d49/quality-261123-064258-662/contact-three-phases/contact-trace-report.json).
+- Четыре отдельных Vulkan процесса подтвердили один и
+  тот же balanced-derived custom профиль после editor
+  save, restart и pack + loose override, включая 21
+  contact step, фактически применённый Half VBAO и
+  положительный submitted main-eye depth. Неизменность
+  исходного sunlight, pack catalog и source hashes
+  проверена, stale observation при save отброшен.
+  [Profile round trip](../../../artifacts/lighting/integration-base/release-4f6cd0b6080a79ea30658cbd8745a14436f00d49/quality-261123-064258-662/editor-profile/comparison.json).
+- RT cost reference остановился на неверной предпосылке
+  сравнения после снятия кастера. До мутации GI publication
+  замещал diffuse, даже при диагностическом probe intensity
+  0. После мутации общий GI результата отозван, reference
+  HDR сменился с 0,52295/0,54150 на 0,62988/0,63037.
+  `417eb57` сравнивает отдельно pair held и pair withdrawn
+  с физическим GI binding на том же frame, сохраняет
+  обычный no-cost HDR witness и требует отсутствия
+  stale direct ray после отзыва. Повтор парного замера
+  ещё нужен. [Reference log](../../../artifacts/lighting/integration-base/release-4f6cd0b6080a79ea30658cbd8745a14436f00d49/quality-261123-064258-662/rt-sun-cost/reference.log).
+
+После нативной серии в рабочую ветку вошёл
+`e740786` — frozen AO application, и `2e4dc16` —
+mixed-tier C3 fixture с действительным selected range.
+`8c09ce9`/ `2b2a49f` добавляют authored sun, live
+edit/undo без пересоздания placement, cook/loose
+и ownership источников освещения. Только формат sparse
+user edit layer меняется до v8 и проверяет отказ v7.
+Существующие записи authored scene, pack и quality
+не меняли, данные пользователя не переписывались.
+[AO application](../../../artifacts/lighting/ao-contact/AO_APPLICATION.md) ·
+[Mixed D32](../../../artifacts/lighting/shadows/optical-c2c3/mixed-tier-native.md) ·
+[Authored sun](../../../artifacts/lighting/authored-sun-edit/README.md).
+
+Парный стоячий замер 16 с на `4f6cd0b` прошёл
+порог покрытия. p95 fog + atmosphere снизился с
+0,548864 до 0,370688 мс, на 241/241 и 244/250
+подтверждённых строках соответственно. На B не было
+warm LUT/capture/filter, максимум наблюдавшегося окна
+обновления пакета 5,133312 мс. Точное оптическое
+сравнение открыто. В коротком snap два западных cut
+дали наблюдаемый минимум 20,06–20,07 мс на физический
+пакет с 19,18 мс теней. Все девять quarter-fog
+проверок прошли. Fixed Fresh/Reuse отличаются на
+один display RGB code в 3 375 пикселях. Из них 3 366
+на воде, время волн в обычном spawn capture не
+зафиксировано. Нужны повторы A/A и B/B с фиксированным
+окружением. [16 с](../../../artifacts/lighting/volumetric-inclusive-397cd60/stationary-16s-4f6cd0b-observed/report.json) ·
+[Разбор повторов](../../../artifacts/lighting/volumetric-inclusive-397cd60/FOLLOW_UP.md).
+
+CPU на точном `2b2a49f` дал 29 из 29 world portal tests.
+Cook дал 7 из 8. Новый тест authored sun сравнил короткую
+сериализацию чисел с промотированным представлением f32
+в JSON Value. `4a8dda6` читает сохранённые числа как f32
+и сравнивает биты. Независимая pack/loose проверка
+сохранена. Повтор cook прошёл 8 из 8.
+[World](../../../artifacts/lighting/authored-sun-edit/cpu-2b2a49fdfac0b41a53289334a030409432f77ace/world.log) ·
+[Первый cook](../../../artifacts/lighting/authored-sun-edit/cpu-2b2a49fdfac0b41a53289334a030409432f77ace/cook.log) ·
+[Повтор cook](../../../artifacts/lighting/authored-sun-edit/cpu-4a8dda6fc76e6e105a83a9d28d8d8921bd8dcc3f/cook.log).
