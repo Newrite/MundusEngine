@@ -1168,8 +1168,16 @@ pub fn prepare_mesh_view_bind_groups(
                     let off = mesh_pipeline.get_view_layout(
                         layout_key.difference(MeshPipelineViewLayoutKey::CONTACT_SHADOWS),
                     );
-                    if off.binding_array_layout == layout.binding_array_layout
-                        && off.empty_layout == layout.empty_layout
+                    // GPU compatibility depends on entries. The debug labels
+                    // include CONTACT_SHADOWS even for untouched group layouts.
+                    if off.binding_array_layout.entries == layout.binding_array_layout.entries
+                        && off.empty_layout.entries == layout.empty_layout.entries
+                        && layout
+                            .main_layout
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.binding != 16)
+                            .eq(off.main_layout.entries.iter())
                     {
                         let entries: Vec<_> = entries
                             .iter()
