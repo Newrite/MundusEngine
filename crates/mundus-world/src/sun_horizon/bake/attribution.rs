@@ -19,7 +19,7 @@ thread_local! {
 
 /// Record the first strict rise to the final frozen f32 value. Equal-height
 /// primitives that occur later in production traversal are additional possible ties.
-pub(super) fn candidate(side: usize, bin: usize, previous: f32, height: f32) {
+pub(in crate::sun_horizon) fn candidate(side: usize, bin: usize, previous: f32, height: f32) {
     PROBE.with_borrow_mut(|probe| {
         if let Some(p) = probe
             && height > previous
