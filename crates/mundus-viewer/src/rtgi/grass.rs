@@ -79,10 +79,8 @@ struct Atlas {
     size: wgpu::Extent3d,
 }
 
-impl Atlas {
-    fn matches(&self, image: Option<&GpuImage>) -> bool {
-        image.is_some_and(|i| i.texture.id() == self.texture && i.texture_view.id() == self.view)
-    }
+fn matches_allocation(texture: TextureId, view: TextureViewId, image: Option<&GpuImage>) -> bool {
+    image.is_some_and(|i| i.texture.id() == texture && i.texture_view.id() == view)
 }
 
 #[derive(Resource)]
@@ -216,7 +214,7 @@ fn extract_owner(
 // preparation. The late graph gate still retires the original allocation.
 fn check_texture(published: Res<Published>, gate: Res<Gate>, images: Res<RenderAssets<GpuImage>>) {
     if let Some(a) = &gate.active
-        && !a.matches(images.get(a.image))
+        && !matches_allocation(a.texture, a.view, images.get(a.image))
     {
         published.reject(a.generation);
     }
@@ -236,6 +234,12 @@ fn transition(previous_clear: bool, certified: bool, conservative_finished: bool
     }
 }
 
+// A replacement's witness cannot describe the old physical atlas. Read its
+// diagnostic context only on a revocation of the still-matched clear atlas.
+fn lost_witness<T>(same: bool, was_clear: bool, describe: impl FnOnce() -> Option<T>) -> Option<T> {
+    if same && was_clear { describe() } else { None }
+}
+
 fn qualify(
     published: Res<Published>,
     provider: GrassDisjointness,
@@ -251,17 +255,16 @@ fn qualify(
         }
         !published.rejected(r.generation)
     });
-    let certified = wanted.is_some_and(|r| {
+    let witness = wanted.map(|r| {
         let lo = Vec3::from_array(r.domain.min);
         let hi = Vec3::from_array(r.domain.max);
-        provider
-            .certified_disjoint(lo, hi, Instant::now() + gate.budget)
-            .is_some_and(|proof| provider.is_current(&proof, lo, hi))
+        provider.current_disjoint(lo, hi, Instant::now() + gate.budget)
     });
+    let certified = witness.as_ref().is_some_and(Result::is_ok);
     if let Some(previous) = &gate.active {
         let same = wanted
             .is_some_and(|r| r.generation == previous.generation && r.atlas.id() == previous.image)
-            && previous.matches(images.get(previous.image));
+            && matches_allocation(previous.texture, previous.view, images.get(previous.image));
         if same
             && transition(previous.clear, certified, published.capture_ready()) == Transition::Keep
         {
@@ -270,8 +273,14 @@ fn qualify(
         pipe.encode(ctx.command_encoder(), &previous.group, previous.size);
         published.reject(previous.generation);
         info!(
-            "ray_irradiance grass_retire generation={} texture={:?} was_clear={} current_clear={certified} same_owner={same} stored_alpha=-1",
-            previous.generation, previous.texture, previous.clear
+            "ray_irradiance grass_retire generation={} texture={:?} was_clear={} current_clear={certified} same_owner={same} stored_alpha=-1 view={:?} witness={:?}",
+            previous.generation,
+            previous.texture,
+            previous.clear,
+            previous.view,
+            lost_witness(same, previous.clear, || witness
+                .and_then(Result::err)
+                .map(|reason| provider.failure(reason)))
         );
         gate.active = None;
     }
@@ -314,6 +323,22 @@ fn qualify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_or_conservative_completion_cannot_request_old_atlas_provenance() {
+        let same = matches_allocation(TextureId::new(), TextureViewId::new(), None);
+        assert_eq!(
+            lost_witness::<u8>(same, true, || panic!("allocation is gone")),
+            None
+        );
+        for (same, clear) in [(false, true), (false, false), (true, false)] {
+            assert_eq!(
+                lost_witness::<u8>(same, clear, || panic!("unmatched diagnostic")),
+                None
+            );
+        }
+        assert_eq!(lost_witness(true, true, || Some(7)), Some(7));
+    }
 
     #[test]
     fn loss_retires_partial_or_published_work_and_late_receipts_cannot_restore_it() {
