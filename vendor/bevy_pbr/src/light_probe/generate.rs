@@ -72,6 +72,31 @@ use tracing::info;
 use super::diffuse_sh::{self, DiffuseSh};
 use crate::Bluenoise;
 
+/// Optional evidence request. Install in the main world before generating images
+/// to allow copying the private targets. Arm a render-world instance for the requested row.
+#[derive(Resource, Default)]
+pub struct AtmosphereFilterReadback {
+    pub requested: bool,
+    prepared: Option<(Entity, u64, FilterBindings, bool)>,
+    observed: Option<(Entity, u64, FilterBindings, &'static str)>,
+}
+
+impl AtmosphereFilterReadback {
+    pub fn actual_filter(
+        &self,
+        owner: Entity,
+        epoch: u64,
+        map: &RenderEnvironmentMap,
+    ) -> Option<&'static str> {
+        let (entity, frame, bindings, mode) = self.observed?;
+        (entity == owner
+            && frame == epoch
+            && bindings.source == map.environment_map.texture.id()
+            && bindings.outputs == [map.diffuse_map.texture.id(), map.specular_map.texture.id()])
+        .then_some(mode)
+    }
+}
+
 /// Stores the bind group layouts for the environment map generation pipelines
 #[derive(Resource)]
 pub struct GeneratorBindGroupLayouts {
@@ -894,6 +919,7 @@ pub fn downsampling_system(
     >,
     mut reuse: Option<ResMut<AtmosphereEnvironmentReuse>>,
     sh: Option<Res<DiffuseSh>>,
+    mut proof: Option<ResMut<AtmosphereFilterReadback>>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -948,6 +974,9 @@ pub fn downsampling_system(
                     irradiance.id(),
                 ],
             );
+            if let Some(proof) = proof.as_deref_mut().filter(|p| p.requested) {
+                proof.prepared = Some((entity, epoch, bindings, cache.filter_hit));
+            }
             if cache.filter_hit {
                 continue;
             }
@@ -1036,6 +1065,7 @@ pub fn filtering_system(
     query: Query<(Entity, &GeneratorBindGroups, &RenderEnvironmentMap)>,
     mut reuse: Option<ResMut<AtmosphereEnvironmentReuse>>,
     sh: Option<Res<DiffuseSh>>,
+    mut proof: Option<ResMut<AtmosphereFilterReadback>>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -1065,12 +1095,37 @@ pub fn filtering_system(
                 irradiance_pipeline.id(),
             ) {
                 if cache.filter_hit {
+                    if let Some(proof) = proof.as_deref_mut().filter(|p| p.requested)
+                        && let Some((owner, frame, bindings, true)) = proof.prepared
+                        && owner == entity
+                        && frame == cache.epoch
+                    {
+                        proof.observed = Some((
+                            entity,
+                            frame,
+                            bindings,
+                            if sh_job.is_some() { "sh2" } else { "cosine" },
+                        ));
+                    }
                     continue;
                 }
             } else {
                 cache.filter_hit = false;
                 cache.filter_job = None;
             }
+        }
+        if let Some(proof) = proof.as_deref_mut().filter(|p| p.requested)
+            && let Some((owner, epoch, bindings, false)) = proof.prepared
+            && owner == entity
+            && bind_groups.reuse_for(sh_job) == Some((epoch, bindings))
+        {
+            // All pipelines are ready and all remaining filter commands below are unconditional.
+            proof.observed = Some((
+                entity,
+                epoch,
+                bindings,
+                if sh_job.is_some() { "sh2" } else { "cosine" },
+            ));
         }
         // Radiance convolution pass
         {
@@ -1149,9 +1204,19 @@ pub fn filtering_system(
 pub fn generate_environment_map_light(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
-    query: Query<(Entity, &GeneratedEnvironmentMapLight), Without<EnvironmentMapLight>>,
+    query: Query<
+        (
+            Entity,
+            &GeneratedEnvironmentMapLight,
+            Option<&crate::atmosphere::environment::AtmosphereEnvironmentMap>,
+        ),
+        Without<EnvironmentMapLight>,
+    >,
+    proof: Option<Res<AtmosphereFilterReadback>>,
 ) {
-    for (entity, filtered_env_map) in &query {
+    for (entity, filtered_env_map, atmosphere) in &query {
+        let copy_outputs = proof.is_some()
+            && atmosphere.is_some_and(|a| a.environment_map == filtered_env_map.environment_map);
         // Validate and fetch the source cubemap so we can size our targets correctly
         let Some(src_image) = images.get(&filtered_env_map.environment_map) else {
             // Texture not ready yet – try again next frame
@@ -1189,6 +1254,9 @@ pub fn generate_environment_map_light(
         diffuse.texture_descriptor.usage =
             TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
 
+        if copy_outputs {
+            diffuse.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+        }
         diffuse.texture_view_descriptor = Some(TextureViewDescriptor {
             dimension: Some(TextureViewDimension::Cube),
             ..Default::default()
@@ -1212,6 +1280,9 @@ pub fn generate_environment_map_light(
         // Set up for mipmaps
         specular.texture_descriptor.usage =
             TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
+        if copy_outputs {
+            specular.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+        }
         specular.texture_descriptor.mip_level_count = mip_count;
 
         // When setting mip_level_count, we need to allocate appropriate data size
