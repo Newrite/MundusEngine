@@ -18,10 +18,11 @@ use bevy::{
     diagnostic::FrameCount,
     light::ShadowFilteringMethod,
     pbr::{
-        ExtractedDirectionalLight, LightEntity, OpaqueShadowSource, PreparedShadowOverlay,
-        ShadowOverlayTarget, ShadowOverlayView, StaticMeshInstances, StaticSunTileBindings,
-        ViewLightEntities, ViewShadowBindings, check_views_need_specialization,
-        prepare_mesh_view_bind_groups,
+        ExtractedDirectionalLight, LightEntity, OpaqueShadowSource, PrepareStaticMeshInstances,
+        PreparedShadowOverlay, ShadowOverlayTarget, ShadowOverlayView, StaticMeshInstances,
+        StaticSunTileBindings, ViewLightEntities, ViewShadowBindings,
+        check_views_need_specialization, prepare_mesh_view_bind_groups,
+        prepare_preprocess_bind_groups,
     },
     prelude::*,
     render::{
@@ -67,6 +68,8 @@ pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
                 .before(check_views_need_specialization),
             prepare_comparison
                 .in_set(RenderSystems::PrepareBindGroups)
+                .after(PrepareStaticMeshInstances)
+                .after(prepare_preprocess_bind_groups)
                 .before(prepare_mesh_view_bind_groups),
         ),
     );
@@ -429,6 +432,8 @@ fn prepare_frame(
             claims = lane.claims.len(),
             proven_opaque_c2 = c2.eligible_draw_count(),
             proven_opaque_c3 = c3.eligible_draw_count(),
+            c2 = ?c2.census(),
+            c3 = ?c3.census(),
             prepare_us = started.elapsed().as_micros() as u64,
             "cooked sun optical partition leaves a full stock replay"
         );
@@ -457,6 +462,7 @@ fn prepare_frame(
     debug!(frame = views[0].frame, atlas = ?atlas, tiles = footprint.tiles().count(),
         overlay = ?target.id(), overlay_bytes, prepare_us = started.elapsed().as_micros() as u64,
         proven_opaque_c2 = c2.eligible_draw_count(), proven_opaque_c3 = c3.eligible_draw_count(),
+        c2 = ?c2.census(), c3 = ?c3.census(),
         "prepared dormant cooked sun optical table");
     Ok((
         binding,
