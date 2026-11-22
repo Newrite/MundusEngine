@@ -37,9 +37,10 @@ use bevy::material::OpaqueRendererMethod;
 use bevy::mesh::{Mesh, MeshVertexBufferLayoutRef, PrimitiveTopology};
 use bevy::pbr::{
     DefaultOpaqueRendererMethod, LightEntity, MATERIAL_BIND_GROUP_INDEX, MeshPipeline,
-    MeshPipelineKey, MeshPipelineViewLayout, PrepassPipeline, SetMeshViewBindGroup,
-    SetMeshViewBindingArrayBindGroup, SetPrepassViewBindGroup, SetPrepassViewEmptyBindGroup,
-    Shadow, ShadowBatchSetKey, ShadowBinKey, ViewKeyCache, ViewKeyPrepassCache, ViewLightEntities,
+    MeshPipelineKey, MeshPipelineViewLayout, NormalPrepassTimingVariants, PrepassPipeline,
+    SetMeshViewBindGroup, SetMeshViewBindingArrayBindGroup, SetPrepassViewBindGroup,
+    SetPrepassViewEmptyBindGroup, Shadow, ShadowBatchSetKey, ShadowBinKey, ViewKeyCache,
+    ViewKeyPrepassCache, ViewLightEntities,
 };
 use bevy::reflect::{PartialReflect, ReflectRef};
 use bevy::render::mesh::MeshVertexBufferLayouts;
@@ -518,6 +519,7 @@ pub(crate) struct GrassPipelines<'w> {
     main_specialized: ResMut<'w, SpecializedRenderPipelines<GrassMainPipeline>>,
     prepass: Res<'w, GrassPrepassPipeline>,
     prepass_specialized: ResMut<'w, SpecializedRenderPipelines<GrassPrepassPipeline>>,
+    normal_timing: Option<ResMut<'w, NormalPrepassTimingVariants>>,
     shadow: Res<'w, GrassShadowPipeline>,
     shadow_specialized: ResMut<'w, SpecializedRenderPipelines<GrassShadowPipeline>>,
     view_keys: Res<'w, ViewKeyCache>,
@@ -564,6 +566,33 @@ fn add_prepass_item<P>(
         InputUniformIndex::default(),
         BinnedRenderPhaseType::NonMesh,
     );
+}
+
+fn specialize_grass_prepass(
+    pipelines: &mut GrassPipelines,
+    mesh: MeshPipelineKey,
+    features: LookFeatures,
+    draw: DrawFunctionId,
+) -> CachedRenderPipelineId {
+    let pipeline = pipelines.prepass_specialized.specialize(
+        &pipelines.cache,
+        &pipelines.prepass,
+        GrassPipelineKey { mesh, features },
+    );
+    if mesh.contains(MeshPipelineKey::NORMAL_PREPASS)
+        && let Some(witness) = pipelines.normal_timing.as_deref_mut()
+    {
+        let off = pipelines.prepass_specialized.specialize(
+            &pipelines.cache,
+            &pipelines.prepass,
+            GrassPipelineKey {
+                mesh: mesh.difference(MeshPipelineKey::NORMAL_PREPASS),
+                features,
+            },
+        );
+        witness.record(pipeline, draw, off, draw, false);
+    }
+    pipeline
 }
 
 /// Puts the grass item into the opaque phase of every camera (or, for a
@@ -694,13 +723,11 @@ fn queue_deferred(
     let Some(mesh_key) = camera.prepass_key else {
         return false;
     };
-    let pipeline = pipelines.prepass_specialized.specialize(
-        &pipelines.cache,
-        &pipelines.prepass,
-        GrassPipelineKey {
-            mesh: mesh_key | MeshPipelineKey::DEFERRED_PREPASS,
-            features,
-        },
+    let pipeline = specialize_grass_prepass(
+        pipelines,
+        mesh_key | MeshPipelineKey::DEFERRED_PREPASS,
+        features,
+        draw_function,
     );
     add_prepass_item(
         phase,
@@ -728,14 +755,7 @@ fn queue_prepass(
     let Some(mesh_key) = camera.prepass_key else {
         return;
     };
-    let pipeline = pipelines.prepass_specialized.specialize(
-        &pipelines.cache,
-        &pipelines.prepass,
-        GrassPipelineKey {
-            mesh: mesh_key,
-            features,
-        },
-    );
+    let pipeline = specialize_grass_prepass(pipelines, mesh_key, features, draw_function);
     add_prepass_item(
         phase,
         pipeline,

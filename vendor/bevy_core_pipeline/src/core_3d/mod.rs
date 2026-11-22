@@ -771,6 +771,7 @@ pub fn prepare_prepass_textures(
     render_device: Res<RenderDevice>,
     render_adapter: Res<RenderAdapter>,
     frame_count: Res<FrameCount>,
+    timing_hook: Option<Res<crate::prepass::EarlyPrepassTimingHook>>,
     opaque_3d_prepass_phases: Res<ViewBinnedRenderPhases<Opaque3dPrepass>>,
     alpha_mask_3d_prepass_phases: Res<ViewBinnedRenderPhases<AlphaMask3dPrepass>>,
     opaque_3d_deferred_phases: Res<ViewBinnedRenderPhases<Opaque3dDeferred>>,
@@ -870,6 +871,11 @@ pub fn prepare_prepass_textures(
                 .clone()
         });
 
+        let copy_source = if timing_hook.is_some() && normal_prepass && msaa.samples() == 1 {
+            TextureUsages::COPY_SRC
+        } else {
+            TextureUsages::empty()
+        };
         let cached_normals_texture = normal_prepass.then(|| {
             normal_textures
                 .entry(camera.target.clone())
@@ -884,7 +890,8 @@ pub fn prepare_prepass_textures(
                             dimension: TextureDimension::D2,
                             format: NORMAL_PREPASS_FORMAT,
                             usage: TextureUsages::RENDER_ATTACHMENT
-                                | TextureUsages::TEXTURE_BINDING,
+                                | TextureUsages::TEXTURE_BINDING
+                                | copy_source,
                             view_formats: &[],
                         },
                     )
@@ -905,13 +912,15 @@ pub fn prepare_prepass_textures(
                             sample_count: msaa.samples(),
                             dimension: TextureDimension::D2,
                             format: MOTION_VECTOR_PREPASS_FORMAT,
-                            usage: if motion_vector_storage_binding && msaa.samples() == 1 {
-                                TextureUsages::RENDER_ATTACHMENT
-                                    | TextureUsages::TEXTURE_BINDING
-                                    | TextureUsages::STORAGE_BINDING
-                            } else {
-                                TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING
-                            },
+                            usage: copy_source
+                                | if motion_vector_storage_binding && msaa.samples() == 1 {
+                                    TextureUsages::RENDER_ATTACHMENT
+                                        | TextureUsages::TEXTURE_BINDING
+                                        | TextureUsages::STORAGE_BINDING
+                                } else {
+                                    TextureUsages::RENDER_ATTACHMENT
+                                        | TextureUsages::TEXTURE_BINDING
+                                },
                             view_formats: &[],
                         },
                     )

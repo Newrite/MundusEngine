@@ -15,7 +15,7 @@ use bevy_render::{
     view::ViewDepthStencilTexture,
 };
 
-use crate::prepass::ViewPrepassTextures;
+use crate::prepass::{EarlyPrepassKind, EarlyPrepassTimingHook, ViewPrepassTextures};
 
 use super::{AlphaMask3dDeferred, Opaque3dDeferred};
 
@@ -206,14 +206,24 @@ fn run_deferred_prepass_system(
 
     let depth_stencil_attachment = Some(view_depth_texture.get_attachment(StoreOp::Store));
 
-    let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+    let descriptor = RenderPassDescriptor {
         label: Some(label),
         color_attachments: &color_attachments,
         depth_stencil_attachment,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
-    });
+    };
+    if !is_late && let Some(hook) = world.get_resource::<EarlyPrepassTimingHook>() {
+        (hook.0)(
+            world,
+            view_entity,
+            EarlyPrepassKind::Deferred,
+            &descriptor,
+            ctx,
+        );
+    }
+    let mut render_pass = ctx.begin_tracked_render_pass(descriptor);
     let pass_span = diagnostics.pass_span(&mut render_pass, label);
 
     if let Some(viewport) =

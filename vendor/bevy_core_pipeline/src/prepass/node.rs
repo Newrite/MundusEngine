@@ -18,8 +18,8 @@ use crate::prepass::background_motion_vectors::{
 };
 
 use super::{
-    AlphaMask3dPrepass, DeferredPrepass, Opaque3dPrepass, PreviousViewUniformOffset,
-    ViewPrepassTextures,
+    AlphaMask3dPrepass, DeferredPrepass, EarlyPrepassKind, EarlyPrepassTimingHook, Opaque3dPrepass,
+    PreviousViewUniformOffset, ViewPrepassTextures,
 };
 
 /// Type alias for the prepass view query.
@@ -187,14 +187,26 @@ fn run_prepass_system(
 
     let depth_stencil_attachment = Some(view_depth_texture.get_attachment(StoreOp::Store));
 
-    let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+    let descriptor = RenderPassDescriptor {
         label: Some(label),
         color_attachments: &color_attachments,
         depth_stencil_attachment,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
-    });
+    };
+    if label == "early prepass"
+        && let Some(hook) = world.get_resource::<EarlyPrepassTimingHook>()
+    {
+        (hook.0)(
+            world,
+            view_entity,
+            EarlyPrepassKind::Forward,
+            &descriptor,
+            ctx,
+        );
+    }
+    let mut render_pass = ctx.begin_tracked_render_pass(descriptor);
     let pass_span = diagnostics.pass_span(&mut render_pass, label);
 
     if let Some(viewport) =

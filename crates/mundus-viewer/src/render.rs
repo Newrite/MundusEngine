@@ -86,6 +86,10 @@ impl Plugin for PortalRenderer {
             render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::DeferredContactTrace);
             info!("frozen deferred contact timing probe enabled");
         }
+        if std::env::var("MUNDUS_AO_NORMAL_PREPASS_TIMING_PROBE").as_deref() == Ok("1") {
+            bevy::pbr::install_normal_prepass_timing(render_app);
+            info!("frozen normal prepass timing probe enabled");
+        }
         render_app.add_systems(
             ExtractSchedule,
             (

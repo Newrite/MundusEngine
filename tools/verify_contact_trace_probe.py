@@ -21,6 +21,8 @@ AO_SPANS = {"render/ssao": "dedicated_ms",
             "render/ssao/ssao_depth_preprocess": "ao_depth_ms",
             "render/ssao/ssao_evaluate": "ao_evaluate_ms",
             "render/ssao/ssao_reconstruct_half": "ao_reconstruct_ms"}
+NORMAL_SPAN = re.compile(r"render/normal_replay_(forward|deferred)_(enabled|compiled_off)_([01])")
+NORMAL_PHASES = ("forward", "deferred")
 
 
 def by_row(rows):
@@ -177,7 +179,48 @@ def compare_phases(spans, frame, graph, period, join, ao=False):
     return record, "ok"
 
 
-def reduce(run, pin_path, config, fixed_path, forward=False, ao=False):
+def compare_normal_prepasses(spans, frame, graph, period, join, order):
+    items = defaultdict(dict)
+    ao_begin = None
+    for span in spans:
+        if span["path"] == "render/ssao":
+            ao_begin = join["interval"](span)[0]  # certified by compare_phases
+        match = NORMAL_SPAN.fullmatch(span["path"])
+        if match is None:
+            continue
+        stage, mode, slot = match.groups()
+        key = mode, int(slot)
+        if (span["kind"] != "encoder" or key in items[stage]
+                or join["classify"](span, frame, graph, period) != "ok"
+                or (span["submission_status"] == "confirmed"
+                    and any(span[k] != frame[k] for k in ("queue_id", "submission_id")))):
+            return None, f"invalid_normal_{stage}_arm"
+        items[stage][key] = join["interval"](span)
+    first, last = ("enabled", "compiled_off") if order == "enabled_first" else ("compiled_off", "enabled")
+    expected = ((first, 0), (last, 0), (last, 1), (first, 1))
+    if ao_begin is None:
+        return None, "missing_normal_ao_boundary"
+    phases = {}
+    previous = 0
+    for stage in NORMAL_PHASES:
+        times = items[stage]
+        if set(times) != set(expected):
+            return None, f"incomplete_normal_{stage}_arms"
+        for key in expected:
+            begin, end = times[key]
+            if not previous <= begin < end <= ao_begin:
+                return None, f"misordered_normal_{stage}_arms"
+            previous = end
+        durations = {mode: [(times[(mode, i)][1] - times[(mode, i)][0]) * period / 1e6
+                            for i in (0, 1)] for mode in (first, last)}
+        normal_delta = (sum(durations["enabled"]) - sum(durations["compiled_off"])) / 2
+        repeat_spread = sum(abs(pair[0] - pair[1]) for pair in durations.values())
+        phases[stage] = {"delta_ms": normal_delta, "repeat_spread_ms": repeat_spread}
+    return phases, "ok"
+
+
+def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_prepass=False):
+    ao = ao or normal_prepass
     root = fixed_path.resolve().parents[2]
     scripts = root / "lighting/integration-base/c3"
     sys.path.insert(0, str(scripts))
@@ -202,6 +245,8 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False):
                 and "contact_shadows: Disabled" in settings[0] and "added_normal_prepass: true" in settings[0]
                 and "frozen ambient occlusion shading timing probe enabled" in log
                 and "mode=DLAA render=3440x1440 output=3440x1440" in log, "Required low half AO view unavailable")
+        if normal_prepass:
+            require("frozen normal prepass timing probe enabled" in log, "Normal prepass witness unavailable")
     else:
         marker = "frozen forward and transparent contact timing probe enabled" if forward else "frozen deferred contact timing probe enabled"
         require(len(settings) == 1 and re.search(r"contact_shadows: Enabled\(", settings[0])
@@ -222,6 +267,9 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False):
     flight = rows(route / "flight.csv")
     position, (hold,) = standing["hold_windows"](route, flight, "valley-still")
     require(position == (10016., 250., 5152.), "Wrong standing pose")
+    if normal_prepass:
+        require(read(route / "flight_setup.json")["hold_seconds"] == 32
+                and hold["end_ms"] - hold["start_ms"] >= 31999.0, "Wrong normal-prepass hold duration")
     focused, focus = sampled_focus(run, metadata, log, rows)
     task = rows(route / "gpu_pass_rows.csv")
     frames = by_row(row for row in task if row["record"] == "frame")
@@ -258,8 +306,18 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False):
             pair, reason = compare_spans(spans[index], frame, bounds, period, join)
         if pair is None:
             rejected[reason] += 1
-        else:
-            selected.append({"flight_row": index, "queue_id": frame["queue_id"], "submission_id": frame["submission_id"], **pair})
+            continue
+        if normal_prepass:
+            prep, reason = compare_normal_prepasses(spans[index], frame, bounds, period, join, pair["order"])
+            if prep is None:
+                rejected[reason] += 1
+                continue
+            delta = sum(stage["delta_ms"] for stage in prep.values())
+            spread = sum(stage["repeat_spread_ms"] for stage in prep.values())
+            pair.update(normal_prepasses=prep, normal_prepass_ms=delta,
+                        dedicated_application_and_prepass_ms=pair["dedicated_plus_application_ms"] + delta,
+                        partial_with_repeat_spread_ms=pair["dedicated_plus_application_with_repeat_spread_ms"] + delta + spread)
+        selected.append({"flight_row": index, "queue_id": frame["queue_id"], "submission_id": frame["submission_id"], **pair})
 
     summary = {}
     for order in (("enabled_first", "enabled_last") if forward or ao else ORDERED.values()):
@@ -274,6 +332,13 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False):
                 phase: {name: standing["QUANT"]([row["phases"][phase][name] for row in pairs])
                         for name in ("application_ms", "enabled_repeat_ms", "compiled_off_repeat_ms")}
                 for phase in PHASES}
+            if normal_prepass:
+                for name in ("normal_prepass_ms", "dedicated_application_and_prepass_ms", "partial_with_repeat_spread_ms"):
+                    summary[order][name] = standing["QUANT"]([row[name] for row in pairs])
+                summary[order]["normal_prepasses"] = {
+                    stage: {name: standing["QUANT"]([row["normal_prepasses"][stage][name] for row in pairs])
+                            for name in ("delta_ms", "repeat_spread_ms")}
+                    for stage in NORMAL_PHASES}
         elif forward:
             summary[order] = {"n": len(pairs), "compiled_off_n": sum("both_ms" in row for row in pairs),
                               "trace_ms": standing["QUANT"]([row["trace_ms"] for row in pairs]),
@@ -288,7 +353,9 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False):
         else:
             summary[order] = {key: standing["QUANT"]([row[key] for row in pairs])
                               for key in ("off_ms", "on_ms", "delta_ms", "off_repeat_ms", "on_repeat_ms")}
-    if ao:
+    if normal_prepass:
+        scope = "Dedicated half VBAO, AO application replay on the original prepass and separately paired forward and deferred prepasses with and without the normal attachment. The normal-dependent changes elsewhere in shading remain unresolved."
+    elif ao:
         scope = "Dedicated half VBAO and paired application in deferred, opaque and transparent shading. The original depth, normal and deferred prepasses are shared by both draw arms. The cost attributable to enabling that normal prepass and its other consumers remains unresolved."
     elif forward:
         scope = "Prepared deferred, opaque and transparent shading. Identical draws, three contact modes. Probe copies and view-uniform preparation are outside the comparison."
@@ -301,7 +368,8 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False):
             "submission_helper_sha256": sha(join_path), "reducer_sha256": sha(Path(__file__)),
             "focus": focus, "draw_receipts": receipts, "invalid_joins": rejected, "summary": summary, "pairs": selected}
     if ao:
-        result["inclusive_ao_budget_status"] = "unresolved_normal_prepass_and_other_consumers"
+        result["inclusive_ao_budget_status"] = (
+            "unresolved_normal_consumers" if normal_prepass else "unresolved_normal_prepass_and_other_consumers")
     return result
 
 
@@ -316,9 +384,12 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--forward", action="store_true", help="reduce all three frozen contact shading phases")
     modes.add_argument("--ao", action="store_true", help="reduce dedicated AO and frozen AO application")
+    modes.add_argument("--normal-prepass", action="store_true", help="also require the paired normal prepasses")
     args = parser.parse_args()
-    result = reduce(args.run.resolve(), args.binary_pin.resolve(), args.config.resolve(), args.fixed_inputs.resolve(), args.forward, args.ao)
-    report = "ao-application-report.json" if args.ao else "contact-trace-report.json"
+    result = reduce(args.run.resolve(), args.binary_pin.resolve(), args.config.resolve(), args.fixed_inputs.resolve(),
+                    args.forward, args.ao, args.normal_prepass)
+    report = ("ao-normal-prepass-report.json" if args.normal_prepass else
+              "ao-application-report.json" if args.ao else "contact-trace-report.json")
     (args.run / report).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result["summary"], indent=2))
 

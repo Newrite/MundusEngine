@@ -1,3 +1,4 @@
+mod normal_timing;
 mod prepass_bindings;
 
 use crate::{
@@ -48,6 +49,7 @@ use bevy_render::{
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
 use bevy_transform::prelude::GlobalTransform;
 use core::any::TypeId;
+pub use normal_timing::{install_normal_prepass_timing, NormalPrepassTimingVariants};
 pub use prepass_bindings::*;
 use tracing::{error, warn};
 
@@ -961,6 +963,35 @@ pub(crate) struct PrepassSpecializationWorkItem {
     material_type_id: TypeId,
 }
 
+fn prepass_draw_function(
+    properties: &MaterialProperties,
+    mesh_key: MeshPipelineKey,
+    depth_clip_control_supported: bool,
+) -> Option<(DrawFunctionId, bool)> {
+    let emulated_clip =
+        mesh_key.contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO) && !depth_clip_control_supported;
+    let deferred = mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS);
+    let depth_only = !deferred
+        && properties.render_phase_type == RenderPhaseType::Opaque
+        && is_depth_only_opaque_prepass(mesh_key)
+        && !emulated_clip;
+    let draw = match properties.render_phase_type {
+        RenderPhaseType::Opaque if deferred => {
+            properties.get_draw_function(DeferredOpaqueDrawFunction)
+        }
+        RenderPhaseType::Opaque if depth_only => {
+            properties.get_draw_function(PrepassOpaqueDepthOnlyDrawFunction)
+        }
+        RenderPhaseType::Opaque => properties.get_draw_function(PrepassOpaqueDrawFunction),
+        RenderPhaseType::AlphaMask if deferred => {
+            properties.get_draw_function(DeferredAlphaMaskDrawFunction)
+        }
+        RenderPhaseType::AlphaMask => properties.get_draw_function(PrepassAlphaMaskDrawFunction),
+        RenderPhaseType::Transmissive | RenderPhaseType::Transparent => None,
+    };
+    draw.map(|draw| (draw, depth_only))
+}
+
 /// Holds all entities with mesh materials for which the prepass couldn't be
 /// specialized and/or queued because their materials hadn't loaded yet.
 ///
@@ -1226,6 +1257,7 @@ pub(crate) fn specialize_prepass_material_meshes(
     let depth_clip_control_supported = world
         .resource::<PrepassPipeline>()
         .depth_clip_control_supported;
+    let time_normals = world.contains_resource::<NormalPrepassTimingVariants>();
 
     for item in work_items.drain(..) {
         let Some(prepass_specialize) = item.properties.prepass_specialize else {
@@ -1238,36 +1270,11 @@ pub(crate) fn specialize_prepass_material_meshes(
             material_key: item.properties.material_key.clone(),
         };
 
-        let emulate_unclipped_depth = item
-            .mesh_key
-            .contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
-            && !depth_clip_control_supported;
-        let deferred = item.mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS);
-        let draw_function = match item.properties.render_phase_type {
-            RenderPhaseType::Opaque => {
-                if deferred {
-                    item.properties
-                        .get_draw_function(DeferredOpaqueDrawFunction)
-                } else if is_depth_only_opaque_prepass(item.mesh_key) && !emulate_unclipped_depth {
-                    item.properties
-                        .get_draw_function(PrepassOpaqueDepthOnlyDrawFunction)
-                } else {
-                    item.properties.get_draw_function(PrepassOpaqueDrawFunction)
-                }
-            }
-            RenderPhaseType::AlphaMask => {
-                if deferred {
-                    item.properties
-                        .get_draw_function(DeferredAlphaMaskDrawFunction)
-                } else {
-                    item.properties
-                        .get_draw_function(PrepassAlphaMaskDrawFunction)
-                }
-            }
-            RenderPhaseType::Transmissive | RenderPhaseType::Transparent => continue,
-        };
-
-        let Some(draw_function) = draw_function else {
+        let Some((draw_function, _)) = prepass_draw_function(
+            &item.properties,
+            item.mesh_key,
+            depth_clip_control_supported,
+        ) else {
             continue;
         };
 
@@ -1278,6 +1285,34 @@ pub(crate) fn specialize_prepass_material_meshes(
                     .entry(item.retained_view_entity)
                     .or_default()
                     .insert(item.visible_entity, (this_run, pipeline_id, draw_function));
+                if time_normals && item.mesh_key.contains(MeshPipelineKey::NORMAL_PREPASS) {
+                    let off_mesh_key = item.mesh_key.difference(MeshPipelineKey::NORMAL_PREPASS);
+                    let Some((off_draw, depth_only)) = prepass_draw_function(
+                        &item.properties,
+                        off_mesh_key,
+                        depth_clip_control_supported,
+                    ) else {
+                        continue;
+                    };
+                    let off_key = ErasedMaterialPipelineKey {
+                        mesh_key: ErasedMeshPipelineKey::new(off_mesh_key),
+                        ..key
+                    };
+                    match prepass_specialize(world, &off_key, &item.layout, &item.properties) {
+                        Ok(off_pipeline) => {
+                            world.resource_mut::<NormalPrepassTimingVariants>().record(
+                                pipeline_id,
+                                draw_function,
+                                off_pipeline,
+                                off_draw,
+                                depth_only,
+                            )
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, "normal prepass witness variant unavailable")
+                        }
+                    }
+                }
             }
             Err(err) => error!("{}", err),
         }
