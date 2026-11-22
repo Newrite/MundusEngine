@@ -39,7 +39,7 @@ use bevy_platform::hash::FixedHasher;
 use bevy_render::batching::gpu_preprocessing::{
     BuildIndirectParametersMetadata, IndirectParametersBuffers,
 };
-use bevy_render::camera::{DirtySpecializations, PendingQueues};
+use bevy_render::camera::{DirtySpecializations, PendingQueues, VisibleSpecializations};
 use bevy_render::diagnostic::{DiagnosticsRecorder, RawGpuPassSpans, RecordDiagnostics};
 use bevy_render::erased_render_asset::ErasedRenderAssets;
 use bevy_render::mesh::allocator::MeshSlabs;
@@ -2454,7 +2454,7 @@ pub(crate) struct SpecializeShadowsSystemParam<'w, 's> {
     shadow_render_phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
     render_lightmaps: Res<'w, RenderLightmaps>,
     view_light_entities: Query<'w, 's, (&'static LightEntity, &'static ExtractedView)>,
-    shadow_map_visible_entities_query: Query<'w, 's, &'static RenderShadowMapVisibleEntities>,
+    shadow_map_visible_entities_query: Query<'w, 's, Ref<'static, RenderShadowMapVisibleEntities>>,
     light_key_cache: Res<'w, LightKeyCache>,
     specialized_shadow_material_pipeline_cache: ResMut<'w, SpecializedShadowMaterialPipelineCache>,
     pending_shadow_queues: ResMut<'w, PendingShadowQueues>,
@@ -2534,16 +2534,18 @@ pub(crate) fn specialize_shadows(
             // NOTE: Lights with shadow mapping disabled will have no visible entities
             // so no meshes will be queued
 
-            let Some(visible_entities) = visible_entities.get::<Mesh3d>() else {
+            let Some(candidates) = VisibleSpecializations::for_class::<Mesh3d>(
+                &dirty_specializations,
+                extracted_view_light.retained_view_entity,
+                visible_entities,
+            ) else {
                 continue;
             };
 
             // Now process all shadow meshes that need to be re-specialized.
-            for (render_entity, visible_entity) in dirty_specializations.iter_to_specialize(
-                extracted_view_light.retained_view_entity,
-                visible_entities,
-                &view_pending_shadow_queues.prev_frame,
-            ) {
+            for (render_entity, visible_entity) in
+                candidates.iter_to_specialize(&view_pending_shadow_queues.prev_frame)
+            {
                 if maybe_specialized_shadow_material_pipeline_cache
                     .as_ref()
                     .is_some_and(|specialized_shadow_material_pipeline_cache| {
@@ -2711,7 +2713,7 @@ pub fn queue_shadows(
     gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
     mesh_allocator: Res<MeshAllocator>,
     view_light_entities: Query<(&LightEntity, &ExtractedView, &RenderLayers)>,
-    shadow_map_visible_entities_query: Query<&RenderShadowMapVisibleEntities>,
+    shadow_map_visible_entities_query: Query<Ref<RenderShadowMapVisibleEntities>>,
     specialized_material_pipeline_cache: Res<SpecializedShadowMaterialPipelineCache>,
     mut pending_shadow_queues: ResMut<PendingShadowQueues>,
     dirty_specializations: Res<DirtySpecializations>,
@@ -2741,21 +2743,21 @@ pub fn queue_shadows(
             extracted_view_light,
         );
 
-        let Some(visible_entities) = visible_entities.get::<Mesh3d>() else {
+        let Some(candidates) = VisibleSpecializations::for_class::<Mesh3d>(
+            &dirty_specializations,
+            extracted_view_light.retained_view_entity,
+            visible_entities,
+        ) else {
             continue;
         };
 
         // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
-        for &main_entity in dirty_specializations
-            .iter_to_dequeue(extracted_view_light.retained_view_entity, visible_entities)
-        {
+        for &main_entity in candidates.iter_to_dequeue() {
             shadow_phase.remove(main_entity);
         }
 
         // Now iterate through all newly-visible entities and those needing respecialization.
-        for (render_entity, main_entity) in dirty_specializations.iter_to_queue(
-            extracted_view_light.retained_view_entity,
-            visible_entities,
+        for (render_entity, main_entity) in candidates.iter_to_queue(
             &view_pending_shadow_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {
@@ -3132,21 +3134,13 @@ fn point_or_spot_light_to_clusterable(point_light: &ExtractedPointLight) -> Clus
 /// Returns the [`RenderShadowMapVisibleEntities`] table corresponding to the
 /// given [`LightEntity`].
 fn get_shadow_map_visible_entities<'w, 's: 'w>(
-    shadow_map_visible_entities_query: &'w Query<'w, 's, &'_ RenderShadowMapVisibleEntities>,
+    shadow_map_visible_entities_query: &'w Query<'w, 's, Ref<'_, RenderShadowMapVisibleEntities>>,
     light_entity: &'_ LightEntity,
     extracted_view_light: &'_ ExtractedView,
-) -> &'w RenderVisibleEntities {
-    match light_entity {
-        LightEntity::Directional { light_entity, .. } => {
-            let retained_view_entity = extracted_view_light.retained_view_entity;
-            &shadow_map_visible_entities_query
-                .get(*light_entity)
-                .expect("Failed to get directional light visible entities")
-                .subviews
-                .get(&retained_view_entity)
-                .expect("Failed to get directional light visible entities for cascade")
-                .1
-        }
+) -> Ref<'w, RenderVisibleEntities> {
+    let view = extracted_view_light.retained_view_entity;
+    let (light, key) = match light_entity {
+        LightEntity::Directional { light_entity, .. } => (*light_entity, view),
         LightEntity::Point {
             light_entity,
             face_index,
@@ -3154,37 +3148,39 @@ fn get_shadow_map_visible_entities<'w, 's: 'w>(
             // We replace the auxiliary entity with `None`
             // because all cubemap views for a single point light
             // currently share the same set of visible entities.
-            let retained_view_entity = RetainedViewEntity {
-                main_entity: extracted_view_light.retained_view_entity.main_entity,
-                auxiliary_entity: None,
-                subview_index: *face_index as u32,
-            };
-            &shadow_map_visible_entities_query
-                .get(*light_entity)
-                .expect("Failed to get point light visible entities")
-                .subviews
-                .get(&retained_view_entity)
-                .expect("Failed to get point light visible entity for face")
-                .1
+            (
+                *light_entity,
+                RetainedViewEntity {
+                    main_entity: view.main_entity,
+                    auxiliary_entity: None,
+                    subview_index: *face_index as u32,
+                },
+            )
         }
         LightEntity::Spot { light_entity } => {
             // We replace the auxiliary entity with `None`
             // because all shadow maps for a single spot light
             // currently share the same set of visible entities.
-            let retained_view_entity = RetainedViewEntity {
-                main_entity: extracted_view_light.retained_view_entity.main_entity,
-                auxiliary_entity: None,
-                subview_index: 0,
-            };
-            &shadow_map_visible_entities_query
-                .get(*light_entity)
-                .expect("Failed to get spot light visible entities")
-                .subviews
-                .get(&retained_view_entity)
-                .expect("Failed to get spot light visible entity for view")
-                .1
+            (
+                *light_entity,
+                RetainedViewEntity {
+                    main_entity: view.main_entity,
+                    auxiliary_entity: None,
+                    subview_index: 0,
+                },
+            )
         }
-    }
+    };
+    shadow_map_visible_entities_query
+        .get(light)
+        .expect("Failed to get light visible entities")
+        .map(|owner| {
+            &owner
+                .subviews
+                .get(&key)
+                .expect("Missing light visibility subview")
+                .1
+        })
 }
 
 /// An extraction system that determines the origin for LOD computation for

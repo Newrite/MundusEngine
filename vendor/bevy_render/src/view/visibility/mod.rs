@@ -88,6 +88,10 @@ pub struct RenderShadowMapVisibleEntities {
 #[derive(Clone, Debug, Default, Reflect)]
 #[reflect(Debug, Default, Clone)]
 pub struct RenderVisibleEntitiesClass {
+    /// Frame-local scratch for users of the dirty specialization iterator.
+    #[reflect(ignore)]
+    pub changed_visible: crate::camera::ChangedVisibleCache,
+
     /// A sorted list of all entities that don't have [`NoCpuCulling`]
     /// components and are visible from this view.
     #[reflect(ignore, clone)]
@@ -181,6 +185,7 @@ impl RenderVisibleEntitiesClass {
     /// Clears out the lists of added and removed entities in preparation for a
     /// new frame.
     pub fn prepare_for_new_frame(&mut self) {
+        self.changed_visible.clear();
         self.added_entities.clear();
         self.removed_entities.clear();
     }
