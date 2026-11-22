@@ -44,6 +44,7 @@ pub(super) fn retain_layout(mut commands: Commands, cameras: Query<Entity, Viewe
 #[extract_app(RenderApp)]
 pub(crate) struct Published {
     pub(super) volume: Option<Volume>,
+    pub(super) grass: Option<super::grass::Request>,
     pub(super) expected: Option<u64>,
     rendered: Arc<AtomicU64>,
     rejected: Arc<AtomicU64>,
@@ -63,6 +64,11 @@ impl Published {
             && self
                 .expected
                 .is_some_and(|id| id == self.rendered.load(Ordering::Acquire) && !self.rejected(id))
+    }
+    pub(crate) fn volume_ready(&self) -> bool {
+        self.volume
+            .as_ref()
+            .is_some_and(|v| self.expected == Some(v.generation))
     }
     pub(super) fn rejected(&self, id: u64) -> bool {
         id <= self.rejected.load(Ordering::Acquire)

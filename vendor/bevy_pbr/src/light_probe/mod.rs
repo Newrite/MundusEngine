@@ -49,6 +49,8 @@ pub mod irradiance_volume;
 /// Each RGB lobe must already be multiplied by its coverage before filtering.
 /// Uncovered samples use the previous diffuse source. An opaque black texel is
 /// a valid measurement of zero incoming light.
+/// A producer may retire a bound signed floating-point atlas before raster by
+/// writing negative alpha to every texel. It then contributes no blend weight.
 #[derive(Component, Default, Clone, Copy)]
 pub struct IrradianceVolumeCoverage;
 

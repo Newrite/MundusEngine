@@ -278,7 +278,7 @@ impl Exterior {
     }
 }
 
-fn sun_matches(
+pub(super) fn sun_matches(
     authored: Sun,
     pose: &Transform,
     global: &GlobalTransform,

@@ -1,0 +1,289 @@
+//! Qualify a finite trace domain against this submission's actual blade producers.
+//! The retained storage view reaches even a probe bind group prepared before
+//! the render graph discovered that the local absence proof was lost.
+use super::{
+    Owner,
+    retire::{self, Retire},
+    view::Published,
+};
+use crate::{
+    Pilot,
+    render::MainEye,
+    stream::Stream,
+    terrain::{TerrainStream, ray::TerrainRayKey},
+};
+use bevy::{
+    camera::visibility::RenderLayers,
+    core_pipeline::schedule::camera_driver,
+    platform::time::Instant,
+    prelude::*,
+    render::{
+        Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
+        render_asset::RenderAssets,
+        render_resource::{TextureId, TextureViewId},
+        renderer::{RenderContext, RenderDevice, RenderGraph},
+        texture::GpuImage,
+    },
+};
+use bevy_grass::{GrassDisjointness, GrassDisjointnessPlugin, GrassGeneration};
+use mundus_world::{Bounds, PlacementPages};
+use std::{sync::Arc, time::Duration};
+
+#[derive(Clone)]
+pub(super) struct Request {
+    pub generation: u64,
+    // Keep a completed conservative zero-coverage result stable until a later
+    // submission can refine it. Such a result has no spawned probe handle.
+    pub atlas: Handle<Image>,
+    pub owner: Owner,
+    pub domain: Bounds,
+    pub coord: [u32; 2],
+    pub terrain: TerrainRayKey,
+    pub source: Arc<PlacementPages>,
+    pub grass_boxes: usize,
+}
+
+pub(super) fn install(app: &mut App, budget: Duration) {
+    app.add_plugins(GrassDisjointnessPlugin {
+        owner_budget: budget,
+    });
+    app.sub_app_mut(RenderApp)
+        .insert_resource(Gate {
+            budget,
+            current_owner: None,
+            active: None,
+        })
+        .add_systems(RenderStartup, retire::init)
+        .add_systems(
+            ExtractSchedule,
+            extract_owner.after(crate::terrain::observe_gpu),
+        )
+        .add_systems(
+            Render,
+            check_texture
+                .before(super::albedo::suppress_stale_volume)
+                .in_set(RenderSystems::PrepareMeshes),
+        )
+        .add_systems(
+            RenderGraph,
+            qualify
+                .after(GrassGeneration)
+                .before(super::gpu::update)
+                .before(camera_driver),
+        );
+}
+
+struct Atlas {
+    generation: u64,
+    image: AssetId<Image>,
+    texture: TextureId,
+    view: TextureViewId,
+    clear: bool,
+    group: wgpu::BindGroup,
+    size: wgpu::Extent3d,
+}
+
+impl Atlas {
+    fn matches(&self, image: Option<&GpuImage>) -> bool {
+        image.is_some_and(|i| i.texture.id() == self.texture && i.texture_view.id() == self.view)
+    }
+}
+
+#[derive(Resource)]
+pub(super) struct Gate {
+    budget: Duration,
+    current_owner: Option<u64>,
+    active: Option<Atlas>,
+}
+
+impl Gate {
+    pub(super) fn clear_for(&self, id: u64) -> Option<bool> {
+        self.active
+            .as_ref()
+            .filter(|a| a.generation == id && self.current_owner == Some(id))
+            .map(|a| a.clear)
+    }
+}
+
+type SunDraw<'a> = (
+    &'a ChildOf,
+    &'a Transform,
+    &'a GlobalTransform,
+    &'a DirectionalLight,
+    &'a RenderLayers,
+);
+
+fn extract_owner(
+    published: Extract<Res<Published>>,
+    terrain: Extract<Res<TerrainStream>>,
+    stream: Extract<Res<Stream>>,
+    pilot: Extract<Res<Pilot>>,
+    eyes: Extract<Query<&RenderLayers, With<MainEye>>>,
+    suns: Extract<Query<SunDraw>>,
+    mut gate: ResMut<Gate>,
+) {
+    gate.current_owner = published.grass.as_ref().and_then(|r| {
+        let o = &r.owner;
+        let (root, source) = stream.placement_page_source(&o.space)?;
+        let key = &r.terrain;
+        let page = terrain.ray_page_at(&o.space, root, r.coord)?;
+        let (parent, local, global, light, layers) =
+            suns.get(stream.exterior_sun(&o.space)?).ok()?;
+        (pilot.space == o.space
+            && pilot.crossings == o.crossing
+            && stream.room_revision(&o.space) == o.revision
+            && root == key.root
+            && Arc::ptr_eq(&r.source, source)
+            && &page.key == key
+            && eyes
+                .get(o.eye)
+                .is_ok_and(|eye| *eye == o.layers.clone().with(0))
+            && o.draws_current()
+            && parent.parent() == root
+            && layers == &o.layers
+            && super::exterior::sun_matches(source.sun()?, local, global, light))
+        .then_some(r.generation)
+    });
+}
+
+// Replaced images are removed from probe slots before uniform/bind-group
+// preparation. The late graph gate still retires the original allocation.
+fn check_texture(published: Res<Published>, gate: Res<Gate>, images: Res<RenderAssets<GpuImage>>) {
+    if let Some(a) = &gate.active
+        && !a.matches(images.get(a.image))
+    {
+        published.reject(a.generation);
+    }
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Transition {
+    Keep,
+    Retire,
+}
+
+fn transition(previous_clear: bool, certified: bool, conservative_finished: bool) -> Transition {
+    if (previous_clear && !certified) || (!previous_clear && certified && conservative_finished) {
+        Transition::Retire
+    } else {
+        Transition::Keep
+    }
+}
+
+fn qualify(
+    published: Res<Published>,
+    provider: GrassDisjointness,
+    images: Res<RenderAssets<GpuImage>>,
+    device: Res<RenderDevice>,
+    pipe: Res<Retire>,
+    mut ctx: RenderContext,
+    mut gate: ResMut<Gate>,
+) {
+    let wanted = published.grass.as_ref().filter(|r| {
+        if !r.owner.draws_current() || gate.current_owner != Some(r.generation) {
+            published.reject(r.generation);
+        }
+        !published.rejected(r.generation)
+    });
+    let certified = wanted.is_some_and(|r| {
+        let lo = Vec3::from_array(r.domain.min);
+        let hi = Vec3::from_array(r.domain.max);
+        provider
+            .certified_disjoint(lo, hi, Instant::now() + gate.budget)
+            .is_some_and(|proof| provider.is_current(&proof, lo, hi))
+    });
+    if let Some(previous) = &gate.active {
+        let same = wanted
+            .is_some_and(|r| r.generation == previous.generation && r.atlas.id() == previous.image)
+            && previous.matches(images.get(previous.image));
+        if same
+            && transition(previous.clear, certified, published.capture_ready()) == Transition::Keep
+        {
+            return;
+        }
+        pipe.encode(ctx.command_encoder(), &previous.group, previous.size);
+        published.reject(previous.generation);
+        info!(
+            "ray_irradiance grass_retire generation={} texture={:?} was_clear={} current_clear={certified} same_owner={same} stored_alpha=-1",
+            previous.generation, previous.texture, previous.clear
+        );
+        gate.active = None;
+    }
+    let Some(r) = wanted.filter(|r| !published.rejected(r.generation)) else {
+        return;
+    };
+    let Some(image) = images.get(&r.atlas) else {
+        return;
+    };
+    let group = pipe.bind(&device, &image.texture_view);
+    let size = image.texture.size();
+    info!(
+        "ray_irradiance grass_gate space={} generation={} room_revision={} crossing={} eye={:?} root={:?} coord={:?} terrain_generation={} terrain_tile={:?} domain_min={:?} domain_max={:?} grass_boxes={} disjoint={certified} atlas={:?} texture={:?}",
+        r.owner.space,
+        r.generation,
+        r.owner.revision,
+        r.owner.crossing,
+        r.owner.eye,
+        r.terrain.root,
+        r.coord,
+        r.terrain.generation,
+        r.terrain.tile,
+        r.domain.min,
+        r.domain.max,
+        r.grass_boxes,
+        r.atlas.id(),
+        image.texture.id()
+    );
+    gate.active = Some(Atlas {
+        generation: r.generation,
+        image: r.atlas.id(),
+        texture: image.texture.id(),
+        view: image.texture_view.id(),
+        clear: certified,
+        size,
+        group,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loss_retires_partial_or_published_work_and_late_receipts_cannot_restore_it() {
+        let mut p = Published::default();
+        p.expected.replace(7);
+        assert_eq!(transition(false, true, p.capture_ready()), Transition::Keep);
+        p.acknowledge(7);
+        assert_eq!(
+            transition(false, true, p.capture_ready()),
+            Transition::Retire
+        );
+        p.reject(7);
+        p.expected = Some(8);
+        // A late conservative receipt cannot promote a new partial dispatch.
+        p.acknowledge(7);
+        assert_eq!(transition(false, true, p.capture_ready()), Transition::Keep);
+        // A single overlapping or unverified submission withdraws a positive
+        // atlas even while it is still being traced.
+        assert_eq!(
+            transition(true, false, p.capture_ready()),
+            Transition::Retire
+        );
+        p.acknowledge(8);
+        assert_eq!(transition(true, true, p.capture_ready()), Transition::Keep);
+        assert_eq!(
+            transition(true, false, p.capture_ready()),
+            Transition::Retire
+        );
+        p.reject(8);
+        p.acknowledge(8);
+        assert!(!p.capture_ready());
+        p.expected = Some(9);
+        p.acknowledge(9);
+        assert_eq!(
+            transition(false, false, p.capture_ready()),
+            Transition::Keep
+        );
+    }
+}

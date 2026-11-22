@@ -35,11 +35,17 @@ pub(crate) fn settled_for_capture(frames: &mut u8, ready: bool) -> bool {
     *frames == SETTLED_FRAMES
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RayWait {
+    Result,
+    BoundVolume,
+}
+
 #[derive(Resource)]
 pub(crate) struct SpawnCapture {
     path: PathBuf,
     wait_for_terrain: bool,
-    wait_for_ray: bool,
+    wait_for_ray: Option<RayWait>,
     started: Instant,
     progress: Progress,
     complete: Arc<AtomicBool>,
@@ -55,7 +61,7 @@ pub(crate) fn install(
     app: &mut App,
     path: PathBuf,
     wait_for_terrain: bool,
-    wait_for_ray: bool,
+    wait_for_ray: Option<RayWait>,
 ) -> Arc<AtomicBool> {
     let complete = Arc::new(AtomicBool::new(false));
     app.insert_resource(SpawnCapture {
@@ -172,7 +178,11 @@ fn request_capture(
 
 impl SpawnCapture {
     fn ray_ready(&self, ray: Option<&crate::rtgi::Published>) -> bool {
-        !self.wait_for_ray || ray.is_some_and(crate::rtgi::Published::capture_ready)
+        self.wait_for_ray.is_none_or(|wait| {
+            ray.is_some_and(|r| {
+                r.capture_ready() && (matches!(wait, RayWait::Result) || r.volume_ready())
+            })
+        })
     }
     pub(crate) fn requested_frame(&self) -> Option<u64> {
         match self.progress {
@@ -221,7 +231,7 @@ mod tests {
         SpawnCapture {
             path,
             wait_for_terrain: false,
-            wait_for_ray: false,
+            wait_for_ray: None,
             started: Instant::now(),
             progress: Progress::Capturing(1),
             complete: Arc::new(AtomicBool::new(false)),
@@ -259,7 +269,7 @@ mod tests {
         let pending = crate::rtgi::Published::default();
         assert!(capture.ray_ready(None));
         assert!(capture.ray_ready(Some(&pending)));
-        capture.wait_for_ray = true;
+        capture.wait_for_ray = Some(RayWait::Result);
         assert!(!capture.ray_ready(None));
         assert!(!capture.ray_ready(Some(&pending)));
     }
