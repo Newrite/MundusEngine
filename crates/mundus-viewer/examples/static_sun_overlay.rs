@@ -170,6 +170,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins((
         plugins,
+        bevy_grass::GrassPlugin::default(),
+        bevy_grass::FarGrassPlugin,
         StreamedTerrainPlugin,
         ScheduleRunnerPlugin::run_loop(Duration::from_millis(8)),
     ))
