@@ -37,7 +37,9 @@ use bevy_platform::hash::FixedHasher;
 use bevy_reflect::std_traits::ReflectDefault;
 use bevy_reflect::Reflect;
 use bevy_render::batching::gpu_preprocessing::BatchedInstanceBuffers;
-use bevy_render::camera::{DirtySpecializationSystems, DirtySpecializations, PendingQueues};
+use bevy_render::camera::{
+    DirtySpecializationSystems, DirtySpecializations, PendingQueues, VisibleSpecializations,
+};
 use bevy_render::erased_render_asset::{
     ErasedRenderAsset, ErasedRenderAssetPlugin, ErasedRenderAssets, PrepareAssetError,
 };
@@ -1007,7 +1009,7 @@ pub(crate) struct SpecializeMaterialMeshesSystemParam<'w, 's> {
     alpha_mask_render_phases: Res<'w, ViewBinnedRenderPhases<AlphaMask3d>>,
     transmissive_render_phases: Res<'w, ViewSortedRenderPhases<Transmissive3d>>,
     transparent_render_phases: Res<'w, ViewSortedRenderPhases<Transparent3d>>,
-    views: Query<'w, 's, (&'static ExtractedView, &'static RenderVisibleEntities)>,
+    views: Query<'w, 's, (&'static ExtractedView, Ref<'static, RenderVisibleEntities>)>,
     view_key_cache: Res<'w, ViewKeyCache>,
     specialized_material_pipeline_cache: ResMut<'w, SpecializedMaterialPipelineCache>,
     pending_mesh_material_queues: ResMut<'w, PendingMeshMaterialQueues>,
@@ -1057,7 +1059,11 @@ pub(crate) fn specialize_material_meshes(
                 continue;
             };
 
-            let Some(render_visible_mesh_entities) = visible_entities.get::<Mesh3d>() else {
+            let Some(candidates) = VisibleSpecializations::for_class::<Mesh3d>(
+                &dirty_specializations,
+                view.retained_view_entity,
+                visible_entities,
+            ) else {
                 continue;
             };
 
@@ -1085,11 +1091,9 @@ pub(crate) fn specialize_material_meshes(
                 pending_mesh_material_queues.prepare_for_new_frame(view.retained_view_entity);
 
             // Now process all meshes that need to be specialized.
-            for (render_entity, visible_entity) in dirty_specializations.iter_to_specialize(
-                view.retained_view_entity,
-                render_visible_mesh_entities,
-                &view_pending_mesh_material_queues.prev_frame,
-            ) {
+            for (render_entity, visible_entity) in
+                candidates.iter_to_specialize(&view_pending_mesh_material_queues.prev_frame)
+            {
                 if maybe_specialized_material_pipeline_cache
                     .as_ref()
                     .is_some_and(|specialized_material_pipeline_cache| {
@@ -1263,7 +1267,7 @@ pub fn queue_material_meshes(
     mut pending_mesh_material_queues: ResMut<PendingMeshMaterialQueues>,
     views: Query<(
         &ExtractedView,
-        &RenderVisibleEntities,
+        Ref<RenderVisibleEntities>,
         Has<ScreenSpaceTransmission>,
     )>,
     specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
@@ -1292,14 +1296,16 @@ pub fn queue_material_meshes(
             continue;
         };
 
-        let Some(render_visible_mesh_entities) = visible_entities.get::<Mesh3d>() else {
+        let Some(candidates) = VisibleSpecializations::for_class::<Mesh3d>(
+            &dirty_specializations,
+            view.retained_view_entity,
+            visible_entities,
+        ) else {
             continue;
         };
 
         // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
-        for &main_entity in dirty_specializations
-            .iter_to_dequeue(view.retained_view_entity, render_visible_mesh_entities)
-        {
+        for &main_entity in candidates.iter_to_dequeue() {
             opaque_phase.remove(main_entity);
             alpha_mask_phase.remove(main_entity);
             transmissive_phase.remove(Entity::PLACEHOLDER, main_entity);
@@ -1315,9 +1321,7 @@ pub fn queue_material_meshes(
             );
 
         // Now iterate through all newly-visible entities and those needing respecialization.
-        for (render_entity, visible_entity) in dirty_specializations.iter_to_queue(
-            view.retained_view_entity,
-            render_visible_mesh_entities,
+        for (render_entity, visible_entity) in candidates.iter_to_queue(
             &view_pending_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {

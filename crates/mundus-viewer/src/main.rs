@@ -653,6 +653,12 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         }
     }
     app.add_plugins(bevy_wilderness::streamed::StreamedTerrainPlugin);
+    if settings.reuse_changed_visible {
+        app.sub_app_mut(bevy::render::RenderApp)
+            .world_mut()
+            .resource_mut::<bevy::render::camera::DirtySpecializations>()
+            .reuse_changed_visible = true;
+    }
     let cull_receivers = settings
         .exterior_view
         .shadows

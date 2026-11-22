@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod changed_visible_tests;
 pub(crate) mod gpu_frame_timing;
 pub(crate) mod shadow_lod;
 pub(crate) mod static_group_hiz;

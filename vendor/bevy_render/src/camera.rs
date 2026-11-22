@@ -54,6 +54,9 @@ use bevy_window::{PrimaryWindow, Window, WindowCreated, WindowResized, WindowSca
 use itertools::Either;
 use wgpu::TextureFormat;
 
+mod changed_visible;
+pub use changed_visible::{ChangedVisibleCache, VisibleSpecializations};
+
 /// Main-pass color [`TextureFormat`] keyed by camera render entity.
 #[derive(Resource, Default, Deref, DerefMut)]
 pub struct CameraMainPassTextureFormats(pub EntityHashMap<TextureFormat>);
@@ -834,8 +837,11 @@ impl Default for MipBias {
 /// This handles 2D meshes, 3D meshes, and sprites. For 2D and 3D wireframes,
 /// see [`DirtyWireframeSpecializations`]. The reason for having two separate
 /// lists is that a single entity can have both a mesh and a wireframe.
-#[derive(Clone, Resource, Default)]
+#[derive(Clone, Resource, Default, Debug)]
 pub struct DirtySpecializations {
+    /// Reuse the ordered changed-visible intersection for PBR views within one frame.
+    pub reuse_changed_visible: bool,
+
     /// All renderable objects that must be re-specialized this frame.
     pub changed_renderables: MainEntityHashSet,
 
@@ -913,31 +919,8 @@ impl DirtySpecializations {
         render_view_visible_mesh_entities: &'a RenderVisibleEntitiesClass,
         last_frame_view_pending_queues: &'a HashSet<(Entity, MainEntity)>,
     ) -> impl Iterator<Item = (&'a Entity, &'a MainEntity)> {
-        (if self.must_wipe_specializations_for_view(view) {
-            Either::Left(render_view_visible_mesh_entities.iter_visible())
-        } else {
-            Either::Right(
-                render_view_visible_mesh_entities
-                    .added_entities()
-                    .iter()
-                    .map(|(entity, main_entity)| (entity, main_entity))
-                    .chain(self.changed_renderables.iter().filter_map(|main_entity| {
-                        self.entity_pair_from_visible_main_entity(
-                            render_view_visible_mesh_entities,
-                            main_entity,
-                        )
-                    })),
-            )
-        })
-        .chain(last_frame_view_pending_queues.iter().filter_map(
-            |(entity, main_entity)| {
-                if render_view_visible_mesh_entities.entity_pair_is_visible(*entity, *main_entity) {
-                    Some((entity, main_entity))
-                } else {
-                    None
-                }
-            },
-        ))
+        VisibleSpecializations::stock(self, view, render_view_visible_mesh_entities)
+            .iter_to_specialize(last_frame_view_pending_queues)
     }
 
     /// Iterates over all renderables that should be removed from the phase.
@@ -994,36 +977,10 @@ impl DirtySpecializations {
         last_frame_view_pending_queues: &'a HashSet<(Entity, MainEntity)>,
         mesh_instances_queued_this_iteration_scratch_space: &'a mut MainEntityHashSet,
     ) -> impl Iterator<Item = (&'a Entity, &'a MainEntity)> {
-        mesh_instances_queued_this_iteration_scratch_space.clear();
-
-        // Use `mesh_instances_queued_this_iteration_scratch_space` to avoid
-        // yielding the same mesh instance twice.
-        // Yielding a mesh instance twice would result in binning it twice,
-        // which is illegal.
-        (if self.must_wipe_specializations_for_view(view) {
-            Either::Left(render_visible_mesh_entities.iter_visible())
-        } else {
-            Either::Right(
-                render_visible_mesh_entities
-                    .added_entities()
-                    .iter()
-                    .map(|(entity, main_entity)| (entity, main_entity))
-                    .chain(self.changed_renderables.iter().filter_map(|main_entity| {
-                        self.entity_pair_from_visible_main_entity(
-                            render_visible_mesh_entities,
-                            main_entity,
-                        )
-                    })),
-            )
-        })
-        .chain(
-            last_frame_view_pending_queues
-                .iter()
-                .map(|(entity, main_entity)| (entity, main_entity)),
+        VisibleSpecializations::stock(self, view, render_visible_mesh_entities).iter_to_queue(
+            last_frame_view_pending_queues,
+            mesh_instances_queued_this_iteration_scratch_space,
         )
-        .filter(|(_, main_entity)| {
-            mesh_instances_queued_this_iteration_scratch_space.insert(**main_entity)
-        })
     }
 }
 
