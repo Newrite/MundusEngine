@@ -250,6 +250,18 @@ fn arm(
         return;
     }
     let ready = Arc::new(Ready::default());
+    if let Some(issue) = state.issue.clone() {
+        draws.observe_issue = Some(Box::new(
+            move |view, phase, mesh, indices, instances, args| {
+                if view == eye
+                    && phase == TypeId::of::<AlphaMask3dDeferred>()
+                    && issue.mesh == Some(mesh)
+                {
+                    issue.record(indices, instances, args);
+                }
+            },
+        ));
+    }
     loops.view = eye;
     loops.elapsed_ns = default();
     loops.indexed_runs = default();
@@ -266,6 +278,7 @@ fn finish(
     state: Res<Extracted>,
     sample: Res<Sample>,
     loops: Res<BinnedDrawLoopTiming>,
+    issue_target: Option<Res<issue::Target>>,
     mut ctx: RenderContext,
 ) {
     let eye = view.entity();
@@ -276,6 +289,9 @@ fn finish(
     let Some(ready) = &sample.0 else {
         return;
     };
+    if let (Some(issue), Some(target)) = (&state.issue, issue_target.as_deref()) {
+        issue.report(state.frame, state.row, eye, target);
+    }
     info!(
         "deferred ready inputs mesh_frame={} flight_row={} draws={:?} triangles_before_indirect={:?} unbatchable_encode_ns={:?}",
         state.frame,

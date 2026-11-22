@@ -191,6 +191,7 @@ fn draw<'w, P: BinnedPhaseItem + CachedRenderPipelinePhaseItem>(
             };
             let (model, instances, slot) =
                 models.deferred_model(entity, common.mesh, id, material_slot)?;
+            let bound_instances = instances.end - instances.start;
             let (args, offset) = source.try_bulk_arguments(&StaticIndexedDraw {
                 view,
                 phase: TypeId::of::<P>(),
@@ -204,9 +205,9 @@ fn draw<'w, P: BinnedPhaseItem + CachedRenderPipelinePhaseItem>(
                 instances,
                 slot: Some(slot),
             })?;
-            Some((model, material, args, offset))
+            Some((model, material, args, offset, bound_instances))
         })();
-        let Some((model, material, args, offset)) = accepted else {
+        let Some((model, material, args, offset, bound_instances)) = accepted else {
             counts[1] += 1;
             stock.draw(world, pass, view, &item)?;
             bound.stock();
@@ -230,6 +231,16 @@ fn draw<'w, P: BinnedPhaseItem + CachedRenderPipelinePhaseItem>(
         }
         draws.issued.fetch_add(1, Ordering::Relaxed);
         pass.draw_private_indexed_indirect(args, offset);
+        if let Some(observer) = draws.observe_issue.as_deref() {
+            observer(
+                view,
+                TypeId::of::<P>(),
+                common.mesh,
+                common.count,
+                bound_instances,
+                Some((args.id(), offset)),
+            );
+        }
         counts[0] += 1;
     }
     pass.record_private_bin(counts, ns, material_resolves);

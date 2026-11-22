@@ -1,6 +1,7 @@
 //! Opt-in current-depth rejection for rigid static groups in the forward main pass.
 //! All ordinary model and material commands execute before the final indexed draw.
 mod gpu;
+mod issue;
 mod mixed;
 pub(in crate::render) mod seed;
 mod staged;
@@ -76,6 +77,7 @@ pub(in crate::render) struct Extracted {
     calibrate_dispatch: bool,
     readback_busy: Arc<AtomicBool>,
     depth_capture: Option<std::path::PathBuf>,
+    issue: Option<Arc<issue::Sample>>,
 }
 struct Empty;
 impl StaticIndexedDrawSource for Empty {
@@ -189,6 +191,10 @@ struct StandardFragment {
     prepass: Option<Handle<Shader>>,
     deferred: Option<Handle<Shader>>,
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Installs independently configured static render paths and diagnostics"
+)]
 pub(crate) fn install(
     app: &mut App,
     budget: Duration,
@@ -197,6 +203,7 @@ pub(crate) fn install(
     flight_receipts: bool,
     native_mdi: bool,
     bulk_draw: bool,
+    target: Option<crate::config::MeshLodSelection>,
 ) {
     let settings = Settings {
         budget,
@@ -258,6 +265,9 @@ pub(crate) fn install(
         );
     }
     let render = app.sub_app_mut(RenderApp);
+    if let Some(target) = target {
+        render.insert_resource(issue::Target(target));
+    }
     if mixed {
         mixed::install(render, terrain_seed && native_mdi);
         if terrain_seed && native_mdi && bulk_draw {
@@ -363,9 +373,11 @@ fn extract(
     stream: Extract<Res<MeshStream>>,
     route: Extract<Option<Res<TerrainFlightRoute>>>,
     capture: Extract<Option<Res<SpawnCapture>>>,
+    issue_target: Option<Res<issue::Target>>,
 ) {
     let start = Instant::now();
     draws.source = Box::new(Empty);
+    draws.observe_issue = None;
     state.groups.clear();
     state.eye = surface
         .as_ref()
@@ -379,10 +391,23 @@ fn extract(
         .map(|c| c.depth_path());
     let fixed = capture.as_ref().and_then(|c| c.requested_frame()) == Some(state.frame);
     let flight_due = route.as_ref().is_some_and(|r| {
-        state.row != 0 && (r.first_return_row() == Some(state.row) || state.row.is_multiple_of(8))
+        state.row != 0
+            && (r.first_return_row() == Some(state.row)
+                || state.row.is_multiple_of(8)
+                || (issue_target.is_some() && r.standing_cut_row() == Some(state.row)))
     });
-    (state.calibrate_dispatch, state.sample) =
-        observation(fixed, flight_due, settings.flight_receipts);
+    (state.calibrate_dispatch, state.sample) = observation(
+        fixed,
+        flight_due,
+        settings.flight_receipts || issue_target.is_some(),
+    );
+    state.issue = issue_target
+        .filter(|_| state.sample && state.eye.is_some())
+        .map(|t| {
+            Arc::new(issue::Sample::new(
+                stream.confirmed_draw_lod(&t.0.mesh_id, t.0.level),
+            ))
+        });
     if !settings.mixed_deferred
         && !(terrain_seed.is_some()
             && kernels
@@ -700,13 +725,23 @@ fn readback(
         period
     });
     let result = read.clone();
+    let buffer_id = args.id();
     let copy_elapsed = copy_start.elapsed();
     encoder.map_buffer_on_submit(&read, wgpu::MapMode::Read, .., move |status| {
+        let hits = stage.as_ref().filter(|s| s.0 == staged::Stage::Deferred)
+            .and_then(|s| s.1.issue.as_ref()).and_then(|issue| issue.hits(buffer_id));
         if status.is_ok() && let Ok(data) = result.slice(..).get_mapped_range() {
             let mut totals = Counts::default();
-            for (receipt, words) in records.iter().zip(data.as_chunks::<20>().0) {
+            let mut mapped = issue::Mapped::default();
+            for (i, (receipt, words)) in records.iter().zip(data.as_chunks::<20>().0).enumerate() {
                 let args = std::array::from_fn(|i| u32::from_le_bytes(words[4*i..4*i+4].try_into().unwrap()));
                 totals.record(receipt, args);
+                if let Some(hits) = hits {
+                    mapped.record(receipt, args, hits[i].load(Relaxed));
+                }
+            }
+            if hits.is_some() {
+                mapped.report(frame, row);
             }
             let gpu_us=period.map(|period|{
                 let ticks=&data[length as usize..];
@@ -746,6 +781,8 @@ fn readback(
             }
             drop(data);
             result.unmap();
+        } else if hits.is_some() {
+            warn!("deferred mask map unavailable mesh_frame={frame} flight_row={row} status={status:?}");
         }
         busy.store(false, Relaxed);
     });
@@ -759,13 +796,18 @@ struct Counts {
     surviving: [u64; 6],
     invalid: u32,
 }
-impl Counts {
-    fn record(&mut self, receipt: &Receipt, args: [u32; 5]) {
-        let mut expected = receipt.command;
+impl Receipt {
+    fn valid(&self, args: [u32; 5]) -> bool {
+        let mut expected = self.command;
         if args[1] == 0 {
             expected[1] = 0;
         }
-        if args != expected {
+        args == expected
+    }
+}
+impl Counts {
+    fn record(&mut self, receipt: &Receipt, args: [u32; 5]) {
+        if !receipt.valid(args) {
             self.invalid += 1;
             return;
         }

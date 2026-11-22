@@ -4717,11 +4717,16 @@ pub trait StaticIndexedDrawSource: Send + Sync + 'static {
 #[derive(Resource)]
 pub struct StaticIndexedDraws {
     pub source: Box<dyn StaticIndexedDrawSource>,
+    /// Optional observer of indexed material subdraws after the tracked pass accepts them.
+    pub observe_issue: Option<Box<StaticIndexedIssueObserver>>,
     issued: AtomicU64,
 }
+/// View, phase, mesh, index count, bound instance count, and the actual indirect buffer/offset.
+pub type StaticIndexedIssueObserver =
+    dyn Fn(Entity, TypeId, AssetId<Mesh>, u32, u32, Option<(BufferId, u64)>) + Send + Sync;
 impl StaticIndexedDraws {
     pub fn new(source: Box<dyn StaticIndexedDrawSource>) -> Self {
-        Self { source, issued: AtomicU64::new(0) }
+        Self { source, observe_issue: None, issued: AtomicU64::new(0) }
     }
     /// Advances only when the ready mesh command chooses indexed-indirect arguments.
     pub fn issued(&self) -> u64 {
@@ -4788,6 +4793,11 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
                 source.issued.fetch_add(1, Ordering::Relaxed);
                 Some(args)
             },
+            |mesh, count, instances, args| {
+                if let Some(observer) = source.and_then(|s| s.observe_issue.as_deref()) {
+                    observer(view, TypeId::of::<P>(), mesh, count, instances, args);
+                }
+            },
         )
     }
 }
@@ -4848,6 +4858,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
                 lod
             },
             |_, _, _, _, _, _, _| None,
+            |_, _, _, _| {},
         )
     }
 }
@@ -4880,6 +4891,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
             pass,
             |_, _, _, _| None,
             |_, _, _, _, _, _, _| None,
+            |_, _, _, _| {},
         )
     }
 }
@@ -4907,6 +4919,7 @@ impl DrawMesh {
             &'w PipelineCache,
         ) -> Option<ShadowDrawGeometry<'w>>,
         indirect: impl FnOnce(AssetId<Mesh>, u32, u32, core::ops::Range<u32>, Option<StaticDrawSlot>,u32,BufferId) -> Option<(&'w Buffer, u64)>,
+        observe: impl FnOnce(AssetId<Mesh>, u32, u32, Option<(BufferId, u64)>),
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
@@ -4991,8 +5004,10 @@ impl DrawMesh {
                             && let Some((arguments, offset)) = indirect(mesh_asset_id, first, *count, batch_range.clone(), slot,index_buffer_slice.range.end,index_buffer_slice.buffer.id())
                         {
                             pass.draw_private_indexed_indirect(arguments, offset);
+                            observe(mesh_asset_id, *count, batch_range.end - batch_range.start, Some((arguments.id(), offset)));
                         } else {
                             pass.draw_indexed(first..(first + *count), vertices.start as i32, batch_range.clone());
+                            observe(mesh_asset_id, *count, batch_range.end - batch_range.start, None);
                         }
                     }
                     PhaseItemExtraIndex::IndirectParametersIndex {
