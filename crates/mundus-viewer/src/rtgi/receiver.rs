@@ -45,12 +45,40 @@ pub(super) struct Receiver {
     owner: Option<Owner>,
     pending: Option<(u64, Instant)>,
     sample: Option<(Vec3, Instant)>,
+    /// Last measured opaque surface inside the currently admitted field. Its
+    /// original depth submission time caps the entire wait for that field.
+    anchor: Option<(u64, Vec3, Instant)>,
     scheduled: Option<Instant>,
 }
 
 impl Receiver {
     pub fn target(&self) -> Option<Vec3> {
         self.sample.map(|(p, _)| p)
+    }
+
+    pub(super) fn supports(&self, revision: u64) -> bool {
+        self.anchor.is_some_and(|(id, ..)| id == revision)
+    }
+
+    fn refresh_anchor(
+        &mut self,
+        field: Option<(u64, mundus_world::Bounds)>,
+        previous: Option<(Vec3, Instant)>,
+        valid: impl Fn(Vec3, Instant) -> bool,
+    ) {
+        self.anchor = field.and_then(|(revision, bounds)| {
+            [
+                self.sample,
+                previous,
+                self.anchor
+                    .filter(|(id, ..)| *id == revision)
+                    .map(|(_, p, t)| (p, t)),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|&(p, t)| bounds.contains(p.to_array()) && valid(p, t))
+            .map(|(p, t)| (revision, p, t))
+        });
     }
 
     fn collect(&mut self, result: crate::render::viewport_depth::DepthResult) {
@@ -78,6 +106,7 @@ pub(super) fn update(
     mut receiver: ResMut<Receiver>,
     mut depth: ResMut<ViewportDepth>,
     rt: Res<super::Runtime>,
+    exterior: Res<super::exterior::Exterior>,
     pilot: Res<Pilot>,
     stream: Res<Stream>,
     eyes: Query<(Entity, &Camera, &Projection, &Transform, &RenderLayers), With<MainEye>>,
@@ -125,14 +154,22 @@ pub(super) fn update(
     let max_age = Duration::from_millis(settings.max_age_ms.into());
     let view_from_world = pose.to_matrix().inverse();
     let result = depth.take_result();
+    let previous = receiver.sample;
     if let Some(result) = result {
         receiver.collect(result);
     }
-    if receiver.sample.is_some_and(|(p, t)| {
-        now.duration_since(t) > max_age || !visible(p, view_from_world, projection)
-    }) {
+    let valid = |p, t| now.duration_since(t) <= max_age && visible(p, view_from_world, projection);
+    if receiver.sample.is_some_and(|(p, t)| !valid(p, t)) {
         receiver.sample = None;
     }
+    receiver.refresh_anchor(
+        exterior
+            .ready
+            .as_ref()
+            .map(|i| (exterior.serial, i.region.field)),
+        previous,
+        valid,
+    );
     if let Some(result) = result {
         debug!(
             "ray_irradiance receiver_sample id={} eye={:?} world={:?} depth={:?} accepted={:?} age_ms={:?}",
@@ -168,6 +205,35 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_samples_coalesce_without_extending_an_old_visible_surface() {
+        let start = Instant::now();
+        let lifetime = Duration::from_millis(600);
+        let field = mundus_world::Bounds {
+            min: [0.; 3],
+            max: [64.; 3],
+        };
+        let original = (Vec3::splat(30.), start);
+        let mut receiver = Receiver::default();
+        for (elapsed, x, held) in [(107, 70., true), (500, 136., true), (601, 200., false)] {
+            let now = start + Duration::from_millis(elapsed);
+            receiver.sample = Some((Vec3::new(x, 30., 30.), now));
+            receiver.refresh_anchor(
+                Some((7, field)),
+                (elapsed == 107).then_some(original),
+                |_, t| now.duration_since(t) <= lifetime,
+            );
+            assert_eq!(receiver.supports(7), held);
+            assert_eq!(receiver.target().unwrap().x, x);
+        }
+        receiver.refresh_anchor(Some((7, field)), Some(original), |_, _| true);
+        receiver.refresh_anchor(Some((8, field)), None, |_, _| true);
+        assert!(!receiver.supports(8));
+        receiver.refresh_anchor(Some((7, field)), Some(original), |_, _| true);
+        receiver.refresh_anchor(Some((7, field)), None, |_, _| false);
+        assert!(!receiver.supports(7));
+    }
 
     #[test]
     fn late_readback_cannot_repopulate_a_replaced_receiver_and_sky_withdraws() {
