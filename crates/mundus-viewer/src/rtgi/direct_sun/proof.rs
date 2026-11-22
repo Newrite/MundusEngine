@@ -1,5 +1,5 @@
 //! Native packed-room proof using the actual main-eye depth and linear HDR target.
-use super::{DirectSunSegments, FrameOwner, Settings};
+use super::{DirectSunSegments, FrameOwner, Settings, cost};
 use crate::{SceneIndex, stream::PlacementIdentity};
 use bevy::ecs::entity::ContainsEntity;
 use bevy::{
@@ -25,10 +25,12 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Resource, ExtractResource)]
 #[extract_app(RenderApp)]
-enum Phase {
+pub(super) enum Phase {
     #[default]
     Shadowed,
+    Held,
     SourceChanged,
+    Drain,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +40,9 @@ struct Sample {
     depth: [u32; 2],
     hdr: [f32; 2],
     generation: Option<u64>,
+    serial: Option<u64>,
+    settled: bool,
+    has_output: bool,
 }
 
 #[derive(Clone, Default, Resource)]
@@ -51,21 +56,32 @@ struct Route {
     dir: PathBuf,
     started: Instant,
     before: Option<Sample>,
+    hold: Option<Instant>,
+    direct: bool,
 }
 
-pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn install(
+    app: &mut App,
+    dir: PathBuf,
+    measure: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let direct = app
+        .sub_app(RenderApp)
+        .world()
+        .contains_resource::<Settings>();
     if app.world().resource::<SceneIndex>().0.id != "rt-sun-segments"
-        || !app
-            .sub_app(RenderApp)
-            .world()
-            .contains_resource::<Settings>()
+        || !app.world().contains_resource::<crate::rtgi::Runtime>()
+        || (!measure && !direct)
     {
         return Err(
-            "--ray-sun-route requires the packed rt-sun-segments fixture and direct_sun settings"
+            "RT sun proof requires the packed rt-sun-segments fixture with GI and the selected arm"
                 .into(),
         );
     }
     std::fs::create_dir(&dir)?;
+    if measure {
+        cost::install(app, &dir)?;
+    }
     let evidence = Evidence::default();
     app.insert_resource(evidence.clone())
         .init_resource::<Phase>()
@@ -74,6 +90,8 @@ pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn std::er
             dir,
             started: Instant::now(),
             before: None,
+            hold: None,
+            direct,
         })
         .add_systems(Update, check);
     app.sub_app_mut(RenderApp)
@@ -91,26 +109,46 @@ const CLEAR: [u32; 2] = [200, 90];
 
 fn read(
     mut ctx: RenderContext,
-    view: ViewQuery<(&DirectSunSegments, &ExtractedView, &ViewTarget)>,
-    owner: Res<FrameOwner>,
-    config: Res<Settings>,
+    view: ViewQuery<(Option<&DirectSunSegments>, &ExtractedView, &ViewTarget)>,
+    owner: Option<Res<FrameOwner>>,
+    config: Option<Res<Settings>>,
+    mut frame: Option<ResMut<cost::Frame>>,
+    mut last_read: Local<Option<(Phase, Instant)>>,
     device: Res<RenderDevice>,
     evidence: Res<Evidence>,
     phase: Res<Phase>,
 ) {
     let (result, view, target) = view.into_inner();
     let tex = target.main_texture();
-    if owner.1 != Some(view.retained_view_entity.main_entity.id())
+    if frame.is_some()
+        && matches!(*phase, Phase::Held | Phase::SourceChanged)
+        && last_read.is_some_and(|(previous, at)| {
+            previous == *phase && at.elapsed() < Duration::from_millis(250)
+        })
+    {
+        return;
+    }
+    if *phase == Phase::Drain
+        || frame
+            .as_ref()
+            .and_then(|f| f.eye)
+            .or_else(|| owner.as_ref().and_then(|o| o.1))
+            != Some(view.retained_view_entity.main_entity.id())
         || tex.format() != wgpu::TextureFormat::Rgba16Float
         || !tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
         || tex.width() != 320
         || tex.height() != 180
         || view.viewport != UVec4::new(0, 0, 320, 180)
-        || config.region_pixels != [96, 16]
+        || config.as_ref().is_some_and(|s| s.region_pixels != [96, 16])
+        || (config.is_some() && result.is_none())
         || evidence.sample.lock().unwrap().is_some()
         || evidence.busy.swap(true, Ordering::AcqRel)
     {
         return;
+    }
+    *last_read = Some((*phase, Instant::now()));
+    if let Some(frame) = frame.as_deref_mut() {
+        frame.proof_read = true;
     }
     let buffer = device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("RT sun pixel and HDR proof"),
@@ -119,10 +157,14 @@ fn read(
         mapped_at_creation: false,
     });
     let encoder = ctx.command_encoder();
-    encoder.copy_buffer_to_buffer(&result.0, 0, &buffer, 0, 16);
+    if let Some(result) = result {
+        encoder.copy_buffer_to_buffer(&result.0, 0, &buffer, 0, 16);
+    }
     for (i, [x, y]) in [CENTER, CLEAR].into_iter().enumerate() {
         let offset = 32 + 4 * u64::from((y - 82) * 96 + x - 112);
-        encoder.copy_buffer_to_buffer(&result.0, offset, &buffer, 16 + 4 * i as u64, 4);
+        if let Some(result) = result {
+            encoder.copy_buffer_to_buffer(&result.0, offset, &buffer, 16 + 4 * i as u64, 4);
+        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: tex,
@@ -147,7 +189,14 @@ fn read(
     }
     let evidence = evidence.clone();
     let stage = *phase;
-    let generation = owner.0.as_ref().map(|f| f.generation);
+    let generation = if let Some(owner) = owner {
+        owner.0.as_ref().map(|f| f.generation)
+    } else {
+        frame.as_ref().and_then(|f| f.current)
+    };
+    let serial = frame.as_ref().map(|f| f.serial);
+    let settled = frame.as_ref().is_none_or(|f| f.settled);
+    let has_output = result.is_some();
     let mapped = buffer.clone();
     encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, .., move |status| {
         if status.is_ok()
@@ -162,6 +211,9 @@ fn read(
                 depth: [word(16), word(20)],
                 hdr: [channel(256), channel(512)],
                 generation,
+                serial,
+                settled,
+                has_output,
             });
             drop(range);
             mapped.unmap();
@@ -187,12 +239,26 @@ fn check(
     mut route: ResMut<Route>,
     mut phase: ResMut<Phase>,
     evidence: Res<Evidence>,
+    cost: Option<Res<cost::Witness>>,
     draws: Query<(Entity, &PlacementIdentity)>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if route.started.elapsed() > Duration::from_secs(90) {
         error!("RT sun route timed out at {:?}", *phase);
         exit.write(AppExit::error());
+        return;
+    }
+    if *phase == Phase::Drain {
+        match cost.as_ref().unwrap().finish() {
+            Ok(true) => {
+                exit.write(AppExit::Success);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                error!("RT sun cost log: {e}");
+                exit.write(AppExit::error());
+            }
+        }
         return;
     }
     let Some(s) = evidence
@@ -210,25 +276,39 @@ fn check(
         return;
     }
     match *phase {
-        Phase::Shadowed => {
-            if s.rect != [112, 82, 96, 16] {
+        Phase::Shadowed | Phase::Held => {
+            if !s.settled || s.generation.is_none() || (route.direct && s.rect != [112, 82, 96, 16])
+            {
                 return;
             }
             let [shadow, clear] = s.depth;
-            if s.generation.is_none()
-                || shadow >> 31 != 1
-                || (shadow & 0x7fffffff) == 0
-                || clear == 0
-                || clear >> 31 != 0
+            if route.direct
+                && (!s.has_output
+                    || shadow >> 31 != 1
+                    || (shadow & 0x7fffffff) == 0
+                    || clear == 0
+                    || clear >> 31 != 0)
             {
                 error!("Expected a hardware blocker and clear control: {s:?}");
                 exit.write(AppExit::error());
                 return;
             }
-            if s.hdr[1] <= 0. || s.hdr[0] >= s.hdr[1] * 0.8 {
+            let valid = if route.direct {
+                s.hdr[0] < s.hdr[1] * 0.8
+            } else {
+                !s.has_output && (s.hdr[0] - s.hdr[1]).abs() <= 0.1 * s.hdr[1]
+            };
+            if s.hdr[1] <= 0. || !valid {
                 error!("RT blocker did not reach linear HDR: {s:?}");
                 exit.write(AppExit::error());
                 return;
+            }
+            if cost.is_some() {
+                let started = route.hold.get_or_insert_with(Instant::now);
+                if started.elapsed() < Duration::from_secs(3) {
+                    *phase = Phase::Held;
+                    return;
+                }
             }
             let mut blockers = draws
                 .iter()
@@ -244,12 +324,15 @@ fn check(
             info!("RT sun live source {s:?}");
             commands.entity(blocker).insert(NotShadowCaster);
             route.before = Some(s);
+            route.hold = None;
             *phase = Phase::SourceChanged;
         }
         Phase::SourceChanged => {
             let before = route.before.unwrap();
             if s.rect != [0; 4]
-                || s.hdr[0] <= before.hdr[0] + 0.15 * before.hdr[1]
+                || (route.direct && s.hdr[0] <= before.hdr[0] + 0.15 * before.hdr[1])
+                || (!route.direct
+                    && (s.has_output || (s.hdr[0] - before.hdr[0]).abs() > 0.1 * before.hdr[1]))
                 || (s.hdr[1] - before.hdr[1]).abs() > 0.1 * before.hdr[1]
             {
                 error!(
@@ -258,7 +341,13 @@ fn check(
                 exit.write(AppExit::error());
                 return;
             }
-            let receipt = serde_json::json!({"certified_generation":before.generation,"rect":before.rect,"depth_and_visibility":before.depth,
+            if cost.is_some()
+                && route.hold.get_or_insert_with(Instant::now).elapsed()
+                    < Duration::from_millis(500)
+            {
+                return;
+            }
+            let receipt = serde_json::json!({"certified_generation":before.generation,"direct_enabled":route.direct,"held_serial":before.serial,"stale_serial":s.serial,"rect":before.rect,"depth_and_visibility":before.depth,
             "shadowed_and_clear_hdr":before.hdr,"after_caster_change_rect":s.rect,"fallback_hdr":s.hdr});
             match std::fs::write(
                 route.dir.join("receiver.json"),
@@ -266,7 +355,11 @@ fn check(
             ) {
                 Ok(()) => {
                     info!("RT sun source withdrawal and stock fallback {s:?}");
-                    exit.write(AppExit::Success);
+                    if cost.is_some() {
+                        *phase = Phase::Drain;
+                    } else {
+                        exit.write(AppExit::Success);
+                    }
                 }
                 Err(error) => {
                     error!("RT sun proof write failed: {error}");
@@ -274,5 +367,6 @@ fn check(
                 }
             }
         }
+        Phase::Drain => unreachable!(),
     }
 }

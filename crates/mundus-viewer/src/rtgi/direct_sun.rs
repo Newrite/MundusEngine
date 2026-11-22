@@ -1,5 +1,6 @@
 //! Hardware direct-light visibility shares the TLAS and the physical hit metadata built for GI.
 //! The pilot only admits exact LOD0 opaque page draws with no terrain or uncertified primitives.
+mod cost;
 pub(crate) mod proof;
 use super::{Job, Owner, view::Published};
 use bevy::prelude::*;
@@ -328,11 +329,14 @@ fn allocate(
 }
 
 fn clear(views: Query<&DirectSunSegments>, mut context: RenderContext) {
+    let recorder = context.diagnostic_recorder();
+    let diagnostics = recorder.as_deref();
     for output in &views {
         // Clearing the header invalidates every old result even if this eye skips dispatch.
-        context
-            .command_encoder()
-            .clear_buffer(&output.0, 0, Some(32));
+        let encoder = context.command_encoder();
+        let span = diagnostics.time_span(encoder, "rt_sun_invalidate");
+        encoder.clear_buffer(&output.0, 0, Some(32));
+        span.end(encoder);
     }
 }
 
@@ -358,6 +362,7 @@ fn trace(
     lights: Query<(&MainEntity, &ExtractedDirectionalLight)>,
     device: Res<RenderDevice>,
     pipeline: Option<Res<TracePipeline>>,
+    cost: Option<ResMut<cost::Frame>>,
 ) {
     let (output, view, offset, prepass, msaa, override_size) = view.into_inner();
     let (Some(selection), Some(scene), Some(pipeline), Some(depth), Some(view_buffer)) = (
@@ -452,10 +457,14 @@ fn trace(
         layout: &pipeline.0.get_bind_group_layout(0),
         entries: &entries,
     });
+    if let Some(mut frame) = cost {
+        frame.issued = Some((scene.generation, params.size(), size.to_array()));
+    }
     let recorder = context.diagnostic_recorder();
     let encoder = context.command_encoder();
     let diagnostics = recorder.as_deref();
-    let span = diagnostics.time_span(encoder, "rt_sun_segments");
+    let span = diagnostics
+        .map(|recorder| recorder.job_time_span(encoder, "rt_sun_segments", scene.generation));
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("rt_sun_segments"),
@@ -465,7 +474,9 @@ fn trace(
         pass.set_bind_group(0, &bindings, &[]);
         pass.dispatch_workgroups(size.x.div_ceil(8), size.y.div_ceil(8), 1);
     }
-    span.end(encoder);
+    if let Some(span) = span {
+        span.end(encoder);
+    }
 }
 
 #[cfg(test)]

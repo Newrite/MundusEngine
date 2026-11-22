@@ -29,6 +29,7 @@ use std::{
 mod lighting;
 pub(crate) mod memory;
 mod views;
+pub(crate) use views::install as install_view_tags;
 
 const CAPACITY: usize = 8;
 
