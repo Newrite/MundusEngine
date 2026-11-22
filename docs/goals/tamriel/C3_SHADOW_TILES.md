@@ -147,7 +147,7 @@ The read-only stream visitor obtains the source from the exact current room and 
 
 ## In-viewer caster arena warm-up
 
-The optional `static_shadow_lod.cooked_upload` policy starts preparation from the viewer's actual exterior room and cooked placement snapshot. The worker prepares one world-coordinate arena for the fixed sun. Camera motion and camera replacement leave that shared geometry resident. A room, caster snapshot or sun-direction change revokes the prior preparation and retains the old physical allocation through its last queue submission. A non-identity room, absent cooked snapshot, unsupported caster or capacity miss leaves that room on the stock path.
+The optional `static_shadow_lod.cooked_upload` policy starts preparation from the viewer's actual exterior room and cooked placement snapshot. Camera motion, camera replacement and sun rotation preserve the world-space geometry allocation. A changed sun direction invalidates only the producing grid. Production tiles for a new direction require a separately rebuilt cook-page projection from the same immutable descriptors. A room or caster snapshot change retires the old physical allocation on its queue fence. A non-identity room, absent cooked snapshot, unsupported caster or capacity miss leaves that room on the stock path.
 
 ```json
 {
@@ -155,11 +155,13 @@ The optional `static_shadow_lod.cooked_upload` policy starts preparation from th
   "tile_links": 65536,
   "packet_bytes": 33554432,
   "gpu_bytes": 67108864,
-  "upload_bytes_per_frame": 524288,
+  "upload_write_bytes": 131072,
+  "upload_write_bound_us": 75,
+  "upload_in_flight_bytes": 524288,
   "upload_budget_us": 250
 }
 ```
 
-The render queue uploads each page's affine rows and conservative bounds into shared absolute ranges. Mesh buffers and full alpha mip chains are shared by source asset. The cursor can pause between aligned buffer ranges or within a texture row. The arena becomes current after queue acknowledgement. Native warm-up records allocation CPU time and the submitted bytes and CPU time for each upload frame. Tile raster receipts and terrain/dynamic overlay costs have separate ownership.
+The render queue uploads each page's affine rows and conservative bounds into shared absolute ranges. Mesh buffers and full alpha mip chains are shared by source asset. Admission checks the measured upper CPU cost of the next write against the time left in the frame. Per-operation copy size and outstanding padded buffer capacity bound staging. Multiple writes may fit the same frame, while GPU queue lag holds that capacity until its callbacks signal. The cursor can pause between aligned buffer ranges or within a texture row. The arena becomes current after all writes finish. The configuration above supplies initial diagnostic values, whose measured CPU bound and queue pressure belong in the native warm-up record. Tile raster receipts and terrain/dynamic overlay costs have separate ownership.
 
 The first composition pilot retains a complete stock array for per-point fallback. If a later fast path suppresses any stock draw, the overlay-only array cannot serve that role. That change needs whole-view certification for every participating material, geometry and receiver, or an independent complete stock result for the affected view. Fog, reflection, portal and unsupported-filter consumers continue to receive their complete stock depth.

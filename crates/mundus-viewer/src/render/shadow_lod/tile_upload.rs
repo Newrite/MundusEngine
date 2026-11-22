@@ -3,6 +3,7 @@
 use super::{
     tile_arena::{AlphaUpload, CasterArenaUpload},
     tile_payload::{ShadowPagePayloads, ShadowPageSource},
+    tile_transfer::{UploadQueue, WriteBudget, alpha_copy},
 };
 use bevy::render::{
     render_resource::{
@@ -16,11 +17,8 @@ use mundus_world::PlacementPageId;
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
 };
 
 pub struct ArenaMesh {
@@ -43,7 +41,14 @@ pub struct CasterArena {
 pub struct ArenaUploader {
     arena: CasterArena,
     pending: VecDeque<Upload>,
-    completed: Option<Arc<AtomicBool>>,
+    queue: UploadQueue,
+}
+
+#[derive(Default)]
+pub struct UploadProgress {
+    pub submitted_bytes: usize,
+    pub in_flight_bytes: usize,
+    pub max_write_cpu: Duration,
 }
 
 enum Upload {
@@ -179,44 +184,50 @@ impl ArenaUploader {
         Some(Self {
             arena,
             pending,
-            completed: None,
+            queue: UploadQueue::default(),
         })
     }
 
-    /// bounded byte transfers and a monotonic CPU deadline. An unfinished
-    /// writer keeps its exact aligned position for the following frame.
-    pub fn issue(&mut self, queue: &RenderQueue, bytes: usize, deadline: Instant) -> usize {
-        let mut remaining = bytes - bytes % 4;
-        while remaining >= 4 && Instant::now() < deadline {
+    /// Submit more writes while the measured upper cost fits this frame.
+    /// Byte limits cover one operation and outstanding queue memory.
+    pub fn issue(&mut self, queue: &RenderQueue, budget: WriteBudget) -> UploadProgress {
+        self.queue.reclaim();
+        let mut progress = UploadProgress::default();
+        while let Some(available) = budget.next_write(self.queue.bytes(), Instant::now()) {
             let Some(next) = self.pending.front_mut() else {
                 break;
             };
-            let (copied, done) = next.write(queue, remaining);
-            remaining -= copied;
+            let started = Instant::now();
+            let (copied, charge, done) = next.write(queue, available);
+            let cpu = started.elapsed();
+            self.queue.charge(charge);
+            progress.submitted_bytes += copied;
+            progress.max_write_cpu = progress.max_write_cpu.max(cpu);
             if done {
                 self.pending.pop_front();
             }
+            if cpu > budget.max_write_cpu || (copied == 0 && !done) {
+                break;
+            }
         }
-        bytes - bytes % 4 - remaining
+        progress.in_flight_bytes = self.queue.bytes();
+        progress
     }
 
     pub fn after_submit(&mut self, queue: &RenderQueue) {
-        if self.pending.is_empty() && self.completed.is_none() {
-            let done = Arc::new(AtomicBool::new(false));
-            self.completed = Some(done.clone());
+        if let Some(done) = self.queue.seal() {
             queue.on_submitted_work_done(move || {
                 done.store(true, Ordering::Release);
             });
         }
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.completed
-            .as_ref()
-            .is_some_and(|done| done.load(Ordering::Acquire))
+    pub fn is_ready(&mut self) -> bool {
+        self.queue.reclaim();
+        self.pending.is_empty() && self.queue.bytes() == 0
     }
 
-    pub fn publish(self) -> Option<CasterArena> {
+    pub fn publish(mut self) -> Option<CasterArena> {
         self.is_ready().then_some(self.arena)
     }
 }
@@ -231,7 +242,7 @@ impl Upload {
         }
     }
 
-    fn write(&mut self, queue: &RenderQueue, max: usize) -> (usize, bool) {
+    fn write(&mut self, queue: &RenderQueue, max: usize) -> (usize, usize, bool) {
         match self {
             Self::Buffer {
                 buffer,
@@ -248,7 +259,7 @@ impl Upload {
                     );
                     *cursor += count;
                 }
-                (count, *cursor == bytes.len())
+                (count, count, *cursor == bytes.len())
             }
             Self::Alpha {
                 texture,
@@ -259,47 +270,40 @@ impl Upload {
             } => {
                 let width = (image.layout.width >> *mip).max(1);
                 let height = (image.layout.height >> *mip).max(1);
-                let x = *in_mip % width;
-                let y = *in_mip / width;
-                let pixels = (max / 4).min(u32::MAX as usize) as u32;
-                let rows = if x == 0 {
-                    (pixels / width).min(height - y)
-                } else {
-                    0
+                let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+                let Some(copy) = alpha_copy(width, height, *in_mip, max, alignment) else {
+                    return (0, 0, false);
                 };
-                let (write_width, write_height) = if rows != 0 {
-                    (width, rows)
-                } else {
-                    (pixels.min(width - x), 1)
-                };
-                let copied = u64::from(write_width) * u64::from(write_height);
-                let bytes = (copied * 4) as usize;
                 queue.write_texture(
                     TexelCopyTextureInfo {
                         texture,
                         mip_level: *mip,
-                        origin: Origin3d { x, y, z: 0 },
+                        origin: Origin3d {
+                            x: copy.x,
+                            y: copy.y,
+                            z: 0,
+                        },
                         aspect: TextureAspect::All,
                     },
-                    &image.data[*byte..*byte + bytes],
+                    &image.data[*byte..*byte + copy.bytes],
                     TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(write_width * 4),
-                        rows_per_image: Some(write_height),
+                        bytes_per_row: Some(copy.width * 4),
+                        rows_per_image: Some(copy.height),
                     },
                     Extent3d {
-                        width: write_width,
-                        height: write_height,
+                        width: copy.width,
+                        height: copy.height,
                         depth_or_array_layers: 1,
                     },
                 );
-                *byte += bytes;
-                *in_mip += copied as u32;
+                *byte += copy.bytes;
+                *in_mip += copy.width * copy.height;
                 if *in_mip == width * height {
                     *mip += 1;
                     *in_mip = 0;
                 }
-                (bytes, *mip == image.layout.mip_count)
+                (copy.bytes, copy.charge, *mip == image.layout.mip_count)
             }
         }
     }
