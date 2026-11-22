@@ -25,13 +25,6 @@ pub fn observe_resolution<F: DlssFeature>(app: &mut App) {
     );
 }
 
-pub fn gpu_pass_ms(store: &bevy::diagnostic::DiagnosticsStore, suffix: &str) -> Option<f64> {
-    store
-        .iter()
-        .find(|d| d.path().as_str().ends_with(suffix))?
-        .value()
-}
-
 // Bevy publishes this override from the initialized NGX context. The viewport keeps
 // the physical output size. Log the pair again after a resize.
 fn report_resolution<F: DlssFeature>(

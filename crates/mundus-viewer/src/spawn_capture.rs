@@ -12,9 +12,13 @@ use std::{
 
 use bevy::{
     app::AppExit,
+    diagnostic::DiagnosticsStore,
     ecs::system::SystemParam,
     prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    render::{
+        diagnostic::RenderDiagnosticsPlugin,
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+    },
 };
 
 use crate::{
@@ -46,6 +50,7 @@ pub(crate) struct SpawnCapture {
     path: PathBuf,
     wait_for_terrain: bool,
     wait_for_ray: Option<RayWait>,
+    wait_for_sun_fog: bool,
     started: Instant,
     progress: Progress,
     complete: Arc<AtomicBool>,
@@ -62,12 +67,17 @@ pub(crate) fn install(
     path: PathBuf,
     wait_for_terrain: bool,
     wait_for_ray: Option<RayWait>,
+    wait_for_sun_fog: bool,
 ) -> Arc<AtomicBool> {
+    if wait_for_sun_fog && !app.is_plugin_added::<RenderDiagnosticsPlugin>() {
+        app.add_plugins(RenderDiagnosticsPlugin);
+    }
     let complete = Arc::new(AtomicBool::new(false));
     app.insert_resource(SpawnCapture {
         path,
         wait_for_terrain,
         wait_for_ray,
+        wait_for_sun_fog,
         started: Instant::now(),
         progress: Progress::Settling(0),
         complete: complete.clone(),
@@ -83,6 +93,7 @@ struct CaptureStreams<'w> {
     meshes: Res<'w, MeshStream>,
     terrain: Res<'w, terrain::TerrainStream>,
     ray: Option<Res<'w, crate::rtgi::Published>>,
+    diagnostics: Option<Res<'w, DiagnosticsStore>>,
 }
 
 fn request_capture(
@@ -91,7 +102,6 @@ fn request_capture(
     pilot: Res<Pilot>,
     streams: CaptureStreams,
     #[cfg(feature = "dlaa")] dlaa: Query<(), With<bevy::anti_alias::dlss::Dlss>>,
-    #[cfg(feature = "dlaa")] diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if matches!(capture.progress, Progress::Finished) {
@@ -109,14 +119,24 @@ fn request_capture(
         meshes,
         terrain,
         ray,
+        diagnostics,
     } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
     let ray_ready = capture.ray_ready(ray.as_deref());
+    let wait_for_sun_fog = capture.wait_for_sun_fog;
+    let sun_fog_ms = if wait_for_sun_fog {
+        diagnostics
+            .as_deref()
+            .and_then(|store| gpu_pass_ms(store, "/sun_volumetric_fog/elapsed_gpu"))
+    } else {
+        None
+    };
     let Progress::Settling(frames) = &mut capture.progress else {
         return;
     };
     let ready = stream.ready(&pilot.space)
         && ray_ready
+        && (!wait_for_sun_fog || sun_fog_ms.is_some())
         && textures.settled()
         && meshes.settled()
         && (!wait_for_terrain
@@ -126,12 +146,17 @@ fn request_capture(
     }
     #[cfg(feature = "dlaa")]
     if !dlaa.is_empty() {
-        let Some(ms) = crate::dlaa::gpu_pass_ms(&diagnostics, "/dlss_super_resolution/elapsed_gpu")
+        let Some(ms) = diagnostics
+            .as_deref()
+            .and_then(|store| gpu_pass_ms(store, "/dlss_super_resolution/elapsed_gpu"))
         else {
             *frames = SETTLED_FRAMES - 1;
             return;
         };
         info!("spawn capture confirmed native DLAA GPU pass {ms} ms");
+    }
+    if let Some(ms) = sun_fog_ms {
+        info!("spawn capture confirmed native sun volumetric fog GPU span {ms} ms");
     }
     if wait_for_terrain {
         let coverage =
@@ -174,6 +199,14 @@ fn request_capture(
             }
         },
     );
+}
+
+fn gpu_pass_ms(store: &DiagnosticsStore, suffix: &str) -> Option<f64> {
+    let sample = store
+        .iter()
+        .find(|diagnostic| diagnostic.path().as_str().ends_with(suffix))?
+        .value()?;
+    (sample.is_finite() && sample >= 0.0).then_some(sample)
 }
 
 impl SpawnCapture {
@@ -232,6 +265,7 @@ mod tests {
             path,
             wait_for_terrain: false,
             wait_for_ray: None,
+            wait_for_sun_fog: false,
             started: Instant::now(),
             progress: Progress::Capturing(1),
             complete: Arc::new(AtomicBool::new(false)),

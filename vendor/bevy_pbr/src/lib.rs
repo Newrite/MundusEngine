@@ -77,7 +77,7 @@ pub use render::*;
 pub use ssao::*;
 pub use ssr::*;
 pub use transmission::*;
-pub use volumetric_fog::{SunVolumetricFog, VolumetricFogPlugin};
+pub use volumetric_fog::{SunVolumetricFog, SunVolumetricFogResolution, VolumetricFogPlugin};
 
 /// The PBR prelude.
 ///

@@ -49,6 +49,7 @@ use render::{volumetric_fog, VolumetricFogPipeline, VolumetricFogUniformBuffer};
 
 use crate::{volumetric_fog::render::init_volumetric_fog_pipeline, MeshPipelineSystems};
 
+mod half_resolution;
 pub mod render;
 
 /// A plugin that implements volumetric fog.
@@ -60,6 +61,8 @@ pub struct VolumetricFogPlugin;
 /// bounded by both ray distance and the current cascades.
 #[derive(Clone, Copy, Component)]
 pub struct SunVolumetricFog {
+    /// Resolution of the scattering march relative to the main pass.
+    pub resolution: SunVolumetricFogResolution,
     /// Maximum world-space integration length along a view ray.
     pub distance_meters: f32,
     /// Sum of absorption and scattering coefficients per meter.
@@ -68,6 +71,16 @@ pub struct SunVolumetricFog {
     pub scattering_albedo: f32,
     /// Henyey–Greenstein asymmetry parameter, strictly between -1 and 1.
     pub anisotropy: f32,
+}
+
+/// Sampling resolution of a homogeneous sun medium.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SunVolumetricFogResolution {
+    /// March and composite directly into the main view at its pixel grid.
+    #[default]
+    Full,
+    /// March a ceil-half-sized grid and resolve against opaque depth.
+    Half,
 }
 
 #[derive(Resource)]
@@ -79,6 +92,7 @@ pub struct FogAssets {
 impl Plugin for VolumetricFogPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "volumetric_fog.wesl");
+        embedded_asset!(app, "sun_fog_resolve.wesl");
 
         let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
         let plane_mesh = meshes.add(Plane3d::new(Vec3::Z, Vec2::ONE).mesh());
@@ -111,6 +125,7 @@ impl Plugin for VolumetricFogPlugin {
                 (
                     render::prepare_volumetric_fog_pipelines.in_set(RenderSystems::Prepare),
                     render::prepare_volumetric_fog_uniforms.in_set(RenderSystems::Prepare),
+                    half_resolution::prepare_targets.in_set(RenderSystems::PrepareResources),
                     render::prepare_view_depth_textures_for_volumetric_fog
                         .in_set(RenderSystems::Prepare)
                         .before(prepare_core_3d_depth_textures),
@@ -134,9 +149,10 @@ impl SyncComponent<RenderApp, VolumetricFogPlugin> for VolumetricFog {
         Self,
         render::ViewVolumetricFogPipelines,
         render::ViewVolumetricFog,
+        half_resolution::SunFogTargets,
     );
 }
 
 impl SyncComponent<RenderApp, VolumetricFogPlugin> for SunVolumetricFog {
-    type Target = Self;
+    type Target = (Self, half_resolution::SunFogTargets);
 }
