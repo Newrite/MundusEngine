@@ -1,0 +1,132 @@
+{
+  "camera_far_meters": 18000.0,
+  "exterior_atmosphere": {
+    "exposure_ev100": 13.4
+  },
+  "exterior_water": {
+    "roughness": 0.24
+  },
+  "exterior_shadows": {
+    "cascade_count": 4,
+    "first_cascade_far_meters": 40.0,
+    "c3_receiver_culling": true
+  },
+  "static_shadow_lod": {
+    "mesh_ids": [
+      "woody-alder-crown",
+      "silver-birch-crown",
+      "alpine-snag-crown",
+      "coast-spruce-crown",
+      "highland-fir-crown",
+      "valley-oak-crown",
+      "valley-oak-trunk",
+      "woody-alder-trunk",
+      "coast-spruce-trunk",
+      "silver-birch-trunk"
+    ],
+    "max_error_texels": 0.5,
+    "prefetch_gpu_bytes": 131072,
+    "retain_ready_tiers": true
+  },
+  "terrain_grass": {
+    "radius_meters": 112.0,
+    "density_scale": 1.0,
+    "instance_gpu_bytes": 24000000
+  },
+  "terrain_colors": {
+    "0": [
+      0.23,
+      0.37,
+      0.13
+    ],
+    "1": [
+      0.4,
+      0.37,
+      0.2
+    ],
+    "2": [
+      0.34,
+      0.34,
+      0.34
+    ],
+    "3": [
+      0.16,
+      0.22,
+      0.13
+    ],
+    "4": [
+      0.53,
+      0.49,
+      0.35
+    ],
+    "5": [
+      0.35,
+      0.36,
+      0.26
+    ],
+    "6": [
+      0.79,
+      0.82,
+      0.85
+    ]
+  },
+  "texture": {
+    "gpu_bytes": 201326592,
+    "read_bytes": 50331648
+  },
+  "mesh": {
+    "gpu_bytes": 134217728,
+    "read_bytes": 33554432
+  },
+  "static_mesh_batch_gpu_bytes": 100663296,
+  "static_mesh_batch_cell_meters": 128,
+  "static_mesh_batch_spatial_lod": true,
+  "terrain_detail_radius_meters": 112.0,
+  "terrain_coarse_jobs": 4,
+  "terrain": {
+    "gpu_bytes": 268435456,
+    "read_bytes": 50331648
+  },
+  "terrain_overview": {
+    "gpu_bytes": 50331648,
+    "read_bytes": 12582912
+  },
+  "window": {
+    "resolution": [
+      3440,
+      1440
+    ],
+    "present_mode": "auto_vsync"
+  },
+  "profiling": {
+    "tracy": false
+  },
+  "mesh_schedule_budget_us": 1000,
+  "terrain_residency_budget_us": 1000,
+  "terrain_overview_stall_timeout_ms": 200,
+  "mesh_retained_detail_bytes": 2097152,
+  "terrain_publish_before_motion": true,
+  "dlaa": true,
+  "ray_irradiance": {
+    "far_sun": true,
+    "scene_read_bytes": 4194304,
+    "rigid_albedo_material": "talus-block",
+    "build_budget_us": 600,
+    "gpu_budget_us": 300,
+    "field_meters": 64.0,
+    "receiver": {
+      "viewport_uv": [
+        0.5,
+        0.8
+      ],
+      "sample_period_ms": 100,
+      "max_age_ms": 600,
+      "hdr_control_pixel": [
+        1600,
+        1152
+      ]
+    },
+    "grass_clearance_budget_us": 600
+  },
+  "placement_page_apply_budget_us": 3000
+}

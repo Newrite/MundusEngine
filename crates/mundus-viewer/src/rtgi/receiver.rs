@@ -18,12 +18,26 @@ use std::{
 pub(super) struct Settings {
     viewport_uv: [f32; 2],
     sample_period_ms: u32,
+    /// Also read this physical control pixel and the receiver from the pre-DLAA HDR target.
+    hdr_control_pixel: Option<[u32; 2]>,
+    /// Zero only this runtime probe's RGB term during a paired HDR control run.
+    #[serde(default)]
+    hdr_mute_probe_rgb: bool,
     max_age_ms: u32,
 }
 
 impl Settings {
+    pub(super) fn max_age(self) -> Duration {
+        Duration::from_millis(self.max_age_ms.into())
+    }
+
+    pub(super) fn probe_intensity(self) -> f32 {
+        if self.hdr_mute_probe_rgb { 0. } else { 1. }
+    }
+
     pub fn valid(self) -> bool {
         self.viewport_uv.into_iter().all(|x| (0.0..1.).contains(&x))
+            && (!self.hdr_mute_probe_rgb || self.hdr_control_pixel.is_some())
             && self.sample_period_ms > 0
             && self.max_age_ms >= self.sample_period_ms
     }
@@ -62,6 +76,34 @@ impl Receiver {
 
     pub(super) fn supports(&self, revision: u64) -> bool {
         self.anchor.is_some_and(|(id, ..)| id == revision)
+    }
+
+    /// Returns the original depth submission, scoped to the published exterior owner.
+    /// An eye can retain a sample from a different field from its latest request.
+    pub(super) fn diagnostic_anchor(
+        &self,
+        volume: &super::Owner,
+        field_revision: u64,
+        input: &super::exterior::Input,
+    ) -> Option<(Vec3, Instant)> {
+        let owner = self.owner.as_ref()?;
+        let (revision, point, submitted) = self.anchor?;
+        let (key, _) = input.terrain.as_ref()?;
+        (revision == field_revision
+            && revision == volume.exterior_revision
+            && owner.eye == volume.eye
+            && owner.space == volume.space
+            && owner.root == key.root
+            && owner.room_revision == volume.revision
+            && owner.crossing == volume.crossing
+            && Arc::ptr_eq(&owner.source, &input.source)
+            && owner
+                .layers
+                .iter()
+                .filter(|l| *l != 0)
+                .eq(volume.layers.iter().filter(|l| *l != 0))
+            && input.region.field.contains(point.to_array()))
+        .then_some((point, submitted))
     }
 
     fn refresh_anchor(
@@ -155,7 +197,7 @@ pub(super) fn update(
     }
     let settings = rt.settings.receiver.unwrap();
     let now = Instant::now();
-    let max_age = Duration::from_millis(settings.max_age_ms.into());
+    let max_age = settings.max_age();
     let view_from_world = pose.to_matrix().inverse();
     let result = depth.take_result();
     let previous = receiver.sample;
@@ -200,7 +242,11 @@ pub(super) fn update(
             .scheduled
             .is_none_or(|t| now.duration_since(t) >= cadence)
     {
-        let id = depth.submit_viewport(eye, Vec2::from_array(settings.viewport_uv));
+        let id = depth.submit_viewport(
+            eye,
+            Vec2::from_array(settings.viewport_uv),
+            settings.hdr_control_pixel.map(UVec2::from_array),
+        );
         receiver.pending = Some((id, now));
         receiver.scheduled = Some(now);
     }
@@ -209,6 +255,24 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muting_probe_rgb_requires_an_explicit_hdr_pair() {
+        let mut settings = Settings {
+            viewport_uv: [0.5; 2],
+            sample_period_ms: 1,
+            max_age_ms: 1,
+            hdr_control_pixel: None,
+            hdr_mute_probe_rgb: false,
+        };
+        assert!(settings.valid());
+        assert_eq!(settings.probe_intensity(), 1.);
+        settings.hdr_mute_probe_rgb = true;
+        assert!(!settings.valid());
+        settings.hdr_control_pixel = Some([0, 0]);
+        assert!(settings.valid());
+        assert_eq!(settings.probe_intensity(), 0.);
+    }
 
     #[test]
     fn unrelated_samples_coalesce_without_extending_an_old_visible_surface() {
