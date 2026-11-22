@@ -385,7 +385,7 @@ impl Plugin for MaterialsPlugin {
                 .allow_ambiguous_resource::<PendingMeshMaterialQueues>()
                 .init_gpu_resource::<PendingShadowQueues>()
                 .allow_ambiguous_resource::<PendingShadowQueues>()
-                .add_render_command::<Shadow, DrawMaterialShadow>()
+                .add_render_command::<Shadow, DrawPrepass<DrawShadowMesh>>()
                 .add_render_command::<Shadow, DrawDepthOnlyPrepass<DrawShadowMesh>>()
                 .add_render_command::<Transparent3d, DrawMaterial>()
                 .add_render_command::<Opaque3d, DrawMaterial>()
@@ -1769,7 +1769,7 @@ where
             .id::<DrawPrepass>();
         let draw_shadows = shadow_draw_functions
             .read()
-            .id::<DrawMaterialShadow>();
+            .id::<DrawPrepass<DrawShadowMesh>>();
         let draw_shadows_depth_only = shadow_draw_functions
             .read()
             .id::<DrawDepthOnlyPrepass<DrawShadowMesh>>();

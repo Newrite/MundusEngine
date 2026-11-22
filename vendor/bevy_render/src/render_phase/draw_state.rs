@@ -4,7 +4,8 @@ use super::indirect_runs::{
 use crate::{
     diagnostic::internal::{Pass, PassKind, WritePipelineStatistics, WriteTimestamp},
     render_resource::{
-        BindGroup, BindGroupId, Buffer, BufferId, BufferSlice, RenderPipeline, RenderPipelineId,
+        BindGroup, BindGroupId, Buffer, BufferId, BufferSlice, CachedRenderPipelineId,
+        RenderPipeline, RenderPipelineId,
     },
     renderer::RenderDevice,
 };
@@ -13,6 +14,9 @@ use bevy_color::LinearRgba;
 use bevy_utils::default;
 use core::ops::Range;
 use wgpu::{IndexFormat, QuerySet, RenderPass};
+
+mod pipeline_binding;
+use pipeline_binding::PipelineBinding;
 
 #[cfg(feature = "detailed_trace")]
 use bevy_log::trace;
@@ -121,6 +125,7 @@ impl DrawState {
 pub struct TrackedRenderPass<'a> {
     pass: RenderPass<'a>,
     state: DrawState,
+    pipeline_binding: PipelineBinding<CachedRenderPipelineId, &'a RenderPipeline>,
     runs: Option<Box<IndexedRuns<BufferId>>>,
     private_batch: Option<PrivateBatch<&'a Buffer>>,
 }
@@ -138,6 +143,7 @@ impl<'a> TrackedRenderPass<'a> {
                 ..default()
             },
             pass,
+            pipeline_binding: PipelineBinding::Immediate,
             runs: None,
             private_batch: None,
         }
@@ -145,13 +151,28 @@ impl<'a> TrackedRenderPass<'a> {
 
     #[inline]
     fn command(&mut self, change: Change) -> &mut RenderPass<'a> {
-        self.command_observed(change, |_| {})
+        if let Some(pipeline) = self.pipeline_binding.take_before(change) {
+            self.bind_pipeline(pipeline);
+        }
+        self.record_change(change);
+        &mut self.pass
     }
 
     #[inline]
     fn command_observed(
-        &mut self, change: Change, observe: impl FnOnce(&mut IndexedRuns<BufferId>),
+        &mut self,
+        change: Change,
+        observe: impl FnOnce(&mut IndexedRuns<BufferId>),
     ) -> &mut RenderPass<'a> {
+        self.command(change);
+        if let Some(runs) = self.runs.as_mut() {
+            observe(runs);
+        }
+        &mut self.pass
+    }
+
+    #[inline]
+    fn record_change(&mut self, change: Change) {
         if let Some(batch) = &mut self.private_batch
             && let Some(span) = batch.barrier(change)
         {
@@ -159,9 +180,34 @@ impl<'a> TrackedRenderPass<'a> {
         }
         if let Some(runs) = self.runs.as_mut() {
             runs.change(change);
-            observe(runs);
         }
-        &mut self.pass
+    }
+
+    /// Defer stock phase item pipeline requests until a draw or other observing command.
+    /// Start before encoding draws in a pass that can use certified compatible variants.
+    pub fn start_pipeline_deferral(&mut self) {
+        if self.private_batch.is_none()
+            && matches!(self.pipeline_binding, PipelineBinding::Immediate)
+        {
+            self.pipeline_binding = PipelineBinding::Deferred(None);
+        }
+    }
+
+    /// End deferral at the end of the draw scope, discarding any unused pipeline request.
+    pub fn end_pipeline_deferral(&mut self) {
+        self.pipeline_binding = PipelineBinding::Immediate;
+    }
+
+    fn keep_pipeline_immediate(&mut self) {
+        self.flush_pending_pipeline();
+        self.end_pipeline_deferral();
+    }
+
+    #[inline]
+    fn flush_pending_pipeline(&mut self) {
+        if let Some(pipeline) = self.pipeline_binding.take() {
+            self.bind_pipeline(pipeline);
+        }
     }
 
     /// Begin a temporary command census on this render pass.
@@ -198,6 +244,8 @@ impl<'a> TrackedRenderPass<'a> {
     }
 
     pub(super) fn start_private_batch(&mut self, device_limit: u32) {
+        // A queued private draw must retain its physical pipeline until it is issued.
+        self.keep_pipeline_immediate();
         self.private_batch = Some(PrivateBatch::new(device_limit));
     }
 
@@ -228,6 +276,7 @@ impl<'a> TrackedRenderPass<'a> {
     /// Issue the individually verified private indexed command under the original draw semantics.
     /// The sampled deferred stock tuple binds view, empty view, model and material at 0..4.
     pub fn draw_private_indexed_indirect(&mut self, buffer: &'a Buffer, offset: u64) {
+        self.flush_pending_pipeline();
         if self.runs.is_some() || self.private_batch.is_some() {
             let complete = self.state.pipeline.is_some()
                 && self
@@ -274,8 +323,11 @@ impl<'a> TrackedRenderPass<'a> {
     /// Function invalidates internal tracking state,
     /// some redundant pipeline operations may not be skipped.
     pub fn wgpu_pass(&mut self) -> &mut RenderPass<'a> {
+        self.command(Change::RawAccess);
+        // Raw commands can set immediates, which depend on pipeline layout transitions.
+        self.end_pipeline_deferral();
         self.state.reset_tracking();
-        self.command(Change::RawAccess)
+        &mut self.pass
     }
 
     /// Sets the active [`RenderPipeline`].
@@ -284,10 +336,41 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_render_pipeline(&mut self, pipeline: &'a RenderPipeline) {
         #[cfg(feature = "detailed_trace")]
         trace!("set pipeline: {:?}", pipeline);
+        self.flush_pending_pipeline();
+        self.bind_pipeline(pipeline);
+    }
+
+    pub(super) fn set_item_pipeline(
+        &mut self,
+        id: CachedRenderPipelineId,
+        pipeline: &'a RenderPipeline,
+    ) {
+        if let Some(pipeline) = self.pipeline_binding.request(id, pipeline) {
+            self.bind_pipeline(pipeline);
+        }
+    }
+
+    /// Set a variant that shares the stock pipeline's layout. While deferring,
+    /// this can replace a pending request for that exact stock pipeline.
+    pub fn set_compatible_pipeline_variant(
+        &mut self,
+        stock: CachedRenderPipelineId,
+        variant: &'a RenderPipeline,
+    ) {
+        if !self.pipeline_binding.replace(stock, variant) {
+            self.set_render_pipeline(variant);
+        }
+    }
+
+    #[inline]
+    fn bind_pipeline(&mut self, pipeline: &'a RenderPipeline) {
+        #[cfg(feature = "detailed_trace")]
+        trace!("bind pipeline: {:?}", pipeline);
         if self.state.is_pipeline_set(pipeline.id()) {
             return;
         }
-        self.command(Change::Pipeline).set_pipeline(pipeline);
+        self.record_change(Change::Pipeline);
+        self.pass.set_pipeline(pipeline);
         self.state.set_pipeline(pipeline.id());
     }
 
@@ -394,8 +477,16 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!("draw: {:?} {:?}", vertices, instances);
         self.command_observed(Change::OtherDraw, |runs| {
-            runs.direct([0, vertices.start, vertices.end, 0, instances.start, instances.end]);
-        }).draw(vertices, instances);
+            runs.direct([
+                0,
+                vertices.start,
+                vertices.end,
+                0,
+                instances.start,
+                instances.end,
+            ]);
+        })
+        .draw(vertices, instances);
     }
 
     /// Draws using a mesh pipeline.
@@ -517,8 +608,16 @@ impl<'a> TrackedRenderPass<'a> {
             indices, base_vertex, instances
         );
         self.command_observed(Change::OtherDraw, |runs| {
-            runs.direct([1, indices.start, indices.end, base_vertex as u32, instances.start, instances.end]);
-        }).draw_indexed(indices, base_vertex, instances);
+            runs.direct([
+                1,
+                indices.start,
+                indices.end,
+                base_vertex as u32,
+                instances.start,
+                instances.end,
+            ]);
+        })
+        .draw_indexed(indices, base_vertex, instances);
     }
 
     /// Draws primitives from the active vertex buffer(s) based on the contents of the
@@ -763,6 +862,9 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         #[cfg(feature = "detailed_trace")]
         trace!("set immediates offset: {} data.len: {}", offset, data.len());
+        // wgpu can clear immediates when changing layouts. Keep those transitions
+        // once a command starts relying on immediate data.
+        self.keep_pipeline_immediate();
         self.command(Change::OtherCommand)
             .set_immediates(offset, data);
     }
