@@ -1,4 +1,5 @@
-//! One-shot native proof of the actual owned cascade layer on the screenshot frame.
+//! One-shot native proof of the actual owned cascade layer on the capture frame.
+mod first_return;
 use super::Candidates;
 use bevy::{
     core_pipeline::{Core3d, Core3dSystems},
@@ -22,6 +23,9 @@ pub(super) fn install(app: &mut App) {
     let Some(path) = std::env::var_os("MUNDUS_C3_DEPTH_PROBE") else {
         return;
     };
+    if let Some(png) = std::env::var_os("MUNDUS_C3_FIRST_RETURN_PNG") {
+        first_return::install(app, png.into());
+    }
     app.sub_app_mut(RenderApp)
         .insert_resource(Output(path.into()))
         .init_resource::<ShadowPassTimeProbe>()
