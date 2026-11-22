@@ -38,6 +38,7 @@ pub(super) struct Table {
     records: Option<Arc<Vec<Receipt>>>,
     costs: Arc<CpuCost>,
     sample: bool,
+    calibrate_dispatch: bool,
     fingerprint: u64,
     failures: [[AtomicU32; 4]; 2],
     dispatch_ns: [AtomicU64; 2],
@@ -113,7 +114,7 @@ impl StaticIndexedDrawSource for Issued {
             return None;
         }
         let idx = self.stage.index();
-        let receipt_start = t.sample.then(Instant::now);
+        let dispatch_start = t.calibrate_dispatch.then(Instant::now);
         if t.sample
             && let Some(phase) = phase_index(d.phase)
         {
@@ -121,7 +122,9 @@ impl StaticIndexedDrawSource for Issued {
         }
         let slot = current_slot(d.slot, &t.lookup);
         if slot.is_none_or(|(_, i)| i >= self.admitted) {
-            if let Some(start) = receipt_start {
+            if t.sample
+                && let Some(start) = dispatch_start
+            {
                 t.failures[idx][if slot.is_none() { 0 } else { 3 }].fetch_add(1, Relaxed);
                 t.costs
                     .expired_dispatch
@@ -154,7 +157,7 @@ impl StaticIndexedDrawSource for Issued {
         {
             t.failures[idx][failure].fetch_add(1, Relaxed);
         }
-        if let Some(start) = receipt_start {
+        if let Some(start) = dispatch_start {
             let cost = nanos(start.elapsed());
             t.calls[idx].fetch_add(1, Relaxed);
             t.dispatch_ns[idx].fetch_add(cost, Relaxed);
@@ -234,7 +237,7 @@ pub(super) fn prepare(
         return;
     }
     if let Some(old) = plan.table.take()
-        && old.sample
+        && old.calibrate_dispatch
     {
         for i in 0..2 {
             if let Some(avg) = old.dispatch_ns[i]
@@ -278,8 +281,9 @@ pub(super) fn prepare(
     if !matrix.is_finite() {
         return;
     }
-    let sample =
-        state.sample && !state.readback_busy.load(Relaxed) && !plan.early_busy.load(Relaxed);
+    let observer_available = !state.readback_busy.load(Relaxed) && !plan.early_busy.load(Relaxed);
+    let sample = state.sample && observer_available;
+    let calibrate_dispatch = state.calibrate_dispatch && observer_available;
     let mut verified = HashMap::new();
     let mut bins = Vec::new();
     macro_rules! bins {
@@ -462,7 +466,7 @@ pub(super) fn prepare(
     ) else {
         return;
     };
-    if sample || upload.bytes != 0 {
+    if sample || (settings.flight_receipts && upload.bytes != 0) {
         info!(
             "prepared static descriptor mesh_frame={} flight_row={} bounds_changed={} sync_bounds_us={} resident_bytes={} dirty_bytes={} dirty_writes={} upload_us={} dirty_pending={} selector_bytes={} bin_bytes={} admitted_weight={weights:?} prepare_to_project_us={}",
             state.frame,
@@ -523,6 +527,7 @@ pub(super) fn prepare(
         records: records.map(Arc::new),
         costs: costs.clone(),
         sample,
+        calibrate_dispatch,
         fingerprint,
         failures: default(),
         dispatch_ns: default(),

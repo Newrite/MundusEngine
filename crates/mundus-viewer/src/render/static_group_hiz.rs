@@ -55,6 +55,7 @@ use std::{
 pub(crate) struct Settings {
     budget: Duration,
     pub(crate) mixed_deferred: bool,
+    flight_receipts: bool,
 }
 struct Candidate {
     entity: MainEntity,
@@ -72,6 +73,7 @@ pub(in crate::render) struct Extracted {
     frame: u64,
     row: u64,
     sample: bool,
+    calibrate_dispatch: bool,
     readback_busy: Arc<AtomicBool>,
     depth_capture: Option<std::path::PathBuf>,
 }
@@ -187,11 +189,19 @@ struct StandardFragment {
     prepass: Option<Handle<Shader>>,
     deferred: Option<Handle<Shader>>,
 }
-pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool, mixed: bool) {
-    app.insert_resource(Settings {
+pub(crate) fn install(
+    app: &mut App,
+    budget: Duration,
+    terrain_seed: bool,
+    mixed: bool,
+    flight_receipts: bool,
+) {
+    let settings = Settings {
         budget,
         mixed_deferred: mixed,
-    });
+        flight_receipts,
+    };
+    app.insert_resource(settings);
     let resolve = |shader| match shader {
         ShaderRef::Default => None,
         ShaderRef::Handle(handle) => Some(handle),
@@ -292,10 +302,7 @@ pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool, mixed
     }
     render
         .insert_resource(fragment)
-        .insert_resource(Settings {
-            budget,
-            mixed_deferred: mixed,
-        })
+        .insert_resource(settings)
         .insert_resource(StaticIndexedDraws::new(Box::new(Empty)))
         .init_resource::<Extracted>()
         .add_systems(ExtractSchedule, extract)
@@ -327,6 +334,14 @@ type RigidData = (
     &'static Aabb,
     &'static GlobalTransform,
 );
+// Admission uses sparse CPU lookup measurements even when GPU observation is off.
+fn observation(fixed: bool, flight_due: bool, flight_receipts: bool) -> (bool, bool) {
+    (
+        fixed || flight_due,
+        fixed || (flight_due && flight_receipts),
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Extraction validates independent camera, route and rigid-group owners"
@@ -357,11 +372,12 @@ fn extract(
         .as_ref()
         .filter(|c| settings.mixed_deferred && c.requested_frame() == Some(state.frame))
         .map(|c| c.depth_path());
-    state.sample = capture.as_ref().and_then(|c| c.requested_frame()) == Some(state.frame)
-        || route.as_ref().is_some_and(|r| {
-            state.row != 0
-                && (r.first_return_row() == Some(state.row) || state.row.is_multiple_of(8))
-        });
+    let fixed = capture.as_ref().and_then(|c| c.requested_frame()) == Some(state.frame);
+    let flight_due = route.as_ref().is_some_and(|r| {
+        state.row != 0 && (r.first_return_row() == Some(state.row) || state.row.is_multiple_of(8))
+    });
+    (state.calibrate_dispatch, state.sample) =
+        observation(fixed, flight_due, settings.flight_receipts);
     if !settings.mixed_deferred
         && !(terrain_seed.is_some()
             && kernels
@@ -766,6 +782,18 @@ impl Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_flight_calibrates_dispatch_without_requesting_gpu_receipts() {
+        assert_eq!(observation(false, true, false), (true, false));
+        assert_eq!(observation(false, true, true), (true, true));
+        for flight_receipts in [false, true] {
+            assert_eq!(observation(false, false, flight_receipts), (false, false));
+            for flight_due in [false, true] {
+                assert_eq!(observation(true, flight_due, flight_receipts), (true, true));
+            }
+        }
+    }
     #[test]
     fn counts_only_current_issued_zero_instance_arguments_with_exact_geometry() {
         let receipt = Receipt {
