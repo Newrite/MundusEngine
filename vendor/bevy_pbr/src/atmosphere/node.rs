@@ -1,5 +1,5 @@
 use bevy_camera::{MainPassResolutionOverride, Viewport};
-use bevy_ecs::system::Res;
+use bevy_ecs::system::{Res, ResMut};
 use bevy_math::{UVec2, Vec3Swizzles};
 use bevy_render::{
     camera::ExtractedCamera,
@@ -23,6 +23,8 @@ use super::{
 pub fn atmosphere_luts(
     view: ViewQuery<(
         &GpuAtmosphereSettings,
+        &GpuAtmosphere,
+        &bevy_render::view::ExtractedView,
         &AtmosphereBindGroups,
         &DynamicUniformIndex<GpuAtmosphere>,
         &DynamicUniformIndex<GpuAtmosphereSettings>,
@@ -30,12 +32,16 @@ pub fn atmosphere_luts(
         &ViewUniformOffset,
         &ViewLightsUniformOffset,
     )>,
+    mut reuse: Option<ResMut<super::AtmosphereEnvironmentReuse>>,
     pipelines: Res<AtmosphereLutPipelines>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
+    let entity = view.entity();
     let (
         settings,
+        atmosphere,
+        extracted_view,
         bind_groups,
         atmosphere_uniforms_offset,
         settings_uniforms_offset,
@@ -142,6 +148,42 @@ pub fn atmosphere_luts(
 
     dispatch_2d(&mut luts_pass, settings.aerial_view_lut_size.xy());
     pass_span.end(&mut luts_pass);
+    if let Some(cache) = reuse.as_deref_mut()
+        && let Some((bound_epoch, bindings)) = &bind_groups.sky_inputs
+        && let Some((light_epoch, lights)) = &lights_uniforms_offset.sky_lights
+        && *bound_epoch == cache.epoch
+        && *light_epoch == cache.epoch
+    {
+        // Serialize the same values as the dynamic uniform writer. The transform basis
+        // is a deterministic function of world_to_atmosphere and this world position.
+        let mut uniforms = bevy_render::render_resource::encase::StorageBuffer::new(Vec::new());
+        if uniforms
+            .write(&super::resources::AtmosphereData {
+                atmosphere: atmosphere.clone(),
+                settings: settings.clone(),
+            })
+            .is_ok()
+        {
+            cache.lut = Some((
+                entity,
+                super::reuse::SkyInputs {
+                    uniforms: uniforms.into_inner(),
+                    world_position: extracted_view
+                        .world_from_view
+                        .translation()
+                        .to_array()
+                        .map(f32::to_bits),
+                    lights: lights.clone(),
+                    resources: bindings.clone(),
+                    pipelines: [
+                        transmittance_lut_pipeline.id(),
+                        multiscattering_lut_pipeline.id(),
+                        sky_view_lut_pipeline.id(),
+                    ],
+                },
+            ));
+        }
+    }
 }
 
 pub fn render_sky(

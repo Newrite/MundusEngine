@@ -44,6 +44,7 @@ struct Expected(Arc<Counts>);
 struct Tag {
     row: u64,
     serial: u64,
+    environment_actions: [&'static str; 2],
     submission: Result<QueueSubmitSnapshot, &'static str>,
 }
 
@@ -227,6 +228,7 @@ fn latch(
         .map(|f| Tag {
             row: f.row(),
             serial: capture.serial,
+            environment_actions: ["unobserved"; 2],
             submission: Err("not_submitted"),
         });
 }
@@ -242,12 +244,16 @@ fn before_submit(
 fn submit(
     mut c: ResMut<Capture>,
     mut recorder: ResMut<DiagnosticsRecorder>,
+    reuse: Option<Res<bevy::pbr::AtmosphereEnvironmentReuse>>,
     queue: Res<RenderQueue>,
     pending: Res<PendingCommandBuffers>,
 ) {
     let Some(mut tag) = c.extracted.take() else {
         return;
     };
+    tag.environment_actions = reuse
+        .as_deref()
+        .map_or(["disabled"; 2], |cache| cache.actions());
     tag.submission = submitted_batch(c.at_extract, c.before_submit, boundary(&queue, &pending));
     let counts = &c.sink.counts;
     if counts
@@ -275,13 +281,15 @@ fn write_stream(
 ) -> io::Result<()> {
     writeln!(
         csv,
-        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks"
+        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action"
     )?;
     let (mut frames, mut spans, mut max_row) = (0u64, 0u64, 0u64);
     let mut frame_status_counts = BTreeMap::<&'static str, u64>::new();
     let mut span_status_counts = BTreeMap::<&'static str, u64>::new();
     let mut submission_counts = BTreeMap::<&'static str, u64>::new();
     let mut environment_counts = BTreeMap::<&'static str, u64>::new();
+    let mut capture_actions = BTreeMap::<&'static str, u64>::new();
+    let mut filter_actions = BTreeMap::<&'static str, u64>::new();
     let mut omitted_spans = 0u64;
     for Packet(tag, result) in rx {
         ledger.seek(SeekFrom::Start(tag.row - 1))?;
@@ -309,9 +317,15 @@ fn write_stream(
         let environment_status = environment.as_ref().err().copied().unwrap_or("ok");
         *submission_counts.entry(submit_status).or_default() += 1;
         *environment_counts.entry(environment_status).or_default() += 1;
+        *capture_actions
+            .entry(tag.environment_actions[0])
+            .or_default() += 1;
+        *filter_actions
+            .entry(tag.environment_actions[1])
+            .or_default() += 1;
         writeln!(
             csv,
-            "{},{},frame,{},,,,,,,{},,{},{},{queue_id},{submission_id},{submit_status},,{},{}",
+            "{},{},frame,{},,,,,,,{},,{},{},{queue_id},{submission_id},{submit_status},,{},{},{},{}",
             tag.row,
             tag.serial,
             frame_status,
@@ -322,7 +336,9 @@ fn write_stream(
             environment
                 .ok()
                 .map(|ticks| ticks.to_string())
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            tag.environment_actions[0],
+            tag.environment_actions[1]
         )?;
         for span in result.spans {
             spans += 1;
@@ -366,7 +382,7 @@ fn write_stream(
             } else {
                 write!(csv, ",,,unattributed,,,")?;
             }
-            writeln!(csv)?;
+            writeln!(csv, ",,")?;
         }
     }
     let expected = counts.last_flight_row.load(Relaxed).max(max_row);
@@ -378,7 +394,7 @@ fn write_stream(
         if ledger.read(&mut flag)? == 0 || flag[0] == 0 {
             writeln!(
                 csv,
-                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,"
+                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,,unobserved,unobserved"
             )?;
             gaps += 1;
         }
@@ -389,6 +405,8 @@ fn write_stream(
         .entry("missing_submit_boundary")
         .or_default() += gaps;
     *environment_counts.entry("unobserved").or_default() += gaps;
+    *capture_actions.entry("unobserved").or_default() += gaps;
+    *filter_actions.entry("unobserved").or_default() += gaps;
     serde_json::to_writer_pretty(
         summary,
         &serde_json::json!({
@@ -396,6 +414,7 @@ fn write_stream(
             "frame_status_counts":frame_status_counts,"span_status_counts":span_status_counts,"omitted_spans":omitted_spans,
             "writer_offers_lost":counts.writer_full.load(Relaxed),"inflight_limit":counts.inflight_full.load(Relaxed),
             "inflight_capacity":CAPACITY,"writer_frame_queue_capacity":CAPACITY,"ordinal":"recorder close order within one recorder frame",
+            "environment_capture_actions":capture_actions,"environment_filter_actions":filter_actions,
             "submission_status_counts":submission_counts,"environment_filter_status_counts":environment_counts,
             "submission_scope":"returned calls through the observed RenderApp RenderQueue; IDs local to this capture and queue; attribution requires one nonempty pending drain and one submit in the graph submit set, with no earlier drain since extraction",
             "environment_scope":"union of explicitly owned environment_map_filter intervals on that submission; zero means no tagged environment passes in a complete recording; other lighting, direct queue writes and readbacks remain uncovered",
@@ -433,6 +452,7 @@ mod tests {
                 Tag {
                     row,
                     serial,
+                    environment_actions: ["encoded", "reused"],
                     submission: Ok(QueueSubmitSnapshot {
                         queue_id: 3,
                         submitted: serial + 12,
@@ -456,9 +476,10 @@ mod tests {
             .skip(1)
             .map(|l| l.split(',').collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        assert!(rows.iter().all(|r| r.len() == 20));
+        assert!(rows.iter().all(|r| r.len() == 22));
         assert_eq!(&rows[0][..4], &["3", "41", "frame", "mapped"]);
         assert_eq!(&rows[3][..4], &["1", "39", "frame", "mapped"]);
+        assert_eq!(&rows[0][20..22], &["encoded", "reused"]);
         assert_eq!(&rows[1][4..7], &["0", "render", "\"render/view/opaque\""]);
         assert_eq!(&rows[2][4..7], &["1", "render", "\"render/view/opaque\""]);
         assert_eq!(rows[1][7], tick.to_string());
@@ -473,6 +494,8 @@ mod tests {
         assert_eq!(&rows[7][..4], &["4", "", "frame", "observation_gap"]);
         let json: serde_json::Value = serde_json::from_slice(&summary).unwrap();
         assert_eq!(json["reported_frames"], 2);
+        assert_eq!(json["environment_capture_actions"]["encoded"], 2);
+        assert_eq!(json["environment_filter_actions"]["reused"], 2);
         assert_eq!(json["environment_filter_status_counts"]["unobserved"], 2);
         assert_eq!(json["submission_status_counts"]["confirmed"], 2);
         assert_eq!(json["observation_gaps"], 2);
@@ -535,6 +558,7 @@ mod tests {
             tag: Some(Tag {
                 row: 2,
                 serial: 5,
+                environment_actions: ["unobserved"; 2],
                 submission: Err("not_submitted"),
             }),
             sink: sink.clone(),
@@ -543,6 +567,7 @@ mod tests {
             Tag {
                 row: 3,
                 serial: 6,
+                environment_actions: ["unobserved"; 2],
                 submission: Err("not_submitted"),
             },
             status("not_submitted"),

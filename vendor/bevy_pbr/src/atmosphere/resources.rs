@@ -595,6 +595,7 @@ pub(super) fn prepare_atmosphere_transforms(
 
 #[derive(Component)]
 pub(crate) struct AtmosphereBindGroups {
+    pub(super) sky_inputs: Option<(u64, super::reuse::SkyBindings)>,
     pub transmittance_lut: BindGroup,
     pub multiscattering_lut: BindGroup,
     pub sky_view_lut: BindGroup,
@@ -639,7 +640,10 @@ pub(super) fn prepare_atmosphere_bind_groups(
     atmosphere_uniforms: Res<ComponentUniforms<GpuAtmosphere>>,
     settings_uniforms: Res<ComponentUniforms<GpuAtmosphereSettings>>,
     gpu_media: Res<RenderAssets<GpuScatteringMedium>>,
-    medium_sampler: Res<ScatteringMediumSampler>,
+    (medium_sampler, reuse): (
+        Res<ScatteringMediumSampler>,
+        Option<Res<super::AtmosphereEnvironmentReuse>>,
+    ),
     pipeline_cache: Res<PipelineCache>,
     mut commands: Commands,
 ) -> Result<(), BevyError> {
@@ -792,6 +796,19 @@ pub(super) fn prepare_atmosphere_bind_groups(
         );
 
         commands.entity(entity).insert(AtmosphereBindGroups {
+            sky_inputs: reuse.as_ref().map(|cache| {
+                (
+                    cache.epoch,
+                    super::reuse::SkyBindings {
+                        medium: [
+                            gpu_medium.density_lut_view.id(),
+                            gpu_medium.scattering_lut_view.id(),
+                        ],
+                        samplers: [medium_sampler.sampler().id(), atmosphere_sampler.id()],
+                        sky_lut: textures.sky_view_lut.texture.id(),
+                    },
+                )
+            }),
             transmittance_lut,
             multiscattering_lut,
             sky_view_lut,

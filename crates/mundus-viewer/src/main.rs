@@ -770,6 +770,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     } else {
         None
     };
+    if settings.atmosphere_environment_reuse {
+        app.sub_app_mut(bevy::render::RenderApp)
+            .init_resource::<bevy::pbr::AtmosphereEnvironmentReuse>();
+    }
     let pass_writer = if settings.gpu_pass_rows {
         let directory = flight_evidence
             .as_deref()

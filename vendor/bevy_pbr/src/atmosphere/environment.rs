@@ -11,7 +11,7 @@ use bevy_ecs::{
     entity::Entity,
     lifecycle::{Insert, Remove},
     observer::On,
-    query::{Has, With, Without},
+    query::{Has, With},
     resource::Resource,
     system::{Commands, Query, Res, ResMut},
     template::FromTemplate,
@@ -45,6 +45,7 @@ pub struct AtmosphereEnvironmentMap {
 
 #[derive(Component)]
 pub struct AtmosphereProbeTextures {
+    source: TextureId,
     pub environment: TextureView,
     pub transmittance_lut: CachedTexture,
     pub multiscattering_lut: CachedTexture,
@@ -54,6 +55,7 @@ pub struct AtmosphereProbeTextures {
 
 #[derive(Component)]
 pub struct AtmosphereProbeBindGroups {
+    capture_inputs: Option<(u64, TextureId, TextureId)>,
     pub environment: BindGroup,
 }
 
@@ -104,7 +106,10 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
     probes: Query<(Entity, &AtmosphereProbeTextures), With<AtmosphereEnvironmentMap>>,
     render_device: Res<RenderDevice>,
     layouts: Res<AtmosphereProbeLayouts>,
-    atmosphere_sampler: Res<AtmosphereSampler>,
+    (atmosphere_sampler, reuse): (
+        Res<AtmosphereSampler>,
+        Option<Res<super::AtmosphereEnvironmentReuse>>,
+    ),
     view_uniforms: Res<ViewUniforms>,
     lights_uniforms: Res<LightMeta>,
     atmosphere_transforms: Res<AtmosphereTransforms>,
@@ -135,15 +140,27 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
             )),
         );
 
-        commands
-            .entity(entity)
-            .insert(AtmosphereProbeBindGroups { environment });
+        commands.entity(entity).insert(AtmosphereProbeBindGroups {
+            environment,
+            capture_inputs: reuse.as_ref().map(|cache| {
+                (
+                    cache.epoch,
+                    textures.source,
+                    textures.sky_view_lut.texture.id(),
+                )
+            }),
+        });
     }
 }
 
 pub(super) fn prepare_probe_textures(
     view_textures: Query<&AtmosphereTextures, With<ExtractedAtmosphere>>,
-    probes: Query<(Entity, &AtmosphereEnvironmentMap), Without<AtmosphereProbeTextures>>,
+    probes: Query<(
+        Entity,
+        &AtmosphereEnvironmentMap,
+        Option<&AtmosphereProbeTextures>,
+    )>,
+    reuse: Option<Res<super::AtmosphereEnvironmentReuse>>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut commands: Commands,
 ) {
@@ -152,10 +169,27 @@ pub(super) fn prepare_probe_textures(
         return;
     };
 
-    for (probe, render_env_map) in &probes {
+    for (probe, render_env_map, existing) in &probes {
+        if existing.is_some() && reuse.is_none() {
+            continue;
+        }
         let Some(environment) = gpu_images.get(&render_env_map.environment_map) else {
+            commands
+                .entity(probe)
+                .remove::<(AtmosphereProbeTextures, AtmosphereProbeBindGroups)>();
             continue;
         };
+        if existing.is_some_and(|old| {
+            old.source == environment.texture.id()
+                && old.sky_view_lut.texture.id() == view_textures.sky_view_lut.texture.id()
+                && old.transmittance_lut.texture.id()
+                    == view_textures.transmittance_lut.texture.id()
+                && old.multiscattering_lut.texture.id()
+                    == view_textures.multiscattering_lut.texture.id()
+                && old.aerial_view_lut.texture.id() == view_textures.aerial_view_lut.texture.id()
+        }) {
+            continue;
+        }
 
         let environment_view = environment.texture.create_view(&TextureViewDescriptor {
             dimension: Some(TextureViewDimension::D2Array),
@@ -163,6 +197,7 @@ pub(super) fn prepare_probe_textures(
         });
 
         commands.entity(probe).insert(AtmosphereProbeTextures {
+            source: environment.texture.id(),
             environment: environment_view,
             transmittance_lut: view_textures.transmittance_lut.clone(),
             multiscattering_lut: view_textures.multiscattering_lut.clone(),
@@ -288,7 +323,14 @@ pub fn atmosphere_environment(
         &ViewUniformOffset,
         &ViewLightsUniformOffset,
     )>,
-    probe_query: Query<(&AtmosphereProbeBindGroups, &AtmosphereEnvironmentMap)>,
+    probe_query: Query<(
+        Entity,
+        &AtmosphereProbeBindGroups,
+        &AtmosphereEnvironmentMap,
+    )>,
+    views: Query<(), With<super::ExtractedAtmosphere>>,
+    images: Res<RenderAssets<GpuImage>>,
+    mut reuse: Option<ResMut<super::AtmosphereEnvironmentReuse>>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<AtmosphereProbePipeline>,
     mut ctx: RenderContext,
@@ -298,6 +340,7 @@ pub fn atmosphere_environment(
         return;
     };
 
+    let view_entity = view.entity();
     let (
         atmosphere_uniforms_offset,
         settings_uniforms_offset,
@@ -308,9 +351,48 @@ pub fn atmosphere_environment(
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    let time_span = diagnostics.time_span(ctx.command_encoder(), "atmosphere_environment");
+    let mut time_span = reuse
+        .is_none()
+        .then(|| diagnostics.time_span(ctx.command_encoder(), "atmosphere_environment"));
 
-    for (bind_groups, env_map_light) in probe_query.iter() {
+    for (probe, bind_groups, env_map_light) in probe_query.iter() {
+        let mut publication = None;
+        if let Some(cache) = reuse.as_deref_mut() {
+            let key = cache.lut.take().and_then(|(lut_owner, sky)| {
+                let (epoch, source, sky_texture) = bind_groups.capture_inputs?;
+                let current = images.get(&env_map_light.environment_map)?;
+                (lut_owner == view_entity
+                    && view_entity == probe
+                    && views.iter().len() == 1
+                    && probe_query.iter().len() == 1
+                    && epoch == cache.epoch
+                    && current.texture.id() == source
+                    && sky.resources.sky_lut == sky_texture
+                    && current.texture_descriptor.size.width == env_map_light.size.x
+                    && current.texture_descriptor.size.height == env_map_light.size.y
+                    && current.texture_descriptor.size.depth_or_array_layers == 6
+                    && env_map_light.size.x.is_multiple_of(8)
+                    && env_map_light.size.y.is_multiple_of(8))
+                .then_some(super::reuse::CaptureKey {
+                    owner: probe,
+                    source,
+                    size: env_map_light.size,
+                    pipeline: environment_pipeline.id(),
+                    sky,
+                })
+            });
+            if let Some(key) = key {
+                publication = cache.observe_capture(key);
+                if publication.is_none() {
+                    continue;
+                }
+            } else {
+                cache.invalidate_capture();
+            }
+        }
+        time_span.get_or_insert_with(|| {
+            diagnostics.time_span(ctx.command_encoder(), "atmosphere_environment")
+        });
         let command_encoder = ctx.command_encoder();
         let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("environment_pass"),
@@ -335,7 +417,13 @@ pub fn atmosphere_environment(
             env_map_light.size.y / 8,
             6, // 6 cubemap faces
         );
+        drop(pass);
+        if let Some(done) = publication {
+            super::reuse::complete_on_queue(command_encoder, done);
+        }
     }
 
-    time_span.end(ctx.command_encoder());
+    if let Some(span) = time_span {
+        span.end(ctx.command_encoder());
+    }
 }
