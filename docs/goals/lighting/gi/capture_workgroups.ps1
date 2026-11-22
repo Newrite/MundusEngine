@@ -19,7 +19,11 @@ foreach ($run in @('lane/wall','group/wall','group/cut','lane/cut')) {
     } else {
         & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'capture_editor.ps1') @opts -Cut
         if ($LASTEXITCODE -ne 0) {
-            $result = Get-Content -Raw -LiteralPath (Join-Path $dest 'comparison.json') | ConvertFrom-Json
+            $report = Join-Path $dest 'comparison.json'
+            if (!(Test-Path -LiteralPath $report -PathType Leaf)) {
+                throw "Cut capture failed before the comparison in $dest."
+            }
+            $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
             if ($result.editor_wall_transfer -ne $true) { throw "Cut registration or optical controls failed in $dest." }
         }
     }

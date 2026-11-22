@@ -6,7 +6,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Viewer).Path
-$mode = if ($Cut) { @('--cut') } else { @() }
+$mode = @()
+if ($Cut) { $mode += '--cut' }
 python -B (Join-Path $PSScriptRoot 'prepare_editor.py') $OutputDirectory @mode
 if ($LASTEXITCODE -ne 0) { throw 'Editor fixture preflight failed.' }
 $out = (Resolve-Path -LiteralPath $OutputDirectory).Path

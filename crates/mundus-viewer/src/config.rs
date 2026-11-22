@@ -972,7 +972,7 @@ mod tests {
             "[]",
             r#"{"steps":0}"#,
             r#"{"steps":65}"#,
-            r#"{"resolution":"quarter"}"#,
+            r#"{"resolution":"eighth"}"#,
             r#"{"resolution":"full","transparent_water":true}"#,
             r#"{"local_light_budget":2}"#,
             r#"{"distance_meters":0}"#,
@@ -991,6 +991,14 @@ mod tests {
                 .resolution,
             lighting::VolumetricFogResolution::Half,
         );
+        let quarter = resolve(
+            r#"{"lighting":{"volumetric_fog":{"resolution":"quarter","transparent_water":true}}}"#,
+        )
+        .unwrap()
+        .lighting
+        .volumetric_fog;
+        assert_eq!(quarter.resolution, lighting::VolumetricFogResolution::Quarter);
+        assert!(quarter.transparent_water);
     }
 
     #[test]
