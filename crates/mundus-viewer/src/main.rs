@@ -134,7 +134,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Add --capture-spawn-wait-terrain to require settled, visible fine terrain and the confirmed overview. Add --capture-spawn-wait-ray to require GPU evidence for the current ray irradiance generation. Use --capture-spawn-wait-ray-volume to require a bound coverage volume. Use --capture-spawn-wait-sun-fog to require a completed sun volumetric fog GPU span.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep|valley-still|sea-still|snap-turn with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path. Standing profiles hold at the eastern endpoint for eight seconds per view. Valley looks west, sea looks east, and snap-turn alternates six views starting west. Standing profiles take no speed or lap count.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12, standing -4).\nUse --flight-altitude METERS to set the route's baseline world height inside the room. With sweep, --flight-sweep-rise METERS overrides the peak rise, which must fit under the room ceiling (default up to 40 m).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Add --capture-spawn-wait-terrain to require settled, visible fine terrain and the confirmed overview. Add --capture-spawn-wait-ray to require GPU evidence for the current ray irradiance generation. Use --capture-spawn-wait-ray-volume to require a bound coverage volume. Use --capture-spawn-wait-sun-fog to require a completed sun volumetric fog GPU span.\nUse --capture-spawn-ao FILE to save pre-lighting ambient visibility. This capture requires enabled ambient occlusion.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep|valley-still|sea-still|snap-turn with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path. Standing profiles hold at the eastern endpoint for eight seconds per view. Valley looks west, sea looks east, and snap-turn alternates six views starting west. Standing profiles take no speed or lap count.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12, standing -4).\nUse --flight-altitude METERS to set the route's baseline world height inside the room. With sweep, --flight-sweep-rise METERS overrides the peak rise, which must fit under the room ceiling (default up to 40 m).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -199,6 +199,7 @@ struct LaunchOptions {
     user_dir: Option<PathBuf>,
     evidence: Option<PathBuf>,
     capture_spawn: Option<PathBuf>,
+    capture_spawn_ao: bool,
     capture_spawn_wait_terrain: bool,
     capture_spawn_wait_ray: Option<spawn_capture::RayWait>,
     capture_spawn_wait_sun_fog: bool,
@@ -266,14 +267,15 @@ fn parse_args(
             "--pack" => options.sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => options.user_dir = Some(PathBuf::from(value)),
             "--route" => options.evidence = Some(PathBuf::from(value)),
-            "--capture-spawn" => {
+            "--capture-spawn" | "--capture-spawn-ao" => {
                 if options
                     .capture_spawn
                     .replace(PathBuf::from(value))
                     .is_some()
                 {
-                    return Err("--capture-spawn accepts one output path".into());
+                    return Err("choose one spawn capture output".into());
                 }
+                options.capture_spawn_ao = flag == "--capture-spawn-ao";
             }
             "--authoring-residency-route" => {
                 options.authoring_evidence = Some(PathBuf::from(value))
@@ -347,10 +349,10 @@ fn parse_args(
         }
     }
     if options.capture_spawn_wait_terrain && options.capture_spawn.is_none() {
-        return Err("--capture-spawn-wait-terrain requires --capture-spawn".into());
+        return Err("--capture-spawn-wait-terrain requires a spawn capture output".into());
     }
     if options.capture_spawn_wait_ray.is_some() && options.capture_spawn.is_none() {
-        return Err("--capture-spawn-wait-ray requires --capture-spawn".into());
+        return Err("--capture-spawn-wait-ray requires a spawn capture output".into());
     }
     if options.capture_spawn_wait_sun_fog && options.capture_spawn.is_none() {
         return Err("--capture-spawn-wait-sun-fog requires --capture-spawn".into());
@@ -381,6 +383,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         user_dir,
         evidence,
         capture_spawn,
+        capture_spawn_ao,
         capture_spawn_wait_terrain,
         capture_spawn_wait_ray,
         capture_spawn_wait_sun_fog,
@@ -453,6 +456,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         edit_evidence.is_some(),
         flight_evidence.is_some(),
     )?;
+    if capture_spawn_ao && !settings.lighting.ambient_occlusion.enabled {
+        return Err("--capture-spawn-ao requires lighting.ambient_occlusion.enabled".into());
+    }
     if capture_spawn_wait_ray.is_some() && settings.ray_irradiance.is_none() {
         return Err("--capture-spawn-wait-ray requires ray_irradiance in the viewer config".into());
     }
@@ -822,6 +828,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         spawn_capture::install(
             &mut app,
             path,
+            capture_spawn_ao,
             capture_spawn_wait_terrain,
             capture_spawn_wait_ray,
             capture_spawn_wait_sun_fog,
@@ -887,6 +894,11 @@ mod tests {
         );
         assert!(parse(&["--capture-spawn"]).is_err());
         assert!(parse(&["--capture-spawn", "a.png", "--capture-spawn", "b.png"]).is_err());
+        let ao = parse(&["--capture-spawn-ao", "visibility.ao"])
+            .unwrap()
+            .unwrap();
+        assert!(ao.capture_spawn_ao);
+        assert!(parse(&["--capture-spawn", "a.png", "--capture-spawn-ao", "b.ao"]).is_err());
         for flag in [
             "--route",
             "--terrain-edit-route",

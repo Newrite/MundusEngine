@@ -14,16 +14,18 @@ use bevy::{
     app::AppExit,
     diagnostic::DiagnosticsStore,
     ecs::system::SystemParam,
+    pbr::{ScreenSpaceAmbientOcclusionImage, ScreenSpaceAmbientOcclusionReadback},
     prelude::*,
     render::{
+        RenderApp,
         diagnostic::RenderDiagnosticsPlugin,
         view::screenshot::{Screenshot, ScreenshotCaptured},
     },
 };
 
 use crate::{
-    Pilot, geometry::MeshStream, route::contains_pixel_variation, stream::Stream, terrain,
-    texture::TextureStream,
+    Pilot, geometry::MeshStream, render::MainEye, route::contains_pixel_variation, stream::Stream,
+    terrain, texture::TextureStream,
 };
 
 const SETTLED_FRAMES: u8 = 4;
@@ -51,6 +53,7 @@ pub(crate) struct SpawnCapture {
     wait_for_terrain: bool,
     wait_for_ray: Option<RayWait>,
     wait_for_sun_fog: bool,
+    ambient_occlusion: Option<ScreenSpaceAmbientOcclusionReadback>,
     started: Instant,
     progress: Progress,
     complete: Arc<AtomicBool>,
@@ -65,6 +68,7 @@ enum Progress {
 pub(crate) fn install(
     app: &mut App,
     path: PathBuf,
+    capture_ao: bool,
     wait_for_terrain: bool,
     wait_for_ray: Option<RayWait>,
     wait_for_sun_fog: bool,
@@ -81,11 +85,17 @@ pub(crate) fn install(
         app.add_plugins(RenderDiagnosticsPlugin);
     }
     let complete = Arc::new(AtomicBool::new(false));
+    let ambient_occlusion = capture_ao.then(|| {
+        let readback = ScreenSpaceAmbientOcclusionReadback::default();
+        app.sub_app_mut(RenderApp).insert_resource(readback.clone());
+        readback
+    });
     app.insert_resource(SpawnCapture {
         path,
         wait_for_terrain,
         wait_for_ray,
         wait_for_sun_fog,
+        ambient_occlusion,
         started: Instant::now(),
         progress: Progress::Settling(0),
         complete: complete.clone(),
@@ -109,6 +119,7 @@ fn request_capture(
     mut commands: Commands,
     mut capture: ResMut<SpawnCapture>,
     pilot: Res<Pilot>,
+    camera: Single<Entity, With<MainEye>>,
     streams: CaptureStreams,
     #[cfg(feature = "dlaa")] dlaa: Query<(), With<bevy::anti_alias::dlss::Dlss>>,
     mut exit: MessageWriter<AppExit>,
@@ -120,6 +131,22 @@ fn request_capture(
         capture.progress = Progress::Finished;
         error!("spawn capture timed out: {}", capture.path.display());
         exit.write(AppExit::error());
+        return;
+    }
+    if capture.requested_frame().is_some() {
+        if let Some(result) = capture
+            .ambient_occlusion
+            .as_ref()
+            .and_then(|readback| readback.take())
+        {
+            match result.and_then(|image| capture.receive_ao(image).map_err(|e| e.to_string())) {
+                Ok(()) => exit.write(AppExit::Success),
+                Err(error) => {
+                    error!("AO visibility capture failed: {error}");
+                    exit.write(AppExit::error())
+                }
+            };
+        }
         return;
     }
     let CaptureStreams {
@@ -192,6 +219,13 @@ fn request_capture(
     let frame = meshes.frame();
     capture.progress = Progress::Capturing(frame);
     info!("spawn capture request mesh_frame={frame}");
+    if let Some(readback) = &capture.ambient_occlusion {
+        if !readback.request(*camera, frame) {
+            error!("AO visibility capture was already requested");
+            exit.write(AppExit::error());
+        }
+        return;
+    }
     commands.spawn(Screenshot::primary_window()).observe(
         move |mut screenshot: On<ScreenshotCaptured>,
               mut capture: ResMut<SpawnCapture>,
@@ -259,6 +293,44 @@ impl SpawnCapture {
         Ok(true)
     }
 
+    fn receive_ao(
+        &mut self,
+        image: ScreenSpaceAmbientOcclusionImage,
+    ) -> Result<(), Box<dyn Error>> {
+        self.check_deadline()?;
+        if self.requested_frame() != Some(image.mesh_frame)
+            || !matches!(image.bytes_per_texel, 2 | 4)
+            || u64::from(image.width) * u64::from(image.height) * u64::from(image.bytes_per_texel)
+                != image.bytes.len() as u64
+        {
+            return Err("invalid AO visibility capture".into());
+        }
+        let mut file = File::create_new(&self.path)?;
+        file.write_all(b"MUNDUSAO")?;
+        for value in [
+            image.width,
+            image.height,
+            image.bytes_per_texel,
+            image.render_frame,
+        ] {
+            file.write_all(&value.to_le_bytes())?;
+        }
+        file.write_all(&image.mesh_frame.to_le_bytes())?;
+        file.write_all(&image.bytes)?;
+        self.progress = Progress::Finished;
+        self.complete.store(true, Ordering::Relaxed);
+        info!(
+            "spawn AO visibility saved mesh_frame={} render_frame={} size={}x{} bytes_per_texel={} path={}",
+            image.mesh_frame,
+            image.render_frame,
+            image.width,
+            image.height,
+            image.bytes_per_texel,
+            self.path.display()
+        );
+        Ok(())
+    }
+
     fn check_deadline(&self) -> Result<(), Box<dyn Error>> {
         if self.started.elapsed() >= TIMEOUT {
             return Err("timed out".into());
@@ -281,6 +353,7 @@ mod tests {
             wait_for_terrain: false,
             wait_for_ray: None,
             wait_for_sun_fog: false,
+            ambient_occlusion: None,
             started: Instant::now(),
             progress: Progress::Capturing(1),
             complete: Arc::new(AtomicBool::new(false)),
@@ -360,5 +433,28 @@ mod tests {
         assert!(matches!(capture.progress, Progress::Finished));
         assert!(!capture.complete.load(Ordering::Relaxed));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn ao_capture_writes_raw_visibility_and_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("spawn.ao");
+        let mut capture = captured(path.clone());
+        let pixels = vec![0, 56, 0, 60];
+        capture
+            .receive_ao(ScreenSpaceAmbientOcclusionImage {
+                width: 2,
+                height: 1,
+                bytes_per_texel: 2,
+                render_frame: 8,
+                mesh_frame: 1,
+                bytes: pixels.clone(),
+            })
+            .unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..8], b"MUNDUSAO");
+        assert_eq!(&bytes[20..24], &8u32.to_le_bytes());
+        assert_eq!(&bytes[24..32], &1u64.to_le_bytes());
+        assert_eq!(&bytes[32..], pixels.as_slice());
     }
 }

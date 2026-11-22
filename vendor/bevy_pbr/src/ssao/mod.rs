@@ -1,3 +1,7 @@
+mod readback;
+
+pub use readback::{ScreenSpaceAmbientOcclusionImage, ScreenSpaceAmbientOcclusionReadback};
+
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, Handle};
 use bevy_camera::{Camera, Camera3d};
@@ -5,6 +9,7 @@ use bevy_core_pipeline::{
     prepass::{DepthPrepass, NormalPrepass, ViewPrepassTextures},
     schedule::{Core3d, Core3dSystems},
 };
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{
     prelude::{Component, Entity},
     query::{Has, With},
@@ -32,7 +37,7 @@ use bevy_render::{
     sync_component::SyncComponentPlugin,
     sync_world::RenderEntity,
     texture::{CachedTexture, TextureCache},
-    view::{Msaa, ViewUniform, ViewUniformOffset, ViewUniforms},
+    view::{ExtractedView, Msaa, ViewUniform, ViewUniformOffset, ViewUniforms},
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
@@ -217,12 +222,17 @@ fn ssao(
         &SsaoPipelineId,
         &SsaoBindGroups,
         &ViewUniformOffset,
+        &ExtractedView,
+        &ScreenSpaceAmbientOcclusionResources,
     )>,
     pipelines: Res<SsaoPipelines>,
     pipeline_cache: Res<PipelineCache>,
+    readback: Option<Res<ScreenSpaceAmbientOcclusionReadback>>,
+    render_frame: Res<FrameCount>,
     mut ctx: RenderContext,
 ) {
-    let (camera, pipeline_id, bind_groups, view_uniform_offset) = view.into_inner();
+    let (camera, pipeline_id, bind_groups, view_uniform_offset, view, resources) =
+        view.into_inner();
 
     let resolve_id = match bind_groups.resolution {
         ScreenSpaceAmbientOcclusionResolution::Full => Some(pipelines.spatial_denoise_pipeline),
@@ -319,6 +329,14 @@ fn ssao(
 
     command_encoder.pop_debug_group();
     time_span.end(ctx.command_encoder());
+    if let Some(readback) = readback {
+        readback.capture(
+            view,
+            render_frame.0,
+            &resources.screen_space_ambient_occlusion_texture.texture,
+            &mut ctx,
+        );
+    }
 }
 
 #[derive(Resource)]
@@ -640,6 +658,7 @@ fn prepare_ssao_textures(
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
     pipelines: Res<SsaoPipelines>,
+    readback: Option<Res<ScreenSpaceAmbientOcclusionReadback>>,
     views: Query<(Entity, &ExtractedCamera, &ScreenSpaceAmbientOcclusion)>,
 ) {
     for (entity, camera, ssao_settings) in &views {
@@ -662,7 +681,7 @@ fn prepare_ssao_textures(
             },
         );
 
-        let mut texture = |label: &'static str, size, format| {
+        let mut texture = |label: &'static str, size, format, extra_usage| {
             texture_cache.get(
                 &render_device,
                 TextureDescriptor {
@@ -672,18 +691,26 @@ fn prepare_ssao_textures(
                     sample_count: 1,
                     dimension: TextureDimension::D2,
                     format,
-                    usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                    usage: TextureUsages::STORAGE_BINDING
+                        | TextureUsages::TEXTURE_BINDING
+                        | extra_usage,
                     view_formats: &[],
                 },
             )
         };
         let intermediate = match ssao_settings.resolution {
             ScreenSpaceAmbientOcclusionResolution::Full => SsaoIntermediate::Full {
-                ssao_noisy: texture("ssao_noisy_texture", size, pipelines.depth_format),
+                ssao_noisy: texture(
+                    "ssao_noisy_texture",
+                    size,
+                    pipelines.depth_format,
+                    TextureUsages::empty(),
+                ),
                 depth_differences: texture(
                     "ssao_depth_differences_texture",
                     size,
                     TextureFormat::R32Uint,
+                    TextureUsages::empty(),
                 ),
             },
             ScreenSpaceAmbientOcclusionResolution::Half => SsaoIntermediate::Half(texture(
@@ -693,9 +720,16 @@ fn prepare_ssao_textures(
                     .evaluation_size(physical_viewport_size)
                     .to_extents(),
                 TextureFormat::Rg32Uint,
+                TextureUsages::empty(),
             )),
         };
-        let ssao_texture = texture("ssao_texture", size, pipelines.depth_format);
+        // The steady-state texture keeps its original usage flags.
+        let copy_usage = if readback.is_some() {
+            TextureUsages::COPY_SRC
+        } else {
+            TextureUsages::empty()
+        };
+        let ssao_texture = texture("ssao_texture", size, pipelines.depth_format, copy_usage);
 
         let mut settings_uniform_buffer = encase::UniformBuffer::new(Vec::new());
         settings_uniform_buffer
