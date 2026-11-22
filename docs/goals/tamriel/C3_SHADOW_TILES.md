@@ -104,3 +104,14 @@ The archived C3 turn exercises 130 columns with 2,773 page references and 1,424 
 The next staging gate needs physical page uploads and tighter per-tile caster bins from these packets. Measure render and update costs on the dense and empty columns before calibrating production admission. C2 quality still needs validation at its receiver pitch. Terrain horizon and the exact dynamic overlay remain on their existing paths. The viewer has no atlas receiver binding in this slice.
 
 The replay also coalesces the indexed page spans by the exact mesh, alpha texture and cutoff. Across the turn the candidate draw groups fell from 23/484 to 11/17 at p50/p95. Each checked tile preserved the same span and instance counts. This reduces draw preparation work while preserving the candidates for GPU culling.
+
+## Packed caster compaction fixture
+
+The compaction fixture selects the densest and an empty column of the archived turn from the complete placement catalog. It prepares only those columns' cooked poses. The compute pass tests outward-bounded rigid geometry against the tile's actual X/Y clip rows and retains candidates within the filter apron. Each merged draw key has an exclusive output range. Readback detects duplicate indices, escaped ranges and false discards. The separate CPU comparison projects all eight conservative corners in f64. The five-degree control also classifies retained candidates wholly outside the eye frustum that may reach the receiver footprint.
+
+```powershell
+cargo run --release --locked --offline -p mundus-viewer --example c3_tile_compact -- F:/MundusEngine/target/cooked-placement-pages/coastal-pack compaction.json
+cargo run --release --locked --offline -p mundus-viewer --example c3_tile_compact -- F:/MundusEngine/target/cooked-placement-pages/coastal-pack compaction-5deg.json --five-degrees
+```
+
+CPU input verification found 46,018 candidates at the archived sun, including 29,956 covered bounds and 16,052 definitely outside. The five-degree column had 60,535 candidates, 46,702 covered bounds and 13,829 definitely outside. Of the covered five-degree candidates, 37,022 lay outside the eye and may reach the receiver footprint. The empty columns had no candidate poses. The fixture reports its own physical scratch bytes and raw compute ticks. The compute fixture and the stock raster crop cover complementary gates. The packed fixture still needs to feed exact material bindings and compacted instance ranges to the depth producer for a same-input raster comparison.

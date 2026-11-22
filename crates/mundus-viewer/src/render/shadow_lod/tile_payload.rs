@@ -138,6 +138,12 @@ impl ShadowPageSource {
         self.packed_digest
     }
 
+    pub fn placement_count(&self, id: PlacementPageId) -> Option<usize> {
+        let pages = self.pages.pages();
+        let slot = pages.binary_search_by_key(&id, |page| page.id).ok()?;
+        Some(pages[slot].placement_count)
+    }
+
     pub fn catalog(
         &self,
         grid: Arc<TileGrid>,
