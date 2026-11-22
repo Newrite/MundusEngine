@@ -42,11 +42,11 @@ use crate::{
     Bluenoise, CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT, ExtractedAtmosphere, FogMeta,
     GlobalClusterableObjectMeta, GpuClusteredLights, GpuFog, GpuLights, LightMeta,
     LightProbesBuffer, LightProbesUniform, MeshPipeline, MeshPipelineKey, RenderViewLightProbes,
-    ScreenSpaceAmbientOcclusionResources, ScreenSpaceReflectionsBuffer,
+    ScreenSpaceAmbientOcclusionResources, ScreenSpaceReflectionsBuffer, ScreenSpaceTimingProbe,
     ScreenSpaceReflectionsUniform, ShadowSamplers, ViewClusterBindings, ViewShadowBindings,
     ViewTransmissionTexture,
     contact_shadows::{
-        ContactShadowTimingProbe, ContactShadowsBuffer, ContactShadowsUniform,
+        ContactShadowsBuffer, ContactShadowsUniform,
         InactiveContactShadowsUniformOffset, ViewContactShadowsUniformOffset,
     },
     decal::{
@@ -688,7 +688,8 @@ pub struct InactiveContactOffsets(pub(crate) ArrayVec<u32, 7>);
 
 #[derive(Component)]
 #[doc(hidden)]
-pub struct ContactOffViewBinding {
+pub struct ShadingOffViewBinding {
+    pub(crate) probe: ScreenSpaceTimingProbe,
     pub(crate) on_layout: BindGroupLayoutDescriptor,
     pub(crate) off_layout: BindGroupLayoutDescriptor,
     pub(crate) group: BindGroup,
@@ -771,10 +772,10 @@ pub fn prepare_mesh_view_bind_groups(
     tonemapping_luts: Res<TonemappingLuts>,
     light_probes_buffer: Res<LightProbesBuffer>,
     visibility_ranges: Res<RenderVisibilityRanges>,
-    (ssr_buffer, contact_shadows_buffer, contact_probe, oit_buffers): (
+    (ssr_buffer, contact_shadows_buffer, shading_probe, oit_buffers): (
         Res<ScreenSpaceReflectionsBuffer>,
         Res<ContactShadowsBuffer>,
-        Option<Res<ContactShadowTimingProbe>>,
+        Option<Res<ScreenSpaceTimingProbe>>,
         Res<OitBuffers>,
     ),
     (decals_buffer, render_decals, atmosphere_sampler, blue_noise, area_light_luts, dfg_lut): (
@@ -1162,48 +1163,52 @@ pub fn prepare_mesh_view_bind_groups(
             if let Some((slot, offset)) = inactive_contact {
                 let mut inactive = offsets.clone();
                 inactive[slot] = offset;
+                commands.entity(entity).insert(InactiveContactOffsets(inactive));
+            } else if shading_probe.is_some() {
+                commands.entity(entity).remove::<InactiveContactOffsets>();
+            }
+            if let Some(probe) = shading_probe.as_deref().filter(|probe| probe.paired()) {
+                let (flag, disabled_binding) = probe.disabled_binding();
                 let mut view = commands.entity(entity);
-                view.insert(InactiveContactOffsets(inactive));
-                if contact_probe.as_deref().is_some_and(|probe| probe.forward) {
-                    let off = mesh_pipeline.get_view_layout(
-                        layout_key.difference(MeshPipelineViewLayoutKey::CONTACT_SHADOWS),
-                    );
-                    // GPU compatibility depends on entries. The debug labels
-                    // include CONTACT_SHADOWS even for untouched group layouts.
-                    if off.binding_array_layout.entries == layout.binding_array_layout.entries
-                        && off.empty_layout.entries == layout.empty_layout.entries
-                        && layout
-                            .main_layout
-                            .entries
-                            .iter()
-                            .filter(|entry| entry.binding != 16)
-                            .eq(off.main_layout.entries.iter())
+                let off = mesh_pipeline.get_view_layout(layout_key.difference(flag));
+                // GPU compatibility depends on entries. Debug labels include
+                // the full specialization key even for untouched layouts.
+                if layout_key.contains(flag)
+                    && (*probe != ScreenSpaceTimingProbe::ContactShadows || inactive_contact.is_some())
+                    && off.binding_array_layout.entries == layout.binding_array_layout.entries
+                    && off.empty_layout.entries == layout.empty_layout.entries
+                    && layout
+                        .main_layout
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.binding != disabled_binding)
+                        .eq(off.main_layout.entries.iter())
+                {
+                    let entries: Vec<_> = entries
+                        .iter()
+                        .filter(|entry| entry.binding != disabled_binding)
+                        .cloned()
+                        .collect();
+                    let mut off_offsets = offsets.clone();
+                    if *probe == ScreenSpaceTimingProbe::ContactShadows
+                        && let Some((slot, _)) = inactive_contact
                     {
-                        let entries: Vec<_> = entries
-                            .iter()
-                            .filter(|entry| entry.binding != 16)
-                            .cloned()
-                            .collect();
-                        let mut off_offsets = offsets.clone();
                         off_offsets.remove(slot);
-                        view.insert(ContactOffViewBinding {
-                            on_layout: layout.main_layout.clone(),
-                            off_layout: off.main_layout.clone(),
-                            group: render_device.create_bind_group(
-                                "contact probe off view",
-                                &pipeline_cache.get_bind_group_layout(&off.main_layout),
-                                &entries,
-                            ),
-                            offsets: off_offsets,
-                        });
-                    } else {
-                        view.remove::<ContactOffViewBinding>();
                     }
+                    view.insert(ShadingOffViewBinding {
+                        probe: *probe,
+                        on_layout: layout.main_layout.clone(),
+                        off_layout: off.main_layout.clone(),
+                        group: render_device.create_bind_group(
+                            "lighting timing probe off view",
+                            &pipeline_cache.get_bind_group_layout(&off.main_layout),
+                            &entries,
+                        ),
+                        offsets: off_offsets,
+                    });
+                } else {
+                    view.remove::<ShadingOffViewBinding>();
                 }
-            } else if contact_probe.is_some() {
-                commands
-                    .entity(entity)
-                    .remove::<(InactiveContactOffsets, ContactOffViewBinding)>();
             }
             commands.entity(entity).insert((MeshViewBindGroup {
                 main_offsets: offsets,

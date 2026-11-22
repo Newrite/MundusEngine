@@ -1,4 +1,4 @@
-"""Reduce same-submission timing pairs for prepared contact-shadow draws."""
+"""Reduce same-submission timing pairs for lighting draws over frozen inputs."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -15,8 +15,12 @@ ORDERED = {(OFF[0], ON[0], ON[1], OFF[1]): "abba", (ON[0], OFF[0], OFF[1], ON[1]
 MIN_PER_ORDER = 24
 PHASES = ("deferred", "opaque", "transparent")
 MODES = ("enabled", "steps_zero", "compiled_off")
-PHASE_SPAN = re.compile(r"(?:render/deferred_lighting/|render/)contact_replay_(deferred|opaque|transparent)_(enabled|steps_zero|compiled_off)_([01])")
-PHASE_SEED = re.compile(r"render/contact_replay_(opaque|transparent)_seed_(receiver|no_receiver)")
+PHASE_SPAN = re.compile(r"(?:render/deferred_lighting/|render/)(contact|ao)_replay_(deferred|opaque|transparent)_(enabled|steps_zero|compiled_off)_([01])")
+PHASE_SEED = re.compile(r"render/(contact|ao)_replay_(opaque|transparent)_seed_(receiver|no_receiver)")
+AO_SPANS = {"render/ssao": "dedicated_ms",
+            "render/ssao/ssao_depth_preprocess": "ao_depth_ms",
+            "render/ssao/ssao_evaluate": "ao_evaluate_ms",
+            "render/ssao/ssao_reconstruct_half": "ao_reconstruct_ms"}
 
 
 def by_row(rows):
@@ -66,31 +70,43 @@ def compare_spans(spans, frame, graph, period, join):
             "off_repeat_ms": abs(off_a - off_b), "on_repeat_ms": abs(on_a - on_b)}, "ok"
 
 
-def compare_phases(spans, frame, graph, period, join):
+def compare_phases(spans, frame, graph, period, join, ao=False):
     phases = defaultdict(dict)
     validated = {}
+    dedicated = {}
+    effect = "ao" if ao else "contact"
     for span in spans:
-        seed = PHASE_SEED.fullmatch(span["path"])
-        if seed is not None:
-            phase, coverage = seed.groups()
+        path = span["path"]
+        same_submit = span["submission_status"] != "confirmed" or all(span[k] == frame[k] for k in ("queue_id", "submission_id"))
+        if ao and path in AO_SPANS:
+            key = AO_SPANS[path]
+            if (key in dedicated or span["kind"] != "encoder" or not same_submit
+                    or join["classify"](span, frame, graph, period) != "ok"):
+                return None, f"invalid_{key}"
+            dedicated[key] = join["interval"](span)
+            continue
+        if ao and path == "render/main_transmissive_pass_3d":
+            return None, "unreplayed_transmissive_draws"
+        seed = PHASE_SEED.fullmatch(path)
+        if seed is not None and seed[1] == effect:
+            _, phase, coverage = seed.groups()
             if (phase in validated or span["kind"] != "encoder"
                     or join["classify"](span, frame, graph, period) != "ok"
-                    or (span["submission_status"] == "confirmed"
-                        and any(span[k] != frame[k] for k in ("queue_id", "submission_id")))):
+                    or not same_submit):
                 return None, f"invalid_{phase}_receipt"
             if coverage == "no_receiver":
                 return None, f"missing_{phase}_receiver_draw"
             validated[phase] = join["interval"](span)
             continue
-        matched = PHASE_SPAN.fullmatch(span["path"])
-        if matched is None:
+        matched = PHASE_SPAN.fullmatch(path)
+        if matched is None or matched[1] != effect:
             continue
-        phase, mode, index = matched.groups()
+        _, phase, mode, index = matched.groups()
         key = mode, int(index)
         kind = "encoder" if phase == "deferred" else "render"
         if (kind != span["kind"] or key in phases[phase]
                 or join["classify"](span, frame, graph, period) != "ok"
-                or (span["submission_status"] == "confirmed" and any(span[k] != frame[k] for k in ("queue_id", "submission_id")))):
+                or not same_submit):
             return None, f"invalid_{phase}_replay_span"
         begin, end = join["interval"](span)
         if end <= begin:
@@ -103,9 +119,18 @@ def compare_phases(spans, frame, graph, period, join):
     totals = {}
     orders = set()
     previous_end = 0
+    if ao:
+        if set(dedicated) != set(AO_SPANS.values()):
+            return None, "incomplete_dedicated_ao"
+        start, previous_end = dedicated["dedicated_ms"]
+        for name in ("ao_depth_ms", "ao_evaluate_ms", "ao_reconstruct_ms"):
+            begin, end = dedicated[name]
+            if not start <= begin < end <= previous_end:
+                return None, "misordered_dedicated_ao"
+            start = end
     for phase in PHASES:
         items = phases[phase]
-        available = MODES if ("compiled_off", 0) in items else MODES[:2]
+        available = (MODES[0], MODES[2]) if ao else (MODES if ("compiled_off", 0) in items else MODES[:2])
         if set(items) != {(mode, slot) for mode in available for slot in (0, 1)}:
             return None, f"incomplete_{phase}_arms"
         sequence = tuple(sorted(items, key=items.__getitem__))
@@ -123,14 +148,25 @@ def compare_phases(spans, frame, graph, period, join):
         orders.add("enabled_first" if sequence == forward else "enabled_last")
         pairs = {mode: [(items[(mode, i)][1] - items[(mode, i)][0]) * period / 1e6 for i in (0, 1)] for mode in available}
         means = {mode: sum(times) / 2 for mode, times in pairs.items()}
-        metrics = {**means, "trace_ms": means["enabled"] - means["steps_zero"],
-                   **{f"{mode}_repeat_ms": abs(times[1] - times[0]) for mode, times in pairs.items()}}
-        if "compiled_off" in means:
+        metrics = {**means, **{f"{mode}_repeat_ms": abs(times[1] - times[0]) for mode, times in pairs.items()}}
+        if ao:
+            metrics["application_ms"] = means["enabled"] - means["compiled_off"]
+        else:
+            metrics["trace_ms"] = means["enabled"] - means["steps_zero"]
+        if not ao and "compiled_off" in means:
             metrics["off_permutation_ms"] = means["steps_zero"] - means["compiled_off"]
             metrics["both_ms"] = means["enabled"] - means["compiled_off"]
         totals[phase] = metrics
     if len(orders) != 1:
         return None, "inconsistent_phase_order"
+    if ao:
+        clocks = {name: (end - begin) * period / 1e6 for name, (begin, end) in dedicated.items()}
+        application = sum(values["application_ms"] for values in totals.values())
+        partial = clocks["dedicated_ms"] + application
+        repeat_spread = sum(values["enabled_repeat_ms"] + values["compiled_off_repeat_ms"] for values in totals.values())
+        return {"order": orders.pop(), "phases": totals, **clocks, "application_ms": application,
+                "dedicated_plus_application_ms": partial,
+                "dedicated_plus_application_with_repeat_spread_ms": partial + repeat_spread}, "ok"
     trace = sum(values["trace_ms"] for values in totals.values())
     record = {"order": orders.pop(), "phases": totals, "trace_ms": trace}
     if all("both_ms" in values for values in totals.values()):
@@ -141,7 +177,7 @@ def compare_phases(spans, frame, graph, period, join):
     return record, "ok"
 
 
-def reduce(run, pin_path, config, fixed_path, forward=False):
+def reduce(run, pin_path, config, fixed_path, forward=False, ao=False):
     root = fixed_path.resolve().parents[2]
     scripts = root / "lighting/integration-base/c3"
     sys.path.insert(0, str(scripts))
@@ -161,12 +197,19 @@ def reduce(run, pin_path, config, fixed_path, forward=False):
     require(metadata["presentmon_exit"] is None and metadata["presentmon_sha256"] is None
             and not (run / "presentation.csv").exists(), "Expected engine-only timing")
     settings = [line for line in log.splitlines() if "main view lighting settings" in line]
-    marker = "frozen forward and transparent contact timing probe enabled" if forward else "frozen deferred contact timing probe enabled"
-    require(len(settings) == 1 and re.search(r"contact_shadows: Enabled\(", settings[0])
-            and marker in log, "Probe or contact settings unavailable")
+    if ao:
+        require(len(settings) == 1 and re.search(r"ambient_occlusion: Vbao\(.*quality: Low, resolution: Half,", settings[0])
+                and "contact_shadows: Disabled" in settings[0] and "added_normal_prepass: true" in settings[0]
+                and "frozen ambient occlusion shading timing probe enabled" in log
+                and "mode=DLAA render=3440x1440 output=3440x1440" in log, "Required low half AO view unavailable")
+    else:
+        marker = "frozen forward and transparent contact timing probe enabled" if forward else "frozen deferred contact timing probe enabled"
+        require(len(settings) == 1 and re.search(r"contact_shadows: Enabled\(", settings[0])
+                and marker in log, "Probe or contact settings unavailable")
     receipts = []
-    if forward:
-        receipts = [line for line in log.splitlines() if "frozen contact replay draw receipt" in line]
+    if forward or ao:
+        marker = "frozen ao replay draw receipt" if ao else "frozen contact replay draw receipt"
+        receipts = [line for line in log.splitlines() if marker in line]
         require(any("kind=\"opaque\"" in line and re.search(r"replay_draw_tags: [13]\b", line) for line in receipts)
                 and any("kind=\"transparent\"" in line and re.search(r"replay_draw_tags: [23]\b", line) for line in receipts),
                 "Missing active terrain receiver or authored-water variants")
@@ -209,18 +252,29 @@ def reduce(run, pin_path, config, fixed_path, forward=False):
                 or len({span["ordinal"] for span in spans[index]}) != len(spans[index])):
             rejected["incomplete_recorder"] += 1
             continue
-        compare = compare_phases if forward else compare_spans
-        pair, reason = compare(spans[index], frame, bounds, period, join)
+        if ao or forward:
+            pair, reason = compare_phases(spans[index], frame, bounds, period, join, ao)
+        else:
+            pair, reason = compare_spans(spans[index], frame, bounds, period, join)
         if pair is None:
             rejected[reason] += 1
         else:
             selected.append({"flight_row": index, "queue_id": frame["queue_id"], "submission_id": frame["submission_id"], **pair})
 
     summary = {}
-    for order in (("enabled_first", "enabled_last") if forward else ORDERED.values()):
+    for order in (("enabled_first", "enabled_last") if forward or ao else ORDERED.values()):
         pairs = [row for row in selected if row["order"] == order]
         require(len(pairs) >= MIN_PER_ORDER, f"Insufficient {order} draw pairs: {len(pairs)} valid, rejected={rejected}")
-        if forward:
+        if ao:
+            summary[order] = {"n": len(pairs)}
+            for name in (*AO_SPANS.values(), "application_ms", "dedicated_plus_application_ms",
+                         "dedicated_plus_application_with_repeat_spread_ms"):
+                summary[order][name] = standing["QUANT"]([row[name] for row in pairs])
+            summary[order]["phases"] = {
+                phase: {name: standing["QUANT"]([row["phases"][phase][name] for row in pairs])
+                        for name in ("application_ms", "enabled_repeat_ms", "compiled_off_repeat_ms")}
+                for phase in PHASES}
+        elif forward:
             summary[order] = {"n": len(pairs), "compiled_off_n": sum("both_ms" in row for row in pairs),
                               "trace_ms": standing["QUANT"]([row["trace_ms"] for row in pairs]),
                               "phases": {phase: {} for phase in PHASES}}
@@ -234,14 +288,21 @@ def reduce(run, pin_path, config, fixed_path, forward=False):
         else:
             summary[order] = {key: standing["QUANT"]([row[key] for row in pairs])
                               for key in ("off_ms", "on_ms", "delta_ms", "off_repeat_ms", "on_repeat_ms")}
-    scope = ("Prepared deferred, opaque and transparent shading. Identical draws, three contact modes. Probe copies and view-uniform preparation are outside the comparison."
-             if forward else "Prepared deferred G-buffer, contact-capable shader on/off step uniform. Forward/transparent and off permutation overhead are outside this control.")
-    return {"scope": scope,
+    if ao:
+        scope = "Dedicated half VBAO and paired application in deferred, opaque and transparent shading. The original depth, normal and deferred prepasses are shared by both draw arms. The cost attributable to enabling that normal prepass and its other consumers remains unresolved."
+    elif forward:
+        scope = "Prepared deferred, opaque and transparent shading. Identical draws, three contact modes. Probe copies and view-uniform preparation are outside the comparison."
+    else:
+        scope = "Prepared deferred G-buffer, contact-capable shader on/off step uniform. Forward/transparent and off permutation overhead are outside this control."
+    result = {"scope": scope,
             "source": binary["source"], "tree": binary["tree"], "binary_pin_sha256": sha(pin_path),
             "viewer_sha256": binary["viewer"]["sha256"], "config_sha256": config_sha,
             "fixed_inputs_sha256": sha(fixed_path), "standing_helper_sha256": sha(standing_path),
             "submission_helper_sha256": sha(join_path), "reducer_sha256": sha(Path(__file__)),
             "focus": focus, "draw_receipts": receipts, "invalid_joins": rejected, "summary": summary, "pairs": selected}
+    if ao:
+        result["inclusive_ao_budget_status"] = "unresolved_normal_prepass_and_other_consumers"
+    return result
 
 
 def main():
@@ -252,10 +313,13 @@ def main():
     parser.add_argument("--binary-pin", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--fixed-inputs", type=Path, required=True)
-    parser.add_argument("--forward", action="store_true", help="reduce all three frozen shading phases")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--forward", action="store_true", help="reduce all three frozen contact shading phases")
+    modes.add_argument("--ao", action="store_true", help="reduce dedicated AO and frozen AO application")
     args = parser.parse_args()
-    result = reduce(args.run.resolve(), args.binary_pin.resolve(), args.config.resolve(), args.fixed_inputs.resolve(), args.forward)
-    (args.run / "contact-trace-report.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    result = reduce(args.run.resolve(), args.binary_pin.resolve(), args.config.resolve(), args.fixed_inputs.resolve(), args.forward, args.ao)
+    report = "ao-application-report.json" if args.ao else "contact-trace-report.json"
+    (args.run / report).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result["summary"], indent=2))
 
 

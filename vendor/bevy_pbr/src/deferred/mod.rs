@@ -1,9 +1,8 @@
 use crate::{
-    contact_shadows::replay,
     irradiance_volume::IRRADIANCE_VOLUMES_ARE_USABLE,
-    render::{ContactOffViewBinding, InactiveContactOffsets},
-    ContactShadowTimingProbe, MeshPipeline, MeshPipelineKey, MeshPipelineSystems,
-    MeshViewBindGroup, ViewKeyCache, TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
+    render::{InactiveContactOffsets, ShadingOffViewBinding},
+    screen_space_timing as replay, MeshPipeline, MeshPipelineKey, MeshPipelineSystems,
+    MeshViewBindGroup, ScreenSpaceTimingProbe, ViewKeyCache, TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
     TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
 };
 use bevy_app::prelude::*;
@@ -131,14 +130,20 @@ pub fn deferred_lighting(
         &DeferredLightingIdDepthTexture,
         &DeferredLightingPipeline,
         Option<&InactiveContactOffsets>,
-        Option<&ContactOffViewBinding>,
+        Option<&ShadingOffViewBinding>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     deferred_lighting_layout: Res<DeferredLightingLayout>,
     deferred_lighting_pass_id: Res<ComponentUniforms<PbrDeferredLightingDepthId>>,
     frame: Option<Res<FrameCount>>,
-    contact_probe: Option<Res<ContactShadowTimingProbe>>,
-    mut cached_off: Local<Option<(CachedRenderPipelineId, CachedRenderPipelineId)>>,
+    probe: Option<Res<ScreenSpaceTimingProbe>>,
+    mut cached_off: Local<
+        Option<(
+            ScreenSpaceTimingProbe,
+            CachedRenderPipelineId,
+            CachedRenderPipelineId,
+        )>,
+    >,
     mut ctx: RenderContext,
 ) {
     let (
@@ -162,37 +167,46 @@ pub fn deferred_lighting(
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    let inactive_contact = inactive_contact.filter(|_| {
+    let probe = probe.as_deref().copied().filter(|_| {
         diagnostics.is_some()
             && ctx.render_device().features().contains(
                 WgpuFeatures::TIMESTAMP_QUERY_INSIDE_ENCODERS
                     | WgpuFeatures::TIMESTAMP_QUERY_INSIDE_PASSES,
             )
     });
-    let phase_replay = contact_probe.as_deref().is_some_and(|probe| probe.forward);
+    let phase_replay = probe.filter(|probe| {
+        probe.paired()
+            && (*probe == ScreenSpaceTimingProbe::AmbientOcclusion || inactive_contact.is_some())
+    });
     let mut warming_off = false;
-    let off_draw = if phase_replay && inactive_contact.is_some() {
-        off_binding.and_then(|binding| {
-            let stock = deferred_lighting_pipeline.pipeline_id;
-            let disabled = match *cached_off {
-                Some((source, id)) if source == stock => id,
-                _ => {
-                    let descriptor = replay::off_variant(
-                        pipeline_cache.get_render_pipeline_descriptor(stock),
-                        binding,
-                    )?;
-                    let id = pipeline_cache.queue_render_pipeline(descriptor);
-                    *cached_off = Some((stock, id));
-                    id
-                }
-            };
-            let compiled = pipeline_cache.get_render_pipeline(disabled);
-            warming_off = compiled.is_none();
-            compiled.map(|compiled| (compiled, binding))
-        })
-    } else {
-        None
-    };
+    let off_draw = phase_replay.and_then(|probe| {
+        off_binding
+            .filter(|binding| binding.probe == probe)
+            .and_then(|binding| {
+                let stock = deferred_lighting_pipeline.pipeline_id;
+                let disabled = match *cached_off {
+                    Some((effect, source, id)) if effect == probe && source == stock => id,
+                    _ => {
+                        let source = pipeline_cache.get_render_pipeline_descriptor(stock);
+                        if probe == ScreenSpaceTimingProbe::AmbientOcclusion
+                            && !source
+                                .fragment
+                                .as_ref()
+                                .is_some_and(replay::reads_prepared_ao)
+                        {
+                            return None;
+                        }
+                        let descriptor = replay::off_variant(source, binding)?;
+                        let id = pipeline_cache.queue_render_pipeline(descriptor);
+                        *cached_off = Some((probe, stock, id));
+                        id
+                    }
+                };
+                let compiled = pipeline_cache.get_render_pipeline(disabled);
+                warming_off = compiled.is_none();
+                compiled.map(|compiled| (compiled, binding))
+            })
+    });
 
     let bind_group_2 = ctx.render_device().create_bind_group(
         "deferred_lighting_layout_group_2",
@@ -226,15 +240,23 @@ pub fn deferred_lighting(
     );
     render_pass.set_bind_group(1, &mesh_view_bind_group.binding_array, &[]);
     render_pass.set_bind_group(2, &bind_group_2, &[]);
-    if let (Some(inactive), Some(frame)) = (inactive_contact, frame) {
-        let off = &inactive.0;
-        let on = &mesh_view_bind_group.main_offsets;
-        if phase_replay && !warming_off {
+    let on = &mesh_view_bind_group.main_offsets;
+    if let Some(frame) = frame {
+        if let Some(probe) = phase_replay.filter(|probe| {
+            !warming_off
+                && (*probe != ScreenSpaceTimingProbe::AmbientOcclusion || off_draw.is_some())
+        }) {
             let mut numbers = [0; 3];
-            for &mode in replay::order(off_draw.is_some(), frame.0.is_multiple_of(2)) {
+            for &mode in replay::order(probe, off_draw.is_some(), frame.0.is_multiple_of(2)) {
                 let (draw_pipeline, group, offsets) = match mode {
                     0 => (pipeline, &mesh_view_bind_group.main, on),
-                    1 => (pipeline, &mesh_view_bind_group.main, off),
+                    1 => (
+                        pipeline,
+                        &mesh_view_bind_group.main,
+                        &inactive_contact
+                            .expect("zero-step arm requires contact uniforms")
+                            .0,
+                    ),
                     _ => {
                         let (disabled, binding) =
                             off_draw.expect("compiled-off arm has a view binding");
@@ -244,7 +266,8 @@ pub fn deferred_lighting(
                 let span = diagnostics.time_span(
                     &mut render_pass,
                     format!(
-                        "contact_replay_deferred_{}_{}",
+                        "{}_replay_deferred_{}_{}",
+                        probe.label(),
                         replay::MODES[mode],
                         numbers[mode]
                     ),
@@ -256,7 +279,11 @@ pub fn deferred_lighting(
                 span.end(&mut render_pass);
             }
             render_pass.set_render_pipeline(pipeline);
-        } else if !phase_replay {
+            render_pass.set_bind_group(0, &mesh_view_bind_group.main, on);
+        } else if let (Some(ScreenSpaceTimingProbe::DeferredContactTrace), Some(inactive)) =
+            (probe, inactive_contact)
+        {
+            let off = &inactive.0;
             let order = if frame.0.is_multiple_of(2) {
                 [
                     ("contact_steps_off_first", off),
@@ -281,8 +308,8 @@ pub fn deferred_lighting(
                 render_pass.draw(0..3, 0..1);
                 span.end(&mut render_pass);
             }
+            render_pass.set_bind_group(0, &mesh_view_bind_group.main, on);
         }
-        render_pass.set_bind_group(0, &mesh_view_bind_group.main, on);
     }
     render_pass.draw(0..3, 0..1);
     pass_span.end(&mut render_pass);
