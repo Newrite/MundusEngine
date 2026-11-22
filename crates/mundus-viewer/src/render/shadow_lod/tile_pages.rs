@@ -226,7 +226,7 @@ impl<Id: Copy + Ord> TilePages<Id> {
     pub fn required_pages(
         &self,
         tile: TileCoord,
-    ) -> Result<impl Iterator<Item = Id> + '_, CatalogError> {
+    ) -> Result<impl Iterator<Item = Id> + Clone + '_, CatalogError> {
         if !matches!(self.state, CatalogState::Complete) {
             return Err(CatalogError::IncompleteCatalog);
         }
