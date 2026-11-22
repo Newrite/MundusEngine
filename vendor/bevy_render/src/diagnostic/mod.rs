@@ -5,12 +5,15 @@
 mod erased_render_asset_diagnostic_plugin;
 pub(crate) mod internal;
 mod mesh_allocator_diagnostic_plugin;
+mod raw_spans;
+pub use raw_spans::{RawGpuSpan, RawGpuSpans};
 mod render_asset_diagnostic_plugin;
 #[cfg(feature = "tracing-tracy")]
 mod tracy_gpu;
 
 use alloc::{borrow::Cow, sync::Arc};
 use bevy_ecs::{
+    resource::Resource,
     schedule::IntoScheduleConfigs,
     system::{Res, ResMut},
     world::{FromWorld, World},
@@ -33,6 +36,20 @@ pub use self::{
 };
 
 use crate::renderer::RenderDevice;
+
+/// Enables nested shadow pass spans in ordinary diagnostic builds.
+#[derive(Debug, Resource)]
+pub struct RawGpuPassSpans {
+    owns_recorder: bool,
+}
+
+impl RawGpuPassSpans {
+    /// Limit in-flight diagnostic buffers only if this observer installed the
+    /// recorder. Existing recorder clients retain their ordinary schedule.
+    pub fn new(owns_recorder: bool) -> Self {
+        Self { owns_recorder }
+    }
+}
 
 /// Enables collecting render diagnostics, such as CPU/GPU elapsed time per render pass,
 /// as well as pipeline statistics (number of primitives, number of shader invocations, etc).
@@ -128,7 +145,11 @@ fn finish_diagnostics_frame(
     mut recorder: ResMut<DiagnosticsRecorder>,
     render_device: Res<RenderDevice>,
     mutex: Res<RenderDiagnosticsMutex>,
+    raw: Option<Res<RawGpuPassSpans>>,
 ) {
+    if raw.is_some_and(|raw| raw.owns_recorder) && recorder.skip_saturated_raw_frame() {
+        return;
+    }
     let mutex = mutex.0.clone();
     recorder.finish_frame(&render_device, move |diagnostics| {
         *mutex.lock().unwrap() = Some(diagnostics);
