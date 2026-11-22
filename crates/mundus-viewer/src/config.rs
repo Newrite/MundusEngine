@@ -1,4 +1,5 @@
 pub(crate) mod lighting;
+pub(crate) mod quality;
 
 use bevy::{
     camera::{Exposure, PerspectiveProjection},
@@ -347,6 +348,7 @@ pub struct PairedMaskIndices {
 
 pub struct Settings {
     pub lighting: LightingSettings,
+    pub lighting_from_config: bool,
     pub ray_irradiance: Option<crate::rtgi::Settings>,
     pub dlaa: bool,
     pub atmosphere_environment_reuse: bool,
@@ -418,6 +420,7 @@ impl Overrides {
         let mut terrain_colors = file.terrain_colors;
         terrain_colors.extend(self.terrain_colors);
         let settings = Settings {
+            lighting_from_config: self.lighting.is_some() || file.lighting.is_some(),
             lighting: self.lighting.or(file.lighting).unwrap_or_default(),
             ray_irradiance: self.ray_irradiance.or(file.ray_irradiance),
             dlaa: self.dlaa.or(file.dlaa).unwrap_or(false),

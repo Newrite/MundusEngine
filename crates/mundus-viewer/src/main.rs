@@ -463,6 +463,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         return Err("--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into());
     }
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
+    let (quality, lighting) = config::quality::QualityProfile::open(
+        &vfs,
+        user_dir.as_deref(),
+        settings.lighting_from_config.then_some(settings.lighting),
+    )?;
     let index = Arc::new(match &author {
         Some(editor) => editor.world.index().clone(),
         None => WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?,
@@ -619,7 +624,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .with_appearance(settings.terrain_colors),
     )
     .insert_resource(settings.exterior_view)
-    .insert_resource(settings.lighting)
+    .insert_resource(quality)
+    .insert_resource(lighting)
     .insert_resource(SceneIndex::new(index))
     .insert_resource(stream)
     .add_plugins(plugins)
@@ -703,8 +709,10 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if let Some(editor) = author {
         app.insert_resource(editor);
         if edit_route.is_none() && large_edit_route.is_none() && authoring_route.is_none() {
-            app.add_plugins(EguiPlugin::default())
-                .add_systems(EguiPrimaryContextPass, editor::panel);
+            app.add_plugins(EguiPlugin::default()).add_systems(
+                EguiPrimaryContextPass,
+                (editor::panel, editor::lighting::panel).chain(),
+            );
             if output.is_none() && capture_spawn.is_none() {
                 render::viewport_depth::install(&mut app);
                 app.add_systems(

@@ -1,9 +1,9 @@
 use bevy::prelude::Resource;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::object;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Resource)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Resource)]
 #[serde(default, deny_unknown_fields)]
 pub struct LightingSettings {
     #[serde(deserialize_with = "object")]
@@ -14,7 +14,7 @@ pub struct LightingSettings {
     pub volumetric_fog: VolumetricFogSettings,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AmbientOcclusionSettings {
     pub enabled: bool,
@@ -34,7 +34,7 @@ impl Default for AmbientOcclusionSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum AmbientOcclusionQuality {
     Low,
@@ -43,7 +43,7 @@ pub enum AmbientOcclusionQuality {
     Ultra,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContactShadowSettings {
     pub enabled: bool,
@@ -119,7 +119,7 @@ impl VolumetricFogSettings {
 }
 
 impl LightingSettings {
-    pub(super) fn validate(&self) -> Result<(), &'static str> {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
         let ao = self.ambient_occlusion;
         let contact = self.contact_shadows;
         if !finite_positive(ao.radius_meters) {
@@ -143,4 +143,32 @@ impl LightingSettings {
 
 fn finite_positive(value: f32) -> bool {
     value.is_finite() && value > 0.0
+}
+
+/// Camera-side configuration after capability checks. A saved observation is
+/// informational; the renderer resolves the requested values again on each device.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AppliedLighting {
+    pub ambient_occlusion: AppliedAmbientOcclusion,
+    pub contact_shadows: AppliedContactShadows,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AppliedAmbientOcclusion {
+    #[default]
+    Disabled,
+    UnsupportedDevice,
+    Multisampled,
+    Vbao(AmbientOcclusionSettings),
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AppliedContactShadows {
+    #[default]
+    Disabled,
+    UnsupportedDevice,
+    Enabled(ContactShadowSettings),
 }

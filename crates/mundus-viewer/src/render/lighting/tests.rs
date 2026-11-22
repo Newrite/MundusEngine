@@ -68,6 +68,7 @@ fn lighting_settings_reach_main_eye_and_authored_sun() {
         world
             .get::<EffectiveLighting>(main)
             .unwrap()
+            .applied
             .ambient_occlusion,
         AmbientOcclusion::UnsupportedDevice,
     );
@@ -120,6 +121,7 @@ fn lighting_settings_reach_main_eye_and_authored_sun() {
         world
             .get::<EffectiveLighting>(main)
             .unwrap()
+            .applied
             .ambient_occlusion,
         AmbientOcclusion::Multisampled,
     );

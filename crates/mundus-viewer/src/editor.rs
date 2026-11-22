@@ -3,7 +3,7 @@ use std::{
     error::Error,
     fs,
     io::{self, BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -15,6 +15,7 @@ use mundus_world::{
     TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError,
 };
 
+pub(crate) mod lighting;
 pub(crate) mod viewport_pick;
 
 struct PlacementSelection {
@@ -220,18 +221,8 @@ impl Editor {
         read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     ) -> Result<(), Box<dyn Error>> {
         let output = self.directory.join(USER_LAYER_KEY);
-        let parent = output.parent().ok_or("missing edit layer directory")?;
         self.world.publish_validated_user_layer(read, |layer| {
-            fs::create_dir_all(parent)?;
-            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-            {
-                let mut writer = BufWriter::new(temp.as_file_mut());
-                layer.write(&mut writer)?;
-                writer.flush()?;
-            }
-            temp.as_file().sync_all()?;
-            temp.persist(&output)?;
-            Ok(())
+            publish_record(&output, |writer| Ok(layer.write(writer)?))
         })
     }
 
@@ -544,6 +535,24 @@ fn coordinates<const N: usize>(ui: &mut egui::Ui, values: &mut [f32; N], labels:
             );
         }
     });
+}
+
+/// Replace one validated editor record only after the complete new file is durable.
+fn publish_record(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let parent = path.parent().ok_or("editor record has no parent")?;
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(temp.as_file_mut());
+        write(&mut writer)?;
+        writer.flush()?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 pub fn panel(

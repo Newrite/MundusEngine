@@ -170,7 +170,8 @@ pub enum ScreenSpaceAmbientOcclusionQualityLevel {
 }
 
 impl ScreenSpaceAmbientOcclusionQualityLevel {
-    fn sample_counts(&self) -> (u32, u32) {
+    /// Slice count and samples per side used to specialize the AO pipeline.
+    pub fn sample_counts(&self) -> (u32, u32) {
         match self {
             Self::Low => (1, 2),    // 4 spp (1 * (2 * 2)), plus optional temporal samples
             Self::Medium => (2, 2), // 8 spp (2 * (2 * 2)), plus optional temporal samples
