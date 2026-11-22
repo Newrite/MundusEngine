@@ -198,6 +198,10 @@ pub(crate) struct VolumetricFogCapabilities {
     pub full_resolution: bool,
     pub half_resolution: bool,
     pub transparent_water: bool,
+    #[serde(default)]
+    pub shadowed_sun: bool,
+    #[serde(default)]
+    pub shadowed_spot: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Resource)]
@@ -217,10 +221,16 @@ pub(crate) enum AppliedVolumetricFog {
     UnsupportedView(FogViewRequirement),
     MissingSun,
     MultipleSuns,
+    NoEligibleLight {
+        sun: VolumetricSunLight,
+        local_light: VolumetricLocalLight,
+    },
     Active {
         settings: VolumetricFogSettings,
         march_pixels: Option<[u32; 2]>,
         water: VolumetricWaterPrefix,
+        #[serde(default)]
+        sun: VolumetricSunLight,
         local_light: VolumetricLocalLight,
     },
 }
@@ -259,6 +269,18 @@ impl VolumetricWaterPrefix {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum VolumetricLocalLight {
     Disabled,
+    UnsupportedDevice,
     NoEligibleSpot,
     ShadowedSpot,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VolumetricSunLight {
+    UnsupportedDevice,
+    NoEligibleSun,
+    MultipleSuns,
+    // Older active observations required an authored sun.
+    #[default]
+    ShadowedSun,
 }

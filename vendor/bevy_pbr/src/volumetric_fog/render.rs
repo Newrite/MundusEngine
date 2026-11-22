@@ -182,6 +182,7 @@ pub struct VolumetricFogUniform {
     sun_scattering_albedo: f32,
     water_plane_height: f32,
     local_spot_index: u32,
+    sun_shadows: u32,
 }
 
 /// Specifies the offset within the [`VolumetricFogUniformBuffer`] of the
@@ -865,6 +866,10 @@ pub fn prepare_volumetric_fog_uniforms(
                 .filter(|&index| index < clustered.gpu_clustered_lights.len())
                 .and_then(|index| u32::try_from(index).ok())
                 .unwrap_or(u32::MAX);
+            if !sun_fog.sun_shadows && local_spot_index == u32::MAX {
+                commands.entity(view_entity).remove::<ViewVolumetricFog>();
+                continue;
+            }
             let uniform_buffer_offset = writer.write(&VolumetricFogUniform {
                 clip_from_local: calculate_fog_volume_clip_from_local_transforms(
                     true,
@@ -878,6 +883,7 @@ pub fn prepare_volumetric_fog_uniforms(
                 sun_scattering_albedo: sun_fog.scattering_albedo,
                 water_plane_height: sun_fog.water_plane_height.unwrap_or_default(),
                 local_spot_index,
+                sun_shadows: u32::from(sun_fog.sun_shadows),
                 ..default()
             });
             commands

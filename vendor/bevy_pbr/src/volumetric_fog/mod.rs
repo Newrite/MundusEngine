@@ -10,10 +10,9 @@
 //! camera, and add [`bevy_light::VolumetricLight`] to directional lights that you wish to
 //! be volumetric. [`bevy_light::VolumetricFog`] feature numerous settings that
 //! allow you to define the accuracy of the simulation, as well as the look of
-//! the fog. Currently, only interaction with directional lights that have
-//! shadow maps is supported. Note that the overhead of the effect scales
-//! directly with the number of directional lights in use, so apply
-//! [`bevy_light::VolumetricLight`] sparingly for the best results.
+//! the fog. The homogeneous view medium uses a shadowed directional light,
+//! an explicitly selected shadowed spotlight, or both. Apply
+//! [`bevy_light::VolumetricLight`] sparingly to bound shadow sampling work.
 //!
 //! The overall algorithm, which is implemented as a postprocessing effect, is a
 //! combination of the techniques described in [Scratchapixel] and [this blog
@@ -60,9 +59,10 @@ pub mod render;
 pub struct VolumetricFogPlugin;
 
 /// Replaces local fog volumes for a perspective [`VolumetricFog`] view with
-/// one homogeneous, directional-light-only medium. The light must have an
-/// allocated shadow map in the view. The medium uses the camera depth and is
-/// bounded by both ray distance and the current cascades.
+/// one homogeneous medium with optional directional and spot illumination.
+/// At least one emitter needs an allocated shadow map. The medium is bounded
+/// by camera depth and ray distance, with a further cap at the last valid
+/// cascade when a directional emitter is available.
 #[derive(Clone, Copy, Component)]
 pub struct SunVolumetricFog {
     /// Resolution of the scattering march relative to the main pass.
@@ -70,6 +70,8 @@ pub struct SunVolumetricFog {
     /// Height of the authored horizontal transparent water receiving fog.
     /// This half-resolution mode integrates fog before water blending.
     pub water_plane_height: Option<f32>,
+    /// Include the view's volumetric directional shadow light.
+    pub sun_shadows: bool,
     /// Main-world entity for the selected shadowed volumetric spotlight.
     pub local_spot: Option<Entity>,
     /// Maximum world-space integration length along a view ray.

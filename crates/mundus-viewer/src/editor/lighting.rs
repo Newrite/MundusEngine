@@ -6,7 +6,7 @@ use crate::{
             AmbientOcclusionQuality, AmbientOcclusionResolution, AppliedAmbientOcclusion,
             AppliedContactShadows, AppliedVolumetricFog, FogViewRequirement, LightingSettings,
             VolumetricFogObservation, VolumetricFogResolution, VolumetricFogSettings,
-            VolumetricLocalLight, VolumetricWaterPrefix,
+            VolumetricLocalLight, VolumetricSunLight, VolumetricWaterPrefix,
         },
         quality::{Observation, PROFILE_KEY, Preset, QualityProfile},
     },
@@ -330,11 +330,16 @@ fn show_fog_observation(ui: &mut egui::Ui, fog: VolumetricFogObservation) {
         support(caps.half_resolution),
         support(caps.transparent_water)
     ));
+    ui.label(format!(
+        "Fog shadow support · sun {} · spotlight {}",
+        support(caps.shadowed_sun),
+        support(caps.shadowed_spot)
+    ));
     use AppliedVolumetricFog::*;
     let status = match fog.applied {
         Disabled => "Volumetric fog off",
         ZeroExtinction => "Volumetric fog inactive at zero extinction",
-        UnsupportedDevice => "The device cannot run the requested fog resolution",
+        UnsupportedDevice => "The device cannot run the requested volumetric fog mode",
         UnsupportedView(requirement) => match requirement {
             FogViewRequirement::MainCamera => "Volumetric fog is waiting for the main camera",
             FogViewRequirement::Active => "Volumetric fog requires an active camera",
@@ -342,12 +347,17 @@ fn show_fog_observation(ui: &mut egui::Ui, fog: VolumetricFogObservation) {
             FogViewRequirement::SingleSample => "Volumetric fog requires single-sample rendering",
             FogViewRequirement::Perspective => "Volumetric fog requires perspective projection",
         },
-        MissingSun => "Volumetric fog needs an authored shadow-casting sun",
+        MissingSun => "Sun-only volumetric fog needs an authored shadow-casting sun",
         MultipleSuns => "Volumetric fog supports one authored shadow-casting sun per view",
+        NoEligibleLight { sun, local_light } => {
+            show_fog_emitters(ui, sun, local_light);
+            "Volumetric fog needs an eligible light in this view"
+        }
         Active {
             settings,
             march_pixels,
             water,
+            sun,
             local_light,
         } => {
             ui.label(format!(
@@ -375,18 +385,34 @@ fn show_fog_observation(ui: &mut egui::Ui, fog: VolumetricFogObservation) {
                 }
                 Water::Active(height) => format!("Water fog prefix · plane at {height} m"),
             });
-            match local_light {
-                VolumetricLocalLight::Disabled => "Volumetric local spot off",
-                VolumetricLocalLight::NoEligibleSpot => {
-                    "Volumetric local spot needs a visible authored shadowed spotlight"
-                }
-                VolumetricLocalLight::ShadowedSpot => {
-                    "Volumetric local spot · 1 shadowed spotlight"
-                }
-            }
+            show_fog_emitters(ui, sun, local_light);
+            return;
         }
     };
     ui.label(status);
+}
+
+fn show_fog_emitters(
+    ui: &mut egui::Ui,
+    sun: VolumetricSunLight,
+    local_light: VolumetricLocalLight,
+) {
+    ui.label(match sun {
+        VolumetricSunLight::UnsupportedDevice => "Sun shadows unavailable on this device",
+        VolumetricSunLight::NoEligibleSun => "No eligible authored sun in this view",
+        VolumetricSunLight::MultipleSuns => "Multiple eligible suns in this view",
+        VolumetricSunLight::ShadowedSun => "Volumetric sun · 1 shadowed sun",
+    });
+    ui.label(match local_light {
+        VolumetricLocalLight::Disabled => "Volumetric local spot off",
+        VolumetricLocalLight::UnsupportedDevice => "Spotlight shadows unavailable on this device",
+        VolumetricLocalLight::NoEligibleSpot => {
+            "Volumetric local spot needs a visible authored shadowed spotlight"
+        }
+        VolumetricLocalLight::ShadowedSpot => {
+            "Volumetric local spot · 1 eligible shadowed spotlight"
+        }
+    });
 }
 
 fn save_profile(
@@ -406,9 +432,7 @@ fn save_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::lighting::{
-        AppliedAmbientOcclusion, AppliedLighting, VolumetricFogCapabilities,
-    };
+    use crate::config::lighting::{AppliedAmbientOcclusion, AppliedLighting, VolumetricFogCapabilities};
     use mundus_vfs::{Mount, Vfs};
     use std::fs;
 
@@ -446,6 +470,8 @@ mod tests {
                     full_resolution: true,
                     half_resolution: true,
                     transparent_water: false,
+                    shadowed_sun: true,
+                    shadowed_spot: true,
                 },
                 applied: AppliedVolumetricFog::Active {
                     settings: VolumetricFogSettings {
@@ -455,6 +481,7 @@ mod tests {
                     },
                     march_pixels: Some([640, 360]),
                     water: VolumetricWaterPrefix::UnsupportedDevice,
+                    sun: VolumetricSunLight::ShadowedSun,
                     local_light: VolumetricLocalLight::NoEligibleSpot,
                 },
             }),
@@ -470,7 +497,18 @@ mod tests {
         assert_eq!(fog["settings"]["transparent_water"], false);
         assert_eq!(fog["settings"]["local_light_budget"], 0);
         assert_eq!(fog["water"], "unsupported_device");
+        assert_eq!(fog["sun"], "shadowed_sun");
         assert_eq!(fog["local_light"], "no_eligible_spot");
+        let mut earlier = json["last_applied"]["volumetric_fog"].clone();
+        let capabilities = earlier["capabilities"].as_object_mut().unwrap();
+        capabilities.remove("shadowed_sun");
+        capabilities.remove("shadowed_spot");
+        earlier["applied"]["active"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sun");
+        let earlier: VolumetricFogObservation = serde_json::from_value(earlier).unwrap();
+        assert_eq!(earlier.applied, observed.volumetric_fog.unwrap().applied);
         assert_eq!(
             json["last_applied"]["camera"]["ambient_occlusion"],
             "unsupported_device"
