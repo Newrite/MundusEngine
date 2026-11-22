@@ -1,17 +1,21 @@
 //! Opt-in prewarm of the active exterior's fixed cooked caster buffers.
 
 use super::{
+    super::Surface,
     tile_arena::{ArenaError, ArenaLimits, CasterArenaUpload, build_caster_upload},
     tile_coverage::TileGrid,
+    tile_producer::PackedTileProducer,
     tile_transfer::WriteBudget,
     tile_upload::{ArenaUploader, CasterArena},
 };
 use crate::{Pilot, config::CookedShadowUpload, stream::Stream};
 use bevy::{
+    core_pipeline::{Core3d, Core3dSystems},
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
-        renderer::{RenderDevice, RenderQueue},
+        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+        view::ExtractedView,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
@@ -37,6 +41,9 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
             current_rays: None,
             projected_rays: None,
             reported_coverage: None,
+            eye: None,
+            producer: None,
+            attempted_raster: false,
         })
         .add_systems(ExtractSchedule, extract)
         .add_systems(
@@ -48,6 +55,10 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
                     .before(RenderSystems::Cleanup),
             ),
         );
+    if settings.raster.is_some() {
+        app.sub_app_mut(RenderApp)
+            .add_systems(Core3d, private_raster.before(Core3dSystems::MainPass));
+    }
 }
 
 #[derive(Clone)]
@@ -70,6 +81,7 @@ struct Build {
     job: Option<Job>,
     ready: Mutex<Option<(Scene, [u32; 3], CasterArenaUpload)>>,
     current_rays: Option<[f32; 3]>,
+    eye: Option<Entity>,
     last_rejection: Option<&'static str>,
 }
 
@@ -82,6 +94,7 @@ impl Build {
             job: None,
             ready: Mutex::new(None),
             current_rays: None,
+            eye: None,
             last_rejection: None,
         }
     }
@@ -95,11 +108,13 @@ struct Job {
 }
 
 fn prepare_scene(
+    surface: Option<Res<Surface>>,
     pilot: Res<Pilot>,
     stream: Res<Stream>,
     transforms: Query<&GlobalTransform>,
     mut build: ResMut<Build>,
 ) {
+    build.eye = surface.map(|surface| surface.main_camera);
     let sun = stream.exterior_sun(&pilot.space);
     let selected = (|| -> Result<Scene, &'static str> {
         let (room, placements) = stream
@@ -220,11 +235,15 @@ struct Upload {
     current_rays: Option<[u32; 3]>,
     projected_rays: Option<[u32; 3]>,
     reported_coverage: Option<bool>,
+    eye: Option<Entity>,
+    producer: Option<PackedTileProducer>,
+    attempted_raster: bool,
 }
 
 struct Retired {
     _pending: Option<ArenaUploader>,
     _resident: Option<CasterArena>,
+    _producer: Option<PackedTileProducer>,
     ready: Arc<AtomicBool>,
 }
 
@@ -248,6 +267,7 @@ fn extract(
             upload.retiring = Some(Retired {
                 _pending: upload.pending.take(),
                 _resident: upload.resident.take(),
+                _producer: upload.producer.take(),
                 ready,
             });
             queue.on_submitted_work_done(move || {
@@ -257,7 +277,9 @@ fn extract(
         upload.wanted = build.wanted.clone();
         upload.projected_rays = None;
         upload.reported_coverage = None;
+        upload.attempted_raster = false;
     }
+    upload.eye = build.eye;
     upload.current_rays = build.current_rays.map(|rays| rays.map(f32::to_bits));
     if upload.retiring.is_some() || upload.pending.is_some() || upload.resident.is_some() {
         return;
@@ -343,5 +365,45 @@ fn issue(queue: Res<RenderQueue>, mut upload: ResMut<Upload>) {
 fn acknowledge(queue: Res<RenderQueue>, mut upload: ResMut<Upload>) {
     if let Some(pending) = &mut upload.pending {
         pending.after_submit(&queue);
+    }
+}
+
+fn private_raster(
+    eye: ViewQuery<&ExtractedView>,
+    queue: Res<RenderQueue>,
+    device: Res<RenderDevice>,
+    mut upload: ResMut<Upload>,
+    mut ctx: RenderContext,
+) {
+    let view = eye.into_inner();
+    let lane = upload.as_mut();
+    if lane.eye != Some(view.retained_view_entity.main_entity.id())
+        || view.retained_view_entity.auxiliary_entity.is_some()
+        || lane.current_rays.is_none()
+        || lane.current_rays != lane.projected_rays
+    {
+        return;
+    }
+    let (Some(policy), Some(arena)) = (lane.settings.raster, lane.resident.as_mut()) else {
+        return;
+    };
+    if !lane.attempted_raster {
+        lane.attempted_raster = true;
+        let started = Instant::now();
+        lane.producer = PackedTileProducer::new(
+            &device,
+            &queue,
+            arena,
+            policy,
+            u64::from(lane.settings.gpu_bytes.get()),
+        );
+        info!(
+            prepared = lane.producer.is_some(),
+            prepare_us = started.elapsed().as_micros() as u64,
+            "cooked sun private raster preparation"
+        );
+    }
+    if let Some(producer) = &mut lane.producer {
+        producer.raster(&mut ctx, arena);
     }
 }

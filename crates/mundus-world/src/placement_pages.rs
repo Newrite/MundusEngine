@@ -267,6 +267,10 @@ impl PlacementPages {
         (&self.vfs, &self.world)
     }
 
+    pub fn space(&self) -> &Space {
+        &self.world.spaces[self.space_slot]
+    }
+
     pub fn pages(&self) -> &[PlacementPage] {
         &self.index.pages
     }

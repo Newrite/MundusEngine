@@ -10,6 +10,7 @@ use wgpu::util::DeviceExt;
 const SIDE: u32 = 134;
 const WORD_BYTES: u64 = SIDE as u64 * SIDE as u64 * 4;
 const STAGE_LIMIT: u64 = 32 << 20;
+#[cfg(test)]
 const RASTER_SHADER: &str = include_str!("../../src/render/shadow_lod/tile_raster.wgsl");
 const COMPARE_SHADER: &str = include_str!("../../src/render/shadow_lod/tile_compare.wgsl");
 
@@ -49,45 +50,7 @@ pub(super) fn encode(
     counts: &wgpu::Buffer,
     compacted: &wgpu::Buffer,
 ) -> Result<RasterReadback, Box<dyn Error>> {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("packed shadow depth raster"),
-        source: wgpu::ShaderSource::Wgsl(RASTER_SHADER.into()),
-    });
-    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2];
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("packed shadow depth proof"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vertex"),
-            compilation_options: default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: 20,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &attributes,
-            })],
-        },
-        primitive: wgpu::PrimitiveState {
-            cull_mode: Some(wgpu::Face::Back),
-            ..default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: default(),
-            bias: default(),
-        }),
-        multisample: default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("masked"),
-            compilation_options: default(),
-            targets: &[],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
+    let pipeline = crate::tile_pipeline::depth_pipeline(device);
 
     let mut resource_bytes = 5 * WORD_BYTES + 96 + 64;
     charge(

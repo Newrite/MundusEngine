@@ -76,7 +76,7 @@ impl ReceiverTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tile_coverage::{TileCoord, TileGrid};
+    use super::super::tile_coverage::{TileCoord, TileGrid};
 
     #[test]
     fn serializes_ordered_entries_and_bounds_storage() {

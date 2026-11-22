@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::{error::Error, sync::mpsc, time::Duration};
 use wgpu::util::DeviceExt;
 
+#[cfg(test)]
 const SHADER: &str = include_str!("../../src/render/shadow_lod/tile_compact.wgsl");
 
 #[derive(Serialize)]
@@ -56,18 +57,7 @@ pub(super) fn run(
         required_features: features,
         ..default()
     }))?;
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("static sun caster span compaction"),
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("static sun caster span compaction"),
-        layout: None,
-        module: &shader,
-        entry_point: Some("compact"),
-        compilation_options: default(),
-        cache: None,
-    });
+    let pipeline = crate::tile_pipeline::compact_pipeline(&device);
     let name = adapter.get_info().name;
     cases
         .into_iter()

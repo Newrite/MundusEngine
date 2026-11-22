@@ -148,6 +148,10 @@ impl TileAtlas {
         })
     }
 
+    pub(super) fn resident_count(&self) -> usize {
+        self.resident.len()
+    }
+
     pub fn reserve<Id: Copy + Ord>(
         &mut self,
         tile: TileCoord,

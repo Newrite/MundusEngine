@@ -373,6 +373,19 @@ pub struct CookedShadowUpload {
     pub upload_write_bound_us: NonZeroU32,
     pub upload_in_flight_bytes: NonZeroU32,
     pub upload_budget_us: NonZeroU32,
+    pub raster: Option<CookedShadowRaster>,
+}
+
+/// Measured upper bounds for private directional tile raster work.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookedShadowRaster {
+    pub atlas_bytes: NonZeroU32,
+    pub staging_bytes: NonZeroU32,
+    pub update_budget_us: NonZeroU32,
+    pub fixed_ns: NonZeroU32,
+    pub ns_per_index: f64,
+    pub planning_budget_us: NonZeroU32,
 }
 
 /// One packed mesh tier to certify for two-sided depth-only card rendering.
@@ -733,7 +746,13 @@ impl Overrides {
                     || upload.texel_meters <= 0.
                     || upload.upload_write_bytes.get() < wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
                     || upload.upload_in_flight_bytes.get() < wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
-                    || upload.upload_write_bound_us > upload.upload_budget_us)
+                    || upload.upload_write_bound_us > upload.upload_budget_us
+                    || upload.raster.is_some_and(|raster| {
+                        !raster.ns_per_index.is_finite()
+                            || raster.ns_per_index <= 0.
+                            || u64::from(raster.fixed_ns.get())
+                                >= 1000 * u64::from(raster.update_budget_us.get())
+                    }))
             {
                 return Err("cooked shadow uploads need a positive texel pitch, aligned copy capacity and a write bound within the time budget".into());
             }

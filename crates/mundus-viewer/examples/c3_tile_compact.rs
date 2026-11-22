@@ -32,6 +32,8 @@ mod tile_pages;
 )]
 #[path = "../src/render/shadow_lod/tile_payload.rs"]
 mod tile_payload;
+#[path = "../src/render/shadow_lod/tile_pipeline.rs"]
+mod tile_pipeline;
 
 const SCRATCH_LIMIT: u64 = 8 << 20;
 
