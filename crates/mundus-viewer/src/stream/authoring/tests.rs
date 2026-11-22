@@ -930,8 +930,8 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
                      main: &TextureView,
                      portal: Option<(&str, &TextureView)>,
                      active: bool| {
-        assert!(projected.collect(stream, main_space, main, portal, active));
-        assert!(!projected.collect(stream, main_space, main, portal, active));
+        assert!(projected.collect(stream, main_space, main, portal, active, None));
+        assert!(!projected.collect(stream, main_space, main, portal, active, None));
         let mut textures = BTreeMap::<(usize, bool), u32>::new();
         let mut meshes = BTreeMap::<(usize, bool), u32>::new();
         for &(room, ref bounds, texture, mesh) in &subjects {
