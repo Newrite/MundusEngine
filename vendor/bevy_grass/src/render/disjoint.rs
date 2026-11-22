@@ -790,6 +790,11 @@ mod submission_tests {
             state.ready(71, 71, false),
             Err(GrassWitnessReason::OwnerTableDirty)
         );
+        // A dirty join returns from begin. A successful join can only belong
+        // to the next extraction, which resets the recorded owner failure.
+        assert!(state.restart(world));
+        state.prepared = true;
+        state.all_views_generated = true;
         state.owners = Some(71);
         assert_eq!(
             state.ready(72, 71, false),
