@@ -20,6 +20,22 @@ pub(crate) struct ReceiverSlice {
     pub bias_distance: f32,
 }
 
+pub(super) fn rigid_pose(pose: Mat4) -> bool {
+    let axes = [
+        pose.x_axis.truncate(),
+        pose.y_axis.truncate(),
+        pose.z_axis.truncate(),
+    ];
+    pose.is_finite()
+        && pose.row(3) == Vec4::W
+        && axes
+            .iter()
+            .all(|axis| (axis.length_squared() - 1.).abs() <= 1e-4)
+        && axes[0].dot(axes[1]).abs() <= 1e-4
+        && axes[1].dot(axes[2]).abs() <= 1e-4
+        && axes[2].dot(axes[0]).abs() <= 1e-4
+}
+
 impl ReceiverSlice {
     pub fn footprint(&self) -> Footprint {
         let p = self.projection;
@@ -27,7 +43,7 @@ impl ReceiverSlice {
         let pose = self.world_from_view;
         if !p.is_finite()
             || !light.is_finite()
-            || !pose.is_finite()
+            || !rigid_pose(pose)
             || !self.near.is_finite()
             || !self.far.is_finite()
             || !self.bias_distance.is_finite()
@@ -42,21 +58,6 @@ impl ReceiverSlice {
             || p.x_axis.x <= 0.
             || p.y_axis.y <= 0.
             || light.row(3) != Vec4::W
-            || pose.row(3) != Vec4::W
-        {
-            return Footprint::Full;
-        }
-        let basis = [
-            pose.x_axis.truncate(),
-            pose.y_axis.truncate(),
-            pose.z_axis.truncate(),
-        ];
-        if basis
-            .iter()
-            .any(|axis| (axis.length_squared() - 1.).abs() > 1e-4)
-            || basis[0].dot(basis[1]).abs() > 1e-4
-            || basis[1].dot(basis[2]).abs() > 1e-4
-            || basis[2].dot(basis[0]).abs() > 1e-4
         {
             return Footprint::Full;
         }

@@ -255,9 +255,6 @@ fn update(
         if stream.static_mesh_batch_deferred {
             camera.insert(DeferredPrepass);
         }
-        if exterior.water.is_some_and(|w| w.planar_surface_shadows) {
-            camera.insert(bevy::pbr::PlanarSurfaceShadows);
-        }
         state.producer = Some((camera.id(), target, size));
     }
     let (mirror, target, _) = state.producer.as_ref().expect("installed mirror target");
@@ -270,6 +267,20 @@ fn update(
         plane_height: height,
     };
     let mut capture = commands.entity(*mirror);
+    if resize || exterior.is_changed() {
+        if exterior.water.is_some_and(|w| w.planar_surface_shadows) {
+            capture.insert(bevy::pbr::PlanarSurfaceShadows);
+        } else {
+            capture.remove::<bevy::pbr::PlanarSurfaceShadows>();
+        }
+        if let Some(limit) = exterior.water.and_then(|w| w.planar_donor_bounds_us) {
+            capture.insert(bevy::pbr::PlanarDonorBudget {
+                max_cpu_us: limit.get(),
+            });
+        } else {
+            capture.remove::<bevy::pbr::PlanarDonorBudget>();
+        }
+    }
     if generation_changed || transform.is_changed() || projection.is_changed() {
         capture.insert((pose, Projection::Perspective(clipped), layers));
     }

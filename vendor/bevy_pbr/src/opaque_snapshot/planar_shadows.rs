@@ -1,5 +1,6 @@
 use super::{
     PlanarBinding, PlanarWaterCapture, PlanarWaterReceiver,
+    planar_donors::{Coverage, DonorPhases, PlanarDonorBudget},
     planar_shadow_bounds::{Footprint, ReceiverSlice},
 };
 use crate::{ExtractedDirectionalLight, LightEntity, ViewLightEntities, ViewShadowBindings};
@@ -26,15 +27,22 @@ use bevy_render::{
 pub struct PlanarSurfaceShadows;
 
 #[derive(Resource, Default)]
-pub struct PlanarShadowFootprints(EntityHashMap<Footprint>);
+pub struct PlanarShadowFootprints {
+    maps: EntityHashMap<Footprint>,
+    no_donors: usize,
+}
 
 impl PlanarShadowFootprints {
     /// Count of this frame's independently prepared mirror maps with partial or empty raster coverage.
     pub fn reduced_maps(&self) -> usize {
-        self.0.len()
+        self.maps.len()
+    }
+    /// Cascades for which this frame's actual mirror donor queues certify no receivers.
+    pub fn no_donor_maps(&self) -> usize {
+        self.no_donors
     }
     pub(crate) fn get(&self, shadow: Entity) -> Footprint {
-        self.0.get(&shadow).copied().unwrap_or(Footprint::Full)
+        self.maps.get(&shadow).copied().unwrap_or(Footprint::Full)
     }
 }
 
@@ -60,6 +68,8 @@ pub(super) fn prepare(
             &ViewLightEntities,
             &ViewShadowBindings,
             Option<&ShadowFilteringMethod>,
+            Has<bevy_core_pipeline::prepass::DeferredPrepass>,
+            Has<PlanarDonorBudget>,
         ),
         (
             With<PlanarSurfaceShadows>,
@@ -72,15 +82,19 @@ pub(super) fn prepare(
     >,
     lights: Query<(&MainEntity, &ExtractedDirectionalLight)>,
     shadows: Query<(&LightEntity, &ExtractedView), Without<OcclusionCulling>>,
+    mut donors: DonorPhases,
 ) {
-    result.0.clear();
+    result.maps.clear();
+    result.no_donors = 0;
     if transmission.0 {
         return;
     }
     let Ok(receiver) = eyes.single() else {
         return;
     };
-    let Ok((camera, capture, view, cascades, bindings, filter)) = mirrors.single() else {
+    let Ok((camera, capture, view, cascades, bindings, filter, deferred, bound_donors)) =
+        mirrors.single()
+    else {
         return;
     };
     if capture.0 != receiver.0
@@ -90,6 +104,17 @@ pub(super) fn prepare(
     {
         return;
     }
+    let coverage = if bound_donors {
+        donors.coverage(
+            view.retained_view_entity,
+            capture.0.revision,
+            view.world_from_view.to_matrix(),
+            view.clip_from_view,
+            deferred,
+        )
+    } else {
+        Coverage::Unknown
+    };
     let texture = &bindings.directional_light_depth_texture;
     for &shadow in &cascades.lights {
         let Ok((
@@ -137,6 +162,11 @@ pub(super) fn prepare(
         let near = cascade_index
             .checked_sub(1)
             .map_or(0., |i| config.bounds[i] * (1. - config.overlap_proportion));
+        let Some((near, far)) = coverage.clip(near, far) else {
+            result.maps.insert(shadow, Footprint::ClearOnly);
+            result.no_donors += 1;
+            continue;
+        };
         let footprint = ReceiverSlice {
             projection: view.clip_from_view,
             world_from_view: view.world_from_view.to_matrix(),
@@ -150,7 +180,7 @@ pub(super) fn prepare(
         }
         .footprint();
         if footprint != Footprint::Full {
-            result.0.insert(shadow, footprint);
+            result.maps.insert(shadow, footprint);
         }
     }
 }

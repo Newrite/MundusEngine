@@ -1,5 +1,7 @@
 //! A current-view opaque color/depth input for forward transparent materials.
 pub(crate) mod planar_shadow_bounds;
+mod planar_donors;
+pub use planar_donors::PlanarDonorBudget;
 pub(crate) mod planar_shadows;
 pub use planar_shadows::{PlanarShadowFootprints, PlanarSurfaceShadows};
 use bevy_app::{App, Plugin};
@@ -98,11 +100,15 @@ impl Plugin for OpaqueSnapshotPlugin {
             ExtractComponentPlugin::<PlanarWaterReceiver>::default(),
             ExtractComponentPlugin::<PlanarWaterCapture>::default(),
             ExtractComponentPlugin::<PlanarSurfaceShadows>::default(),
+            ExtractComponentPlugin::<PlanarDonorBudget>::default(),
         ));
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render
                 .init_resource::<planar_shadows::TransmittedReaders>()
                 .init_resource::<PlanarShadowFootprints>()
+                .init_resource::<planar_donors::Donors>()
+                .init_resource::<planar_donors::DonorRequests>()
+                .add_systems(bevy_render::ExtractSchedule, planar_donors::extract)
                 .add_systems(bevy_render::ExtractSchedule, planar_shadows::extract_transmission)
                 .add_systems(Render, planar_shadows::prepare.after(prepare_planar).in_set(RenderSystems::PrepareResources))
                 .add_systems(RenderStartup, init)
