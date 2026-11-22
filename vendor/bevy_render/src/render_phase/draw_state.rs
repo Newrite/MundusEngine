@@ -1,3 +1,4 @@
+use super::indirect_runs::{Change, IndexedRunSummary, IndexedRuns, binding_change};
 use crate::{
     diagnostic::internal::{Pass, PassKind, WritePipelineStatistics, WriteTimestamp},
     render_resource::{
@@ -56,20 +57,6 @@ impl DrawState {
         group.1.clear();
         group.1.extend(dynamic_indices);
         self.stores_state = true;
-    }
-
-    /// Checks, whether the `bind_group` is already bound to the `index`.
-    fn is_bind_group_set(
-        &self,
-        index: usize,
-        bind_group: BindGroupId,
-        dynamic_indices: &[u32],
-    ) -> bool {
-        if let Some(current_bind_group) = self.bind_groups.get(index) {
-            current_bind_group.0 == Some(bind_group) && dynamic_indices == current_bind_group.1
-        } else {
-            false
-        }
     }
 
     /// Marks the vertex `buffer` as bound to the `index`.
@@ -132,6 +119,7 @@ impl DrawState {
 pub struct TrackedRenderPass<'a> {
     pass: RenderPass<'a>,
     state: DrawState,
+    runs: Option<Box<IndexedRuns<BufferId>>>,
 }
 
 impl<'a> TrackedRenderPass<'a> {
@@ -147,7 +135,53 @@ impl<'a> TrackedRenderPass<'a> {
                 ..default()
             },
             pass,
+            runs: None,
         }
+    }
+
+    #[inline]
+    fn command(&mut self, change: Change) -> &mut RenderPass<'a> {
+        if let Some(runs) = self.runs.as_mut() {
+            runs.change(change);
+        }
+        &mut self.pass
+    }
+
+    pub(super) fn start_indexed_runs(&mut self) {
+        self.runs = Some(Box::new(IndexedRuns::new()));
+    }
+
+    pub(super) fn end_indexed_runs(&mut self, success: bool) -> Option<IndexedRunSummary> {
+        self.runs.take().map(|runs| runs.finish(success))
+    }
+
+    pub(super) fn next_unbatchable_bin(&mut self) {
+        if let Some(runs) = self.runs.as_mut() {
+            runs.change(Change::Bin);
+        }
+    }
+
+    /// Issue the individually verified private indexed command under the original draw semantics.
+    /// The sampled deferred stock tuple binds view, empty view, model and material at 0..4.
+    pub fn draw_private_indexed_indirect(&mut self, buffer: &'a Buffer, offset: u64) {
+        if let Some(runs) = self.runs.as_mut() {
+            let complete = self.state.pipeline.is_some()
+                && self
+                    .state
+                    .bind_groups
+                    .get(..4)
+                    .is_some_and(|groups| groups.iter().all(|g| g.0.is_some()))
+                && self
+                    .state
+                    .vertex_buffers
+                    .first()
+                    .is_some_and(Option::is_some)
+                && self.state.index_buffer.is_some();
+            runs.private_draw(buffer.id(), offset, complete);
+        }
+        #[cfg(feature = "detailed_trace")]
+        trace!("draw indexed indirect: {:?} {}", buffer, offset);
+        self.pass.draw_indexed_indirect(buffer, offset);
     }
 
     /// Returns the wgpu [`RenderPass`].
@@ -156,7 +190,7 @@ impl<'a> TrackedRenderPass<'a> {
     /// some redundant pipeline operations may not be skipped.
     pub fn wgpu_pass(&mut self) -> &mut RenderPass<'a> {
         self.state.reset_tracking();
-        &mut self.pass
+        self.command(Change::RawAccess)
     }
 
     /// Sets the active [`RenderPipeline`].
@@ -168,7 +202,7 @@ impl<'a> TrackedRenderPass<'a> {
         if self.state.is_pipeline_set(pipeline.id()) {
             return;
         }
-        self.pass.set_pipeline(pipeline);
+        self.command(Change::Pipeline).set_pipeline(pipeline);
         self.state.set_pipeline(pipeline.id());
     }
 
@@ -185,28 +219,26 @@ impl<'a> TrackedRenderPass<'a> {
         bind_group: &'a BindGroup,
         dynamic_uniform_indices: &[u32],
     ) {
-        if self
-            .state
-            .is_bind_group_set(index, bind_group.id(), dynamic_uniform_indices)
-        {
+        let Some(change) = binding_change(
+            self.state.bind_groups.get(index),
+            index,
+            bind_group.id(),
+            dynamic_uniform_indices,
+        ) else {
             #[cfg(feature = "detailed_trace")]
             trace!(
                 "set bind_group {} (already set): {:?} ({:?})",
-                index,
-                bind_group,
-                dynamic_uniform_indices
+                index, bind_group, dynamic_uniform_indices
             );
             return;
-        }
+        };
         #[cfg(feature = "detailed_trace")]
         trace!(
             "set bind_group {}: {:?} ({:?})",
-            index,
-            bind_group,
-            dynamic_uniform_indices
+            index, bind_group, dynamic_uniform_indices
         );
 
-        self.pass
+        self.command(change)
             .set_bind_group(index as u32, bind_group, dynamic_uniform_indices);
         self.state
             .set_bind_group(index, bind_group.id(), dynamic_uniform_indices);
@@ -243,7 +275,7 @@ impl<'a> TrackedRenderPass<'a> {
             buffer_slice.size(),
         );
 
-        self.pass
+        self.command(Change::Vertex)
             .set_vertex_buffer(slot_index as u32, *buffer_slice);
         self.state.set_vertex_buffer(slot_index, buffer_slice);
     }
@@ -265,7 +297,8 @@ impl<'a> TrackedRenderPass<'a> {
         if already_set {
             return;
         }
-        self.pass.set_index_buffer(*buffer_slice, index_format);
+        self.command(Change::Index)
+            .set_index_buffer(*buffer_slice, index_format);
         self.state.set_index_buffer(&buffer_slice, index_format);
     }
 
@@ -275,7 +308,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw: {:?} {:?}", vertices, instances);
-        self.pass.draw(vertices, instances);
+        self.command(Change::OtherDraw).draw(vertices, instances);
     }
 
     /// Draws using a mesh pipeline.
@@ -289,12 +322,13 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw_mesh_tasks: x:{:?} y:{:?} z:{:?}",
+            group_count_x, group_count_y, group_count_z
+        );
+        self.command(Change::OtherDraw).draw_mesh_tasks(
             group_count_x,
             group_count_y,
-            group_count_z
+            group_count_z,
         );
-        self.pass
-            .draw_mesh_tasks(group_count_x, group_count_y, group_count_z);
     }
 
     /// Draws using a mesh pipeline, based on the contents of the `indirect_buffer`
@@ -315,10 +349,9 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw_mesh_tasks indirect: {:?} {}",
-            indirect_buffer,
-            indirect_offset
+            indirect_buffer, indirect_offset
         );
-        self.pass
+        self.command(Change::OtherDraw)
             .draw_mesh_tasks_indirect(indirect_buffer, indirect_offset);
     }
 
@@ -343,11 +376,9 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw mesh tasks indirect: {:?} {}, {}x",
-            indirect_buffer,
-            indirect_offset,
-            count
+            indirect_buffer, indirect_offset, count
         );
-        self.pass
+        self.command(Change::OtherDraw)
             .multi_draw_mesh_tasks_indirect(indirect_buffer, indirect_offset, count);
     }
 
@@ -376,19 +407,16 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw mesh tasks indirect count: {:?} {}, ({:?} {})x, max {}x",
-            indirect_buffer,
-            indirect_offset,
-            count_buffer,
-            count_offset,
-            max_count
+            indirect_buffer, indirect_offset, count_buffer, count_offset, max_count
         );
-        self.pass.multi_draw_mesh_tasks_indirect_count(
-            indirect_buffer,
-            indirect_offset,
-            count_buffer,
-            count_offset,
-            max_count,
-        );
+        self.command(Change::OtherDraw)
+            .multi_draw_mesh_tasks_indirect_count(
+                indirect_buffer,
+                indirect_offset,
+                count_buffer,
+                count_offset,
+                max_count,
+            );
     }
 
     /// Draws indexed primitives using the active index buffer and the active vertex buffer(s).
@@ -399,11 +427,10 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw indexed: {:?} {} {:?}",
-            indices,
-            base_vertex,
-            instances
+            indices, base_vertex, instances
         );
-        self.pass.draw_indexed(indices, base_vertex, instances);
+        self.command(Change::OtherDraw)
+            .draw_indexed(indices, base_vertex, instances);
     }
 
     /// Draws primitives from the active vertex buffer(s) based on the contents of the
@@ -426,7 +453,8 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw_indirect(&mut self, indirect_buffer: &'a Buffer, indirect_offset: u64) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw indirect: {:?} {}", indirect_buffer, indirect_offset);
-        self.pass.draw_indirect(indirect_buffer, indirect_offset);
+        self.command(Change::OtherDraw)
+            .draw_indirect(indirect_buffer, indirect_offset);
     }
 
     /// Draws indexed primitives using the active index buffer and the active vertex buffers,
@@ -452,10 +480,9 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw indexed indirect: {:?} {}",
-            indirect_buffer,
-            indirect_offset
+            indirect_buffer, indirect_offset
         );
-        self.pass
+        self.command(Change::OtherDraw)
             .draw_indexed_indirect(indirect_buffer, indirect_offset);
     }
 
@@ -485,12 +512,13 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indirect: {:?} {}, {}x",
+            indirect_buffer, indirect_offset, count
+        );
+        self.command(Change::OtherDraw).multi_draw_indirect(
             indirect_buffer,
             indirect_offset,
-            count
+            count,
         );
-        self.pass
-            .multi_draw_indirect(indirect_buffer, indirect_offset, count);
     }
 
     /// Dispatches multiple draw calls from the active vertex buffer(s) based on the contents of
@@ -526,13 +554,9 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indirect count: {:?} {}, ({:?} {})x, max {}x",
-            indirect_buffer,
-            indirect_offset,
-            count_buffer,
-            count_offset,
-            max_count
+            indirect_buffer, indirect_offset, count_buffer, count_offset, max_count
         );
-        self.pass.multi_draw_indirect_count(
+        self.command(Change::OtherDraw).multi_draw_indirect_count(
             indirect_buffer,
             indirect_offset,
             count_buffer,
@@ -569,12 +593,13 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indexed indirect: {:?} {}, {}x",
+            indirect_buffer, indirect_offset, count
+        );
+        self.command(Change::OtherDraw).multi_draw_indexed_indirect(
             indirect_buffer,
             indirect_offset,
-            count
+            count,
         );
-        self.pass
-            .multi_draw_indexed_indirect(indirect_buffer, indirect_offset, count);
     }
 
     /// Dispatches multiple draw calls from the active index buffer and the active vertex buffers,
@@ -612,19 +637,16 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indexed indirect count: {:?} {}, ({:?} {})x, max {}x",
-            indirect_buffer,
-            indirect_offset,
-            count_buffer,
-            count_offset,
-            max_count
+            indirect_buffer, indirect_offset, count_buffer, count_offset, max_count
         );
-        self.pass.multi_draw_indexed_indirect_count(
-            indirect_buffer,
-            indirect_offset,
-            count_buffer,
-            count_offset,
-            max_count,
-        );
+        self.command(Change::OtherDraw)
+            .multi_draw_indexed_indirect_count(
+                indirect_buffer,
+                indirect_offset,
+                count_buffer,
+                count_offset,
+                max_count,
+            );
     }
 
     /// Sets the stencil reference.
@@ -633,7 +655,8 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_stencil_reference(&mut self, reference: u32) {
         #[cfg(feature = "detailed_trace")]
         trace!("set stencil reference: {}", reference);
-        self.pass.set_stencil_reference(reference);
+        self.command(Change::OtherCommand)
+            .set_stencil_reference(reference);
     }
 
     /// Sets the scissor region.
@@ -642,7 +665,8 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
         #[cfg(feature = "detailed_trace")]
         trace!("set_scissor_rect: {} {} {} {}", x, y, width, height);
-        self.pass.set_scissor_rect(x, y, width, height);
+        self.command(Change::OtherCommand)
+            .set_scissor_rect(x, y, width, height);
     }
 
     /// Set immediates data.
@@ -651,7 +675,8 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         #[cfg(feature = "detailed_trace")]
         trace!("set immediates offset: {} data.len: {}", offset, data.len());
-        self.pass.set_immediates(offset, data);
+        self.command(Change::OtherCommand)
+            .set_immediates(offset, data);
     }
 
     /// Set the rendering viewport.
@@ -669,14 +694,9 @@ impl<'a> TrackedRenderPass<'a> {
         #[cfg(feature = "detailed_trace")]
         trace!(
             "set viewport: {} {} {} {} {} {}",
-            x,
-            y,
-            width,
-            height,
-            min_depth,
-            max_depth
+            x, y, width, height, min_depth, max_depth
         );
-        self.pass
+        self.command(Change::OtherCommand)
             .set_viewport(x, y, width, height, min_depth, max_depth);
     }
 
@@ -700,7 +720,8 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn insert_debug_marker(&mut self, label: &str) {
         #[cfg(feature = "detailed_trace")]
         trace!("insert debug marker: {}", label);
-        self.pass.insert_debug_marker(label);
+        self.command(Change::OtherCommand)
+            .insert_debug_marker(label);
     }
 
     /// Start a new debug group.
@@ -726,7 +747,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn push_debug_group(&mut self, label: &str) {
         #[cfg(feature = "detailed_trace")]
         trace!("push_debug_group marker: {}", label);
-        self.pass.push_debug_group(label);
+        self.command(Change::OtherCommand).push_debug_group(label);
     }
 
     /// End the current debug group.
@@ -744,7 +765,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn pop_debug_group(&mut self) {
         #[cfg(feature = "detailed_trace")]
         trace!("pop_debug_group");
-        self.pass.pop_debug_group();
+        self.command(Change::OtherCommand).pop_debug_group();
     }
 
     /// Sets the blend color as used by some of the blending modes.
@@ -753,23 +774,27 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_blend_constant(&mut self, color: LinearRgba) {
         #[cfg(feature = "detailed_trace")]
         trace!("set blend constant: {:?}", color);
-        self.pass.set_blend_constant(wgpu::Color::from(color));
+        self.command(Change::OtherCommand)
+            .set_blend_constant(wgpu::Color::from(color));
     }
 }
 
 impl WriteTimestamp for TrackedRenderPass<'_> {
     fn write_timestamp(&mut self, query_set: &QuerySet, index: u32) {
-        self.pass.write_timestamp(query_set, index);
+        self.command(Change::OtherCommand)
+            .write_timestamp(query_set, index);
     }
 }
 
 impl WritePipelineStatistics for TrackedRenderPass<'_> {
     fn begin_pipeline_statistics_query(&mut self, query_set: &QuerySet, index: u32) {
-        self.pass.begin_pipeline_statistics_query(query_set, index);
+        self.command(Change::OtherCommand)
+            .begin_pipeline_statistics_query(query_set, index);
     }
 
     fn end_pipeline_statistics_query(&mut self) {
-        self.pass.end_pipeline_statistics_query();
+        self.command(Change::OtherCommand)
+            .end_pipeline_statistics_query();
     }
 }
 
