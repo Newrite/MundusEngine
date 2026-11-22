@@ -180,8 +180,7 @@ fn draw<'w, P: BinnedPhaseItem + CachedRenderPipelinePhaseItem>(
                 Some(last) if last.0 == id => last,
                 _ => {
                     material_resolves += 1;
-                    let (binding, group) =
-                        crate::material::prepared_material_binding(materials, allocators, id)?;
+                    let (binding, group) = prepared_material_binding(materials, allocators, id)?;
                     if Some(binding.group.0) != batch.material_bind_group_index {
                         return None;
                     }
