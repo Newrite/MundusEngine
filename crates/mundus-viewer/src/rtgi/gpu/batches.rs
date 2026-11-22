@@ -501,6 +501,7 @@ mod tests {
             },
             settings: Settings::default(),
             room: scene::Room {
+                exact_shadow_pages: false,
                 products: vec![scene::Geometry {
                     key: scene::Product::Terrain(TerrainRayKey {
                         space: "exterior".into(),

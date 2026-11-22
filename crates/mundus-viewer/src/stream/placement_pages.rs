@@ -130,6 +130,9 @@ impl Stream {
             return None;
         }
         Some(RayDraw {
+            exact_lod0: page.draws.ray_watch.proof.as_ref().is_some_and(|ticket| {
+                ticket.ready() && ticket.exact_lod0.get() == Some(&true)
+            }),
             textures: &page.draws.texture_bindings,
             mask_material: page
                 .draws
@@ -154,6 +157,7 @@ pub(crate) struct CookedShadowMember<'a> {
 }
 
 pub(crate) struct RayDraw<'a> {
+    pub(crate) exact_lod0: bool,
     textures: &'a [TextureBinding],
     pub(crate) mask_material: ray_draws::MaterialMatch,
 }
@@ -174,6 +178,12 @@ impl RayDraw<'_> {
 pub(crate) struct RayPageSet(Arc<AtomicBool>);
 
 impl RayPageSet {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub(super) fn owns(&self, set: &Weak<AtomicBool>) -> bool {
+        set.as_ptr() == Arc::as_ptr(&self.0)
+    }
     pub fn current(&self) -> bool {
         !self.0.load(Ordering::Acquire)
     }

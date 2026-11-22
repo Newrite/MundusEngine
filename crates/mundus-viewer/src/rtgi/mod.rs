@@ -6,6 +6,8 @@ pub(crate) mod editor_route;
 pub(crate) use albedo::raster_caster;
 pub(crate) mod environment;
 mod exterior;
+pub(crate) use direct_sun::proof as sun_route;
+mod direct_sun;
 mod gpu;
 mod grass;
 mod horizon;
@@ -58,6 +60,7 @@ pub(crate) struct Settings {
     grass_owner_snapshot: bool,
     rigid_albedo_material: Option<String>,
     receiver: Option<receiver::Settings>,
+    direct_sun: Option<direct_sun::Settings>,
 }
 
 impl Default for Settings {
@@ -78,12 +81,16 @@ impl Default for Settings {
             grass_owner_snapshot: false,
             rigid_albedo_material: None,
             receiver: None,
+            direct_sun: None,
         }
     }
 }
 
 impl Settings {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
+        if self.direct_sun.is_some_and(|s| s.bytes().is_none()) {
+            return Err("invalid ray_irradiance direct_sun receiver region or output byte budget");
+        }
         if self.receiver.is_some_and(|settings| !settings.valid()) {
             return Err(
                 "invalid ray_irradiance receiver coordinates, cadence, lifetime or HDR control",
@@ -231,6 +238,9 @@ pub(super) fn capture_phase_count(app: &App) -> Option<std::num::NonZeroUsize> {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    if let Some(config) = settings.direct_sun {
+        direct_sun::install(app, config);
+    }
     if settings.receiver.is_some() || settings.grass_clearance_budget_us.is_some() {
         grass::install_owner_check(app);
     }

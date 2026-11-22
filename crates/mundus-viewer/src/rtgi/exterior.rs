@@ -101,6 +101,7 @@ pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
 }
 
 pub(super) struct Input {
+    pub exact_shadow_pages: bool,
     pub material: Option<AssetId<StandardMaterial>>,
     pub source: Arc<PlacementPages>,
     pub environment: Arc<super::environment::Environment>,
@@ -126,6 +127,7 @@ struct Plan {
 
 #[derive(Default)]
 struct Admission {
+    coarse_page: bool,
     set: RayPageSet,
     page: usize,
     binding: usize,
@@ -267,6 +269,7 @@ impl Plan {
                     self.eye,
                 )
                 .ok_or(Status::PlacementUnconfirmed(slot))?;
+            admission.coarse_page |= !page.exact_lod0;
             if material.is_some_and(|s| !s.alpha.is_opaque()) {
                 // This page receipt names the material of every actual selected
                 // LOD0 draw. A batched/coarse page cannot certify mask holes.
@@ -738,6 +741,7 @@ pub(super) fn update(
         bytes.1
     );
     state.ready = Some(Arc::new(Input {
+        exact_shadow_pages: !plan.admission.coarse_page && captured.is_none(),
         material: plan.admission.material.unique(),
         draws: plan.admission.set.clone(),
         source: source.clone(),

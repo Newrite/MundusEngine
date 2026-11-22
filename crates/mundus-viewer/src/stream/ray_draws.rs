@@ -56,6 +56,7 @@ impl MaterialMatch {
 
 pub(super) struct Ticket {
     pub(super) mask_material: std::sync::OnceLock<MaterialMatch>,
+    pub(super) exact_lod0: std::sync::OnceLock<bool>,
     state: AtomicU8,
     set: Weak<AtomicBool>,
 }
@@ -64,6 +65,7 @@ impl Ticket {
     pub(super) fn new(set: Weak<AtomicBool>) -> Self {
         Self {
             mask_material: Default::default(),
+            exact_lod0: Default::default(),
             state: AtomicU8::new(PENDING),
             set,
         }
@@ -105,7 +107,7 @@ pub(super) struct Owner<'a> {
 }
 
 #[derive(Component)]
-struct Guard {
+pub(crate) struct Guard {
     ticket: Arc<Ticket>,
     // The authored product is immutable; a new placement identity requires
     // a fresh receipt even if someone reuses both physical asset handles.
@@ -119,6 +121,9 @@ struct Guard {
 }
 
 impl Guard {
+    pub(crate) fn admitted(&self, pages: &RayPageSet) -> bool {
+        pages.owns(&self.ticket.set) && self.ticket.ready() && self.ticket.exact_lod0.get() == Some(&true)
+    }
     fn matches(
         &self,
         entity: EntityRef,
@@ -157,6 +162,7 @@ impl Guard {
             && entity.get::<Transform>() == Some(&authored)
             && entity.get::<GlobalTransform>() == Some(&GlobalTransform::from(authored))
             && !entity.contains::<StaticMeshInstances>()
+            && !entity.contains::<NotShadowCaster>()
             && !entity.contains::<SkinnedMesh>()
             && !entity.contains::<MeshMorphWeights>()
             && materials.get(self.material).is_some_and(|m| {
@@ -185,6 +191,7 @@ type ChangedDraw = Or<(
     Changed<Transform>,
     Changed<GlobalTransform>,
     Added<StaticMeshInstances>,
+    Added<NotShadowCaster>,
     Added<SkinnedMesh>,
     Added<MeshMorphWeights>,
 )>;
@@ -237,6 +244,7 @@ struct Page {
     crossing: u32,
     entities: Vec<Entity>,
     mask_material: MaterialMatch,
+    exact_lod0: bool,
     bindings: HashMap<AssetsKey, BindingState>,
     complete: bool,
 }
@@ -366,6 +374,7 @@ impl Proofs {
             crossing: world.resource::<Pilot>().crossings,
             entities: Vec::new(),
             mask_material: MaterialMatch::Empty,
+            exact_lod0: true,
             bindings: HashMap::new(),
             complete: false,
         });
@@ -433,13 +442,12 @@ impl Proofs {
                 page.bindings
                     .entry((guard.mesh, material))
                     .or_insert((alpha_mode, None));
+                let lod0 = match &base.geometry {
+                    BaseGeometry::Mesh { mesh } => world.resource::<MeshStream>().handle(mesh, 0),
+                    _ => None,
+                };
+                page.exact_lod0 &= lod0 == Some(guard.mesh);
                 if self.masked_base == Some(slot) {
-                    let lod0 = match &base.geometry {
-                        BaseGeometry::Mesh { mesh } => {
-                            world.resource::<MeshStream>().handle(mesh, 0)
-                        }
-                        _ => None,
-                    };
                     if lod0 == Some(guard.mesh) {
                         page.mask_material.record(material);
                     } else {
@@ -457,6 +465,7 @@ impl Proofs {
             }
         }
         // The immutable receipt becomes visible alongside the ready ticket.
+        let _ = page.ticket.exact_lod0.set(page.exact_lod0);
         let _ = page.ticket.mask_material.set(page.mask_material);
         page.complete = true;
     }
@@ -777,7 +786,7 @@ mod tests {
             .get_mut(material)
             .unwrap()
             .base_color_texture = Some(old_texture);
-        for mutation in ["transform", "hidden", "skin/instances", "portal", "despawn"] {
+        for mutation in ["transform", "hidden", "caster_disabled", "skin/instances", "portal", "despawn"] {
             let (set, ticket) = register(&mut render);
             assert!(ticket.accept());
             let mut w = render.resource_mut::<MainWorld>();
@@ -790,6 +799,7 @@ mod tests {
                 "hidden" => {
                     *w.get_mut::<InheritedVisibility>(draw).unwrap() = InheritedVisibility::HIDDEN
                 }
+                "caster_disabled" => { w.entity_mut(draw).insert(NotShadowCaster); }
                 "skin/instances" => {
                     w.entity_mut(draw).insert(
                         StaticMeshInstances::new(Arc::from([bevy::math::Affine3A::IDENTITY]))
@@ -817,7 +827,7 @@ mod tests {
                 render
                     .resource_mut::<MainWorld>()
                     .entity_mut(draw)
-                    .remove::<StaticMeshInstances>()
+                    .remove::<(StaticMeshInstances, NotShadowCaster)>()
                     .insert((GlobalTransform::from(local), InheritedVisibility::VISIBLE));
             }
         }

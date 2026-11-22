@@ -408,6 +408,7 @@ pub fn check_views_need_specialization(
             Has<PlanarWaterReceiver>,
             Option<&crate::SunVolumetricFog>,
             Has<StaticSunTileBindings>,
+            Has<DirectSunSegments>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -436,6 +437,7 @@ pub fn check_views_need_specialization(
             has_planar,
             sun_fog,
             has_static_sun_tiles,
+            has_direct_sun_segments,
         ),
     ) in views.iter_mut()
     {
@@ -495,6 +497,9 @@ pub fn check_views_need_specialization(
         }
         if sun_fog.is_some_and(|fog| fog.water_plane_height.is_some()) {
             view_key |= MeshPipelineKey::SUN_FOG_WATER;
+        }
+        if has_direct_sun_segments {
+            view_key |= MeshPipelineKey::DIRECT_SUN_SEGMENTS;
         }
         if has_static_sun_tiles {
             view_key |= MeshPipelineKey::STATIC_SUN_TILES;
@@ -3176,6 +3181,7 @@ bitflags::bitflags! {
         const LAST_FLAG                         = Self::SUN_FOG_WATER.bits();
         // An independent flag above the packed view fields.
         const STATIC_SUN_TILES                   = 1 << 50;
+        const DIRECT_SUN_SEGMENTS                = 1 << 51;
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3342,7 +3348,7 @@ impl MeshPipelineKey {
 }
 
 const_assert_eq!(
-    MeshPipelineKey::STATIC_SUN_TILES.bits()
+    (MeshPipelineKey::STATIC_SUN_TILES.bits() | MeshPipelineKey::DIRECT_SUN_SEGMENTS.bits())
         & (MeshPipelineKey::ALL_RESERVED_BITS.bits() | BaseMeshPipelineKey::all().bits()),
     0
 );
@@ -3568,6 +3574,13 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         if key.contains(MeshPipelineKey::CONTACT_SHADOWS) {
             shader_defs.push("CONTACT_SHADOWS".into());
+        }
+        if key.contains(MeshPipelineKey::DIRECT_SUN_SEGMENTS)
+            && key
+                .intersection(MeshPipelineKey::BLEND_RESERVED_BITS | MeshPipelineKey::MAY_DISCARD)
+                .is_empty()
+        {
+            shader_defs.push("DIRECT_SUN_SEGMENTS".into());
         }
         if key.contains(MeshPipelineKey::STATIC_SUN_TILES) {
             shader_defs.push("STATIC_SUN_TILES".into());
