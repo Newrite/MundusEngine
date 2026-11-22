@@ -105,7 +105,13 @@ impl<Id: Copy + Ord> TilePages<Id> {
     }
 
     pub(crate) fn owns_grid(&self, grid: &TileGrid) -> bool {
-        self.grid.as_ref().is_some_and(|(owned, _)| std::ptr::eq(&**owned, grid))
+        self.grid
+            .as_ref()
+            .is_some_and(|(owned, _)| std::ptr::eq(&**owned, grid))
+    }
+
+    pub(crate) fn grid(&self) -> Option<&Arc<TileGrid>> {
+        self.grid.as_ref().map(|(grid, _)| grid)
     }
 
     pub(crate) fn set_bounded_page(

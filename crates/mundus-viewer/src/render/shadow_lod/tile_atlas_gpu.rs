@@ -67,6 +67,13 @@ pub struct EncodedTile {
     complete: bool,
 }
 
+impl EncodedTile {
+    pub fn reject(mut self) -> Self {
+        self.complete = false;
+        self
+    }
+}
+
 pub struct StaticTileAtlas {
     slots: TileAtlas,
     texture: Texture,
@@ -129,6 +136,10 @@ impl StaticTileAtlas {
         self.texture.id()
     }
 
+    pub fn settled_resident_count(&self) -> Option<usize> {
+        self.encoded.is_empty().then(|| self.slots.resident_count())
+    }
+
     pub fn reserve<Id: Copy + Ord>(
         &mut self,
         tile: TileCoord,
@@ -139,6 +150,16 @@ impl StaticTileAtlas {
     ) -> Result<TileStage, StageUnavailable> {
         self.slots
             .reserve(tile, receiver_depth, catalog, cost, remaining)
+    }
+
+    pub fn projection<Id: Copy + Ord>(
+        &self,
+        stage: &TileStage,
+        catalog: &TilePages<Id>,
+    ) -> Option<TileProjection> {
+        self.slots
+            .target(stage, catalog)
+            .map(|(_, projection)| projection)
     }
 
     /// Check the receipt just before encoding. Revocation after encoding is

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{tile_coverage::WorldBounds, tile_pages::PageRevision};
+use super::super::{tile_coverage::WorldBounds, tile_pages::PageRevision};
 
 const FIT: TileCoord = TileCoord { x: 0, y: 0 };
 

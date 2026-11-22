@@ -1,8 +1,13 @@
 //! Optional rigid geometry selection for the main exterior sun's fourth cascade.
 pub(crate) mod depth_probe;
 mod tile_arena;
+#[allow(dead_code, reason = "static receiver publication requires a certified overlay")]
+mod tile_atlas;
+#[allow(dead_code, reason = "static receiver publication requires a certified overlay")]
+mod tile_atlas_gpu;
 #[allow(dead_code, reason = "the tile producer consumes the live atlas after uploader warm-up")]
 mod tile_coverage;
+mod tile_draws;
 mod tile_geometry;
 #[allow(dead_code, reason = "the raster producer consumes the acknowledged upload census")]
 mod tile_pages;
@@ -10,6 +15,10 @@ mod tile_pages;
 mod tile_partition;
 #[allow(dead_code, reason = "the raster producer consumes prepared current caster generations")]
 mod tile_payload;
+mod tile_pipeline;
+mod tile_producer;
+#[allow(dead_code, reason = "the complete live overlay owns receiver-table activation")]
+mod tile_receiver;
 mod tile_runtime;
 mod tile_transfer;
 #[allow(dead_code, reason = "the raster producer consumes the published caster arena")]

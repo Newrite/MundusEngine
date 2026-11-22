@@ -2,7 +2,7 @@
 
 use mundus_vfs::{Mount, Vfs};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     path::Path,
     sync::Arc,
@@ -102,6 +102,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut groups = 0;
     let mut unresolved = 0;
     let mut max_page_duration = Duration::ZERO;
+    let mut arena_ranges = BTreeMap::new();
+    let mut arena_end = 0_u32;
     let started_prepare = Instant::now();
     for &id in &unique {
         let started = Instant::now();
@@ -115,6 +117,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .count(),
             packet.poses.len()
         );
+        let end = arena_end
+            .checked_add(u32::try_from(packet.poses.len())?)
+            .ok_or("pose arena size overflow")?;
+        arena_ranges.insert(id, arena_end..end);
+        arena_end = end;
         instances += packet.poses.len();
         groups += packet.groups.len();
         unresolved += packet.unresolved;
@@ -139,6 +146,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut instances_per_tile = Vec::new();
     let mut groups_per_tile = Vec::new();
     let mut merged_per_tile = Vec::new();
+    let mut index_work_per_tile = Vec::new();
+    let mut max_gpu_scratch = 0;
     for tile in footprint.tiles().iter() {
         let packets = payloads
             .column(tile)
@@ -170,6 +179,30 @@ fn main() -> Result<(), Box<dyn Error>> {
             (recovered_groups, recovered_poses),
             (tile_groups, tile_instances)
         );
+        let dispatch = merged
+            .dispatch(
+                |page| arena_ranges.get(&page).cloned(),
+                |key| match key.geometry {
+                    CasterGeometry::Mesh(slot) => source
+                        .world()
+                        .meshes
+                        .get(slot)?
+                        .lods
+                        .first()
+                        .map(|lod| lod.indices),
+                    CasterGeometry::Primitive(_) => None,
+                },
+            )
+            .ok_or("missing or malformed absolute cooked arena span")?;
+        assert_eq!(dispatch.candidate_count as usize, tile_instances);
+        assert_eq!(dispatch.draws.len(), merged_groups);
+        assert_eq!(dispatch.spans.len(), tile_groups);
+        for (draw, (key, _)) in dispatch.draws.iter().zip(merged.draws()) {
+            assert_eq!(draw.key, key);
+            assert!(draw.index_count != 0 && draw.first_output < dispatch.candidate_count);
+        }
+        index_work_per_tile.push(usize::try_from(dispatch.index_work)?);
+        max_gpu_scratch = max_gpu_scratch.max(dispatch.scratch_bytes());
         assert_eq!(
             TileCasterBatches::plan(&payloads, tile, 0).is_some(),
             tile_groups == 0
@@ -270,6 +303,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         percentiles(&mut instances_per_tile),
         percentiles(&mut groups_per_tile),
         percentiles(&mut merged_per_tile)
+    );
+    let [p50, p95] = percentiles(&mut index_work_per_tile);
+    let max = *index_work_per_tile.last().ok_or("empty caster work")?;
+    println!(
+        "candidate_index_work_p50_p95_max={:?} max_gpu_scratch_bytes={max_gpu_scratch}",
+        [p50, p95, max]
     );
     payloads.invalidate_source();
     assert_eq!(payloads.bytes(), 0);
