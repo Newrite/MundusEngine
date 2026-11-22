@@ -170,6 +170,8 @@ enum UploadReason {
 
 struct Group {
     draw_slot: Option<StaticDrawSlot>,
+    descriptor_index: Option<u32>,
+    bounds: Option<[[u32; 3]; 2]>,
     poses: Arc<[Affine3A]>,
     source: Source,
     page: PageKey,
@@ -273,6 +275,158 @@ pub struct StaticMeshInstanceBuffers {
     groups: MainEntityHashMap<Group>,
     pages: HashMap<PageKey, Page>,
     bytes: u64,
+    descriptors: StaticDescriptorRows,
+}
+
+/// Dirty page versions for resident geometry bounds. A reused slot gets a new
+/// generation even when its bytes match and need no transfer.
+#[derive(Default)]
+pub struct StaticDescriptorRows {
+    rows: Vec<[u32; 8]>,
+    pages: Vec<u64>,
+    free: Vec<u32>,
+    generation: u64,
+}
+impl StaticDescriptorRows {
+    pub const PAGE: usize = 64;
+    pub fn pages(&self) -> &[u64] {
+        &self.pages
+    }
+    pub fn count(&self) -> usize {
+        self.rows.len()
+    }
+    pub fn page_bytes(&self, range: core::ops::Range<usize>) -> &[u8] {
+        bytemuck::cast_slice(
+            &self.rows[range.start * Self::PAGE..(range.end * Self::PAGE).min(self.rows.len())],
+        )
+    }
+    fn publish(&mut self, index: &mut Option<u32>, row: [u32; 8]) -> StaticDrawSlot {
+        let i = *index.get_or_insert_with(|| {
+            self.free.pop().unwrap_or_else(|| {
+                let i = u32::try_from(self.rows.len()).expect("GPU descriptor index");
+                self.rows.push([0; 8]);
+                self.pages.resize(self.rows.len().div_ceil(Self::PAGE), 0);
+                i
+            })
+        });
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("descriptor generation exhausted");
+        if self.rows[i as usize] != row {
+            self.rows[i as usize] = row;
+            self.pages[i as usize / Self::PAGE] = self.generation;
+        }
+        StaticDrawSlot {
+            generation: self.generation,
+            index: i,
+        }
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+    #[test]
+    fn released_slots_reject_previous_generations_and_only_changed_bytes_dirty_a_page() {
+        let mut rows = StaticDescriptorRows::default();
+        let mut owner = None;
+        let old = rows.publish(&mut owner, [3; 8]);
+        let revision = rows.pages()[0];
+        let lod = rows.publish(&mut owner, [3; 8]);
+        assert_eq!(old.index, lod.index);
+        assert_ne!(old.generation, lod.generation);
+        assert_eq!(rows.pages()[0], revision);
+        rows.free.push(owner.take().unwrap());
+        let reused = rows.publish(&mut owner, [4; 8]);
+        assert_eq!(reused.index, old.index);
+        assert_ne!(reused.generation, lod.generation);
+        assert_ne!(rows.pages()[0], revision);
+    }
+}
+
+/// Time in opt-in lifetime notifications, including changes that invalidate a descriptor.
+#[derive(Resource, Default)]
+pub struct StaticDescriptorChanges {
+    pub elapsed: core::time::Duration,
+    pub changed: usize,
+}
+
+pub fn install_static_descriptor_extraction(render: &mut SubApp) {
+    render
+        .init_resource::<StaticDescriptorChanges>()
+        .add_systems(ExtractSchedule, extract_bounds.after(extract));
+}
+type BoundsData = (
+    &'static Aabb,
+    &'static GlobalTransform,
+    Has<SkinnedMesh>,
+    Has<bevy_mesh::morph::MorphWeights>,
+);
+type BoundsChanges = (
+    With<StaticMeshInstances>,
+    Or<(
+        Changed<Aabb>,
+        Changed<GlobalTransform>,
+        Added<StaticMeshInstances>,
+        Added<SkinnedMesh>,
+        Added<bevy_mesh::morph::MorphWeights>,
+    )>,
+);
+fn extract_bounds(
+    mut buffers: ResMut<StaticMeshInstanceBuffers>,
+    mut costs: ResMut<StaticDescriptorChanges>,
+    changes: Extract<Query<(Entity, BoundsData), BoundsChanges>>,
+    current: Extract<Query<BoundsData, With<StaticMeshInstances>>>,
+    mut removed: Extract<(
+        RemovedComponents<Aabb>,
+        RemovedComponents<GlobalTransform>,
+        RemovedComponents<SkinnedMesh>,
+        RemovedComponents<bevy_mesh::morph::MorphWeights>,
+    )>,
+) {
+    let start = bevy_platform::time::Instant::now();
+    let mut n = 0;
+    let mut update = |id: Entity, data: Option<(&Aabb, &GlobalTransform, bool, bool)>| {
+        let Some(group) = buffers.groups.get_mut(&MainEntity::from(id)) else {
+            return;
+        };
+        let value = data.and_then(|(b, t, skin, morph)| {
+            if skin
+                || morph
+                || *t != GlobalTransform::IDENTITY
+                || !b.center.is_finite()
+                || !b.half_extents.is_finite()
+                || b.half_extents.min_element() < 0.
+            {
+                return None;
+            }
+            Some([
+                b.min().to_array().map(f32::to_bits),
+                b.max().to_array().map(f32::to_bits),
+            ])
+        });
+        if group.bounds != value {
+            group.bounds = value;
+            group.draw_slot = None;
+            n += 1;
+        }
+    };
+    for (id, data) in &changes {
+        update(id, Some(data));
+    }
+    let removed = &mut *removed;
+    for id in removed
+        .0
+        .read()
+        .chain(removed.1.read())
+        .chain(removed.2.read())
+        .chain(removed.3.read())
+    {
+        update(id, current.get(id).ok());
+    }
+    costs.changed = n;
+    costs.elapsed = start.elapsed();
 }
 
 /// Optional render-world measurements for the last static model page prepare.
@@ -329,23 +483,44 @@ impl Drop for PrepareMeasurement<'_> {
 }
 
 impl StaticMeshInstanceBuffers {
-    /// Associates a current admission table slot with this exact prepared model.
-    pub fn assign_draw_slot(
+    pub fn descriptor_rows(&self) -> &StaticDescriptorRows {
+        &self.descriptors
+    }
+
+    /// Only publishes a slot for a ready model with current rigid world bounds.
+    pub fn prepared_descriptor(
         &mut self,
         entity: MainEntity,
         mesh: AssetId<Mesh>,
-        material: AssetId<StandardMaterial>,
-        range: &core::ops::Range<u32>,
-        slot: StaticDrawSlot,
-    ) -> bool {
-        let Some(group) = self.groups.get_mut(&entity) else { return false };
-        if group.prepared.is_err() || group.source.mesh != Some(mesh)
-            || group.source.material != Some(material) || &group.range != range
+        current_material: bevy_asset::UntypedAssetId,
+    ) -> Option<(StaticDrawSlot, core::ops::Range<u32>)> {
+        let group = self.groups.get_mut(&entity)?;
+        if group.prepared.is_err()
+            || group.source.mesh != Some(mesh)
+            || group
+                .source
+                .material
+                .is_none_or(|m| m.untyped() != current_material)
         {
-            return false;
+            return None;
         }
+        if let Some(slot) = group.draw_slot {
+            return Some((slot, group.range.clone()));
+        }
+        let [a, b] = group.bounds?;
+        let row = [
+            a[0],
+            a[1],
+            a[2],
+            group.range.start,
+            b[0],
+            b[1],
+            b[2],
+            group.range.end - group.range.start,
+        ];
+        let slot = self.descriptors.publish(&mut group.descriptor_index, row);
         group.draw_slot = Some(slot);
-        true
+        Some((slot, group.range.clone()))
     }
     /// Whether a queued entity belongs to the static model path, including pending groups.
     pub fn contains_group(&self, entity: MainEntity) -> bool {
@@ -416,10 +591,14 @@ pub(super) fn extract(
         groups,
         pages,
         bytes,
+        descriptors,
     } = &mut *buffers;
     for entity in removed.read() {
         let entity = MainEntity::from(entity);
         if let Some(group) = groups.remove(&entity) {
+            if let Some(index) = group.descriptor_index {
+                descriptors.free.push(index);
+            }
             let page = group.page;
             drop(group);
             release_page(pages, page, entity, bytes);
@@ -465,6 +644,8 @@ pub(super) fn extract(
                 retain_page(pages, page, instances);
                 entry.insert(Group {
                     draw_slot: None,
+                    descriptor_index: None,
+                    bounds: None,
                     source,
                     poses: instances.poses.clone(),
                     page,
@@ -588,6 +769,7 @@ impl UploadScratch {
             groups,
             pages,
             bytes,
+            ..
         } = buffers;
         pending.sort_unstable_by_key(|upload| (upload.page, upload.range.start));
         let mut remaining = pending.as_slice();
@@ -685,6 +867,7 @@ pub(super) fn prepare(
         groups,
         pages,
         bytes,
+        ..
     } = &mut *buffers;
     for (&entity, group) in groups.iter_mut() {
         let Some((mesh, material)) = group.source.mesh.zip(group.source.material) else {
@@ -865,6 +1048,8 @@ mod tests {
         };
         let mut group = Group {
             draw_slot: None,
+            descriptor_index: None,
+            bounds: None,
             poses: poses.clone(),
             source,
             page: PageKey::Room(1),

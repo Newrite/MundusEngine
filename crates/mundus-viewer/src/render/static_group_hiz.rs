@@ -220,6 +220,7 @@ pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool) {
     let render = app.sub_app_mut(RenderApp);
     if terrain_seed {
         seed::install(render, terrain_vertex);
+        bevy::pbr::install_static_descriptor_extraction(render);
         render.init_resource::<staged::Plan>();
         render.add_systems(
             Core3d,
@@ -302,6 +303,7 @@ fn extract(
     settings: Res<Settings>,
     surface: Extract<Option<Res<Surface>>>,
     terrain_seed: Option<Res<seed::Seed>>,
+    kernels: Option<Res<Kernels>>,
     views: Extract<Query<&VisibleEntities>>,
     groups: Extract<Query<RigidData, Rigid>>,
     stream: Extract<Res<MeshStream>>,
@@ -322,9 +324,14 @@ fn extract(
             state.row != 0
                 && (r.first_return_row() == Some(state.row) || state.row.is_multiple_of(8))
         });
-    if let Some(visible) = state
-        .eye
-        .and_then(|eye| views.get(eye.main_entity.id()).ok())
+    if !(terrain_seed.is_some()
+        && kernels
+            .as_ref()
+            .and_then(|k| k.0.as_ref())
+            .is_some_and(gpu::Device::supports_projection))
+        && let Some(visible) = state
+            .eye
+            .and_then(|eye| views.get(eye.main_entity.id()).ok())
     {
         let ids = visible.get(TypeId::of::<Mesh3d>());
         if !ids.is_empty() {

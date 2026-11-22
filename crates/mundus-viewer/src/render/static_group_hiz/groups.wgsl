@@ -7,7 +7,12 @@ struct Args { index_count:u32, instances:u32, first_index:u32, base_vertex:i32, 
 @group(0) @binding(3) var<storage,read_write> draws: array<Args>;
 
 struct Region { first:vec2<u32>, last:vec2<u32>, near:f32, valid:u32 }
-@group(0) @binding(4) var<storage,read_write> regions: array<Region>;
+struct Projected {region:Region, args:Args, pad:u32}
+struct Resident { low:vec3<f32>,first_instance:u32, high:vec3<f32>,instances:u32 }
+@group(0) @binding(4) var<storage,read_write> projected: array<Projected>;
+@group(0) @binding(5) var<storage,read> resident: array<Resident>;
+@group(0) @binding(6) var<storage,read> selected: array<vec2<u32>>;
+@group(0) @binding(7) var<storage,read> bin_geometry: array<vec2<u32>>;
 
 fn project_bounds(g:Group)->Region {
     var lo=vec2<f32>(1e30);var hi=vec2<f32>(-1e30);var near=0.0;
@@ -53,7 +58,10 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 
 @compute @workgroup_size(64)
 fn project(@builtin(global_invocation_id) id:vec3<u32>){
-    if id.x<view.count{regions[id.x]=project_bounds(groups[id.x]);}
+    if id.x>=view.count{return;}
+    let s=selected[id.x];let r=resident[s.x];let geometry=bin_geometry[s.y];
+    let g=Group(vec4<f32>(r.low,0.),vec4<f32>(r.high,0.),geometry.x,geometry.y,r.instances,r.first_instance);
+    projected[id.x]=Projected(project_bounds(g),Args(g.index_count,g.instances,g.first_index,0,g.first_instance),0);
 }
 
 // Each depth attachment independently authorizes its physical pass. A failed
@@ -61,6 +69,8 @@ fn project(@builtin(global_invocation_id) id:vec3<u32>){
 @compute @workgroup_size(64)
 fn classify(@builtin(global_invocation_id) id:vec3<u32>){
     if id.x>=view.count{return;}
-    let g=groups[id.x];
-    draws[id.x]=Args(g.index_count,select(g.instances,0u,hidden(regions[id.x])),g.first_index,0,g.first_instance);
+    let g=projected[id.x];
+    var a=g.args;
+    if hidden(g.region){a.instances=0u;}
+    draws[id.x]=a;
 }

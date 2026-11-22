@@ -83,6 +83,16 @@ struct Split {
     classify: Kernel,
     regions: Buffer,
     early_args: Buffer,
+    descriptors: Buffer,
+    bins: Buffer,
+    revisions: Vec<u64>,
+}
+#[derive(Default, Debug)]
+pub(super) struct Upload {
+    pub bytes: u64,
+    pub calls: u32,
+    pub cpu: std::time::Duration,
+    pub resident_bytes: u64,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Work {
@@ -124,6 +134,19 @@ impl Device {
                         20,
                         U::STORAGE | U::INDIRECT | U::COPY_SRC,
                     ),
+                    descriptors: buffer(
+                        device,
+                        "resident static bounds",
+                        32,
+                        U::STORAGE | U::COPY_DST,
+                    ),
+                    bins: buffer(
+                        device,
+                        "current indexed mesh bins",
+                        8,
+                        U::STORAGE | U::COPY_DST,
+                    ),
+                    revisions: Vec::new(),
                 },
             ),
             times: device
@@ -203,11 +226,12 @@ impl Device {
         p: Mat4,
         size: UVec2,
         candidates: &[u8],
-        project_sample: Option<bool>,
+        project_sample: Option<(bool, &[u8])>,
     ) -> Option<Work> {
         let device = ctx.render_device();
         let limits = device.limits();
-        let count = u32::try_from(candidates.len() / 48).ok()?;
+        let count =
+            u32::try_from(candidates.len() / if project_sample.is_some() { 8 } else { 48 }).ok()?;
         let tiles = UVec2::new(size.x.div_ceil(8), size.y.div_ceil(8));
         let groups = UVec2::new(count.div_ceil(64), 1);
         if count == 0
@@ -237,10 +261,13 @@ impl Device {
                 );
             }
         }
-        if project_sample.is_some() {
+        if let Some((_, bins)) = project_sample {
             let split = self.split.as_mut()?;
-            for (buf, stride) in [(&mut split.regions, 24), (&mut split.early_args, 20)] {
-                let n = u64::from(count) * stride;
+            for (buf, n) in [
+                (&mut split.regions, u64::from(count) * 48),
+                (&mut split.early_args, u64::from(count) * 20),
+                (&mut split.bins, bins.len() as u64),
+            ] {
                 if n > limits.max_storage_buffer_binding_size || n > limits.max_buffer_size {
                     return None;
                 }
@@ -255,6 +282,7 @@ impl Device {
                     );
                 }
             }
+            queue.write_buffer(&split.bins, 0, bins);
         }
         let mut uniform = [0u8; 80];
         for (dst, value) in uniform[..64]
@@ -275,15 +303,17 @@ impl Device {
         }
         queue.write_buffer(&self.view, 0, &uniform);
         queue.write_buffer(&self.candidates, 0, candidates);
-        if let Some(sample) = project_sample {
+        if let Some((sample, _)) = project_sample {
             let split = self.split.as_ref()?;
             split.project.dispatch(
                 ctx,
                 "project current static bounds once",
                 &[
                     (0, self.view.as_entire_binding()),
-                    (1, self.candidates.as_entire_binding()),
                     (4, split.regions.as_entire_binding()),
+                    (5, split.descriptors.as_entire_binding()),
+                    (6, self.candidates.as_entire_binding()),
+                    (7, split.bins.as_entire_binding()),
                 ],
                 groups,
                 self.times.as_ref().filter(|_| sample).map(|(q, _)| (q, 4)),
@@ -318,7 +348,6 @@ impl Device {
                 "classify current projected groups",
                 &[
                     (0, self.view.as_entire_binding()),
-                    (1, self.candidates.as_entire_binding()),
                     (2, self.minima.as_entire_binding()),
                     (3, args.as_entire_binding()),
                     (4, split.regions.as_entire_binding()),
@@ -351,5 +380,90 @@ impl Device {
             );
         }
         (args.clone(), times.map(|(_, buf)| buf.clone()))
+    }
+
+    pub(super) fn sync_rows(
+        &mut self,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        rows: &bevy::pbr::StaticDescriptorRows,
+        deadline: std::time::Instant,
+    ) -> Option<Upload> {
+        let start = std::time::Instant::now();
+        let s = self.split.as_mut()?;
+        let n = rows.count() as u64 * 32;
+        let limit = device
+            .limits()
+            .max_storage_buffer_binding_size
+            .min(device.limits().max_buffer_size);
+        if n > limit {
+            return None;
+        }
+        if s.descriptors.size() < n {
+            s.descriptors = buffer(
+                device,
+                "resident static bounds",
+                n.next_power_of_two().min(limit),
+                U::STORAGE | U::COPY_DST,
+            );
+            s.revisions.clear();
+        }
+        s.revisions.resize(rows.pages().len(), 0);
+        let mut upload = Upload::default();
+        let mut i = 0;
+        while i < rows.pages().len() {
+            if s.revisions[i] == rows.pages()[i] {
+                i += 1;
+                continue;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            let first = i;
+            // Limit individual queue writes to 64 KiB so a cold stream can yield.
+            while i < rows.pages().len() && i - first < 32 && s.revisions[i] != rows.pages()[i] {
+                i += 1;
+            }
+            let bytes = rows.page_bytes(first..i);
+            queue.write_buffer(
+                &s.descriptors,
+                (first * bevy::pbr::StaticDescriptorRows::PAGE * 32) as u64,
+                bytes,
+            );
+            s.revisions[first..i].copy_from_slice(&rows.pages()[first..i]);
+            upload.bytes += bytes.len() as u64;
+            upload.calls += 1;
+        }
+        upload.cpu = start.elapsed();
+        upload.resident_bytes = s.descriptors.size();
+        Some(upload)
+    }
+    pub(super) fn uploaded(&self, rows: &bevy::pbr::StaticDescriptorRows, id: u32) -> bool {
+        self.split
+            .as_ref()
+            .is_some_and(|s| page_current(&s.revisions, rows.pages(), id))
+    }
+}
+
+fn page_current(uploaded: &[u64], rows: &[u64], id: u32) -> bool {
+    let page = id as usize / bevy::pbr::StaticDescriptorRows::PAGE;
+    uploaded
+        .get(page)
+        .zip(rows.get(page))
+        .is_some_and(|(a, b)| *b != 0 && a == b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_unuploaded_page_leaves_independent_current_alpha_ranges_admitted() {
+        let width = bevy::pbr::StaticDescriptorRows::PAGE as u32;
+        let upload = [4, 3];
+        let source = [4, 5, 6];
+        assert!(!page_current(&upload, &source, width + 7));
+        assert!(!page_current(&upload, &source, 2 * width));
+        assert!(page_current(&upload, &source, 4));
+        assert!(!page_current(&[0], &[0], 4));
     }
 }

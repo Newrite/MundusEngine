@@ -1,22 +1,39 @@
 //! Admit once before early depth. Both physical draws address that immutable
 //! table through the slot attached to their already-resolved resident model.
 use super::*;
-use bevy::pbr::{StaticDrawSlot, StaticMeshInstanceBuffers};
+use bevy::pbr::{StaticDescriptorChanges, StaticDrawSlot, StaticMeshInstanceBuffers};
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::AtomicU32;
 
 struct Slot {
+    resident: StaticDrawSlot,
+    geometry: u32,
+    index_end: u32,
+    index_buffer: bevy::render::render_resource::BufferId,
     entity: MainEntity,
     mesh: AssetId<Mesh>,
     command: [u32; 5],
     main_pipeline: CachedRenderPipelineId,
     masked: bool,
 }
+impl Slot {
+    fn matches(&self, resident: StaticDrawSlot, draw: &StaticIndexedDraw) -> bool {
+        self.resident == resident
+            && self.index_buffer == draw.index_buffer
+            && self.index_end == draw.index_end
+            && self.entity == draw.entity
+            && self.mesh == draw.mesh
+            && self.command == arguments(draw.first_index, draw.index_count, &draw.instances)
+    }
+}
 pub(super) struct Table {
     eye: Entity,
     frame: u64,
     work: gpu::Work,
     slots: Vec<Slot>,
+    lookup: Vec<u32>,
+    per_early_ns: u64,
+
     early_pipelines: HashSet<CachedRenderPipelineId>,
     records: Option<Arc<Vec<Receipt>>>,
     costs: Arc<CpuCost>,
@@ -34,6 +51,7 @@ pub(super) struct Plan {
     early_busy: Arc<AtomicBool>,
     pub(super) prepared: Duration,
     early_applied: bool,
+    measured_ns: [u64; 2],
 }
 impl Plan {
     pub(super) fn seed_limit(&self) -> Duration {
@@ -71,11 +89,15 @@ struct Issued {
     stage: Stage,
     table: Arc<Table>,
     args: Buffer,
-    ceiling: u64,
+    admitted: usize,
 }
-fn current_slot(slot: Option<StaticDrawSlot>, frame: u64, len: usize) -> Option<usize> {
-    slot.filter(|s| s.frame == frame && (s.index as usize) < len)
-        .map(|s| s.index as usize)
+fn current_slot(id: Option<StaticDrawSlot>, lookup: &[u32]) -> Option<(StaticDrawSlot, usize)> {
+    let id = id?;
+    let i = *lookup.get(id.index as usize)?;
+    (i != u32::MAX).then_some((id, i as usize))
+}
+fn fits_index_slice(first: u32, count: u32, end: u32) -> bool {
+    count > 0 && first.checked_add(count).is_some_and(|last| last <= end)
 }
 impl StaticIndexedDrawSource for Issued {
     fn arguments(&self, d: StaticIndexedDraw) -> Option<(&Buffer, u64)> {
@@ -90,8 +112,8 @@ impl StaticIndexedDrawSource for Issued {
         {
             t.costs.record_original(phase, &d);
         }
-        let slot = current_slot(d.slot, t.frame, t.slots.len());
-        if slot.is_none() || t.costs.active.load(Relaxed) >= self.ceiling {
+        let slot = current_slot(d.slot, &t.lookup);
+        if slot.is_none_or(|(_, i)| i >= self.admitted) {
             if let Some(start) = receipt_start {
                 t.failures[idx][if slot.is_none() { 0 } else { 3 }].fetch_add(1, Relaxed);
                 t.costs
@@ -100,14 +122,10 @@ impl StaticIndexedDrawSource for Issued {
             }
             return None;
         }
-        let i = slot?;
-        let start = receipt_start.unwrap_or_else(Instant::now);
+        let (resident, i) = slot?;
         let result = (|| {
             let s = &t.slots[i];
-            if s.entity != d.entity
-                || s.mesh != d.mesh
-                || s.command != arguments(d.first_index, d.index_count, &d.instances)
-            {
+            if !s.matches(resident, &d) {
                 return Err(1usize);
             }
             let phase = self.stage.phase(s.masked);
@@ -129,10 +147,12 @@ impl StaticIndexedDrawSource for Issued {
         {
             t.failures[idx][failure].fetch_add(1, Relaxed);
         }
-        let cost = nanos(start.elapsed());
-        t.calls[idx].fetch_add(1, Relaxed);
-        t.dispatch_ns[idx].fetch_add(cost, Relaxed);
-        t.costs.active.fetch_add(cost, Relaxed);
+        if let Some(start) = receipt_start {
+            let cost = nanos(start.elapsed());
+            t.calls[idx].fetch_add(1, Relaxed);
+            t.dispatch_ns[idx].fetch_add(cost, Relaxed);
+            t.costs.active.fetch_add(cost, Relaxed);
+        }
         result.ok()
     }
 }
@@ -154,8 +174,10 @@ pub(super) fn prepare(
     view: ViewQuery<ViewData, DirectEye>,
     state: Res<Extracted>,
     settings: Res<Settings>,
+    changes: Res<StaticDescriptorChanges>,
     mut plan: ResMut<Plan>,
     mut models: ResMut<StaticMeshInstanceBuffers>,
+    materials: Res<RenderMaterialInstances>,
     main: MainPhases,
     early: EarlyPhases,
     cache: Res<PipelineCache>,
@@ -176,27 +198,26 @@ pub(super) fn prepare(
     if Some(v.retained_view_entity) != state.eye {
         return;
     }
-    let prior = plan.table.take();
-    // Only CPU cost is carried across frames. A cold table reserves the same
-    // order of magnitude as the frozen main-only lookup; subsequent frames
-    // reserve measured main dispatch time plus encoder/readback headroom.
-    let per_main_ns = prior
-        .as_ref()
-        .and_then(|t| {
-            t.dispatch_ns[1]
+    if let Some(old) = plan.table.take()
+        && old.sample
+    {
+        for i in 0..2 {
+            if let Some(avg) = old.dispatch_ns[i]
                 .load(Relaxed)
-                .checked_div(u64::from(t.calls[1].load(Relaxed)))
-        })
-        .unwrap_or(80);
-    let reserve =
-        |slots: usize| per_main_ns.saturating_mul(slots as u64) * 5 / 4 + nanos(settings.0) / 20;
-    drop(prior);
+                .checked_div(u64::from(old.calls[i].load(Relaxed)))
+            {
+                plan.measured_ns[i] = avg.max(1);
+            }
+        }
+    }
+    let prior_cost = state.spent + changes.elapsed;
+    let estimate = plan.measured_ns.map(|n| if n == 0 { 80 } else { n });
+    let reserve = |n: usize| estimate[1].saturating_mul(n as u64) + nanos(settings.0) / 24;
     plan.early_applied = false;
     plan.prepared = Duration::ZERO;
     let size = res.map_or(v.viewport.zw(), |s| s.0);
     let tex = depth.texture();
-    if state.groups.is_empty()
-        || size.min_element() == 0
+    if size.min_element() == 0
         || v.viewport.xy() != UVec2::ZERO
         || size != UVec2::new(tex.width(), tex.height())
         || tex.sample_count() != 1
@@ -228,36 +249,44 @@ pub(super) fn prepare(
     if !matrix.is_finite() {
         return;
     }
-    let mut main_pipelines = HashMap::new();
-    let mut ranges = HashMap::new();
-    let mut slots = Vec::with_capacity(state.groups.len());
-    let mut bytes = Vec::with_capacity(state.groups.len() * 48);
     let sample =
         state.sample && !state.readback_busy.load(Relaxed) && !plan.early_busy.load(Relaxed);
-    let mut records = sample.then(|| Vec::with_capacity(state.groups.len()));
-    let mut identity = DefaultHasher::new();
-    for (n, g) in state.groups.iter().enumerate() {
-        if n.is_multiple_of(16)
-            && (state.spent + start.elapsed() >= settings.0 * 2 / 3
-                || nanos(state.spent + start.elapsed()).saturating_add(reserve(slots.len()))
-                    >= nanos(settings.0))
-        {
+    let mut verified = HashMap::new();
+    let mut bins = Vec::new();
+    for (mask, pipe, slabs, material_group, asset, entities) in masked
+        .unbatchable_meshes
+        .iter()
+        .map(|((key, bin), set)| {
+            (
+                true,
+                key.pipeline,
+                key.slabs,
+                key.material_bind_group_index,
+                bin.asset_id,
+                &set.entities,
+            )
+        })
+        .chain(opaque.unbatchable_meshes.iter().map(|((key, bin), set)| {
+            (
+                false,
+                key.pipeline,
+                key.slabs,
+                key.material_bind_group_index,
+                bin.asset_id,
+                &set.entities,
+            )
+        }))
+    {
+        if start.elapsed() + prior_cost >= settings.0 / 2 {
             break;
         }
-        let key = opaque
-            .direct_mesh_key(g.entity)
-            .filter(|k| k.bin_key.asset_id == g.mesh.untyped())
-            .map(|k| (false, k.batch_set_key.pipeline))
-            .or_else(|| {
-                masked
-                    .direct_mesh_key(g.entity)
-                    .filter(|k| k.bin_key.asset_id == g.mesh.untyped())
-                    .map(|k| (true, k.batch_set_key.pipeline))
-            });
-        let Some((is_mask, pipe)) = key else {
+        let Ok(id) = asset.try_typed::<Mesh>() else {
             continue;
         };
-        if !*main_pipelines.entry(pipe).or_insert_with(|| {
+        if material_group.is_none() || allocator.mesh_slabs(&id) != Some(slabs) {
+            continue;
+        }
+        if !*verified.entry(pipe).or_insert_with(|| {
             compatible(
                 &cache,
                 pipe,
@@ -268,72 +297,136 @@ pub(super) fn prepare(
         }) {
             continue;
         }
-        let Some((first, count)) = *ranges.entry(g.mesh).or_insert_with(|| {
-            let mesh = meshes.get(g.mesh)?;
-            let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
-                return None;
-            };
-            if mesh.primitive_topology() != wgpu::PrimitiveTopology::TriangleList
-                || mesh.has_morph_targets()
-                || mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
-            {
-                return None;
-            }
-            Some((allocator.mesh_index_slice(&g.mesh)?.range.start, count))
-        }) else {
+        let Some(mesh) = meshes.get(id) else {
             continue;
         };
-        let index = slots.len() as u32;
-        if !models.assign_draw_slot(
-            g.entity,
-            g.mesh,
-            g.material,
-            &g.instances,
-            StaticDrawSlot {
-                frame: state.frame,
-                index,
-            },
-        ) {
+        let RenderMeshBufferInfo::Indexed { count, .. } = mesh.buffer_info else {
+            continue;
+        };
+        if mesh.primitive_topology() != wgpu::PrimitiveTopology::TriangleList
+            || mesh.has_morph_targets()
+            || mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+        {
             continue;
         }
-        let command = arguments(first, count, &g.instances);
-        let row = [
-            g.bounds[0].x.to_bits(),
-            g.bounds[0].y.to_bits(),
-            g.bounds[0].z.to_bits(),
-            0,
-            g.bounds[1].x.to_bits(),
-            g.bounds[1].y.to_bits(),
-            g.bounds[1].z.to_bits(),
-            0,
+        let Some(index) = allocator.mesh_index_slice(&id) else {
+            continue;
+        };
+        if !fits_index_slice(index.range.start, count, index.range.end)
+            || allocator.mesh_vertex_slice(&id).is_none()
+        {
+            continue;
+        }
+        bins.push((
+            mask,
             count,
-            first,
-            command[1],
-            command[4],
-        ];
-        bytes.extend_from_slice(row.map(u32::to_le_bytes).as_flattened());
-        slots.push(Slot {
-            entity: g.entity,
-            mesh: g.mesh,
-            command,
-            main_pipeline: pipe,
-            masked: is_mask,
-        });
-        if let Some(records) = &mut records {
-            identity.write_u64(g.entity.id().to_bits());
-            records.push(Receipt {
-                command,
+            pipe,
+            id,
+            index.range.clone(),
+            index.buffer.id(),
+            entities,
+        ));
+    }
+    bins.sort_unstable_by_key(|(mask, count, _, _, _, _, entities)| {
+        std::cmp::Reverse((*mask, u64::from(*count) * entities.len() as u64))
+    });
+    let capacity = bins.iter().map(|b| b.6.len()).sum::<usize>();
+    let mut slots = Vec::with_capacity(capacity);
+    let mut bin_bytes = Vec::with_capacity(bins.len() * 8);
+    'admit: for (mask, count, pipe, mesh, range, index_buffer, entities) in bins {
+        let bin = (bin_bytes.len() / 8) as u32;
+        bin_bytes.extend_from_slice([count, range.start].map(u32::to_le_bytes).as_flattened());
+        for (n, &entity) in entities.keys().enumerate() {
+            if n.is_multiple_of(32)
+                && (start.elapsed() + prior_cost >= settings.0 / 2
+                    || nanos(start.elapsed() + prior_cost).saturating_add(reserve(slots.len()))
+                        >= nanos(settings.0) * 4 / 5)
+            {
+                break 'admit;
+            }
+            let Some(material) = materials.instances.get(&entity) else {
+                continue;
+            };
+            let Some((resident, instances)) =
+                models.prepared_descriptor(entity, mesh, material.asset_id)
+            else {
+                continue;
+            };
+            slots.push(Slot {
+                resident,
+                geometry: bin,
+                index_end: range.end,
+                index_buffer,
+                entity,
+                mesh,
+                command: arguments(range.start, count, &instances),
+                main_pipeline: pipe,
+                masked: mask,
+            });
+        }
+    }
+    let deadline = start + (settings.0 * 2 / 3).saturating_sub(prior_cost);
+    let rows = models.descriptor_rows();
+    let Some(upload) = gpu.sync_rows(ctx.render_device(), &queue, rows, deadline) else {
+        return;
+    };
+    let before = slots.len();
+    slots.retain(|s| gpu.uploaded(rows, s.resident.index));
+    let pending = before - slots.len();
+    let mut lookup = vec![u32::MAX; rows.count()];
+    let mut bytes = Vec::with_capacity(slots.len() * 8);
+    let mut records = sample.then(|| Vec::with_capacity(slots.len()));
+    let mut identity = DefaultHasher::new();
+    let mut weights = [0u64; 2];
+    for (i, s) in slots.iter().enumerate() {
+        lookup[s.resident.index as usize] = i as u32;
+        bytes.extend_from_slice(
+            [s.resident.index, s.geometry]
+                .map(u32::to_le_bytes)
+                .as_flattened(),
+        );
+        if let Some(r) = &mut records {
+            identity.write_u64(s.resident.generation);
+            identity.write_u64(s.entity.id().to_bits());
+            weights[usize::from(s.masked)] += u64::from(s.command[0] / 3) * u64::from(s.command[1]);
+            r.push(Receipt {
+                command: s.command,
                 phases: AtomicU8::new(0),
             });
         }
     }
     if sample {
         identity.write(&bytes);
+        identity.write(&bin_bytes);
     }
     let fingerprint = identity.finish();
-    let Some(work) = gpu.upload(&mut ctx, &queue, matrix, size, &bytes, Some(sample)) else {
+    let Some(work) = gpu.upload(
+        &mut ctx,
+        &queue,
+        matrix,
+        size,
+        &bytes,
+        Some((sample, &bin_bytes)),
+    ) else {
         return;
     };
+    if sample || upload.bytes != 0 {
+        info!(
+            "prepared static descriptor mesh_frame={} flight_row={} bounds_changed={} sync_bounds_us={} resident_bytes={} dirty_bytes={} dirty_writes={} upload_us={} dirty_pending={} selector_bytes={} bin_bytes={} admitted_weight={weights:?} prepare_to_project_us={}",
+            state.frame,
+            state.row,
+            changes.changed,
+            changes.elapsed.as_micros(),
+            upload.resident_bytes,
+            upload.bytes,
+            upload.calls,
+            upload.cpu.as_micros(),
+            pending,
+            bytes.len(),
+            bin_bytes.len(),
+            (prior_cost + start.elapsed()).as_micros()
+        );
+    }
     // Early eligibility is optional. Incomplete/unsupported early phases never
     // remove an already admitted full-depth slot.
     let mut early_pipelines = HashSet::new();
@@ -347,7 +440,7 @@ pub(super) fn prepare(
             .map(|(k, _)| k.pipeline)
             .chain(m.unbatchable_meshes.keys().map(|(k, _)| k.pipeline))
         {
-            if start.elapsed() + state.spent >= settings.0 * 3 / 4 {
+            if start.elapsed() + prior_cost >= settings.0 * 3 / 4 {
                 break;
             }
             if !early_pipelines.contains(&pipe)
@@ -370,6 +463,8 @@ pub(super) fn prepare(
         frame: state.frame,
         work,
         slots,
+        lookup,
+        per_early_ns: estimate[0],
         early_pipelines,
         records: records.map(Arc::new),
         costs: costs.clone(),
@@ -381,7 +476,7 @@ pub(super) fn prepare(
         limit_ns: nanos(settings.0),
         main_reserve_ns,
     }));
-    plan.prepared = state.spent + start.elapsed();
+    plan.prepared = prior_cost + start.elapsed();
     costs.preparation.store(nanos(plan.prepared), Relaxed);
     costs.active.store(nanos(plan.prepared), Relaxed);
 }
@@ -436,7 +531,14 @@ pub(super) fn early(
     }
     draws.source = Box::new(Issued {
         stage: Stage::Early,
-        ceiling: t.limit_ns.saturating_sub(t.main_reserve_ns),
+        admitted: usize::try_from(
+            t.limit_ns
+                .saturating_sub(t.main_reserve_ns)
+                .saturating_sub(t.costs.active.load(Relaxed))
+                .saturating_sub(nanos(start.elapsed()))
+                / t.per_early_ns,
+        )
+        .unwrap_or(usize::MAX),
         table: t.clone(),
         args,
     });
@@ -490,7 +592,7 @@ pub(super) fn main_depth(
     }
     draws.source = Box::new(Issued {
         stage: Stage::Main,
-        ceiling: t.limit_ns,
+        admitted: t.slots.len(),
         table: t.clone(),
         args,
     });
@@ -525,15 +627,67 @@ pub(super) fn early_read(stage: Option<&ReadStage>) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn resident_generation_and_current_index_allocation_must_match_the_real_draw() {
+        use bevy::render::render_resource::BufferId;
+        let entity = World::new().spawn_empty().id();
+        let resident = StaticDrawSlot {
+            generation: 9,
+            index: 7,
+        };
+        let mut draw = StaticIndexedDraw {
+            slot: Some(resident),
+            view: entity,
+            phase: TypeId::of::<AlphaMask3d>(),
+            pipeline: CachedRenderPipelineId::new(3),
+            entity: entity.into(),
+            mesh: AssetId::default(),
+            index_buffer: BufferId::new(),
+            first_index: 40,
+            index_end: 80,
+            index_count: 39,
+            instances: 7..12,
+        };
+        let s = Slot {
+            resident,
+            entity: draw.entity,
+            mesh: draw.mesh,
+            command: arguments(40, 39, &draw.instances),
+            index_end: draw.index_end,
+            index_buffer: draw.index_buffer,
+            geometry: 0,
+            main_pipeline: draw.pipeline,
+            masked: true,
+        };
+        assert!(s.matches(resident, &draw));
+        assert!(!s.matches(
+            StaticDrawSlot {
+                generation: 10,
+                ..resident
+            },
+            &draw
+        ));
+        draw.index_end -= 1;
+        assert!(!s.matches(resident, &draw));
+        draw.index_end += 1;
+        draw.first_index += 1;
+        assert!(!s.matches(resident, &draw));
+        draw.first_index -= 1;
+        draw.index_buffer = BufferId::new();
+        assert!(!s.matches(resident, &draw));
+    }
+    #[test]
     fn rotated_or_missing_slots_fail_open() {
-        let s = Some(StaticDrawSlot {
-            frame: 31,
-            index: 12,
-        });
-        assert_eq!(current_slot(s, 31, 13), Some(12));
-        assert_eq!(current_slot(s, 32, 13), None);
-        assert_eq!(current_slot(s, 31, 12), None);
-        assert_eq!(current_slot(None, 31, 13), None);
+        let s = StaticDrawSlot {
+            generation: 31,
+            index: 1,
+        };
+        assert_eq!(current_slot(Some(s), &[u32::MAX, 5]), Some((s, 5)));
+        assert_eq!(current_slot(Some(s), &[5]), None);
+        assert_eq!(current_slot(Some(s), &[5, u32::MAX]), None);
+        assert_eq!(current_slot(None, &[]), None);
+        assert!(fits_index_slice(12, 21, 33));
+        assert!(!fits_index_slice(12, 22, 33));
+        assert!(!fits_index_slice(u32::MAX, 1, u32::MAX));
     }
     #[test]
     fn argument_owners_are_disjoint_for_both_alpha_modes() {

@@ -2,7 +2,7 @@ mod static_instances;
 mod shadow_lods;
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
-pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
+pub use static_instances::{install_static_descriptor_extraction, StaticDescriptorChanges, StaticDescriptorRows, StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
 
 use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
@@ -4720,7 +4720,7 @@ impl StaticIndexedDraws {
 /// Frame-local slot validated against prepared immutable model data.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StaticDrawSlot {
-    pub frame: u64,
+    pub generation: u64,
     pub index: u32,
 }
 
@@ -4732,6 +4732,8 @@ pub struct StaticIndexedDraw {
     pub entity: MainEntity,
     pub mesh: AssetId<Mesh>,
     pub first_index: u32,
+    pub index_end: u32,
+    pub index_buffer: BufferId,
     pub index_count: u32,
     pub instances: core::ops::Range<u32>,
 }
@@ -4758,7 +4760,7 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
         DrawMesh::render_geometry(
             item, preprocess, params, pass,
             |_, _, _| None,
-            |mesh, first_index, index_count, instances, slot| {
+            |mesh, first_index, index_count, instances, slot, index_end, index_buffer| {
                 let phase = TypeId::of::<P>();
                 if phase != TypeId::of::<Opaque3d>() && phase != TypeId::of::<AlphaMask3d>()
                     && phase != TypeId::of::<Opaque3dPrepass>() && phase != TypeId::of::<AlphaMask3dPrepass>()
@@ -4768,7 +4770,7 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
                 let source = source?;
                 let args = source.source.arguments(StaticIndexedDraw {
                     view, phase, pipeline: item.cached_pipeline(), entity: item.main_entity(),
-                    mesh, first_index, index_count, instances, slot,
+                    mesh, first_index, index_count, instances, slot, index_end, index_buffer,
                 })?;
                 source.issued.fetch_add(1, Ordering::Relaxed);
                 Some(args)
@@ -4816,7 +4818,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
                     allocator,
                 )
             },
-            |_, _, _, _, _| None,
+            |_, _, _, _, _, _, _| None,
         )
     }
 }
@@ -4845,7 +4847,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         Self::render_geometry(
             item, has_preprocess_bind_group, params, pass,
             |_, _, _| None,
-            |_, _, _, _, _| None,
+            |_, _, _, _, _, _, _| None,
         )
     }
 }
@@ -4871,7 +4873,7 @@ impl DrawMesh {
             &'w RenderAssets<RenderMesh>,
             &'w MeshAllocator,
         ) -> Option<ShadowDrawGeometry<'w>>,
-        indirect: impl FnOnce(AssetId<Mesh>, u32, u32, core::ops::Range<u32>, Option<StaticDrawSlot>) -> Option<(&'w Buffer, u64)>,
+        indirect: impl FnOnce(AssetId<Mesh>, u32, u32, core::ops::Range<u32>, Option<StaticDrawSlot>,u32,BufferId) -> Option<(&'w Buffer, u64)>,
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
@@ -4940,7 +4942,7 @@ impl DrawMesh {
                     PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
                         let first = index_buffer_slice.range.start;
                         if static_group && vertices.start == 0
-                            && let Some((arguments, offset)) = indirect(mesh_asset_id, first, *count, batch_range.clone(), slot)
+                            && let Some((arguments, offset)) = indirect(mesh_asset_id, first, *count, batch_range.clone(), slot,index_buffer_slice.range.end,index_buffer_slice.buffer.id())
                         {
                             pass.draw_indexed_indirect(arguments, offset);
                         } else {
