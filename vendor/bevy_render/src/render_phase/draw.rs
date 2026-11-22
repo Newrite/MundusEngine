@@ -39,6 +39,28 @@ pub trait Draw<P: PhaseItem>: Send + Sync + 'static {
         view: Entity,
         item: &P,
     ) -> Result<(), DrawError>;
+
+    /// Runs the same draw once and reports its command status if the implementation knows it.
+    fn draw_observed<'w>(
+        &mut self,
+        world: &'w World,
+        pass: &mut TrackedRenderPass<'w>,
+        view: Entity,
+        item: &P,
+    ) -> Result<DrawOutcome, DrawError> {
+        self.draw(world, pass, view, item).map(|()| DrawOutcome::Unreported)
+    }
+}
+
+/// The result returned by the draw function, independent of physical commands issued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawOutcome {
+    /// Every render command in the tuple completed.
+    Success,
+    /// A render command skipped the rest of the tuple.
+    Skipped,
+    /// A custom draw function does not expose tuple status.
+    Unreported,
 }
 
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -326,6 +348,16 @@ where
         view: Entity,
         item: &P,
     ) -> Result<(), DrawError> {
+        self.draw_observed(world, pass, view, item).map(|_| ())
+    }
+
+    fn draw_observed<'w>(
+        &mut self,
+        world: &'w World,
+        pass: &mut TrackedRenderPass<'w>,
+        view: Entity,
+        item: &P,
+    ) -> Result<DrawOutcome, DrawError> {
         let param = self.state.get(world).unwrap();
         let view = match self.view.get_manual(world, view) {
             Ok(view) => view,
@@ -340,7 +372,8 @@ where
 
         let entity = self.entity.get_manual(world, item.entity()).ok();
         match C::render(item, view, entity, param, pass) {
-            RenderCommandResult::Success | RenderCommandResult::Skip => Ok(()),
+            RenderCommandResult::Success => Ok(DrawOutcome::Success),
+            RenderCommandResult::Skip => Ok(DrawOutcome::Skipped),
             RenderCommandResult::Failure(reason) => Err(DrawError::RenderCommandFailure(reason)),
         }
     }

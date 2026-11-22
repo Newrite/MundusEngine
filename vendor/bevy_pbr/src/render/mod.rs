@@ -5,6 +5,7 @@ pub(crate) mod mesh;
 mod mesh_bindings;
 mod mesh_view_bindings;
 mod morph;
+mod shadow_draw_probe;
 mod shadow_tile_overlay;
 pub(crate) mod skin;
 
@@ -15,6 +16,7 @@ pub use mesh::*;
 pub use mesh_bindings::MeshLayouts;
 pub use mesh_view_bindings::*;
 pub use morph::*;
+pub use shadow_draw_probe::*;
 pub use shadow_tile_overlay::*;
 pub use skin::{extract_skins, prepare_skins, skins_use_uniform_buffers, SkinUniforms, MAX_JOINTS};
 

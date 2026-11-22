@@ -1,4 +1,7 @@
 //! Headless one-plane IBL, SSR and planar comparison. Write image pairs to a new directory.
+#[path = "water-reflection/shadow_draw_receipt.rs"]
+mod shadow_draw_receipt;
+
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     camera::{CameraProjection, Exposure, Hdr, RenderTarget, Viewport, visibility::RenderLayers},
@@ -40,6 +43,7 @@ use std::{
 #[derive(Resource)]
 struct Proof {
     history: Option<HistoryWitness>,
+    shadow_draws: Option<shadow_draw_receipt::Witness>,
     shadow_footprint: bool,
     donor_bounds: bool,
     lit: [f32; 3],
@@ -190,6 +194,10 @@ fn main() -> AppExit {
     #[cfg(feature = "dlaa")]
     let plugins = plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>();
     let donor_bounds = std::env::args().skip(2).any(|arg| arg == "--donor-bounds");
+    let shadow_draws = std::env::args()
+        .skip(2)
+        .any(|arg| arg == "--shadow-draw-receipt")
+        .then(shadow_draw_receipt::Witness::default);
     let mut app = App::new();
     app.add_plugins((
         plugins,
@@ -204,7 +212,9 @@ fn main() -> AppExit {
             .any(|flag| flag == "--history")
             .then(HistoryWitness::default),
         donor_bounds,
+        shadow_draws: shadow_draws.clone(),
         shadow_footprint: donor_bounds
+            || shadow_draws.is_some()
             || std::env::args()
                 .skip(2)
                 .any(|arg| arg == "--shadow-footprint"),
@@ -243,6 +253,9 @@ fn main() -> AppExit {
             })
             .in_set(bevy::render::RenderSystems::Cleanup),
         );
+    if let Some(witness) = shadow_draws {
+        shadow_draw_receipt::install(app.sub_app_mut(RenderApp), witness);
+    }
     app.run()
 }
 
@@ -473,6 +486,14 @@ fn capture(
         error!("water capture timed out during {}", STAGES[proof.stage]);
         exit.write(AppExit::error());
         return;
+    }
+    if proof.stage == 27 && proof.frames >= 8
+        && let Some(witness) = &proof.shadow_draws
+    {
+        witness.request(scene.link.mirror, scene.blocker);
+        if proof.means.iter().all(Option::is_some) && !witness.verify() {
+            return;
+        }
     }
     if let [Some(main), Some(other)] = proof.means {
         println!(
@@ -821,8 +842,17 @@ fn capture(
             }
             27 => {
                 commands.entity(scene.blocker).insert(Visibility::Visible);
+                if proof.shadow_draws.is_some() {
+                    // Keep this real caster queued for the distant cascade receipt.
+                    commands.entity(scene.blocker)
+                        .insert(bevy::camera::visibility::NoFrustumCulling);
+                }
             }
             28 => {
+                if proof.shadow_draws.is_some() {
+                    commands.entity(scene.blocker)
+                        .remove::<bevy::camera::visibility::NoFrustumCulling>();
+                }
                 commands
                     .entity(scene.link.mirror)
                     .insert(bevy::pbr::PlanarSurfaceShadows);

@@ -3149,6 +3149,14 @@ fn view_shadow_pass<const IS_LATE: bool>(
 
     let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
 
+    let observation = world
+        .get_resource::<ShadowLayerDrawProbe>()
+        .filter(|_| !IS_LATE)
+        .and_then(|probe| {
+            let current = probe.claim(world, view_light_entity)?;
+            let load = depth_stencil_attachment.as_ref()?.depth_ops?.load;
+            Some((current, load, probe.receipt()))
+        });
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(&view_light.pass_name),
         color_attachments: &[],
@@ -3176,6 +3184,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     });
     match footprint {
         Footprint::Full => {}
+        Footprint::ClearOnly if observation.is_some() => {}
         Footprint::ClearOnly => {
             if let Some(span) = pass_span { span.end(&mut render_pass); }
             return;
@@ -3185,7 +3194,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let census = !IS_LATE && world.get_resource::<ShadowPassTimeProbe>()
         .and_then(|probe| probe.0.as_ref())
         .is_some_and(|(view, _)| *view == view_light_entity);
-    if census {
+    if census || observation.is_some() {
         render_pass.start_draw_census();
     }
     let defer_pipeline = !IS_LATE
@@ -3196,19 +3205,50 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if defer_pipeline {
         render_pass.start_pipeline_deferral();
     }
-    let result = shadow_phase.render(&mut render_pass, world, view_light_entity);
+    let mut observed_items = observation.as_ref().map(|_| Default::default());
+    let result = match observed_items.as_mut() {
+        Some(_) if matches!(footprint, Footprint::ClearOnly) => Ok(()),
+        Some(items) => {
+            shadow_phase.render_observed(&mut render_pass, world, view_light_entity, items)
+        }
+        None => shadow_phase.render(&mut render_pass, world, view_light_entity),
+    };
     if defer_pipeline {
         render_pass.end_pipeline_deferral();
     }
-    if census && let Some(counts) = render_pass.end_draw_census() {
+    let counts = (census || observation.is_some())
+        .then(|| render_pass.end_draw_census())
+        .flatten();
+    if census && let Some(counts) = counts.as_ref() {
         tracing::info!("c3_still_physical view={view_light_entity:?} draws={} private=0 raw={} completed={} pipeline_sets={} direct={} order={:016x}",
             counts.draws, counts.raw_accesses, result.is_ok(), counts.pipeline_sets, counts.direct_draws, counts.direct_order);
     }
-    if let Err(err) = result {
+    if let Err(err) = &result {
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
     if let Some(span) = pass_span {
         span.end(&mut render_pass);
+    }
+    if let (Some((producer, depth_load, ticket)), Some(items), Some(commands)) =
+        (observation, observed_items, counts)
+    {
+        drop(render_pass);
+        let raster_rect = match footprint {
+            Footprint::Full => Some([0, 0, producer.size[0], producer.size[1]]),
+            Footprint::ClearOnly => None,
+            Footprint::Scissor(rect) => Some(rect.to_array()),
+        };
+        let receipt = ShadowLayerDrawReceipt {
+            producer,
+            depth_load,
+            raster_rect,
+            phase_ok: result.is_ok(),
+            items,
+            commands,
+        };
+        ctx.command_encoder().on_submitted_work_done(move || {
+            let _ = ticket.set(receipt);
+        });
     }
 }
 
