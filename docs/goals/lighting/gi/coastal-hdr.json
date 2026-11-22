@@ -121,6 +121,7 @@
       ],
       "sample_period_ms": 100,
       "max_age_ms": 600,
+      "hdr_capture_phase_count": 8,
       "hdr_control_pixel": [
         1600,
         1152

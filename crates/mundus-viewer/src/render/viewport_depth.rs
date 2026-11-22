@@ -1,5 +1,6 @@
 //! One asynchronous opaque-depth sample from the main camera after its main pass.
 mod hdr;
+mod phases;
 use super::MainEye;
 use bevy::{
     camera::MainPassResolutionOverride,
@@ -13,6 +14,7 @@ use bevy::{
     },
 };
 use hdr::HdrInputs;
+pub(crate) use phases::HdrPhases;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy)]
@@ -99,6 +101,7 @@ struct RenderRequests {
     pending: Option<Request>,
     in_flight: Option<Arc<OnceLock<DepthResult>>>,
     unavailable: Option<&'static str>,
+    defer_for_phase: bool,
 }
 
 pub(crate) fn install(app: &mut App) {
@@ -115,6 +118,15 @@ pub(crate) fn install(app: &mut App) {
 }
 
 fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
+    // A duplicate phase deliberately held this one receiver request. Keep it
+    // across render frames only while main still owns exactly the same request.
+    if std::mem::take(&mut requests.defer_for_phase) {
+        let latest = main.resource::<ViewportDepth>().latest.map(|r| r.id);
+        if latest.is_some() && requests.pending.map(|r| r.id) == latest {
+            return;
+        }
+        requests.pending = None;
+    }
     // A missing camera, skipped render pass or unusable attachment must complete the click.
     if let Some(missed) = requests.pending.take() {
         let unavailable = requests.unavailable.take();
@@ -339,6 +351,10 @@ fn sample(
         }
         _ => None,
     };
+    if hdr.as_ref().is_some_and(hdr::HdrCapture::defer_duplicate) {
+        requests.defer_for_phase = true;
+        return;
+    }
     let device = context.render_device().wgpu_device();
     let kind = if hdr.is_some() {
         SampleKind::Hdr

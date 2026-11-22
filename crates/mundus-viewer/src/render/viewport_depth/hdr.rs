@@ -1,5 +1,5 @@
 //! Optional paired pre-DLAA readings, taken from the same primary view as the receiver.
-use super::receiver_depth;
+use super::{HdrPhases, receiver_depth};
 use crate::rtgi::Published;
 use bevy::{
     diagnostic::FrameCount,
@@ -24,6 +24,7 @@ pub(super) const SHADER: &str = include_str!("hdr.wgsl");
 #[derive(SystemParam)]
 pub(super) struct HdrInputs<'w, 's> {
     frame: Res<'w, FrameCount>,
+    phases: Option<Res<'w, HdrPhases>>,
     published: Option<Res<'w, Published>>,
     images: Option<Res<'w, RenderAssets<GpuImage>>>,
     keys: Option<Res<'w, ViewKeyCache>>,
@@ -50,6 +51,7 @@ pub(super) struct HdrCapture {
     pixels: [UVec2; 2],
     identity: String,
     probe: Option<ViewCoverageProbe>,
+    phase_gate: Option<(HdrPhases, u64)>,
 }
 
 impl HdrInputs<'_, '_> {
@@ -96,12 +98,16 @@ impl HdrInputs<'_, '_> {
         if !camera.hdr {
             return Err("camera_is_not_hdr");
         }
-        let (identity, probe) = match self
+        let (identity, probe, phase_gate) = match self
             .published
             .as_deref()
             .and_then(|p| p.diagnostic_volume(eye))
         {
-            None => ("volume_identity=no_current_publication".to_owned(), None),
+            None => (
+                "volume_identity=no_current_publication".to_owned(),
+                None,
+                None,
+            ),
             Some((generation, entity, atlas)) => {
                 let probe = probes.and_then(|p| p.active_coverage_probe(entity.into(), atlas));
                 let slot = probe.map(|p| p.binding);
@@ -127,6 +133,10 @@ impl HdrInputs<'_, '_> {
                         "volume_identity={status} generation={generation} probe={entity:?} atlas={atlas:?} probe_intensity={intensity:?} texture={texture:?} slot={slot:?} view_binding_array_group={binding:?} irradiance_layout={layout}"
                     ),
                     probe,
+                    self.phases
+                        .as_deref()
+                        .filter(|_| status == "active_view_probe")
+                        .map(|gate| (gate.clone(), generation)),
                 )
             }
         };
@@ -142,11 +152,18 @@ impl HdrInputs<'_, '_> {
             pixels: [inside, control],
             identity,
             probe,
+            phase_gate,
         })
     }
 }
 
 impl HdrCapture {
+    pub(super) fn defer_duplicate(&self) -> bool {
+        self.phase_gate
+            .as_ref()
+            .is_some_and(|(gate, generation)| gate.defer_duplicate(*generation, self.jitter))
+    }
+
     pub(super) fn control_bytes(&self) -> [u8; 8] {
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&self.pixels[1].x.to_le_bytes());
@@ -161,6 +178,7 @@ impl HdrCapture {
         world_from_clip: Mat4,
     ) -> Option<(f32, Option<f32>)> {
         let mut receiver = None;
+        let mut valid_pair = true;
         for (i, pixel) in self.pixels.iter().copied().enumerate() {
             let values = decode_pixel(bytes, i)?;
             let [r, g, b, a, main, prepass] = values;
@@ -183,6 +201,8 @@ impl HdrCapture {
             } else {
                 "matched_opaque_depth"
             };
+            valid_pair &= status == "matched_opaque_depth"
+                && boundary_weight.is_some_and(|w| if i == 0 { w > 0. } else { w == 0. });
             info!(
                 "viewport_hdr id={id} frame={} eye={:?} role={role} status={status} pixel={pixel:?} viewport_min={:?} size={:?} eye_position={:?} eye_rotation={:?} jitter={:?} exposure={} main={main} prepass={prepass} opaque_world={world:?} boundary_weight={boundary_weight:?} scene_linear_rgba={:?} {}",
                 self.frame,
@@ -199,6 +219,9 @@ impl HdrCapture {
             if i == 0 {
                 receiver = valid_depth(main).map(|main| (main, valid_depth(prepass)));
             }
+        }
+        if valid_pair && let Some((gate, generation)) = &self.phase_gate {
+            gate.record(*generation, self.jitter);
         }
         receiver
     }
