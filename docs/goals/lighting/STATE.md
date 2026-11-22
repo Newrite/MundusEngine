@@ -803,3 +803,90 @@ update triplets ещё открыты.
 геометрии. Работа над динамическим overlay для C2/C3
 продолжается независимо. Пока полные тени, Hybrid, RT Quality
 и итоговые бюджеты пакета остаются открыты.
+
+
+## Нативные результаты 5266f03
+
+Выпуск DLAA собрался, первый CPU запуск нашёл старое ожидание
+отказа для `resolution=quarter`. `22ce2b6` сохраняет негативный
+контроль для неизвестного режима и проверяет Quarter вместе с
+water prefix. Runtime выпуска тот же. Повтор прошёл 311 viewer-
+и 22 world-теста, 3 ignored.
+[Пин выпуска](../../../artifacts/lighting/integration-base/release-5266f03ee726f878381260ee7479265861113f8c/binary.json) ·
+[Тесты](../../../artifacts/lighting/integration-base/release-5266f03ee726f878381260ee7479265861113f8c/tests-quarter-config.log).
+
+- Quarter fog прошёл все 16 capture arms и девять quality checks.
+  Ниже однокадровые тёплые затраты fog на одинаковых настройках
+  и нативном разрешении выхода: roof 0,707 → 0,275 мс, opaque
+  water 0,771 → 0,286 мс, blended 0,769 → 0,288 мс, spot-only
+  0,589 → 0,243 мс. Roof/local ROI восстановление и пары
+  opaque/blended сохранились. На трёх контрольных высотах тонкий
+  стержень изменял те же два столбца и ноль за допуском.
+  Пакет 0,40 мс с LUT/атмосферой требует отдельной маршрутной
+  серии. В работе стабильная проекция aerial LUT.
+  [Нативные сравнения](../../../artifacts/lighting/integration-base/release-5266f03ee726f878381260ee7479265861113f8c/quality-fog-quarter-261123-050720-071/comparison.json).
+- Два D32 массива действительно прочитаны в обновлённом
+  private lookup. Разные rigid и overlay blockers подтвердили
+  композицию видимости, bad projection и отозванные данные
+  остались invalid. Packed raster с полной и компактной
+  геометрией снова совпал для обычного солнца и 5°.
+  [Native lookup](../../../artifacts/lighting/integration-base/release-5266f03ee726f878381260ee7479265861113f8c/quality-shadow-261123-050720-772/lookup.json).
+- Реальный uploader из Stream подготовил 1 480 страниц,
+  484 108 размещений, 18 геометрий и восемь alpha-текстур.
+  В native snap запрошен один GPU arena на 51 134 312 Б.
+  246 активных upload steps заняли p95 176, p99 180,
+  max 193 мкс CPU при настройке 250 мкс. In-flight максимум
+  524 288 Б, создание 393 мкс. Одна операция заняла 89 мкс
+  при калибровке 75 мкс. От подготовки до GPU-ready прошло
+  17,82 с. Повторных аллокаций на поворотах камеры нет.
+  Нужна более быстрая доставка, сохраняя budget и предел
+  памяти. Эти числа не измеряют цену живой замены C2/C3.
+  [Нативный лог](../../../artifacts/lighting/integration-base/native-5266f03-arena/arena-snap-261123-051003-952/viewer.stderr.log).
+- VBAO sidecars на исходном тесте дали разницу GPU/replay
+  не больше 0,000489. У камня median эффективных taps ≈3
+  из четырёх, ноль белых fallback. Offline flat-four с
+  теми же depth/normal bounds уменьшил rock motion p95
+  с 0,19834/0,20088 до 0,14845/0,15504 и прошёл
+  неизменённые граничные тесты. Native вариант всё ещё
+  требует проверок на двух разрешениях.
+  [Reconstruction replay](../../../artifacts/lighting/ao-contact/ao-guide-witness/guide-replay.json).
+- На wall witness все зарегистрированные HDR пиксели,
+  lobe и material receipts совпали между Lane и RayGroup.
+  Восемь фактических jobs на arm: медиана чистой трассировки
+  2,180096 → 0,096256 мс, 11 → 4 batches, от trace start
+  до результата 384,05 → 150,91 мс. Это изолированная
+  геометрия, не доказательство полной задержки при cut.
+  [Wall-only report](../../../artifacts/lighting/integration-base/release-5266f03ee726f878381260ee7479265861113f8c/quality-gi-workgroups-261123-050720-071/wall-only-report.json).
+  В скрипте одиночный `--cut` раскладывался на символы
+  PowerShell. `22ce2b6` сохраняет аргумент массивом и выводит
+  первичную preflight ошибку при отсутствии отчёта. После
+  исправления обе cut серии сняты, обе отклонены по
+  `incompatible active atlas on target view`. В логах
+  отказ на конце старого окна уже после отзыва Published
+  приложением. Точных физических идентичностей для этих
+  кадров в старом наблюдателе нет. Прорабатывается единый
+  снимок фактически извлечённого хозяина с сохранением
+  проверки всех кадров. Отдельный raw HDR replay показывает
+  первый полезный результат group 349–351 мс при правках
+  и 427–447 мс при cut/reopen. Порог 250 мс остаётся
+  непройденным даже при исправлении атрибуции.
+  [Cut в варианте группы](../../../artifacts/lighting/integration-base/release-5266f03ee726f878381260ee7479265861113f8c/quality-gi-workgroups-261123-050720-071/group/cut/comparison.json).
+
+В `bfd93e8` собраны следующие совместимые листья для
+очередного выпуска: `3faf669` / `c6be252` mirror admission
+по проверенным opaque donor draws и их bounds, `b92d1ec`
+точный ранний отказ до bilinear contact taps, `67785ab`
+deferred contact timing при фиксированных GPU входах,
+`5ced6d8` flat-four VBAO, `abf470a` наблюдатель реальных
+allocator suballocations, `21d8f4d` / `bfd93e8` растеризация
+приватных shadow layers с time admission и накоплением
+порций до одного валидного результата. Эти изменения
+требуют отдельной нативной приёмки. Динамический overlay
+и его сравнительная отрисовка ещё в изолированном worktree.
+
+Сборка `bfd93e8c47b77ecf403dc786ed4bc1931d816a88` запущена.
+Следующие GPU-проверки используют exact build receipt и
+свободный слот: donor-bound quality и Coastal A/B, flat-four
+960×720 и 3440×1440, frozen deferred contact, backing memory
+и диагностика обновления private atlas. Исходные native
+срезы сохраняются.
