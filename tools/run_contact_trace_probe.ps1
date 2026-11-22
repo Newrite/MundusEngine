@@ -56,6 +56,8 @@ try {
 } finally {
     foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
 }
-$variant = if ($Forward) { @('--forward') } else { @() }
-python -B "$PSScriptRoot/verify_contact_trace_probe.py" $Evidence --binary-pin $BinaryPin --config $Config --fixed-inputs $FixedInputs @variant
+$reducerArgs = @('-B', "$PSScriptRoot/verify_contact_trace_probe.py", $Evidence,
+    '--binary-pin', $BinaryPin, '--config', $Config, '--fixed-inputs', $FixedInputs)
+if ($Forward) { $reducerArgs += '--forward' }
+python @reducerArgs
 if ($LASTEXITCODE -ne 0) { throw "Contact trace reduction failed at $Evidence" }

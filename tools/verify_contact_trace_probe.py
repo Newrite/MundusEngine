@@ -16,7 +16,7 @@ MIN_PER_ORDER = 24
 PHASES = ("deferred", "opaque", "transparent")
 MODES = ("enabled", "steps_zero", "compiled_off")
 PHASE_SPAN = re.compile(r"(?:render/deferred_lighting/|render/)contact_replay_(deferred|opaque|transparent)_(enabled|steps_zero|compiled_off)_([01])")
-PHASE_VALID = re.compile(r"render/contact_replay_(opaque|transparent)_valid")
+PHASE_SEED = re.compile(r"render/contact_replay_(opaque|transparent)_seed_(receiver|no_receiver)")
 
 
 def by_row(rows):
@@ -70,13 +70,17 @@ def compare_phases(spans, frame, graph, period, join):
     phases = defaultdict(dict)
     validated = {}
     for span in spans:
-        seal = PHASE_VALID.fullmatch(span["path"])
-        if seal is not None:
-            phase = seal[1]
+        seed = PHASE_SEED.fullmatch(span["path"])
+        if seed is not None:
+            phase, coverage = seed.groups()
             if (phase in validated or span["kind"] != "encoder"
-                    or join["classify"](span, frame, graph, period) != "ok"):
+                    or join["classify"](span, frame, graph, period) != "ok"
+                    or (span["submission_status"] == "confirmed"
+                        and any(span[k] != frame[k] for k in ("queue_id", "submission_id")))):
                 return None, f"invalid_{phase}_receipt"
-            validated[phase], _ = join["interval"](span)
+            if coverage == "no_receiver":
+                return None, f"missing_{phase}_receiver_draw"
+            validated[phase] = join["interval"](span)
             continue
         matched = PHASE_SPAN.fullmatch(span["path"])
         if matched is None:
@@ -111,9 +115,11 @@ def compare_phases(spans, frame, graph, period, join):
                 or items[sequence[0]][0] < previous_end
                 or any(items[a][1] > items[b][0] for a, b in zip(sequence, sequence[1:]))):
             return None, f"wrong_{phase}_order"
-        previous_end = items[sequence[-1]][1]
-        if phase in validated and validated[phase] < previous_end:
-            return None, f"early_{phase}_receipt"
+        final_start, previous_end = items[sequence[-1]]
+        if phase in validated:
+            seed_start, seed_end = validated[phase]
+            if not items[sequence[-2]][1] <= seed_start < seed_end <= final_start:
+                return None, f"misplaced_{phase}_receipt"
         orders.add("enabled_first" if sequence == forward else "enabled_last")
         pairs = {mode: [(items[(mode, i)][1] - items[(mode, i)][0]) * period / 1e6 for i in (0, 1)] for mode in available}
         means = {mode: sum(times) / 2 for mode, times in pairs.items()}
@@ -161,8 +167,8 @@ def reduce(run, pin_path, config, fixed_path, forward=False):
     receipts = []
     if forward:
         receipts = [line for line in log.splitlines() if "frozen contact replay draw receipt" in line]
-        require(any("kind=\"opaque\"" in line and re.search(r"material_contact=[1-9]", line) for line in receipts)
-                and any("kind=\"transparent\"" in line and re.search(r"water=[1-9]", line) for line in receipts),
+        require(any("kind=\"opaque\"" in line and re.search(r"replay_draw_tags: [13]\b", line) for line in receipts)
+                and any("kind=\"transparent\"" in line and re.search(r"replay_draw_tags: [23]\b", line) for line in receipts),
                 "Missing active terrain receiver or authored-water variants")
 
     standing_path = root / "rtgi-120/standing-camera-presets/compare.py"

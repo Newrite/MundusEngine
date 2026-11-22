@@ -171,7 +171,7 @@ pub(crate) fn off_variant(
     source: &RenderPipelineDescriptor,
     binding: &ContactOffViewBinding,
 ) -> Option<RenderPipelineDescriptor> {
-    if source.layout.first()? != &binding.on_layout {
+    if source.layout.first()?.entries != binding.on_layout.entries {
         return None;
     }
     let mut disabled = source.clone();
@@ -189,6 +189,8 @@ pub(crate) fn off_variant(
 }
 
 pub(crate) const MODES: [&str; 3] = ["enabled", "steps_zero", "compiled_off"];
+const TERRAIN_RECEIVER: u8 = 1;
+const WATER_RECEIVER: u8 = 2;
 
 pub(crate) fn order(compiled_off: bool, even: bool) -> &'static [usize] {
     match (compiled_off, even) {
@@ -205,6 +207,8 @@ fn same_draws(left: &DrawCommandCensus, right: &DrawCommandCensus) -> bool {
         && left.direct_draws == right.direct_draws
         && left.indexed_indirect_draws == right.indexed_indirect_draws
         && left.replay_order == right.replay_order
+        && left.replay_draws == right.replay_draws
+        && left.replay_draw_tags == right.replay_draw_tags
 }
 
 fn replay<const TRANSPARENT: bool>(
@@ -261,8 +265,7 @@ fn replay<const TRANSPARENT: bool>(
     }
     let expected = ids.len();
     let mut variants = Vec::with_capacity(expected);
-    let mut material_contact = 0;
-    let mut water = 0;
+    let mut pipeline_tags = Vec::with_capacity(expected);
     let mut requested = 0;
     let mut off_compatible = off.is_some();
     for id in ids {
@@ -270,23 +273,31 @@ fn replay<const TRANSPARENT: bool>(
             return;
         }
         let original = pipeline_cache.get_render_pipeline_descriptor(id);
+        let mut tags = 0;
         if let Some(fragment) = &original.fragment {
             let contains = |def| fragment.shader_defs.contains(&ShaderDefVal::from(def));
             let traces = contains("CONTACT_SHADOWS") && contains("DEPTH_PREPASS");
             requested += usize::from(traces);
-            material_contact += usize::from(traces && contains("MATERIAL_CONTACT_RECEIVER_PLANE"));
-            water += usize::from(traces && contains("AUTHORED_WATER_SURFACE"));
-        }
-        if let Some(binding) = off.filter(|_| off_compatible) {
-            if original.layout.first() != Some(&binding.on_layout) || original.fragment.is_none() {
-                off_compatible = false;
-                continue;
+            if traces && contains("MATERIAL_CONTACT_RECEIVER_PLANE") {
+                tags |= TERRAIN_RECEIVER;
             }
-            let id_off = *preparation.variants.entry(id).or_insert_with(|| {
-                let variant =
-                    off_variant(original, binding).expect("contact replay validated layout");
-                pipeline_cache.queue_render_pipeline(variant)
-            });
+            if traces && contains("AUTHORED_WATER_SURFACE") {
+                tags |= WATER_RECEIVER;
+            }
+        }
+        pipeline_tags.push((id, tags));
+        if let Some(binding) = off.filter(|_| off_compatible) {
+            let id_off = if let Some(id_off) = preparation.variants.get(&id) {
+                *id_off
+            } else {
+                let Some(variant) = off_variant(original, binding) else {
+                    off_compatible = false;
+                    continue;
+                };
+                let id_off = pipeline_cache.queue_render_pipeline(variant);
+                preparation.variants.insert(id, id_off);
+                id_off
+            };
             if let Some(pipeline) = pipeline_cache.get_render_pipeline(id_off) {
                 variants.push((id, pipeline));
             }
@@ -318,9 +329,25 @@ fn replay<const TRANSPARENT: bool>(
     let compiled_off = off.filter(|_| off_compatible);
     let order = order(compiled_off.is_some(), frame.0.is_multiple_of(2));
     let mut numbers = [0; 3];
-    let mut receipt = None;
-    for &mode in order {
+    let expected_receiver = if TRANSPARENT {
+        WATER_RECEIVER
+    } else {
+        TERRAIN_RECEIVER
+    };
+    let mut receipt: Option<DrawCommandCensus> = None;
+    for (arm, &mode) in order.iter().enumerate() {
         let encoder = ctx.command_encoder();
+        // Anchor the coverage receipt in work already needed by the final arm.
+        // Adjacent empty timestamp queries can report the same GPU tick.
+        let seed_receipt = (arm == order.len() - 1).then(|| {
+            let previous = receipt.as_ref().expect("earlier arm completed");
+            let coverage = if previous.replay_draw_tags & expected_receiver != 0 {
+                "receiver"
+            } else {
+                "no_receiver"
+            };
+            diagnostics.time_span(encoder, format!("contact_replay_{kind}_seed_{coverage}"))
+        });
         encoder.copy_texture_to_texture(
             color.as_image_copy(),
             scratch_color.texture.as_image_copy(),
@@ -331,6 +358,9 @@ fn replay<const TRANSPARENT: bool>(
             scratch_depth.texture.as_image_copy(),
             depth.size(),
         );
+        if let Some(seed_receipt) = seed_receipt {
+            seed_receipt.end(encoder);
+        }
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("frozen contact replay"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -364,27 +394,33 @@ fn replay<const TRANSPARENT: bool>(
         {
             pass.set_camera_viewport(&viewport);
         }
-        if mode != 0 {
-            let (view_group, view_offsets, pipelines) = if mode == 1 {
-                (&active.main, inactive.0.as_slice(), &[][..])
-            } else {
+        let (view_group, view_offsets, pipelines) = match mode {
+            0 => (&active.main, active.main_offsets.as_slice(), &[][..]),
+            1 => (&active.main, inactive.0.as_slice(), &[][..]),
+            _ => {
                 let off =
                     compiled_off.expect("compiled-off arm requires its prepared view binding");
                 (&off.group, off.offsets.as_slice(), variants.as_slice())
-            };
-            pass.set_draw_replay(DrawReplay {
-                original_view_group: active.main.id(),
-                view_group,
-                view_offsets,
-                pipelines,
-            });
-        }
+            }
+        };
+        pass.set_draw_replay(DrawReplay {
+            original_view_group: active.main.id(),
+            view_group,
+            view_offsets,
+            pipelines,
+            pipeline_tags: &pipeline_tags,
+        });
         pass.start_draw_census();
         let result = phase.draw(&mut pass, world, view_entity);
         let census = pass.end_draw_census().expect("contact replay census begun");
         span.end(&mut pass);
+        // Prepared phase items can precede successful GPU draw preparation.
+        if receipt.is_none() && result.is_ok() && census.draws == 0 {
+            return;
+        }
         if result.is_err()
             || census.draws == 0
+            || census.replay_draws != census.draws
             || census.draws != census.direct_draws + census.indexed_indirect_draws
             || census.raw_accesses != 0
             || (mode != 0 && census.replay_view_binds == 0)
@@ -403,15 +439,14 @@ fn replay<const TRANSPARENT: bool>(
         }
         receipt = Some(census);
     }
-    let encoder = ctx.command_encoder();
-    let valid = diagnostics.time_span(encoder, format!("contact_replay_{kind}_valid"));
-    valid.end(encoder);
-    if !*logged_receipt {
+    if !*logged_receipt
+        && receipt
+            .as_ref()
+            .is_some_and(|result| result.replay_draw_tags & expected_receiver != 0)
+    {
         info!(
             kind,
             requested,
-            material_contact,
-            water,
             compiled_off = compiled_off.is_some(),
             ?receipt,
             "frozen contact replay draw receipt"

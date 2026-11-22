@@ -141,6 +141,9 @@ pub struct DrawCommandCensus {
     pub replay_order: u64,
     pub replay_pipeline_sets: u64,
     pub replay_view_binds: u64,
+    pub replay_draws: u64,
+    pub replay_draw_tags: u8,
+    replay_item: Option<(CachedRenderPipelineId, RenderPipelineId, u8)>,
 }
 
 impl Default for DrawCommandCensus {
@@ -155,6 +158,9 @@ impl Default for DrawCommandCensus {
             replay_order: 0xcbf29ce484222325,
             replay_pipeline_sets: 0,
             replay_view_binds: 0,
+            replay_draws: 0,
+            replay_draw_tags: 0,
+            replay_item: None,
         }
     }
 }
@@ -174,6 +180,7 @@ pub struct TrackedRenderPass<'a> {
 /// Substitutions on a diagnostic replay of an already prepared draw phase.
 pub struct DrawReplay<'a> {
     pub pipelines: &'a [(CachedRenderPipelineId, &'a RenderPipeline)],
+    pub pipeline_tags: &'a [(CachedRenderPipelineId, u8)],
     pub original_view_group: BindGroupId,
     pub view_group: &'a BindGroup,
     pub view_offsets: &'a [u32],
@@ -218,6 +225,14 @@ impl<'a> TrackedRenderPass<'a> {
         self.flush_pending_pipeline();
         if let Some(census) = self.draw_census.as_mut() {
             census.draws += 1;
+            if let Some((id, physical, tag)) = census.replay_item
+                && self.state.is_pipeline_set(physical)
+            {
+                census.replay_draws += 1;
+                census.replay_draw_tags |= tag;
+                census.replay_order =
+                    (census.replay_order ^ id.id() as u64).wrapping_mul(0x100000001b3);
+            }
             if let Some(words) = direct {
                 census.direct_draws += 1;
                 for word in words {
@@ -247,6 +262,9 @@ impl<'a> TrackedRenderPass<'a> {
     ///
     /// Subsequent draw calls will exhibit the behavior defined by the `pipeline`.
     pub fn set_render_pipeline(&mut self, pipeline: &'a RenderPipeline) {
+        if let Some(census) = self.draw_census.as_mut() {
+            census.replay_item = None;
+        }
         self.flush_pending_pipeline();
         self.bind_pipeline(pipeline);
     }
@@ -266,6 +284,12 @@ impl<'a> TrackedRenderPass<'a> {
                     .find_map(|(original, variant)| (*original == id).then_some(*variant))
             })
             .unwrap_or(pipeline);
+        if let (Some(replay), Some(census)) = (&self.draw_replay, &mut self.draw_census) {
+            census.replay_item = replay
+                .pipeline_tags
+                .iter()
+                .find_map(|(item, tag)| (*item == id).then_some((id, pipeline.id(), *tag)));
+        }
         if let Some(pipeline) = self.pipeline_binding.request(id, pipeline) {
             self.bind_pipeline(pipeline);
         }
