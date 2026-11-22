@@ -65,6 +65,7 @@ struct Completion {
 pub struct EncodedTile {
     stage: TileStage,
     complete: bool,
+    last_chunk: bool,
 }
 
 impl EncodedTile {
@@ -172,10 +173,59 @@ impl StaticTileAtlas {
         timing: Option<RenderPassTimestampWrites<'_>>,
         record: impl FnOnce(&mut TrackedRenderPass<'w>, TileProjection) -> bool,
     ) -> Option<EncodedTile> {
+        self.begin_tile(ctx, stage, catalog, true, timing, record)
+    }
+
+    pub(super) fn begin_tile<'w, Id: Copy + Ord>(
+        &mut self,
+        ctx: &'w mut RenderContext,
+        stage: &TileStage,
+        catalog: &TilePages<Id>,
+        last_chunk: bool,
+        timing: Option<RenderPassTimestampWrites<'_>>,
+        record: impl FnOnce(&mut TrackedRenderPass<'w>, TileProjection) -> bool,
+    ) -> Option<EncodedTile> {
         let (layer, projection) = self.slots.target(stage, catalog)?;
         if !self.encoded.insert(layer) {
             return None;
         }
+        let complete = self.write_layer(ctx, layer, projection, LoadOp::Clear(0.), timing, record);
+        Some(EncodedTile {
+            stage: stage.clone(),
+            complete,
+            last_chunk,
+        })
+    }
+
+    pub(super) fn extend_tile<'w, Id: Copy + Ord>(
+        &self,
+        ctx: &'w mut RenderContext,
+        mut encoded: EncodedTile,
+        catalog: &TilePages<Id>,
+        last_chunk: bool,
+        timing: Option<RenderPassTimestampWrites<'_>>,
+        record: impl FnOnce(&mut TrackedRenderPass<'w>, TileProjection) -> bool,
+    ) -> EncodedTile {
+        let Some((layer, projection)) = self.slots.target(&encoded.stage, catalog) else {
+            return encoded.reject();
+        };
+        if !encoded.complete || encoded.last_chunk || !self.encoded.contains(&layer) {
+            return encoded.reject();
+        }
+        encoded.complete = self.write_layer(ctx, layer, projection, LoadOp::Load, timing, record);
+        encoded.last_chunk = last_chunk;
+        encoded
+    }
+
+    fn write_layer<'w>(
+        &self,
+        ctx: &'w mut RenderContext,
+        layer: u32,
+        projection: TileProjection,
+        load: LoadOp<f32>,
+        timing: Option<RenderPassTimestampWrites<'_>>,
+        record: impl FnOnce(&mut TrackedRenderPass<'w>, TileProjection) -> bool,
+    ) -> bool {
         let view = self.texture.create_view(&TextureViewDescriptor {
             label: Some("mundus_static_sun_staging_layer"),
             dimension: Some(TextureViewDimension::D2),
@@ -189,7 +239,7 @@ impl StaticTileAtlas {
             depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
                 view: &view,
                 depth_ops: Some(Operations {
-                    load: LoadOp::Clear(0.),
+                    load,
                     store: StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -197,17 +247,17 @@ impl StaticTileAtlas {
             timestamp_writes: timing,
             ..Default::default()
         });
-        let complete = record(&mut pass, projection);
-        Some(EncodedTile {
-            stage: stage.clone(),
-            complete,
-        })
+        record(&mut pass, projection)
     }
 
     /// Call after submitting all the recorded draws for this stage. The callback
     /// owns a signal that is set only when all preceding commands have finished.
     pub fn acknowledge_after_submit(&mut self, encoded: EncodedTile) {
-        let EncodedTile { stage, complete } = encoded;
+        let EncodedTile {
+            stage,
+            complete,
+            last_chunk,
+        } = encoded;
         let layer = stage.layer();
         if !self.slots.owns_stage(&stage) || self.submitted.contains_key(&layer) {
             return;
@@ -217,7 +267,7 @@ impl StaticTileAtlas {
             layer,
             Completion {
                 stage,
-                complete,
+                complete: complete && last_chunk,
                 signaled: signaled.clone(),
             },
         );

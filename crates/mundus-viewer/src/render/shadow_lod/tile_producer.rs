@@ -4,7 +4,7 @@ use super::{
     tile_atlas::{AtlasLayout, LightDepthRange, StageUnavailable, TileStage},
     tile_atlas_gpu::{EncodedTile, StaticTileAtlas},
     tile_coverage::{TileCoord, WorldBounds},
-    tile_draws::{TileCasterBatches, TileDispatch},
+    tile_draws::{DispatchCapacity, DispatchCursor, TileCasterBatches, TileDispatch},
     tile_pages::{CalibratedTileCost, PageRevision, Pending},
     tile_payload::{CasterAlpha, CasterGeometry},
     tile_pipeline::{compact_pipeline, depth_pipeline},
@@ -29,6 +29,7 @@ pub(super) struct PackedTileProducer {
     materials: BTreeMap<CasterAlpha, wgpu::BindGroup>,
     remaining: VecDeque<TileCoord>,
     waiting: VecDeque<TimedDraw>,
+    partial: VecDeque<PartialDraw>,
     receiver_depth: LightDepthRange,
     policy: CookedShadowRaster,
     timestamp_period: f32,
@@ -42,8 +43,23 @@ struct TimedDraw {
     tile: TileCoord,
     planned: Duration,
     draw_commands: usize,
+    index_work: u64,
     stage_bytes: u64,
     raw_ticks: TileTicks,
+    encoded: EncodedTile,
+    continuation: Option<RemainingDraws>,
+}
+
+struct RemainingDraws {
+    stage: TileStage,
+    full: TileDispatch,
+    cursor: DispatchCursor,
+    scratch: u64,
+}
+
+struct PartialDraw {
+    tile: TileCoord,
+    continuation: RemainingDraws,
     encoded: EncodedTile,
 }
 
@@ -121,6 +137,7 @@ impl PackedTileProducer {
             receiver_depth,
             policy,
             waiting: VecDeque::new(),
+            partial: VecDeque::new(),
             denied: 0,
             reported: false,
             timestamp_period: queue.get_timestamp_period(),
@@ -155,14 +172,23 @@ impl PackedTileProducer {
                 compute_us = ns(0) / 1000., raster_us = ns(1) / 1000.,
                 staged_us = measured / 1000.,
                 admitted_us = sample.planned.as_secs_f64() * 1e6,
-                draw_commands = sample.draw_commands, staging_bytes = sample.stage_bytes,
+                draw_commands = sample.draw_commands, candidate_index_work = sample.index_work,
+                staging_bytes = sample.stage_bytes, final_chunk = sample.continuation.is_none(),
                 accepted,
                 "cooked sun private raster timing");
-            let encoded = if accepted {
-                sample.encoded
-            } else {
+            if accepted && let Some(continuation) = sample.continuation {
+                self.partial.push_back(PartialDraw {
+                    tile: sample.tile,
+                    continuation,
+                    encoded: sample.encoded,
+                });
+                continue;
+            }
+            let encoded = if !accepted {
                 self.denied += 1;
                 sample.encoded.reject()
+            } else {
+                sample.encoded
             };
             // The map callback proves these commands really reached the queue.
             self.atlas.acknowledge_after_submit(encoded);
@@ -170,6 +196,7 @@ impl PackedTileProducer {
         self.waiting = waiting;
         if self.remaining.is_empty()
             && self.waiting.is_empty()
+            && self.partial.is_empty()
             && !self.reported
             && let Some(published) = self.atlas.settled_resident_count()
         {
@@ -180,42 +207,109 @@ impl PackedTileProducer {
                 "cooked sun private atlas warm-up settled"
             );
         }
-        let mut remaining = Duration::from_micros(u64::from(self.policy.update_budget_us.get()));
+        let frame_budget = Duration::from_micros(u64::from(self.policy.update_budget_us.get()));
+        let mut remaining = frame_budget;
         let deadline =
             Instant::now() + Duration::from_micros(u64::from(self.policy.planning_budget_us.get()));
         let device = ctx.render_device().clone();
         let limits = device.limits();
-        let storage_limit = u64::from(limits.max_storage_buffer_binding_size);
+        let mut capacity = DispatchCapacity {
+            work: self.index_capacity(frame_budget),
+            scratch: u64::from(self.policy.staging_bytes.get()),
+            span_count: limits.max_compute_workgroups_per_dimension as usize,
+            storage_buffer: u64::from(limits.max_storage_buffer_binding_size)
+                .min(limits.max_buffer_size),
+            indirect_buffer: limits.max_buffer_size,
+        };
         while Instant::now() < deadline {
-            let Some(&tile) = self.remaining.front() else {
-                break;
-            };
-            let Some(dispatch) = self.plan(arena, tile) else {
-                self.deny(tile, "incomplete packet or absolute GPU range");
-                continue;
-            };
-            let Some(upper) = self.cost(dispatch.index_work) else {
-                self.deny(tile, "invalid workload calibration");
-                continue;
-            };
-            let scratch_bytes = dispatch.scratch_bytes();
-            if upper > Duration::from_micros(u64::from(self.policy.update_budget_us.get()))
-                || scratch_bytes > u64::from(self.policy.staging_bytes.get())
-                || dispatch.spans.len() > limits.max_compute_workgroups_per_dimension as usize
-                || 16 * dispatch.spans.len() as u64 > storage_limit
-                || 4 * u64::from(dispatch.candidate_count) > storage_limit
-                || 4 * dispatch.draws.len() as u64 > storage_limit
-                || 20 * dispatch.draws.len() as u64 > limits.max_buffer_size
-            {
-                self.deny(
-                    tile,
-                    "whole tile exceeds certified update or scratch capacity",
+            capacity.work = self.index_capacity(remaining);
+            if let Some(mut partial) = self.partial.pop_front() {
+                capacity.scratch = partial.continuation.scratch;
+                let Some((dispatch, cursor)) = partial
+                    .continuation
+                    .full
+                    .chunk(partial.continuation.cursor, &capacity)
+                else {
+                    capacity.work = self.index_capacity(frame_budget);
+                    if partial
+                        .continuation
+                        .full
+                        .chunk(partial.continuation.cursor, &capacity)
+                        .is_some()
+                    {
+                        self.partial.push_front(partial);
+                        break;
+                    }
+                    self.reject_partial(partial, "remaining draw cannot fit the calibrated update");
+                    continue;
+                };
+                let Some(planned) = self
+                    .cost(dispatch.index_work)
+                    .filter(|&cost| cost <= remaining)
+                else {
+                    self.partial.push_front(partial);
+                    break;
+                };
+                let stage = partial.continuation.stage.clone();
+                let Some(projection) = self.atlas.projection(&stage, arena.payloads.coverage())
+                else {
+                    self.reject_partial(partial, "producing tile revision was withdrawn");
+                    continue;
+                };
+                remaining -= planned;
+                partial.continuation.cursor = cursor;
+                let continuation =
+                    (!partial.continuation.full.complete(cursor)).then_some(partial.continuation);
+                self.encode(
+                    &device,
+                    ctx,
+                    arena,
+                    partial.tile,
+                    stage,
+                    projection,
+                    dispatch,
+                    planned,
+                    Some(partial.encoded),
+                    continuation,
                 );
                 continue;
             }
+            let Some(&tile) = self.remaining.front() else {
+                break;
+            };
+            let Some(full) = self.plan(arena, tile) else {
+                self.deny(tile, "incomplete packet or absolute GPU range");
+                continue;
+            };
+            capacity.scratch = full
+                .scratch_bytes()
+                .min(u64::from(self.policy.staging_bytes.get()));
+            let start = DispatchCursor::default();
+            let Some((dispatch, cursor)) = full.chunk(start, &capacity) else {
+                capacity.work = self.index_capacity(frame_budget);
+                if full.chunk(start, &capacity).is_some() {
+                    break;
+                }
+                self.deny(
+                    tile,
+                    "first draw cannot fit calibrated update or scratch capacity",
+                );
+                continue;
+            };
+            let Some(upper) = self
+                .cost(dispatch.index_work)
+                .filter(|&cost| cost <= remaining)
+            else {
+                break;
+            };
+            let scratch = if full.complete(cursor) {
+                dispatch.scratch_bytes()
+            } else {
+                capacity.scratch
+            };
             let cost = CalibratedTileCost {
                 gpu_upper_bound: upper,
-                staging_bytes: scratch_bytes,
+                staging_bytes: scratch,
             };
             let stage = self.atlas.reserve(
                 tile,
@@ -226,12 +320,31 @@ impl PackedTileProducer {
             );
             match stage {
                 Ok(stage) => {
-                    if self.encode(&device, ctx, arena, tile, stage.clone(), dispatch, cost) {
-                        self.remaining.pop_front();
-                    } else {
+                    let Some(projection) = self.atlas.projection(&stage, arena.payloads.coverage())
+                    else {
                         self.atlas.cancel(stage, arena.payloads.coverage());
-                        self.deny(tile, "tile staging receipt rejected");
-                    }
+                        self.deny(tile, "initial staging receipt rejected");
+                        continue;
+                    };
+                    let continuation = (!full.complete(cursor)).then_some(RemainingDraws {
+                        stage: stage.clone(),
+                        full,
+                        cursor,
+                        scratch,
+                    });
+                    self.encode(
+                        &device,
+                        ctx,
+                        arena,
+                        tile,
+                        stage,
+                        projection,
+                        dispatch,
+                        upper,
+                        None,
+                        continuation,
+                    );
+                    self.remaining.pop_front();
                 }
                 Err(StageUnavailable::Pending(Pending::FrameTime | Pending::StagingMemory)) => {
                     break;
@@ -241,8 +354,18 @@ impl PackedTileProducer {
         }
     }
 
+    fn reject_partial(&mut self, partial: PartialDraw, reason: &str) {
+        self.atlas
+            .acknowledge_after_submit(partial.encoded.reject());
+        self.report_rejection(partial.tile, reason);
+    }
+
     fn deny(&mut self, tile: TileCoord, reason: &str) {
         self.remaining.pop_front();
+        self.report_rejection(tile, reason);
+    }
+
+    fn report_rejection(&mut self, tile: TileCoord, reason: &str) {
         self.denied += 1;
         info!(
             tile_x = tile.x,
@@ -276,6 +399,12 @@ impl PackedTileProducer {
         (ns > 0. && ns < u64::MAX as f64).then(|| Duration::from_nanos(ns as u64))
     }
 
+    fn index_capacity(&self, remaining: Duration) -> u64 {
+        ((remaining.as_nanos() as f64 - f64::from(self.policy.fixed_ns.get()))
+            / self.policy.ns_per_index)
+            .floor() as u64
+    }
+
     fn encode(
         &mut self,
         device: &RenderDevice,
@@ -283,12 +412,12 @@ impl PackedTileProducer {
         arena: &CasterArena,
         tile: TileCoord,
         stage: TileStage,
+        projection: super::tile_atlas::TileProjection,
         dispatch: TileDispatch,
-        cost: CalibratedTileCost,
-    ) -> bool {
-        let Some(projection) = self.atlas.projection(&stage, arena.payloads.coverage()) else {
-            return false;
-        };
+        planned: Duration,
+        previous: Option<EncodedTile>,
+        continuation: Option<RemainingDraws>,
+    ) {
         let raw = device.wgpu_device();
         let matrix = projection.clip_from_world();
         let xy = [0, 1].map(|row| [0, 1, 2, 3].map(|col| matrix[4 * col + row]));
@@ -374,50 +503,61 @@ impl PackedTileProducer {
         for i in 0..dispatch.draws.len() as u64 {
             encoder.copy_buffer_to_buffer(&counts, 4 * i, &indirect, 20 * i + 4, 4);
         }
-        let Some(encoded) = self.atlas.encode(
-            ctx,
-            &stage,
-            arena.payloads.coverage(),
-            Some(wgpu::RenderPassTimestampWrites {
-                query_set: &timings,
-                beginning_of_pass_write_index: Some(2),
-                end_of_pass_write_index: Some(3),
-            }),
-            |pass, exact_projection| {
-                if exact_projection.clip_from_world() != matrix {
+        let timing = Some(wgpu::RenderPassTimestampWrites {
+            query_set: &timings,
+            beginning_of_pass_write_index: Some(2),
+            end_of_pass_write_index: Some(3),
+        });
+        let draws = |pass: &mut bevy::render::render_phase::TrackedRenderPass<'_>,
+                     exact_projection: super::tile_atlas::TileProjection| {
+            if exact_projection.clip_from_world() != matrix {
+                return false;
+            }
+            let pass = pass.wgpu_pass();
+            pass.set_pipeline(&self.depth);
+            pass.set_bind_group(0, &raster_group, &[]);
+            for (i, draw) in dispatch.draws.iter().enumerate() {
+                let CasterGeometry::Mesh(slot) = draw.key.geometry else {
                     return false;
-                }
-                let pass = pass.wgpu_pass();
-                pass.set_pipeline(&self.depth);
-                pass.set_bind_group(0, &raster_group, &[]);
-                for (i, draw) in dispatch.draws.iter().enumerate() {
-                    let CasterGeometry::Mesh(slot) = draw.key.geometry else {
-                        return false;
-                    };
-                    let mesh = &arena.meshes[&slot];
-                    pass.set_bind_group(1, &self.materials[&draw.key.alpha], &[]);
-                    pass.set_vertex_buffer(0, wgpu::Buffer::slice(&mesh.vertex, ..));
-                    pass.set_index_buffer(
-                        wgpu::Buffer::slice(&mesh.index, ..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                    pass.draw_indexed_indirect(&indirect, 20 * i as u64);
-                }
-                true
-            },
-        ) else {
-            return false;
+                };
+                let mesh = &arena.meshes[&slot];
+                pass.set_bind_group(1, &self.materials[&draw.key.alpha], &[]);
+                pass.set_vertex_buffer(0, wgpu::Buffer::slice(&mesh.vertex, ..));
+                pass.set_index_buffer(
+                    wgpu::Buffer::slice(&mesh.index, ..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.draw_indexed_indirect(&indirect, 20 * i as u64);
+            }
+            true
+        };
+        let catalog = arena.payloads.coverage();
+        let last_chunk = continuation.is_none();
+        let encoded = if let Some(previous) = previous {
+            self.atlas
+                .extend_tile(ctx, previous, catalog, last_chunk, timing, draws)
+        } else {
+            let Some(encoded) = self
+                .atlas
+                .begin_tile(ctx, &stage, catalog, last_chunk, timing, draws)
+            else {
+                self.atlas.cancel(stage, catalog);
+                self.report_rejection(tile, "initial depth recording rejected");
+                return;
+            };
+            encoded
         };
         let raw_ticks = map_timings(raw, ctx.command_encoder(), &timings);
         self.waiting.push_back(TimedDraw {
             tile,
-            planned: cost.gpu_upper_bound,
+            planned,
             draw_commands: dispatch.draws.len(),
-            stage_bytes: cost.staging_bytes,
+            index_work: dispatch.index_work,
+            stage_bytes: dispatch.scratch_bytes(),
             raw_ticks,
             encoded,
+            continuation,
         });
-        true
     }
 }
 

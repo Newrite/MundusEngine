@@ -50,14 +50,23 @@ mod tile_payload;
 mod tile_receiver;
 use tile_atlas::{AtlasLayout, TileAtlas};
 use tile_coverage::TileGrid;
-use tile_draws::TileCasterBatches;
+use tile_draws::{DispatchCapacity, DispatchCursor, TileCasterBatches, TileDispatch};
 use tile_payload::{CasterAlpha, CasterGeometry, PayloadError, ShadowPageSource};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let pack = args.next().ok_or("expected canonical cooked pack")?;
+    let chunk_work = args
+        .next()
+        .map(|arg| {
+            arg.to_str()
+                .ok_or("invalid chunk index work")?
+                .parse::<u64>()
+                .map_err(|_| "invalid chunk index work")
+        })
+        .transpose()?;
     if args.next().is_some() {
-        return Err("expected only the canonical cooked pack".into());
+        return Err("expected canonical cooked pack and optional chunk index work".into());
     }
     let start = Instant::now();
     let grid = Arc::new(TileGrid::new(SUN_DIRECTION, TEXEL_METERS, 128, TILE_LIMIT)?);
@@ -148,6 +157,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut merged_per_tile = Vec::new();
     let mut index_work_per_tile = Vec::new();
     let mut max_gpu_scratch = 0;
+    let mut chunk_counts = Vec::new();
     for tile in footprint.tiles().iter() {
         let packets = payloads
             .column(tile)
@@ -203,6 +213,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         index_work_per_tile.push(usize::try_from(dispatch.index_work)?);
         max_gpu_scratch = max_gpu_scratch.max(dispatch.scratch_bytes());
+        if let Some(work) = chunk_work
+            && dispatch.candidate_count != 0
+        {
+            chunk_counts.push(check_chunks(&dispatch, work)?);
+        }
         assert_eq!(
             TileCasterBatches::plan(&payloads, tile, 0).is_some(),
             tile_groups == 0
@@ -310,6 +325,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         "candidate_index_work_p50_p95_max={:?} max_gpu_scratch_bytes={max_gpu_scratch}",
         [p50, p95, max]
     );
+    if let Some(work) = chunk_work {
+        let [p50, p95] = percentiles(&mut chunk_counts);
+        println!(
+            "chunk_index_capacity={work} chunks_per_nonempty_tile_p50_p95_max={:?}",
+            [p50, p95, *chunk_counts.last().ok_or("empty chunk replay")?]
+        );
+    }
     payloads.invalidate_source();
     assert_eq!(payloads.bytes(), 0);
     assert!(
@@ -324,6 +346,45 @@ fn main() -> Result<(), Box<dyn Error>> {
             .is_none()
     );
     Ok(())
+}
+
+fn check_chunks(full: &TileDispatch, work: u64) -> Result<usize, Box<dyn Error>> {
+    let capacity = DispatchCapacity {
+        work,
+        scratch: full.scratch_bytes(),
+        span_count: full.spans.len(),
+        storage_buffer: full.scratch_bytes(),
+        indirect_buffer: full.scratch_bytes(),
+    };
+    let mut source = full.spans.iter().copied();
+    let mut next = source.next();
+    let mut cursor = DispatchCursor::default();
+    let mut chunk_count = 0;
+    let mut total_work = 0;
+    while !full.complete(cursor) {
+        let (chunk, end) = full
+            .chunk(cursor, &capacity)
+            .ok_or("indivisible candidate exceeds demonstration capacity")?;
+        assert!(end != cursor && chunk.index_work <= work);
+        for [first, count, draw, output] in chunk.spans {
+            let [expected, left, expected_draw, _] = next.ok_or("extra chunk span")?;
+            let draw = chunk.draws.get(draw as usize).ok_or("unbound chunk draw")?;
+            assert_eq!(draw.key, full.draws[expected_draw as usize].key);
+            assert_eq!((first, output), (expected, draw.first_output));
+            assert!(count > 0 && count <= left);
+            next = if count != left {
+                Some([first + count, left - count, expected_draw, 0])
+            } else {
+                source.next()
+            };
+        }
+        total_work += chunk.index_work;
+        cursor = end;
+        chunk_count += 1;
+    }
+    assert!(next.is_none());
+    assert_eq!(total_work, full.index_work);
+    Ok(chunk_count)
 }
 
 fn percentiles(values: &mut [usize]) -> [usize; 2] {
