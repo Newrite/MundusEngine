@@ -50,6 +50,7 @@ mod pbr_material;
 mod prepass;
 mod render;
 mod ssao;
+mod opaque_snapshot;
 mod ssr;
 mod transmission;
 mod volumetric_fog;
@@ -76,6 +77,10 @@ pub use prepass::*;
 pub use render::*;
 pub use ssao::*;
 pub use ssr::*;
+pub use opaque_snapshot::{
+    OpaqueSnapshot, OpaqueSnapshotPlugin, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
+    SnapshotTexture, WaterEyeTarget,
+};
 pub use transmission::*;
 pub use volumetric_fog::VolumetricFogPlugin;
 

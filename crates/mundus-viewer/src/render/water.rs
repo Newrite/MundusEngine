@@ -1,0 +1,338 @@
+//! One horizontal water plane per main eye. The mirror owns its target and the
+//! receiver samples only an opaque export written earlier in the same render graph.
+use super::MainEye;
+use crate::{
+    Pilot,
+    config::ExteriorWater,
+    stream::Stream,
+    texture::{SubjectBounds, TextureView},
+};
+use bevy::{
+    camera::{
+        Exposure, Hdr, RenderTarget,
+        visibility::{RenderLayers, VisibilitySystems, VisibleEntities},
+    },
+    core_pipeline::prepass::{DeferredPrepass, DepthPrepass},
+    light::EnvironmentMapLight,
+    pbr::{
+        OpaqueSnapshot, OpaqueSnapshotPlugin, PlanarWaterCapture, PlanarWaterLink,
+        PlanarWaterReceiver, WaterEyeTarget,
+    },
+    prelude::*,
+    render::{
+        render_resource::{TextureFormat, TextureUsages},
+        view::{NoIndirectDrawing, Tonemapping},
+    },
+    window::PrimaryWindow,
+};
+use bevy_water::water::material::StandardWaterMaterial;
+use std::any::TypeId;
+
+#[derive(Component)]
+pub(crate) struct WaterBounds {
+    pub horizontal_height: Option<f32>,
+    bounds: SubjectBounds,
+}
+
+impl WaterBounds {
+    pub(crate) fn from_vertices(vertices: &[[f32; 3]]) -> Option<Self> {
+        let first = Vec3::from_array(*vertices.first()?);
+        let mut low = first;
+        let mut high = first;
+        for &vertex in vertices {
+            let point = Vec3::from_array(vertex);
+            low = low.min(point);
+            high = high.max(point);
+        }
+        Some(Self {
+            horizontal_height: (low.y == high.y).then_some(first.y),
+            bounds: SubjectBounds::authored_mesh(
+                Transform::IDENTITY,
+                mundus_world::Bounds {
+                    min: low.to_array(),
+                    max: high.to_array(),
+                },
+            ),
+        })
+    }
+}
+
+#[derive(Component)]
+struct WaterMirror;
+
+#[derive(Resource, Default)]
+pub(crate) struct Mirror {
+    pub demand: Option<TextureView>,
+    producer: Option<(Entity, Handle<Image>, UVec2)>,
+    // An Entity includes its generation. The room root changes on readmission,
+    // even if the new space occupies exactly the same coordinates.
+    owner: Option<(Entity, u64, u32)>,
+    generation: u64,
+}
+
+pub(super) fn install(app: &mut App, water: ExteriorWater) {
+    app.add_plugins(OpaqueSnapshotPlugin);
+    if water.screen_reflections {
+        app.add_systems(Update, screen.after(super::update_views));
+    }
+    if water.planar_height_meters.is_some() {
+        app.init_resource::<Mirror>()
+            .add_systems(
+                Update,
+                update
+                    .after(super::update_views)
+                    .before(crate::stream::update_placement_demand),
+            )
+            .add_systems(
+                PostUpdate,
+                exclude_water.after(VisibilitySystems::CheckVisibility),
+            );
+    }
+}
+
+fn screen(
+    mut commands: Commands,
+    main: Single<(Entity, &Transform, &Camera, Option<&OpaqueSnapshot>), With<MainEye>>,
+    stream: Res<Stream>,
+    surfaces: Query<(&WaterBounds, &RenderLayers)>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    pilot: Res<Pilot>,
+) {
+    let (entity, transform, camera, old) = *main;
+    let layers = stream.layers(&pilot.space);
+    let size = camera
+        .viewport
+        .as_ref()
+        .map_or(window.physical_size(), |v| v.physical_size);
+    let view = TextureView::main(*transform, size);
+    if !camera.is_active
+        || size.min_element() == 0
+        || !surfaces
+            .iter()
+            .any(|(s, l)| l.intersects(&layers) && view.pixels(&s.bounds).is_some())
+    {
+        if old.is_some() {
+            commands.entity(entity).remove::<OpaqueSnapshot>();
+        }
+        return;
+    }
+    let space_revision = u64::from(pilot.crossings);
+    if old.is_none_or(|s| s.space_revision != space_revision) {
+        commands
+            .entity(entity)
+            .insert(OpaqueSnapshot { space_revision });
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn update(
+    mut commands: Commands,
+    mut state: ResMut<Mirror>,
+    stream: Res<Stream>,
+    pilot: Res<Pilot>,
+    window: Single<(Entity, &Window), With<PrimaryWindow>>,
+    main: Single<
+        (
+            Entity,
+            Ref<Transform>,
+            Ref<Projection>,
+            &Camera,
+            Ref<Exposure>,
+            Option<Ref<EnvironmentMapLight>>,
+            Option<&PlanarWaterReceiver>,
+        ),
+        With<MainEye>,
+    >,
+    patches: Query<(&WaterBounds, &RenderLayers, &ChildOf)>,
+    exterior: Res<crate::config::ExteriorView>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let (eye, transform, projection, camera, exposure, environment, old) = main.into_inner();
+    let (window, surface) = *window;
+    let layers = stream.layers(&pilot.space);
+    let viewport = camera
+        .viewport
+        .as_ref()
+        .map_or(surface.physical_size(), |v| v.physical_size);
+    let size = UVec2::new(viewport.x.div_ceil(2), viewport.y.div_ceil(2));
+    let visible = || {
+        let Projection::Perspective(projection) = &*projection else {
+            return None;
+        };
+        if !camera.is_active || size.min_element() == 0 {
+            return None;
+        }
+        let view = TextureView::main(*transform, viewport);
+        let height = exterior.water?.planar_height_meters?;
+        let (_, _, root) = patches.iter().find(|(p, l, _)| {
+            p.horizontal_height == Some(height)
+                && l.intersects(&layers)
+                && view.pixels(&p.bounds).is_some()
+        })?;
+        let (pose, clipped) = bevy_water::horizontal_mirror(*transform, projection, height)?;
+        Some((root.parent(), pose, clipped, height))
+    };
+    let Some((root, pose, clipped, height)) = visible() else {
+        state.demand = None;
+        if state.owner.take().is_some() {
+            commands.entity(eye).remove::<PlanarWaterReceiver>();
+            if let Some((entity, _, _)) = &state.producer {
+                commands.entity(*entity).despawn();
+            }
+            state.producer = None;
+        }
+        return;
+    };
+    // Horizontal reflection preserves XZ exactly. Both terrain residency and
+    // placement pages use XZ and the main far range. Oriented mesh/texture
+    // LOD additionally needs the clipped half-resolution reflected view.
+    state.demand = Some(TextureView::reflected(pose, size, clipped.fov, height));
+    let owner = (root, stream.room_revision(&pilot.space), pilot.crossings);
+    let resize = state
+        .producer
+        .as_ref()
+        .is_none_or(|(_, _, extent)| *extent != size);
+    let generation_changed = resize || state.owner != Some(owner);
+    if generation_changed {
+        state.generation += 1;
+        state.owner = Some(owner);
+    }
+    if resize {
+        if let Some((old, _, _)) = state.producer.take() {
+            commands.entity(old).despawn();
+        }
+        let target = images.add(Image::new_target_texture(
+            size.x,
+            size.y,
+            TextureFormat::Rgba16Float,
+            None,
+        ));
+        let mut camera3d = Camera3d::default();
+        camera3d.depth_texture_usages.0 |= TextureUsages::TEXTURE_BINDING.bits();
+        let mut camera = commands.spawn((
+            WaterMirror,
+            camera3d,
+            Camera {
+                order: -2,
+                ..default()
+            },
+            Hdr,
+            DepthPrepass,
+            Msaa::Off,
+            Tonemapping::None,
+            NoIndirectDrawing,
+            bevy_grass::NoGrass,
+            RenderTarget::Image(target.clone().into()),
+        ));
+        if stream.static_mesh_batch_deferred {
+            camera.insert(DeferredPrepass);
+        }
+        state.producer = Some((camera.id(), target, size));
+    }
+    let (mirror, target, _) = state.producer.as_ref().expect("installed mirror target");
+    let link = PlanarWaterLink {
+        eye,
+        mirror: *mirror,
+        eye_target: WaterEyeTarget::Window(window),
+        mirror_target: target.id(),
+        revision: state.generation,
+        plane_height: height,
+    };
+    let mut capture = commands.entity(*mirror);
+    if generation_changed || transform.is_changed() || projection.is_changed() {
+        capture.insert((pose, Projection::Perspective(clipped), layers));
+    }
+    if resize || exposure.is_changed() {
+        capture.insert(*exposure);
+    }
+    if let Some(environment) = environment {
+        if resize || environment.is_changed() {
+            capture.insert((*environment).clone());
+        }
+    } else {
+        capture.remove::<EnvironmentMapLight>();
+    }
+    if generation_changed {
+        info!(
+            "water mirror generation={} root={root:?} extent={}x{} plane_m={height}",
+            state.generation, size.x, size.y
+        );
+        capture.insert(PlanarWaterCapture(link));
+    }
+    // Both camera centers have the same horizontal page footprint. Withhold
+    // publication while its source room or placement/terrain pages are unknown.
+    let covered = stream.ready(&pilot.space);
+    if !covered {
+        if old.is_some() {
+            commands.entity(eye).remove::<PlanarWaterReceiver>();
+        }
+    } else if old.is_none_or(|r| r.0 != link) {
+        commands.entity(eye).insert(PlanarWaterReceiver(link));
+    }
+}
+
+// The aperture occupies layer zero and never enters this room-only view.
+// Water shares room layers for lighting, but cannot enter the mirror's draw
+// list. The viewer's water meshes all use normal CPU visibility extraction.
+fn exclude_water(
+    mut views: Query<&mut VisibleEntities, With<WaterMirror>>,
+    water: Query<(), With<MeshMaterial3d<StandardWaterMaterial>>>,
+) {
+    for mut visible in &mut views {
+        visible
+            .get_mut(TypeId::of::<Mesh3d>())
+            .retain(|entity| !water.contains(*entity));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sloped_receivers_keep_bounds_and_match_no_horizontal_capture() {
+        let vertices = [[-1., 3., -4.], [1., 3., -4.], [1., 3., -8.]];
+        let flat = WaterBounds::from_vertices(&vertices).unwrap();
+        assert_eq!(flat.horizontal_height, Some(3.));
+        let mut slope = vertices;
+        slope[1][1] = 3.125;
+        assert!(
+            WaterBounds::from_vertices(&slope)
+                .unwrap()
+                .horizontal_height
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn offscreen_donor_requires_the_reflected_lod_volume() {
+        let size = UVec2::new(512, 384);
+        let eye = Transform::from_xyz(0., 2., 6.).looking_at(Vec3::ZERO, Vec3::Y);
+        let projection = PerspectiveProjection {
+            aspect_ratio: 4. / 3.,
+            ..default()
+        };
+        let (mirror, _) = bevy_water::horizontal_mirror(eye, &projection, 0.).unwrap();
+        let donor = SubjectBounds::authored_mesh(
+            Transform::IDENTITY,
+            mundus_world::Bounds {
+                min: [1.2, 5.8, -7.1],
+                max: [1.6, 6.2, -6.9],
+            },
+        );
+        let primary = TextureView::main(eye, size);
+        let reflected = TextureView::reflected(mirror, size / 2, projection.fov, 0.);
+        assert!(primary.pixels(&donor).is_none());
+        assert!(reflected.pixels(&donor).is_some_and(|n| n > 0));
+        assert_eq!(eye.translation.xz(), mirror.translation.xz());
+        let below = SubjectBounds::authored_mesh(
+            Transform::IDENTITY,
+            mundus_world::Bounds {
+                min: [1.2, -2., -7.1],
+                max: [1.6, -1., -6.9],
+            },
+        );
+        assert_eq!(reflected.pixels(&below), None);
+        assert!(bevy_water::horizontal_mirror(eye, &projection, 2.1).is_none());
+    }
+}

@@ -1,0 +1,420 @@
+//! A current-view opaque color/depth input for forward transparent materials.
+use bevy_app::{App, Plugin};
+use bevy_asset::{AssetId, AssetServer, embedded_asset};
+use bevy_camera::{Camera3d, Camera3dDepthLoadOp, NormalizedRenderTarget};
+use bevy_core_pipeline::{
+    FullscreenShader,
+    core_3d::{
+        AlphaMask3d, Opaque3d, main_opaque_pass_3d, main_transparent_pass_3d,
+        prepare_core_3d_depth_textures,
+    },
+    schedule::{Core3d, Core3dSystems},
+};
+use bevy_ecs::{entity::ContainsEntity, prelude::*};
+use bevy_image::Image;
+use bevy_math::{UVec2, Vec3, Vec4Swizzles};
+use bevy_render::{
+    Render, RenderApp, RenderStartup, RenderSystems,
+    camera::ExtractedCamera,
+    diagnostic::RecordDiagnostics,
+    extract_component::{ExtractComponent, ExtractComponentPlugin},
+    render_phase::ViewBinnedRenderPhases,
+    render_resource::{binding_types::*, *},
+    renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, ViewQuery},
+    view::{
+        ExtractedView, Msaa, ViewDepthStencilTexture, ViewTarget, ViewUniform, ViewUniformOffset,
+        ViewUniforms, prepare_view_uniforms,
+    },
+};
+
+/// Attach to an HDR camera with sampleable single-sample depth. A space revision
+/// change releases its old snapshot. The pass overwrites every texel every frame.
+#[derive(Component, Clone, Copy, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub struct OpaqueSnapshot {
+    pub space_revision: u64,
+}
+
+/// Normalized identity of the receiving target. Texture views and external targets
+/// have no owner contract here and cannot consume the planar image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaterEyeTarget {
+    Image(AssetId<Image>),
+    Window(Entity),
+}
+
+/// A reciprocal contract for the single mirror and the eye allowed to sample it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanarWaterLink {
+    pub eye: Entity,
+    pub mirror: Entity,
+    pub eye_target: WaterEyeTarget,
+    pub mirror_target: AssetId<Image>,
+    pub plane_height: f32,
+    pub revision: u64,
+}
+
+#[derive(Component, Clone, Copy, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub struct PlanarWaterReceiver(pub PlanarWaterLink);
+
+#[derive(Component, Clone, Copy, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub struct PlanarWaterCapture(pub PlanarWaterLink);
+
+#[derive(Component)]
+pub struct PlanarBinding {
+    pub(crate) view: TextureView,
+    pub(crate) offset: u32,
+}
+
+/// Installs the opt-in half-resolution opaque color/depth pass.
+pub struct OpaqueSnapshotPlugin;
+
+impl Plugin for OpaqueSnapshotPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "opaque_snapshot.wesl");
+        app.add_plugins(ExtractComponentPlugin::<OpaqueSnapshot>::default());
+        app.add_plugins((
+            ExtractComponentPlugin::<PlanarWaterReceiver>::default(),
+            ExtractComponentPlugin::<PlanarWaterCapture>::default(),
+        ));
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            render
+                .add_systems(RenderStartup, init)
+                .add_systems(
+                    Render,
+                    prepare
+                        .after(prepare_core_3d_depth_textures)
+                        .in_set(RenderSystems::PrepareResources),
+                )
+                .add_systems(
+                    Render,
+                    prepare_planar
+                        .after(prepare)
+                        .after(prepare_view_uniforms)
+                        .in_set(RenderSystems::PrepareResources),
+                )
+                .add_systems(RenderGraph, clear_planar.in_set(RenderGraphSystems::Begin))
+                .add_systems(
+                    Core3d,
+                    capture
+                        .after(main_opaque_pass_3d)
+                        .before(crate::main_transmissive_pass_3d)
+                        .before(main_transparent_pass_3d)
+                        .in_set(Core3dSystems::MainPass),
+                );
+        }
+    }
+}
+
+/// Opaque color/depth storage owned by one extracted camera entity.
+#[derive(Component)]
+pub struct SnapshotTexture {
+    texture: Texture,
+    pub(crate) view: TextureView,
+    revision: u64,
+}
+
+#[derive(Resource)]
+struct SnapshotPipeline {
+    layout: BindGroupLayoutDescriptor,
+    id: CachedRenderPipelineId,
+    full: CachedRenderPipelineId,
+}
+
+fn init(
+    mut commands: Commands,
+    cache: Res<PipelineCache>,
+    assets: Res<AssetServer>,
+    fullscreen: Res<FullscreenShader>,
+) {
+    let layout = BindGroupLayoutDescriptor::new(
+        "opaque snapshot input",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: false }),
+                texture_depth_2d(),
+                uniform_buffer::<ViewUniform>(true),
+            ),
+        ),
+    );
+    let mut descriptor = RenderPipelineDescriptor {
+        label: Some("opaque snapshot".into()),
+        layout: vec![layout.clone()],
+        vertex: fullscreen.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader: assets.load("embedded://bevy_pbr/opaque_snapshot.wesl"),
+            targets: vec![Some(ColorTargetState {
+                format: TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let id = cache.queue_render_pipeline(descriptor.clone());
+    descriptor
+        .fragment
+        .as_mut()
+        .unwrap()
+        .shader_defs
+        .push("PLANAR_EXPORT".into());
+    let full = cache.queue_render_pipeline(descriptor);
+    commands.insert_resource(SnapshotPipeline { layout, id, full });
+}
+
+fn prepare(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    views: Query<(
+        Entity,
+        Option<&OpaqueSnapshot>,
+        Option<&PlanarWaterCapture>,
+        &ViewTarget,
+        &ViewDepthStencilTexture,
+        &Msaa,
+        Option<&SnapshotTexture>,
+    )>,
+    removed: Query<
+        Entity,
+        (
+            With<SnapshotTexture>,
+            Without<OpaqueSnapshot>,
+            Without<PlanarWaterCapture>,
+        ),
+    >,
+) {
+    for entity in &removed {
+        commands.entity(entity).remove::<SnapshotTexture>();
+    }
+    for (entity, settings, mirror, target, depth, msaa, previous) in &views {
+        let (revision, divisor) = match (settings, mirror) {
+            (Some(s), None) => (s.space_revision, 2),
+            (None, Some(m)) => (m.0.revision, 1),
+            _ => continue,
+        };
+        let color = target.main_texture();
+        let depth = depth.texture();
+        if target.main_texture_format() != TextureFormat::Rgba16Float
+            || msaa.samples() != 1
+            || !color.usage().contains(TextureUsages::TEXTURE_BINDING)
+            || !depth.usage().contains(TextureUsages::TEXTURE_BINDING)
+            || depth.size() != color.size()
+            || depth.sample_count() != 1
+        {
+            if previous.is_some() {
+                commands.entity(entity).remove::<SnapshotTexture>();
+            }
+            continue;
+        }
+        let size = Extent3d {
+            width: color.width().div_ceil(divisor),
+            height: color.height().div_ceil(divisor),
+            depth_or_array_layers: 1,
+        };
+        if previous.is_some_and(|old| old.texture.size() == size && old.revision == revision) {
+            continue;
+        }
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("view opaque radiance and linear depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        commands.entity(entity).insert(SnapshotTexture {
+            texture,
+            view,
+            revision,
+        });
+    }
+}
+
+fn eye_target(camera: &ExtractedCamera) -> Option<WaterEyeTarget> {
+    match &camera.target {
+        Some(NormalizedRenderTarget::Image(image)) => {
+            Some(WaterEyeTarget::Image(image.handle.id()))
+        }
+        Some(NormalizedRenderTarget::Window(window)) => {
+            Some(WaterEyeTarget::Window(window.entity()))
+        }
+        _ => None,
+    }
+}
+
+/// A matching target is insufficient if the auxiliary camera was parked while
+/// the observer moved. Check the extracted transforms and actual GPU clip plane.
+fn matches_mirror(eye: &ExtractedView, mirror: &ExtractedView, plane_height: f32) -> bool {
+    let a = eye.world_from_view.compute_transform();
+    let b = mirror.world_from_view.compute_transform();
+    let reflect = |v: Vec3| Vec3::new(v.x, -v.y, v.z);
+    let distance = a.translation.y - plane_height;
+    let position = Vec3::new(a.translation.x, plane_height - distance, a.translation.z);
+    let near = mirror.clip_from_view.row(3) - mirror.clip_from_view.row(2);
+    let near = near / near.truncate().length();
+    let up = b.rotation.inverse() * Vec3::Y;
+    distance > 0.0
+        && !mirror.invert_culling
+        && !eye.invert_culling
+        && b.translation.abs_diff_eq(position, 0.001)
+        && (*b.forward()).abs_diff_eq(reflect(*a.forward()), 1e-4)
+        && (*b.up()).abs_diff_eq(reflect(*a.up()), 1e-4)
+        && near.truncate().abs_diff_eq(up, 1e-4)
+        && (near.w + distance).abs() <= distance * 1e-4 + 0.0001
+        && (eye.clip_from_view.y_axis.y - mirror.clip_from_view.y_axis.y).abs() < 1e-4
+}
+
+fn prepare_planar(
+    mut commands: Commands,
+    opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
+    mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
+    receivers: Query<(
+        Entity,
+        &PlanarWaterReceiver,
+        &ExtractedCamera,
+        &ExtractedView,
+    )>,
+    mirrors: Query<
+        (
+            &PlanarWaterCapture,
+            &Camera3d,
+            &ExtractedCamera,
+            &ExtractedView,
+            &ViewUniformOffset,
+            &SnapshotTexture,
+        ),
+        Without<OpaqueSnapshot>,
+    >,
+    previous: Query<Entity, With<PlanarBinding>>,
+) {
+    let mut valid = None;
+    if let Ok((entity, receiver, eye, view)) = receivers.single()
+        && let Ok((capture, camera_3d, mirror, mirror_view, offset, snapshot)) = mirrors.single()
+    {
+        let link = receiver.0;
+        let size = UVec2::new(view.viewport.z.div_ceil(2), view.viewport.w.div_ceil(2));
+        if link == capture.0
+            && link.eye != link.mirror
+            && link.eye_target != WaterEyeTarget::Image(link.mirror_target)
+            && view.retained_view_entity.main_entity.id() == link.eye
+            && mirror_view.retained_view_entity.main_entity.id() == link.mirror
+            && eye_target(eye) == Some(link.eye_target)
+            && eye_target(mirror) == Some(WaterEyeTarget::Image(link.mirror_target))
+            && matches_mirror(view, mirror_view, link.plane_height)
+            && eye.hdr && mirror.hdr && mirror.sorted_camera_index_for_target == 0
+            && matches!(camera_3d.depth_load_op, Camera3dDepthLoadOp::Clear(0.0))
+            && mirror.order < eye.order
+            // MainOpaquePass skips the whole depth/color pass if either phase is missing.
+            && opaque.contains_key(&mirror_view.retained_view_entity)
+            && mask.contains_key(&mirror_view.retained_view_entity)
+            && snapshot.revision == link.revision
+            && mirror_view.viewport.xy() == UVec2::ZERO
+            && mirror_view.viewport.zw() == size
+            && size == UVec2::new(snapshot.texture.width(), snapshot.texture.height())
+        {
+            commands.entity(entity).insert(PlanarBinding {
+                view: snapshot.view.clone(),
+                offset: offset.offset,
+            });
+            valid = Some(entity);
+        }
+    }
+    for entity in &previous {
+        if Some(entity) != valid {
+            commands.entity(entity).remove::<PlanarBinding>();
+        }
+    }
+}
+
+// Clear before the camera driver, including when a prepared mirror skips Core3d.
+// Only this frame's successful opaque export can write positive depth afterwards.
+fn clear_planar(views: Query<&SnapshotTexture, With<PlanarWaterCapture>>, mut ctx: RenderContext) {
+    let diagnostics = ctx.diagnostic_recorder();
+    for snapshot in &views {
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("invalidate planar water capture"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &snapshot.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Default::default()),
+                    store: StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        let span = diagnostics
+            .as_deref()
+            .pass_span(&mut pass, "planar_water_invalidate");
+        span.end(&mut pass);
+    }
+}
+
+fn capture(
+    view: ViewQuery<(
+        &ViewTarget,
+        &ViewDepthStencilTexture,
+        &SnapshotTexture,
+        &ViewUniformOffset,
+        Option<&OpaqueSnapshot>,
+        Option<&PlanarWaterCapture>,
+    )>,
+    cache: Res<PipelineCache>,
+    pipeline: Res<SnapshotPipeline>,
+    uniforms: Res<ViewUniforms>,
+    mut ctx: RenderContext,
+) {
+    let (target, depth, snapshot, offset, settings, mirror) = view.into_inner();
+    let (revision, id, label) = match (settings, mirror) {
+        (Some(s), None) => (s.space_revision, pipeline.id, "opaque_snapshot"),
+        (None, Some(m)) => (m.0.revision, pipeline.full, "planar_water_export"),
+        _ => return,
+    };
+    let bindings = depth
+        .attachment
+        .depth_stencil_views()
+        .depth_only_view()
+        .zip(uniforms.uniforms.binding())
+        .filter(|_| revision == snapshot.revision)
+        .map(|(depth, uniform)| {
+            ctx.render_device().create_bind_group(
+                "opaque snapshot source",
+                &cache.get_bind_group_layout(&pipeline.layout),
+                &BindGroupEntries::sequential((target.main_texture_view(), depth, uniform)),
+            )
+        });
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("opaque snapshot"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: &snapshot.view,
+            depth_slice: None,
+            resolve_target: None,
+            // Clear invalidates prior-frame color even while the writer pipeline compiles.
+            ops: Operations {
+                load: LoadOp::Clear(Default::default()),
+                store: StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    let span = diagnostics.pass_span(&mut pass, label);
+    if let (Some(gpu), Some(bindings)) = (cache.get_render_pipeline(id), bindings.as_ref()) {
+        pass.set_render_pipeline(gpu);
+        pass.set_bind_group(0, bindings, &[offset.offset]);
+        pass.draw(0..3, 0..1);
+    }
+    span.end(&mut pass);
+}

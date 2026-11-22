@@ -94,6 +94,8 @@ fn standard_material_new() -> StandardMaterial {
 }
 
 struct PbrInput {
+    @if(WATER_SCREEN_REFLECTION)
+    screen_radiance: vec4<f32>,
     material: StandardMaterial,
     /// Note: this gets monochromized upon deferred PbrInput reconstruction.
     diffuse_occlusion: vec3<f32>,

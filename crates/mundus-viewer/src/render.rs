@@ -3,6 +3,7 @@ pub(crate) mod shadow_lod;
 #[cfg(feature = "tracy")]
 pub(crate) mod turn_probe;
 pub(crate) mod viewport_depth;
+pub(crate) mod water;
 
 use bevy::{
     asset::embedded_asset,
@@ -209,7 +210,7 @@ fn setup(
         ..portal_projection.clone()
     };
     let mut main_camera = Camera3d::default();
-    if viewport_depth.is_some() {
+    if viewport_depth.is_some() || exterior.water.is_some_and(|w| w.screen_reflections) {
         main_camera.depth_texture_usages = (TextureUsages::from(main_camera.depth_texture_usages)
             | TextureUsages::TEXTURE_BINDING)
             .into();

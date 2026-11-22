@@ -2,6 +2,8 @@
 #![recursion_limit = "256"]
 
 mod shaders;
+mod reflection;
+pub use reflection::horizontal_mirror;
 
 pub mod water;
 pub use water::*;
