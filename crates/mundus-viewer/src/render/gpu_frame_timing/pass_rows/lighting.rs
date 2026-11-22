@@ -118,10 +118,17 @@ pub(super) fn rtgi_ticks(
         if span.job_id.is_none() {
             return Err("rtgi_job_unobserved");
         }
+        if matches!(stage, Stage::AtlasInit)
+            && producer.atlas_clear.map(|(allocation, _)| allocation.job) != span.job_id
+        {
+            return Err("rtgi_atlas_target_mismatch");
+        }
         seen[stage as usize] += 1;
         intervals.push(interval(span, "invalid_rtgi_timestamp")?);
     }
-    if seen != producer.expected {
+    if seen != producer.expected
+        || seen[Stage::AtlasInit as usize] != u32::from(producer.atlas_clear.is_some())
+    {
         return Err("rtgi_span_count_mismatch");
     }
     let rtgi = union_ticks(&mut intervals);

@@ -391,6 +391,7 @@ mod tests {
                 corners: vec![],
             },
             atlas: default(),
+            physical: default(),
             receipt: default(),
         }
     }

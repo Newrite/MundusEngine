@@ -34,6 +34,7 @@ struct Build {
 pub(super) struct Cache {
     meshes: HashMap<Product, wgpu::Blas>,
     build: Option<Build>,
+    atlas_inventory: super::atlas::Inventory,
     trace: Option<batches::Trace>,
     trace_history: Arc<Mutex<batches::History<batches::Workload>>>,
     submitted: u64,
@@ -116,6 +117,7 @@ fn build_mesh(
 
 #[derive(Resource)]
 pub(super) struct Pipeline {
+    zero_fill: super::atlas::Zero,
     plain: wgpu::ComputePipeline,
     textured: Option<wgpu::ComputePipeline>,
 }
@@ -157,7 +159,12 @@ pub(super) fn init(
                 include_str!("rigid_texture.wgsl")
             ))
         });
-    commands.insert_resource(Pipeline { plain, textured });
+    let zero_fill = super::atlas::Zero::new(&device);
+    commands.insert_resource(Pipeline {
+        zero_fill,
+        plain,
+        textured,
+    });
 }
 
 fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, String> {
@@ -215,6 +222,9 @@ pub(super) fn update(
 ) {
     if let Some(frame) = observation.as_deref_mut() {
         frame.update_seen = true;
+        cache
+            .atlas_inventory
+            .observe(&images, dispatch.0.as_deref(), frame);
     }
     let Some(job) = dispatch
         .0
@@ -246,8 +256,18 @@ pub(super) fn update(
     let Some(image) = images.get(job.atlas.id()) else {
         return;
     };
+    let Some(physical) = super::atlas::Physical::checked(image, job.settings.grid)
+        .filter(|p| job.physical.get().is_none_or(|old| old == p))
+    else {
+        *job.receipt.lock().unwrap() = Some(Err("irradiance atlas allocation changed".into()));
+        cache.build = None;
+        cache.trace = None;
+        cache.submitted = job.id;
+        return;
+    };
     let raw = device.wgpu_device();
     let selected = job.owner.albedo.filter(|_| !job.room.corners.is_empty());
+    let zero_fill = &pipeline.zero_fill;
     let (pipeline, sampled) = if let Some(binding) = selected {
         if raster.as_deref().and_then(super::albedo::Raster::current) != Some(binding) {
             return;
@@ -332,6 +352,16 @@ pub(super) fn update(
     if yield_build {
         cache.build = Some(build);
         return;
+    }
+    // Initialize this exact generation and physical image on the existing RTGI encoder.
+    // The receipt is mapped only after subsequent batches cover every cell of all six lobes.
+    if job.physical.set(physical).is_ok() {
+        let span = recording.begin(encoder, Stage::AtlasInit, job.id);
+        let method = zero_fill.encode(&device, encoder, &image.texture, &image.texture_view);
+        if let Some(span) = span {
+            span.end(encoder);
+        }
+        recording.atlas_clear(job.id, physical, method);
     }
     let upload = Instant::now();
     let mut tlas = raw.create_tlas(&wgpu::CreateTlasDescriptor {

@@ -265,7 +265,7 @@ fn write_stream(
     views::header(&mut view_csv)?;
     writeln!(
         csv,
-        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action,job_id,rtgi_status,rtgi_command_union_ticks,rtgi_environment_status,rtgi_environment_union_ticks,rtgi_expected_spans,rtgi_range_upload_bytes,atmosphere_lut_status,atmosphere_lut_union_ticks,atmosphere_lut_views,atmosphere_lut_ready,transmittance_lut_dispatches,multiscattering_lut_dispatches,sky_view_lut_dispatches,aerial_view_lut_dispatches"
+        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action,job_id,rtgi_status,rtgi_command_union_ticks,rtgi_environment_status,rtgi_environment_union_ticks,rtgi_expected_spans,rtgi_range_upload_bytes,atmosphere_lut_status,atmosphere_lut_union_ticks,atmosphere_lut_views,atmosphere_lut_ready,transmittance_lut_dispatches,multiscattering_lut_dispatches,sky_view_lut_dispatches,aerial_view_lut_dispatches,rtgi_atlas_count,rtgi_atlas_resident_bytes,rtgi_atlas_prepared_job,rtgi_atlas_texture,rtgi_atlas_view,rtgi_atlas_prepared_bytes,rtgi_atlas_clear_method,rtgi_atlas_clear_bytes,rtgi_atlas_clear_job,rtgi_atlas_clear_texture,rtgi_atlas_clear_view"
     )?;
     let (mut frames, mut spans, mut max_row) = (0u64, 0u64, 0u64);
     let mut frame_status_counts = BTreeMap::<&'static str, u64>::new();
@@ -363,9 +363,27 @@ fn write_stream(
             for n in tag.luts.dispatched {
                 write!(csv, ",{n}")?;
             }
-            writeln!(csv)?;
         } else {
-            writeln!(csv, ",,,,,,")?;
+            write!(csv, ",,,,,,")?;
+        }
+        if tag.rtgi.enabled && tag.rtgi.update_seen {
+            write!(csv, ",{},{}", tag.rtgi.atlas_count, tag.rtgi.atlas_bytes)?;
+            if let Some(p) = tag.rtgi.atlas_prepared {
+                write!(csv, ",{},{},{},{}", p.job, p.texture, p.view, p.bytes)?;
+            } else {
+                write!(csv, ",,,,")?;
+            }
+            if let Some((p, method)) = tag.rtgi.atlas_clear {
+                writeln!(
+                    csv,
+                    ",{method},{},{},{},{}",
+                    p.bytes, p.job, p.texture, p.view
+                )?;
+            } else {
+                writeln!(csv, ",,0,,,")?;
+            }
+        } else {
+            writeln!(csv, ",,,,,,,,,,,")?;
         }
         for span in result.spans {
             spans += 1;
@@ -411,7 +429,7 @@ fn write_stream(
             }
             writeln!(
                 csv,
-                ",,,{},,,,,,,,,,,,,,",
+                ",,,{},,,,,,,,,,,,,,,,,,,,,,,,,",
                 span.job_id.map(|v| v.to_string()).unwrap_or_default()
             )?;
         }
@@ -425,7 +443,7 @@ fn write_stream(
         if ledger.read(&mut flag)? == 0 || flag[0] == 0 {
             writeln!(
                 csv,
-                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,,unobserved,unobserved,,unobserved,,unobserved,,,,unobserved,,,,,,,"
+                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,,unobserved,unobserved,,unobserved,,unobserved,,,,unobserved,,,,,,,,,,,,,,,,,,"
             )?;
             gaps += 1;
         }
@@ -454,7 +472,8 @@ fn write_stream(
             "submission_scope":"returned calls through the observed RenderApp RenderQueue; IDs local to this capture and queue; attribution requires one nonempty pending drain and one submit in the graph submit set, with no earlier drain since extraction",
             "environment_scope":"union of explicitly owned environment_map_filter intervals on that submission; zero means no tagged environment passes in a complete recording; other lighting, direct queue writes and readbacks remain uncovered",
             "rtgi_status_counts":rtgi_counts,"rtgi_environment_status_counts":combined_counts,
-            "rtgi_scope":"job-tagged graph encoder intervals for BLAS groups, TLAS, trace, timestamp and receipt transfers and atlas retirement; queue.write_buffer range uploads have byte counts only; buffer initialization, CPU build and map callbacks, raster sampling, dynamic memory and other queues remain uncovered",
+            "rtgi_scope":"job-tagged graph encoder intervals for BLAS groups, TLAS, trace, timestamp and receipt transfers and atlas initialization/retirement; queue.write_buffer range uploads have byte counts only; buffer initialization, CPU build and map callbacks, raster sampling, dynamic memory and other queues remain uncovered",
+            "rtgi_atlas_scope":"observed prepared RTGI allocations still matching RenderAssets texture identities at graph update; bytes from logical RGBA16F extent, no host zero upload. Prepared job/texture/view are first-observed physical identities. Clear bytes count encoded whole-volume writes; elapsed needs confirmed rtgi_atlas_init. Driver backing, padding, hidden initialization and GPU resources retained after removal from RenderAssets are outside this census",
             "rtgi_environment_scope":"interval union of those RTGI commands and explicitly tagged pre-graph environment filtering on the same confirmed queue and submission",
             "atmosphere_lut_status_counts":lut_status_counts,
             "atmosphere_lut_scope":"four atmosphere_lut dispatch scopes on the confirmed queue and submission; zero requires a complete timestamp recording and at least one ready producer visit matching each dispatch count",
@@ -513,21 +532,32 @@ mod tests {
         }
         drop(tx);
         let (mut csv, mut summary) = (Vec::new(), Vec::new());
-        write_stream(rx, &mut csv, Cursor::new(Vec::new()), &mut summary, &counts, io::sink()).unwrap();
+        write_stream(
+            rx,
+            &mut csv,
+            Cursor::new(Vec::new()),
+            &mut summary,
+            &counts,
+            io::sink(),
+        )
+        .unwrap();
         let csv = String::from_utf8(csv).unwrap();
         let rows = csv
             .lines()
             .skip(1)
             .map(|l| l.split(',').collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        assert!(rows.iter().all(|r| r.len() == 37));
+        assert!(rows.iter().all(|r| r.len() == 48));
         assert_eq!(&rows[0][..4], &["3", "41", "frame", "mapped"]);
         assert_eq!(&rows[3][..4], &["1", "39", "frame", "mapped"]);
         assert_eq!(
-            &rows[0][29..],
+            &rows[0][29..37],
             &["lut_view_unobserved", "", "0", "0", "0", "0", "0", "0"]
         );
-        assert_eq!(&rows[6][29..], &["unobserved", "", "", "", "", "", "", ""]);
+        assert_eq!(
+            &rows[6][29..37],
+            &["unobserved", "", "", "", "", "", "", ""]
+        );
         assert_eq!(&rows[0][20..22], &["encoded", "reused"]);
         assert_eq!(
             &rows[0][22..29],
@@ -566,6 +596,14 @@ mod tests {
             enabled: true,
             update_seen: true,
             range_upload_bytes: 8,
+            atlas_count: 1,
+            atlas_bytes: 5184,
+            atlas_prepared: Some(crate::rtgi::timing::AtlasAllocation {
+                job: 42,
+                texture: 18,
+                view: 19,
+                bytes: 5184,
+            }),
             ..Default::default()
         };
         frame.expected[Stage::Trace as usize] = 1;
@@ -621,13 +659,17 @@ mod tests {
             .lines()
             .map(|l| l.split(',').collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        assert!(rows.iter().all(|r| r.len() == 37));
+        assert!(rows.iter().all(|r| r.len() == 48));
         assert_eq!(&rows[1][22..29], &["", "ok", "30", "ok", "40", "1", "8"]);
         assert_eq!(
             &rows[2][14..18],
             &["2", "91", "confirmed", "\"rtgi_trace\""]
         );
         assert_eq!(rows[2][22], "42");
+        assert_eq!(
+            &rows[1][37..45],
+            &["1", "5184", "42", "18", "19", "5184", "", "0"]
+        );
         assert_eq!(rows[3][22], "");
     }
 

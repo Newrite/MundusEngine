@@ -134,6 +134,7 @@ pub(super) struct Volume {
     pub owner: Owner,
     pub generation: u64,
     pub atlas: AssetId<Image>,
+    pub physical: super::atlas::Physical,
     pub probe: Entity,
 }
 
@@ -291,6 +292,7 @@ pub(super) fn observe(
         generation: id,
         atlas,
         probe,
+        ..
     }) = &published.volume
     else {
         return;
