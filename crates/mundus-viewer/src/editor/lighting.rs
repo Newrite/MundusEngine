@@ -217,20 +217,21 @@ fn fog_advanced(ui: &mut egui::Ui, fog: &mut VolumetricFogSettings, base: Volume
                 .show_ui(ui, |ui| {
                     ui.selectable_value(value, VolumetricFogResolution::Full, "Full");
                     ui.selectable_value(value, VolumetricFogResolution::Half, "Half");
+                    ui.selectable_value(value, VolumetricFogResolution::Quarter, "Quarter");
                 });
         },
     );
     if resolution != fog.resolution {
         fog.resolution = resolution;
-        fog.transparent_water &= resolution == VolumetricFogResolution::Half;
+        fog.transparent_water &= resolution != VolumetricFogResolution::Full;
     }
     toggle(
         ui,
-        "Water fog prefix (half resolution)",
+        "Water fog prefix",
         &mut fog.transparent_water,
         base.transparent_water,
     );
-    if fog.transparent_water {
+    if fog.transparent_water && fog.resolution == VolumetricFogResolution::Full {
         fog.resolution = VolumetricFogResolution::Half;
     }
     field(ui, "Fog steps", &mut fog.steps, base.steps, |ui, value| {
@@ -325,7 +326,7 @@ fn show_fog_observation(ui: &mut egui::Ui, fog: VolumetricFogObservation) {
     let caps = fog.capabilities;
     let support = |available| if available { "yes" } else { "no" };
     ui.label(format!(
-        "Fog support · full {} · half {} · water prefix {}",
+        "Fog support · full {} · half/quarter {} · water prefix {}",
         support(caps.full_resolution),
         support(caps.half_resolution),
         support(caps.transparent_water)

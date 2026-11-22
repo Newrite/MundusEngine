@@ -268,7 +268,7 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
     return result;
 }
 
-@if(SUN_ONLY && !SUN_HALF_RESOLUTION)
+@if(SUN_ONLY && !SUN_REDUCED_RESOLUTION)
 @fragment
 fn sun_fog_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let depth = textureLoad(depth_texture, vec2<i32>(position.xy), 0);
@@ -276,28 +276,32 @@ fn sun_fog_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     return vec4(fog.rgb, 1.0 - fog.a);
 }
 
-@if(SUN_HALF_RESOLUTION)
-struct SunFogHalfResolution {
+@if(SUN_REDUCED_RESOLUTION)
+struct SunFogReducedResolution {
     @location(0) medium: vec4<f32>,
     @location(1) near_depth: f32,
     @if(SUN_WATER_PREFIX)
     @location(2) water_prefix: vec4<f32>,
 }
 
-@if(SUN_HALF_RESOLUTION)
+@if(SUN_REDUCED_RESOLUTION)
 @fragment
-fn sun_fog_half_fragment(@builtin(position) position: vec4<f32>) -> SunFogHalfResolution {
+fn sun_fog_reduced_fragment(@builtin(position) position: vec4<f32>) -> SunFogReducedResolution {
     let viewport = view.main_pass_viewport;
-    let tile_origin = vec2<i32>(position.xy) * 2;
+    @if(SUN_QUARTER_RESOLUTION)
+    let tile_width = 4;
+    @else
+    let tile_width = 2;
+    let tile_origin = vec2<i32>(position.xy) * tile_width;
     let last_pixel = vec2<i32>(viewport.zw) - vec2(1);
     let depth_origin = vec2<i32>(viewport.xy);
     var near_depth = 0.0;
-    var ray_sample = min(vec2<f32>(tile_origin) + vec2(1.0), viewport.zw - vec2(0.5));
+    var ray_sample = min(vec2<f32>(tile_origin) + vec2(0.5 * f32(tile_width)), viewport.zw - vec2(0.5));
 
     // Take the maximum because the main depth uses reverse-Z. Short or odd
     // border tiles only read pixels inside the actual main-pass viewport.
-    for (var y = 0; y < 2; y += 1) {
-        for (var x = 0; x < 2; x += 1) {
+    for (var y = 0; y < tile_width; y += 1) {
+        for (var x = 0; x < tile_width; x += 1) {
             let pixel = tile_origin + vec2(x, y);
             if (all(pixel <= last_pixel)) {
                 let depth = textureLoad(depth_texture, depth_origin + pixel, 0);
@@ -311,9 +315,9 @@ fn sun_fog_half_fragment(@builtin(position) position: vec4<f32>) -> SunFogHalfRe
     let ndc = uv_to_ndc(ray_sample / viewport.zw);
     let fog = integrate_sun_fog(ndc, near_depth);
     @if(SUN_WATER_PREFIX)
-    return SunFogHalfResolution(fog.medium, near_depth, fog.water);
+    return SunFogReducedResolution(fog.medium, near_depth, fog.water);
     @else
-    return SunFogHalfResolution(fog.medium, near_depth);
+    return SunFogReducedResolution(fog.medium, near_depth);
 }
 
 @if(!SUN_ONLY)

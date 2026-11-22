@@ -24,7 +24,9 @@ impl VolumetricFogCapabilities {
     fn supports(&self, resolution: VolumetricFogResolution) -> bool {
         match resolution {
             VolumetricFogResolution::Full => self.full_resolution,
-            VolumetricFogResolution::Half => self.half_resolution,
+            VolumetricFogResolution::Half | VolumetricFogResolution::Quarter => {
+                self.half_resolution
+            }
         }
     }
 }
@@ -234,10 +236,9 @@ pub(crate) fn apply(
             .or_else(|| camera.physical_viewport_size())
             .filter(|extent| extent.min_element() > 0);
         let march_pixels = extent.map(|extent| {
-            extent.to_array().map(|side| match requested.resolution {
-                VolumetricFogResolution::Full => side,
-                VolumetricFogResolution::Half => side.div_ceil(2),
-            })
+            extent
+                .to_array()
+                .map(|side| side.div_ceil(requested.resolution.tile_width()))
         });
         let water_plane_height = water.plane_height();
         let settings = VolumetricFogSettings {
@@ -306,6 +307,7 @@ pub(crate) fn apply(
                 resolution: match settings.resolution {
                     VolumetricFogResolution::Full => SunVolumetricFogResolution::Full,
                     VolumetricFogResolution::Half => SunVolumetricFogResolution::Half,
+                    VolumetricFogResolution::Quarter => SunVolumetricFogResolution::Quarter,
                 },
                 water_plane_height: new.water_plane_height,
                 sun_shadows: new.sun.is_some(),
@@ -620,6 +622,24 @@ mod tests {
             app.world().get::<VolumetricFog>(main).unwrap().step_count,
             24
         );
+
+        app.world_mut()
+            .resource_mut::<LightingSettings>()
+            .volumetric_fog
+            .resolution = VolumetricFogResolution::Quarter;
+        app.update();
+        let world = app.world();
+        assert_eq!(
+            world.get::<SunVolumetricFog>(main).unwrap().resolution,
+            SunVolumetricFogResolution::Quarter
+        );
+        assert!(matches!(
+            world.resource::<VolumetricFogObservation>().applied,
+            AppliedVolumetricFog::Active {
+                march_pixels: Some([320, 180]),
+                ..
+            }
+        ));
 
         app.world_mut()
             .entity_mut(main)

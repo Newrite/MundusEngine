@@ -92,6 +92,17 @@ pub enum VolumetricFogResolution {
     #[default]
     Full,
     Half,
+    Quarter,
+}
+
+impl VolumetricFogResolution {
+    pub(crate) const fn tile_width(self) -> u32 {
+        match self {
+            Self::Full => 1,
+            Self::Half => 2,
+            Self::Quarter => 4,
+        }
+    }
 }
 
 impl Default for VolumetricFogSettings {
@@ -112,8 +123,10 @@ impl Default for VolumetricFogSettings {
 
 impl VolumetricFogSettings {
     fn validate(self) -> Result<(), &'static str> {
-        if self.transparent_water && self.resolution != VolumetricFogResolution::Half {
-            return Err("lighting.volumetric_fog.transparent_water requires half resolution");
+        if self.transparent_water && self.resolution == VolumetricFogResolution::Full {
+            return Err(
+                "lighting.volumetric_fog.transparent_water requires half or quarter resolution",
+            );
         }
         if self.local_light_budget > 1 {
             return Err("lighting.volumetric_fog.local_light_budget must be 0 or 1");

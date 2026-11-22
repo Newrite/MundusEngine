@@ -51,7 +51,7 @@ use crate::{
     MeshPipelineViewLayouts, MeshViewBindGroup, ViewKeyCache,
 };
 
-use super::{half_resolution, FogAssets, SunVolumetricFog, SunVolumetricFogResolution};
+use super::{reduced_resolution, FogAssets, SunVolumetricFog, SunVolumetricFogResolution};
 
 bitflags! {
     /// Flags that describe the bind group layout used to render volumetric fog.
@@ -115,8 +115,8 @@ pub struct ViewVolumetricFogPipelines {
 enum FogPass {
     Volume,
     SunFull,
-    SunHalfMarch,
-    SunHalfResolve,
+    SunReducedMarch(SunVolumetricFogResolution),
+    SunReducedResolve(SunVolumetricFogResolution),
 }
 
 /// Identifies a single specialization of the volumetric fog shader.
@@ -296,7 +296,7 @@ pub fn extract_volumetric_fog(
                 VolumetricFog,
                 ViewVolumetricFogPipelines,
                 ViewVolumetricFog,
-                half_resolution::SunFogTargets,
+                reduced_resolution::SunFogTargets,
                 RenderFogSpot,
             )>();
         }
@@ -341,7 +341,7 @@ pub fn volumetric_fog<const BEFORE_TRANSPARENT: bool>(
         Option<&ViewVolumetricFog>,
         &MeshViewBindGroup,
         &Msaa,
-        Option<&half_resolution::SunFogTargets>,
+        Option<&reduced_resolution::SunFogTargets>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     volumetric_lighting_pipeline: Res<VolumetricFogPipeline>,
@@ -408,7 +408,7 @@ pub fn volumetric_fog<const BEFORE_TRANSPARENT: bool>(
             return;
         }
         let march_bind_group = ctx.render_device().create_bind_group(
-            "sun_fog_march_half_bind_group",
+            "sun_fog_march_reduced_bind_group",
             &pipeline_cache.get_bind_group_layout(
                 &volumetric_lighting_pipeline.volumetric_view_bind_group_layouts[0],
             ),
@@ -418,7 +418,7 @@ pub fn volumetric_fog<const BEFORE_TRANSPARENT: bool>(
             )),
         );
         let resolve_bind_group = ctx.render_device().create_bind_group(
-            "sun_fog_resolve_half_bind_group",
+            "sun_fog_resolve_reduced_bind_group",
             &pipeline_cache.get_bind_group_layout(&volumetric_lighting_pipeline.resolve_layout),
             &DynamicBindGroupEntries::sequential((
                 BindingResource::TextureView(depth_view),
@@ -592,13 +592,25 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
         let view_layout = self
             .mesh_view_layouts
             .get_view_layout(key.mesh_pipeline_view_key);
-        if key.pass == FogPass::SunHalfResolve {
+        if let FogPass::SunReducedResolve(resolution) = key.pass {
+            let quarter = resolution == SunVolumetricFogResolution::Quarter;
             return RenderPipelineDescriptor {
-                label: Some("sun_fog_resolve_half".into()),
+                label: Some(
+                    if quarter {
+                        "sun_fog_resolve_quarter"
+                    } else {
+                        "sun_fog_resolve_half"
+                    }
+                    .into(),
+                ),
                 layout: vec![view_layout.main_layout, self.resolve_layout.clone()],
                 vertex: self.fullscreen_shader.to_vertex_state(),
                 fragment: Some(FragmentState {
                     shader: self.resolve_shader.clone(),
+                    shader_defs: quarter
+                        .then(|| "SUN_QUARTER_RESOLUTION".into())
+                        .into_iter()
+                        .collect(),
                     targets: vec![Some(composite_target(key.target_format))],
                     ..default()
                 }),
@@ -651,18 +663,23 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
             shader_defs.push("SUN_LOCAL_SPOT".into());
         }
 
-        let (vertex, entry_point, targets) = if key.pass == FogPass::SunHalfMarch {
-            shader_defs.push("SUN_HALF_RESOLUTION".into());
+        let reduced = matches!(key.pass, FogPass::SunReducedMarch(_));
+        let (vertex, entry_point, targets) = if let FogPass::SunReducedMarch(resolution) = key.pass
+        {
+            shader_defs.push("SUN_REDUCED_RESOLUTION".into());
+            if resolution == SunVolumetricFogResolution::Quarter {
+                shader_defs.push("SUN_QUARTER_RESOLUTION".into());
+            }
             if key.water_prefix {
                 shader_defs.push("SUN_WATER_PREFIX".into());
             }
             (
                 self.fullscreen_shader.to_vertex_state(),
-                Some("sun_fog_half_fragment".into()),
+                Some("sun_fog_reduced_fragment".into()),
                 [
-                    half_resolution::MEDIUM_FORMAT,
-                    half_resolution::NEAR_DEPTH_FORMAT,
-                    half_resolution::MEDIUM_FORMAT,
+                    reduced_resolution::MEDIUM_FORMAT,
+                    reduced_resolution::NEAR_DEPTH_FORMAT,
+                    reduced_resolution::MEDIUM_FORMAT,
                 ]
                 .into_iter()
                 .take(2 + usize::from(key.water_prefix))
@@ -699,7 +716,7 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
             layout: vec![view_layout.main_layout, volumetric_view_bind_group_layout],
             vertex,
             primitive: PrimitiveState {
-                cull_mode: (key.pass != FogPass::SunHalfMarch).then_some(Face::Back),
+                cull_mode: (!reduced).then_some(Face::Back),
                 ..default()
             },
             fragment: Some(FragmentState {
@@ -759,7 +776,7 @@ pub fn prepare_volumetric_fog_pipelines(
         let pass = match sun_fog.map(|fog| fog.resolution) {
             None => FogPass::Volume,
             Some(SunVolumetricFogResolution::Full) => FogPass::SunFull,
-            Some(SunVolumetricFogResolution::Half) => FogPass::SunHalfMarch,
+            Some(resolution) => FogPass::SunReducedMarch(resolution),
         };
         let textureless_pipeline_key = VolumetricFogPipelineKey {
             mesh_pipeline_view_key: (*mesh_pipeline_key).into(),
@@ -785,16 +802,18 @@ pub fn prepare_volumetric_fog_pipelines(
                 },
             )
         });
-        let resolve_pipeline_id = (pass == FogPass::SunHalfMarch).then(|| {
-            pipelines.specialize(
+        let resolve_pipeline_id = if let FogPass::SunReducedMarch(resolution) = pass {
+            Some(pipelines.specialize(
                 &pipeline_cache,
                 &volumetric_lighting_pipeline,
                 VolumetricFogPipelineKey {
-                    pass: FogPass::SunHalfResolve,
+                    pass: FogPass::SunReducedResolve(resolution),
                     ..textureless_pipeline_key
                 },
-            )
-        });
+            ))
+        } else {
+            None
+        };
 
         commands.entity(entity).insert(ViewVolumetricFogPipelines {
             textureless: textureless_pipeline_id,

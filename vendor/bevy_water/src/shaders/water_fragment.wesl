@@ -145,7 +145,11 @@ fn fragment(
   // The opaque view already contains its own fog. Fog the water source
   // radiance to its surface before applying the material's ordinary alpha.
   let local_pixel = vec2<i32>(in.position.xy - view.main_pass_viewport.xy);
-  let prefix = textureLoad(sun_fog_water_prefix, local_pixel / 2, 0);
+  let full_extent = vec2<u32>(view.main_pass_viewport.zw);
+  let half_extent = (full_extent + vec2(1u)) / 2u;
+  // Tiny views with the same half and quarter extent have one tile in each axis.
+  let tile_width = select(4, 2, all(textureDimensions(sun_fog_water_prefix) == half_extent));
+  let prefix = textureLoad(sun_fog_water_prefix, local_pixel / tile_width, 0);
   if (prefix.a >= 1.0) {
     out.color = vec4(prefix.rgb + (prefix.a - 1.0) * out.color.rgb, out.color.a);
   }
