@@ -77,6 +77,17 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(no_overlay.overlays,[])
         self.assertNotIn(c2,no_overlay.components)
 
+    def test_atomic_shadow_overlay_has_one_owned_interval_for_two_layers(self):
+        owner = "shadow_overlay_pair"
+        spans = [raw("camera_schedule", "camera_schedule", 0, 15, 100),
+                 raw(owner, owner, 1, 30, 49, "19")]
+        views = {s["ordinal"]: witness(s, "main_eye") for s in spans}
+        m = packet(header() | {"span_count": "2"}, spans, views, GRAPH)
+        self.assertEqual(m.intervals, [(30, 49)])
+        self.assertEqual(m.updates, [(30, 49)])
+        self.assertEqual(m.components[owner], [(30, 49)])
+        self.assertEqual(m.overlays[0]["cascades"], [2, 3])
+
     def test_job_submit_join_and_uncovered_stages(self):
         f = header()
         s = raw("rtgi_blas","rtgi_blas",0,17,32,"7")

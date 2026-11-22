@@ -301,6 +301,17 @@ impl<'w, 's> RenderContext<'w, 's> {
             .commands
             .push(PendingCommandBuffer::Buffer(command_buffer));
     }
+
+    /// Appends a separately recorded encoder at this point in the submit order.
+    /// The pending queue finishes it with the other graph encoders.
+    pub fn add_command_encoder(&mut self, encoder: CommandEncoder) {
+        self.state.flush_encoder();
+        self.state.0.commands.push(PendingCommandBuffer::Encoder {
+            encoder,
+            #[cfg(feature = "trace")]
+            name: "RenderContext::add_command_encoder".into(),
+        });
+    }
 }
 
 /// A system parameter that can be used to explicitly flush pending command buffers to the render queue.

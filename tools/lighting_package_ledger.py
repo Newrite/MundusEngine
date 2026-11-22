@@ -39,7 +39,7 @@ GAPS = ("untimed CPU preparation and direct queue uploads",
         "unobserved queues and cross-queue critical path",
         "generic camera schedules lacking scene-probe or planar producer identity",
         "allocation lifetimes, driver padding, transient memory and process plateau")
-SHADOW_OVERLAY = {"shadow_overlay_c2", "shadow_overlay_c3"}
+SHADOW_OVERLAY = {"shadow_overlay_c2", "shadow_overlay_c3", "shadow_overlay_pair"}
 UPDATE = STAGES | SHADOW_OVERLAY | {"environment_filter", "lut_dispatch", "planar_update", "local_probe_update"}
 
 
@@ -192,9 +192,9 @@ def packet(frame, spans, views, graph):
                     "unconfirmed_overlay_generation_or_stage")
             require(view and view["status"] == "confirmed_view" and view["camera"] and view["eye"],
                     "unconfirmed_overlay_camera")
-            overlays.append(dict(cascade=int(owner[-1]),atlas_generation=generation,
-                                 camera=int(view["camera"]),eye=int(view["eye"]),
-                                 ordinal=int(op),begin_tick=b,end_tick=e))
+            layers = {"cascades": [2, 3]} if owner == "shadow_overlay_pair" else {"cascade": int(owner[-1])}
+            overlays.append(dict(atlas_generation=generation, camera=int(view["camera"]),
+                                 eye=int(view["eye"]), ordinal=int(op), begin_tick=b, end_tick=e) | layers)
         if group == "lut_dispatch":
             dispatch[leaf.removeprefix("atmosphere_")] += 1
         owned[group].append((b, e))
@@ -455,7 +455,8 @@ def report(db, output):
     memory = db.execute("SELECT count(atlas_bytes),min(atlas_bytes),max(atlas_bytes) FROM frame").fetchone()
     overlay_counts = Counter()
     for (attempts,) in db.execute("SELECT overlays FROM frame WHERE overlays IS NOT NULL"):
-        overlay_counts.update(v["cascade"] for v in json.loads(attempts))
+        for overlay in json.loads(attempts):
+            overlay_counts.update(overlay["cascades"] if "cascades" in overlay else [overlay["cascade"]])
     results = summary(db)
     for key,v in results.items():
         v["rows_over_6_ms"] = db.execute("SELECT count(*) FROM cost WHERE stage=? AND elapsed>6",
