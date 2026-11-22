@@ -168,6 +168,18 @@ impl<'a> TrackedRenderPass<'a> {
         self.command(Change::Bin);
     }
 
+    /// Whether this private command scope requested the existing sampled diagnostic.
+    pub fn private_bin_sampled(&self) -> bool {
+        self.runs.is_some()
+    }
+
+    /// Records preparation cost, binding resolutions and handled/stock-fallback items once per sampled bin.
+    pub fn record_private_bin(&mut self, items: [u64; 2], setup_ns: u64, materials: u64) {
+        if let Some(runs) = &mut self.runs {
+            runs.bulk_bin(items, setup_ns, materials);
+        }
+    }
+
     pub(super) fn start_private_batch(&mut self, device_limit: u32) {
         self.private_batch = Some(PrivateBatch::new(device_limit));
     }

@@ -835,6 +835,24 @@ pub struct PrepassViewBindGroup {
     pub empty_bind_group: BindGroup,
 }
 
+impl PrepassViewBindGroup {
+    pub(crate) fn binding(
+        &self,
+        current: &ViewUniformOffset,
+        motion_vectors: bool,
+        previous: Option<&PreviousViewUniformOffset>,
+    ) -> Option<(&BindGroup, [u32; 2], usize)> {
+        match previous.filter(|_| motion_vectors) {
+            Some(previous) => Some((
+                self.motion_vectors.as_ref()?,
+                [current.offset, previous.offset],
+                2,
+            )),
+            None => Some((self.no_motion_vectors.as_ref()?, [current.offset, 0], 1)),
+        }
+    }
+}
+
 pub fn init_prepass_view_bind_group(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
@@ -1537,25 +1555,14 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassViewBindGroup<
     ) -> RenderCommandResult {
         let prepass_view_bind_group = prepass_view_bind_group.into_inner();
 
-        match previous_view_uniform_offset {
-            Some(previous_view_uniform_offset) if has_motion_vector_prepass => {
-                pass.set_bind_group(
-                    I,
-                    prepass_view_bind_group.motion_vectors.as_ref().unwrap(),
-                    &[
-                        view_uniform_offset.offset,
-                        previous_view_uniform_offset.offset,
-                    ],
-                );
-            }
-            _ => {
-                pass.set_bind_group(
-                    I,
-                    prepass_view_bind_group.no_motion_vectors.as_ref().unwrap(),
-                    &[view_uniform_offset.offset],
-                );
-            }
-        }
+        let (binding, offsets, count) = prepass_view_bind_group
+            .binding(
+                view_uniform_offset,
+                has_motion_vector_prepass,
+                previous_view_uniform_offset,
+            )
+            .expect("prepared prepass view binding");
+        pass.set_bind_group(I, binding, &offsets[..count]);
         RenderCommandResult::Success
     }
 }

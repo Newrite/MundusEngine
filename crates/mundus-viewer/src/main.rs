@@ -657,6 +657,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             settings.static_mesh_batch_deferred,
             settings.camera_geometry_workload,
             settings.static_group_hiz_native_mdi,
+            settings.static_group_hiz_bulk_draw,
         );
     }
     #[cfg(feature = "tracy")]

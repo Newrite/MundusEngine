@@ -108,6 +108,35 @@ pub struct PrivateIndexedMultiDraw {
     pub max_count: u32,
 }
 
+/// A specialized handler for one registered draw function. The phase supplies its
+/// normal item sequence and the original handler for individual fallbacks.
+#[derive(Resource)]
+pub struct PrivateUnbatchableBinDraw<P: BinnedPhaseItem> {
+    /// The registered stock draw that the specialized handler understands.
+    pub stock: DrawFunctionId,
+    /// The concrete command tuple currently installed under that ID must match.
+    pub command_type: core::any::TypeId,
+    /// Returns the draw function encoded by this phase's batch set.
+    pub batch_function: fn(&P::BatchSetKey) -> DrawFunctionId,
+    /// Renders all items in order, delegating any uncertified item to the original draw.
+    pub draw: for<'w> fn(
+        &'w World,
+        &mut TrackedRenderPass<'w>,
+        Entity,
+        &P::BatchSetKey,
+        &P::BinKey,
+        &mut dyn Iterator<Item = P>,
+        &mut dyn Draw<P>,
+    ) -> Result<(), DrawError>,
+}
+
+impl<P: BinnedPhaseItem> PrivateUnbatchableBinDraw<P> {
+    /// Check the installed tuple, including replacements published under the original ID.
+    pub fn accepts(&self, draw: &dyn Draw<P>) -> bool {
+        core::any::Any::type_id(draw) == self.command_type
+    }
+}
+
 /// Stores the rendering instructions for a single phase that uses bins in all
 /// views.
 ///
@@ -1225,7 +1254,8 @@ where
         if let Some(scope) = native {
             render_pass.start_private_batch(scope.max_count);
         }
-        let result = self.render_unbatchable_meshes(render_pass, world, view);
+        let bulk = native.and_then(|_| world.get_resource::<PrivateUnbatchableBinDraw<BPI>>());
+        let result = self.render_unbatchable_meshes(render_pass, world, view, bulk);
         // Earlier accepted commands still belong to this pass if a later draw returned an error.
         if native.is_some() {
             render_pass.end_private_batch();
@@ -1398,53 +1428,70 @@ where
         render_pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
+        bulk: Option<&PrivateUnbatchableBinDraw<BPI>>,
     ) -> Result<(), DrawError> {
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
 
-        for (batch_set_key, bin_key) in self.unbatchable_meshes.keys() {
+        for ((batch_set_key, bin_key), unbatchable_entities) in &self.unbatchable_meshes {
             render_pass.next_unbatchable_bin();
-            let unbatchable_entities =
-                &self.unbatchable_meshes[&(batch_set_key.clone(), bin_key.clone())];
-            for (entity_index, entity) in unbatchable_entities.entities.iter().enumerate() {
-                let unbatchable_dynamic_offset = match &unbatchable_entities.buffer_indices {
-                    UnbatchableBinnedEntityIndexSet::NoEntities => {
-                        // Shouldn't happen…
-                        continue;
-                    }
-                    UnbatchableBinnedEntityIndexSet::Sparse {
-                        instance_range,
-                        first_indirect_parameters_index,
-                    } => UnbatchableBinnedEntityIndices {
-                        instance_index: instance_range.start + entity_index as u32,
-                        extra_index: match first_indirect_parameters_index {
-                            None => PhaseItemExtraIndex::None,
-                            Some(first_indirect_parameters_index) => {
-                                let first_indirect_parameters_index_for_entity =
-                                    u32::from(*first_indirect_parameters_index)
-                                        + entity_index as u32;
-                                PhaseItemExtraIndex::IndirectParametersIndex {
-                                    range: first_indirect_parameters_index_for_entity
-                                        ..(first_indirect_parameters_index_for_entity + 1),
-                                    batch_set_index: None,
+            let mut items = unbatchable_entities.entities.iter().enumerate().filter_map(
+                |(entity_index, entity)| {
+                    let unbatchable_dynamic_offset = match &unbatchable_entities.buffer_indices {
+                        UnbatchableBinnedEntityIndexSet::NoEntities => {
+                            // Shouldn't happen…
+                            return None;
+                        }
+                        UnbatchableBinnedEntityIndexSet::Sparse {
+                            instance_range,
+                            first_indirect_parameters_index,
+                        } => UnbatchableBinnedEntityIndices {
+                            instance_index: instance_range.start + entity_index as u32,
+                            extra_index: match first_indirect_parameters_index {
+                                None => PhaseItemExtraIndex::None,
+                                Some(first_indirect_parameters_index) => {
+                                    let first_indirect_parameters_index_for_entity =
+                                        u32::from(*first_indirect_parameters_index)
+                                            + entity_index as u32;
+                                    PhaseItemExtraIndex::IndirectParametersIndex {
+                                        range: first_indirect_parameters_index_for_entity
+                                            ..(first_indirect_parameters_index_for_entity + 1),
+                                        batch_set_index: None,
+                                    }
                                 }
-                            }
+                            },
                         },
-                    },
-                    UnbatchableBinnedEntityIndexSet::Dense(dynamic_offsets) => {
-                        dynamic_offsets[entity_index].clone()
-                    }
-                };
+                        UnbatchableBinnedEntityIndexSet::Dense(dynamic_offsets) => {
+                            dynamic_offsets[entity_index].clone()
+                        }
+                    };
 
-                let binned_phase_item = BPI::new(
-                    batch_set_key.clone(),
-                    bin_key.clone(),
-                    (*entity.1, *entity.0),
-                    unbatchable_dynamic_offset.instance_index
-                        ..(unbatchable_dynamic_offset.instance_index + 1),
-                    unbatchable_dynamic_offset.extra_index,
-                );
-
+                    Some(BPI::new(
+                        batch_set_key.clone(),
+                        bin_key.clone(),
+                        (*entity.1, *entity.0),
+                        unbatchable_dynamic_offset.instance_index
+                            ..(unbatchable_dynamic_offset.instance_index + 1),
+                        unbatchable_dynamic_offset.extra_index,
+                    ))
+                },
+            );
+            if let Some(handler) = bulk.filter(|h| (h.batch_function)(batch_set_key) == h.stock)
+                && let Some(stock) = draw_functions.get_mut(handler.stock)
+                && handler.accepts(stock)
+            {
+                (handler.draw)(
+                    world,
+                    render_pass,
+                    view,
+                    batch_set_key,
+                    bin_key,
+                    &mut items,
+                    stock,
+                )?;
+                continue;
+            }
+            for binned_phase_item in items {
                 // Fetch the draw function.
                 let Some(draw_function) = draw_functions.get_mut(binned_phase_item.draw_function())
                 else {

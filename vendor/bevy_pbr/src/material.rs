@@ -635,24 +635,29 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMaterialBindGroup<I> 
         let Some(material_instance) = material_instances.instances.get(&item.main_entity()) else {
             return RenderCommandResult::Skip;
         };
-        let Some(material_bind_group_allocator) =
-            material_bind_group_allocators.get(&material_instance.asset_id.type_id())
-        else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(material) = materials.get(material_instance.asset_id) else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(material_bind_group) = material_bind_group_allocator.get(material.binding.group)
-        else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(bind_group) = material_bind_group.bind_group() else {
+        let Some((_, bind_group)) = prepared_material_binding(
+            materials,
+            material_bind_group_allocators,
+            material_instance.asset_id,
+        ) else {
             return RenderCommandResult::Skip;
         };
         pass.set_bind_group(I, bind_group, &[]);
         RenderCommandResult::Success
     }
+}
+
+pub(crate) fn prepared_material_binding<'w>(
+    materials: &ErasedRenderAssets<PreparedMaterial>,
+    allocators: &'w MaterialBindGroupAllocators,
+    id: UntypedAssetId,
+) -> Option<(MaterialBindingId, &'w BindGroup)> {
+    let binding = materials.get(id)?.binding;
+    let group = allocators
+        .get(&id.type_id())?
+        .get(binding.group)?
+        .bind_group()?;
+    Some((binding, group))
 }
 
 /// Stores all extracted instances of all [`Material`]s in the render world.
