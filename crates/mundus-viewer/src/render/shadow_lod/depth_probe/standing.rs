@@ -122,15 +122,21 @@ fn request(
 type RigidInputs = (
     Entity,
     &'static GlobalTransform,
-    &'static bevy::pbr::StaticMeshInstances,
+    Option<&'static bevy::pbr::StaticMeshInstances>,
+    Option<&'static crate::stream::PlacementIdentity>,
     &'static Mesh3d,
     &'static MeshMaterial3d<StandardMaterial>,
+);
+
+type Undeformed = (
+    Without<bevy::mesh::skinning::SkinnedMesh>,
+    Without<bevy::mesh::morph::MorphWeights>,
 );
 
 fn extract_standing(
     main: Res<MainWorld>,
     mut c: ResMut<Candidates>,
-    groups: Extract<Query<RigidInputs>>,
+    groups: Extract<Query<RigidInputs, Undeformed>>,
     globals: Extract<Query<&GlobalTransform>>,
     mut snapshot: ResMut<super::witnesses::Snapshot>,
     mut consumed: Local<Option<u64>>,
