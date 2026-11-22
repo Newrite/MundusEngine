@@ -7,6 +7,8 @@ use std::{error::Error, fs::OpenOptions, path::Path, sync::Arc};
 mod gpu;
 #[path = "tile_compaction/inputs.rs"]
 mod inputs;
+#[path = "tile_compaction/raster.rs"]
+mod raster;
 mod shadow_tile_replay;
 #[allow(
     dead_code,
@@ -35,11 +37,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let pack = args.next().ok_or("expected canonical cooked pack")?;
     let output = args.next().ok_or("expected new JSON report path")?;
-    let low_sun = match args.next() {
-        None => false,
-        Some(flag) if flag == "--five-degrees" && args.next().is_none() => true,
-        _ => return Err("expected only --five-degrees".into()),
-    };
+    let mut low_sun = false;
+    let mut depth_proof = false;
+    for flag in args {
+        match flag.to_str() {
+            Some("--five-degrees") if !low_sun => low_sun = true,
+            Some("--depth-proof") if !depth_proof => depth_proof = true,
+            _ => return Err("expected --five-degrees and/or --depth-proof".into()),
+        }
+    }
     let source = tile_payload::ShadowPageSource::open(
         Vfs::new(vec![Mount::packed(Path::new(&pack))?]),
         "coastal-highlands",
@@ -51,7 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let grid = Arc::new(inputs::grid(low_sun)?);
-    let cases = inputs::cases(source, grid, low_sun)?;
+    let cases = inputs::cases(&source, grid, low_sun, depth_proof)?;
     if !cases
         .iter()
         .any(|case| case.kind == "dense" && !case.bounds.is_empty())
@@ -61,7 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("expected a dense and an authoritatively empty cooked column".into());
     }
-    let results = gpu::run(cases, low_sun)?;
+    let results = gpu::run(cases, &source, low_sun)?;
     let accepted = results.iter().all(|report| report.accepted);
     let file = OpenOptions::new()
         .write(true)
