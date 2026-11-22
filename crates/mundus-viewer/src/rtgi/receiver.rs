@@ -22,6 +22,9 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn max_age(self) -> Duration {
+        Duration::from_millis(self.max_age_ms.into())
+    }
     pub fn valid(self) -> bool {
         self.viewport_uv.into_iter().all(|x| (0.0..1.).contains(&x))
             && self.sample_period_ms > 0
@@ -52,6 +55,10 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
+    pub(super) fn measured(&self) -> Option<(Vec3, Instant)> {
+        self.sample
+    }
+
     pub(super) fn eye(&self) -> Option<Entity> {
         self.owner.as_ref().map(|owner| owner.eye)
     }

@@ -10,6 +10,7 @@ mod raster_binding;
 mod receiver;
 mod retire;
 mod scene;
+mod stencil;
 mod view;
 pub(crate) use view::Published;
 
@@ -54,6 +55,8 @@ pub(crate) struct Settings {
     grass_owner_snapshot: bool,
     rigid_albedo_material: Option<String>,
     receiver: Option<receiver::Settings>,
+    /// Optional order and readback of a measured receiver's support.
+    receiver_stencil_probe: Option<stencil::Mode>,
 }
 
 impl Default for Settings {
@@ -73,12 +76,16 @@ impl Default for Settings {
             grass_owner_snapshot: false,
             rigid_albedo_material: None,
             receiver: None,
+            receiver_stencil_probe: None,
         }
     }
 }
 
 impl Settings {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
+        if self.receiver_stencil_probe.is_some() && self.receiver.is_none() {
+            return Err("receiver_stencil_probe requires a depth receiver");
+        }
         if self.receiver.is_some_and(|settings| !settings.valid()) {
             return Err(
                 "invalid ray_irradiance receiver viewport_uv, sample_period_ms or max_age_ms",
@@ -196,6 +203,7 @@ struct Job {
     room: scene::Room,
     atlas: Handle<Image>,
     receipt: Arc<Mutex<Option<Result<Coverage, String>>>>,
+    stencil: Option<Arc<stencil::Request>>,
 }
 
 enum Coverage {
@@ -239,6 +247,15 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
             .inspect_err(|e| warn!("ray_irradiance albedo_unknown reason={e}"))
             .ok()
     });
+    if let Some(mode) = settings.receiver_stencil_probe {
+        app.sub_app_mut(RenderApp).insert_resource(mode);
+        app.init_resource::<stencil::Focus>().add_systems(
+            PostUpdate,
+            stencil::observe_focus
+                .after(receiver::update)
+                .before(exterior::update),
+        );
+    }
     if material.is_some() {
         albedo::install(app);
     }
@@ -283,7 +300,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
         .add_systems(RenderGraph, view::observe.after(camera_driver));
 }
 
-fn atlas(images: &mut Assets<Image>, [x, y, z]: [u32; 3]) -> Handle<Image> {
+fn atlas(images: &mut Assets<Image>, [x, y, z]: [u32; 3], read_support: bool) -> Handle<Image> {
     let mut image = Image::new_fill(
         wgpu::Extent3d {
             width: x,
@@ -296,6 +313,9 @@ fn atlas(images: &mut Assets<Image>, [x, y, z]: [u32; 3]) -> Handle<Image> {
         RenderAssetUsages::RENDER_WORLD,
     );
     image.texture_descriptor.usage |= wgpu::TextureUsages::STORAGE_BINDING;
+    if read_support {
+        image.texture_descriptor.usage |= wgpu::TextureUsages::COPY_SRC;
+    }
     image.sampler = ImageSampler::linear();
     images.add(image)
 }
@@ -318,6 +338,7 @@ fn drive(
     textures: Res<crate::texture::TextureStream>,
     materials: Res<Assets<StandardMaterial>>,
     mut raster: Option<ResMut<albedo::Raster>>,
+    focus: Option<Res<stencil::Focus>>,
 ) {
     // Compare the inexpensive stable fields without allocating an owner every frame.
     let layers = stream.layers(&pilot.space);
@@ -416,7 +437,13 @@ fn drive(
                 .expect("generation belongs to current room");
             match result {
                 Ok(room) => {
-                    let atlas = atlas(&mut images, rt.settings.grid);
+                    let stencil = rt.settings.receiver_stencil_probe.and_then(|mode| {
+                        focus
+                            .as_deref()?
+                            .request(mode, owner.eye, room.bounds, rt.settings.grid)
+                            .map(Arc::new)
+                    });
+                    let atlas = atlas(&mut images, rt.settings.grid, stencil.is_some());
                     if rt.settings.grass_clearance_budget_us.is_some() && room.grass_boxes > 0 {
                         published.grass = exterior.ready.as_ref().and_then(|input| {
                             Some(grass::Request {
@@ -438,6 +465,7 @@ fn drive(
                         room,
                         atlas,
                         receipt: Arc::default(),
+                        stencil,
                     }));
                 }
                 Err(reason) => {

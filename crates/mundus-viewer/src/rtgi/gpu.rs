@@ -119,6 +119,7 @@ pub(super) fn init(
     device: Res<RenderDevice>,
     adapter: Res<RenderAdapter>,
     albedo: Option<Res<super::albedo::Enabled>>,
+    stencil: Option<Res<super::stencil::Mode>>,
 ) {
     if !super::device_support(&device, &adapter) {
         return;
@@ -134,7 +135,14 @@ pub(super) fn init(
             layout: None,
             module: &shader,
             entry_point: Some("update"),
-            compilation_options: default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: if stencil.as_deref() == Some(&super::stencil::Mode::First) {
+                    &[("STENCIL_FIRST", 1.)]
+                } else {
+                    &[]
+                },
+                ..default()
+            },
             cache: None,
         })
     };
@@ -258,7 +266,29 @@ pub(super) fn update(
     };
     if let Some(mut trace) = cache.trace.take().filter(|t| t.serial() == job.id) {
         let encoder = ctx.command_encoder();
-        match trace.step(job, raw, encoder, &queue, pipeline, &cache.trace_history) {
+        let before = trace.encoded();
+        let progress = trace.step(job, raw, encoder, &queue, pipeline, &cache.trace_history);
+        if let Some(s) = &job.stencil
+            && progress.is_ok()
+            && trace.encoded() > before
+        {
+            let encoded = trace.encoded();
+            let total = job.settings.grid.into_iter().product();
+            if (s.priority_count() == Some(encoded) || encoded == total)
+                && trace.support_allocation == Some((image.texture.id(), image.texture_view.id()))
+            {
+                s.readback(
+                    job,
+                    &publication,
+                    raw,
+                    encoder,
+                    &image.texture,
+                    encoded,
+                    total,
+                );
+            }
+        }
+        match progress {
             Ok(false) => cache.trace = Some(trace),
             Ok(true) => {
                 finish(
@@ -342,7 +372,10 @@ pub(super) fn update(
             .extend(0.)
             .to_array(),
     );
-    params.extend_from_slice(&[0; 16]);
+    params.extend_from_slice(&[0; 8]);
+    for word in job.stencil.as_ref().map_or([0; 2], |s| s.uniform()) {
+        params.extend_from_slice(&word.to_le_bytes());
+    }
     for bounds in [room.domain, room.world] {
         write_floats(
             &mut params,
@@ -469,6 +502,9 @@ pub(super) fn update(
         } else {
             None
         },
+        job.stencil
+            .as_ref()
+            .map(|_| (image.texture.id(), image.texture_view.id())),
     ));
 }
 

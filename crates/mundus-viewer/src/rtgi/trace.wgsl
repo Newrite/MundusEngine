@@ -5,7 +5,7 @@ struct Params {
     extent: vec3f, ray_length: f32,
     to_sun: vec3f, pad0: u32,
     sun_irradiance: vec3f, pad1: u32,
-    first: u32, end: u32, pad2: u32, pad3: u32,
+    first: u32, end: u32, stencil_base: u32, stencil_axes: u32,
     domain_min:vec4f, domain_max:vec4f, room_min:vec4f, room_max:vec4f,
     unknown_count:u32, horizon_bins:u32, pad5:u32, pad6:u32,
 }
@@ -154,11 +154,30 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
     return certified(incident,terrain,true);
 }
 
+override STENCIL_FIRST: bool = false;
+fn support_index(k: u32, dims: vec3u, grid: vec3u) -> u32 {
+    return p.stencil_base + k % dims.x +
+        (k / dims.x % dims.y) * grid.x + (k / (dims.x*dims.y)) * grid.x * grid.y;
+}
+
 @compute @workgroup_size(64)
 fn update(@builtin(global_invocation_id) dispatch_id: vec3u) {
     let grid = textureDimensions(atlas) / vec3u(1, 2, 3);
-    let index = p.first + dispatch_id.x;
+    var index = p.first + dispatch_id.x;
     if index >= p.end { return; }
+    if STENCIL_FIRST && p.stencil_axes != 0u {
+        let dims = vec3u(1u) + ((vec3u(p.stencil_axes) >> vec3u(0u, 1u, 2u)) & vec3u(1u));
+        let n = dims.x * dims.y * dims.z;
+        if index < n {
+            index = support_index(index, dims, grid);
+        } else {
+            // Enumerate the rest in its ordinary order, skipping sorted support IDs.
+            index -= n;
+            for (var k=0u; k<n; k++) {
+                if index >= support_index(k, dims, grid) { index += 1u; }
+            }
+        }
+    }
     let id = vec3u(index % grid.x, index / grid.x % grid.y, index / (grid.x * grid.y));
     let pos = p.origin + (vec3f(id) + 0.5) / vec3f(grid) * p.extent;
     var lobes: array<vec4f, 6>;

@@ -104,6 +104,10 @@ fn learned_batch(budget_us: u64, group_us: f64, available: u32) -> Option<u32> {
 }
 
 pub(super) struct Trace {
+    pub support_allocation: Option<(
+        bevy::render::render_resource::TextureId,
+        bevy::render::render_resource::TextureViewId,
+    )>,
     pub albedo: Option<wgpu::Buffer>,
     pub build: Build,
     pub counts: wgpu::Buffer,
@@ -138,6 +142,10 @@ impl Trace {
         counts: wgpu::Buffer,
         albedo: Option<wgpu::Buffer>,
         workload: Option<Workload>,
+        support_allocation: Option<(
+            bevy::render::render_resource::TextureId,
+            bevy::render::render_resource::TextureViewId,
+        )>,
     ) -> Self {
         let buffer = |label, usage| {
             raw.create_buffer(&wgpu::BufferDescriptor {
@@ -149,6 +157,7 @@ impl Trace {
         };
         Self {
             albedo,
+            support_allocation,
             build,
             counts,
             group,
@@ -186,6 +195,10 @@ impl Trace {
 
     pub fn serial(&self) -> u64 {
         self.build.serial
+    }
+
+    pub fn encoded(&self) -> u32 {
+        self.next
     }
 
     pub fn copy_final_timestamp(
@@ -232,7 +245,13 @@ impl Trace {
             .limits()
             .max_compute_workgroups_per_dimension
             .saturating_mul(PROBES_PER_GROUP);
-        let available = (total - self.next).min(max_dispatch);
+        let boundary = job
+            .stencil
+            .as_ref()
+            .and_then(|s| s.priority_count())
+            .filter(|&n| self.next < n)
+            .unwrap_or(total);
+        let available = (boundary - self.next).min(max_dispatch);
         let budget = job.settings.gpu_budget_us;
         let learned = self
             .workload
@@ -379,6 +398,7 @@ mod tests {
             },
             atlas: default(),
             receipt: default(),
+            stencil: None,
         }
     }
 
