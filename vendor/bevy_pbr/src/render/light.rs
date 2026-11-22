@@ -3123,7 +3123,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     let result = shadow_phase.render(&mut render_pass, world, view_light_entity);
     if census && let Some(counts) = render_pass.end_draw_census() {
-        info!("c3_still_physical view={view_light_entity:?} draws={} private=0 raw={} completed={} pipeline_sets={} direct={} order={:016x}",
+        tracing::info!("c3_still_physical view={view_light_entity:?} draws={} private=0 raw={} completed={} pipeline_sets={} direct={} order={:016x}",
             counts.draws, counts.raw_accesses, result.is_ok(), counts.pipeline_sets, counts.direct_draws, counts.direct_order);
     }
     if let Err(err) = result {
