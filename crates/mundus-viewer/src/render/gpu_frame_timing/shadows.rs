@@ -307,13 +307,20 @@ fn observe(
                             && !m.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
                     });
                     for &entity in group.entities().keys() {
-                        members_at_checkpoint.push(proof.batch_member(
-                            entity.id(),
-                            source,
-                            phases.material_instances.mesh_material(entity),
-                            undeformed && phases.instances.mesh_asset_id(entity) == Some(source),
-                            phases.ready_mask(entity, batch.material_bind_group_index),
-                        ));
+                        members_at_checkpoint.push(
+                            proof.batch_member(
+                                entity.id(),
+                                source,
+                                phases
+                                    .material_instances
+                                    .instances
+                                    .get(&entity)
+                                    .map(|m| m.asset_id),
+                                undeformed
+                                    && phases.instances.mesh_asset_id(entity) == Some(source),
+                                phases.ready_mask(entity, batch.material_bind_group_index),
+                            ),
+                        );
                     }
                 }
                 phase.visit_direct_batches_while(|_, _, batch| {
