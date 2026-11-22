@@ -1,7 +1,17 @@
 use super::*;
 use bevy_math::{Mat4, Quat, UVec4};
 use bevy_render::{render_asset::RenderAssets, texture::GpuImage};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Work encoded by the current eye's opaque export. A temporal draw can still
+/// reject individual history samples for disocclusion or a changed surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsrHistoryPass {
+    Unallocated,
+    AwaitingDraw,
+    Seeded,
+    Reprojected,
+}
 
 /// Optional incremental budget for one eye's SSR radiance history. The
 /// ordinary current-frame snapshot remains available when the budget is full.
@@ -57,7 +67,22 @@ pub(super) struct History {
     pub(super) uniform: Buffer,
     stamp: Stamp,
     pub(super) usable: bool,
-    pub(super) wrote: AtomicBool,
+    encoded: AtomicU8,
+}
+
+impl History {
+    pub(super) fn record_draw(&self, temporal: bool) {
+        self.encoded
+            .store(if temporal { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    pub(super) fn pass(&self) -> SsrHistoryPass {
+        match self.encoded.load(Ordering::Relaxed) {
+            2 => SsrHistoryPass::Reprojected,
+            1 => SsrHistoryPass::Seeded,
+            _ => SsrHistoryPass::AwaitingDraw,
+        }
+    }
 }
 
 pub(super) fn prepare(
@@ -110,7 +135,7 @@ pub(super) fn prepare(
             ..
         } = &mut *snapshot;
         if let Some(old) = history {
-            old.usable = old.wrote.swap(false, Ordering::Relaxed) && stamp.follows(old.stamp);
+            old.usable = old.encoded.swap(0, Ordering::Relaxed) != 0 && stamp.follows(old.stamp);
             old.stamp = stamp;
             std::mem::swap(texture, &mut old.other);
             std::mem::swap(view, &mut old.view);
@@ -131,7 +156,7 @@ pub(super) fn prepare(
                 uniform,
                 stamp,
                 usable: false,
-                wrote: AtomicBool::new(false),
+                encoded: AtomicU8::new(0),
             });
         }
     }
