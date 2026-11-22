@@ -44,6 +44,10 @@ mod tile_pages;
 )]
 #[path = "../src/render/shadow_lod/tile_payload.rs"]
 mod tile_payload;
+#[cfg(test)]
+#[allow(dead_code, reason = "the packed replay tests the CPU activation gates")]
+#[path = "../src/render/shadow_lod/tile_receiver.rs"]
+mod tile_receiver;
 use tile_atlas::{AtlasLayout, TileAtlas};
 use tile_coverage::TileGrid;
 use tile_draws::TileCasterBatches;

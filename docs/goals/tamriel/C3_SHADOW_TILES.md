@@ -89,6 +89,8 @@ cargo run --release --locked --offline -p mundus-viewer --example c3_tile_stage 
 
 The crop projection follows the fixture's stock view to provide a pixel-aligned oracle. The fixture uses the viewer's GPU instance preprocessing with direct drawing. Each prepared draw must match its actual input slot, the direct preprocessing work item, the shadow output allocation and the submitted instance range.
 
+Native release 4ec5a4b passed both runs. The 16,384-word staged depth matched the independent stock crop exactly. The opaque-only control changed 648 words. The card interior contained 338 foreground samples and 338 preserved holes. The positive and negative-control passes issued two and one direct draws respectively. The normal completion was current. Revocation rejected the other completion.
+
 ## Shared static atlas and cooked caster payload
 
 The atlas owns a bounded D32 texture array and its tile metadata. The catalog and atlas share the same world-aligned light grid and physical apron. Each private producing transform encloses the requested receiver interval and the conservative depth of every cooked page intersecting that light column. The activation table requires all guarded receiver tiles to be current and to cover the requested depth and filtering apron. A tile revoked after encoding remains private through GPU acknowledgement and is rejected at publication. A replaced slot stays reserved until the queue acknowledges its last receiver submission. C2 and C3 can request tables from the same atlas and catalog once the receiver error and terrain/dynamic composition gates are established.
@@ -126,3 +128,13 @@ The optional `--depth-proof` stage keeps the counts and compact pose indices on 
 cargo run --release --locked --offline -p mundus-viewer --example c3_tile_compact -- F:/MundusEngine/target/cooked-placement-pages/coastal-pack compacted-depth.json --depth-proof
 cargo run --release --locked --offline -p mundus-viewer --example c3_tile_compact -- F:/MundusEngine/target/cooked-placement-pages/coastal-pack compacted-depth-5deg.json --five-degrees --depth-proof
 ```
+
+## Receiver lookup
+
+One receiver preflight writes a submission-scoped table of bounded size. The row-major entries hold each tile's exact producing matrix and depth-array layer, or a certified-empty entry. The WGPU lookup uses the world's signed light-grid coordinates and returns an explicit validity result. A point outside the rectangle or its producing depth interval must use the existing shadow path. The atlas retains sampled layers until completion of that queue submission.
+
+```powershell
+cargo run --release --locked --offline -p mundus-viewer --example c3_tile_lookup -- lookup.json
+```
+
+This control uses exact known depths in two physical layers and checks seven receiver points, including both sides of a seam, a certified-empty column and two invalid lookups. It also checks that a revoked catalog cannot produce another table. The live C2/C3 shader must combine the static and dynamic comparisons at common receiver taps before filtering. The fixed-sun pilot still needs matched per-view atlas bindings, stock terrain/dynamic-only census and end-to-end native quality and cost.

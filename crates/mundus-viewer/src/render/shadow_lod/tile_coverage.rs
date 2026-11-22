@@ -28,6 +28,12 @@ impl TileRect {
             .flat_map(move |y| (self.min.x..=self.max.x).map(move |x| TileCoord { x, y }))
     }
 
+    pub(crate) fn grid_rect(self) -> Option<[i32; 4]> {
+        let width = self.max.x.checked_sub(self.min.x)?.checked_add(1)?;
+        let height = self.max.y.checked_sub(self.min.y)?.checked_add(1)?;
+        Some([self.min.x, self.min.y, width, height])
+    }
+
     pub fn overlap_count(self, other: Self) -> u64 {
         fn overlap(a: (i32, i32), b: (i32, i32)) -> u64 {
             (i64::from(a.1.min(b.1)) - i64::from(a.0.max(b.0)) + 1).max(0) as u64
@@ -172,6 +178,16 @@ impl TileGrid {
 
     pub(crate) fn tile_texels(&self) -> u32 {
         self.tile_texels
+    }
+
+    pub(crate) fn lookup_rows(&self) -> Option<[[f32; 4]; 2]> {
+        let rows = std::array::from_fn(|axis| {
+            let [x, y, z] = self.axes[axis].map(|component| (component / self.tile_meters) as f32);
+            [x, y, z, 0.]
+        });
+        rows.into_iter()
+            .all(|row| row.into_iter().all(f32::is_finite) && row != [0.; 4])
+            .then_some(rows)
     }
 
     pub(crate) fn projected_depth(&self, bounds: WorldBounds) -> Result<[f64; 2], CoverageError> {
