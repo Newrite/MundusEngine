@@ -1,5 +1,6 @@
 //! A room-owned, static diffuse bounce field for immutable mounted rigid scenes.
 mod albedo;
+pub(crate) use albedo::opaque_caster;
 pub(crate) mod environment;
 mod exterior;
 mod gpu;
@@ -197,6 +198,7 @@ struct Runtime {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    crate::stream::ray_draws::install(app, settings.geometry_bytes);
     if settings.receiver.is_some() {
         crate::render::viewport_depth::install(app);
         app.init_resource::<receiver::Receiver>()
@@ -244,6 +246,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
             Render,
             albedo::suppress_stale_volume
                 .after(albedo::confirm)
+                .after(crate::stream::ray_draws::prepare)
                 .in_set(RenderSystems::PrepareMeshes),
         )
         .add_systems(RenderGraph, gpu::update.before(camera_driver))

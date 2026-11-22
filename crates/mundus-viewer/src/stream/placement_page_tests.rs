@@ -5,6 +5,13 @@ use mundus_world::{CookOptions, Pose, WORLD_INDEX_KEY, WorldIndex};
 use std::{fs, path::Path};
 
 fn cooked_viewer(template_id: &str) -> (tempfile::TempDir, App, String) {
+    cooked_viewer_material(template_id, None)
+}
+
+pub(super) fn cooked_viewer_material(
+    template_id: &str,
+    texture: Option<&str>,
+) -> (tempfile::TempDir, App, String) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let scratch = tempfile::tempdir().unwrap();
     let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
@@ -24,6 +31,14 @@ fn cooked_viewer(template_id: &str) -> (tempfile::TempDir, App, String) {
         .iter()
         .find(|p| p.id == template_id)
         .unwrap();
+    if let Some(texture) = texture {
+        index
+            .base_objects
+            .iter_mut()
+            .find(|b| b.id == template.base)
+            .unwrap()
+            .base_color_texture = Some(texture.into());
+    }
     let placement = |id: &str, x: f32| Placement {
         id: id.into(),
         pose: Pose {
@@ -292,7 +307,7 @@ fn rebinding_an_admitted_cooked_draw_revokes_the_ray_set_before_queued_commands_
     });
 }
 
-fn until(app: &mut App, mut complete: impl FnMut(&mut World) -> bool) {
+pub(super) fn until(app: &mut App, mut complete: impl FnMut(&mut World) -> bool) {
     let start = Instant::now();
     loop {
         app.world_mut().run_system_once(stream_spaces).unwrap();

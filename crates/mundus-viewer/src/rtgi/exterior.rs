@@ -316,6 +316,7 @@ pub(super) fn update(
     )>,
     roots: Query<(&Transform, &GlobalTransform), Without<ChildOf>>,
 ) {
+    stream.ray_draw_allowance = Duration::from_micros(rt.settings.build_budget_us);
     let Some((root, source)) = stream
         .placement_page_source(&pilot.space)
         .map(|(r, s)| (r, s.clone()))
@@ -429,6 +430,7 @@ pub(super) fn update(
         state.ready = None;
         state.serial += 1;
     }
+    stream.ray_draw_allowance = Duration::ZERO;
     match plan.advance(
         &mut stream,
         &pilot.space,
@@ -439,6 +441,9 @@ pub(super) fn update(
         Ok(true) => {}
         Ok(false) => return,
         Err(status) => {
+            if matches!(status, Status::PlacementUnconfirmed(_)) {
+                stream.ray_draw_allowance = slice.remaining();
+            }
             if status == Status::MetadataBudget {
                 warn!(
                     "ray_irradiance selection exceeds geometry metadata budget space={}",

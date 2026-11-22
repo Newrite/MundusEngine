@@ -199,7 +199,7 @@ pub(super) struct Binding {
     pub sampler: SamplerId,
 }
 
-pub(super) fn opaque_caster(mat: &StandardMaterial) -> bool {
+pub(crate) fn opaque_caster(mat: &StandardMaterial) -> bool {
     mat.alpha_mode == AlphaMode::Opaque
         && mat.cull_mode == Some(Face::Back)
         && !mat.double_sided
