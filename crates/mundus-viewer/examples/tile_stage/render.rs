@@ -1,10 +1,12 @@
 use bevy::{
     pbr::{
-        DrawDepthOnlyPrepass, DrawPrepass, DrawShadowMesh, PreparedMaterial,
-        RenderMaterialInstances, RenderMeshInstances, Shadow, ShadowView, ViewShadowBindings,
+        DrawDepthOnlyPrepass, DrawPrepass, DrawShadowMesh, MeshInputUniform, MeshUniform,
+        PreparedMaterial, RenderMaterialInstances, RenderMeshInstances, Shadow, ShadowView,
+        ViewShadowBindings,
     },
     prelude::*,
     render::{
+        batching::gpu_preprocessing::{BatchedInstanceBuffers, PreprocessWorkItemBuffers},
         erased_render_asset::ErasedRenderAssets,
         material_bind_groups::MaterialBindGroupAllocators,
         mesh::allocator::MeshAllocator,
@@ -157,6 +159,9 @@ struct DrawGeneration {
     mesh: AssetId<Mesh>,
     material_asset: AssetId<StandardMaterial>,
     world_from_local: [u32; 12],
+    input_index: u32,
+    input_buffer: BufferId,
+    instance_buffer: BufferId,
     pipeline: RenderPipelineId,
     material: Option<BindGroupId>,
     vertex: BufferId,
@@ -201,9 +206,25 @@ fn prepared_draws(
         functions.get_id::<DrawDepthOnlyPrepass<DrawShadowMesh>>()?,
         functions.get_id::<DrawPrepass<DrawShadowMesh>>()?,
     ];
-    let RenderMeshInstances::CpuBuilding(meshes) = world.resource::<RenderMeshInstances>() else {
+    let meshes = world.resource::<RenderMeshInstances>();
+    if !matches!(meshes, RenderMeshInstances::GpuBuilding(_)) {
+        return None;
+    }
+    let buffers = world.get_resource::<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>()?;
+    let input_buffer = buffers.current_input_buffer.buffer().buffer()?.id();
+    let shadow_buffers = buffers
+        .phase_instance_buffers
+        .get(&TypeId::of::<Shadow>())?;
+    let instance_buffer = shadow_buffers.data_buffer.buffer()?.id();
+    let PreprocessWorkItemBuffers::Direct(work_items) = shadow_buffers
+        .work_item_buffers
+        .get(&view.retained_view_entity)?
+    else {
         return None;
     };
+    if work_items.values().len() != 2 {
+        return None;
+    }
     let material_instances = world.resource::<RenderMaterialInstances>();
     let materials = world.resource::<ErasedRenderAssets<PreparedMaterial>>();
     let allocator = world.resource::<MeshAllocator>();
@@ -230,16 +251,18 @@ fn prepared_draws(
                 .casters
                 .iter()
                 .position(|&entity| entity == main.id())?;
-            let mesh = meshes.get(&main)?;
+            let mesh = meshes.render_mesh_queue_data(main)?;
+            let input_index = mesh.current_uniform_index.0;
             if seen[i]
                 || batch.draw_function != ids[i]
                 || item.instance_range.len() != 1
-                || !matches!(
-                    item.extra_index,
-                    PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)
-                )
+                || !matches!(item.extra_index, PhaseItemExtraIndex::None)
                 || bin.asset_id != scene.meshes[i].untyped()
                 || mesh.mesh_asset_id() != scene.meshes[i]
+                || !work_items.values().iter().any(|work| {
+                    work.input_index == input_index
+                        && work.output_or_indirect_parameters_index == item.instance_range.start
+                })
             {
                 return None;
             }
@@ -266,6 +289,7 @@ fn prepared_draws(
             let vertex = allocator.mesh_vertex_slice(&scene.meshes[i])?;
             let index = allocator.mesh_index_slice(&scene.meshes[i])?;
             let pipeline = pipelines.get_render_pipeline(batch.pipeline)?.id();
+            let input = buffers.current_input_buffer.get(input_index)?;
             seen[i] = true;
             draws.push(PreparedDraw {
                 item: Shadow {
@@ -279,11 +303,12 @@ fn prepared_draws(
                     entity: item.representative_entity.0,
                     mesh: scene.meshes[i],
                     material_asset: scene.materials[i],
-                    world_from_local: mesh
-                        .transforms
-                        .world_from_local
-                        .to_cols_array()
-                        .map(f32::to_bits),
+                    world_from_local: std::array::from_fn(|j| {
+                        input.world_from_local[j / 4][j % 4].to_bits()
+                    }),
+                    input_index,
+                    input_buffer,
+                    instance_buffer,
                     pipeline,
                     material,
                     vertex: vertex.buffer.id(),
