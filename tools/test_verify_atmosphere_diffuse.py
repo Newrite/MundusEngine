@@ -15,7 +15,7 @@ class RegisteredProofs(unittest.TestCase):
             dirs = [Path(tmp) / mode for mode in ["cosine", "sh2"]]
             cube = np.ones((6, 2, 2, 4), dtype="<f2").tobytes()
             record = dict(row=3, source_eye=[1, 2, 3], current_eye=[1, 2, 4],
-                          source_age_epochs=1, directional_lights=[], format="rgba16float_le",
+                          source_age_epochs=1, directional_lights=[dict(dir_to_light=[1., 0., 0.])], format="rgba16float_le",
                           face_order=["+X", "-X", "+Y", "-Y", "+Z", "-Z"],
                           textures=[dict(name=name, mip=0, size=2) for name in ["source", "diffuse", "specular"]] + [dict(name="specular", mip=1, size=1)])
             for d in dirs:
@@ -24,7 +24,9 @@ class RegisteredProofs(unittest.TestCase):
                 for name in ["source", "diffuse", "specular-mip-0"]:
                     (d / f"{name}.rgba16f").write_bytes(cube)
                 (d / "specular-mip-1.rgba16f").write_bytes(cube[:6*8])
-            report = registered_proofs(*dirs)
+            with self.assertRaisesRegex(ValueError, "expected one sun at 5"):
+                registered_proofs(*dirs, 5.0)
+            report = registered_proofs(*dirs, 0.0)
             self.assertEqual(report["identical_ggx_mips"], 2)
             self.assertEqual(report["sh2_gpu_vs_cosine"]["max_abs_luminance"], 0)
             for file, message in [("source", "source cubemaps differ"), ("specular-mip-0", "GGX mip 0 differs")]:
