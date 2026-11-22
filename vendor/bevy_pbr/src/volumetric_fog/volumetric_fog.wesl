@@ -1,5 +1,5 @@
 //! A postprocessing shader that implements volumetric fog via raymarching and
-//! sampling directional light shadow maps.
+//! sampling light shadow maps.
 //!
 //! The overall approach is a combination of the volumetric rendering in [1] and
 //! the shadow map raymarching in [2]. First, we raytrace the AABB of the fog
@@ -49,7 +49,7 @@ import bevy_render::maths::orthonormalize;
 import package::render::clustered_forward as clustering;
 import package::render::pbr_lighting::getDistanceAttenuation;
 @if(SUN_LOCAL_SPOT)
-import package::volumetric_fog::spot_scattering::sample_spot;
+import package::volumetric_fog::spot_scattering::{sample_spot, spot_shadow_slice};
 
 /// The GPU version of [`VolumetricFog`]. See the comments in
 /// `volumetric_fog/mod.rs` for descriptions of the fields here.
@@ -75,6 +75,7 @@ struct VolumetricFog {
     sun_scattering_albedo: f32,
     water_plane_height: f32,
     local_spot_index: u32,
+    sun_shadows: u32,
 }
 
 @group(1) @binding(0) var<uniform> volumetric_fog: VolumetricFog;
@@ -130,26 +131,38 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
     result.medium.a = 1.0;
     let required_flags = DIRECTIONAL_LIGHT_FLAGS_VOLUMETRIC_BIT | DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT;
     var sun_index = lights.n_directional_lights;
-    for (var index = 0u; index < lights.n_directional_lights; index += 1u) {
-        let light = &lights.directional_lights[index];
-        if (((*light).flags & required_flags) == required_flags && (*light).num_cascades > 0u) {
-            sun_index = index;
-            break;
+    if (volumetric_fog.sun_shadows != 0u) {
+        for (var index = 0u; index < lights.n_directional_lights; index += 1u) {
+            let light = &lights.directional_lights[index];
+            if (((*light).flags & required_flags) == required_flags && (*light).num_cascades > 0u) {
+                sun_index = index;
+                break;
+            }
         }
     }
+    let has_sun = sun_index < lights.n_directional_lights;
+    @if(SUN_LOCAL_SPOT)
+    let local_shadow_slice = spot_shadow_slice(volumetric_fog.local_spot_index);
+    @if(SUN_LOCAL_SPOT)
+    let has_spot = local_shadow_slice >= 0;
+    @else
+    let has_spot = false;
 
     let steps = volumetric_fog.step_count;
     let extinction = volumetric_fog.sun_extinction;
-    if (sun_index == lights.n_directional_lights || steps == 0u || extinction <= 0.0) {
+    if ((!has_sun && !has_spot) || steps == 0u || extinction <= 0.0) {
         return result;
     }
-    let sun = &lights.directional_lights[sun_index];
+    let sun = &lights.directional_lights[select(0u, sun_index, has_sun)];
 
     let ray_view = normalize(position_ndc_to_view(vec3(ndc_xy, 1.0)));
     let ray_world = normalize(direction_view_to_world(ray_view));
     let origin = position_view_to_world(vec3(0.0));
-    let last_split = (*sun).cascades[(*sun).num_cascades - 1u].far_bound;
-    var ray_length = min(volumetric_fog.sun_distance, last_split / -ray_view.z);
+    var ray_length = volumetric_fog.sun_distance;
+    if (has_sun) {
+        let last_split = (*sun).cascades[(*sun).num_cascades - 1u].far_bound;
+        ray_length = min(ray_length, last_split / -ray_view.z);
+    }
     @if(SUN_WATER_PREFIX)
     var opaque_distance = 3.402823e+38;
     // Cleared reverse-Z is the sky. Unproject only actual opaque depth.
@@ -179,14 +192,20 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
     // Integrate Beer transmittance analytically over a homogeneous segment.
     // The thin-segment limit avoids cancellation when exp(-x) rounds to 1.
     let step_opacity = select(1.0 - step_transmittance, optical_depth * (1.0 - 0.5 * optical_depth), optical_depth < 0.001);
-    let L = (*sun).direction_to_light.xyz;
-    let phase = henyey_greenstein(dot(L, ray_world));
-    let depth_offset = (*sun).shadow_depth_bias * L;
-    let sun_radiance = (*sun).color.rgb * (view.exposure * phase * volumetric_fog.sun_scattering_albedo * step_opacity);
+    var L = vec3(0.0);
+    var depth_offset = vec3(0.0);
+    var sun_radiance = vec3(0.0);
+    var cascade_far = 0.0;
+    if (has_sun) {
+        L = (*sun).direction_to_light.xyz;
+        let phase = henyey_greenstein(dot(L, ray_world));
+        depth_offset = (*sun).shadow_depth_bias * L;
+        sun_radiance = (*sun).color.rgb * (view.exposure * phase * volumetric_fog.sun_scattering_albedo * step_opacity);
+        cascade_far = (*sun).cascades[0u].far_bound;
+    }
     var radiance = vec3(0.0);
     var transmittance = 1.0;
     var cascade = 0u;
-    var cascade_far = (*sun).cascades[0u].far_bound;
 
     for (var step = 0u; step < steps; step += 1u) {
         var in_scattering = vec3(0.0);
@@ -195,11 +214,11 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
         let point_world = origin + ray_world * distance;
         // Midpoints are ordered by view depth. Keep the current split and only
         // read a new bound when a sample crosses it.
-        while (view_depth >= cascade_far && cascade + 1u < (*sun).num_cascades) {
+        while (has_sun && view_depth >= cascade_far && cascade + 1u < (*sun).num_cascades) {
             cascade += 1u;
             cascade_far = (*sun).cascades[cascade].far_bound;
         }
-        if (view_depth < cascade_far) {
+        if (has_sun && view_depth < cascade_far) {
             let light_local = world_to_directional_light_local(sun_index, cascade, vec4(point_world + depth_offset, 1.0));
             // Unknown coverage contributes no direct scattering.
             if (light_local.w != 0.0) {
@@ -220,8 +239,8 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
             }
         }
         @if(SUN_LOCAL_SPOT)
-        if (volumetric_fog.local_spot_index != 0xffffffffu) {
-            let spot = sample_spot(volumetric_fog.local_spot_index, point_world);
+        if (has_spot) {
+            let spot = sample_spot(volumetric_fog.local_spot_index, local_shadow_slice, point_world);
             let phase = henyey_greenstein(dot(spot.direction, ray_world));
             in_scattering += spot.radiance *
                 (view.exposure * phase * volumetric_fog.sun_scattering_albedo * step_opacity * transmittance);
