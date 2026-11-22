@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $Config,
     [Parameter(Mandatory)] [string] $FixedInputs,
     [Parameter(Mandatory)] [string] $Evidence,
+    [switch] $Forward,
     [switch] $CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -35,11 +36,15 @@ $display = Get-CimInstance Win32_VideoController | Where-Object Name -like '*RTX
 if ($display.CurrentHorizontalResolution -ne 3440 -or $display.CurrentVerticalResolution -ne 1440 -or $display.CurrentRefreshRate -ne 120) {
     throw 'Expected RTX 4070 display mode 3440x1440 120 Hz'
 }
-$names = @('MUNDUS_CONTACT_TIMING_PROBE','WGPU_BACKEND','MUNDUS_ROUTE_TRACY','RUST_LOG','MUNDUS_C3_DEPTH_PROBE','MUNDUS_C3_VALLEY_STILL_PNG')
+$names = @('MUNDUS_CONTACT_TIMING_PROBE','MUNDUS_CONTACT_FORWARD_TIMING_PROBE','WGPU_BACKEND','MUNDUS_ROUTE_TRACY','RUST_LOG','MUNDUS_C3_DEPTH_PROBE','MUNDUS_C3_VALLEY_STILL_PNG')
 $saved = @{}
 foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
-    $env:MUNDUS_CONTACT_TIMING_PROBE = '1'
+    if ($Forward) { $env:MUNDUS_CONTACT_FORWARD_TIMING_PROBE = '1' }
+    else {
+        $env:MUNDUS_CONTACT_TIMING_PROBE = '1'
+        Remove-Item Env:MUNDUS_CONTACT_FORWARD_TIMING_PROBE -ErrorAction SilentlyContinue
+    }
     $env:WGPU_BACKEND = 'vulkan'
     $env:MUNDUS_ROUTE_TRACY = '0'
     $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
@@ -51,5 +56,6 @@ try {
 } finally {
     foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
 }
-python -B "$PSScriptRoot/verify_contact_trace_probe.py" $Evidence --binary-pin $BinaryPin --config $Config --fixed-inputs $FixedInputs
+$variant = if ($Forward) { @('--forward') } else { @() }
+python -B "$PSScriptRoot/verify_contact_trace_probe.py" $Evidence --binary-pin $BinaryPin --config $Config --fixed-inputs $FixedInputs @variant
 if ($LASTEXITCODE -ne 0) { throw "Contact trace reduction failed at $Evidence" }

@@ -1,7 +1,10 @@
 use crate::{
-    irradiance_volume::IRRADIANCE_VOLUMES_ARE_USABLE, render::InactiveContactOffsets, MeshPipeline,
-    MeshPipelineKey, MeshPipelineSystems, MeshViewBindGroup, ViewKeyCache,
-    TONEMAPPING_LUT_SAMPLER_BINDING_INDEX, TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
+    contact_shadows::replay,
+    irradiance_volume::IRRADIANCE_VOLUMES_ARE_USABLE,
+    render::{ContactOffViewBinding, InactiveContactOffsets},
+    ContactShadowTimingProbe, MeshPipeline, MeshPipelineKey, MeshPipelineSystems,
+    MeshViewBindGroup, ViewKeyCache, TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
+    TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
 };
 use bevy_app::prelude::*;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle};
@@ -128,11 +131,14 @@ pub fn deferred_lighting(
         &DeferredLightingIdDepthTexture,
         &DeferredLightingPipeline,
         Option<&InactiveContactOffsets>,
+        Option<&ContactOffViewBinding>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     deferred_lighting_layout: Res<DeferredLightingLayout>,
     deferred_lighting_pass_id: Res<ComponentUniforms<PbrDeferredLightingDepthId>>,
     frame: Option<Res<FrameCount>>,
+    contact_probe: Option<Res<ContactShadowTimingProbe>>,
+    mut cached_off: Local<Option<(CachedRenderPipelineId, CachedRenderPipelineId)>>,
     mut ctx: RenderContext,
 ) {
     let (
@@ -141,6 +147,7 @@ pub fn deferred_lighting(
         deferred_lighting_id_depth_texture,
         deferred_lighting_pipeline,
         inactive_contact,
+        off_binding,
     ) = view.into_inner();
 
     let Some(pipeline) = pipeline_cache.get_render_pipeline(deferred_lighting_pipeline.pipeline_id)
@@ -162,6 +169,30 @@ pub fn deferred_lighting(
                     | WgpuFeatures::TIMESTAMP_QUERY_INSIDE_PASSES,
             )
     });
+    let phase_replay = contact_probe.as_deref().is_some_and(|probe| probe.forward);
+    let mut warming_off = false;
+    let off_draw = if phase_replay && inactive_contact.is_some() {
+        off_binding.and_then(|binding| {
+            let stock = deferred_lighting_pipeline.pipeline_id;
+            let disabled = match *cached_off {
+                Some((source, id)) if source == stock => id,
+                _ => {
+                    let descriptor = replay::off_variant(
+                        pipeline_cache.get_render_pipeline_descriptor(stock),
+                        binding,
+                    )?;
+                    let id = pipeline_cache.queue_render_pipeline(descriptor);
+                    *cached_off = Some((stock, id));
+                    id
+                }
+            };
+            let compiled = pipeline_cache.get_render_pipeline(disabled);
+            warming_off = compiled.is_none();
+            compiled.map(|compiled| (compiled, binding))
+        })
+    } else {
+        None
+    };
 
     let bind_group_2 = ctx.render_device().create_bind_group(
         "deferred_lighting_layout_group_2",
@@ -198,29 +229,58 @@ pub fn deferred_lighting(
     if let (Some(inactive), Some(frame)) = (inactive_contact, frame) {
         let off = &inactive.0;
         let on = &mesh_view_bind_group.main_offsets;
-        let order = if frame.0.is_multiple_of(2) {
-            [
-                ("contact_steps_off_first", off),
-                ("contact_steps_on_first", on),
-                ("contact_steps_on_second", on),
-                ("contact_steps_off_second", off),
-            ]
-        } else {
-            [
-                ("contact_steps_on_first", on),
-                ("contact_steps_off_first", off),
-                ("contact_steps_off_second", off),
-                ("contact_steps_on_second", on),
-            ]
-        };
-        // This pipeline writes color without blending and only reads the ID
-        // depth attachment. Repeat the same fullscreen draw with frozen view
-        // resources. The ordinary last draw restores the requested output.
-        for (label, offsets) in order {
-            let span = diagnostics.time_span(&mut render_pass, label);
-            render_pass.set_bind_group(0, &mesh_view_bind_group.main, offsets);
-            render_pass.draw(0..3, 0..1);
-            span.end(&mut render_pass);
+        if phase_replay && !warming_off {
+            let mut numbers = [0; 3];
+            for &mode in replay::order(off_draw.is_some(), frame.0.is_multiple_of(2)) {
+                let (draw_pipeline, group, offsets) = match mode {
+                    0 => (pipeline, &mesh_view_bind_group.main, on),
+                    1 => (pipeline, &mesh_view_bind_group.main, off),
+                    _ => {
+                        let (disabled, binding) =
+                            off_draw.expect("compiled-off arm has a view binding");
+                        (disabled, &binding.group, &binding.offsets)
+                    }
+                };
+                let span = diagnostics.time_span(
+                    &mut render_pass,
+                    format!(
+                        "contact_replay_deferred_{}_{}",
+                        replay::MODES[mode],
+                        numbers[mode]
+                    ),
+                );
+                numbers[mode] += 1;
+                render_pass.set_render_pipeline(draw_pipeline);
+                render_pass.set_bind_group(0, group, offsets);
+                render_pass.draw(0..3, 0..1);
+                span.end(&mut render_pass);
+            }
+            render_pass.set_render_pipeline(pipeline);
+        } else if !phase_replay {
+            let order = if frame.0.is_multiple_of(2) {
+                [
+                    ("contact_steps_off_first", off),
+                    ("contact_steps_on_first", on),
+                    ("contact_steps_on_second", on),
+                    ("contact_steps_off_second", off),
+                ]
+            } else {
+                [
+                    ("contact_steps_on_first", on),
+                    ("contact_steps_off_first", off),
+                    ("contact_steps_off_second", off),
+                    ("contact_steps_on_second", on),
+                ]
+            };
+            // This pipeline writes color without blending and only reads the ID
+            // depth attachment. Repeat the same fullscreen draw with frozen view
+            // resources. The ordinary last draw restores the requested output.
+            for (label, offsets) in order {
+                let span = diagnostics.time_span(&mut render_pass, label);
+                render_pass.set_bind_group(0, &mesh_view_bind_group.main, offsets);
+                render_pass.draw(0..3, 0..1);
+                span.end(&mut render_pass);
+            }
         }
         render_pass.set_bind_group(0, &mesh_view_bind_group.main, on);
     }

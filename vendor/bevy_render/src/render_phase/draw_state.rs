@@ -137,6 +137,10 @@ pub struct DrawCommandCensus {
     pub raw_accesses: u64,
     pub direct_draws: u64,
     pub direct_order: u64,
+    pub indexed_indirect_draws: u64,
+    pub replay_order: u64,
+    pub replay_pipeline_sets: u64,
+    pub replay_view_binds: u64,
 }
 
 impl Default for DrawCommandCensus {
@@ -147,6 +151,10 @@ impl Default for DrawCommandCensus {
             raw_accesses: 0,
             direct_draws: 0,
             direct_order: 0xcbf29ce484222325,
+            indexed_indirect_draws: 0,
+            replay_order: 0xcbf29ce484222325,
+            replay_pipeline_sets: 0,
+            replay_view_binds: 0,
         }
     }
 }
@@ -160,6 +168,15 @@ pub struct TrackedRenderPass<'a> {
     state: DrawState,
     draw_census: Option<Box<DrawCommandCensus>>,
     pipeline_binding: PipelineBinding<CachedRenderPipelineId, &'a RenderPipeline>,
+    draw_replay: Option<DrawReplay<'a>>,
+}
+
+/// Substitutions on a diagnostic replay of an already prepared draw phase.
+pub struct DrawReplay<'a> {
+    pub pipelines: &'a [(CachedRenderPipelineId, &'a RenderPipeline)],
+    pub original_view_group: BindGroupId,
+    pub view_group: &'a BindGroup,
+    pub view_offsets: &'a [u32],
 }
 
 impl<'a> TrackedRenderPass<'a> {
@@ -177,7 +194,13 @@ impl<'a> TrackedRenderPass<'a> {
             pass,
             draw_census: None,
             pipeline_binding: PipelineBinding::Immediate,
+            draw_replay: None,
         }
+    }
+
+    /// Apply the substitutions to subsequent draws in this diagnostic pass.
+    pub fn set_draw_replay(&mut self, replay: DrawReplay<'a>) {
+        self.draw_replay = Some(replay);
     }
 
     /// Begin a temporary command census on this render pass.
@@ -198,8 +221,10 @@ impl<'a> TrackedRenderPass<'a> {
             if let Some(words) = direct {
                 census.direct_draws += 1;
                 for word in words {
-                    census.direct_order = (census.direct_order ^ u64::from(word))
-                        .wrapping_mul(0x100000001b3);
+                    census.direct_order =
+                        (census.direct_order ^ u64::from(word)).wrapping_mul(0x100000001b3);
+                    census.replay_order =
+                        (census.replay_order ^ u64::from(word)).wrapping_mul(0x100000001b3);
                 }
             }
         }
@@ -231,6 +256,16 @@ impl<'a> TrackedRenderPass<'a> {
         id: CachedRenderPipelineId,
         pipeline: &'a RenderPipeline,
     ) {
+        let pipeline = self
+            .draw_replay
+            .as_ref()
+            .and_then(|replay| {
+                replay
+                    .pipelines
+                    .iter()
+                    .find_map(|(original, variant)| (*original == id).then_some(*variant))
+            })
+            .unwrap_or(pipeline);
         if let Some(pipeline) = self.pipeline_binding.request(id, pipeline) {
             self.bind_pipeline(pipeline);
         }
@@ -280,6 +315,14 @@ impl<'a> TrackedRenderPass<'a> {
         }
         if let Some(census) = self.draw_census.as_mut() {
             census.pipeline_sets += 1;
+            if self.draw_replay.as_ref().is_some_and(|replay| {
+                replay
+                    .pipelines
+                    .iter()
+                    .any(|(_, variant)| variant.id() == pipeline.id())
+            }) {
+                census.replay_pipeline_sets += 1;
+            }
         }
         self.pass.set_pipeline(pipeline);
         self.state.set_pipeline(pipeline.id());
@@ -298,6 +341,15 @@ impl<'a> TrackedRenderPass<'a> {
         bind_group: &'a BindGroup,
         dynamic_uniform_indices: &[u32],
     ) {
+        let (bind_group, dynamic_uniform_indices) = match &self.draw_replay {
+            Some(replay) if index == 0 && bind_group.id() == replay.original_view_group => {
+                if let Some(census) = self.draw_census.as_mut() {
+                    census.replay_view_binds += 1;
+                }
+                (replay.view_group, replay.view_offsets)
+            }
+            _ => (bind_group, dynamic_uniform_indices),
+        };
         if self
             .state
             .is_bind_group_set(index, bind_group.id(), dynamic_uniform_indices)
@@ -388,7 +440,14 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw: {:?} {:?}", vertices, instances);
-        self.observe_draw(Some([0, vertices.start, vertices.end, 0, instances.start, instances.end]));
+        self.observe_draw(Some([
+            0,
+            vertices.start,
+            vertices.end,
+            0,
+            instances.start,
+            instances.end,
+        ]));
         self.pass.draw(vertices, instances);
     }
 
@@ -521,7 +580,14 @@ impl<'a> TrackedRenderPass<'a> {
             base_vertex,
             instances
         );
-        self.observe_draw(Some([1, indices.start, indices.end, base_vertex as u32, instances.start, instances.end]));
+        self.observe_draw(Some([
+            1,
+            indices.start,
+            indices.end,
+            base_vertex as u32,
+            instances.start,
+            instances.end,
+        ]));
         self.pass.draw_indexed(indices, base_vertex, instances);
     }
 
@@ -576,6 +642,13 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_offset
         );
         self.observe_draw(None);
+        if let Some(census) = self.draw_census.as_mut() {
+            use core::hash::{Hash, Hasher};
+            let mut key = std::hash::DefaultHasher::new();
+            (census.draws, indirect_buffer.id(), indirect_offset).hash(&mut key);
+            census.indexed_indirect_draws += 1;
+            census.replay_order = (census.replay_order ^ key.finish()).wrapping_mul(0x100000001b3);
+        }
         self.pass
             .draw_indexed_indirect(indirect_buffer, indirect_offset);
     }
