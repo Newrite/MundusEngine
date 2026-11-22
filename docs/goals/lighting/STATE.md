@@ -1107,3 +1107,38 @@ fallback сработал. Серию остановили перед A/A/R по
 повторные неподходящие replay до draw, сохраняя budget
 и физический контроль входов.
 [Coastal B](../../../artifacts/lighting/shadows/optical-c2c3/B-261123-055348-286/viewer.stderr.log).
+
+`0ae2852` переносит private overlay allocation после
+физической проверки обеих фаз. При нуле исключений хотя
+бы в одном каскаде не выделяет scratch и не отправляет
+replay. Это страховка в экспериментальном режиме. В
+native B входные claims при этом существовали. Проверяем
+порядок подготовки model/preprocessor bindings и реальное
+пересечение с phase bins.
+
+### Память теней и AO
+
+Два новых Coastal snap-turn arm на `70ae2d0` завершились.
+По 2 053 действительных allocator snapshots, без dropped.
+Пиковый объём размеченного освещения составил 185,91 МиБ
+с half AO и 206,11 МиБ с full. Плато по байтам и классам
+точно совпали для обоих повторяющихся ракурсов в обеих
+сериях. Пик всего backing в allocator процесса 690,13 /
+710,34 МиБ. Это наблюдение за владением, вне него остаются
+часть unlabelled/shared ресурсов, доставка/driver и CPU.
+RTGI arm остановился до рендера на неизвестном поле
+`static_group_hiz_budget_us` из более ранней ветки.
+Восстанавливаем отдельный конфиг этого arm под схему 70.
+[Half](../../../artifacts/lighting/allocator-shadow-ao-02daa1c/source70-261123-055715-282/allocator-261123-055715-745/atlas-ao-half/memory/memory_report.json) ·
+[Full](../../../artifacts/lighting/allocator-shadow-ao-02daa1c/source70-261123-055715-282/allocator-261123-055715-745/atlas-ao-full/memory/memory_report.json) ·
+[Лог запуска](../../../artifacts/lighting/allocator-shadow-ao-02daa1c/source70-261123-055715-282/run.log).
+
+`39233e6` добавляет отдельный frozen contact probe для
+deferred, forward opaque/masked и transparent, включая
+контроль water/terrain permutations. Замер сравнивает
+те же draw commands и входы при configured steps, zero
+steps и реально выключенной permutation. Полная стоимость
+считается только при доказанном compiled-off результате всех
+трёх фаз в одном submission. Новый release и native
+0,15 мс gate ещё впереди.
+[Сценарий проверки](../../../artifacts/lighting/ao-contact/contact-trace-frozen/FORWARD.md).
