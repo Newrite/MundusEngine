@@ -36,7 +36,9 @@
 //!
 //! [Unreal Engine Implementation]: https://github.com/sebh/UnrealEngineSkyAtmosphere
 
-mod environment;
+pub(crate) mod environment;
+pub(crate) mod reuse;
+pub use reuse::AtmosphereEnvironmentReuse;
 mod node;
 pub mod resources;
 
@@ -120,7 +122,17 @@ impl Plugin for AtmospherePlugin {
         .add_observer(on_remove_atmosphere_environment_map_light);
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            render_app.add_systems(ExtractSchedule, extract_atmosphere);
+            render_app.add_systems(
+                ExtractSchedule,
+                (
+                    extract_atmosphere,
+                    |cache: Option<bevy_ecs::system::ResMut<AtmosphereEnvironmentReuse>>| {
+                        if let Some(mut cache) = cache {
+                            cache.begin_frame();
+                        }
+                    },
+                ),
+            );
         }
     }
 

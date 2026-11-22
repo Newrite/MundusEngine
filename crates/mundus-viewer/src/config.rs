@@ -43,6 +43,8 @@ pub struct Overrides {
     ray_irradiance: Option<crate::rtgi::Settings>,
     #[serde(deserialize_with = "specified")]
     dlaa: Option<bool>,
+    #[serde(deserialize_with = "specified")]
+    atmosphere_environment_reuse: Option<bool>,
     #[serde(deserialize_with = "object")]
     pub texture: BudgetOverrides,
     #[serde(deserialize_with = "specified")]
@@ -322,6 +324,7 @@ pub struct PairedMaskIndices {
 pub struct Settings {
     pub ray_irradiance: Option<crate::rtgi::Settings>,
     pub dlaa: bool,
+    pub atmosphere_environment_reuse: bool,
     pub static_shadow_lod: Option<StaticShadowLod>,
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
@@ -518,6 +521,10 @@ impl Overrides {
                 .profiling
                 .gpu_frame_timing
                 .or(file.profiling.gpu_frame_timing)
+                .unwrap_or(false),
+            atmosphere_environment_reuse: self
+                .atmosphere_environment_reuse
+                .or(file.atmosphere_environment_reuse)
                 .unwrap_or(false),
             gpu_pass_rows: self
                 .profiling
@@ -1171,6 +1178,18 @@ mod tests {
         ] {
             assert!(Overrides::from_json(json.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn atmosphere_environment_reuse_is_opt_in_without_profiling() {
+        let resolve = |json: &[u8]| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, false)
+                .unwrap()
+        };
+        assert!(!resolve(b"{}").atmosphere_environment_reuse);
+        assert!(resolve(br#"{"atmosphere_environment_reuse":true}"#).atmosphere_environment_reuse);
     }
 
     #[test]

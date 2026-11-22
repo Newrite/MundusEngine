@@ -11,6 +11,10 @@
 //! This module provides realtime filtering via [`bevy_light::GeneratedEnvironmentMapLight`].
 //! For prefiltered environment maps, see [`bevy_light::EnvironmentMapLight`].
 //! These components are intended to be added to a camera.
+use crate::atmosphere::{
+    reuse::{complete_on_queue, FilterBindings},
+    AtmosphereEnvironmentReuse,
+};
 use bevy_app::{App, Plugin, Update};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Assets, RenderAssetUsages};
 use bevy_core_pipeline::mip_generation::{
@@ -336,19 +340,29 @@ pub fn initialize_generated_environment_map_resources(
     commands.insert_resource(DownsamplingConfig { combine_bind_group });
 }
 
+#[derive(Component)]
+/// Source, diffuse and specular images allocated for this generator.
+pub struct GeneratedTargets([bevy_asset::AssetId<Image>; 3]);
+
 pub fn extract_generated_environment_map_entities(
     query: Extract<
         Query<(
             RenderEntity,
             &GeneratedEnvironmentMapLight,
-            &EnvironmentMapLight,
+            Option<&EnvironmentMapLight>,
+            Option<&GeneratedTargets>,
         )>,
     >,
     mut commands: Commands,
     render_images: Res<RenderAssets<GpuImage>>,
 ) {
-    for (entity, filtered_env_map, env_map_light) in query.iter() {
+    for (entity, filtered_env_map, env_map_light, targets) in query.iter() {
+        let Some(env_map_light) = env_map_light else {
+            commands.entity(entity).remove::<RenderEnvironmentMap>();
+            continue;
+        };
         let Some(env_map) = render_images.get(&filtered_env_map.environment_map) else {
+            commands.entity(entity).remove::<RenderEnvironmentMap>();
             continue;
         };
 
@@ -357,13 +371,21 @@ pub fn extract_generated_environment_map_entities(
 
         // continue if the diffuse map is not found
         if diffuse_map.is_none() || specular_map.is_none() {
+            commands.entity(entity).remove::<RenderEnvironmentMap>();
             continue;
         }
 
         let diffuse_map = diffuse_map.unwrap();
         let specular_map = specular_map.unwrap();
 
+        let image_ids = [
+            filtered_env_map.environment_map.id(),
+            env_map_light.diffuse_map.id(),
+            env_map_light.specular_map.id(),
+        ];
         let render_filtered_env_map = RenderEnvironmentMap {
+            owned_outputs: targets.is_some_and(|owned| owned.0 == image_ids),
+            image_ids,
             environment_map: env_map.clone(),
             diffuse_map: diffuse_map.clone(),
             specular_map: specular_map.clone(),
@@ -381,6 +403,8 @@ pub fn extract_generated_environment_map_entities(
 // A render-world specific version of FilteredEnvironmentMapLight that uses CachedTexture
 #[derive(Component, Clone)]
 pub struct RenderEnvironmentMap {
+    owned_outputs: bool,
+    image_ids: [bevy_asset::AssetId<Image>; 3],
     pub environment_map: GpuImage,
     pub diffuse_map: GpuImage,
     pub specular_map: GpuImage,
@@ -452,6 +476,7 @@ pub struct FilteringConstants {
 /// Stores bind groups for the environment map generation pipelines
 #[derive(Component)]
 pub struct GeneratorBindGroups {
+    reuse_inputs: Option<(u64, FilterBindings)>,
     pub downsampling_first: BindGroup,
     pub downsampling_second: BindGroup,
     pub radiance: Vec<BindGroup>, // One per mip level
@@ -469,6 +494,7 @@ pub fn prepare_generated_environment_map_bind_groups(
     samplers: Res<GeneratorSamplers>,
     render_images: Res<RenderAssets<GpuImage>>,
     bluenoise: Res<Bluenoise>,
+    reuse: Option<Res<AtmosphereEnvironmentReuse>>,
     config: Res<DownsamplingConfig>,
     mut commands: Commands,
 ) {
@@ -697,7 +723,52 @@ pub fn prepare_generated_environment_map_bind_groups(
             &BindGroupEntries::with_indices(((0, &src_view), (1, &dst_view))),
         );
 
+        let reuse_inputs = reuse.as_ref().and_then(|cache| {
+            // The default shader seeds RNG solely from pixel coordinates. Custom blue-noise
+            // textures can change in place, so their contents have no ownership proof here.
+            if cfg!(feature = "bluenoise_texture") || !env_map_light.owned_outputs {
+                return None;
+            }
+            let [src, diffuse, specular] = env_map_light.image_ids.map(|id| render_images.get(id));
+            let (src, diffuse, specular) = (src?, diffuse?, specular?);
+            let size = src.texture_descriptor.size;
+            if size.width != size.height
+                || size.depth_or_array_layers != 6
+                || specular.texture_descriptor.size != size
+                || specular.texture_descriptor.mip_level_count != mip_count
+                || diffuse.texture_descriptor.size
+                    != (Extent3d {
+                        width: 32,
+                        height: 32,
+                        depth_or_array_layers: 6,
+                    })
+            {
+                return None;
+            }
+            if [
+                src.texture.id(),
+                diffuse.texture.id(),
+                specular.texture.id(),
+            ] != [
+                env_map_light.environment_map.texture.id(),
+                env_map_light.diffuse_map.texture.id(),
+                env_map_light.specular_map.texture.id(),
+            ] {
+                return None;
+            }
+            Some((
+                cache.epoch,
+                FilterBindings {
+                    source: src.texture.id(),
+                    outputs: [diffuse.texture.id(), specular.texture.id()],
+                    output_views: [diffuse.texture_view.id(), specular.texture_view.id()],
+                    intermediate: textures.environment_map.texture.id(),
+                    sampler: samplers.linear.id(),
+                },
+            ))
+        });
         commands.entity(entity).insert(GeneratorBindGroups {
+            reuse_inputs,
             downsampling_first: downsampling_first_bind_group,
             downsampling_second: downsampling_second_bind_group,
             radiance: radiance_bind_groups,
@@ -744,7 +815,12 @@ fn create_placeholder_storage_view(render_device: &RenderDevice) -> TextureView 
 }
 
 pub fn downsampling_system(
-    query: Query<(&GeneratorBindGroups, &RenderEnvironmentMap)>,
+    query: Query<(Entity, &GeneratorBindGroups, &RenderEnvironmentMap)>,
+    owners: Query<
+        Entity,
+        bevy_ecs::query::With<crate::atmosphere::environment::AtmosphereEnvironmentMap>,
+    >,
+    mut reuse: Option<ResMut<AtmosphereEnvironmentReuse>>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -772,7 +848,33 @@ pub fn downsampling_system(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    for (bind_groups, env_map_light) in &query {
+    let single = reuse.is_some() && query.iter().len() == 1 && owners.iter().len() == 1;
+    for (entity, bind_groups, env_map_light) in &query {
+        if let Some(cache) = reuse.as_deref_mut()
+            && single
+            && owners.contains(entity)
+            && let Some((epoch, bindings)) = bind_groups.reuse_inputs
+            && epoch == cache.epoch
+            && let (Some(radiance), Some(irradiance)) = (
+                pipeline_cache.get_compute_pipeline(pipelines.radiance),
+                pipeline_cache.get_compute_pipeline(pipelines.irradiance),
+            )
+        {
+            cache.plan_filter(
+                entity,
+                bindings,
+                [
+                    copy_pipeline.id(),
+                    downsample_first_pipeline.id(),
+                    downsample_second_pipeline.id(),
+                    radiance.id(),
+                    irradiance.id(),
+                ],
+            );
+            if cache.filter_hit {
+                continue;
+            }
+        }
         // Copy base mip using compute shader with pre-built bind group
         {
             let mut compute_pass =
@@ -854,7 +956,8 @@ pub fn downsampling_system(
 }
 
 pub fn filtering_system(
-    query: Query<(&GeneratorBindGroups, &RenderEnvironmentMap)>,
+    query: Query<(Entity, &GeneratorBindGroups, &RenderEnvironmentMap)>,
+    mut reuse: Option<ResMut<AtmosphereEnvironmentReuse>>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -874,7 +977,22 @@ pub fn filtering_system(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    for (bind_groups, env_map_light) in &query {
+    for (entity, bind_groups, env_map_light) in &query {
+        if let Some(cache) = reuse.as_deref_mut() {
+            if cache.filter_matches(
+                entity,
+                bind_groups.reuse_inputs,
+                radiance_pipeline.id(),
+                irradiance_pipeline.id(),
+            ) {
+                if cache.filter_hit {
+                    continue;
+                }
+            } else {
+                cache.filter_hit = false;
+                cache.filter_job = None;
+            }
+        }
         // Radiance convolution pass
         {
             let mut compute_pass =
@@ -932,6 +1050,11 @@ pub fn filtering_system(
             compute_pass.dispatch_workgroups(4, 4, 6);
 
             irr_span.end(&mut compute_pass);
+        }
+        if let Some(cache) = reuse.as_deref_mut()
+            && let Some(publication) = cache.finish_filter()
+        {
+            complete_on_queue(ctx.command_encoder(), publication);
         }
     }
 }
@@ -1018,13 +1141,20 @@ pub fn generate_environment_map_light(
         let specular_handle = images.add(specular);
 
         // Add the EnvironmentMapLight component with the placeholder handles
-        commands.entity(entity).insert(EnvironmentMapLight {
-            diffuse_map: diffuse_handle,
-            specular_map: specular_handle,
-            intensity: filtered_env_map.intensity,
-            rotation: filtered_env_map.rotation,
-            affects_lightmapped_mesh_diffuse: filtered_env_map.affects_lightmapped_mesh_diffuse,
-        });
+        commands.entity(entity).insert((
+            GeneratedTargets([
+                filtered_env_map.environment_map.id(),
+                diffuse_handle.id(),
+                specular_handle.id(),
+            ]),
+            EnvironmentMapLight {
+                diffuse_map: diffuse_handle,
+                specular_map: specular_handle,
+                intensity: filtered_env_map.intensity,
+                rotation: filtered_env_map.rotation,
+                affects_lightmapped_mesh_diffuse: filtered_env_map.affects_lightmapped_mesh_diffuse,
+            },
+        ));
     }
 }
 
