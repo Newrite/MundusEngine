@@ -13,6 +13,8 @@ The current pilot keeps the first three cascades and the exact stock C3 path as 
 
 World-stable XY snapping incorporates the texel alignment principle of stable CSMs. The tile basis and pitch belong to the producing light generation. View origin and rotation affect demand. World-space depth remains as a separate producing interval so a change in a view's near/far projection has no effect on the tile's stored depths. [Microsoft CSM texel snapping](https://learn.microsoft.com/en-us/windows/win32/dxtecharts/cascaded-shadow-maps) · [Flax retained directional tile matrices](https://github.com/FlaxEngine/FlaxEngine/blob/533d9332f34a98f1e858203cfca390ac94538c45/Source/Engine/Renderer/Lighting/ShadowsPass.cpp#L1068-L1210)
 
+On the lighting integration base `ea9f33d`, the fixed-valley C2 pass alone reached 5.66–5.83 ms p95. C0 and C1 were approximately 0.003 and 0.26 ms p95. C2 is the next consumer for the same world-space producer, with a separate texel and coverage check. These numbers cover direct sun draw passes on the measured valley view. [Integration cascade ledger](../../../artifacts/lighting/integration-base/c3/native-sun-cascade-cost.json)
+
 ## Coverage and publication
 
 1. Project the current receiver volume, including the C2 overlap, into the sun's fixed light frame. Expand it for filter taps, depth and normal bias, jitter and coordinate error before intersecting the tile grid. The first implementation uses a conservative rectangle and enumerates it in row-major order within a caller-supplied limit. Casters use world bounds projected in the same frame. They can contribute from any distance up-sun.
@@ -45,3 +47,29 @@ The 3,310 accepted moving rows give the following geometric demand. New tiles ar
 | 256² | 36 / 45 / 45 / 48 | 0 / 0 / 5 / 26 | 35 / 26 | 12.00 MiB |
 
 The 128² case is a starting point for measuring admission and caster work. The abrupt return requires 100 previously unrequested tiles relative to the last moving row, even though p95 geometric demand growth during traversal is zero. Retention, turn prefetch and a valid fallback need their own recovery measurements. The nominal bytes cover one receiver footprint. Actual cache hits and GPU times require source and material validity, staging, eviction and submitted tile and overlay work.
+
+## Placement page coverage and admission
+
+`PlacementPages::read` validates the immutable VFS catalog for one cooked space. Each storage descriptor carries its stable page address and its actual placement geometry AABB. Geometry can cross the 256 m storage-cell boundary. The replay projects the actual descriptor bounds into the tile grid. The inverse index includes every cooked page, including unloaded and off-camera pages, and conservatively includes the full light column. One catalog belongs to a world, sun and tile-pitch generation. C2 and C3 can demand the same grid with separate receiver footprints when the pitch meets both quality policies. Near cascades and terrain have their own producer roles.
+
+The index caps tile-to-page links before admitting a column, and the replay independently caps its reverse alpha dependency links. A failed catalog build or cell replacement leaves coverage unknown. A query performs a tile lookup and returns its existing page list. Admission checks its pending count in constant time after the lookup. A cell move invalidates its old and new footprints, and a page retirement invalidates its generation of prepared draws. The texture stream publishes new allocation and mip generations on bind, upgrade and downgrade. Eviction withdraws the observed allocation. The consumer must recognize those changes before allowing a tile to be retained; an over-budget fan-out needs immediate fallback while its changes are applied in bounded steps.
+
+The page acknowledgement requires its current catalog generation and request revision. A mask page also requires a confirmed alpha revision tied to its prepared material and mip coverage. The admission check uses a calibrated upper time bound and the caller's remaining GPU `Duration`. A successful check reserves staging bytes and charges the frame time. Missing calibration, incomplete caster coverage, frame time exhaustion and staging capacity leave work pending. A revoked job keeps its staging reservation until acknowledgement. Completion checks the current catalog and column again. The render owner still needs to tie the completion to the actual producing transform and atlas slot before sampling it.
+
+The CPU replay reads the grounded pack through `Vfs` and `PlacementPages`. It consumes the archived page-ready and discard summaries and the streamed texture publication events. The page/texture trace comes from the independent `92135c7` flight on that pack. Its aggregate GPU-ready rows lack full per-tile draw and material receipts, so this replay keeps those collections pending and submits no work.
+
+| Input | SHA-256 |
+|---|---|
+| Grounded pack `active.idx` | `500f373c0d615da0a9597efef217ea2592c4f1028777e391310f17c78047fa02` |
+| `placement-pages.csv` | `0883a567cd5bf5dfaf78fad9744deb3c19234684ea37efc965d619d95052985e` |
+| `route/textures.csv` | `1a478b04fd419a90ad699abeb34e375f63166e3fe02a98cfb64ad34c76a56774` |
+
+```powershell
+$pack = 'F:/MundusEngine/target/cooked-placement-pages/coastal-pack'
+$run = 'F:/MundusEngine/artifacts/coastal-highlands/view-placement-demand/933c08c/flight-paged-20261122-033852869'
+cargo run --release --locked --offline -p mundus-viewer --example c3_tile_pages -- $pack "$run/placement-pages.csv" "$run/route/textures.csv"
+```
+
+The replay read 1,480 cooked pages, including 1,134 mask-dependent pages. It indexed 2,894 tile-to-page and 5,287 alpha-to-page links. One local standalone run built that index in 1.83 ms, outside the frame path. The 130-tile return rectangle requested 1,424 distinct catalog pages across the full light columns. Its 72 nonempty columns remained pending for exact caster receipts. The 58 empty columns reached the calibration gate. Every required page had an aggregate ready observation at some point in the independent flight. Those observations cover the full flight and cannot establish simultaneous coverage at the return.
+
+The archived stream produced 162 masked texture allocation or mip changes and 110,484 page withdrawals, counting each affected page per change. This fan-out supports testing fixed shadow-specific mip tails whose coverage matches the chosen pitch. Their bytes and build cost belong in the shadow ledger. The next native staging experiment needs the current stream's page draw receipts, exact alpha binding generations and an independent tile depth target. Measure source generation churn, tile staging time including material setup, and conservative GPU calibration by projected caster workload. The actual staging and sampling lifecycle remains a prerequisite for enabling the tiled path.
