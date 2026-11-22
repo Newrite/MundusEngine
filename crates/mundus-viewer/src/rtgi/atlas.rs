@@ -138,6 +138,23 @@ pub(super) fn suppress_replaced(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AllocationId {
+    asset: AssetId<Image>,
+    generation: u64,
+    grid: [u32; 3],
+}
+
+impl AllocationId {
+    pub fn of(job: &Job) -> Self {
+        Self {
+            asset: job.atlas.id(),
+            generation: job.id,
+            grid: job.settings.grid,
+        }
+    }
+}
+
 /// Does not retain textures. Counts observed RTGI allocations while their exact GPU image
 /// remains in RenderAssets. Driver padding, in-flight resources and unrelated images are outside this census.
 #[derive(Default)]
@@ -146,7 +163,7 @@ impl Inventory {
     pub fn observe(
         &mut self,
         images: &RenderAssets<GpuImage>,
-        job: Option<&Job>,
+        dispatch: &super::Dispatch,
         frame: &mut super::timing::Frame,
     ) {
         self.0.retain(|id, p| {
@@ -154,14 +171,17 @@ impl Inventory {
                 .get(*id)
                 .is_some_and(|gpu| p.texture == gpu.texture.id())
         });
-        if let Some(job) = job
-            && let Some(gpu) = images.get(job.atlas.id())
-            && let Some(p) = Physical::checked(gpu, job.settings.grid)
-            && job.physical.get().is_none_or(|old| old == &p)
-            && !self.0.contains_key(&job.atlas.id())
+        let job = dispatch.0.as_deref();
+        if let Some(allocation) = job.map(AllocationId::of).or(dispatch.1)
+            && let Some(gpu) = images.get(allocation.asset)
+            && let Some(p) = Physical::checked(gpu, allocation.grid)
+            && job
+                .and_then(|j| j.physical.get())
+                .is_none_or(|old| old == &p)
+            && !self.0.contains_key(&allocation.asset)
         {
-            self.0.insert(job.atlas.id(), p);
-            frame.atlas_prepared = Some(p.receipt(job.id));
+            self.0.insert(allocation.asset, p);
+            frame.atlas_prepared = Some(p.receipt(allocation.generation));
         }
         frame.atlas_count = self.0.len();
         frame.atlas_bytes = self.0.values().map(|p| p.bytes).sum();

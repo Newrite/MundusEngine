@@ -51,6 +51,8 @@ pub(crate) struct Settings {
     ray_workgroups: bool,
     /// Warm exclusive draw tickets for the latest demand while a valid field is held.
     prewarm_successor_pages: bool,
+    /// Assemble one current editor manifest and allocate its private image while raster admission completes.
+    prewarm_authored_scene: bool,
     geometry_bytes: u64,
     scene_read_bytes: u64,
     field_meters: f32,
@@ -73,6 +75,7 @@ impl Default for Settings {
             adaptive_trace_batches: false,
             ray_workgroups: false,
             prewarm_successor_pages: false,
+            prewarm_authored_scene: false,
             geometry_bytes: 16 << 20,
             scene_read_bytes: 1 << 20,
             field_meters: 64.,
@@ -199,7 +202,11 @@ impl Owner {
 
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(RenderApp)]
-struct Dispatch(Option<Arc<Job>>);
+struct Dispatch(
+    Option<Arc<Job>>,
+    // Inventory only. The renderer cannot trace, bind, or retain a private image through this ID.
+    Option<atlas::AllocationId>,
+);
 
 struct Job {
     id: u64,
@@ -226,6 +233,7 @@ struct Runtime {
     owner: Option<Owner>,
     serial: u64,
     load: Option<(u64, Task<Result<scene::Room, String>>)>,
+    prepared: Option<Arc<Job>>,
     published: Option<Entity>,
 }
 
@@ -296,6 +304,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
         owner: None,
         serial: 0,
         load: None,
+        prepared: None,
         published: None,
     })
     .init_resource::<Dispatch>()
@@ -368,10 +377,14 @@ fn drive(
         }
         .expect("only an admitted current owner can start a ray load")
     };
+    let draw_ready = authored.as_deref().is_none_or(|s| s.draw_ready);
+    // Private assembly may start before raster confirmation. An active or
+    // dispatchable job loses its owner immediately if readiness is withdrawn.
+    let private = dispatch.0.is_none() && rt.published.is_none();
     let camera = eye
         .single()
         .ok()
-        .filter(|(_, l)| l.intersects(&layers) && admitted)
+        .filter(|(_, l)| l.intersects(&layers) && admitted && (draw_ready || private))
         .map(|(e, _)| e);
     let revision = stream.room_revision(&pilot.space);
     let page_material = exterior.ready.as_ref().and_then(|p| p.material);
@@ -418,6 +431,8 @@ fn drive(
             );
         }
         dispatch.0 = None;
+        rt.prepared = None;
+        dispatch.1 = None;
         rt.serial += 1;
         if let Some(e) = camera {
             published.expected = Some(rt.serial);
@@ -471,7 +486,7 @@ fn drive(
                             })
                         });
                     }
-                    dispatch.0 = Some(Arc::new(Job {
+                    let job = Arc::new(Job {
                         id,
                         owner,
                         settings: rt.settings.clone(),
@@ -479,7 +494,21 @@ fn drive(
                         atlas,
                         physical: OnceLock::new(),
                         receipt: Arc::default(),
-                    }));
+                    });
+                    if draw_ready {
+                        dispatch.0 = Some(job);
+                    } else if let Some((root, _)) =
+                        stream.prepared_authored_ray_scene(&job.owner.space)
+                    {
+                        info!(
+                            "ray_irradiance editor_prepared generation={id} space={} source_generation={} room_revision={} root={root:?}",
+                            job.owner.space, job.owner.exterior_revision, job.owner.revision
+                        );
+                        dispatch.1 = Some(atlas::AllocationId::of(&job));
+                        rt.prepared = Some(job);
+                    } else {
+                        published.reject(id);
+                    }
                 }
                 Err(reason) => {
                     info!(
@@ -496,6 +525,31 @@ fn drive(
     if !same && let Some(o) = rt.owner.clone() {
         start_load(&mut rt, &index, o.space, load_source());
         return;
+    }
+    if draw_ready && let Some(job) = rt.prepared.take() {
+        dispatch.1 = None;
+        // An owner change above discards private geometry and image together.
+        let admitted = stream
+            .authored_ray_scene(&job.owner.space)
+            .and_then(|(root, manifest)| {
+                let state = authored.as_deref()?;
+                (job.id == rt.serial
+                    && state.serial == job.owner.exterior_revision
+                    && state
+                        .ready
+                        .as_ref()
+                        .is_some_and(|input| Arc::ptr_eq(manifest, &input.manifest)))
+                .then_some(root)
+            });
+        let Some(root) = admitted else {
+            published.reject(job.id);
+            return;
+        };
+        info!(
+            "ray_irradiance editor_admitted generation={} space={} source_generation={} room_revision={} root={root:?}",
+            job.id, job.owner.space, job.owner.exterior_revision, job.owner.revision
+        );
+        dispatch.0 = Some(job);
     }
     let Some(job) = dispatch.0.as_ref() else {
         return;

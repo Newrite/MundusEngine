@@ -244,7 +244,7 @@ pub(super) fn update(
         frame.update_seen = true;
         cache
             .atlas_inventory
-            .observe(&images, dispatch.0.as_deref(), frame);
+            .observe(&images, &dispatch, frame);
     }
     let Some(job) = dispatch
         .0
