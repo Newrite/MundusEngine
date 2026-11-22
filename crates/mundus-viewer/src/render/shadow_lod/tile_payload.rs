@@ -50,7 +50,7 @@ pub enum PayloadError {
 pub struct ShadowPageSource {
     vfs: Vfs,
     world: Arc<WorldIndex>,
-    pages: PlacementPages,
+    pages: Arc<PlacementPages>,
     bases: BTreeMap<String, Option<CasterKey>>,
     identity: Arc<()>,
     packed_digest: [u8; 32],
@@ -58,15 +58,22 @@ pub struct ShadowPageSource {
 
 impl ShadowPageSource {
     pub fn open(vfs: Vfs, space: &str) -> Result<Self, PayloadError> {
-        let packed_digest = vfs
-            .packed_input_digest("placement-pages/")
-            .ok_or(PayloadError::SourceNotPacked)?;
         let world = Arc::new(
             WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).map_err(PayloadError::Read)?)
                 .map_err(PayloadError::World)?,
         );
         let pages =
-            PlacementPages::read(&vfs, world.clone(), space).map_err(PayloadError::World)?;
+            Arc::new(PlacementPages::read(&vfs, world, space).map_err(PayloadError::World)?);
+        Self::from_pages(pages)
+    }
+
+    pub fn from_pages(pages: Arc<PlacementPages>) -> Result<Self, PayloadError> {
+        let (vfs, world) = pages.source();
+        let packed_digest = vfs
+            .packed_input_digest("placement-pages/")
+            .ok_or(PayloadError::SourceNotPacked)?;
+        let vfs = vfs.clone();
+        let world = world.clone();
         let meshes: BTreeMap<_, _> = world
             .meshes
             .iter()
@@ -144,6 +151,18 @@ impl ShadowPageSource {
         Some(pages[slot].placement_count)
     }
 
+    pub fn caster_key(&self, base: &str) -> Option<CasterKey> {
+        self.bases.get(base).copied().flatten()
+    }
+
+    pub fn placements(&self) -> &Arc<PlacementPages> {
+        &self.pages
+    }
+
+    pub(super) fn owns(&self, payloads: &ShadowPagePayloads) -> bool {
+        Arc::ptr_eq(&self.identity, &payloads.identity)
+    }
+
     pub fn catalog(
         &self,
         grid: Arc<TileGrid>,
@@ -205,26 +224,27 @@ impl ShadowPageSource {
         let capacity =
             u64::try_from(descriptor.placement_count).map_err(|_| PayloadError::ResidentLimit)?;
         let upper = capacity
-            .checked_mul(size_of::<Pose>() as u64 + size_of::<CasterGroup>() as u64)
+            .checked_mul(size_of::<Pose>() as u64 + size_of::<CasterGroup>() as u64 + 4)
             .ok_or(PayloadError::ResidentLimit)?;
         if upper > packet_limit {
             return Err(PayloadError::ResidentLimit);
         }
         let records = self.pages.read_page(id).map_err(PayloadError::World)?;
         let mut items = Vec::with_capacity(records.len());
+        let mut slots = vec![u32::MAX; records.len()].into_boxed_slice();
         let mut unresolved = 0;
-        for record in records {
+        for (ordinal, record) in records.into_iter().enumerate() {
             let key = self
                 .bases
                 .get(&record.base)
                 .ok_or(PayloadError::InvalidDescriptor)?;
             if let Some(key) = key.filter(|_| record.marker.is_none()) {
-                items.push((key, record.pose));
+                items.push((key, record.pose, ordinal));
             } else {
                 unresolved += 1;
             }
         }
-        items.sort_by_key(|(key, _)| *key);
+        items.sort_by_key(|(key, _, _)| *key);
         let groups: Vec<_> = items
             .chunk_by(|a, b| a.0 == b.0)
             .scan(0, |offset, chunk| {
@@ -236,14 +256,22 @@ impl ShadowPageSource {
                 })
             })
             .collect();
-        let poses: Box<_> = items.into_iter().map(|(_, pose)| pose).collect();
+        let mut poses = Vec::with_capacity(items.len());
+        for (_, pose, ordinal) in items {
+            slots[ordinal] = u32::try_from(poses.len()).map_err(|_| PayloadError::ResidentLimit)?;
+            poses.push(pose);
+        }
+        let poses = poses.into_boxed_slice();
         let groups = groups.into_boxed_slice();
-        let bytes = size_of_val(&*poses) as u64 + size_of_val(&*groups) as u64;
+        let bytes = size_of_val(&*poses) as u64
+            + size_of_val(&*groups) as u64
+            + size_of_val(&*slots) as u64;
         Ok(PreparedShadowPage {
             request,
             digest: descriptor.payload_digest().into(),
             groups,
             poses,
+            slots,
             unresolved,
             bytes,
         })
@@ -279,13 +307,22 @@ impl ShadowPageSource {
     /// Load the full-detail rigid source with the same recipe for every tile.
     /// A replacement silhouette requires its own projected error and alpha proof.
     pub fn read_mesh(&self, mesh: usize, read_limit: u64) -> Result<MeshGeometry, PayloadError> {
+        self.read_mesh_level(mesh, 0, read_limit)
+    }
+
+    pub fn read_mesh_level(
+        &self,
+        mesh: usize,
+        level: usize,
+        read_limit: u64,
+    ) -> Result<MeshGeometry, PayloadError> {
         let asset = self
             .world
             .meshes
             .get(mesh)
             .filter(|mesh| mesh.skin.is_none())
             .ok_or(PayloadError::InvalidDescriptor)?;
-        let range = asset.range(0).ok_or(PayloadError::InvalidDescriptor)?;
+        let range = asset.range(level).ok_or(PayloadError::InvalidDescriptor)?;
         let len = asset.byte_len().ok_or(PayloadError::InvalidDescriptor)?;
         if Vfs::range_read_bound(range.clone(), len).is_none_or(|bytes| bytes > read_limit) {
             return Err(PayloadError::ReadLimit);
@@ -295,8 +332,37 @@ impl ShadowPageSource {
             .read_range_exact_measured(&asset.key, range, len)
             .map_err(PayloadError::Read)?;
         asset
-            .decode_lod(0, &loaded.bytes)
+            .decode_lod(level, &loaded.bytes)
             .map_err(PayloadError::World)
+    }
+
+    /// Authored displacement bounds permit opaque silhouette trials. A mask
+    /// keeps the original mesh until a separate alpha-coverage proof exists.
+    pub fn experimental_opaque_level(
+        &self,
+        key: CasterKey,
+        texel_meters: f64,
+        max_error_texels: f64,
+    ) -> Option<usize> {
+        let CasterGeometry::Mesh(mesh) = key.geometry else {
+            return None;
+        };
+        let asset = self
+            .world
+            .meshes
+            .get(mesh)
+            .filter(|mesh| mesh.skin.is_none())?;
+        let max_error = texel_meters * max_error_texels;
+        if !max_error.is_finite() || max_error <= 0. || texel_meters <= 0. {
+            return None;
+        }
+        if key.alpha != CasterAlpha::Opaque {
+            return Some(0);
+        }
+        asset
+            .lods
+            .iter()
+            .rposition(|lod| f64::from(lod.error) <= max_error)
     }
 }
 
@@ -311,9 +377,21 @@ pub struct PreparedShadowPage {
     pub digest: Box<str>,
     pub groups: Box<[CasterGroup]>,
     pub poses: Box<[Pose]>,
+    slots: Box<[u32]>,
     /// These records still require the ordinary shadow owner to cover them.
     pub unresolved: usize,
     bytes: u64,
+}
+
+impl PreparedShadowPage {
+    pub fn caster(&self, ordinal: usize) -> Option<(CasterKey, Pose)> {
+        let slot = *self.slots.get(ordinal)? as usize;
+        let pose = *self.poses.get(slot)?;
+        let group = self
+            .groups
+            .partition_point(|group| group.instances.end <= slot);
+        Some((self.groups.get(group)?.key, pose))
+    }
 }
 
 pub struct DrawRequest {
@@ -349,7 +427,7 @@ impl ShadowPagePayloads {
         })
     }
 
-    fn current_payload(&self, id: PlacementPageId) -> Option<&PreparedShadowPage> {
+    pub(super) fn current_payload(&self, id: PlacementPageId) -> Option<&PreparedShadowPage> {
         let packet = self.resident.get(&id)?;
         self.coverage
             .descriptor_current(&packet.request.page)
