@@ -39,7 +39,8 @@ GAPS = ("untimed CPU preparation and direct queue uploads",
         "unobserved queues and cross-queue critical path",
         "generic camera schedules lacking scene-probe or planar producer identity",
         "allocation lifetimes, driver padding, transient memory and process plateau")
-UPDATE = STAGES | {"environment_filter", "lut_dispatch", "planar_update", "local_probe_update"}
+SHADOW_OVERLAY = {"shadow_overlay_c2", "shadow_overlay_c3"}
+UPDATE = STAGES | SHADOW_OVERLAY | {"environment_filter", "lut_dispatch", "planar_update", "local_probe_update"}
 
 
 def records(path):
@@ -83,7 +84,7 @@ def split_graph(intervals, begin, end):
 
 
 def category(owner, path, view):
-    if owner in STAGES:
+    if owner in STAGES or owner in SHADOW_OVERLAY:
         return owner
     if owner == "environment_map_filter":
         return "environment_filter"
@@ -111,6 +112,7 @@ class Measurement:
     components: dict
     unattributed: set
     jobs: list
+    overlays: list
 
 
 def packet(frame, spans, views, graph):
@@ -131,6 +133,7 @@ def packet(frame, spans, views, graph):
     owned = defaultdict(list)
     unknown = set()
     jobs = []
+    overlays = []
     # The native view sidecar repeats the render span's ordinal and ticks. Rebuild
     # its camera/generation envelope as well, so a missing or stale role cannot
     # upgrade an unrelated camera to the cost of a cubemap face or planar mirror.
@@ -183,6 +186,15 @@ def packet(frame, spans, views, graph):
         if owner in STAGES:
             require(int(span["job_id"] or 0) > 0, "missing_rtgi_job")
             jobs.append((owner, int(span["job_id"])))
+        if owner in SHADOW_OVERLAY:
+            generation = int(span["job_id"] or 0)
+            require(generation > 0 and leaf == owner and span["kind"] == "encoder",
+                    "unconfirmed_overlay_generation_or_stage")
+            require(view and view["status"] == "confirmed_view" and view["camera"] and view["eye"],
+                    "unconfirmed_overlay_camera")
+            overlays.append(dict(cascade=int(owner[-1]),atlas_generation=generation,
+                                 camera=int(view["camera"]),eye=int(view["eye"]),
+                                 ordinal=int(op),begin_tick=b,end_tick=e))
         if group == "lut_dispatch":
             dispatch[leaf.removeprefix("atmosphere_")] += 1
         owned[group].append((b, e))
@@ -225,7 +237,7 @@ def packet(frame, spans, views, graph):
     if frame["environment_capture_action"] == "encoded":
         update.extend(owned.get("sky_probe", []))
     return Measurement(int(submit[0]), int(submit[1]), period, gb, ge,
-            list(merged(all_intervals)), list(merged(sorted(update))), owned, unknown, jobs)
+            list(merged(all_intervals)), list(merged(sorted(update))), owned, unknown, jobs, overlays)
 
 
 def quat(row):
@@ -302,7 +314,7 @@ def ingest_route(db, route):
         period_ns TEXT, PRIMARY KEY(row,serial,ordinal)) WITHOUT ROWID;
       CREATE TABLE frame(row INTEGER PRIMARY KEY,serial INT UNIQUE,status TEXT,q INT,submit_id INT,
         period REAL,gb INT,ge INT,ticks INT,pre INT,inside INT,post INT,cross_start INT,cross_end INT,
-        updates TEXT,observed TEXT,unknown TEXT,jobs TEXT,atlas_bytes INT);
+        updates TEXT,observed TEXT,unknown TEXT,jobs TEXT,atlas_bytes INT,overlays TEXT);
       CREATE UNIQUE INDEX confirmed_submit ON frame(q,submit_id);
       CREATE TABLE intervals(q INT,kind TEXT,b INT,e INT);
       CREATE INDEX scan ON intervals(q,kind,b,e);
@@ -340,11 +352,12 @@ def ingest_packets(db, route):
         if frame["environment_capture_action"] == "encoded" and m.components.get("sky_probe"):
             updates.append("sky_probe")
         observed = {k:union(seq) for k,seq in m.components.items()}
-        db.execute("INSERT INTO frame VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        db.execute("INSERT INTO frame VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (row,serial,"ok",m.queue,m.submit,m.period,m.graph_begin,m.graph_end,
                     pre+inside+post,pre,inside,post,cross_start,cross_end,
                     ",".join(updates),json.dumps(observed,sort_keys=True),",".join(sorted(m.unattributed)),
-                    json.dumps(m.jobs),frame.get("rtgi_atlas_resident_bytes") or None))
+                    json.dumps(m.jobs),frame.get("rtgi_atlas_resident_bytes") or None,
+                    json.dumps(m.overlays) if m.overlays else None))
         for kind, seq in (("all", m.intervals), ("update", m.updates)):
             db.executemany("INSERT INTO intervals VALUES(?,?,?,?)", ((m.queue,kind,b,e) for b,e in seq))
     orphan = db.execute("""SELECT count(*) FROM view v LEFT JOIN frame f
@@ -412,7 +425,7 @@ def report(db, output):
               "before_graph_ticks","inside_graph_ticks","after_graph_ticks","intervals_cross_graph_start",
               "intervals_cross_graph_end","submitted_updates","component_union_ticks","unattributed_paths",
               "rtgi_stage_jobs","observed_rtgi_atlas_bytes","execution_begin","execution_end","execution_ticks",
-              "execution_update_ticks","execution_lower_bound_ms")
+              "execution_update_ticks","execution_lower_bound_ms","shadow_overlay_passes")
     output.mkdir(parents=True,exist_ok=True)
     with (output/"frames.csv").open("w", newline="",encoding="utf-8") as f:
         out = csv.writer(f)
@@ -420,7 +433,7 @@ def report(db, output):
         for r in db.execute("""SELECT a.row,f.serial,space,motion,hold,snap,a.cross_start,a.cross_end,
           coalesce(f.status,'missing_raw_packet') AS reason,q,submit_id,f.period,gb,ge,f.ticks,
           pre,inside,post,f.cross_start,f.cross_end,updates,observed,unknown,jobs,atlas_bytes,
-          x.b,x.e,x.ticks AS exe,x.update_ticks,x.ticks*x.period/1000000.0 AS ms
+          x.b,x.e,x.ticks AS exe,x.update_ticks,x.ticks*x.period/1000000.0 AS ms,f.overlays
           FROM route a LEFT JOIN frame f ON a.row=f.row LEFT JOIN execution x ON a.row=x.row ORDER BY a.row"""):
             out.writerow(r)
             reasons[r["reason"]] += 1
@@ -440,6 +453,9 @@ def report(db, output):
                 cohorts.append("observed_update")
             db.executemany("INSERT INTO cost VALUES(?,?)", ((c,r["ms"]) for c in cohorts))
     memory = db.execute("SELECT count(atlas_bytes),min(atlas_bytes),max(atlas_bytes) FROM frame").fetchone()
+    overlay_counts = Counter()
+    for (attempts,) in db.execute("SELECT overlays FROM frame WHERE overlays IS NOT NULL"):
+        overlay_counts.update(v["cascade"] for v in json.loads(attempts))
     results = summary(db)
     for key,v in results.items():
         v["rows_over_6_ms"] = db.execute("SELECT count(*) FROM cost WHERE stage=? AND elapsed>6",
@@ -455,6 +471,11 @@ def report(db, output):
             "attribution_scope":"Named unattributed paths lack independent attribution. Their work may "
             "already lie inside a counted producer envelope. Primary-camera shading is never charged wholesale.",
             "absent_components":"An absent component key is unobserved. Component costs overlap.",
+            "shadow_overlay_coverage":{f"c{cascade}":({"positive_passes":overlay_counts[cascade]} if cascade in overlay_counts
+                else {"status":"unobserved"}) for cascade in (2,3)},
+            "shadow_overlay_scope":"A recorded private C2/C3 pass includes its clear and any encoded draws, "
+            "including optical fallback attempts. A blank witness is unobserved. These spans do not "
+            "establish successful optical selection or charge direct receiver-table queue uploads.",
             "frame_status":reasons, "execution_cohorts":results, "clock_conservation":totals,
             "observed_rtgi_memory":{"covered_rows":memory[0],"min_resident_texel_bytes":memory[1],
                 "max_resident_texel_bytes":memory[2],"complete_package_plateau":"unestablished"},
@@ -492,9 +513,14 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("route",type=Path)
     ap.add_argument("output",type=Path)
+    ap.add_argument("--require-shadow-overlay", choices=("c2","c3"), action="append", default=[],
+                    help="Fail after writing the report if this cascade has no confirmed positive pass")
     args = ap.parse_args()
     try:
         data = analyze(args.route,args.output)
     except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
         ap.exit(2, f"{args.route}: {exc}\n")
     (args.output/"report.json").write_text(json.dumps(data,indent=2,allow_nan=False)+"\n", encoding="utf-8")
+    for cascade in args.require_shadow_overlay:
+        if "positive_passes" not in data["shadow_overlay_coverage"][cascade]:
+            ap.exit(1, f"{args.route}: no confirmed positive private {cascade.upper()} pass\n")

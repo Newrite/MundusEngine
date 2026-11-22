@@ -12,6 +12,7 @@ use bevy_ecs::prelude::*;
 use bevy_material::{AlphaMode, descriptor::CachedRenderPipelineId};
 use bevy_mesh::Mesh;
 use bevy_render::{
+    diagnostic::RawGpuPassSpans,
     erased_render_asset::ErasedRenderAssets,
     material_bind_groups::MaterialBindGroupAllocators,
     mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
@@ -367,6 +368,20 @@ impl PreparedShadowOverlay {
             array_layer_count: Some(1),
             ..Default::default()
         });
+        // Both timestamps belong to the same pending encoder as this private pass.
+        // A clear or partial replay still costs GPU time when selection later fails.
+        let recorder = world
+            .contains_resource::<RawGpuPassSpans>()
+            .then(|| ctx.diagnostic_recorder())
+            .flatten();
+        let span = recorder.as_ref().and_then(|recorder| {
+            let owner = match self.view.retained.subview_index {
+                2 => "shadow_overlay_c2",
+                3 => "shadow_overlay_c3",
+                _ => return None,
+            };
+            Some(recorder.job_time_span(ctx.command_encoder(), owner, current_atlas_generation))
+        });
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("private directional shadow overlay"),
             color_attachments: &[],
@@ -410,10 +425,14 @@ impl PreparedShadowOverlay {
                 excluded += u32::from(omitted.is_some());
                 ControlFlow::Continue(omitted.is_none())
             })
-            .map_err(ShadowOverlayError::StockDraw)?;
+            .map_err(ShadowOverlayError::StockDraw);
         let commands = pass.end_draw_census().unwrap_or_default();
         drop(pass);
         let encode_time = started.elapsed();
+        if let Some(span) = span {
+            span.end(ctx.command_encoder());
+        }
+        let completed = completed?;
         if !completed || encode_time >= cpu_budget {
             return Err(ShadowOverlayError::CpuBudgetExhausted);
         }
