@@ -1,0 +1,91 @@
+{
+  "version": 7,
+  "space": "room",
+  "placements": [
+    {
+      "id": "floor",
+      "base": "floor",
+      "pose": {
+        "translation": [
+          0,
+          -0.2,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "far-wall",
+      "base": "far-wall",
+      "pose": {
+        "translation": [
+          4,
+          2,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "occluder",
+      "base": "occluder",
+      "pose": {
+        "translation": [
+          2,
+          2,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "id": "back-wall",
+      "base": "back-wall",
+      "pose": {
+        "translation": [
+          0,
+          2,
+          -4
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    }
+  ],
+  "sun": {
+    "direction": [
+      0.7,
+      -0.6,
+      -0.2
+    ],
+    "color": [
+      1,
+      1,
+      1
+    ],
+    "illuminance": 4500,
+    "shadows": false,
+    "shadow_distance": 18
+  },
+  "water_surfaces": [],
+  "grass_patches": []
+}

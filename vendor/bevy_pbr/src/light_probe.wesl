@@ -182,11 +182,11 @@ fn light_probe_iterator_new(
 ) -> LightProbeIterator {
     return LightProbeIterator(
         0,
-        select(
+        u32(select(
             light_probes.reflection_probe_count,
             light_probes.irradiance_volume_count,
             is_irradiance_volume
-        ),
+        )),
         world_position,
         is_irradiance_volume
     );
@@ -206,11 +206,13 @@ fn light_probe_iterator_next(iterator: ptr<function, LightProbeIterator>) -> Lig
     result.texture_index = -1;
     result.weight = 0.0;
 
-    while (true) {
+    let world_position = (*iterator).world_position;
+    while ((*iterator).current_index < (*iterator).end_index) {
         let light_probe_index = (*iterator).current_index;
+        (*iterator).current_index += 1u;
 
         var light_probe: LightProbe;
-        if is_irradiance_volume {
+        if (*iterator).is_irradiance_volume {
             light_probe = light_probes.irradiance_volumes[light_probe_index];
         } else {
             light_probe = light_probes.reflection_probes[light_probe_index];

@@ -2,7 +2,7 @@ import package::light_probe::{light_probe_iterator_new, light_probe_iterator_nex
 import package::render::mesh_view_bindings as bindings;
 import package::render::mesh_view_bindings::light_probes;
 import package::render::mesh_view_types::{
-    LIGHT_PROBE_FLAG_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE, LIGHT_PROBE_FLAG_PARALLAX_CORRECT
+    LIGHT_PROBE_FLAG_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE, LIGHT_PROBE_FLAG_PARALLAX_CORRECT, LIGHT_PROBE_FLAG_SCENE_SPECULAR
 };
 import package::render::pbr_lighting::{F_Schlick_vec, LightingInput, LayerLightingInput, LAYER_BASE, LAYER_CLEARCOAT};
 import package::render::clustered_forward::ClusterableObjectIndexRanges;
@@ -170,7 +170,22 @@ fn compute_radiances(
 
         let parallax_correct = (query_result.flags & LIGHT_PROBE_FLAG_PARALLAX_CORRECT) != 0u;
 
-        if (enable_diffuse) {
+        let scene_specular = (query_result.flags & LIGHT_PROBE_FLAG_SCENE_SPECULAR) != 0u;
+        if (scene_specular && !found_diffuse_indirect && light_probes.view_cubemap_index >= 0) {
+            // Local reflection capture does not own diffuse indirect lighting.
+            var sky_diffuse = true;
+            @if(LIGHTMAP)
+            sky_diffuse = light_probes.view_environment_map_affects_lightmapped_mesh_diffuse != 0u;
+            if sky_diffuse {
+                var sky_dir = quat_rotate(light_probes.view_rotation, N);
+                sky_dir.z = -sky_dir.z;
+                radiances.irradiance += textureSampleLevel(
+                    bindings::diffuse_environment_maps[light_probes.view_cubemap_index],
+                    bindings::environment_map_sampler, sky_dir, 0.0).rgb
+                    * light_probes.intensity_for_view * query_result.weight;
+            }
+        }
+        if (enable_diffuse && !scene_specular) {
             let irradiance_sample_dir = compute_cubemap_sample_dir(
                 world_position,
                 N,

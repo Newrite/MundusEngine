@@ -1451,6 +1451,18 @@ where
         }
     }
 
+    /// The queued batch and pipeline identity for an entity in this view.
+    pub fn queued_batch(&self, entity: MainEntity) -> Option<&BPI::BatchSetKey> {
+        Some(
+            &self
+                .cached_entity_bin_keys
+                .get(&entity)?
+                .cached_bin_key
+                .as_ref()?
+                .batch_set_key,
+        )
+    }
+
     /// Removes a single entity from its bin.
     ///
     /// If doing so makes the bin empty, this method removes the bin as well.

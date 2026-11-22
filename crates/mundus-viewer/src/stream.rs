@@ -567,6 +567,18 @@ impl Stream {
         }
     }
 
+    /// Whole-room capture admission. Paged terrain/placements and assets with
+    /// view-dependent LOD need a separate probe residency owner before capture.
+    pub(crate) fn local_probe_room(&self, space: &str) -> Option<(Entity, u64, usize)> {
+        let room = self.resident.get(space)?;
+        room.ready_view()?;
+        (room.terrain.is_none()
+            && room.pages.is_none()
+            && room.placements.mesh_groups.is_empty()
+            && room.placements.texture_slots.is_empty())
+        .then_some((room.root, room.revision, room.placements.assets.len()))
+    }
+
     pub(crate) fn room_revision(&self, space: &str) -> u64 {
         self.resident.get(space).map_or(0, |r| r.requested_revision)
     }

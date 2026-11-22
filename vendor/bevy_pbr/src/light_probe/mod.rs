@@ -42,9 +42,19 @@ use crate::{
 };
 
 mod diffuse_sh;
+mod scene_cube;
 pub use diffuse_sh::AtmosphereDiffuseShPlugin;
+pub use scene_cube::{
+    RetireSceneCube, SceneCubeCapturePlugin, SceneCubeEye, SceneCubeFace, SceneCubeGeneration,
+};
 pub mod environment_map;
 pub mod generate;
+
+/// Required compute filtering and clustered local-cubemap sampler support.
+pub fn scene_cube_supported(device: &RenderDevice, adapter: &RenderAdapter) -> bool {
+    binding_arrays_are_usable(device, adapter)
+        && generate::EnvironmentMapGenerationPlugin::supported(device, adapter)
+}
 pub mod irradiance_volume;
 
 /// Marks an irradiance volume whose ambient-cube texels store coverage in alpha.
@@ -261,6 +271,8 @@ bitflags! {
         const IRRADIANCE_VOLUME_COVERAGE = 4;
         /// This frame's producer rejected the volume after cluster extraction.
         const IRRADIANCE_VOLUME_INACTIVE = 8;
+        /// A dynamic scene capture supplies specular radiance only.
+        const SCENE_SPECULAR = 16;
     }
 }
 
@@ -508,10 +520,20 @@ impl Plugin for LightProbePlugin {
 /// to views, performing frustum culling and distance sorting in the process.
 fn gather_light_probes<C>(
     image_assets: Res<RenderAssets<GpuImage>>,
-    light_probe_query: Extract<Query<(Entity, &GlobalTransform, &LightProbe, &C, C::QueryData)>>,
+    light_probe_query: Extract<
+        Query<(
+            Entity,
+            &GlobalTransform,
+            &LightProbe,
+            &C,
+            C::QueryData,
+            Option<&SceneCubeEye>,
+        )>,
+    >,
     view_query: Extract<
         Query<
             (
+                Entity,
                 RenderEntity,
                 &GlobalTransform,
                 &VisibleEntities,
@@ -527,22 +549,32 @@ fn gather_light_probes<C>(
     C: LightProbeComponent,
 {
     // Build up the light probes uniform and the key table.
-    for (view_entity, view_transform, visible_entities, view_component, retain_layout) in
+    for (main_view, view_entity, view_transform, visible_entities, view_component, retain_layout) in
         view_query.iter()
     {
         view_light_probe_info.clear();
         let visible_light_probes = visible_entities.get(TypeId::of::<ClusterVisibilityClass>());
         for &main_entity in visible_light_probes {
-            let Ok(query_row) = light_probe_query.get(main_entity) else {
-                // This might not be a light probe. If so, ignore it.
+            let Ok((entity, transform, probe, component, data, owner)) =
+                light_probe_query.get(main_entity)
+            else {
                 continue;
             };
+            if owner.is_some_and(|owner| owner.0 != main_view) {
+                continue;
+            }
+            let query_row = (entity, transform, probe, component, data);
             // If we don't successfully create `LightProbeInfo`, that means
             // the light probe hasn't loaded yet. We don't add such light
             // probes to `view_light_probe_info` so that they don't waste
             // space in the GPU light probe buffer, which has a limited
             // size.
-            if let Some(light_probe_info) = LightProbeInfo::new(query_row, &image_assets) {
+            if let Some(mut light_probe_info) = LightProbeInfo::new(query_row, &image_assets) {
+                if owner.is_some() {
+                    light_probe_info
+                        .flags
+                        .insert(RenderLightProbeFlags::SCENE_SPECULAR);
+                }
                 view_light_probe_info.push(light_probe_info);
             }
         }
