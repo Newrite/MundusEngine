@@ -103,7 +103,11 @@ def samples(path, gain, expected):
             results.append((rgb, tuple(g),tuple(n), tuple(tuple(l) for l in lobes),incident,predicted))
         phase = (signature(inside, VIEW),signature(outside, VIEW))
         phases[phase].add((jobs[inside["generation"]],*results))
-    need(len(phases) == 8 and len({key[0][5] for key in phases}) == 8, f"{path}: expected eight registered phases, got {len(phases)}")
+    need(len(phases) == 8 and len({key[0][5] for key in phases}) == 8,
+         f"{path}: expected eight registered phases, got {len(phases)}; "
+         f"ray generations={sorted(jobs)}, published={sorted(published)}, "
+         f"deferred raster ready={sorted(ready)}, matched HDR rows={len(hdr)}, "
+         f"probe rows={len(probe)}, lighting pass IDs={sorted({p['pass_id'] for p in probe.values()})}")
     need(all(len(s) == 1 for s in phases.values()), f"{path}: divergent repeats in one capture")
     return {k: next(iter(s)) for k,s in phases.items()}
 

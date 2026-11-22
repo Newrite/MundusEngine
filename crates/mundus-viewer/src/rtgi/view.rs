@@ -283,6 +283,7 @@ pub(super) fn observe(
     deferred: DeferredInputs,
     cache: Res<PipelineCache>,
     flight: Option<Res<FlightReceiver>>,
+    inspect_deferred: Option<Res<crate::render::viewport_depth::DeferredProbeReadback>>,
     mut last: Local<Option<RasterReceipt>>,
 ) {
     let Some(Volume {
@@ -301,7 +302,11 @@ pub(super) fn observe(
         .as_ref()
         .and_then(|s| s.0)
         .filter(|s| s.field_revision == owner.exterior_revision);
-    if row.is_none() && last.is_some_and(|receipt| receipt.generation == *id && receipt.ready()) {
+    // Streamed deferred receivers can arrive after an unrelated forward bin is ready.
+    if row.is_none()
+        && inspect_deferred.is_none()
+        && last.is_some_and(|receipt| receipt.generation == *id && receipt.ready())
+    {
         return;
     }
     let Some((eye, view, probes, mixed)) = views.iter().find(|(_, v, ..)| {
