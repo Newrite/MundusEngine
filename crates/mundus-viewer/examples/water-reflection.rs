@@ -31,8 +31,8 @@ use bevy_water::water::material::{StandardWaterMaterial, WaterMaterial, WaterMat
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -84,7 +84,7 @@ struct Scene {
 }
 
 #[derive(Clone, Default, Resource)]
-struct ReducedMaps(Arc<AtomicUsize>, Arc<AtomicUsize>);
+struct ReducedMaps(Arc<Mutex<(usize, usize, bevy::pbr::PlanarDonorReport)>>);
 
 const STAGES: [&str; 34] = [
     "ibl",
@@ -238,8 +238,8 @@ fn main() -> AppExit {
         .add_systems(
             bevy::render::Render,
             (|maps: Res<bevy::pbr::PlanarShadowFootprints>, witness: Res<ReducedMaps>| {
-                witness.0.store(maps.reduced_maps(), Ordering::Release);
-                witness.1.store(maps.no_donor_maps(), Ordering::Release);
+                *witness.0.lock().unwrap() =
+                    (maps.reduced_maps(), maps.no_donor_maps(), maps.donor_report);
             })
             .in_set(bevy::render::RenderSystems::Cleanup),
         );
@@ -479,6 +479,10 @@ fn capture(
             "{} main {main:?} other {other:?} (water ROI mean sRGB8)",
             STAGES[proof.stage]
         );
+        let (reduced, no_donors, report) = *coverage.0.lock().unwrap();
+        if proof.stage >= 30 {
+            println!("mirror donor receipt reduced={reduced} no_donors={no_donors} {report:?}");
+        }
         let close =
             |a: [f32; 3], b: [f32; 3]| a.into_iter().zip(b).all(|(x, y)| (x - y).abs() < 3.);
         let passed = match proof.stage {
@@ -515,41 +519,18 @@ fn capture(
             25 => close(main, proof.overlap_screen),
             26 => {
                 proof.lit = main;
-                coverage.0.load(Ordering::Acquire) == 0 && main[0] > 16. && other[2] > 12.
+                reduced == 0 && main[0] > 16. && other[2] > 12.
             }
             27 => {
                 proof.shadowed = main;
-                coverage.0.load(Ordering::Acquire) == 0
-                    && main[0] + 12. < proof.lit[0]
-                    && other[2] > 12.
+                reduced == 0 && main[0] + 12. < proof.lit[0] && other[2] > 12.
             }
-            28 => {
-                coverage.0.load(Ordering::Acquire) > 0
-                    && close(main, proof.shadowed)
-                    && other[2] > 12.
-            }
-            29 => {
-                coverage.0.load(Ordering::Acquire) > 0 && close(main, proof.lit) && other[2] > 12.
-            }
-            30 => {
-                coverage.1.load(Ordering::Acquire) > 0
-                    && close(main, proof.shadowed)
-                    && other[2] > 12.
-            }
-            31 => {
-                coverage.1.load(Ordering::Acquire) > 0 && close(main, proof.lit) && other[2] > 12.
-            }
-            32 => {
-                coverage.1.load(Ordering::Acquire) > 0
-                    && coverage.1.load(Ordering::Acquire) == coverage.0.load(Ordering::Acquire)
-                    && close(main, other)
-                    && other[2] > 12.
-            }
-            33 => {
-                coverage.1.load(Ordering::Acquire) == 0
-                    && close(main, proof.shadowed)
-                    && other[2] > 12.
-            }
+            28 => reduced > 0 && close(main, proof.shadowed) && other[2] > 12.,
+            29 => reduced > 0 && close(main, proof.lit) && other[2] > 12.,
+            30 => no_donors > 0 && close(main, proof.shadowed) && other[2] > 12.,
+            31 => no_donors > 0 && close(main, proof.lit) && other[2] > 12.,
+            32 => no_donors > 0 && no_donors == reduced && close(main, other) && other[2] > 12.,
+            33 => no_donors == 0 && close(main, proof.shadowed) && other[2] > 12.,
             8..=20 | 22..=23 => {
                 let side = proof.opposite;
                 println!("opposite water ROI main {:?} other {:?}", side[0], side[1]);

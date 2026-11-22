@@ -84,7 +84,7 @@ pub(super) struct Donors {
 
 #[derive(Clone, Copy)]
 struct Donor {
-    render_entity: Entity,
+    render_entity: Option<Entity>,
     mesh: UntypedAssetId,
     material: UntypedAssetId,
     coverage: Coverage,
@@ -169,7 +169,7 @@ pub(super) fn extract(
     meshes: Extract<
         Query<
             (
-                &RenderEntity,
+                Option<&RenderEntity>,
                 &Aabb,
                 &GlobalTransform,
                 &Mesh3d,
@@ -224,7 +224,7 @@ pub(super) fn extract(
             out.ranges.insert(
                 mesh,
                 Donor {
-                    render_entity: render_entity.id(),
+                    render_entity: render_entity.map(|e| e.id()),
                     mesh: geometry.id().untyped(),
                     material: material.id().untyped(),
                     coverage: depth_range(projection, inverse, pose.to_matrix(), bounds),
@@ -261,10 +261,14 @@ impl DonorPhases<'_> {
         pose: Mat4,
         projection: Mat4,
         deferred: bool,
+        report: &mut super::planar_shadows::PlanarDonorReport,
     ) -> Coverage {
+        report.extracted = self.donors.ranges.len();
+        report.status = "owner_or_lens";
         if self.donors.owner != Some((view.main_entity.id(), revision, pose, projection)) {
             return Coverage::Unknown;
         }
+        report.status = "queue";
         self.requests.owner = Some((view.main_entity.id(), revision));
         self.requests.entities.clear();
         let started = Instant::now();
@@ -277,8 +281,10 @@ impl DonorPhases<'_> {
                        expected: Option<DrawFunctionId>,
                        prepass: bool| {
             if started.elapsed() >= self.donors.remaining {
+                report.status = "deadline";
                 return false;
             }
+            report.queued += 1;
             self.requests.entities.push(entity.id());
             let pipeline = if prepass {
                 prepass_pipelines
@@ -291,20 +297,40 @@ impl DonorPhases<'_> {
                     .zip(expected)
             };
             let material = self.materials.instances.get(&entity).map(|m| m.asset_id);
-            let donor = self.donors.ranges.get(&entity.id()).copied().filter(|d| {
-                self.meshes
-                    .render_mesh_queue_data(entity)
-                    .is_some_and(|live| {
-                        live.mesh_asset_id().untyped() == d.mesh
-                            && match instance {
-                                DirectMeshSource::Batched(index) => {
-                                    index == live.current_uniform_index
-                                }
-                                DirectMeshSource::Unbatchable(entity) => entity == d.render_entity,
-                            }
-                    })
-            });
-            coverage = coverage.union(verified(donor, item, expected, pipeline, material));
+            let matched = self
+                .donors
+                .ranges
+                .get(&entity.id())
+                .copied()
+                .ok_or("missing_bound")
+                .and_then(|donor| {
+                    let live = self
+                        .meshes
+                        .render_mesh_queue_data(entity)
+                        .ok_or("missing_live_mesh")?;
+                    if live.mesh_asset_id().untyped() != donor.mesh {
+                        return Err("live_mesh");
+                    }
+                    // Forward queue_material_meshes always uses the sentinel. Deferred
+                    // keeps the render-visible pair (also a sentinel for unsynced meshes).
+                    let queued_entity = if prepass { donor.render_entity } else { None };
+                    if !instance.stock(live.current_uniform_index, queued_entity) {
+                        return Err("instance");
+                    }
+                    verified(Some(donor), item, expected, pipeline, material)
+                });
+            match matched {
+                Ok(range) => {
+                    report.bounded += 1;
+                    coverage = coverage.union(range);
+                }
+                Err(reason) => {
+                    if report.status == "queue" {
+                        report.status = reason;
+                    }
+                    coverage = Coverage::Unknown;
+                }
+            }
             true
         };
         let key =
@@ -341,6 +367,15 @@ impl DonorPhases<'_> {
         }) {
             return Coverage::Unknown;
         }
+        if coverage != Coverage::Unknown {
+            report.status = match coverage {
+                Coverage::Depth { near, far } => {
+                    report.depth = Some((near, far));
+                    "bounded"
+                }
+                _ => "empty",
+            };
+        }
         coverage
     }
 }
@@ -358,15 +393,24 @@ fn verified(
     draw: Option<DrawFunctionId>,
     pipeline: Option<(CachedRenderPipelineId, DrawFunctionId)>,
     material: Option<UntypedAssetId>,
-) -> Coverage {
-    donor
-        .filter(|d| {
-            Some(item.draw) == draw
-                && Some((item.pipeline, item.draw)) == pipeline
-                && d.mesh == item.mesh
-                && Some(d.material) == material
-        })
-        .map_or(Coverage::Unknown, |d| d.coverage)
+) -> Result<Coverage, &'static str> {
+    let donor = donor.ok_or("missing_bound")?;
+    if Some(item.draw) != draw {
+        return Err("draw_function");
+    }
+    if Some((item.pipeline, item.draw)) != pipeline {
+        return Err("view_pipeline");
+    }
+    if donor.mesh != item.mesh {
+        return Err("bin_mesh");
+    }
+    if Some(donor.material) != material {
+        return Err("material");
+    }
+    if donor.coverage == Coverage::Unknown {
+        return Err("nonfinite_bound");
+    }
+    Ok(donor.coverage)
 }
 
 /// Identifies the instance inputs used by a queued direct mesh draw.
@@ -374,6 +418,17 @@ fn verified(
 enum DirectMeshSource {
     Batched(InputUniformIndex),
     Unbatchable(Entity),
+}
+
+impl DirectMeshSource {
+    fn stock(self, uniform: InputUniformIndex, queued_entity: Option<Entity>) -> bool {
+        match self {
+            Self::Batched(index) => index == uniform,
+            Self::Unbatchable(render_entity) => {
+                render_entity == queued_entity.unwrap_or(Entity::PLACEHOLDER)
+            }
+        }
+    }
 }
 
 fn complete<I: BinnedPhaseItem>(
@@ -411,7 +466,7 @@ mod tests {
         let pipeline = CachedRenderPipelineId::new(3);
         let coverage = Coverage::Depth { near: 3., far: 4. };
         let donor = Some(Donor {
-            render_entity: Entity::PLACEHOLDER,
+            render_entity: None,
             mesh: a,
             material: b,
             coverage,
@@ -421,8 +476,9 @@ mod tests {
             pipeline,
             mesh: a,
         };
-        let check =
-            |item, expected, source, material| verified(donor, item, expected, source, material);
+        let check = |item, expected, source, material| {
+            verified(donor, item, expected, source, material).unwrap_or(Coverage::Unknown)
+        };
         assert_eq!(
             check(item, Some(draw), Some((pipeline, draw)), Some(b)),
             coverage
@@ -465,6 +521,18 @@ mod tests {
             Coverage::Unknown
         );
         assert_eq!(check(item, None, None, Some(b)), Coverage::Unknown);
+    }
+
+    #[test]
+    fn stock_draws_use_main_identity_without_a_synchronized_mesh_entity() {
+        let mut world = World::new();
+        let index = InputUniformIndex(7);
+        assert!(DirectMeshSource::Batched(index).stock(index, None));
+        assert!(!DirectMeshSource::Batched(InputUniformIndex(6)).stock(index, None));
+        assert!(DirectMeshSource::Unbatchable(Entity::PLACEHOLDER).stock(index, None));
+        let synced = world.spawn_empty().id();
+        assert!(DirectMeshSource::Unbatchable(synced).stock(index, Some(synced)));
+        assert!(!DirectMeshSource::Unbatchable(world.spawn_empty().id()).stock(index, None));
     }
 
     #[test]
