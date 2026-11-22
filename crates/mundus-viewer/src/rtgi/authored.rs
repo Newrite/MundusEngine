@@ -77,6 +77,15 @@ impl Input {
         Arc::ptr_eq(index, &self.index)
     }
 
+    pub(super) fn owns_editor_scene(
+        &self,
+        root: Entity,
+        revision: u64,
+        manifest: &Arc<Manifest>,
+    ) -> bool {
+        self.root == root && self.revision == revision && Arc::ptr_eq(manifest, &self.manifest)
+    }
+
     fn current(
         &self,
         root: Entity,
@@ -86,10 +95,8 @@ impl Input {
         region: Region,
         key: Option<&TerrainRayKey>,
     ) -> bool {
-        self.root == root
-            && self.revision == revision
+        self.owns_editor_scene(root, revision, manifest)
             && self.uses_index(index)
-            && Arc::ptr_eq(manifest, &self.manifest)
             && self.region == region
             && self.terrain.as_ref().map(|(key, _)| key) == key
     }
