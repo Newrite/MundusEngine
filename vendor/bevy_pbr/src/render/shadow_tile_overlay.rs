@@ -43,6 +43,10 @@ use std::time::Instant;
 pub(crate) struct DirectionalShadowLayer {
     pub stock_texture: TextureId,
     pub layer: u32,
+    pub light_index: u32,
+    pub frame: u32,
+    pub direct: bool,
+    pub occlusion_culling: bool,
 }
 
 /// Identity of one current direct C2/C3 producer. The stock camera and
@@ -54,6 +58,8 @@ pub struct ShadowOverlayView {
     pub frame: u32,
     pub stock_texture: TextureId,
     pub layer: u32,
+    /// Index in this eye's current GPU directional-light array.
+    pub light_index: u32,
     pub size: [u32; 2],
     pub clip_from_world: [u32; 16],
     pub depth_bias: u32,
@@ -61,13 +67,10 @@ pub struct ShadowOverlayView {
 }
 
 impl ShadowOverlayView {
+    /// Snapshot the stock layout after `prepare_lights` in `CreateViews`.
+    /// A snapshot alone does not establish that the phase can be replayed.
     pub fn current(world: &World, view: Entity) -> Option<Self> {
         world.get::<ShadowView>(view)?;
-        world.get::<ViewUniformOffset>(view)?;
-        world.get::<NoIndirectDrawing>(view)?;
-        if world.get::<OcclusionCulling>(view).is_some() {
-            return None;
-        }
         let LightEntity::Directional {
             light_entity,
             cascade_index,
@@ -81,7 +84,10 @@ impl ShadowOverlayView {
         let [x, y, width, height] = view_data.viewport.to_array();
         let clip = view_data.clip_from_world?;
         let retained = view_data.retained_view_entity;
-        if !matches!(*cascade_index, 2 | 3)
+        if layer.frame != world.get_resource::<FrameCount>()?.0
+            || !layer.direct
+            || layer.occlusion_culling
+            || !matches!(*cascade_index, 2 | 3)
             || retained.subview_index as usize != *cascade_index
             || retained.auxiliary_entity.is_none()
             || view_data.target_format != CORE_3D_SHADOW_MAP_FORMAT
@@ -98,14 +104,24 @@ impl ShadowOverlayView {
         Some(Self {
             view,
             retained,
-            frame: world.get_resource::<FrameCount>()?.0,
+            frame: layer.frame,
             stock_texture: layer.stock_texture,
             layer: layer.layer,
+            light_index: layer.light_index,
             size: [width, height],
             clip_from_world: clip.to_cols_array().map(f32::to_bits),
             depth_bias: light.shadow_depth_bias.to_bits(),
             normal_bias: light.shadow_normal_bias.to_bits(),
         })
+    }
+
+    fn prepared(world: &World, view: Entity) -> Option<Self> {
+        world.get::<ViewUniformOffset>(view)?;
+        world.get::<NoIndirectDrawing>(view)?;
+        if world.get::<OcclusionCulling>(view).is_some() {
+            return None;
+        }
+        Self::current(world, view)
     }
 
     fn matches_target(&self, target: &Texture) -> bool {
@@ -218,7 +234,7 @@ impl PreparedShadowOverlay {
         mut source: impl FnMut(MainEntity) -> Option<OpaqueShadowSource>,
     ) -> Option<Self> {
         let start = Instant::now();
-        let view = ShadowOverlayView::current(world, view)?;
+        let view = ShadowOverlayView::prepared(world, view)?;
         let phase = world
             .get_resource::<ViewBinnedRenderPhases<Shadow>>()?
             .get(&view.retained)?;
@@ -268,7 +284,7 @@ impl PreparedShadowOverlay {
         let started = Instant::now();
         let stale = ShadowOverlayError::StaleViewOrAtlas;
         if current_atlas_generation != self.atlas_generation
-            || ShadowOverlayView::current(world, self.view.view).as_ref() != Some(&self.view)
+            || ShadowOverlayView::prepared(world, self.view.view).as_ref() != Some(&self.view)
         {
             return Err(stale);
         }

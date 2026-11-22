@@ -12,6 +12,7 @@ use bevy_camera::{Camera, Camera3d, RenderTarget, ShadowLodOrigin};
 use bevy_color::ColorToComponents;
 use bevy_core_pipeline::schedule::RootNonCameraView;
 use bevy_derive::{Deref, DerefMut};
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::SystemChangeTick;
 use bevy_ecs::{
@@ -1114,7 +1115,7 @@ pub fn prepare_lights(
         Query<(Entity, &MainEntity, &ExtractedRectLight, &RenderLayers)>,
         Query<&mut DirectionalLightViewEntities>,
     ),
-    sorted_cameras: Res<SortedCameras>,
+    (sorted_cameras, frame): (Res<SortedCameras>, Res<FrameCount>),
     (gpu_preprocessing_support, decals): (
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
@@ -2007,6 +2008,10 @@ pub fn prepare_lights(
                     DirectionalShadowLayer {
                         stock_texture: directional_light_depth_texture.texture.id(),
                         layer: physical_layer,
+                        light_index: light_index as u32,
+                        frame: frame.0,
+                        direct: !matches!(gpu_preprocessing_mode, GpuPreprocessingMode::Culling),
+                        occlusion_culling: light.occlusion_culling,
                     },
                     ExtractedView {
                         retained_view_entity,
