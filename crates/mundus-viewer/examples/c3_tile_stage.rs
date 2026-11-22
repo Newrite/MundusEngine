@@ -3,7 +3,7 @@
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     core_pipeline::Core3d,
-    pbr::{PbrPlugin, prepare_lights},
+    pbr::prepare_lights,
     prelude::*,
     render::{
         Render, RenderApp, RenderPlugin,
@@ -73,10 +73,6 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     };
     let completion = render::ReportSlot::default();
     let plugins = DefaultPlugins
-        .set(PbrPlugin {
-            use_gpu_instance_buffer_builder: false,
-            ..default()
-        })
         .set(WindowPlugin {
             primary_window: None,
             exit_condition: ExitCondition::DontExit,
