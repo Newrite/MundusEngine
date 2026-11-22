@@ -4,9 +4,11 @@ pub(crate) use albedo::opaque_caster;
 pub(crate) mod environment;
 mod exterior;
 mod gpu;
+mod grass;
 mod horizon;
 mod raster_binding;
 mod receiver;
+mod retire;
 mod scene;
 mod view;
 pub(crate) use view::Published;
@@ -43,6 +45,8 @@ pub(crate) struct Settings {
     scene_read_bytes: u64,
     field_meters: f32,
     far_sun: bool,
+    /// Per-phase elapsed time for current render grass owner and bounds checks.
+    grass_clearance_budget_us: Option<std::num::NonZeroU32>,
     rigid_albedo_material: Option<String>,
     receiver: Option<receiver::Settings>,
 }
@@ -58,6 +62,7 @@ impl Default for Settings {
             scene_read_bytes: 1 << 20,
             field_meters: 64.,
             far_sun: false,
+            grass_clearance_budget_us: None,
             rigid_albedo_material: None,
             receiver: None,
         }
@@ -198,6 +203,12 @@ struct Runtime {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    if let Some(budget) = settings.grass_clearance_budget_us {
+        grass::install(
+            app,
+            std::time::Duration::from_micros(u64::from(budget.get())),
+        );
+    }
     crate::stream::ray_draws::install(app, settings.geometry_bytes);
     if settings.receiver.is_some() {
         crate::render::viewport_depth::install(app);
@@ -340,6 +351,7 @@ fn drive(
                 commands.entity(e).despawn();
             }
             published.volume = None;
+            published.grass = None;
             published.expected = None;
             info!(
                 "ray_irradiance withdraw space={} room_revision={} generation={} crossing={}",
@@ -386,6 +398,20 @@ fn drive(
             match result {
                 Ok(room) => {
                     let atlas = atlas(&mut images, rt.settings.grid);
+                    if rt.settings.grass_clearance_budget_us.is_some() && room.grass_boxes > 0 {
+                        published.grass = exterior.ready.as_ref().and_then(|input| {
+                            Some(grass::Request {
+                                generation: id,
+                                atlas: atlas.clone(),
+                                owner: owner.clone(),
+                                domain: room.domain,
+                                coord: input.region.coord?,
+                                terrain: input.terrain.as_ref()?.0.clone(),
+                                source: input.source.clone(),
+                                grass_boxes: room.grass_boxes,
+                            })
+                        });
+                    }
                     dispatch.0 = Some(Arc::new(Job {
                         id,
                         owner,

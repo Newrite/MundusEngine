@@ -6,6 +6,8 @@ mod dlaa;
 mod field;
 #[path = "../../src/rtgi/raster_binding.rs"]
 mod raster_binding;
+#[path = "../../src/rtgi/retire.rs"]
+mod retire;
 
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
@@ -53,6 +55,8 @@ enum Stage {
     Lit,
     OtherOwner,
     BeforeRebind,
+    OverlapEmpty,
+    RetiredOverlap,
     RejectedBinding,
     Stale,
     Empty,
@@ -81,6 +85,7 @@ struct Proof {
 struct Fixture {
     volume: Entity,
     baked: Entity,
+    empty: Handle<Image>,
     source: MaterialSource,
     targets: [Handle<Image>; 2],
     blue_specular: Handle<Image>,
@@ -95,6 +100,29 @@ struct MaterialSource {
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(RenderApp)]
 struct Suppressed(Option<(Entity, AssetId<Image>, MaterialSource)>);
+
+#[derive(Resource, Default, Clone, ExtractResource)]
+#[extract_app(RenderApp)]
+struct RetireOverlap(Option<Handle<Image>>);
+
+fn retire_overlap(
+    request: Res<RetireOverlap>,
+    images: Res<RenderAssets<GpuImage>>,
+    device: Res<RenderDevice>,
+    pipeline: Res<retire::Retire>,
+    mut ctx: bevy::render::renderer::RenderContext,
+    mut retired: Local<bool>,
+) {
+    if *retired {
+        return;
+    }
+    let Some(image) = request.0.as_ref().and_then(|id| images.get(id)) else {
+        return;
+    };
+    let group = pipeline.bind(&device, &image.texture_view);
+    pipeline.encode(ctx.command_encoder(), &group, image.texture.size());
+    *retired = true;
+}
 
 fn suppress(
     target: Res<Suppressed>,
@@ -198,6 +226,14 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     .add_systems(Startup, setup)
     .add_systems(Update, capture);
     field::install(&mut app);
+    app.init_resource::<RetireOverlap>()
+        .add_plugins(ExtractResourcePlugin::<RetireOverlap>::default());
+    app.sub_app_mut(RenderApp)
+        .add_systems(bevy::render::RenderStartup, retire::init)
+        .add_systems(
+            bevy::render::renderer::RenderGraph,
+            retire_overlap.before(bevy::core_pipeline::schedule::camera_driver),
+        );
     app.init_resource::<Suppressed>()
         .add_plugins(ExtractResourcePlugin::<Suppressed>::default());
     app.sub_app_mut(RenderApp)
@@ -391,6 +427,7 @@ fn setup(
     commands.insert_resource(Fixture {
         volume,
         baked,
+        empty: Field::new(&mut images).atlas,
         source: MaterialSource {
             image: source_image,
             material: material.id(),
@@ -450,12 +487,14 @@ fn capture(
         if proof.stage == Stage::BeforeRebind {
             proof.baked_reference = other;
         }
-        let baked_changed = proof.stage == Stage::RejectedBinding
-            && other
-                .into_iter()
-                .flatten()
-                .zip(proof.baked_reference.into_iter().flatten())
-                .any(|(a, b)| (a - b).abs() >= 1.);
+        let baked_changed = matches!(
+            proof.stage,
+            Stage::OverlapEmpty | Stage::RetiredOverlap | Stage::RejectedBinding
+        ) && other
+            .into_iter()
+            .flatten()
+            .zip(proof.baked_reference.into_iter().flatten())
+            .any(|(a, b)| (a - b).abs() >= 1.);
         if (proof.stage == Stage::Lit && owner[0][0] < owner[1][0] + 20.0)
             || baked_changed
             || owner.into_iter().zip(other).zip(proof.full_red).any(
@@ -486,6 +525,28 @@ fn capture(
                 Stage::BeforeRebind
             }
             Stage::BeforeRebind => {
+                // Overlapping live zero-coverage divides the runtime weights.
+                // Compare its signed, GPU-retired replacement at the same pose.
+                commands.spawn((
+                    Transform::from_scale(Vec3::new(3., 3., 0.4)),
+                    RenderLayers::layer(1),
+                    IrradianceVolumeCoverage,
+                    IrradianceVolume {
+                        voxels: fixture.empty.clone(),
+                        intensity: 1.,
+                        ..default()
+                    },
+                ));
+                Stage::OverlapEmpty
+            }
+            Stage::OverlapEmpty => {
+                #[cfg(feature = "dlaa")]
+                if proof.dlaa {
+                    commands.insert_resource(RetireOverlap(Some(fixture.empty.clone())));
+                }
+                Stage::RetiredOverlap
+            }
+            Stage::RetiredOverlap => {
                 // Native DLAA accumulates history. Give that arm convergence
                 // frames; the plain raster arm rejects on the captured frame.
                 #[cfg(feature = "dlaa")]
@@ -585,6 +646,10 @@ fn capture(
         return;
     }
     proof.requested = true;
+    if proof.stage == Stage::RetiredOverlap {
+        // Apply on the first captured frame with both probe bindings already live.
+        commands.insert_resource(RetireOverlap(Some(fixture.empty.clone())));
+    }
     if proof.stage == Stage::RejectedBinding {
         // Both screenshot targets copy this frame. The still-lit atlas and its
         // original cluster slot remain present and the other owner is untouched.
@@ -651,6 +716,12 @@ fn valid_pixel(stage: Stage, owner: [f64; 3], other: [f64; 3], full_red: f64) ->
     };
     let diffuse = match stage {
         Stage::Lit | Stage::OtherOwner | Stage::BeforeRebind => red > 20.0 && green < 3.0,
+        Stage::OverlapEmpty => {
+            (0.45..0.55).contains(&(srgb_to_linear(red) / full_red)) && green > 10.0
+        }
+        Stage::RetiredOverlap => {
+            (0.97..1.03).contains(&(srgb_to_linear(red) / full_red)) && green < 3.0
+        }
         Stage::RejectedBinding => red < 3.0 && green > 20.0,
         Stage::Stale | Stage::Empty => red < 3.0 && (green - other[1]).abs() < 3.0,
         Stage::Partial => {
@@ -663,7 +734,10 @@ fn valid_pixel(stage: Stage, owner: [f64; 3], other: [f64; 3], full_red: f64) ->
             red < 3.0 && green < 3.0
         }
     };
-    let neighbor = if matches!(stage, Stage::BeforeRebind | Stage::RejectedBinding) {
+    let neighbor = if matches!(
+        stage,
+        Stage::BeforeRebind | Stage::OverlapEmpty | Stage::RetiredOverlap | Stage::RejectedBinding
+    ) {
         other[0] > 20.0 && other[1] < 3.0
     } else {
         other[0] < 3.0 && other[1] > 20.0
