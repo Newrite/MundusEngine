@@ -2,12 +2,14 @@ use bevy::prelude::*;
 use std::{
     num::NonZeroUsize,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 /// Shared only by an explicit fixed HDR capture and its asynchronous readbacks.
 #[derive(Clone, Resource)]
 pub(crate) struct HdrPhases {
     required: NonZeroUsize,
+    origin: Instant,
     samples: Arc<Mutex<Samples>>,
 }
 
@@ -21,8 +23,13 @@ impl HdrPhases {
     pub(crate) fn new(required: NonZeroUsize) -> Self {
         Self {
             required,
+            origin: Instant::now(),
             samples: Default::default(),
         }
+    }
+
+    pub(crate) fn elapsed_us(&self) -> u128 {
+        self.origin.elapsed().as_micros()
     }
 
     fn key(jitter: Option<Vec2>) -> Option<[u32; 2]> {

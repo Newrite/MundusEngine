@@ -69,7 +69,7 @@ def receiver_panel(mesh):
     return bounds
 
 
-def geometry():
+def geometry(turned=False):
     index = json.loads((SOURCE / "index.json").read_text())
     scene = json.loads((SOURCE / "wall.json").read_text())
     config = json.loads(CONFIG.read_text())
@@ -140,6 +140,8 @@ def geometry():
             y = 1-2*(i+0.5)/samples
             r = math.sqrt(1-y*y)
             d = [math.cos(i*2.39996323)*r,y,math.sin(i*2.39996323)*r]
+            if turned:  # World-space Fibonacci directions in the half-turned room's original box axes.
+                d = [-d[0], d[1], -d[2]]
             if d[2] <= 0:
                 continue
             total += d[2]
@@ -158,8 +160,14 @@ def geometry():
         value += mix * direct/total
     value *= linear(bases["donor"]["color"][0])*scene["sun"]["illuminance"]/math.pi
     assert donors > 0 and value > 30
+    if turned:
+        def turn(p):
+            return [32-p[0],p[1],16-p[2]]
+        points = [turn(p) for p in points]
+        camera = turn(camera)
+        region = [(32-region[0][1],32-region[0][0]),region[1],(16-region[2][1],16-region[2][0])]
     return dict(receiver=points[0], control=points[1], field=region, camera=camera, resolution=[width,height], pixels=pixels,
-                exposure=2**(-config['exterior_atmosphere']['exposure_ev100'])/1.2, primary_rays=math.prod(grid)*samples, donor_face=[-1,0,0], receiver_face=[0,0,1],
+                exposure=2**(-config['exterior_atmosphere']['exposure_ev100'])/1.2, primary_rays=math.prod(grid)*samples, donor_face=[1 if turned else -1,0,0], receiver_face=[0,0,-1 if turned else 1],
                 donor_lobe_hits=donors, predicted_plus_z_white_minus_black=value)
 
 

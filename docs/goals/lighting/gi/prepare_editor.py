@@ -1,11 +1,12 @@
 """Prepare editor-native primitives from the certified paged wall receiver geometry."""
 import argparse
+import copy
 import json
 from pathlib import Path
 from wall_geometry import SOURCE, CONFIG, geometry, receiver_panel
 
 
-def prepare(directory):
+def prepare(directory, cut=False):
     directory.mkdir(parents=True, exist_ok=False)
     source = directory / "source/world/portal-lab"
     source.mkdir(parents=True)
@@ -28,6 +29,17 @@ def prepare(directory):
     assert 6 + .25 < expected["field"][0][0]  # moved donor has no overlap either
     holding = dict(version=7, space="holding", placements=[scene["placements"][0]],
                    water_surfaces=[], grass_patches=[])
+    if cut:
+        index["id"] += "-cut"
+        index["spaces"][1]["bounds"] = {"min":[0,0,0], "max":[28,8,16]}
+        holding = copy.deepcopy(scene)
+        holding["space"] = "holding"
+        for placement in holding["placements"]:
+            x,y,z = placement["pose"]["translation"]
+            placement["pose"] = dict(translation=[32-x,y,16-z], rotation=[0,1,0,0])
+        x,y,z = scene["sun"]["direction"]
+        holding["sun"]["direction"] = [-x,y,-z]
+        holding["terrain"]["origin"] = [27,2]
     for path,record in (("index.json",index),("wall.json",scene),("holding.json",holding)):
         (source/path).write_text(json.dumps(record,indent=2)+"\n")
     config["static_mesh_batch_deferred"] = False
@@ -40,4 +52,6 @@ def prepare(directory):
 if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory",type=Path)
-    prepare(p.parse_args().directory)
+    p.add_argument("--cut",action="store_true")
+    args=p.parse_args()
+    prepare(args.directory,args.cut)

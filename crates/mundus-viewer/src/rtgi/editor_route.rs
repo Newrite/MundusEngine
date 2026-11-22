@@ -1,4 +1,5 @@
 //! Native editor regression. All scene mutations go through the normal command and stream systems.
+mod cut;
 use super::{Published, Runtime, authored};
 use crate::{
     Pilot, SceneIndex,
@@ -33,6 +34,7 @@ enum Stage {
     Redone,
     Save,
     Away,
+    Turned,
     Reopened,
 }
 
@@ -54,7 +56,8 @@ pub(crate) fn install(
     base: Arc<Vfs>,
 ) -> Result<(), Box<dyn Error>> {
     let user = user.ok_or("--ray-editor-route requires --editor")?;
-    if app.world().resource::<SceneIndex>().0.id != "rtgi-wall-editor" {
+    let cut = app.world().resource::<SceneIndex>().0.id == "rtgi-wall-editor-cut";
+    if !cut && app.world().resource::<SceneIndex>().0.id != "rtgi-wall-editor" {
         return Err("--ray-editor-route requires the prepared wall editor fixture".into());
     }
     let settings = app
@@ -73,6 +76,9 @@ pub(crate) fn install(
     let phases = HdrPhases::new(count);
     viewport_depth::install(app);
     app.sub_app_mut(RenderApp).insert_resource(phases.clone());
+    if cut {
+        cut::install(app);
+    }
     app.insert_resource(phases)
         .insert_resource(Route {
             base,
@@ -97,6 +103,7 @@ struct Observation<'w, 's> {
     published: Res<'w, Published>,
     authored: Res<'w, authored::State>,
     phases: Res<'w, HdrPhases>,
+    cut: Option<ResMut<'w, cut::Window>>,
     depth: ResMut<'w, ViewportDepth>,
     eye: Query<'w, 's, Entity, With<MainEye>>,
     placements: Query<'w, 's, (&'static PlacementIdentity, &'static Transform)>,
@@ -127,7 +134,17 @@ impl Route {
                 if s.editor.request_or_poll_save()? {
                     info!("ray_editor saved generation={:?}", self.previous);
                     s.pilot.space = AWAY.into();
-                    self.stage = Stage::Away;
+                    if s.cut.is_some() {
+                        s.pilot.pose = Pose {
+                            translation: [13.5, 3., 4.],
+                            rotation: [0., 1., 0., 0.],
+                        };
+                        s.pilot.crossings += 1;
+                        self.stage = Stage::Turned;
+                        self.mark(s, "Turned")?;
+                    } else {
+                        self.stage = Stage::Away;
+                    }
                 }
                 return Ok(false);
             }
@@ -143,28 +160,7 @@ impl Route {
                 {
                     return Err("departed wall still publishes irradiance".into());
                 }
-                // A fresh editor reads the saved commands only from the newly published pack.
-                let loose = Vfs::new(vec![Mount::loose(&self.user)?]);
-                let stats = mundus_vfs::publish(&loose, &self.pack)?;
-                let packed = Vfs::new(vec![Mount::packed(&self.pack)?]);
-                if packed.read(USER_LAYER_KEY)? != loose.read(USER_LAYER_KEY)? {
-                    return Err("packed layer differs".into());
-                }
-                let reopened = WorldEditor::open_index(|key| {
-                    if key == USER_LAYER_KEY {
-                        packed.read(key)
-                    } else {
-                        self.base.read(key)
-                    }
-                })?;
-                *s.index = SceneIndex::new(Arc::new(reopened.index().clone()));
-                *s.editor = Editor::new(reopened, self.user.clone());
-                s.pilot.space = WALL.into();
-                self.stage = Stage::Reopened;
-                info!(
-                    "ray_editor reopened packed_entries={} evicted_generation={:?}",
-                    stats.written_entries, self.previous
-                );
+                self.reopen(s)?;
                 return Ok(false);
             }
             _ => {}
@@ -183,12 +179,17 @@ impl Route {
         let Some(input) = &s.authored.ready else {
             return Ok(false);
         };
-        let Some((root, manifest)) = s.stream.authored_ray_scene(WALL) else {
+        let space = if self.stage == Stage::Turned {
+            AWAY
+        } else {
+            WALL
+        };
+        let Some((root, manifest)) = s.stream.authored_ray_scene(space) else {
             return Ok(false);
         };
-        if volume.owner.space != WALL
+        if volume.owner.space != space
             || volume.owner.exterior_revision != s.authored.serial
-            || volume.owner.revision != s.stream.room_revision(WALL)
+            || volume.owner.revision != s.stream.room_revision(space)
             || !Arc::ptr_eq(manifest, &input.manifest)
         {
             return Err("bound field does not own the current editor manifest".into());
@@ -212,30 +213,32 @@ impl Route {
         let room = s
             .editor
             .world
-            .scene(WALL)
+            .scene(space)
             .ok_or("current editor room missing")?;
         let donor = room
             .placements
             .iter()
             .find(|p| p.id == DONOR)
             .ok_or("current donor missing")?;
-        let expected = if matches!(self.stage, Stage::Baseline | Stage::Undone) {
+        let expected = if self.stage == Stage::Turned {
+            [6.75, 4., 7.5]
+        } else if matches!(self.stage, Stage::Baseline | Stage::Undone) {
             ORIGINAL
         } else {
             MOVED
         };
         let matches_raster = s.placements.iter().any(|(id, t)| {
-            &*id.space == WALL && id.record.id == DONOR && t.translation.to_array() == expected
+            &*id.space == space && id.record.id == DONOR && t.translation.to_array() == expected
         });
         if donor.pose.translation != expected || !matches_raster {
             return Err("saved donor pose and raster draw disagree".into());
         }
         info!(
-            "ray_editor sample stage={:?} generation={generation} source_generation={} room_revision={} editor_revision={} root={root:?} donor={expected:?} field_min={:?} field_max={:?}",
+            "ray_editor sample stage={:?} generation={generation} source_generation={} room_revision={} editor_revision={} root={root:?} donor={expected:?} field_min={:?} field_max={:?} space={space}",
             self.stage,
             s.authored.serial,
             volume.owner.revision,
-            s.editor.world.scene_revision(WALL),
+            s.editor.world.scene_revision(space),
             input.region.field.min,
             input.region.field.max
         );
@@ -271,9 +274,66 @@ impl Route {
                 Stage::Redone
             }
             Stage::Redone => Stage::Save,
+            Stage::Turned => {
+                self.reopen(s)?;
+                return Ok(false);
+            }
             Stage::Reopened => return Ok(true),
             _ => unreachable!(),
         };
+        match self.stage {
+            Stage::Moved => self.mark(s, "Moved")?,
+            Stage::Undone => self.mark(s, "Undone")?,
+            Stage::Redone => self.mark(s, "Redone")?,
+            _ => {}
+        }
         Ok(false)
+    }
+
+    fn mark(&self, s: &mut Observation, stage: &'static str) -> Result<(), Box<dyn Error>> {
+        if let Some(cut) = s.cut.as_deref_mut() {
+            cut.start(
+                stage,
+                self.previous.unwrap(),
+                s.eye.single()?,
+                &s.pilot,
+                &s.phases,
+            );
+        }
+        Ok(())
+    }
+
+    fn reopen(&mut self, s: &mut Observation) -> Result<(), Box<dyn Error>> {
+        if s.stream.resident_names().any(|x| x == WALL) || s.editor.world.scene(WALL).is_some() {
+            return Err("wall was not evicted before packed reopen".into());
+        }
+        // A fresh editor reads the saved commands only from the newly published pack.
+        let loose = Vfs::new(vec![Mount::loose(&self.user)?]);
+        let stats = mundus_vfs::publish(&loose, &self.pack)?;
+        let packed = Vfs::new(vec![Mount::packed(&self.pack)?]);
+        if packed.read(USER_LAYER_KEY)? != loose.read(USER_LAYER_KEY)? {
+            return Err("packed layer differs".into());
+        }
+        let reopened = WorldEditor::open_index(|key| {
+            if key == USER_LAYER_KEY {
+                packed.read(key)
+            } else {
+                self.base.read(key)
+            }
+        })?;
+        *s.index = SceneIndex::new(Arc::new(reopened.index().clone()));
+        *s.editor = Editor::new(reopened, self.user.clone());
+        s.pilot.space = WALL.into();
+        if s.cut.is_some() {
+            s.pilot.pose = s.index.0.spawn.pose;
+            s.pilot.crossings += 1;
+        }
+        self.stage = Stage::Reopened;
+        self.mark(s, "Reopened")?;
+        info!(
+            "ray_editor reopened packed_entries={} evicted_generation={:?}",
+            stats.written_entries, self.previous
+        );
+        Ok(())
     }
 }

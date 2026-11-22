@@ -1,10 +1,12 @@
 param(
     [Parameter(Mandatory)][string]$Viewer,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [switch]$Cut
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Viewer).Path
-python -B (Join-Path $PSScriptRoot 'prepare_editor.py') $OutputDirectory
+$mode = if ($Cut) { @('--cut') } else { @() }
+python -B (Join-Path $PSScriptRoot 'prepare_editor.py') $OutputDirectory @mode
 if ($LASTEXITCODE -ne 0) { throw 'Editor fixture preflight failed.' }
 $out = (Resolve-Path -LiteralPath $OutputDirectory).Path
 $source = Join-Path $out 'source'
@@ -13,6 +15,17 @@ $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
 $env:NO_COLOR = '1'
 $inputs = @($exe, (Join-Path (Split-Path $exe) 'nvngx_dlss.dll'),
     (Join-Path $out 'normal.json'), (Join-Path $out 'muted.json'))
+if ($Cut) {
+    $inputs += @($PSCommandPath)
+    $inputs += @('prepare_editor.py','compare_editor.py','wall_geometry.py','compare_wall.py','compare_hdr.py','wall-hdr.json' |
+        ForEach-Object { Join-Path $PSScriptRoot $_ })
+    $manifest = Join-Path (Split-Path $exe) 'binary.json'
+    if (Test-Path -LiteralPath $manifest) {
+        $build = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
+        if ($build.viewer.sha256 -ne (Get-FileHash -LiteralPath $exe).Hash) { throw 'Viewer differs from its build receipt.' }
+        Copy-Item -LiteralPath $manifest -Destination (Join-Path $out 'binary.json')
+    }
+}
 $inputs += @(Get-ChildItem -LiteralPath $source -File -Recurse | Select-Object -ExpandProperty FullName)
 foreach ($arm in @('a1','b1','b2','a2')) {
     $cfg = if ($arm.StartsWith('a')) { 'muted.json' } else { 'normal.json' }
@@ -23,5 +36,5 @@ foreach ($arm in @('a1','b1','b2','a2')) {
     $inputs += @((Join-Path $user 'world/portal-lab/edits.json'), (Join-Path $dir 'saved-layer-pack/active.idx'))
 }
 Get-FileHash -LiteralPath $inputs | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'hashes.json')
-python -B (Join-Path $PSScriptRoot 'compare_editor.py') $out | Tee-Object -FilePath (Join-Path $out 'comparison.json')
+python -B (Join-Path $PSScriptRoot 'compare_editor.py') $out @mode | Tee-Object -FilePath (Join-Path $out 'comparison.json')
 exit $LASTEXITCODE
