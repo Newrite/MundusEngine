@@ -141,3 +141,6 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 @group(1) @binding(6) var clustered_decal_textures: binding_array<texture_2d<f32>, 8u>;
 @group(1) @binding(7) var clustered_decal_sampler: sampler;
 }
+
+@if(SUN_FOG_WATER)
+@group(1) @binding(8) var sun_fog_water_prefix: texture_2d<f32>;

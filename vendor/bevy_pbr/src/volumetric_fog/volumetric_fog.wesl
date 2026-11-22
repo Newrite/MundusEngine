@@ -71,6 +71,7 @@ struct VolumetricFog {
     sun_distance: f32,
     sun_extinction: f32,
     sun_scattering_albedo: f32,
+    water_plane_height: f32,
 }
 
 @group(1) @binding(0) var<uniform> volumetric_fog: VolumetricFog;
@@ -114,7 +115,16 @@ fn henyey_greenstein(neg_LdotV: f32) -> f32 {
 }
 
 @if(SUN_ONLY)
-fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> vec4<f32> {
+struct SunFogIntegration {
+    medium: vec4<f32>,
+    @if(SUN_WATER_PREFIX)
+    water: vec4<f32>,
+}
+
+@if(SUN_ONLY)
+fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
+    var result: SunFogIntegration;
+    result.medium.a = 1.0;
     let required_flags = DIRECTIONAL_LIGHT_FLAGS_VOLUMETRIC_BIT | DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT;
     var sun_index = lights.n_directional_lights;
     for (var index = 0u; index < lights.n_directional_lights; index += 1u) {
@@ -128,7 +138,7 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> vec4<f32> {
     let steps = volumetric_fog.step_count;
     let extinction = volumetric_fog.sun_extinction;
     if (sun_index == lights.n_directional_lights || steps == 0u || extinction <= 0.0) {
-        return vec4(0.0, 0.0, 0.0, 1.0);
+        return result;
     }
     let sun = &lights.directional_lights[sun_index];
 
@@ -137,13 +147,27 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> vec4<f32> {
     let origin = position_view_to_world(vec3(0.0));
     let last_split = (*sun).cascades[(*sun).num_cascades - 1u].far_bound;
     var ray_length = min(volumetric_fog.sun_distance, last_split / -ray_view.z);
+    @if(SUN_WATER_PREFIX)
+    var opaque_distance = 3.402823e+38;
     // Cleared reverse-Z is the sky. Unproject only actual opaque depth.
     if (depth > 0.0) {
         let position_view = position_ndc_to_view(vec3(ndc_xy, depth));
         ray_length = min(ray_length, position_view.z / ray_view.z);
+        @if(SUN_WATER_PREFIX)
+        opaque_distance = position_view.z / ray_view.z;
     }
     if (ray_length <= 0.0) {
-        return vec4(0.0, 0.0, 0.0, 1.0);
+        return result;
+    }
+
+    @if(SUN_WATER_PREFIX)
+    var water_length = -1.0;
+    @if(SUN_WATER_PREFIX)
+    if (abs(ray_world.y) > 1e-6) {
+        let water_distance = (volumetric_fog.water_plane_height - origin.y) / ray_world.y;
+        if (water_distance > 0.0 && water_distance <= opaque_distance) {
+            water_length = min(water_distance, ray_length);
+        }
     }
 
     let step_length = ray_length / f32(steps);
@@ -162,6 +186,7 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> vec4<f32> {
     var cascade_far = (*sun).cascades[0u].far_bound;
 
     for (var step = 0u; step < steps; step += 1u) {
+        var in_scattering = vec3(0.0);
         let distance = (f32(step) + 0.5) * step_length;
         let view_depth = -(distance * ray_view.z);
         // Midpoints are ordered by view depth. Keep the current split and only
@@ -187,23 +212,38 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> vec4<f32> {
                         incident *= sample_transmittance_lut(radius, mu_light) *
                             calculate_visible_sun_ratio(atmosphere, radius, mu_light, (*sun).sun_disk_angular_size);
                     }
-                    radiance += incident * (transmittance * visibility);
+                    in_scattering = incident * (transmittance * visibility);
                 }
             }
         }
+        @if(SUN_WATER_PREFIX)
+        if (water_length >= 0.0 && result.water.a == 0.0 && water_length <= f32(step + 1u) * step_length) {
+            // Use this segment's visibility for its partial integral, with
+            // exactly the same Beer law as the opaque endpoint.
+            let partial_depth = extinction * clamp(water_length - f32(step) * step_length, 0.0, step_length);
+            let partial_opacity = select(1.0 - exp(-partial_depth), partial_depth * (1.0 - 0.5 * partial_depth), partial_depth < 0.001);
+            let ratio = partial_opacity / max(step_opacity, 1e-30);
+            result.water = vec4(radiance + ratio * in_scattering, 1.0 + exp(-extinction * water_length));
+        }
+        radiance += in_scattering;
         transmittance *= step_transmittance;
         if (transmittance < 0.001) {
             break;
         }
     }
-    return vec4(radiance, exp(-extinction * ray_length));
+    @if(SUN_WATER_PREFIX)
+    if (water_length >= 0.0 && result.water.a == 0.0) {
+        result.water = vec4(radiance, 1.0 + exp(-extinction * water_length));
+    }
+    result.medium = vec4(radiance, exp(-extinction * ray_length));
+    return result;
 }
 
 @if(SUN_ONLY && !SUN_HALF_RESOLUTION)
 @fragment
 fn sun_fog_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let depth = textureLoad(depth_texture, vec2<i32>(position.xy), 0);
-    let fog = integrate_sun_fog(frag_coord_to_ndc(position).xy, depth);
+    let fog = integrate_sun_fog(frag_coord_to_ndc(position).xy, depth).medium;
     return vec4(fog.rgb, 1.0 - fog.a);
 }
 
@@ -211,6 +251,8 @@ fn sun_fog_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4
 struct SunFogHalfResolution {
     @location(0) medium: vec4<f32>,
     @location(1) near_depth: f32,
+    @if(SUN_WATER_PREFIX)
+    @location(2) water_prefix: vec4<f32>,
 }
 
 @if(SUN_HALF_RESOLUTION)
@@ -238,7 +280,11 @@ fn sun_fog_half_fragment(@builtin(position) position: vec4<f32>) -> SunFogHalfRe
         }
     }
     let ndc = uv_to_ndc(ray_sample / viewport.zw);
-    return SunFogHalfResolution(integrate_sun_fog(ndc, near_depth), near_depth);
+    let fog = integrate_sun_fog(ndc, near_depth);
+    @if(SUN_WATER_PREFIX)
+    return SunFogHalfResolution(fog.medium, near_depth, fog.water);
+    @else
+    return SunFogHalfResolution(fog.medium, near_depth);
 }
 
 @if(!SUN_ONLY)

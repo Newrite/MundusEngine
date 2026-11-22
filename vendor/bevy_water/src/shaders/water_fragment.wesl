@@ -36,6 +36,9 @@ import package::shaders::water_functions as water_fn;
 @if(WATER_SCREEN_REFLECTION && !PREPASS_PIPELINE)
 import package::shaders::water_reflection::reflected_radiance;
 
+@if(SUN_FOG_WATER && AUTHORED_WATER_SURFACE && !PREPASS_PIPELINE)
+import bevy_pbr::render::mesh_view_bindings::{sun_fog_water_prefix, view};
+
 @fragment
 fn fragment(
 @if(MESHLET_MESH_MATERIAL_PASS)
@@ -137,6 +140,16 @@ fn fragment(
   } else {
     out.color = pbr_input.material.base_color;
   }
+
+@if(SUN_FOG_WATER && AUTHORED_WATER_SURFACE && !PREPASS_PIPELINE) {
+  // The opaque view already contains its own fog. Fog the water source
+  // radiance to its surface before applying the material's ordinary alpha.
+  let local_pixel = vec2<i32>(in.position.xy - view.main_pass_viewport.xy);
+  let prefix = textureLoad(sun_fog_water_prefix, local_pixel / 2, 0);
+  if (prefix.a >= 1.0) {
+    out.color = vec4(prefix.rgb + (prefix.a - 1.0) * out.color.rgb, out.color.a);
+  }
+}
 
   // apply in-shader post processing (fog, alpha-premultiply, and also tonemapping, debanding if the camera is non-hdr)
   // note this does not include fullscreen postprocessing effects like bloom.

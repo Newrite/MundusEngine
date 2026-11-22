@@ -99,6 +99,7 @@ impl Plugin for OpaqueSnapshotPlugin {
                 .add_systems(
                     Core3d,
                     capture
+                        .in_set(OpaqueSnapshotPass)
                         .after(main_opaque_pass_3d)
                         .before(crate::main_transmissive_pass_3d)
                         .before(main_transparent_pass_3d)
@@ -107,6 +108,9 @@ impl Plugin for OpaqueSnapshotPlugin {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
+pub(crate) struct OpaqueSnapshotPass;
 
 /// Opaque color/depth storage owned by one extracted camera entity.
 #[derive(Component)]

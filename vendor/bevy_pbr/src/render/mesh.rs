@@ -400,6 +400,7 @@ pub fn check_views_need_specialization(
             Has<ContactShadows>,
             Has<OpaqueSnapshot>,
             Has<PlanarWaterReceiver>,
+            Option<&crate::SunVolumetricFog>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -419,7 +420,7 @@ pub fn check_views_need_specialization(
         projection,
         distance_fog,
         (has_environment_maps, has_irradiance_volumes),
-        (has_oit, has_atmosphere, has_ssr, has_contact_shadows, has_opaque_snapshot, has_planar),
+        (has_oit, has_atmosphere, has_ssr, has_contact_shadows, has_opaque_snapshot, has_planar, sun_fog),
     ) in views.iter_mut()
     {
         seen_views.insert(view.retained_view_entity);
@@ -475,6 +476,9 @@ pub fn check_views_need_specialization(
         }
         if has_opaque_snapshot {
             view_key |= MeshPipelineKey::OPAQUE_SNAPSHOT;
+        }
+        if sun_fog.is_some_and(|fog| fog.water_plane_height.is_some()) {
+            view_key |= MeshPipelineKey::SUN_FOG_WATER;
         }
 
         if view.invert_culling {
@@ -3149,7 +3153,8 @@ bitflags::bitflags! {
         const CONTACT_SHADOWS                   = 1 << 24;
         const OPAQUE_SNAPSHOT                   = 1 << 25;
         const PLANAR_WATER                      = 1 << 26;
-        const LAST_FLAG                         = Self::PLANAR_WATER.bits();
+        const SUN_FOG_WATER                     = 1 << 27;
+        const LAST_FLAG                         = Self::SUN_FOG_WATER.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3724,6 +3729,9 @@ impl SpecializedMeshPipeline for MeshPipeline {
         }
         if key.contains(MeshPipelineKey::OPAQUE_SNAPSHOT) {
             shader_defs.push("OPAQUE_SNAPSHOT".into());
+        }
+        if key.contains(MeshPipelineKey::SUN_FOG_WATER) {
+            shader_defs.push("SUN_FOG_WATER".into());
         }
 
         let blur_quality =
