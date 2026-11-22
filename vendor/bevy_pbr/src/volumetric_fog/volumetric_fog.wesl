@@ -158,11 +158,19 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> vec4<f32> {
     let sun_radiance = (*sun).color.rgb * (view.exposure * phase * volumetric_fog.sun_scattering_albedo * step_opacity);
     var radiance = vec3(0.0);
     var transmittance = 1.0;
+    var cascade = 0u;
+    var cascade_far = (*sun).cascades[0u].far_bound;
 
     for (var step = 0u; step < steps; step += 1u) {
         let distance = (f32(step) + 0.5) * step_length;
-        let cascade = get_cascade_index(sun_index, distance * ray_view.z);
-        if (cascade < (*sun).num_cascades) {
+        let view_depth = -(distance * ray_view.z);
+        // Midpoints are ordered by view depth. Keep the current split and only
+        // read a new bound when a sample crosses it.
+        while (view_depth >= cascade_far && cascade + 1u < (*sun).num_cascades) {
+            cascade += 1u;
+            cascade_far = (*sun).cascades[cascade].far_bound;
+        }
+        if (view_depth < cascade_far) {
             let point_world = origin + ray_world * distance;
             let light_local = world_to_directional_light_local(sun_index, cascade, vec4(point_world + depth_offset, 1.0));
             // Unknown coverage contributes no direct scattering.
