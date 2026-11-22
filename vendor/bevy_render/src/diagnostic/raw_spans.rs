@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[derive(Debug)]
 pub struct RawGpuSpan {
     pub ordinal: usize,
+    /// Subsystem explicitly recorded on a pending command encoder by its producer.
+    pub pending_owner: Option<&'static str>,
     pub path: String,
     pub kind: &'static str,
     pub begin: Option<u64>,

@@ -2,7 +2,9 @@
 pub mod raw_vulkan_init;
 mod render_context;
 mod render_device;
+mod submission;
 mod wgpu_wrapper;
+pub use submission::{QueueSubmitSnapshot, RenderQueue};
 
 pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
@@ -25,7 +27,7 @@ use bevy_log::{debug, info, warn};
 use bevy_render::camera::ExtractedCamera;
 use bevy_window::RawHandleWrapperHolder;
 use wgpu::{
-    Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance, Queue,
+    Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance,
     RequestAdapterOptions, Trace,
 };
 
@@ -138,10 +140,6 @@ pub fn render_system(
 }
 
 wgpu_wrapper! {
-    /// This queue is used to enqueue tasks for the GPU to execute asynchronously.
-    #[derive(Resource, Clone)]
-    pub struct RenderQueue(Queue);
-
     /// The handle to the physical device being used for rendering.
     /// See [`Adapter`] for more info.
     #[derive(Resource, Clone, Debug)]

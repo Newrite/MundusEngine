@@ -182,8 +182,23 @@ pub trait RecordDiagnostics: Send + Sync {
         P: Pass,
         N: Into<Cow<'static, str>>,
     {
+        self.pass_span_with_pending_owner(pass, name, None)
+    }
+
+    /// Records a span whose producer sends this encoder through PendingCommandBuffers.
+    /// A capture can attribute it only after confirming the actual drain and queue submit.
+    fn pass_span_with_pending_owner<P, N>(
+        &self,
+        pass: &mut P,
+        name: N,
+        owner: Option<&'static str>,
+    ) -> PassSpanGuard<'_, Self, P>
+    where
+        P: Pass,
+        N: Into<Cow<'static, str>>,
+    {
         let name = name.into();
-        self.begin_pass_span(pass, name.clone());
+        self.begin_pass_span(pass, name.clone(), owner);
         PassSpanGuard {
             recorder: self,
             name,
@@ -212,7 +227,12 @@ pub trait RecordDiagnostics: Send + Sync {
     fn end_time_span<E: WriteTimestamp>(&self, encoder: &mut E);
 
     #[doc(hidden)]
-    fn begin_pass_span<P: Pass>(&self, pass: &mut P, name: Cow<'static, str>);
+    fn begin_pass_span<P: Pass>(
+        &self,
+        pass: &mut P,
+        name: Cow<'static, str>,
+        pending_owner: Option<&'static str>,
+    );
 
     #[doc(hidden)]
     fn end_pass_span<P: Pass>(&self, pass: &mut P);
@@ -294,9 +314,14 @@ impl<T: RecordDiagnostics> RecordDiagnostics for Option<Arc<T>> {
         }
     }
 
-    fn begin_pass_span<P: Pass>(&self, pass: &mut P, name: Cow<'static, str>) {
+    fn begin_pass_span<P: Pass>(
+        &self,
+        pass: &mut P,
+        name: Cow<'static, str>,
+        pending_owner: Option<&'static str>,
+    ) {
         if let Some(recorder) = &self {
-            recorder.begin_pass_span(pass, name);
+            recorder.begin_pass_span(pass, name, pending_owner);
         }
     }
 
@@ -338,9 +363,14 @@ impl<'a, T: RecordDiagnostics> RecordDiagnostics for Option<&'a T> {
         }
     }
 
-    fn begin_pass_span<P: Pass>(&self, pass: &mut P, name: Cow<'static, str>) {
+    fn begin_pass_span<P: Pass>(
+        &self,
+        pass: &mut P,
+        name: Cow<'static, str>,
+        pending_owner: Option<&'static str>,
+    ) {
         if let Some(recorder) = self {
-            recorder.begin_pass_span(pass, name);
+            recorder.begin_pass_span(pass, name, pending_owner);
         }
     }
 

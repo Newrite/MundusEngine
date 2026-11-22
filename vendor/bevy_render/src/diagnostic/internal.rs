@@ -227,8 +227,14 @@ impl RecordDiagnostics for DiagnosticsRecorder {
         self.current_frame_lock().end_time_span(encoder);
     }
 
-    fn begin_pass_span<P: Pass>(&self, pass: &mut P, span_name: Cow<'static, str>) {
-        self.current_frame_lock().begin_pass(pass, span_name);
+    fn begin_pass_span<P: Pass>(
+        &self,
+        pass: &mut P,
+        span_name: Cow<'static, str>,
+        pending_owner: Option<&'static str>,
+    ) {
+        self.current_frame_lock()
+            .begin_pass(pass, span_name, pending_owner);
     }
 
     fn end_pass_span<P: Pass>(&self, pass: &mut P) {
@@ -238,6 +244,7 @@ impl RecordDiagnostics for DiagnosticsRecorder {
 
 struct SpanRecord {
     thread_id: ThreadId,
+    pending_owner: Option<&'static str>,
     path_range: Range<usize>,
     pass_kind: Option<PassKind>,
     begin_timestamp_index: Option<u32>,
@@ -422,6 +429,7 @@ impl FrameData {
 
         self.open_spans.push(SpanRecord {
             thread_id,
+            pending_owner: None,
             path_range,
             pass_kind,
             begin_timestamp_index: None,
@@ -485,13 +493,19 @@ impl FrameData {
         span.end_instant = Some(Instant::now());
     }
 
-    fn begin_pass<P: Pass>(&mut self, pass: &mut P, name: Cow<'static, str>) {
+    fn begin_pass<P: Pass>(
+        &mut self,
+        pass: &mut P,
+        name: Cow<'static, str>,
+        pending_owner: Option<&'static str>,
+    ) {
         let begin_instant = Instant::now();
 
         let begin_timestamp_index = self.write_timestamp(pass, true);
         let pipeline_statistics_index = self.write_pipeline_statistics(pass);
 
         let span = self.open_span(Some(P::KIND), name);
+        span.pending_owner = pending_owner;
         span.begin_instant = Some(begin_instant);
         span.begin_timestamp_index = begin_timestamp_index;
         span.pipeline_statistics_index = pipeline_statistics_index;
@@ -681,6 +695,7 @@ impl FrameData {
                 };
                 result.spans.push(RawGpuSpan {
                     ordinal,
+                    pending_owner: span.pending_owner,
                     path: parts.join("/"),
                     kind: match span.pass_kind {
                         Some(PassKind::Render) => "render",

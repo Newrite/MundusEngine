@@ -24,6 +24,7 @@ use wgpu::CommandBuffer;
 #[derive(Default)]
 struct PendingCommandBuffersInner {
     commands: Vec<PendingCommandBuffer>,
+    observed_drains: Option<u64>,
 }
 
 enum PendingCommandBuffer {
@@ -75,6 +76,9 @@ impl PendingCommandBuffers {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
+        if !self.0.commands.is_empty() && let Some(count) = &mut self.0.observed_drains {
+            *count += 1;
+        }
         let commands = self.0.commands.drain(..);
 
         #[cfg(target_arch = "wasm32")]
@@ -86,6 +90,16 @@ impl PendingCommandBuffers {
         {
             finish_parallel(commands)
         }
+    }
+
+    /// Starts counting nonempty drains of this pending buffer list.
+    pub fn observe_drains(&mut self) -> u64 {
+        *self.0.observed_drains.get_or_insert(0)
+    }
+
+    /// Number of nonempty drains since the observer was installed.
+    pub fn observed_drains(&self) -> Option<u64> {
+        self.0.observed_drains
     }
 
     pub fn is_empty(&self) -> bool {

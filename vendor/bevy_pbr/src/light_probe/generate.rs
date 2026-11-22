@@ -782,7 +782,11 @@ pub fn downsampling_system(
                         timestamp_writes: None,
                     });
 
-            let pass_span = diagnostics.pass_span(&mut compute_pass, "lightprobe_copy");
+            let pass_span = diagnostics.pass_span_with_pending_owner(
+                &mut compute_pass,
+                "lightprobe_copy",
+                Some("environment_map_filter"),
+            );
 
             compute_pass.set_pipeline(copy_pipeline);
             compute_pass.set_bind_group(0, &bind_groups.copy, &[]);
@@ -804,8 +808,11 @@ pub fn downsampling_system(
                         timestamp_writes: None,
                     });
 
-            let pass_span =
-                diagnostics.pass_span(&mut compute_pass, "lightprobe_downsampling_first_pass");
+            let pass_span = diagnostics.pass_span_with_pending_owner(
+                &mut compute_pass,
+                "lightprobe_downsampling_first_pass",
+                Some("environment_map_filter"),
+            );
 
             compute_pass.set_pipeline(downsample_first_pipeline);
             compute_pass.set_bind_group(0, &bind_groups.downsampling_first, &[]);
@@ -827,8 +834,11 @@ pub fn downsampling_system(
                         timestamp_writes: None,
                     });
 
-            let pass_span =
-                diagnostics.pass_span(&mut compute_pass, "lightprobe_downsampling_second_pass");
+            let pass_span = diagnostics.pass_span_with_pending_owner(
+                &mut compute_pass,
+                "lightprobe_downsampling_second_pass",
+                Some("environment_map_filter"),
+            );
 
             compute_pass.set_pipeline(downsample_second_pipeline);
             compute_pass.set_bind_group(0, &bind_groups.downsampling_second, &[]);
@@ -874,7 +884,11 @@ pub fn filtering_system(
                         timestamp_writes: None,
                     });
 
-            let pass_span = diagnostics.pass_span(&mut compute_pass, "lightprobe_radiance_map");
+            let pass_span = diagnostics.pass_span_with_pending_owner(
+                &mut compute_pass,
+                "lightprobe_radiance_map",
+                Some("environment_map_filter"),
+            );
 
             compute_pass.set_pipeline(radiance_pipeline);
 
@@ -905,7 +919,11 @@ pub fn filtering_system(
                         timestamp_writes: None,
                     });
 
-            let irr_span = diagnostics.pass_span(&mut compute_pass, "lightprobe_irradiance_map");
+            let irr_span = diagnostics.pass_span_with_pending_owner(
+                &mut compute_pass,
+                "lightprobe_irradiance_map",
+                Some("environment_map_filter"),
+            );
 
             compute_pass.set_pipeline(irradiance_pipeline);
             compute_pass.set_bind_group(0, &bind_groups.irradiance, &[]);
