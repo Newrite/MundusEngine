@@ -106,8 +106,8 @@ impl PreparedPlacements {
     }
 }
 
-// Only poses can change in the current authoring model. Keep the live root,
-// draw bindings and terrain leases, and publish the matching index in this Update.
+// Pose refresh keeps the live root, draw bindings and terrain leases.
+// Sun edits are applied independently to the existing light in this Update.
 pub(super) fn apply_poses(
     room: &mut Resident,
     space: &str,

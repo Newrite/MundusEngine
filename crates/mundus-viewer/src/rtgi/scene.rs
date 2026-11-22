@@ -457,7 +457,7 @@ pub(super) fn authored(
     let read = Read {
         material: None,
         placements: &source.manifest.placements,
-        sun: source.manifest.context.sun,
+        sun: source.sun,
         bytes: 0,
         start: Instant::now(),
     };

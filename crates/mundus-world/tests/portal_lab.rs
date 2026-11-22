@@ -189,19 +189,69 @@ fn rejects_outdated_world_records_and_user_layer_before_reading_scenes() {
         ));
     }
     let layer =
-        br#"{"version":6,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
+        br#"{"version":7,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
     let error = WorldEditor::open(|key| match key {
         USER_LAYER_KEY => Ok(layer.to_vec()),
         WORLD_INDEX_KEY => source(key),
-        _ => panic!("V6 user layer must be rejected before loading scenes"),
+        _ => panic!("V7 user layer must be rejected before loading scenes"),
     })
     .err()
     .unwrap();
     assert!(matches!(
         error,
         WorldError::Resource { key, source }
-            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 6, expected: USER_LAYER_FORMAT_VERSION, .. })
+            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 7, expected: USER_LAYER_FORMAT_VERSION, .. })
     ));
+}
+
+#[test]
+fn v8_sun_overrides_reject_invalid_targets_and_only_replace_selected_fields() {
+    let space = "courtyard";
+    let scene_key = authored_index().space(space).unwrap().scene.clone();
+    let mut raw_scene: Value = serde_json::from_slice(&source(&scene_key).unwrap()).unwrap();
+    let original = SpaceScene::from_bytes(&source(&scene_key).unwrap())
+        .unwrap()
+        .sun
+        .unwrap();
+    raw_scene.as_object_mut().unwrap().remove("sun");
+    let without_sun = serde_json::to_vec(&raw_scene).unwrap();
+    let direction = [0.2, -0.9, -0.35];
+    let read = |suns: Value, has_sun: bool| {
+        let layer = serde_json::to_vec(&json!({
+            "version": USER_LAYER_FORMAT_VERSION, "world": "portal-lab",
+            "portals": [], "placements": [], "terrain_samples": [], "suns": suns
+        }))
+        .unwrap();
+        WorldEditor::open(|key| {
+            if key == USER_LAYER_KEY {
+                Ok(layer.clone())
+            } else if !has_sun && key == scene_key {
+                Ok(without_sun.clone())
+            } else {
+                source(key)
+            }
+        })
+    };
+    let direction_only = json!([{"space": space, "direction": direction}]);
+    let editor = read(direction_only.clone(), true).unwrap();
+    let sun = editor.scene(space).unwrap().sun.unwrap();
+    assert_eq!(sun.direction, direction);
+    assert_eq!(sun.illuminance, original.illuminance);
+    for (suns, has_sun) in [
+        (direction_only, false),
+        (json!([{"space": space}]), true),
+        (json!([{"space": "missing", "direction": direction}]), true),
+        (json!([{"space": space, "direction": [0., 0., 0.]}]), true),
+        (json!([{"space": space, "illumination": 1.0}]), true),
+        (json!([{"space": space, "illuminance": null}]), true),
+        (
+            json!([{"space": space, "direction": direction}, {"space": space, "illuminance": 100.0}]),
+            true,
+        ),
+    ] {
+        let error = read(suns, has_sun).err().expect("invalid sun override");
+        assert!(matches!(error, WorldError::Resource { key, .. } if key == USER_LAYER_KEY));
+    }
 }
 
 #[test]
@@ -318,7 +368,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
     let mut layer = json!({
         "version": USER_LAYER_FORMAT_VERSION, "world": &index.id,
         "portals": [{ "id": &index.portals[0].id, "b": endpoint, "half_size": [1.1, 1.6] }],
-        "placements": [], "terrain_samples": []
+        "placements": [], "terrain_samples": [], "suns": []
     });
     inputs.insert(
         USER_LAYER_KEY.to_owned(),
@@ -994,7 +1044,7 @@ fn rejects_bad_user_layers_instead_of_cooking_the_base() {
     for (space, coordinate) in [("missing", [3, 2]), ("courtyard", [70, 2])] {
         let invalid = json!({
             "version": USER_LAYER_FORMAT_VERSION, "world": &index.id,
-            "portals": [], "placements": [],
+            "portals": [], "placements": [], "suns": [],
             "terrain_samples": [{ "space": space, "coordinate": coordinate,
                 "sample": { "height": 1.0, "material": 0 } }]
         });
@@ -1199,7 +1249,7 @@ fn open_with_layer(layer: &Value) -> WorldEditor {
 
 fn inherited_placement(id: &str) -> Value {
     json!({
-        "version": USER_LAYER_FORMAT_VERSION, "world": "portal-lab", "portals": [], "terrain_samples": [],
+        "version": USER_LAYER_FORMAT_VERSION, "world": "portal-lab", "portals": [], "terrain_samples": [], "suns": [],
         "placements": [{ "space": "observatory", "id": id,
             "pose": { "translation": [-1.25, 0.9, -2.1], "rotation": [0.0,0.0,0.0,1.0] } }]
     })

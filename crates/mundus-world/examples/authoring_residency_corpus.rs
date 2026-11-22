@@ -180,6 +180,7 @@ fn prepare(root: &Path, space_count: usize) -> Result<(), Box<dyn Error>> {
         "world": index.id,
         "portals": [],
         "placements": [{ "space": final_space, "id": MARKER, "pose": INHERITED_MARKER_POSE }],
+        "suns": [],
         "terrain_samples": [{
             "space": final_space,
             "coordinate": SIGNED_ZERO_SAMPLE,

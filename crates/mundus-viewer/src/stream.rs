@@ -235,6 +235,8 @@ struct Resident {
     water_draws: Vec<RenderDrawAsset>,
     coverage_ready: bool,
     sun: Option<Entity>,
+    pending_sun: Option<Sun>,
+    sun_revision: u64,
     root: Entity,
     layer: usize,
     revision: u64,
@@ -605,6 +607,12 @@ impl Stream {
         }
     }
 
+    pub(crate) fn sun_changed(&mut self, space: &str, sun: Sun) {
+        if let Some(room) = self.resident.get_mut(space) {
+            room.pending_sun = Some(sun);
+        }
+    }
+
     /// Whole-room capture admission. Paged terrain/placements and assets with
     /// view-dependent LOD need a separate probe residency owner before capture.
     pub(crate) fn local_probe_room(&self, space: &str) -> Option<(Entity, u64, usize)> {
@@ -614,17 +622,34 @@ impl Stream {
             && room.pages.is_none()
             && room.placements.mesh_groups.is_empty()
             && room.placements.texture_slots.is_empty())
-        .then_some((room.root, room.revision, room.placements.assets.len()))
+        .then_some((
+            room.root,
+            room.revision.max(room.sun_revision),
+            room.placements.assets.len(),
+        ))
     }
 
     pub(crate) fn room_revision(&self, space: &str) -> u64 {
+        self.resident
+            .get(space)
+            .map_or(0, |r| r.requested_revision.max(r.sun_revision))
+    }
+
+    fn requested_placement_revision(&self, space: &str) -> u64 {
         self.resident.get(space).map_or(0, |r| r.requested_revision)
     }
 
     pub(crate) fn reflection_room(&self, space: &str) -> Option<(Entity, u64, u64)> {
         let room = self.resident.get(space)?;
-        let terrain_epoch = self.terrain_changes.get(space).map_or(0, |changes| changes.0);
-        Some((room.root, room.requested_revision, terrain_epoch))
+        let terrain_epoch = self
+            .terrain_changes
+            .get(space)
+            .map_or(0, |changes| changes.0);
+        Some((
+            room.root,
+            room.requested_revision.max(room.sun_revision),
+            terrain_epoch,
+        ))
     }
 
     pub fn terrain_changed(
@@ -1179,6 +1204,8 @@ impl Stream {
                 layer: 1,
                 revision: self.revision,
                 requested_revision: self.revision,
+                pending_sun: None,
+                sun_revision: 0,
                 preparation: Preparation::default(),
                 placements: PlacementDraws::empty(root),
                 pages: None,
@@ -1405,6 +1432,40 @@ fn drawable_eyes(
             .is_none_or(|loaded| loaded && has_bind_groups(eye))
             .then_some(eye)
     })
+}
+
+/// Apply only the light state, leaving the resident root and draw leases current.
+pub(crate) fn apply_sun_edits(
+    mut stream: ResMut<Stream>,
+    mut lights: Query<(&mut Transform, &mut DirectionalLight)>,
+) {
+    let stream = &mut *stream;
+    for (space, room) in &mut stream.resident {
+        let Some(sun) = room.pending_sun else {
+            continue;
+        };
+        let Some(entity) = room.sun else {
+            continue;
+        };
+        let Ok((pose, light)) = lights.get_mut(entity) else {
+            continue;
+        };
+        let started = Instant::now();
+        room.pending_sun = None;
+        pose.map_unchanged(|pose| &mut pose.rotation)
+            .set_if_neq(environment::sun_transform(&sun).rotation);
+        light
+            .map_unchanged(|light| &mut light.illuminance)
+            .set_if_neq(sun.illuminance);
+        stream.revision += 1;
+        room.sun_revision = stream.revision;
+        info!(
+            %space, ?entity, root = ?room.root, direction = ?sun.direction, illuminance = sun.illuminance,
+            sun_revision = room.sun_revision, placement_revision = room.revision,
+            apply_us = started.elapsed().as_micros(),
+            "authored sun applied"
+        );
+    }
 }
 
 #[expect(
@@ -1682,7 +1743,7 @@ pub fn stream_spaces(
     let primary_demand = stream
         .held_skins
         .get(&pilot.space)
-        .filter(|h| h.revision == stream.room_revision(&pilot.space))
+        .filter(|h| h.revision == stream.requested_placement_revision(&pilot.space))
         .map(|h| h.bytes);
     let budget = u128::from(stream.skin_settings.pose_bytes);
     if let Some(required) = primary_demand
@@ -1775,7 +1836,7 @@ pub fn stream_spaces(
     let requested = stream
         .inflight
         .as_ref()
-        .map_or(0, |l| stream.room_revision(&l.space));
+        .map_or(0, |l| stream.requested_placement_revision(&l.space));
     if let Some(load) = stream.inflight.as_mut() {
         load.cancelled |= !wanted(&load.space)
             || load.revision != requested
@@ -1952,6 +2013,8 @@ pub fn stream_spaces(
                             layer,
                             revision: load.revision,
                             requested_revision: load.revision,
+                            pending_sun: None,
+                            sun_revision: 0,
                             preparation: Preparation::default(),
                             placements,
                             pages: room.page_source.map(PageRoom::new),
@@ -2012,7 +2075,8 @@ pub fn stream_spaces(
         .find(|s| {
             (*s == pilot.space || stream.resident.contains_key(&pilot.space))
                 && !stream.held_skins.get(*s).is_some_and(|h| {
-                    h.revision == stream.room_revision(s) && h.bytes > stream.available_pose_bytes()
+                    h.revision == stream.requested_placement_revision(s)
+                        && h.bytes > stream.available_pose_bytes()
                 })
                 && !stream.failed.contains_key(*s)
                 && !stream
@@ -2092,7 +2156,7 @@ pub fn stream_spaces(
     let load = Load {
         id: u64::from(stream.requested),
         space: name.to_owned(),
-        revision: stream.room_revision(name),
+        revision: stream.requested_placement_revision(name),
         source: input.as_ref().map_or("runtime", |i| i.source()),
         author_revision,
         cancelled: false,
@@ -2745,6 +2809,8 @@ mod tests {
                     layer,
                     revision: 0,
                     requested_revision: 0,
+                    pending_sun: None,
+                    sun_revision: 0,
                     preparation: Preparation::default(),
                     placements: PlacementDraws::empty(Entity::PLACEHOLDER),
                     pages: None,

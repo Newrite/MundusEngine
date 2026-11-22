@@ -36,7 +36,6 @@ pub(crate) struct Manifest {
 pub(crate) struct Context {
     pub count: usize,
     pub environment: Arc<Environment>,
-    pub sun: Option<Sun>,
     pub layout: Option<TerrainLayout>,
     pub _charge: Charge,
 }
@@ -56,7 +55,6 @@ impl Context {
         Some(Arc::new(Self {
             count,
             environment: budget.capture(scene, bounds)?,
-            sun: scene.sun,
             layout: scene.terrain.as_ref().map(Into::into),
             _charge: charge,
         }))
@@ -65,6 +63,7 @@ impl Context {
 
 pub(super) struct Input {
     pub manifest: Arc<Manifest>,
+    pub sun: Option<Sun>,
     pub region: Region,
     pub terrain: Option<(TerrainRayKey, Arc<TerrainRayGeometry>)>,
     index: Arc<WorldIndex>,
@@ -135,9 +134,10 @@ pub(super) fn update(
     };
     let mut draw_ready = stream.ready(name);
     let demand = manifest.and_then(|(root, manifest)| {
+        let authored_sun = editor.world.scene(name)?.sun;
         if !sun.current(
             root,
-            manifest.context.sun,
+            authored_sun,
             stream.room_sun(name),
             &stream.layers(name),
         ) {
@@ -145,7 +145,6 @@ pub(super) fn update(
         }
         let world = index.space(name)?.bounds;
         let revision = editor.world.scene_revision(name);
-        editor.world.scene(name)?;
         let (region, page) = if let Some(layout) = manifest.context.layout {
             let committed = terrain.committed_editor_ray_layout(name, root) == Some(layout);
             draw_ready &= committed;
@@ -176,10 +175,10 @@ pub(super) fn update(
                 None,
             )
         };
-        Some((root, revision, manifest, region, page))
+        Some((root, revision, manifest, authored_sun, region, page))
     });
     state.draw_ready = demand.is_some() && draw_ready;
-    let Some((root, revision, manifest, region, page)) = demand else {
+    let Some((root, revision, manifest, authored_sun, region, page)) = demand else {
         if state.ready.take().is_some() {
             state.serial += 1;
         }
@@ -223,6 +222,7 @@ pub(super) fn update(
     state.ready = Some(Arc::new(Input {
         root,
         revision,
+        sun: authored_sun,
         index: index.0.clone(),
         manifest: manifest.clone(),
         terrain,
@@ -290,6 +290,7 @@ mod tests {
             let bounds = index.space(space).unwrap().bounds;
             Input {
                 root,
+                sun: editor.world.scene(space).unwrap().sun,
                 manifest: manifest.clone(),
                 index: index.0.clone(),
                 revision: editor.world.scene_revision(space),
