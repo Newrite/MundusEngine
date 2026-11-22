@@ -1,15 +1,11 @@
 //! One horizontal water plane per main eye. The mirror owns its target and the
 //! receiver samples only an opaque export written earlier in the same render graph.
 use super::MainEye;
-use crate::{
-    Pilot,
-    config::ExteriorWater,
-    stream::Stream,
-    texture::{SubjectBounds, TextureView},
-};
+use crate::{Pilot, config::ExteriorWater, stream::Stream, texture::TextureView};
 use bevy::{
     camera::{
-        Exposure, Hdr, RenderTarget,
+        CameraProjection, Exposure, Hdr, RenderTarget,
+        primitives::Aabb,
         visibility::{RenderLayers, VisibilitySystems, VisibleEntities},
     },
     core_pipeline::prepass::{DeferredPrepass, DepthPrepass},
@@ -31,7 +27,7 @@ use std::any::TypeId;
 #[derive(Component)]
 pub(crate) struct WaterBounds {
     pub horizontal_height: Option<f32>,
-    bounds: SubjectBounds,
+    bounds: Aabb,
 }
 
 impl WaterBounds {
@@ -46,13 +42,10 @@ impl WaterBounds {
         }
         Some(Self {
             horizontal_height: (low.y == high.y).then_some(first.y),
-            bounds: SubjectBounds::authored_mesh(
-                Transform::IDENTITY,
-                mundus_world::Bounds {
-                    min: low.to_array(),
-                    max: high.to_array(),
-                },
-            ),
+            bounds: Aabb {
+                center: low.as_dvec3().midpoint(high.as_dvec3()).as_vec3().into(),
+                half_extents: ((high.as_dvec3() - low.as_dvec3()) * 0.5).as_vec3().into(),
+            },
         })
     }
 }
@@ -92,24 +85,33 @@ pub(super) fn install(app: &mut App, water: ExteriorWater) {
 
 fn screen(
     mut commands: Commands,
-    main: Single<(Entity, &Transform, &Camera, Option<&OpaqueSnapshot>), With<MainEye>>,
+    main: Single<
+        (
+            Entity,
+            &Transform,
+            &Projection,
+            &Camera,
+            Option<&OpaqueSnapshot>,
+        ),
+        With<MainEye>,
+    >,
     stream: Res<Stream>,
     surfaces: Query<(&WaterBounds, &RenderLayers)>,
     window: Single<&Window, With<PrimaryWindow>>,
     pilot: Res<Pilot>,
 ) {
-    let (entity, transform, camera, old) = *main;
+    let (entity, transform, projection, camera, old) = *main;
     let layers = stream.layers(&pilot.space);
     let size = camera
         .viewport
         .as_ref()
         .map_or(window.physical_size(), |v| v.physical_size);
-    let view = TextureView::main(*transform, size);
+    let frustum = projection.compute_frustum(&GlobalTransform::from(*transform));
     if !camera.is_active
         || size.min_element() == 0
         || !surfaces
             .iter()
-            .any(|(s, l)| l.intersects(&layers) && view.pixels(&s.bounds).is_some())
+            .any(|(s, l)| l.intersects(&layers) && frustum.intersects_obb_identity(&s.bounds))
     {
         if old.is_some() {
             commands.entity(entity).remove::<OpaqueSnapshot>();
@@ -162,12 +164,12 @@ fn update(
         if !camera.is_active || size.min_element() == 0 {
             return None;
         }
-        let view = TextureView::main(*transform, viewport);
+        let frustum = projection.compute_frustum(&GlobalTransform::from(*transform));
         let height = exterior.water?.planar_height_meters?;
         let (_, _, root) = patches.iter().find(|(p, l, _)| {
             p.horizontal_height == Some(height)
                 && l.intersects(&layers)
-                && view.pixels(&p.bounds).is_some()
+                && frustum.intersects_obb_identity(&p.bounds)
         })?;
         let (pose, clipped) = bevy_water::horizontal_mirror(*transform, projection, height)?;
         Some((root.parent(), pose, clipped, height))
@@ -288,6 +290,7 @@ fn exclude_water(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::texture::SubjectBounds;
 
     #[test]
     fn sloped_receivers_keep_bounds_and_match_no_horizontal_capture() {
