@@ -216,6 +216,14 @@ struct Runtime {
     published: Option<Entity>,
 }
 
+pub(super) fn capture_phase_count(app: &App) -> Option<std::num::NonZeroUsize> {
+    app.world()
+        .get_resource::<Runtime>()?
+        .settings
+        .receiver?
+        .hdr_capture_phase_count
+}
+
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     if settings.receiver.is_some() || settings.grass_clearance_budget_us.is_some() {
         grass::install_owner_check(app);

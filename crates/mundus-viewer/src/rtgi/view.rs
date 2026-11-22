@@ -154,6 +154,13 @@ impl Published {
                 .expected
                 .is_some_and(|id| id == self.rendered.load(Ordering::Acquire) && !self.rejected(id))
     }
+    pub(crate) fn bound_generation(&self) -> Option<u64> {
+        self.volume
+            .as_ref()
+            .map(|v| v.generation)
+            .filter(|_| self.capture_ready() && self.volume_ready())
+    }
+
     pub(crate) fn volume_ready(&self) -> bool {
         self.volume
             .as_ref()

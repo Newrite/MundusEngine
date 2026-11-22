@@ -63,6 +63,14 @@ pub(crate) fn install(
     wait_for_terrain: bool,
     wait_for_ray: Option<RayWait>,
 ) -> Arc<AtomicBool> {
+    if matches!(wait_for_ray, Some(RayWait::BoundVolume))
+        && let Some(count) = crate::rtgi::capture_phase_count(app)
+    {
+        let phases = crate::render::viewport_depth::HdrPhases::new(count);
+        app.insert_resource(phases.clone());
+        app.sub_app_mut(bevy::render::RenderApp)
+            .insert_resource(phases);
+    }
     let complete = Arc::new(AtomicBool::new(false));
     app.insert_resource(SpawnCapture {
         path,
@@ -83,6 +91,7 @@ struct CaptureStreams<'w> {
     meshes: Res<'w, MeshStream>,
     terrain: Res<'w, terrain::TerrainStream>,
     ray: Option<Res<'w, crate::rtgi::Published>>,
+    phases: Option<Res<'w, crate::render::viewport_depth::HdrPhases>>,
 }
 
 fn request_capture(
@@ -109,9 +118,15 @@ fn request_capture(
         meshes,
         terrain,
         ray,
+        phases,
     } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
-    let ray_ready = capture.ray_ready(ray.as_deref());
+    let ray_ready = capture.ray_ready(ray.as_deref())
+        && phases.is_none_or(|phases| {
+            ray.as_ref()
+                .and_then(|r| r.bound_generation())
+                .is_some_and(|g| phases.ready(g))
+        });
     let Progress::Settling(frames) = &mut capture.progress else {
         return;
     };
