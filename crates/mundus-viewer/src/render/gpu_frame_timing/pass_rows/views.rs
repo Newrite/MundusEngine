@@ -3,7 +3,7 @@ use crate::render::{MainEye, PortalEye};
 use bevy::{
     app::SubApp,
     ecs::entity::ContainsEntity,
-    pbr::{OpaqueSnapshot, PlanarWaterCapture, PlanarWaterReceiver},
+    pbr::{OpaqueSnapshot, PlanarWaterCapture, PlanarWaterReceiver, SceneCubeFace},
     render::{
         Extract,
         camera::ExtractedCamera,
@@ -18,6 +18,7 @@ use std::collections::HashMap;
 struct Eyes {
     main: Option<Entity>,
     portal: Option<Entity>,
+    scene_cubes: HashMap<Entity, (Entity, u64)>,
 }
 #[derive(Resource, Default)]
 struct Recording(bool);
@@ -34,9 +35,39 @@ fn extract(
     mut eyes: ResMut<Eyes>,
     main: Extract<Query<Entity, With<MainEye>>>,
     portal: Extract<Query<Entity, With<PortalEye>>>,
+    cubes: Extract<Query<(Entity, &crate::render::scene_probe::CaptureOwner)>>,
 ) {
     eyes.main = main.single().ok();
     eyes.portal = portal.single().ok();
+    eyes.scene_cubes.clear();
+    eyes.scene_cubes.extend(
+        cubes
+            .iter()
+            .map(|(camera, owner)| (camera, (owner.eye, owner.generation))),
+    );
+}
+
+fn scene_cube_view(
+    camera: Entity,
+    face: Option<u8>,
+    owner: Option<(Entity, u64)>,
+) -> Option<RawGpuView> {
+    let (eye, generation) = owner?;
+    let role = *[
+        "scene_cube_face_0",
+        "scene_cube_face_1",
+        "scene_cube_face_2",
+        "scene_cube_face_3",
+        "scene_cube_face_4",
+        "scene_cube_face_5",
+    ]
+    .get(usize::from(face?))?;
+    Some(RawGpuView {
+        camera: camera.to_bits(),
+        role,
+        eye: Some(eye.to_bits()),
+        generation: Some(generation),
+    })
 }
 
 // These observers run synchronously in camera_driver on the resource entity.
@@ -51,6 +82,7 @@ fn start(
         Option<&PlanarWaterCapture>,
         Option<&PlanarWaterReceiver>,
         Option<&OpaqueSnapshot>,
+        Option<&SceneCubeFace>,
     )>,
     eyes: Res<Eyes>,
     mut state: ResMut<Recording>,
@@ -62,7 +94,7 @@ fn start(
     let Ok(current) = active.get(on.entity) else {
         return;
     };
-    let Ok((_, view, mirror, receiver, screen)) = views.get(current.0) else {
+    let Ok((_, view, mirror, receiver, screen, cube)) = views.get(current.0) else {
         return;
     };
     let camera = view.retained_view_entity.main_entity.id();
@@ -78,6 +110,12 @@ fn start(
         stamp.role = "reflection_receiver";
         stamp.eye = Some(receiver.0.eye.to_bits());
         stamp.generation = Some(receiver.0.revision);
+    } else if let Some(owned) = scene_cube_view(
+        camera,
+        cube.map(|c| c.face),
+        eyes.scene_cubes.get(&camera).copied(),
+    ) {
+        stamp = owned;
     } else if Some(camera) == eyes.main {
         stamp.role = "main_eye";
         stamp.eye = Some(camera.to_bits());
@@ -194,6 +232,26 @@ pub(super) fn emit(csv: &mut impl Write, tag: Tag, frame: &RawGpuSpans) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_cube_faces_require_both_the_physical_face_and_generation_owner() {
+        let camera = Entity::from_raw_u32(1).unwrap();
+        let eye = Entity::from_raw_u32(2).unwrap();
+        let owner = Some((eye, 34));
+        assert!(scene_cube_view(camera, None, owner).is_none());
+        assert!(scene_cube_view(camera, Some(1), None).is_none());
+        assert!(scene_cube_view(camera, Some(6), owner).is_none());
+        let face = scene_cube_view(camera, Some(3), owner).unwrap();
+        assert_eq!(
+            (face.role, face.camera, face.eye, face.generation),
+            (
+                "scene_cube_face_3",
+                camera.to_bits(),
+                Some(eye.to_bits()),
+                Some(34)
+            )
+        );
+    }
 
     #[test]
     fn confirmation_requires_the_same_owner_interval_and_native_submission() {
