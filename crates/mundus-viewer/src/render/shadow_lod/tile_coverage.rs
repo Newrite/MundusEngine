@@ -153,6 +153,30 @@ impl TileGrid {
         })
     }
 
+    /// Intersect a guarded view with the producer's authored world domain.
+    /// The optical pilot retains full stock visibility beyond this footprint.
+    pub(crate) fn bounded_receiver_footprint(
+        &self,
+        corners: &[Point],
+        guard_meters: f64,
+        world: WorldBounds,
+    ) -> Option<ReceiverFootprint<'_>> {
+        let mut receiver = self.project(corners, guard_meters).ok()?;
+        let authored = self.project(&world.corners(), 0.).ok()?;
+        for axis in 0..3 {
+            receiver.min[axis] = receiver.min[axis].max(authored.min[axis]);
+            receiver.max[axis] = receiver.max[axis].min(authored.max[axis]);
+            if receiver.min[axis] >= receiver.max[axis] {
+                return None;
+            }
+        }
+        Some(ReceiverFootprint {
+            grid: self,
+            tiles: self.cover(&receiver).ok()?,
+            bounds: receiver,
+        })
+    }
+
     /// Tiles a caster publication can change. Invalidate both the previous and
     /// new footprints on moves, silhouette replacements or bounds changes.
     pub fn caster_tiles(

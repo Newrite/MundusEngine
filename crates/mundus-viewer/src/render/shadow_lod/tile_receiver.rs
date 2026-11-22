@@ -5,6 +5,7 @@ use super::{tile_atlas::ReceiverTile, tile_coverage::ReceiverFootprint};
 const HEADER_BYTES: usize = 64;
 const ENTRY_BYTES: usize = 80;
 const EMPTY: i32 = -1;
+pub(super) const SELECTION_OFFSET: u64 = 48;
 
 /// Contains only the exact ordered entries produced by one receiver preflight.
 /// Its GPU upload and reads belong to that same queue submission.
@@ -71,12 +72,25 @@ impl ReceiverTable {
         self.bytes[52..56].copy_from_slice(&cascades.to_le_bytes());
         Some(self)
     }
+
+    /// Keep the table on stock visibility until a same-submission encoder
+    /// enables the two selection words after the private overlay pass.
+    pub(super) fn dormant_selection(&mut self) -> [u8; 8] {
+        let offset = SELECTION_OFFSET as usize;
+        let selection = self.bytes[offset..offset + 8].try_into().unwrap();
+        self.bytes[offset..offset + 8].fill(0);
+        selection
+    }
+
+    pub(super) fn disabled_storage() -> [u8; HEADER_BYTES + ENTRY_BYTES] {
+        [0; HEADER_BYTES + ENTRY_BYTES]
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::tile_coverage::{TileCoord, TileGrid};
+    use super::*;
 
     #[test]
     fn serializes_ordered_entries_and_bounds_storage() {
@@ -98,8 +112,10 @@ mod tests {
             [word(HEADER_BYTES), word(HEADER_BYTES + ENTRY_BYTES)],
             [-1, -1]
         );
-        let selected = table.select_sun(1, 0b1100).unwrap();
-        assert_eq!(&selected.bytes()[48..56], &[1, 0, 0, 0, 12, 0, 0, 0]);
+        let mut selected = table.select_sun(1, 0b1100).unwrap();
+        assert_eq!(selected.dormant_selection(), [1, 0, 0, 0, 12, 0, 0, 0]);
+        assert_eq!(selected.bytes()[48..56], [0; 8]);
+        assert_eq!(ReceiverTable::disabled_storage()[48..56], [0; 8]);
         assert!(ReceiverTable::encode(&footprint, &entries, size - 1).is_none());
         assert!(ReceiverTable::encode(&footprint, &entries[..1], size).is_none());
         assert!(ReceiverTable::encode(&footprint, &[entries[1], entries[0]], size).is_none());

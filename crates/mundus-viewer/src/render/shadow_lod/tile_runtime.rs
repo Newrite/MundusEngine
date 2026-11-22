@@ -28,6 +28,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "tile_runtime_optics.rs"]
+mod optics;
+
 pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
     app.insert_resource(Build::new(settings))
         .add_systems(Update, prepare_scene);
@@ -42,6 +45,8 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
             projected_rays: None,
             reported_coverage: None,
             eye: None,
+            sun: None,
+            submission: 0,
             producer: None,
             attempted_raster: false,
         })
@@ -58,6 +63,9 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
     if settings.raster.is_some() {
         app.sub_app_mut(RenderApp)
             .add_systems(Core3d, private_raster.before(Core3dSystems::MainPass));
+    }
+    if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver) {
+        optics::install(app.sub_app_mut(RenderApp), receiver);
     }
 }
 
@@ -82,6 +90,7 @@ struct Build {
     ready: Mutex<Option<(Scene, [u32; 3], CasterArenaUpload)>>,
     current_rays: Option<[f32; 3]>,
     eye: Option<Entity>,
+    sun: Option<Entity>,
     last_rejection: Option<&'static str>,
 }
 
@@ -95,6 +104,7 @@ impl Build {
             ready: Mutex::new(None),
             current_rays: None,
             eye: None,
+            sun: None,
             last_rejection: None,
         }
     }
@@ -116,6 +126,7 @@ fn prepare_scene(
 ) {
     build.eye = surface.map(|surface| surface.main_camera);
     let sun = stream.exterior_sun(&pilot.space);
+    build.sun = sun;
     let selected = (|| -> Result<Scene, &'static str> {
         let (room, placements) = stream
             .placement_page_source(&pilot.space)
@@ -236,6 +247,8 @@ struct Upload {
     projected_rays: Option<[u32; 3]>,
     reported_coverage: Option<bool>,
     eye: Option<Entity>,
+    sun: Option<Entity>,
+    submission: u64,
     producer: Option<PackedTileProducer>,
     attempted_raster: bool,
 }
@@ -280,6 +293,11 @@ fn extract(
         upload.attempted_raster = false;
     }
     upload.eye = build.eye;
+    upload.sun = build.sun;
+    upload.submission = upload
+        .submission
+        .checked_add(1)
+        .expect("shadow submission serial");
     upload.current_rays = build.current_rays.map(|rays| rays.map(f32::to_bits));
     if upload.retiring.is_some() || upload.pending.is_some() || upload.resident.is_some() {
         return;
@@ -366,6 +384,17 @@ fn acknowledge(queue: Res<RenderQueue>, mut upload: ResMut<Upload>) {
     if let Some(pending) = &mut upload.pending {
         pending.after_submit(&queue);
     }
+    if upload
+        .settings
+        .raster
+        .and_then(|raster| raster.receiver)
+        .is_some()
+    {
+        let submission = upload.submission;
+        if let Some(producer) = &mut upload.producer {
+            producer.acknowledge_reader(submission);
+        }
+    }
 }
 
 fn private_raster(
@@ -396,6 +425,7 @@ fn private_raster(
             arena,
             policy,
             u64::from(lane.settings.gpu_bytes.get()),
+            lane.submission,
         );
         info!(
             prepared = lane.producer.is_some(),

@@ -6,14 +6,14 @@ use super::{
     },
     tile_coverage::{ReceiverFootprint, TileCoord, TileGrid},
     tile_pages::{CalibratedTileCost, TilePages},
-    tile_receiver::ReceiverTable,
+    tile_receiver::{ReceiverTable, SELECTION_OFFSET},
 };
 use bevy::{
     pbr::StaticSunTileBindings,
     render::{
         render_phase::TrackedRenderPass,
         render_resource::{
-            BufferInitDescriptor, BufferUsages, Extent3d, LoadOp, Operations,
+            Buffer, BufferDescriptor, BufferUsages, Extent3d, LoadOp, Operations,
             RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPassTimestampWrites,
             StoreOp, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureId,
             TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
@@ -22,30 +22,80 @@ use bevy::{
     },
 };
 
-/// Prepare the exact view-layout resource only after the atlas and the same
-/// cascade overlay have been verified by their producers for this submission.
-pub fn prepare_view_binding(
-    device: &RenderDevice,
-    depth: &TextureView,
-    overlay: TextureView,
-    table: ReceiverTable,
-    light_index: u32,
-    cascades: u32,
-) -> Option<StaticSunTileBindings> {
-    let table = table.select_sun(light_index, cascades)?;
-    if table.bytes().len() as u64 > u64::from(device.limits().max_storage_buffer_binding_size) {
-        return None;
+#[derive(Clone)]
+pub(super) struct TileReceiverArm {
+    table: Buffer,
+    enable_selection: Buffer,
+}
+
+impl TileReceiverArm {
+    pub fn new(device: &RenderDevice, table_bytes: u64) -> Option<Self> {
+        let limits = device.limits();
+        if table_bytes < ReceiverTable::disabled_storage().len() as u64
+            || table_bytes % 16 != 0
+            || table_bytes > u64::from(limits.max_storage_buffer_binding_size)
+            || table_bytes > limits.max_buffer_size
+        {
+            return None;
+        }
+        let allocate = |label, size, usage| {
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        Some(Self {
+            table: allocate(
+                "mundus.lighting/shadow/receiver_table",
+                table_bytes,
+                BufferUsages::STORAGE,
+            ),
+            enable_selection: allocate(
+                "mundus.lighting/shadow/receiver_table",
+                8,
+                BufferUsages::COPY_SRC,
+            ),
+        })
     }
-    let table = device.create_buffer_with_data(&BufferInitDescriptor {
-        label: Some("mundus_directional_tile_receiver"),
-        contents: table.bytes(),
-        usage: BufferUsages::STORAGE,
-    });
-    Some(StaticSunTileBindings {
-        table,
-        atlas: depth.clone(),
-        overlay,
-    })
+
+    /// Queue a dormant table before recording this frame. The owning queue
+    /// orders the upload after the previous frame's uses of this buffer.
+    pub fn prepare(
+        &self,
+        queue: &RenderQueue,
+        depth: TextureView,
+        overlay: TextureView,
+        table: ReceiverTable,
+        light_index: u32,
+        cascades: u32,
+    ) -> Option<StaticSunTileBindings> {
+        let mut table = table.select_sun(light_index, cascades)?;
+        if table.bytes().len() as u64 > self.table.size() {
+            return None;
+        }
+        let selection = table.dormant_selection();
+        queue.write_buffer(&self.table, 0, table.bytes());
+        queue.write_buffer(&self.enable_selection, 0, &selection);
+        Some(StaticSunTileBindings {
+            table: self.table.clone(),
+            atlas: depth,
+            overlay,
+        })
+    }
+
+    /// Record after encoding both current overlay layers, in the same command
+    /// stream as the PBR read. The earlier GPU binding begins disabled.
+    pub fn record(&self, context: &mut RenderContext) {
+        context.command_encoder().copy_buffer_to_buffer(
+            &self.enable_selection,
+            0,
+            &self.table,
+            SELECTION_OFFSET,
+            8,
+        );
+    }
 }
 use std::{
     collections::{BTreeMap, BTreeSet},

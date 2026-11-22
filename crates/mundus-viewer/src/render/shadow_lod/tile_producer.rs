@@ -3,11 +3,12 @@
 use super::{
     tile_atlas::{AtlasLayout, LightDepthRange, StageUnavailable, TileStage},
     tile_atlas_gpu::{EncodedTile, StaticTileAtlas},
-    tile_coverage::{TileCoord, WorldBounds},
+    tile_coverage::{ReceiverFootprint, TileCoord, WorldBounds},
     tile_draws::{DispatchCapacity, DispatchCursor, TileCasterBatches, TileDispatch},
     tile_pages::{CalibratedTileCost, PageRevision, Pending},
     tile_payload::{CasterAlpha, CasterGeometry},
     tile_pipeline::{compact_pipeline, depth_pipeline},
+    tile_receiver::ReceiverTable,
     tile_upload::CasterArena,
 };
 use crate::config::CookedShadowRaster;
@@ -33,6 +34,8 @@ pub(super) struct PackedTileProducer {
     receiver_depth: LightDepthRange,
     policy: CookedShadowRaster,
     timestamp_period: f32,
+    reserved_bytes: u64,
+    generation: u64,
     denied: usize,
     reported: bool,
 }
@@ -70,6 +73,7 @@ impl PackedTileProducer {
         arena: &mut CasterArena,
         policy: CookedShadowRaster,
         arena_limit: u64,
+        generation: u64,
     ) -> Option<Self> {
         if !device
             .features()
@@ -141,7 +145,38 @@ impl PackedTileProducer {
             denied: 0,
             reported: false,
             timestamp_period: queue.get_timestamp_period(),
+            reserved_bytes: layout.bytes() + staging_limit,
+            generation,
         })
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    pub fn identity(&self) -> (u64, bevy::render::render_resource::TextureId) {
+        (self.generation, self.atlas.texture_id())
+    }
+
+    pub fn receiver(
+        &mut self,
+        footprint: &ReceiverFootprint<'_>,
+        arena: &CasterArena,
+        submission: u64,
+        table_byte_limit: usize,
+    ) -> Option<(bevy::render::render_resource::TextureView, ReceiverTable)> {
+        let (depth, table) = self.atlas.receiver(
+            footprint,
+            3,
+            arena.payloads.coverage(),
+            submission,
+            table_byte_limit,
+        )?;
+        Some((depth.clone(), table))
+    }
+
+    pub fn acknowledge_reader(&mut self, submission: u64) {
+        self.atlas.acknowledge_readers_after_submit(submission);
     }
 
     pub fn raster(&mut self, ctx: &mut RenderContext, arena: &CasterArena) {
