@@ -122,6 +122,12 @@ struct Source {
     model: ModelProperties,
 }
 
+impl Source {
+    fn matches_assets(&self, mesh: AssetId<Mesh>, material: bevy_asset::UntypedAssetId) -> bool {
+        self.mesh == Some(mesh) && self.material.is_some_and(|m| m.untyped() == material)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct ModelProperties {
     transform: Affine3A,
@@ -487,6 +493,20 @@ impl StaticMeshInstanceBuffers {
         &self.descriptors
     }
 
+    /// Physical model binding and descriptor from one still-ready group in this render world.
+    pub(super) fn deferred_model(
+        &self,
+        entity: MainEntity,
+        mesh: AssetId<Mesh>,
+        material: bevy_asset::UntypedAssetId,
+        slot: MaterialBindGroupSlot,
+    ) -> Option<(&BindGroup, core::ops::Range<u32>, StaticDrawSlot)> {
+        let group = self.groups.get(&entity)?;
+        let prepared = group.prepared.as_ref().ok()?;
+        (group.source.matches_assets(mesh, material) && prepared.key.rows.material_slot == slot)
+            .then_some((&*prepared.bind_group, group.range.clone(), group.draw_slot?))
+    }
+
     /// Only publishes a slot for a ready model with current rigid world bounds.
     pub fn prepared_descriptor(
         &mut self,
@@ -495,13 +515,7 @@ impl StaticMeshInstanceBuffers {
         current_material: bevy_asset::UntypedAssetId,
     ) -> Option<(StaticDrawSlot, core::ops::Range<u32>)> {
         let group = self.groups.get_mut(&entity)?;
-        if group.prepared.is_err()
-            || group.source.mesh != Some(mesh)
-            || group
-                .source
-                .material
-                .is_none_or(|m| m.untyped() != current_material)
-        {
+        if group.prepared.is_err() || !group.source.matches_assets(mesh, current_material) {
             return None;
         }
         if let Some(slot) = group.draw_slot {
@@ -1039,6 +1053,18 @@ mod tests {
                 tag: Some(17),
             },
         };
+        let material = source.material.unwrap().untyped();
+        assert!(source.matches_assets(first, material));
+        assert!(!source.matches_assets(next, material));
+        assert!(
+            !source.matches_assets(
+                first,
+                AssetId::<StandardMaterial>::Uuid {
+                    uuid: Uuid::from_u128(859)
+                }
+                .untyped()
+            )
+        );
         let key = Binding {
             rows: RowBinding {
                 material_slot: MaterialBindGroupSlot(2),

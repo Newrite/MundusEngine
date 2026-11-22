@@ -30,6 +30,12 @@ pub(super) enum Change {
 /// Counts from the original command stream, scoped to one sampled view and phase.
 #[derive(Debug, Default)]
 pub struct IndexedRunSummary {
+    /// Fully processed specialized bins and their accepted / stock-fallback item counts.
+    pub bulk: [u64; 3],
+    /// Sampled CPU time preparing common state across finalized specialized bins.
+    pub bulk_setup_ns: u64,
+    /// Material binding resolutions attempted in those bins, excluding cache hits.
+    pub bulk_material_resolves: u64,
     /// Actual private calls issued to wgpu, single and fixed-count multi respectively.
     pub issued_calls: [u64; 2],
     /// Number of original records addressed by the fixed-count multi calls.
@@ -58,6 +64,11 @@ pub struct IndexedRunSummary {
 
 impl IndexedRunSummary {
     pub(super) fn add(&mut self, other: Self) {
+        for (a, b) in self.bulk.iter_mut().zip(other.bulk) {
+            *a += b;
+        }
+        self.bulk_setup_ns += other.bulk_setup_ns;
+        self.bulk_material_resolves += other.bulk_material_resolves;
         for (sum, add) in self.issued_calls.iter_mut().zip(other.issued_calls) {
             *sum += add;
         }
@@ -108,6 +119,18 @@ pub(super) struct IndexedRuns<Id> {
 }
 
 impl<Id: Copy + Eq> IndexedRuns<Id> {
+    pub(super) fn bulk_bin(
+        &mut self,
+        [accepted, fallback]: [u64; 2],
+        setup_ns: u64,
+        materials: u64,
+    ) {
+        self.summary.bulk[0] += 1;
+        self.summary.bulk[1] += accepted;
+        self.summary.bulk[2] += fallback;
+        self.summary.bulk_setup_ns += setup_ns;
+        self.summary.bulk_material_resolves += materials;
+    }
     pub(super) fn issued(&mut self, count: u32) {
         self.summary.issued_calls[usize::from(count > 1)] += 1;
         if count > 1 {

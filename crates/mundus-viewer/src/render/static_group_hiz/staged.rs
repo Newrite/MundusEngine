@@ -25,6 +25,20 @@ impl Slot {
             && self.mesh == draw.mesh
             && self.command == arguments(draw.first_index, draw.index_count, &draw.instances)
     }
+
+    fn checked_phase(
+        &self,
+        stage: Stage,
+        draw: &StaticIndexedDraw,
+        early_pipelines: &HashSet<CachedRenderPipelineId>,
+    ) -> Option<usize> {
+        let phase = stage.phase(self.masked);
+        let pipeline_matches = match stage {
+            Stage::Main | Stage::Deferred => self.main_pipeline == draw.pipeline,
+            Stage::Early => early_pipelines.contains(&draw.pipeline),
+        };
+        (pipeline_matches && phase_index(draw.phase) == Some(phase)).then_some(phase)
+    }
 }
 pub(super) struct Table {
     eye: Entity,
@@ -108,21 +122,44 @@ fn fits_index_slice(first: u32, count: u32, end: u32) -> bool {
     count > 0 && first.checked_add(count).is_some_and(|last| last <= end)
 }
 impl StaticIndexedDrawSource for Issued {
+    fn bulk_ready(&self, view: Entity) -> bool {
+        self.stage == Stage::Deferred
+            && self.table.eye == view
+            && self
+                .proof
+                .as_ref()
+                .is_some_and(|proof| proof.remaining() == 0)
+    }
     fn arguments(&self, d: StaticIndexedDraw) -> Option<(&Buffer, u64)> {
+        self.select::<false>(&d)
+    }
+
+    fn try_bulk_arguments(&self, d: &StaticIndexedDraw) -> Option<(&Buffer, u64)> {
+        if self.stage != Stage::Deferred || self.proof.is_none() {
+            return None;
+        }
+        self.select::<true>(d)
+    }
+}
+
+impl Issued {
+    fn select<const BULK: bool>(&self, d: &StaticIndexedDraw) -> Option<(&Buffer, u64)> {
         let t = &self.table;
         if t.eye != d.view || self.proof.as_ref().is_some_and(|p| p.remaining() != 0) {
             return None;
         }
         let idx = self.stage.index();
         let dispatch_start = t.calibrate_dispatch.then(Instant::now);
-        if t.sample
+        if !BULK
+            && t.sample
             && let Some(phase) = phase_index(d.phase)
         {
-            t.costs.record_original(phase, &d);
+            t.costs.record_original(phase, d);
         }
         let slot = current_slot(d.slot, &t.lookup);
         if slot.is_none_or(|(_, i)| i >= self.admitted) {
-            if t.sample
+            if !BULK
+                && t.sample
                 && let Some(start) = dispatch_start
             {
                 t.failures[idx][if slot.is_none() { 0 } else { 3 }].fetch_add(1, Relaxed);
@@ -135,23 +172,27 @@ impl StaticIndexedDrawSource for Issued {
         let (resident, i) = slot?;
         let result = (|| {
             let s = &t.slots[i];
-            if !s.matches(resident, &d) {
+            if !s.matches(resident, d) {
                 return Err(1usize);
             }
-            let phase = self.stage.phase(s.masked);
-            if phase_index(d.phase) != Some(phase)
-                || match self.stage {
-                    Stage::Main | Stage::Deferred => s.main_pipeline != d.pipeline,
-                    Stage::Early => !t.early_pipelines.contains(&d.pipeline),
-                }
-            {
-                return Err(2);
-            }
+            let phase = s
+                .checked_phase(self.stage, d, &t.early_pipelines)
+                .ok_or(2usize)?;
             if let Some(r) = &t.records {
                 r[i].phases.fetch_or(1 << phase, Relaxed);
             }
             Ok((&self.args, i as u64 * 20))
         })();
+        if BULK {
+            // A declined attempt runs the whole original tuple at this same ordinal.
+            if result.is_err() {
+                return None;
+            }
+            if t.sample {
+                t.costs
+                    .record_original(self.stage.phase(t.slots[i].masked), d);
+            }
+        }
         if t.sample
             && let Err(failure) = result
         {
@@ -731,6 +772,15 @@ mod tests {
             masked: true,
         };
         assert!(s.matches(resident, &draw));
+        let early = HashSet::default();
+        assert_eq!(s.checked_phase(Stage::Deferred, &draw, &early), None);
+        draw.phase = TypeId::of::<AlphaMask3dDeferred>();
+        assert_eq!(s.checked_phase(Stage::Deferred, &draw, &early), Some(5));
+        draw.phase = TypeId::of::<Opaque3dDeferred>();
+        assert_eq!(s.checked_phase(Stage::Deferred, &draw, &early), None);
+        draw.phase = TypeId::of::<AlphaMask3dDeferred>();
+        draw.pipeline = CachedRenderPipelineId::new(4);
+        assert_eq!(s.checked_phase(Stage::Deferred, &draw, &early), None);
         assert!(!s.matches(
             StaticDrawSlot {
                 generation: 10,

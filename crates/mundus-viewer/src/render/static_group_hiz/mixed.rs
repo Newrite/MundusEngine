@@ -17,7 +17,79 @@ struct Observe {
     inner: Box<dyn StaticIndexedDrawSource>,
 }
 impl StaticIndexedDrawSource for Observe {
+    fn bulk_ready(&self, view: Entity) -> bool {
+        self.inner.bulk_ready(view)
+    }
     fn arguments(&self, draw: StaticIndexedDraw) -> Option<(&Buffer, u64)> {
+        self.observe(&draw);
+        self.inner.arguments(draw)
+    }
+    fn try_bulk_arguments(&self, draw: &StaticIndexedDraw) -> Option<(&Buffer, u64)> {
+        let args = self.inner.try_bulk_arguments(draw)?;
+        self.observe(draw);
+        Some(args)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_different_tuple_installed_under_the_same_deferred_draw_id_uses_stock() {
+    use bevy::render::render_phase::PrivateUnbatchableBinDraw;
+    let mut world = World::new();
+    macro_rules! initialize_phase {
+        ($phase:ty) => {{
+            let original =
+                RenderCommandState::<$phase, DrawPrepass<DrawMaterialMesh>>::new(&mut world);
+            world.init_resource::<DrawFunctions<$phase>>();
+            world
+                .resource::<DrawFunctions<$phase>>()
+                .write()
+                .add_with::<DrawPrepass, _>(original);
+        }};
+    }
+    initialize_phase!(Opaque3dDeferred);
+    initialize_phase!(AlphaMask3dDeferred);
+    bevy::pbr::install_deferred_static_bins(&mut world);
+    let alternate = RenderCommandState::<Opaque3dDeferred, DrawPrepass>::new(&mut world);
+    let hook = world.resource::<PrivateUnbatchableBinDraw<Opaque3dDeferred>>();
+    let mut registry = world.resource::<DrawFunctions<Opaque3dDeferred>>().write();
+    assert!(hook.accepts(registry.get_mut(hook.stock).unwrap()));
+    registry.draw_functions[hook.stock.0 as usize] = Box::new(alternate);
+    assert!(!hook.accepts(registry.get_mut(hook.stock).unwrap()));
+}
+
+#[cfg(test)]
+#[test]
+fn a_declined_bulk_item_is_observed_once_by_the_stock_fallback() {
+    use bevy::render::render_resource::BufferId;
+    let eye = World::new().spawn_empty().id();
+    let observer = Observe {
+        eye,
+        ready: Arc::new(Ready::default()),
+        inner: Box::new(Empty),
+    };
+    let draw = StaticIndexedDraw {
+        view: eye,
+        entity: eye.into(),
+        phase: TypeId::of::<AlphaMask3dDeferred>(),
+        mesh: AssetId::default(),
+        pipeline: CachedRenderPipelineId::new(2),
+        index_buffer: BufferId::new(),
+        index_end: 12,
+        first_index: 3,
+        index_count: 9,
+        instances: 5..7,
+        slot: None,
+    };
+    assert!(!observer.bulk_ready(eye));
+    assert!(observer.try_bulk_arguments(&draw).is_none());
+    assert_eq!(observer.ready.draws[1].load(Relaxed), 0);
+    assert!(observer.arguments(draw).is_none());
+    assert_eq!(observer.ready.draws[1].load(Relaxed), 1);
+    assert_eq!(observer.ready.triangles[1].load(Relaxed), 6);
+}
+impl Observe {
+    fn observe(&self, draw: &StaticIndexedDraw) {
         if draw.view == self.eye
             && let Some(i) = phase_index(draw.phase).and_then(|i| i.checked_sub(4))
         {
@@ -28,7 +100,6 @@ impl StaticIndexedDrawSource for Observe {
                 Relaxed,
             );
         }
-        self.inner.arguments(draw)
     }
 }
 #[derive(Resource, Default)]

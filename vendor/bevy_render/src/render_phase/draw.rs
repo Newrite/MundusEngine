@@ -21,7 +21,7 @@ use variadics_please::all_tuples;
 ///
 /// This trait can either be implemented directly or implicitly composed out of multiple modular
 /// [`RenderCommand`]s. For more details and an example see the [`RenderCommand`] documentation.
-pub trait Draw<P: PhaseItem>: Send + Sync + 'static {
+pub trait Draw<P: PhaseItem>: Send + Sync + core::any::Any {
     /// Prepares the draw function to be used. This is called once and only once before the phase
     /// begins. There may be zero or more [`draw`](Draw::draw) calls following a call to this function.
     /// Implementing this is optional.

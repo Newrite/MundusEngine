@@ -196,6 +196,7 @@ pub(crate) fn install(
     mixed: bool,
     flight_receipts: bool,
     native_mdi: bool,
+    bulk_draw: bool,
 ) {
     let settings = Settings {
         budget,
@@ -259,6 +260,9 @@ pub(crate) fn install(
     let render = app.sub_app_mut(RenderApp);
     if mixed {
         mixed::install(render, terrain_seed && native_mdi);
+        if terrain_seed && native_mdi && bulk_draw {
+            bevy::pbr::install_deferred_static_bins(render.world_mut());
+        }
     }
     if terrain_seed {
         seed::install(render, terrain_vertex);

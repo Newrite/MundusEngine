@@ -1,4 +1,6 @@
+mod deferred_bin;
 mod static_instances;
+pub use deferred_bin::install_deferred_static_bins;
 mod shadow_lods;
 mod paired_cards;
 pub use paired_cards::PairedShadowCards;
@@ -4702,6 +4704,14 @@ pub struct DrawMesh;
 /// and vertex/index slabs. Unknown commands keep their original direct range.
 pub trait StaticIndexedDrawSource: Send + Sync + 'static {
     fn arguments(&self, draw: StaticIndexedDraw) -> Option<(&Buffer, u64)>;
+    /// Whether this eye has a current, confirmed private deferred argument source.
+    fn bulk_ready(&self, _: Entity) -> bool {
+        false
+    }
+    /// Accepts the current prepared draw or leaves all receipts to the subsequent stock fallback.
+    fn try_bulk_arguments(&self, _: &StaticIndexedDraw) -> Option<(&Buffer, u64)> {
+        None
+    }
 }
 
 #[derive(Resource)]
