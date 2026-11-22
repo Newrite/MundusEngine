@@ -386,6 +386,8 @@ fn setup(
             },
             Projection::Perspective(mirror_projection),
             mirror_pose,
+            // Match the production mirror before its first retained GPU phase is allocated.
+            bevy::render::view::NoIndirectDrawing,
             Hdr,
             Msaa::Off,
             Tonemapping::None,
@@ -780,9 +782,6 @@ fn capture(
             }
             26 if proof.shadow_footprint => {
                 commands.entity(scene.link.eye).remove::<OpaqueSnapshot>();
-                commands
-                    .entity(scene.link.mirror)
-                    .insert(bevy::render::view::NoIndirectDrawing);
                 commands.entity(scene.occluder).insert(Visibility::Hidden);
                 commands.entity(scene.submerged).insert(Visibility::Hidden);
                 let lit = materials.add(StandardMaterial {
