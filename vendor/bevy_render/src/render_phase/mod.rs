@@ -25,6 +25,7 @@
 //! created by composing multiple [`RenderCommand`]s.
 
 mod draw;
+mod draw_outcomes;
 mod draw_state;
 mod rangefinder;
 
@@ -35,6 +36,7 @@ use bevy_platform::collections::{HashMap, hash_map::Entry};
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
 pub use draw::*;
+pub use draw_outcomes::PreparedDrawOutcomes;
 pub use draw_state::*;
 use encase::ShaderType;
 use encase::{ShaderSize, internal::WriteInto};
@@ -1196,21 +1198,59 @@ where
         view: Entity,
         mut filter: impl FnMut(&BPI, PreparedBinnedItemKind) -> ControlFlow<(), bool>,
     ) -> Result<bool, DrawError> {
+        self.with_prepared_draws(world, |draw_functions, item, kind| {
+            let ControlFlow::Continue(include) = filter(item, kind) else {
+                return Ok(false);
+            };
+            if include && let Some(draw) = draw_functions.get_mut(item.draw_function()) {
+                draw.draw(world, render_pass, view, item)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Observes item outcomes while rendering the ordinary prepared phase once.
+    /// Start a pass census first to distinguish tracked draws from successful no-ops.
+    pub fn render_observed<'w>(
+        &self,
+        render_pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        outcomes: &mut PreparedDrawOutcomes,
+    ) -> Result<(), DrawError> {
+        self.with_prepared_draws(world, |functions, item, _| {
+            let Some(draw) = functions.get_mut(item.draw_function()) else {
+                outcomes.missing += 1;
+                return Ok(true);
+            };
+            let before = render_pass.command_cursor();
+            let result = draw.draw_observed(world, render_pass, view, item);
+            outcomes.record(
+                result.as_ref().ok().copied(),
+                before,
+                render_pass.command_cursor(),
+            );
+            result.map(|_| true)
+        })
+        .map(|_| ())
+    }
+
+    fn with_prepared_draws(
+        &self,
+        world: &World,
+        mut visit: impl FnMut(
+            &mut DrawFunctionsInternal<BPI>,
+            &BPI,
+            PreparedBinnedItemKind,
+        ) -> Result<bool, DrawError>,
+    ) -> Result<bool, DrawError> {
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         {
             let mut draw_functions = draw_functions.write();
             draw_functions.prepare(world);
         }
         let mut draw_functions = draw_functions.write();
-        self.visit_prepared(world, |item, kind| {
-            let ControlFlow::Continue(include) = filter(&item, kind) else {
-                return Ok(false);
-            };
-            if include && let Some(draw) = draw_functions.get_mut(item.draw_function()) {
-                draw.draw(world, render_pass, view, &item)?;
-            }
-            Ok(true)
-        })
+        self.visit_prepared(world, |item, kind| visit(&mut draw_functions, &item, kind))
     }
 
     /// Visits every stock phase item in the order used by the physical pass.
