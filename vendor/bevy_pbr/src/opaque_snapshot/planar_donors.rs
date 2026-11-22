@@ -1,10 +1,15 @@
 //! Receiver proof for this frame's ordinary forward and deferred planar export.
 use super::PlanarWaterCapture;
-use crate::{MeshMaterial3d, StandardMaterial};
+use crate::{
+    DrawMaterial, DrawPrepass, MeshMaterial3d, RenderMaterialInstances, RenderMeshInstances,
+    SpecializedMaterialPipelineCache, SpecializedPrepassMaterialPipelineCache, StandardMaterial,
+    StaticMeshInstances,
+};
+use bevy_asset::UntypedAssetId;
 use bevy_camera::{
     Camera,
     primitives::Aabb,
-    visibility::{NoCpuCulling, NoFrustumCulling, VisibleEntities},
+    visibility::{NoAutoAabb, NoCpuCulling, NoFrustumCulling, VisibleEntities},
 };
 use bevy_core_pipeline::{
     core_3d::{AlphaMask3d, Opaque3d},
@@ -21,7 +26,12 @@ use bevy_platform::time::Instant;
 use bevy_render::{
     Extract, RenderApp,
     extract_component::ExtractComponent,
-    render_phase::{BinnedPhaseItem, BinnedRenderPhase, ViewBinnedRenderPhases},
+    render_phase::{
+        BinnedPhaseItem, BinnedRenderPhase, DrawFunctionId, DrawFunctions, InputUniformIndex,
+        ViewBinnedRenderPhases,
+    },
+    render_resource::CachedRenderPipelineId,
+    sync_world::{MainEntity, RenderEntity},
     view::RetainedViewEntity,
 };
 use bevy_transform::components::GlobalTransform;
@@ -69,7 +79,15 @@ impl Coverage {
 pub(super) struct Donors {
     owner: Option<(Entity, u64, Mat4, Mat4)>,
     remaining: Duration,
-    ranges: EntityHashMap<Coverage>,
+    ranges: EntityHashMap<Donor>,
+}
+
+#[derive(Clone, Copy)]
+struct Donor {
+    render_entity: Entity,
+    mesh: UntypedAssetId,
+    material: UntypedAssetId,
+    coverage: Coverage,
 }
 
 /// Previous membership only prioritizes extraction. Every bound is recomputed,
@@ -150,13 +168,20 @@ pub(super) fn extract(
     >,
     meshes: Extract<
         Query<
-            (&Aabb, &GlobalTransform),
             (
-                With<MeshMaterial3d<StandardMaterial>>,
+                &RenderEntity,
+                &Aabb,
+                &GlobalTransform,
+                &Mesh3d,
+                &MeshMaterial3d<StandardMaterial>,
+            ),
+            (
+                Without<NoAutoAabb>,
                 Without<SkinnedMesh>,
                 Without<MeshMorphWeights>,
                 Without<NoCpuCulling>,
                 Without<NoFrustumCulling>,
+                Without<StaticMeshInstances>,
             ),
         >,
     >,
@@ -195,10 +220,15 @@ pub(super) fn extract(
         if out.ranges.contains_key(&mesh) {
             continue;
         }
-        if let Ok((bounds, pose)) = meshes.get(mesh) {
+        if let Ok((render_entity, bounds, pose, geometry, material)) = meshes.get(mesh) {
             out.ranges.insert(
                 mesh,
-                depth_range(projection, inverse, pose.to_matrix(), bounds),
+                Donor {
+                    render_entity: render_entity.id(),
+                    mesh: geometry.id().untyped(),
+                    material: material.id().untyped(),
+                    coverage: depth_range(projection, inverse, pose.to_matrix(), bounds),
+                },
             );
         }
     }
@@ -213,6 +243,14 @@ pub(super) struct DonorPhases<'w> {
     mask: Res<'w, ViewBinnedRenderPhases<AlphaMask3d>>,
     deferred: Res<'w, ViewBinnedRenderPhases<Opaque3dDeferred>>,
     masked_deferred: Res<'w, ViewBinnedRenderPhases<AlphaMask3dDeferred>>,
+    opaque_draws: Res<'w, DrawFunctions<Opaque3d>>,
+    mask_draws: Res<'w, DrawFunctions<AlphaMask3d>>,
+    deferred_draws: Res<'w, DrawFunctions<Opaque3dDeferred>>,
+    masked_deferred_draws: Res<'w, DrawFunctions<AlphaMask3dDeferred>>,
+    materials: Res<'w, RenderMaterialInstances>,
+    meshes: Res<'w, RenderMeshInstances>,
+    forward_pipelines: Res<'w, SpecializedMaterialPipelineCache>,
+    prepass_pipelines: Option<Res<'w, SpecializedPrepassMaterialPipelineCache>>,
 }
 
 impl DonorPhases<'_> {
@@ -231,38 +269,131 @@ impl DonorPhases<'_> {
         self.requests.entities.clear();
         let started = Instant::now();
         let mut coverage = Coverage::Empty;
-        let mut add = |entity: bevy_render::sync_world::MainEntity| {
+        let forward_pipelines = self.forward_pipelines.get(&view);
+        let prepass_pipelines = self.prepass_pipelines.as_ref().and_then(|c| c.get(&view));
+        let mut add = |entity: MainEntity,
+                       instance: DirectMeshSource,
+                       item: ItemKey,
+                       expected: Option<DrawFunctionId>,
+                       prepass: bool| {
             if started.elapsed() >= self.donors.remaining {
                 return false;
             }
             self.requests.entities.push(entity.id());
-            coverage = coverage.union(
-                self.donors
-                    .ranges
-                    .get(&entity.id())
+            let pipeline = if prepass {
+                prepass_pipelines
+                    .and_then(|p| p.get(&entity))
+                    .map(|&(_, id, draw)| (id, draw))
+            } else {
+                forward_pipelines
+                    .and_then(|p| p.get(&entity))
                     .copied()
-                    .unwrap_or(Coverage::Unknown),
-            );
+                    .zip(expected)
+            };
+            let material = self.materials.instances.get(&entity).map(|m| m.asset_id);
+            let donor = self.donors.ranges.get(&entity.id()).copied().filter(|d| {
+                self.meshes
+                    .render_mesh_queue_data(entity)
+                    .is_some_and(|live| {
+                        live.mesh_asset_id().untyped() == d.mesh
+                            && match instance {
+                                DirectMeshSource::Batched(index) => {
+                                    index == live.current_uniform_index
+                                }
+                                DirectMeshSource::Unbatchable(entity) => entity == d.render_entity,
+                            }
+                    })
+            });
+            coverage = coverage.union(verified(donor, item, expected, pipeline, material));
             true
         };
-        if !complete(self.opaque.get(&view), &mut add)
-            || !complete(self.mask.get(&view), &mut add)
-            || (deferred
-                && (!complete(self.deferred.get(&view), &mut add)
-                    || !complete(self.masked_deferred.get(&view), &mut add)))
-        {
+        let key =
+            |b: &bevy_core_pipeline::prepass::OpaqueNoLightmap3dBatchSetKey,
+             k: &bevy_core_pipeline::prepass::OpaqueNoLightmap3dBinKey| ItemKey {
+                draw: b.draw_function,
+                pipeline: b.pipeline,
+                mesh: k.asset_id,
+            };
+        let opaque = self.opaque_draws.read().get_id::<DrawMaterial>();
+        let mask = self.mask_draws.read().get_id::<DrawMaterial>();
+        if !complete(self.opaque.get(&view), |b, k, e, instance| {
+            add(
+                e,
+                instance,
+                ItemKey {
+                    draw: b.draw_function,
+                    pipeline: b.pipeline,
+                    mesh: k.asset_id,
+                },
+                opaque,
+                false,
+            )
+        }) || !complete(self.mask.get(&view), |b, k, e, instance| {
+            add(e, instance, key(b, k), mask, false)
+        }) || (deferred && {
+            let opaque = self.deferred_draws.read().get_id::<DrawPrepass>();
+            let mask = self.masked_deferred_draws.read().get_id::<DrawPrepass>();
+            !complete(self.deferred.get(&view), |b, k, e, instance| {
+                add(e, instance, key(b, k), opaque, true)
+            }) || !complete(self.masked_deferred.get(&view), |b, k, e, instance| {
+                add(e, instance, key(b, k), mask, true)
+            })
+        }) {
             return Coverage::Unknown;
         }
         coverage
     }
 }
 
+#[derive(Clone, Copy)]
+struct ItemKey {
+    draw: DrawFunctionId,
+    pipeline: CachedRenderPipelineId,
+    mesh: UntypedAssetId,
+}
+
+fn verified(
+    donor: Option<Donor>,
+    item: ItemKey,
+    draw: Option<DrawFunctionId>,
+    pipeline: Option<(CachedRenderPipelineId, DrawFunctionId)>,
+    material: Option<UntypedAssetId>,
+) -> Coverage {
+    donor
+        .filter(|d| {
+            Some(item.draw) == draw
+                && Some((item.pipeline, item.draw)) == pipeline
+                && d.mesh == item.mesh
+                && Some(d.material) == material
+        })
+        .map_or(Coverage::Unknown, |d| d.coverage)
+}
+
+/// Identifies the instance inputs used by a queued direct mesh draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectMeshSource {
+    Batched(InputUniformIndex),
+    Unbatchable(Entity),
+}
+
 fn complete<I: BinnedPhaseItem>(
     phase: Option<&BinnedRenderPhase<I>>,
-    add: impl FnMut(bevy_render::sync_world::MainEntity) -> bool,
+    mut add: impl FnMut(&I::BatchSetKey, &I::BinKey, MainEntity, DirectMeshSource) -> bool,
 ) -> bool {
-    phase.is_some_and(|p| {
-        p.non_mesh_items.is_empty() && (p.is_empty() || p.mesh_entities().all(add))
+    let Some(phase) = phase else {
+        return false;
+    };
+    if !phase.multidrawable_meshes.is_empty() || !phase.non_mesh_items.is_empty() {
+        return false;
+    }
+    phase.batchable_meshes.iter().all(|((batch, key), bin)| {
+        bin.entities()
+            .iter()
+            .all(|(&entity, &index)| add(batch, key, entity, DirectMeshSource::Batched(index)))
+    }) && phase.unbatchable_meshes.iter().all(|((batch, key), bin)| {
+        bin.entities
+            .iter()
+            .all(|(&main, &entity)| add(batch, key, main, DirectMeshSource::Unbatchable(entity)))
     })
 }
 
@@ -272,13 +403,132 @@ mod tests {
     use bevy_math::{Quat, Vec3, Vec4};
 
     #[test]
+    fn custom_draw_pipeline_mesh_or_material_is_never_a_bounded_donor() {
+        use bevy_asset::AssetId;
+        let a = AssetId::<bevy_mesh::Mesh>::default().untyped();
+        let b = AssetId::<StandardMaterial>::default().untyped();
+        let draw = DrawFunctionId(1);
+        let pipeline = CachedRenderPipelineId::new(3);
+        let coverage = Coverage::Depth { near: 3., far: 4. };
+        let donor = Some(Donor {
+            render_entity: Entity::PLACEHOLDER,
+            mesh: a,
+            material: b,
+            coverage,
+        });
+        let item = ItemKey {
+            draw,
+            pipeline,
+            mesh: a,
+        };
+        let check =
+            |item, expected, source, material| verified(donor, item, expected, source, material);
+        assert_eq!(
+            check(item, Some(draw), Some((pipeline, draw)), Some(b)),
+            coverage
+        );
+        assert_eq!(
+            check(
+                ItemKey {
+                    draw: DrawFunctionId(2),
+                    ..item
+                },
+                Some(draw),
+                Some((pipeline, draw)),
+                Some(b)
+            ),
+            Coverage::Unknown
+        );
+        assert_eq!(
+            check(
+                ItemKey {
+                    pipeline: CachedRenderPipelineId::INVALID,
+                    ..item
+                },
+                Some(draw),
+                Some((pipeline, draw)),
+                Some(b)
+            ),
+            Coverage::Unknown
+        );
+        assert_eq!(
+            check(
+                ItemKey { mesh: b, ..item },
+                Some(draw),
+                Some((pipeline, draw)),
+                Some(b)
+            ),
+            Coverage::Unknown
+        );
+        assert_eq!(
+            check(item, Some(draw), Some((pipeline, draw)), Some(a)),
+            Coverage::Unknown
+        );
+        assert_eq!(check(item, None, None, Some(b)), Coverage::Unknown);
+    }
+
+    #[test]
+    fn actual_opaque_bins_preserve_instances_and_reject_other_draw_modes() {
+        use bevy_asset::AssetId;
+        use bevy_core_pipeline::core_3d::{Opaque3dBatchSetKey, Opaque3dBinKey};
+        use bevy_render::{
+            batching::gpu_preprocessing::GpuPreprocessingMode, render_phase::BinnedRenderPhaseType,
+        };
+        let owner = RetainedViewEntity::new(Entity::PLACEHOLDER.into(), None, 0);
+        let mut world = World::new();
+        let render_entity = world.spawn_empty().id();
+        let main = MainEntity::from(world.spawn_empty().id());
+        let batch = Opaque3dBatchSetKey {
+            pipeline: CachedRenderPipelineId::new(4),
+            draw_function: DrawFunctionId(6),
+            material_bind_group_index: None,
+            slabs: Default::default(),
+            lightmap_slab: None,
+        };
+        let bin = Opaque3dBinKey {
+            asset_id: AssetId::<bevy_mesh::Mesh>::default().untyped(),
+        };
+        let index = InputUniformIndex(71);
+        for (kind, expected) in [
+            (
+                BinnedRenderPhaseType::BatchableMesh,
+                Some(DirectMeshSource::Batched(index)),
+            ),
+            (
+                BinnedRenderPhaseType::UnbatchableMesh,
+                Some(DirectMeshSource::Unbatchable(render_entity)),
+            ),
+            (BinnedRenderPhaseType::NonMesh, None),
+            (BinnedRenderPhaseType::MultidrawableMesh, None),
+        ] {
+            let mut phases = ViewBinnedRenderPhases::<Opaque3d>::default();
+            phases.prepare_for_new_frame(owner, GpuPreprocessingMode::Culling);
+            phases.get_mut(&owner).unwrap().add(
+                batch.clone(),
+                bin.clone(),
+                (render_entity, main),
+                index,
+                kind,
+            );
+            let mut seen = None;
+            let complete = complete(phases.get(&owner), |b, k, entity, source| {
+                assert!(b == &batch && k == &bin && entity == main);
+                seen = Some(source);
+                true
+            });
+            assert_eq!(complete, expected.is_some());
+            assert_eq!(seen, expected);
+        }
+    }
+
+    #[test]
     fn a_missing_phase_or_unknown_member_prevents_empty_coverage() {
         use bevy_render::batching::gpu_preprocessing::GpuPreprocessingMode;
         let owner = RetainedViewEntity::new(Entity::PLACEHOLDER.into(), None, 0);
         let mut phases = ViewBinnedRenderPhases::<Opaque3d>::default();
-        assert!(!complete(phases.get(&owner), |_| panic!()));
+        assert!(!complete(phases.get(&owner), |_, _, _, _| panic!()));
         phases.prepare_for_new_frame(owner, GpuPreprocessingMode::PreprocessingOnly);
-        assert!(complete(phases.get(&owner), |_| panic!()));
+        assert!(complete(phases.get(&owner), |_, _, _, _| panic!()));
         let known = Coverage::Depth { near: 5., far: 9. };
         assert_eq!(Coverage::Empty.union(known), known);
         assert_eq!(Coverage::Unknown.union(known), Coverage::Unknown);
