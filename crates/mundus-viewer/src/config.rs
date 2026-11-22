@@ -322,7 +322,9 @@ pub struct CookedShadowUpload {
     pub tile_links: NonZeroU32,
     pub packet_bytes: NonZeroU32,
     pub gpu_bytes: NonZeroU32,
-    pub upload_bytes_per_frame: NonZeroU32,
+    pub upload_write_bytes: NonZeroU32,
+    pub upload_write_bound_us: NonZeroU32,
+    pub upload_in_flight_bytes: NonZeroU32,
     pub upload_budget_us: NonZeroU32,
 }
 
@@ -627,9 +629,11 @@ impl Overrides {
             if let Some(upload) = lod.cooked_upload
                 && (!upload.texel_meters.is_finite()
                     || upload.texel_meters <= 0.
-                    || upload.upload_bytes_per_frame.get() < 4)
+                    || upload.upload_write_bytes.get() < wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+                    || upload.upload_in_flight_bytes.get() < wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+                    || upload.upload_write_bound_us > upload.upload_budget_us)
             {
-                return Err("cooked shadow uploads need a positive texel pitch and at least four upload bytes per frame".into());
+                return Err("cooked shadow uploads need a positive texel pitch, aligned copy capacity and a write bound within the time budget".into());
             }
             if !lod.max_error_texels.is_finite() || lod.max_error_texels <= 0.0 {
                 return Err(

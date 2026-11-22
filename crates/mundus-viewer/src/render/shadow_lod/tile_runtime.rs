@@ -3,6 +3,7 @@
 use super::{
     tile_arena::{ArenaError, ArenaLimits, CasterArenaUpload, build_caster_upload},
     tile_coverage::TileGrid,
+    tile_transfer::WriteBudget,
     tile_upload::{ArenaUploader, CasterArena},
 };
 use crate::{Pilot, config::CookedShadowUpload, stream::Stream};
@@ -33,6 +34,9 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
             pending: None,
             resident: None,
             retiring: None,
+            current_rays: None,
+            projected_rays: None,
+            reported_coverage: None,
         })
         .add_systems(ExtractSchedule, extract)
         .add_systems(
@@ -49,15 +53,12 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
 #[derive(Clone)]
 struct Scene {
     room: Entity,
-    rays: [f32; 3],
     placements: Arc<PlacementPages>,
 }
 
 impl PartialEq for Scene {
     fn eq(&self, other: &Self) -> bool {
-        self.room == other.room
-            && self.rays.map(f32::to_bits) == other.rays.map(f32::to_bits)
-            && Arc::ptr_eq(&self.placements, &other.placements)
+        self.room == other.room && Arc::ptr_eq(&self.placements, &other.placements)
     }
 }
 
@@ -67,7 +68,8 @@ struct Build {
     wanted: Option<Scene>,
     attempted: Option<Scene>,
     job: Option<Job>,
-    ready: Mutex<Option<(Scene, CasterArenaUpload)>>,
+    ready: Mutex<Option<(Scene, [u32; 3], CasterArenaUpload)>>,
+    current_rays: Option<[f32; 3]>,
     last_rejection: Option<&'static str>,
 }
 
@@ -79,6 +81,7 @@ impl Build {
             attempted: None,
             job: None,
             ready: Mutex::new(None),
+            current_rays: None,
             last_rejection: None,
         }
     }
@@ -86,6 +89,7 @@ impl Build {
 
 struct Job {
     scene: Scene,
+    projected_rays: [u32; 3],
     cancel: Arc<AtomicBool>,
     task: Task<Result<CasterArenaUpload, ArenaError>>,
 }
@@ -96,8 +100,8 @@ fn prepare_scene(
     transforms: Query<&GlobalTransform>,
     mut build: ResMut<Build>,
 ) {
+    let sun = stream.exterior_sun(&pilot.space);
     let selected = (|| -> Result<Scene, &'static str> {
-        let sun = stream.exterior_sun(&pilot.space).ok_or("no exterior sun")?;
         let (room, placements) = stream
             .placement_page_source(&pilot.space)
             .ok_or("no cooked placement snapshot")?;
@@ -110,18 +114,19 @@ fn prepare_scene(
         {
             return Err("room transform is outside the fixed world atlas");
         }
-        let rays = (transforms
-            .get(sun)
-            .map_err(|_| "sun transform is unprepared")?
-            .rotation()
-            * Vec3::NEG_Z)
-            .to_array();
-        Ok(Scene {
+        let scene = Scene {
             room,
-            rays,
             placements: placements.clone(),
-        })
+        };
+        if sun.is_none() && build.wanted.as_ref() != Some(&scene) {
+            return Err("no exterior sun");
+        }
+        Ok(scene)
     })();
+    build.current_rays = sun
+        .and_then(|sun| transforms.get(sun).ok())
+        .map(|sun| (sun.rotation() * Vec3::NEG_Z).to_array())
+        .filter(|rays| rays.iter().all(|value| value.is_finite()));
     let rejection = selected.as_ref().err().copied();
     if rejection != build.last_rejection {
         if let Some(reason) = rejection {
@@ -153,7 +158,7 @@ fn prepare_scene(
                         "cooked sun arena prepared"
                     );
                     *build.ready.get_mut().expect("cooked sun warm result") =
-                        Some((job.scene, plan));
+                        Some((job.scene, job.projected_rays, plan));
                 }
                 Err(ArenaError::Source(error)) => {
                     warn!(reason = ?error, "cooked sun arena source rejected")
@@ -168,12 +173,15 @@ fn prepare_scene(
     if build.attempted.as_ref() == Some(&wanted) {
         return;
     }
+    let Some(rays) = build.current_rays else {
+        return;
+    };
     let settings = build.settings;
     build.attempted = Some(wanted.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let source = wanted.placements.clone();
-    let direction = wanted.rays.map(f64::from);
+    let direction = rays.map(f64::from);
     let task = IoTaskPool::get().spawn(async move {
         let grid = TileGrid::new(
             direction,
@@ -196,6 +204,7 @@ fn prepare_scene(
     });
     build.job = Some(Job {
         scene: wanted,
+        projected_rays: rays.map(f32::to_bits),
         cancel,
         task,
     });
@@ -208,6 +217,9 @@ struct Upload {
     pending: Option<ArenaUploader>,
     resident: Option<CasterArena>,
     retiring: Option<Retired>,
+    current_rays: Option<[u32; 3]>,
+    projected_rays: Option<[u32; 3]>,
+    reported_coverage: Option<bool>,
 }
 
 struct Retired {
@@ -243,11 +255,16 @@ fn extract(
             });
         }
         upload.wanted = build.wanted.clone();
+        upload.projected_rays = None;
+        upload.reported_coverage = None;
     }
+    upload.current_rays = build.current_rays.map(|rays| rays.map(f32::to_bits));
     if upload.retiring.is_some() || upload.pending.is_some() || upload.resident.is_some() {
         return;
     }
-    let Some((scene, result)) = build.ready.lock().expect("cooked sun warm result").take() else {
+    let Some((scene, projected_rays, result)) =
+        build.ready.lock().expect("cooked sun warm result").take()
+    else {
         return;
     };
     if upload.wanted.as_ref() != Some(&scene) {
@@ -255,6 +272,7 @@ fn extract(
     }
     let started = Instant::now();
     upload.pending = ArenaUploader::new(&device, result);
+    upload.projected_rays = Some(projected_rays);
     info!(
         accepted = upload.pending.is_some(),
         create_us = started.elapsed().as_micros() as u64,
@@ -264,6 +282,18 @@ fn extract(
 
 fn issue(queue: Res<RenderQueue>, mut upload: ResMut<Upload>) {
     let settings = upload.settings;
+    if upload.resident.is_some() {
+        let coverage_current =
+            upload.projected_rays.is_some() && upload.current_rays == upload.projected_rays;
+        if upload.reported_coverage != Some(coverage_current) {
+            upload.reported_coverage = Some(coverage_current);
+            info!(
+                coverage_current,
+                "cooked sun grid coverage for the resident geometry"
+            );
+        }
+        return;
+    }
     let Some(pending) = &mut upload.pending else {
         return;
     };
@@ -282,16 +312,30 @@ fn issue(queue: Res<RenderQueue>, mut upload: ResMut<Upload>) {
     }
     let start = Instant::now();
     let deadline = start + Duration::from_micros(u64::from(settings.upload_budget_us.get()));
-    let bytes = pending.issue(
+    let write_bound = Duration::from_micros(u64::from(settings.upload_write_bound_us.get()));
+    let progress = pending.issue(
         &queue,
-        settings.upload_bytes_per_frame.get() as usize,
-        deadline,
+        WriteBudget {
+            deadline,
+            max_write_bytes: settings.upload_write_bytes.get() as usize,
+            max_write_cpu: write_bound,
+            in_flight_bytes: settings.upload_in_flight_bytes.get() as usize,
+        },
     );
-    if bytes != 0 {
+    if progress.submitted_bytes != 0 {
         debug!(
-            bytes,
+            bytes = progress.submitted_bytes,
+            in_flight_bytes = progress.in_flight_bytes,
+            max_write_us = progress.max_write_cpu.as_micros() as u64,
             elapsed_us = start.elapsed().as_micros() as u64,
             "cooked sun caster upload"
+        );
+    }
+    if progress.max_write_cpu > write_bound {
+        warn!(
+            actual_us = progress.max_write_cpu.as_micros() as u64,
+            bound_us = settings.upload_write_bound_us.get(),
+            "cooked sun upload calibration exceeded"
         );
     }
 }

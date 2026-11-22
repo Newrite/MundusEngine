@@ -11,6 +11,7 @@ mod tile_partition;
 #[allow(dead_code, reason = "the raster producer consumes prepared current caster generations")]
 mod tile_payload;
 mod tile_runtime;
+mod tile_transfer;
 #[allow(dead_code, reason = "the raster producer consumes the published caster arena")]
 mod tile_upload;
 use super::Surface;
