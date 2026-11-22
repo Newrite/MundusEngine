@@ -312,25 +312,67 @@ where
     view_light_probe_info: Option<C::ViewLightProbeInfo>,
 }
 
+/// The exact active coverage probe prepared for a render view's light-probe uniform.
+#[derive(Clone, Copy)]
+pub struct ViewCoverageProbe {
+    /// Texture array slot referenced by this probe.
+    pub binding: usize,
+    /// Diffuse intensity in the prepared uniform.
+    pub intensity: f32,
+    light_from_world_transposed: [Vec4; 3],
+    falloff: Vec3,
+}
+
+impl ViewCoverageProbe {
+    /// Geometric boundary weight from the raster light-probe iterator. Cluster
+    /// membership and directional texel coverage are evaluated by the shader.
+    pub fn boundary_weight(&self, world_position: Vec3) -> f32 {
+        let point = world_position.extend(1.);
+        let local = Vec3::from_array(self.light_from_world_transposed.map(|row| row.dot(point)));
+        let falloff = self.falloff.max(Vec3::splat(0.0001));
+        ((Vec3::ONE - 2. * local.abs()) / (2. * falloff))
+            .min_element()
+            .clamp(0., 1.)
+    }
+}
+
 impl RenderViewLightProbes<IrradianceVolume> {
+    fn coverage_indices(
+        &self,
+        entity: MainEntity,
+        atlas: AssetId<Image>,
+    ) -> Option<(usize, usize)> {
+        let index = *self.main_entity_to_render_light_probe_index.get(&entity)? as usize;
+        let probe = self.render_light_probes.get(index)?;
+        let binding = usize::try_from(probe.texture_index).ok()?;
+        (probe.flags & u32::from(RenderLightProbeFlags::IRRADIANCE_VOLUME_COVERAGE.bits()) != 0
+            && self.binding_index_to_textures.get(binding) == Some(&atlas))
+        .then_some((index, binding))
+    }
+
+    /// Joins the published entity to its actual active uniform and atlas slot.
+    pub fn active_coverage_probe(
+        &self,
+        entity: MainEntity,
+        atlas: AssetId<Image>,
+    ) -> Option<ViewCoverageProbe> {
+        let (index, binding) = self.coverage_indices(entity, atlas)?;
+        let probe = &self.render_light_probes[index];
+        probe.irradiance_active().then_some(ViewCoverageProbe {
+            binding,
+            intensity: probe.intensity,
+            light_from_world_transposed: probe.light_from_world_transposed,
+            falloff: probe.falloff,
+        })
+    }
+
     /// Excludes an exact coverage volume before uniform upload. Cluster and
     /// texture indices remain stable for every other probe in this view.
     pub fn suppress_coverage_volume(&mut self, main_entity: MainEntity, atlas: AssetId<Image>) {
-        let Some(&index) = self
-            .main_entity_to_render_light_probe_index
-            .get(&main_entity)
-        else {
+        let Some((index, binding)) = self.coverage_indices(main_entity, atlas) else {
             return;
         };
-        let probe = &mut self.render_light_probes[index as usize];
-        let Ok(binding) = usize::try_from(probe.texture_index) else {
-            return;
-        };
-        if probe.flags & u32::from(RenderLightProbeFlags::IRRADIANCE_VOLUME_COVERAGE.bits()) == 0
-            || self.binding_index_to_textures.get(binding) != Some(&atlas)
-        {
-            return;
-        }
+        let probe = &mut self.render_light_probes[index];
         probe.flags |= u32::from(RenderLightProbeFlags::IRRADIANCE_VOLUME_INACTIVE.bits());
         self.inactive_bindings[binding] = !self
             .render_light_probes
@@ -885,6 +927,17 @@ fn suppressing_coverage_preserves_cluster_indices_and_other_users_of_the_binding
             ..Default::default()
         });
     }
+    // Transposed rows include translation. This unit probe is centred at x=10.
+    probes.render_light_probes[0].light_from_world_transposed =
+        [Vec4::new(1., 0., 0., -10.), Vec4::Y, Vec4::Z];
+    probes.render_light_probes[0].falloff = Vec3::splat(0.25);
+    let active = probes.active_coverage_probe(entity(0), atlas).unwrap();
+    assert_eq!(active.binding, 0);
+    assert_eq!(active.boundary_weight(Vec3::X * 10.), 1.);
+    assert_eq!(active.boundary_weight(Vec3::X * 10.375), 0.5);
+    assert_eq!(active.boundary_weight(Vec3::X * 10.5), 0.);
+    assert!(probes.active_coverage_probe(entity(0), other).is_none());
+    assert!(probes.active_coverage_probe(entity(1), atlas).is_none());
     probes.suppress_coverage_volume(entity(0), other);
     probes.suppress_coverage_volume(entity(1), atlas);
     assert!(
@@ -904,6 +957,7 @@ fn suppressing_coverage_preserves_cluster_indices_and_other_users_of_the_binding
     assert!(!uniform.irradiance_volumes[0].irradiance_active());
     assert!(uniform.irradiance_volumes[1].irradiance_active());
     assert!(!uniform.irradiance_volumes[2].irradiance_active());
+    assert!(probes.active_coverage_probe(entity(0), atlas).is_none());
     assert!(!probes.inactive_bindings[0]); // Baked volume shares the same atlas.
     assert!(probes.inactive_bindings[1]);
     assert_eq!(

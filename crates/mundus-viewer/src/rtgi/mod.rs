@@ -81,7 +81,7 @@ impl Settings {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         if self.receiver.is_some_and(|settings| !settings.valid()) {
             return Err(
-                "invalid ray_irradiance receiver viewport_uv, sample_period_ms or max_age_ms",
+                "invalid ray_irradiance receiver coordinates, cadence, lifetime or HDR control",
             );
         }
         if self.grid.iter().any(|&n| n == 0 || n > 128) || !(8..=256).contains(&self.rays_per_probe)
@@ -473,7 +473,10 @@ fn drive(
                 .spawn((
                     IrradianceVolume {
                         voxels: job.atlas.clone(),
-                        intensity: 1.,
+                        intensity: job
+                            .settings
+                            .receiver
+                            .map_or(1., receiver::Settings::probe_intensity),
                         ..default()
                     },
                     bevy::pbr::IrradianceVolumeCoverage,
