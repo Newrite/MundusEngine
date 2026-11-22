@@ -9,6 +9,7 @@ mod tile_atlas_gpu;
 mod tile_coverage;
 mod tile_draws;
 mod tile_geometry;
+mod tile_group_proofs;
 mod tile_optics;
 #[allow(dead_code, reason = "the raster producer consumes the acknowledged upload census")]
 mod tile_pages;

@@ -70,7 +70,7 @@ mod placement_pages;
 pub(crate) mod ray_draws;
 mod spatial;
 use draw_lod::{DrawLodTrace, SpatialDraw};
-pub(crate) use placement_pages::RayPageSet;
+pub(crate) use placement_pages::{CookedShadowMember, CookedShadowPages, RayPageSet};
 use placement_pages::{PageRoom, PageWork};
 
 pub const ROOM_LAYERS: [usize; 2] = [1, 2];
@@ -1573,6 +1573,8 @@ pub fn gpu_readiness(
                             && placement_ready(view, &page.draws)?
                         {
                             page.preparation = Preparation::Ready(view);
+                            pages.shadow_revision = pages.shadow_revision.checked_add(1)
+                                .expect("cooked shadow page revision");
                             if trace_placement_draws && !page.draws.independent_rigid_draws() {
                                 page.confirm_ray(view, extracted_mesh);
                             }

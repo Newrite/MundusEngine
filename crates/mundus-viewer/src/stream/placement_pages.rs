@@ -1,7 +1,10 @@
 use super::*;
 use std::{
     collections::{HashSet, VecDeque},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::frame_budget::FrameBudget;
@@ -14,62 +17,22 @@ impl Stream {
         root: Entity,
         source: &Arc<PlacementPages>,
         camera: Entity,
-    ) -> Option<impl Iterator<Item = PlacementPageId> + 'a> {
+    ) -> Option<CookedShadowPages<'a>> {
         let room = self.resident.get(space)?;
         let pages = room.pages.as_ref()?;
-        let owner = RoomView { camera, shadows: true };
-        if room.root != root
-            || !Arc::ptr_eq(source, &pages.source)
-            || room.ready_view() != Some(owner)
-        {
-            return None;
-        }
-        Some(pages.resident.iter().filter_map(move |(&id, page)| {
-            matches!(page.preparation, Preparation::Ready(view) if view == owner).then_some(id)
-        }))
-    }
-
-    /// This borrow names the current physical raster draws of one exact
-    /// cooked page. The shadow owner still checks its own GPU source receipt
-    /// and the render-world material, geometry, and instance ranges.
-    pub(crate) fn cooked_shadow_members(
-        &self,
-        space: &str,
-        root: Entity,
-        source: &Arc<PlacementPages>,
-        id: PlacementPageId,
-        camera: Entity,
-    ) -> Option<impl Iterator<Item = CookedShadowMember<'_>>> {
-        let room = self.resident.get(space)?;
-        let pages = room.pages.as_ref()?;
-        let page = pages.resident.get(&id)?;
         let owner = RoomView {
             camera,
             shadows: true,
         };
         if room.root != root
             || !Arc::ptr_eq(source, &pages.source)
-            || room.ready_view() != Some(owner)
-            || !matches!(page.preparation, Preparation::Ready(view) if view == owner)
+            || room.revision != room.requested_revision
+            || !room.covered()
+            || !matches!(room.preparation, Preparation::Ready(view) if view == owner)
         {
             return None;
         }
-        Some(page.draws.mesh_placements.iter().map(|member| {
-            let (entity, mesh, material) = page.draws.assets[member.draw];
-            let num_members = member
-                .draw
-                .checked_sub(page.draws.static_draws.start)
-                .and_then(|offset| page.draws.static_draws.counts.get(offset).copied())
-                .unwrap_or(1);
-            CookedShadowMember {
-                entity,
-                mesh,
-                material,
-                ordinal: member.ordinal,
-                record: &member.record,
-                num_members,
-            }
-        }))
+        Some(CookedShadowPages { pages, owner })
     }
 
     /// The two raster paths may hold distinct physical material handles.
@@ -143,9 +106,61 @@ impl Stream {
     }
 }
 
+pub(crate) struct CookedShadowPages<'a> {
+    pages: &'a PageRoom,
+    owner: RoomView,
+}
+
+impl<'a> CookedShadowPages<'a> {
+    pub fn revision(&self) -> u64 {
+        self.pages.shadow_revision
+    }
+
+    pub fn next_page(&self, after: Option<PlacementPageId>) -> Option<PlacementPageId> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = after.map_or(Unbounded, Excluded);
+        self.pages
+            .resident
+            .range((start, Unbounded))
+            .next()
+            .map(|(&id, _)| id)
+    }
+
+    pub fn ready_page(&self, id: PlacementPageId) -> Option<CookedShadowPage<'a>> {
+        let page = self.pages.resident.get(&id)?;
+        matches!(page.preparation, Preparation::Ready(view) if view == self.owner)
+            .then_some(CookedShadowPage(page))
+    }
+}
+
+pub(crate) struct CookedShadowPage<'a>(&'a PageDraws);
+
+impl CookedShadowPage<'_> {
+    pub fn lease(&self) -> Weak<()> {
+        Arc::downgrade(self.0.shadow_lease.get_or_init(|| Arc::new(())))
+    }
+
+    pub fn member(&self, offset: usize) -> Option<CookedShadowMember<'_>> {
+        let draws = &self.0.draws;
+        let member = draws.mesh_placements.get(offset)?;
+        let (entity, _, material) = draws.assets[member.draw];
+        let num_members = member
+            .draw
+            .checked_sub(draws.static_draws.start)
+            .and_then(|offset| draws.static_draws.counts.get(offset).copied())
+            .unwrap_or(1);
+        Some(CookedShadowMember {
+            entity,
+            material,
+            ordinal: member.ordinal,
+            record: &member.record,
+            num_members,
+        })
+    }
+}
+
 pub(crate) struct CookedShadowMember<'a> {
     pub entity: Entity,
-    pub mesh: Option<AssetId<Mesh>>,
     pub material: AssetId<StandardMaterial>,
     pub ordinal: usize,
     pub record: &'a Placement,
@@ -262,6 +277,7 @@ pub(super) struct PageRoom {
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
     pub announced_view: Option<RoomView>,
+    pub shadow_revision: u64,
     demand: Option<PageDemand>,
 }
 
@@ -277,6 +293,7 @@ type RankedPage<'a> = (bool, f64, &'a PlacementPage);
 pub(super) struct PageDraws {
     pub draws: PlacementDraws,
     pub preparation: Preparation,
+    shadow_lease: OnceLock<Arc<()>>,
 }
 
 impl PageDraws {
@@ -284,6 +301,7 @@ impl PageDraws {
         let changed = self.preparation.assign(view, reactivated);
         if changed {
             self.draws.ray_watch.invalidate();
+            self.shadow_lease = OnceLock::new();
         }
         changed
     }
@@ -431,6 +449,7 @@ impl PageRoom {
             environment: prepared.environment,
             resident: BTreeMap::new(),
             announced_view: None,
+            shadow_revision: 0,
             demand: None,
         }
     }
@@ -930,6 +949,7 @@ fn publish_page(
         PageDraws {
             draws,
             preparation: Preparation::default(),
+            shadow_lease: OnceLock::new(),
         },
     );
     assert!(previous.is_none(), "one reader and publisher per page");
@@ -942,6 +962,25 @@ fn publish_page(
 mod tests {
     use super::*;
     use bevy::tasks::TaskPool;
+
+    #[test]
+    fn cooked_shadow_lease_is_replaced_with_the_raster_owner() {
+        let view = RoomView {
+            camera: Entity::PLACEHOLDER,
+            shadows: true,
+        };
+        let mut page = PageDraws {
+            draws: PlacementDraws::empty(Entity::PLACEHOLDER),
+            preparation: Preparation::Ready(view),
+            shadow_lease: OnceLock::new(),
+        };
+        let first = CookedShadowPage(&page).lease();
+        assert!(!page.assign(view, false));
+        assert!(CookedShadowPage(&page).lease().ptr_eq(&first));
+        assert!(page.assign(view, true));
+        assert_eq!(first.strong_count(), 0);
+        assert!(!CookedShadowPage(&page).lease().ptr_eq(&first));
+    }
 
     fn request(coordinate: i128) -> PageRequest {
         PageRequest {

@@ -10,6 +10,7 @@ use bevy_camera::visibility::NoAutoAabb;
 use bevy_math::Affine3A;
 use bevy_render::erased_render_asset::ErasedRenderAssets;
 use bevy_render::material_bind_groups::MaterialBindGroupSlot;
+use std::sync::Weak;
 
 /// Immutable transforms in the entity's local coordinates for a direct, storage-backed draw.
 ///
@@ -50,6 +51,11 @@ impl StaticMeshInstances {
     /// Ordered local-space transforms represented by this draw.
     pub fn transforms(&self) -> &[Affine3A] {
         &self.poses
+    }
+
+    /// Weak identity for an ordered set of certified local-space poses.
+    pub fn pose_lifetime(&self) -> Weak<[Affine3A]> {
+        Arc::downgrade(&self.poses)
     }
 
     /// Assigns consecutive whole groups to exact-size pages owned by this call.
@@ -327,6 +333,14 @@ impl Drop for PrepareMeasurement<'_> {
 }
 
 impl StaticMeshInstanceBuffers {
+    /// Check the current extracted rows against a cooked world-space group.
+    pub fn matches_cooked_poses(&self, entity: MainEntity, poses: &Weak<[Affine3A]>) -> bool {
+        self.groups.get(&entity).is_some_and(|group| {
+            group.source.model.transform == Affine3A::IDENTITY
+                && std::ptr::eq(Arc::as_ptr(&group.poses), poses.as_ptr())
+        })
+    }
+
     /// Whether a queued entity belongs to the static model path, including pending groups.
     pub fn contains_group(&self, entity: MainEntity) -> bool {
         self.groups.contains_key(&entity)
@@ -770,6 +784,49 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooked_pose_receipt_requires_the_same_rows_and_parent_transform() {
+        let instances = StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY; 3])).unwrap();
+        let receipt = instances.pose_lifetime();
+        let entity = MainEntity::from(Entity::PLACEHOLDER);
+        let mut buffers = StaticMeshInstanceBuffers::default();
+        let mut source = Source {
+            mesh: Some(AssetId::default()),
+            material: Some(AssetId::default()),
+            model: ModelProperties {
+                transform: Affine3A::IDENTITY,
+                flags: 0,
+                tag: None,
+            },
+        };
+        buffers.groups.insert(
+            entity,
+            Group {
+                poses: instances.poses.clone(),
+                source,
+                page: PageKey::Standalone(entity),
+                range: 0..3,
+                resident_rows: None,
+                prepared: Err(UploadReason::Initial),
+            },
+        );
+        assert!(buffers.matches_cooked_poses(entity, &receipt));
+        let another = Arc::from([Affine3A::IDENTITY; 3]);
+        buffers
+            .groups
+            .get_mut(&entity)
+            .unwrap()
+            .update_source(source, &another);
+        assert!(!buffers.matches_cooked_poses(entity, &receipt));
+        source.model.transform = Affine3A::from_translation(Vec3::X);
+        buffers
+            .groups
+            .get_mut(&entity)
+            .unwrap()
+            .update_source(source, &instances.poses);
+        assert!(!buffers.matches_cooked_poses(entity, &receipt));
+    }
 
     #[test]
     fn plain_lod_aabbs_do_not_require_a_vertex_decode_binding() {

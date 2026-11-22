@@ -384,6 +384,10 @@ impl MeshStream {
         &self.confirmed(tier).expect("confirmed draw tier").mesh
     }
 
+    pub(crate) fn confirmed_full_detail_mesh(&self, slot: usize) -> Option<AssetId<Mesh>> {
+        self.confirmed(Tier { slot, level: 0 }).map(|loaded| loaded.mesh.id())
+    }
+
     pub(crate) fn selected_for_draw(
         &self,
         slot: usize,
