@@ -101,7 +101,7 @@ impl PairedShadowCards {
             self.index = Some((source, buffer, count));
         }
         self.active = Some((view, source));
-        let mut logged = bevy_platform::collections::HashSet::<CachedRenderPipelineId>::default();
+        let mut logged = HashSet::<CachedRenderPipelineId>::default();
         for id in pipelines {
             if let Some(frame) = self.measure
                 && logged.insert(id)
