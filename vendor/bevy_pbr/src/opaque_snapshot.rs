@@ -10,6 +10,7 @@ use bevy_core_pipeline::{
     },
     schedule::{Core3d, Core3dSystems},
 };
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{entity::ContainsEntity, prelude::*};
 use bevy_image::Image;
 use bevy_math::{UVec2, Vec3, Vec4Swizzles};
@@ -34,6 +35,9 @@ use bevy_render::{
 pub struct OpaqueSnapshot {
     pub space_revision: u64,
 }
+
+mod history;
+pub use history::SsrHistoryBudget;
 
 /// Normalized identity of the receiving target. Texture views and external targets
 /// have no owner contract here and cannot consume the planar image.
@@ -75,6 +79,7 @@ impl Plugin for OpaqueSnapshotPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "opaque_snapshot.wesl");
         app.add_plugins(ExtractComponentPlugin::<OpaqueSnapshot>::default());
+        app.add_plugins(ExtractComponentPlugin::<SsrHistoryBudget>::default());
         app.add_plugins((
             ExtractComponentPlugin::<PlanarWaterReceiver>::default(),
             ExtractComponentPlugin::<PlanarWaterCapture>::default(),
@@ -86,6 +91,12 @@ impl Plugin for OpaqueSnapshotPlugin {
                     Render,
                     prepare
                         .after(prepare_core_3d_depth_textures)
+                        .in_set(RenderSystems::PrepareResources),
+                )
+                .add_systems(
+                    Render,
+                    history::prepare
+                        .after(prepare)
                         .in_set(RenderSystems::PrepareResources),
                 )
                 .add_systems(
@@ -114,11 +125,23 @@ pub struct SnapshotTexture {
     texture: Texture,
     pub(crate) view: TextureView,
     revision: u64,
+    divisor: u32,
+    history: Option<history::History>,
+}
+
+impl SnapshotTexture {
+    /// Actual HDR export used by this eye's receivers (RGB and linear view depth).
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
 }
 
 #[derive(Resource)]
 struct SnapshotPipeline {
     layout: BindGroupLayoutDescriptor,
+    temporal_layout: BindGroupLayoutDescriptor,
+    temporal: std::sync::OnceLock<CachedRenderPipelineId>,
+    temporal_descriptor: RenderPipelineDescriptor,
     id: CachedRenderPipelineId,
     full: CachedRenderPipelineId,
 }
@@ -156,6 +179,27 @@ fn init(
         ..Default::default()
     };
     let id = cache.queue_render_pipeline(descriptor.clone());
+    let temporal_layout = BindGroupLayoutDescriptor::new(
+        "SSR radiance history",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: false }),
+                texture_depth_2d(),
+                uniform_buffer::<ViewUniform>(true),
+                texture_2d(TextureSampleType::Float { filterable: false }),
+                uniform_buffer::<ViewUniform>(false),
+            ),
+        ),
+    );
+    let mut temporal = descriptor.clone();
+    temporal.layout = vec![temporal_layout.clone()];
+    temporal
+        .fragment
+        .as_mut()
+        .unwrap()
+        .shader_defs
+        .push("SSR_HISTORY".into());
     descriptor
         .fragment
         .as_mut()
@@ -163,7 +207,14 @@ fn init(
         .shader_defs
         .push("PLANAR_EXPORT".into());
     let full = cache.queue_render_pipeline(descriptor);
-    commands.insert_resource(SnapshotPipeline { layout, id, full });
+    commands.insert_resource(SnapshotPipeline {
+        layout,
+        id,
+        full,
+        temporal_layout,
+        temporal: Default::default(),
+        temporal_descriptor: temporal,
+    });
 }
 
 fn prepare(
@@ -194,7 +245,12 @@ fn prepare(
         let (revision, divisor) = match (settings, mirror) {
             (Some(s), None) => (s.space_revision, 2),
             (None, Some(m)) => (m.0.revision, 1),
-            _ => continue,
+            _ => {
+                if previous.is_some() {
+                    commands.entity(entity).remove::<SnapshotTexture>();
+                }
+                continue;
+            }
         };
         let color = target.main_texture();
         let depth = depth.texture();
@@ -215,26 +271,36 @@ fn prepare(
             height: color.height().div_ceil(divisor),
             depth_or_array_layers: 1,
         };
-        if previous.is_some_and(|old| old.texture.size() == size && old.revision == revision) {
+        if previous.is_some_and(|old| {
+            old.texture.size() == size && old.revision == revision && old.divisor == divisor
+        }) {
             continue;
         }
-        let texture = device.create_texture(&TextureDescriptor {
-            label: Some("view opaque radiance and linear depth"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba16Float,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let texture = snapshot_texture(&device, size);
         let view = texture.create_view(&TextureViewDescriptor::default());
         commands.entity(entity).insert(SnapshotTexture {
             texture,
             view,
             revision,
+            divisor,
+            history: None,
         });
     }
+}
+
+fn snapshot_texture(device: &RenderDevice, size: Extent3d) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label: Some("view opaque radiance and linear depth"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba16Float,
+        usage: TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
 }
 
 fn eye_target(camera: &ExtractedCamera) -> Option<WaterEyeTarget> {
@@ -365,16 +431,31 @@ fn capture(
         &ViewUniformOffset,
         Option<&OpaqueSnapshot>,
         Option<&PlanarWaterCapture>,
+        &ExtractedView,
+        &Camera3d,
     )>,
     cache: Res<PipelineCache>,
     pipeline: Res<SnapshotPipeline>,
     uniforms: Res<ViewUniforms>,
+    opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
+    mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
     mut ctx: RenderContext,
 ) {
-    let (target, depth, snapshot, offset, settings, mirror) = view.into_inner();
-    let (revision, id, label) = match (settings, mirror) {
-        (Some(s), None) => (s.space_revision, pipeline.id, "opaque_snapshot"),
-        (None, Some(m)) => (m.0.revision, pipeline.full, "planar_water_export"),
+    let (target, depth, snapshot, offset, settings, mirror, view, camera) = view.into_inner();
+    let temporal = snapshot
+        .history
+        .as_ref()
+        .zip(pipeline.temporal.get().copied())
+        .filter(|(h, id)| {
+            settings.is_some()
+                && h.usable
+                && matches!(camera.depth_load_op, Camera3dDepthLoadOp::Clear(0.0))
+                && cache.get_render_pipeline(*id).is_some()
+        });
+    let (revision, id, label) = match (settings, mirror, temporal) {
+        (Some(s), None, Some((_, id))) => (s.space_revision, id, "ssr_history_reproject"),
+        (Some(s), None, None) => (s.space_revision, pipeline.id, "opaque_snapshot"),
+        (None, Some(m), None) => (m.0.revision, pipeline.full, "planar_water_export"),
         _ => return,
     };
     let bindings = depth
@@ -382,8 +463,25 @@ fn capture(
         .depth_stencil_views()
         .depth_only_view()
         .zip(uniforms.uniforms.binding())
-        .filter(|_| revision == snapshot.revision)
+        .filter(|_| {
+            revision == snapshot.revision
+                && opaque.contains_key(&view.retained_view_entity)
+                && mask.contains_key(&view.retained_view_entity)
+        })
         .map(|(depth, uniform)| {
+            if let Some((old, _)) = temporal {
+                return ctx.render_device().create_bind_group(
+                    "SSR reprojected donor",
+                    &cache.get_bind_group_layout(&pipeline.temporal_layout),
+                    &BindGroupEntries::sequential((
+                        target.main_texture_view(),
+                        depth,
+                        uniform,
+                        &old.view,
+                        old.uniform.as_entire_binding(),
+                    )),
+                );
+            }
             ctx.render_device().create_bind_group(
                 "opaque snapshot source",
                 &cache.get_bind_group_layout(&pipeline.layout),
@@ -410,10 +508,32 @@ fn capture(
         multiview_mask: None,
     });
     let span = diagnostics.pass_span(&mut pass, label);
-    if let (Some(gpu), Some(bindings)) = (cache.get_render_pipeline(id), bindings.as_ref()) {
+    let ready = cache.get_render_pipeline(id).zip(bindings.as_ref());
+    if let Some((gpu, bindings)) = ready {
         pass.set_render_pipeline(gpu);
         pass.set_bind_group(0, bindings, &[offset.offset]);
         pass.draw(0..3, 0..1);
     }
     span.end(&mut pass);
+    drop(pass);
+    // Both draw and uniform copy stay on the graphics queue. The next draw
+    // sees the exact viewport, jitter and exposure which produced its texture.
+    if settings.is_some()
+        && ready.is_some()
+        && matches!(camera.depth_load_op, Camera3dDepthLoadOp::Clear(0.0))
+        && let Some(old) = &snapshot.history
+        && let Some(buffer) = uniforms.uniforms.buffer()
+    {
+        let encoder = ctx.command_encoder();
+        let span = diagnostics.time_span(encoder, "ssr_history_view_copy");
+        encoder.copy_buffer_to_buffer(
+            buffer,
+            u64::from(offset.offset),
+            &old.uniform,
+            0,
+            ViewUniform::min_size().get(),
+        );
+        span.end(encoder);
+        old.wrote.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }

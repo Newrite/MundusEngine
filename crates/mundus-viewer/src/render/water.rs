@@ -53,6 +53,12 @@ impl WaterBounds {
 #[derive(Component)]
 struct WaterMirror;
 
+#[derive(Default)]
+struct ScreenOwner {
+    room: Option<((Entity, u64, u64), u32)>,
+    generation: u64,
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct Mirror {
     pub demand: Option<TextureView>,
@@ -99,6 +105,8 @@ fn screen(
     surfaces: Query<(&WaterBounds, &RenderLayers)>,
     window: Single<&Window, With<PrimaryWindow>>,
     pilot: Res<Pilot>,
+    exterior: Res<crate::config::ExteriorView>,
+    mut ownership: Local<ScreenOwner>,
 ) {
     let (entity, transform, projection, camera, old) = *main;
     let layers = stream.layers(&pilot.space);
@@ -107,22 +115,40 @@ fn screen(
         .as_ref()
         .map_or(window.physical_size(), |v| v.physical_size);
     let frustum = projection.compute_frustum(&GlobalTransform::from(*transform));
-    if !camera.is_active
+    let room = stream.reflection_room(&pilot.space);
+    if room.is_none()
+        || !camera.is_active
         || size.min_element() == 0
         || !surfaces
             .iter()
             .any(|(s, l)| l.intersects(&layers) && frustum.intersects_obb_identity(&s.bounds))
     {
         if old.is_some() {
-            commands.entity(entity).remove::<OpaqueSnapshot>();
+            commands
+                .entity(entity)
+                .remove::<(OpaqueSnapshot, bevy::pbr::SsrHistoryBudget)>();
         }
+        ownership.room = None;
         return;
     }
-    let space_revision = u64::from(pilot.crossings);
-    if old.is_none_or(|s| s.space_revision != space_revision) {
-        commands
-            .entity(entity)
-            .insert(OpaqueSnapshot { space_revision });
+    let owner = room.map(|room| (room, pilot.crossings));
+    if ownership.room != owner {
+        ownership.room = owner;
+        ownership.generation = ownership.generation.wrapping_add(1);
+    }
+    let space_revision = ownership.generation;
+    if old.is_none_or(|s| s.space_revision != space_revision) || exterior.is_changed() {
+        let mut eye = commands.entity(entity);
+        eye.insert(OpaqueSnapshot { space_revision });
+        if let Some(budget) = exterior.water.and_then(|w| w.screen_history) {
+            eye.insert(bevy::pbr::SsrHistoryBudget {
+                max_bytes: budget.max_bytes,
+                max_gpu_us: budget.max_gpu_us,
+                estimated_ns_per_pixel: budget.estimated_ns_per_pixel,
+            });
+        } else {
+            eye.remove::<bevy::pbr::SsrHistoryBudget>();
+        }
     }
 }
 
