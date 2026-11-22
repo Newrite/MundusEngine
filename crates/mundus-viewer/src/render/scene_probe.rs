@@ -165,6 +165,13 @@ enum Stage {
     Live(Entity),
 }
 
+/// Immutable producer identity of the face camera for this request.
+#[derive(Component)]
+pub(crate) struct CaptureOwner {
+    pub(crate) eye: Entity,
+    pub(crate) generation: u64,
+}
+
 struct Job {
     owner: Owner,
     generation: SceneCubeGeneration,
@@ -402,9 +409,9 @@ fn update(
                 },
             ));
         }
-        let entity = cam.id();
         state.serial += 1;
         let id = state.serial;
+        let entity = cam.insert(CaptureOwner { eye: owner.eye, generation: id }).id();
         state.job = Some(Job {
             owner,
             generation,
