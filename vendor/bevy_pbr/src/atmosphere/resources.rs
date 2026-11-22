@@ -388,6 +388,7 @@ pub(super) fn queue_render_sky_pipelines(
 
 #[derive(Component)]
 pub struct AtmosphereTextures {
+    retained: bool,
     pub transmittance_lut: CachedTexture,
     pub multiscattering_lut: CachedTexture,
     pub sky_view_lut: CachedTexture,
@@ -395,14 +396,34 @@ pub struct AtmosphereTextures {
 }
 
 pub(super) fn prepare_atmosphere_textures(
-    views: Query<(Entity, &GpuAtmosphereSettings), With<ExtractedAtmosphere>>,
+    views: Query<
+        (Entity, &GpuAtmosphereSettings, Option<&AtmosphereTextures>),
+        With<ExtractedAtmosphere>,
+    >,
+    reuse: Option<Res<super::AtmosphereLutReuse>>,
     render_device: Res<RenderDevice>,
     mut texture_cache: ResMut<TextureCache>,
     mut commands: Commands,
 ) {
-    for (entity, lut_settings) in &views {
-        let transmittance_lut = texture_cache.get(
-            &render_device,
+    for (entity, lut_settings, previous) in &views {
+        let retained = reuse.is_some();
+        let previous = previous.filter(|p| retained && p.retained);
+        let mut acquire = |old: Option<&CachedTexture>, descriptor: TextureDescriptor<'static>| {
+            if !retained {
+                return texture_cache.get(&render_device, descriptor);
+            }
+            if let Some(old) = old.filter(|p| p.texture.size() == descriptor.size) {
+                return old.clone();
+            }
+            let texture = render_device.create_texture(&descriptor);
+            let default_view = texture.create_view(&TextureViewDescriptor::default());
+            CachedTexture {
+                texture,
+                default_view,
+            }
+        };
+        let transmittance_lut = acquire(
+            previous.map(|p| &p.transmittance_lut),
             TextureDescriptor {
                 label: Some("transmittance_lut"),
                 size: lut_settings.transmittance_lut_size.to_extents(),
@@ -415,8 +436,8 @@ pub(super) fn prepare_atmosphere_textures(
             },
         );
 
-        let multiscattering_lut = texture_cache.get(
-            &render_device,
+        let multiscattering_lut = acquire(
+            previous.map(|p| &p.multiscattering_lut),
             TextureDescriptor {
                 label: Some("multiscattering_lut"),
                 size: lut_settings.multiscattering_lut_size.to_extents(),
@@ -429,8 +450,8 @@ pub(super) fn prepare_atmosphere_textures(
             },
         );
 
-        let sky_view_lut = texture_cache.get(
-            &render_device,
+        let sky_view_lut = acquire(
+            previous.map(|p| &p.sky_view_lut),
             TextureDescriptor {
                 label: Some("sky_view_lut"),
                 size: lut_settings.sky_view_lut_size.to_extents(),
@@ -443,8 +464,8 @@ pub(super) fn prepare_atmosphere_textures(
             },
         );
 
-        let aerial_view_lut = texture_cache.get(
-            &render_device,
+        let aerial_view_lut = acquire(
+            previous.map(|p| &p.aerial_view_lut),
             TextureDescriptor {
                 label: Some("aerial_view_lut"),
                 size: lut_settings.aerial_view_lut_size.to_extents(),
@@ -459,6 +480,7 @@ pub(super) fn prepare_atmosphere_textures(
 
         commands.entity(entity).insert({
             AtmosphereTextures {
+                retained,
                 transmittance_lut,
                 multiscattering_lut,
                 sky_view_lut,
@@ -596,6 +618,7 @@ pub(super) fn prepare_atmosphere_transforms(
 #[derive(Component)]
 pub(crate) struct AtmosphereBindGroups {
     pub(super) sky_inputs: Option<(u64, super::reuse::SkyBindings)>,
+    pub(super) lut_inputs: Option<(u64, super::lut_reuse::BoundLuts)>,
     pub transmittance_lut: BindGroup,
     pub multiscattering_lut: BindGroup,
     pub sky_view_lut: BindGroup,
@@ -640,9 +663,10 @@ pub(super) fn prepare_atmosphere_bind_groups(
     atmosphere_uniforms: Res<ComponentUniforms<GpuAtmosphere>>,
     settings_uniforms: Res<ComponentUniforms<GpuAtmosphereSettings>>,
     gpu_media: Res<RenderAssets<GpuScatteringMedium>>,
-    (medium_sampler, reuse): (
+    (medium_sampler, reuse, lut_reuse): (
         Res<ScatteringMediumSampler>,
         Option<Res<super::AtmosphereEnvironmentReuse>>,
+        Option<Res<super::AtmosphereLutReuse>>,
     ),
     pipeline_cache: Res<PipelineCache>,
     mut commands: Commands,
@@ -796,6 +820,25 @@ pub(super) fn prepare_atmosphere_bind_groups(
         );
 
         commands.entity(entity).insert(AtmosphereBindGroups {
+            lut_inputs: lut_reuse.as_ref().filter(|_| textures.retained).map(|c| {
+                (
+                    c.epoch,
+                    super::lut_reuse::BoundLuts {
+                        medium: [
+                            gpu_medium.density_lut_view.id(),
+                            gpu_medium.scattering_lut_view.id(),
+                        ],
+                        samplers: [medium_sampler.sampler().id(), atmosphere_sampler.id()],
+                        outputs: [
+                            &textures.transmittance_lut,
+                            &textures.multiscattering_lut,
+                            &textures.sky_view_lut,
+                            &textures.aerial_view_lut,
+                        ]
+                        .map(|t| (t.texture.id(), t.default_view.id())),
+                    },
+                )
+            }),
             sky_inputs: reuse.as_ref().map(|cache| {
                 (
                     cache.epoch,

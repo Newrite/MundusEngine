@@ -1133,9 +1133,10 @@ pub fn prepare_lights(
         Query<&mut DirectionalLightViewEntities>,
     ),
     sorted_cameras: Res<SortedCameras>,
-    (gpu_preprocessing_support, reuse, decals): (
+    (gpu_preprocessing_support, reuse, lut_reuse, decals): (
         Res<GpuPreprocessingSupport>,
         Option<Res<crate::AtmosphereEnvironmentReuse>>,
+        Option<Res<crate::AtmosphereLutReuse>>,
         Option<Res<RenderClusteredDecals>>,
     ),
     (existing_shadow_views, mut light_key_cache, mut specialized_shadow_material_pipeline_cache): (
@@ -2100,25 +2101,30 @@ pub fn prepare_lights(
             },
             ViewLightsUniformOffset {
                 offset: view_gpu_lights_writer.write(&gpu_lights),
-                sky_lights: reuse.as_ref().map(|cache| {
-                    (
-                        cache.epoch,
-                        gpu_lights.directional_lights[..gpu_lights.n_directional_lights as usize]
-                            .iter()
-                            .map(|sun| {
-                                [
-                                    sun.dir_to_light.x,
-                                    sun.dir_to_light.y,
-                                    sun.dir_to_light.z,
-                                    sun.color.x,
-                                    sun.color.y,
-                                    sun.color.z,
-                                ]
-                                .map(f32::to_bits)
-                            })
-                            .collect(),
-                    )
-                }),
+                sky_lights: reuse
+                    .as_ref()
+                    .map(|c| c.epoch)
+                    .or_else(|| lut_reuse.as_ref().map(|c| c.epoch))
+                    .map(|epoch| {
+                        (
+                            epoch,
+                            gpu_lights.directional_lights
+                                [..gpu_lights.n_directional_lights as usize]
+                                .iter()
+                                .map(|sun| {
+                                    [
+                                        sun.dir_to_light.x,
+                                        sun.dir_to_light.y,
+                                        sun.dir_to_light.z,
+                                        sun.color.x,
+                                        sun.color.y,
+                                        sun.color.z,
+                                    ]
+                                    .map(f32::to_bits)
+                                })
+                                .collect(),
+                        )
+                    }),
             },
         ));
     }

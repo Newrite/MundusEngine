@@ -1,6 +1,7 @@
 //! Per-recording union on one confirmed queue submission. Raw ticks are integers
 //! until the consumer applies the captured nanosecond period.
 use crate::rtgi::timing::{Frame, Stage};
+use bevy::pbr::AtmosphereLutCounts;
 use bevy::render::diagnostic::{RawGpuSpan, RawGpuSpans};
 
 fn complete(frame: &RawGpuSpans, submission_confirmed: bool) -> Result<(), &'static str> {
@@ -38,6 +39,46 @@ pub(super) fn environment_ticks(
         .map(|span| interval(span, "invalid_environment_timestamp"))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(union_ticks(&mut values))
+}
+
+pub(super) fn atmosphere_ticks(
+    frame: &RawGpuSpans,
+    submission: bool,
+    counts: AtmosphereLutCounts,
+) -> Result<u64, &'static str> {
+    complete(frame, submission)?;
+    if counts.views == 0 {
+        return Err("lut_view_unobserved");
+    }
+    if counts.ready != counts.views {
+        return Err("lut_pipeline_unready");
+    }
+    if !frame
+        .spans
+        .iter()
+        .any(|s| interval(s, "invalid_timestamp").is_ok())
+    {
+        return Err("no_valid_timestamps");
+    }
+    let mut seen = [0; 4];
+    let mut intervals = Vec::new();
+    for span in frame
+        .spans
+        .iter()
+        .filter(|s| s.pending_owner == Some(AtmosphereLutCounts::OWNER))
+    {
+        let name = span.path.rsplit('/').next();
+        let stage = AtmosphereLutCounts::STAGES
+            .iter()
+            .position(|s| Some(*s) == name)
+            .ok_or("unknown_lut_stage")?;
+        seen[stage] += 1;
+        intervals.push(interval(span, "invalid_lut_timestamp")?);
+    }
+    if seen != counts.dispatched {
+        return Err("lut_span_count_mismatch");
+    }
+    Ok(union_ticks(&mut intervals))
 }
 
 /// The pair contains RTGI command intervals and their union with the tagged environment filters.
@@ -126,6 +167,55 @@ mod tests {
             end: Some(end),
             status: "ok",
         }
+    }
+
+    #[test]
+    fn lut_zero_requires_a_ready_view_and_each_dispatch_requires_a_valid_matching_span() {
+        let mut raw = RawGpuSpans {
+            status: "mapped",
+            period_ns: 1.,
+            omitted: 0,
+            spans: vec![span(None, 1, 90)],
+        };
+        let mut counts = AtmosphereLutCounts::default();
+        assert_eq!(
+            atmosphere_ticks(&raw, true, counts),
+            Err("lut_view_unobserved")
+        );
+        counts.views = 2;
+        counts.ready = 1;
+        assert_eq!(
+            atmosphere_ticks(&raw, true, counts),
+            Err("lut_pipeline_unready")
+        );
+        counts.ready = 2;
+        assert_eq!(atmosphere_ticks(&raw, true, counts), Ok(0));
+        assert_eq!(
+            atmosphere_ticks(&raw, false, counts),
+            Err("unconfirmed_submission")
+        );
+        raw.spans[0].status = "timestamp_query_capacity";
+        assert_eq!(
+            atmosphere_ticks(&raw, true, counts),
+            Err("no_valid_timestamps")
+        );
+        raw.spans[0].status = "ok";
+        counts.dispatched[3] = 2;
+        assert_eq!(
+            atmosphere_ticks(&raw, true, counts),
+            Err("lut_span_count_mismatch")
+        );
+        for (begin, end) in [(12, 20), (18, 28)] {
+            let mut dispatch = span(Some(AtmosphereLutCounts::OWNER), begin, end);
+            dispatch.path = format!("Graph/atmosphere_luts/{}", AtmosphereLutCounts::STAGES[3]);
+            raw.spans.push(dispatch);
+        }
+        assert_eq!(atmosphere_ticks(&raw, true, counts), Ok(16));
+        raw.spans[2].end = None;
+        assert_eq!(
+            atmosphere_ticks(&raw, true, counts),
+            Err("invalid_lut_timestamp")
+        );
     }
 
     #[test]

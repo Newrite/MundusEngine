@@ -60,6 +60,8 @@ pub struct Overrides {
     #[serde(deserialize_with = "specified")]
     atmosphere_environment_reuse: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    atmosphere_lut_reuse: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     atmosphere_diffuse_filter: Option<AtmosphereDiffuseFilter>,
     #[serde(deserialize_with = "object")]
     pub texture: BudgetOverrides,
@@ -354,6 +356,7 @@ pub struct Settings {
     pub ray_irradiance: Option<crate::rtgi::Settings>,
     pub dlaa: bool,
     pub atmosphere_environment_reuse: bool,
+    pub atmosphere_lut_reuse: bool,
     pub atmosphere_diffuse_filter: AtmosphereDiffuseFilter,
     pub static_shadow_lod: Option<StaticShadowLod>,
     pub skin: SkinSettings,
@@ -559,6 +562,10 @@ impl Overrides {
                 .atmosphere_diffuse_filter
                 .or(file.atmosphere_diffuse_filter)
                 .unwrap_or_default(),
+            atmosphere_lut_reuse: self
+                .atmosphere_lut_reuse
+                .or(file.atmosphere_lut_reuse)
+                .unwrap_or(false),
             atmosphere_environment_reuse: self
                 .atmosphere_environment_reuse
                 .or(file.atmosphere_environment_reuse)
