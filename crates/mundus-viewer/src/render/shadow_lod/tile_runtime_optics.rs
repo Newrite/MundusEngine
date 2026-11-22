@@ -404,12 +404,9 @@ fn prepare_frame(
         return Err("receiver table CPU preparation exceeded its time budget");
     }
 
-    let overlay_cap = u64::from(upload.settings.gpu_bytes.get())
-        .checked_sub(arena.body_bytes)
-        .and_then(|available| available.checked_sub(producer.reserved_bytes()))
-        .and_then(|available| available.checked_sub(table_bytes + 160))
-        .ok_or("receiver allocation exceeds its arena limit")?;
-    let (target, overlay, overlay_bytes) = lane.overlay(device, queue, stock, overlay_cap)?;
+    if lane.claims.is_empty() {
+        return Err("no current cooked opaque group claims");
+    }
     let make_pass = |view: &ShadowOverlayView| {
         PreparedShadowOverlay::prepare(
             world,
@@ -426,6 +423,23 @@ fn prepare_frame(
     if started.elapsed() >= budget || c2.view() != &views[0] || c3.view() != &views[1] {
         return Err("current overlay coverage changed while preparing the table");
     }
+    if c2.eligible_draw_count() == 0 || c3.eligible_draw_count() == 0 {
+        debug!(
+            frame = views[0].frame,
+            claims = lane.claims.len(),
+            proven_opaque_c2 = c2.eligible_draw_count(),
+            proven_opaque_c3 = c3.eligible_draw_count(),
+            prepare_us = started.elapsed().as_micros() as u64,
+            "cooked sun optical partition leaves a full stock replay"
+        );
+        return Err("each private layer requires a current physical opaque exclusion");
+    }
+    let overlay_cap = u64::from(upload.settings.gpu_bytes.get())
+        .checked_sub(arena.body_bytes)
+        .and_then(|available| available.checked_sub(producer.reserved_bytes()))
+        .and_then(|available| available.checked_sub(table_bytes + 160))
+        .ok_or("receiver allocation exceeds its arena limit")?;
+    let (target, overlay, overlay_bytes) = lane.overlay(device, queue, stock, overlay_cap)?;
     if lane.buffers.is_none() {
         lane.buffers = TileReceiverArm::new(device, table_bytes);
     }
