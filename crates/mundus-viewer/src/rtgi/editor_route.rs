@@ -103,6 +103,7 @@ struct Observation<'w, 's> {
     published: Res<'w, Published>,
     authored: Res<'w, authored::State>,
     phases: Res<'w, HdrPhases>,
+    frame: Res<'w, bevy::diagnostic::FrameCount>,
     cut: Option<ResMut<'w, cut::Window>>,
     depth: ResMut<'w, ViewportDepth>,
     eye: Query<'w, 's, Entity, With<MainEye>>,
@@ -298,6 +299,7 @@ impl Route {
                 s.eye.single()?,
                 &s.pilot,
                 &s.phases,
+                s.frame.0,
             );
         }
         Ok(())

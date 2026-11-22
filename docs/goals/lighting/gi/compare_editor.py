@@ -101,13 +101,15 @@ def read(path,gain,expected,cut=False):
             if cut and stage!="Baseline":
                 time=times[(g,request,frame)]
                 need(time["jitter"]==r["jitter"]==o["jitter"],"timing belongs to another rendered phase")
-                row=(int(time["completed_us"]),int(time["encode_us"]),int(frame),request)
+                row=(int(time["completed_us"]),int(time["encode_us"]),int(frame),request,r["probe"],r["texture"])
                 if key not in phase_times or row < phase_times[key]:
                     phase_times[key]=row
         need(len(phases)==8 and len({k[0][5] for k in phases})==8,f"{path}: {stage} received {len(phases)} phases")
         result[stage]=(signature(jobs[g],JOB), phases)
         if cut and stage!="Baseline":
-            recovery[stage]=latency(stage,receipt,changes[stage],audits[stage],phase_times)
+            pos=stages.index(stage)+1
+            successor=changes[stages[pos]] if pos < len(stages) else None
+            recovery[stage]=latency(stage,receipt,changes[stage],audits[stage],phase_times,successor)
     need(result["Baseline"]==result["Undone"] and result["Moved"]==result["Redone"]==result["Reopened"], "undo or packed reopen changed the ray job or registered pixels")
     need(result["Baseline"][0]!=result["Moved"][0], "moving the donor did not change ray intersections")
     return result,recovery
@@ -118,23 +120,41 @@ def rotation_matches(value, turned):
     return len(q)==4 and abs(abs(q[1 if turned else 3])-1)<1e-6 and sum(x*x for x in q)<1.000001
 
 
-def latency(stage,receipt,change,audits,phase_times):
+def latency(stage,receipt,change,audits,phase_times,successor=None):
     generation=receipt["generation"]
     issued=int(change["issued_us"])
-    rows=[r for r in audits if r["target_pose"]=="true"]
-    need(rows and all(r["active"]==r["compatible"] and r["writing_bound"]=="false"
-         and r["previous"]==change["previous"] for r in rows),"incompatible active atlas on target view")
-    by_frame={int(r["frame"]):r for r in rows}
+    by_frame={int(r["frame"]):r for r in audits}
     frames=sorted(by_frame)
-    need(len(frames)==len(rows) and frames==list(range(frames[0],frames[-1]+1)),"missing target render frame")
+    first_frame=int(change["app_frame"])+1  # Update mutation, Last increments FrameCount, then extract.
+    end=int(successor["app_frame"]) if successor else (frames[-1] if frames else 0)
+    need(audits and len(frames)==len(audits) and frames==list(range(first_frame,end+1)),
+         f"{stage}: missing target render frame")
+    for f in frames:
+        r=by_frame[f]
+        need(r["previous"]==change["previous"] and int(r["issued_us"])==issued and int(r["extracted_frame"])==f
+             and issued<=int(r["extracted_us"])<=int(r["observed_us"])
+             and (not successor or int(r["extracted_us"]) <= int(successor["issued_us"])),
+             f"{stage}/{f}: extraction belongs to another mutation or draw frame")
+        need(r["active"]==r["compatible"] and r["active"] in ("0","1") and r["writing_bound"]=="false",
+             f"{stage}/{f}: incompatible active atlas on rendered view")
+        if r["active"]=="1":
+            need(r["target_pose"]=="true" and r["published"]==f"Some({generation})"
+                 and all(r[k]==receipt[k] for k in ("source_generation","room_revision","editor_revision"))
+                 and all(r[k]!="None" and json.loads(r[k][5:-1])==json.loads(receipt["donor"])
+                         for k in ("authored_donor","raster_donor"))
+                 and r["bound_probe"]!="None" and r["bound_texture"]!="None",
+                 f"{stage}/{f}: active atlas disagrees with extracted camera, source, or donor")
+    rows=[r for r in audits if r["target_pose"]=="true"]
     need(any(r["active"]=="0" for r in rows) and any(r["write_generation"]==f"Some({generation})" for r in rows),"unobserved withdrawal or update")
     observations=[]
-    for key,(completed,encoded,frame,request) in phase_times.items():
+    for key,(completed,encoded,frame,request,probe,texture) in phase_times.items():
         audit=by_frame[frame]
         need(audit["active"]==audit["compatible"]=="1" and audit["published"]==f"Some({generation})"
-             and issued<=encoded<=completed,"accepted HDR frame lacks exact render owner or monotonic timestamps")
+             and audit["bound_probe"]==f"Some({probe})" and audit["bound_texture"]==texture
+             and int(audit["extracted_us"])<=encoded<=int(audit["observed_us"]) and encoded<=completed,"accepted HDR frame lacks exact render owner or monotonic timestamps")
         observations.append(dict(jitter=key[0][5],frame=frame,request=request,
                                  encode_us=encoded-issued,completed_us=completed-issued))
+    need(len({o["frame"] for o in observations})==8,"required eight distinct accepted render frames")
     observations.sort(key=lambda o:o["completed_us"])
     first,stable=observations[0]["completed_us"],observations[-1]["completed_us"]
     last_unbound=max((int(r["observed_us"])-issued for r in rows if r["active"]=="0"),default=0)

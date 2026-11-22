@@ -10,22 +10,36 @@ from wall_geometry import geometry
 
 class EditorGate(TestCase):
     def test_cut_latency_requires_written_atlas_exclusion_and_same_render_frame(self):
-        change=dict(issued_us="100",previous="1",space="holding",crossing="1")
-        receipt=dict(generation="3")
-        rows=[dict(frame=str(i), active=str(int(i>0)), compatible=str(int(i>0)), previous="1",
-                   writing_bound="false", target_pose="true", published="Some(3)" if i else "None",
-                   write_generation="None" if i else "Some(3)", observed_us=str(i*10+100)) for i in range(9)]
-        times={((0,0,0,0,0,i),None):(200+i*10,190+i*10,i,str(i)) for i in range(1,9)}
-        result=latency("Turned",receipt,change,rows,times)
-        self.assertEqual((result["first_qualified_us"],result["eight_stable_us"],result["passed"]),(110,180,True))
-        late={k:(c+260000,e+260000,f,r) for k,(c,e,f,r) in times.items()}
-        self.assertFalse(latency("Turned",receipt,change,rows,late)["passed"])
-        rows[0]["writing_bound"]="true"
-        with self.assertRaisesRegex(ValueError,"incompatible active atlas"):
-            latency("Turned",receipt,change,rows,times)
-        rows[0]["writing_bound"]="false"
+        change=dict(issued_us="100",app_frame="19",previous="1",space="holding",crossing="1")
+        next_change=dict(issued_us="191",app_frame="29")
+        receipt=dict(generation="3",source_generation="11",room_revision="9",editor_revision="8",donor="[2,3,4]")
+        rows=[dict(frame=str(20+i),extracted_frame=str(20+i),active=str(int(i>0)),compatible=str(int(i>0)),
+                   previous="1",issued_us="100",extracted_us=str(100+i*10),observed_us=str(120+i*10),
+                   writing_bound="false",target_pose="true" if i else "false",published="Some(3)" if i else "None",
+                   source_generation="11",room_revision="9",editor_revision="8",authored_donor="Some([2,3,4])",
+                   raster_donor="Some([2,3,4])",bound_probe="Some(2v0)",bound_texture="Some(TextureId(8))",
+                   write_generation="None" if i>1 else "Some(3)") for i in range(10)]
+        rows[1]["active"]=rows[1]["compatible"]="0"
+        # The outgoing frame was extracted at 190, before the next mutation at 191,
+        # then its graph observed it at 210. Its physical binding still belongs to the old draw.
+        times={((0,0,0,0,0,i),None):(200+i*10,106+i*10,20+i,str(i),"2v0","Some(TextureId(8))") for i in range(2,10)}
+        result=latency("Turned",receipt,change,rows,times,next_change)
+        self.assertEqual((result["first_qualified_us"],result["eight_stable_us"],result["passed"]),(120,190,True))
+        late={k:(c+260000,e,f,r,p,t) for k,(c,e,f,r,p,t) in times.items()}
+        self.assertFalse(latency("Turned",receipt,change,rows,late,next_change)["passed"])
+        for index,key,bad,reason in ((0,"writing_bound","true","incompatible active atlas"),
+                                      (0,"active","1","incompatible active atlas"),
+                                      (-1,"extracted_us","192","extraction belongs"),
+                                      (-1,"extracted_frame","30","extraction belongs"),
+                                      (-1,"source_generation","1","active atlas disagrees"),
+                                      (-1,"raster_donor","Some([7,3,4])","active atlas disagrees"),
+                                      (-1,"bound_texture","Some(TextureId(7))","accepted HDR frame lacks")):
+            with self.subTest(change=key), self.assertRaisesRegex(ValueError,reason):
+                changed=[r.copy() for r in rows]
+                changed[index][key]=bad
+                latency("Turned",receipt,change,changed,times,next_change)
         with self.assertRaisesRegex(ValueError,"missing target render frame"):
-            latency("Turned",receipt,change,rows[:2]+rows[3:],times)
+            latency("Turned",receipt,change,rows[:2]+rows[3:],times,next_change)
 
     def test_reopened_raster_requires_a_new_generation_and_saved_transfer(self):
         expected=geometry()
