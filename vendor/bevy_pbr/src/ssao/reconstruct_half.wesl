@@ -1,7 +1,7 @@
 //! Reconstruct one full-resolution visibility from nearby half-resolution samples.
 
 import bevy_render::view::View;
-import package::ssao::utils::{half_ao_sample_offset, unpack_half_ao_normal};
+import package::ssao::utils::unpack_half_ao_normal;
 @if(AO_GUIDES) import package::ssao::utils::pack_ao_normal;
 
 @group(0) @binding(0) var half_ao_samples: texture_2d<u32>;
@@ -15,12 +15,14 @@ import package::ssao::utils::{half_ao_sample_offset, unpack_half_ao_normal};
 @group(0) @binding(4) var center_normals_probe: texture_storage_2d<r32uint, write>;
 @group(1) @binding(2) var<uniform> view: View;
 
-fn reconstruction_weight(center_depth: f32, center_normal: vec3<f32>, guide: vec2<u32>, offset: vec2<f32>) -> f32 {
+fn reconstruction_weight(center_depth: f32, center_normal: vec3<f32>, guide: vec2<u32>) -> f32 {
     let depth = bitcast<f32>(guide.y & 0xffffff00u);
     let depth_range = 0.025 * max(center_depth, depth);
     let depth_weight = saturate(1.0 - abs(center_depth - depth) / depth_range);
     let normal_weight = saturate((dot(center_normal, unpack_half_ao_normal(guide.x)) - 0.9) * 10.0);
-    return depth_weight * normal_weight / (1.0 + dot(offset, offset));
+    // Four nearby tiles give stable coverage across small camera shifts when
+    // compatible samples are weighted by the surface rather than pixel phase.
+    return depth_weight * normal_weight;
 }
 
 @compute
@@ -50,9 +52,7 @@ fn reconstruct_half(@builtin(global_invocation_id) global_id: vec3<u32>) {
         for (var x = 0; x < 2; x += 1) {
             let tap = clamp(base + vec2<i32>(x, y), vec2<i32>(0), max_index);
             let guide = textureLoad(half_ao_samples, tap, 0).xy;
-            let sample_pixel = min(tap * 2 + half_ao_sample_offset(guide.x >> 30u), vec2<i32>(output_size) - 1);
-            let offset = vec2<f32>(sample_pixel - pixel);
-            let weight = reconstruction_weight(center_depth, center_normal, guide, offset);
+            let weight = reconstruction_weight(center_depth, center_normal, guide);
             sum += f32(guide.y & 255u) * weight;
             weight_sum += weight;
         }

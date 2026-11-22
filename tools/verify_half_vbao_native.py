@@ -19,9 +19,19 @@ ROCK_RADIUS = 0.29
 ROCK = ROCK_FOOT + ROCK_RADIUS * np.array((0., 1., -SLOPE)) / math.hypot(1., SLOPE)
 RADIUS = 0.7285
 FOCAL = HEIGHT / 2 / math.tan(math.pi / 8)
+RESOLUTIONS = {"960x720": (960, 720), "3440x1440": (3440, 1440)}
 HEADER = struct.Struct("<8sIIIIQ")
 TOOL_DIR = Path(__file__).resolve().parent
-TOOLS = ("verify_half_vbao_native.py", "verify_terrain_contact_native.py", "run_half_vbao_native.ps1")
+TOOLS = ("verify_half_vbao_native.py", "verify_terrain_contact_native.py", "run_half_vbao_native.ps1", "replay_vbao_guides.py")
+
+
+def configure_extent(resolution):
+    global WIDTH, HEIGHT, FOCAL
+    extent = tuple(resolution)
+    if extent not in RESOLUTIONS.values():
+        raise ValueError(f"Unexpected AO witness resolution: {extent}")
+    WIDTH, HEIGHT = extent
+    FOCAL = HEIGHT / 2 / math.tan(math.pi / 8)
 
 
 def arms(pose):
@@ -189,6 +199,7 @@ def motion(images, pose, masks, depth):
 def verify(out):
     input_path = out / "inputs.json"
     inputs = json.loads(input_path.read_bytes())
+    configure_extent(inputs["resolution"])
     for name, wanted in inputs["sha256"].items():
         if sha(out / name) != wanted:
             raise ValueError(f"Wrong fixture input: {name}")
@@ -244,11 +255,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("generate", "verify"))
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--resolution", choices=RESOLUTIONS, help="viewport extent for newly generated inputs")
     args = parser.parse_args()
     out = args.directory.resolve()
     if args.action == "generate":
+        if args.resolution:
+            configure_extent(RESOLUTIONS[args.resolution])
         generate(out)
         return 0
+    if args.resolution:
+        parser.error("verify uses the resolution already pinned in inputs.json")
     return 0 if verify(out) else 1
 
 
