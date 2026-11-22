@@ -101,7 +101,24 @@ impl PairedShadowCards {
             self.index = Some((source, buffer, count));
         }
         self.active = Some((view, source));
+        let mut logged = bevy_platform::collections::HashSet::<CachedRenderPipelineId>::default();
         for id in pipelines {
+            if let Some(frame) = self.measure
+                && logged.insert(id)
+            {
+                if cache.get_render_pipeline(id).is_none() {
+                    tracing::info!("c3_card_pipeline frame={frame} stock={id:?} compiled=false");
+                    continue;
+                }
+                let desc = cache.get_render_pipeline_descriptor(id);
+                tracing::info!(
+                    "c3_card_pipeline frame={frame} stock={id:?} compiled={} qualifies={} alternate_ready={} vertex={:?} fragment={:?} cull={:?} vertex_defs={:?} fragment_defs={:?} target_count={:?}",
+                    cache.get_render_pipeline(id).is_some(), qualifies(desc),
+                    self.variants.get(&id).is_some_and(|&v| cache.get_render_pipeline(v).is_some()),
+                    desc.vertex.shader.path(), desc.fragment.as_ref().and_then(|f| f.shader.path()),
+                    desc.primitive.cull_mode, desc.vertex.shader_defs, desc.fragment.as_ref().map(|f| &f.shader_defs), desc.fragment.as_ref().map(|f| f.targets.len())
+                );
+            }
             if self.variants.contains_key(&id) || cache.get_render_pipeline(id).is_none() {
                 continue;
             }
