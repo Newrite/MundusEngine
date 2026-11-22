@@ -40,7 +40,7 @@ use bevy_render::batching::gpu_preprocessing::{
     BuildIndirectParametersMetadata, IndirectParametersBuffers,
 };
 use bevy_render::camera::{DirtySpecializations, PendingQueues};
-use bevy_render::diagnostic::RecordDiagnostics;
+use bevy_render::diagnostic::{DiagnosticsRecorder, RawGpuPassSpans, RecordDiagnostics};
 use bevy_render::erased_render_asset::ErasedRenderAssets;
 use bevy_render::mesh::allocator::MeshSlabs;
 use bevy_render::occlusion_culling::{
@@ -2965,6 +2965,11 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
 ) {
     let (view_light_entity, view_light, extracted_light_view, occlusion_culling) =
         view_light_query.into_inner();
+    let diagnostics = if cfg!(feature = "trace") || world.contains_resource::<RawGpuPassSpans>() {
+        ctx.diagnostic_recorder()
+    } else {
+        None
+    };
     view_shadow_pass::<IS_LATE>(
         view_light_entity,
         view_light,
@@ -2972,6 +2977,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         occlusion_culling,
         world,
         &shadow_render_phases,
+        diagnostics.as_deref(),
         &mut ctx,
     );
 }
@@ -3003,6 +3009,8 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass");
+    let per_shadow = diagnostics
+        .filter(|_| cfg!(feature = "trace") || world.contains_resource::<RawGpuPassSpans>());
 
     for view_light_entity in view_lights.lights.iter().copied() {
         let Ok((
@@ -3054,6 +3062,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             occlusion_culling,
             world,
             &shadow_render_phases,
+            per_shadow,
             &mut ctx,
         );
     }
@@ -3069,6 +3078,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     occlusion_culling: bool,
     world: &World,
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
+    diagnostics: Option<&DiagnosticsRecorder>,
     ctx: &mut RenderContext,
 ) {
     if IS_LATE && !occlusion_culling {
@@ -3083,8 +3093,6 @@ fn view_shadow_pass<const IS_LATE: bool>(
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
-    #[cfg(feature = "trace")]
-    let diagnostics = ctx.diagnostic_recorder();
     let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -3096,14 +3104,11 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
-    #[cfg(feature = "trace")]
     let pass_span = diagnostics
-        .as_deref()
         .map(|recorder| recorder.pass_span(&mut render_pass, view_light.pass_name.clone()));
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
-    #[cfg(feature = "trace")]
     if let Some(span) = pass_span {
         span.end(&mut render_pass);
     }
