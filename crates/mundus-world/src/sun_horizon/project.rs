@@ -127,7 +127,10 @@ impl Face {
                 a = b;
             }
             if peak.is_finite() {
-                self.heights[i] = self.heights[i].max(((peak + self.guard) as f32).next_up());
+                let height = ((peak + self.guard) as f32).next_up();
+                #[cfg(test)]
+                super::bake::attribution::candidate(self.axis / 2, i, self.heights[i], height);
+                self.heights[i] = self.heights[i].max(height);
             }
         }
     }

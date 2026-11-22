@@ -7,6 +7,9 @@ use glam::{DVec3, Vec3};
 use mundus_vfs::Vfs;
 use std::{collections::HashSet, sync::Arc};
 
+#[cfg(test)]
+pub(super) mod attribution;
+
 struct Baker<'a> {
     vfs: &'a Vfs,
     layout: TerrainLayout,
@@ -53,6 +56,8 @@ impl Baker<'_> {
             for face in &mut self.faces {
                 face.polygon(&points);
             }
+            #[cfg(test)]
+            attribution::terrain_triangle(tri);
         }
     }
     fn bytes(&self, key: &str) -> Result<Vec<u8>, WorldError> {
@@ -82,6 +87,8 @@ impl Baker<'_> {
                         .map(|v| v.position[1])
                         .fold(f32::NEG_INFINITY, f32::max),
                 );
+                #[cfg(test)]
+                attribution::terrain_source(tile, Some(lod), None);
                 self.feed_mesh(&page, None);
             }
             // Near grass roots sample this fine/coarse heightfield. Cover the
@@ -97,6 +104,13 @@ impl Baker<'_> {
                 for f in faces.iter_mut() {
                     f.polygon(&corners);
                 }
+                #[cfg(test)]
+                attribution::primitive(|| {
+                    serde_json::json!({
+                        "kind": "grass_clip_roof", "patch": clip.patch.id, "page": tile.coord,
+                        "clip": [clip.min, clip.max], "page_top": top, "reach": reach
+                    })
+                });
             });
         } else {
             // Small layouts have no cooked overview products.
@@ -104,6 +118,8 @@ impl Baker<'_> {
                 let raw = self.bytes(&TerrainLayout::tile_key(self.space, tile))?;
                 let mut seen = HashSet::new();
                 for mask in 0..16 {
+                    #[cfg(test)]
+                    attribution::terrain_source(tile, None, Some(mask));
                     self.feed_mesh(&self.layout.decode_tile(tile, mask, &raw)?, Some(&mut seen));
                 }
             }
@@ -249,6 +265,12 @@ impl<'a> SunHorizonSource<'a> {
                 for face in &mut baker.faces {
                     face.polygon(&pts);
                 }
+                #[cfg(test)]
+                attribution::primitive(|| {
+                    serde_json::json!({
+                        "kind": "water_triangle", "water": water.id, "indices": tri
+                    })
+                });
             }
         }
         for p in self.pages.pages() {
@@ -269,7 +291,15 @@ impl<'a> SunHorizonSource<'a> {
                     validate_caster(self.vfs, mesh)?;
                     self.validated_meshes.insert(mesh.id.clone());
                 }
-                baker.caster(self.pages.placement_bounds(&placement)?);
+                let bounds = self.pages.placement_bounds(&placement)?;
+                baker.caster(bounds);
+                #[cfg(test)]
+                attribution::primitive(|| {
+                    serde_json::json!({
+                        "kind": "placement_roof", "placement": placement.id,
+                        "base": placement.base, "page": p.id, "bounds": bounds
+                    })
+                });
             }
         }
         let heights = baker.faces.map(Face::finish);
