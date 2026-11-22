@@ -236,6 +236,12 @@ impl HdrInputs<'_, '_> {
 }
 
 impl HdrCapture {
+    pub(super) fn current_after(&self, previous: u64) -> bool {
+        self.phase_gate
+            .as_ref()
+            .is_some_and(|(_, generation, _)| *generation > previous)
+    }
+
     pub(super) fn defer_duplicate(&self) -> bool {
         self.phase_gate
             .as_ref()

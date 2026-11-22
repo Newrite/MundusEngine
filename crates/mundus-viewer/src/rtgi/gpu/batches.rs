@@ -60,6 +60,99 @@ impl Workload {
     }
 }
 
+// Only the small opaque topology for which a whole field was measured on this
+// device may use the whole-field hint. Each instance still gets retraced with
+// its current transform and the new TLAS, sun, and generation-owned image.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Boxes {
+    grid: [u32; 3],
+    rays: u32,
+    field_extent: [u32; 3],
+    domain_extent: [u32; 3],
+    sun_axes: [u32; 3],
+    instances: Vec<([u32; 3], [u8; 12])>,
+}
+
+impl Boxes {
+    pub fn for_trace(job: &Job, grouped: bool) -> Option<Self> {
+        let room = &job.room;
+        if !grouped
+            || !job.settings.adaptive_trace_batches
+            || job.owner.albedo.is_some()
+            || job.owner.uncertain_caster.is_some()
+            || !(1..=3).contains(&room.instances.len())
+            || !room.unknown.is_empty()
+            || !room.horizon.is_empty()
+            || !room.terrain_colors.is_empty()
+            || !room.corners.is_empty()
+            || room.materials.len() != 32 * room.instances.len()
+        {
+            return None;
+        }
+        let mut instances = Vec::with_capacity(room.instances.len());
+        for (instance, surface) in room.instances.iter().zip(room.materials.chunks_exact(32)) {
+            let geometry = room.products.get(instance.product)?;
+            let Product::Box(size) = geometry.key else {
+                return None;
+            };
+            // Plain, untextured, opaque diffuse. Bevy's flat box has twelve triangles.
+            if surface[12..16] != [0; 4] || geometry.vertices.len() != 12 * 3 * 12 {
+                return None;
+            }
+            instances.push((size, surface[..12].try_into().ok()?));
+        }
+        instances.sort_unstable();
+        let extent = |bounds: mundus_world::Bounds| {
+            std::array::from_fn(|i| (bounds.max[i] - bounds.min[i]).to_bits())
+        };
+        Some(Self {
+            grid: job.settings.grid,
+            rays: job.settings.rays_per_probe,
+            field_extent: extent(room.bounds),
+            domain_extent: extent(room.domain),
+            sun_axes: room.sun.direction.map(|v| v.abs().to_bits()),
+            instances,
+        })
+    }
+
+    pub fn probe_count(&self) -> u32 {
+        self.grid.into_iter().product()
+    }
+
+    fn covers(&self, other: &Self) -> bool {
+        if self.grid != other.grid
+            || self.rays != other.rays
+            || self.field_extent != other.field_extent
+            || self.domain_extent != other.domain_extent
+            || self.sun_axes != other.sun_axes
+        {
+            return false;
+        }
+        // Ordered subsequence preserves multiplicity when an edited instance
+        // leaves the admitted domain; new geometry/material must first calibrate.
+        let mut measured = self.instances.iter();
+        other
+            .instances
+            .iter()
+            .all(|instance| measured.any(|candidate| instance == candidate))
+    }
+}
+
+impl History<Boxes> {
+    pub fn full_field_us(&self, workload: &Boxes) -> Option<f64> {
+        let mut has_cover = false;
+        let mut peak = 0f64;
+        for (measured, cost) in &self.recent {
+            let covers = measured.covers(workload);
+            has_cover |= covers;
+            if covers || workload.covers(measured) {
+                peak = peak.max(*cost);
+            }
+        }
+        has_cover.then_some(peak)
+    }
+}
+
 // This history lives with the render device's trace cache. A job-local sample
 // can only seed it after timing a full 64-probe block, even though a single
 // probe can help calibrate the rest of that particular job.
@@ -136,6 +229,8 @@ impl BatchStamp {
 
 pub(super) struct Trace {
     pub ray_workgroups: bool,
+    pub boxes: Option<Boxes>,
+    pub calibrated_us: Option<f64>,
     pub albedo: Option<wgpu::Buffer>,
     pub build: Build,
     pub counts: wgpu::Buffer,
@@ -171,6 +266,8 @@ impl Trace {
         albedo: Option<wgpu::Buffer>,
         ray_workgroups: bool,
         workload: Option<Workload>,
+        boxes: Option<Boxes>,
+        calibrated_us: Option<f64>,
     ) -> Self {
         let buffer = |label, usage| {
             raw.create_buffer(&wgpu::BufferDescriptor {
@@ -182,6 +279,8 @@ impl Trace {
         };
         Self {
             ray_workgroups,
+            boxes,
+            calibrated_us,
             albedo,
             build,
             counts,
@@ -275,6 +374,15 @@ impl Trace {
             .as_ref()
             .and_then(|key| history.lock().unwrap().cost(key))
             .and_then(|group_us| learned_batch(budget, group_us, available));
+        // A previous completed *whole grid* (including all dispatch overhead)
+        // cost at most half the configured budget. Never combine it with BLAS
+        // or TLAS in their build encoder, or split at a device workgroup limit.
+        let full_field = self.batches == 0
+            && available == total
+            && self
+                .calibrated_us
+                .is_some_and(|us| us * GROUP_HEADROOM <= budget.min(650) as f64);
+        let learned = if full_field { Some(total) } else { learned };
         let count = learned.unwrap_or_else(|| batch_size(budget, self.us_per_probe, available));
         let now = Instant::now();
         if self.batches == 0 {
@@ -365,7 +473,7 @@ fn batch_size(budget_us: u64, us_per_probe: Option<f64>, available: u32) -> u32 
 
 #[cfg(test)]
 mod tests {
-    use super::{BatchStamp, History, Workload, batch_size, learned_batch};
+    use super::{BatchStamp, Boxes, History, Workload, batch_size, learned_batch};
     use crate::{
         rtgi::{Job, Owner, Settings, scene},
         terrain::ray::{TerrainRayKey, TerrainRayTile},
@@ -438,6 +546,46 @@ mod tests {
             physical: default(),
             receipt: default(),
         }
+    }
+
+    #[test]
+    fn small_box_history_requires_complete_comparable_device_measurements() {
+        let mut job = terrain_job();
+        job.settings.adaptive_trace_batches = true;
+        job.room.unknown.clear();
+        job.room.grass_boxes = 0;
+        job.room.horizon.clear();
+        job.room.products[0].key = scene::Product::Box([1f32.to_bits(); 3]);
+        job.room.products[0].vertices.resize(12 * 3 * 12, 0);
+        job.room.materials.resize(32, 0);
+        let one = Boxes::for_trace(&job, true).unwrap();
+        assert!(Boxes::for_trace(&job, false).is_none());
+        job.room.instances.push(scene::Instance {
+            product: 0,
+            transform: [0.; 12],
+        });
+        job.room.materials.resize(64, 0);
+        let two = Boxes::for_trace(&job, true).unwrap();
+        let mut history = History::default();
+        history.observe(one.clone(), 256, 78.);
+        assert_eq!(history.full_field_us(&two), None);
+        history.observe(two.clone(), 256, 96.);
+        assert_eq!(history.full_field_us(&one), Some(96.));
+        history.observe(one, 256, 330.);
+        assert_eq!(history.full_field_us(&two), Some(330.));
+        job.room.materials[0] = 42;
+        assert_eq!(
+            history.full_field_us(&Boxes::for_trace(&job, true).unwrap()),
+            None
+        );
+        job.room.materials[12] = 5;
+        assert!(Boxes::for_trace(&job, true).is_none());
+        job.room.materials[12] = 0;
+        job.room.unknown.resize(32, 0);
+        assert!(Boxes::for_trace(&job, true).is_none());
+        job.room.unknown.clear();
+        job.room.products[0].key = scene::Product::MaskedMesh(0);
+        assert!(Boxes::for_trace(&job, true).is_none());
     }
 
     #[test]

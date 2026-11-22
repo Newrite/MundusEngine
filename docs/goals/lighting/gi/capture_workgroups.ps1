@@ -2,15 +2,17 @@
 param(
     [Parameter(Mandatory)][string]$Viewer,
     [Parameter(Mandatory)][string]$Cook,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [switch]$Adaptive
 )
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $OutputDirectory) { throw 'Use a fresh output directory.' }
 $out = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
-foreach ($mode in @('lane','group')) { $null = New-Item -ItemType Directory -Path (Join-Path $out $mode) }
-foreach ($run in @('lane/wall','group/wall','group/cut','lane/cut')) {
+$baseline,$candidate = if ($Adaptive) { 'group','adaptive' } else { 'lane','group' }
+foreach ($mode in @($baseline,$candidate)) { $null = New-Item -ItemType Directory -Path (Join-Path $out $mode) }
+foreach ($run in @("$baseline/wall","$candidate/wall","$candidate/cut","$baseline/cut")) {
     $mode,$fixture = $run.Split('/')
-    $trial = if ($mode -eq 'group') { 'RayGroup' } else { 'Lane' }
+    $trial = switch ($mode) { 'group' { 'RayGroup' } 'adaptive' { 'RayGroupAdaptive' } 'lane' { 'Lane' } }
     $dest = Join-Path $out $run
     $opts = @('-Viewer',$Viewer,'-OutputDirectory',$dest,'-TraceTrial',$trial)
     if ($fixture -eq 'wall') {
@@ -28,6 +30,8 @@ foreach ($run in @('lane/wall','group/wall','group/cut','lane/cut')) {
         }
     }
 }
-python -B (Join-Path $PSScriptRoot 'compare_workgroups.py') $out |
+[string[]]$flags = @()
+if ($Adaptive) { $flags += '--adaptive' }
+python -B (Join-Path $PSScriptRoot 'compare_workgroups.py') $out @flags |
     Tee-Object -FilePath (Join-Path $out 'comparison.json')
 exit $LASTEXITCODE
