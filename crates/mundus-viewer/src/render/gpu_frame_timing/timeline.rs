@@ -233,6 +233,7 @@ pub(super) struct Frame {
     extracted: Option<u64>,
     pub(super) render_before_extract_commands: Option<u64>,
     pub(super) graph_before_begin: Option<u64>,
+    pub(super) graph_before_submit: Option<u64>,
     pub(super) graph_after_submit_set: Option<u64>,
     pub(super) render_after_post_cleanup: Option<u64>,
     pub(super) gpu_request: &'static str,
@@ -250,6 +251,7 @@ impl Frame {
             extracted: None,
             render_before_extract_commands: None,
             graph_before_begin: None,
+            graph_before_submit: None,
             graph_after_submit_set: None,
             render_after_post_cleanup: None,
             gpu_request: "not_attempted",
@@ -323,6 +325,7 @@ impl Frame {
             self.extracted,
             self.render_before_extract_commands,
             self.graph_before_begin,
+            self.graph_before_submit,
             self.graph_after_submit_set,
             self.render_after_post_cleanup,
         ] {
@@ -337,7 +340,7 @@ impl Frame {
 
 pub(super) const HEADER: &str = "record_type,flight_row,render_status,gpu_request,\
     game_first_ns,route_record_ns,game_after_last_ns,extract_snapshot_ns,\
-    render_before_extract_commands_ns,graph_before_begin_ns,graph_after_submit_set_ns,\
+    render_before_extract_commands_ns,graph_before_begin_ns,graph_before_submit_ns,graph_after_submit_set_ns,\
     render_after_post_cleanup_ns,game_rows,extract_observed,extract_zero,extract_repeated,\
     extract_mismatch,game_writer_dropped,render_writer_dropped";
 
@@ -353,7 +356,7 @@ pub(super) fn write_summary(
     let counts = render.counts;
     writeln!(
         csv,
-        "summary,,,,,,,,,,,,{},{},{},{},{},{},{}",
+        "summary,,,,,,,,,,,,,{},{},{},{},{},{},{}",
         game.rows,
         counts.extracted,
         counts.zero,
@@ -393,6 +396,7 @@ mod tests {
         assert_eq!(frame.status(), "not_rendered");
         frame.render_before_extract_commands = Some(60);
         frame.graph_before_begin = Some(70);
+        frame.graph_before_submit = Some(75);
         frame.graph_after_submit_set = Some(80);
         frame.render_after_post_cleanup = Some(90);
         assert_eq!(frame.status(), "complete");
@@ -427,7 +431,7 @@ mod tests {
         frame.write(&mut csv, &mut uploads).unwrap();
         assert_eq!(uploads, b"1,prepared,12,2,3,528,0,0,176,0,0,0,352\n");
         let data = String::from_utf8(csv).unwrap();
-        assert!(data.starts_with("frame,1,complete,not_attempted,20,30,40,50,60,70,80,90,"));
+        assert!(data.starts_with("frame,1,complete,not_attempted,20,30,40,50,60,70,75,80,90,"));
         assert_eq!(
             data.trim_end().split(',').count(),
             HEADER.split(',').count()

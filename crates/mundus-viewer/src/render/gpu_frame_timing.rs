@@ -247,6 +247,10 @@ pub(crate) fn install(
                 begin.before(RenderGraphSystems::Begin),
                 end.after(RenderGraphSystems::Render)
                     .before(RenderGraphSystems::Submit),
+                mark_before_submit
+                    .after(end)
+                    .after(RenderGraphSystems::Render)
+                    .before(RenderGraphSystems::Submit),
                 acknowledge_submission
                     .after(RenderGraphSystems::Submit)
                     .before(RenderGraphSystems::Finish),
@@ -407,6 +411,14 @@ fn end(timing: Res<Timing>, device: Res<RenderDevice>, mut pending: ResMut<Pendi
     pending.push_encoder(encoder, "flight graph end");
 }
 
+fn mark_before_submit(mut timing: ResMut<Timing>) {
+    let at = timing.timeline.clock.now();
+    if let Some(frame) = &mut timing.timeline.frame
+        && frame.graph_before_begin.is_some()
+    {
+        frame.graph_before_submit = Some(at);
+    }
+}
 fn acknowledge_submission(mut timing: ResMut<Timing>) {
     let at = timing.timeline.clock.now();
     if let Some(frame) = &mut timing.timeline.frame
