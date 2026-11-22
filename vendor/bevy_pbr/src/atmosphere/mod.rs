@@ -38,6 +38,8 @@
 
 pub(crate) mod environment;
 pub(crate) mod reuse;
+mod lut_reuse;
+pub use lut_reuse::{AtmosphereLutCounts, AtmosphereLutReuse, AtmosphereLutReusePlugin};
 pub use reuse::{AtmosphereEnvironmentReuse, AtmosphereSourceObservation};
 mod node;
 pub mod resources;

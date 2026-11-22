@@ -4,7 +4,7 @@ mod render_context;
 mod render_device;
 mod submission;
 mod wgpu_wrapper;
-pub use submission::{QueueSubmitSnapshot, RenderQueue};
+pub use submission::{PendingSubmitBoundary, QueueSubmitSnapshot, RenderQueue};
 
 pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,

@@ -776,6 +776,21 @@ impl FromWorld for ViewUniforms {
     }
 }
 
+/// Optional CPU copy of ray matrices actually packed for camera uniforms, including temporal jitter.
+#[derive(Resource, Default)]
+pub struct PreparedViewRays(HashMap<Entity, (u32, Mat4, Mat4)>);
+impl PreparedViewRays {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    pub fn get(&self, entity: Entity, offset: u32) -> Option<(Mat4, Mat4)> {
+        self.0
+            .get(&entity)
+            .filter(|(packed, _, _)| *packed == offset)
+            .map(|(_, w, c)| (*w, *c))
+    }
+}
+
 #[derive(Component)]
 pub struct ViewUniformOffset {
     pub offset: u32,
@@ -1177,6 +1192,7 @@ pub fn prepare_view_uniforms(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut view_uniforms: ResMut<ViewUniforms>,
+    mut rays: Option<ResMut<PreparedViewRays>>,
     views: Query<(
         Entity,
         Option<&ExtractedCamera>,
@@ -1300,6 +1316,14 @@ pub fn prepare_view_uniforms(
             }),
         };
 
+        if let Some(rays) = rays.as_deref_mut()
+            && extracted_camera.is_some()
+        {
+            rays.0.insert(
+                entity,
+                (view_uniforms.offset, world_from_view, view_from_clip),
+            );
+        }
         commands.entity(entity).insert(view_uniforms);
     }
 }

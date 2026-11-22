@@ -2,13 +2,14 @@
 use super::{Timing, extract_row};
 use crate::{route::TerrainFlightRoute, rtgi::timing::Frame as RtgiFrame};
 use bevy::{
+    pbr::AtmosphereLutCounts,
     prelude::*,
     render::{
         ExtractSchedule, RenderApp,
         diagnostic::{DiagnosticsRecorder, RawGpuPassSpans, RawGpuSpans, RenderDiagnosticsPlugin},
         renderer::{
-            PendingCommandBuffers, QueueSubmitSnapshot, RenderGraph, RenderGraphSystems,
-            RenderQueue,
+            PendingCommandBuffers, PendingSubmitBoundary, QueueSubmitSnapshot, RenderGraph,
+            RenderGraphSystems, RenderQueue,
         },
     },
 };
@@ -46,6 +47,7 @@ struct Tag {
     serial: u64,
     environment_actions: [&'static str; 2],
     rtgi: RtgiFrame,
+    luts: AtmosphereLutCounts,
     submission: Result<QueueSubmitSnapshot, &'static str>,
 }
 
@@ -103,8 +105,8 @@ struct Capture {
     sink: Sink,
     serial: u64,
     extracted: Option<Tag>,
-    at_extract: Option<Boundary>,
-    before_submit: Option<Boundary>,
+    at_extract: Option<PendingSubmitBoundary>,
+    before_submit: Option<PendingSubmitBoundary>,
 }
 
 impl Capture {
@@ -143,6 +145,7 @@ pub(crate) fn install(app: &mut App, dir: &Path) -> io::Result<JoinHandle<io::Re
     app.sub_app_mut(RenderApp)
         .insert_resource(RawGpuPassSpans::new(owns_recorder))
         .insert_resource(rtgi)
+        .init_resource::<AtmosphereLutCounts>()
         .insert_resource(Capture {
             sink: Sink { tx, counts },
             serial: 0,
@@ -172,59 +175,20 @@ fn count_rows(route: Res<TerrainFlightRoute>, expected: Res<Expected>) {
         .store(route.recorded_rows(), Relaxed);
 }
 
-#[derive(Clone, Copy)]
-struct Boundary {
-    queue: QueueSubmitSnapshot,
-    drains: u64,
-}
-
-fn boundary(queue: &RenderQueue, pending: &PendingCommandBuffers) -> Option<Boundary> {
-    Some(Boundary {
-        queue: queue.submission_snapshot()?,
-        drains: pending.observed_drains()?,
-    })
-}
-
-fn submitted_batch(
-    start: Option<Boundary>,
-    before: Option<Boundary>,
-    after: Option<Boundary>,
-) -> Result<QueueSubmitSnapshot, &'static str> {
-    let (Some(start), Some(before), Some(after)) = (start, before, after) else {
-        return Err("missing_submit_boundary");
-    };
-    if start.queue.queue_id != before.queue.queue_id
-        || before.queue.queue_id != after.queue.queue_id
-    {
-        return Err("queue_changed");
-    }
-    if start.drains != before.drains {
-        return Err("early_pending_drain");
-    }
-    if after.drains.checked_sub(before.drains) != Some(1) {
-        return Err("pending_drain_count");
-    }
-    if after.queue.submitted.checked_sub(before.queue.submitted) != Some(1) {
-        return Err("queue_submit_count");
-    }
-    Ok(after.queue)
-}
-
 fn latch(
     timing: Res<Timing>,
     mut capture: ResMut<Capture>,
     mut rtgi: ResMut<RtgiFrame>,
+    mut luts: ResMut<AtmosphereLutCounts>,
     mut queue: ResMut<RenderQueue>,
     mut pending: ResMut<PendingCommandBuffers>,
 ) {
     rtgi.reset();
+    *luts = AtmosphereLutCounts::default();
     capture.close_unsubmitted();
     capture.serial += 1;
     capture.before_submit = None;
-    capture.at_extract = Some(Boundary {
-        queue: queue.observe_submissions(),
-        drains: pending.observe_drains(),
-    });
+    capture.at_extract = Some(PendingSubmitBoundary::observe(&mut queue, &mut pending));
     capture.extracted = timing
         .timeline
         .frame
@@ -234,6 +198,7 @@ fn latch(
             row: f.row(),
             serial: capture.serial,
             rtgi: RtgiFrame::default(),
+            luts: AtmosphereLutCounts::default(),
             environment_actions: ["unobserved"; 2],
             submission: Err("not_submitted"),
         });
@@ -244,7 +209,7 @@ fn before_submit(
     queue: Res<RenderQueue>,
     pending: Res<PendingCommandBuffers>,
 ) {
-    c.before_submit = boundary(&queue, &pending);
+    c.before_submit = PendingSubmitBoundary::snapshot(&queue, &pending);
 }
 
 fn submit(
@@ -252,6 +217,7 @@ fn submit(
     mut recorder: ResMut<DiagnosticsRecorder>,
     reuse: Option<Res<bevy::pbr::AtmosphereEnvironmentReuse>>,
     rtgi: Res<RtgiFrame>,
+    luts: Res<AtmosphereLutCounts>,
     queue: Res<RenderQueue>,
     pending: Res<PendingCommandBuffers>,
 ) {
@@ -259,10 +225,15 @@ fn submit(
         return;
     };
     tag.rtgi = *rtgi;
+    tag.luts = *luts;
     tag.environment_actions = reuse
         .as_deref()
         .map_or(["disabled"; 2], |cache| cache.actions());
-    tag.submission = submitted_batch(c.at_extract, c.before_submit, boundary(&queue, &pending));
+    tag.submission = PendingSubmitBoundary::submitted_batch(
+        c.at_extract,
+        c.before_submit,
+        PendingSubmitBoundary::snapshot(&queue, &pending),
+    );
     let counts = &c.sink.counts;
     if counts
         .inflight
@@ -289,7 +260,7 @@ fn write_stream(
 ) -> io::Result<()> {
     writeln!(
         csv,
-        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action,job_id,rtgi_status,rtgi_command_union_ticks,rtgi_environment_status,rtgi_environment_union_ticks,rtgi_expected_spans,rtgi_range_upload_bytes"
+        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action,job_id,rtgi_status,rtgi_command_union_ticks,rtgi_environment_status,rtgi_environment_union_ticks,rtgi_expected_spans,rtgi_range_upload_bytes,atmosphere_lut_status,atmosphere_lut_union_ticks,atmosphere_lut_views,atmosphere_lut_ready,transmittance_lut_dispatches,multiscattering_lut_dispatches,sky_view_lut_dispatches,aerial_view_lut_dispatches"
     )?;
     let (mut frames, mut spans, mut max_row) = (0u64, 0u64, 0u64);
     let mut frame_status_counts = BTreeMap::<&'static str, u64>::new();
@@ -300,6 +271,7 @@ fn write_stream(
     let mut combined_counts = BTreeMap::<&'static str, u64>::new();
     let mut capture_actions = BTreeMap::<&'static str, u64>::new();
     let mut filter_actions = BTreeMap::<&'static str, u64>::new();
+    let mut lut_status_counts = BTreeMap::<&'static str, u64>::new();
     let mut omitted_spans = 0u64;
     for Packet(tag, result) in rx {
         ledger.seek(SeekFrom::Start(tag.row - 1))?;
@@ -315,6 +287,9 @@ fn write_stream(
         };
         *frame_status_counts.entry(frame_status).or_default() += 1;
         omitted_spans += result.omitted as u64;
+        let luts = lighting::atmosphere_ticks(&result, tag.submission.is_ok(), tag.luts);
+        let lut_status = luts.err().unwrap_or("ok");
+        *lut_status_counts.entry(lut_status).or_default() += 1;
         let environment = lighting::environment_ticks(&result, tag.submission.is_ok());
         let (queue_id, submission_id, submit_status) = match tag.submission {
             Ok(observed) => (
@@ -345,7 +320,7 @@ fn write_stream(
         *filter_actions
             .entry(tag.environment_actions[1])
             .or_default() += 1;
-        writeln!(
+        write!(
             csv,
             "{},{},frame,{},,,,,,,{},,{},{},{queue_id},{submission_id},{submit_status},,{},{},{},{},,{rtgi_status},{},{combined_status},{},{},{}",
             tag.row,
@@ -372,6 +347,20 @@ fn write_stream(
                 .then(|| tag.rtgi.range_upload_bytes.to_string())
                 .unwrap_or_default(),
         )?;
+        write!(
+            csv,
+            ",{lut_status},{}",
+            luts.ok().map(|n| n.to_string()).unwrap_or_default()
+        )?;
+        if tag.submission.is_ok() {
+            write!(csv, ",{},{}", tag.luts.views, tag.luts.ready)?;
+            for n in tag.luts.dispatched {
+                write!(csv, ",{n}")?;
+            }
+            writeln!(csv)?;
+        } else {
+            writeln!(csv, ",,,,,,")?;
+        }
         for span in result.spans {
             spans += 1;
             *span_status_counts.entry(span.status).or_default() += 1;
@@ -416,7 +405,7 @@ fn write_stream(
             }
             writeln!(
                 csv,
-                ",,,{},,,,,,",
+                ",,,{},,,,,,,,,,,,,,",
                 span.job_id.map(|v| v.to_string()).unwrap_or_default()
             )?;
         }
@@ -430,12 +419,13 @@ fn write_stream(
         if ledger.read(&mut flag)? == 0 || flag[0] == 0 {
             writeln!(
                 csv,
-                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,,unobserved,unobserved,,unobserved,,unobserved,,,"
+                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,,unobserved,unobserved,,unobserved,,unobserved,,,,unobserved,,,,,,,"
             )?;
             gaps += 1;
         }
     }
     csv.flush()?;
+    *lut_status_counts.entry("unobserved").or_default() += gaps;
     frame_status_counts.insert("observation_gap", gaps);
     *submission_counts
         .entry("missing_submit_boundary")
@@ -459,6 +449,8 @@ fn write_stream(
             "rtgi_status_counts":rtgi_counts,"rtgi_environment_status_counts":combined_counts,
             "rtgi_scope":"job-tagged graph encoder intervals for BLAS groups, TLAS, trace, timestamp and receipt transfers and atlas retirement; queue.write_buffer range uploads have byte counts only; buffer initialization, CPU build and map callbacks, raster sampling, dynamic memory and other queues remain uncovered",
             "rtgi_environment_scope":"interval union of those RTGI commands and explicitly tagged pre-graph environment filtering on the same confirmed queue and submission",
+            "atmosphere_lut_status_counts":lut_status_counts,
+            "atmosphere_lut_scope":"four atmosphere_lut dispatch scopes on the confirmed queue and submission; zero requires a complete timestamp recording and at least one ready producer visit matching each dispatch count",
             "time_scope":"nested spans overlap; duplicate paths are distinct; no inferred camera identity"
         }),
     )?;
@@ -495,6 +487,7 @@ mod tests {
                     row,
                     serial,
                     rtgi: RtgiFrame::default(),
+                    luts: AtmosphereLutCounts::default(),
                     environment_actions: ["encoded", "reused"],
                     submission: Ok(QueueSubmitSnapshot {
                         queue_id: 3,
@@ -519,9 +512,14 @@ mod tests {
             .skip(1)
             .map(|l| l.split(',').collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        assert!(rows.iter().all(|r| r.len() == 29));
+        assert!(rows.iter().all(|r| r.len() == 37));
         assert_eq!(&rows[0][..4], &["3", "41", "frame", "mapped"]);
         assert_eq!(&rows[3][..4], &["1", "39", "frame", "mapped"]);
+        assert_eq!(
+            &rows[0][29..],
+            &["lut_view_unobserved", "", "0", "0", "0", "0", "0", "0"]
+        );
+        assert_eq!(&rows[6][29..], &["unobserved", "", "", "", "", "", "", ""]);
         assert_eq!(&rows[0][20..22], &["encoded", "reused"]);
         assert_eq!(
             &rows[0][22..29],
@@ -584,6 +582,7 @@ mod tests {
                 serial: 5,
                 environment_actions: ["encoded", "encoded"],
                 rtgi: frame,
+                luts: AtmosphereLutCounts::default(),
                 submission: Ok(QueueSubmitSnapshot {
                     queue_id: 2,
                     submitted: 91,
@@ -612,58 +611,14 @@ mod tests {
             .lines()
             .map(|l| l.split(',').collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        assert!(rows.iter().all(|r| r.len() == 29));
-        assert_eq!(&rows[1][22..], &["", "ok", "30", "ok", "40", "1", "8"]);
+        assert!(rows.iter().all(|r| r.len() == 37));
+        assert_eq!(&rows[1][22..29], &["", "ok", "30", "ok", "40", "1", "8"]);
         assert_eq!(
             &rows[2][14..18],
             &["2", "91", "confirmed", "\"rtgi_trace\""]
         );
         assert_eq!(rows[2][22], "42");
         assert_eq!(rows[3][22], "");
-    }
-
-    #[test]
-    fn attribution_requires_a_single_graph_drain_and_submit_on_the_same_queue() {
-        let point = |queue_id, submitted, drains| {
-            Some(Boundary {
-                queue: QueueSubmitSnapshot {
-                    queue_id,
-                    submitted,
-                },
-                drains,
-            })
-        };
-        let start = point(7, 35, 12);
-        let before = point(7, 40, 12);
-        let after = point(7, 41, 13);
-        assert_eq!(
-            submitted_batch(start, before, after),
-            Ok(after.unwrap().queue)
-        );
-        assert_eq!(
-            submitted_batch(None, before, after),
-            Err("missing_submit_boundary")
-        );
-        assert_eq!(
-            submitted_batch(start, before, point(8, 41, 13)),
-            Err("queue_changed")
-        );
-        assert_eq!(
-            submitted_batch(start, point(7, 40, 13), after),
-            Err("early_pending_drain")
-        );
-        for drains in [12, 14] {
-            assert_eq!(
-                submitted_batch(start, before, point(7, 41, drains)),
-                Err("pending_drain_count")
-            );
-        }
-        for submitted in [40, 42] {
-            assert_eq!(
-                submitted_batch(start, before, point(7, submitted, 13)),
-                Err("queue_submit_count")
-            );
-        }
     }
 
     #[test]
@@ -680,6 +635,7 @@ mod tests {
                 row: 2,
                 serial: 5,
                 rtgi: RtgiFrame::default(),
+                luts: AtmosphereLutCounts::default(),
                 environment_actions: ["unobserved"; 2],
                 submission: Err("not_submitted"),
             }),
@@ -690,6 +646,7 @@ mod tests {
                 row: 3,
                 serial: 6,
                 rtgi: RtgiFrame::default(),
+                luts: AtmosphereLutCounts::default(),
                 environment_actions: ["unobserved"; 2],
                 submission: Err("not_submitted"),
             },

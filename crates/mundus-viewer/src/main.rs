@@ -792,6 +792,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if settings.atmosphere_diffuse_filter == config::AtmosphereDiffuseFilter::Sh2 {
         app.add_plugins(bevy::pbr::AtmosphereDiffuseShPlugin);
     }
+    if settings.atmosphere_lut_reuse {
+        app.add_plugins(bevy::pbr::AtmosphereLutReusePlugin);
+    }
     if settings.atmosphere_environment_reuse {
         app.sub_app_mut(bevy::render::RenderApp)
             .init_resource::<bevy::pbr::AtmosphereEnvironmentReuse>();

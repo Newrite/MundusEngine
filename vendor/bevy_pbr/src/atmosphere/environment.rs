@@ -161,16 +161,26 @@ pub(super) fn prepare_probe_textures(
         Option<&AtmosphereProbeTextures>,
     )>,
     reuse: Option<Res<super::AtmosphereEnvironmentReuse>>,
+    lut_reuse: Option<Res<super::AtmosphereLutReuse>>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut commands: Commands,
 ) {
     // Get the first view entity's textures to borrow
     let Some(view_textures) = view_textures.iter().next() else {
+        if lut_reuse.is_some() {
+            for (probe, _, existing) in &probes {
+                if existing.is_some() {
+                    commands
+                        .entity(probe)
+                        .remove::<(AtmosphereProbeTextures, AtmosphereProbeBindGroups)>();
+                }
+            }
+        }
         return;
     };
 
     for (probe, render_env_map, existing) in &probes {
-        if existing.is_some() && reuse.is_none() {
+        if existing.is_some() && reuse.is_none() && lut_reuse.is_none() {
             continue;
         }
         let Some(environment) = gpu_images.get(&render_env_map.environment_map) else {

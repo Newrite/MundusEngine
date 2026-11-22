@@ -1,4 +1,4 @@
-use super::wgpu_wrapper;
+use super::{wgpu_wrapper, PendingCommandBuffers};
 use alloc::sync::Arc;
 use bevy_ecs::prelude::Resource;
 use core::{
@@ -88,5 +88,105 @@ impl DerefMut for RenderQueue {
         // A caller can replace the underlying queue through this reference.
         self.observer = None;
         &mut self.queue
+    }
+}
+
+/// Queue and pending-list positions at a render graph boundary.
+#[derive(Clone, Copy)]
+pub struct PendingSubmitBoundary {
+    queue: QueueSubmitSnapshot,
+    drains: u64,
+}
+
+impl PendingSubmitBoundary {
+    pub fn observe(queue: &mut RenderQueue, pending: &mut PendingCommandBuffers) -> Self {
+        Self {
+            queue: queue.observe_submissions(),
+            drains: pending.observe_drains(),
+        }
+    }
+    pub fn queue_id(&self) -> u64 {
+        self.queue.queue_id
+    }
+
+    pub fn snapshot(queue: &RenderQueue, pending: &PendingCommandBuffers) -> Option<Self> {
+        Some(Self {
+            queue: queue.submission_snapshot()?,
+            drains: pending.observed_drains()?,
+        })
+    }
+
+    /// Confirms one pending batch reached this queue during the graph submit set.
+    pub fn submitted_batch(
+        start: Option<Self>,
+        before: Option<Self>,
+        after: Option<Self>,
+    ) -> Result<QueueSubmitSnapshot, &'static str> {
+        let (Some(start), Some(before), Some(after)) = (start, before, after) else {
+            return Err("missing_submit_boundary");
+        };
+        if start.queue.queue_id != before.queue.queue_id
+            || before.queue.queue_id != after.queue.queue_id
+        {
+            return Err("queue_changed");
+        }
+        if start.drains != before.drains {
+            return Err("early_pending_drain");
+        }
+        if after.drains.checked_sub(before.drains) != Some(1) {
+            return Err("pending_drain_count");
+        }
+        if after.queue.submitted.checked_sub(before.queue.submitted) != Some(1) {
+            return Err("queue_submit_count");
+        }
+        Ok(after.queue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn attribution_requires_a_single_graph_drain_and_submit_on_the_same_queue() {
+        let point = |queue_id, submitted, drains| {
+            Some(PendingSubmitBoundary {
+                queue: QueueSubmitSnapshot {
+                    queue_id,
+                    submitted,
+                },
+                drains,
+            })
+        };
+        let start = point(7, 35, 12);
+        let before = point(7, 40, 12);
+        let after = point(7, 41, 13);
+        assert_eq!(
+            PendingSubmitBoundary::submitted_batch(start, before, after),
+            Ok(after.unwrap().queue)
+        );
+        assert_eq!(
+            PendingSubmitBoundary::submitted_batch(None, before, after),
+            Err("missing_submit_boundary")
+        );
+        assert_eq!(
+            PendingSubmitBoundary::submitted_batch(start, before, point(8, 41, 13)),
+            Err("queue_changed")
+        );
+        assert_eq!(
+            PendingSubmitBoundary::submitted_batch(start, point(7, 40, 13), after),
+            Err("early_pending_drain")
+        );
+        for drains in [12, 14] {
+            assert_eq!(
+                PendingSubmitBoundary::submitted_batch(start, before, point(7, 41, drains)),
+                Err("pending_drain_count")
+            );
+        }
+        for submitted in [40, 42] {
+            assert_eq!(
+                PendingSubmitBoundary::submitted_batch(start, before, point(7, submitted, 13)),
+                Err("queue_submit_count")
+            );
+        }
     }
 }
