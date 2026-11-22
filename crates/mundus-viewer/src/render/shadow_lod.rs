@@ -20,6 +20,14 @@ use bevy::{
         view::{ExtractedView, NoIndirectDrawing},
     },
 };
+use bevy::{
+    pbr::{PairedShadowCards, Shadow},
+    render::{
+        render_phase::ViewBinnedRenderPhases, render_resource::PipelineCache,
+        renderer::RenderDevice,
+    },
+};
+use std::{any::TypeId, sync::Arc};
 
 #[derive(Resource)]
 struct Candidates {
@@ -27,6 +35,7 @@ struct Candidates {
     camera_sun: Option<(Entity, Entity)>,
     assets: Vec<(usize, RigidShadowLevels)>,
     capture_frame: Option<u64>,
+    paired: Option<(AssetId<Mesh>, Arc<[u32]>)>,
 }
 
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
@@ -34,12 +43,29 @@ pub(super) struct PrepareShadowLods;
 
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
     crate::geometry::shadow::install(app, &policy);
+    if policy.paired_mask_indices.is_some() {
+        app.sub_app_mut(RenderApp)
+            .init_resource::<PairedShadowCards>()
+            .add_systems(
+                Render,
+                prepare_paired
+                    .after(PrepareShadowLods)
+                    .before(RenderSystems::Render),
+            )
+            .add_systems(
+                Render,
+                report_paired
+                    .after(RenderSystems::Render)
+                    .before(RenderSystems::Cleanup),
+            );
+    }
     app.sub_app_mut(RenderApp)
         .insert_resource(Candidates {
             assets: Vec::with_capacity(policy.mesh_ids.len()),
             policy,
             camera_sun: None,
             capture_frame: None,
+            paired: None,
         })
         .init_resource::<StaticMeshShadowLods>()
         .add_systems(ExtractSchedule, extract)
@@ -69,6 +95,11 @@ fn extract(
     c.camera_sun = surface
         .as_ref()
         .and_then(|s| Some((s.main_camera, stream.exterior_sun(&pilot.space)?)));
+    c.paired = if c.camera_sun.is_some() && c.policy.paired_mask_indices.is_some() {
+        meshes.paired_shadow_indices()
+    } else {
+        None
+    };
     if c.camera_sun.is_some() {
         c.assets.extend(
             c.policy
@@ -76,6 +107,54 @@ fn extract(
                 .iter()
                 .enumerate()
                 .filter_map(|(i, id)| Some((i, meshes.rigid_shadow_levels(id)?))),
+        );
+    }
+}
+
+fn prepare_paired(
+    c: Res<Candidates>,
+    choices: Res<StaticMeshShadowLods>,
+    mut cards: ResMut<PairedShadowCards>,
+    views: Query<&ExtractedView, With<ShadowView>>,
+    phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    (cache, device): (Res<PipelineCache>, Res<RenderDevice>),
+    meshes: Res<RenderAssets<RenderMesh>>,
+) {
+    cards.begin(c.paired.as_ref().map(|pair| pair.0), c.capture_frame);
+    let Some((source, indices)) = &c.paired else {
+        return;
+    };
+    let Some(entity) = choices.prepared_view() else {
+        return;
+    };
+    let Ok(view) = views.get(entity) else { return };
+    let Some(phase) = phases.get(&view.retained_view_entity) else {
+        return;
+    };
+    let Some(mesh) = meshes.get(*source) else {
+        return;
+    };
+    if mesh.has_morph_targets()
+        || mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+        || mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+        || !mesh.layout.0.get_attribute_compression().is_empty()
+        || !matches!(mesh.buffer_info, bevy::render::mesh::RenderMeshBufferInfo::Indexed{count,index_format:bevy::render::render_resource::IndexFormat::Uint32} if u64::from(count)==indices.len() as u64*2)
+    {
+        return;
+    }
+    let pipelines = phase.unbatchable_meshes.keys().filter_map(|(batch, bin)| {
+        (bin.asset_id.type_id() == TypeId::of::<Mesh>()
+            && choices.effective_candidate(bin.asset_id.typed::<Mesh>()) == *source)
+            .then_some(batch.pipeline)
+    });
+    cards.prepare(entity, *source, indices, pipelines, &cache, &device);
+}
+
+fn report_paired(c: Res<PairedShadowCards>) {
+    if let Some((frame, draws, triangles, ns)) = c.measurement() {
+        info!(
+            "paired_mask_shadow mesh_frame={frame} draws={draws} alternate_pipeline_sets={draws} indexed_triangles={triangles} eliminated_indices={} command_encode_ns={ns}",
+            triangles * 3
         );
     }
 }
@@ -144,11 +223,7 @@ fn prepare(
         else {
             continue;
         };
-        let id = view.retained_view_entity;
-        if id.main_entity.id() != sun
-            || id.auxiliary_entity.map(|c| c.id()) != Some(main)
-            || id.subview_index != 3
-        {
+        if !owned_fourth_cascade(view.retained_view_entity, main, sun) {
             continue;
         }
         let Some(texel) = lights
@@ -193,9 +268,38 @@ fn prepare(
     }
 }
 
+fn owned_fourth_cascade(
+    id: bevy::render::view::RetainedViewEntity,
+    main: Entity,
+    sun: Entity,
+) -> bool {
+    id.main_entity.id() == sun
+        && id.auxiliary_entity.map(|c| c.id()) == Some(main)
+        && id.subview_index == 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_selection_excludes_other_cascades_portal_camera_and_another_sun() {
+        let mut world = World::new();
+        let main = world.spawn_empty().id();
+        let portal = world.spawn_empty().id();
+        let sun = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let view = |light: Entity, camera: Entity, cascade| {
+            bevy::render::view::RetainedViewEntity::new(light.into(), Some(camera.into()), cascade)
+        };
+        assert!(owned_fourth_cascade(view(sun, main, 3), main, sun));
+        for unsupported in [
+            view(sun, main, 2),
+            view(sun, portal, 3),
+            view(other, main, 3),
+        ] {
+            assert!(!owned_fourth_cascade(unsupported, main, sun));
+        }
+    }
     #[test]
     fn selects_only_confirmed_coarser_prepared_levels_within_budget() {
         let [coarse, mid, fine] = [1, 2, 3].map(|i| AssetId::Uuid {
