@@ -8,16 +8,45 @@ use super::{
     tile_pages::{CalibratedTileCost, TilePages},
     tile_receiver::ReceiverTable,
 };
-use bevy::render::{
-    render_phase::TrackedRenderPass,
-    render_resource::{
-        Extent3d, LoadOp, Operations, RenderPassDepthStencilAttachment, RenderPassDescriptor,
-        RenderPassTimestampWrites, StoreOp, Texture, TextureDescriptor, TextureDimension,
-        TextureFormat, TextureId, TextureUsages, TextureView, TextureViewDescriptor,
-        TextureViewDimension,
+use bevy::{
+    pbr::StaticSunTileBindings,
+    render::{
+        render_phase::TrackedRenderPass,
+        render_resource::{
+            BufferInitDescriptor, BufferUsages, Extent3d, LoadOp, Operations,
+            RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPassTimestampWrites,
+            StoreOp, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureId,
+            TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
+        },
+        renderer::{RenderContext, RenderDevice, RenderQueue},
     },
-    renderer::{RenderContext, RenderDevice, RenderQueue},
 };
+
+/// Prepare the exact view-layout resource only after the atlas and the same
+/// cascade overlay have been verified by their producers for this submission.
+pub fn prepare_view_binding(
+    device: &RenderDevice,
+    depth: &TextureView,
+    overlay: TextureView,
+    table: ReceiverTable,
+    light_index: u32,
+    cascades: u32,
+) -> Option<StaticSunTileBindings> {
+    let table = table.select_sun(light_index, cascades)?;
+    if table.bytes().len() as u64 > u64::from(device.limits().max_storage_buffer_binding_size) {
+        return None;
+    }
+    let table = device.create_buffer_with_data(&BufferInitDescriptor {
+        label: Some("mundus_directional_tile_receiver"),
+        contents: table.bytes(),
+        usage: BufferUsages::STORAGE,
+    });
+    Some(StaticSunTileBindings {
+        table,
+        atlas: depth.clone(),
+        overlay,
+    })
+}
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{

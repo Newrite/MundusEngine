@@ -2,7 +2,7 @@
 
 use super::{tile_atlas::ReceiverTile, tile_coverage::ReceiverFootprint};
 
-const HEADER_BYTES: usize = 48;
+const HEADER_BYTES: usize = 64;
 const ENTRY_BYTES: usize = 80;
 const EMPTY: i32 = -1;
 
@@ -39,6 +39,7 @@ impl ReceiverTable {
         bytes.try_reserve_exact(size).ok()?;
         bytes.extend(rows.into_iter().flatten().flat_map(f32::to_le_bytes));
         bytes.extend(rect.into_iter().flat_map(i32::to_le_bytes));
+        bytes.extend([u32::MAX, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes));
         for (expected, entry) in tiles.iter().zip(entries) {
             let (tile, layer, projection) = match entry {
                 ReceiverTile::Empty(tile) => (*tile, EMPTY, [0.; 16]),
@@ -59,6 +60,16 @@ impl ReceiverTable {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Arm only the far cascades owned by the exact prepared overlay binding.
+    pub fn select_sun(mut self, light_index: u32, cascades: u32) -> Option<Self> {
+        if cascades == 0 || (cascades & !0b1100) != 0 {
+            return None;
+        }
+        self.bytes[48..52].copy_from_slice(&light_index.to_le_bytes());
+        self.bytes[52..56].copy_from_slice(&cascades.to_le_bytes());
+        Some(self)
     }
 }
 
@@ -87,6 +98,8 @@ mod tests {
             [word(HEADER_BYTES), word(HEADER_BYTES + ENTRY_BYTES)],
             [-1, -1]
         );
+        let selected = table.select_sun(1, 0b1100).unwrap();
+        assert_eq!(&selected.bytes()[48..56], &[1, 0, 0, 0, 12, 0, 0, 0]);
         assert!(ReceiverTable::encode(&footprint, &entries, size - 1).is_none());
         assert!(ReceiverTable::encode(&footprint, &entries[..1], size).is_none());
         assert!(ReceiverTable::encode(&footprint, &[entries[1], entries[0]], size).is_none());

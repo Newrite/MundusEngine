@@ -103,6 +103,7 @@ bitflags::bitflags! {
         const OPAQUE_SNAPSHOT                  = 1 << 17;
         const PLANAR_WATER                     = 1 << 18;
         const SUN_FOG_WATER                    = 1 << 19;
+        const STATIC_SUN_TILES                 = 1 << 20;
     }
 }
 
@@ -179,6 +180,9 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         }
         if value.contains(MeshPipelineKey::CONTACT_SHADOWS) {
             result |= MeshPipelineViewLayoutKey::CONTACT_SHADOWS;
+        }
+        if value.contains(MeshPipelineKey::STATIC_SUN_TILES) {
+            result |= MeshPipelineViewLayoutKey::STATIC_SUN_TILES;
         }
         if value.contains(MeshPipelineKey::DISTANCE_FOG) {
             result |= MeshPipelineViewLayoutKey::DISTANCE_FOG;
@@ -517,6 +521,13 @@ fn layout_entries(
             (38, sampler(SamplerBindingType::Filtering)),
         ));
     }
+    if layout_key.contains(MeshPipelineViewLayoutKey::STATIC_SUN_TILES) {
+        entries = entries.extend_with_indices((
+            (42, storage_buffer_read_only_sized(false, NonZero::new(144))),
+            (43, texture_2d_array(TextureSampleType::Depth)),
+            (44, texture_2d_array(TextureSampleType::Depth)),
+        ));
+    }
 
     let mut binding_array_entries = DynamicBindGroupLayoutEntries::new(ShaderStages::FRAGMENT);
     if layout_key.contains(MeshPipelineViewLayoutKey::ENVIRONMENT_MAP) {
@@ -660,6 +671,16 @@ pub struct MeshViewBindGroup {
     pub empty: BindGroup,
 }
 
+/// A submission-scoped view binding for a prepared static tile receiver.
+/// The complete stock array stays in the ordinary view binding for fallback.
+/// Overlay layers use the same per-light and per-cascade indices as that array.
+#[derive(Component)]
+pub struct StaticSunTileBindings {
+    pub table: Buffer,
+    pub atlas: TextureView,
+    pub overlay: TextureView,
+}
+
 pub fn prepare_mesh_view_bind_groups(
     mut commands: Commands,
     (render_device, pipeline_cache, render_adapter): (
@@ -707,6 +728,7 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&crate::opaque_snapshot::PlanarBinding>,
             Option<&crate::SunVolumetricFog>,
             Option<&crate::volumetric_fog::SunFogTargets>,
+            Option<&StaticSunTileBindings>,
         ),
     )>,
     (images, fallback_image, fallback_image_zero): (
@@ -783,6 +805,7 @@ pub fn prepare_mesh_view_bind_groups(
                 planar,
                 sun_fog,
                 sun_fog_targets,
+                static_sun_tiles,
             ),
         ) in &views
         {
@@ -947,6 +970,15 @@ pub fn prepare_mesh_view_bind_groups(
                     .map(|texture| &texture.default_view)
                     .unwrap_or(&fallback_image_zero.texture_view);
                 entries_binding_array = entries_binding_array.extend_with_indices(((8, prefix),));
+            }
+
+            if let Some(tiles) = static_sun_tiles {
+                layout_key |= MeshPipelineViewLayoutKey::STATIC_SUN_TILES;
+                entries = entries.extend_with_indices((
+                    (42, tiles.table.as_entire_binding()),
+                    (43, &tiles.atlas),
+                    (44, &tiles.overlay),
+                ));
             }
 
             // When using WebGL, we can't have a multisampled texture with `TEXTURE_BINDING`

@@ -401,6 +401,7 @@ pub fn check_views_need_specialization(
             Has<OpaqueSnapshot>,
             Has<PlanarWaterReceiver>,
             Option<&crate::SunVolumetricFog>,
+            Has<StaticSunTileBindings>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -420,7 +421,16 @@ pub fn check_views_need_specialization(
         projection,
         distance_fog,
         (has_environment_maps, has_irradiance_volumes),
-        (has_oit, has_atmosphere, has_ssr, has_contact_shadows, has_opaque_snapshot, has_planar, sun_fog),
+        (
+            has_oit,
+            has_atmosphere,
+            has_ssr,
+            has_contact_shadows,
+            has_opaque_snapshot,
+            has_planar,
+            sun_fog,
+            has_static_sun_tiles,
+        ),
     ) in views.iter_mut()
     {
         seen_views.insert(view.retained_view_entity);
@@ -479,6 +489,9 @@ pub fn check_views_need_specialization(
         }
         if sun_fog.is_some_and(|fog| fog.water_plane_height.is_some()) {
             view_key |= MeshPipelineKey::SUN_FOG_WATER;
+        }
+        if has_static_sun_tiles {
+            view_key |= MeshPipelineKey::STATIC_SUN_TILES;
         }
 
         if view.invert_culling {
@@ -3155,6 +3168,8 @@ bitflags::bitflags! {
         const PLANAR_WATER                      = 1 << 26;
         const SUN_FOG_WATER                     = 1 << 27;
         const LAST_FLAG                         = Self::SUN_FOG_WATER.bits();
+        // An independent flag above the packed view fields.
+        const STATIC_SUN_TILES                   = 1 << 50;
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3319,6 +3334,12 @@ impl MeshPipelineKey {
         }
     }
 }
+
+const_assert_eq!(
+    MeshPipelineKey::STATIC_SUN_TILES.bits()
+        & (MeshPipelineKey::ALL_RESERVED_BITS.bits() | BaseMeshPipelineKey::all().bits()),
+    0
+);
 
 impl From<u64> for MeshPipelineKey {
     fn from(value: u64) -> Self {
@@ -3541,6 +3562,9 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         if key.contains(MeshPipelineKey::CONTACT_SHADOWS) {
             shader_defs.push("CONTACT_SHADOWS".into());
+        }
+        if key.contains(MeshPipelineKey::STATIC_SUN_TILES) {
+            shader_defs.push("STATIC_SUN_TILES".into());
         }
 
         if key.contains(MeshPipelineKey::OIT_ENABLED) {
