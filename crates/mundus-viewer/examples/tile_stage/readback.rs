@@ -122,8 +122,11 @@ pub(super) fn encode(
                 .map_err(|error| error.to_string())?;
             let (planes, timestamps) = mapped.split_at(plane_bytes as usize);
             let words = planes
-                .chunks_exact(4)
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
                 .collect();
             let ticks = std::array::from_fn(|i| {
                 u64::from_le_bytes(timestamps[i * 8..i * 8 + 8].try_into().unwrap())

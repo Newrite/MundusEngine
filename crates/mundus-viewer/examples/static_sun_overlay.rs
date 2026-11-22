@@ -392,7 +392,10 @@ fn probe(
         return;
     };
     let stock = &bindings.directional_light_depth_texture;
-    if stock.id() != view.stock_texture {
+    if stock.id() != view.stock_texture
+        || view.layer != source.cascade
+        || view.retained.auxiliary_entity.map(|eye| eye.id()) != Some(source.camera)
+    {
         return;
     }
     let Some(control) =
@@ -482,8 +485,8 @@ fn probe(
         }
         counts[i] = encoded.commands.draws;
     }
-    for i in 0..5 {
-        let entity = format!("{:?}", source.entities[i]);
+    for (i, entity) in source.entities.iter().enumerate() {
+        let entity = format!("{entity:?}");
         let has_span = |lane: usize| {
             spans[lane].iter().any(|span| {
                 span.entity == entity && span.excluded_instances.is_some() == (lane == 1 && i == 0)
@@ -649,5 +652,81 @@ fn finish(run: Res<Run>, result: Res<ResultSlot>, mut exit: MessageWriter<AppExi
     } else if run.started.elapsed() > Duration::from_secs(20) {
         error!("private shadow overlay never obtained all five stock casters");
         exit.write(AppExit::error());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::{
+        pbr::{Shadow, ShadowBatchSetKey, ShadowBinKey},
+        render::{
+            batching::gpu_preprocessing::GpuPreprocessingMode,
+            render_phase::{
+                BinnedRenderPhaseType, DrawFunctionId, PreparedBinnedItemKind,
+                ViewBinnedRenderPhases,
+            },
+            render_resource::CachedRenderPipelineId,
+            view::RetainedViewEntity,
+        },
+    };
+    use core::convert::Infallible;
+
+    #[test]
+    fn prepared_shadow_traversal_keeps_unknown_order_and_can_abort() {
+        let mut world = World::new();
+        let entities = [0, 1, 2, 3].map(|_| world.spawn_empty().id());
+        let retained = RetainedViewEntity::new(entities[0].into(), None, 3);
+        let mut phases = ViewBinnedRenderPhases::<Shadow>::default();
+        phases.prepare_for_new_frame(retained, GpuPreprocessingMode::PreprocessingOnly);
+        let phase = phases.get_mut(&retained).unwrap();
+        for (i, kind) in [
+            BinnedRenderPhaseType::NonMesh,
+            BinnedRenderPhaseType::UnbatchableMesh,
+            BinnedRenderPhaseType::NonMesh,
+            BinnedRenderPhaseType::BatchableMesh,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            phase.add(
+                ShadowBatchSetKey {
+                    pipeline: CachedRenderPipelineId::INVALID,
+                    draw_function: DrawFunctionId(i as u32),
+                    material_bind_group_index: None,
+                    slabs: default(),
+                },
+                ShadowBinKey {
+                    asset_id: AssetId::<Mesh>::default().untyped(),
+                },
+                (entities[i], entities[i].into()),
+                default(),
+                kind,
+            );
+        }
+        // The two mesh bins have not been physically prepared. Both actual
+        // custom items remain eligible and preserve their stock traversal order.
+        let mut actual = vec![];
+        assert!(
+            phase
+                .visit_prepared::<Infallible>(&world, |item, kind| {
+                    assert_eq!(kind, PreparedBinnedItemKind::NonMesh);
+                    assert_eq!(item.batch_range(), &(0..1));
+                    actual.push(item.entity());
+                    Ok(true)
+                })
+                .unwrap()
+        );
+        assert_eq!(actual, [entities[0], entities[2]]);
+        actual.clear();
+        assert!(
+            !phase
+                .visit_prepared::<Infallible>(&world, |item, _| {
+                    actual.push(item.entity());
+                    Ok(false)
+                })
+                .unwrap()
+        );
+        assert_eq!(actual, [entities[0]]);
     }
 }
