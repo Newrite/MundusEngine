@@ -5,7 +5,7 @@ use super::{
     tile_payload::{CasterKey, ShadowPagePayloads},
 };
 use mundus_world::PlacementPageId;
-use std::{mem::size_of, ops::Range};
+use std::{mem::size_of, num::NonZeroU32, ops::Range};
 
 pub struct TileCasterSpan {
     pub key: CasterKey,
@@ -27,10 +27,25 @@ pub struct TileDispatch {
     pub index_work: u64,
 }
 
+#[derive(Clone, Copy)]
 pub struct TileDraw {
     pub key: CasterKey,
     pub index_count: u32,
     pub first_output: u32,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct DispatchCursor {
+    span: usize,
+    used: u32,
+}
+
+pub struct DispatchCapacity {
+    pub work: u64,
+    pub scratch: u64,
+    pub span_count: usize,
+    pub storage_buffer: u64,
+    pub indirect_buffer: u64,
 }
 
 impl TileCasterBatches {
@@ -84,7 +99,7 @@ impl TileCasterBatches {
             index_work: 0,
         };
         for (key, spans) in self.draws() {
-            let index_count = mesh_indices(key)?;
+            let index_count = NonZeroU32::new(mesh_indices(key)?)?.get();
             let draw = u32::try_from(out.draws.len()).ok()?;
             let first_output = out.candidate_count;
             for span in spans {
@@ -124,5 +139,135 @@ impl TileDispatch {
             + 16 * self.spans.len() as u64
             + 24 * self.draws.len() as u64
             + 160
+    }
+
+    pub fn complete(&self, cursor: DispatchCursor) -> bool {
+        cursor.span == self.spans.len()
+    }
+
+    /// Take the next contiguous range of source poses fitting the measured
+    /// frame time and the GPU buffer limits. A span can cross frame boundaries.
+    pub fn chunk(
+        &self,
+        mut cursor: DispatchCursor,
+        capacity: &DispatchCapacity,
+    ) -> Option<(Self, DispatchCursor)> {
+        let mut chunk = Self {
+            spans: Vec::new(),
+            draws: Vec::new(),
+            candidate_count: 0,
+            index_work: 0,
+        };
+        let mut last_source_draw = None;
+        while let Some(&[first, count, draw, _]) = self.spans.get(cursor.span) {
+            let draw_index = draw as usize;
+            let source = *self.draws.get(draw_index)?;
+            let new_draw = last_source_draw != Some(draw);
+            let draws = chunk.draws.len() as u64 + u64::from(new_draw);
+            let spans = chunk.spans.len() + 1;
+            if spans > capacity.span_count
+                || 16 * spans as u64 > capacity.storage_buffer
+                || 4 * draws > capacity.storage_buffer
+                || 20 * draws > capacity.indirect_buffer
+            {
+                break;
+            }
+            let fixed_bytes = chunk.scratch_bytes() + 16 + 24 * u64::from(new_draw);
+            let limit = (capacity.scratch.saturating_sub(fixed_bytes) / 4)
+                .min((capacity.storage_buffer / 4).saturating_sub(u64::from(chunk.candidate_count)))
+                .min(
+                    capacity.work.saturating_sub(chunk.index_work) / u64::from(source.index_count),
+                );
+            let available = count - cursor.used;
+            let part = u64::from(available).min(limit) as u32;
+            if part == 0 {
+                break;
+            }
+            if new_draw {
+                chunk.draws.push(TileDraw {
+                    first_output: chunk.candidate_count,
+                    ..source
+                });
+                last_source_draw = Some(draw);
+            }
+            let index = chunk.draws.len() - 1;
+            chunk.spans.push([
+                first + cursor.used,
+                part,
+                u32::try_from(index).ok()?,
+                chunk.draws[index].first_output,
+            ]);
+            chunk.candidate_count += part;
+            chunk.index_work += u64::from(part) * u64::from(source.index_count);
+            if part != available {
+                cursor.used += part;
+                break;
+            }
+            cursor.span += 1;
+            cursor.used = 0;
+        }
+        (!chunk.spans.is_empty()).then_some((chunk, cursor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tile_payload::{CasterAlpha, CasterGeometry};
+    use super::*;
+
+    #[test]
+    fn chunks_rebase_draws_and_partition_absolute_pose_ranges() {
+        let key = |mesh| CasterKey {
+            geometry: CasterGeometry::Mesh(mesh),
+            alpha: CasterAlpha::Opaque,
+        };
+        let full = TileDispatch {
+            spans: vec![[18, 3, 0, 0], [50, 6, 0, 0], [234, 4, 1, 9]],
+            draws: vec![
+                TileDraw {
+                    key: key(0),
+                    index_count: 3,
+                    first_output: 0,
+                },
+                TileDraw {
+                    key: key(1),
+                    index_count: 5,
+                    first_output: 9,
+                },
+            ],
+            candidate_count: 13,
+            index_work: 47,
+        };
+        let capacity = DispatchCapacity {
+            work: 20,
+            scratch: 295,
+            span_count: 2,
+            storage_buffer: 256,
+            indirect_buffer: 256,
+        };
+        let (first, cursor) = full.chunk(DispatchCursor::default(), &capacity).unwrap();
+        assert_eq!(first.spans, [[18, 3, 0, 0], [50, 3, 0, 0]]);
+        let (second, cursor) = full.chunk(cursor, &capacity).unwrap();
+        assert_eq!(second.spans, [[53, 3, 0, 0], [234, 2, 1, 3]]);
+        assert_eq!(second.draws[1].first_output, 3);
+        let (third, cursor) = full.chunk(cursor, &capacity).unwrap();
+        assert_eq!(third.spans, [[236, 2, 0, 0]]);
+        assert_eq!(third.draws[0].key, key(1));
+        assert_eq!(
+            first.index_work + second.index_work + third.index_work,
+            full.index_work
+        );
+        assert!(full.complete(cursor));
+        assert!(full.chunk(cursor, &capacity).is_none());
+        assert!(
+            full.chunk(
+                DispatchCursor::default(),
+                &DispatchCapacity {
+                    work: 2,
+                    ..capacity
+                }
+            )
+            .is_none()
+        );
     }
 }
