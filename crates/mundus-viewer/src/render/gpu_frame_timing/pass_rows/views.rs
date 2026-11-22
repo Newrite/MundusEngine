@@ -23,7 +23,7 @@ struct Eyes {
 #[derive(Resource, Default)]
 struct Recording(bool);
 
-pub(super) fn install(app: &mut SubApp) {
+pub(crate) fn install(app: &mut SubApp) {
     app.init_resource::<Eyes>()
         .init_resource::<Recording>()
         .add_systems(ExtractSchedule, extract)

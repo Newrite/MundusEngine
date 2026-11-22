@@ -45,10 +45,40 @@ pub(crate) struct AtlasAllocation {
     pub bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct SharedSceneBuild {
+    pub job: u64,
+    pub blas_built: u32,
+    pub blas_referenced: usize,
+    pub tlas_instances: usize,
+    pub handles: [u64; 4],
+    pub surface_bytes: u64,
+    pub normal_bytes: u64,
+    pub unknown_bytes: u64,
+}
+
+/// Process-local fingerprints of wgpu handle identity. Combine with the actual
+/// build job and byte lengths; handles from different processes are unrelated.
+pub(super) fn handles(
+    tlas: &wgpu::Tlas,
+    surfaces: &wgpu::Buffer,
+    normals: &wgpu::Buffer,
+    unknown: &wgpu::Buffer,
+) -> [u64; 4] {
+    fn id(value: &impl std::hash::Hash) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        value.hash(&mut hash);
+        hash.finish()
+    }
+    [id(tlas), id(surfaces), id(normals), id(unknown)]
+}
+
 #[derive(Clone, Copy, Default, Resource)]
 pub(crate) struct Frame {
     pub(crate) enabled: bool,
     pub(crate) update_seen: bool,
+    pub(crate) shared_scene: Option<SharedSceneBuild>,
     pub(crate) retire_required: bool,
     pub(crate) retire_seen: bool,
     pub(crate) range_upload_bytes: u64,
@@ -90,6 +120,12 @@ impl<'a> Recording<'a> {
         recorder: Option<&'a DiagnosticsRecorder>,
     ) -> Self {
         Self { frame, recorder }
+    }
+
+    pub(super) fn shared_scene(&mut self, build: impl FnOnce() -> SharedSceneBuild) {
+        if let Some(frame) = self.frame.as_mut() {
+            frame.shared_scene = Some(build());
+        }
     }
 
     pub(super) fn atlas_clear(
