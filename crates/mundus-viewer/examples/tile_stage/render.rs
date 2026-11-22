@@ -13,7 +13,9 @@ use bevy::{
         material_bind_groups::MaterialBindGroupAllocators,
         mesh::allocator::MeshAllocator,
         render_asset::RenderAssets,
-        render_phase::{DrawFunctions, PhaseItem, PhaseItemExtraIndex, ViewBinnedRenderPhases},
+        render_phase::{
+            DrawFunctionId, DrawFunctions, PhaseItem, PhaseItemExtraIndex, ViewBinnedRenderPhases,
+        },
         render_resource::{
             BindGroupId, BufferId, PipelineCache, RenderPipelineId, SamplerId, Texture, TextureId,
             TextureViewId,
@@ -226,6 +228,7 @@ struct DrawGeneration {
     input_index: u32,
     input_buffer: BufferId,
     instance_buffers: ShadowInstanceBuffers,
+    command: DrawFunctionId,
     pipeline: RenderPipelineId,
     material: Option<BindGroupId>,
     vertex: BufferId,
@@ -296,14 +299,12 @@ fn prepared_draws(
         ));
     }
     let functions = world.resource::<DrawFunctions<Shadow>>().read();
-    let ids = [
-        functions
-            .get_id::<DrawDepthOnlyPrepass<DrawShadowMesh>>()
-            .ok_or_else(|| Gate::new("registered_opaque_shadow_command"))?,
-        functions
-            .get_id::<DrawPrepass<DrawShadowMesh>>()
-            .ok_or_else(|| Gate::new("registered_masked_shadow_command"))?,
-    ];
+    let depth_only_command = functions
+        .get_id::<DrawDepthOnlyPrepass<DrawShadowMesh>>()
+        .ok_or_else(|| Gate::new("registered_depth_only_shadow_command"))?;
+    let material_command = functions
+        .get_id::<DrawPrepass<DrawShadowMesh>>()
+        .ok_or_else(|| Gate::new("registered_material_shadow_command"))?;
     let meshes = world.resource::<RenderMeshInstances>();
     if !matches!(meshes, RenderMeshInstances::GpuBuilding(_)) {
         return Err(Gate::new("gpu_mesh_instance_preprocessing"));
@@ -392,16 +393,21 @@ fn prepared_draws(
                 .ok_or_else(|| Gate::detail("unexpected_caster", format!("{main:?}")))?;
             let mesh = meshes.render_mesh_queue_data(main).ok_or_else(|| Gate::new("prepared_caster_instance"))?;
             let input_index = mesh.current_uniform_index.0;
+            let command = batch.draw_function;
+            let reads_material = command == material_command;
+            // The stock queue can use the material command for an opaque caster
+            // when the specialized shader reads material or emulates unclipped depth.
+            let stock_command = reads_material || (i == 0 && command == depth_only_command);
             if seen[i]
-                || batch.draw_function != ids[i]
+                || !stock_command
                 || item.instance_range.len() != 1
                 || !matches!(item.extra_index, PhaseItemExtraIndex::None)
                 || bin.asset_id != scene.meshes[i].untyped()
                 || mesh.mesh_asset_id() != scene.meshes[i]
             {
                 return Err(Gate::detail("direct_draw_item", format!(
-                    "caster={i} seen={} command={:?} expected={:?} range={:?} extra={:?} bin={:?} mesh={:?}",
-                    seen[i], batch.draw_function, ids[i], item.instance_range, item.extra_index,
+                    "caster={i} seen={} command={command:?} depth_only={depth_only_command:?} material={material_command:?} range={:?} extra={:?} bin={:?} mesh={:?}",
+                    seen[i], item.instance_range, item.extra_index,
                     bin.asset_id, mesh.mesh_asset_id()
                 )));
             }
@@ -425,11 +431,17 @@ fn prepared_draws(
                 (1, AlphaMode::Mask(cutoff)) if cutoff.to_bits() == 0.5_f32.to_bits() => {}
                 _ => return Err(Gate::detail("caster_alpha_mode", format!("caster={i} mode={:?}", prepared.properties.alpha_mode))),
             }
-            let material = if i == 1 {
+            let expected_group = reads_material.then_some(prepared.binding.group.0);
+            if batch.material_bind_group_index != expected_group {
+                return Err(Gate::detail("stock_shadow_material_binding", format!(
+                    "caster={i} command={command:?} group={:?} expected={expected_group:?}", batch.material_bind_group_index
+                )));
+            }
+            let material = if reads_material {
                 Some(
                     material_allocator
-                        .get(prepared.binding.group).ok_or_else(|| Gate::new("mask_material_slot"))?
-                        .bind_group().ok_or_else(|| Gate::new("mask_material_bind_group"))?
+                        .get(prepared.binding.group).ok_or_else(|| Gate::new("shadow_material_slot"))?
+                        .bind_group().ok_or_else(|| Gate::new("shadow_material_bind_group"))?
                         .id(),
                 )
             } else {
@@ -458,6 +470,7 @@ fn prepared_draws(
                     input_index,
                     input_buffer,
                     instance_buffers,
+                    command,
                     pipeline,
                     material,
                     vertex: vertex.buffer.id(),
