@@ -575,8 +575,22 @@ impl Stream {
         &self,
         space: &str,
     ) -> Option<(Entity, &Arc<crate::rtgi::authored::Manifest>)> {
+        self.ready(space)
+            .then(|| self.prepared_authored_ray_scene(space))
+            .flatten()
+    }
+
+    /// The canonical streamed manifest can prepare a private job while independent
+    /// view pipelines and terrain draws finish admission. This does not admit a draw.
+    pub(crate) fn prepared_authored_ray_scene(
+        &self,
+        space: &str,
+    ) -> Option<(Entity, &Arc<crate::rtgi::authored::Manifest>)> {
         let room = self.resident.get(space)?;
-        if !self.ready(space) || self.terrain_changes.contains_key(space) || room.pages.is_some() {
+        if room.revision != room.requested_revision
+            || self.terrain_changes.contains_key(space)
+            || room.pages.is_some()
+        {
             return None;
         }
         Some((room.root, room.placements.authored_ray.as_ref()?))

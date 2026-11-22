@@ -104,6 +104,8 @@ impl Input {
 
 #[derive(Resource, Default)]
 pub(super) struct State {
+    /// The private input currently also meets the original raster and terrain admission.
+    pub draw_ready: bool,
     pub ready: Option<Arc<Input>>,
     pub serial: u64,
 }
@@ -125,47 +127,58 @@ pub(super) fn update(
     sun: super::exterior::RasterSun,
 ) {
     let name = &pilot.space;
-    let demand = stream
-        .authored_ray_scene(name)
-        .and_then(|(root, manifest)| {
-            if !sun.current(
-                root,
-                manifest.context.sun,
-                stream.room_sun(name),
-                &stream.layers(name),
-            ) {
+    let prewarm = rt.settings.prewarm_authored_scene;
+    let manifest = if prewarm {
+        stream.prepared_authored_ray_scene(name)
+    } else {
+        stream.authored_ray_scene(name)
+    };
+    let mut draw_ready = stream.ready(name);
+    let demand = manifest.and_then(|(root, manifest)| {
+        if !sun.current(
+            root,
+            manifest.context.sun,
+            stream.room_sun(name),
+            &stream.layers(name),
+        ) {
+            return None;
+        }
+        let world = index.space(name)?.bounds;
+        let revision = editor.world.scene_revision(name);
+        editor.world.scene(name)?;
+        let (region, page) = if let Some(layout) = manifest.context.layout {
+            let committed = terrain.committed_editor_ray_layout(name, root) == Some(layout);
+            draw_ready &= committed;
+            let region = Region::new(
+                world,
+                pilot.pose.translation.into(),
+                rt.settings.field_meters,
+                Some(layout),
+            )?;
+            // A CPU job whose domain includes no terrain page needs no
+            // vertices from pending terrain. Its GPU admission still waits
+            // for this exact root and layout to be committed.
+            if !committed && (!prewarm || region.coord.is_some()) {
                 return None;
             }
-            let world = index.space(name)?.bounds;
-            let revision = editor.world.scene_revision(name);
-            editor.world.scene(name)?;
-            let (region, page) = if let Some(layout) = manifest.context.layout {
-                if terrain.committed_editor_ray_layout(name, root) != Some(layout) {
-                    return None;
-                }
-                let region = Region::new(
-                    world,
-                    pilot.pose.translation.into(),
-                    rt.settings.field_meters,
-                    Some(layout),
-                )?;
-                let page = match region.coord {
-                    Some(coord) => Some(terrain.ray_page_at(name, root, coord)?),
-                    None => None,
-                };
-                (region, page)
-            } else {
-                (
-                    Region {
-                        field: world,
-                        domain: world,
-                        coord: None,
-                    },
-                    None,
-                )
+            let page = match region.coord {
+                Some(coord) => Some(terrain.ray_page_at(name, root, coord)?),
+                None => None,
             };
-            Some((root, revision, manifest, region, page))
-        });
+            (region, page)
+        } else {
+            (
+                Region {
+                    field: world,
+                    domain: world,
+                    coord: None,
+                },
+                None,
+            )
+        };
+        Some((root, revision, manifest, region, page))
+    });
+    state.draw_ready = demand.is_some() && draw_ready;
     let Some((root, revision, manifest, region, page)) = demand else {
         if state.ready.take().is_some() {
             state.serial += 1;
@@ -237,9 +250,22 @@ mod tests {
             app.world_mut().resource_mut::<Stream>().ray_environment =
                 Some(super::super::environment::EnvironmentBudget::new(1 << 20));
             wait_for_editor_stream(&mut app, &|s| s.resident_names().any(|name| name == space));
+            let private = {
+                let stream = app.world().resource::<Stream>();
+                assert!(stream.authored_ray_scene(space).is_none());
+                let (root, manifest) = stream.prepared_authored_ray_scene(space).unwrap();
+                (root, Arc::clone(manifest))
+            };
             app.world_mut()
                 .resource_mut::<Stream>()
                 .mark_test_view_ready(space);
+            let ready = app
+                .world()
+                .resource::<Stream>()
+                .authored_ray_scene(space)
+                .unwrap();
+            assert_eq!(private.0, ready.0);
+            assert!(Arc::ptr_eq(&private.1, ready.1));
             app
         };
         let mut app = open(layer.path());
@@ -352,12 +378,9 @@ mod tests {
         app.world_mut()
             .resource_mut::<Stream>()
             .placement_changed(space);
-        assert!(
-            app.world()
-                .resource::<Stream>()
-                .authored_ray_scene(space)
-                .is_none()
-        );
+        let updating = app.world().resource::<Stream>();
+        assert!(updating.authored_ray_scene(space).is_none());
+        assert!(updating.prepared_authored_ray_scene(space).is_none());
         wait_for_editor_stream(&mut app, &|s| s.authored_ray_scene(space).is_some());
         let changed = snapshot(&app);
         assert!(!before.current(
