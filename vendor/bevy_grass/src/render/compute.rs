@@ -103,6 +103,7 @@ pub(crate) fn run_generate(
     shared: Res<GrassShared>,
     shared_groups: Res<GrassSharedBindGroups>,
     mut views: Query<(&mut GrassViewBuffers, &GrassViewBindGroups)>,
+    witness: Option<ResMut<super::disjoint::Submission>>,
 ) {
     let get = |pass: ComputePass| pipeline_cache.get_compute_pipeline(pipelines.0[pass as usize]);
     let (
@@ -128,6 +129,7 @@ pub(crate) fn run_generate(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
+    let mut all_views_generated = true;
     for (mut buffers, groups) in &mut views {
         let (Some(generate_group), Some(args_group), Some(trample_group), Some(dispatch_group)) = (
             groups.generate.as_ref(),
@@ -135,6 +137,7 @@ pub(crate) fn run_generate(
             groups.trample.as_ref(),
             groups.dispatch.as_ref(),
         ) else {
+            all_views_generated = false;
             continue;
         };
         let encoder = ctx.command_encoder();
@@ -196,5 +199,8 @@ pub(crate) fn run_generate(
             encoder.copy_buffer_to_buffer(&buffers.counters, 0, &buffers.readback, 0, 16);
             buffers.readback_copied();
         }
+    }
+    if let Some(mut witness) = witness {
+        witness.all_views_generated = all_views_generated;
     }
 }

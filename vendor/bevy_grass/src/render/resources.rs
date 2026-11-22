@@ -256,7 +256,7 @@ pub(crate) struct GrassShared {
     blade_rows: [u32; 3],
     pub gust_view: TextureView,
     pub gust_sampler: Sampler,
-    uploaded_version: u64,
+    pub(super) uploaded_version: u64,
     uploaded_structure: u64,
     /// Words in the mask buffer, which edits may write into.
     mask_words: usize,
@@ -480,8 +480,9 @@ fn blade_indices(device: &RenderDevice, rows: [u32; 3]) -> (Buffer, LodTable) {
 }
 
 /// Uploads rebuilt tables and this frame's uniform.
-pub(crate) fn prepare_shared(
+pub(super) fn prepare_shared(
     mut shared: ResMut<GrassShared>,
+    witness: Option<ResMut<super::disjoint::Submission>>,
     extracted: Res<ExtractedGrass>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -502,6 +503,9 @@ pub(crate) fn prepare_shared(
     shared.frame.write_buffer(&device, &queue);
     shared.wind.set(extracted.wind);
     shared.wind.write_buffer(&device, &queue);
+    if let Some(mut witness) = witness {
+        witness.prepared = true;
+    }
 }
 
 /// Rebuilds the shared bind groups. Cheap, and a write can reallocate the
