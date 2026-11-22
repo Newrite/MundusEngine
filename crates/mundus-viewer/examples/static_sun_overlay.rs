@@ -42,7 +42,8 @@ mod readback;
 const TILE_SIDE: u32 = 256;
 const TILE_BYTES: u64 = (TILE_SIDE as u64) * (TILE_SIDE as u64) * 4;
 const EPOCH: u64 = 37;
-const Z: f32 = 8.;
+// Inside the C2/C3 overlap for this camera and the four fixed proof cascades.
+const Z: f32 = 3.;
 const CERTIFIED: [[f32; 2]; 2] = [[-3., -1.], [-3., 1.]];
 const PARTIAL: [[f32; 2]; 2] = [[0., -1.], [0., 1.]];
 const MASKED: [[f32; 2]; 2] = [[3., -1.], [3., 1.]];
