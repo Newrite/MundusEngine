@@ -1,6 +1,9 @@
 //! Device-independent requested quality and the separately observed camera state.
 use super::{
-    lighting::{AppliedAmbientOcclusion, AppliedContactShadows, AppliedLighting, LightingSettings},
+    lighting::{
+        AppliedAmbientOcclusion, AppliedContactShadows, AppliedLighting, AppliedVolumetricFog,
+        LightingSettings, VolumetricFogObservation,
+    },
     object,
 };
 use bevy::prelude::Resource;
@@ -76,6 +79,27 @@ pub(crate) struct Observation {
     /// Slice count and samples per side of the camera's VBAO component.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbao_slice_samples: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumetric_fog: Option<VolumetricFogObservation>,
+}
+
+impl Observation {
+    fn validate(self) -> Result<()> {
+        let mut applied = LightingSettings::default();
+        if let AppliedAmbientOcclusion::Vbao(ao) = self.camera.ambient_occlusion {
+            applied.ambient_occlusion = ao;
+        }
+        if let AppliedContactShadows::Enabled(contact) = self.camera.contact_shadows {
+            applied.contact_shadows = contact;
+        }
+        if let Some(fog) = self.volumetric_fog
+            && let AppliedVolumetricFog::Active { settings, .. } = fog.applied
+        {
+            applied.volumetric_fog = settings;
+        }
+        applied.validate()?;
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -105,14 +129,7 @@ impl QualityRecord {
             settings.validate()?;
         }
         if let Some(observation) = record.last_applied {
-            let mut applied = LightingSettings::default();
-            if let AppliedAmbientOcclusion::Vbao(ao) = observation.camera.ambient_occlusion {
-                applied.ambient_occlusion = ao;
-            }
-            if let AppliedContactShadows::Enabled(contact) = observation.camera.contact_shadows {
-                applied.contact_shadows = contact;
-            }
-            applied.validate()?;
+            observation.validate()?;
         }
         Ok(record)
     }
@@ -205,6 +222,9 @@ impl QualityProfile {
         last_applied: Option<Observation>,
     ) -> Result<QualityRecord> {
         requested.validate()?;
+        if let Some(observation) = last_applied {
+            observation.validate()?;
+        }
         Ok(QualityRecord {
             version: 1,
             base: self.base,

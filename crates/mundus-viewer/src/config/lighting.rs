@@ -191,3 +191,74 @@ pub(crate) enum AppliedContactShadows {
     UnsupportedDevice,
     Enabled(ContactShadowSettings),
 }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Resource)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VolumetricFogCapabilities {
+    pub full_resolution: bool,
+    pub half_resolution: bool,
+    pub transparent_water: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Resource)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VolumetricFogObservation {
+    pub capabilities: VolumetricFogCapabilities,
+    pub applied: AppliedVolumetricFog,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AppliedVolumetricFog {
+    #[default]
+    Disabled,
+    ZeroExtinction,
+    UnsupportedDevice,
+    UnsupportedView(FogViewRequirement),
+    MissingSun,
+    MultipleSuns,
+    Active {
+        settings: VolumetricFogSettings,
+        march_pixels: Option<[u32; 2]>,
+        water: VolumetricWaterPrefix,
+        local_light: VolumetricLocalLight,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FogViewRequirement {
+    MainCamera,
+    Active,
+    Hdr,
+    SingleSample,
+    Perspective,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VolumetricWaterPrefix {
+    Disabled,
+    UnsupportedDevice,
+    NoWater,
+    IncompatiblePlanes,
+    OtherTransparentMaterials,
+    Active(f32),
+}
+
+impl VolumetricWaterPrefix {
+    pub(crate) fn plane_height(self) -> Option<f32> {
+        match self {
+            Self::Active(height) => Some(height),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VolumetricLocalLight {
+    Disabled,
+    NoEligibleSpot,
+    ShadowedSpot,
+}
