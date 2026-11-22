@@ -2,13 +2,31 @@
 import tempfile
 from pathlib import Path
 from unittest import TestCase, main
-from compare_editor import compare, STAGES
+from compare_editor import compare, latency, STAGES
 from compare_wall import ARMS
 from test_wall import synthetic
 from wall_geometry import geometry
 
 
 class EditorGate(TestCase):
+    def test_cut_latency_requires_written_atlas_exclusion_and_same_render_frame(self):
+        change=dict(issued_us="100",previous="1",space="holding",crossing="1")
+        receipt=dict(generation="3")
+        rows=[dict(frame=str(i), active=str(int(i>0)), compatible=str(int(i>0)), previous="1",
+                   writing_bound="false", target_pose="true", published="Some(3)" if i else "None",
+                   write_generation="None" if i else "Some(3)", observed_us=str(i*10+100)) for i in range(9)]
+        times={((0,0,0,0,0,i),None):(200+i*10,190+i*10,i,str(i)) for i in range(1,9)}
+        result=latency("Turned",receipt,change,rows,times)
+        self.assertEqual((result["first_qualified_us"],result["eight_stable_us"],result["passed"]),(110,180,True))
+        late={k:(c+260000,e+260000,f,r) for k,(c,e,f,r) in times.items()}
+        self.assertFalse(latency("Turned",receipt,change,rows,late)["passed"])
+        rows[0]["writing_bound"]="true"
+        with self.assertRaisesRegex(ValueError,"incompatible active atlas"):
+            latency("Turned",receipt,change,rows,times)
+        rows[0]["writing_bound"]="false"
+        with self.assertRaisesRegex(ValueError,"missing target render frame"):
+            latency("Turned",receipt,change,rows[:2]+rows[3:],times)
+
     def test_reopened_raster_requires_a_new_generation_and_saved_transfer(self):
         expected=geometry()
         with tempfile.TemporaryDirectory() as tmp:

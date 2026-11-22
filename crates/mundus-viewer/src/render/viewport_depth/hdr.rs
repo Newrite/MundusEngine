@@ -111,7 +111,7 @@ pub(super) struct HdrCapture {
     identity: String,
     pub bindings: Option<ProbeBindings>,
     probe: Option<ViewCoverageProbe>,
-    phase_gate: Option<(HdrPhases, u64)>,
+    phase_gate: Option<(HdrPhases, u64, u128)>,
 }
 
 impl HdrInputs<'_, '_> {
@@ -213,7 +213,7 @@ impl HdrInputs<'_, '_> {
                             status == "active_view_probe"
                                 && (self.deferred_probe.is_none() || bindings.is_some())
                         })
-                        .map(|gate| (gate.clone(), generation)),
+                        .map(|gate| (gate.clone(), generation, gate.elapsed_us())),
                 )
             }
         };
@@ -239,7 +239,7 @@ impl HdrCapture {
     pub(super) fn defer_duplicate(&self) -> bool {
         self.phase_gate
             .as_ref()
-            .is_some_and(|(gate, generation)| gate.defer_duplicate(*generation, self.jitter))
+            .is_some_and(|(gate, generation, _)| gate.defer_duplicate(*generation, self.jitter))
     }
 
     pub(super) fn control_bytes(&self) -> [u8; 8] {
@@ -268,6 +268,7 @@ impl HdrCapture {
         bytes: &[u8],
         world_from_clip: Mat4,
     ) -> Option<(f32, Option<f32>)> {
+        let completed_us = self.phase_gate.as_ref().map(|(gate, ..)| gate.elapsed_us());
         let mut receiver = None;
         let mut valid_pair = true;
         for (i, pixel) in self.pixels.iter().copied().enumerate() {
@@ -335,7 +336,13 @@ impl HdrCapture {
                 receiver = valid_depth(main).map(|main| (main, valid_depth(prepass)));
             }
         }
-        if valid_pair && let Some((gate, generation)) = &self.phase_gate {
+        if valid_pair && let Some((gate, generation, encode_us)) = &self.phase_gate {
+            info!(
+                "viewport_hdr timing id={id} frame={} generation={generation} jitter={:?} encode_us={encode_us} completed_us={}",
+                self.frame,
+                self.jitter,
+                completed_us.unwrap()
+            );
             gate.record(*generation, self.jitter);
         }
         receiver
