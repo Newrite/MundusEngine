@@ -1,0 +1,162 @@
+use super::*;
+use crate::{
+    config::{ExteriorView, Overrides},
+    environment,
+    render::PortalEye,
+};
+use bevy::{camera::visibility::RenderLayers, core_pipeline::prepass::DepthPrepass};
+use bevy_water::water::material::StandardWaterMaterial;
+use mundus_world::Sun;
+
+#[test]
+fn lighting_settings_reach_main_eye_and_authored_sun() {
+    let settings = serde_json::from_str::<Overrides>(
+        r#"{"lighting":{
+            "ambient_occlusion":{"enabled":true,"quality":"medium","radius_meters":0.6,"thickness_meters":0.2},
+            "contact_shadows":{"enabled":true,"linear_steps":12,"length_meters":0.5,"thickness_meters":0.05}
+        }}"#,
+    )
+    .unwrap()
+    .resolve(None, false, false)
+    .unwrap()
+    .lighting;
+    let mut app = App::new();
+    app.insert_resource(settings)
+        .insert_resource(LightingSupport::Device {
+            ambient_occlusion: false,
+        })
+        .init_resource::<environment::EnvironmentControls>()
+        .init_resource::<Assets<StandardWaterMaterial>>()
+        .add_systems(Update, (apply, environment::update).chain());
+    let world = app.world_mut();
+    let main = world
+        .spawn((MainEye, Camera3d::default(), Msaa::Off, DepthPrepass))
+        .id();
+    let portal = world
+        .spawn((PortalEye, Camera3d::default(), Msaa::Off, DepthPrepass))
+        .id();
+    let authored = Sun {
+        direction: [0.0, -1.0, 0.0],
+        color: [0.7, 0.8, 0.9],
+        illuminance: 123.0,
+        shadows: true,
+        shadow_distance: 40.0,
+    };
+    let sun = world
+        .spawn((
+            environment::sunlight(&authored, ExteriorView::default()),
+            RenderLayers::layer(0),
+        ))
+        .id();
+    let authored = Sun {
+        shadows: false,
+        ..authored
+    };
+    let unshadowed_sun = world
+        .spawn(environment::sunlight(&authored, ExteriorView::default()))
+        .id();
+    let unrelated_light = world
+        .spawn(DirectionalLight {
+            contact_shadows_enabled: true,
+            ..default()
+        })
+        .id();
+
+    app.update();
+    let world = app.world();
+    assert_eq!(
+        world
+            .get::<EffectiveLighting>(main)
+            .unwrap()
+            .ambient_occlusion,
+        AmbientOcclusion::UnsupportedDevice,
+    );
+    assert!(world.get::<ScreenSpaceAmbientOcclusion>(main).is_none());
+    assert!(world.get::<NormalPrepass>(main).is_none());
+    let contact = world.get::<ContactShadows>(main).unwrap();
+    assert_eq!(
+        (contact.linear_steps, contact.length, contact.thickness),
+        (12, 0.5, 0.05)
+    );
+    assert!(world.get::<ContactShadows>(portal).is_none());
+    assert!(world.get::<ScreenSpaceAmbientOcclusion>(portal).is_none());
+    assert!(world.get::<EffectiveLighting>(portal).is_none());
+    let sunlight = world.get::<DirectionalLight>(sun).unwrap();
+    assert!(sunlight.contact_shadows_enabled && sunlight.shadow_maps_enabled);
+    assert_eq!(sunlight.illuminance, 123.0);
+    assert_eq!(sunlight.color, Color::srgb(0.7, 0.8, 0.9));
+    assert!(
+        !world
+            .get::<DirectionalLight>(unshadowed_sun)
+            .unwrap()
+            .contact_shadows_enabled
+    );
+    assert!(
+        world
+            .get::<DirectionalLight>(unrelated_light)
+            .unwrap()
+            .contact_shadows_enabled
+    );
+
+    app.insert_resource(LightingSupport::Device {
+        ambient_occlusion: true,
+    });
+    app.update();
+    let ao = app
+        .world()
+        .get::<ScreenSpaceAmbientOcclusion>(main)
+        .unwrap();
+    assert_eq!(
+        ao.quality_level,
+        ScreenSpaceAmbientOcclusionQualityLevel::Medium
+    );
+    assert_eq!((ao.radius, ao.constant_object_thickness), (0.6, 0.2));
+    assert!(app.world().get::<NormalPrepass>(main).is_some());
+
+    app.world_mut().entity_mut(main).insert(Msaa::Sample4);
+    app.update();
+    let world = app.world();
+    assert_eq!(
+        world
+            .get::<EffectiveLighting>(main)
+            .unwrap()
+            .ambient_occlusion,
+        AmbientOcclusion::Multisampled,
+    );
+    assert!(world.get::<ScreenSpaceAmbientOcclusion>(main).is_none());
+    assert!(world.get::<NormalPrepass>(main).is_none());
+    assert!(world.get::<ContactShadows>(main).is_some());
+
+    // A normal prepass supplied by another feature survives a VBAO toggle.
+    app.world_mut()
+        .entity_mut(main)
+        .insert((Msaa::Off, NormalPrepass));
+    app.update();
+    assert!(
+        app.world()
+            .get::<ScreenSpaceAmbientOcclusion>(main)
+            .is_some()
+    );
+
+    // Existing route controls disable all direct shadows, including the contact refinement.
+    app.world_mut()
+        .resource_mut::<environment::EnvironmentControls>()
+        .shadow_override = Some(false);
+    app.update();
+    let light = app.world().get::<DirectionalLight>(sun).unwrap();
+    assert!(!light.shadow_maps_enabled && !light.contact_shadows_enabled);
+
+    app.insert_resource(LightingSettings::default());
+    app.world_mut()
+        .resource_mut::<environment::EnvironmentControls>()
+        .shadow_override = None;
+    app.update();
+    let world = app.world();
+    assert!(world.get::<ContactShadows>(main).is_none());
+    assert!(world.get::<ScreenSpaceAmbientOcclusion>(main).is_none());
+    assert!(world.get::<NormalPrepass>(main).is_some());
+    assert!(world.get::<DepthPrepass>(main).is_some());
+    let light = world.get::<DirectionalLight>(sun).unwrap();
+    assert!(light.shadow_maps_enabled);
+    assert!(!light.contact_shadows_enabled);
+}

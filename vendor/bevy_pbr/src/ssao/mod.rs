@@ -42,6 +42,13 @@ use tracing::{error, warn};
 /// Plugin for screen space ambient occlusion.
 pub struct ScreenSpaceAmbientOcclusionPlugin;
 
+impl ScreenSpaceAmbientOcclusionPlugin {
+    /// Returns whether the device meets the renderer's storage texture requirement.
+    pub fn is_supported(device: &RenderDevice) -> bool {
+        device.limits().max_storage_textures_per_shader_stage >= 5
+    }
+}
+
 impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "utils.wesl");
@@ -58,14 +65,10 @@ impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
             return;
         };
 
-        if render_app
-            .world()
-            .resource::<RenderDevice>()
-            .limits()
-            .max_storage_textures_per_shader_stage
-            < 5
-        {
-            warn!("ScreenSpaceAmbientOcclusionPlugin not loaded. GPU lacks support: Limits::max_storage_textures_per_shader_stage is less than 5.");
+        if !Self::is_supported(render_app.world().resource::<RenderDevice>()) {
+            warn!(
+                "ScreenSpaceAmbientOcclusionPlugin not loaded. GPU lacks support: Limits::max_storage_textures_per_shader_stage is less than 5."
+            );
             return;
         }
 

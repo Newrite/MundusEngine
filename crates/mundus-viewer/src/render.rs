@@ -1,4 +1,5 @@
 pub(crate) mod gpu_frame_timing;
+pub(crate) mod lighting;
 pub(crate) mod shadow_lod;
 #[cfg(feature = "tracy")]
 pub(crate) mod turn_probe;
@@ -81,6 +82,10 @@ impl Plugin for PortalRenderer {
                 crate::terrain::observe_gpu,
             ),
         );
+    }
+
+    fn finish(&self, app: &mut App) {
+        lighting::initialize_support(app);
     }
 }
 
@@ -574,6 +579,8 @@ mod tests {
             world.run_system_once(setup).unwrap();
             let surface = world.resource::<Surface>();
             let (main, portal) = (surface.main_camera, surface.portal_camera);
+            assert!(world.get::<MainEye>(main).is_some());
+            assert!(world.get::<PortalEye>(portal).is_some());
             let far = |entity| {
                 let Projection::Perspective(projection) = world.get::<Projection>(entity).unwrap()
                 else {

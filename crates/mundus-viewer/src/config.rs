@@ -1,3 +1,5 @@
+pub(crate) mod lighting;
+
 use bevy::{
     camera::{Exposure, PerspectiveProjection},
     prelude::Resource,
@@ -18,6 +20,7 @@ use std::{
 };
 
 use crate::residency::Budgets;
+use lighting::LightingSettings;
 
 pub(crate) const DEFAULT_STATIC_MESH_BATCH_CELL_METERS: NonZeroU32 = NonZeroU32::new(128).unwrap();
 pub(crate) const DEFAULT_MESH_SCHEDULE_BUDGET_US: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
@@ -39,6 +42,8 @@ type Resolution = [NonZeroU32; 2];
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Overrides {
+    #[serde(deserialize_with = "optional_object")]
+    lighting: Option<LightingSettings>,
     #[serde(deserialize_with = "optional_object")]
     ray_irradiance: Option<crate::rtgi::Settings>,
     #[serde(deserialize_with = "specified")]
@@ -322,6 +327,7 @@ pub struct PairedMaskIndices {
 }
 
 pub struct Settings {
+    pub lighting: LightingSettings,
     pub ray_irradiance: Option<crate::rtgi::Settings>,
     pub dlaa: bool,
     pub static_shadow_lod: Option<StaticShadowLod>,
@@ -391,6 +397,7 @@ impl Overrides {
         let mut terrain_colors = file.terrain_colors;
         terrain_colors.extend(self.terrain_colors);
         let settings = Settings {
+            lighting: self.lighting.or(file.lighting).unwrap_or_default(),
             ray_irradiance: self.ray_irradiance.or(file.ray_irradiance),
             dlaa: self.dlaa.or(file.dlaa).unwrap_or(false),
             skin: SkinSettings {
@@ -561,6 +568,7 @@ impl Overrides {
                 .or(file.profiling.tracy)
                 .unwrap_or(false),
         };
+        settings.lighting.validate()?;
         if let Some(ray) = &settings.ray_irradiance {
             ray.validate()?;
         }
@@ -795,6 +803,34 @@ mod tests {
     use super::*;
     use crate::parse_args;
     use std::ffi::OsString;
+
+    #[test]
+    fn lighting_is_opt_in_and_rejects_invalid_values() {
+        let resolve = |json: &[u8]| Overrides::from_json(json)?.resolve(None, false, false);
+        for json in [
+            b"{}".as_slice(),
+            br#"{"lighting":{"ambient_occlusion":{},"contact_shadows":{}}}"#,
+        ] {
+            let lighting = resolve(json).unwrap().lighting;
+            assert!(!lighting.ambient_occlusion.enabled);
+            assert!(!lighting.contact_shadows.enabled);
+        }
+        for json in [
+            r#"{"lighting":null}"#,
+            r#"{"lighting":{"ambient_occlusion":[]}}"#,
+            r#"{"lighting":{"ambient_occlusion":{"enabled":null}}}"#,
+            r#"{"lighting":{"ambient_occlusion":{"quality":"custom"}}}"#,
+            r#"{"lighting":{"ambient_occlusion":{"radius_meters":0}}}"#,
+            r#"{"lighting":{"ambient_occlusion":{"thickness_meters":-1}}}"#,
+            r#"{"lighting":{"contact_shadows":null}}"#,
+            r#"{"lighting":{"contact_shadows":{"length_meters":3}}}"#,
+            r#"{"lighting":{"contact_shadows":{"linear_steps":1}}}"#,
+            r#"{"lighting":{"contact_shadows":{"linear_steps":65}}}"#,
+            r#"{"lighting":{"contact_shadows":{"thickness_meters":0}}}"#,
+        ] {
+            assert!(resolve(json.as_bytes()).is_err(), "{json}");
+        }
+    }
 
     #[test]
     fn ray_irradiance_is_opt_in_and_validates_its_budgets() {

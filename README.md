@@ -28,6 +28,37 @@ streaming. [Пример JSON](config/viewer.json) содержит бюджет
 cargo run --locked -p mundus-viewer -- --config config/viewer.json --pack local-data/portal-lab
 ```
 
+Локальное затенение основной камеры задаётся в объекте `lighting`
+конфига. Каждый эффект по умолчанию выключен. Пример включает оба со
+встроенными параметрами качества.
+
+```json
+{
+  "lighting": {
+    "ambient_occlusion": {
+      "enabled": true, "quality": "low", "radius_meters": 0.7285, "thickness_meters": 0.25
+    },
+    "contact_shadows": {
+      "enabled": true, "linear_steps": 16, "length_meters": 0.3, "thickness_meters": 0.1
+    }
+  }
+}
+```
+
+VBAO поддерживает `low`, `medium`, `high` и `ultra`. Радиус и
+толщина положительные и конечные. Режим требует выключенного MSAA и
+не менее пяти storage textures на shader stage. Журнал `main view lighting settings`
+содержит применённые параметры и причину отключения VBAO при
+несовместимости. [Алгоритм VBAO](https://cdrinmatane.github.io/posts/ssaovb-code/).
+
+Контактная тень уточняет видимость солнца в пределах короткого
+экранного луча. Длина луча от 0 до 2 м, без нуля, толщина положительная
+и конечная, предел числа шагов от 2 до 64. Солнце использует этот
+режим, когда его тени включены. Портальная камера использует только
+штатное затенение. Текущая интеграция покрывает PBR-поверхности,
+которые используют эти эффекты. Потоковый terrain использует собственное
+затенение с каскадами, видимостью солнца и AO материала.
+
 Для нативного DLAA на основной камере соберите viewer с `--features dlaa`
 и укажите `"dlaa": true` в конфиге. Это режим DLAA в NVIDIA NGX Super
 Resolution. При переходе через портал viewer сбрасывает его историю.

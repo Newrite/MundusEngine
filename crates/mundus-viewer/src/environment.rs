@@ -3,13 +3,14 @@ use bevy::{
     light::{CascadeShadowConfig, CascadeShadowConfigBuilder},
     math::DVec3,
     mesh::Indices,
+    pbr::ContactShadows,
     prelude::*,
     render::render_resource::PrimitiveTopology,
 };
 use bevy_water::water::material::{StandardWaterMaterial, WaterMaterial};
 use mundus_world::{Sun, WaterSurface};
 
-use crate::config::ExteriorView;
+use crate::{config::ExteriorView, render::MainEye};
 
 #[derive(Resource, Default)]
 pub struct EnvironmentControls {
@@ -87,6 +88,7 @@ pub fn sunlight(sun: &Sun, exterior: ExteriorView) -> impl Bundle {
 
 pub fn update(
     controls: Res<EnvironmentControls>,
+    main_contact_shadows: Option<Single<&ContactShadows, With<MainEye>>>,
     mut lights: Query<(&AuthoredShadows, &mut DirectionalLight)>,
     surfaces: Query<&MeshMaterial3d<StandardWaterMaterial>>,
     mut materials: ResMut<Assets<StandardWaterMaterial>>,
@@ -95,6 +97,10 @@ pub fn update(
         let enabled = controls.shadow_override.unwrap_or(authored.0);
         if enabled != light.shadow_maps_enabled {
             light.shadow_maps_enabled = enabled;
+        }
+        let contact_enabled = enabled && main_contact_shadows.is_some();
+        if contact_enabled != light.contact_shadows_enabled {
+            light.contact_shadows_enabled = contact_enabled;
         }
     }
     if controls.scripted_seconds.is_some() || controls.is_changed() {
