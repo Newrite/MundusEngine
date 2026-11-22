@@ -890,3 +890,135 @@ allocator suballocations, `21d8f4d` / `bfd93e8` растеризация
 960×720 и 3440×1440, frozen deferred contact, backing memory
 и диагностика обновления private atlas. Исходные native
 срезы сохраняются.
+
+
+## Нативная серия bfd93e8
+
+Release DLAA `bfd93e8c47b77ecf403dc786ed4bc1931d816a88`
+собран за 8:08. Прошли 321 viewer- и 22 world-теста,
+3 ignored. Сценарии запускаются последовательно в quiet
+RTX 4070 Vulkan slot. Два отказа сохранены с исходными
+порогами и логами.
+[Пин](../../../artifacts/lighting/integration-base/release-bfd93e8c47b77ecf403dc786ed4bc1931d816a88/binary.json) ·
+[CPU](../../../artifacts/lighting/integration-base/release-bfd93e8c47b77ecf403dc786ed4bc1931d816a88/tests.log) ·
+[Коды native](../../../artifacts/lighting/integration-base/release-bfd93e8c47b77ecf403dc786ed4bc1931d816a88/native-suite-exits.json).
+
+- Оптические пары stock/scissor зеркальных теней снова
+  совпали. В donor fixture стадия 30 дала ожидаемые тёмный
+  пиксель [0,0,0] и неизменный второй вид [0,0,73,5],
+  но `no_donor_maps` не подтвердил сокращение карт.
+  Stock `Opaque3d` использует MainEntity и PLACEHOLDER
+  для прямых unbatchable мешей без обязательного main-world
+  RenderEntity. `f61dac2` учитывает физическую форму этой
+  постановки в очередь, сохраняя совпадение mesh/material,
+  pipeline, instance, light view и producer generation.
+  Девять целевых CPU тестов прошли у исполнителя. Coastal
+  A/B не стартовал до исправления gate. Новые receipts
+  разделяют точные причины отказа.
+  [Исходный отказ](../../../artifacts/lighting/integration-base/release-bfd93e8c47b77ecf403dc786ed4bc1931d816a88/native-donor-fixture.log) ·
+  [Пин будущего A/B](../../../artifacts/lighting/reflections/donor-bounds-ab/README.md).
+- Flat-four прошёл нативные static/motion/grass gates
+  на 960×720. Rock motion p95 0,14856/0,15508.
+  На 3440×1440 захват и точный sidecar replay прошли
+  (max abs 0,000489), motion rock 0,17413/0,17620
+  и alpha hole 0,14111/0,14645 не прошли. Static
+  open-slope reference тоже отклонён. У 184/184
+  sampled receivers в каждой широкой позе подтверждены
+  плоскость, relative reverse-Z error ≤0,000637 и
+  normal error ≤0,068°. High/full осветил ≥0,95
+  только 1/184 на той же плоскости. Причина по
+  геометрии shader rays: P00 применялся к обеим
+  осям. При aspect 3440:1440 Y-компонента
+  сжималась до ≈0,419 и выходила из нужного среза.
+  `3aeaf56` применяет отдельные P00/P11, сохраняя
+  четыре taps, физические маски и прежние пороги.
+  Четыре локальных теста геометрии прошли.
+  [960](../../../artifacts/lighting/ao-contact/ao-flat-four-960/report.json) ·
+  [3440](../../../artifacts/lighting/ao-contact/ao-flat-four-3440/report.json) ·
+  [Reconstruction replay](../../../artifacts/lighting/ao-contact/ao-flat-four-3440/guide-replay.json).
+- Frozen deferred contact дал 54 ABBA и 55 BAAB
+  физических пары. Доплата за steps p95 0,02253
+  и 0,03174 мс, p99 0,02304 и 0,03174. Повторы
+  того же состояния p95 до 0,01126 мс. Цена
+  forward, transparent, отдельного off-permutation
+  и весь порог 0,15 мс остаются открыты.
+  [Тайминги](../../../artifacts/lighting/ao-contact/contact-trace-frozen/bfd93e8-261123-052620-061/contact-trace-report.json).
+- Allocator observer подтвердил 571/2 074
+  снапшота после реальных submit, ноль dropped.
+  В измеренных группах пиковый physical backing
+  25 486 624 Б на planar hold, 41 363 472 Б на
+  SSR+fog snap. Два повторных ракурса на snap
+  подтвердили точные plateau и состав классов.
+  Whole allocator peaks 670 193 296 / 632 831 040 Б
+  относятся ко всем ресурсам процесса. Тени, AO,
+  AS scratch и CPU owner пока не полностью
+  размечены, это нижняя граница.
+  [Planar](../../../artifacts/lighting/allocator-5266f03/allocator-261123-052949-011/sea-planar/memory/memory_report.json) ·
+  [SSR/fog](../../../artifacts/lighting/allocator-5266f03/allocator-261123-052949-011/snap-ssr-fog/memory/memory_report.json).
+- Private atlas Coastal из реального cooked Stream
+  создал одну физическую аллокацию 5 674 096 Б.
+  Из 79 nonempty в новой конфигурации опубликованы 78,
+  263 физических порции, p95 588,704 мкс, максимум
+  697,376. Один отказ на (1,7) с равными raster ticks,
+  valid total 19,84 мкс из 129,054. `e703930`
+  допускает такое равенство при порядке границ,
+  положительном общем интервале/compute и подтверждённом
+  completion. Упорядоченные Clear/Load/Store,
+  generation и GPU budget не меняются.
+  От подготовки arena до ready ≈3,68 с
+  против 17,82 с в исходном диагностическом запуске.
+  Изменены build и capacity. 106 upload steps,
+  CPU p95 167 мкс и max 246 при 250, одна операция
+  107 против bound 100 мкс. Warm-up от создания атласа
+  до 78 layers ≈12,69 с. Это отдельная цена создания
+  приватных слоёв, полные штатные тени рисуются.
+  [Точные логи и config](../../../artifacts/lighting/integration-base/native-bfd93e8-atlas/atlas-snap-261123-053114-533).
+
+Следующие листья в рабочей ветке: `4c655a0` native D32
+контроль накопленных порций, `474cbad` stable
+aerial-ray LUT c сохранением unjittered projection и
+production UV remap, `22633be` exact extracted GI
+ownership, `14fc7a0` ускорение малых trace jobs по
+проверенному на том же GPU upper estimate. Для GI
+прежние 349–447 мс остаются отрицательными latency
+baseline. Новые подтверждения отдельно покажут реальный
+first draw, encode и map. Изолированный C2/C3 stock
+replay и per-eye stamp интегрированы до `b488c83`.
+Shadow RT visibility развивается отдельным пайплайном
+на общем сертифицированном AS. Полные бюджеты и
+режимы Balanced, Hybrid, RT Quality ещё не приняты.
+
+[Private overlay verification](../../../artifacts/lighting/stock-overlay-9f260df/README.md) ·
+[Stable aerial verification](../../../artifacts/lighting/atmosphere/stable-aerial-5266/README.md).
+
+
+## Интеграция проверки 70ae2d0
+
+В `36fae22` включено именование фактических ресурсов
+stock shadows, arena/atlas/staging, full/half SSAO.
+Новые метки читаются только в memory capture. 26
+проверенных creation classes и два класса optical
+pilot. Старые отчёты воспроизведены без ретроспективной
+переатрибуции. Новые pinned arms охватывают snap с обоими
+AO режимами и отдельно положительные GPU jobs RTGI.
+[Memory runner](../../../artifacts/lighting/allocator-shadow-ao-02daa1c/run.ps1).
+
+`70ae2d0` добавляет опциональный реальный потребитель C2/C3
+в основном виде Hardware2x2. Таблица сначала отключена.
+Два актуальных replay receipts со stock transforms,
+atlas generation, scene, frame и физическими layers
+позволяют включить выборку в encoder перед lighting.
+Край footprint учитывает переход C1→C2, bias и tap apron.
+Полные штатные карты сохраняются для всех fallback,
+portal, fog и unsupported материалов. Budget-off и
+revocation остаются наблюдаемыми контрольными режимами.
+Masked crowns продолжают нуждаться в доказательстве
+эквивалентности LOD и mip перед удалением stock draws.
+
+Новый пакет source `70ae2d035075825b48b8e773b16ee5bdac910ea2`
+строится с pin для обоих физических D32 overlay уровней.
+После CPU проверок native smoke проверит C2/C3 и staged
+D32, owner-fixed adaptive GI cut, donor fixture и Coastal
+A/B, AO на 960×720/3440×1440 после P00/P11 исправления.
+Отдельны серии real receiver, stable aerial и память.
+[Скрипт native smoke](../../../artifacts/lighting/integration-base/run-70ae2d0-quality.ps1).
