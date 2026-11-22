@@ -691,6 +691,7 @@ mod tests {
         let mut mask = base.clone();
         mask.id = "masked-sculpture".into();
         mask.alpha = BaseAlpha::Mask { cutoff: 0.4 };
+        mask.base_color_texture = Some("mosaic".into());
         world.base_objects.push(mask);
         let index = SceneIndex::new(Arc::new(world));
         let space = index.space("observatory").unwrap();
@@ -701,16 +702,13 @@ mod tests {
             .find(|p| p.base == "sculpture")
             .unwrap()
             .clone();
+        placement.id = "masked-sculpture-instance".into();
         placement.base = "masked-sculpture".into();
         raster.placements.push(placement);
-        let mesh = index.2.meshes["sculpture"];
-        let selection = super::super::albedo::Selection {
-            base: index.2.bases["masked-sculpture"],
-            mesh,
-            texture: 0,
-            color: [1.; 3],
-            alpha: BaseAlpha::Mask { cutoff: 0.4 },
-        };
+        index.0.check_scene(&raster).unwrap();
+        let selection =
+            super::super::albedo::Selection::resolve(&index, "masked-sculpture").unwrap();
+        let mesh = selection.mesh;
         let run = |material| {
             assemble(
                 &vfs,
@@ -743,9 +741,58 @@ mod tests {
             .unwrap();
         assert_eq!(plain.vertices, masked.vertices);
         assert_eq!(room.corners.len(), masked.vertices.len() / 12 * 24);
-        let surface = room.materials.chunks_exact(32).last().unwrap();
-        assert_eq!(u32::from_le_bytes(surface[12..16].try_into().unwrap()), 5);
-        assert_eq!(f32::from_le_bytes(surface[20..24].try_into().unwrap()), 0.4);
+        let asset = &index.0.meshes[mesh];
+        let source = vfs
+            .read_range_exact_measured(
+                &asset.key,
+                asset.range(0).unwrap(),
+                asset.byte_len().unwrap(),
+            )
+            .unwrap();
+        let lod = asset.decode_lod(0, &source.bytes).unwrap();
+        for (&vertex, corner) in lod.indices.iter().zip(room.corners.chunks_exact(24)) {
+            let v = lod.vertices[vertex as usize];
+            let actual: [f32; 6] = std::array::from_fn(|i| {
+                f32::from_le_bytes(corner[4 * i..4 * i + 4].try_into().unwrap())
+            });
+            assert_eq!(
+                actual,
+                [v.uv[0], v.uv[1], v.normal[0], v.normal[1], v.normal[2], 0.]
+            );
+        }
+        let faces = u32::try_from(masked.vertices.len() / 36).unwrap();
+        assert!(
+            plain.first_face + faces <= masked.first_face
+                || masked.first_face + faces <= plain.first_face
+        );
+        assert_eq!(room.materials.len(), room.instances.len() * 32);
+        for (geometry, kind, cutoff) in [(plain, 0, 0.0), (masked, 5, 0.4)] {
+            // The TLAS custom index is the instance ordinal. A room may append
+            // portal slabs after the authored placements.
+            let mut surfaces = room
+                .instances
+                .iter()
+                .zip(room.materials.chunks_exact(32))
+                .filter_map(|(instance, surface)| {
+                    (room.products[instance.product].key == geometry.key).then_some(surface)
+                })
+                .peekable();
+            assert!(surfaces.peek().is_some());
+            for surface in surfaces {
+                assert_eq!(
+                    u32::from_le_bytes(surface[12..16].try_into().unwrap()),
+                    kind
+                );
+                assert_eq!(
+                    u32::from_le_bytes(surface[16..20].try_into().unwrap()),
+                    geometry.first_face
+                );
+                assert_eq!(
+                    f32::from_le_bytes(surface[20..24].try_into().unwrap()),
+                    cutoff
+                );
+            }
+        }
     }
 
     #[test]
