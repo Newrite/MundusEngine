@@ -21,6 +21,7 @@ struct Measurement {
 /// Frame-local selection backed by one immutable, source-identified GPU index buffer.
 #[derive(Resource, Default)]
 pub struct PairedShadowCards {
+    bind_at_draw: bool,
     active: Option<(Entity, AssetId<Mesh>)>,
     index: Option<(AssetId<Mesh>, Buffer, u32)>,
     variants: HashMap<CachedRenderPipelineId, CachedRenderPipelineId>,
@@ -63,6 +64,18 @@ fn qualifies(desc: &RenderPipelineDescriptor) -> bool {
 }
 
 impl PairedShadowCards {
+    /// Enable pipeline deferral in the certified paired shadow view.
+    pub fn new(bind_at_draw: bool) -> Self {
+        Self {
+            bind_at_draw,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn defers_pipeline(&self, view: Entity) -> bool {
+        self.bind_at_draw && self.active.is_some_and(|(owner, _)| owner == view)
+    }
+
     /// Revoke the old selection on every frame. An absent source retires its allocation.
     pub fn begin(&mut self, source: Option<AssetId<Mesh>>, frame: Option<u64>) {
         self.active = None;
@@ -178,6 +191,7 @@ impl PairedShadowCards {
         Some(CardDraw {
             indices,
             count: *count,
+            stock: item.batch_set_key.pipeline,
             pipeline: cache
                 .get_render_pipeline(*self.variants.get(&item.batch_set_key.pipeline)?)?,
             measure: self.measure.map(|_| &self.counts),
@@ -188,6 +202,7 @@ impl PairedShadowCards {
 pub(super) struct CardDraw<'a> {
     indices: &'a Buffer,
     count: u32,
+    stock: CachedRenderPipelineId,
     pipeline: &'a RenderPipeline,
     measure: Option<&'a Measurement>,
 }
@@ -196,7 +211,7 @@ impl<'a> CardDraw<'a> {
     pub(super) fn draw(&self, pass: &mut TrackedRenderPass<'a>, base: i32, instances: Range<u32>) {
         let start = self.measure.map(|_| Instant::now());
         let count = instances.len() as u64;
-        pass.set_render_pipeline(self.pipeline);
+        pass.set_compatible_pipeline_variant(self.stock, self.pipeline);
         pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint32);
         pass.draw_indexed(0..self.count, base, instances);
         if let (Some(measure), Some(start)) = (self.measure, start) {

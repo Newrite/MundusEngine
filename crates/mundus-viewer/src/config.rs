@@ -309,6 +309,8 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub retain_ready_tiers: bool,
     pub paired_mask_indices: Option<PairedMaskIndices>,
+    #[serde(default)]
+    pub paired_mask_pipeline_at_draw: bool,
 }
 
 /// One packed mesh tier to certify for two-sided depth-only card rendering.
@@ -625,6 +627,9 @@ impl Overrides {
                     "static_shadow_lod.mesh_ids requires distinct nonempty mesh IDs".into(),
                 );
             }
+            if lod.paired_mask_pipeline_at_draw && lod.paired_mask_indices.is_none() {
+                return Err("static_shadow_lod.paired_mask_pipeline_at_draw needs paired_mask_indices".into());
+            }
             if let Some(card) = &lod.paired_mask_indices
                 && !lod.mesh_ids.contains(&card.mesh_id)
             {
@@ -882,6 +887,9 @@ mod tests {
         assert_eq!(policy.prefetch_gpu_bytes, 0);
         assert!(!policy.retain_ready_tiers);
         assert!(policy.paired_mask_indices.is_none());
+        assert!(!policy.paired_mask_pipeline_at_draw);
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_pipeline_at_draw":true}}"#).is_err());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_indices":{"mesh_id":"oak","level":1},"paired_mask_pipeline_at_draw":true}}"#).unwrap().unwrap().paired_mask_pipeline_at_draw);
         assert_eq!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_indices":{"mesh_id":"oak","level":2}}}"#).unwrap().unwrap().paired_mask_indices.unwrap().level,2);
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_indices":{"mesh_id":"other","level":2}}}"#).is_err());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["foliage"],"max_error_texels":0.5,"retain_ready_tiers":true}}"#).unwrap().unwrap().retain_ready_tiers);

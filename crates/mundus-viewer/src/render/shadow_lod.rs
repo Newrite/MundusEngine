@@ -47,7 +47,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
     crate::geometry::shadow::install(app, &policy);
     if policy.paired_mask_indices.is_some() {
         app.sub_app_mut(RenderApp)
-            .init_resource::<PairedShadowCards>()
+            .insert_resource(PairedShadowCards::new(policy.paired_mask_pipeline_at_draw))
             .add_systems(
                 Render,
                 prepare_paired

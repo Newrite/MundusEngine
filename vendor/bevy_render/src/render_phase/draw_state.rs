@@ -1,7 +1,8 @@
 use crate::{
     diagnostic::internal::{Pass, PassKind, WritePipelineStatistics, WriteTimestamp},
     render_resource::{
-        BindGroup, BindGroupId, Buffer, BufferId, BufferSlice, RenderPipeline, RenderPipelineId,
+        BindGroup, BindGroupId, Buffer, BufferId, BufferSlice, CachedRenderPipelineId,
+        RenderPipeline, RenderPipelineId,
     },
     renderer::RenderDevice,
 };
@@ -13,6 +14,9 @@ use wgpu::{IndexFormat, QuerySet, RenderPass};
 
 #[cfg(feature = "detailed_trace")]
 use bevy_log::trace;
+
+mod pipeline_binding;
+use pipeline_binding::PipelineBinding;
 
 type BufferSliceKey = (BufferId, wgpu::BufferAddress, wgpu::BufferAddress);
 
@@ -155,6 +159,7 @@ pub struct TrackedRenderPass<'a> {
     pass: RenderPass<'a>,
     state: DrawState,
     draw_census: Option<Box<DrawCommandCensus>>,
+    pipeline_binding: PipelineBinding<CachedRenderPipelineId, &'a RenderPipeline>,
 }
 
 impl<'a> TrackedRenderPass<'a> {
@@ -171,6 +176,7 @@ impl<'a> TrackedRenderPass<'a> {
             },
             pass,
             draw_census: None,
+            pipeline_binding: PipelineBinding::Immediate,
         }
     }
 
@@ -186,6 +192,7 @@ impl<'a> TrackedRenderPass<'a> {
 
     #[inline]
     fn observe_draw(&mut self, direct: Option<[u32; 6]>) {
+        self.flush_pending_pipeline();
         if let Some(census) = self.draw_census.as_mut() {
             census.draws += 1;
             if let Some(words) = direct {
@@ -203,6 +210,7 @@ impl<'a> TrackedRenderPass<'a> {
     /// Function invalidates internal tracking state,
     /// some redundant pipeline operations may not be skipped.
     pub fn wgpu_pass(&mut self) -> &mut RenderPass<'a> {
+        self.keep_pipeline_immediate();
         if let Some(census) = self.draw_census.as_mut() {
             census.raw_accesses += 1;
         }
@@ -214,6 +222,57 @@ impl<'a> TrackedRenderPass<'a> {
     ///
     /// Subsequent draw calls will exhibit the behavior defined by the `pipeline`.
     pub fn set_render_pipeline(&mut self, pipeline: &'a RenderPipeline) {
+        self.flush_pending_pipeline();
+        self.bind_pipeline(pipeline);
+    }
+
+    pub(super) fn set_item_pipeline(
+        &mut self,
+        id: CachedRenderPipelineId,
+        pipeline: &'a RenderPipeline,
+    ) {
+        if let Some(pipeline) = self.pipeline_binding.request(id, pipeline) {
+            self.bind_pipeline(pipeline);
+        }
+    }
+
+    /// Set a certified pipeline with the exact layout of the specified stock pipeline.
+    pub fn set_compatible_pipeline_variant(
+        &mut self,
+        stock: CachedRenderPipelineId,
+        variant: &'a RenderPipeline,
+    ) {
+        if !self.pipeline_binding.replace(stock, variant) {
+            self.set_render_pipeline(variant);
+        }
+    }
+
+    /// Defer the stock phase item pipeline until drawing in the selected pass.
+    pub fn start_pipeline_deferral(&mut self) {
+        if matches!(self.pipeline_binding, PipelineBinding::Immediate) {
+            self.pipeline_binding = PipelineBinding::Deferred(None);
+        }
+    }
+
+    /// Discard unused state at the end of the selected draw scope.
+    pub fn end_pipeline_deferral(&mut self) {
+        self.pipeline_binding = PipelineBinding::Immediate;
+    }
+
+    fn keep_pipeline_immediate(&mut self) {
+        self.flush_pending_pipeline();
+        self.end_pipeline_deferral();
+    }
+
+    #[inline]
+    fn flush_pending_pipeline(&mut self) {
+        if let Some(pipeline) = self.pipeline_binding.take() {
+            self.bind_pipeline(pipeline);
+        }
+    }
+
+    #[inline]
+    fn bind_pipeline(&mut self, pipeline: &'a RenderPipeline) {
         #[cfg(feature = "detailed_trace")]
         trace!("set pipeline: {:?}", pipeline);
         if self.state.is_pipeline_set(pipeline.id()) {
@@ -699,6 +758,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_stencil_reference(&mut self, reference: u32) {
         #[cfg(feature = "detailed_trace")]
         trace!("set stencil reference: {}", reference);
+        self.flush_pending_pipeline();
         self.pass.set_stencil_reference(reference);
     }
 
@@ -708,6 +768,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
         #[cfg(feature = "detailed_trace")]
         trace!("set_scissor_rect: {} {} {} {}", x, y, width, height);
+        self.flush_pending_pipeline();
         self.pass.set_scissor_rect(x, y, width, height);
     }
 
@@ -717,6 +778,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         #[cfg(feature = "detailed_trace")]
         trace!("set immediates offset: {} data.len: {}", offset, data.len());
+        self.keep_pipeline_immediate();
         self.pass.set_immediates(offset, data);
     }
 
@@ -742,6 +804,7 @@ impl<'a> TrackedRenderPass<'a> {
             min_depth,
             max_depth
         );
+        self.flush_pending_pipeline();
         self.pass
             .set_viewport(x, y, width, height, min_depth, max_depth);
     }
@@ -766,6 +829,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn insert_debug_marker(&mut self, label: &str) {
         #[cfg(feature = "detailed_trace")]
         trace!("insert debug marker: {}", label);
+        self.flush_pending_pipeline();
         self.pass.insert_debug_marker(label);
     }
 
@@ -792,6 +856,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn push_debug_group(&mut self, label: &str) {
         #[cfg(feature = "detailed_trace")]
         trace!("push_debug_group marker: {}", label);
+        self.flush_pending_pipeline();
         self.pass.push_debug_group(label);
     }
 
@@ -810,6 +875,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn pop_debug_group(&mut self) {
         #[cfg(feature = "detailed_trace")]
         trace!("pop_debug_group");
+        self.flush_pending_pipeline();
         self.pass.pop_debug_group();
     }
 
@@ -819,22 +885,26 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn set_blend_constant(&mut self, color: LinearRgba) {
         #[cfg(feature = "detailed_trace")]
         trace!("set blend constant: {:?}", color);
+        self.flush_pending_pipeline();
         self.pass.set_blend_constant(wgpu::Color::from(color));
     }
 }
 
 impl WriteTimestamp for TrackedRenderPass<'_> {
     fn write_timestamp(&mut self, query_set: &QuerySet, index: u32) {
+        self.flush_pending_pipeline();
         self.pass.write_timestamp(query_set, index);
     }
 }
 
 impl WritePipelineStatistics for TrackedRenderPass<'_> {
     fn begin_pipeline_statistics_query(&mut self, query_set: &QuerySet, index: u32) {
+        self.flush_pending_pipeline();
         self.pass.begin_pipeline_statistics_query(query_set, index);
     }
 
     fn end_pipeline_statistics_query(&mut self) {
+        self.flush_pending_pipeline();
         self.pass.end_pipeline_statistics_query();
     }
 }

@@ -3121,7 +3121,18 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if census {
         render_pass.start_draw_census();
     }
+    let defer_pipeline = !IS_LATE
+        && !occlusion_culling
+        && world
+            .get_resource::<PairedShadowCards>()
+            .is_some_and(|cards| cards.defers_pipeline(view_light_entity));
+    if defer_pipeline {
+        render_pass.start_pipeline_deferral();
+    }
     let result = shadow_phase.render(&mut render_pass, world, view_light_entity);
+    if defer_pipeline {
+        render_pass.end_pipeline_deferral();
+    }
     if census && let Some(counts) = render_pass.end_draw_census() {
         tracing::info!("c3_still_physical view={view_light_entity:?} draws={} private=0 raw={} completed={} pipeline_sets={} direct={} order={:016x}",
             counts.draws, counts.raw_accesses, result.is_ok(), counts.pipeline_sets, counts.direct_draws, counts.direct_order);
