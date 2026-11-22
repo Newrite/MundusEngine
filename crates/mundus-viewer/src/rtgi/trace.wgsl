@@ -155,21 +155,40 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
     return certified(incident,terrain,true);
 }
 
+fn probe_position(id: vec3u, grid: vec3u) -> vec3f {
+    return p.origin + (vec3f(id) + 0.5) / vec3f(grid) * p.extent;
+}
+
+fn fibonacci_direction(i: u32) -> vec3f {
+    let y = 1.0 - 2.0 * (f32(i) + 0.5) / f32(p.samples);
+    let r = sqrt(max(0.0, 1.0 - y*y));
+    let angle = 2.39996323 * f32(i);
+    return vec3f(cos(angle)*r, y, sin(angle)*r);
+}
+
+fn write_lobe(id: vec3u, grid: vec3u, lobe: u32, sum: vec4f, weight: f32) {
+    // Normalize by all ray weights. Unknown segments yield zero premultiplied
+    // RGB and alpha, retaining the consumer's environment diffuse there.
+    var result = sum / max(weight, 1e-6);
+    if !all(result.rgb <= vec3f(65504.0)) { result = vec4f(0.0); }
+    let peak = max(result.r, max(result.g, result.b));
+    if result.a > 0.0 { atomicAdd(&counts.covered_lobes, 1u); }
+    if peak > 0.0 { atomicAdd(&counts.lit_lobes, 1u); atomicMax(&counts.max_radiance, bitcast<u32>(peak)); }
+    textureStore(atlas, id + vec3u(0, (lobe%2u)*grid.y, (lobe/2u)*grid.z), result);
+}
+
 @compute @workgroup_size(64)
 fn update(@builtin(global_invocation_id) dispatch_id: vec3u) {
     let grid = textureDimensions(atlas) / vec3u(1, 2, 3);
     let index = p.first + dispatch_id.x;
     if index >= p.end { return; }
     let id = vec3u(index % grid.x, index / grid.x % grid.y, index / (grid.x * grid.y));
-    let pos = p.origin + (vec3f(id) + 0.5) / vec3f(grid) * p.extent;
+    let pos = probe_position(id, grid);
     var lobes: array<vec4f, 6>;
     var weights: array<f32, 6>;
     // A deterministic spherical Fibonacci quadrature keeps a stationary room stable.
     for (var i = 0u; i < p.samples; i++) {
-        let y = 1.0 - 2.0 * (f32(i) + 0.5) / f32(p.samples);
-        let r = sqrt(max(0.0, 1.0 - y*y));
-        let angle = 2.39996323 * f32(i);
-        let dir = vec3f(cos(angle)*r, y, sin(angle)*r);
+        let dir = fibonacci_direction(i);
         let value = sample_bounce(pos, dir);
         if value.a > 0.0 { atomicAdd(&counts.known, 1u); }
         else { atomicAdd(&counts.unknown, 1u); }
@@ -181,13 +200,45 @@ fn update(@builtin(global_invocation_id) dispatch_id: vec3u) {
         }
     }
     for (var lobe = 0u; lobe < 6u; lobe++) {
-        // Normalize by all ray weights. Unknown segments yield zero premultiplied
-        // RGB and alpha, retaining the consumer's environment diffuse there.
-        var result = lobes[lobe] / max(weights[lobe], 1e-6);
-        if !all(result.rgb <= vec3f(65504.0)) { result = vec4f(0.0); }
-        let peak = max(result.r, max(result.g, result.b));
-        if result.a > 0.0 { atomicAdd(&counts.covered_lobes, 1u); }
-        if peak > 0.0 { atomicAdd(&counts.lit_lobes, 1u); atomicMax(&counts.max_radiance, bitcast<u32>(peak)); }
-        textureStore(atlas, id + vec3u(0, (lobe%2u)*grid.y, (lobe/2u)*grid.z), result);
+        write_lobe(id, grid, lobe, lobes[lobe], weights[lobe]);
     }
+}
+
+// A workgroup owns exactly one probe. Each of six reduction lanes reads the
+// Fibonacci samples in their original order across all 64-ray blocks.
+var<workgroup> directions: array<vec3f, 64>;
+var<workgroup> values: array<vec4f, 64>;
+
+@compute @workgroup_size(64)
+fn update_ray_group(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let grid = textureDimensions(atlas) / vec3u(1, 2, 3);
+    let index = p.first + group.x;
+    if index >= p.end { return; }
+    let id = vec3u(index % grid.x, index / grid.x % grid.y, index / (grid.x * grid.y));
+    let pos = probe_position(id, grid);
+    var sum = vec4f(0.);
+    var weight = 0.;
+    for (var first = 0u; first < p.samples; first += 64u) {
+        let count = min(64u, p.samples - first);
+        if lane < count {
+            let dir = fibonacci_direction(first + lane);
+            let value = sample_bounce(pos, dir);
+            if value.a > 0. { atomicAdd(&counts.known, 1u); }
+            else { atomicAdd(&counts.unknown, 1u); }
+            directions[lane] = dir;
+            values[lane] = value;
+        }
+        workgroupBarrier();
+        if lane < 6u {
+            for (var i = 0u; i < count; i++) {
+                let d = directions[i][lane / 2u];
+                if (lane % 2u) == u32(d < 0.) {
+                    sum += values[i] * abs(d);
+                    weight += abs(d);
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+    if lane < 6u { write_lobe(id, grid, lane, sum, weight); }
 }

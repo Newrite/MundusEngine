@@ -25,3 +25,16 @@ The two receivers instance one 24-vertex opaque mesh from the same placement pag
 `comparison.json` records the observed deltas and reconstructed terms. The synthetic reducer test exercises log joins and rejection of a wrong deferred lighting pass. A native result is required for optical acceptance.
 
 The Vulkan/DLAA capture `artifacts/lighting/gi/wall-mesh-57e7a4a-261123-035754-353` passed the strict reducer using viewer `57e7a4a` and fixture `6b9ed40`. Across eight phases the white wall added 0.022217–0.022888 scene-linear HDR per channel. Its sampled directional irradiance ranged from 146.875 to 148.375. The black donor added zero HDR in every phase, and the outside pixel retained its original HDR value. The earlier primitive-only capture `wall-57e7a4a-261123-035208-817` drew the receivers in the forward pass, so its deferred pass ID was zero and the same reducer rejected it.
+
+## Cooperative probe trace trial
+
+The opt-in `ray_irradiance.ray_workgroups` layout assigns 64 invocation lanes to each probe. Two 64-element workgroup arrays occupy 2 KiB. Rays retain their original Fibonacci index. Six lanes independently accumulate the signed cosine lobes in ascending index order, including partial final blocks. The original pipeline remains the default. The per-frame batch controller continues to count probes and constrain dispatches by the device limit in both arms.
+
+Use the same release viewer, Vulkan adapter, cooker, DLAA DLL and checkout for all four series. The runner captures lane-wall, group-wall, group-cut and lane-cut in that order, preserving the material and intensity controls inside each series.
+
+```powershell
+pwsh -File docs/goals/lighting/gi/capture_workgroups.ps1 -Viewer $Viewer -Cook $Cook -OutputDirectory $Fresh
+python -B docs/goals/lighting/gi/compare_workgroups.py $Fresh
+```
+
+Each `ray_irradiance batch` row identifies the generation, dispatch ordinal, first probe, probe count and actual workgroup count. GPU begin and end ticks surround the dispatch in its command encoder. Multiply their wrapping difference by `ns_per_tick` for nanoseconds of queue work. `encoded_us` and `mapped_us` are host-monotonic offsets from the first batch encoding of that job. Their difference includes queue and readback delay. The verifier reconciles every completed range and GPU interval with the aggregate receipt. It requires exact equality of registered wall samples, signed-lobe reads, G-buffer values, HDR, editor intersections and cut HDR between layouts. It retains both arms’ measured edit/transition latency, GPU budget overruns and raw batch rows in `comparison.json`. Its success exit requires the candidate to meet the 250 ms first-useful and 1 s eight-phase recovery limits. These controlled captures establish fixture behavior. The representative engine-frame GPU budget uses its own native run.
