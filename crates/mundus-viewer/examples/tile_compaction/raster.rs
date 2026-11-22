@@ -9,6 +9,7 @@ use wgpu::util::DeviceExt;
 
 const SIDE: u32 = 134;
 const WORD_BYTES: u64 = SIDE as u64 * SIDE as u64 * 4;
+const TIMING_BYTES: u64 = 80;
 const STAGE_LIMIT: u64 = 32 << 20;
 #[cfg(test)]
 const RASTER_SHADER: &str = include_str!("../../src/render/shadow_lod/tile_raster.wgsl");
@@ -21,10 +22,14 @@ pub(super) struct RasterReport {
     reference_words: usize,
     compacted_difference_words: usize,
     opaque_control_difference_words: usize,
+    chunked_difference_words: usize,
     draw_commands: [usize; 3],
     resource_bytes: u64,
     raw_ticks: [u64; 6],
     gpu_duration_ns: [f64; 3],
+    chunk_draw_commands: [usize; 2],
+    chunk_raw_ticks: [u64; 4],
+    chunk_gpu_duration_ns: [f64; 2],
 }
 
 struct Mesh {
@@ -38,6 +43,7 @@ pub(super) struct RasterReadback {
     signal: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     resource_bytes: u64,
     draw_commands: [usize; 3],
+    chunk_draw_commands: [usize; 2],
 }
 
 pub(super) fn encode(
@@ -52,7 +58,7 @@ pub(super) fn encode(
 ) -> Result<RasterReadback, Box<dyn Error>> {
     let pipeline = crate::tile_pipeline::depth_pipeline(device);
 
-    let mut resource_bytes = 5 * WORD_BYTES + 96 + 64;
+    let mut resource_bytes = 6 * WORD_BYTES + 2 * TIMING_BYTES + 64;
     charge(
         &mut resource_bytes,
         52 * inputs.affines.len() as u64 + 20 * inputs.keys.len() as u64,
@@ -182,6 +188,7 @@ pub(super) fn encode(
         "unculled packed reference",
         "GPU-compacted packed depth",
         "opaque-only negative control",
+        "packed tile depth accumulated across passes",
     ]
     .map(|label| {
         device
@@ -205,16 +212,21 @@ pub(super) fn encode(
     let query = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some("packed depth raster ticks"),
         ty: wgpu::QueryType::Timestamp,
-        count: 6,
+        count: 10,
     });
-    let mut draw_commands = [0; 3];
-    for (pass_index, depth) in views.iter().enumerate() {
+    let mut draw_commands = [0; 5];
+    for (pass_index, count) in draw_commands.iter_mut().enumerate() {
+        let depth = &views[pass_index.min(3)];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("packed tile depth"),
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.),
+                    load: if pass_index == 4 {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(0.)
+                    },
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -230,6 +242,15 @@ pub(super) fn encode(
         pass.set_bind_group(0, &instance_views[usize::from(pass_index == 1)], &[]);
         for (index, (key, range)) in inputs.keys.iter().zip(ranges).enumerate() {
             if pass_index == 2 && key.alpha != CasterAlpha::Opaque {
+                continue;
+            }
+            let middle = usize::midpoint(range.start, range.end);
+            let range = match pass_index {
+                3 => range.start..middle,
+                4 => middle..range.end,
+                _ => range.clone(),
+            };
+            if range.is_empty() {
                 continue;
             }
             let CasterGeometry::Mesh(mesh) = key.geometry else {
@@ -248,7 +269,7 @@ pub(super) fn encode(
                     u32::try_from(range.start)?..u32::try_from(range.end)?,
                 );
             }
-            draw_commands[pass_index] += 1;
+            *count += 1;
         }
     }
     comparison(
@@ -373,10 +394,10 @@ fn initialized(
 fn comparison(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
-    views: &[wgpu::TextureView; 3],
+    views: &[wgpu::TextureView; 4],
     query: &wgpu::QuerySet,
     resource_bytes: u64,
-    draw_commands: [usize; 3],
+    commands: [usize; 5],
 ) -> Result<RasterReadback, Box<dyn Error>> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("packed depth counterfactual comparison"),
@@ -405,12 +426,12 @@ fn comparison(
     );
     let resolved = buffer(
         "packed raster ticks",
-        48,
+        TIMING_BYTES,
         wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
     );
     let mapped = buffer(
         "packed raster proof readback",
-        WORD_BYTES + 48,
+        WORD_BYTES + TIMING_BYTES,
         wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
     );
     let mut entries: Vec<_> = views
@@ -422,7 +443,7 @@ fn comparison(
         })
         .collect();
     entries.push(wgpu::BindGroupEntry {
-        binding: 3,
+        binding: 4,
         resource: result.as_entire_binding(),
     });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -436,9 +457,9 @@ fn comparison(
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(SIDE.div_ceil(8), SIDE.div_ceil(8), 1);
     }
-    encoder.resolve_query_set(query, 0..6, &resolved, 0);
+    encoder.resolve_query_set(query, 0..10, &resolved, 0);
     encoder.copy_buffer_to_buffer(&result, 0, &mapped, 0, WORD_BYTES);
-    encoder.copy_buffer_to_buffer(&resolved, 0, &mapped, WORD_BYTES, 48);
+    encoder.copy_buffer_to_buffer(&resolved, 0, &mapped, WORD_BYTES, TIMING_BYTES);
     let (send, signal) = mpsc::sync_channel(1);
     encoder.map_buffer_on_submit(&mapped, wgpu::MapMode::Read, .., move |result| {
         let _ = send.send(result);
@@ -447,7 +468,8 @@ fn comparison(
         mapped,
         signal,
         resource_bytes,
-        draw_commands,
+        draw_commands: commands[..3].try_into()?,
+        chunk_draw_commands: commands[3..].try_into()?,
     })
 }
 
@@ -456,36 +478,53 @@ impl RasterReadback {
         self.signal.recv_timeout(Duration::from_secs(1))??;
         let mapped = self.mapped.slice(..).get_mapped_range()?;
         let (words, ticks) = mapped.split_at(WORD_BYTES as usize);
+        let (raster_ticks, chunk_ticks) = ticks.split_at(48);
+        let decode_tick = |bytes: &[u8], i: usize| {
+            u64::from_le_bytes(bytes[8 * i..8 * (i + 1)].try_into().unwrap())
+        };
         let mut result = RasterReport {
             accepted: false,
             side: SIDE,
             reference_words: 0,
             compacted_difference_words: 0,
             opaque_control_difference_words: 0,
+            chunked_difference_words: 0,
             draw_commands: self.draw_commands,
             resource_bytes: self.resource_bytes,
-            raw_ticks: std::array::from_fn(|i| {
-                u64::from_le_bytes(ticks[8 * i..8 * (i + 1)].try_into().unwrap())
-            }),
+            raw_ticks: std::array::from_fn(|i| decode_tick(raster_ticks, i)),
             gpu_duration_ns: [0.; 3],
+            chunk_draw_commands: self.chunk_draw_commands,
+            chunk_raw_ticks: std::array::from_fn(|i| decode_tick(chunk_ticks, i)),
+            chunk_gpu_duration_ns: [0.; 2],
         };
         for word in words.chunks_exact(4) {
             let flags = u32::from_le_bytes(word.try_into().unwrap());
             result.compacted_difference_words += usize::from(flags & 1 != 0);
             result.opaque_control_difference_words += usize::from(flags & 2 != 0);
             result.reference_words += usize::from(flags & 4 != 0);
+            result.chunked_difference_words += usize::from(flags & 8 != 0);
         }
         result.gpu_duration_ns = std::array::from_fn(|i| {
             result.raw_ticks[2 * i + 1].saturating_sub(result.raw_ticks[2 * i]) as f64
                 * f64::from(period)
         });
+        result.chunk_gpu_duration_ns = std::array::from_fn(|i| {
+            result.chunk_raw_ticks[2 * i + 1].saturating_sub(result.chunk_raw_ticks[2 * i]) as f64
+                * f64::from(period)
+        });
         result.accepted = result.reference_words != 0
             && result.compacted_difference_words == 0
+            && result.chunked_difference_words == 0
             && result.opaque_control_difference_words != 0
             && result.draw_commands[0] == result.draw_commands[1]
             && result
+                .chunk_draw_commands
+                .into_iter()
+                .all(|count| count > 0)
+            && result
                 .gpu_duration_ns
                 .into_iter()
+                .chain(result.chunk_gpu_duration_ns)
                 .all(|ns| ns.is_finite() && ns > 0.);
         drop(mapped);
         self.mapped.unmap();
