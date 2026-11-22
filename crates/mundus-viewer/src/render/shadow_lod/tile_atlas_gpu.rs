@@ -2,11 +2,11 @@
 
 use super::{
     tile_atlas::{
-        AtlasLayout, LightDepthRange, ReceiverTile, StageUnavailable, TileAtlas, TileProjection,
-        TileStage,
+        AtlasLayout, LightDepthRange, StageUnavailable, TileAtlas, TileProjection, TileStage,
     },
     tile_coverage::{ReceiverFootprint, TileCoord, TileGrid},
     tile_pages::{CalibratedTileCost, TilePages},
+    tile_receiver::ReceiverTable,
 };
 use bevy::render::{
     render_phase::TrackedRenderPass,
@@ -191,14 +191,18 @@ impl StaticTileAtlas {
         filter_apron: u32,
         catalog: &TilePages<Id>,
         submission: u64,
-    ) -> Option<(&TextureView, Vec<ReceiverTile>)> {
-        if submission <= self.latest_reader {
+        table_byte_limit: usize,
+    ) -> Option<(&TextureView, ReceiverTable)> {
+        if submission <= self.latest_reader
+            || ReceiverTable::byte_len(footprint)? > table_byte_limit
+        {
             return None;
         }
         let table = self
             .slots
             .receiver_table(footprint, filter_apron, catalog, submission)?;
-        Some((&self.receiver_view, table))
+        let encoded = ReceiverTable::encode(footprint, &table, table_byte_limit)?;
+        Some((&self.receiver_view, encoded))
     }
 
     pub fn acknowledge_readers_after_submit(&mut self, submission: u64) {
