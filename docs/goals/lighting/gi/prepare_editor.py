@@ -1,0 +1,43 @@
+"""Prepare editor-native primitives from the certified paged wall receiver geometry."""
+import argparse
+import json
+from pathlib import Path
+from wall_geometry import SOURCE, CONFIG, geometry, receiver_panel
+
+
+def prepare(directory):
+    directory.mkdir(parents=True, exist_ok=False)
+    source = directory / "source/world/portal-lab"
+    source.mkdir(parents=True)
+    index = json.loads((SOURCE / "index.json").read_text())
+    scene = json.loads((SOURCE / "wall.json").read_text())
+    config = json.loads(CONFIG.read_text())
+    expected = geometry()
+    mesh, = index.pop("meshes")
+    bounds = receiver_panel(mesh)
+    index["meshes"] = []
+    receiver, = [b for b in index["base_objects"] if b["id"] == "receiver"]
+    receiver["geometry"] = {"kind": "primitive", "primitive": {"shape": "box", "size": [b-a for a,b in bounds]}}
+    index["id"] = "rtgi-wall-editor"
+    index["spaces"].append(dict(id="holding", scene="world/portal-lab/holding.json", bounds=index["spaces"][0]["bounds"]))
+    # A committed terrain room uses the ordinary bounded field. This terrain is behind
+    # the camera and disjoint from its ray domain in both donor positions.
+    scene["terrain"] = dict(origin=[4,13], dimensions=[2,2], spacing=1,
+                            samples=[dict(height=0, material=0)]*4)
+    assert 5 < expected["field"][0][0] and 13 > expected["camera"][2]
+    assert 6 + .25 < expected["field"][0][0]  # moved donor has no overlap either
+    holding = dict(version=7, space="holding", placements=[scene["placements"][0]],
+                   water_surfaces=[], grass_patches=[])
+    for path,record in (("index.json",index),("wall.json",scene),("holding.json",holding)):
+        (source/path).write_text(json.dumps(record,indent=2)+"\n")
+    config["static_mesh_batch_deferred"] = False
+    config["ray_irradiance"]["receiver"]["hdr_deferred_probe"] = False
+    for name,muted in (("normal",False),("muted",True)):
+        config["ray_irradiance"]["receiver"]["hdr_mute_probe_rgb"]=muted
+        (directory/(name+".json")).write_text(json.dumps(config,indent=2)+"\n")
+
+
+if __name__ == "__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("directory",type=Path)
+    prepare(p.parse_args().directory)

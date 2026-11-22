@@ -461,7 +461,7 @@ impl Editor {
         self.feedback(Ok(changed), index, stream)
     }
 
-    fn feedback(
+    pub(crate) fn feedback(
         &mut self,
         result: Result<bool, WorldError>,
         index: &mut SceneIndex,
