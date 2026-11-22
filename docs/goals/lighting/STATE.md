@@ -1316,3 +1316,53 @@ DLAA без guide export. Анализ сохраняет prepass,
 dedicated AO и применение в shading, а также повторы
 off/off и both/both.
 [Конфиги matched серии](../../../artifacts/lighting/ao-contact/budget-alternating-b074949/inputs.json).
+
+Оба блока, 12 captures, завершились с native exit 0.
+Confirmed dedicated SSAO в шести AO arms p95
+0,22938–0,23040 мс, reconstruction p95 0,10342–0,10445.
+Расхождение p95 effects union среди одинаковых повторов
+достигает 0,84992 мс. Оно перекрывает целевые 0,45 мс AO
+и 0,15 мс contact. Редьюсер оставляет оба inclusive
+результата `unresolved` и сохраняет разложение. Прямой
+вывод о цене normal prepass и применения в shading
+из разных запусков недопустим. Следующая проверка
+использует замороженные физические входы.
+[Native AO/contact cost](../../../artifacts/lighting/ao-contact/budget-alternating-b074949/report.json).
+
+### Продолжение после b074949
+
+`9e12af7` исправляет native contact probe и launcher.
+Совместимость определяется физическим списком entries,
+с удалением только contact binding 16. В каждом принятом
+submission проверяются действительно выданные terrain и
+authored-water draw. Прежний архив содержал 113 ready
+строк со всеми enabled/steps-zero arms и ноль
+compiled-off. Специальный контроль запаздывающей
+компиляции теперь не считает пустую фазу измерением.
+[Инструменты contact](../../../artifacts/lighting/ao-contact/contact-trace-frozen/FORWARD.md).
+
+`5399bd2` и `397cd60` кэшируют доказанное членство
+opaque groups по фактическому lease страницы, mesh
+readiness и порядку pose. Проверка перед draw видит
+текущую физическую группу. Родитель и материал сверяются
+с текущей фазой. Снятое владение блокирует claim сразу,
+память возвращается продолжимой очисткой под time
+budget. Обновления mesh inventory не перезапускают
+весь каталог на каждом кадре. До native имеем source
+и unit evidence заявки, не результат по кадрам.
+Подсчёт родственного B обозначил 1 954 потенциальных
+C3 exact LOD0 группы и 7 927 дополнительных групп с
+более грубым effective shadow mesh. Для последних
+нужны подготовленное эквивалентное представление и
+независимый оптический допуск. Штатная карта остаётся
+до принятого качества и полного бюджета.
+
+Следующий combined release
+`397cd604ed00542721facc037e184cefe94f0b5b` запущен.
+Сначала CPU suite с repaired ray-draw fixture, затем
+по свободному слоту native contact, C2/C3 membership
+с полными D32/lease/LOD receipts, и отдельный editor
+profile save/reopen/pack/loose witness. Новые проходы
+оплачиваются их собственными таймерами. Общая приёмка
+Balanced, Hybrid и RT Quality остаётся открытой.
+[Новая сборка](../../../artifacts/lighting/integration-base/release-397cd604ed00542721facc037e184cefe94f0b5b/build.log).
