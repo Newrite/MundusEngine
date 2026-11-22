@@ -165,6 +165,7 @@ struct PreparedRoom {
         Option<crate::render::water::WaterBounds>,
     )>,
     sun: Option<Sun>,
+    local_lights: Vec<mundus_world::AuthoredSpotLight>,
     grass_patch_count: usize,
     flat_grass: Option<crate::grass::Page>,
     terrain: Option<Arc<crate::terrain::PageSource>>,
@@ -1839,6 +1840,15 @@ pub fn stream_spaces(
                                             .id(),
                                     );
                                 }
+                                for spot in &room.local_lights {
+                                    let mut light = parent.spawn((
+                                        environment::spotlight(spot),
+                                        layers.clone(),
+                                    ));
+                                    if spot.volumetric {
+                                        light.insert(environment::AuthoredVolumetricSpot);
+                                    }
+                                }
                                 for (mesh, mut material, plane) in room.water {
                                     if let Some(water) = exterior.water {
                                         material.base.perceptual_roughness = water.roughness;
@@ -2087,6 +2097,14 @@ pub fn stream_spaces(
                         LoadedRoom::Admission(room, None)
                     })
             };
+            let result = result.and_then(|mut loaded| {
+                if let LoadedRoom::Admission(room, _) = &mut loaded {
+                    room.local_lights = mundus_world::LocalLights::read(&space, |key| vfs.read(key))
+                        .map_err(|error| error.to_string())?
+                        .map_or_else(Vec::new, |lights| lights.spot_lights);
+                }
+                Ok(loaded)
+            });
             LoadResult { raw_bytes, result }
         }),
     };
@@ -2393,6 +2411,7 @@ fn prepare(
         placements: PreparedPlacements::new(scene.placements, index, slots, editor)?,
         water,
         sun: scene.sun,
+        local_lights: Vec::new(),
         grass_patch_count,
         flat_grass,
         terrain,

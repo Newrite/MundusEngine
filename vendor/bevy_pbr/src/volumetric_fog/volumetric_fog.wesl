@@ -48,6 +48,8 @@ import package::render::view_transformations::{
 import bevy_render::maths::orthonormalize;
 import package::render::clustered_forward as clustering;
 import package::render::pbr_lighting::getDistanceAttenuation;
+@if(SUN_LOCAL_SPOT)
+import package::volumetric_fog::spot_scattering::sample_spot;
 
 /// The GPU version of [`VolumetricFog`]. See the comments in
 /// `volumetric_fog/mod.rs` for descriptions of the fields here.
@@ -72,6 +74,7 @@ struct VolumetricFog {
     sun_extinction: f32,
     sun_scattering_albedo: f32,
     water_plane_height: f32,
+    local_spot_index: u32,
 }
 
 @group(1) @binding(0) var<uniform> volumetric_fog: VolumetricFog;
@@ -189,6 +192,7 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
         var in_scattering = vec3(0.0);
         let distance = (f32(step) + 0.5) * step_length;
         let view_depth = -(distance * ray_view.z);
+        let point_world = origin + ray_world * distance;
         // Midpoints are ordered by view depth. Keep the current split and only
         // read a new bound when a sample crosses it.
         while (view_depth >= cascade_far && cascade + 1u < (*sun).num_cascades) {
@@ -196,7 +200,6 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
             cascade_far = (*sun).cascades[cascade].far_bound;
         }
         if (view_depth < cascade_far) {
-            let point_world = origin + ray_world * distance;
             let light_local = world_to_directional_light_local(sun_index, cascade, vec4(point_world + depth_offset, 1.0));
             // Unknown coverage contributes no direct scattering.
             if (light_local.w != 0.0) {
@@ -215,6 +218,13 @@ fn integrate_sun_fog(ndc_xy: vec2<f32>, depth: f32) -> SunFogIntegration {
                     in_scattering = incident * (transmittance * visibility);
                 }
             }
+        }
+        @if(SUN_LOCAL_SPOT)
+        if (volumetric_fog.local_spot_index != 0xffffffffu) {
+            let spot = sample_spot(volumetric_fog.local_spot_index, point_world);
+            let phase = henyey_greenstein(dot(spot.direction, ray_world));
+            in_scattering += spot.radiance *
+                (view.exposure * phase * volumetric_fog.sun_scattering_albedo * step_opacity * transmittance);
         }
         @if(SUN_WATER_PREFIX)
         if (water_length >= 0.0 && result.water.a == 0.0 && water_length <= f32(step + 1u) * step_length) {

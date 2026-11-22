@@ -78,6 +78,7 @@ pub struct VolumetricFogSettings {
     pub enabled: bool,
     pub resolution: VolumetricFogResolution,
     pub transparent_water: bool,
+    pub local_light_budget: u8,
     pub steps: u32,
     pub distance_meters: f32,
     pub extinction_per_meter: f32,
@@ -99,6 +100,7 @@ impl Default for VolumetricFogSettings {
             enabled: false,
             resolution: VolumetricFogResolution::Full,
             transparent_water: false,
+            local_light_budget: 0,
             steps: 12,
             distance_meters: 180.0,
             extinction_per_meter: 0.003,
@@ -112,6 +114,9 @@ impl VolumetricFogSettings {
     fn validate(self) -> Result<(), &'static str> {
         if self.transparent_water && self.resolution != VolumetricFogResolution::Half {
             return Err("lighting.volumetric_fog.transparent_water requires half resolution");
+        }
+        if self.local_light_budget > 1 {
+            return Err("lighting.volumetric_fog.local_light_budget must be 0 or 1");
         }
         if !(1..=64).contains(&self.steps) {
             return Err("lighting.volumetric_fog.steps must be between 1 and 64");

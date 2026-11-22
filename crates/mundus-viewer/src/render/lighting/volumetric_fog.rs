@@ -1,5 +1,5 @@
 use bevy::{
-    camera::{Hdr, visibility::RenderLayers},
+    camera::{CameraProjection, Hdr, primitives::Sphere, visibility::RenderLayers},
     core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
     light::{VolumetricFog, VolumetricLight},
     pbr::{MAX_CASCADES_PER_LIGHT, SunVolumetricFog, SunVolumetricFogResolution},
@@ -9,7 +9,7 @@ use bevy::{
 
 use crate::{
     config::lighting::{LightingSettings, VolumetricFogResolution, VolumetricFogSettings},
-    environment::AuthoredShadows,
+    environment::{AuthoredShadows, AuthoredVolumetricSpot},
     render::{MainEye, water::WaterBounds},
 };
 
@@ -72,6 +72,7 @@ pub(in crate::render) fn initialize_support(app: &mut App) {
 pub(crate) struct ActiveFog {
     camera: Entity,
     sun: Entity,
+    spot: Option<Entity>,
     settings: VolumetricFogSettings,
     water_plane_height: Option<f32>,
 }
@@ -95,9 +96,24 @@ pub(crate) fn apply(
     settings: Res<LightingSettings>,
     support: Res<VolumetricFogSupport>,
     camera: Option<
-        Single<(Entity, &Camera, &Projection, &Msaa, Has<Hdr>, &RenderLayers), With<MainEye>>,
+        Single<
+            (
+                Entity,
+                &Camera,
+                &Transform,
+                &Projection,
+                &Msaa,
+                Has<Hdr>,
+                &RenderLayers,
+            ),
+            With<MainEye>,
+        >,
     >,
     suns: Query<(Entity, &AuthoredShadows, &DirectionalLight, &RenderLayers)>,
+    spots: Query<
+        (Entity, &Name, &SpotLight, &Transform, &RenderLayers),
+        With<AuthoredVolumetricSpot>,
+    >,
     water: Query<(&WaterBounds, &RenderLayers)>,
     other_materials: Query<(&MeshMaterial3d<StandardMaterial>, Option<&RenderLayers>)>,
     materials: Res<Assets<StandardMaterial>>,
@@ -109,7 +125,7 @@ pub(crate) fn apply(
     } else if !support.supports(requested.resolution) {
         EffectiveFog::UnsupportedDevice
     } else if let Some(camera) = camera {
-        let (entity, camera, projection, msaa, hdr, layers) = *camera;
+        let (entity, camera, transform, projection, msaa, hdr, layers) = *camera;
         if !camera.is_active
             || !hdr
             || *msaa != Msaa::Off
@@ -127,6 +143,17 @@ pub(crate) fn apply(
                 (Some((sun, ..)), None) => EffectiveFog::Active(ActiveFog {
                     camera: entity,
                     sun,
+                    spot: if requested.local_light_budget == 1 {
+                        select_spot(
+                            projection,
+                            transform,
+                            layers,
+                            requested.distance_meters,
+                            spots.iter(),
+                        )
+                    } else {
+                        None
+                    },
                     settings: requested,
                     water_plane_height: if requested.transparent_water && support.transparent_water
                     {
@@ -181,6 +208,12 @@ pub(crate) fn apply(
         {
             sun.remove::<VolumetricLight>();
         }
+        if let Some(old_spot) = old.spot
+            && new.and_then(|active| active.spot) != Some(old_spot)
+            && let Ok(mut spot) = commands.get_entity(old_spot)
+        {
+            spot.remove::<VolumetricLight>();
+        }
     }
     if let Some(new) = new {
         commands.entity(new.camera).insert((
@@ -194,6 +227,7 @@ pub(crate) fn apply(
                     VolumetricFogResolution::Half => SunVolumetricFogResolution::Half,
                 },
                 water_plane_height: new.water_plane_height,
+                local_spot: new.spot,
                 distance_meters: requested.distance_meters,
                 extinction_per_meter: requested.extinction_per_meter,
                 scattering_albedo: requested.scattering_albedo,
@@ -203,6 +237,14 @@ pub(crate) fn apply(
         if old.is_none_or(|old| old.sun != new.sun) {
             commands.entity(new.sun).insert(VolumetricLight);
         }
+        if let Some(spot) = new.spot
+            && old.and_then(|active| active.spot) != Some(spot)
+        {
+            commands.entity(spot).insert(VolumetricLight);
+            if let Ok((_, name, ..)) = spots.get(spot) {
+                info!(id = name.as_str(), ?spot, "main view volumetric spot");
+            }
+        }
     }
     info!(
         ?requested,
@@ -210,6 +252,58 @@ pub(crate) fn apply(
         "main view sun volumetric fog settings"
     );
     *previous = effective;
+}
+
+fn select_spot<'a>(
+    projection: &Projection,
+    eye: &Transform,
+    layers: &RenderLayers,
+    fog_distance: f32,
+    spots: impl Iterator<
+        Item = (
+            Entity,
+            &'a Name,
+            &'a SpotLight,
+            &'a Transform,
+            &'a RenderLayers,
+        ),
+    >,
+) -> Option<Entity> {
+    let frustum = projection.compute_frustum(&GlobalTransform::from(*eye));
+    spots
+        .filter_map(|(entity, name, light, transform, light_layers)| {
+            if !light_layers.intersects(layers)
+                || !light.shadow_maps_enabled
+                || light.intensity <= 0.0
+            {
+                return None;
+            }
+            let distance = eye
+                .translation
+                .as_dvec3()
+                .distance(transform.translation.as_dvec3());
+            if distance > f64::from(fog_distance) + f64::from(light.range)
+                || !frustum.intersects_sphere(
+                    &Sphere {
+                        center: transform.translation.into(),
+                        radius: light.range,
+                    },
+                    true,
+                )
+            {
+                return None;
+            }
+            let color = light.color.to_linear();
+            let luminance = 0.2126 * color.red + 0.7152 * color.green + 0.0722 * color.blue;
+            let score =
+                f64::from(light.intensity) * f64::from(luminance) / distance.max(1.0).powi(2);
+            (score.is_finite() && score > 0.0).then_some((entity, name.as_str(), score))
+        })
+        .max_by(|(_, left_name, left), (_, right_name, right)| {
+            left.total_cmp(right)
+                .then_with(|| right_name.cmp(left_name))
+        })
+        .map(|(entity, _, _)| entity)
 }
 
 fn coplanar_water(mut heights: impl Iterator<Item = Option<f32>>) -> Option<f32> {
@@ -241,6 +335,7 @@ mod tests {
             volumetric_fog: VolumetricFogSettings {
                 enabled: true,
                 resolution: VolumetricFogResolution::Half,
+                local_light_budget: 1,
                 steps: 20,
                 distance_meters: 250.0,
                 ..default()
@@ -302,6 +397,25 @@ mod tests {
                 RenderLayers::layer(1),
             ))
             .id();
+        let mut local = |name, intensity, layer| {
+            world
+                .spawn((
+                    Name::new(name),
+                    AuthoredVolumetricSpot,
+                    SpotLight {
+                        intensity,
+                        shadow_maps_enabled: true,
+                        range: 8.0,
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, 2.0, -6.0),
+                    RenderLayers::layer(layer),
+                ))
+                .id()
+        };
+        let brighter = local("brighter", 20_000.0, 1);
+        let dimmer = local("dimmer", 500.0, 1);
+        let foreign_spot = local("foreign", 90_000.0, 2);
 
         app.update();
         assert!(app.world().get::<SunVolumetricFog>(main).is_none());
@@ -317,6 +431,10 @@ mod tests {
         assert_eq!(world.get::<VolumetricFog>(main).unwrap().step_count, 20);
         let medium = world.get::<SunVolumetricFog>(main).unwrap();
         assert_eq!(medium.resolution, SunVolumetricFogResolution::Half);
+        assert_eq!(medium.local_spot, Some(brighter));
+        assert!(world.get::<VolumetricLight>(brighter).is_some());
+        assert!(world.get::<VolumetricLight>(dimmer).is_none());
+        assert!(world.get::<VolumetricLight>(foreign_spot).is_none());
         assert_eq!(medium.distance_meters, 250.0);
         assert_eq!(
             medium.extinction_per_meter,
@@ -333,6 +451,8 @@ mod tests {
         app.update();
         assert!(app.world().get::<VolumetricLight>(main_sun).is_none());
         assert!(app.world().get::<VolumetricLight>(portal_sun).is_some());
+        assert!(app.world().get::<VolumetricLight>(brighter).is_none());
+        assert!(app.world().get::<VolumetricLight>(foreign_spot).is_some());
         assert!(app.world().get::<VolumetricFog>(portal).is_none());
 
         app.world_mut()
@@ -341,6 +461,7 @@ mod tests {
             .shadow_maps_enabled = false;
         app.update();
         assert!(app.world().get::<VolumetricLight>(portal_sun).is_none());
+        assert!(app.world().get::<VolumetricLight>(foreign_spot).is_none());
         assert!(app.world().get::<VolumetricFog>(main).is_none());
         assert!(app.world().get::<SunVolumetricFog>(main).is_none());
     }

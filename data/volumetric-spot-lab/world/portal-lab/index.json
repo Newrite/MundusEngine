@@ -1,0 +1,31 @@
+{
+  "version": 7,
+  "representation": "authoring",
+  "id": "volumetric-spot-lab",
+  "spawn": {
+    "space": "witness",
+    "pose": {"translation": [0, 1.7, 0], "rotation": [0, 0, 0, 1]}
+  },
+  "spaces": [
+    {
+      "id": "witness",
+      "scene": "world/volumetric-spot-lab/spaces/witness.json",
+      "bounds": {"min": [-13, -4, -13], "max": [13, 7, 2]}
+    }
+  ],
+  "portals": [],
+  "textures": [],
+  "base_objects": [
+    {
+      "id": "backdrop",
+      "geometry": {"kind": "primitive", "primitive": {"shape": "box", "size": [24, 10, 0.2]}},
+      "color": [0.09, 0.09, 0.09]
+    },
+    {
+      "id": "roof",
+      "geometry": {"kind": "primitive", "primitive": {"shape": "box", "size": [1.9, 0.2, 3.0]}},
+      "color": [0.22, 0.22, 0.22]
+    }
+  ],
+  "meshes": []
+}

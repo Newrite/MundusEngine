@@ -109,6 +109,11 @@ fn cook(
     let geometry = index.geometry_lookup();
     let mut base_hashes = HashMap::new();
     for space in &index.spaces {
+        if let Some(lights) = crate::LocalLights::read(space, &mut read)? {
+            let key = crate::LocalLights::key(&space.id);
+            let bytes = encode(&lights).map_err(|error| resource_validation(&key, error))?;
+            write(&key, &bytes).map_err(|error| resource_io(&key, error))?;
+        }
         let key = &space.scene;
         let source = read(key).map_err(|error| resource_io(key, error))?;
         let scene_edits = edits.take_scene(&space.id);
