@@ -38,7 +38,9 @@
 
 pub(crate) mod environment;
 pub(crate) mod reuse;
+mod aerial_rays;
 mod lut_reuse;
+pub use aerial_rays::AtmosphereStableAerialRaysPlugin;
 pub use lut_reuse::{AtmosphereLutCounts, AtmosphereLutReuse, AtmosphereLutReusePlugin};
 pub use reuse::{AtmosphereEnvironmentReuse, AtmosphereSourceObservation};
 mod node;
@@ -196,7 +198,9 @@ impl Plugin for AtmospherePlugin {
                         .in_set(RenderSystems::Prepare)
                         .before(RenderSystems::PrepareResources),
                     prepare_atmosphere_probe_bind_groups.in_set(RenderSystems::PrepareBindGroups),
-                    prepare_atmosphere_transforms.in_set(RenderSystems::PrepareResources),
+                    prepare_atmosphere_transforms
+                        .in_set(RenderSystems::PrepareResources)
+                        .after(bevy_render::view::prepare_view_uniforms),
                     prepare_atmosphere_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                     prepare_atmosphere_buffers.in_set(RenderSystems::PrepareResources),
                 ),

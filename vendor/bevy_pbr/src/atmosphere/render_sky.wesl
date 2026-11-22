@@ -1,5 +1,5 @@
 import package::atmosphere::{
-    bindings::{view, settings},
+    bindings::{view, settings, atmosphere_transforms},
     bruneton_functions::sample_transmittance_lut_segment,
     functions::{
         sample_transmittance_lut,
@@ -59,7 +59,11 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
         inscattering += sun_radiance * transmittance;
     } else {
         let t = ndc_to_camera_dist(vec3(uv_to_ndc(in.uv), depth));
-        inscattering = sample_aerial_view_lut(in.uv, t);
+        @if(STABLE_AERIAL_RAYS)
+        let aerial_uv = in.uv + atmosphere_transforms.aerial_uv_shift;
+        @else
+        let aerial_uv = in.uv;
+        inscattering = sample_aerial_view_lut(aerial_uv, t);
         transmittance = sample_transmittance_lut_segment(r, mu, t);
         if should_raymarch {
             let result = raymarch_atmosphere(world_pos, ray_dir_ws, t, max_samples, in.uv, false);

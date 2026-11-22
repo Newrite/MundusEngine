@@ -62,6 +62,8 @@ pub struct Overrides {
     #[serde(deserialize_with = "specified")]
     atmosphere_lut_reuse: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    atmosphere_stable_aerial_rays: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     atmosphere_diffuse_filter: Option<AtmosphereDiffuseFilter>,
     #[serde(deserialize_with = "object")]
     pub texture: BudgetOverrides,
@@ -403,6 +405,7 @@ pub struct Settings {
     pub dlaa: bool,
     pub atmosphere_environment_reuse: bool,
     pub atmosphere_lut_reuse: bool,
+    pub atmosphere_stable_aerial_rays: bool,
     pub atmosphere_diffuse_filter: AtmosphereDiffuseFilter,
     pub static_shadow_lod: Option<StaticShadowLod>,
     pub skin: SkinSettings,
@@ -612,6 +615,10 @@ impl Overrides {
             atmosphere_lut_reuse: self
                 .atmosphere_lut_reuse
                 .or(file.atmosphere_lut_reuse)
+                .unwrap_or(false),
+            atmosphere_stable_aerial_rays: self
+                .atmosphere_stable_aerial_rays
+                .or(file.atmosphere_stable_aerial_rays)
                 .unwrap_or(false),
             atmosphere_environment_reuse: self
                 .atmosphere_environment_reuse
@@ -951,6 +958,17 @@ mod tests {
     use super::*;
     use crate::parse_args;
     use std::ffi::OsString;
+
+    #[test]
+    fn stable_aerial_rays_are_an_independent_opt_in() {
+        let resolve = |json| Overrides::from_json(json)?.resolve(None, false, false);
+        let defaults = resolve(b"{}".as_slice()).unwrap();
+        assert!(!defaults.atmosphere_stable_aerial_rays);
+        let stable = resolve(br#"{"atmosphere_stable_aerial_rays":true}"#).unwrap();
+        assert!(stable.atmosphere_stable_aerial_rays);
+        assert!(!stable.atmosphere_lut_reuse);
+        assert!(resolve(br#"{"atmosphere_stable_aerial_rays":null}"#).is_err());
+    }
 
     #[test]
     fn lighting_is_opt_in_and_rejects_invalid_values() {

@@ -1,8 +1,8 @@
 import package::{
     atmosphere::{
-        bindings::settings,
+        bindings::{settings, view, atmosphere_transforms},
         functions::{
-            sample_density_lut, sample_local_inscattering, uv_to_ray_direction, get_view_position,
+            sample_density_lut, sample_local_inscattering, clip_to_ray_direction, get_view_position,
             MIDPOINT_RATIO, MIN_EXTINCTION, ABSORPTION_DENSITY, SCATTERING_DENSITY,
         },
     }
@@ -14,10 +14,15 @@ import package::{
 @compute
 @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) idx: vec3<u32>) {
-    if any(idx.xy > settings.aerial_view_lut_size.xy) { return; }
+    if any(idx.xy >= settings.aerial_view_lut_size.xy) { return; }
 
     let uv = (vec2<f32>(idx.xy) + 0.5) / vec2<f32>(settings.aerial_view_lut_size.xy);
-    let ray_dir = uv_to_ray_direction(uv);
+    var view_from_clip = view.view_from_clip;
+    @if(STABLE_AERIAL_RAYS)
+    if atmosphere_transforms.stable_aerial_rays != 0u {
+        view_from_clip = atmosphere_transforms.aerial_view_from_clip;
+    }
+    let ray_dir = clip_to_ray_direction(uv, view_from_clip);
     let world_pos = get_view_position();
 
     let r = length(world_pos);
