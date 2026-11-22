@@ -353,6 +353,19 @@ pub struct StaticShadowLod {
     pub paired_mask_indices: Option<PairedMaskIndices>,
     #[serde(default)]
     pub paired_mask_pipeline_at_draw: bool,
+    pub cooked_upload: Option<CookedShadowUpload>,
+}
+
+/// Opt-in warm-up of the immutable cooked rigid caster arena.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookedShadowUpload {
+    pub texel_meters: f64,
+    pub tile_links: NonZeroU32,
+    pub packet_bytes: NonZeroU32,
+    pub gpu_bytes: NonZeroU32,
+    pub upload_bytes_per_frame: NonZeroU32,
+    pub upload_budget_us: NonZeroU32,
 }
 
 /// One packed mesh tier to certify for two-sided depth-only card rendering.
@@ -695,6 +708,13 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if let Some(upload) = lod.cooked_upload
+                && (!upload.texel_meters.is_finite()
+                    || upload.texel_meters <= 0.
+                    || upload.upload_bytes_per_frame.get() < 4)
+            {
+                return Err("cooked shadow uploads need a positive texel pitch and at least four upload bytes per frame".into());
+            }
             if !lod.max_error_texels.is_finite() || lod.max_error_texels <= 0.0 {
                 return Err(
                     "static_shadow_lod.max_error_texels must be finite and positive".into(),
@@ -1061,6 +1081,7 @@ mod tests {
         assert!(!policy.retain_ready_tiers);
         assert!(policy.paired_mask_indices.is_none());
         assert!(!policy.paired_mask_pipeline_at_draw);
+        assert!(policy.cooked_upload.is_none());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_pipeline_at_draw":true}}"#).is_err());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_indices":{"mesh_id":"oak","level":1},"paired_mask_pipeline_at_draw":true}}"#).unwrap().unwrap().paired_mask_pipeline_at_draw);
         assert_eq!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_indices":{"mesh_id":"oak","level":2}}}"#).unwrap().unwrap().paired_mask_indices.unwrap().level,2);

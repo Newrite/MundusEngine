@@ -18,6 +18,8 @@ mod shadow_tile_replay;
 mod tile_coverage;
 #[path = "../src/render/shadow_lod/tile_draws.rs"]
 mod tile_draws;
+#[path = "../src/render/shadow_lod/tile_geometry.rs"]
+mod tile_geometry;
 #[allow(
     dead_code,
     reason = "this fixture measures caster compaction before atlas publication"
