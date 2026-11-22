@@ -78,6 +78,10 @@ pub(crate) fn install(
 
 #[derive(SystemParam)]
 struct CaptureStreams<'w> {
+    #[cfg(feature = "dlaa")]
+    frame_count: Res<'w, bevy::diagnostic::FrameCount>,
+    #[cfg(feature = "dlaa")]
+    hiz: Option<Res<'w, crate::render::static_group_hiz::Settings>>,
     stream: Res<'w, Stream>,
     textures: Res<'w, TextureStream>,
     meshes: Res<'w, MeshStream>,
@@ -104,6 +108,10 @@ fn request_capture(
         return;
     }
     let CaptureStreams {
+        #[cfg(feature = "dlaa")]
+        frame_count,
+        #[cfg(feature = "dlaa")]
+        hiz,
         stream,
         textures,
         meshes,
@@ -126,6 +134,13 @@ fn request_capture(
     }
     #[cfg(feature = "dlaa")]
     if !dlaa.is_empty() {
+        // At native resolution NGX repeats its subpixel sequence every eight
+        // frames. Capture both mixed-depth diagnostic arms on the same phase.
+        if hiz.as_ref().is_some_and(|settings| settings.mixed_deferred)
+            && !frame_count.0.is_multiple_of(8)
+        {
+            return;
+        }
         let Some(ms) = crate::dlaa::gpu_pass_ms(&diagnostics, "/dlss_super_resolution/elapsed_gpu")
         else {
             *frames = SETTLED_FRAMES - 1;
@@ -183,6 +198,9 @@ impl SpawnCapture {
                 r.capture_ready() && (matches!(wait, RayWait::Result) || r.volume_ready())
             })
         })
+    }
+    pub(crate) fn depth_path(&self) -> PathBuf {
+        self.path.with_extension("depth-f32")
     }
     pub(crate) fn requested_frame(&self) -> Option<u64> {
         match self.progress {

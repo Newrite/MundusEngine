@@ -1,12 +1,15 @@
 //! Replay ready streamed terrain from the current opaque early phase into private
 //! attachments. The unmodified pipeline retains all fragment coverage decisions.
-use super::{DirectEye, Extracted, Kernels};
+use super::{Extracted, Kernels, Settings};
 use bevy::{
     app::SubApp,
     camera::MainPassResolutionOverride,
-    core_pipeline::prepass::{Opaque3dPrepass, ViewPrepassTextures},
+    core_pipeline::prepass::{
+        DeferredPrepass, DepthPrepass, Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey,
+        OpaqueNoLightmap3dBinKey, ViewPrepassTextures,
+    },
     ecs::system::{SystemParamItem, lifetimeless::SRes},
-    pbr::{DrawMesh, DrawPrepass, RenderMaterialInstances},
+    pbr::{DrawMaterialMesh, DrawMesh, DrawPrepass, RenderMaterialInstances},
     prelude::*,
     render::{
         camera::ExtractedCamera,
@@ -17,12 +20,15 @@ use bevy::{
         },
         render_resource::{Buffer, PipelineCache, RenderPipelineDescriptor, TextureView},
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
-        view::{ExtractedView, ViewDepthStencilTexture},
+        sync_world::MainEntity,
+        view::{ExtractedView, NoIndirectDrawing, ViewDepthStencilTexture},
     },
 };
 use bevy_wilderness::streamed::SurfaceMaterial;
 use std::{
     any::TypeId,
+    collections::HashMap,
+    ops::Range,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -44,6 +50,7 @@ impl Epoch {
 pub(super) struct Publication {
     epoch: Epoch,
     pub depth: TextureView,
+    pub proof: Option<Arc<TerrainProof>>,
     pub times: Option<Buffer>,
     pub cost: Duration,
     pub draws: u64,
@@ -58,10 +65,32 @@ pub(in crate::render) struct Seed {
     triangles: AtomicU64,
     elapsed_ns: AtomicU64,
     empty_busy: Arc<AtomicBool>,
+    confirming: AtomicBool,
 }
 impl Seed {
     pub(super) fn cpu_ns(&self) -> u64 {
         self.elapsed_ns.load(Relaxed)
+    }
+    fn confirm(&self, frame: u64, eye: Entity, item: &Opaque3dPrepass, sampled: bool) {
+        if !self.confirming.load(Relaxed) {
+            return;
+        }
+        let start = sampled.then(Instant::now);
+        if let Ok(publication) = self.published.lock()
+            && let Some(p) = publication.as_ref()
+            && p.epoch.accepts(frame, eye, p.draws)
+            && let Some(proof) = &p.proof
+        {
+            proof.confirm(item);
+            if proof.remaining() == 0 {
+                self.confirming.store(false, Relaxed);
+            }
+            if let Some(start) = start {
+                proof
+                    .confirm_ns
+                    .fetch_add(super::nanos(start.elapsed()), Relaxed);
+            }
+        }
     }
     pub(super) fn current(&self, frame: u64, eye: Entity) -> Option<Publication> {
         self.published
@@ -79,6 +108,75 @@ pub(super) fn install(render: &mut SubApp, terrain_vertex: Option<Handle<Shader>
             ..default()
         })
         .add_render_command::<Opaque3dPrepass, DrawPrepass<SeedMesh>>();
+}
+// Private depth is usable for deferred draws only after the same batches
+// physically succeeded in the original early pass. The key includes both
+// bindings and geometry. Duplicate batches must be witnessed individually.
+#[derive(Clone, Hash, Eq, PartialEq)]
+struct TerrainBatch {
+    key: OpaqueNoLightmap3dBatchSetKey,
+    bin: OpaqueNoLightmap3dBinKey,
+    entities: (Entity, MainEntity),
+    range: Range<u32>,
+    extra: PhaseItemExtraIndex,
+}
+impl From<&Opaque3dPrepass> for TerrainBatch {
+    fn from(item: &Opaque3dPrepass) -> Self {
+        Self {
+            key: item.batch_set_key.clone(),
+            bin: item.bin_key.clone(),
+            entities: item.representative_entity,
+            range: item.batch_range.clone(),
+            extra: item.extra_index.clone(),
+        }
+    }
+}
+pub(super) struct TerrainProof {
+    pub(super) confirm_ns: AtomicU64,
+    batches: Mutex<HashMap<TerrainBatch, u32>>,
+    remaining: AtomicU64,
+}
+impl TerrainProof {
+    pub(super) fn remaining(&self) -> u64 {
+        self.remaining.load(Relaxed)
+    }
+    fn confirm(&self, item: &Opaque3dPrepass) {
+        if self.remaining() == 0 {
+            return;
+        }
+        if let Ok(mut batches) = self.batches.lock()
+            && let Some(n) = batches.get_mut(&TerrainBatch::from(item))
+            && *n > 0
+        {
+            *n -= 1;
+            self.remaining.fetch_sub(1, Relaxed);
+        }
+    }
+}
+pub(in crate::render) struct ConfirmMesh;
+impl RenderCommand<Opaque3dPrepass> for ConfirmMesh {
+    type Param = (
+        <DrawMaterialMesh as RenderCommand<Opaque3dPrepass>>::Param,
+        SRes<Seed>,
+        SRes<Extracted>,
+    );
+    type ViewQuery = <DrawMaterialMesh as RenderCommand<Opaque3dPrepass>>::ViewQuery;
+    type ItemQuery = ();
+    fn render<'w>(
+        item: &Opaque3dPrepass,
+        view: (Entity, bool),
+        entity: Option<()>,
+        (params, seed, state): SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let result = <DrawMaterialMesh as RenderCommand<Opaque3dPrepass>>::render(
+            item, view, entity, params, pass,
+        );
+        if matches!(result, RenderCommandResult::Success) {
+            seed.confirm(state.frame, view.0, item, state.sample);
+        }
+        result
+    }
 }
 struct SeedMesh;
 impl RenderCommand<Opaque3dPrepass> for SeedMesh {
@@ -205,18 +303,22 @@ type Eye = (
     &'static ViewDepthStencilTexture,
     &'static ViewPrepassTextures,
     Option<&'static MainPassResolutionOverride>,
+    Has<DeferredPrepass>,
 );
 
 pub(super) fn raster(
     world: &World,
-    view: ViewQuery<Eye, DirectEye>,
+    view: ViewQuery<Eye, (With<DepthPrepass>, With<NoIndirectDrawing>)>,
     mut ctx: RenderContext,
     mut scratch: Local<Option<Scratch>>,
 ) {
     let start = Instant::now();
     let state = world.resource::<Extracted>();
     let eye = view.entity();
-    let (v, camera, depth, textures, res) = view.into_inner();
+    let (v, camera, depth, textures, res, deferred) = view.into_inner();
+    if world.resource::<Settings>().mixed_deferred != deferred {
+        return;
+    }
     if Some(v.retained_view_entity) != state.eye {
         return;
     }
@@ -236,6 +338,7 @@ pub(super) fn raster(
         return;
     };
     *publication = None;
+    seed.confirming.store(false, Relaxed);
     if world.resource::<Kernels>().0.is_none() {
         return;
     }
@@ -251,8 +354,8 @@ pub(super) fn raster(
                 || p.physical_position != UVec2::ZERO
                 || (res.is_none() && p.physical_size != size)
         })
-        || textures.deferred.is_some()
-        || textures.deferred_lighting_pass_id.is_some()
+        || textures.deferred.is_some() != deferred
+        || textures.deferred_lighting_pass_id.is_some() != deferred
     {
         return;
     }
@@ -336,6 +439,7 @@ pub(super) fn raster(
     seed.draws.store(0, Relaxed);
     seed.triangles.store(0, Relaxed);
     let limit = plan.seed_limit();
+    let mut batches = HashMap::new();
     let mut error = false;
     let mut visited = 0;
     phase.visit_direct_batches_while(|key, bin, batch| {
@@ -371,8 +475,11 @@ pub(super) fn raster(
             batch_range: batch.instance_range.clone(),
             extra_index: batch.extra_index.clone(),
         };
+        let before = seed.draws.load(Relaxed);
         if command.draw(world, &mut pass, eye, &item).is_err() {
             error = true;
+        } else if deferred && seed.draws.load(Relaxed) > before {
+            *batches.entry(TerrainBatch::from(&item)).or_insert(0) += 1;
         }
         !error
     });
@@ -424,7 +531,15 @@ pub(super) fn raster(
         ctx.command_encoder().resolve_query_set(q, 0..2, b, 0);
         b.clone()
     });
+    seed.confirming.store(deferred, Relaxed);
     *publication = Some(Publication {
+        proof: deferred.then(|| {
+            Arc::new(TerrainProof {
+                confirm_ns: default(),
+                batches: Mutex::new(batches),
+                remaining: AtomicU64::new(draws),
+            })
+        }),
         epoch: Epoch {
             eye,
             frame: state.frame,
@@ -477,6 +592,46 @@ mod tests {
         assert!(!captured.accepts(17, eye, 0));
         assert!(!captured.accepts(18, eye, 1));
         assert!(!captured.accepts(17, portal, 1));
+    }
+
+    #[test]
+    fn partial_or_different_real_terrain_draws_cannot_unlock_gbuffer() {
+        use bevy::render::{render_phase::DrawFunctionId, render_resource::CachedRenderPipelineId};
+        let entity = World::new().spawn_empty().id();
+        let mut item = Opaque3dPrepass {
+            batch_set_key: OpaqueNoLightmap3dBatchSetKey {
+                pipeline: CachedRenderPipelineId::new(3),
+                draw_function: DrawFunctionId(7),
+                material_bind_group_index: Some(11),
+                slabs: default(),
+            },
+            bin_key: OpaqueNoLightmap3dBinKey {
+                asset_id: AssetId::<Mesh>::default().untyped(),
+            },
+            representative_entity: (entity, entity.into()),
+            batch_range: 3..7,
+            extra_index: PhaseItemExtraIndex::DynamicOffset(12),
+        };
+        let proof = TerrainProof {
+            confirm_ns: default(),
+            batches: Mutex::new(HashMap::from([(TerrainBatch::from(&item), 2)])),
+            remaining: AtomicU64::new(2),
+        };
+        item.batch_range.end += 1;
+        proof.confirm(&item);
+        item.batch_range.end -= 1;
+        item.batch_set_key.pipeline = CachedRenderPipelineId::new(4);
+        proof.confirm(&item);
+        item.batch_set_key.pipeline = CachedRenderPipelineId::new(3);
+        item.extra_index = PhaseItemExtraIndex::None;
+        proof.confirm(&item);
+        item.extra_index = PhaseItemExtraIndex::DynamicOffset(12);
+        assert_eq!(proof.remaining(), 2);
+        proof.confirm(&item);
+        assert_eq!(proof.remaining(), 1);
+        proof.confirm(&item);
+        proof.confirm(&item);
+        assert_eq!(proof.remaining(), 0);
     }
 
     #[test]

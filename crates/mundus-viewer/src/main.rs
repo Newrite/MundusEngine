@@ -650,7 +650,12 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         render::shadow_lod::install(&mut app, policy);
     }
     if let Some(budget) = settings.static_group_hiz_budget {
-        render::static_group_hiz::install(&mut app, budget, settings.static_group_hiz_terrain_seed);
+        render::static_group_hiz::install(
+            &mut app,
+            budget,
+            settings.static_group_hiz_terrain_seed,
+            settings.static_mesh_batch_deferred,
+        );
     }
     #[cfg(feature = "tracy")]
     if settings.tracy {

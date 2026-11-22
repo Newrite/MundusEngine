@@ -1,6 +1,7 @@
 //! Opt-in current-depth rejection for rigid static groups in the forward main pass.
 //! All ordinary model and material commands execute before the final indexed draw.
 mod gpu;
+mod mixed;
 pub(in crate::render) mod seed;
 mod staged;
 use super::Surface;
@@ -9,6 +10,10 @@ use bevy::{
     camera::{MainPassResolutionOverride, primitives::Aabb, visibility::VisibleEntities},
     core_pipeline::{
         core_3d::{AlphaMask3d, Opaque3d},
+        deferred::{
+            AlphaMask3dDeferred, DEFERRED_LIGHTING_PASS_ID_FORMAT, DEFERRED_PREPASS_FORMAT,
+            Opaque3dDeferred,
+        },
         prepass::{
             AlphaMask3dPrepass, DeferredPrepass, DepthPrepass, Opaque3dPrepass, node::early_prepass,
         },
@@ -47,7 +52,10 @@ use std::{
 };
 
 #[derive(Resource, Clone, Copy)]
-pub(super) struct Settings(Duration);
+pub(crate) struct Settings {
+    budget: Duration,
+    pub(crate) mixed_deferred: bool,
+}
 struct Candidate {
     entity: MainEntity,
     mesh: AssetId<Mesh>,
@@ -56,7 +64,7 @@ struct Candidate {
     bounds: [Vec3; 2],
 }
 #[derive(Resource, Default)]
-struct Extracted {
+pub(in crate::render) struct Extracted {
     eye: Option<RetainedViewEntity>,
     groups: Vec<Candidate>,
     cursor: usize,
@@ -65,6 +73,7 @@ struct Extracted {
     row: u64,
     sample: bool,
     readback_busy: Arc<AtomicBool>,
+    depth_capture: Option<std::path::PathBuf>,
 }
 struct Empty;
 impl StaticIndexedDrawSource for Empty {
@@ -86,7 +95,7 @@ struct CpuCost {
     active: AtomicU64,
     preparation: AtomicU64,
     expired_dispatch: AtomicU64,
-    original_triangles: [AtomicU64; 4],
+    original_triangles: [AtomicU64; 6],
 }
 impl CpuCost {
     fn record_original(&self, phase: usize, draw: &StaticIndexedDraw) {
@@ -152,6 +161,8 @@ fn phase_index(id: TypeId) -> Option<usize> {
         TypeId::of::<AlphaMask3d>(),
         TypeId::of::<Opaque3dPrepass>(),
         TypeId::of::<AlphaMask3dPrepass>(),
+        TypeId::of::<Opaque3dDeferred>(),
+        TypeId::of::<AlphaMask3dDeferred>(),
     ]
     .iter()
     .position(|p| *p == id)
@@ -174,9 +185,13 @@ struct Kernels(Option<gpu::Device>);
 struct StandardFragment {
     main: Option<Handle<Shader>>,
     prepass: Option<Handle<Shader>>,
+    deferred: Option<Handle<Shader>>,
 }
-pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool) {
-    app.insert_resource(Settings(budget));
+pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool, mixed: bool) {
+    app.insert_resource(Settings {
+        budget,
+        mixed_deferred: mixed,
+    });
     let resolve = |shader| match shader {
         ShaderRef::Default => None,
         ShaderRef::Handle(handle) => Some(handle),
@@ -185,6 +200,7 @@ pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool) {
     let fragment = StandardFragment {
         main: resolve(StandardMaterial::fragment_shader()),
         prepass: resolve(StandardMaterial::prepass_fragment_shader()),
+        deferred: resolve(StandardMaterial::deferred_fragment_shader()),
     };
     let terrain_vertex = terrain_seed
         .then(|| {
@@ -204,8 +220,20 @@ pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool) {
     }
     install_phase!(Opaque3d, DrawMaterial, DrawStaticIndexedMaterial);
     install_phase!(AlphaMask3d, DrawMaterial, DrawStaticIndexedMaterial);
+    if mixed {
+        install_phase!(Opaque3dDeferred, DrawPrepass, DrawPrepass<DrawMaterialMesh>);
+        install_phase!(
+            AlphaMask3dDeferred,
+            DrawPrepass,
+            DrawPrepass<DrawMaterialMesh>
+        );
+    }
     if terrain_seed {
-        install_phase!(Opaque3dPrepass, DrawPrepass, DrawPrepass<DrawMaterialMesh>);
+        if mixed {
+            install_phase!(Opaque3dPrepass, DrawPrepass, DrawPrepass<seed::ConfirmMesh>);
+        } else {
+            install_phase!(Opaque3dPrepass, DrawPrepass, DrawPrepass<DrawMaterialMesh>);
+        }
         install_phase!(
             Opaque3dPrepass,
             DrawDepthOnlyPrepass,
@@ -218,6 +246,9 @@ pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool) {
         );
     }
     let render = app.sub_app_mut(RenderApp);
+    if mixed {
+        mixed::install(render);
+    }
     if terrain_seed {
         seed::install(render, terrain_vertex);
         bevy::pbr::install_static_descriptor_extraction(render);
@@ -261,7 +292,10 @@ pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool) {
     }
     render
         .insert_resource(fragment)
-        .insert_resource(Settings(budget))
+        .insert_resource(Settings {
+            budget,
+            mixed_deferred: mixed,
+        })
         .insert_resource(StaticIndexedDraws::new(Box::new(Empty)))
         .init_resource::<Extracted>()
         .add_systems(ExtractSchedule, extract)
@@ -319,16 +353,21 @@ fn extract(
         .map(|s| RetainedViewEntity::new(s.main_camera.into(), None, 0));
     state.frame = stream.frame();
     state.row = route.as_ref().map_or(0, |r| r.recorded_rows());
+    state.depth_capture = capture
+        .as_ref()
+        .filter(|c| settings.mixed_deferred && c.requested_frame() == Some(state.frame))
+        .map(|c| c.depth_path());
     state.sample = capture.as_ref().and_then(|c| c.requested_frame()) == Some(state.frame)
         || route.as_ref().is_some_and(|r| {
             state.row != 0
                 && (r.first_return_row() == Some(state.row) || state.row.is_multiple_of(8))
         });
-    if !(terrain_seed.is_some()
-        && kernels
-            .as_ref()
-            .and_then(|k| k.0.as_ref())
-            .is_some_and(gpu::Device::supports_projection))
+    if !settings.mixed_deferred
+        && !(terrain_seed.is_some()
+            && kernels
+                .as_ref()
+                .and_then(|k| k.0.as_ref())
+                .is_some_and(gpu::Device::supports_projection))
         && let Some(visible) = state
             .eye
             .and_then(|eye| views.get(eye.main_entity.id()).ok())
@@ -337,7 +376,7 @@ fn extract(
         if !ids.is_empty() {
             let first = state.cursor % ids.len();
             for (n, &id) in ids[first..].iter().chain(&ids[..first]).enumerate() {
-                if n.is_multiple_of(32) && start.elapsed() >= settings.0 / 3 {
+                if n.is_multiple_of(32) && start.elapsed() >= settings.budget / 3 {
                     state.cursor = (first + n) % ids.len();
                     break;
                 }
@@ -478,7 +517,7 @@ fn encode(
         .map(|(k, _)| k.pipeline)
         .chain(m.unbatchable_meshes.keys().map(|(k, _)| k.pipeline))
     {
-        if start.elapsed() + already_spent >= settings.0 * 2 / 3 {
+        if start.elapsed() + already_spent >= settings.budget * 2 / 3 {
             return;
         }
         if !pipelines.contains(&id)
@@ -512,7 +551,7 @@ fn encode(
     let mut bytes = Vec::new();
     let mut records = state.sample.then(Vec::new);
     for (i, g) in state.groups.iter().enumerate() {
-        if i.is_multiple_of(16) && start.elapsed() + already_spent >= settings.0 * 2 / 3 {
+        if i.is_multiple_of(16) && start.elapsed() + already_spent >= settings.budget * 2 / 3 {
             break;
         }
         if materials
@@ -586,7 +625,7 @@ fn encode(
         );
     }
     let charge = spent.clone();
-    let limit = nanos(settings.0);
+    let limit = nanos(settings.budget);
     let preparation = nanos(start.elapsed() + already_spent);
     draws.source = Box::new(Armed {
         eye,
@@ -676,7 +715,11 @@ fn readback(
                     let last=u64::from_le_bytes(data[offset+8..offset+16].try_into().unwrap());
                     last.saturating_sub(first) as f64*f64::from(p)/1000.
                 });
-                info!("terrain seed Hi-Z mesh_frame={frame} flight_row={row} draws={} triangles={} private_texture_bytes={} seed_cpu_us={} seed_gpu_us={gpu:?} early_issued={:?} early_hidden={:?} early_removed_triangles={:?} early_surviving_indirect_triangles={:?} tile_query_gpu_us={gpu_us:?}",s.draws,s.triangles,s.bytes,s.cost.as_micros(),&totals.issued[2..],&totals.hidden[2..],&totals.triangles[2..],&totals.surviving[2..]);
+                if stage.as_ref().is_some_and(|s| s.0 == staged::Stage::Deferred) {
+                    info!("deferred terrain Hi-Z mesh_frame={frame} flight_row={row} issued={:?} hidden={:?} removed_triangles={:?} surviving_indirect_triangles={:?} invalid={} terrain_required={} terrain_missing={} confirm_cpu_us={} seed_gpu_us={gpu:?} tile_query_gpu_us={gpu_us:?}",
+                        &totals.issued[4..],&totals.hidden[4..],&totals.triangles[4..],&totals.surviving[4..],totals.invalid,s.draws,s.proof.as_ref().map_or(0,|p|p.remaining()),s.proof.as_ref().map_or(0,|p|p.confirm_ns.load(Relaxed)/1000));
+                }
+                info!("terrain seed Hi-Z mesh_frame={frame} flight_row={row} draws={} triangles={} private_texture_bytes={} seed_cpu_us={} seed_gpu_us={gpu:?} early_issued={:?} early_hidden={:?} early_removed_triangles={:?} early_surviving_indirect_triangles={:?} tile_query_gpu_us={gpu_us:?}",s.draws,s.triangles,s.bytes,s.cost.as_micros(),&totals.issued[2..4],&totals.hidden[2..4],&totals.triangles[2..4],&totals.surviving[2..4]);
             }
             drop(data);
             result.unmap();
@@ -687,10 +730,10 @@ fn readback(
 
 #[derive(Default)]
 struct Counts {
-    issued: [u32; 4],
-    hidden: [u32; 4],
-    triangles: [u64; 4],
-    surviving: [u64; 4],
+    issued: [u32; 6],
+    hidden: [u32; 6],
+    triangles: [u64; 6],
+    surviving: [u64; 6],
     invalid: u32,
 }
 impl Counts {
@@ -703,7 +746,7 @@ impl Counts {
             self.invalid += 1;
             return;
         }
-        for phase in 0..4 {
+        for phase in 0..self.issued.len() {
             if receipt.phases.load(Relaxed) & (1 << phase) != 0 {
                 self.issued[phase] += 1;
                 if args[1] == 0 {
@@ -734,10 +777,13 @@ mod tests {
         stats.record(&receipt, [36, 0, 11, 0, 16]);
         receipt.phases.store(0, Relaxed);
         stats.record(&receipt, [36, 0, 11, 0, 17]);
-        assert_eq!(stats.issued, [0, 2, 2, 0]);
-        assert_eq!(stats.hidden, [0, 1, 1, 0]);
-        assert_eq!(stats.triangles, [0, 84, 84, 0]);
-        assert_eq!(stats.surviving, [0, 84, 84, 0]);
+        assert_eq!(stats.issued, [0, 2, 2, 0, 0, 0]);
+        assert_eq!(stats.hidden, [0, 1, 1, 0, 0, 0]);
+        assert_eq!(stats.triangles, [0, 84, 84, 0, 0, 0]);
+        assert_eq!(stats.surviving, [0, 84, 84, 0, 0, 0]);
         assert_eq!(stats.invalid, 1);
+        receipt.phases.store(1 << 5, Relaxed);
+        stats.record(&receipt, [36, 0, 11, 0, 17]);
+        assert_eq!(stats.triangles, [0, 84, 84, 0, 0, 84]);
     }
 }

@@ -82,6 +82,27 @@ use core::{
 };
 use smallvec::SmallVec;
 
+/// Optional CPU diagnostic around the complete unbatchable draw loop.
+#[derive(Debug, Resource)]
+pub struct BinnedDrawLoopTiming {
+    /// Only this view is sampled.
+    pub view: Entity,
+    /// Phase item types in the same order as the counters.
+    pub phases: [core::any::TypeId; 2],
+    /// Total CPU nanoseconds spent encoding each sampled phase.
+    pub elapsed_ns: [core::sync::atomic::AtomicU64; 2],
+}
+
+impl BinnedDrawLoopTiming {
+    fn begin<P: 'static>(&self, view: Entity) -> Option<(&core::sync::atomic::AtomicU64, bevy_platform::time::Instant)> {
+        if self.view != view {
+            return None;
+        }
+        let index = self.phases.iter().position(|phase| *phase == core::any::TypeId::of::<P>())?;
+        Some((&self.elapsed_ns[index], bevy_platform::time::Instant::now()))
+    }
+}
+
 /// Stores the rendering instructions for a single phase that uses bins in all
 /// views.
 ///
@@ -1187,7 +1208,12 @@ where
         }
 
         self.render_batchable_meshes(render_pass, world, view)?;
+        let clock = world.get_resource::<BinnedDrawLoopTiming>().and_then(|timer| timer.begin::<BPI>(view));
         self.render_unbatchable_meshes(render_pass, world, view)?;
+        if let Some((counter, start)) = clock {
+            let ns = start.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
+            counter.fetch_add(ns, core::sync::atomic::Ordering::Relaxed);
+        }
         self.render_non_meshes(render_pass, world, view)?;
 
         Ok(())

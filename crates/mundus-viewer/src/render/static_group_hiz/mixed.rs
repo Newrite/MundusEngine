@@ -1,0 +1,167 @@
+//! Measure the real deferred commands and depth attachment on selected frames.
+use super::*;
+use bevy::render::render_phase::BinnedDrawLoopTiming;
+use std::io::Write;
+
+#[derive(Default)]
+struct Ready {
+    draws: [AtomicU64; 2],
+    triangles: [AtomicU64; 2],
+}
+struct Observe {
+    eye: Entity,
+    ready: Arc<Ready>,
+    inner: Box<dyn StaticIndexedDrawSource>,
+}
+impl StaticIndexedDrawSource for Observe {
+    fn arguments(&self, draw: StaticIndexedDraw) -> Option<(&Buffer, u64)> {
+        if draw.view == self.eye
+            && let Some(i) = phase_index(draw.phase).and_then(|i| i.checked_sub(4))
+        {
+            self.ready.draws[i].fetch_add(1, Relaxed);
+            self.ready.triangles[i].fetch_add(
+                u64::from(draw.index_count / 3)
+                    * u64::from(draw.instances.end - draw.instances.start),
+                Relaxed,
+            );
+        }
+        self.inner.arguments(draw)
+    }
+}
+#[derive(Resource, Default)]
+struct Sample(Option<Arc<Ready>>);
+pub(super) fn install(render: &mut bevy::app::SubApp) {
+    render
+        .init_resource::<Sample>()
+        .insert_resource(BinnedDrawLoopTiming {
+            view: Entity::PLACEHOLDER,
+            phases: [
+                TypeId::of::<Opaque3dDeferred>(),
+                TypeId::of::<AlphaMask3dDeferred>(),
+            ],
+            elapsed_ns: default(),
+        })
+        .add_systems(
+            Core3d,
+            arm.in_set(Core3dSystems::Prepass)
+                .after(staged::early)
+                .before(early_prepass),
+        )
+        .add_systems(
+            Core3d,
+            finish
+                .after(Core3dSystems::Prepass)
+                .before(Core3dSystems::MainPass),
+        );
+}
+type MixedEye = (
+    With<DeferredPrepass>,
+    With<DepthPrepass>,
+    With<NoIndirectDrawing>,
+);
+fn arm(
+    view: ViewQuery<&ExtractedView, MixedEye>,
+    state: Res<Extracted>,
+    mut sample: ResMut<Sample>,
+    mut loops: ResMut<BinnedDrawLoopTiming>,
+    mut draws: ResMut<StaticIndexedDraws>,
+) {
+    let eye = view.entity();
+    if Some(view.into_inner().retained_view_entity) != state.eye {
+        return;
+    }
+    sample.0 = None;
+    loops.view = Entity::PLACEHOLDER;
+    if !state.sample {
+        return;
+    }
+    let ready = Arc::new(Ready::default());
+    loops.view = eye;
+    loops.elapsed_ns = default();
+    let inner = std::mem::replace(&mut draws.source, Box::new(Empty));
+    draws.source = Box::new(Observe {
+        eye,
+        inner,
+        ready: ready.clone(),
+    });
+    sample.0 = Some(ready);
+}
+fn finish(
+    view: ViewQuery<ViewData, MixedEye>,
+    state: Res<Extracted>,
+    sample: Res<Sample>,
+    loops: Res<BinnedDrawLoopTiming>,
+    mut ctx: RenderContext,
+) {
+    let eye = view.entity();
+    let (v, _, depth, jitter, _) = view.into_inner();
+    if !state.sample || loops.view != eye || Some(v.retained_view_entity) != state.eye {
+        return;
+    }
+    let Some(ready) = &sample.0 else {
+        return;
+    };
+    info!(
+        "deferred ready inputs mesh_frame={} flight_row={} draws={:?} triangles_before_indirect={:?} unbatchable_encode_ns={:?}",
+        state.frame,
+        state.row,
+        ready.draws.each_ref().map(|x| x.load(Relaxed)),
+        ready.triangles.each_ref().map(|x| x.load(Relaxed)),
+        loops.elapsed_ns.each_ref().map(|x| x.load(Relaxed))
+    );
+    let Some(path) = state.depth_capture.clone() else {
+        return;
+    };
+    let texture = depth.texture();
+    if !depth.attachment.has_current_depth()
+        || texture.sample_count() != 1
+        || texture.format() != wgpu::TextureFormat::Depth32Float
+        || !texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
+    {
+        warn!("current deferred depth cannot be copied");
+        return;
+    }
+    let size = texture.size();
+    let width = size.width * 4;
+    let pitch = width.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buf = ctx.render_device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("fixed deferred depth receipt"),
+        size: u64::from(pitch) * u64::from(size.height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let enc = ctx.command_encoder();
+    let mut src = texture.as_image_copy();
+    src.aspect = wgpu::TextureAspect::DepthOnly;
+    enc.copy_texture_to_buffer(
+        src,
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(size.height),
+            },
+        },
+        size,
+    );
+    let result = buf.clone();
+    let frame = state.frame;
+    let mut clip = v.clip_from_view;
+    if let Some(j) = jitter {
+        j.jitter_projection(&mut clip, Vec2::new(size.width as f32, size.height as f32));
+    }
+    let matrix = (clip * v.world_from_view.to_matrix().inverse()).to_cols_array();
+    let offset = jitter.map(|j| j.offset);
+    enc.map_buffer_on_submit(&buf,wgpu::MapMode::Read,..,move |status|{
+        if status.is_ok() && let Ok(data)=result.slice(..).get_mapped_range(){
+            let written=std::fs::File::create(&path).and_then(|f|{
+                let mut output=std::io::BufWriter::new(f);
+                for row in data.chunks_exact(pitch as usize) {output.write_all(&row[..width as usize])?;}
+                output.flush()
+            });
+            match written {Ok(())=>info!("fixed deferred depth mesh_frame={frame} width={} height={} jitter={offset:?} clip_from_world={matrix:?} path={}",size.width,size.height,path.display()),Err(e)=>error!("fixed deferred depth write failed: {e}")}
+            drop(data);result.unmap();
+        }
+    });
+}

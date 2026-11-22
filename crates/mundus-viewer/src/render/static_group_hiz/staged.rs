@@ -70,19 +70,25 @@ impl Plan {
 pub(super) enum Stage {
     Early,
     Main,
+    Deferred,
 }
 impl Stage {
     pub(super) fn buffer<'a, T>(self, early: &'a T, main: &'a T) -> &'a T {
         match self {
             Self::Early => early,
-            Self::Main => main,
+            Self::Main | Self::Deferred => main,
         }
     }
     fn index(self) -> usize {
-        usize::from(self == Self::Main)
+        usize::from(self != Self::Early)
     }
     fn phase(self, masked: bool) -> usize {
-        usize::from(masked) + if self == Self::Early { 2 } else { 0 }
+        usize::from(masked)
+            + match self {
+                Self::Early => 2,
+                Self::Main => 0,
+                Self::Deferred => 4,
+            }
     }
 }
 struct Issued {
@@ -90,6 +96,7 @@ struct Issued {
     table: Arc<Table>,
     args: Buffer,
     admitted: usize,
+    proof: Option<Arc<seed::TerrainProof>>,
 }
 fn current_slot(id: Option<StaticDrawSlot>, lookup: &[u32]) -> Option<(StaticDrawSlot, usize)> {
     let id = id?;
@@ -102,7 +109,7 @@ fn fits_index_slice(first: u32, count: u32, end: u32) -> bool {
 impl StaticIndexedDrawSource for Issued {
     fn arguments(&self, d: StaticIndexedDraw) -> Option<(&Buffer, u64)> {
         let t = &self.table;
-        if t.eye != d.view {
+        if t.eye != d.view || self.proof.as_ref().is_some_and(|p| p.remaining() != 0) {
             return None;
         }
         let idx = self.stage.index();
@@ -131,7 +138,7 @@ impl StaticIndexedDrawSource for Issued {
             let phase = self.stage.phase(s.masked);
             if phase_index(d.phase) != Some(phase)
                 || match self.stage {
-                    Stage::Main => s.main_pipeline != d.pipeline,
+                    Stage::Main | Stage::Deferred => s.main_pipeline != d.pipeline,
                     Stage::Early => !t.early_pipelines.contains(&d.pipeline),
                 }
             {
@@ -157,9 +164,34 @@ impl StaticIndexedDrawSource for Issued {
     }
 }
 
+fn deferred_targets(p: &bevy::render::render_resource::RenderPipelineDescriptor) -> bool {
+    let Some(f) = &p.fragment else {
+        return false;
+    };
+    p.multisample.count == 1
+        && p.depth_stencil
+            .as_ref()
+            .is_some_and(|d| d.depth_write_enabled == Some(true))
+        && p.vertex
+            .shader_defs
+            .iter()
+            .any(|d| matches!(d,bevy::shader::ShaderDefVal::Bool(n,true) if n=="DEFERRED_PREPASS"))
+        && f.targets
+            .get(2)
+            .and_then(Option::as_ref)
+            .is_some_and(|t| t.format == DEFERRED_PREPASS_FORMAT)
+        && f.targets
+            .get(3)
+            .and_then(Option::as_ref)
+            .is_some_and(|t| t.format == DEFERRED_LIGHTING_PASS_ID_FORMAT)
+}
 type MainPhases<'w> = (
     Res<'w, ViewBinnedRenderPhases<Opaque3d>>,
     Res<'w, ViewBinnedRenderPhases<AlphaMask3d>>,
+);
+type DeferredPhases<'w> = (
+    Res<'w, ViewBinnedRenderPhases<Opaque3dDeferred>>,
+    Res<'w, ViewBinnedRenderPhases<AlphaMask3dDeferred>>,
 );
 type EarlyPhases<'w> = (
     Res<'w, ViewBinnedRenderPhases<Opaque3dPrepass>>,
@@ -171,14 +203,17 @@ type EarlyPhases<'w> = (
     reason = "Joins current phase, immutable model, mesh and camera authorities once"
 )]
 pub(super) fn prepare(
-    view: ViewQuery<ViewData, DirectEye>,
+    view: ViewQuery<
+        (ViewData, Has<DeferredPrepass>),
+        (With<DepthPrepass>, With<NoIndirectDrawing>),
+    >,
     state: Res<Extracted>,
     settings: Res<Settings>,
     changes: Res<StaticDescriptorChanges>,
     mut plan: ResMut<Plan>,
     mut models: ResMut<StaticMeshInstanceBuffers>,
     materials: Res<RenderMaterialInstances>,
-    main: MainPhases,
+    (main, deferred_phases): (MainPhases, DeferredPhases),
     early: EarlyPhases,
     cache: Res<PipelineCache>,
     pipelines: (
@@ -194,7 +229,10 @@ pub(super) fn prepare(
 ) {
     let start = Instant::now();
     let eye = view.entity();
-    let (v, cam, depth, jitter, res) = view.into_inner();
+    let ((v, cam, depth, jitter, res), deferred) = view.into_inner();
+    if deferred != settings.mixed_deferred {
+        return;
+    }
     if Some(v.retained_view_entity) != state.eye {
         return;
     }
@@ -212,7 +250,7 @@ pub(super) fn prepare(
     }
     let prior_cost = state.spent + changes.elapsed;
     let estimate = plan.measured_ns.map(|n| if n == 0 { 80 } else { n });
-    let reserve = |n: usize| estimate[1].saturating_mul(n as u64) + nanos(settings.0) / 24;
+    let reserve = |n: usize| estimate[1].saturating_mul(n as u64) + nanos(settings.budget) / 24;
     plan.early_applied = false;
     plan.prepared = Duration::ZERO;
     let size = res.map_or(v.viewport.zw(), |s| s.0);
@@ -232,12 +270,6 @@ pub(super) fn prepare(
         return;
     }
     let Some(gpu) = &mut kernels.0 else { return };
-    let (Some(opaque), Some(masked)) = (
-        main.0.get(&v.retained_view_entity),
-        main.1.get(&v.retained_view_entity),
-    ) else {
-        return;
-    };
     let mut matrix = v.clip_from_view;
     let inverse = v.world_from_view.to_matrix().inverse();
     matrix = if let Some(j) = jitter {
@@ -253,31 +285,46 @@ pub(super) fn prepare(
         state.sample && !state.readback_busy.load(Relaxed) && !plan.early_busy.load(Relaxed);
     let mut verified = HashMap::new();
     let mut bins = Vec::new();
-    for (mask, pipe, slabs, material_group, asset, entities) in masked
-        .unbatchable_meshes
-        .iter()
-        .map(|((key, bin), set)| {
-            (
-                true,
-                key.pipeline,
-                key.slabs,
-                key.material_bind_group_index,
-                bin.asset_id,
-                &set.entities,
-            )
-        })
-        .chain(opaque.unbatchable_meshes.iter().map(|((key, bin), set)| {
-            (
-                false,
-                key.pipeline,
-                key.slabs,
-                key.material_bind_group_index,
-                bin.asset_id,
-                &set.entities,
-            )
-        }))
-    {
-        if start.elapsed() + prior_cost >= settings.0 / 2 {
+    macro_rules! bins {
+        ($phases:expr) => {{
+            let (Some(opaque), Some(masked)) = (
+                $phases.0.get(&v.retained_view_entity),
+                $phases.1.get(&v.retained_view_entity),
+            ) else {
+                return;
+            };
+            masked
+                .unbatchable_meshes
+                .iter()
+                .map(|((k, b), set)| {
+                    (
+                        true,
+                        k.pipeline,
+                        k.slabs,
+                        k.material_bind_group_index,
+                        b.asset_id,
+                        &set.entities,
+                    )
+                })
+                .chain(opaque.unbatchable_meshes.iter().map(|((k, b), set)| {
+                    (
+                        false,
+                        k.pipeline,
+                        k.slabs,
+                        k.material_bind_group_index,
+                        b.asset_id,
+                        &set.entities,
+                    )
+                }))
+        }};
+    }
+    let current: Box<dyn Iterator<Item = _> + '_> = if deferred {
+        Box::new(bins!(deferred_phases))
+    } else {
+        Box::new(bins!(main))
+    };
+    for (mask, pipe, slabs, material_group, asset, entities) in current {
+        if start.elapsed() + prior_cost >= settings.budget / 2 {
             break;
         }
         let Ok(id) = asset.try_typed::<Mesh>() else {
@@ -290,10 +337,18 @@ pub(super) fn prepare(
             compatible(
                 &cache,
                 pipe,
-                &pipelines.0.shader,
-                pipelines.2.main.as_ref(),
+                if deferred {
+                    &pipelines.1.default_prepass_shader
+                } else {
+                    &pipelines.0.shader
+                },
+                if deferred {
+                    pipelines.2.deferred.as_ref()
+                } else {
+                    pipelines.2.main.as_ref()
+                },
                 false,
-            )
+            ) && (!deferred || deferred_targets(cache.get_render_pipeline_descriptor(pipe)))
         }) {
             continue;
         }
@@ -338,9 +393,9 @@ pub(super) fn prepare(
         bin_bytes.extend_from_slice([count, range.start].map(u32::to_le_bytes).as_flattened());
         for (n, &entity) in entities.keys().enumerate() {
             if n.is_multiple_of(32)
-                && (start.elapsed() + prior_cost >= settings.0 / 2
+                && (start.elapsed() + prior_cost >= settings.budget / 2
                     || nanos(start.elapsed() + prior_cost).saturating_add(reserve(slots.len()))
-                        >= nanos(settings.0) * 4 / 5)
+                        >= nanos(settings.budget) * 4 / 5)
             {
                 break 'admit;
             }
@@ -365,7 +420,7 @@ pub(super) fn prepare(
             });
         }
     }
-    let deadline = start + (settings.0 * 2 / 3).saturating_sub(prior_cost);
+    let deadline = start + (settings.budget * 2 / 3).saturating_sub(prior_cost);
     let rows = models.descriptor_rows();
     let Some(upload) = gpu.sync_rows(ctx.render_device(), &queue, rows, deadline) else {
         return;
@@ -430,17 +485,19 @@ pub(super) fn prepare(
     // Early eligibility is optional. Incomplete/unsupported early phases never
     // remove an already admitted full-depth slot.
     let mut early_pipelines = HashSet::new();
-    if let (Some(o), Some(m)) = (
-        early.0.get(&v.retained_view_entity),
-        early.1.get(&v.retained_view_entity),
-    ) {
+    if !deferred
+        && let (Some(o), Some(m)) = (
+            early.0.get(&v.retained_view_entity),
+            early.1.get(&v.retained_view_entity),
+        )
+    {
         for pipe in o
             .unbatchable_meshes
             .keys()
             .map(|(k, _)| k.pipeline)
             .chain(m.unbatchable_meshes.keys().map(|(k, _)| k.pipeline))
         {
-            if start.elapsed() + prior_cost >= settings.0 * 3 / 4 {
+            if start.elapsed() + prior_cost >= settings.budget * 3 / 4 {
                 break;
             }
             if !early_pipelines.contains(&pipe)
@@ -473,7 +530,7 @@ pub(super) fn prepare(
         failures: default(),
         dispatch_ns: default(),
         calls: default(),
-        limit_ns: nanos(settings.0),
+        limit_ns: nanos(settings.budget),
         main_reserve_ns,
     }));
     plan.prepared = prior_cost + start.elapsed();
@@ -486,7 +543,7 @@ pub(super) fn prepare(
     reason = "Early stage binds only the freshly published private terrain seed"
 )]
 pub(super) fn early(
-    view: ViewQuery<&ExtractedView, DirectEye>,
+    view: ViewQuery<Has<DeferredPrepass>, (With<DepthPrepass>, With<NoIndirectDrawing>)>,
     state: Res<Extracted>,
     mut plan: ResMut<Plan>,
     seed: Res<seed::Seed>,
@@ -510,10 +567,17 @@ pub(super) fn early(
     let Some(seed) = seed.current(state.frame, eye) else {
         return;
     };
-    if t.early_pipelines.is_empty() {
+    let deferred = view.into_inner();
+    if (deferred && seed.proof.is_none()) || (!deferred && t.early_pipelines.is_empty()) {
         return;
     }
-    let (args, times) = gpu.classify(&mut ctx, &seed.depth, t.work, Some(Stage::Early), t.sample);
+    let stage = if deferred {
+        Stage::Deferred
+    } else {
+        Stage::Early
+    };
+    let proof = seed.proof.clone();
+    let (args, times) = gpu.classify(&mut ctx, &seed.depth, t.work, Some(stage), t.sample);
     if let Some(records) = &t.records {
         plan.early_busy.store(true, Relaxed);
         readback(
@@ -526,19 +590,24 @@ pub(super) fn early(
             state.row,
             t.costs.clone(),
             Some(seed),
-            Some((Stage::Early, t.clone(), true)),
+            Some((stage, t.clone(), true)),
         );
     }
     draws.source = Box::new(Issued {
-        stage: Stage::Early,
-        admitted: usize::try_from(
-            t.limit_ns
-                .saturating_sub(t.main_reserve_ns)
-                .saturating_sub(t.costs.active.load(Relaxed))
-                .saturating_sub(nanos(start.elapsed()))
-                / t.per_early_ns,
-        )
-        .unwrap_or(usize::MAX),
+        stage,
+        proof,
+        admitted: if deferred {
+            t.slots.len()
+        } else {
+            usize::try_from(
+                t.limit_ns
+                    .saturating_sub(t.main_reserve_ns)
+                    .saturating_sub(t.costs.active.load(Relaxed))
+                    .saturating_sub(nanos(start.elapsed()))
+                    / t.per_early_ns,
+            )
+            .unwrap_or(usize::MAX)
+        },
         table: t.clone(),
         args,
     });
@@ -592,6 +661,7 @@ pub(super) fn main_depth(
     }
     draws.source = Box::new(Issued {
         stage: Stage::Main,
+        proof: None,
         admitted: t.slots.len(),
         table: t.clone(),
         args,
@@ -693,6 +763,13 @@ mod tests {
     fn argument_owners_are_disjoint_for_both_alpha_modes() {
         for masked in [false, true] {
             assert_ne!(Stage::Early.phase(masked), Stage::Main.phase(masked));
+            let phase = if masked {
+                TypeId::of::<AlphaMask3dDeferred>()
+            } else {
+                TypeId::of::<Opaque3dDeferred>()
+            };
+            assert_eq!(Some(Stage::Deferred.phase(masked)), phase_index(phase));
+            assert_ne!(Stage::Deferred.phase(masked), Stage::Early.phase(masked));
         }
     }
 

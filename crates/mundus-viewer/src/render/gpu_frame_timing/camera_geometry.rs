@@ -271,8 +271,19 @@ pub(super) fn install(app: &mut App) {
         register::<Opaque3d, DrawMaterial, DrawMaterial>(world);
         register::<AlphaMask3d, DrawMaterial, DrawMaterial>(world);
     }
+    let mixed = world
+        .get_resource::<crate::render::static_group_hiz::Settings>()
+        .is_some_and(|s| s.mixed_deferred);
     if world.contains_resource::<crate::render::static_group_hiz::seed::Seed>() {
-        register::<Opaque3dPrepass, DrawPrepass<DrawMaterialMesh>, DrawPrepass>(world);
+        if mixed {
+            register::<
+                Opaque3dPrepass,
+                DrawPrepass<crate::render::static_group_hiz::seed::ConfirmMesh>,
+                DrawPrepass,
+            >(world);
+        } else {
+            register::<Opaque3dPrepass, DrawPrepass<DrawMaterialMesh>, DrawPrepass>(world);
+        }
         register::<Opaque3dPrepass, DrawDepthOnlyPrepass<DrawMaterialMesh>, DrawDepthOnlyPrepass>(
             world,
         );
@@ -282,8 +293,13 @@ pub(super) fn install(app: &mut App) {
         register::<Opaque3dPrepass, DrawDepthOnlyPrepass, DrawDepthOnlyPrepass>(world);
         register::<AlphaMask3dPrepass, DrawPrepass, DrawPrepass>(world);
     }
-    register::<Opaque3dDeferred, DrawPrepass, DrawPrepass>(world);
-    register::<AlphaMask3dDeferred, DrawPrepass, DrawPrepass>(world);
+    if mixed {
+        register::<Opaque3dDeferred, DrawPrepass<DrawMaterialMesh>, DrawPrepass>(world);
+        register::<AlphaMask3dDeferred, DrawPrepass<DrawMaterialMesh>, DrawPrepass>(world);
+    } else {
+        register::<Opaque3dDeferred, DrawPrepass, DrawPrepass>(world);
+        register::<AlphaMask3dDeferred, DrawPrepass, DrawPrepass>(world);
+    }
     render
         .init_resource::<MainCamera>()
         .init_resource::<Capture>()

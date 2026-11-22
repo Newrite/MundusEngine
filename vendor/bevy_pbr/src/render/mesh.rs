@@ -4763,6 +4763,7 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
             |mesh, first_index, index_count, instances, slot, index_end, index_buffer| {
                 let phase = TypeId::of::<P>();
                 if phase != TypeId::of::<Opaque3d>() && phase != TypeId::of::<AlphaMask3d>()
+                    && phase != TypeId::of::<Opaque3dDeferred>() && phase != TypeId::of::<AlphaMask3dDeferred>()
                     && phase != TypeId::of::<Opaque3dPrepass>() && phase != TypeId::of::<AlphaMask3dPrepass>()
                 {
                     return None;
