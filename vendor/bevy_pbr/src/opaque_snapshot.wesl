@@ -7,7 +7,8 @@ import bevy_render::view::View;
 @fragment
 fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let size = textureDimensions(hdr_color);
-    let pixel = min(vec2<u32>(position.xy) * 2u + 1u, size - 1u);
+    @if(!PLANAR_EXPORT) let pixel = min(vec2<u32>(position.xy) * 2u + 1u, size - 1u);
+    @if(PLANAR_EXPORT) let pixel = min(vec2<u32>(position.xy), size - 1u);
     let uv = (vec2<f32>(pixel) + 0.5 - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
     if any(uv < vec2(0.0)) || any(uv >= vec2(1.0)) { return vec4(0.0); }
     let depth = textureLoad(opaque_depth, pixel, 0);

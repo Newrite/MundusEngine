@@ -1,13 +1,18 @@
-//! Headless one-plane water SSR fixture. Write image pairs to a new directory.
+//! Headless one-plane IBL, SSR and planar comparison. Write image pairs to a new directory.
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
-    camera::{Exposure, Hdr, RenderTarget, Viewport, visibility::RenderLayers},
-    core_pipeline::prepass::DepthPrepass,
+    camera::{CameraProjection, Exposure, Hdr, RenderTarget, Viewport, visibility::RenderLayers},
+    core_pipeline::{prepass::DepthPrepass, schedule::Core3d},
+    ecs::schedule::ScheduleLabel,
     light::{EnvironmentMapLight, GlobalAmbientLight},
-    pbr::{OpaqueSnapshot, OpaqueSnapshotPlugin},
+    pbr::{
+        OpaqueSnapshot, OpaqueSnapshotPlugin, PlanarWaterCapture, PlanarWaterLink,
+        PlanarWaterReceiver,
+    },
     prelude::*,
     render::{
-        RenderPlugin,
+        RenderApp, RenderPlugin,
+        camera::CameraRenderGraph,
         settings::{Backends, WgpuSettings},
         view::{
             DebandDither, Tonemapping,
@@ -31,8 +36,10 @@ struct Proof {
     frames: u32,
     pending: bool,
     means: [Option<[f32; 3]>; 2],
+    opposite: [[f32; 3]; 2],
     baseline: [f32; 3],
     reflected: [f32; 3],
+    planar_red: [f32; 3],
 }
 
 #[derive(Resource)]
@@ -42,9 +49,15 @@ struct Scene {
     wall: Entity,
     occluder: Entity,
     water: Handle<StandardWaterMaterial>,
+    link: PlanarWaterLink,
+    marker: Entity,
+    blocker: Entity,
+    submerged: Entity,
+    red: Handle<StandardMaterial>,
+    black: Handle<StandardMaterial>,
 }
 
-const STAGES: [&str; 8] = [
+const STAGES: [&str; 18] = [
     "ibl",
     "hit",
     "occluded",
@@ -53,8 +66,67 @@ const STAGES: [&str; 8] = [
     "viewport-oblique",
     "resize",
     "rough",
+    "offscreen-ibl",
+    "offscreen-ssr",
+    "planar-marker",
+    "planar-blocker",
+    "planar-below-plane",
+    "planar-black",
+    "planar-skipped",
+    "planar-stale",
+    "planar-wrong-target",
+    "planar-restored",
 ];
 const SIZE: (u32, u32) = (512, 384);
+const DONOR: Vec3 = Vec3::new(1.4, 6., -7.);
+
+// Keep the producer, texture and exact reciprocal pairing alive while omitting its render work.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ScheduleLabel)]
+struct SkippedMirror;
+
+fn eye_pose() -> Transform {
+    Transform::from_xyz(0., 2., 6.).looking_at(Vec3::ZERO, Vec3::Y)
+}
+
+fn fixture_projection() -> PerspectiveProjection {
+    PerspectiveProjection {
+        aspect_ratio: SIZE.0 as f32 / SIZE.1 as f32,
+        ..default()
+    }
+}
+
+fn mirror_pose(
+    eye: Transform,
+    projection: PerspectiveProjection,
+) -> (Transform, PerspectiveProjection) {
+    let reflect = |v: Vec3| v - 2. * v.y * Vec3::Y;
+    let pose = Transform::from_translation(reflect(eye.translation))
+        .looking_to(reflect(*eye.forward()), reflect(*eye.up()));
+    let distance = -pose.translation.y;
+    let normal = pose.rotation.inverse() * Vec3::Y;
+    (
+        pose,
+        PerspectiveProjection {
+            near: distance,
+            near_clip_plane: normal.extend(-distance),
+            ..projection
+        },
+    )
+}
+
+fn project(pose: Transform, projection: &PerspectiveProjection, point: Vec3) -> Vec3 {
+    let vp = projection.get_clip_from_view() * pose.to_matrix().inverse();
+    vp.project_point3(point)
+}
+
+fn marker_pixel() -> UVec2 {
+    let eye = eye_pose();
+    let mirror = Vec3::new(eye.translation.x, -eye.translation.y, eye.translation.z);
+    let water = mirror.lerp(DONOR, -mirror.y / (DONOR.y - mirror.y));
+    let ndc = project(eye, &fixture_projection(), water);
+    ((ndc.truncate() * Vec2::new(0.5, -0.5) + 0.5) * Vec2::new(SIZE.0 as f32, SIZE.1 as f32))
+        .as_uvec2()
+}
 
 fn main() -> AppExit {
     let dir = PathBuf::from(
@@ -63,43 +135,46 @@ fn main() -> AppExit {
             .expect("usage: water-reflection NEW_OUTPUT_DIRECTORY"),
     );
     std::fs::create_dir(&dir).expect("create new output directory");
-    App::new()
-        .add_plugins((
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: None,
-                    exit_condition: ExitCondition::DontExit,
+    let mut app = App::new();
+    app.add_plugins((
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            })
+            .set(RenderPlugin {
+                render_creation: WgpuSettings {
+                    backends: Some(Backends::VULKAN),
                     ..default()
-                })
-                .set(RenderPlugin {
-                    render_creation: WgpuSettings {
-                        backends: Some(Backends::VULKAN),
-                        ..default()
-                    }
-                    .into(),
-                    synchronous_pipeline_compilation: true,
-                    ..default()
-                })
-                .disable::<WinitPlugin>(),
-            ScheduleRunnerPlugin::run_loop(Duration::from_millis(8)),
-            WaterMaterialPlugin,
-            OpaqueSnapshotPlugin,
-        ))
-        .insert_resource(Proof {
-            dir,
-            start: Instant::now(),
-            stage: 0,
-            frames: 0,
-            pending: false,
-            means: [None; 2],
-            baseline: [0.; 3],
-            reflected: [0.; 3],
-        })
-        .insert_resource(ClearColor(Color::BLACK))
-        .insert_resource(GlobalAmbientLight::NONE)
-        .add_systems(Startup, setup)
-        .add_systems(Update, capture)
-        .run()
+                }
+                .into(),
+                synchronous_pipeline_compilation: true,
+                ..default()
+            })
+            .disable::<WinitPlugin>(),
+        ScheduleRunnerPlugin::run_loop(Duration::from_millis(8)),
+        WaterMaterialPlugin,
+        OpaqueSnapshotPlugin,
+    ))
+    .insert_resource(Proof {
+        dir,
+        start: Instant::now(),
+        stage: 0,
+        frames: 0,
+        pending: false,
+        means: [None; 2],
+        opposite: [[0.; 3]; 2],
+        baseline: [0.; 3],
+        reflected: [0.; 3],
+        planar_red: [0.; 3],
+    })
+    .insert_resource(ClearColor(Color::BLACK))
+    .insert_resource(GlobalAmbientLight::NONE)
+    .add_systems(Startup, setup)
+    .add_systems(Update, capture);
+    app.sub_app_mut(RenderApp).init_schedule(SkippedMirror);
+    app.run()
 }
 
 fn cubemap(images: &mut Assets<Image>, pixel: [u8; 4]) -> Handle<Image> {
@@ -145,13 +220,13 @@ fn setup(
     let cameras = std::array::from_fn(|i| {
         let mut camera = Camera3d::default();
         camera.depth_texture_usages.0 |= wgpu::TextureUsages::TEXTURE_BINDING.bits();
-        let mut entity = commands.spawn((
+        let entity = commands.spawn((
             camera,
             Camera {
                 order: i as isize,
                 ..default()
             },
-            Transform::from_xyz(0., 2., 6.).looking_at(Vec3::ZERO, Vec3::Y),
+            eye_pose(),
             Msaa::Off,
             Hdr,
             DepthPrepass,
@@ -162,9 +237,6 @@ fn setup(
             RenderLayers::layer(i),
             environment.clone(),
         ));
-        if i == 0 {
-            entity.insert(OpaqueSnapshot { space_revision: 1 });
-        }
         entity.id()
     });
     let both = RenderLayers::from_layers(&[0, 1]);
@@ -200,7 +272,7 @@ fn setup(
     });
     commands.spawn((
         Mesh3d(meshes.add(Cuboid::new(22., 0.2, 24.))),
-        MeshMaterial3d(black),
+        MeshMaterial3d(black.clone()),
         Transform::from_xyz(0., -1.2, -1.),
         both,
     ));
@@ -213,7 +285,7 @@ fn setup(
     let wall = commands
         .spawn((
             Mesh3d(receiver.clone()),
-            MeshMaterial3d(red),
+            MeshMaterial3d(red.clone()),
             Transform::from_xyz(0., 2., -5.),
             RenderLayers::layer(0),
         ))
@@ -226,18 +298,89 @@ fn setup(
     let occluder = commands
         .spawn((
             Mesh3d(receiver),
-            MeshMaterial3d(green),
+            MeshMaterial3d(green.clone()),
             Transform::from_xyz(0., 2., -4.4),
             Visibility::Hidden,
             RenderLayers::layer(0),
         ))
         .id();
+    // Capture only the certified opaque/mask donors. The water and floor occupy other layers.
+    let mirror_target = images.add(Image::new_target_texture(
+        SIZE.0 / 2,
+        SIZE.1 / 2,
+        wgpu::TextureFormat::Rgba16Float,
+        None,
+    ));
+    let (mirror_pose, mirror_projection) = mirror_pose(eye_pose(), fixture_projection());
+    let mut capture_camera = Camera3d::default();
+    capture_camera.depth_texture_usages.0 |= wgpu::TextureUsages::TEXTURE_BINDING.bits();
+    let mirror = commands
+        .spawn((
+            capture_camera,
+            Camera {
+                order: -2,
+                is_active: false,
+                ..default()
+            },
+            Projection::Perspective(mirror_projection),
+            mirror_pose,
+            Hdr,
+            Msaa::Off,
+            Tonemapping::None,
+            DebandDither::Disabled,
+            Exposure { ev100: 0. },
+            RenderTarget::Image(mirror_target.clone().into()),
+            RenderLayers::layer(2),
+        ))
+        .id();
+    let link = PlanarWaterLink {
+        eye: cameras[0],
+        mirror,
+        eye_target: targets[0].id(),
+        mirror_target: mirror_target.id(),
+        revision: 1,
+    };
+    commands.entity(mirror).insert(PlanarWaterCapture(link));
+    let panel = meshes.add(Rectangle::new(1.8, 1.4));
+    let mut place = |position, material: Handle<StandardMaterial>, scale| {
+        commands
+            .spawn((
+                Mesh3d(panel.clone()),
+                MeshMaterial3d(material),
+                Transform::from_translation(position).with_scale(Vec3::splat(scale)),
+                Visibility::Hidden,
+                RenderLayers::from_layers(&[0, 2]),
+            ))
+            .id()
+    };
+    let emitted_red = materials.add(StandardMaterial {
+        base_color: Color::BLACK,
+        emissive: LinearRgba::new(1., 0., 0., 1.),
+        emissive_exposure_weight: 1.,
+        ..default()
+    });
+    let marker = place(DONOR, emitted_red.clone(), 1.);
+    let mut masked = materials.get(&green).unwrap().clone();
+    masked.alpha_mode = AlphaMode::Mask(0.5);
+    let blocker = place(
+        mirror_pose.translation.lerp(DONOR, 0.85),
+        materials.add(masked),
+        1.,
+    );
+    let submerged = place(mirror_pose.translation.lerp(DONOR, 0.1), green, 0.16);
+    commands.entity(submerged).insert(RenderLayers::layer(2));
     commands.insert_resource(Scene {
         cameras,
         targets,
         wall,
         occluder,
         water,
+        link,
+        marker,
+        blocker,
+        submerged,
+        red: emitted_red,
+        black,
     });
 }
 
@@ -281,6 +424,22 @@ fn capture(
             3 | 4 => close(main, proof.baseline) && close(other, proof.baseline),
             5 | 6 => main[0] > proof.baseline[0] + 10. && close(other, proof.baseline),
             7 => close(main, other) && main[2] > 12. && main[0] < 3.,
+            8..=17 => {
+                let side = proof.opposite;
+                println!("opposite water ROI main {:?} other {:?}", side[0], side[1]);
+                let isolated = close(side[0], side[1]) && side[0][2] > 12. && other[2] > 12.;
+                isolated
+                    && match proof.stage {
+                        10 => {
+                            proof.planar_red = main;
+                            main[0] > other[0] + 12. && main[1] < 3. && main[2] < other[2] - 5.
+                        }
+                        12 | 17 => close(main, proof.planar_red),
+                        11 => main[1] > other[1] + 12. && main[0] < 3. && main[2] < other[2] - 5.,
+                        13 => main.into_iter().all(|c| c < 3.),
+                        _ => close(main, other),
+                    }
+            }
             _ => unreachable!(),
         };
         if !passed {
@@ -291,6 +450,9 @@ fn capture(
         proof.stage += 1;
         match proof.stage {
             1 => {
+                commands
+                    .entity(scene.cameras[0])
+                    .insert(OpaqueSnapshot { space_revision: 1 });
                 waters
                     .get_mut(&scene.water)
                     .expect("water")
@@ -355,6 +517,99 @@ fn capture(
                     .base
                     .perceptual_roughness = 0.5
             }
+            8 => {
+                let mut water = waters.get_mut(&scene.water).unwrap();
+                water.base.perceptual_roughness = 0.12;
+                water.extension.screen_reflections = true;
+                commands
+                    .entity(scene.cameras[0])
+                    .remove::<OpaqueSnapshot>()
+                    .insert(Projection::Perspective(fixture_projection()));
+                images
+                    .get_mut(&scene.targets[0])
+                    .unwrap()
+                    .resize(wgpu::Extent3d {
+                        width: SIZE.0,
+                        height: SIZE.1,
+                        depth_or_array_layers: 1,
+                    });
+                commands.entity(scene.wall).insert(Visibility::Hidden);
+                commands.entity(scene.marker).insert(Visibility::Visible);
+            }
+            9 => {
+                commands
+                    .entity(scene.cameras[0])
+                    .insert(OpaqueSnapshot { space_revision: 4 });
+            }
+            10 => {
+                commands
+                    .entity(scene.cameras[0])
+                    .remove::<OpaqueSnapshot>()
+                    .insert(PlanarWaterReceiver(scene.link));
+                cameras.get_mut(scene.link.mirror).unwrap().is_active = true;
+            }
+            11 => {
+                commands.entity(scene.blocker).insert(Visibility::Visible);
+            }
+            12 => {
+                commands.entity(scene.blocker).insert(Visibility::Hidden);
+                commands.entity(scene.submerged).insert(Visibility::Visible);
+            }
+            13 => {
+                commands
+                    .entity(scene.marker)
+                    .insert(MeshMaterial3d(scene.black.clone()));
+            }
+            14 => {
+                commands
+                    .entity(scene.link.mirror)
+                    .insert(CameraRenderGraph::new(SkippedMirror));
+                commands
+                    .entity(scene.marker)
+                    .insert(MeshMaterial3d(scene.red.clone()));
+            }
+            15 => {
+                commands
+                    .entity(scene.link.mirror)
+                    .insert(CameraRenderGraph::new(Core3d));
+                commands
+                    .entity(scene.link.eye)
+                    .insert(PlanarWaterReceiver(PlanarWaterLink {
+                        revision: 2,
+                        ..scene.link
+                    }));
+            }
+            16 => {
+                // The bilateral claim agrees but cites a different live image of identical size.
+                let wrong = PlanarWaterLink {
+                    eye_target: scene.targets[1].id(),
+                    revision: 2,
+                    ..scene.link
+                };
+                commands
+                    .entity(scene.link.eye)
+                    .insert(PlanarWaterReceiver(wrong));
+                commands
+                    .entity(scene.link.mirror)
+                    .insert(PlanarWaterCapture(wrong));
+            }
+            17 => {
+                commands
+                    .entity(scene.link.eye)
+                    .insert(PlanarWaterReceiver(PlanarWaterLink {
+                        revision: 2,
+                        ..scene.link
+                    }));
+                commands
+                    .entity(scene.link.mirror)
+                    .insert(Exposure { ev100: 2. });
+                commands
+                    .entity(scene.link.mirror)
+                    .insert(PlanarWaterCapture(PlanarWaterLink {
+                        revision: 2,
+                        ..scene.link
+                    }));
+            }
             _ => {
                 exit.write(AppExit::Success);
                 return;
@@ -364,12 +619,12 @@ fn capture(
         proof.frames = 0;
         proof.pending = false;
         // Request the cut image in the same command batch as its owner change.
-        if proof.stage != 3 {
+        if !matches!(proof.stage, 3 | 14..=16) {
             return;
         }
     }
     proof.frames += 1;
-    if proof.pending || (proof.stage != 3 && proof.frames < 12) {
+    if proof.pending || (!matches!(proof.stage, 3 | 14..=16) && proof.frames < 12) {
         return;
     }
     proof.pending = true;
@@ -380,10 +635,27 @@ fn capture(
                     .try_into_dynamic()
                     .expect("sRGB screenshot")
                     .to_rgb8();
-                let resized = eye == 0 && proof.stage >= 6;
+                let resized = eye == 0 && (6..8).contains(&proof.stage);
                 assert_eq!(img.dimensions(), if resized { (640, 480) } else { SIZE });
                 img.save(proof.dir.join(format!("{}-{eye}.png", STAGES[proof.stage])))
                     .expect("save capture");
+                if proof.stage >= 8 {
+                    let p = marker_pixel();
+                    let mean = |x| {
+                        let mut rgb = [0.; 3];
+                        for yy in p.y - 2..p.y + 2 {
+                            for xx in x - 3..x + 3 {
+                                for (out, sample) in rgb.iter_mut().zip(img.get_pixel(xx, yy).0) {
+                                    *out += f32::from(sample) / 24.;
+                                }
+                            }
+                        }
+                        rgb
+                    };
+                    proof.means[eye] = Some(mean(p.x));
+                    proof.opposite[eye] = mean(SIZE.0 - 1 - p.x);
+                    return;
+                }
                 // The water below (0,2,-5) reflects the center of the wall. The
                 // viewport stage retains the same center and vertical field of view.
                 let mut rgb = [0.; 3];
@@ -406,4 +678,37 @@ fn capture(
             },
         );
     }
+}
+
+#[test]
+fn offscreen_panel_projects_onto_visible_water_with_ordinary_winding_and_above_plane_clip() {
+    let eye = eye_pose();
+    let projection = fixture_projection();
+    let (mirror, clipped) = mirror_pose(eye, projection.clone());
+    let mirror_ndc = project(mirror, &clipped, DONOR);
+    let water = mirror.translation.lerp(DONOR, 0.25);
+    let water_ndc = project(eye, &projection, water);
+    assert!(mirror.to_matrix().determinant() > 0.999);
+    for x in [-0.9, 0.9] {
+        for y in [-0.7, 0.7] {
+            let corner = DONOR + Vec3::new(x, y, 0.);
+            assert!(project(eye, &projection, corner).y > 1.);
+            let ndc = project(mirror, &clipped, corner);
+            assert!(ndc.truncate().abs().max_element() < 1. && (0.0..1.0).contains(&ndc.z));
+        }
+    }
+    assert!(water_ndc.x > 0. && water_ndc.truncate().abs().max_element() < 1.);
+    assert!(mirror_ndc.x < 0.);
+    assert!(
+        project(mirror, &clipped, water)
+            .truncate()
+            .distance(mirror_ndc.truncate())
+            < 1e-5
+    );
+    assert!(project(mirror, &clipped, mirror.translation.lerp(DONOR, 0.1)).z > 1.);
+    println!(
+        "water pixel {:?}, mirror NDC {mirror_ndc:?}, eye marker NDC {:?}",
+        marker_pixel(),
+        project(eye, &projection, DONOR)
+    );
 }

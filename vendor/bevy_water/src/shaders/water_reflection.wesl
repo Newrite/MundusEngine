@@ -1,7 +1,9 @@
 import bevy_pbr::render::mesh_view_bindings::{view, opaque_snapshot};
+@if(PLANAR_WATER) import bevy_pbr::render::mesh_view_bindings::planar_water_view;
 import bevy_pbr::render::view_transformations::{direction_world_to_view, ndc_to_uv, position_world_to_view};
 
 // RGB is scene-linear radiance. Alpha is confidence; zero keeps the prefiltered environment.
+@if(!PLANAR_WATER)
 fn reflected_radiance(world: vec3<f32>, normal: vec3<f32>, toward_eye: vec3<f32>, roughness: f32) -> vec4<f32> {
     let gloss = 1.0 - smoothstep(0.12, 0.36, roughness);
     if gloss <= 0.0 || view.exposure <= 0.0 || dot(normal, toward_eye) <= 0.0 ||
@@ -53,6 +55,7 @@ fn reflected_radiance(world: vec3<f32>, normal: vec3<f32>, toward_eye: vec3<f32>
 }
 
 // Negative depth means outside this view. Zero depth is valid viewport background.
+@if(!PLANAR_WATER)
 fn sample_surface(p: vec3<f32>) -> vec4<f32> {
     let clip = view.clip_from_view * vec4(p, 1.0);
     if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w { return vec4(0.0, 0.0, 0.0, -1.0); }
@@ -62,4 +65,35 @@ fn sample_surface(p: vec3<f32>) -> vec4<f32> {
     let cell = pixel / 2u;
     if any(cell >= textureDimensions(opaque_snapshot)) { return vec4(0.0, 0.0, 0.0, -1.0); }
     return textureLoad(opaque_snapshot, cell, 0);
+}
+
+// The mirror's ordinary right-handed basis already includes the horizontal reversal.
+// Linear depth stays positive for a written black object. Cleared sky has zero depth.
+@if(PLANAR_WATER)
+fn planar_sample(clip: vec4<f32>) -> vec4<f32> {
+    if clip.w <= 0.0 { return vec4(0.0); }
+    let uv = ndc_to_uv(clip.xy / clip.w);
+    if any(uv < vec2(0.0)) || any(uv >= vec2(1.0)) { return vec4(0.0); }
+    return textureLoad(opaque_snapshot, vec2<u32>(uv * vec2<f32>(textureDimensions(opaque_snapshot))), 0);
+}
+
+@if(PLANAR_WATER)
+fn reflected_radiance(world: vec3<f32>, normal: vec3<f32>, toward_eye: vec3<f32>, roughness: f32) -> vec4<f32> {
+    let gloss = 1.0 - smoothstep(0.12, 0.36, roughness);
+    if gloss <= 0.0 || planar_water_view.exposure <= 0.0 || dot(normal, toward_eye) <= 0.0 { return vec4(0.0); }
+    let start = planar_water_view.clip_from_world * vec4(world, 1.0);
+    let surface = planar_sample(start);
+    if surface.a <= 0.0 { return vec4(0.0); }
+    let ray = reflect(-toward_eye, normal);
+    let depth_rate = -(planar_water_view.view_from_world * vec4(ray, 0.0)).z;
+    let water_depth = -(planar_water_view.view_from_world * vec4(world, 1.0)).z;
+    if ray.y <= 0.0 || depth_rate <= 0.001 || surface.a <= water_depth { return vec4(0.0); }
+    let t = (surface.a - water_depth) / depth_rate;
+    let projected = planar_water_view.clip_from_world * vec4(world + ray * t, 1.0);
+    if projected.w <= 0.0 || projected.z < 0.0 || projected.z > projected.w { return vec4(0.0); }
+    let hit = planar_sample(projected);
+    let uv = ndc_to_uv(projected.xy / projected.w);
+    if hit.a <= water_depth || abs(hit.a - surface.a) > max(0.12, surface.a * 0.05) { return vec4(0.0); }
+    let edge = min(uv, 1.0 - uv) * vec2<f32>(textureDimensions(opaque_snapshot));
+    return vec4(hit.rgb / planar_water_view.exposure, gloss * smoothstep(2.0, 12.0, min(edge.x, edge.y)));
 }

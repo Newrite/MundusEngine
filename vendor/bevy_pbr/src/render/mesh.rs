@@ -1,5 +1,5 @@
-mod static_instances;
 mod shadow_lods;
+mod static_instances;
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
@@ -8,15 +8,15 @@ use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
 use alloc::sync::Arc;
 use bevy_asset::uuid::Uuid;
-use bevy_asset::{embedded_asset, load_embedded_asset, AssetId, AssetIndex, AssetServer};
+use bevy_asset::{AssetId, AssetIndex, AssetServer, embedded_asset, load_embedded_asset};
 use bevy_camera::visibility::NoCpuCulling;
 use bevy_camera::{
+    Camera, Projection,
     primitives::Aabb,
     visibility::{NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange},
-    Camera, Projection,
 };
 use bevy_core_pipeline::{
-    core_3d::{AlphaMask3d, Opaque3d, Transparent3d, CORE_3D_DEPTH_FORMAT},
+    core_3d::{AlphaMask3d, CORE_3D_DEPTH_FORMAT, Opaque3d, Transparent3d},
     deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
     oit::prepare_oit_buffers,
     prepass::MotionVectorPrepass,
@@ -29,7 +29,7 @@ use bevy_ecs::{
     prelude::*,
     query::{QueryData, ROQueryItem},
     relationship::RelationshipSourceCollection,
-    system::{lifetimeless::*, SystemParamItem},
+    system::{SystemParamItem, lifetimeless::*},
 };
 use bevy_image::TextureFormatPixelInfo;
 use bevy_light::{
@@ -38,11 +38,11 @@ use bevy_light::{
 };
 use bevy_math::{Affine3, Affine3Ext, Rect, UVec2, Vec3, Vec4};
 use bevy_mesh::{
-    skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
-    MeshTag, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
+    BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags, MeshTag,
+    MeshVertexBufferLayoutRef, VertexAttributeDescriptor, skinning::SkinnedMesh,
 };
 use bevy_platform::collections::HashSet;
-use bevy_platform::collections::{hash_map::Entry, HashMap};
+use bevy_platform::collections::{HashMap, hash_map::Entry};
 use bevy_render::batching::gpu_preprocessing::{
     BufferDataInput, PreviousInstanceInputUniformBuffer,
 };
@@ -50,21 +50,23 @@ use bevy_render::impl_atomic_pod;
 use bevy_render::material_bind_groups::{
     MaterialBindGroupIndex, MaterialBindGroupSlot, MaterialBindingId, RenderMaterialBindings,
 };
+use bevy_render::mesh::MeshMetadataFallbackBuffer;
 use bevy_render::mesh::allocator::{MeshSlabId, MeshSlabs};
 use bevy_render::mesh::morph::{
     MorphTargetImage, MorphTargetsResource, RenderMorphTargetAllocator,
 };
-use bevy_render::mesh::MeshMetadataFallbackBuffer;
 use bevy_render::{
+    Extract,
     batching::{
+        GetBatchData, GetFullBatchData, NoAutomaticBatching,
         gpu_preprocessing::{
             self, GpuPreprocessingSupport, IndirectBatchSet, IndirectParametersBuffers,
             IndirectParametersIndexed, IndirectParametersMetadata, IndirectParametersNonIndexed,
             InstanceInputUniformBuffer, UntypedPhaseIndirectParametersBuffers,
         },
-        no_gpu_preprocessing, GetBatchData, GetFullBatchData, NoAutomaticBatching,
+        no_gpu_preprocessing,
     },
-    mesh::{allocator::MeshAllocator, RenderMesh, RenderMeshBufferInfo},
+    mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
     render_asset::RenderAssets,
     render_phase::{
         BinnedRenderPhasePlugin, InputUniformIndex, PhaseItem, PhaseItemExtraIndex, RenderCommand,
@@ -75,11 +77,10 @@ use bevy_render::{
     sync_world::MainEntityHashSet,
     texture::{DefaultImageSampler, GpuImage},
     view::{self, NoIndirectDrawing, RenderVisibilityRanges, RetainedViewEntity},
-    Extract,
 };
-use bevy_shader::{load_shader_library, Shader, ShaderDefVal, ShaderSettings};
+use bevy_shader::{Shader, ShaderDefVal, ShaderSettings, load_shader_library};
 use bevy_transform::components::GlobalTransform;
-use bevy_utils::{default, Parallel, TypeIdHashMap};
+use bevy_utils::{Parallel, TypeIdHashMap, default};
 use core::any::TypeId;
 use core::iter;
 use core::mem::size_of;
@@ -95,8 +96,8 @@ use self::irradiance_volume::IRRADIANCE_VOLUMES_ARE_USABLE;
 use crate::{
     render::{
         morph::{
-            extract_morphs, no_automatic_morph_batching, write_morph_buffers, MorphIndices,
-            MorphUniforms,
+            MorphIndices, MorphUniforms, extract_morphs, no_automatic_morph_batching,
+            write_morph_buffers,
         },
         skin::no_automatic_skin_batching,
     },
@@ -105,14 +106,14 @@ use crate::{
 use bevy_core_pipeline::oit::OrderIndependentTransparencySettings;
 use bevy_core_pipeline::prepass::{DeferredPrepass, DepthPrepass, NormalPrepass};
 use bevy_core_pipeline::tonemapping::{DebandDither, Tonemapping};
+use bevy_render::RenderSystems::PrepareAssets;
 use bevy_render::camera::{DirtySpecializations, ExtractedCamera, TemporalJitter};
 use bevy_render::prelude::Msaa;
 use bevy_render::sync_world::{MainEntity, MainEntityHashMap};
 use bevy_render::view::{
-    texture_format_from_code, texture_format_to_code, ExtractedView,
-    RenderShadowMapVisibleEntities, RenderVisibleEntities,
+    ExtractedView, RenderShadowMapVisibleEntities, RenderVisibleEntities, texture_format_from_code,
+    texture_format_to_code,
 };
-use bevy_render::RenderSystems::PrepareAssets;
 use bevy_tasks::ComputeTaskPool;
 
 use bytemuck::{Pod, Zeroable};
@@ -397,6 +398,7 @@ pub fn check_views_need_specialization(
             Has<ScreenSpaceReflectionsUniform>,
             Has<ContactShadows>,
             Has<OpaqueSnapshot>,
+            Has<PlanarWaterReceiver>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -416,7 +418,7 @@ pub fn check_views_need_specialization(
         projection,
         distance_fog,
         (has_environment_maps, has_irradiance_volumes),
-        (has_oit, has_atmosphere, has_ssr, has_contact_shadows, has_opaque_snapshot),
+        (has_oit, has_atmosphere, has_ssr, has_contact_shadows, has_opaque_snapshot, has_planar),
     ) in views.iter_mut()
     {
         seen_views.insert(view.retained_view_entity);
@@ -467,7 +469,10 @@ pub fn check_views_need_specialization(
         if has_contact_shadows {
             view_key |= MeshPipelineKey::CONTACT_SHADOWS;
         }
-        if has_opaque_snapshot {
+        if has_planar {
+            view_key |= MeshPipelineKey::PLANAR_WATER;
+        }
+        if has_opaque_snapshot || has_planar {
             view_key |= MeshPipelineKey::OPAQUE_SNAPSHOT;
         }
 
@@ -3142,7 +3147,8 @@ bitflags::bitflags! {
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
         const OPAQUE_SNAPSHOT                   = 1 << 25;
-        const LAST_FLAG                         = Self::OPAQUE_SNAPSHOT.bits();
+        const PLANAR_WATER                      = 1 << 26;
+        const LAST_FLAG                         = Self::PLANAR_WATER.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3712,6 +3718,9 @@ impl SpecializedMeshPipeline for MeshPipeline {
         if key.contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE) {
             shader_defs.push("VIEW_TRANSMISSION_TEXTURE".into());
         }
+        if key.contains(MeshPipelineKey::PLANAR_WATER) {
+            shader_defs.push("PLANAR_WATER".into());
+        }
         if key.contains(MeshPipelineKey::OPAQUE_SNAPSHOT) {
             shader_defs.push("OPAQUE_SNAPSHOT".into());
         }
@@ -4219,8 +4228,8 @@ fn prepare_mesh_bind_groups_for_phase(
 
                 _ => {
                     error!(
-                    "Mismatched render morph target allocator and mesh morph target bind groups"
-                );
+                        "Mismatched render morph target allocator and mesh morph target bind groups"
+                    );
                 }
             }
         }
@@ -4567,10 +4576,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
         let entity = &item.main_entity();
 
         let mesh_asset_id = mesh_instances.mesh_asset_id(*entity);
-        match static_instances
-            .into_inner()
-            .draw(item, mesh_asset_id)
-        {
+        match static_instances.into_inner().draw(item, mesh_asset_id) {
             static_instances::Draw::Ordinary => {}
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
             static_instances::Draw::Ready(binding, _) => {

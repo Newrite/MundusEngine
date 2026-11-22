@@ -77,7 +77,10 @@ pub use prepass::*;
 pub use render::*;
 pub use ssao::*;
 pub use ssr::*;
-pub use opaque_snapshot::{OpaqueSnapshot, OpaqueSnapshotPlugin, SnapshotTexture};
+pub use opaque_snapshot::{
+    OpaqueSnapshot, OpaqueSnapshotPlugin, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
+    SnapshotTexture,
+};
 pub use transmission::*;
 pub use volumetric_fog::VolumetricFogPlugin;
 
