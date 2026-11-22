@@ -1055,6 +1055,12 @@ impl<BPI> BinnedRenderPhase<BPI>
 where
     BPI: BinnedPhaseItem,
 {
+    /// Current cached membership after the queue sweep, restricted to direct unbatchable meshes.
+    pub fn direct_mesh_key(&self, entity: MainEntity) -> Option<&CachedBinKey<BPI>> {
+        self.cached_entity_bin_keys.get(&entity)?.cached_bin_key.as_ref()
+            .filter(|key| key.phase_type == BinnedRenderPhaseType::UnbatchableMesh)
+    }
+
     /// Bins a new entity.
     ///
     /// The `phase_type` parameter specifies whether the entity is a

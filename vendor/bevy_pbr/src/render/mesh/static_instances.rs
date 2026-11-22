@@ -169,6 +169,7 @@ enum UploadReason {
 }
 
 struct Group {
+    draw_slot: Option<StaticDrawSlot>,
     poses: Arc<[Affine3A]>,
     source: Source,
     page: PageKey,
@@ -190,6 +191,7 @@ impl Group {
     }
 
     fn invalidate(&mut self, reason: UploadReason) {
+        self.draw_slot = None;
         if matches!(&self.prepared, Err(old) if *old <= reason) {
             return;
         }
@@ -327,6 +329,24 @@ impl Drop for PrepareMeasurement<'_> {
 }
 
 impl StaticMeshInstanceBuffers {
+    /// Associates a current admission table slot with this exact prepared model.
+    pub fn assign_draw_slot(
+        &mut self,
+        entity: MainEntity,
+        mesh: AssetId<Mesh>,
+        material: AssetId<StandardMaterial>,
+        range: &core::ops::Range<u32>,
+        slot: StaticDrawSlot,
+    ) -> bool {
+        let Some(group) = self.groups.get_mut(&entity) else { return false };
+        if group.prepared.is_err() || group.source.mesh != Some(mesh)
+            || group.source.material != Some(material) || &group.range != range
+        {
+            return false;
+        }
+        group.draw_slot = Some(slot);
+        true
+    }
     /// Whether a queued entity belongs to the static model path, including pending groups.
     pub fn contains_group(&self, entity: MainEntity) -> bool {
         self.groups.contains_key(&entity)
@@ -352,7 +372,7 @@ impl StaticMeshInstanceBuffers {
             && group.source.mesh == mesh
             && let Ok(prepared) = &group.prepared
         {
-            return Draw::Ready(&prepared.bind_group, group.range.clone());
+            return Draw::Ready(&prepared.bind_group, group.range.clone(), group.draw_slot);
         }
         Draw::Pending
     }
@@ -361,7 +381,7 @@ impl StaticMeshInstanceBuffers {
 pub(crate) enum Draw<'a> {
     Ordinary,
     Pending,
-    Ready(&'a BindGroup, core::ops::Range<u32>),
+    Ready(&'a BindGroup, core::ops::Range<u32>, Option<StaticDrawSlot>),
 }
 
 /// Bind the selected mesh at the vertex stream origin. Both indexed base_vertex
@@ -444,6 +464,7 @@ pub(super) fn extract(
             Entry::Vacant(entry) => {
                 retain_page(pages, page, instances);
                 entry.insert(Group {
+                    draw_slot: None,
                     source,
                     poses: instances.poses.clone(),
                     page,
@@ -843,6 +864,7 @@ mod tests {
             metadata_buffer: BufferId::new(),
         };
         let mut group = Group {
+            draw_slot: None,
             poses: poses.clone(),
             source,
             page: PageKey::Room(1),

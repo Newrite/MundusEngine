@@ -4566,7 +4566,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
         {
             static_instances::Draw::Ordinary => {}
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
-            static_instances::Draw::Ready(binding, _) => {
+            static_instances::Draw::Ready(binding, _, _) => {
                 pass.set_bind_group(I, binding, &[]);
                 return RenderCommandResult::Success;
             }
@@ -4717,7 +4717,15 @@ impl StaticIndexedDraws {
     }
 }
 
+/// Frame-local slot validated against prepared immutable model data.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StaticDrawSlot {
+    pub frame: u64,
+    pub index: u32,
+}
+
 pub struct StaticIndexedDraw {
+    pub slot: Option<StaticDrawSlot>,
     pub view: Entity,
     pub phase: TypeId,
     pub pipeline: CachedRenderPipelineId,
@@ -4750,7 +4758,7 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
         DrawMesh::render_geometry(
             item, preprocess, params, pass,
             |_, _, _| None,
-            |mesh, first_index, index_count, instances| {
+            |mesh, first_index, index_count, instances, slot| {
                 let phase = TypeId::of::<P>();
                 if phase != TypeId::of::<Opaque3d>() && phase != TypeId::of::<AlphaMask3d>()
                     && phase != TypeId::of::<Opaque3dPrepass>() && phase != TypeId::of::<AlphaMask3dPrepass>()
@@ -4760,7 +4768,7 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
                 let source = source?;
                 let args = source.source.arguments(StaticIndexedDraw {
                     view, phase, pipeline: item.cached_pipeline(), entity: item.main_entity(),
-                    mesh, first_index, index_count, instances,
+                    mesh, first_index, index_count, instances, slot,
                 })?;
                 source.issued.fetch_add(1, Ordering::Relaxed);
                 Some(args)
@@ -4808,7 +4816,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
                     allocator,
                 )
             },
-            |_, _, _, _| None,
+            |_, _, _, _, _| None,
         )
     }
 }
@@ -4837,7 +4845,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         Self::render_geometry(
             item, has_preprocess_bind_group, params, pass,
             |_, _, _| None,
-            |_, _, _, _| None,
+            |_, _, _, _, _| None,
         )
     }
 }
@@ -4863,7 +4871,7 @@ impl DrawMesh {
             &'w RenderAssets<RenderMesh>,
             &'w MeshAllocator,
         ) -> Option<ShadowDrawGeometry<'w>>,
-        indirect: impl FnOnce(AssetId<Mesh>, u32, u32, core::ops::Range<u32>) -> Option<(&'w Buffer, u64)>,
+        indirect: impl FnOnce(AssetId<Mesh>, u32, u32, core::ops::Range<u32>, Option<StaticDrawSlot>) -> Option<(&'w Buffer, u64)>,
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
@@ -4884,13 +4892,13 @@ impl DrawMesh {
         let Some(mesh_asset_id) = mesh_instances.mesh_asset_id(item.main_entity()) else {
             return RenderCommandResult::Skip;
         };
-        let static_range = match static_instances
+        let (static_range, slot) = match static_instances
             .into_inner()
             .draw(item, Some(mesh_asset_id))
         {
-            static_instances::Draw::Ordinary => None,
+            static_instances::Draw::Ordinary => (None, None),
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
-            static_instances::Draw::Ready(_, range) => Some(range),
+            static_instances::Draw::Ready(_, range, slot) => (Some(range), slot),
         };
         // Only a ready static instance range can substitute shadow geometry.
         let alternate = static_range
@@ -4932,7 +4940,7 @@ impl DrawMesh {
                     PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
                         let first = index_buffer_slice.range.start;
                         if static_group && vertices.start == 0
-                            && let Some((arguments, offset)) = indirect(mesh_asset_id, first, *count, batch_range.clone())
+                            && let Some((arguments, offset)) = indirect(mesh_asset_id, first, *count, batch_range.clone(), slot)
                         {
                             pass.draw_indexed_indirect(arguments, offset);
                         } else {

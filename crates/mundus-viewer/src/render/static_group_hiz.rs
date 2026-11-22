@@ -2,6 +2,7 @@
 //! All ordinary model and material commands execute before the final indexed draw.
 mod gpu;
 pub(in crate::render) mod seed;
+mod staged;
 use super::Surface;
 use crate::{geometry::MeshStream, route::TerrainFlightRoute, spawn_capture::SpawnCapture};
 use bevy::{
@@ -207,13 +208,35 @@ pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool) {
     let render = app.sub_app_mut(RenderApp);
     if terrain_seed {
         seed::install(render, terrain_vertex);
+        render.init_resource::<staged::Plan>();
         render.add_systems(
             Core3d,
-            (seed::raster, encode)
+            (staged::prepare, seed::raster, staged::early)
                 .chain()
+                .run_if(|kernels: Res<Kernels>| {
+                    kernels
+                        .0
+                        .as_ref()
+                        .is_some_and(gpu::Device::supports_projection)
+                })
                 .in_set(Core3dSystems::Prepass)
                 .after(early_gpu_preprocess)
                 .before(early_prepass),
+        );
+        render.add_systems(
+            Core3d,
+            staged::main_depth
+                .after(Core3dSystems::Prepass)
+                .before(Core3dSystems::MainPass),
+        );
+        render.add_systems(
+            Core3d,
+            encode
+                .run_if(|kernels: Res<Kernels>| {
+                    kernels.0.as_ref().is_some_and(|g| !g.supports_projection())
+                })
+                .after(Core3dSystems::Prepass)
+                .before(Core3dSystems::MainPass),
         );
     } else {
         render.add_systems(
@@ -229,18 +252,21 @@ pub(crate) fn install(app: &mut App, budget: Duration, terrain_seed: bool) {
         .insert_resource(StaticIndexedDraws::new(Box::new(Empty)))
         .init_resource::<Extracted>()
         .add_systems(ExtractSchedule, extract)
-        .add_systems(RenderStartup, |mut c: Commands, dev: Res<RenderDevice>| {
-            let limits = dev.limits();
-            let ok = dev
-                .features()
-                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
-                && limits.max_compute_invocations_per_workgroup >= 64
-                && limits.max_compute_workgroup_size_x >= 64
-                && limits.max_compute_workgroup_size_y >= 8
-                && limits.max_compute_workgroup_storage_size >= 256
-                && limits.max_storage_buffers_per_shader_stage >= 3;
-            c.insert_resource(Kernels(ok.then(|| gpu::Device::new(&dev))));
-        });
+        .add_systems(
+            RenderStartup,
+            move |mut c: Commands, dev: Res<RenderDevice>| {
+                let limits = dev.limits();
+                let ok = dev
+                    .features()
+                    .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+                    && limits.max_compute_invocations_per_workgroup >= 64
+                    && limits.max_compute_workgroup_size_x >= 64
+                    && limits.max_compute_workgroup_size_y >= 8
+                    && limits.max_compute_workgroup_storage_size >= 256
+                    && limits.max_storage_buffers_per_shader_stage >= 3;
+                c.insert_resource(Kernels(ok.then(|| gpu::Device::new(&dev, terrain_seed))));
+            },
+        );
 }
 type Rigid = (
     With<MeshMaterial3d<StandardMaterial>>,
@@ -330,12 +356,6 @@ type DirectEye = (
     With<NoIndirectDrawing>,
     Without<DeferredPrepass>,
 );
-type EarlyPhases<'w> = (
-    Option<Res<'w, seed::Seed>>,
-    Res<'w, ViewBinnedRenderPhases<Opaque3dPrepass>>,
-    Res<'w, ViewBinnedRenderPhases<AlphaMask3dPrepass>>,
-    Res<'w, PrepassPipeline>,
-);
 fn compatible(
     cache: &PipelineCache,
     id: CachedRenderPipelineId,
@@ -389,7 +409,6 @@ fn encode(
     cache: Res<PipelineCache>,
     mesh_pipeline: Res<MeshPipeline>,
     standard: Res<StandardFragment>,
-    early: EarlyPhases,
     meshes: Res<RenderAssets<RenderMesh>>,
     materials: Res<RenderMaterialInstances>,
     allocator: Res<MeshAllocator>,
@@ -419,27 +438,13 @@ fn encode(
     {
         return;
     }
-    let (seed, early_opaque, early_masked, prepass) = early;
-    let seed = match seed {
-        Some(seed) => {
-            let Some(published) = seed.current(state.frame, eye) else {
-                return;
-            };
-            Some(published)
-        }
-        None if depth.attachment.has_current_depth() => None,
-        None => return,
+    if !depth.attachment.has_current_depth() {
+        return;
+    }
+    let Some(texture) = depth.attachment.depth_stencil_views().depth_only_view() else {
+        return;
     };
-    let texture = match &seed {
-        Some(s) => &s.depth,
-        None => {
-            let Some(texture) = depth.attachment.depth_stencil_views().depth_only_view() else {
-                return;
-            };
-            texture
-        }
-    };
-    let already_spent = state.spent + seed.as_ref().map_or(Duration::ZERO, |s| s.cost);
+    let already_spent = state.spent;
     let Some(gpu) = &mut kernels.0 else { return };
     let (Some(o), Some(m)) = (
         opaque.get(&v.retained_view_entity),
@@ -467,35 +472,6 @@ fn encode(
             )
         {
             pipelines.insert(id);
-        }
-    }
-    if seed.is_some() {
-        let (Some(o), Some(m)) = (
-            early_opaque.get(&v.retained_view_entity),
-            early_masked.get(&v.retained_view_entity),
-        ) else {
-            return;
-        };
-        for id in o
-            .unbatchable_meshes
-            .keys()
-            .map(|(key, _)| key.pipeline)
-            .chain(m.unbatchable_meshes.keys().map(|(key, _)| key.pipeline))
-        {
-            if start.elapsed() + already_spent >= settings.0 * 2 / 3 {
-                return;
-            }
-            if !pipelines.contains(&id)
-                && compatible(
-                    &cache,
-                    id,
-                    &prepass.default_prepass_shader,
-                    standard.prepass.as_ref(),
-                    true,
-                )
-            {
-                pipelines.insert(id);
-            }
         }
     }
     if pipelines.is_empty() {
@@ -586,7 +562,8 @@ fn encode(
             state.frame,
             state.row,
             spent.clone(),
-            seed.clone(),
+            None,
+            None,
         );
     }
     let charge = spent.clone();
@@ -620,11 +597,13 @@ fn readback(
     row: u64,
     spent: Arc<CpuCost>,
     seed: Option<seed::Publication>,
+    stage: Option<staged::ReadStage>,
 ) {
+    let copy_start = Instant::now();
     let length = (records.len() * 20) as u64;
     let read = ctx.render_device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("current static group command receipt"),
-        size: length + if times.is_some() { 48 } else { 0 },
+        size: length + if times.is_some() { 64 } else { 0 },
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -635,9 +614,13 @@ fn readback(
         if let Some(seed_times) = seed.as_ref().and_then(|s| s.times.as_ref()) {
             encoder.copy_buffer_to_buffer(seed_times, 0, &read, length + 32, 16);
         }
+        if stage.is_some() {
+            encoder.copy_buffer_to_buffer(times, 32, &read, length + 48, 16);
+        }
         period
     });
     let result = read.clone();
+    let copy_elapsed = copy_start.elapsed();
     encoder.map_buffer_on_submit(&read, wgpu::MapMode::Read, .., move |status| {
         if status.is_ok() && let Ok(data) = result.slice(..).get_mapped_range() {
             let mut totals = Counts::default();
@@ -652,7 +635,18 @@ fn readback(
             });
             let active=spent.active.load(Relaxed);
             let tail=spent.expired_dispatch.load(Relaxed);
-            info!("static group Hi-Z mesh_frame={frame} flight_row={row} candidates={} issued={:?} hidden={:?} removed_triangles={:?} surviving_indirect_triangles={:?} invalid={} cpu_us={} tile_query_gpu_us={gpu_us:?} prepare_us={} expired_dispatch_us={}", records.len(), &totals.issued[..2], &totals.hidden[..2], &totals.triangles[..2], &totals.surviving[..2], totals.invalid, (active+tail)/1000,spent.preparation.load(Relaxed)/1000,tail/1000);
+            if !staged::early_read(stage.as_ref()) {
+                info!("static group Hi-Z mesh_frame={frame} flight_row={row} candidates={} issued={:?} hidden={:?} removed_triangles={:?} surviving_indirect_triangles={:?} invalid={} cpu_us={} tile_query_gpu_us={gpu_us:?} prepare_us={} expired_dispatch_us={}", records.len(), &totals.issued[..2], &totals.hidden[..2], &totals.triangles[..2], &totals.surviving[..2], totals.invalid, (active+tail)/1000,spent.preparation.load(Relaxed)/1000,tail/1000);
+            }
+            if let Some(stage)=&stage {
+                let project_gpu_us=period.map(|p|{
+                    let bytes=&data[length as usize+48..];
+                    let first=u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                    let last=u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                    last.saturating_sub(first) as f64*f64::from(p)/1000.
+                });
+                staged::receipt(stage,frame,row,length+u64::from(period.is_some())*48+u64::from(seed.as_ref().is_some_and(|s|s.times.is_some()))*16,copy_elapsed,project_gpu_us);
+            }
             if let Some(s)=seed {
                 let gpu=period.filter(|_|s.times.is_some()).map(|p|{
                     let offset=length as usize+32;
@@ -660,7 +654,7 @@ fn readback(
                     let last=u64::from_le_bytes(data[offset+8..offset+16].try_into().unwrap());
                     last.saturating_sub(first) as f64*f64::from(p)/1000.
                 });
-                info!("terrain seed Hi-Z mesh_frame={frame} flight_row={row} draws={} triangles={} private_texture_bytes={} seed_cpu_us={} seed_gpu_us={gpu:?} early_issued={:?} early_hidden={:?} early_removed_triangles={:?} early_surviving_indirect_triangles={:?}",s.draws,s.triangles,s.bytes,s.cost.as_micros(),&totals.issued[2..],&totals.hidden[2..],&totals.triangles[2..],&totals.surviving[2..]);
+                info!("terrain seed Hi-Z mesh_frame={frame} flight_row={row} draws={} triangles={} private_texture_bytes={} seed_cpu_us={} seed_gpu_us={gpu:?} early_issued={:?} early_hidden={:?} early_removed_triangles={:?} early_surviving_indirect_triangles={:?} tile_query_gpu_us={gpu_us:?}",s.draws,s.triangles,s.bytes,s.cost.as_micros(),&totals.issued[2..],&totals.hidden[2..],&totals.triangles[2..],&totals.surviving[2..]);
             }
             drop(data);
             result.unmap();

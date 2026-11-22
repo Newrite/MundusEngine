@@ -1,6 +1,6 @@
 //! Replay ready streamed terrain from the current opaque early phase into private
 //! attachments. The unmodified pipeline retains all fragment coverage decisions.
-use super::{DirectEye, Extracted, Kernels, Settings};
+use super::{DirectEye, Extracted, Kernels};
 use bevy::{
     app::SubApp,
     camera::MainPassResolutionOverride,
@@ -16,7 +16,7 @@ use bevy::{
             RenderCommandResult, TrackedRenderPass, ViewBinnedRenderPhases,
         },
         render_resource::{Buffer, PipelineCache, RenderPipelineDescriptor, TextureView},
-        renderer::{RenderContext, RenderDevice, ViewQuery},
+        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         view::{ExtractedView, ViewDepthStencilTexture},
     },
 };
@@ -24,8 +24,8 @@ use bevy_wilderness::streamed::SurfaceMaterial;
 use std::{
     any::TypeId,
     sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -56,8 +56,13 @@ pub(in crate::render) struct Seed {
     published: Mutex<Option<Publication>>,
     draws: AtomicU64,
     triangles: AtomicU64,
+    elapsed_ns: AtomicU64,
+    empty_busy: Arc<AtomicBool>,
 }
 impl Seed {
+    pub(super) fn cpu_ns(&self) -> u64 {
+        self.elapsed_ns.load(Relaxed)
+    }
     pub(super) fn current(&self, frame: u64, eye: Entity) -> Option<Publication> {
         self.published
             .lock()
@@ -216,6 +221,17 @@ pub(super) fn raster(
         return;
     }
     let seed = world.resource::<Seed>();
+    let plan = world.resource::<super::staged::Plan>();
+    if !plan.current(state.frame, eye) {
+        return;
+    }
+    struct Charge<'a>(&'a AtomicU64, Instant);
+    impl Drop for Charge<'_> {
+        fn drop(&mut self) {
+            self.0.store(super::nanos(self.1.elapsed()), Relaxed);
+        }
+    }
+    let _charge = Charge(&seed.elapsed_ns, start);
     let Ok(mut publication) = seed.published.lock() else {
         return;
     };
@@ -319,11 +335,11 @@ pub(super) fn raster(
     });
     seed.draws.store(0, Relaxed);
     seed.triangles.store(0, Relaxed);
-    let budget = world.resource::<Settings>().0;
+    let limit = plan.seed_limit();
     let mut error = false;
     let mut visited = 0;
     phase.visit_direct_batches_while(|key, bin, batch| {
-        if state.groups.is_empty() || state.spent + start.elapsed() >= budget / 2 {
+        if plan.prepared + start.elapsed() >= limit {
             return false;
         }
         visited += 1;
@@ -374,6 +390,34 @@ pub(super) fn raster(
         );
     }
     if error || draws == 0 {
+        if let Some((q, b)) = clock
+            && !seed.empty_busy.swap(true, Relaxed)
+        {
+            let frame = state.frame;
+            let row = state.row;
+            let busy = seed.empty_busy.clone();
+            let period = world.resource::<RenderQueue>().get_timestamp_period();
+            let read = ctx.render_device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("empty terrain seed duration receipt"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let encoder = ctx.command_encoder();
+            encoder.resolve_query_set(q, 0..2, b, 0);
+            encoder.copy_buffer_to_buffer(b, 0, &read, 0, 16);
+            let result = read.clone();
+            encoder.map_buffer_on_submit(&read,wgpu::MapMode::Read,..,move|status|{
+                if status.is_ok() && let Ok(data)=result.slice(..).get_mapped_range(){
+                    let first=u64::from_le_bytes(data[..8].try_into().unwrap());
+                    let last=u64::from_le_bytes(data[8..].try_into().unwrap());
+                    let us=last.saturating_sub(first) as f64*f64::from(period)/1000.;
+                    info!("unpublished terrain seed mesh_frame={frame} flight_row={row} draws={draws} error={error} clear_and_draw_gpu_us={us} readback_copy_bytes=16");
+                    drop(data);result.unmap();
+                }
+                busy.store(false,Relaxed);
+            });
+        }
         return;
     }
     let times = clock.map(|(q, b)| {

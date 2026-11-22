@@ -622,7 +622,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawWireframeMeshPulled {
         {
             StaticInstanceDraw::Ordinary => item.batch_range().clone(),
             StaticInstanceDraw::Pending => return RenderCommandResult::Skip,
-            StaticInstanceDraw::Ready(_, range) => range,
+            StaticInstanceDraw::Ready(_, range, _) => range,
         };
         match item.extra_index() {
             PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {

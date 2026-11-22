@@ -1,3 +1,4 @@
+use super::staged::Stage;
 use bevy::prelude::*;
 use bevy::render::{
     render_resource::Buffer,
@@ -10,7 +11,7 @@ struct Kernel {
     layout: wgpu::BindGroupLayout,
 }
 impl Kernel {
-    fn new(device: &wgpu::Device, label: &str, shader: &str) -> Self {
+    fn new(device: &wgpu::Device, label: &str, shader: &str, entry: &str) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(shader.into()),
@@ -19,7 +20,7 @@ impl Kernel {
             label: Some(label),
             layout: None,
             module: &shader,
-            entry_point: Some("main"),
+            entry_point: Some(entry),
             compilation_options: default(),
             cache: None,
         });
@@ -30,15 +31,14 @@ impl Kernel {
         &self,
         ctx: &mut RenderContext,
         label: &str,
-        entries: &[wgpu::BindingResource],
+        entries: &[(u32, wgpu::BindingResource)],
         work: UVec2,
         times: Option<(&wgpu::QuerySet, u32)>,
     ) {
         let entries: Vec<_> = entries
             .iter()
-            .enumerate()
             .map(|(i, r)| wgpu::BindGroupEntry {
-                binding: i as u32,
+                binding: *i,
                 resource: r.clone(),
             })
             .collect();
@@ -69,6 +69,7 @@ impl Kernel {
 }
 
 pub(super) struct Device {
+    split: Option<Split>,
     tiles: Kernel,
     groups: Kernel,
     view: Buffer,
@@ -76,6 +77,17 @@ pub(super) struct Device {
     minima: Buffer,
     args: Buffer,
     times: Option<(wgpu::QuerySet, Buffer)>,
+}
+struct Split {
+    project: Kernel,
+    classify: Kernel,
+    regions: Buffer,
+    early_args: Buffer,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Work {
+    tiles: UVec2,
+    groups: UVec2,
 }
 fn buffer(device: &RenderDevice, label: &str, n: u64, usage: U) -> Buffer {
     device.create_buffer(&BufferDescriptor {
@@ -86,8 +98,34 @@ fn buffer(device: &RenderDevice, label: &str, n: u64, usage: U) -> Buffer {
     })
 }
 impl Device {
-    pub fn new(device: &RenderDevice) -> Self {
+    pub(super) fn supports_projection(&self) -> bool {
+        self.split.is_some()
+    }
+    pub fn new(device: &RenderDevice, split: bool) -> Self {
         Self {
+            split: (split && device.limits().max_storage_buffers_per_shader_stage >= 4).then(
+                || Split {
+                    project: Kernel::new(
+                        device.wgpu_device(),
+                        "project current static bounds",
+                        include_str!("groups.wgsl"),
+                        "project",
+                    ),
+                    classify: Kernel::new(
+                        device.wgpu_device(),
+                        "classify projected static bounds",
+                        include_str!("groups.wgsl"),
+                        "classify",
+                    ),
+                    regions: buffer(device, "current projected static bounds", 24, U::STORAGE),
+                    early_args: buffer(
+                        device,
+                        "early-only indexed arguments",
+                        20,
+                        U::STORAGE | U::INDIRECT | U::COPY_SRC,
+                    ),
+                },
+            ),
             times: device
                 .features()
                 .contains(wgpu::Features::TIMESTAMP_QUERY)
@@ -98,12 +136,12 @@ impl Device {
                             .create_query_set(&wgpu::QuerySetDescriptor {
                                 label: Some("static group GPU duration"),
                                 ty: wgpu::QueryType::Timestamp,
-                                count: 4,
+                                count: 6,
                             }),
                         buffer(
                             device,
                             "static group GPU duration",
-                            32,
+                            48,
                             U::QUERY_RESOLVE | U::COPY_SRC,
                         ),
                     )
@@ -112,11 +150,13 @@ impl Device {
                 device.wgpu_device(),
                 "static group depth minima",
                 include_str!("tiles.wgsl"),
+                "main",
             ),
             groups: Kernel::new(
                 device.wgpu_device(),
                 "static group visibility",
                 include_str!("groups.wgsl"),
+                "main",
             ),
             view: buffer(
                 device,
@@ -153,6 +193,18 @@ impl Device {
         candidates: &[u8],
         sample: bool,
     ) -> Option<(Buffer, Option<Buffer>)> {
+        let work = self.upload(ctx, queue, p, size, candidates, None)?;
+        Some(self.classify(ctx, depth, work, None, sample))
+    }
+    pub fn upload(
+        &mut self,
+        ctx: &mut RenderContext,
+        queue: &RenderQueue,
+        p: Mat4,
+        size: UVec2,
+        candidates: &[u8],
+        project_sample: Option<bool>,
+    ) -> Option<Work> {
         let device = ctx.render_device();
         let limits = device.limits();
         let count = u32::try_from(candidates.len() / 48).ok()?;
@@ -185,6 +237,25 @@ impl Device {
                 );
             }
         }
+        if project_sample.is_some() {
+            let split = self.split.as_mut()?;
+            for (buf, stride) in [(&mut split.regions, 24), (&mut split.early_args, 20)] {
+                let n = u64::from(count) * stride;
+                if n > limits.max_storage_buffer_binding_size || n > limits.max_buffer_size {
+                    return None;
+                }
+                if buf.size() < n {
+                    *buf = buffer(
+                        device,
+                        "current two-stage storage",
+                        n.next_power_of_two()
+                            .min(limits.max_storage_buffer_binding_size)
+                            .min(limits.max_buffer_size),
+                        buf.usage(),
+                    );
+                }
+            }
+        }
         let mut uniform = [0u8; 80];
         for (dst, value) in uniform[..64]
             .as_chunks_mut::<4>()
@@ -204,32 +275,81 @@ impl Device {
         }
         queue.write_buffer(&self.view, 0, &uniform);
         queue.write_buffer(&self.candidates, 0, candidates);
+        if let Some(sample) = project_sample {
+            let split = self.split.as_ref()?;
+            split.project.dispatch(
+                ctx,
+                "project current static bounds once",
+                &[
+                    (0, self.view.as_entire_binding()),
+                    (1, self.candidates.as_entire_binding()),
+                    (4, split.regions.as_entire_binding()),
+                ],
+                groups,
+                self.times.as_ref().filter(|_| sample).map(|(q, _)| (q, 4)),
+            );
+        }
+        Some(Work { tiles, groups })
+    }
+    pub fn classify(
+        &self,
+        ctx: &mut RenderContext,
+        depth: &wgpu::TextureView,
+        work: Work,
+        stage: Option<Stage>,
+        sample: bool,
+    ) -> (Buffer, Option<Buffer>) {
         let times = self.times.as_ref().filter(|_| sample);
         self.tiles.dispatch(
             ctx,
             "reduce current static group depth",
             &[
-                wgpu::BindingResource::TextureView(depth),
-                self.minima.as_entire_binding(),
+                (0, wgpu::BindingResource::TextureView(depth)),
+                (1, self.minima.as_entire_binding()),
             ],
-            tiles,
+            work.tiles,
             times.map(|(q, _)| (q, 0)),
         );
-        self.groups.dispatch(
-            ctx,
-            "write current static group arguments",
-            &[
-                self.view.as_entire_binding(),
-                self.candidates.as_entire_binding(),
-                self.minima.as_entire_binding(),
-                self.args.as_entire_binding(),
-            ],
-            groups,
-            times.map(|(q, _)| (q, 2)),
-        );
+        let args = if let Some(stage) = stage {
+            let split = self.split.as_ref().expect("upload verified split support");
+            let args = stage.buffer(&split.early_args, &self.args);
+            split.classify.dispatch(
+                ctx,
+                "classify current projected groups",
+                &[
+                    (0, self.view.as_entire_binding()),
+                    (1, self.candidates.as_entire_binding()),
+                    (2, self.minima.as_entire_binding()),
+                    (3, args.as_entire_binding()),
+                    (4, split.regions.as_entire_binding()),
+                ],
+                work.groups,
+                times.map(|(q, _)| (q, 2)),
+            );
+            args
+        } else {
+            self.groups.dispatch(
+                ctx,
+                "write current static group arguments",
+                &[
+                    (0, self.view.as_entire_binding()),
+                    (1, self.candidates.as_entire_binding()),
+                    (2, self.minima.as_entire_binding()),
+                    (3, self.args.as_entire_binding()),
+                ],
+                work.groups,
+                times.map(|(q, _)| (q, 2)),
+            );
+            &self.args
+        };
         if let Some((q, buf)) = times {
-            ctx.command_encoder().resolve_query_set(q, 0..4, buf, 0);
+            ctx.command_encoder().resolve_query_set(
+                q,
+                0..if stage.is_some() { 6 } else { 4 },
+                buf,
+                0,
+            );
         }
-        Some((self.args.clone(), times.map(|(_, buf)| buf.clone())))
+        (args.clone(), times.map(|(_, buf)| buf.clone()))
     }
 }
