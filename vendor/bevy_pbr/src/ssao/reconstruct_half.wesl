@@ -2,6 +2,7 @@
 
 import bevy_render::view::View;
 import package::ssao::utils::{half_ao_sample_offset, unpack_half_ao_normal};
+@if(AO_GUIDES) import package::ssao::utils::pack_ao_normal;
 
 @group(0) @binding(0) var half_ao_samples: texture_2d<u32>;
 @group(0) @binding(1) var preprocessed_depth: texture_2d<f32>;
@@ -10,6 +11,8 @@ import package::ssao::utils::{half_ao_sample_offset, unpack_half_ao_normal};
 @group(0) @binding(3) var ambient_occlusion: texture_storage_2d<r16float, write>;
 @else
 @group(0) @binding(3) var ambient_occlusion: texture_storage_2d<r32float, write>;
+@if(AO_GUIDES)
+@group(0) @binding(4) var center_normals_probe: texture_storage_2d<r32uint, write>;
 @group(1) @binding(2) var<uniform> view: View;
 
 fn reconstruction_weight(center_depth: f32, center_normal: vec3<f32>, guide: vec2<u32>, offset: vec2<f32>) -> f32 {
@@ -30,10 +33,14 @@ fn reconstruct_half(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let pixel = vec2<i32>(global_id.xy);
     let center_depth = textureLoad(preprocessed_depth, pixel, 0).r;
     if center_depth == 0.0 {
+        @if(AO_GUIDES)
+        textureStore(center_normals_probe, pixel, vec4<u32>(0u));
         textureStore(ambient_occlusion, pixel, vec4<f32>(1.0));
         return;
     }
     let encoded_normal = textureLoad(normals, pixel + vec2<i32>(view.viewport.xy), 0).xyz;
+    @if(AO_GUIDES)
+    textureStore(center_normals_probe, pixel, vec4<u32>(pack_ao_normal(encoded_normal), 0u, 0u, 0u));
     let center_normal = normalize(encoded_normal * 2.0 - 1.0);
     let max_index = vec2<i32>(textureDimensions(half_ao_samples)) - 1;
     let base = vec2<i32>(floor((vec2<f32>(pixel) - 0.5) * 0.5));
