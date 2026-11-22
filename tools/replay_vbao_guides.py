@@ -42,10 +42,11 @@ VARIANTS = {
     "broad_four": (2, 4.0),
     "flat_four": (2, None),
     "broad_nine": (3, 4.0),
+    "alternating_cross_four": (2, None, True),
 }
 
 
-def reconstruct(depth, normal_bits, half, size=2, spatial=1.0):
+def reconstruct(depth, normal_bits, half, size=2, spatial=1.0, alternating_cross=False):
     height, width = depth.shape
     rows, columns = np.indices(depth.shape, dtype=np.int32)
     base_y, base_x = ((rows - 1) // 2, (columns - 1) // 2) if size == 2 else (rows // 2 - 1, columns // 2 - 1)
@@ -54,29 +55,37 @@ def reconstruct(depth, normal_bits, half, size=2, spatial=1.0):
     visibility_sum = np.zeros_like(depth)
     effective_taps = np.zeros_like(depth, dtype=np.uint8)
     weight_squares = np.zeros_like(depth)
-    for y in range(size):
+    if alternating_cross:
+        base_y, base_x = rows // 2, columns // 2
+        py, px = rows & 1, columns & 1
+        horizontal = px == py
+        axis_x, axis_y = horizontal.astype(np.int32), (~horizontal).astype(np.int32)
+        offsets = ((0, 0), (-axis_x, -axis_y), (axis_x, axis_y),
+                   (axis_y * (1 - 2 * px), axis_x * (1 - 2 * py)))
+    else:
+        offsets = tuple((x, y) for y in range(size) for x in range(size))
+    for x, y in offsets:
         tap_y = (base_y + y).clip(0, half.shape[0] - 1)
-        for x in range(size):
-            tap_x = (base_x + x).clip(0, half.shape[1] - 1)
-            guide = half[tap_y, tap_x]
-            normal_offset, packed_depth = guide[..., 0], guide[..., 1]
-            guide_depth = (packed_depth & np.uint32(0xffffff00)).view(np.float32)
-            depth_range = np.float32(0.025) * np.maximum(depth, guide_depth)
-            difference = np.abs(depth - guide_depth)
-            depth_weight = np.clip(1 - difference / np.maximum(depth_range, np.finfo(np.float32).tiny), 0, 1)
-            normal_similarity = (center_normal * decode_normal(normal_offset)).sum(axis=-1)
-            normal_weight = np.clip((normal_similarity - np.float32(0.9)) * 10, 0, 1)
-            weight = depth_weight * normal_weight
-            if spatial is not None:
-                offset = normal_offset >> 30
-                sample_x = np.minimum(width - 1, 2 * tap_x + (offset & 1).astype(np.int32))
-                sample_y = np.minimum(height - 1, 2 * tap_y + (offset >> 1).astype(np.int32))
-                distance = (sample_x - columns) ** 2 + (sample_y - rows) ** 2
-                weight /= (np.float32(spatial) + distance.astype(np.float32))
-            visibility_sum += (packed_depth & 255).astype(np.float32) * weight
-            weight_sum += weight
-            weight_squares += weight * weight
-            effective_taps += weight > np.float32(0.0001)
+        tap_x = (base_x + x).clip(0, half.shape[1] - 1)
+        guide = half[tap_y, tap_x]
+        normal_offset, packed_depth = guide[..., 0], guide[..., 1]
+        guide_depth = (packed_depth & np.uint32(0xffffff00)).view(np.float32)
+        depth_range = np.float32(0.025) * np.maximum(depth, guide_depth)
+        difference = np.abs(depth - guide_depth)
+        depth_weight = np.clip(1 - difference / np.maximum(depth_range, np.finfo(np.float32).tiny), 0, 1)
+        normal_similarity = (center_normal * decode_normal(normal_offset)).sum(axis=-1)
+        normal_weight = np.clip((normal_similarity - np.float32(0.9)) * 10, 0, 1)
+        weight = depth_weight * normal_weight
+        if spatial is not None:
+            offset = normal_offset >> 30
+            sample_x = np.minimum(width - 1, 2 * tap_x + (offset & 1).astype(np.int32))
+            sample_y = np.minimum(height - 1, 2 * tap_y + (offset >> 1).astype(np.int32))
+            distance = (sample_x - columns) ** 2 + (sample_y - rows) ** 2
+            weight /= (np.float32(spatial) + distance.astype(np.float32))
+        visibility_sum += (packed_depth & 255).astype(np.float32) * weight
+        weight_sum += weight
+        weight_squares += weight * weight
+        effective_taps += weight > np.float32(0.0001)
     supported = (depth > 0) & (weight_sum > np.float32(0.0001))
     visible = np.divide(visibility_sum, 255 * weight_sum, out=np.ones_like(depth), where=supported)
     effective = np.divide(weight_sum ** 2, weight_squares, out=np.zeros_like(depth), where=supported)
@@ -144,7 +153,7 @@ def replay(fixture, captured_kernel):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
-    parser.add_argument("--captured-kernel", choices=("exact", "flat_four"), default="exact")
+    parser.add_argument("--captured-kernel", choices=("exact", "flat_four", "alternating_cross_four"), default="exact")
     args = parser.parse_args()
     save(args.fixture / "guide-replay.json", replay(args.fixture, args.captured_kernel))
 
