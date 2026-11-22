@@ -31,6 +31,14 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn request_pixel(self, depth: &mut ViewportDepth, eye: Entity) -> u64 {
+        depth.submit_viewport(
+            eye,
+            Vec2::from_array(self.viewport_uv),
+            self.hdr_control_pixel.map(UVec2::from_array),
+        )
+    }
+
     pub(super) fn max_age(self) -> Duration {
         Duration::from_millis(self.max_age_ms.into())
     }
@@ -249,11 +257,7 @@ pub(super) fn update(
             .scheduled
             .is_none_or(|t| now.duration_since(t) >= cadence)
     {
-        let id = depth.submit_viewport(
-            eye,
-            Vec2::from_array(settings.viewport_uv),
-            settings.hdr_control_pixel.map(UVec2::from_array),
-        );
+        let id = settings.request_pixel(&mut depth, eye);
         receiver.pending = Some((id, now));
         receiver.scheduled = Some(now);
     }
