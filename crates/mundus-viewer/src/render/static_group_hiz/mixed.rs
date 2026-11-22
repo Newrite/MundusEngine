@@ -42,6 +42,7 @@ pub(super) fn install(render: &mut bevy::app::SubApp) {
             elapsed_ns: default(),
             indexed_runs: default(),
         })
+        .add_systems(ExtractSchedule, reset_observation)
         .add_systems(
             Core3d,
             arm.in_set(Core3dSystems::Prepass)
@@ -60,6 +61,36 @@ type MixedEye = (
     With<DepthPrepass>,
     With<NoIndirectDrawing>,
 );
+// A released or portal-owned camera may never run arm/finish on the next frame.
+fn reset_observation(mut sample: ResMut<Sample>, mut loops: ResMut<BinnedDrawLoopTiming>) {
+    sample.0 = None;
+    loops.view = Entity::PLACEHOLDER;
+}
+
+#[cfg(test)]
+#[test]
+fn new_extraction_disarms_a_missing_or_portal_owned_eye() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    let old_eye = world.spawn_empty().id();
+    world.insert_resource(Sample(Some(Arc::new(Ready::default()))));
+    world.insert_resource(BinnedDrawLoopTiming {
+        view: old_eye,
+        phases: [
+            TypeId::of::<Opaque3dDeferred>(),
+            TypeId::of::<AlphaMask3dDeferred>(),
+        ],
+        elapsed_ns: default(),
+        indexed_runs: default(),
+    });
+    world.run_system_once(reset_observation).unwrap();
+    assert!(world.resource::<Sample>().0.is_none());
+    assert_eq!(
+        world.resource::<BinnedDrawLoopTiming>().view,
+        Entity::PLACEHOLDER
+    );
+}
+
 fn arm(
     view: ViewQuery<&ExtractedView, MixedEye>,
     state: Res<Extracted>,
@@ -71,8 +102,6 @@ fn arm(
     if Some(view.into_inner().retained_view_entity) != state.eye {
         return;
     }
-    sample.0 = None;
-    loops.view = Entity::PLACEHOLDER;
     if !state.sample {
         return;
     }
