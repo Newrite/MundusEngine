@@ -1,9 +1,19 @@
 //! Optional copy of the recorder timestamp readback, including opt-in producer intervals.
 use std::sync::atomic::{AtomicU8, Ordering};
 
+/// Main-world camera identity captured while its actual schedule was running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RawGpuView {
+    pub role: &'static str,
+    pub camera: u64,
+    pub eye: Option<u64>,
+    pub generation: Option<u64>,
+}
+
 /// One closed recorder span. Ordinals are closure order, not GPU execution order.
 #[derive(Debug)]
 pub struct RawGpuSpan {
+    pub view: Option<RawGpuView>,
     pub ordinal: usize,
     /// Subsystem explicitly recorded on a pending command encoder by its producer.
     pub pending_owner: Option<&'static str>,

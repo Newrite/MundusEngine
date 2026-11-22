@@ -27,6 +27,7 @@ use std::{
 };
 
 mod lighting;
+mod views;
 
 const CAPACITY: usize = 8;
 
@@ -126,6 +127,7 @@ impl Drop for Capture {
 pub(crate) fn install(app: &mut App, dir: &Path) -> io::Result<JoinHandle<io::Result<()>>> {
     let csv = BufWriter::new(File::create(dir.join("gpu_pass_rows.csv"))?);
     let summary = File::create(dir.join("gpu_pass_rows_summary.json"))?;
+    let view_csv = BufWriter::new(File::create(dir.join("gpu_view_rows.csv"))?);
     // One scratch byte per flight row on disk lets reordered callbacks and
     // failed queue offers be reconciled without retaining the flight in memory.
     let ledger = tempfile::tempfile_in(dir)?;
@@ -134,7 +136,7 @@ pub(crate) fn install(app: &mut App, dir: &Path) -> io::Result<JoinHandle<io::Re
     let writer_counts = counts.clone();
     let worker = thread::Builder::new()
         .name("gpu-pass-rows".into())
-        .spawn(move || write_stream(rx, csv, ledger, summary, &writer_counts))?;
+        .spawn(move || write_stream(rx, csv, ledger, summary, &writer_counts, view_csv))?;
     let owns_recorder = !app.is_plugin_added::<RenderDiagnosticsPlugin>();
     if owns_recorder {
         app.add_plugins(RenderDiagnosticsPlugin);
@@ -142,6 +144,7 @@ pub(crate) fn install(app: &mut App, dir: &Path) -> io::Result<JoinHandle<io::Re
     app.insert_resource(Expected(counts.clone()))
         .add_systems(Last, count_rows);
     let rtgi = RtgiFrame::for_app(app);
+    views::install(app.sub_app_mut(RenderApp));
     app.sub_app_mut(RenderApp)
         .insert_resource(RawGpuPassSpans::new(owns_recorder))
         .insert_resource(rtgi)
@@ -257,7 +260,9 @@ fn write_stream(
     mut ledger: impl Read + Write + Seek,
     summary: impl Write,
     counts: &Counts,
+    mut view_csv: impl Write,
 ) -> io::Result<()> {
+    views::header(&mut view_csv)?;
     writeln!(
         csv,
         "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action,job_id,rtgi_status,rtgi_command_union_ticks,rtgi_environment_status,rtgi_environment_union_ticks,rtgi_expected_spans,rtgi_range_upload_bytes,atmosphere_lut_status,atmosphere_lut_union_ticks,atmosphere_lut_views,atmosphere_lut_ready,transmittance_lut_dispatches,multiscattering_lut_dispatches,sky_view_lut_dispatches,aerial_view_lut_dispatches"
@@ -291,6 +296,7 @@ fn write_stream(
         let lut_status = luts.err().unwrap_or("ok");
         *lut_status_counts.entry(lut_status).or_default() += 1;
         let environment = lighting::environment_ticks(&result, tag.submission.is_ok());
+        views::emit(&mut view_csv, tag, &result)?;
         let (queue_id, submission_id, submit_status) = match tag.submission {
             Ok(observed) => (
                 observed.queue_id.to_string(),
@@ -426,6 +432,7 @@ fn write_stream(
     }
     csv.flush()?;
     *lut_status_counts.entry("unobserved").or_default() += gaps;
+    view_csv.flush()?;
     frame_status_counts.insert("observation_gap", gaps);
     *submission_counts
         .entry("missing_submit_boundary")
@@ -472,6 +479,7 @@ mod tests {
         for (row, serial) in [(3, 41), (1, 39)] {
             let spans = (0..2)
                 .map(|ordinal| RawGpuSpan {
+                    view: None,
                     ordinal,
                     job_id: None,
                     pending_owner: Some("environment_map_filter"),
@@ -505,7 +513,7 @@ mod tests {
         }
         drop(tx);
         let (mut csv, mut summary) = (Vec::new(), Vec::new());
-        write_stream(rx, &mut csv, Cursor::new(Vec::new()), &mut summary, &counts).unwrap();
+        write_stream(rx, &mut csv, Cursor::new(Vec::new()), &mut summary, &counts, io::sink()).unwrap();
         let csv = String::from_utf8(csv).unwrap();
         let rows = csv
             .lines()
@@ -566,6 +574,7 @@ mod tests {
             (Some("environment_map_filter"), None, 10, 30),
         ]
         .map(|(pending_owner, job_id, b, e)| RawGpuSpan {
+            view: None,
             ordinal: 0,
             pending_owner,
             job_id,
@@ -604,6 +613,7 @@ mod tests {
             Cursor::new(Vec::new()),
             &mut summary,
             &Counts::default(),
+            io::sink(),
         )
         .unwrap();
         let csv = String::from_utf8(csv).unwrap();

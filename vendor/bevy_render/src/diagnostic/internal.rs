@@ -20,8 +20,8 @@ use wgpu::{
 
 use crate::renderer::{wgpu_wrapper, RenderAdapterInfo, RenderDevice, RenderQueue};
 
-use super::raw_spans::{map_poll, tick_status, MapPoll, RawCallback, RawGpuSpan, RawGpuSpans};
 use super::RecordDiagnostics;
+use super::raw_spans::{map_poll, tick_status, MapPoll, RawCallback, RawGpuSpan, RawGpuSpans, RawGpuView};
 
 // buffer offset must be divisible by 256, so this constant must be divisible by 32 (=256/8)
 const MAX_TIMESTAMP_QUERIES: u32 = 256;
@@ -64,6 +64,36 @@ impl DiagnosticsRecorder {
         }
     }
 
+    /// The driver changes CurrentView synchronously, after the preceding
+    /// schedule has flushed its encoders. Both boundary encoders enter the
+    /// same pending queue as the view. The capture verifies the actual drain.
+    pub fn begin_camera(&self, encoder: &mut CommandEncoder, view: RawGpuView) {
+        let mut frame = self.current_frame_lock();
+        frame.active_view = Some(view);
+        frame.begin_time_span(encoder, "camera_schedule".into(), None);
+        let mut envelope = frame.open_spans.pop().unwrap();
+        envelope.pending_owner = Some("camera_schedule");
+        frame.camera_span = Some(envelope);
+    }
+
+    pub fn end_camera(&self, encoder: &mut CommandEncoder) {
+        let mut frame = self.current_frame_lock();
+        if let Some(mut envelope) = frame.camera_span.take() {
+            envelope.end_timestamp_index = frame.write_timestamp(encoder, false);
+            envelope.end_instant = Some(Instant::now());
+            frame.closed_spans.push(envelope);
+        }
+        frame.active_view = None;
+    }
+
+    /// Explicitly owned render or compute work outside the camera schedule.
+    pub fn camera_job<P: Pass>(&self, pass: &mut P, name: &'static str, view: RawGpuView)
+        -> super::PassSpanGuard<'_, Self, P> {
+        let mut frame = self.current_frame_lock();
+        frame.begin_pass(pass, name.into(), Some("camera_job"));
+        frame.open_spans.last_mut().unwrap().view = Some(view);
+        super::PassSpanGuard { recorder: self, name: name.into(), marker: core::marker::PhantomData }
+    }
     pub(super) fn skip_saturated_raw_frame(&mut self) -> bool {
         if self.0.submitted_frames.len() < 8 {
             return false;
@@ -259,6 +289,7 @@ impl RecordDiagnostics for DiagnosticsRecorder {
 }
 
 struct SpanRecord {
+    view: Option<RawGpuView>,
     thread_id: ThreadId,
     pending_owner: Option<&'static str>,
     job_id: Option<u64>,
@@ -272,6 +303,8 @@ struct SpanRecord {
 }
 
 struct FrameData {
+    active_view: Option<RawGpuView>,
+    camera_span: Option<SpanRecord>,
     device: Device,
     timestamps_query_set: Option<QuerySet>,
     num_timestamps: u32,
@@ -348,6 +381,8 @@ impl FrameData {
         };
 
         FrameData {
+            active_view: None,
+            camera_span: None,
             device: wgpu_device.clone(),
             timestamps_query_set,
             num_timestamps: 0,
@@ -374,6 +409,8 @@ impl FrameData {
     }
 
     fn begin(&mut self) {
+        self.active_view = None;
+        self.camera_span = None;
         self.num_timestamps = 0;
         self.num_pipeline_statistics = 0;
         self.path_components.clear();
@@ -445,6 +482,7 @@ impl FrameData {
         self.path_components.push(name);
 
         self.open_spans.push(SpanRecord {
+            view: self.active_view,
             thread_id,
             pending_owner: None,
             job_id: None,
@@ -721,6 +759,7 @@ impl FrameData {
                     "missing_timestamp_query"
                 };
                 result.spans.push(RawGpuSpan {
+                    view: span.view,
                     ordinal,
                     pending_owner: span.pending_owner,
                     job_id: span.job_id,
