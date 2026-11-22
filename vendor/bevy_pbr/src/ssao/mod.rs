@@ -399,7 +399,7 @@ impl FromWorld for SsaoPipelines {
             .create_texture_with_data(
                 render_queue,
                 &(TextureDescriptor {
-                    label: Some("ssao_hilbert_index_lut"),
+                    label: Some("mundus.lighting/ao/hilbert_lut"),
                     size: Extent3d {
                         width: HILBERT_WIDTH as u32,
                         height: HILBERT_WIDTH as u32,
@@ -706,7 +706,7 @@ fn prepare_ssao_textures(
         let preprocessed_depth_texture = texture_cache.get(
             &render_device,
             TextureDescriptor {
-                label: Some("ssao_preprocessed_depth_texture"),
+                label: Some("mundus.lighting/ao/depth_pyramid"),
                 size,
                 mip_level_count: 5,
                 sample_count: 1,
@@ -739,13 +739,13 @@ fn prepare_ssao_textures(
         let intermediate = match ssao_settings.resolution {
             ScreenSpaceAmbientOcclusionResolution::Full => SsaoIntermediate::Full {
                 ssao_noisy: texture(
-                    "ssao_noisy_texture",
+                    "mundus.lighting/ao/full_noisy",
                     size,
                     pipelines.depth_format,
                     TextureUsages::empty(),
                 ),
                 depth_differences: texture(
-                    "ssao_depth_differences_texture",
+                    "mundus.lighting/ao/full_depth_differences",
                     size,
                     TextureFormat::R32Uint,
                     TextureUsages::empty(),
@@ -753,7 +753,7 @@ fn prepare_ssao_textures(
             },
             ScreenSpaceAmbientOcclusionResolution::Half => SsaoIntermediate::Half {
                 samples: texture(
-                    "ssao_half_samples_texture",
+                    "mundus.lighting/ao/half_samples",
                     ssao_settings
                         .resolution
                         .evaluation_size(physical_viewport_size)
@@ -777,7 +777,7 @@ fn prepare_ssao_textures(
         } else {
             TextureUsages::empty()
         };
-        let ssao_texture = texture("ssao_texture", size, pipelines.depth_format, copy_usage);
+        let ssao_texture = texture("mundus.lighting/ao/visibility", size, pipelines.depth_format, copy_usage);
 
         let mut settings_uniform_buffer = encase::UniformBuffer::new(Vec::new());
         settings_uniform_buffer
@@ -788,7 +788,7 @@ fn prepare_ssao_textures(
             .unwrap();
 
         let settings_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("ssao_settings_buffer"),
+            label: Some("mundus.lighting/ao/settings"),
             contents: settings_uniform_buffer.as_ref(),
             usage: BufferUsages::UNIFORM,
         });
