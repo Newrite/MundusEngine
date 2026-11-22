@@ -39,6 +39,7 @@ pub(super) fn run(
     cases: Vec<Case>,
     source: &ShadowPageSource,
     low_sun: bool,
+    alpha_tail: Option<u32>,
 ) -> Result<Vec<Report>, Box<dyn Error>> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
@@ -61,7 +62,11 @@ pub(super) fn run(
     let name = adapter.get_info().name;
     cases
         .into_iter()
-        .map(|case| dispatch(&device, &queue, &pipeline, case, source, low_sun, &name))
+        .map(|case| {
+            dispatch(
+                &device, &queue, &pipeline, case, source, low_sun, &name, alpha_tail,
+            )
+        })
         .collect()
 }
 
@@ -73,6 +78,7 @@ fn dispatch(
     source: &ShadowPageSource,
     low_sun: bool,
     adapter: &str,
+    alpha_tail: Option<u32>,
 ) -> Result<Report, Box<dyn Error>> {
     let poses = case.bounds.len().max(1) as u64;
     let spans = case.spans.len().max(1) as u64;
@@ -210,6 +216,7 @@ fn dispatch(
                 &case.ranges,
                 &counts,
                 &compact,
+                alpha_tail,
             )
         })
         .transpose()?;

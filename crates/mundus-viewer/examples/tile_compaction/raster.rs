@@ -9,7 +9,7 @@ use wgpu::util::DeviceExt;
 
 const SIDE: u32 = 134;
 const WORD_BYTES: u64 = SIDE as u64 * SIDE as u64 * 4;
-const TIMING_BYTES: u64 = 80;
+const TIMING_BYTES: u64 = 96;
 const STAGE_LIMIT: u64 = 32 << 20;
 #[cfg(test)]
 const RASTER_SHADER: &str = include_str!("../../src/render/shadow_lod/tile_raster.wgsl");
@@ -30,6 +30,20 @@ pub(super) struct RasterReport {
     chunk_draw_commands: [usize; 2],
     chunk_raw_ticks: [u64; 4],
     chunk_gpu_duration_ns: [f64; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alpha_tail: Option<TailReport>,
+}
+
+#[derive(Serialize)]
+struct TailReport {
+    first_mip: u32,
+    full_chain_nearer_words: usize,
+    tail_nearer_words: usize,
+    full_chain_fills_tail_clear_words: usize,
+    tail_fills_full_chain_clear_words: usize,
+    draw_commands: usize,
+    raw_ticks: [u64; 2],
+    gpu_duration_ns: f64,
 }
 
 struct Mesh {
@@ -44,6 +58,7 @@ pub(super) struct RasterReadback {
     resource_bytes: u64,
     draw_commands: [usize; 3],
     chunk_draw_commands: [usize; 2],
+    alpha_tail: Option<(u32, usize)>,
 }
 
 pub(super) fn encode(
@@ -55,10 +70,12 @@ pub(super) fn encode(
     ranges: &[Range<usize>],
     counts: &wgpu::Buffer,
     compacted: &wgpu::Buffer,
+    alpha_tail: Option<u32>,
 ) -> Result<RasterReadback, Box<dyn Error>> {
     let pipeline = crate::tile_pipeline::depth_pipeline(device);
 
-    let mut resource_bytes = 6 * WORD_BYTES + 2 * TIMING_BYTES + 64;
+    let mut resource_bytes =
+        (6 + u64::from(alpha_tail.is_some())) * WORD_BYTES + 2 * TIMING_BYTES + 64;
     charge(
         &mut resource_bytes,
         52 * inputs.affines.len() as u64 + 20 * inputs.keys.len() as u64,
@@ -133,13 +150,17 @@ pub(super) fn encode(
             CasterAlpha::Mask { cutoff, texture } => (f32::from_bits(cutoff), texture),
         };
         if let std::collections::btree_map::Entry::Vacant(entry) = materials.entry(key.alpha) {
-            let view =
-                match alpha_images.entry(texture) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                        upload_image(device, queue, source, texture, &mut resource_bytes)?,
-                    ),
-                };
+            let view = match alpha_images.entry(texture) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(upload_image(
+                    device,
+                    queue,
+                    source,
+                    texture,
+                    alpha_tail,
+                    &mut resource_bytes,
+                )?),
+            };
             charge(&mut resource_bytes, 16)?;
             let params = initialized(
                 device,
@@ -147,25 +168,33 @@ pub(super) fn encode(
                 &floats([cutoff, 0., 0., 0.]),
                 wgpu::BufferUsages::UNIFORM,
             );
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("fixed cooked shadow alpha bind group"),
-                layout: &pipeline.get_bind_group_layout(1),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            });
-            entry.insert(group);
+            let bind = |view| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("fixed cooked shadow alpha bind group"),
+                    layout: &pipeline.get_bind_group_layout(1),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: params.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                })
+            };
+            let full = bind(&view[0]);
+            let tail = if alpha_tail.is_some() && texture.is_some() {
+                bind(&view[1])
+            } else {
+                full.clone()
+            };
+            entry.insert([full, tail]);
         }
         commands.extend(
             [mesh.count, 0, 0, 0, u32::try_from(range.start)?]
@@ -184,13 +213,7 @@ pub(super) fn encode(
     for draw in 0..inputs.keys.len() as u64 {
         encoder.copy_buffer_to_buffer(counts, 4 * draw, &indirect, 20 * draw + 4, 4);
     }
-    let views = [
-        "unculled packed reference",
-        "GPU-compacted packed depth",
-        "opaque-only negative control",
-        "packed tile depth accumulated across passes",
-    ]
-    .map(|label| {
+    let make_depth = |label| {
         device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -208,15 +231,33 @@ pub(super) fn encode(
                 view_formats: &[],
             })
             .create_view(&default())
+    };
+    let mut views = [
+        "unculled packed reference",
+        "GPU-compacted packed depth",
+        "opaque-only negative control",
+        "packed tile depth accumulated across passes",
+    ]
+    .map(make_depth)
+    .to_vec();
+    views.push(if alpha_tail.is_some() {
+        make_depth("packed depth with a streamed alpha mip tail")
+    } else {
+        views[0].clone()
     });
     let query = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some("packed depth raster ticks"),
         ty: wgpu::QueryType::Timestamp,
-        count: 10,
+        count: if alpha_tail.is_some() { 12 } else { 10 },
     });
-    let mut draw_commands = [0; 5];
-    for (pass_index, count) in draw_commands.iter_mut().enumerate() {
-        let depth = &views[pass_index.min(3)];
+    let mut draw_commands = [0; 6];
+    let pass_count = 5 + usize::from(alpha_tail.is_some());
+    for (pass_index, count) in draw_commands.iter_mut().enumerate().take(pass_count) {
+        let depth = &views[if pass_index == 5 {
+            4
+        } else {
+            pass_index.min(3)
+        }];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("packed tile depth"),
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -257,7 +298,7 @@ pub(super) fn encode(
                 unreachable!()
             };
             let mesh = &meshes[&mesh];
-            pass.set_bind_group(1, &materials[&key.alpha], &[]);
+            pass.set_bind_group(1, &materials[&key.alpha][usize::from(pass_index == 5)], &[]);
             pass.set_vertex_buffer(0, mesh.vertex.slice(..));
             pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
             if pass_index == 1 {
@@ -279,6 +320,7 @@ pub(super) fn encode(
         &query,
         resource_bytes,
         draw_commands,
+        alpha_tail,
     )
 }
 
@@ -329,8 +371,9 @@ fn upload_image(
     queue: &wgpu::Queue,
     source: &ShadowPageSource,
     slot: Option<usize>,
+    alpha_tail: Option<u32>,
     bytes: &mut u64,
-) -> Result<wgpu::TextureView, Box<dyn Error>> {
+) -> Result<[wgpu::TextureView; 2], Box<dyn Error>> {
     let (width, height, mip_count, data) = if let Some(slot) = slot {
         let mip = source.alpha_tail(slot).ok_or("missing cooked alpha tail")?;
         charge(bytes, mip.range.end)?;
@@ -363,7 +406,24 @@ fn upload_image(
         wgpu::util::TextureDataOrder::MipMajor,
         &data,
     );
-    Ok(texture.create_view(&default()))
+    let first_mip = if slot.is_some() {
+        alpha_tail.unwrap_or(0)
+    } else {
+        0
+    };
+    if first_mip >= mip_count {
+        return Err("requested streamed alpha tail starts beyond its cooked mip chain".into());
+    }
+    let full = texture.create_view(&default());
+    let tail = if first_mip == 0 {
+        full.clone()
+    } else {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: first_mip,
+            ..default()
+        })
+    };
+    Ok([full, tail])
 }
 
 fn charge(total: &mut u64, bytes: u64) -> Result<(), &'static str> {
@@ -394,10 +454,11 @@ fn initialized(
 fn comparison(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
-    views: &[wgpu::TextureView; 4],
+    views: &[wgpu::TextureView],
     query: &wgpu::QuerySet,
     resource_bytes: u64,
-    commands: [usize; 5],
+    commands: [usize; 6],
+    alpha_tail: Option<u32>,
 ) -> Result<RasterReadback, Box<dyn Error>> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("packed depth counterfactual comparison"),
@@ -443,7 +504,7 @@ fn comparison(
         })
         .collect();
     entries.push(wgpu::BindGroupEntry {
-        binding: 4,
+        binding: 5,
         resource: result.as_entire_binding(),
     });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -457,9 +518,10 @@ fn comparison(
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(SIDE.div_ceil(8), SIDE.div_ceil(8), 1);
     }
-    encoder.resolve_query_set(query, 0..10, &resolved, 0);
+    let count = if alpha_tail.is_some() { 12 } else { 10 };
+    encoder.resolve_query_set(query, 0..count, &resolved, 0);
     encoder.copy_buffer_to_buffer(&result, 0, &mapped, 0, WORD_BYTES);
-    encoder.copy_buffer_to_buffer(&resolved, 0, &mapped, WORD_BYTES, TIMING_BYTES);
+    encoder.copy_buffer_to_buffer(&resolved, 0, &mapped, WORD_BYTES, u64::from(count) * 8);
     let (send, signal) = mpsc::sync_channel(1);
     encoder.map_buffer_on_submit(&mapped, wgpu::MapMode::Read, .., move |result| {
         let _ = send.send(result);
@@ -469,7 +531,8 @@ fn comparison(
         signal,
         resource_bytes,
         draw_commands: commands[..3].try_into()?,
-        chunk_draw_commands: commands[3..].try_into()?,
+        chunk_draw_commands: commands[3..5].try_into()?,
+        alpha_tail: alpha_tail.map(|mip| (mip, commands[5])),
     })
 }
 
@@ -478,7 +541,8 @@ impl RasterReadback {
         self.signal.recv_timeout(Duration::from_secs(1))??;
         let mapped = self.mapped.slice(..).get_mapped_range()?;
         let (words, ticks) = mapped.split_at(WORD_BYTES as usize);
-        let (raster_ticks, chunk_ticks) = ticks.split_at(48);
+        let (raster_ticks, rest) = ticks.split_at(48);
+        let (chunk_ticks, alpha_ticks) = rest.split_at(32);
         let decode_tick = |bytes: &[u8], i: usize| {
             u64::from_le_bytes(bytes[8 * i..8 * (i + 1)].try_into().unwrap())
         };
@@ -496,6 +560,20 @@ impl RasterReadback {
             chunk_draw_commands: self.chunk_draw_commands,
             chunk_raw_ticks: std::array::from_fn(|i| decode_tick(chunk_ticks, i)),
             chunk_gpu_duration_ns: [0.; 2],
+            alpha_tail: self.alpha_tail.map(|(first_mip, draw_commands)| {
+                let raw_ticks = [decode_tick(alpha_ticks, 0), decode_tick(alpha_ticks, 1)];
+                TailReport {
+                    first_mip,
+                    full_chain_nearer_words: 0,
+                    tail_nearer_words: 0,
+                    full_chain_fills_tail_clear_words: 0,
+                    tail_fills_full_chain_clear_words: 0,
+                    draw_commands,
+                    raw_ticks,
+                    gpu_duration_ns: raw_ticks[1].saturating_sub(raw_ticks[0]) as f64
+                        * f64::from(period),
+                }
+            }),
         };
         for word in words.chunks_exact(4) {
             let flags = u32::from_le_bytes(word.try_into().unwrap());
@@ -503,6 +581,12 @@ impl RasterReadback {
             result.opaque_control_difference_words += usize::from(flags & 2 != 0);
             result.reference_words += usize::from(flags & 4 != 0);
             result.chunked_difference_words += usize::from(flags & 8 != 0);
+            if let Some(tail) = &mut result.alpha_tail {
+                tail.full_chain_nearer_words += usize::from(flags & 16 != 0);
+                tail.tail_nearer_words += usize::from(flags & 32 != 0);
+                tail.full_chain_fills_tail_clear_words += usize::from(flags & 64 != 0);
+                tail.tail_fills_full_chain_clear_words += usize::from(flags & 128 != 0);
+            }
         }
         result.gpu_duration_ns = std::array::from_fn(|i| {
             result.raw_ticks[2 * i + 1].saturating_sub(result.raw_ticks[2 * i]) as f64
@@ -521,6 +605,13 @@ impl RasterReadback {
                 .chunk_draw_commands
                 .into_iter()
                 .all(|count| count > 0)
+            && result.alpha_tail.as_ref().is_none_or(|tail| {
+                tail.draw_commands == result.draw_commands[0]
+                    && tail.gpu_duration_ns.is_finite()
+                    && tail.gpu_duration_ns > 0.
+                    && (tail.first_mip != 0
+                        || (tail.full_chain_nearer_words == 0 && tail.tail_nearer_words == 0))
+            })
             && result
                 .gpu_duration_ns
                 .into_iter()

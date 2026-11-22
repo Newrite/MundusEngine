@@ -44,11 +44,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     let output = args.next().ok_or("expected new JSON report path")?;
     let mut low_sun = false;
     let mut depth_proof = false;
-    for flag in args {
+    let mut alpha_tail = None;
+    while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--five-degrees") if !low_sun => low_sun = true,
             Some("--depth-proof") if !depth_proof => depth_proof = true,
-            _ => return Err("expected --five-degrees and/or --depth-proof".into()),
+            Some("--alpha-tail") if alpha_tail.is_none() => {
+                let value = args
+                    .next()
+                    .ok_or("expected a cooked base mip after --alpha-tail")?;
+                alpha_tail = Some(value.to_str().ok_or("invalid cooked base mip")?.parse()?);
+            }
+            _ => return Err("expected --five-degrees, --depth-proof or --alpha-tail MIP".into()),
         }
     }
     let source = tile_payload::ShadowPageSource::open(
@@ -62,7 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let grid = Arc::new(inputs::grid(low_sun)?);
-    let cases = inputs::cases(&source, grid, low_sun, depth_proof)?;
+    let cases = inputs::cases(&source, grid, low_sun, depth_proof || alpha_tail.is_some())?;
     if !cases
         .iter()
         .any(|case| case.kind == "dense" && !case.bounds.is_empty())
@@ -72,7 +79,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("expected a dense and an authoritatively empty cooked column".into());
     }
-    let results = gpu::run(cases, &source, low_sun)?;
+    let results = gpu::run(cases, &source, low_sun, alpha_tail)?;
     let accepted = results.iter().all(|report| report.accepted);
     let file = OpenOptions::new()
         .write(true)
