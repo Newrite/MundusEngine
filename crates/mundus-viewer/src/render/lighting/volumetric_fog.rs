@@ -70,7 +70,7 @@ pub(in crate::render) fn initialize_support(app: &mut App) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ActiveFog {
+pub(crate) struct ActiveFog {
     camera: Entity,
     sun: Entity,
     spot: Option<Entity>,
