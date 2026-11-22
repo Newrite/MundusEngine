@@ -1,11 +1,11 @@
 use bevy::{
-    camera::{
-        CameraProjection, Hdr, MainPassResolutionOverride, primitives::Sphere,
-        visibility::RenderLayers,
-    },
+    camera::{Hdr, MainPassResolutionOverride, primitives::Sphere, visibility::RenderLayers},
     core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
     light::{VolumetricFog, VolumetricLight},
-    pbr::{MAX_CASCADES_PER_LIGHT, SunVolumetricFog, SunVolumetricFogResolution},
+    pbr::{
+        CORE_3D_SHADOW_MAP_FORMAT, MAX_CASCADES_PER_LIGHT, SunVolumetricFog,
+        SunVolumetricFogResolution,
+    },
     prelude::*,
     render::renderer::{RenderAdapter, RenderDevice},
 };
@@ -14,7 +14,7 @@ use crate::{
     config::lighting::{
         AppliedVolumetricFog, FogViewRequirement, LightingSettings, VolumetricFogCapabilities,
         VolumetricFogObservation, VolumetricFogResolution, VolumetricFogSettings,
-        VolumetricLocalLight, VolumetricWaterPrefix,
+        VolumetricLocalLight, VolumetricSunLight, VolumetricWaterPrefix,
     },
     environment::{AuthoredShadows, AuthoredVolumetricSpot},
     render::{MainEye, water::WaterBounds},
@@ -45,12 +45,15 @@ pub(in crate::render) fn initialize_support(app: &mut App) {
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                     )
             };
-            let full_resolution = limits.max_texture_array_layers >= MAX_CASCADES_PER_LIGHT as u32
-                && adapter
-                    .get_downlevel_capabilities()
-                    .flags
-                    .contains(wgpu::DownlevelFlags::COMPARISON_SAMPLERS)
-                && supports_render_texture(CORE_3D_DEPTH_FORMAT);
+            let compare_shadows = adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPARISON_SAMPLERS)
+                && supports_render_texture(CORE_3D_SHADOW_MAP_FORMAT);
+            let shadowed_sun =
+                compare_shadows && limits.max_texture_array_layers >= MAX_CASCADES_PER_LIGHT as u32;
+            let shadowed_spot = compare_shadows && limits.max_texture_array_layers > 0;
+            let full_resolution = supports_render_texture(CORE_3D_DEPTH_FORMAT);
             let half_resolution = full_resolution
                 && limits.max_color_attachments >= 2
                 && limits.max_color_attachment_bytes_per_sample >= 12
@@ -63,6 +66,8 @@ pub(in crate::render) fn initialize_support(app: &mut App) {
                 full_resolution,
                 half_resolution,
                 transparent_water,
+                shadowed_sun,
+                shadowed_spot,
             }
         });
     app.insert_resource(supported)
@@ -72,7 +77,7 @@ pub(in crate::render) fn initialize_support(app: &mut App) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ActiveFog {
     camera: Entity,
-    sun: Entity,
+    sun: Option<Entity>,
     spot: Option<Entity>,
     settings: VolumetricFogSettings,
     water_plane_height: Option<f32>,
@@ -81,6 +86,7 @@ pub(crate) struct ActiveFog {
 impl ActiveFog {
     fn medium_matches(self, new: Self) -> bool {
         self.camera == new.camera
+            && self.sun.is_some() == new.sun.is_some()
             && self.spot == new.spot
             && self.water_plane_height == new.water_plane_height
             && VolumetricFogSettings {
@@ -92,7 +98,7 @@ impl ActiveFog {
 
 #[expect(
     clippy::type_complexity,
-    reason = "Main view and authored sun components"
+    reason = "Main view and authored light components"
 )]
 pub(crate) fn apply(
     mut commands: Commands,
@@ -133,7 +139,10 @@ pub(crate) fn apply(
         if requested.extinction_per_meter == 0.0 {
             return Err(ZeroExtinction);
         }
-        if !support.supports(requested.resolution) {
+        let local_requested = requested.local_light_budget == 1;
+        if !support.supports(requested.resolution)
+            || !(support.shadowed_sun || (local_requested && support.shadowed_spot))
+        {
             return Err(UnsupportedDevice);
         }
         let camera = camera.ok_or(UnsupportedView(FogViewRequirement::MainCamera))?;
@@ -159,11 +168,16 @@ pub(crate) fn apply(
                 && light.illuminance > 0.0
                 && layers.intersects(sun_layers)
         });
-        let (sun, ..) = eligible.next().ok_or(MissingSun)?;
-        if eligible.next().is_some() {
-            return Err(MultipleSuns);
-        }
-        let spot = (requested.local_light_budget == 1)
+        let (sun, sun_light) = if support.shadowed_sun {
+            match (eligible.next(), eligible.next()) {
+                (Some((sun, ..)), None) => (Some(sun), VolumetricSunLight::ShadowedSun),
+                (Some(_), Some(_)) => (None, VolumetricSunLight::MultipleSuns),
+                _ => (None, VolumetricSunLight::NoEligibleSun),
+            }
+        } else {
+            (None, VolumetricSunLight::UnsupportedDevice)
+        };
+        let spot = (local_requested && support.shadowed_spot)
             .then(|| {
                 select_spot(
                     projection,
@@ -174,11 +188,24 @@ pub(crate) fn apply(
                 )
             })
             .flatten();
-        let local_light = match (requested.local_light_budget, spot) {
-            (0, _) => VolumetricLocalLight::Disabled,
-            (_, Some(_)) => VolumetricLocalLight::ShadowedSpot,
-            (_, None) => VolumetricLocalLight::NoEligibleSpot,
+        let local_light = match (local_requested, support.shadowed_spot, spot) {
+            (false, _, _) => VolumetricLocalLight::Disabled,
+            (true, false, _) => VolumetricLocalLight::UnsupportedDevice,
+            (true, true, Some(_)) => VolumetricLocalLight::ShadowedSpot,
+            (true, true, None) => VolumetricLocalLight::NoEligibleSpot,
         };
+        if sun.is_none() && spot.is_none() {
+            return Err(if local_requested {
+                NoEligibleLight {
+                    sun: sun_light,
+                    local_light,
+                }
+            } else if sun_light == VolumetricSunLight::MultipleSuns {
+                MultipleSuns
+            } else {
+                MissingSun
+            });
+        }
         let heights = water
             .iter()
             .filter(|(_, surface_layers)| surface_layers.intersects(layers))
@@ -230,6 +257,7 @@ pub(crate) fn apply(
                 settings,
                 march_pixels,
                 water,
+                sun: sun_light,
                 local_light,
             },
         ))
@@ -252,8 +280,9 @@ pub(crate) fn apply(
         {
             camera.remove::<(VolumetricFog, SunVolumetricFog)>();
         }
-        if new.is_none_or(|new| new.sun != old.sun)
-            && let Ok(mut sun) = commands.get_entity(old.sun)
+        if let Some(old_sun) = old.sun
+            && new.and_then(|active| active.sun) != Some(old_sun)
+            && let Ok(mut sun) = commands.get_entity(old_sun)
         {
             sun.remove::<VolumetricLight>();
         }
@@ -279,6 +308,7 @@ pub(crate) fn apply(
                     VolumetricFogResolution::Half => SunVolumetricFogResolution::Half,
                 },
                 water_plane_height: new.water_plane_height,
+                sun_shadows: new.sun.is_some(),
                 local_spot: new.spot,
                 distance_meters: settings.distance_meters,
                 extinction_per_meter: settings.extinction_per_meter,
@@ -286,8 +316,10 @@ pub(crate) fn apply(
                 anisotropy: settings.anisotropy,
             });
         }
-        if old.is_none_or(|old| old.sun != new.sun) {
-            commands.entity(new.sun).insert(VolumetricLight);
+        if let Some(sun) = new.sun
+            && old.and_then(|active| active.sun) != Some(sun)
+        {
+            commands.entity(sun).insert(VolumetricLight);
         }
         if let Some(spot) = new.spot
             && old.and_then(|active| active.spot) != Some(spot)
@@ -420,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn sun_fog_follows_main_eye_and_removes_previous_space_light() {
+    fn fog_follows_main_eye_and_transitions_between_joint_and_local_light() {
         let mut app = App::new();
         let settings = LightingSettings {
             volumetric_fog: VolumetricFogSettings {
@@ -441,6 +473,8 @@ mod tests {
                 full_resolution: true,
                 half_resolution: false,
                 transparent_water: false,
+                shadowed_sun: true,
+                shadowed_spot: true,
             })
             .add_systems(Update, apply);
         let world = app.world_mut();
@@ -523,12 +557,15 @@ mod tests {
             full_resolution: true,
             half_resolution: true,
             transparent_water: false,
+            shadowed_sun: true,
+            shadowed_spot: true,
         });
         app.update();
         let world = app.world();
         assert_eq!(world.get::<VolumetricFog>(main).unwrap().step_count, 20);
         let medium = world.get::<SunVolumetricFog>(main).unwrap();
         assert_eq!(medium.resolution, SunVolumetricFogResolution::Half);
+        assert!(medium.sun_shadows);
         assert_eq!(medium.local_spot, Some(brighter));
         assert!(world.get::<VolumetricLight>(brighter).is_some());
         assert!(world.get::<VolumetricLight>(dimmer).is_none());
@@ -547,6 +584,7 @@ mod tests {
             AppliedVolumetricFog::Active {
                 march_pixels: Some([640, 360]),
                 water: VolumetricWaterPrefix::UnsupportedDevice,
+                sun: VolumetricSunLight::ShadowedSun,
                 local_light: VolumetricLocalLight::ShadowedSpot,
                 ..
             }
@@ -593,15 +631,55 @@ mod tests {
         assert!(app.world().get::<VolumetricLight>(foreign_spot).is_some());
         assert!(app.world().get::<VolumetricFog>(portal).is_none());
 
+        for (sun_shadows, expected_sun) in [
+            (false, VolumetricSunLight::NoEligibleSun),
+            (true, VolumetricSunLight::ShadowedSun),
+            (false, VolumetricSunLight::NoEligibleSun),
+        ] {
+            app.world_mut()
+                .get_mut::<DirectionalLight>(portal_sun)
+                .unwrap()
+                .shadow_maps_enabled = sun_shadows;
+            app.update();
+            let world = app.world();
+            let medium = world.get::<SunVolumetricFog>(main).unwrap();
+            assert_eq!(medium.sun_shadows, sun_shadows);
+            assert_eq!(medium.local_spot, Some(foreign_spot));
+            assert_eq!(
+                world.get::<VolumetricLight>(portal_sun).is_some(),
+                sun_shadows
+            );
+            assert!(world.get::<VolumetricLight>(foreign_spot).is_some());
+            assert!(matches!(
+                world.resource::<VolumetricFogObservation>().applied,
+                AppliedVolumetricFog::Active {
+                    sun,
+                    local_light: VolumetricLocalLight::ShadowedSpot,
+                    ..
+                } if sun == expected_sun
+            ));
+        }
+
         app.world_mut()
-            .get_mut::<DirectionalLight>(portal_sun)
-            .unwrap()
-            .shadow_maps_enabled = false;
+            .entity_mut(foreign_spot)
+            .remove::<AuthoredVolumetricSpot>();
         app.update();
-        assert!(app.world().get::<VolumetricLight>(portal_sun).is_none());
         assert!(app.world().get::<VolumetricLight>(foreign_spot).is_none());
         assert!(app.world().get::<VolumetricFog>(main).is_none());
         assert!(app.world().get::<SunVolumetricFog>(main).is_none());
+        assert_eq!(
+            app.world().resource::<VolumetricFogObservation>().applied,
+            AppliedVolumetricFog::NoEligibleLight {
+                sun: VolumetricSunLight::NoEligibleSun,
+                local_light: VolumetricLocalLight::NoEligibleSpot,
+            }
+        );
+
+        app.world_mut()
+            .resource_mut::<LightingSettings>()
+            .volumetric_fog
+            .local_light_budget = 0;
+        app.update();
         assert_eq!(
             app.world().resource::<VolumetricFogObservation>().applied,
             AppliedVolumetricFog::MissingSun

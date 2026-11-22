@@ -14,16 +14,28 @@ struct SpotIncident {
     radiance: vec3<f32>,
 }
 
-fn sample_spot(light_index: u32, sample_world: vec3<f32>) -> SpotIncident {
-    var result: SpotIncident;
+fn spot_shadow_slice(light_index: u32) -> i32 {
+    if (light_index == 0xffffffffu) {
+        return -1;
+    }
     let light = &clustered_lights.data[light_index];
     let flags = (*light).flags;
     let required = POINT_LIGHT_FLAGS_SPOT_LIGHT_BIT | POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT |
         POINT_LIGHT_FLAGS_VOLUMETRIC_BIT;
     if ((flags & required) != required) {
-        return result;
+        return -1;
+    }
+    let slice = i32(light_index) + lights.spot_light_shadowmap_offset;
+    @if(NO_ARRAY_TEXTURES_SUPPORT)
+    return select(-1, slice, slice == 0);
+    @else
+    return select(-1, slice, slice >= 0 && slice < i32(textureNumLayers(directional_shadow_textures)));
     }
 
+fn sample_spot(light_index: u32, shadow_slice: i32, sample_world: vec3<f32>) -> SpotIncident {
+    var result: SpotIncident;
+    let light = &clustered_lights.data[light_index];
+    let flags = (*light).flags;
     let to_light = (*light).position_radius.xyz - sample_world;
     let distance_sq = dot(to_light, to_light);
     let inverse_range_sq = (*light).color_inverse_square_range.w;
@@ -53,17 +65,8 @@ fn sample_spot(light_index: u32, sample_world: vec3<f32>) -> SpotIncident {
     if (any(abs(ndc) > vec2(1.0))) {
         return result;
     }
-    let slice = i32(light_index) + lights.spot_light_shadowmap_offset;
-    @if(NO_ARRAY_TEXTURES_SUPPORT)
-    if (slice != 0) {
-        return result;
-    }
-    @else
-    if (slice < 0 || slice >= i32(textureNumLayers(directional_shadow_textures))) {
-        return result;
-    }
     let shadow_uv = ndc * vec2(0.5, -0.5) + vec2(0.5);
-    let visibility = sample_shadow_map_hardware(shadow_uv, (*light).shadow_map_near_z / depth, slice);
+    let visibility = sample_shadow_map_hardware(shadow_uv, (*light).shadow_map_near_z / depth, shadow_slice);
     let attenuation = getDistanceAttenuation(distance_sq, inverse_range_sq) * cone * cone;
     result.direction = direction;
     result.radiance = (*light).color_inverse_square_range.rgb * (attenuation * visibility);
