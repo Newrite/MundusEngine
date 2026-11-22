@@ -283,6 +283,7 @@ impl MeshStream {
             && !self.shadow.loaded.contains_key(&tier.slot)
             && loaded.allocation.bytes <= self.shadow.budget.saturating_sub(self.shadow_reserved())
         {
+            self.mark_full_detail_change(tier);
             self.publish_shadow(loaded, "shadow_demote");
         } else {
             self.retire(loaded, event);
