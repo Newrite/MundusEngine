@@ -3061,6 +3061,10 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     time_span.end(ctx.command_encoder());
 }
 
+/// Optional functional-proof timestamp pair for a single direct shadow view.
+#[derive(Resource, Default)]
+pub struct ShadowPassTimeProbe(pub Option<(Entity, QuerySet)>);
+
 /// A common helper function to render a shadow map.
 fn view_shadow_pass<const IS_LATE: bool>(
     view_light_entity: Entity,
@@ -3091,7 +3095,12 @@ fn view_shadow_pass<const IS_LATE: bool>(
         label: Some(&view_light.pass_name),
         color_attachments: &[],
         depth_stencil_attachment,
-        timestamp_writes: None,
+        timestamp_writes: world.get_resource::<ShadowPassTimeProbe>()
+            .and_then(|probe| probe.0.as_ref())
+            .filter(|(entity,_)| !IS_LATE && *entity == view_light_entity)
+            .map(|(_, query_set)| RenderPassTimestampWrites {
+                query_set, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1),
+            }),
         occlusion_query_set: None,
         multiview_mask: None,
     });
