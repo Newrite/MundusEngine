@@ -38,7 +38,7 @@
 
 pub(crate) mod environment;
 pub(crate) mod reuse;
-pub use reuse::AtmosphereEnvironmentReuse;
+pub use reuse::{AtmosphereEnvironmentReuse, AtmosphereSourceObservation};
 mod node;
 pub mod resources;
 

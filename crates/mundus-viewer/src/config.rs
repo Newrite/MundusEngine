@@ -213,6 +213,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     gpu_pass_rows: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    atmosphere_diffuse_proof_row: Option<NonZeroU64>,
+    #[serde(deserialize_with = "specified")]
     shadow_cascade_diagnostics: Option<bool>,
     #[serde(deserialize_with = "specified")]
     camera_geometry_workload: Option<bool>,
@@ -385,6 +387,7 @@ pub struct Settings {
     pub tracy: bool,
     pub gpu_frame_timing: bool,
     pub gpu_pass_rows: bool,
+    pub atmosphere_diffuse_proof_row: Option<NonZeroU64>,
     pub shadow_cascade_diagnostics: bool,
     pub camera_geometry_workload: bool,
     pub c3_reuse_diagnostics: bool,
@@ -560,6 +563,10 @@ impl Overrides {
                 .atmosphere_environment_reuse
                 .or(file.atmosphere_environment_reuse)
                 .unwrap_or(false),
+            atmosphere_diffuse_proof_row: self
+                .profiling
+                .atmosphere_diffuse_proof_row
+                .or(file.profiling.atmosphere_diffuse_proof_row),
             gpu_pass_rows: self
                 .profiling
                 .gpu_pass_rows
@@ -754,6 +761,11 @@ impl Overrides {
         }
         if settings.gpu_frame_timing && !terrain_flight_route {
             return Err("profiling.gpu_frame_timing requires --terrain-flight-route".into());
+        }
+        if settings.atmosphere_diffuse_proof_row.is_some()
+            && (!terrain_flight_route || !settings.atmosphere_environment_reuse)
+        {
+            return Err("profiling.atmosphere_diffuse_proof_row requires --terrain-flight-route and atmosphere_environment_reuse for source provenance".into());
         }
         if settings.gpu_pass_rows && !settings.gpu_frame_timing {
             return Err("profiling.gpu_pass_rows requires profiling.gpu_frame_timing".into());
@@ -1340,6 +1352,31 @@ mod tests {
         assert!(!settings.atmosphere_environment_reuse);
         assert!(!settings.gpu_pass_rows);
         assert!(Overrides::from_json(br#"{"atmosphere_diffuse_filter":"sh3"}"#).is_err());
+    }
+
+    #[test]
+    fn atmosphere_proof_requires_one_positive_flight_row_and_producer_tracking() {
+        let cfg = br#"{"atmosphere_environment_reuse":true,"profiling":{"atmosphere_diffuse_proof_row":9}}"#;
+        let options = || Overrides::from_json(cfg).unwrap();
+        assert_eq!(
+            options()
+                .resolve(None, false, true)
+                .unwrap()
+                .atmosphere_diffuse_proof_row
+                .unwrap()
+                .get(),
+            9
+        );
+        assert!(options().resolve(None, false, false).is_err());
+        assert!(
+            Overrides::from_json(br#"{"profiling":{"atmosphere_diffuse_proof_row":9}}"#)
+                .unwrap()
+                .resolve(None, false, true)
+                .is_err()
+        );
+        assert!(
+            Overrides::from_json(br#"{"profiling":{"atmosphere_diffuse_proof_row":0}}"#).is_err()
+        );
     }
 
     #[test]

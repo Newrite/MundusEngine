@@ -799,6 +799,14 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         app.sub_app_mut(bevy::render::RenderApp)
             .init_resource::<bevy::pbr::AtmosphereEnvironmentReuse>();
     }
+    let atmosphere_proof = if let Some(row) = settings.atmosphere_diffuse_proof_row {
+        let directory = flight_evidence
+            .as_ref()
+            .ok_or("missing atmosphere proof flight directory")?;
+        Some(render::atmosphere_proof::install(&mut app, directory, row.get()))
+    } else {
+        None
+    };
     let pass_writer = if settings.gpu_pass_rows {
         let directory = flight_evidence
             .as_deref()
@@ -829,6 +837,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     }
     if let Some(writer) = pass_writer {
         writer.join().map_err(|_| "GPU pass writer panicked")??;
+    }
+    if let Some(proof) = atmosphere_proof {
+        proof.save()?;
     }
     Ok(exit)
 }

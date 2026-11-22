@@ -14,6 +14,7 @@ pub struct AtmosphereEnvironmentReuse {
     capture: Option<Publication<CaptureKey>>,
     filtered: Option<Publication<FilterKey>>,
     last_writer: Option<u64>,
+    last_encoded_epoch: u64,
     pub(crate) filter_job: Option<FilterKey>,
     pub(crate) filter_hit: bool,
     generation: u64,
@@ -88,9 +89,38 @@ pub(crate) struct FilterKey {
     pub pipelines: [ComputePipelineId; 5],
 }
 
+/// Producer coordinates and directional lights for a cubemap consumed by the pre-graph filter.
+pub struct AtmosphereSourceObservation<'a> {
+    pub filter_epoch: u64,
+    pub source_epoch: u64,
+    pub generation: u64,
+    pub world_position: [f32; 3],
+    /// IEEE-754 bits of dir_to_light.xyz and scene-linear colour.rgb for each light.
+    pub directional_lights: &'a [[u32; 6]],
+}
+
 impl AtmosphereEnvironmentReuse {
     pub fn actions(&self) -> [&'static str; 2] {
         [self.capture_action, self.filter_action]
+    }
+
+    /// Values consumed by the preceding graph writer, before this frame writes its cubemap.
+    pub fn preceding_source(
+        &self,
+        owner: Entity,
+        texture: TextureId,
+    ) -> Option<AtmosphereSourceObservation<'_>> {
+        let key = &self.capture.as_ref()?.key;
+        (self.last_writer == self.epoch.checked_sub(1)
+            && key.owner == owner
+            && key.source == texture)
+            .then(|| AtmosphereSourceObservation {
+                filter_epoch: self.epoch,
+                source_epoch: self.last_encoded_epoch,
+                generation: self.generation,
+                world_position: key.sky.world_position.map(f32::from_bits),
+                directional_lights: &key.sky.lights,
+            })
     }
 
     pub(crate) fn begin_frame(&mut self) {
@@ -119,6 +149,7 @@ impl AtmosphereEnvironmentReuse {
             self.generation += 1;
         }
         self.capture_action = "encoded";
+        self.last_encoded_epoch = self.epoch;
         Some(Publication::issue(&mut self.capture, key))
     }
 
@@ -314,6 +345,42 @@ mod tests {
                 assert!(cache.observe_capture(key.clone()).is_none());
             }
         }
+    }
+
+    #[test]
+    fn proof_reports_the_encoded_source_epoch_and_never_an_unscheduled_writer() {
+        let (key, bindings, pipes) = fixture();
+        let mut cache = AtmosphereEnvironmentReuse::default();
+        cache.begin_frame();
+        cache
+            .observe_capture(key.clone())
+            .unwrap()
+            .store(true, Ordering::Release);
+        cache.begin_frame();
+        assert!(
+            cache
+                .preceding_source(key.owner, TextureId::new())
+                .is_none()
+        );
+        let source = cache.preceding_source(key.owner, key.source).unwrap();
+        assert_eq!((source.source_epoch, source.filter_epoch), (1, 2));
+        cache.plan_filter(key.owner, bindings, pipes);
+        cache
+            .finish_filter()
+            .unwrap()
+            .store(true, Ordering::Release);
+        cache
+            .observe_capture(key.clone())
+            .unwrap()
+            .store(true, Ordering::Release);
+        cache.begin_frame();
+        cache.plan_filter(key.owner, bindings, pipes);
+        assert!(cache.observe_capture(key.clone()).is_none());
+        cache.begin_frame();
+        let source = cache.preceding_source(key.owner, key.source).unwrap();
+        assert_eq!((source.source_epoch, source.filter_epoch), (2, 4));
+        cache.begin_frame();
+        assert!(cache.preceding_source(key.owner, key.source).is_none());
     }
 
     #[test]

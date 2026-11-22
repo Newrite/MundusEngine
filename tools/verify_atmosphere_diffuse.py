@@ -3,6 +3,7 @@
 Raw input/output are tightly packed little-endian RGBA16F faces, +X -X +Y -Y +Z -Z.
 """
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -136,20 +137,75 @@ def controls(size):
     return result
 
 
+def registered_proofs(cosine_dir, sh_dir):
+    paths = [cosine_dir, sh_dir]
+    records = [json.loads((path / "manifest.json").read_text(encoding="utf-8")) for path in paths]
+    for record, expected in zip(records, ["cosine", "sh2"]):
+        if record["actual_filter"] != expected:
+            raise ValueError(f"requested {expected}, observed {record['actual_filter']}")
+    # Time-independent source identity is its actual bytes, eye and light inputs.
+    # Flight row and current eye also register the rendered view used for the comparison.
+    for field in ["row", "source_eye", "current_eye", "directional_lights", "format", "face_order", "textures"]:
+        if records[0][field] != records[1][field]:
+            raise ValueError(f"captures differ in {field}")
+    def digest(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    source_hashes = [digest(p / "source.rgba16f") for p in paths]
+    if source_hashes[0] != source_hashes[1]:
+        raise ValueError("the pre-filter source cubemaps differ")
+    size, rgb = load_cube(paths[0] / "source.rgba16f")
+    spec_mips = [entry["mip"] for entry in records[0]["textures"] if entry["name"] == "specular"]
+    if spec_mips != list(range(size.bit_length())):
+        raise ValueError("incomplete specular mip chain")
+    for entry in records[0]["textures"]:
+        if entry["name"] == "specular" and entry["size"] != max(1, size >> entry["mip"]):
+            raise ValueError(f"wrong size for GGX mip {entry['mip']}")
+    for mip in spec_mips:
+        files = [p / f"specular-mip-{mip}.rgba16f" for p in paths]
+        if any(p.stat().st_size != 6 * 8 * max(1, size >> mip)**2 for p in files):
+            raise ValueError(f"wrong byte length for GGX mip {mip}")
+        hashes = [digest(p) for p in files]
+        if hashes[0] != hashes[1]:
+            raise ValueError(f"registered GGX mip {mip} differs")
+    out_size, cosine = load_cube(paths[0] / "diffuse.rgba16f")
+    other_size, sh = load_cube(paths[1] / "diffuse.rgba16f")
+    if other_size != out_size:
+        raise ValueError("diffuse cube sizes differ")
+    dirs, area, mid = cube(size)
+    normals, out_area, _ = cube(out_size)
+    ref = reference(rgb, dirs, area, normals)
+    return dict(row=records[0]["row"], source_sha256=source_hashes[0],
+        source_age_epochs=[r["source_age_epochs"] for r in records], identical_ggx_mips=len(spec_mips),
+        source_eye=records[0]["source_eye"], current_eye=records[0]["current_eye"],
+        source_luminance_range=[float((rgb @ LUMA).min()), float((rgb @ LUMA).max())],
+        directional_lights=records[0]["directional_lights"],
+        light_elevations_deg=[math.degrees(math.asin(max(-1, min(1, light["dir_to_light"][1]))))
+                              for light in records[0]["directional_lights"]],
+        cosine_vs_direct=compare(cosine, ref, normals, out_area),
+        sh2_gpu_vs_direct=compare(sh, ref, normals, out_area),
+        sh2_gpu_vs_cosine=compare(sh, cosine, normals, out_area),
+        sh2_gpu_vs_model=compare(sh, sh2(rgb, dirs, mid, normals), normals, out_area))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--source", type=Path, help="Source mip zero used by this filter dispatch")
     ap.add_argument("--diffuse", type=Path, help="Output of the same dispatch")
+    ap.add_argument("--paired-proof", type=Path, nargs=2, metavar=("COSINE_DIR", "SH2_DIR"),
+                    help="Register two native proof directories, check all GGX mips and compare linear maps")
     ap.add_argument("--controls", action="store_true", help="Run deterministic synthetic controls")
     ap.add_argument("--control-size", default=32, type=int)
     args = ap.parse_args()
-    if bool(args.source) != bool(args.diffuse) or not (args.controls or args.source):
-        ap.error("select --controls and/or both --source and --diffuse")
+    if bool(args.source) != bool(args.diffuse) or not (args.controls or args.source or args.paired_proof):
+        ap.error("select --controls, --paired-proof or both --source and --diffuse")
     report = {}
     if args.controls:
         if args.control_size < 16:
             ap.error("--control-size must be at least 16 for the low-sun control")
         report["synthetic_controls"] = controls(args.control_size)
+    if args.paired_proof:
+        report["native_pair"] = registered_proofs(*args.paired_proof)
     if args.source:
         size, rgb = load_cube(args.source)
         out_size, diffuse = load_cube(args.diffuse)
