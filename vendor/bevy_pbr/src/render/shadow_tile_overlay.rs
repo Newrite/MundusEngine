@@ -1,0 +1,488 @@
+//! Replays the current directional shadow phase into a caller-owned depth array.
+//! An incomplete private pass is never a replacement for the stock attachment.
+use crate::{
+    CORE_3D_SHADOW_MAP_FORMAT, DrawDepthOnlyPrepass, DrawPrepass, DrawShadowMesh,
+    ExtractedDirectionalLight, LightEntity, PreparedMaterial, RenderMaterialInstances,
+    RenderMeshInstances, Shadow, ShadowView, StandardMaterial, StaticInstanceDraw,
+    StaticMeshInstanceBuffers, StaticMeshShadowLods,
+};
+use bevy_asset::AssetId;
+use bevy_diagnostic::FrameCount;
+use bevy_ecs::prelude::*;
+use bevy_material::{AlphaMode, descriptor::CachedRenderPipelineId};
+use bevy_mesh::Mesh;
+use bevy_render::{
+    erased_render_asset::ErasedRenderAssets,
+    material_bind_groups::MaterialBindGroupAllocators,
+    mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
+    occlusion_culling::OcclusionCulling,
+    render_asset::RenderAssets,
+    render_phase::{
+        DrawCommandCensus, DrawError, DrawFunctionId, DrawFunctions, PhaseItem,
+        PhaseItemExtraIndex, PreparedBinnedItemKind, ViewBinnedRenderPhases,
+    },
+    render_resource::{
+        BindGroupId, BufferId, IndexFormat, LoadOp, Operations, PipelineCache,
+        RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPassTimestampWrites,
+        RenderPipelineId, StoreOp, Texture, TextureAspect, TextureDimension, TextureId,
+        TextureUsages, TextureViewDescriptor, TextureViewDimension,
+    },
+    renderer::RenderContext,
+    sync_world::{MainEntity, MainEntityHashMap},
+    view::{ExtractedView, NoIndirectDrawing, RetainedViewEntity, ViewUniformOffset},
+};
+use core::{
+    any::TypeId,
+    ops::{ControlFlow, Range},
+    time::Duration,
+};
+use std::time::Instant;
+
+/// The layer actually addressed by Bevy's directional shadow binding.
+#[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DirectionalShadowLayer {
+    pub stock_texture: TextureId,
+    pub layer: u32,
+}
+
+/// Identity of one current direct C2/C3 producer. The stock camera and
+/// directional light in `retained` are main-world entity generations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShadowOverlayView {
+    pub view: Entity,
+    pub retained: RetainedViewEntity,
+    pub frame: u32,
+    pub stock_texture: TextureId,
+    pub layer: u32,
+    pub size: [u32; 2],
+    pub clip_from_world: [u32; 16],
+    pub depth_bias: u32,
+    pub normal_bias: u32,
+}
+
+impl ShadowOverlayView {
+    pub fn current(world: &World, view: Entity) -> Option<Self> {
+        world.get::<ShadowView>(view)?;
+        world.get::<ViewUniformOffset>(view)?;
+        world.get::<NoIndirectDrawing>(view)?;
+        if world.get::<OcclusionCulling>(view).is_some() {
+            return None;
+        }
+        let LightEntity::Directional {
+            light_entity,
+            cascade_index,
+        } = world.get::<LightEntity>(view)?
+        else {
+            return None;
+        };
+        let light = world.get::<ExtractedDirectionalLight>(*light_entity)?;
+        let layer = world.get::<DirectionalShadowLayer>(view)?;
+        let view_data = world.get::<ExtractedView>(view)?;
+        let [x, y, width, height] = view_data.viewport.to_array();
+        let clip = view_data.clip_from_world?;
+        let retained = view_data.retained_view_entity;
+        if !matches!(*cascade_index, 2 | 3)
+            || retained.subview_index as usize != *cascade_index
+            || retained.auxiliary_entity.is_none()
+            || view_data.target_format != CORE_3D_SHADOW_MAP_FORMAT
+            || [x, y] != [0, 0]
+            || width == 0
+            || height == 0
+            || !clip.is_finite()
+            || view_data.clip_from_view.w_axis.w != 1.
+            || !light.shadow_depth_bias.is_finite()
+            || !light.shadow_normal_bias.is_finite()
+        {
+            return None;
+        }
+        Some(Self {
+            view,
+            retained,
+            frame: world.get_resource::<FrameCount>()?.0,
+            stock_texture: layer.stock_texture,
+            layer: layer.layer,
+            size: [width, height],
+            clip_from_world: clip.to_cols_array().map(f32::to_bits),
+            depth_bias: light.shadow_depth_bias.to_bits(),
+            normal_bias: light.shadow_normal_bias.to_bits(),
+        })
+    }
+
+    fn matches_target(&self, target: &Texture) -> bool {
+        let size = target.size();
+        target.id() != self.stock_texture
+            && target.dimension() == TextureDimension::D2
+            && target.format() == CORE_3D_SHADOW_MAP_FORMAT
+            && target.sample_count() == 1
+            && target.mip_level_count() == 1
+            && target
+                .usage()
+                .contains(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING)
+            && [size.width, size.height] == self.size
+            && size.depth_or_array_layers > self.layer
+    }
+}
+
+/// A current cooked/atlas source claim supplied by the owning renderer policy.
+/// The owner must attest every member of this group, including its ordered
+/// poses, and keep that atlas generation current when replaying this plan.
+#[derive(Clone, Copy, Debug)]
+pub struct OpaqueShadowSource {
+    pub mesh: AssetId<Mesh>,
+    pub material: AssetId<StandardMaterial>,
+    pub members: u32,
+}
+
+/// Identity of a physical opaque stock draw eligible for the atlas partition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpaqueShadowDraw {
+    pub entity: MainEntity,
+    pub render_entity: Entity,
+    pub mesh: AssetId<Mesh>,
+    pub material: AssetId<StandardMaterial>,
+    pub command: DrawFunctionId,
+    pub cached_pipeline: CachedRenderPipelineId,
+    pub pipeline: RenderPipelineId,
+    pub material_binding: Option<BindGroupId>,
+    pub model_binding: BindGroupId,
+    pub phase_range: Range<u32>,
+    pub instances: Range<u32>,
+    pub vertex_buffer: BufferId,
+    pub vertex_offset: u64,
+    pub index_buffer: BufferId,
+    pub index_format: IndexFormat,
+    pub indices: Range<u32>,
+}
+
+/// One prepared phase item in exactly the order used by the stock pass.
+pub struct ShadowOverlaySpan<'a> {
+    pub ordinal: u32,
+    pub item: &'a Shadow,
+    pub kind: PreparedBinnedItemKind,
+    /// The physical span omitted from the private overlay. All other items use
+    /// the ordinary stock tuple, which can still skip an unavailable draw.
+    pub excluded: Option<&'a OpaqueShadowDraw>,
+}
+
+/// The pass finished encoding. Resource lifetime and GPU submission completion
+/// still belong to the caller. No sampler or stock attachment was changed.
+#[derive(Debug)]
+pub struct EncodedShadowOverlay {
+    pub view: ShadowOverlayView,
+    pub atlas_generation: u64,
+    pub overlay_texture: TextureId,
+    pub excluded: u32,
+    pub commands: DrawCommandCensus,
+    pub encode_time: Duration,
+}
+
+#[derive(Debug)]
+pub enum ShadowOverlayError {
+    StaleViewOrAtlas,
+    IncompatibleTarget,
+    CpuBudgetExhausted,
+    StockDraw(DrawError),
+}
+
+/// Physical target and current admission for one private replay.
+pub struct ShadowOverlayTarget<'a> {
+    pub texture: &'a Texture,
+    pub atlas_generation: u64,
+    pub cpu_budget: Duration,
+    pub timestamps: Option<RenderPassTimestampWrites<'a>>,
+}
+
+/// Same-frame partition for one exact stock view and atlas generation.
+pub struct PreparedShadowOverlay {
+    view: ShadowOverlayView,
+    atlas_generation: u64,
+    draws: MainEntityHashMap<(OpaqueShadowSource, OpaqueShadowDraw)>,
+}
+
+impl PreparedShadowOverlay {
+    pub fn view(&self) -> &ShadowOverlayView {
+        &self.view
+    }
+
+    pub fn eligible_draw_count(&self) -> usize {
+        self.draws.len()
+    }
+
+    /// Collect only attested opaque direct groups. A source map with no claims
+    /// provides a clean full replay control. A time-limited scan has no output.
+    pub fn prepare(
+        world: &World,
+        view: Entity,
+        atlas_generation: u64,
+        cpu_budget: Duration,
+        mut source: impl FnMut(MainEntity) -> Option<OpaqueShadowSource>,
+    ) -> Option<Self> {
+        let start = Instant::now();
+        let view = ShadowOverlayView::current(world, view)?;
+        let phase = world
+            .get_resource::<ViewBinnedRenderPhases<Shadow>>()?
+            .get(&view.retained)?;
+        let commands = StockCommands::get(world)?;
+        let mut draws = MainEntityHashMap::default();
+        let ok = phase
+            .visit_prepared::<core::convert::Infallible>(world, |item, kind| {
+                if start.elapsed() >= cpu_budget {
+                    return Ok(false);
+                }
+                if kind == PreparedBinnedItemKind::Unbatchable
+                    && let Some(claim) = source(item.main_entity())
+                    && let Some(draw) = opaque_draw(world, &view, &item, claim, &commands)
+                {
+                    // A group is an unbatchable stock command. Multiple occurrences
+                    // cannot be represented by a single entity attestation.
+                    if draws.insert(item.main_entity(), (claim, draw)).is_some() {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+            .ok()?;
+        (ok && start.elapsed() < cpu_budget).then_some(Self {
+            view,
+            atlas_generation,
+            draws,
+        })
+    }
+
+    /// Replays after stock light preparation and preprocessing. The receiver
+    /// must only use a completed replay of the current view/atlas generation.
+    /// `observe` executes under the stock draw-function lock.
+    pub fn encode(
+        &self,
+        world: &World,
+        ctx: &mut RenderContext,
+        target: ShadowOverlayTarget<'_>,
+        mut observe: impl FnMut(ShadowOverlaySpan<'_>),
+    ) -> Result<EncodedShadowOverlay, ShadowOverlayError> {
+        let ShadowOverlayTarget {
+            texture,
+            atlas_generation: current_atlas_generation,
+            cpu_budget,
+            timestamps,
+        } = target;
+        let started = Instant::now();
+        let stale = ShadowOverlayError::StaleViewOrAtlas;
+        if current_atlas_generation != self.atlas_generation
+            || ShadowOverlayView::current(world, self.view.view).as_ref() != Some(&self.view)
+        {
+            return Err(stale);
+        }
+        if !self.view.matches_target(texture) {
+            return Err(ShadowOverlayError::IncompatibleTarget);
+        }
+        let phase = world
+            .get_resource::<ViewBinnedRenderPhases<Shadow>>()
+            .and_then(|phases| phases.get(&self.view.retained))
+            .ok_or(stale)?;
+        let commands = StockCommands::get(world).ok_or(ShadowOverlayError::StaleViewOrAtlas)?;
+        if started.elapsed() >= cpu_budget {
+            return Err(ShadowOverlayError::CpuBudgetExhausted);
+        }
+        let layer = texture.create_view(&TextureViewDescriptor {
+            label: Some("private stock shadow overlay layer"),
+            dimension: Some(TextureViewDimension::D2),
+            aspect: TextureAspect::DepthOnly,
+            base_array_layer: self.view.layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("private directional shadow overlay"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &layer,
+                depth_ops: Some(Operations {
+                    load: LoadOp::Clear(0.),
+                    store: StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.start_draw_census();
+        let mut ordinal = 0;
+        let mut excluded = 0;
+        let completed = phase
+            .render_filtered(&mut pass, world, self.view.view, |item, kind| {
+                if started.elapsed() >= cpu_budget {
+                    return ControlFlow::Break(());
+                }
+                let omitted = (kind == PreparedBinnedItemKind::Unbatchable)
+                    .then(|| self.draws.get(&item.main_entity()))
+                    .flatten()
+                    .filter(|(claim, stamp)| {
+                        opaque_draw(world, &self.view, item, *claim, &commands).as_ref()
+                            == Some(stamp)
+                    })
+                    .map(|(_, stamp)| stamp);
+                observe(ShadowOverlaySpan {
+                    ordinal,
+                    item,
+                    kind,
+                    excluded: omitted,
+                });
+                ordinal += 1;
+                excluded += u32::from(omitted.is_some());
+                ControlFlow::Continue(omitted.is_none())
+            })
+            .map_err(ShadowOverlayError::StockDraw)?;
+        let commands = pass.end_draw_census().unwrap_or_default();
+        drop(pass);
+        let encode_time = started.elapsed();
+        if !completed || encode_time >= cpu_budget {
+            return Err(ShadowOverlayError::CpuBudgetExhausted);
+        }
+        if excluded as usize != self.draws.len() {
+            return Err(ShadowOverlayError::StaleViewOrAtlas);
+        }
+        Ok(EncodedShadowOverlay {
+            view: self.view.clone(),
+            atlas_generation: self.atlas_generation,
+            overlay_texture: texture.id(),
+            excluded,
+            commands,
+            encode_time,
+        })
+    }
+}
+
+struct StockCommands {
+    depth_only: DrawFunctionId,
+    material: DrawFunctionId,
+}
+
+impl StockCommands {
+    fn get(world: &World) -> Option<Self> {
+        let draws = world.get_resource::<DrawFunctions<Shadow>>()?.read();
+        Some(Self {
+            depth_only: draws.get_id::<DrawDepthOnlyPrepass<DrawShadowMesh>>()?,
+            material: draws.get_id::<DrawPrepass<DrawShadowMesh>>()?,
+        })
+    }
+}
+
+fn opaque_draw(
+    world: &World,
+    view: &ShadowOverlayView,
+    item: &Shadow,
+    source: OpaqueShadowSource,
+    stock: &StockCommands,
+) -> Option<OpaqueShadowDraw> {
+    let entity = item.main_entity();
+    let mesh = source.mesh;
+    let key = &item.batch_set_key;
+    let reads_material = key.draw_function == stock.material;
+    if (!reads_material && key.draw_function != stock.depth_only)
+        || !matches!(item.extra_index(), PhaseItemExtraIndex::None)
+        || item.batch_range().len() != 1
+        || item.bin_key.asset_id != mesh.untyped()
+        || world
+            .get_resource::<RenderMeshInstances>()?
+            .mesh_asset_id(entity)
+            != Some(mesh)
+        || world
+            .get_resource::<StaticMeshShadowLods>()
+            .is_some_and(|lod| {
+                lod.prepared_view() == Some(view.view) && lod.effective_candidate(mesh) != mesh
+            })
+    {
+        return None;
+    }
+
+    let pipelines = world.get_resource::<PipelineCache>()?;
+    let support = world
+        .get_resource::<bevy_render::batching::gpu_preprocessing::GpuPreprocessingSupport>()?;
+    if world
+        .get_resource::<crate::PreprocessPipelines>()
+        .is_some_and(|preprocess| {
+            world
+                .get::<crate::PreprocessBindGroups>(view.view)
+                .is_none()
+                || !preprocess.pipelines_are_loaded(pipelines, support)
+        })
+    {
+        return None;
+    }
+    let models = world.get_resource::<StaticMeshInstanceBuffers>()?;
+    let StaticInstanceDraw::Ready(model, instances) = models.draw(item, Some(mesh)) else {
+        return None;
+    };
+    if instances.is_empty() || instances.len() != source.members as usize {
+        return None;
+    }
+    let material = world
+        .get_resource::<RenderMaterialInstances>()?
+        .mesh_material(entity)?;
+    if material != source.material.untyped() {
+        return None;
+    }
+    let material = world
+        .get_resource::<ErasedRenderAssets<PreparedMaterial>>()?
+        .get(material)?;
+    // A masked group also needs the exact bound alpha view and sampler stamp.
+    if !matches!(material.properties.alpha_mode, AlphaMode::Opaque)
+        || key.material_bind_group_index != reads_material.then_some(material.binding.group.0)
+    {
+        return None;
+    }
+    let material_binding = if reads_material {
+        Some(
+            world
+                .get_resource::<MaterialBindGroupAllocators>()?
+                .get(&TypeId::of::<StandardMaterial>())?
+                .get(material.binding.group)?
+                .bind_group()?
+                .id(),
+        )
+    } else {
+        None
+    };
+    let render_mesh = world
+        .get_resource::<RenderAssets<RenderMesh>>()?
+        .get(mesh)?;
+    if render_mesh.has_morph_targets()
+        || render_mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+        || render_mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+    {
+        return None;
+    }
+    let RenderMeshBufferInfo::Indexed {
+        count,
+        index_format,
+    } = render_mesh.buffer_info
+    else {
+        return None;
+    };
+    let allocator = world.get_resource::<MeshAllocator>()?;
+    let vertex = allocator.mesh_vertex_slice(&mesh)?;
+    let index = allocator.mesh_index_slice(&mesh)?;
+    let end = index.range.start.checked_add(count)?;
+    if count == 0 || end > index.range.end {
+        return None;
+    }
+    Some(OpaqueShadowDraw {
+        entity,
+        render_entity: item.entity(),
+        mesh,
+        material: source.material,
+        command: key.draw_function,
+        cached_pipeline: key.pipeline,
+        pipeline: pipelines.get_render_pipeline(key.pipeline)?.id(),
+        material_binding,
+        model_binding: model.id(),
+        phase_range: item.batch_range().clone(),
+        instances,
+        vertex_buffer: vertex.buffer.id(),
+        vertex_offset: u64::from(vertex.range.start) * render_mesh.layout.0.layout().array_stride,
+        index_buffer: index.buffer.id(),
+        index_format,
+        indices: index.range.start..end,
+    })
+}

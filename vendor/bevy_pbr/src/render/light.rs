@@ -1954,6 +1954,7 @@ pub fn prepare_lights(
                         far_bound: *bound,
                     };
 
+                let physical_layer = directional_depth_texture_array_index;
                 let depth_texture_view =
                     directional_light_depth_texture
                         .texture
@@ -1965,7 +1966,7 @@ pub fn prepare_lights(
                             aspect: TextureAspect::All,
                             base_mip_level: 0,
                             mip_level_count: None,
-                            base_array_layer: directional_depth_texture_array_index,
+                            base_array_layer: physical_layer,
                             array_layer_count: Some(1u32),
                         });
 
@@ -2002,6 +2003,10 @@ pub fn prepare_lights(
                         pass_name: format!(
                             "shadow_directional_light_{light_index}_cascade_{cascade_index}"
                         ),
+                    },
+                    DirectionalShadowLayer {
+                        stock_texture: directional_light_depth_texture.texture.id(),
+                        layer: physical_layer,
                     },
                     ExtractedView {
                         retained_view_entity,
