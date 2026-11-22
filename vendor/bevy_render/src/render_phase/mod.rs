@@ -26,6 +26,8 @@
 
 mod draw;
 mod draw_state;
+mod indirect_runs;
+pub use indirect_runs::IndexedRunSummary;
 mod rangefinder;
 
 use bevy_app::{App, Plugin};
@@ -91,16 +93,8 @@ pub struct BinnedDrawLoopTiming {
     pub phases: [core::any::TypeId; 2],
     /// Total CPU nanoseconds spent encoding each sampled phase.
     pub elapsed_ns: [core::sync::atomic::AtomicU64; 2],
-}
-
-impl BinnedDrawLoopTiming {
-    fn begin<P: 'static>(&self, view: Entity) -> Option<(&core::sync::atomic::AtomicU64, bevy_platform::time::Instant)> {
-        if self.view != view {
-            return None;
-        }
-        let index = self.phases.iter().position(|phase| *phase == core::any::TypeId::of::<P>())?;
-        Some((&self.elapsed_ns[index], bevy_platform::time::Instant::now()))
-    }
+    /// Completed private indexed command observations for the same view and phases.
+    pub indexed_runs: [std::sync::Mutex<IndexedRunSummary>; 2],
 }
 
 /// Stores the rendering instructions for a single phase that uses bins in all
@@ -1208,12 +1202,20 @@ where
         }
 
         self.render_batchable_meshes(render_pass, world, view)?;
-        let clock = world.get_resource::<BinnedDrawLoopTiming>().and_then(|timer| timer.begin::<BPI>(view));
-        self.render_unbatchable_meshes(render_pass, world, view)?;
-        if let Some((counter, start)) = clock {
+        let timing = world.get_resource::<BinnedDrawLoopTiming>().and_then(|timer| {
+            indirect_runs::sampled_phase::<BPI, _>(timer.view, view, &timer.phases)
+                .map(|i| (timer, i, bevy_platform::time::Instant::now()))
+        });
+        if timing.is_some() { render_pass.start_indexed_runs(); }
+        let result = self.render_unbatchable_meshes(render_pass, world, view);
+        if let Some((timer, i, start)) = timing {
             let ns = start.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
-            counter.fetch_add(ns, core::sync::atomic::Ordering::Relaxed);
+            timer.elapsed_ns[i].fetch_add(ns, core::sync::atomic::Ordering::Relaxed);
+            if let Some(sample) = render_pass.end_indexed_runs(result.is_ok()) {
+                timer.indexed_runs[i].lock().unwrap().add(sample);
+            }
         }
+        result?;
         self.render_non_meshes(render_pass, world, view)?;
 
         Ok(())
@@ -1379,6 +1381,7 @@ where
         let mut draw_functions = draw_functions.write();
 
         for (batch_set_key, bin_key) in self.unbatchable_meshes.keys() {
+            render_pass.next_unbatchable_bin();
             let unbatchable_entities =
                 &self.unbatchable_meshes[&(batch_set_key.clone(), bin_key.clone())];
             for (entity_index, entity) in unbatchable_entities.entities.iter().enumerate() {

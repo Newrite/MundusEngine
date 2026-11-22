@@ -40,6 +40,7 @@ pub(super) fn install(render: &mut bevy::app::SubApp) {
                 TypeId::of::<AlphaMask3dDeferred>(),
             ],
             elapsed_ns: default(),
+            indexed_runs: default(),
         })
         .add_systems(
             Core3d,
@@ -78,6 +79,7 @@ fn arm(
     let ready = Arc::new(Ready::default());
     loops.view = eye;
     loops.elapsed_ns = default();
+    loops.indexed_runs = default();
     let inner = std::mem::replace(&mut draws.source, Box::new(Empty));
     draws.source = Box::new(Observe {
         eye,
@@ -109,6 +111,16 @@ fn finish(
         ready.triangles.each_ref().map(|x| x.load(Relaxed)),
         loops.elapsed_ns.each_ref().map(|x| x.load(Relaxed))
     );
+    for (phase, runs) in ["deferred_opaque", "deferred_alpha_mask"]
+        .into_iter()
+        .zip(&loops.indexed_runs)
+    {
+        let summary = runs.lock().unwrap();
+        info!(
+            "deferred private indexed runs mesh_frame={} flight_row={} eye={eye:?} phase={phase} {summary:?}",
+            state.frame, state.row,
+        );
+    }
     let Some(path) = state.depth_capture.clone() else {
         return;
     };

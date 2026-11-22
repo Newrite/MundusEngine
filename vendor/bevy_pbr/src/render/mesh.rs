@@ -4945,7 +4945,7 @@ impl DrawMesh {
                         if static_group && vertices.start == 0
                             && let Some((arguments, offset)) = indirect(mesh_asset_id, first, *count, batch_range.clone(), slot,index_buffer_slice.range.end,index_buffer_slice.buffer.id())
                         {
-                            pass.draw_indexed_indirect(arguments, offset);
+                            pass.draw_private_indexed_indirect(arguments, offset);
                         } else {
                             pass.draw_indexed(first..(first + *count), vertices.start as i32, batch_range.clone());
                         }
