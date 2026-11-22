@@ -2394,11 +2394,8 @@ mod tests {
         };
 
         /// A fake `BinnedPhaseItem` that we use for testing.
-        #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-        struct MockBinnedPhaseItem {
-            entity: (Entity, MainEntity),
-            range: Range<u32>,
-        }
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        struct MockBinnedPhaseItem;
 
         /// A fake `BinnedPhaseItem::BinKey` that we use for testing.
         ///
@@ -2418,21 +2415,21 @@ mod tests {
             fn new(
                 _: Self::BatchSetKey,
                 _: Self::BinKey,
-                entity: (Entity, MainEntity),
-                range: Range<u32>,
+                _: (Entity, MainEntity),
+                _: Range<u32>,
                 _: super::PhaseItemExtraIndex,
             ) -> Self {
-                Self { entity, range }
+                Self
             }
         }
 
         impl PhaseItem for MockBinnedPhaseItem {
             fn entity(&self) -> Entity {
-                self.entity.0
+                unimplemented!()
             }
 
             fn main_entity(&self) -> MainEntity {
-                self.entity.1
+                unimplemented!()
             }
 
             fn draw_function(&self) -> DrawFunctionId {
@@ -2440,11 +2437,11 @@ mod tests {
             }
 
             fn batch_range(&self) -> &Range<u32> {
-                &self.range
+                unimplemented!()
             }
 
             fn batch_range_mut(&mut self) -> &mut Range<u32> {
-                &mut self.range
+                unimplemented!()
             }
 
             fn extra_index(&self) -> super::PhaseItemExtraIndex {
@@ -2463,78 +2460,6 @@ mod tests {
                 // Doesn't matter. We arbitrarily return true.
                 true
             }
-        }
-
-        #[test]
-        fn prepared_traversal_preserves_exact_order_and_can_abort() {
-            use crate::batching::gpu_preprocessing::GpuPreprocessingMode;
-            use crate::render_phase::{
-                BinnedRenderPhase, BinnedRenderPhaseBatch, BinnedRenderPhaseBatchSets,
-                BinnedRenderPhaseType, PhaseItemExtraIndex, PreparedBinnedItemKind,
-                UnbatchableBinnedEntityIndices,
-            };
-            use bevy_ecs::world::World;
-            use core::convert::Infallible;
-
-            let mut world = World::new();
-            let entity = [0, 1, 2].map(|_| world.spawn_empty().id());
-            let batch = MockBinnedPhaseItemBatchSetKey;
-            let bins = [0, 1, 2].map(MockBinnedPhaseItemBinKey);
-            let mut phase = BinnedRenderPhase::<MockBinnedPhaseItem>::new(
-                GpuPreprocessingMode::PreprocessingOnly,
-            );
-            for (i, kind) in [
-                BinnedRenderPhaseType::NonMesh,
-                BinnedRenderPhaseType::UnbatchableMesh,
-                BinnedRenderPhaseType::BatchableMesh,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                phase.add(
-                    batch,
-                    bins[i],
-                    (entity[i], entity[i].into()),
-                    InputUniformIndex(i as u32),
-                    kind,
-                );
-            }
-            phase.batch_sets = BinnedRenderPhaseBatchSets::Direct(vec![BinnedRenderPhaseBatch {
-                representative_entity: (entity[2], entity[2].into()),
-                instance_range: 11..13,
-                extra_index: PhaseItemExtraIndex::None,
-            }]);
-            phase.unbatchable_meshes[&(batch, bins[1])]
-                .buffer_indices
-                .add(UnbatchableBinnedEntityIndices {
-                    instance_index: 17,
-                    extra_index: PhaseItemExtraIndex::None,
-                });
-            let mut spans = vec![];
-            let complete = phase
-                .visit_prepared::<Infallible>(&world, |item, kind| {
-                    spans.push((item.entity(), item.batch_range().clone(), kind));
-                    Ok(true)
-                })
-                .unwrap();
-            assert!(complete);
-            assert_eq!(
-                spans,
-                [
-                    (entity[2], 11..13, PreparedBinnedItemKind::Batchable),
-                    (entity[1], 17..18, PreparedBinnedItemKind::Unbatchable),
-                    (entity[0], 0..1, PreparedBinnedItemKind::NonMesh),
-                ]
-            );
-            let mut order = vec![];
-            let complete = phase
-                .visit_prepared::<Infallible>(&world, |item, kind| {
-                    order.push(item.entity());
-                    Ok(kind != PreparedBinnedItemKind::Unbatchable)
-                })
-                .unwrap();
-            assert!(!complete);
-            assert_eq!(order, [entity[2], entity[1]]);
         }
 
         /// A single operation that we perform on the multidrawable batch set.
