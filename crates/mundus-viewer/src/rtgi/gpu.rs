@@ -2,6 +2,7 @@ use super::albedo::EVIDENCE_BYTES;
 use super::{
     Dispatch, Job,
     scene::{Geometry, Product, linear, write_floats},
+    timing::{Frame, Recording, Stage},
 };
 use bevy::{
     prelude::*,
@@ -209,8 +210,12 @@ pub(super) fn update(
     raster: Option<Res<super::albedo::Raster>>,
     grass: Option<Res<super::grass::Gate>>,
     mut cache: Local<Cache>,
+    mut observation: Option<ResMut<Frame>>,
     mut ctx: RenderContext,
 ) {
+    if let Some(frame) = observation.as_deref_mut() {
+        frame.update_seen = true;
+    }
     let Some(job) = dispatch
         .0
         .as_ref()
@@ -261,9 +266,19 @@ pub(super) fn update(
     } else {
         (&pipeline.plain, None)
     };
+    let recorder = observation.as_ref().and_then(|_| ctx.diagnostic_recorder());
+    let mut recording = Recording::new(observation.as_deref_mut(), recorder.as_deref());
     if let Some(mut trace) = cache.trace.take().filter(|t| t.serial() == job.id) {
         let encoder = ctx.command_encoder();
-        match trace.step(job, raw, encoder, &queue, pipeline, &cache.trace_history) {
+        match trace.step(
+            job,
+            raw,
+            encoder,
+            &queue,
+            pipeline,
+            &cache.trace_history,
+            &mut recording,
+        ) {
             Ok(false) => cache.trace = Some(trace),
             Ok(true) => {
                 finish(
@@ -274,6 +289,7 @@ pub(super) fn update(
                     trace,
                     clear_grass,
                     &cache.trace_history,
+                    &mut recording,
                 );
                 cache.submitted = job.id;
             }
@@ -297,16 +313,25 @@ pub(super) fn update(
     };
     let start = Instant::now();
     let encoder = ctx.command_encoder();
+    let mut blas = None;
+    let mut yield_build = false;
     while let Some(product) = job.room.products.get(build.next) {
-        cache
-            .meshes
-            .entry(product.key.clone())
-            .or_insert_with(|| build_mesh(raw, encoder, product, &mut build));
+        cache.meshes.entry(product.key.clone()).or_insert_with(|| {
+            blas.get_or_insert_with(|| recording.begin(encoder, Stage::Blas, job.id));
+            build_mesh(raw, encoder, product, &mut build)
+        });
         build.next += 1;
         if start.elapsed().as_micros() >= u128::from(job.settings.build_budget_us) {
-            cache.build = Some(build);
-            return;
+            yield_build = true;
+            break;
         }
+    }
+    if let Some(Some(span)) = blas {
+        span.end(encoder);
+    }
+    if yield_build {
+        cache.build = Some(build);
+        return;
     }
     let upload = Instant::now();
     let mut tlas = raw.create_tlas(&wgpu::CreateTlasDescriptor {
@@ -459,9 +484,13 @@ pub(super) fn update(
     });
     build.upload_us += upload.elapsed().as_micros() as u64;
     let base = build.created.min(TIMED_BLAS) * 2;
+    let tlas_span = recording.begin(encoder, Stage::Tlas, job.id);
     encoder.write_timestamp(&build.timestamp, base);
     encoder.build_acceleration_structures([], [&tlas]);
     encoder.write_timestamp(&build.timestamp, base + 1);
+    if let Some(span) = tlas_span {
+        span.end(encoder);
+    }
     cache.trace = Some(batches::Trace::new(
         raw,
         build,
@@ -485,6 +514,7 @@ fn finish(
     trace: batches::Trace,
     clear_grass: bool,
     history: &Arc<Mutex<batches::History<batches::Workload>>>,
+    recording: &mut Recording,
 ) {
     let max_probes = trace.max_probes;
     let (build, trace_us, batches, peak_us, first_us) = (
@@ -521,6 +551,7 @@ fn finish(
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
+    let transfer = recording.begin(encoder, Stage::ReceiptTransfer, job.id);
     encoder.resolve_query_set(&build.timestamp, 0..n * 2 + 2, &resolve, 0);
     encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, times);
     encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, 72);
@@ -529,6 +560,9 @@ fn finish(
     }
     if merged {
         trace.copy_final_timestamp(encoder, &read, timing_offset);
+    }
+    if let Some(span) = transfer {
+        span.end(encoder);
     }
     let learned = trace
         .workload

@@ -1,4 +1,4 @@
-use super::{Build, Job, Product};
+use super::{Build, Job, Product, Recording, Stage};
 use crate::terrain::ray::TerrainRayKey;
 use bevy::render::renderer::RenderQueue;
 use std::{
@@ -205,6 +205,7 @@ impl Trace {
         queue: &RenderQueue,
         pipeline: &wgpu::ComputePipeline,
         history: &Mutex<History<Workload>>,
+        recording: &mut Recording,
     ) -> Result<bool, String> {
         if self.last_count > 0 {
             let Some(sample) = self.sample.lock().unwrap().take() else {
@@ -252,6 +253,8 @@ impl Trace {
         range[..4].copy_from_slice(&self.next.to_le_bytes());
         range[4..].copy_from_slice(&end.to_le_bytes());
         queue.write_buffer(&self.params, 64, &range);
+        recording.range_upload(range.len());
+        let trace = recording.begin(encoder, Stage::Trace, job.id);
         encoder.write_timestamp(&self.times, 0);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("room diffuse probes"),
@@ -262,6 +265,10 @@ impl Trace {
         pass.dispatch_workgroups(count.div_ceil(PROBES_PER_GROUP), 1, 1);
         drop(pass);
         encoder.write_timestamp(&self.times, 1);
+        if let Some(span) = trace {
+            span.end(encoder);
+        }
+        let transfer = recording.begin(encoder, Stage::TraceTransfer, job.id);
         encoder.resolve_query_set(&self.times, 0..2, &self.resolve, 0);
         self.max_probes = self.max_probes.max(count);
         self.next = end;
@@ -269,10 +276,16 @@ impl Trace {
         if job.settings.adaptive_trace_batches && end == total {
             // Final counts and timestamps can be copied in this encoder after the
             // dispatch. The aggregate receipt is the only map on this path.
+            if let Some(span) = transfer {
+                span.end(encoder);
+            }
             self.final_batch_count = count;
             return Ok(true);
         }
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
+        if let Some(span) = transfer {
+            span.end(encoder);
+        }
         let mapped = self.read.clone();
         let sample = self.sample.clone();
         let us = f64::from(queue.get_timestamp_period()) / 1000.;

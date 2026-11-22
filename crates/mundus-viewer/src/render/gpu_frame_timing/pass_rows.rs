@@ -1,6 +1,6 @@
 //! Optional raw recorder spans for the exact extracted flight row.
 use super::{Timing, extract_row};
-use crate::route::TerrainFlightRoute;
+use crate::{route::TerrainFlightRoute, rtgi::timing::Frame as RtgiFrame};
 use bevy::{
     prelude::*,
     render::{
@@ -45,6 +45,7 @@ struct Tag {
     row: u64,
     serial: u64,
     environment_actions: [&'static str; 2],
+    rtgi: RtgiFrame,
     submission: Result<QueueSubmitSnapshot, &'static str>,
 }
 
@@ -138,8 +139,10 @@ pub(crate) fn install(app: &mut App, dir: &Path) -> io::Result<JoinHandle<io::Re
     }
     app.insert_resource(Expected(counts.clone()))
         .add_systems(Last, count_rows);
+    let rtgi = RtgiFrame::for_app(app);
     app.sub_app_mut(RenderApp)
         .insert_resource(RawGpuPassSpans::new(owns_recorder))
+        .insert_resource(rtgi)
         .insert_resource(Capture {
             sink: Sink { tx, counts },
             serial: 0,
@@ -210,9 +213,11 @@ fn submitted_batch(
 fn latch(
     timing: Res<Timing>,
     mut capture: ResMut<Capture>,
+    mut rtgi: ResMut<RtgiFrame>,
     mut queue: ResMut<RenderQueue>,
     mut pending: ResMut<PendingCommandBuffers>,
 ) {
+    rtgi.reset();
     capture.close_unsubmitted();
     capture.serial += 1;
     capture.before_submit = None;
@@ -228,6 +233,7 @@ fn latch(
         .map(|f| Tag {
             row: f.row(),
             serial: capture.serial,
+            rtgi: RtgiFrame::default(),
             environment_actions: ["unobserved"; 2],
             submission: Err("not_submitted"),
         });
@@ -245,12 +251,14 @@ fn submit(
     mut c: ResMut<Capture>,
     mut recorder: ResMut<DiagnosticsRecorder>,
     reuse: Option<Res<bevy::pbr::AtmosphereEnvironmentReuse>>,
+    rtgi: Res<RtgiFrame>,
     queue: Res<RenderQueue>,
     pending: Res<PendingCommandBuffers>,
 ) {
     let Some(mut tag) = c.extracted.take() else {
         return;
     };
+    tag.rtgi = *rtgi;
     tag.environment_actions = reuse
         .as_deref()
         .map_or(["disabled"; 2], |cache| cache.actions());
@@ -281,13 +289,15 @@ fn write_stream(
 ) -> io::Result<()> {
     writeln!(
         csv,
-        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action"
+        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action,job_id,rtgi_status,rtgi_command_union_ticks,rtgi_environment_status,rtgi_environment_union_ticks,rtgi_expected_spans,rtgi_range_upload_bytes"
     )?;
     let (mut frames, mut spans, mut max_row) = (0u64, 0u64, 0u64);
     let mut frame_status_counts = BTreeMap::<&'static str, u64>::new();
     let mut span_status_counts = BTreeMap::<&'static str, u64>::new();
     let mut submission_counts = BTreeMap::<&'static str, u64>::new();
     let mut environment_counts = BTreeMap::<&'static str, u64>::new();
+    let mut rtgi_counts = BTreeMap::<&'static str, u64>::new();
+    let mut combined_counts = BTreeMap::<&'static str, u64>::new();
     let mut capture_actions = BTreeMap::<&'static str, u64>::new();
     let mut filter_actions = BTreeMap::<&'static str, u64>::new();
     let mut omitted_spans = 0u64;
@@ -314,6 +324,18 @@ fn write_stream(
             ),
             Err(reason) => (String::new(), String::new(), reason),
         };
+        let times = lighting::rtgi_ticks(
+            &result,
+            tag.submission.is_ok(),
+            tag.rtgi,
+            tag.environment_actions[1],
+        );
+        let rtgi = times.map(|(rtgi, _)| rtgi);
+        let combined = times.and_then(|(_, combined)| combined);
+        let rtgi_status = rtgi.err().unwrap_or("ok");
+        let combined_status = combined.err().unwrap_or("ok");
+        *rtgi_counts.entry(rtgi_status).or_default() += 1;
+        *combined_counts.entry(combined_status).or_default() += 1;
         let environment_status = environment.as_ref().err().copied().unwrap_or("ok");
         *submission_counts.entry(submit_status).or_default() += 1;
         *environment_counts.entry(environment_status).or_default() += 1;
@@ -325,7 +347,7 @@ fn write_stream(
             .or_default() += 1;
         writeln!(
             csv,
-            "{},{},frame,{},,,,,,,{},,{},{},{queue_id},{submission_id},{submit_status},,{},{},{},{}",
+            "{},{},frame,{},,,,,,,{},,{},{},{queue_id},{submission_id},{submit_status},,{},{},{},{},,{rtgi_status},{},{combined_status},{},{},{}",
             tag.row,
             tag.serial,
             frame_status,
@@ -338,7 +360,17 @@ fn write_stream(
                 .map(|ticks| ticks.to_string())
                 .unwrap_or_default(),
             tag.environment_actions[0],
-            tag.environment_actions[1]
+            tag.environment_actions[1],
+            rtgi.ok().map(|v| v.to_string()).unwrap_or_default(),
+            combined.ok().map(|v| v.to_string()).unwrap_or_default(),
+            tag.rtgi
+                .update_seen
+                .then(|| tag.rtgi.expected.iter().sum::<u32>().to_string())
+                .unwrap_or_default(),
+            tag.rtgi
+                .update_seen
+                .then(|| tag.rtgi.range_upload_bytes.to_string())
+                .unwrap_or_default(),
         )?;
         for span in result.spans {
             spans += 1;
@@ -382,7 +414,11 @@ fn write_stream(
             } else {
                 write!(csv, ",,,unattributed,,,")?;
             }
-            writeln!(csv, ",,")?;
+            writeln!(
+                csv,
+                ",,,{},,,,,,",
+                span.job_id.map(|v| v.to_string()).unwrap_or_default()
+            )?;
         }
     }
     let expected = counts.last_flight_row.load(Relaxed).max(max_row);
@@ -394,7 +430,7 @@ fn write_stream(
         if ledger.read(&mut flag)? == 0 || flag[0] == 0 {
             writeln!(
                 csv,
-                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,,unobserved,unobserved"
+                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,,unobserved,unobserved,,unobserved,,unobserved,,,"
             )?;
             gaps += 1;
         }
@@ -407,6 +443,8 @@ fn write_stream(
     *environment_counts.entry("unobserved").or_default() += gaps;
     *capture_actions.entry("unobserved").or_default() += gaps;
     *filter_actions.entry("unobserved").or_default() += gaps;
+    *rtgi_counts.entry("unobserved").or_default() += gaps;
+    *combined_counts.entry("unobserved").or_default() += gaps;
     serde_json::to_writer_pretty(
         summary,
         &serde_json::json!({
@@ -418,6 +456,9 @@ fn write_stream(
             "submission_status_counts":submission_counts,"environment_filter_status_counts":environment_counts,
             "submission_scope":"returned calls through the observed RenderApp RenderQueue; IDs local to this capture and queue; attribution requires one nonempty pending drain and one submit in the graph submit set, with no earlier drain since extraction",
             "environment_scope":"union of explicitly owned environment_map_filter intervals on that submission; zero means no tagged environment passes in a complete recording; other lighting, direct queue writes and readbacks remain uncovered",
+            "rtgi_status_counts":rtgi_counts,"rtgi_environment_status_counts":combined_counts,
+            "rtgi_scope":"job-tagged graph encoder intervals for BLAS groups, TLAS, trace, timestamp and receipt transfers and atlas retirement; queue.write_buffer range uploads have byte counts only; buffer initialization, CPU build and map callbacks, raster sampling, dynamic memory and other queues remain uncovered",
+            "rtgi_environment_scope":"interval union of those RTGI commands and explicitly tagged pre-graph environment filtering on the same confirmed queue and submission",
             "time_scope":"nested spans overlap; duplicate paths are distinct; no inferred camera identity"
         }),
     )?;
@@ -440,6 +481,7 @@ mod tests {
             let spans = (0..2)
                 .map(|ordinal| RawGpuSpan {
                     ordinal,
+                    job_id: None,
                     pending_owner: Some("environment_map_filter"),
                     path: "view/opaque".into(),
                     kind: "render",
@@ -452,6 +494,7 @@ mod tests {
                 Tag {
                     row,
                     serial,
+                    rtgi: RtgiFrame::default(),
                     environment_actions: ["encoded", "reused"],
                     submission: Ok(QueueSubmitSnapshot {
                         queue_id: 3,
@@ -476,10 +519,18 @@ mod tests {
             .skip(1)
             .map(|l| l.split(',').collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        assert!(rows.iter().all(|r| r.len() == 22));
+        assert!(rows.iter().all(|r| r.len() == 29));
         assert_eq!(&rows[0][..4], &["3", "41", "frame", "mapped"]);
         assert_eq!(&rows[3][..4], &["1", "39", "frame", "mapped"]);
         assert_eq!(&rows[0][20..22], &["encoded", "reused"]);
+        assert_eq!(
+            &rows[0][22..29],
+            &["", "rtgi_disabled", "", "rtgi_disabled", "", "", ""]
+        );
+        assert_eq!(
+            &rows[6][22..29],
+            &["", "unobserved", "", "unobserved", "", "", ""]
+        );
         assert_eq!(&rows[1][4..7], &["0", "render", "\"render/view/opaque\""]);
         assert_eq!(&rows[2][4..7], &["1", "render", "\"render/view/opaque\""]);
         assert_eq!(rows[1][7], tick.to_string());
@@ -499,6 +550,76 @@ mod tests {
         assert_eq!(json["environment_filter_status_counts"]["unobserved"], 2);
         assert_eq!(json["submission_status_counts"]["confirmed"], 2);
         assert_eq!(json["observation_gaps"], 2);
+    }
+
+    #[test]
+    fn writer_keeps_job_generation_and_actual_submission_with_unioned_frame_rows() {
+        use crate::rtgi::timing::Stage;
+        let (tx, rx) = sync_channel(1);
+        let mut frame = RtgiFrame {
+            enabled: true,
+            update_seen: true,
+            range_upload_bytes: 8,
+            ..Default::default()
+        };
+        frame.expected[Stage::Trace as usize] = 1;
+        let spans = [
+            (Some(Stage::Trace.label()), Some(42), 20, 50),
+            (Some("environment_map_filter"), None, 10, 30),
+        ]
+        .map(|(pending_owner, job_id, b, e)| RawGpuSpan {
+            ordinal: 0,
+            pending_owner,
+            job_id,
+            path: "owned".into(),
+            kind: "encoder",
+            begin: Some(b),
+            end: Some(e),
+            status: "ok",
+        })
+        .into();
+        tx.send(Packet(
+            Tag {
+                row: 1,
+                serial: 5,
+                environment_actions: ["encoded", "encoded"],
+                rtgi: frame,
+                submission: Ok(QueueSubmitSnapshot {
+                    queue_id: 2,
+                    submitted: 91,
+                }),
+            },
+            RawGpuSpans {
+                status: "mapped",
+                period_ns: 1.,
+                omitted: 0,
+                spans,
+            },
+        ))
+        .unwrap();
+        drop(tx);
+        let (mut csv, mut summary) = (Vec::new(), Vec::new());
+        write_stream(
+            rx,
+            &mut csv,
+            Cursor::new(Vec::new()),
+            &mut summary,
+            &Counts::default(),
+        )
+        .unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        let rows = csv
+            .lines()
+            .map(|l| l.split(',').collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert!(rows.iter().all(|r| r.len() == 29));
+        assert_eq!(&rows[1][22..], &["", "ok", "30", "ok", "40", "1", "8"]);
+        assert_eq!(
+            &rows[2][14..18],
+            &["2", "91", "confirmed", "\"rtgi_trace\""]
+        );
+        assert_eq!(rows[2][22], "42");
+        assert_eq!(rows[3][22], "");
     }
 
     #[test]
@@ -558,6 +679,7 @@ mod tests {
             tag: Some(Tag {
                 row: 2,
                 serial: 5,
+                rtgi: RtgiFrame::default(),
                 environment_actions: ["unobserved"; 2],
                 submission: Err("not_submitted"),
             }),
@@ -567,6 +689,7 @@ mod tests {
             Tag {
                 row: 3,
                 serial: 6,
+                rtgi: RtgiFrame::default(),
                 environment_actions: ["unobserved"; 2],
                 submission: Err("not_submitted"),
             },
