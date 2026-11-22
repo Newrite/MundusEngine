@@ -1,6 +1,7 @@
 //! A room-owned, static diffuse bounce field for admitted mounted and editor geometry.
 mod albedo;
 pub(crate) mod authored;
+pub(crate) mod editor_route;
 pub(crate) use albedo::raster_caster;
 pub(crate) mod environment;
 mod exterior;

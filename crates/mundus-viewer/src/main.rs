@@ -134,7 +134,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Add --capture-spawn-wait-terrain to require settled, visible fine terrain and the confirmed overview. Add --capture-spawn-wait-ray to require GPU evidence for the current ray irradiance generation. Use --capture-spawn-wait-ray-volume to require a bound coverage volume. Use --capture-spawn-wait-sun-fog to require a completed sun volumetric fog GPU span.\nUse --capture-spawn-ao FILE to save pre-lighting ambient visibility. This capture requires enabled ambient occlusion.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep|valley-still|sea-still|snap-turn with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path. Standing profiles hold at the eastern endpoint for eight seconds per view. Valley looks west, sea looks east, and snap-turn alternates six views starting west. Standing profiles take no speed or lap count.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12, standing -4).\nUse --flight-altitude METERS to set the route's baseline world height inside the room. With sweep, --flight-sweep-rise METERS overrides the peak rise, which must fit under the room ceiling (default up to 40 m).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR | --ray-editor-route OUTPUT_DIR]\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Add --capture-spawn-wait-terrain to require settled, visible fine terrain and the confirmed overview. Add --capture-spawn-wait-ray to require GPU evidence for the current ray irradiance generation. Use --capture-spawn-wait-ray-volume to require a bound coverage volume. Use --capture-spawn-wait-sun-fog to require a completed sun volumetric fog GPU span.\nUse --capture-spawn-ao FILE to save pre-lighting ambient visibility. This capture requires enabled ambient occlusion.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep|valley-still|sea-still|snap-turn with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path. Standing profiles hold at the eastern endpoint for eight seconds per view. Valley looks west, sea looks east, and snap-turn alternates six views starting west. Standing profiles take no speed or lap count.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12, standing -4).\nUse --flight-altitude METERS to set the route's baseline world height inside the room. With sweep, --flight-sweep-rise METERS overrides the peak rise, which must fit under the room ceiling (default up to 40 m).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -207,6 +207,7 @@ struct LaunchOptions {
     flight_evidence: Option<PathBuf>,
     large_edit_evidence: Option<PathBuf>,
     authoring_evidence: Option<PathBuf>,
+    ray_editor_evidence: Option<PathBuf>,
     authoring_reopen: bool,
     large_edit_mode: Option<route::LargeTerrainEditMode>,
     flight_laps: Option<NonZeroU16>,
@@ -280,6 +281,7 @@ fn parse_args(
             "--authoring-residency-route" => {
                 options.authoring_evidence = Some(PathBuf::from(value))
             }
+            "--ray-editor-route" => options.ray_editor_evidence = Some(PathBuf::from(value)),
             "--terrain-edit-route" => options.edit_evidence = Some(PathBuf::from(value)),
             "--terrain-flight-route" => options.flight_evidence = Some(PathBuf::from(value)),
             "--large-terrain-edit-route" => {
@@ -363,6 +365,7 @@ fn parse_args(
         &options.flight_evidence,
         &options.large_edit_evidence,
         &options.authoring_evidence,
+        &options.ray_editor_evidence,
     ]
     .into_iter()
     .filter(|route| route.is_some())
@@ -391,6 +394,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         flight_evidence,
         large_edit_evidence,
         authoring_evidence,
+        ray_editor_evidence,
         authoring_reopen,
         large_edit_mode,
         flight_laps,
@@ -450,7 +454,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .or(edit_evidence.as_deref())
         .or(flight_evidence.as_deref())
         .or(large_edit_evidence.as_deref())
-        .or(authoring_evidence.as_deref());
+        .or(authoring_evidence.as_deref())
+        .or(ray_editor_evidence.as_deref());
     let settings = overrides.resolve(
         config_path.as_deref(),
         edit_evidence.is_some(),
@@ -587,7 +592,8 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         open: edit_route.is_none()
             && flight_route.is_none()
             && large_edit_route.is_none()
-            && authoring_route.is_none(),
+            && authoring_route.is_none()
+            && ray_editor_evidence.is_none(),
         crossings: 0,
         blocked: 0,
     })
@@ -643,6 +649,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         (
             route::drive,
             portal::fly
+                .run_if(not(resource_exists::<rtgi::editor_route::Route>))
                 .run_if(not(resource_exists::<route::TerrainEditRoute>))
                 .run_if(not(resource_exists::<route::AuthoringResidencyRoute>))
                 .run_if(not(resource_exists::<route::TerrainFlightRoute>))
@@ -711,7 +718,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     }
     if let Some(editor) = author {
         app.insert_resource(editor);
-        if edit_route.is_none() && large_edit_route.is_none() && authoring_route.is_none() {
+        if edit_route.is_none()
+            && large_edit_route.is_none()
+            && authoring_route.is_none()
+            && ray_editor_evidence.is_none()
+        {
             app.add_plugins(EguiPlugin::default()).add_systems(
                 EguiPrimaryContextPass,
                 (editor::panel, editor::lighting::panel).chain(),
@@ -730,6 +741,9 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     }
     if let Some(ray) = settings.ray_irradiance {
         rtgi::install(&mut app, vfs.clone(), ray);
+    }
+    if let Some(dir) = ray_editor_evidence {
+        rtgi::editor_route::install(&mut app, dir, user_dir.as_deref(), vfs.clone())?;
     }
     if let Some(route) = edit_route {
         app.insert_resource(route)
