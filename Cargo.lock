@@ -4051,6 +4051,7 @@ dependencies = [
  "bevy_grass",
  "bevy_water",
  "bevy_wilderness",
+ "blake3",
  "image",
  "mimalloc",
  "mundus-vfs",

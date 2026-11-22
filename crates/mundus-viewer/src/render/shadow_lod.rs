@@ -1,4 +1,5 @@
 //! Optional rigid geometry selection for the main exterior sun's fourth cascade.
+pub(crate) mod depth_probe;
 use super::Surface;
 use crate::{
     Pilot,
@@ -42,6 +43,7 @@ struct Candidates {
 pub(super) struct PrepareShadowLods;
 
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
+    depth_probe::install(app);
     crate::geometry::shadow::install(app, &policy);
     if policy.paired_mask_indices.is_some() {
         app.sub_app_mut(RenderApp)
@@ -121,6 +123,16 @@ fn prepare_paired(
     meshes: Res<RenderAssets<RenderMesh>>,
 ) {
     cards.begin(c.paired.as_ref().map(|pair| pair.0), c.capture_frame);
+    if let Some(frame) = c.capture_frame {
+        info!(
+            "c3_card_source frame={frame} owner={:?} view={:?} source_indices={:?}",
+            c.camera_sun,
+            choices.prepared_view(),
+            c.paired
+                .as_ref()
+                .map(|(source, indices)| (source, indices.len()))
+        );
+    }
     let Some((source, indices)) = &c.paired else {
         return;
     };

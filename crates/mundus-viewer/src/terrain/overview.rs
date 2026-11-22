@@ -358,6 +358,31 @@ impl StartupOverview {
 }
 
 impl Overview {
+    pub(super) fn shadow_witnesses(
+        &self,
+        space: &str,
+        out: &mut Vec<(Entity, AssetId<Mesh>, String)>,
+    ) {
+        if let Some((_, cut)) = self.rooms.get(space) {
+            for key in &cut.active {
+                if let Some(a) = cut.assets.get(key)
+                    && let Some(entity) = a.entity
+                {
+                    out.push((
+                        entity,
+                        a.buffer.geometry.handle.id(),
+                        format!(
+                            "far:{:?}:{}:{:?}",
+                            tile_fields(key),
+                            a.ticket.edit_epoch,
+                            a.ticket.digest
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     pub(super) fn startup_coverage(
         &self,
         space: &str,

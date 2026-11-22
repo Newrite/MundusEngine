@@ -156,11 +156,13 @@ impl<'a> TrackedRenderPass<'a> {
         &mut self.pass
     }
 
-    pub(super) fn start_indexed_runs(&mut self) {
+    /// Begin a temporary command census on this render pass.
+    pub fn start_indexed_runs(&mut self) {
         self.runs = Some(Box::new(IndexedRuns::new()));
     }
 
-    pub(super) fn end_indexed_runs(&mut self, success: bool) -> Option<IndexedRunSummary> {
+    /// Finish the temporary census and return its actual issued-command counts.
+    pub fn end_indexed_runs(&mut self, success: bool) -> Option<IndexedRunSummary> {
         self.runs.take().map(|runs| runs.finish(success))
     }
 

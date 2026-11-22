@@ -843,6 +843,27 @@ impl TerrainStream {
             && self.startup_coverage(space, eye).ready
     }
 
+    /// Frozen packed terrain allocation behind each physical draw at a diagnostic checkpoint.
+    pub(crate) fn shadow_witnesses(&self, space: &str) -> Vec<(Entity, AssetId<Mesh>, String)> {
+        let mut out = Vec::new();
+        if let Some(room) = self.rooms.get(space) {
+            for page in room.pages.values() {
+                let a = page.fine.as_ref().map_or(&page.coarse, |f| &f.allocation);
+                let r = &a.request;
+                out.push((
+                    page.entity,
+                    a.buffers.surface.geometry.handle.id(),
+                    format!(
+                        "near:{:?}:{:?}:{}:{:?}",
+                        r.coord, r.lod, r.edit_epoch, r.digest
+                    ),
+                ));
+            }
+        }
+        self.overview.shadow_witnesses(space, &mut out);
+        out
+    }
+
     pub fn binding(
         &self,
         space: &str,

@@ -206,6 +206,7 @@ fn observe(
     cameras: Query<(Entity, &MainEntity, &ViewLightEntities)>,
     lights: Query<&ExtractedDirectionalLight>,
     phases: Phases,
+    mut snapshot: Option<ResMut<crate::render::shadow_lod::depth_probe::witnesses::Snapshot>>,
 ) {
     let Some(frame) = timing
         .timeline
@@ -293,7 +294,31 @@ fn observe(
             meshes: BTreeMap::new(),
             omitted_mesh_bins: 0,
         };
+        let mut witness = snapshot.as_mut().filter(|s| s.active(frame.row(), id));
+        let mut members_at_checkpoint = Vec::new();
+        let mut direct_batches = [0u64; 2];
         if let Some(phase) = phase {
+            if let Some(proof) = &witness {
+                for ((_, bin), group) in &phase.batchable_meshes {
+                    let source = bin.asset_id.typed::<Mesh>();
+                    for entity in group.entities().keys() {
+                        members_at_checkpoint.push(proof.member(
+                            "batchable",
+                            entity.id(),
+                            source,
+                            source,
+                            1,
+                            false,
+                        ));
+                    }
+                }
+                phase.visit_direct_batches_while(|_, _, batch| {
+                    direct_batches[0] += 1;
+                    direct_batches[1] +=
+                        u64::from(batch.instance_range.end - batch.instance_range.start);
+                    true
+                });
+            }
             row.batchable_bins = phase.batchable_meshes.len();
             row.multidraw_sets = phase.multidrawable_meshes.len();
             row.nonmesh_bins = phase.non_mesh_items.len();
@@ -351,6 +376,16 @@ fn observe(
                                     &phases.allocator,
                                 )
                             });
+                            if let Some(proof) = &witness {
+                                members_at_checkpoint.push(proof.member(
+                                    "rigid",
+                                    entity.id(),
+                                    mesh,
+                                    alternate.as_ref().map_or(mesh, |g| g.id),
+                                    instances,
+                                    masked,
+                                ));
+                            }
                             let (counts, effective_triangles) = if let Some(geometry) = alternate {
                                 target = Some(geometry.id);
                                 replaced_counts.replaced += 1;
@@ -397,6 +432,9 @@ fn observe(
                     }
                 }
             }
+        }
+        if let Some(proof) = &mut witness {
+            proof.save(frame.row(), members_at_checkpoint, direct_batches);
         }
         sample.views.push(row);
     }

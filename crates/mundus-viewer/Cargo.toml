@@ -10,6 +10,7 @@ rtgi-reference = ["dlaa", "bevy/bevy_solari"]
 tracy = ["bevy/trace_tracy", "dep:tracy-client"]
 
 [dependencies]
+blake3 = "1.8.7"
 bevy_grass = { path = "../../vendor/bevy_grass", version = "=0.20.6", default-features = false }
 bevy_wilderness = { path = "../../vendor/bevy_wilderness", features = ["grass"] }
 wgpu = { version = "=30.0.2", default-features = false }
