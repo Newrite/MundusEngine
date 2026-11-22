@@ -83,11 +83,20 @@ pub(super) fn receiver_guard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::math::Vec3;
+    use bevy::{
+        camera::{CameraProjection, PerspectiveProjection},
+        math::Vec3,
+    };
 
     #[test]
     fn covers_overlap_and_both_far_planes_with_a_shifted_projection() {
-        let mut clip = Mat4::perspective_infinite_reverse_rh(1.1, 1.6, 0.1);
+        let mut clip = PerspectiveProjection {
+            fov: 1.1,
+            aspect_ratio: 1.6,
+            near: 0.1,
+            ..Default::default()
+        }
+        .get_clip_from_view();
         clip.z_axis.x += 0.01;
         clip.z_axis.y -= 0.005;
         let view = Mat4::from_translation(Vec3::new(345., 25., 9.)) * Mat4::from_rotation_y(0.7);

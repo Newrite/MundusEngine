@@ -87,3 +87,21 @@ fn rejects_invalid_inputs_or_footprints_over_the_residency_limit() {
         CoverageError::OutsideGrid
     );
 }
+
+#[test]
+fn authored_domain_clips_a_large_guarded_view_before_table_admission() {
+    let grid = TileGrid::new([0., 0., -1.], 2., 4, 16).unwrap();
+    let world = WorldBounds::new([-7., 3., -2.], [3., 9., 3.]).unwrap();
+    let view = [[-70., -30., -60.], [90., 100., 70.]];
+    assert!(matches!(
+        grid.receiver_footprint(&view, 1.),
+        Err(CoverageError::TileLimitExceeded { .. })
+    ));
+    let clipped = grid.bounded_receiver_footprint(&view, 1., world).unwrap();
+    assert_eq!(clipped.tiles().count(), 4);
+    assert!(clipped.depth()[0] <= -2. && clipped.depth()[1] >= 3.);
+    assert!(
+        grid.bounded_receiver_footprint(&[[100.; 3]], 1., world)
+            .is_none()
+    );
+}

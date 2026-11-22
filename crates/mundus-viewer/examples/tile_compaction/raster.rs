@@ -37,6 +37,7 @@ pub(super) struct RasterReport {
 #[derive(Serialize)]
 struct TailReport {
     first_mip: u32,
+    raw_difference_words: usize,
     full_chain_nearer_words: usize,
     tail_nearer_words: usize,
     full_chain_fills_tail_clear_words: usize,
@@ -564,6 +565,7 @@ impl RasterReadback {
                 let raw_ticks = [decode_tick(alpha_ticks, 0), decode_tick(alpha_ticks, 1)];
                 TailReport {
                     first_mip,
+                    raw_difference_words: 0,
                     full_chain_nearer_words: 0,
                     tail_nearer_words: 0,
                     full_chain_fills_tail_clear_words: 0,
@@ -586,6 +588,7 @@ impl RasterReadback {
                 tail.tail_nearer_words += usize::from(flags & 32 != 0);
                 tail.full_chain_fills_tail_clear_words += usize::from(flags & 64 != 0);
                 tail.tail_fills_full_chain_clear_words += usize::from(flags & 128 != 0);
+                tail.raw_difference_words += usize::from(flags & 256 != 0);
             }
         }
         result.gpu_duration_ns = std::array::from_fn(|i| {
@@ -609,8 +612,7 @@ impl RasterReadback {
                 tail.draw_commands == result.draw_commands[0]
                     && tail.gpu_duration_ns.is_finite()
                     && tail.gpu_duration_ns > 0.
-                    && (tail.first_mip != 0
-                        || (tail.full_chain_nearer_words == 0 && tail.tail_nearer_words == 0))
+                    && (tail.first_mip != 0 || tail.raw_difference_words == 0)
             })
             && result
                 .gpu_duration_ns
