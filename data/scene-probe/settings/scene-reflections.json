@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "face_pixels": 32,
+  "max_age_ms": 60000,
+  "gpu_bytes": 1048576,
+  "frame_budget_us": 10000,
+  "raster_ns_per_pixel": 4,
+  "raster_us_per_draw": 1,
+  "filter_ns_per_sample": 1
+}

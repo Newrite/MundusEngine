@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "space": "room",
+  "center": [
+    0,
+    2,
+    0
+  ],
+  "half_extent": [
+    8,
+    4,
+    8
+  ],
+  "falloff_fraction": 0.2
+}

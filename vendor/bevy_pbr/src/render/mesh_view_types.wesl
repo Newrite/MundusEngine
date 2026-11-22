@@ -143,6 +143,7 @@ struct ClusterOffsetsAndCounts {
 /// Whether this light probe contributes diffuse light to lightmapped meshes.
 const LIGHT_PROBE_FLAG_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE: u32 = 1;
 /// Whether this light probe has parallax correction enabled.
+const LIGHT_PROBE_FLAG_SCENE_SPECULAR: u32 = 16;
 const LIGHT_PROBE_FLAG_PARALLAX_CORRECT:                 u32 = 2;
 
 struct LightProbe {

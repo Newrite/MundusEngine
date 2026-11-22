@@ -69,6 +69,7 @@ use bevy_shader::ShaderDefVal;
 use core::cmp::min;
 use tracing::info;
 
+use super::SceneCubeGeneration;
 use super::diffuse_sh::{self, DiffuseSh};
 use crate::Bluenoise;
 
@@ -132,6 +133,18 @@ pub struct DownsamplingConfig {
 
 pub struct EnvironmentMapGenerationPlugin;
 
+impl EnvironmentMapGenerationPlugin {
+    pub(super) fn supported(device: &RenderDevice, adapter: &RenderAdapter) -> bool {
+        device.limits().max_storage_textures_per_shader_stage >= 6
+            && device.limits().max_compute_workgroup_storage_size != 0
+            && device.limits().max_compute_workgroup_size_x != 0
+            && adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(DownlevelFlags::COMPUTE_SHADERS)
+    }
+}
+
 impl Plugin for EnvironmentMapGenerationPlugin {
     fn build(&self, _: &mut App) {}
     fn finish(&self, app: &mut App) {
@@ -139,17 +152,7 @@ impl Plugin for EnvironmentMapGenerationPlugin {
             let adapter = render_app.world().resource::<RenderAdapter>();
             let device = render_app.world().resource::<RenderDevice>();
 
-            // Cubemap SPD requires at least 6 storage textures
-            let limit_support = device.limits().max_storage_textures_per_shader_stage >= 6
-                && device.limits().max_compute_workgroup_storage_size != 0
-                && device.limits().max_compute_workgroup_size_x != 0;
-
-            let downlevel_support = adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(DownlevelFlags::COMPUTE_SHADERS);
-
-            if !limit_support || !downlevel_support {
+            if !EnvironmentMapGenerationPlugin::supported(device, adapter) {
                 info!(
                     "Disabling EnvironmentMapGenerationPlugin because compute is not supported on this platform. This is safe to ignore if you are not using EnvironmentMapGenerationPlugin."
                 );
@@ -170,6 +173,7 @@ impl Plugin for EnvironmentMapGenerationPlugin {
         };
 
         render_app
+            .init_resource::<DownsampledSceneCubes>()
             .add_systems(
                 ExtractSchedule,
                 extract_generated_environment_map_entities.after(generate_environment_map_light),
@@ -379,12 +383,13 @@ pub fn extract_generated_environment_map_entities(
             &GeneratedEnvironmentMapLight,
             Option<&EnvironmentMapLight>,
             Option<&GeneratedTargets>,
+            Option<&SceneCubeGeneration>,
         )>,
     >,
     mut commands: Commands,
     render_images: Res<RenderAssets<GpuImage>>,
 ) {
-    for (entity, filtered_env_map, env_map_light, targets) in query.iter() {
+    for (entity, filtered_env_map, env_map_light, targets, scene_cube) in query.iter() {
         let Some(env_map_light) = env_map_light else {
             commands.entity(entity).remove::<RenderEnvironmentMap>();
             continue;
@@ -412,6 +417,7 @@ pub fn extract_generated_environment_map_entities(
             env_map_light.specular_map.id(),
         ];
         let render_filtered_env_map = RenderEnvironmentMap {
+            scene_cube: scene_cube.cloned(),
             owned_outputs: targets.is_some_and(|owned| owned.0 == image_ids),
             image_ids,
             environment_map: env_map.clone(),
@@ -431,6 +437,7 @@ pub fn extract_generated_environment_map_entities(
 // A render-world specific version of FilteredEnvironmentMapLight that uses CachedTexture
 #[derive(Component, Clone)]
 pub struct RenderEnvironmentMap {
+    scene_cube: Option<SceneCubeGeneration>,
     owned_outputs: bool,
     image_ids: [bevy_asset::AssetId<Image>; 3],
     pub environment_map: GpuImage,
@@ -504,6 +511,7 @@ pub struct FilteringConstants {
 /// Stores bind groups for the environment map generation pipelines
 #[derive(Component)]
 pub struct GeneratorBindGroups {
+    scene_textures: [bevy_render::render_resource::TextureId; 3],
     reuse_inputs: Option<(u64, FilterBindings)>,
     sh: Option<([bevy_render::render_resource::TextureId; 2], BindGroup)>,
     pub downsampling_first: BindGroup,
@@ -864,6 +872,11 @@ pub fn prepare_generated_environment_map_bind_groups(
                 )
             });
         commands.entity(entity).insert(GeneratorBindGroups {
+            scene_textures: [
+                env_map_light.environment_map.texture.id(),
+                env_map_light.diffuse_map.texture.id(),
+                env_map_light.specular_map.texture.id(),
+            ],
             reuse_inputs,
             sh,
             downsampling_first: downsampling_first_bind_group,
@@ -911,7 +924,11 @@ fn create_placeholder_storage_view(render_device: &RenderDevice) -> TextureView 
     tex.create_view(&TextureViewDescriptor::default())
 }
 
+#[derive(Resource, Default)]
+pub struct DownsampledSceneCubes(bevy_platform::collections::HashSet<Entity>);
+
 pub fn downsampling_system(
+    mut downsampled: ResMut<DownsampledSceneCubes>,
     query: Query<(Entity, &GeneratorBindGroups, &RenderEnvironmentMap)>,
     owners: Query<
         Entity,
@@ -924,6 +941,7 @@ pub fn downsampling_system(
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
 ) {
+    downsampled.0.clear();
     let Some(pipelines) = pipelines else {
         return;
     };
@@ -947,8 +965,31 @@ pub fn downsampling_system(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let single = reuse.is_some() && query.iter().len() == 1 && owners.iter().len() == 1;
+    let single = reuse.is_some()
+        && owners.iter().len() == 1
+        && query
+            .iter()
+            .filter(|(_, _, map)| map.scene_cube.is_none())
+            .count()
+            == 1;
     for (entity, bind_groups, env_map_light) in &query {
+        if let Some(scene) = &env_map_light.scene_cube {
+            if !env_map_light.owned_outputs
+                || !scene.filter_ready(
+                    env_map_light.image_ids[0],
+                    env_map_light.environment_map.texture.id(),
+                )
+                || bind_groups.scene_textures
+                    != [
+                        env_map_light.environment_map.texture.id(),
+                        env_map_light.diffuse_map.texture.id(),
+                        env_map_light.specular_map.texture.id(),
+                    ]
+            {
+                continue;
+            }
+            downsampled.0.insert(entity);
+        }
         if let Some(cache) = reuse.as_deref_mut()
             && single
             && owners.contains(entity)
@@ -1062,6 +1103,7 @@ pub fn downsampling_system(
 }
 
 pub fn filtering_system(
+    downsampled: Res<DownsampledSceneCubes>,
     query: Query<(Entity, &GeneratorBindGroups, &RenderEnvironmentMap)>,
     mut reuse: Option<ResMut<AtmosphereEnvironmentReuse>>,
     sh: Option<Res<DiffuseSh>>,
@@ -1086,8 +1128,14 @@ pub fn filtering_system(
     let diagnostics = diagnostics.as_deref();
 
     for (entity, bind_groups, env_map_light) in &query {
+        if env_map_light.scene_cube.is_some() && !downsampled.0.contains(&entity) {
+            continue;
+        }
         let sh_job = bind_groups.sh_job(env_map_light, sh.as_deref(), &pipeline_cache);
-        if let Some(cache) = reuse.as_deref_mut() {
+        if let Some(cache) = reuse
+            .as_deref_mut()
+            .filter(|_| env_map_light.scene_cube.is_none())
+        {
             if cache.filter_matches(
                 entity,
                 bind_groups.reuse_for(sh_job),
@@ -1191,6 +1239,10 @@ pub fn filtering_system(
             compute_pass.dispatch_workgroups(4, 4, 6);
 
             irr_span.end(&mut compute_pass);
+        }
+        if let Some(scene) = &env_map_light.scene_cube {
+            scene.finish_filter(ctx.command_encoder());
+            continue;
         }
         if let Some(cache) = reuse.as_deref_mut()
             && let Some(publication) = cache.finish_filter()

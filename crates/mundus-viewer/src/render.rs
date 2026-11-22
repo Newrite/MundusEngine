@@ -2,6 +2,7 @@ pub(crate) mod atmosphere_proof;
 pub(crate) mod gpu_frame_timing;
 pub(crate) mod lighting;
 pub(crate) mod shadow_lod;
+pub(crate) mod scene_probe;
 #[cfg(feature = "tracy")]
 pub(crate) mod turn_probe;
 pub(crate) mod viewport_depth;

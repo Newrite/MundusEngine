@@ -657,6 +657,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         )
             .chain(),
     );
+    render::scene_probe::install(&mut app, &vfs)?;
     if let Some(water) = settings.exterior_view.water
         && (water.screen_reflections || water.planar_height_meters.is_some())
     {
