@@ -15,6 +15,7 @@ use bevy_ecs::{
     world::{FromWorld, World},
 };
 use bevy_image::ToExtents;
+use bevy_math::UVec2;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
     camera::{ExtractedCamera, TemporalJitter},
@@ -56,6 +57,7 @@ impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
         embedded_asset!(app, "preprocess_depth.wesl");
         embedded_asset!(app, "ssao.wesl");
         embedded_asset!(app, "spatial_denoise.wesl");
+        embedded_asset!(app, "reconstruct_half.wesl");
 
         app.add_plugins(SyncComponentPlugin::<ScreenSpaceAmbientOcclusion>::default());
     }
@@ -120,6 +122,8 @@ impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
 pub struct ScreenSpaceAmbientOcclusion {
     /// Quality of the SSAO effect.
     pub quality_level: ScreenSpaceAmbientOcclusionQualityLevel,
+    /// Resolution at which the visibility mask is evaluated.
+    pub resolution: ScreenSpaceAmbientOcclusionResolution,
     /// Maximum sample distance, in view-space units.
     ///
     /// Use larger values for broader occlusion. This can increase haloing and noise.
@@ -141,8 +145,29 @@ impl Default for ScreenSpaceAmbientOcclusion {
     fn default() -> Self {
         Self {
             quality_level: ScreenSpaceAmbientOcclusionQualityLevel::default(),
+            resolution: ScreenSpaceAmbientOcclusionResolution::Full,
             radius: DEFAULT_SSAO_RADIUS,
             constant_object_thickness: 0.25,
+        }
+    }
+}
+
+/// Evaluation resolution for the VBAO pass. The receiver texture stays full size.
+#[derive(Reflect, PartialEq, Eq, Hash, Clone, Copy, Default, Debug)]
+#[reflect(PartialEq, Hash, Clone, Default)]
+pub enum ScreenSpaceAmbientOcclusionResolution {
+    /// Full viewport resolution and the existing spatial denoiser.
+    #[default]
+    Full,
+    /// One sample per 2×2 viewport pixels, with depth and normal reconstruction.
+    Half,
+}
+
+impl ScreenSpaceAmbientOcclusionResolution {
+    fn evaluation_size(self, size: UVec2) -> UVec2 {
+        match self {
+            Self::Full => size,
+            Self::Half => UVec2::new(size.x.div_ceil(2), size.y.div_ceil(2)),
         }
     }
 }
@@ -201,12 +226,15 @@ fn ssao(
     let (
         Some(camera_size),
         Some(preprocess_depth_pipeline),
-        Some(spatial_denoise_pipeline),
+        Some(resolve_pipeline),
         Some(ssao_pipeline),
     ) = (
         camera.physical_viewport_size,
         pipeline_cache.get_compute_pipeline(pipelines.preprocess_depth_pipeline),
-        pipeline_cache.get_compute_pipeline(pipelines.spatial_denoise_pipeline),
+        pipeline_cache.get_compute_pipeline(match bind_groups.resolution {
+            ScreenSpaceAmbientOcclusionResolution::Full => pipelines.spatial_denoise_pipeline,
+            ScreenSpaceAmbientOcclusionResolution::Half => pipelines.reconstruct_half_pipeline,
+        }),
         pipeline_cache.get_compute_pipeline(pipeline_id.0),
     )
     else {
@@ -220,6 +248,7 @@ fn ssao(
     let command_encoder = ctx.command_encoder();
     command_encoder.push_debug_group("ssao");
 
+    let depth_span = diagnostics.time_span(command_encoder, "ssao_depth_preprocess");
     {
         let mut preprocess_depth_pass =
             command_encoder.begin_compute_pass(&ComputePassDescriptor {
@@ -239,7 +268,10 @@ fn ssao(
             1,
         );
     }
+    depth_span.end(command_encoder);
 
+    let evaluation_size = bind_groups.resolution.evaluation_size(camera_size);
+    let evaluation_span = diagnostics.time_span(command_encoder, "ssao_evaluate");
     {
         let mut ssao_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("ssao"),
@@ -252,27 +284,34 @@ fn ssao(
             &bind_groups.common_bind_group,
             &[view_uniform_offset.offset],
         );
-        ssao_pass.dispatch_workgroups(camera_size.x.div_ceil(8), camera_size.y.div_ceil(8), 1);
+        ssao_pass.dispatch_workgroups(
+            evaluation_size.x.div_ceil(8),
+            evaluation_size.y.div_ceil(8),
+            1,
+        );
     }
+    evaluation_span.end(command_encoder);
 
+    let resolve_label = match bind_groups.resolution {
+        ScreenSpaceAmbientOcclusionResolution::Full => "ssao_spatial_denoise",
+        ScreenSpaceAmbientOcclusionResolution::Half => "ssao_reconstruct_half",
+    };
+    let resolve_span = diagnostics.time_span(command_encoder, resolve_label);
     {
-        let mut spatial_denoise_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("ssao_spatial_denoise"),
+        let mut resolve_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(resolve_label),
             timestamp_writes: None,
         });
-        spatial_denoise_pass.set_pipeline(spatial_denoise_pipeline);
-        spatial_denoise_pass.set_bind_group(0, &bind_groups.spatial_denoise_bind_group, &[]);
-        spatial_denoise_pass.set_bind_group(
+        resolve_pass.set_pipeline(resolve_pipeline);
+        resolve_pass.set_bind_group(0, &bind_groups.resolve_bind_group, &[]);
+        resolve_pass.set_bind_group(
             1,
             &bind_groups.common_bind_group,
             &[view_uniform_offset.offset],
         );
-        spatial_denoise_pass.dispatch_workgroups(
-            camera_size.x.div_ceil(8),
-            camera_size.y.div_ceil(8),
-            1,
-        );
+        resolve_pass.dispatch_workgroups(camera_size.x.div_ceil(8), camera_size.y.div_ceil(8), 1);
     }
+    resolve_span.end(command_encoder);
 
     command_encoder.pop_debug_group();
     time_span.end(ctx.command_encoder());
@@ -282,11 +321,14 @@ fn ssao(
 struct SsaoPipelines {
     preprocess_depth_pipeline: CachedComputePipelineId,
     spatial_denoise_pipeline: CachedComputePipelineId,
+    reconstruct_half_pipeline: CachedComputePipelineId,
 
     common_bind_group_layout: BindGroupLayoutDescriptor,
     preprocess_depth_bind_group_layout: BindGroupLayoutDescriptor,
     ssao_bind_group_layout: BindGroupLayoutDescriptor,
+    half_ssao_bind_group_layout: BindGroupLayoutDescriptor,
     spatial_denoise_bind_group_layout: BindGroupLayoutDescriptor,
+    reconstruct_half_bind_group_layout: BindGroupLayoutDescriptor,
 
     hilbert_index_lut: TextureView,
     point_clamp_sampler: Sampler,
@@ -395,6 +437,29 @@ impl FromWorld for SsaoPipelines {
                 ),
             ),
         );
+        let half_ssao_bind_group_layout = BindGroupLayoutDescriptor::new(
+            "ssao_half_evaluation_bind_group_layout",
+            &BindGroupLayoutEntries::with_indices(
+                ShaderStages::COMPUTE,
+                (
+                    (0, texture_2d(TextureSampleType::Float { filterable: true })),
+                    (
+                        1,
+                        texture_2d(TextureSampleType::Float { filterable: false }),
+                    ),
+                    (2, texture_2d(TextureSampleType::Uint)),
+                    (
+                        3,
+                        texture_storage_2d(
+                            TextureFormat::Rg32Uint,
+                            StorageTextureAccess::WriteOnly,
+                        ),
+                    ),
+                    (5, uniform_buffer::<GlobalsUniform>(false)),
+                    (6, uniform_buffer::<SsaoSettingsUniform>(false)),
+                ),
+            ),
+        );
 
         let spatial_denoise_bind_group_layout = BindGroupLayoutDescriptor::new(
             "ssao_spatial_denoise_bind_group_layout",
@@ -403,6 +468,18 @@ impl FromWorld for SsaoPipelines {
                 (
                     texture_2d(TextureSampleType::Float { filterable: false }),
                     texture_2d(TextureSampleType::Uint),
+                    texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+                ),
+            ),
+        );
+        let reconstruct_half_bind_group_layout = BindGroupLayoutDescriptor::new(
+            "ssao_reconstruct_half_bind_group_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    texture_2d(TextureSampleType::Uint),
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                    texture_2d(TextureSampleType::Float { filterable: false }),
                     texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
                 ),
             ),
@@ -433,6 +510,18 @@ impl FromWorld for SsaoPipelines {
                     common_bind_group_layout.clone(),
                 ],
                 shader: load_embedded_asset!(world, "spatial_denoise.wesl"),
+                shader_defs: shader_defs.clone(),
+                ..default()
+            });
+
+        let reconstruct_half_pipeline =
+            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some("ssao_reconstruct_half_pipeline".into()),
+                layout: vec![
+                    reconstruct_half_bind_group_layout.clone(),
+                    common_bind_group_layout.clone(),
+                ],
+                shader: load_embedded_asset!(world, "reconstruct_half.wesl"),
                 shader_defs,
                 ..default()
             });
@@ -440,11 +529,14 @@ impl FromWorld for SsaoPipelines {
         Self {
             preprocess_depth_pipeline,
             spatial_denoise_pipeline,
+            reconstruct_half_pipeline,
 
             common_bind_group_layout,
             preprocess_depth_bind_group_layout,
             ssao_bind_group_layout,
+            half_ssao_bind_group_layout,
             spatial_denoise_bind_group_layout,
+            reconstruct_half_bind_group_layout,
 
             hilbert_index_lut,
             point_clamp_sampler,
@@ -459,6 +551,7 @@ impl FromWorld for SsaoPipelines {
 #[derive(PartialEq, Eq, Hash, Clone)]
 struct SsaoPipelineKey {
     quality_level: ScreenSpaceAmbientOcclusionQualityLevel,
+    resolution: ScreenSpaceAmbientOcclusionResolution,
     temporal_jitter: bool,
 }
 
@@ -484,10 +577,17 @@ impl SpecializedComputePipeline for SsaoPipelines {
             shader_defs.push("USE_R16FLOAT".into());
         }
 
+        let evaluation_layout = match key.resolution {
+            ScreenSpaceAmbientOcclusionResolution::Full => &self.ssao_bind_group_layout,
+            ScreenSpaceAmbientOcclusionResolution::Half => {
+                shader_defs.push("HALF_RESOLUTION".into());
+                &self.half_ssao_bind_group_layout
+            }
+        };
         ComputePipelineDescriptor {
             label: Some("ssao_ssao_pipeline".into()),
             layout: vec![
-                self.ssao_bind_group_layout.clone(),
+                evaluation_layout.clone(),
                 self.common_bind_group_layout.clone(),
             ],
             shader: self.shader.clone(),
@@ -528,10 +628,17 @@ fn extract_ssao_settings(
 #[derive(Component)]
 pub struct ScreenSpaceAmbientOcclusionResources {
     preprocessed_depth_texture: CachedTexture,
-    ssao_noisy_texture: CachedTexture, // Pre-spatially denoised texture
-    pub screen_space_ambient_occlusion_texture: CachedTexture, // Spatially denoised texture
-    depth_differences_texture: CachedTexture,
+    intermediate: SsaoIntermediate,
+    pub screen_space_ambient_occlusion_texture: CachedTexture,
     settings_buffer: Buffer,
+}
+
+enum SsaoIntermediate {
+    Full {
+        ssao_noisy: CachedTexture,
+        depth_differences: CachedTexture,
+    },
+    Half(CachedTexture),
 }
 
 fn prepare_ssao_textures(
@@ -561,47 +668,40 @@ fn prepare_ssao_textures(
             },
         );
 
-        let ssao_noisy_texture = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("ssao_noisy_texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: pipelines.depth_format,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
+        let mut texture = |label: &'static str, size, format| {
+            texture_cache.get(
+                &render_device,
+                TextureDescriptor {
+                    label: Some(label),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+        let intermediate = match ssao_settings.resolution {
+            ScreenSpaceAmbientOcclusionResolution::Full => SsaoIntermediate::Full {
+                ssao_noisy: texture("ssao_noisy_texture", size, pipelines.depth_format),
+                depth_differences: texture(
+                    "ssao_depth_differences_texture",
+                    size,
+                    TextureFormat::R32Uint,
+                ),
             },
-        );
-
-        let ssao_texture = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("ssao_texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: pipelines.depth_format,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        );
-
-        let depth_differences_texture = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("ssao_depth_differences_texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R32Uint,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        );
+            ScreenSpaceAmbientOcclusionResolution::Half => SsaoIntermediate::Half(texture(
+                "ssao_half_samples_texture",
+                ssao_settings
+                    .resolution
+                    .evaluation_size(physical_viewport_size)
+                    .to_extents(),
+                TextureFormat::Rg32Uint,
+            )),
+        };
+        let ssao_texture = texture("ssao_texture", size, pipelines.depth_format);
 
         let mut settings_uniform_buffer = encase::UniformBuffer::new(Vec::new());
         settings_uniform_buffer
@@ -621,9 +721,8 @@ fn prepare_ssao_textures(
             .entity(entity)
             .insert(ScreenSpaceAmbientOcclusionResources {
                 preprocessed_depth_texture,
-                ssao_noisy_texture,
+                intermediate,
                 screen_space_ambient_occlusion_texture: ssao_texture,
-                depth_differences_texture,
                 settings_buffer,
             });
     }
@@ -646,6 +745,7 @@ fn prepare_ssao_pipelines(
             &pipeline,
             SsaoPipelineKey {
                 quality_level: ssao_settings.quality_level,
+                resolution: ssao_settings.resolution,
                 temporal_jitter,
             },
         );
@@ -663,7 +763,8 @@ pub struct SsaoBindGroups {
     pub common_bind_group: BindGroup,
     pub preprocess_depth_bind_group: BindGroup,
     pub ssao_bind_group: BindGroup,
-    pub spatial_denoise_bind_group: BindGroup,
+    pub resolve_bind_group: BindGroup,
+    resolution: ScreenSpaceAmbientOcclusionResolution,
 }
 
 fn prepare_ssao_bind_groups(
@@ -687,7 +788,10 @@ fn prepare_ssao_bind_groups(
     };
 
     for (entity, ssao_resources, prepass_textures) in &views {
-        let Some(depth_view) = prepass_textures.depth_only_view() else {
+        let (Some(depth_view), Some(normal_view)) = (
+            prepass_textures.depth_only_view(),
+            prepass_textures.normal_view(),
+        ) else {
             continue;
         };
         let common_bind_group = render_device.create_bind_group(
@@ -727,37 +831,74 @@ fn prepare_ssao_bind_groups(
             )),
         );
 
-        let ssao_bind_group = render_device.create_bind_group(
-            "ssao_ssao_bind_group",
-            &pipeline_cache.get_bind_group_layout(&pipelines.ssao_bind_group_layout),
-            &BindGroupEntries::sequential((
-                &ssao_resources.preprocessed_depth_texture.default_view,
-                prepass_textures.normal_view().unwrap(),
-                &pipelines.hilbert_index_lut,
-                &ssao_resources.ssao_noisy_texture.default_view,
-                &ssao_resources.depth_differences_texture.default_view,
-                globals_uniforms.clone(),
-                ssao_resources.settings_buffer.as_entire_binding(),
-            )),
-        );
-
-        let spatial_denoise_bind_group = render_device.create_bind_group(
-            "ssao_spatial_denoise_bind_group",
-            &pipeline_cache.get_bind_group_layout(&pipelines.spatial_denoise_bind_group_layout),
-            &BindGroupEntries::sequential((
-                &ssao_resources.ssao_noisy_texture.default_view,
-                &ssao_resources.depth_differences_texture.default_view,
-                &ssao_resources
-                    .screen_space_ambient_occlusion_texture
-                    .default_view,
-            )),
-        );
+        let preprocessed_depth = &ssao_resources.preprocessed_depth_texture.default_view;
+        let output = &ssao_resources
+            .screen_space_ambient_occlusion_texture
+            .default_view;
+        let (resolution, ssao_bind_group, resolve_bind_group) = match &ssao_resources.intermediate {
+            SsaoIntermediate::Full {
+                ssao_noisy,
+                depth_differences,
+            } => (
+                ScreenSpaceAmbientOcclusionResolution::Full,
+                render_device.create_bind_group(
+                    "ssao_ssao_bind_group",
+                    &pipeline_cache.get_bind_group_layout(&pipelines.ssao_bind_group_layout),
+                    &BindGroupEntries::sequential((
+                        preprocessed_depth,
+                        normal_view,
+                        &pipelines.hilbert_index_lut,
+                        &ssao_noisy.default_view,
+                        &depth_differences.default_view,
+                        globals_uniforms.clone(),
+                        ssao_resources.settings_buffer.as_entire_binding(),
+                    )),
+                ),
+                render_device.create_bind_group(
+                    "ssao_spatial_denoise_bind_group",
+                    &pipeline_cache
+                        .get_bind_group_layout(&pipelines.spatial_denoise_bind_group_layout),
+                    &BindGroupEntries::sequential((
+                        &ssao_noisy.default_view,
+                        &depth_differences.default_view,
+                        output,
+                    )),
+                ),
+            ),
+            SsaoIntermediate::Half(samples) => (
+                ScreenSpaceAmbientOcclusionResolution::Half,
+                render_device.create_bind_group(
+                    "ssao_half_evaluation_bind_group",
+                    &pipeline_cache.get_bind_group_layout(&pipelines.half_ssao_bind_group_layout),
+                    &BindGroupEntries::with_indices((
+                        (0, preprocessed_depth),
+                        (1, normal_view),
+                        (2, &pipelines.hilbert_index_lut),
+                        (3, &samples.default_view),
+                        (5, globals_uniforms.clone()),
+                        (6, ssao_resources.settings_buffer.as_entire_binding()),
+                    )),
+                ),
+                render_device.create_bind_group(
+                    "ssao_reconstruct_half_bind_group",
+                    &pipeline_cache
+                        .get_bind_group_layout(&pipelines.reconstruct_half_bind_group_layout),
+                    &BindGroupEntries::sequential((
+                        &samples.default_view,
+                        preprocessed_depth,
+                        normal_view,
+                        output,
+                    )),
+                ),
+            ),
+        };
 
         commands.entity(entity).insert(SsaoBindGroups {
             common_bind_group,
             preprocess_depth_bind_group,
             ssao_bind_group,
-            spatial_denoise_bind_group,
+            resolve_bind_group,
+            resolution,
         });
     }
 }

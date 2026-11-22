@@ -2,7 +2,7 @@ use bevy::{
     core_pipeline::prepass::{DepthPrepass, NormalPrepass},
     pbr::{
         ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionPlugin,
-        ScreenSpaceAmbientOcclusionQualityLevel,
+        ScreenSpaceAmbientOcclusionQualityLevel, ScreenSpaceAmbientOcclusionResolution,
     },
     prelude::*,
     render::renderer::RenderDevice,
@@ -10,8 +10,8 @@ use bevy::{
 
 use super::MainEye;
 use crate::config::lighting::{
-    AmbientOcclusionQuality, AppliedAmbientOcclusion as AmbientOcclusion, AppliedContactShadows,
-    AppliedLighting, LightingSettings,
+    AmbientOcclusionQuality, AmbientOcclusionResolution, AppliedAmbientOcclusion as AmbientOcclusion,
+    AppliedContactShadows, AppliedLighting, LightingSettings,
 };
 
 pub(crate) mod volumetric_fog;
@@ -100,6 +100,10 @@ pub(crate) fn apply(
             };
             camera.insert(ScreenSpaceAmbientOcclusion {
                 quality_level,
+                resolution: match ao.resolution {
+                    AmbientOcclusionResolution::Full => ScreenSpaceAmbientOcclusionResolution::Full,
+                    AmbientOcclusionResolution::Half => ScreenSpaceAmbientOcclusionResolution::Half,
+                },
                 radius: ao.radius_meters,
                 constant_object_thickness: ao.thickness_meters,
             });
