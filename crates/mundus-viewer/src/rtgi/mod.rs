@@ -1,11 +1,14 @@
 //! A room-owned, static diffuse bounce field for immutable mounted rigid scenes.
 mod albedo;
+pub(crate) use albedo::opaque_caster;
 pub(crate) mod environment;
 mod exterior;
 mod gpu;
+mod grass;
 mod horizon;
 mod raster_binding;
 mod receiver;
+mod retire;
 mod scene;
 mod view;
 pub(crate) use view::Published;
@@ -19,7 +22,7 @@ use bevy::{
     light::IrradianceVolume,
     prelude::*,
     render::{
-        RenderApp, RenderPlugin, RenderStartup,
+        Render, RenderApp, RenderPlugin, RenderStartup, RenderSystems,
         extract_resource::{ExtractResource, ExtractResourcePlugin},
         renderer::{RenderAdapter, RenderDevice, RenderGraph},
         settings::{WgpuSettings, WgpuSettingsPriority},
@@ -42,6 +45,8 @@ pub(crate) struct Settings {
     scene_read_bytes: u64,
     field_meters: f32,
     far_sun: bool,
+    /// Per-phase elapsed time for current render grass owner and bounds checks.
+    grass_clearance_budget_us: Option<std::num::NonZeroU32>,
     rigid_albedo_material: Option<String>,
     receiver: Option<receiver::Settings>,
 }
@@ -57,6 +62,7 @@ impl Default for Settings {
             scene_read_bytes: 1 << 20,
             field_meters: 64.,
             far_sun: false,
+            grass_clearance_budget_us: None,
             rigid_albedo_material: None,
             receiver: None,
         }
@@ -147,8 +153,9 @@ fn verify_device(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Owner {
+    draws: Option<crate::stream::RayPageSet>,
     albedo: Option<albedo::Binding>,
     uncertain_caster: Option<usize>,
     exterior_revision: u64,
@@ -157,6 +164,17 @@ struct Owner {
     crossing: u32,
     layers: RenderLayers,
     eye: Entity,
+}
+
+impl Owner {
+    fn draws_current(&self) -> bool {
+        self.draws
+            .as_ref()
+            .is_none_or(crate::stream::RayPageSet::current)
+    }
+    fn dispatch_current(&self, published: &view::Published, generation: u64) -> bool {
+        self.draws_current() && !published.rejected(generation)
+    }
 }
 
 #[derive(Resource, Clone, Default, ExtractResource)]
@@ -185,6 +203,13 @@ struct Runtime {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    if let Some(budget) = settings.grass_clearance_budget_us {
+        grass::install(
+            app,
+            std::time::Duration::from_micros(u64::from(budget.get())),
+        );
+    }
+    crate::stream::ray_draws::install(app, settings.geometry_bytes);
     if settings.receiver.is_some() {
         crate::render::viewport_depth::install(app);
         app.init_resource::<receiver::Receiver>()
@@ -228,6 +253,13 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     );
     app.sub_app_mut(RenderApp)
         .add_systems(RenderStartup, gpu::init)
+        .add_systems(
+            Render,
+            albedo::suppress_stale_volume
+                .after(albedo::confirm)
+                .after(crate::stream::ray_draws::prepare)
+                .in_set(RenderSystems::PrepareMeshes),
+        )
         .add_systems(RenderGraph, gpu::update.before(camera_driver))
         .add_systems(RenderGraph, view::observe.after(camera_driver));
 }
@@ -272,7 +304,7 @@ fn drive(
     let layers = stream.layers(&pilot.space);
     let paged = stream.placement_page_source(&pilot.space).is_some();
     let admitted = if paged {
-        exterior.ready.is_some()
+        exterior.ready.as_ref().is_some_and(|p| p.draws.current())
     } else {
         stream.ready(&pilot.space)
     };
@@ -314,10 +346,12 @@ fn drive(
     };
     if !same {
         if let Some(o) = rt.owner.take() {
+            published.reject(rt.serial);
             if let Some(e) = rt.published.take() {
                 commands.entity(e).despawn();
             }
             published.volume = None;
+            published.grass = None;
             published.expected = None;
             info!(
                 "ray_irradiance withdraw space={} room_revision={} generation={} crossing={}",
@@ -329,6 +363,14 @@ fn drive(
         if let Some(e) = camera {
             published.expected = Some(rt.serial);
             rt.owner = Some(Owner {
+                draws: paged.then(|| {
+                    exterior
+                        .ready
+                        .as_ref()
+                        .expect("admitted exterior")
+                        .draws
+                        .clone()
+                }),
                 albedo,
                 uncertain_caster,
                 exterior_revision,
@@ -356,6 +398,20 @@ fn drive(
             match result {
                 Ok(room) => {
                     let atlas = atlas(&mut images, rt.settings.grid);
+                    if rt.settings.grass_clearance_budget_us.is_some() && room.grass_boxes > 0 {
+                        published.grass = exterior.ready.as_ref().and_then(|input| {
+                            Some(grass::Request {
+                                generation: id,
+                                atlas: atlas.clone(),
+                                owner: owner.clone(),
+                                domain: room.domain,
+                                coord: input.region.coord?,
+                                terrain: input.terrain.as_ref()?.0.clone(),
+                                source: input.source.clone(),
+                                grass_boxes: room.grass_boxes,
+                            })
+                        });
+                    }
                     dispatch.0 = Some(Arc::new(Job {
                         id,
                         owner,

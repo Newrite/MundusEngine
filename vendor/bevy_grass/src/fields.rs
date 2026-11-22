@@ -157,6 +157,12 @@ pub(crate) struct FieldSlot {
     chunk: ChunkKey,
 }
 
+impl FieldSlot {
+    pub(crate) fn height_image(&self) -> Option<AssetId<Image>> {
+        self.entry.height.map(|(id, _, _)| id)
+    }
+}
+
 /// Everything a field's entries depend on besides the contents of its style:
 /// while this and the style are the same, so are the entries.
 #[derive(Debug, Clone, PartialEq)]
@@ -314,6 +320,10 @@ impl TablesDirty {
     /// Marks the fields as changed: a field's ground was baked, say.
     pub(crate) fn mark_fields(&mut self) {
         self.fields = true;
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.access || self.rebuild()
     }
 
     /// Whether the tables have to be looked at again, not merely patched.

@@ -14,6 +14,7 @@ pub(crate) struct EnvironmentBudget {
 
 pub(crate) struct Environment {
     pub(super) bounds: Box<[Bounds]>,
+    pub(super) water_count: usize,
     charged: Arc<AtomicU64>,
 }
 
@@ -61,6 +62,7 @@ impl EnvironmentBudget {
         }
         Some(Arc::new(Environment {
             bounds: bounds.into_boxed_slice(),
+            water_count: scene.water_surfaces.len(),
             charged: self.used.clone(),
         }))
     }

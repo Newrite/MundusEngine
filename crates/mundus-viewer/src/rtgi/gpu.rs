@@ -195,15 +195,21 @@ fn begin(job: &Job, raw: &wgpu::Device, cache: &mut Cache) -> Result<Build, Stri
 )]
 pub(super) fn update(
     dispatch: Res<Dispatch>,
+    publication: Res<super::view::Published>,
     device: Res<RenderDevice>,
     pipeline: Option<Res<Pipeline>>,
     queue: Res<RenderQueue>,
     images: Res<RenderAssets<GpuImage>>,
     raster: Option<Res<super::albedo::Raster>>,
+    grass: Option<Res<super::grass::Gate>>,
     mut cache: Local<Cache>,
     mut ctx: RenderContext,
 ) {
-    let Some(job) = &dispatch.0 else {
+    let Some(job) = dispatch
+        .0
+        .as_ref()
+        .filter(|j| j.owner.dispatch_current(&publication, j.id))
+    else {
         cache.build = None;
         cache.trace = None;
         return;
@@ -211,6 +217,18 @@ pub(super) fn update(
     if cache.submitted == job.id {
         return;
     }
+    let clear_grass = if publication
+        .grass
+        .as_ref()
+        .is_some_and(|p| p.generation == job.id)
+    {
+        let Some(clear) = grass.as_deref().and_then(|g| g.clear_for(job.id)) else {
+            return;
+        };
+        clear
+    } else {
+        false
+    };
     let Some(pipeline) = pipeline else {
         return;
     };
@@ -242,7 +260,7 @@ pub(super) fn update(
         match trace.step(job, raw, encoder, &queue, pipeline) {
             Ok(false) => cache.trace = Some(trace),
             Ok(true) => {
-                finish(raw, encoder, &queue, job, trace);
+                finish(raw, encoder, &queue, job, trace, clear_grass);
                 cache.submitted = job.id;
             }
             Err(error) => {
@@ -326,7 +344,7 @@ pub(super) fn update(
             Vec3::from_array(bounds.max).extend(0.).to_array(),
         );
     }
-    params.extend_from_slice(&((room.unknown.len() / 32) as u32).to_le_bytes());
+    params.extend_from_slice(&(room.unknown_count(clear_grass) as u32).to_le_bytes());
     params.extend_from_slice(&((room.horizon.len() / 8) as u32).to_le_bytes());
     params.extend_from_slice(&[0; 8]);
     let params = buffer(
@@ -446,6 +464,7 @@ fn finish(
     queue: &RenderQueue,
     job: &Job,
     trace: batches::Trace,
+    clear_grass: bool,
 ) {
     let first_us = trace.first_us;
     let max_probes = trace.max_probes;
@@ -477,7 +496,8 @@ fn finish(
     let serial = job.id;
     let rays = job.settings.grid.into_iter().product::<u32>() * job.settings.rays_per_probe;
     let instance_count = job.room.instances.len();
-    let unknown_boxes = job.room.unknown.len() / 32;
+    let unknown_boxes = job.room.unknown_count(clear_grass);
+    let grass_boxes = job.room.grass_boxes;
     let created = build.created;
     let reused = job.room.products.len() - created as usize;
     let upload_us = build.upload_us;
@@ -515,7 +535,7 @@ fn finish(
                  max_radiance={max_radiance} terrain_hits={terrain_hits} rigid_hits={rigid_hits} \
                  terrain_known={terrain_known} rigid_known={rigid_known} terrain_lit={terrain_lit} rigid_lit={rigid_lit} \
                  boundary_unknown={boundary_unknown} region_unknown={region_unknown} unknown_boxes={unknown_boxes} \
-                 far_terrain_lit={far_terrain_lit} far_rigid_lit={far_rigid_lit}",
+                 far_terrain_lit={far_terrain_lit} far_rigid_lit={far_rigid_lit} grass_boxes={grass_boxes} grass_disjoint={clear_grass}",
                 owner.space, owner.revision, owner.crossing
             );
             if known + unknown != rays || terrain_known + rigid_known != known

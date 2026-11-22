@@ -84,6 +84,12 @@ fn sample_irradiance_volumes(
         let sample = x * NN.x + y * NN.y + z * NN.z;
         let rgb = sample.rgb * query_result.intensity * query_result.weight;
         if ((query_result.flags & LIGHT_PROBE_FLAG_IRRADIANCE_VOLUME_COVERAGE) != 0u) {
+            // A runtime producer can retire its entire signed floating-point
+            // atlas after binding but before raster. Exclude that producer's
+            // weight too. Valid premultiplied samples have coverage in [0,1].
+            if (x.a < 0.0) {
+                continue;
+            }
             runtime += vec4(rgb, sample.a * query_result.weight);
             runtime_weight += query_result.weight;
         } else {

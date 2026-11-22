@@ -53,6 +53,7 @@
   "static_mesh_batch_gpu_bytes": 100663296,
   "static_mesh_batch_cell_meters": 128,
   "static_mesh_batch_spatial_lod": true,
+  "static_mesh_batch_deferred": true,
   "placement_page_apply_budget_us": 3000,
   "terrain_detail_radius_meters": 112.0,
   "terrain_coarse_jobs": 4,

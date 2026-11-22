@@ -53,6 +53,8 @@ pub(super) struct Room {
     pub world: Bounds,
     pub terrain_colors: Vec<u8>,
     pub unknown: Vec<u8>,
+    /// Grass bounds form a suffix. All other unknown casters remain mandatory.
+    pub grass_boxes: usize,
     pub horizon: Vec<u8>,
     pub corners: Vec<u8>,
 }
@@ -65,6 +67,12 @@ struct Builder<'a> {
     keys: HashMap<Product, usize>,
     payload_read: u64,
     room: Room,
+}
+
+impl Room {
+    pub(super) fn unknown_count(&self, grass_disjoint: bool) -> usize {
+        self.unknown.len() / 32 - if grass_disjoint { self.grass_boxes } else { 0 }
+    }
 }
 
 impl Builder<'_> {
@@ -342,7 +350,7 @@ pub(super) fn paged(
 ) -> Result<Room, String> {
     let start = Instant::now();
     let mut total = 0u64;
-    for &i in &input.pages {
+    for &i in input.pages.iter() {
         total = total
             .checked_add(input.source.pages()[i].byte_len())
             .ok_or("ray page byte overflow")?;
@@ -358,7 +366,7 @@ pub(super) fn paged(
     };
     let mut placements = Vec::new();
     let mut decoded = 0;
-    for &slot in &input.pages {
+    for &slot in input.pages.iter() {
         let records = input
             .source
             .read_page(input.source.pages()[slot].id)
@@ -474,6 +482,7 @@ fn assemble(
             world: space.bounds,
             terrain_colors: Vec::new(),
             unknown: Vec::new(),
+            grass_boxes: 0,
             horizon: Vec::new(),
             corners: Vec::new(),
         },
@@ -522,9 +531,18 @@ fn assemble(
         if let Some((key, geometry)) = &input.terrain {
             b.terrain(key.clone(), geometry)?;
         }
-        for &bounds in &input.environment.bounds {
+        let (water, grass) = input
+            .environment
+            .bounds
+            .split_at(input.environment.water_count);
+        for &bounds in water {
             b.unknown_box(bounds)?;
         }
+        let before = b.room.unknown.len();
+        for &bounds in grass {
+            b.unknown_box(bounds)?;
+        }
+        b.room.grass_boxes = (b.room.unknown.len() - before) / 32;
     }
     // A ray reaching either side of a portal could see an adjacent scene. A
     // conservative aperture slab excludes that sample from diffuse and sun visibility.
