@@ -604,6 +604,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .with_appearance(settings.terrain_colors),
     )
     .insert_resource(settings.exterior_view)
+    .insert_resource(settings.lighting)
     .insert_resource(SceneIndex::new(index))
     .insert_resource(stream)
     .add_plugins(plugins)
@@ -627,6 +628,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             portal::advance,
             stream::stream_spaces,
             skin::animate,
+            render::lighting::apply,
             environment::update,
             render::update_views,
             stream::update_placement_demand,
