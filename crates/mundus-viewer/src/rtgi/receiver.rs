@@ -24,6 +24,10 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn max_age(self) -> Duration {
+        Duration::from_millis(self.max_age_ms.into())
+    }
+
     pub fn valid(self) -> bool {
         self.viewport_uv.into_iter().all(|x| (0.0..1.).contains(&x))
             && self.sample_period_ms > 0
@@ -60,6 +64,34 @@ impl Receiver {
 
     pub(super) fn supports(&self, revision: u64) -> bool {
         self.anchor.is_some_and(|(id, ..)| id == revision)
+    }
+
+    /// Returns the original depth submission, scoped to the published exterior owner.
+    /// An eye can retain a sample from a different field from its latest request.
+    pub(super) fn diagnostic_anchor(
+        &self,
+        volume: &super::Owner,
+        field_revision: u64,
+        input: &super::exterior::Input,
+    ) -> Option<(Vec3, Instant)> {
+        let owner = self.owner.as_ref()?;
+        let (revision, point, submitted) = self.anchor?;
+        let (key, _) = input.terrain.as_ref()?;
+        (revision == field_revision
+            && revision == volume.exterior_revision
+            && owner.eye == volume.eye
+            && owner.space == volume.space
+            && owner.root == key.root
+            && owner.room_revision == volume.revision
+            && owner.crossing == volume.crossing
+            && Arc::ptr_eq(&owner.source, &input.source)
+            && owner
+                .layers
+                .iter()
+                .filter(|l| *l != 0)
+                .eq(volume.layers.iter().filter(|l| *l != 0))
+            && input.region.field.contains(point.to_array()))
+        .then_some((point, submitted))
     }
 
     fn refresh_anchor(
@@ -153,7 +185,7 @@ pub(super) fn update(
     }
     let settings = rt.settings.receiver.unwrap();
     let now = Instant::now();
-    let max_age = Duration::from_millis(settings.max_age_ms.into());
+    let max_age = settings.max_age();
     let view_from_world = pose.to_matrix().inverse();
     let result = depth.take_result();
     let previous = receiver.sample;

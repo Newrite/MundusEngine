@@ -22,6 +22,7 @@ use bevy::{
         extract_resource::ExtractResource,
         render_phase::{BinnedPhaseItem, BinnedRenderPhase, ViewBinnedRenderPhases},
         render_resource::{CachedRenderPipelineId, PipelineCache},
+        sync_world::MainEntity,
         view::{ExtractedView, RetainedViewEntity},
     },
 };
@@ -30,10 +31,38 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use std::time::{Duration, Instant};
+
 type ViewerCameras = Or<(With<MainEye>, With<PortalEye>)>;
 
 #[derive(Default, Resource)]
-pub(super) struct FlightReceiver(Option<(u64, u64, Option<Vec3>, mundus_world::Bounds)>);
+pub(super) struct FlightReceiver(Option<FlightSample>);
+
+#[derive(Clone, Copy)]
+struct FlightSample {
+    row: u64,
+    field_revision: u64,
+    requested: Option<Vec3>,
+    bounds: mundus_world::Bounds,
+    retaining: bool,
+    anchor: Option<FlightAnchor>,
+}
+
+#[derive(Clone, Copy)]
+struct FlightAnchor {
+    generation: u64,
+    point: Vec3,
+    submitted: Instant,
+    max_age: Duration,
+}
+
+impl FlightAnchor {
+    fn at_bind(self, generation: u64, now: Instant) -> Option<(Vec3, u128)> {
+        let age = now.checked_duration_since(self.submitted)?;
+        (self.generation == generation && age <= self.max_age)
+            .then_some((self.point, age.as_millis()))
+    }
+}
 
 pub(super) fn install_flight_receipt(app: &mut App) {
     app.sub_app_mut(RenderApp)
@@ -45,18 +74,37 @@ fn extract_flight_receiver(
     route: Extract<Option<Res<crate::route::TerrainFlightRoute>>>,
     exterior: Extract<Res<super::exterior::Exterior>>,
     receiver: Extract<Res<super::receiver::Receiver>>,
+    rt: Extract<Res<super::Runtime>>,
+    published: Extract<Res<Published>>,
     mut receipt: ResMut<FlightReceiver>,
 ) {
     receipt.0 = route
         .as_ref()
         .zip(exterior.ready.as_ref())
         .map(|(route, input)| {
-            (
-                route.recorded_rows(),
-                exterior.serial,
-                receiver.target(),
-                input.region.field,
-            )
+            let anchor = published.volume.as_ref().filter(|_| {
+                bevy::log::tracing::enabled!(target: "mundus_viewer::rtgi::receiver", bevy::log::Level::DEBUG)
+            }).and_then(|volume| {
+                if volume.generation != rt.serial || published.expected != Some(rt.serial) {
+                    return None;
+                }
+                let (point, submitted) =
+                    receiver.diagnostic_anchor(&volume.owner, exterior.serial, input)?;
+                Some(FlightAnchor {
+                    generation: volume.generation,
+                    point,
+                    submitted,
+                    max_age: rt.settings.receiver?.max_age(),
+                })
+            });
+            FlightSample {
+                row: route.recorded_rows(),
+                field_revision: exterior.serial,
+                requested: receiver.target(),
+                bounds: input.region.field,
+                retaining: exterior.retaining,
+                anchor,
+            }
         });
 }
 
@@ -234,7 +282,7 @@ pub(super) fn observe(
         owner,
         generation: id,
         atlas,
-        ..
+        probe,
     }) = &published.volume
     else {
         return;
@@ -245,7 +293,7 @@ pub(super) fn observe(
     let row = flight
         .as_ref()
         .and_then(|s| s.0)
-        .filter(|(_, rev, _, _)| *rev == owner.exterior_revision);
+        .filter(|s| s.field_revision == owner.exterior_revision);
     if row.is_none() && last.is_some_and(|receipt| receipt.generation == *id && receipt.ready()) {
         return;
     }
@@ -281,10 +329,24 @@ pub(super) fn observe(
     };
     if state.ready() {
         published.acknowledge(*id);
-        if let Some((row, _, point, bounds)) = row {
+        if let Some(s) = row {
+            // A listed atlas can be shared. Require the exact published probe
+            // on the current view as well as the same retained field owner.
+            let anchor = s
+                .anchor
+                .filter(|_| {
+                    published.expected == Some(*id)
+                        && owner.dispatch_current(&published, *id)
+                        && probes.is_some_and(|p| {
+                            p.main_entity_to_render_light_probe_index
+                                .contains_key(&MainEntity::from(*probe))
+                        })
+                })
+                .and_then(|a| a.at_bind(*id, Instant::now()));
             debug!(target:"mundus_viewer::rtgi::receiver",
-                "ray_irradiance bound_receiver flight_row={row} generation={id} receiver={point:?} inside_field={} deferred_irradiance={lighting:?} deferred_opaque={opaque} deferred_masked={masked}",
-                point.is_some_and(|p|bounds.contains(p.to_array())));
+                "ray_irradiance bound_receiver flight_row={} generation={id} receiver={:?} inside_field={} deferred_irradiance={lighting:?} deferred_opaque={opaque} deferred_masked={masked} field_revision={} retaining={} anchor={:?} anchor_generation={:?} anchor_age_ms={:?}",
+                s.row, s.requested, s.requested.is_some_and(|p| s.bounds.contains(p.to_array())),
+                s.field_revision, s.retaining, anchor.map(|(p, _)| p), anchor.map(|_| *id), anchor.map(|(_, age)| age));
         }
     }
     if *last != Some(state) {
@@ -299,6 +361,25 @@ pub(super) fn observe(
 #[cfg(test)]
 mod tests {
     use super::Published;
+
+    #[test]
+    fn anchor_receipt_ages_from_the_original_depth_and_rejects_other_generations() {
+        use super::{Duration, FlightAnchor, Instant, Vec3};
+        let now = Instant::now();
+        let anchor = FlightAnchor {
+            generation: 42,
+            point: Vec3::Y,
+            submitted: now,
+            max_age: Duration::from_millis(100),
+        };
+        assert_eq!(
+            anchor.at_bind(42, now + Duration::from_millis(100)),
+            Some((Vec3::Y, 100))
+        );
+        assert_eq!(anchor.at_bind(43, now), None);
+        assert_eq!(anchor.at_bind(42, now + Duration::from_millis(101)), None);
+        assert_eq!(anchor.at_bind(42, now - Duration::from_millis(1)), None);
+    }
 
     #[test]
     fn deferred_receivers_need_their_geometry_and_fullscreen_irradiance_pipeline() {
