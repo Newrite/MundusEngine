@@ -1,5 +1,6 @@
 //! A room-owned, static diffuse bounce field for admitted mounted and editor geometry.
 mod albedo;
+mod atlas;
 pub(crate) mod authored;
 pub(crate) mod editor_route;
 pub(crate) use albedo::raster_caster;
@@ -18,10 +19,8 @@ pub(crate) use view::Published;
 
 use crate::{Pilot, SceneIndex, render::MainEye, stream::Stream};
 use bevy::{
-    asset::RenderAssetUsages,
     camera::visibility::RenderLayers,
     core_pipeline::schedule::camera_driver,
-    image::ImageSampler,
     light::IrradianceVolume,
     prelude::*,
     render::{
@@ -198,6 +197,7 @@ struct Job {
     settings: Settings,
     room: scene::Room,
     atlas: Handle<Image>,
+    physical: OnceLock<atlas::Physical>,
     receipt: Arc<Mutex<Option<Result<Coverage, String>>>>,
 }
 
@@ -297,30 +297,14 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
         .add_systems(RenderStartup, gpu::init)
         .add_systems(
             Render,
-            albedo::suppress_stale_volume
+            (albedo::suppress_stale_volume, atlas::suppress_replaced)
+                .chain()
                 .after(albedo::confirm)
                 .after(crate::stream::ray_draws::prepare)
                 .in_set(RenderSystems::PrepareMeshes),
         )
         .add_systems(RenderGraph, gpu::update.before(camera_driver))
         .add_systems(RenderGraph, view::observe.after(camera_driver));
-}
-
-fn atlas(images: &mut Assets<Image>, [x, y, z]: [u32; 3]) -> Handle<Image> {
-    let mut image = Image::new_fill(
-        wgpu::Extent3d {
-            width: x,
-            height: 2 * y,
-            depth_or_array_layers: 3 * z,
-        },
-        wgpu::TextureDimension::D3,
-        &[0; 8],
-        wgpu::TextureFormat::Rgba16Float,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.texture_descriptor.usage |= wgpu::TextureUsages::STORAGE_BINDING;
-    image.sampler = ImageSampler::linear();
-    images.add(image)
 }
 
 #[expect(
@@ -455,7 +439,7 @@ fn drive(
                 .expect("generation belongs to current room");
             match result {
                 Ok(room) => {
-                    let atlas = atlas(&mut images, rt.settings.grid);
+                    let atlas = images.add(atlas::image(rt.settings.grid));
                     if rt.settings.grass_clearance_budget_us.is_some() && room.grass_boxes > 0 {
                         published.grass = exterior.ready.as_ref().and_then(|input| {
                             Some(grass::Request {
@@ -476,6 +460,7 @@ fn drive(
                         settings: rt.settings.clone(),
                         room,
                         atlas,
+                        physical: OnceLock::new(),
                         receipt: Arc::default(),
                     }));
                 }
@@ -503,6 +488,14 @@ fn drive(
     };
     match result {
         Ok(coverage @ (Coverage::Black | Coverage::Lit)) => {
+            let Some(&physical) = job.physical.get() else {
+                error!(
+                    "ray_irradiance fallback generation={} reason=missing_atlas_receipt",
+                    job.id
+                );
+                dispatch.0 = None;
+                return;
+            };
             if matches!(coverage, Coverage::Black) {
                 published.dark = Some(job.id);
             }
@@ -528,6 +521,7 @@ fn drive(
                 owner: job.owner.clone(),
                 generation: job.id,
                 atlas: job.atlas.id(),
+                physical,
                 probe,
             });
             info!(

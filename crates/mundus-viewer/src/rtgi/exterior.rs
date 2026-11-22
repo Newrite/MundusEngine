@@ -1024,6 +1024,7 @@ mod tests {
             owner: owner.clone(),
             generation: 7,
             atlas: default(),
+            physical: crate::rtgi::atlas::Physical::test_value(),
             probe: root,
         });
         published.expected = Some(7);

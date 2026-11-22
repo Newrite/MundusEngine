@@ -3,7 +3,7 @@
 //! the render graph discovered that the local absence proof was lost.
 use super::{
     Owner,
-    retire::{self, Retire},
+    retire::{self, AtlasFill},
     view::Published,
 };
 use crate::{
@@ -246,7 +246,7 @@ fn qualify(
     provider: GrassDisjointness,
     images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
-    pipe: Res<Retire>,
+    pipe: Res<AtlasFill>,
     mut ctx: RenderContext,
     mut gate: ResMut<Gate>,
     mut observation: Option<ResMut<super::timing::Frame>>,

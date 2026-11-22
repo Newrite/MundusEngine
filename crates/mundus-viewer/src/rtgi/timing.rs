@@ -10,16 +10,18 @@ pub(crate) enum Stage {
     TraceTransfer,
     ReceiptTransfer,
     Retire,
+    AtlasInit,
 }
 
 impl Stage {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Blas,
         Self::Tlas,
         Self::Trace,
         Self::TraceTransfer,
         Self::ReceiptTransfer,
         Self::Retire,
+        Self::AtlasInit,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -30,8 +32,17 @@ impl Stage {
             Self::TraceTransfer => "rtgi_trace_transfer",
             Self::ReceiptTransfer => "rtgi_receipt_transfer",
             Self::Retire => "rtgi_retire",
+            Self::AtlasInit => "rtgi_atlas_init",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AtlasAllocation {
+    pub job: u64,
+    pub texture: u32,
+    pub view: u32,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Copy, Default, Resource)]
@@ -41,6 +52,10 @@ pub(crate) struct Frame {
     pub(crate) retire_required: bool,
     pub(crate) retire_seen: bool,
     pub(crate) range_upload_bytes: u64,
+    pub(crate) atlas_prepared: Option<AtlasAllocation>,
+    pub(crate) atlas_count: usize,
+    pub(crate) atlas_bytes: u64,
+    pub(crate) atlas_clear: Option<(AtlasAllocation, &'static str)>,
     pub(crate) expected: [u32; Stage::ALL.len()],
 }
 
@@ -75,6 +90,17 @@ impl<'a> Recording<'a> {
         recorder: Option<&'a DiagnosticsRecorder>,
     ) -> Self {
         Self { frame, recorder }
+    }
+
+    pub(super) fn atlas_clear(
+        &mut self,
+        job: u64,
+        physical: super::atlas::Physical,
+        method: &'static str,
+    ) {
+        if let Some(frame) = self.frame.as_mut() {
+            frame.atlas_clear = Some((physical.receipt(job), method));
+        }
     }
 
     pub(super) fn range_upload(&mut self, bytes: usize) {
