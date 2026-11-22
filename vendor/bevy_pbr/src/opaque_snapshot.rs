@@ -337,6 +337,7 @@ fn prepare_planar(
 // Only this frame's successful opaque export can write positive depth afterwards.
 fn clear_planar(views: Query<&SnapshotTexture, With<PlanarWaterCapture>>, mut ctx: RenderContext) {
     let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
     for snapshot in &views {
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("invalidate planar water capture"),
@@ -351,9 +352,7 @@ fn clear_planar(views: Query<&SnapshotTexture, With<PlanarWaterCapture>>, mut ct
             })],
             ..Default::default()
         });
-        let span = diagnostics
-            .as_deref()
-            .pass_span(&mut pass, "planar_water_invalidate");
+        let span = diagnostics.pass_span(&mut pass, "planar_water_invalidate");
         span.end(&mut pass);
     }
 }
