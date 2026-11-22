@@ -109,6 +109,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         let packet = source.prepare(request, 2 << 20, 1 << 20).map_err(fail)?;
         max_page_duration = max_page_duration.max(started.elapsed());
         assert_eq!(packet.digest.len(), 64);
+        assert_eq!(
+            (0..source.placement_count(id).ok_or("missing page count")?)
+                .filter(|&ordinal| packet.caster(ordinal).is_some())
+                .count(),
+            packet.poses.len()
+        );
         instances += packet.poses.len();
         groups += packet.groups.len();
         unresolved += packet.unresolved;

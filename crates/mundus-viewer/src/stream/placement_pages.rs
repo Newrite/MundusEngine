@@ -8,6 +8,49 @@ use crate::frame_budget::FrameBudget;
 use mundus_world::{Bounds, PlacementPage};
 
 impl Stream {
+    /// This borrow names the current physical raster draws of one exact
+    /// cooked page. The shadow owner still checks its own GPU source receipt
+    /// and the render-world material, geometry, and instance ranges.
+    pub(crate) fn cooked_shadow_members(
+        &self,
+        space: &str,
+        root: Entity,
+        source: &Arc<PlacementPages>,
+        id: PlacementPageId,
+        camera: Entity,
+    ) -> Option<impl Iterator<Item = CookedShadowMember<'_>>> {
+        let room = self.resident.get(space)?;
+        let pages = room.pages.as_ref()?;
+        let page = pages.resident.get(&id)?;
+        let owner = RoomView {
+            camera,
+            shadows: true,
+        };
+        if room.root != root
+            || !Arc::ptr_eq(source, &pages.source)
+            || room.ready_view() != Some(owner)
+            || !matches!(page.preparation, Preparation::Ready(view) if view == owner)
+        {
+            return None;
+        }
+        Some(page.draws.mesh_placements.iter().map(|member| {
+            let (entity, mesh, material) = page.draws.assets[member.draw];
+            let num_members = member
+                .draw
+                .checked_sub(page.draws.static_draws.start)
+                .and_then(|offset| page.draws.static_draws.counts.get(offset).copied())
+                .unwrap_or(1);
+            CookedShadowMember {
+                entity,
+                mesh,
+                material,
+                ordinal: member.ordinal,
+                record: &member.record,
+                num_members,
+            }
+        }))
+    }
+
     /// The two raster paths may hold distinct physical material handles.
     pub(crate) fn ray_material_candidates(
         &self,
@@ -77,6 +120,16 @@ impl Stream {
                 .unwrap_or(ray_draws::MaterialMatch::Ambiguous),
         })
     }
+}
+
+pub(crate) struct CookedShadowMember<'a> {
+    pub entity: Entity,
+    pub mesh: Option<AssetId<Mesh>>,
+    pub material: AssetId<StandardMaterial>,
+    pub ordinal: usize,
+    pub record: &'a Placement,
+    /// Grouped physical draws qualify only when all their members match.
+    pub num_members: u32,
 }
 
 pub(crate) struct RayDraw<'a> {

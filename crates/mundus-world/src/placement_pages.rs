@@ -262,6 +262,11 @@ impl PlacementPages {
         self.index.placement_count
     }
 
+    /// The resources used to validate this cooked placement snapshot.
+    pub fn source(&self) -> (&Vfs, &Arc<WorldIndex>) {
+        (&self.vfs, &self.world)
+    }
+
     pub fn pages(&self) -> &[PlacementPage] {
         &self.index.pages
     }

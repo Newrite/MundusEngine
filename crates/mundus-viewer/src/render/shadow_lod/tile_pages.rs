@@ -104,6 +104,10 @@ impl<Id: Copy + Ord> TilePages<Id> {
             .is_some_and(|(owned, guard)| std::ptr::eq(&**owned, grid) && *guard == apron)
     }
 
+    pub(crate) fn owns_grid(&self, grid: &TileGrid) -> bool {
+        self.grid.as_ref().is_some_and(|(owned, _)| std::ptr::eq(&**owned, grid))
+    }
+
     pub(crate) fn set_bounded_page(
         &mut self,
         id: Id,
