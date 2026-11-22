@@ -1887,11 +1887,8 @@ pub fn stream_spaces(
                                         layers.clone(),
                                         NotShadowCaster,
                                     ));
-                                    if let Some(plane) = plane.filter(|_| {
-                                        exterior.water.is_some_and(|w| {
-                                            w.screen_reflections || w.planar_height_meters.is_some()
-                                        })
-                                    }) {
+                                    // Fog and reflections consume the same authored water bounds.
+                                    if let Some(plane) = plane {
                                         entity.insert(plane);
                                     }
                                     water_draws.push((entity.id(), Some(ids.0), ids.1));
