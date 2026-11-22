@@ -119,6 +119,7 @@ impl MaterialExtension for StreamedSurface {
         };
         let prepass = enabled("PREPASS_PIPELINE");
         let shades = !prepass || enabled("DEFERRED_PREPASS");
+        let contact_shadows = !prepass && enabled("CONTACT_SHADOWS") && enabled("DEPTH_PREPASS");
         for defs in std::iter::once(&mut desc.vertex.shader_defs)
             .chain(desc.fragment.iter_mut().map(|f| &mut f.shader_defs))
         {
@@ -130,6 +131,9 @@ impl MaterialExtension for StreamedSurface {
             }
             if !prepass {
                 defs.push("MATERIAL_HANDLES_SSAO".into());
+            }
+            if contact_shadows {
+                defs.push("MATERIAL_CONTACT_RECEIVER_PLANE".into());
             }
         }
         Ok(())

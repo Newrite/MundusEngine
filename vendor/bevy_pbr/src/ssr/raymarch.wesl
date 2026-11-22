@@ -255,13 +255,54 @@ struct DepthRaymarchDistanceFn {
     depth_thickness: f32,
 
     use_sloppy_march: bool,
+
+    @if(MATERIAL_CONTACT_RECEIVER_PLANE)
+    receiver_plane: ContactReceiverPlane,
+}
+
+@if(MATERIAL_CONTACT_RECEIVER_PLANE)
+struct ContactReceiverPlane {
+    // Target-pixel origin and extent of the viewport.
+    viewport: vec4<f32>,
+    // Fragment position in target pixels and its reversed NDC depth.
+    origin: vec3<f32>,
+    depth_gradient: vec2<f32>,
+}
+
+@if(MATERIAL_CONTACT_RECEIVER_PLANE)
+fn contact_sample_is_receiver(
+    plane: ContactReceiverPlane,
+    sample_pixel: vec2<f32>,
+    sampled_depth: f32,
+) -> bool {
+    let offset = sample_pixel - plane.origin.xy;
+    let receiver_depth = plane.origin.z + dot(plane.depth_gradient, offset);
+    // Each fine derivative is the difference of nearby f32 depths. Allow for
+    // their rounding error when extrapolating to the point-sampled texel.
+    let rounding = 4.0 * 1.1920929e-7 * (1.0 + abs(offset.x) + abs(offset.y))
+        * max(abs(plane.origin.z), abs(receiver_depth));
+    return abs(sampled_depth - receiver_depth) <= rounding;
 }
 
 fn depth_raymarch_distance_fn_evaluate(
     distance_fn: ptr<function, DepthRaymarchDistanceFn>,
     ray_point_cs: vec3<f32>,
 ) -> DistanceWithPenetration {
-    let interp_uv = ndc_to_uv(ray_point_cs.xy);
+    var interp_uv = ndc_to_uv(ray_point_cs.xy);
+    @if(MATERIAL_CONTACT_RECEIVER_PLANE)
+    let plane = (*distance_fn).receiver_plane;
+    @if(MATERIAL_CONTACT_RECEIVER_PLANE) {
+        if plane.viewport.w > 0.0 {
+            // Keep both taps inside this viewport, including at a clipped end
+            // of the ray. The depth attachment can be larger than the view.
+            let pixel = clamp(
+                plane.viewport.xy + interp_uv * plane.viewport.zw,
+                plane.viewport.xy + 0.5,
+                plane.viewport.xy + plane.viewport.zw - 0.5,
+            );
+            interp_uv = pixel / (*distance_fn).depth_tex_size;
+        }
+    }
 
     let ray_depth = 1.0 / ray_point_cs.z;
 
@@ -287,8 +328,15 @@ fn depth_raymarch_distance_fn_evaluate(
     // * The false occlusions due to duplo land are rejected because the ray stays above the smooth surface.
     // * The shrink-wrap surface is no longer continuous, so it's possible for rays to miss it.
 
+    let nearest_depth = depth_sample_nearest(interp_uv, (*distance_fn).depth_tex_size);
+    @if(MATERIAL_CONTACT_RECEIVER_PLANE) {
+        let texel_center = floor(interp_uv * (*distance_fn).depth_tex_size) + 0.5;
+        if plane.viewport.w > 0.0 && contact_sample_is_receiver(plane, texel_center, nearest_depth) {
+            return DistanceWithPenetration(0.0, false, 0.0);
+        }
+    }
     let linear_depth = 1.0 / depth_sample_linear(interp_uv, (*distance_fn).depth_tex_size);
-    let unfiltered_depth = 1.0 / depth_sample_nearest(interp_uv, (*distance_fn).depth_tex_size);
+    let unfiltered_depth = 1.0 / nearest_depth;
 
     var max_depth: f32;
     var min_depth: f32;
@@ -407,6 +455,9 @@ struct DepthRayMarch {
 
     /// Size of the depth buffer we're marching in, in pixels.
     depth_tex_size: vec2<f32>,
+
+    @if(MATERIAL_CONTACT_RECEIVER_PLANE)
+    receiver_plane: ContactReceiverPlane,
 }
 
 fn depth_ray_march_new_from_depth(depth_tex_size: vec2<f32>) -> DepthRayMarch {
@@ -502,7 +553,13 @@ fn depth_ray_march_march(raymarch: ptr<function, DepthRayMarch>) -> DepthRayMarc
     let ray_end_uv = ndc_to_uv((*raymarch).ray_end_cs.xy);
 
     let ray_uv_delta = ray_end_uv - ray_start_uv;
-    let ray_len_px = ray_uv_delta * (*raymarch).depth_tex_size;
+    var march_size = (*raymarch).depth_tex_size;
+    @if(MATERIAL_CONTACT_RECEIVER_PLANE) {
+        if (*raymarch).receiver_plane.viewport.w > 0.0 {
+            march_size = (*raymarch).receiver_plane.viewport.zw;
+        }
+    }
+    let ray_len_px = ray_uv_delta * march_size;
 
     let min_px_per_step = 1u;
     let step_count = max(
@@ -518,6 +575,8 @@ fn depth_ray_march_march(raymarch: ptr<function, DepthRayMarch>) -> DepthRayMarc
     distance_fn.march_behind_surfaces = (*raymarch).march_behind_surfaces;
     distance_fn.depth_thickness = depth_thickness;
     distance_fn.use_sloppy_march = (*raymarch).use_sloppy_march;
+    @if(MATERIAL_CONTACT_RECEIVER_PLANE)
+    distance_fn.receiver_plane = (*raymarch).receiver_plane;
 
     var hit: DistanceWithPenetration;
 

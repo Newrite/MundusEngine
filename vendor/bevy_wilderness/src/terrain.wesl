@@ -39,10 +39,10 @@ import bevy_pbr::{
     ssao::utils::ssao_multibounce,
 };
 
-@if(WILDERNESS_STREAMED && !PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS)
+@if(MATERIAL_CONTACT_RECEIVER_PLANE)
 import bevy_pbr::render::{
     mesh_view_bindings::contact_shadows_settings,
-    pbr_functions::calculate_contact_shadow,
+    pbr_functions::calculate_contact_shadow_from_receiver_plane,
 };
 
 // Shared with every other material that fogs itself.
@@ -535,6 +535,10 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
     // Directional lights (the sun), attenuated by CSM shadow × baked sun-visibility.
     var direct = vec3<f32>(0.0);
     let n_dir = lights.n_directional_lights;
+    // Raster depth is affine within the receiving triangle in screen space.
+    // Evaluate derivatives before taking the per-light visibility branches.
+    @if(MATERIAL_CONTACT_RECEIVER_PLANE)
+    let receiver_depth_gradient = vec2(dpdx(in.frag_coord.z), dpdy(in.frag_coord.z));
     for (var i = 0u; i < n_dir; i++) {
         var shadow = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
@@ -542,13 +546,13 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
             shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
             shadow *= in.directional_shadow_factor;
         }
-        @if(WILDERNESS_STREAMED && !PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS)
+        @if(MATERIAL_CONTACT_RECEIVER_PLANE)
         if shadow > 0.0 && sun_vis > 0.0 && contact_shadows_settings.linear_steps > 0u
             && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
             && (lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
-            shadow *= calculate_contact_shadow(
-                in.world_position.xyz,
-                in.frag_coord.xy,
+            shadow *= calculate_contact_shadow_from_receiver_plane(
+                in.frag_coord,
+                receiver_depth_gradient,
                 lights.directional_lights[i].direction_to_light,
                 contact_shadows_settings.linear_steps,
             );

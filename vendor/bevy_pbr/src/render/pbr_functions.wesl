@@ -286,12 +286,10 @@ fn calculate_F0(base_color: vec3<f32>, metallic: f32, reflectance: vec3<f32>) ->
 }
 
 @if(CONTACT_SHADOWS && DEPTH_PREPASS)
-fn calculate_contact_shadow(
-    world_position: vec3<f32>,
+fn contact_shadow_ray(
     frag_coord: vec2<f32>,
-    light_dir: vec3<f32>,
     contact_shadow_steps: u32,
-) -> f32 {
+) -> raymarch::DepthRayMarch {
     @if(BLUE_NOISE_TEXTURE)
     let noise_size = textureDimensions(view_bindings::blue_noise_texture, 0);
     @if(BLUE_NOISE_TEXTURE)
@@ -308,18 +306,55 @@ fn calculate_contact_shadow(
 
     let depth_size = vec2<f32>(textureDimensions(view_bindings::depth_prepass_texture));
     var rm = raymarch::depth_ray_march_new_from_depth(depth_size);
-    raymarch::depth_ray_march_from_cs(&rm, position_world_to_ndc(world_position));
-    raymarch::depth_ray_march_to_ws(&rm, world_position + light_dir * view_bindings::contact_shadows_settings.length);
     rm.linear_steps = contact_shadow_steps;
     rm.depth_thickness_linear_z = view_bindings::contact_shadows_settings.thickness;
     rm.march_behind_surfaces = true;
     rm.jitter = noise;
+    return rm;
+}
 
-    let rm_result = raymarch::depth_ray_march_march(&rm);
+@if(CONTACT_SHADOWS && DEPTH_PREPASS)
+fn contact_shadow_visibility(rm: ptr<function, raymarch::DepthRayMarch>) -> f32 {
+    let rm_result = raymarch::depth_ray_march_march(rm);
     if rm_result.hit {
         return clamp((rm_result.hit_penetration_frac - 0.5) / (1.0 - 0.5), 0.0, 1.0);
     }
     return 1.0;
+}
+
+@if(CONTACT_SHADOWS && DEPTH_PREPASS)
+fn calculate_contact_shadow(
+    world_position: vec3<f32>,
+    frag_coord: vec2<f32>,
+    light_dir: vec3<f32>,
+    contact_shadow_steps: u32,
+) -> f32 {
+    var rm = contact_shadow_ray(frag_coord, contact_shadow_steps);
+    raymarch::depth_ray_march_from_cs(&rm, position_world_to_ndc(world_position));
+    raymarch::depth_ray_march_to_ws(&rm, world_position + light_dir * view_bindings::contact_shadows_settings.length);
+    return contact_shadow_visibility(&rm);
+}
+
+@if(MATERIAL_CONTACT_RECEIVER_PLANE && CONTACT_SHADOWS && DEPTH_PREPASS)
+fn calculate_contact_shadow_from_receiver_plane(
+    frag_coord: vec4<f32>,
+    receiver_depth_gradient: vec2<f32>,
+    light_dir: vec3<f32>,
+    contact_shadow_steps: u32,
+) -> f32 {
+    let viewport = view_bindings::view.main_pass_viewport;
+    let uv = (frag_coord.xy - viewport.xy) / viewport.zw;
+    let start = vec3(view_transformations::uv_to_ndc(uv), frag_coord.z);
+    let start_view = view_transformations::position_ndc_to_view(start);
+    let light_view = view_transformations::direction_world_to_view(light_dir);
+    let end_view = start_view + light_view * view_bindings::contact_shadows_settings.length;
+    var rm = contact_shadow_ray(frag_coord.xy, contact_shadow_steps);
+    rm.receiver_plane = raymarch::ContactReceiverPlane(
+        viewport, frag_coord.xyz, receiver_depth_gradient,
+    );
+    raymarch::depth_ray_march_from_cs(&rm, start);
+    raymarch::depth_ray_march_to_cs(&rm, view_transformations::position_view_to_ndc(end_view));
+    return contact_shadow_visibility(&rm);
 }
 
 @if(!PREPASS_FRAGMENT)
