@@ -6,7 +6,7 @@ mod erased_render_asset_diagnostic_plugin;
 pub(crate) mod internal;
 mod mesh_allocator_diagnostic_plugin;
 mod raw_spans;
-pub use raw_spans::{RawGpuSpan, RawGpuSpans};
+pub use raw_spans::{RawGpuSpan, RawGpuSpans, RawGpuView};
 mod render_asset_diagnostic_plugin;
 #[cfg(feature = "tracing-tracy")]
 mod tracy_gpu;

@@ -50,6 +50,7 @@ mod tests {
 
     fn span(owner: Option<&'static str>, begin: u64, end: u64) -> RawGpuSpan {
         RawGpuSpan {
+            view: None,
             ordinal: 0,
             pending_owner: owner,
             path: "any path".into(),

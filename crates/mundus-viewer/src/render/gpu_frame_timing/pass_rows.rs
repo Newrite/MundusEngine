@@ -26,6 +26,7 @@ use std::{
 };
 
 mod lighting;
+mod views;
 
 const CAPACITY: usize = 8;
 
@@ -123,6 +124,7 @@ impl Drop for Capture {
 pub(crate) fn install(app: &mut App, dir: &Path) -> io::Result<JoinHandle<io::Result<()>>> {
     let csv = BufWriter::new(File::create(dir.join("gpu_pass_rows.csv"))?);
     let summary = File::create(dir.join("gpu_pass_rows_summary.json"))?;
+    let view_csv = BufWriter::new(File::create(dir.join("gpu_view_rows.csv"))?);
     // One scratch byte per flight row on disk lets reordered callbacks and
     // failed queue offers be reconciled without retaining the flight in memory.
     let ledger = tempfile::tempfile_in(dir)?;
@@ -131,13 +133,14 @@ pub(crate) fn install(app: &mut App, dir: &Path) -> io::Result<JoinHandle<io::Re
     let writer_counts = counts.clone();
     let worker = thread::Builder::new()
         .name("gpu-pass-rows".into())
-        .spawn(move || write_stream(rx, csv, ledger, summary, &writer_counts))?;
+        .spawn(move || write_stream(rx, csv, ledger, summary, &writer_counts, view_csv))?;
     let owns_recorder = !app.is_plugin_added::<RenderDiagnosticsPlugin>();
     if owns_recorder {
         app.add_plugins(RenderDiagnosticsPlugin);
     }
     app.insert_resource(Expected(counts.clone()))
         .add_systems(Last, count_rows);
+    views::install(app.sub_app_mut(RenderApp));
     app.sub_app_mut(RenderApp)
         .insert_resource(RawGpuPassSpans::new(owns_recorder))
         .insert_resource(Capture {
@@ -278,7 +281,9 @@ fn write_stream(
     mut ledger: impl Read + Write + Seek,
     summary: impl Write,
     counts: &Counts,
+    mut view_csv: impl Write,
 ) -> io::Result<()> {
+    views::header(&mut view_csv)?;
     writeln!(
         csv,
         "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action"
@@ -306,6 +311,7 @@ fn write_stream(
         *frame_status_counts.entry(frame_status).or_default() += 1;
         omitted_spans += result.omitted as u64;
         let environment = lighting::environment_ticks(&result, tag.submission.is_ok());
+        views::emit(&mut view_csv, tag, &result)?;
         let (queue_id, submission_id, submit_status) = match tag.submission {
             Ok(observed) => (
                 observed.queue_id.to_string(),
@@ -400,6 +406,7 @@ fn write_stream(
         }
     }
     csv.flush()?;
+    view_csv.flush()?;
     frame_status_counts.insert("observation_gap", gaps);
     *submission_counts
         .entry("missing_submit_boundary")
@@ -439,6 +446,7 @@ mod tests {
         for (row, serial) in [(3, 41), (1, 39)] {
             let spans = (0..2)
                 .map(|ordinal| RawGpuSpan {
+                    view: None,
                     ordinal,
                     pending_owner: Some("environment_map_filter"),
                     path: "view/opaque".into(),
@@ -469,7 +477,7 @@ mod tests {
         }
         drop(tx);
         let (mut csv, mut summary) = (Vec::new(), Vec::new());
-        write_stream(rx, &mut csv, Cursor::new(Vec::new()), &mut summary, &counts).unwrap();
+        write_stream(rx, &mut csv, Cursor::new(Vec::new()), &mut summary, &counts, io::sink()).unwrap();
         let csv = String::from_utf8(csv).unwrap();
         let rows = csv
             .lines()

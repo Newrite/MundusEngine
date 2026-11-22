@@ -62,6 +62,17 @@ pub struct PlanarWaterReceiver(pub PlanarWaterLink);
 #[extract_app(RenderApp)]
 pub struct PlanarWaterCapture(pub PlanarWaterLink);
 
+impl PlanarWaterCapture {
+    /// Report the camera that actually produced this job, including a mismatched
+    /// link. A link is independently verified before a receiver may sample it.
+    pub fn diagnostic_view(&self, camera: Entity) -> bevy_render::diagnostic::RawGpuView {
+        bevy_render::diagnostic::RawGpuView {
+            role: "planar_mirror", camera: camera.to_bits(), eye: Some(self.0.eye.to_bits()),
+            generation: Some(self.0.revision),
+        }
+    }
+}
+
 #[derive(Component)]
 pub struct PlanarBinding {
     pub(crate) view: TextureView,
@@ -335,10 +346,10 @@ fn prepare_planar(
 
 // Clear before the camera driver, including when a prepared mirror skips Core3d.
 // Only this frame's successful opaque export can write positive depth afterwards.
-fn clear_planar(views: Query<&SnapshotTexture, With<PlanarWaterCapture>>, mut ctx: RenderContext) {
+fn clear_planar(views: Query<(&SnapshotTexture, &PlanarWaterCapture, Option<&ExtractedView>)>, mut ctx: RenderContext) {
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    for snapshot in &views {
+    for (snapshot, mirror, view) in &views {
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("invalidate planar water capture"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -352,8 +363,14 @@ fn clear_planar(views: Query<&SnapshotTexture, With<PlanarWaterCapture>>, mut ct
             })],
             ..Default::default()
         });
-        let span = diagnostics.pass_span(&mut pass, "planar_water_invalidate");
-        span.end(&mut pass);
+        if let Some(recorder) = diagnostics {
+            if let Some(view) = view {
+                let owner = mirror.diagnostic_view(view.retained_view_entity.main_entity.id());
+                recorder.camera_job(&mut pass, "planar_water_invalidate", owner).end(&mut pass);
+            } else {
+                recorder.pass_span(&mut pass, "planar_water_invalidate").end(&mut pass);
+            }
+        }
     }
 }
 
