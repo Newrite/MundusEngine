@@ -278,6 +278,8 @@ pub struct ExteriorWater {
     /// Space-local elevation of the horizontal water to capture, shared by all coplanar patches.
     pub planar_height_meters: Option<f32>,
     pub planar_surface_shadows: bool,
+    /// Time for conservative bounds of this plane's current opaque donors.
+    pub planar_donor_bounds_us: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -296,6 +298,7 @@ impl Default for ExteriorWater {
             screen_history: None,
             planar_height_meters: None,
             planar_surface_shadows: false,
+            planar_donor_bounds_us: None,
         }
     }
 }
@@ -697,6 +700,13 @@ impl Overrides {
             && (!water.screen_reflections || budget.estimated_ns_per_pixel == 0)
         {
             return Err("exterior_water.screen_history requires screen_reflections and a positive estimated_ns_per_pixel".into());
+        }
+        if settings.exterior_view.water.is_some_and(|water| {
+            water.planar_donor_bounds_us.is_some() && !water.planar_surface_shadows
+        }) {
+            return Err(
+                "exterior_water.planar_donor_bounds_us requires planar_surface_shadows".into(),
+            );
         }
         if settings.exterior_view.water.is_some_and(|water| {
             water.planar_surface_shadows && water.planar_height_meters.is_none()
@@ -1309,6 +1319,8 @@ mod tests {
             r#"{"exterior_water":{"screen_reflections":true}}"#,
             r#"{"exterior_water":{"planar_height_meters":0.0}}"#,
             r#"{"exterior_water":{"planar_surface_shadows":true}}"#,
+            r#"{"exterior_water":{"planar_donor_bounds_us":0}}"#,
+            r#"{"exterior_water":{"planar_donor_bounds_us":50}}"#,
             r#"{"exterior_shadows":null}"#,
             r#"{"exterior_shadows":{"cascade_count":0}}"#,
             r#"{"exterior_shadows":{"cascade_count":5}}"#,

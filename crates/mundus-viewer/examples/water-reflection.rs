@@ -41,6 +41,7 @@ use std::{
 struct Proof {
     history: Option<HistoryWitness>,
     shadow_footprint: bool,
+    donor_bounds: bool,
     lit: [f32; 3],
     shadowed: [f32; 3],
     dir: PathBuf,
@@ -83,9 +84,9 @@ struct Scene {
 }
 
 #[derive(Clone, Default, Resource)]
-struct ReducedMaps(Arc<AtomicUsize>);
+struct ReducedMaps(Arc<AtomicUsize>, Arc<AtomicUsize>);
 
-const STAGES: [&str; 30] = [
+const STAGES: [&str; 34] = [
     "ibl",
     "hit",
     "occluded",
@@ -116,6 +117,10 @@ const STAGES: [&str; 30] = [
     "mirror-shadowed-reference",
     "mirror-shadowed-scissor",
     "mirror-lit-scissor",
+    "mirror-donor-bounds-shadowed",
+    "mirror-donor-bounds-lit",
+    "mirror-no-donors",
+    "mirror-unknown-donor-shadowed",
 ];
 const SIZE: (u32, u32) = (512, 384);
 const DONOR: Vec3 = Vec3::new(1.4, 6., -7.);
@@ -184,6 +189,7 @@ fn main() -> AppExit {
         .disable::<WinitPlugin>();
     #[cfg(feature = "dlaa")]
     let plugins = plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>();
+    let donor_bounds = std::env::args().skip(2).any(|arg| arg == "--donor-bounds");
     let mut app = App::new();
     app.add_plugins((
         plugins,
@@ -197,9 +203,11 @@ fn main() -> AppExit {
             .skip(2)
             .any(|flag| flag == "--history")
             .then(HistoryWitness::default),
-        shadow_footprint: std::env::args()
-            .skip(2)
-            .any(|arg| arg == "--shadow-footprint"),
+        donor_bounds,
+        shadow_footprint: donor_bounds
+            || std::env::args()
+                .skip(2)
+                .any(|arg| arg == "--shadow-footprint"),
         lit: [0.; 3],
         shadowed: [0.; 3],
         dir,
@@ -231,6 +239,7 @@ fn main() -> AppExit {
             bevy::render::Render,
             (|maps: Res<bevy::pbr::PlanarShadowFootprints>, witness: Res<ReducedMaps>| {
                 witness.0.store(maps.reduced_maps(), Ordering::Release);
+                witness.1.store(maps.no_donor_maps(), Ordering::Release);
             })
             .in_set(bevy::render::RenderSystems::Cleanup),
         );
@@ -521,6 +530,25 @@ fn capture(
             }
             29 => {
                 coverage.0.load(Ordering::Acquire) > 0 && close(main, proof.lit) && other[2] > 12.
+            }
+            30 => {
+                coverage.1.load(Ordering::Acquire) > 0
+                    && close(main, proof.shadowed)
+                    && other[2] > 12.
+            }
+            31 => {
+                coverage.1.load(Ordering::Acquire) > 0 && close(main, proof.lit) && other[2] > 12.
+            }
+            32 => {
+                coverage.1.load(Ordering::Acquire) > 0
+                    && coverage.1.load(Ordering::Acquire) == coverage.0.load(Ordering::Acquire)
+                    && close(main, other)
+                    && other[2] > 12.
+            }
+            33 => {
+                coverage.1.load(Ordering::Acquire) == 0
+                    && close(main, proof.shadowed)
+                    && other[2] > 12.
             }
             8..=20 | 22..=23 => {
                 let side = proof.opposite;
@@ -820,6 +848,25 @@ fn capture(
             }
             29 => {
                 commands.entity(scene.blocker).insert(Visibility::Hidden);
+            }
+            30 if proof.donor_bounds => {
+                commands.entity(scene.blocker).insert(Visibility::Visible);
+                commands
+                    .entity(scene.link.mirror)
+                    .insert(bevy::pbr::PlanarDonorBudget { max_cpu_us: 500 });
+            }
+            31 => {
+                commands.entity(scene.blocker).insert(Visibility::Hidden);
+            }
+            32 => {
+                commands.entity(scene.marker).insert(Visibility::Hidden);
+            }
+            33 => {
+                commands.entity(scene.marker).insert((
+                    Visibility::Visible,
+                    bevy::camera::visibility::NoFrustumCulling,
+                ));
+                commands.entity(scene.blocker).insert(Visibility::Visible);
             }
             _ => {
                 exit.write(AppExit::Success);

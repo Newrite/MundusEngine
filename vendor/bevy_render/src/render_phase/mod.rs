@@ -1443,6 +1443,16 @@ where
             && self.non_mesh_items.is_empty()
     }
 
+    /// Mesh instances actually present in the live bins. Custom non-mesh draws
+    /// are reported separately by `non_mesh_items`.
+    pub fn mesh_entities(&self) -> impl Iterator<Item = MainEntity> + '_ {
+        self.multidrawable_meshes.values()
+            .flat_map(|set| set.bins.iter().flatten())
+            .flat_map(|bin| bin.entity_to_binned_mesh_instance_index.keys().copied())
+            .chain(self.batchable_meshes.values().flat_map(|bin| bin.entities.keys().copied()))
+            .chain(self.unbatchable_meshes.values().flat_map(|bin| bin.entities.keys().copied()))
+    }
+
     pub fn prepare_for_new_frame(&mut self) {
         self.batch_sets.clear();
 
