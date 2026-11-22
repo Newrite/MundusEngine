@@ -1583,13 +1583,14 @@ pub fn gpu_readiness(
                     }
                 }
                 if let Some(pages) = &mut room.pages {
+                    let mut shadow_became_ready = false;
                     for (id, page) in &mut pages.resident {
                         if let Some(view) = page.preparation.check()
                             && shadows_for(view)?.is_some()
                             && placement_ready(view, &page.draws)?
                         {
                             page.preparation = Preparation::Ready(view);
-                            pages.note_shadow_ready();
+                            shadow_became_ready = true;
                             if trace_placement_draws && !page.draws.independent_rigid_draws() {
                                 page.confirm_ray(view, extracted_mesh);
                             }
@@ -1616,6 +1617,9 @@ pub fn gpu_readiness(
                                 page.confirm_ray(view, extracted_mesh);
                             }
                         }
+                    }
+                    if shadow_became_ready {
+                        pages.note_shadow_ready();
                     }
                     let ready_view = match room.preparation {
                         Preparation::Ready(view) if pages.ready() => Some(view),

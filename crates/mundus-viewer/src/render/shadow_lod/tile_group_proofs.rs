@@ -228,7 +228,7 @@ impl CookedGroupProofs {
                     if let Some(offset) = page.next_record {
                         if let Some(member) = page_read.member(offset) {
                             scan.records += 1;
-                            if !self.proofs.contains_key(&member.entity.into()) {
+                            if !self.proofs.contains_key(&MainEntity::from(member.entity)) {
                                 let occupied = (self.proofs.len() + page.groups.len()) as u64;
                                 let admitted = page.verify_member(
                                     member,
