@@ -238,6 +238,8 @@ mod tests {
             row: 1,
             serial: 4,
             environment_actions: ["reused"; 2],
+            rtgi: Default::default(),
+            luts: Default::default(),
             submission: Ok(QueueSubmitSnapshot {
                 queue_id: 3,
                 submitted: 5,
