@@ -17,14 +17,19 @@ import bevy_render::{
     globals::Globals,
     maths::{PI, HALF_PI},
 };
+@if(HALF_RESOLUTION)
+import package::ssao::utils::{half_ao_sample_offset, pack_half_ao_sample};
 
 @group(0) @binding(0) var preprocessed_depth: texture_2d<f32>;
 @group(0) @binding(1) var normals: texture_2d<f32>;
 @group(0) @binding(2) var hilbert_index_lut: texture_2d<u32>;
-@if(USE_R16FLOAT)
+@if(HALF_RESOLUTION)
+@group(0) @binding(3) var half_ao_samples: texture_storage_2d<rg32uint, write>;
+@elif(USE_R16FLOAT)
 @group(0) @binding(3) var ambient_occlusion: texture_storage_2d<r16float, write>;
 @else
 @group(0) @binding(3) var ambient_occlusion: texture_storage_2d<r32float, write>;
+@if(!HALF_RESOLUTION)
 @group(0) @binding(4) var depth_differences: texture_storage_2d<r32uint, write>;
 @group(0) @binding(5) var<uniform> globals: Globals;
 struct SsaoSettings {
@@ -46,7 +51,23 @@ fn load_noise(pixel_coordinates: vec2<i32>) -> vec2<f32> {
     return fract(0.5 + f32(index) * vec2<f32>(0.75487766624669276005, 0.5698402909980532659114));
 }
 
+@if(HALF_RESOLUTION)
+fn closest_half_sample(tile: vec2<i32>) -> u32 {
+    // A thin foreground pixel may occupy only one corner of this tile.
+    // Reversed depth selects that pixel rather than averaging across the edge.
+    let uv = vec2<f32>(tile * 2 + 1) / view.viewport.zw;
+    let depths = textureGather(0, preprocessed_depth, point_clamp_sampler, uv).wzxy;
+    var offset = 0u;
+    for (var index = 1u; index < 4u; index += 1u) {
+        if depths[index] > depths[offset] {
+            offset = index;
+        }
+    }
+    return offset;
+}
+
 /// Calculate differences in depth between neighbor pixels (later used by the spatial denoiser pass to preserve object edges)
+@if(!HALF_RESOLUTION)
 fn calculate_neighboring_depth_differences(pixel_coordinates: vec2<i32>) -> f32 {
     // Sample the pixel's depth and 4 depths around it
     let uv = vec2<f32>(pixel_coordinates) / view.viewport.zw;
@@ -75,9 +96,8 @@ fn calculate_neighboring_depth_differences(pixel_coordinates: vec2<i32>) -> f32 
     return depth_center;
 }
 
-fn load_normal_view_space(uv_normals: vec2<f32>) -> vec3<f32> {
-    var world_normal = textureSampleLevel(normals, point_clamp_sampler, uv_normals, 0.0).xyz;
-    world_normal = (world_normal * 2.0) - 1.0;
+fn normal_to_view_space(encoded_normal: vec3<f32>) -> vec3<f32> {
+    let world_normal = (encoded_normal * 2.0) - 1.0;
     let view_from_world = mat3x3<f32>(
         view.view_from_world[0].xyz,
         view.view_from_world[1].xyz,
@@ -137,16 +157,42 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let slice_count = f32(constants::SLICE_COUNT);
     let samples_per_slice_side = f32(constants::SAMPLES_PER_SLICE_SIDE);
 
+    @if(HALF_RESOLUTION)
+    if any(global_id.xy >= textureDimensions(half_ao_samples)) {
+        return;
+    }
+    @if(HALF_RESOLUTION)
+    let sample_offset = closest_half_sample(vec2<i32>(global_id.xy));
+    @if(HALF_RESOLUTION)
+    let pixel_coordinates = min(
+        vec2<i32>(global_id.xy * 2u) + half_ao_sample_offset(sample_offset),
+        vec2<i32>(view.viewport.zw) - 1,
+    );
+    @else
     let pixel_coordinates = vec2<i32>(global_id.xy);
     let uv = (vec2<f32>(pixel_coordinates) + 0.5) / view.viewport.zw;
 
-    var pixel_depth = calculate_neighboring_depth_differences(pixel_coordinates);
-    pixel_depth += 0.00001; // Avoid depth precision issues
+    @if(HALF_RESOLUTION)
+    let pixel_depth = textureLoad(preprocessed_depth, pixel_coordinates, 0).r;
+    @else
+    let pixel_depth = calculate_neighboring_depth_differences(pixel_coordinates);
+    @if(HALF_RESOLUTION)
+    if pixel_depth == 0.0 {
+        textureStore(half_ao_samples, vec2<i32>(global_id.xy), vec4<u32>(0u, 255u, 0u, 0u));
+        return;
+    }
 
-    let pixel_position = reconstruct_view_space_position(pixel_depth, uv);
+    // Add the existing small offset to avoid depth precision issues.
+    let pixel_position = reconstruct_view_space_position(pixel_depth + 0.00001, uv);
+    @if(HALF_RESOLUTION)
+    let encoded_normal = textureLoad(normals, pixel_coordinates + vec2<i32>(view.viewport.xy), 0).xyz;
+    @if(!HALF_RESOLUTION)
     let normals_size = vec2<f32>(textureDimensions(normals));
+    @if(!HALF_RESOLUTION)
     let uv_normals = (vec2<f32>(pixel_coordinates) + 0.5 + view.viewport.xy) / normals_size;
-    let pixel_normal = load_normal_view_space(uv_normals);
+    @if(!HALF_RESOLUTION)
+    let encoded_normal = textureSampleLevel(normals, point_clamp_sampler, uv_normals, 0.0).xyz;
+    let pixel_normal = normal_to_view_space(encoded_normal);
     let view_vec = normalize(-pixel_position);
 
     let noise = load_noise(pixel_coordinates);
@@ -200,5 +246,9 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     visibility = clamp(visibility, 0.03, 1.0);
 
+    @if(HALF_RESOLUTION)
+    textureStore(half_ao_samples, vec2<i32>(global_id.xy),
+        vec4<u32>(pack_half_ao_sample(encoded_normal, pixel_depth, visibility, sample_offset), 0u, 0u));
+    @else
     textureStore(ambient_occlusion, pixel_coordinates, vec4<f32>(visibility, 0.0, 0.0, 0.0));
 }

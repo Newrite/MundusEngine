@@ -813,6 +813,10 @@ mod tests {
         ] {
             let lighting = resolve(json).unwrap().lighting;
             assert!(!lighting.ambient_occlusion.enabled);
+            assert_eq!(
+                lighting.ambient_occlusion.resolution,
+                lighting::AmbientOcclusionResolution::Full,
+            );
             assert!(!lighting.contact_shadows.enabled);
         }
         for json in [
@@ -820,6 +824,7 @@ mod tests {
             r#"{"lighting":{"ambient_occlusion":[]}}"#,
             r#"{"lighting":{"ambient_occlusion":{"enabled":null}}}"#,
             r#"{"lighting":{"ambient_occlusion":{"quality":"custom"}}}"#,
+            r#"{"lighting":{"ambient_occlusion":{"resolution":"quarter"}}}"#,
             r#"{"lighting":{"ambient_occlusion":{"radius_meters":0}}}"#,
             r#"{"lighting":{"ambient_occlusion":{"thickness_meters":-1}}}"#,
             r#"{"lighting":{"contact_shadows":null}}"#,

@@ -17,6 +17,7 @@ pub struct LightingSettings {
 pub struct AmbientOcclusionSettings {
     pub enabled: bool,
     pub quality: AmbientOcclusionQuality,
+    pub resolution: AmbientOcclusionResolution,
     pub radius_meters: f32,
     pub thickness_meters: f32,
 }
@@ -26,6 +27,7 @@ impl Default for AmbientOcclusionSettings {
         Self {
             enabled: false,
             quality: AmbientOcclusionQuality::Low,
+            resolution: AmbientOcclusionResolution::Full,
             radius_meters: 0.7285,
             thickness_meters: 0.25,
         }
@@ -39,6 +41,13 @@ pub enum AmbientOcclusionQuality {
     Medium,
     High,
     Ultra,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbientOcclusionResolution {
+    Full,
+    Half,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]

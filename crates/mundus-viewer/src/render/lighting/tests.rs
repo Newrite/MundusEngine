@@ -12,7 +12,7 @@ use mundus_world::Sun;
 fn lighting_settings_reach_main_eye_and_authored_sun() {
     let settings = serde_json::from_str::<Overrides>(
         r#"{"lighting":{
-            "ambient_occlusion":{"enabled":true,"quality":"medium","radius_meters":0.6,"thickness_meters":0.2},
+            "ambient_occlusion":{"enabled":true,"quality":"medium","resolution":"half","radius_meters":0.6,"thickness_meters":0.2},
             "contact_shadows":{"enabled":true,"linear_steps":12,"length_meters":0.5,"thickness_meters":0.05}
         }}"#,
     )
@@ -110,6 +110,7 @@ fn lighting_settings_reach_main_eye_and_authored_sun() {
         ao.quality_level,
         ScreenSpaceAmbientOcclusionQualityLevel::Medium
     );
+    assert_eq!(ao.resolution, ScreenSpaceAmbientOcclusionResolution::Half);
     assert_eq!((ao.radius, ao.constant_object_thickness), (0.6, 0.2));
     assert!(app.world().get::<NormalPrepass>(main).is_some());
 
