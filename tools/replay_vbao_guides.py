@@ -1,11 +1,12 @@
 """Replay half VBAO reconstruction from exact, frame-matched GPU guides."""
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
 
-from verify_half_vbao_native import ARMS, HEADER, areas, compare, motion, payload, save, sha
+from verify_half_vbao_native import ARMS, HEADER, areas, compare, configure_extent, motion, payload, save, sha
 
 
 def load_guides(path, visibility_path):
@@ -82,17 +83,28 @@ def reconstruct(depth, normal_bits, half, size=2, spatial=1.0):
     return visible, effective_taps, effective
 
 
-def replay(fixture):
+def replay(fixture, captured_kernel):
+    inputs = json.loads((fixture / "inputs.json").read_bytes())
+    strict = json.loads((fixture / "report.json").read_bytes())
+    configure_extent(inputs["resolution"])
     images = {}
     witnesses = {}
     data = {}
     for pose in ("center", "left", "right"):
         directory = fixture / "captures" / pose
-        images[pose] = {arm: payload(directory / f"{arm}.ao")[0] for arm in ARMS}
+        images[pose] = {}
+        for arm in ARMS:
+            path = directory / f"{arm}.ao"
+            values, header = payload(path)
+            receipt = strict["captures"][pose][arm]
+            expected = {**header, "image_sha256": sha(path), "fixture_sha256": sha(fixture / "inputs.json")}
+            if any(receipt.get(key) != value for key, value in expected.items()):
+                raise ValueError(f"Missing or stale strict fixture proof: {path}")
+            images[pose][arm] = values
         sidecar = directory / "half-low.aog"
         visibility_path = directory / "half-low.ao"
         data[pose] = load_guides(sidecar, visibility_path)
-        exact, counts, effective = reconstruct(*data[pose])
+        exact, counts, effective = reconstruct(*data[pose], *VARIANTS[captured_kernel])
         _, header = payload(visibility_path)
         actual = images[pose]["half-low"]
         # R16Float rounds the reconstructed normalized visibility on store.
@@ -125,14 +137,16 @@ def replay(fixture):
                   and all(record["motion_pass"] for regions in movements.values() for record in regions.values()))
         result[variant] = {"offline_pass": passed, "static": statics, "motion": movements}
     return {"scope": "Exact reconstruction input replay. Native quality and timing use separate captures.",
+            "captured_kernel": captured_kernel, "resolution": inputs["resolution"],
             "reducer_sha256": sha(Path(__file__)), "captures": witnesses, "variants": result}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
+    parser.add_argument("--captured-kernel", choices=("exact", "flat_four"), default="exact")
     args = parser.parse_args()
-    save(args.fixture / "guide-replay.json", replay(args.fixture))
+    save(args.fixture / "guide-replay.json", replay(args.fixture, args.captured_kernel))
 
 
 if __name__ == "__main__":

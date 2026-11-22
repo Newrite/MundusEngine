@@ -9,6 +9,8 @@ $BinaryPin = (Resolve-Path -LiteralPath $BinaryPin).Path
 $inputsPath = Join-Path $Fixture 'inputs.json'
 $inputs = Get-Content -Raw -LiteralPath $inputsPath | ConvertFrom-Json
 $binary = Get-Content -Raw -LiteralPath $BinaryPin | ConvertFrom-Json
+$extent = $inputs.resolution -join 'x'
+if ($extent -notin '960x720','3440x1440') { throw "Unexpected AO witness extent: $extent" }
 function Read-Hash($Path) { (Get-FileHash -LiteralPath $Path).Hash.ToLowerInvariant() }
 foreach ($pin in $inputs.sha256.PSObject.Properties) {
     if ((Read-Hash (Join-Path $Fixture $pin.Name)) -ine $pin.Value) { throw "Fixture pin mismatch: $($pin.Name)" }
@@ -60,7 +62,7 @@ try {
             $effective = $log -split '\r?\n' | Where-Object { $_ -match 'main view lighting settings' } | Select-Object -First 1
             $resolution, $quality = $arm -split '-'
             $grass = if ($pose.Name -eq 'no-grass') { 'grass_fields=0\b' } else { 'grass_fields=[1-9]\d*\b' }
-            $metadata = [regex]::Match($log, 'spawn AO visibility saved mesh_frame=(\d+) render_frame=(\d+) size=960x720 bytes_per_texel=([24])')
+            $metadata = [regex]::Match($log, "spawn AO visibility saved mesh_frame=(\d+) render_frame=(\d+) size=$extent bytes_per_texel=([24])")
             if ($log -match '\bERROR\b|Validation Error|panicked at|mode=DLAA' -or $log -notmatch 'backend: Vulkan,' -or
                 $log -notmatch "spawn capture terrain ready space=witness .* $grass" -or -not $metadata.Success -or
                 $effective -notmatch "ambient_occlusion: Vbao\(.*quality: $quality, resolution: $resolution," -or
