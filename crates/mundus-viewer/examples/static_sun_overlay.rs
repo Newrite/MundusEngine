@@ -229,10 +229,7 @@ fn setup(
         RenderAssetUsages::RENDER_WORLD,
     );
     alpha.sampler = ImageSampler::nearest();
-    let solid = materials.add(StandardMaterial {
-        cull_mode: None,
-        ..default()
-    });
+    let solid = materials.add(StandardMaterial::default());
     let masked = materials.add(StandardMaterial {
         cull_mode: None,
         alpha_mode: AlphaMode::Mask(0.5),
