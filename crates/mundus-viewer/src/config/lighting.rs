@@ -10,6 +10,8 @@ pub struct LightingSettings {
     pub ambient_occlusion: AmbientOcclusionSettings,
     #[serde(deserialize_with = "object")]
     pub contact_shadows: ContactShadowSettings,
+    #[serde(deserialize_with = "object")]
+    pub volumetric_fog: VolumetricFogSettings,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -61,6 +63,51 @@ impl Default for ContactShadowSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct VolumetricFogSettings {
+    pub enabled: bool,
+    pub steps: u32,
+    pub distance_meters: f32,
+    pub extinction_per_meter: f32,
+    pub scattering_albedo: f32,
+    pub anisotropy: f32,
+}
+
+impl Default for VolumetricFogSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            steps: 12,
+            distance_meters: 180.0,
+            extinction_per_meter: 0.003,
+            scattering_albedo: 0.8,
+            anisotropy: 0.35,
+        }
+    }
+}
+
+impl VolumetricFogSettings {
+    fn validate(self) -> Result<(), &'static str> {
+        if !(1..=64).contains(&self.steps) {
+            return Err("lighting.volumetric_fog.steps must be between 1 and 64");
+        }
+        if !finite_positive(self.distance_meters) {
+            return Err("lighting.volumetric_fog.distance_meters must be finite and positive");
+        }
+        if !(0.0..=1.0).contains(&self.extinction_per_meter) {
+            return Err("lighting.volumetric_fog.extinction_per_meter must be between 0 and 1");
+        }
+        if !(0.0..=1.0).contains(&self.scattering_albedo) {
+            return Err("lighting.volumetric_fog.scattering_albedo must be between 0 and 1");
+        }
+        if !(-0.95..=0.95).contains(&self.anisotropy) {
+            return Err("lighting.volumetric_fog.anisotropy must be between -0.95 and 0.95");
+        }
+        Ok(())
+    }
+}
+
 impl LightingSettings {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         let ao = self.ambient_occlusion;
@@ -80,7 +127,7 @@ impl LightingSettings {
         if !finite_positive(contact.thickness_meters) {
             return Err("lighting.contact_shadows.thickness_meters must be finite and positive");
         }
-        Ok(())
+        self.volumetric_fog.validate()
     }
 }
 

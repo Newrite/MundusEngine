@@ -46,7 +46,7 @@ use bitflags::bitflags;
 
 use crate::{MeshPipelineViewLayoutKey, MeshPipelineViewLayouts, MeshViewBindGroup, ViewKeyCache};
 
-use super::FogAssets;
+use super::{FogAssets, SunVolumetricFog};
 
 bitflags! {
     /// Flags that describe the bind group layout used to render volumetric fog.
@@ -99,7 +99,7 @@ pub struct ViewVolumetricFogPipelines {
     /// the density distribution is uniform.
     pub textureless: CachedRenderPipelineId,
     /// The render pipeline that we use when a density texture is present.
-    pub textured: CachedRenderPipelineId,
+    pub textured: Option<CachedRenderPipelineId>,
 }
 
 /// Identifies a single specialization of the volumetric fog shader.
@@ -120,6 +120,7 @@ pub struct VolumetricFogPipelineKey {
 
     /// The volumetric fog has a 3D voxel density texture.
     has_density_texture: bool,
+    sun_only: bool,
 }
 
 /// The same as [`VolumetricFog`] and [`FogVolume`], but formatted for
@@ -127,7 +128,7 @@ pub struct VolumetricFogPipelineKey {
 ///
 /// See the documentation of those structures for more information on these
 /// fields.
-#[derive(ShaderType)]
+#[derive(Default, ShaderType)]
 pub struct VolumetricFogUniform {
     clip_from_local: Mat4,
 
@@ -157,6 +158,9 @@ pub struct VolumetricFogUniform {
     scattering_asymmetry: f32,
     light_intensity: f32,
     jitter_strength: f32,
+    sun_distance: f32,
+    sun_extinction: f32,
+    sun_scattering_albedo: f32,
 }
 
 /// Specifies the offset within the [`VolumetricFogUniformBuffer`] of the
@@ -240,9 +244,9 @@ pub fn init_volumetric_fog_pipeline(
 /// from the main world to the render world.
 pub fn extract_volumetric_fog(
     mut commands: Commands,
-    view_targets: Extract<Query<(RenderEntity, &VolumetricFog)>>,
+    view_targets: Extract<Query<(RenderEntity, &VolumetricFog, Option<&SunVolumetricFog>)>>,
     fog_volumes: Extract<Query<(RenderEntity, &FogVolume, &GlobalTransform)>>,
-    volumetric_lights: Extract<Query<(RenderEntity, &VolumetricLight)>>,
+    volumetric_lights: Extract<Query<(), With<VolumetricLight>>>,
 ) {
     if volumetric_lights.is_empty() {
         // TODO: needs better way to handle clean up in render world
@@ -257,11 +261,14 @@ pub fn extract_volumetric_fog(
         return;
     }
 
-    for (entity, volumetric_fog) in view_targets.iter() {
-        commands
+    for (entity, volumetric_fog, sun_fog) in view_targets.iter() {
+        let mut view = commands
             .get_entity(entity)
-            .expect("Volumetric fog entity wasn't synced.")
-            .insert(*volumetric_fog);
+            .expect("Volumetric fog entity wasn't synced.");
+        view.insert(*volumetric_fog);
+        if let Some(sun_fog) = sun_fog {
+            view.insert(*sun_fog);
+        }
     }
 
     for (entity, fog_volume, fog_transform) in fog_volumes.iter() {
@@ -270,13 +277,6 @@ pub fn extract_volumetric_fog(
             .expect("Fog volume entity wasn't synced.")
             .insert((*fog_volume).clone())
             .insert(*fog_transform);
-    }
-
-    for (entity, volumetric_light) in volumetric_lights.iter() {
-        commands
-            .get_entity(entity)
-            .expect("Volumetric light entity wasn't synced.")
-            .insert(*volumetric_light);
     }
 }
 
@@ -308,25 +308,24 @@ pub fn volumetric_fog(
     ) = view.into_inner();
 
     // Fetch the uniform buffer and binding.
-    let (
-        Some(textureless_pipeline),
-        Some(textured_pipeline),
-        Some(volumetric_lighting_uniform_buffer_binding),
-    ) = (
+    let (Some(textureless_pipeline), Some(volumetric_lighting_uniform_buffer_binding)) = (
         pipeline_cache.get_render_pipeline(view_volumetric_lighting_pipelines.textureless),
-        pipeline_cache.get_render_pipeline(view_volumetric_lighting_pipelines.textured),
         volumetric_lighting_uniform_buffers.binding(),
-    )
-    else {
+    ) else {
         return;
     };
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    let time_span = diagnostics.time_span(ctx.command_encoder(), "volumetric_lighting");
+    let label = if view_volumetric_lighting_pipelines.textured.is_none() {
+        "sun_volumetric_fog"
+    } else {
+        "volumetric_lighting"
+    };
+    let time_span = diagnostics.time_span(ctx.command_encoder(), label);
 
     let command_encoder = ctx.command_encoder();
-    command_encoder.push_debug_group("volumetric_lighting");
+    command_encoder.push_debug_group(label);
 
     for view_fog_volume in view_fog_volumes.iter() {
         let Some(depth_view) = view_depth_texture
@@ -334,8 +333,7 @@ pub fn volumetric_fog(
             .depth_stencil_views()
             .depth_only_view()
         else {
-            time_span.end(ctx.command_encoder());
-            return;
+            break;
         };
 
         // If the camera is outside the fog volume, pick the cube mesh;
@@ -358,6 +356,12 @@ pub fn volumetric_fog(
         // Pick the right pipeline, depending on whether a density texture
         // is present or not.
         let pipeline = if density_image.is_some() {
+            let Some(textured_pipeline) = view_volumetric_lighting_pipelines
+                .textured
+                .and_then(|pipeline| pipeline_cache.get_render_pipeline(pipeline))
+            else {
+                continue;
+            };
             textured_pipeline
         } else {
             textureless_pipeline
@@ -366,8 +370,7 @@ pub fn volumetric_fog(
         // This should always succeed, but if the asset was unloaded don't
         // panic.
         let Some(render_mesh) = render_meshes.get(&mesh_handle) else {
-            time_span.end(ctx.command_encoder());
-            return;
+            continue;
         };
 
         // Create the bind group for the view.
@@ -404,7 +407,7 @@ pub fn volumetric_fog(
         );
 
         let render_pass_descriptor = RenderPassDescriptor {
-            label: Some("volumetric lighting pass"),
+            label: Some(label),
             color_attachments: &[Some(RenderPassColorAttachment {
                 view: view_target.main_texture_view(),
                 depth_slice: None,
@@ -511,6 +514,9 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
         if key.has_density_texture {
             shader_defs.push("DENSITY_TEXTURE".into());
         }
+        if key.sun_only {
+            shader_defs.push("SUN_ONLY".into());
+        }
 
         let layout = self
             .mesh_view_layouts
@@ -536,6 +542,7 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
             fragment: Some(FragmentState {
                 shader: self.shader.clone(),
                 shader_defs,
+                entry_point: key.sun_only.then(|| "sun_fog_fragment".into()),
                 targets: vec![Some(ColorTargetState {
                     format: key.target_format,
                     // Blend on top of what's already in the framebuffer. Doing
@@ -569,7 +576,7 @@ pub fn prepare_volumetric_fog_pipelines(
     mut pipelines: ResMut<SpecializedRenderPipelines<VolumetricFogPipeline>>,
     volumetric_lighting_pipeline: Res<VolumetricFogPipeline>,
     fog_assets: Res<FogAssets>,
-    view_targets: Query<(Entity, &ExtractedView), With<VolumetricFog>>,
+    view_targets: Query<(Entity, &ExtractedView, Option<&SunVolumetricFog>), With<VolumetricFog>>,
     meshes: Res<RenderAssets<RenderMesh>>,
     view_key_cache: Res<ViewKeyCache>,
 ) {
@@ -578,7 +585,7 @@ pub fn prepare_volumetric_fog_pipelines(
         return;
     };
 
-    for (entity, view) in view_targets.iter() {
+    for (entity, view, sun_fog) in view_targets.iter() {
         let Some(mesh_pipeline_key) = view_key_cache.get(&view.retained_view_entity) else {
             continue;
         };
@@ -589,20 +596,23 @@ pub fn prepare_volumetric_fog_pipelines(
             vertex_buffer_layout: plane_mesh.layout.clone(),
             target_format: view.target_format,
             has_density_texture: false,
+            sun_only: sun_fog.is_some(),
         };
         let textureless_pipeline_id = pipelines.specialize(
             &pipeline_cache,
             &volumetric_lighting_pipeline,
             textureless_pipeline_key.clone(),
         );
-        let textured_pipeline_id = pipelines.specialize(
-            &pipeline_cache,
-            &volumetric_lighting_pipeline,
-            VolumetricFogPipelineKey {
-                has_density_texture: true,
-                ..textureless_pipeline_key
-            },
-        );
+        let textured_pipeline_id = sun_fog.is_none().then(|| {
+            pipelines.specialize(
+                &pipeline_cache,
+                &volumetric_lighting_pipeline,
+                VolumetricFogPipelineKey {
+                    has_density_texture: true,
+                    ..textureless_pipeline_key
+                },
+            )
+        });
 
         commands.entity(entity).insert(ViewVolumetricFogPipelines {
             textureless: textureless_pipeline_id,
@@ -615,7 +625,12 @@ pub fn prepare_volumetric_fog_pipelines(
 pub fn prepare_volumetric_fog_uniforms(
     mut commands: Commands,
     mut volumetric_lighting_uniform_buffer: ResMut<VolumetricFogUniformBuffer>,
-    view_targets: Query<(Entity, &ExtractedView, &VolumetricFog)>,
+    view_targets: Query<(
+        Entity,
+        &ExtractedView,
+        &VolumetricFog,
+        Option<&SunVolumetricFog>,
+    )>,
     fog_volumes: Query<(Entity, &FogVolume, &GlobalTransform)>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -627,7 +642,22 @@ pub fn prepare_volumetric_fog_uniforms(
         local_from_world_matrices.push(fog_transform.affine().inverse());
     }
 
-    let uniform_count = view_targets.iter().len() * local_from_world_matrices.len();
+    let uniform_count = view_targets
+        .iter()
+        .map(|(_, _, _, sun_fog)| {
+            if sun_fog.is_some() {
+                1
+            } else {
+                local_from_world_matrices.len()
+            }
+        })
+        .sum();
+    if uniform_count == 0 {
+        for (entity, ..) in view_targets.iter() {
+            commands.entity(entity).remove::<ViewVolumetricFog>();
+        }
+        return;
+    }
 
     let Some(mut writer) =
         volumetric_lighting_uniform_buffer.get_writer(uniform_count, &render_device, &render_queue)
@@ -635,7 +665,30 @@ pub fn prepare_volumetric_fog_uniforms(
         return;
     };
 
-    for (view_entity, extracted_view, volumetric_fog) in view_targets.iter() {
+    for (view_entity, extracted_view, volumetric_fog, sun_fog) in view_targets.iter() {
+        if let Some(sun_fog) = sun_fog {
+            let uniform_buffer_offset = writer.write(&VolumetricFogUniform {
+                clip_from_local: calculate_fog_volume_clip_from_local_transforms(
+                    true,
+                    &extracted_view.clip_from_view,
+                    &Affine3A::IDENTITY,
+                ),
+                step_count: volumetric_fog.step_count,
+                scattering_asymmetry: sun_fog.anisotropy,
+                sun_distance: sun_fog.distance_meters,
+                sun_extinction: sun_fog.extinction_per_meter,
+                sun_scattering_albedo: sun_fog.scattering_albedo,
+                ..default()
+            });
+            commands
+                .entity(view_entity)
+                .insert(ViewVolumetricFog(vec![ViewFogVolume {
+                    uniform_buffer_offset,
+                    exterior: false,
+                    density_texture: None,
+                }]));
+            continue;
+        }
         let world_from_view = extracted_view.world_from_view.affine();
 
         let mut view_fog_volumes = vec![];
@@ -680,6 +733,7 @@ pub fn prepare_volumetric_fog_uniforms(
                 scattering_asymmetry: fog_volume.scattering_asymmetry,
                 light_intensity: fog_volume.light_intensity,
                 jitter_strength: volumetric_fog.jitter,
+                ..default()
             });
 
             view_fog_volumes.push(ViewFogVolume {
@@ -695,18 +749,13 @@ pub fn prepare_volumetric_fog_uniforms(
     }
 }
 
-/// A system that marks all view depth textures as readable in shaders.
+/// Marks the depth textures of participating views as readable in shaders.
 ///
 /// The volumetric lighting pass needs to do this, and it doesn't happen by
 /// default.
 pub fn prepare_view_depth_textures_for_volumetric_fog(
-    mut view_targets: Query<&mut Camera3d>,
-    fog_volumes: Query<&VolumetricFog>,
+    mut view_targets: Query<&mut Camera3d, With<VolumetricFog>>,
 ) {
-    if fog_volumes.is_empty() {
-        return;
-    }
-
     for mut camera in view_targets.iter_mut() {
         camera.depth_texture_usages.0 |= TextureUsages::TEXTURE_BINDING.bits();
     }

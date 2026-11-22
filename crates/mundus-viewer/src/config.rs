@@ -833,6 +833,42 @@ mod tests {
     }
 
     #[test]
+    fn volumetric_fog_accepts_a_bounded_medium() {
+        let resolve =
+            |json: &str| Overrides::from_json(json.as_bytes())?.resolve(None, false, false);
+        assert!(!resolve("{}").unwrap().lighting.volumetric_fog.enabled);
+        let fog = resolve(
+            r#"{"lighting":{"volumetric_fog":{"enabled":true,"steps":12,"distance_meters":180,"extinction_per_meter":0.003,"scattering_albedo":0.8,"anisotropy":0.35}}}"#,
+        )
+        .unwrap()
+        .lighting
+        .volumetric_fog;
+        assert!(fog.enabled);
+        assert_eq!((fog.steps, fog.distance_meters), (12, 180.0));
+        assert_eq!(
+            (
+                fog.extinction_per_meter,
+                fog.scattering_albedo,
+                fog.anisotropy
+            ),
+            (0.003, 0.8, 0.35)
+        );
+        for invalid in [
+            "null",
+            "[]",
+            r#"{"steps":0}"#,
+            r#"{"steps":65}"#,
+            r#"{"distance_meters":0}"#,
+            r#"{"extinction_per_meter":-0.5}"#,
+            r#"{"scattering_albedo":1.01}"#,
+            r#"{"anisotropy":1}"#,
+        ] {
+            let json = format!(r#"{{"lighting":{{"volumetric_fog":{invalid}}}}}"#);
+            assert!(resolve(&json).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn ray_irradiance_is_opt_in_and_validates_its_budgets() {
         let resolve = |bytes: &[u8]| {
             Overrides::from_json(bytes)

@@ -435,6 +435,7 @@ pub fn extract_lights(
             )>,
         >,
     >,
+    mut removed_volumetric_lights: Extract<RemovedComponents<VolumetricLight>>,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     mut existing_render_shadow_map_visible_entities: Query<(
         Entity,
@@ -446,6 +447,22 @@ pub fn extract_lights(
     system_change_tick: SystemChangeTick,
 ) {
     let mapper = &visibility_extraction_system_param.mapper;
+
+    // Removing the marker does not match Changed<VolumetricLight>. Clear the
+    // retained flag before the ordinary extraction path applies new changes.
+    for light in removed_volumetric_lights.read() {
+        if let Ok(render_entity) = mapper.get(light) {
+            let entity = **render_entity;
+            commands.queue(move |world: &mut World| {
+                if let Some(mut light) = world.get_mut::<ExtractedDirectionalLight>(entity) {
+                    light.volumetric = false;
+                }
+                if let Some(mut light) = world.get_mut::<ExtractedPointLight>(entity) {
+                    light.volumetric = false;
+                }
+            });
+        }
+    }
 
     // NOTE: These shadow map resources are extracted here as they are used here too so this avoids
     // races between scheduling of ExtractResourceSystems and this system.
@@ -1232,13 +1249,6 @@ pub fn prepare_lights(
         .count()
         .min(max_texture_cubes);
 
-    let directional_volumetric_enabled_count = directional_lights
-        .iter()
-        .take(MAX_DIRECTIONAL_LIGHTS)
-        .filter(|(_, _, light, _)| light.volumetric)
-        .count()
-        .min(max_texture_array_layers / MAX_CASCADES_PER_LIGHT);
-
     let directional_shadow_enabled_count = directional_lights
         .iter()
         .take(MAX_DIRECTIONAL_LIGHTS)
@@ -1278,14 +1288,7 @@ pub fn prepare_lights(
         )
     });
 
-    // Sort lights by
-    // - those with volumetric (and shadows) enabled first, so that the
-    //   volumetric lighting pass can quickly find the volumetric lights;
-    // - then those with shadows enabled second, so that the index can be used
-    //   to render at most `directional_light_shadow_maps_count` directional light
-    //   shadows
-    // - then by entity as a stable key to ensure that a consistent set of
-    //   lights are chosen if the light count limit is exceeded.
+    // Preserve a deterministic pack order. Fog checks the flags of each entry.
     directional_light_entities.sort_by_cached_key(|entity| {
         let light = directional_lights.get(*entity).unwrap().2;
         (light.volumetric, light.shadow_maps_enabled, *entity)
@@ -1778,15 +1781,6 @@ pub fn prepare_lights(
 
             let mut flags = DirectionalLightFlags::NONE;
 
-            // Lights are sorted, volumetric and shadow enabled lights are first
-            if light.volumetric
-                && light.shadow_maps_enabled
-                && (index < directional_volumetric_enabled_count)
-            {
-                flags |= DirectionalLightFlags::VOLUMETRIC;
-            }
-
-            // Shadow enabled lights are second
             let mut num_cascades = 0;
             if light.shadow_maps_enabled {
                 let cascades = light
@@ -1800,6 +1794,9 @@ pub fn prepare_lights(
                 {
                     flags |= DirectionalLightFlags::SHADOW_MAPS_ENABLED;
                     num_cascades += cascades;
+                    if light.volumetric && cascades > 0 {
+                        flags |= DirectionalLightFlags::VOLUMETRIC;
+                    }
                 }
             }
 

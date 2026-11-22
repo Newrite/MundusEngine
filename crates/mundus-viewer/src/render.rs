@@ -86,6 +86,7 @@ impl Plugin for PortalRenderer {
 
     fn finish(&self, app: &mut App) {
         lighting::initialize_support(app);
+        lighting::volumetric_fog::initialize_support(app);
     }
 }
 

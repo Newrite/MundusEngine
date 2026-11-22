@@ -19,7 +19,7 @@ pub struct EnvironmentControls {
 }
 
 #[derive(Component)]
-pub struct AuthoredShadows(bool);
+pub struct AuthoredShadows(pub(crate) bool);
 
 fn shadow_cascades(shadow_distance: f32, exterior: ExteriorView) -> CascadeShadowConfig {
     let (camera_far, cascade_count, first_cascade_far) = exterior.shadows.map_or_else(

@@ -13,6 +13,8 @@ use crate::config::lighting::{
     AmbientOcclusionQuality, AmbientOcclusionSettings, ContactShadowSettings, LightingSettings,
 };
 
+pub(crate) mod volumetric_fog;
+
 #[derive(Clone, Copy, Resource)]
 pub(crate) enum LightingSupport {
     Unavailable,
