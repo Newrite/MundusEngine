@@ -165,8 +165,8 @@ impl PackedTileProducer {
                 ticks[3].saturating_sub(ticks[0]) as f64 * f64::from(self.timestamp_period);
             let accepted = ticks[0] != 0
                 && ns(0) > 0.
-                && ns(1) > 0.
                 && ticks[2] >= ticks[1]
+                && ticks[3] >= ticks[2]
                 && measured <= sample.planned.as_nanos() as f64;
             info!(tile_x = sample.tile.x, tile_y = sample.tile.y, raw_ticks = ?ticks,
                 compute_us = ns(0) / 1000., raster_us = ns(1) / 1000.,
