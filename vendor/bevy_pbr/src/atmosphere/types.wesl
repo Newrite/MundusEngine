@@ -31,4 +31,7 @@ struct AtmosphereSettings {
 struct AtmosphereTransforms {
     world_from_atmosphere: mat4x4<f32>,
     atmosphere_from_world: mat4x4<f32>,
+    aerial_view_from_clip: mat4x4<f32>,
+    aerial_uv_shift: vec2<f32>,
+    stable_aerial_rays: u32,
 }

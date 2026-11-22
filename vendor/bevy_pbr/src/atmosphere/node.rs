@@ -125,9 +125,18 @@ pub fn atmosphere_luts(
                         .to_array()
                         .map(f32::to_bits),
                     lights,
-                    rays: rays.map(|(world, clip)| {
-                        [world, clip].map(|m| m.to_cols_array().map(f32::to_bits))
+                    rays: rays.map(|rays| {
+                        [
+                            rays.world_from_view,
+                            atmosphere_transforms_offset
+                                .stable_aerial_view_from_clip
+                                .unwrap_or(rays.view_from_clip),
+                        ]
+                        .map(|m| m.to_cols_array().map(f32::to_bits))
                     }),
+                    stable_aerial_rays: atmosphere_transforms_offset
+                        .stable_aerial_view_from_clip
+                        .is_some(),
                     aerial_distance: settings.aerial_view_lut_max_distance.to_bits(),
                 }
             });
@@ -164,12 +173,6 @@ pub fn atmosphere_luts(
                 view_offset,
                 lights_offset,
             ];
-            let aerial_offsets = [
-                atmosphere_offset,
-                settings_offset,
-                view_offset,
-                lights_offset,
-            ];
             let blocks = |size: bevy_math::UVec2| {
                 bevy_math::UVec2::new(size.x.div_ceil(16), size.y.div_ceil(16))
             };
@@ -191,7 +194,7 @@ pub fn atmosphere_luts(
                 ),
                 (
                     &bind_groups.aerial_view_lut,
-                    &aerial_offsets[..],
+                    &sky_offsets[..],
                     blocks(settings.aerial_view_lut_size.xy()),
                 ),
             ];

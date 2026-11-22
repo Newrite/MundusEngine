@@ -4,6 +4,12 @@ The viewer integrates a homogeneous participating medium on the main HDR perspec
 
 The shader stops at the nearest opaque depth or at its configured world-space ray limit. A valid packed sun further clips the interval to its farthest allocated cascade. A sample outside the shadow projection contributes no sunlight. Fog uses the atmosphere's direct-sun transmittance when present. Fog extinction still attenuates the background in shadow. Distance fog and the atmosphere remain independent effects. The shader has no history or per-step loop over local lights.
 
+## Stable aerial lookup
+
+`atmosphere_stable_aerial_rays` is an opt-in viewer launch setting. It generates the aerial LUT from the unjittered inverse projection of a supported perspective LUT view. The opaque atmosphere application shifts its lookup UV by the difference between the packed jittered and stable projections. It still reconstructs depth and applies atmospheric transmittance on the actual current ray. The mode reports its effective state per view and falls back to the current projection for unsupported inputs. It uses the existing atmosphere view uniforms and adds no persistent texture.
+
+With `atmosphere_lut_reuse` also enabled, submitted stable tables can survive changes in temporal jitter. Camera position, orientation, projection, selected atmosphere transform, optical inputs, light order and radiance, sample settings, texture identity, and queue confirmation remain part of reuse validation. Sky and environment LUTs use their existing angular parameterization. Sky, reflection export, transparency, and participating fog keep their present scheduling. Measure the aerial dispatch and atmosphere application separately before counting a combined budget result.
+
 ## Lighting quality editor
 
 The editor's **Lighting quality** panel controls fog on the main camera. **Advanced → Volumetric fog** exposes resolution, step count, integration distance, water prefix, and a budget of zero or one authored shadowed spotlight. Enabling the water prefix from full resolution selects half resolution. Selecting full resolution turns the water prefix off. Each control resets to the selected provisional preset's value. The built-in presets leave volumetric fog off.

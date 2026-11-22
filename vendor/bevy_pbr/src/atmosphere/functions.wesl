@@ -333,6 +333,10 @@ fn direction_atmosphere_to_world(dir_as: vec3<f32>) -> vec3<f32> {
 // Modified from skybox.wesl. For this pass we don't need to apply a separate sky transform or consider camera viewport.
 /// Returns a normalized ray direction in world space.
 fn uv_to_ray_direction(uv: vec2<f32>) -> vec3<f32> {
+    return clip_to_ray_direction(uv, view.view_from_clip);
+}
+
+fn clip_to_ray_direction(uv: vec2<f32>, view_from_clip: mat4x4<f32>) -> vec3<f32> {
     // Using world positions of the fragment and camera to calculate a ray direction
     // breaks down at large translations. This code only needs to know the ray direction.
     // The ray direction is along the direction from the camera to the fragment position.
@@ -341,7 +345,7 @@ fn uv_to_ray_direction(uv: vec2<f32>) -> vec3<f32> {
     // fragment position.
     // Use the position on the near clipping plane to avoid -inf world position
     // because the far plane of an infinite reverse projection is at infinity.
-    let view_position_homogeneous = view.view_from_clip * vec4(
+    let view_position_homogeneous = view_from_clip * vec4(
         uv_to_ndc(uv),
         1.0,
         1.0,

@@ -16,19 +16,25 @@ use bevy_ecs::{
 };
 use bevy_image::ToExtents;
 use bevy_light::atmosphere::ScatteringMedium;
-use bevy_math::{Affine3A, Mat4, Vec3, Vec3A};
+use bevy_math::{Affine3A, Mat4, Vec2, Vec3, Vec3A};
 use bevy_render::{
     extract_component::ComponentUniforms,
     render_asset::RenderAssets,
     render_resource::{binding_types::*, *},
     renderer::{RenderDevice, RenderQueue},
     texture::{CachedTexture, TextureCache},
-    view::{ExtractedView, Msaa, ViewDepthStencilTexture, ViewUniform, ViewUniforms},
+    view::{
+        ExtractedView, Msaa, PreparedViewRays, ViewDepthStencilTexture, ViewUniform,
+        ViewUniformOffset, ViewUniforms,
+    },
 };
 use bevy_shader::Shader;
 use bevy_utils::default;
 
-use super::GpuAtmosphereSettings;
+use super::{
+    aerial_rays::{AerialRayMapping, StableAerialRays},
+    AtmosphereMode, GpuAtmosphereSettings,
+};
 
 #[derive(Resource)]
 pub(crate) struct AtmosphereBindGroupLayouts {
@@ -134,6 +140,7 @@ impl AtmosphereBindGroupLayouts {
                 (
                     (0, uniform_buffer::<GpuAtmosphere>(true)),
                     (1, uniform_buffer::<GpuAtmosphereSettings>(true)),
+                    (2, uniform_buffer::<AtmosphereTransform>(true)),
                     (3, uniform_buffer::<ViewUniform>(true)),
                     (4, uniform_buffer::<GpuLights>(true)),
                     // scattering medium luts and sampler
@@ -285,6 +292,11 @@ impl FromWorld for AtmosphereLutPipelines {
             label: Some("aerial_view_lut_pipeline".into()),
             layout: vec![layouts.aerial_view_lut.clone()],
             shader: load_embedded_asset!(world, "aerial_view_lut.wesl"),
+            shader_defs: world
+                .contains_resource::<StableAerialRays>()
+                .then(|| "STABLE_AERIAL_RAYS".into())
+                .into_iter()
+                .collect(),
             ..default()
         });
 
@@ -304,6 +316,7 @@ pub(crate) struct RenderSkyPipelineId(pub CachedRenderPipelineId);
 pub(crate) struct RenderSkyPipelineKey {
     pub msaa_samples: u32,
     pub dual_source_blending: bool,
+    stable_aerial_rays: bool,
 }
 
 impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
@@ -317,6 +330,9 @@ impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
         }
         if key.dual_source_blending {
             shader_defs.push("DUAL_SOURCE_BLENDING".into());
+        }
+        if key.stable_aerial_rays {
+            shader_defs.push("STABLE_AERIAL_RAYS".into());
         }
 
         let dst_factor = if key.dual_source_blending {
@@ -369,6 +385,7 @@ pub(super) fn queue_render_sky_pipelines(
     layouts: Res<RenderSkyBindGroupLayouts>,
     mut specializer: ResMut<SpecializedRenderPipelines<RenderSkyBindGroupLayouts>>,
     render_device: Res<RenderDevice>,
+    stable_aerial_rays: Option<Res<StableAerialRays>>,
     mut commands: Commands,
 ) {
     for (entity, msaa) in &views {
@@ -380,6 +397,7 @@ pub(super) fn queue_render_sky_pipelines(
                 dual_source_blending: render_device
                     .features()
                     .contains(WgpuFeatures::DUAL_SOURCE_BLENDING),
+                stable_aerial_rays: stable_aerial_rays.is_some(),
             },
         );
         commands.entity(entity).insert(RenderSkyPipelineId(id));
@@ -541,11 +559,15 @@ impl AtmosphereTransforms {
 pub struct AtmosphereTransform {
     world_from_atmosphere: Mat4,
     atmosphere_from_world: Mat4,
+    aerial_view_from_clip: Mat4,
+    aerial_uv_shift: Vec2,
+    stable_aerial_rays: u32,
 }
 
 #[derive(Component)]
 pub struct AtmosphereTransformsOffset {
     index: u32,
+    pub(super) stable_aerial_view_from_clip: Option<Mat4>,
 }
 
 impl AtmosphereTransformsOffset {
@@ -557,12 +579,21 @@ impl AtmosphereTransformsOffset {
 
 pub(super) fn prepare_atmosphere_transforms(
     views: Query<
-        (Entity, &ExtractedView, &GpuAtmosphere),
+        (
+            Entity,
+            &ExtractedView,
+            &GpuAtmosphere,
+            &GpuAtmosphereSettings,
+            Option<&ViewUniformOffset>,
+            Option<&AtmosphereTransformsOffset>,
+        ),
         (With<ExtractedAtmosphere>, With<Camera3d>),
     >,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut atmo_uniforms: ResMut<AtmosphereTransforms>,
+    stable_aerial_rays: Option<Res<StableAerialRays>>,
+    packed_rays: Option<Res<PreparedViewRays>>,
     mut commands: Commands,
 ) {
     let atmo_count = views.iter().len();
@@ -574,7 +605,7 @@ pub(super) fn prepare_atmosphere_transforms(
         return;
     };
 
-    for (entity, view, gpu_atmosphere) in &views {
+    for (entity, view, gpu_atmosphere, settings, view_offset, previous) in &views {
         // Camera position in atmosphere space
         let cam_world = view.world_from_view.translation();
         let cam_pos = Vec3A::from(
@@ -606,11 +637,32 @@ pub(super) fn prepare_atmosphere_transforms(
         // orthonormal matrices and is cheaper than computing the full inverse.
         let atmosphere_from_world = world_from_atmosphere.transpose();
 
+        let mapping = packed_rays
+            .as_ref()
+            .filter(|_| {
+                stable_aerial_rays.is_some()
+                    && settings.rendering_method == AtmosphereMode::LookupTexture as u32
+            })
+            .and_then(|rays| rays.get(entity, view_offset?.offset))
+            .and_then(|rays| AerialRayMapping::new(view.clip_from_view, rays.clip_from_view));
+        if stable_aerial_rays.is_some()
+            && previous
+                .is_none_or(|old| old.stable_aerial_view_from_clip.is_some() != mapping.is_some())
+        {
+            let stable = mapping.is_some();
+            bevy_log::info!(?entity, stable, "atmosphere aerial LUT ray mode");
+        }
         commands.entity(entity).insert(AtmosphereTransformsOffset {
             index: writer.write(&AtmosphereTransform {
                 world_from_atmosphere,
                 atmosphere_from_world,
+                aerial_view_from_clip: mapping
+                    .as_ref()
+                    .map_or(Mat4::IDENTITY, |rays| rays.view_from_clip),
+                aerial_uv_shift: mapping.as_ref().map_or(Vec2::ZERO, |rays| rays.uv_shift),
+                stable_aerial_rays: u32::from(mapping.is_some()),
             }),
+            stable_aerial_view_from_clip: mapping.map(|rays| rays.view_from_clip),
         });
     }
 }
@@ -769,12 +821,13 @@ pub(super) fn prepare_atmosphere_bind_groups(
         );
 
         let aerial_view_lut = render_device.create_bind_group(
-            "sky_view_lut_bind_group",
+            "aerial_view_lut_bind_group",
             &pipeline_cache.get_bind_group_layout(&layouts.aerial_view_lut),
             &BindGroupEntries::with_indices((
                 // uniforms
                 (0, atmosphere_binding.clone()),
                 (1, settings_binding.clone()),
+                (2, transforms_binding.clone()),
                 (3, view_binding.clone()),
                 (4, lights_binding.clone()),
                 // scattering medium luts and sampler

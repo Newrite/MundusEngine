@@ -57,6 +57,7 @@ pub(super) struct Inputs {
     pub eye: [u32; 3],
     pub lights: Option<Vec<[u32; 6]>>,
     pub rays: Option<[[u32; 16]; 2]>,
+    pub stable_aerial_rays: bool,
     pub aerial_distance: u32,
 }
 
@@ -88,6 +89,7 @@ impl Inputs {
             local || target(2),
             local
                 || target(3)
+                || self.stable_aerial_rays != last.stable_aerial_rays
                 || self.aerial_distance != last.aerial_distance
                 || self.rays.is_none()
                 || self.rays != last.rays,
@@ -142,14 +144,12 @@ impl AtmosphereLutReuse {
 
 fn begin(
     mut reuse: ResMut<AtmosphereLutReuse>,
-    mut rays: ResMut<PreparedViewRays>,
     mut queue: ResMut<RenderQueue>,
     mut pending: ResMut<PendingCommandBuffers>,
 ) {
     let last_epoch = reuse.epoch;
     reuse.views.retain(|_, (epoch, _)| *epoch == last_epoch);
     reuse.epoch += 1;
-    rays.clear();
     let start = PendingSubmitBoundary::observe(&mut queue, &mut pending);
     reuse.start = Some(start);
     if reuse.confirmed_queue != Some((last_epoch, start.queue_id())) {
@@ -196,6 +196,7 @@ mod tests {
             eye: [5; 3],
             lights: Some(vec![[6; 6]]),
             rays: Some([[7; 16]; 2]),
+            stable_aerial_rays: false,
             aerial_distance: 8,
         }
     }
@@ -232,9 +233,38 @@ mod tests {
         check(air, |i| i.rays.as_mut().unwrap()[0][0] += 1); // camera turn
         check(air, |i| i.rays.as_mut().unwrap()[1][8] += 1); // jitter or projection
         check(air, |i| i.rays = None);
+        check(air, |i| i.stable_aerial_rays = true);
         check(air, |i| i.aerial_distance += 1);
         check(air, |i| i.size[3][2] *= 2);
         check(air, |i| i.bound.outputs[3].1 = TextureViewId::new());
+    }
+
+    #[test]
+    fn stable_camera_holds_ignore_jitter_and_five_cuts_refresh_aerial() {
+        use crate::atmosphere::aerial_rays::AerialRayMapping;
+        use bevy_math::{Mat4, Vec2};
+        use bevy_render::camera::TemporalJitter;
+
+        let project = Mat4::perspective_infinite_reverse_rh(0.78, 3440.0 / 1440.0, 0.05);
+        let packed = |world, offset| {
+            let mut jittered = project;
+            TemporalJitter { offset }.jitter_projection(&mut jittered, Vec2::new(3440., 1440.));
+            let stable = AerialRayMapping::new(project, jittered).unwrap();
+            [world, stable.view_from_clip].map(|m| m.to_cols_array().map(f32::to_bits))
+        };
+        let mut last = inputs();
+        last.stable_aerial_rays = true;
+        last.rays = Some(packed(Mat4::from_rotation_y(0.0), Vec2::ZERO));
+        for cut in 0..=5 {
+            let world = Mat4::from_rotation_y(0.7 * cut as f32);
+            let mut at_cut = last.clone();
+            at_cut.rays = Some(packed(world, Vec2::new(0.5, -0.25)));
+            assert_eq!(at_cut.dispatches(&last), [false, false, false, cut > 0]);
+            let mut held = at_cut.clone();
+            held.rays = Some(packed(world, Vec2::new(-0.25, 0.5)));
+            assert_eq!(held.dispatches(&at_cut), [false; 4]);
+            last = held;
+        }
     }
 
     #[test]
