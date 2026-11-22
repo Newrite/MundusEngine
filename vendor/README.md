@@ -21,3 +21,5 @@ When upgrading Bevy, verify the new published archive against its registry check
 - `bevy_grass` 0.20.6 is based on revision `6e93deb85e623bcbd2b0212ba11e22c893f4446b`. Its GPU pass renders fields from authored placement data. The published crate SHA-256 is `54ff7d7dec21b801fc3a147e4005448b6c011d7142045d9e57af8e4ed1929b07`. [Upstream source](https://github.com/GEMI/bevy-grass/tree/6e93deb85e623bcbd2b0212ba11e22c893f4446b)
 
 The viewer uses these path dependencies with the workspace's Bevy version and patches. Check each fork's provenance when updating it. Verify the ordinary and Tracy builds, then rerun the horizon flight, portal views and terrain editor round trip.
+
+The streamed Wilderness surface sets `MATERIAL_HANDLES_SSAO` on its forward material shader. Bevy's material input leaves the screen-space visibility for the terrain lighting function, which samples it once after resolving the terrain albedo. This uses the existing view texture and the terrain's displaced depth and normals. Streamed terrain also uses Bevy's contact ray for eligible directional lights.

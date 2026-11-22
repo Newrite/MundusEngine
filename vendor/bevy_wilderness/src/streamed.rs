@@ -117,7 +117,8 @@ impl MaterialExtension for StreamedSurface {
                 .iter()
                 .any(|d| matches!(d, bevy::shader::ShaderDefVal::Bool(n, true) if n == name))
         };
-        let shades = !enabled("PREPASS_PIPELINE") || enabled("DEFERRED_PREPASS");
+        let prepass = enabled("PREPASS_PIPELINE");
+        let shades = !prepass || enabled("DEFERRED_PREPASS");
         for defs in std::iter::once(&mut desc.vertex.shader_defs)
             .chain(desc.fragment.iter_mut().map(|f| &mut f.shader_defs))
         {
@@ -126,6 +127,9 @@ impl MaterialExtension for StreamedSurface {
             defs.push("WILDERNESS_GRASS".into());
             if shades {
                 defs.push("WILDERNESS_SHADE".into());
+            }
+            if !prepass {
+                defs.push("MATERIAL_HANDLES_SSAO".into());
             }
         }
         Ok(())

@@ -33,6 +33,18 @@ import bevy_pbr::render::{
 @if(WILDERNESS_SHADE && ENVIRONMENT_MAP)
 import bevy_pbr::light_probe::environment_map;
 
+@if(MATERIAL_HANDLES_SSAO && SCREEN_SPACE_AMBIENT_OCCLUSION)
+import bevy_pbr::{
+    render::mesh_view_bindings::screen_space_ambient_occlusion_texture,
+    ssao::utils::ssao_multibounce,
+};
+
+@if(WILDERNESS_STREAMED && !PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS)
+import bevy_pbr::render::{
+    mesh_view_bindings::contact_shadows_settings,
+    pbr_functions::calculate_contact_shadow,
+};
+
 // Shared with every other material that fogs itself.
 @if(WILDERNESS_SHADE)
 import bevy_wilderness::fog_functions::{HeightFog, apply_height_fog};
@@ -530,6 +542,17 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
             shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
             shadow *= in.directional_shadow_factor;
         }
+        @if(WILDERNESS_STREAMED && !PREPASS_PIPELINE && CONTACT_SHADOWS && DEPTH_PREPASS)
+        if shadow > 0.0 && sun_vis > 0.0 && contact_shadows_settings.linear_steps > 0u
+            && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+            && (lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
+            shadow *= calculate_contact_shadow(
+                in.world_position.xyz,
+                in.frag_coord.xy,
+                lights.directional_lights[i].direction_to_light,
+                contact_shadows_settings.linear_steps,
+            );
+        }
         var contrib = lighting::directional_light(i, &li, true);
         if sun_spec_keep < 0.999 {
             contrib -= (1.0 - sun_spec_keep) * lighting::directional_light(i, &li, false);
@@ -577,6 +600,19 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
     var indirect = vec3<f32>(0.0);
     let ao_scalar = in.diffuse_occlusion.r;
     let diffuse_occ = gtao_multi_bounce(ao_scalar, diffuse_color);
+    // Resolve the screen-space contribution using the terrain's final albedo.
+    // Detail AO still applies to baked light and the local irradiance field.
+    @if(MATERIAL_HANDLES_SSAO && SCREEN_SPACE_AMBIENT_OCCLUSION)
+    let ssao_texel = vec2<i32>(in.frag_coord.xy - view.viewport.xy);
+    @if(MATERIAL_HANDLES_SSAO && SCREEN_SPACE_AMBIENT_OCCLUSION)
+    let ssao = textureLoad(screen_space_ambient_occlusion_texture, ssao_texel, 0i).r;
+    @if(MATERIAL_HANDLES_SSAO && SCREEN_SPACE_AMBIENT_OCCLUSION)
+    let screen_diffuse_occ = ssao_multibounce(ssao, base_color.rgb);
+    @if(MATERIAL_HANDLES_SSAO && SCREEN_SPACE_AMBIENT_OCCLUSION)
+    let sky_diffuse_occ = min(diffuse_occ, screen_diffuse_occ);
+    @else
+    let sky_diffuse_occ = diffuse_occ;
+
     var spec_occ = specular_occlusion_from_ao(NdotV, ao_scalar, roughness);
     if baked.found {
         indirect += diffuse_color * baked.light * diffuse_occ;
@@ -597,12 +633,21 @@ fn terrain_apply_lighting(in: pbr_types::PbrInput, sun_vis: f32, baked: BakedSam
     }
     @if(ENVIRONMENT_MAP) {
     let env = environment_map::environment_map_light(&li, &ranges, diffuse_coverage >= 1.0);
-    indirect += env.diffuse * diffuse_occ * (1.0 - diffuse_coverage);
+    indirect += env.diffuse * sky_diffuse_occ * (1.0 - diffuse_coverage);
     indirect += env.specular * spec_occ;
     }
     if !baked.found {
         // Flat ambient ignores the normal entirely; keep it on the shading normal.
-        indirect += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, in.diffuse_occlusion);
+        let flat_ambient = ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, in.diffuse_occlusion);
+        @if(MATERIAL_HANDLES_SSAO && SCREEN_SPACE_AMBIENT_OCCLUSION) {
+            // Zero specular isolates the diffuse portion removed by screen-space AO.
+            let diffuse_loss = in.diffuse_occlusion - min(in.diffuse_occlusion, screen_diffuse_occ);
+            indirect += flat_ambient - ambient::ambient_light(
+                in.world_position, in.N, in.V, NdotV, diffuse_color, vec3<f32>(0.0), perceptual_roughness, diffuse_loss,
+            );
+        }
+        @else
+        indirect += flat_ambient;
     }
 
     let emissive = in.material.emissive.rgb * base_color.a;
