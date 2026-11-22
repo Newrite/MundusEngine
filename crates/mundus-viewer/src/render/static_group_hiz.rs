@@ -195,6 +195,7 @@ pub(crate) fn install(
     terrain_seed: bool,
     mixed: bool,
     flight_receipts: bool,
+    native_mdi: bool,
 ) {
     let settings = Settings {
         budget,
@@ -257,7 +258,7 @@ pub(crate) fn install(
     }
     let render = app.sub_app_mut(RenderApp);
     if mixed {
-        mixed::install(render);
+        mixed::install(render, terrain_seed && native_mdi);
     }
     if terrain_seed {
         seed::install(render, terrain_vertex);

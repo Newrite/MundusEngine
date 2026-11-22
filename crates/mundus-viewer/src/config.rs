@@ -100,6 +100,8 @@ pub struct Overrides {
     static_group_hiz_budget_us: Option<NonZeroU64>,
     #[serde(deserialize_with = "specified")]
     static_group_hiz_terrain_seed: Option<bool>,
+    #[serde(deserialize_with = "specified")]
+    static_group_hiz_native_mdi: Option<bool>,
     #[serde(deserialize_with = "object")]
     terrain_colors: BTreeMap<u16, [f32; 3]>,
     #[serde(deserialize_with = "optional_object")]
@@ -318,6 +320,7 @@ pub struct Settings {
     pub static_shadow_lod: Option<StaticShadowLod>,
     pub static_group_hiz_budget: Option<Duration>,
     pub static_group_hiz_terrain_seed: bool,
+    pub static_group_hiz_native_mdi: bool,
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
     pub static_mesh_batch_gpu_bytes: u64,
@@ -503,6 +506,10 @@ impl Overrides {
             static_group_hiz_terrain_seed: self
                 .static_group_hiz_terrain_seed
                 .or(file.static_group_hiz_terrain_seed)
+                .unwrap_or(false),
+            static_group_hiz_native_mdi: self
+                .static_group_hiz_native_mdi
+                .or(file.static_group_hiz_native_mdi)
                 .unwrap_or(false),
             terrain_colors,
             terrain_grass: self.terrain_grass.or(file.terrain_grass),
@@ -1378,6 +1385,14 @@ mod tests {
         assert!(settings.texture_read_ahead);
         assert_eq!(settings.static_mesh_batch_gpu_bytes, 0);
         assert!(!settings.static_mesh_batch_deferred);
+        assert!(!settings.static_group_hiz_native_mdi);
+        assert!(
+            Overrides::from_json(br#"{"static_group_hiz_native_mdi":true}"#)
+                .unwrap()
+                .resolve(None, false, false)
+                .unwrap()
+                .static_group_hiz_native_mdi
+        );
         assert!(
             Overrides::from_json(br#"{"static_mesh_batch_deferred":true}"#)
                 .unwrap()
