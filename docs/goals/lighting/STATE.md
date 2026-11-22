@@ -1022,3 +1022,88 @@ D32, owner-fixed adaptive GI cut, donor fixture и Coastal
 A/B, AO на 960×720/3440×1440 после P00/P11 исправления.
 Отдельны серии real receiver, stable aerial и память.
 [Скрипт native smoke](../../../artifacts/lighting/integration-base/run-70ae2d0-quality.ps1).
+
+### Нативные результаты 70ae2d0
+
+Сборка DLAA заняла 7:49. Прошли 325 viewer- и 22 world-теста,
+3 ignored. Сценарии использовали RTX 4070 и Vulkan.
+[Пин](../../../artifacts/lighting/integration-base/release-70ae2d035075825b48b8e773b16ee5bdac910ea2/binary.json) ·
+[Коды сценариев](../../../artifacts/lighting/integration-base/release-70ae2d035075825b48b8e773b16ee5bdac910ea2/native-suite-exits.json).
+
+- Оба native D32 сравнения накопленных порций прошли.
+  Clear→Load на том же физическом слое воспроизвёл
+  single-dispatch depth побитово для исходного угла и
+  солнца 5°. Без masked foliage отличаются 10 230 и
+  8 772 слова. Эта серия проверяет depth, отдельная
+  серия staged runtime измеряет цену порций.
+  [Исходный угол](../../../artifacts/lighting/integration-base/release-70ae2d035075825b48b8e773b16ee5bdac910ea2/quality-shadow-261123-054740-782/depth.json) ·
+  [5°](../../../artifacts/lighting/integration-base/release-70ae2d035075825b48b8e773b16ee5bdac910ea2/quality-shadow-261123-054740-782/depth-5deg.json).
+- Исправленный planar donor fixture прошёл 34 контроля.
+  Известный shadowed/lit donor убирает три карты, пустой
+  убирает четыре, неподтверждённый сохраняет fallback.
+  В Coastal 282 control и 281 candidate подтверждённых
+  кадра выбрали одинаковые каскады и scopes. Mirror
+  p95 6,117 / 6,086 мс, его тени 5,790 / 5,759 мс.
+  Практический выигрыш и предел 0,70 мс не подтверждены.
+  [Fixture](../../../artifacts/lighting/integration-base/release-70ae2d035075825b48b8e773b16ee5bdac910ea2/native-donor-fixture.log) ·
+  [Coastal A/B](../../../artifacts/lighting/reflections/donor-bounds-ab/261123-054749-909-70ae2d0/view-cost.json).
+- VBAO на 960×720 прошёл все исходные проверки. При
+  3440×1440 все static masks и grass control прошли.
+  На склоне в центре 218 348 из 218 421 reference pixels
+  освещены, alpha-hole motion p95 0,07364/0,07179 проходит.
+  Rock motion half 0,18614/0,18452 остаётся выше порога,
+  full даёт 0,10164/0,09889. Применяемую по умолчанию
+  политику качества и полный бюджет AO пока не меняем.
+  [960](../../../artifacts/lighting/ao-contact/ao-projection-960/report.json) ·
+  [3440](../../../artifacts/lighting/ao-contact/ao-projection-3440/report.json).
+- Во всех четырёх GI arms проверены реальные владельцы
+  atlas и linear-HDR transfer. Правка, undo и redo
+  восстанавливают подтверждённый результат за 165,8–183,7 мс.
+  Вход в holding/reopen wall остаётся на 279,5–280,0 /
+  272,2–277,6 мс при пороге 250. Первый физический draw
+  после cut наблюдался за 254,8–263,4 мс. Все 20 измеренных
+  post-mutation jobs трассировали 256 probes одной выдачей
+  по измеренной калибровке. Основное ожидание cut находится
+  до выдачи GPU и при публикации. A/B в этом тесте
+  меняет вклад в изображение, обе руки используют scheduler.
+  [Точный GI cut отчёт](../../../artifacts/lighting/integration-base/release-70ae2d035075825b48b8e773b16ee5bdac910ea2/quality-gi-cut-261123-054738-978/comparison.json).
+- В C2/C3 proof оба примера остановились при первом
+  Wilderness update без `GrassWindFrame`. `0986564` добавляет
+  штатные плагины grass и far-grass только в fixture, без
+  изменения проверяемых caster/depth invariants.
+  Пересборка примера 9,85 с. Vulkan C2 и C3 прошли.
+  Stock и полный replay совпали по всему D32. Исключение
+  одного opaque draw изменило 578/220 слов внутри
+  подтверждённого участка, ноль снаружи. Checker alpha
+  holes, terrain, неполное членство и ordinary mesh
+  сохранились. Stale generation и alias stock texture
+  отдельно отвергнуты.
+  [C2](../../../artifacts/lighting/integration-base/overlay-fixture-09865646962c921ef041f9305ac67435efbc1c40/c2.json) ·
+  [C3](../../../artifacts/lighting/integration-base/overlay-fixture-09865646962c921ef041f9305ac67435efbc1c40/c3.json) ·
+  [Пин fixture](../../../artifacts/lighting/integration-base/overlay-fixture-09865646962c921ef041f9305ac67435efbc1c40/binary.json).
+
+### Полный учёт и первый live C2/C3
+
+Пересчёт подтверждённых GPU timestamps полного `bfd93e8`
+snap-turn дал нижнюю границу p95 18,661 мс и p99 31,882 мс
+по 2 061 окнам. В 1 829 удержаниях p95 18,432 мс. 589 окон
+превысили 6 мс. Сюда входит штатный CSM. Forward
+lighting, часть fused contact/GI, общая подготовка CPU и
+ненаблюдаемые очереди остаются вне учёта, полный бюджет
+4,50/6,00 мс не выполнен.
+[Ledger](../../../artifacts/lighting/integration-base/native-bfd93e8-atlas/atlas-snap-261123-053114-533/ledger/report.json).
+
+В положительном Coastal optical arm на `70ae2d0` приватный
+атлас опубликовал 79 непустых тайлов без unavailable.
+Его таблица содержит 130 слотов. Все 423 попытки
+подготовки дали ноль доказанных opaque exclusions для
+обоих каскадов, CPU median 1,306 мс. 417 C2 replay
+закончились с 4 681 командами каждый, CPU median 2,583 мс.
+Подтверждения C3 и selection armed отсутствуют. В 422
+кадрах записан `CpuBudgetExhausted`. Включённый штатный
+fallback сработал. Серию остановили перед A/A/R после
+отсутствия положительной регистрации. Следующий патч
+должен найти причину пустого покрытия и прекратить
+повторные неподходящие replay до draw, сохраняя budget
+и физический контроль входов.
+[Coastal B](../../../artifacts/lighting/shadows/optical-c2c3/B-261123-055348-286/viewer.stderr.log).
