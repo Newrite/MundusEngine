@@ -3137,8 +3137,25 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
-    let pass_span = diagnostics
-        .map(|recorder| recorder.pass_span(&mut render_pass, view_light.pass_name.clone()));
+    use crate::opaque_snapshot::{PlanarShadowFootprints, planar_shadow_bounds::Footprint};
+    let footprint = world.get_resource::<PlanarShadowFootprints>()
+        .map_or(Footprint::Full, |regions| regions.get(view_light_entity));
+    let pass_span = diagnostics.map(|recorder| {
+        let name = match footprint {
+            Footprint::Full => view_light.pass_name.clone(),
+            Footprint::ClearOnly => format!("{}_mirror_clear", view_light.pass_name),
+            Footprint::Scissor(_) => format!("{}_mirror_scissor", view_light.pass_name),
+        };
+        recorder.pass_span(&mut render_pass, name)
+    });
+    match footprint {
+        Footprint::Full => {}
+        Footprint::ClearOnly => {
+            if let Some(span) = pass_span { span.end(&mut render_pass); }
+            return;
+        }
+        Footprint::Scissor(rect) => render_pass.set_scissor_rect(rect.x, rect.y, rect.z, rect.w),
+    }
     let census = !IS_LATE && world.get_resource::<ShadowPassTimeProbe>()
         .and_then(|probe| probe.0.as_ref())
         .is_some_and(|(view, _)| *view == view_light_entity);

@@ -255,6 +255,9 @@ fn update(
         if stream.static_mesh_batch_deferred {
             camera.insert(DeferredPrepass);
         }
+        if exterior.water.is_some_and(|w| w.planar_surface_shadows) {
+            camera.insert(bevy::pbr::PlanarSurfaceShadows);
+        }
         state.producer = Some((camera.id(), target, size));
     }
     let (mirror, target, _) = state.producer.as_ref().expect("installed mirror target");
