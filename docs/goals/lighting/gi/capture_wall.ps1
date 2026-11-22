@@ -35,7 +35,7 @@ foreach ($variant in @('white','black')) {
     $pack = Join-Path $directory 'pack'
     & $cooker --placement-pages $authored $pack *> (Join-Path $directory 'cook.log')
     if ($LASTEXITCODE -ne 0) { throw "Fixture cook failed in $directory." }
-    $hashInputs += @($index,(Join-Path $authored 'world/portal-lab/wall.json'),(Join-Path $pack 'active.idx'))
+    $hashInputs += @($index,(Join-Path $authored 'world/portal-lab/wall.json'),(Join-Path $authored 'world/portal-lab/meshes/receiver.mesh'),(Join-Path $pack 'active.idx'))
 }
 Get-FileHash -LiteralPath $hashInputs | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'hashes.json')
 $env:WGPU_BACKEND = 'vulkan'

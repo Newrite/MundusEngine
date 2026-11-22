@@ -3,6 +3,7 @@ import itertools
 import json
 import math
 from pathlib import Path
+import struct
 
 ROOT = Path(__file__).resolve().parents[4]
 SOURCE = ROOT / "data/rtgi-wall/world/portal-lab"
@@ -39,6 +40,35 @@ def intersect(origin, direction, bounds):
     return (entry, normal) if entry > 0.001 else (exit, None)
 
 
+def receiver_panel(mesh):
+    """Certify that the actual streamed LOD is a closed box with outward flat normals."""
+    assert mesh["lods"] == [{"vertices": 24, "indices": 36, "error": 0}]
+    payload = (SOURCE.parents[1] / mesh["key"]).read_bytes()
+    assert len(payload) == 24 * 32 + 36 * 4
+    vertices = list(struct.iter_unpack("<8f", payload[:24 * 32]))
+    indices = struct.unpack_from("<36I", payload, 24 * 32)
+    bounds = list(zip(mesh["bounds"]["min"], mesh["bounds"]["max"]))
+    assert bounds == [(-4, 4), (-3, 3), (-.25, .25)]
+    faces = {}
+    for i in range(0, len(indices), 3):
+        a, b, c = (vertices[j] for j in indices[i:i + 3])
+        n = a[3:6]
+        assert n == b[3:6] == c[3:6] and sum(x*x for x in n) == 1
+        axis, = (k for k in range(3) if n[k])
+        u, v = (axis + 1) % 3, (axis + 2) % 3
+        for p in (a, b, c):
+            assert p[axis] == bounds[axis][n[axis] > 0] and p[u] in bounds[u] and p[v] in bounds[v]
+        cross = (b[u]-a[u])*(c[v]-a[v]) - (c[u]-a[u])*(b[v]-a[v])
+        assert cross*n[axis] > 0
+        faces.setdefault((axis, n[axis]), []).append({(p[u], p[v]) for p in (a, b, c)})
+    assert len(faces) == 6
+    for triangles in faces.values():
+        a, b = triangles
+        p, q = a & b
+        assert p[0] != q[0] and p[1] != q[1]  # shared diagonal, not overlapping half-faces
+    return bounds
+
+
 def geometry():
     index = json.loads((SOURCE / "index.json").read_text())
     scene = json.loads((SOURCE / "wall.json").read_text())
@@ -46,12 +76,21 @@ def geometry():
     camera = index["spawn"]["pose"]["translation"]
     assert index["spawn"]["pose"]["rotation"] == [0, 0, 0, 1]
     bases = {b["id"]: b for b in index["base_objects"]}
+    mesh, = index["meshes"]
+    assert bases["receiver"]["geometry"] == {"kind": "mesh", "mesh": mesh["id"]}
+    panel = receiver_panel(mesh)
     boxes = {}
     for p in scene["placements"]:
         base = bases[p["base"]]
-        shape = base["geometry"]["primitive"]
-        assert shape["shape"] == "box" and p["pose"]["rotation"] == [0, 0, 0, 1]
-        boxes[p["id"]] = [(c - w / 2, c + w / 2) for c, w in zip(p["pose"]["translation"], shape["size"])]
+        assert p["pose"]["rotation"] == [0, 0, 0, 1]
+        if p["id"] in ("inside", "outside"):
+            assert base["id"] == "receiver"
+            local = panel
+        else:
+            shape = base["geometry"]["primitive"]
+            assert shape["shape"] == "box"
+            local = [(-w/2, w/2) for w in shape["size"]]
+        boxes[p["id"]] = [(c+lo, c+hi) for c, (lo, hi) in zip(p["pose"]["translation"], local)]
     sun = normalize([-x for x in scene["sun"]["direction"]])
     width, height = config["window"]["resolution"]
     half_y = math.tan(math.pi / 8)  # Bevy default PerspectiveProjection.
