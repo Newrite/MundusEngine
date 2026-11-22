@@ -499,7 +499,7 @@ mod tests {
                 receiver,
                 &mut gpu,
                 &mut summary,
-                (&mut timeline, None::<io::Sink>),
+                (&mut timeline, None::<(io::Sink, io::Sink)>),
                 &mut uploads,
                 None::<(io::Sink, Option<io::Sink>)>,
                 None::<io::Sink>,

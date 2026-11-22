@@ -181,7 +181,12 @@ pub(crate) fn install(
     let summary = File::create(directory.join("gpu_frame_timing_summary.json"))?;
     let timeline_csv = BufWriter::new(File::create(directory.join("frame_timeline.csv"))?);
     let phase_csv = render_phase_timing
-        .then(|| File::create(directory.join("render_phase_timing.csv")).map(BufWriter::new))
+        .then(|| -> io::Result<_> {
+            Ok((
+                BufWriter::new(File::create(directory.join("render_phase_timing.csv"))?),
+                BufWriter::new(File::create(directory.join("mesh_transform_history.csv"))?),
+            ))
+        })
         .transpose()?;
     let uploads = BufWriter::new(File::create(directory.join("static_model_uploads.csv"))?);
     let shadow_csv = shadow_diagnostics
@@ -343,10 +348,22 @@ fn render_before_extract_commands(mut timing: ResMut<Timing>) {
     }
 }
 
-fn render_after_post_cleanup(mut timing: ResMut<Timing>, uploads: Res<StaticMeshUploadStats>) {
+fn render_after_post_cleanup(
+    mut timing: ResMut<Timing>,
+    uploads: Res<StaticMeshUploadStats>,
+    history: Option<Res<bevy::pbr::MeshTransformHistory>>,
+    render_frame: Option<Res<bevy::diagnostic::FrameCount>>,
+) {
     let at = timing.timeline.clock.now();
     if let Some(mut frame) = timing.timeline.frame.take() {
         frame.render_after_post_cleanup = Some(at);
+        if let (Some(marks), Some(history), Some(render_frame)) =
+            (&mut frame.phases, history, render_frame)
+        {
+            marks.mesh_history = history
+                .sample
+                .filter(|sample| sample.frame == render_frame.0);
+        }
         frame.static_uploads = *uploads;
         timing.offer_frame(frame);
     }
