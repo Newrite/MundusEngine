@@ -5,7 +5,7 @@ const FIT: TileCoord = TileCoord { x: 0, y: 0 };
 
 fn setup(layers: u32) -> (Arc<TileGrid>, TilePages<u32>, TileAtlas) {
     let grid = Arc::new(TileGrid::new([0., 0., -1.], 1., 16, 64).unwrap());
-    let mut catalog = TilePages::with_grid(1, 16, grid.clone(), 2);
+    let mut catalog = TilePages::with_grid(2, 16, grid.clone(), 2);
     catalog
         .set_bounded_page(
             1,
@@ -13,7 +13,23 @@ fn setup(layers: u32) -> (Arc<TileGrid>, TilePages<u32>, TileAtlas) {
             true,
         )
         .unwrap();
+    catalog
+        .set_bounded_page(
+            2,
+            WorldBounds::new([24., 8., 10.], [25., 9., 12.]).unwrap(),
+            false,
+        )
+        .unwrap();
     catalog.finish_catalog().unwrap();
+    catalog
+        .confirm_page(
+            catalog.request_page(2).unwrap(),
+            PageRevision {
+                draw_generation: 1,
+                alpha_generation: None,
+            },
+        )
+        .unwrap();
     let layout = AtlasLayout::new(16, 2, layers, 1 << 20).unwrap();
     let atlas = TileAtlas::new(grid.clone(), layout, 512).unwrap();
     (grid, catalog, atlas)
@@ -91,10 +107,10 @@ fn entire_receiver_footprint_checks_depth_grid_and_apron() {
     let stage = reserve(&mut atlas, &catalog, second).unwrap();
     assert!(atlas.acknowledge(stage, &catalog, true));
     let table = atlas.receiver_table(&shared, 2, &catalog, 1).unwrap();
-    assert_eq!(
-        table.iter().map(|tile| tile.tile).collect::<Vec<_>>(),
-        [FIT, second]
-    );
+    assert!(matches!(&table[..],
+        [ReceiverTile::Resident(first_entry), ReceiverTile::Resident(last_entry)]
+        if first_entry.tile == FIT && last_entry.tile == second
+    ));
     assert!(atlas.receiver_table(&shared, 3, &catalog, 1).is_none());
     let deep = grid.receiver_footprint(&[[8., 8., -150.]], 1.).unwrap();
     assert!(atlas.receiver_table(&deep, 2, &catalog, 1).is_none());
@@ -159,4 +175,27 @@ fn validates_full_physical_depth_allocation() {
     );
     assert!(AtlasLayout::new(u32::MAX, 1, 3, u64::MAX).is_none());
     assert!(AtlasLayout::new(u32::MAX, 0, u32::MAX, u64::MAX).is_none());
+}
+
+#[test]
+fn complete_empty_columns_need_no_layer_and_fail_on_revocation() {
+    let (grid, mut catalog, mut atlas) = setup(1);
+    let second = TileCoord { x: 1, y: 0 };
+    let empty = TileCoord { x: 2, y: 0 };
+    assert!(matches!(
+        reserve(&mut atlas, &catalog, empty),
+        Err(StageUnavailable::EmptyCoverage)
+    ));
+    let stage = reserve(&mut atlas, &catalog, second).unwrap();
+    assert!(atlas.acknowledge(stage, &catalog, true));
+    let footprint = grid
+        .receiver_footprint(&[[24., 8., 0.], [40., 8., 0.]], 1.)
+        .unwrap();
+    let table = atlas.receiver_table(&footprint, 2, &catalog, 1).unwrap();
+    assert!(matches!(
+        &table[..], [ReceiverTile::Resident(entry), ReceiverTile::Empty(tile)]
+        if entry.tile == second && *tile == empty
+    ));
+    catalog.invalidate_source();
+    assert!(atlas.receiver_table(&footprint, 2, &catalog, 2).is_none());
 }

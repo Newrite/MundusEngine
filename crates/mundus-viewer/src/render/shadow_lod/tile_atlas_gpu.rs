@@ -2,7 +2,7 @@
 
 use super::{
     tile_atlas::{
-        AtlasLayout, LightDepthRange, ResidentTile, StageUnavailable, TileAtlas, TileProjection,
+        AtlasLayout, LightDepthRange, ReceiverTile, StageUnavailable, TileAtlas, TileProjection,
         TileStage,
     },
     tile_coverage::{ReceiverFootprint, TileCoord, TileGrid},
@@ -191,7 +191,7 @@ impl StaticTileAtlas {
         filter_apron: u32,
         catalog: &TilePages<Id>,
         submission: u64,
-    ) -> Option<(&TextureView, Vec<ResidentTile>)> {
+    ) -> Option<(&TextureView, Vec<ReceiverTile>)> {
         if submission <= self.latest_reader {
             return None;
         }
