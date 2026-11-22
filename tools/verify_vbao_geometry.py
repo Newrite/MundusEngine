@@ -1,7 +1,9 @@
 """Scalar oracle for VBAO's angular sectors and the native planar control."""
 
 import math
+from pathlib import Path
 import struct
+import sys
 import unittest
 
 
@@ -57,24 +59,36 @@ def occlusion_interval(delta, eye, tangent, normal, side, thickness):
 
 
 class PlanarSlope:
-    """Exact authored height h(z) = 0.6z in the 960 × 720 witness."""
+    """Exact authored height h(z) = 0.6z in both native witnesses."""
 
-    def __init__(self):
+    def __init__(self, width=960, height=720, camera_x=0.0):
         slope, pitch, look_z = 0.6, math.radians(55), 2.8
         up = (0.0, math.cos(pitch), -math.sin(pitch))
         back = (0.0, math.sin(pitch), math.cos(pitch))
         normal = normalize((0.0, 1.0, -slope))
-        self.eye_height = dot(normal, (0.0, math.tan(pitch) * look_z, look_z))
+        self.width, self.height = width, height
+        self.eye = (camera_x, math.tan(pitch) * look_z, look_z)
+        self.up, self.back, self.world_normal = up, back, normal
+        self.eye_height = dot(normal, self.eye)
         self.normal = (normal[0], dot(normal, up), dot(normal, back))
         packed = tuple(round((0.5 + 0.5 * x) * 1023) / 1023 * 2 - 1 for x in normal)
         self.guide = (packed[0], dot(packed, up), dot(packed, back))
-        self.focal = 360 / math.tan(math.pi / 8)
+        self.focal = height / 2 / math.tan(math.pi / 8)
 
     def ray(self, x, y):
-        return ((x - 480) / self.focal, (360 - y) / self.focal, -1.0)
+        return ((x - self.width / 2) / self.focal, (self.height / 2 - y) / self.focal, -1.0)
+
+    def plane_depth(self, x, y):
+        return -0.08 * dot(self.ray(x, y), self.normal) / self.eye_height
+
+    def world_point(self, x, y):
+        ray = self.ray(x, y)
+        t = 0.08 / self.plane_depth(x, y)
+        world_y, world_z = (self.eye[k] + t * (ray[1] * self.up[k] - self.back[k]) for k in (1, 2))
+        return self.eye[0] + t * ray[0], world_y, world_z, t
 
     def inverse_depth(self, x, y):
-        depth = -0.08 * dot(self.ray(x, y), self.normal) / self.eye_height
+        depth = self.plane_depth(x, y)
         return struct.unpack("<e", struct.pack("<e", depth))[0]
 
     def point(self, x, y, bias=0.0):
@@ -120,6 +134,96 @@ class Sectors(unittest.TestCase):
             self.assertGreater(mask.bit_count(), 2)
             self.assertLess(mask.bit_count(), SECTORS // 2)
 
+    def test_wide_view_samples_stay_in_the_receiver_slice(self):
+        # A UV step produces different view-space slopes in X and Y. Omitting
+        # either diagonal scale deflects a ray out of its intended slice.
+        for width, height in ((960, 720), (3440, 1440)):
+            slope = PlanarSlope(width, height)
+            expected_axis = normalize((1., 1., 0.))
+            ortho_distance = 18
+            correctly_projected = (ortho_distance, -ortho_distance)
+            prior_projection = (ortho_distance, -ortho_distance * height / width)
+            x, y = width / 2 + 0.5, height / 6 + .5
+            point = slope.point(x, y, bias=0.00001)
+            eye = normalize(scale(point, -1))
+            tangent = normalize(minus(expected_axis, scale(eye, dot(expected_axis, eye))))
+            # Independent ray-plane check for the exact clip projection.
+            exact_center = scale(slope.ray(x, y), 0.08 / slope.plane_depth(x, y))
+            for steps in (correctly_projected, prior_projection):
+                sx, sy = x + steps[0], y + steps[1]
+                exact_neighbor = scale(slope.ray(sx, sy), 0.08 / slope.plane_depth(sx, sy))
+                delta = minus(exact_neighbor, exact_center)
+                self.assertAlmostEqual(dot(delta, slope.normal), 0.0, places=12)
+                slice_projection = tuple(a * dot(delta, eye) + b * dot(delta, tangent)
+                                         for a, b in zip(eye, tangent, strict=True))
+                error = math.dist(delta, slice_projection)
+                if steps == correctly_projected:
+                    self.assertLess(error, 1e-12)
+                else:
+                    self.assertGreater(error, 0.005)
+            before = after = 0
+            for side in (1, -1):
+                for projection, control in ((prior_projection, True), (correctly_projected, False)):
+                    sample = slope.point(x + side * projection[0], y + side * projection[1])
+                    horizon = occlusion_interval(minus(sample, point), eye, tangent, slope.guide, side, 0.25)
+                    if control:
+                        before |= interval_mask(*horizon)
+                    else:
+                        after |= interval_mask(*horizon)
+            self.assertEqual(after, 0)
+            if width == 3440:
+                self.assertGreater(before, 0)
+
+
+def planar_guide_audit(fixture):
+    """Read a sparse subset of resolved files and matching exact GPU guides."""
+    header = struct.Struct("<8sIIIIQ")
+    for pose, camera_x in (("center", 0.), ("left", -.013), ("right", .013)):
+        root = fixture / "captures" / pose
+        with ((root / "half-low.aog").open("rb") as guides,
+              (root / "half-low.ao").open("rb") as half,
+              (root / "full-high.ao").open("rb") as reference):
+            guide = header.unpack(guides.read(header.size))
+            paired = header.unpack(half.read(header.size))
+            high = header.unpack(reference.read(header.size))
+            if ((guide[0], paired[0], high[0]) != (b"MUNDAOGD", b"MUNDUSAO", b"MUNDUSAO")
+                    or guide[1:] != paired[1:] or guide[1:4] != high[1:4]):
+                raise ValueError(f"Guide and visibility captures do not match at {pose}")
+            _, width, height, texel, render_frame, _ = guide
+            scalar = struct.Struct({2: "<e", 4: "<f"}[texel])
+            normal_base = header.size + width * height * texel
+            slope = PlanarSlope(width, height, camera_x)
+            depths, angles, visibility = [], [], []
+            for row in range(13, height, 23):
+                for column in range(17, width, 39):
+                    x, y = column + 0.5, row + 0.5
+                    wx, _, wz, t = slope.world_point(x, y)
+                    # Interior subset of the original open plane mask. The
+                    # fixture's finite border and all positive controls are distant.
+                    if not (1 < t < 20 and abs(wx) < 2.3 and -5.8 < wz < -2.35):
+                        continue
+                    index = row * width + column
+                    guides.seek(header.size + index * texel)
+                    depth = scalar.unpack(guides.read(texel))[0]
+                    guides.seek(normal_base + index * 4)
+                    bits = struct.unpack("<I", guides.read(4))[0]
+                    n = normalize(tuple(((bits >> shift) & 1023) * 2 / 1023 - 1 for shift in (0, 10, 20)))
+                    expected = slope.plane_depth(x, y)
+                    depths.append(abs(depth - expected) / expected)
+                    angles.append(math.degrees(math.acos(min(1, max(-1, dot(n, slope.world_normal))))))
+                    reference.seek(header.size + index * texel)
+                    visibility.append(scalar.unpack(reference.read(texel))[0])
+            if len(depths) < 32 or max(depths) > .001 or max(angles) > .3:
+                raise ValueError(f"Native samples diverge from the authored plane at {pose}. "
+                                 f"Count {len(depths)}, max depth error {max(depths, default=0)}, "
+                                 f"max normal angle {max(angles, default=0)} degrees.")
+            print(f"{pose} frame {render_frame}: {len(depths)} depth/normal matches. "
+                  f"Max relative depth error {max(depths):.6f}, max normal angle {max(angles):.4f} degrees. "
+                  f"Full-high >=.95 in {sum(x >= .95 for x in visibility)}/{len(visibility)}.")
+
 
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--guide-fixture":
+        planar_guide_audit(Path(sys.argv[2]))
+    else:
+        unittest.main()

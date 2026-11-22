@@ -200,7 +200,10 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let noise = load_noise(pixel_coordinates);
     let safe_radius = max(settings.radius, 0.0001);
-    let sample_scale = (-0.5 * safe_radius * view.clip_from_view[0][0]) / pixel_position.z;
+    // Each slice direction lies in view space. Project both components with
+    // their own screen scale so a UV step stays in that slice on wide views.
+    let projection_scale = vec2(view.clip_from_view[0][0], view.clip_from_view[1][1]);
+    let sample_scale = (-0.5 * safe_radius / pixel_position.z) * projection_scale;
 
     var occluded_sample_count = 0u;
     for (var slice_t = 0.0; slice_t < slice_count; slice_t += 1.0) {
