@@ -1,5 +1,6 @@
 # Native fixed-camera fixture. Run in the coordinator's exclusive GPU lane.
 param(
+    [ValidateSet('Lane','RayGroup')][string]$TraceTrial,
     [Parameter(Mandatory)][string] $Viewer,
     [Parameter(Mandatory)][string] $Cook,
     [Parameter(Mandatory)][string] $OutputDirectory
@@ -16,6 +17,10 @@ $cfgNormal = Join-Path $out 'normal.json'
 $cfgMuted = Join-Path $out 'muted.json'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'wall-hdr.json') -Destination $cfgNormal
 $cfg = Get-Content -Raw -LiteralPath $cfgNormal | ConvertFrom-Json -AsHashtable
+if ($TraceTrial) {
+    $cfg.ray_irradiance.ray_workgroups = $TraceTrial -eq 'RayGroup'
+    $cfg | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM -LiteralPath $cfgNormal
+}
 $cfg.ray_irradiance.receiver.hdr_mute_probe_rgb = $true
 $cfg | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM -LiteralPath $cfgMuted
 
@@ -40,6 +45,7 @@ foreach ($variant in @('white','black')) {
 Get-FileHash -LiteralPath $hashInputs | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'hashes.json')
 $env:WGPU_BACKEND = 'vulkan'
 $env:RUST_LOG = 'info,mundus_viewer::rtgi::receiver=debug,wgpu_core=warn,wgpu_hal=error'
+if ($TraceTrial) { $env:RUST_LOG += ',mundus_viewer::rtgi::gpu::batches=debug' }
 $env:NO_COLOR = '1'
 foreach ($run in @('white/a1','black/a1','black/b1','white/b1','white/b2','black/b2','black/a2','white/a2')) {
     $variant,$arm = $run.Split('/')

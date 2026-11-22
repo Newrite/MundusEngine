@@ -1,4 +1,5 @@
 param(
+    [ValidateSet('Lane','RayGroup')][string]$TraceTrial,
     [Parameter(Mandatory)][string]$Viewer,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [switch]$Cut
@@ -9,9 +10,18 @@ $mode = if ($Cut) { @('--cut') } else { @() }
 python -B (Join-Path $PSScriptRoot 'prepare_editor.py') $OutputDirectory @mode
 if ($LASTEXITCODE -ne 0) { throw 'Editor fixture preflight failed.' }
 $out = (Resolve-Path -LiteralPath $OutputDirectory).Path
+if ($TraceTrial) {
+    foreach ($name in @('normal.json','muted.json')) {
+        $path = Join-Path $out $name
+        $cfg = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable
+        $cfg.ray_irradiance.ray_workgroups = $TraceTrial -eq 'RayGroup'
+        $cfg | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM -LiteralPath $path
+    }
+}
 $source = Join-Path $out 'source'
 $env:WGPU_BACKEND = 'vulkan'
 $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
+if ($TraceTrial) { $env:RUST_LOG += ',mundus_viewer::rtgi::gpu::batches=debug' }
 $env:NO_COLOR = '1'
 $inputs = @($exe, (Join-Path (Split-Path $exe) 'nvngx_dlss.dll'),
     (Join-Path $out 'normal.json'), (Join-Path $out 'muted.json'))

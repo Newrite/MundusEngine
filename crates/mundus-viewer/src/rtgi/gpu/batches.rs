@@ -7,9 +7,9 @@ use std::{
     time::Instant,
 };
 
-const PROBES_PER_GROUP: u32 = 64;
+const CALIBRATION_PROBES: u32 = 64;
 const HISTORY_CLASSES: usize = 16;
-// Charge all observed dispatch overhead to every proposed hardware workgroup.
+// Charge all observed dispatch overhead to every proposed 64-probe timing block.
 // The margin leaves room for occupancy and scene variation, not a GPU deadline.
 const GROUP_HEADROOM: f64 = 2.;
 
@@ -61,7 +61,7 @@ impl Workload {
 }
 
 // This history lives with the render device's trace cache. A job-local sample
-// can only seed it after timing a populated workgroup, even though a single
+// can only seed it after timing a full 64-probe block, even though a single
 // probe can help calibrate the rest of that particular job.
 pub(super) struct History<K> {
     recent: VecDeque<(K, f64)>,
@@ -89,7 +89,7 @@ impl<K: Eq> History<K> {
         if let Some(index) = self.recent.iter().position(|(key, _)| *key == workload) {
             let entry = self.recent.remove(index).unwrap();
             self.recent.push_back((entry.0, elapsed.max(entry.1)));
-        } else if count >= PROBES_PER_GROUP {
+        } else if count >= CALIBRATION_PROBES {
             if self.recent.len() == HISTORY_CLASSES {
                 self.recent.pop_front();
             }
@@ -100,10 +100,42 @@ impl<K: Eq> History<K> {
 
 fn learned_batch(budget_us: u64, group_us: f64, available: u32) -> Option<u32> {
     let groups = (budget_us as f64 / (group_us * GROUP_HEADROOM)) as u32;
-    (groups != 0).then(|| groups.saturating_mul(PROBES_PER_GROUP).min(available))
+    (groups != 0).then(|| groups.saturating_mul(CALIBRATION_PROBES).min(available))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BatchStamp {
+    generation: u64,
+    batch: u32,
+    first_probe: u32,
+    pub probes: u32,
+    groups: u32,
+    trace_origin: Instant,
+    encoded: Instant,
+}
+
+impl BatchStamp {
+    pub fn report(self, bytes: &[u8], us_per_tick: f64) -> f64 {
+        let (begin, end) = ticks(bytes);
+        bevy::log::debug!(
+            "ray_irradiance batch generation={} batch={} first_probe={} probes={} groups={} gpu_begin={} gpu_end={} ns_per_tick={} encoded_us={} mapped_us={}",
+            self.generation,
+            self.batch,
+            self.first_probe,
+            self.probes,
+            self.groups,
+            begin,
+            end,
+            us_per_tick * 1000.,
+            self.encoded.duration_since(self.trace_origin).as_micros(),
+            self.trace_origin.elapsed().as_micros()
+        );
+        end.wrapping_sub(begin) as f64 * us_per_tick
+    }
 }
 
 pub(super) struct Trace {
+    pub ray_workgroups: bool,
     pub albedo: Option<wgpu::Buffer>,
     pub build: Build,
     pub counts: wgpu::Buffer,
@@ -117,7 +149,7 @@ pub(super) struct Trace {
     pub first_encode: Option<Instant>,
     pub last_encode: Option<Instant>,
     pub workload: Option<Workload>,
-    pub final_batch_count: u32,
+    pub final_stamp: Option<BatchStamp>,
     group: wgpu::BindGroup,
     params: wgpu::Buffer,
     times: wgpu::QuerySet,
@@ -137,6 +169,7 @@ impl Trace {
         params: wgpu::Buffer,
         counts: wgpu::Buffer,
         albedo: Option<wgpu::Buffer>,
+        ray_workgroups: bool,
         workload: Option<Workload>,
     ) -> Self {
         let buffer = |label, usage| {
@@ -148,6 +181,7 @@ impl Trace {
             })
         };
         Self {
+            ray_workgroups,
             albedo,
             build,
             counts,
@@ -163,7 +197,7 @@ impl Trace {
             first_encode: None,
             last_encode: None,
             workload,
-            final_batch_count: 0,
+            final_stamp: None,
             next: 0,
             last_count: 0,
             us_per_probe: None,
@@ -229,10 +263,11 @@ impl Trace {
         if self.next == total {
             return Ok(true);
         }
+        let probes_per_group = if self.ray_workgroups { 1 } else { 64 };
         let max_dispatch = raw
             .limits()
             .max_compute_workgroups_per_dimension
-            .saturating_mul(PROBES_PER_GROUP);
+            .saturating_mul(probes_per_group);
         let available = (total - self.next).min(max_dispatch);
         let budget = job.settings.gpu_budget_us;
         let learned = self
@@ -262,7 +297,7 @@ impl Trace {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.group, &[]);
-        pass.dispatch_workgroups(count.div_ceil(PROBES_PER_GROUP), 1, 1);
+        pass.dispatch_workgroups(count.div_ceil(probes_per_group), 1, 1);
         drop(pass);
         encoder.write_timestamp(&self.times, 1);
         if let Some(span) = trace {
@@ -271,15 +306,24 @@ impl Trace {
         let transfer = recording.begin(encoder, Stage::TraceTransfer, job.id);
         encoder.resolve_query_set(&self.times, 0..2, &self.resolve, 0);
         self.max_probes = self.max_probes.max(count);
-        self.next = end;
         self.batches += 1;
+        let stamp = BatchStamp {
+            generation: job.id,
+            batch: self.batches,
+            first_probe: self.next,
+            probes: count,
+            groups: count.div_ceil(probes_per_group),
+            trace_origin: self.first_encode.unwrap(),
+            encoded: now,
+        };
+        self.next = end;
         if job.settings.adaptive_trace_batches && end == total {
             // Final counts and timestamps can be copied in this encoder after the
             // dispatch. The aggregate receipt is the only map on this path.
             if let Some(span) = transfer {
                 span.end(encoder);
             }
-            self.final_batch_count = count;
+            self.final_stamp = Some(stamp);
             return Ok(true);
         }
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
@@ -295,7 +339,7 @@ impl Trace {
                     .slice(..)
                     .get_mapped_range()
                     .map_err(|e| e.to_string())?;
-                let elapsed = timestamp_us(&bytes, us);
+                let elapsed = stamp.report(&bytes, us);
                 drop(bytes);
                 mapped.unmap();
                 Ok(elapsed)
@@ -307,10 +351,10 @@ impl Trace {
     }
 }
 
-pub(super) fn timestamp_us(bytes: &[u8], us_per_tick: f64) -> f64 {
+fn ticks(bytes: &[u8]) -> (u64, u64) {
     let first = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let last = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    last.wrapping_sub(first) as f64 * us_per_tick
+    (first, last)
 }
 
 fn batch_size(budget_us: u64, us_per_probe: Option<f64>, available: u32) -> u32 {
@@ -321,7 +365,7 @@ fn batch_size(budget_us: u64, us_per_probe: Option<f64>, available: u32) -> u32 
 
 #[cfg(test)]
 mod tests {
-    use super::{History, Workload, batch_size, learned_batch, timestamp_us};
+    use super::{BatchStamp, History, Workload, batch_size, learned_batch};
     use crate::{
         rtgi::{Job, Owner, Settings, scene},
         terrain::ray::{TerrainRayKey, TerrainRayTile},
@@ -436,13 +480,27 @@ mod tests {
     #[test]
     fn batch_timestamp_decoding_matches_aggregate_receipt_ticks() {
         let ticks = [u64::MAX - 1, 3].map(u64::to_le_bytes).concat();
-        assert_eq!(timestamp_us(&ticks, 0.5), 2.5);
+        let now = std::time::Instant::now();
+        let stamp = BatchStamp {
+            generation: 1,
+            batch: 1,
+            first_probe: 0,
+            probes: 1,
+            groups: 1,
+            trace_origin: now,
+            encoded: now,
+        };
+        assert_eq!(stamp.report(&ticks, 0.5), 2.5);
     }
 
     #[test]
     fn adaptive_trace_is_opt_in_through_viewer_settings() {
         let defaults: Settings = serde_json::from_str("{}").unwrap();
         assert!(!defaults.adaptive_trace_batches);
+        assert!(!defaults.ray_workgroups);
+        let grouped: Settings = serde_json::from_str(r#"{"ray_workgroups":true}"#).unwrap();
+        assert!(grouped.ray_workgroups);
+        assert!(!grouped.adaptive_trace_batches);
         let enabled: Settings = serde_json::from_str(r#"{"adaptive_trace_batches":true}"#).unwrap();
         assert!(enabled.adaptive_trace_batches);
         assert_eq!(enabled.gpu_budget_us, defaults.gpu_budget_us);

@@ -115,8 +115,12 @@ fn build_mesh(
     blas
 }
 
+#[derive(Resource, Default)]
+pub(super) struct RayWorkgroups;
+
 #[derive(Resource)]
 pub(super) struct Pipeline {
+    ray_workgroups: bool,
     zero_fill: super::atlas::Zero,
     plain: wgpu::ComputePipeline,
     textured: Option<wgpu::ComputePipeline>,
@@ -127,11 +131,17 @@ pub(super) fn init(
     device: Res<RenderDevice>,
     adapter: Res<RenderAdapter>,
     albedo: Option<Res<super::albedo::Enabled>>,
+    requested: Option<Res<RayWorkgroups>>,
 ) {
     if !super::device_support(&device, &adapter) {
         return;
     }
     let raw = device.wgpu_device();
+    let limits = device.limits();
+    let ray_workgroups = requested.is_some()
+        && limits.max_compute_workgroup_storage_size >= 2048
+        && limits.max_compute_invocations_per_workgroup >= 64
+        && limits.max_compute_workgroup_size_x >= 64;
     let pipeline = |source: &'static str| {
         let shader = raw.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("room ray irradiance"),
@@ -141,7 +151,11 @@ pub(super) fn init(
             label: Some("trace room diffuse bounce"),
             layout: None,
             module: &shader,
-            entry_point: Some("update"),
+            entry_point: Some(if ray_workgroups {
+                "update_ray_group"
+            } else {
+                "update"
+            }),
             compilation_options: default(),
             cache: None,
         })
@@ -161,6 +175,7 @@ pub(super) fn init(
         });
     let zero_fill = super::atlas::Zero::new(&device);
     commands.insert_resource(Pipeline {
+        ray_workgroups,
         zero_fill,
         plain,
         textured,
@@ -268,6 +283,7 @@ pub(super) fn update(
     let raw = device.wgpu_device();
     let selected = job.owner.albedo.filter(|_| !job.room.corners.is_empty());
     let zero_fill = &pipeline.zero_fill;
+    let ray_workgroups = pipeline.ray_workgroups;
     let (pipeline, sampled) = if let Some(binding) = selected {
         if raster.as_deref().and_then(super::albedo::Raster::current) != Some(binding) {
             return;
@@ -528,6 +544,7 @@ pub(super) fn update(
         params,
         counts,
         texture_buffers.map(|(_, e, _)| e),
+        ray_workgroups,
         if job.settings.adaptive_trace_batches {
             batches::Workload::for_trace(job, clear_grass, sampled.is_some())
         } else {
@@ -555,8 +572,10 @@ fn finish(
         trace.first_us,
     );
     let first_learned = trace.first_learned;
+    let ray_workgroups = trace.ray_workgroups;
     let first_batch_probes = trace.first_batch_probes;
-    let final_count = trace.final_batch_count;
+    let final_stamp = trace.final_stamp;
+    let final_count = final_stamp.map_or(0, |stamp| stamp.probes);
     let merged = final_count != 0;
     let timing_maps = batches - u32::from(merged);
     let trace_started = trace.first_encode.expect("completed trace encoded a batch");
@@ -633,7 +652,7 @@ fn finish(
                 Ok(())
             };
             let last_us = if merged {
-                batches::timestamp_us(&data[timing_offset as usize..], ms * 1000.)
+                final_stamp.expect("final batch timing receipt").report(&data[timing_offset as usize..], ms * 1000.)
             } else {
                 0.
             };
@@ -657,7 +676,7 @@ fn finish(
                  terrain_known={terrain_known} rigid_known={rigid_known} terrain_lit={terrain_lit} rigid_lit={rigid_lit} \
                  boundary_unknown={boundary_unknown} region_unknown={region_unknown} unknown_boxes={unknown_boxes} \
                  far_terrain_lit={far_terrain_lit} far_rigid_lit={far_rigid_lit} grass_boxes={grass_boxes} grass_disjoint={clear_grass} \
-                 first_learned={first_learned} first_batch_probes={first_batch_probes} \
+                 ray_workgroups={ray_workgroups} first_learned={first_learned} first_batch_probes={first_batch_probes} \
                  trace_timing_maps={timing_maps} merged_final_timestamp={merged} \
                  trace_submit_span_us={trace_submit_span_us} trace_receipt_encode_us={trace_receipt_encode_us} \
                  trace_result_us={trace_result_us}",
@@ -695,7 +714,30 @@ mod tests {
             let module = naga::front::wgsl::parse_str(&code).unwrap();
             let validate = |caps| Validator::new(ValidationFlags::all(), caps).validate(&module);
             assert!(validate(Capabilities::empty()).is_err());
-            validate(Capabilities::RAY_QUERY).unwrap();
+            let info = validate(Capabilities::RAY_QUERY).unwrap();
+            assert_eq!(module.entry_points.len(), 2);
+            for (index, name) in ["update", "update_ray_group"].iter().enumerate() {
+                let entry = &module.entry_points[index];
+                assert_eq!(&entry.name, name);
+                assert_eq!(entry.workgroup_size, [64, 1, 1]);
+                let mut scratch_bytes = 0;
+                for (handle, var) in module.global_variables.iter() {
+                    if var.space == AddressSpace::WorkGroup
+                        && !info.get_entry_point(index)[handle].is_empty()
+                    {
+                        let TypeInner::Array {
+                            size: naga::ArraySize::Constant(count),
+                            stride,
+                            ..
+                        } = module.types[var.ty].inner
+                        else {
+                            panic!("expected fixed scratch array")
+                        };
+                        scratch_bytes += count.get() * stride;
+                    }
+                }
+                assert_eq!(scratch_bytes, if index == 1 { 2048 } else { 0 });
+            }
             let mut slots: Vec<_> = module
                 .global_variables
                 .iter()

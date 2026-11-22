@@ -45,6 +45,8 @@ pub(crate) struct Settings {
     gpu_budget_us: u64,
     /// Reuse comparable trace timing and combine the final timing and coverage readbacks.
     adaptive_trace_batches: bool,
+    /// Trace the rays of one probe cooperatively and reduce each signed lobe in sample order.
+    ray_workgroups: bool,
     /// Warm exclusive draw tickets for the latest demand while a valid field is held.
     prewarm_successor_pages: bool,
     geometry_bytes: u64,
@@ -66,6 +68,7 @@ impl Default for Settings {
             build_budget_us: 600,
             gpu_budget_us: 300,
             adaptive_trace_batches: false,
+            ray_workgroups: false,
             prewarm_successor_pages: false,
             geometry_bytes: 16 << 20,
             scene_read_bytes: 1 << 20,
@@ -267,6 +270,10 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     }
     app.world_mut().resource_mut::<Stream>().ray_environment =
         Some(environment::EnvironmentBudget::new(settings.geometry_bytes));
+    if settings.ray_workgroups {
+        app.sub_app_mut(RenderApp)
+            .init_resource::<gpu::RayWorkgroups>();
+    }
     app.insert_resource(crate::terrain::ray::TerrainRaySources::new(
         settings.geometry_bytes,
     ))
