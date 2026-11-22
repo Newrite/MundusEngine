@@ -1,0 +1,25 @@
+# Offscreen wall transfer
+
+The fixed camera looks along −Z from (18.5, 3, 12). The two neutral panels share a deferred opaque material. At 1280×720 the receiver pixel (640, 360) lies inside the volume and (160, 360) lands on the adjoining panel outside. The donor wall lies entirely to the right of the frustum. An opaque black slab intersects the receiver-to-sun segment. The wall faces the sun and can illuminate the receiver across an unobstructed segment.
+
+The pack cooker builds each variant from the same world and changes only the donor material from sRGB (0.85, 0.85, 0.85) to (0, 0, 0). Sun illuminance is 24,000 lx. Camera exposure is EV100 11. Each material has its own muted/normal/normal/muted series. The probe intensity is exactly zero or one, and both arms retain identical coverage and environment fallback. The runner interleaves the two materials and records pack indexes, configs, layer sources, viewer, DLAA DLL and cooker hashes. The Coastal test keeps its own gate.
+
+From the checkout root, use PowerShell 7 in the exclusive native GPU slot. Supply a release viewer built with DLAA, the matching DLL beside it, a placement-page-capable cooker, and a fresh result directory.
+
+```powershell
+python docs/goals/lighting/gi/wall_geometry.py
+python docs/goals/lighting/gi/test_wall.py
+./docs/goals/lighting/gi/capture_wall.ps1 -Viewer $Viewer -Cook $Cook -OutputDirectory $OutputDirectory
+python docs/goals/lighting/gi/compare_wall.py $OutputDirectory
+```
+
+The receiver proof requests the deferred path with `ray_irradiance.receiver.hdr_deferred_probe`. At the existing pre-DLAA HDR checkpoint, a two-pixel compute pass reads the depth pair, scene color, RGBA32Uint G-buffer, R8Uint lighting pass ID, active 3D atlas, its sampler, and the prepared camera light-probe uniform at its actual offset. It requires one runtime coverage volume at texture slot zero and standard deferred pass ID one. Each receipt includes the packed material, decoded raster normal, GPU boundary weight, three trilinearly filtered signed lobes, and GPU intensity. The Rust path retains the ordinary HDR readback for configurations without this diagnostic. The extra pass configuration uses 96 input bytes and returns 224 bytes for both pixels. It consumes the existing asynchronous depth request slot.
+
+The analytic check intersects the authored boxes, verifies the receiver shadow and offscreen donor visibility, and evaluates the production Fibonacci rays at the eight trilinear neighbours. It predicts about 147 incident units of white-minus-black +Z irradiance at the centre pixel. The GPU gate requires all eight matched DLAA phases. Every phase must pass these checks.
+
+- The normal and muted repeats match bitwise within each donor variant. The outside color stays equal. The main and prepass depths agree, the raster view binds the published generation, and its completed 32,768-ray job includes rigid donors and confirmed occlusion.
+- Muting keeps the G-buffer, atlas lobes and coverage equal. The observed in-field HDR change agrees with the reconstructed exposure-scaled diffuse term within the larger of three baseline FP16 steps and 10% of the predicted change.
+- At unit intensity the white wall adds more than 0.002 scene-linear HDR, 1% of baseline, and eight baseline FP16 steps in each color channel. The black wall retains at most 25% of that change. Across the variants the masked-out receiver baseline, outside color and receiver coverage remain equal.
+- The measured white-minus-black directional atlas term falls within 25% of the analytic box-scene estimate. This check captures sign inversions, wrong signed lobes and unit mistakes that aggregate lit-lobe counts can conceal.
+
+`comparison.json` records the observed deltas and reconstructed terms. The synthetic reducer test exercises log joins and rejection of a wrong deferred lighting pass. A native result is required for optical acceptance.
