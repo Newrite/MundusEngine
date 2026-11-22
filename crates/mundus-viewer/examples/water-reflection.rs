@@ -2,7 +2,10 @@
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     camera::{CameraProjection, Exposure, Hdr, RenderTarget, Viewport, visibility::RenderLayers},
-    core_pipeline::{prepass::DepthPrepass, schedule::Core3d},
+    core_pipeline::{
+        prepass::DepthPrepass,
+        schedule::{Core3d, Core3dSystems},
+    },
     ecs::schedule::ScheduleLabel,
     light::{EnvironmentMapLight, GlobalAmbientLight},
     pbr::{
@@ -13,6 +16,8 @@ use bevy::{
     render::{
         RenderApp, RenderPlugin,
         camera::CameraRenderGraph,
+        extract_component::{ExtractComponent, ExtractComponentPlugin},
+        renderer::ViewQuery,
         settings::{Backends, WgpuSettings},
         view::{
             DebandDither, Tonemapping,
@@ -25,12 +30,16 @@ use bevy::{
 use bevy_water::water::material::{StandardWaterMaterial, WaterMaterial, WaterMaterialPlugin};
 use std::{
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 #[derive(Resource)]
 struct Proof {
-    history: bool,
+    history: Option<HistoryWitness>,
     dir: PathBuf,
     start: Instant,
     stage: usize,
@@ -42,6 +51,17 @@ struct Proof {
     reflected: [f32; 3],
     planar_red: [f32; 3],
     overlap_screen: [f32; 3],
+}
+
+#[derive(Component, Clone, Default, ExtractComponent)]
+#[extract_app(RenderApp)]
+struct HistoryWitness(Arc<AtomicBool>);
+
+fn observe_history(view: ViewQuery<(&HistoryWitness, &bevy::pbr::SnapshotTexture)>) {
+    let (witness, snapshot) = view.into_inner();
+    if snapshot.history_pass() == bevy::pbr::SsrHistoryPass::Reprojected {
+        witness.0.store(true, Ordering::Release);
+    }
 }
 
 #[derive(Resource)]
@@ -160,11 +180,13 @@ fn main() -> AppExit {
         ScheduleRunnerPlugin::run_loop(Duration::from_millis(8)),
         WaterMaterialPlugin,
         OpaqueSnapshotPlugin,
+        ExtractComponentPlugin::<HistoryWitness>::default(),
     ))
     .insert_resource(Proof {
         history: std::env::args()
-            .nth(2)
-            .is_some_and(|flag| flag == "--history"),
+            .skip(2)
+            .any(|flag| flag == "--history")
+            .then(HistoryWitness::default),
         dir,
         start: Instant::now(),
         stage: 0,
@@ -181,7 +203,12 @@ fn main() -> AppExit {
     .insert_resource(GlobalAmbientLight::NONE)
     .add_systems(Startup, setup)
     .add_systems(Update, capture);
-    app.sub_app_mut(RenderApp).init_schedule(SkippedMirror);
+    app.sub_app_mut(RenderApp)
+        .init_schedule(SkippedMirror)
+        .add_systems(
+            Core3d,
+            observe_history.in_set(Core3dSystems::EarlyPostProcess),
+        );
     app.run()
 }
 
@@ -422,14 +449,12 @@ fn capture(
                 main[2] > 12. && close(main, other)
             }
             1 => {
-                if proof.history {
-                    commands
-                        .entity(scene.cameras[0])
-                        .insert(bevy::pbr::SsrHistoryBudget {
-                            max_bytes: 8 * 1024 * 1024,
-                            max_gpu_us: 1_500,
-                            estimated_ns_per_pixel: 4,
-                        });
+                if let Some(witness) = &proof.history {
+                    assert!(
+                        witness.0.load(Ordering::Acquire),
+                        "primary eye never encoded SSR reprojection"
+                    );
+                    println!("primary eye encoded SSR reprojection before the hit readback");
                 }
                 proof.reflected = main;
                 main[0] > proof.baseline[0] + 12.
@@ -476,6 +501,16 @@ fn capture(
         proof.stage += 1;
         match proof.stage {
             1 => {
+                if let Some(witness) = &proof.history {
+                    commands.entity(scene.cameras[0]).insert((
+                        witness.clone(),
+                        bevy::pbr::SsrHistoryBudget {
+                            max_bytes: 8 * 1024 * 1024,
+                            max_gpu_us: 1_500,
+                            estimated_ns_per_pixel: 4,
+                        },
+                    ));
+                }
                 commands
                     .entity(scene.cameras[0])
                     .insert(OpaqueSnapshot { space_revision: 1 });

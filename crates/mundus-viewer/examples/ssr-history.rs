@@ -3,7 +3,9 @@ use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     camera::{Hdr, RenderTarget},
     core_pipeline::schedule::{Core3d, Core3dSystems},
-    pbr::{OpaqueSnapshot, OpaqueSnapshotPlugin, SnapshotTexture, SsrHistoryBudget},
+    pbr::{
+        OpaqueSnapshot, OpaqueSnapshotPlugin, SnapshotTexture, SsrHistoryBudget, SsrHistoryPass,
+    },
     prelude::*,
     render::{
         RenderApp, RenderPlugin,
@@ -13,7 +15,7 @@ use bevy::{
         settings::{Backends, WgpuSettings},
         view::Tonemapping,
     },
-    shader::ShaderRef,
+    shader::{Shader, ShaderRef},
     window::ExitCondition,
     winit::WinitPlugin,
 };
@@ -27,9 +29,12 @@ struct Signal {
     #[uniform(0)]
     unused: f32,
 }
+const DONOR_SHADER: Handle<Shader> =
+    bevy::asset::uuid_handle!("27da67f6-15b5-41c8-bb11-e539370db8f2");
+
 impl Material for Signal {
     fn fragment_shader() -> ShaderRef {
-        "embedded://ssr_history/ssr_history/donor.wesl".into()
+        DONOR_SHADER.into()
     }
     fn enable_prepass() -> bool {
         false
@@ -55,7 +60,7 @@ const CASES: [&str; 10] = [
 #[extract_app(RenderApp)]
 struct Case {
     step: usize,
-    result: Arc<Mutex<Option<[u16; 2]>>>,
+    result: Arc<Mutex<Option<([u16; 2], SsrHistoryPass)>>>,
 }
 #[derive(Resource)]
 struct Scene {
@@ -92,7 +97,16 @@ fn main() -> AppExit {
         OpaqueSnapshotPlugin,
         ExtractComponentPlugin::<Case>::default(),
     ));
-    bevy::asset::embedded_asset!(app, "examples", "ssr_history/donor.wesl");
+    app.world_mut()
+        .resource_mut::<Assets<Shader>>()
+        .insert(
+            DONOR_SHADER.id(),
+            Shader::from_wesl(
+                include_str!("ssr_history/donor.wesl"),
+                "embedded://ssr_history/donor.wesl",
+            ),
+        )
+        .expect("register fixture donor shader");
     app.add_systems(Startup, setup).add_systems(Update, advance);
     app.sub_app_mut(RenderApp)
         .add_systems(Core3d, measure.in_set(Core3dSystems::EarlyPostProcess));
@@ -198,14 +212,18 @@ fn measure(
     );
     let read = buffer.clone();
     let result = case.result.clone();
+    let pass = snapshot.history_pass();
     encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, .., move |mapped| {
         mapped.expect("map SSR donor");
         let slice = read.slice(..);
         let data = slice.get_mapped_range().unwrap();
-        *result.lock().unwrap() = Some([
-            u16::from_le_bytes([data[0], data[1]]),
-            u16::from_le_bytes([data[6], data[7]]),
-        ]);
+        *result.lock().unwrap() = Some((
+            [
+                u16::from_le_bytes([data[0], data[1]]),
+                u16::from_le_bytes([data[6], data[7]]),
+            ],
+            pass,
+        ));
         drop(data);
         read.unmap();
     });
@@ -223,7 +241,9 @@ fn advance(
         CASES[case.step]
     );
     let sample = case.result.lock().unwrap().take();
-    let Some([color, depth]) = sample else { return };
+    let Some(([color, depth], pass)) = sample else {
+        return;
+    };
     // Positive finite half floats are ordered by their unsigned bits.
     let raw = color.abs_diff(0x3400) <= 1 || color.abs_diff(0x3c00) <= 1;
     let filtered = (0x3600..0x3b00).contains(&color);
@@ -234,8 +254,18 @@ fn advance(
         9 => color == 0 && depth == 0,
         _ => unreachable!(),
     };
+    let expected_pass = match case.step {
+        4 | 6 => SsrHistoryPass::Seeded,
+        8 | 9 => SsrHistoryPass::Unallocated,
+        _ => SsrHistoryPass::Reprojected,
+    };
     println!(
-        "{} color=f16:{color:04x} depth=f16:{depth:04x}",
+        "{} pass={pass:?} color=f16:{color:04x} depth=f16:{depth:04x}",
+        CASES[case.step]
+    );
+    assert_eq!(
+        pass, expected_pass,
+        "unexpected history pass in {}",
         CASES[case.step]
     );
     assert!(valid, "failed {}", CASES[case.step]);

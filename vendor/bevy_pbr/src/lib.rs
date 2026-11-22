@@ -79,7 +79,7 @@ pub use ssao::*;
 pub use ssr::*;
 pub use opaque_snapshot::{
     OpaqueSnapshot, OpaqueSnapshotPlugin, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
-    SnapshotTexture, SsrHistoryBudget, WaterEyeTarget,
+    SnapshotTexture, SsrHistoryBudget, SsrHistoryPass, WaterEyeTarget,
 };
 pub use transmission::*;
 pub use volumetric_fog::{SunVolumetricFog, SunVolumetricFogResolution, VolumetricFogPlugin};

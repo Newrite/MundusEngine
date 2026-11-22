@@ -37,7 +37,7 @@ pub struct OpaqueSnapshot {
 }
 
 mod history;
-pub use history::SsrHistoryBudget;
+pub use history::{SsrHistoryBudget, SsrHistoryPass};
 
 /// Normalized identity of the receiving target. Texture views and external targets
 /// have no owner contract here and cannot consume the planar image.
@@ -148,6 +148,11 @@ impl SnapshotTexture {
     /// Actual HDR export used by this eye's receivers (RGB and linear view depth).
     pub fn texture(&self) -> &Texture {
         &self.texture
+    }
+
+    /// Read after the opaque export in the same view's schedule.
+    pub fn history_pass(&self) -> SsrHistoryPass {
+        self.history.as_ref().map_or(SsrHistoryPass::Unallocated, history::History::pass)
     }
 }
 
@@ -555,6 +560,6 @@ fn capture(
             ViewUniform::min_size().get(),
         );
         span.end(encoder);
-        old.wrote.store(true, std::sync::atomic::Ordering::Relaxed);
+        old.record_draw(temporal.is_some());
     }
 }
