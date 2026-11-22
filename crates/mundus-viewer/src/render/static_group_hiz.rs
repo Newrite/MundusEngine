@@ -409,6 +409,7 @@ type ViewData = (
     Option<&'static TemporalJitter>,
     Option<&'static MainPassResolutionOverride>,
 );
+type DirectDepthEye = (With<DepthPrepass>, With<NoIndirectDrawing>);
 type DirectEye = (
     With<DepthPrepass>,
     With<NoIndirectDrawing>,
@@ -696,7 +697,7 @@ fn readback(
             if !staged::early_read(stage.as_ref()){
                 info!("static group ready inputs mesh_frame={frame} flight_row={row} triangles_before_indirect={:?}",spent.original_triangles.each_ref().map(|n|n.load(Relaxed)));
             }
-            if !staged::early_read(stage.as_ref()) {
+            if stage.as_ref().is_none_or(|s|s.0==staged::Stage::Main) {
                 info!("static group Hi-Z mesh_frame={frame} flight_row={row} candidates={} issued={:?} hidden={:?} removed_triangles={:?} surviving_indirect_triangles={:?} invalid={} cpu_us={} tile_query_gpu_us={gpu_us:?} prepare_us={} expired_dispatch_us={}", records.len(), &totals.issued[..2], &totals.hidden[..2], &totals.triangles[..2], &totals.surviving[..2], totals.invalid, (active+tail)/1000,spent.preparation.load(Relaxed)/1000,tail/1000);
             }
             if let Some(stage)=&stage {
@@ -716,10 +717,11 @@ fn readback(
                     last.saturating_sub(first) as f64*f64::from(p)/1000.
                 });
                 if stage.as_ref().is_some_and(|s| s.0 == staged::Stage::Deferred) {
-                    info!("deferred terrain Hi-Z mesh_frame={frame} flight_row={row} issued={:?} hidden={:?} removed_triangles={:?} surviving_indirect_triangles={:?} invalid={} terrain_required={} terrain_missing={} confirm_cpu_us={} seed_gpu_us={gpu:?} tile_query_gpu_us={gpu_us:?}",
-                        &totals.issued[4..],&totals.hidden[4..],&totals.triangles[4..],&totals.surviving[4..],totals.invalid,s.draws,s.proof.as_ref().map_or(0,|p|p.remaining()),s.proof.as_ref().map_or(0,|p|p.confirm_ns.load(Relaxed)/1000));
-                }
+                    info!("deferred terrain Hi-Z mesh_frame={frame} flight_row={row} issued={:?} hidden={:?} removed_triangles={:?} surviving_indirect_triangles={:?} invalid={} cpu_us={} prepare_us={} seed_cpu_us={} seed_triangles={} private_bytes={} terrain_required={} terrain_missing={} confirm_cpu_us={} seed_gpu_us={gpu:?} tile_query_gpu_us={gpu_us:?}",
+                        &totals.issued[4..],&totals.hidden[4..],&totals.triangles[4..],&totals.surviving[4..],totals.invalid,(active+tail)/1000,spent.preparation.load(Relaxed)/1000,s.cost.as_micros(),s.triangles,s.bytes,s.draws,s.proof.as_ref().map_or(0,|p|p.remaining()),s.proof.as_ref().map_or(0,|p|p.confirm_ns.load(Relaxed)/1000));
+                } else {
                 info!("terrain seed Hi-Z mesh_frame={frame} flight_row={row} draws={} triangles={} private_texture_bytes={} seed_cpu_us={} seed_gpu_us={gpu:?} early_issued={:?} early_hidden={:?} early_removed_triangles={:?} early_surviving_indirect_triangles={:?} tile_query_gpu_us={gpu_us:?}",s.draws,s.triangles,s.bytes,s.cost.as_micros(),&totals.issued[2..4],&totals.hidden[2..4],&totals.triangles[2..4],&totals.surviving[2..4]);
+                }
             }
             drop(data);
             result.unmap();

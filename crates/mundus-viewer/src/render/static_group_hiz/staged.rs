@@ -203,10 +203,7 @@ type EarlyPhases<'w> = (
     reason = "Joins current phase, immutable model, mesh and camera authorities once"
 )]
 pub(super) fn prepare(
-    view: ViewQuery<
-        (ViewData, Has<DeferredPrepass>),
-        (With<DepthPrepass>, With<NoIndirectDrawing>),
-    >,
+    view: ViewQuery<(ViewData, Has<DeferredPrepass>), DirectDepthEye>,
     state: Res<Extracted>,
     settings: Res<Settings>,
     changes: Res<StaticDescriptorChanges>,
@@ -543,7 +540,7 @@ pub(super) fn prepare(
     reason = "Early stage binds only the freshly published private terrain seed"
 )]
 pub(super) fn early(
-    view: ViewQuery<Has<DeferredPrepass>, (With<DepthPrepass>, With<NoIndirectDrawing>)>,
+    view: ViewQuery<Has<DeferredPrepass>, DirectDepthEye>,
     state: Res<Extracted>,
     mut plan: ResMut<Plan>,
     seed: Res<seed::Seed>,
