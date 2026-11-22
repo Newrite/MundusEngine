@@ -19,8 +19,8 @@ use bevy::{
     light::ShadowFilteringMethod,
     pbr::{
         ExtractedDirectionalLight, LightEntity, PrepareStaticMeshInstances, PreparedShadowOverlay,
-        ShadowOverlayTarget, ShadowOverlayView, StaticMeshInstanceBuffers, StaticMeshInstances,
-        StaticSunTileBindings, ViewLightEntities, ViewShadowBindings,
+        ShadowOverlayError, ShadowOverlayTarget, ShadowOverlayView, StaticMeshInstanceBuffers,
+        StaticMeshInstances, StaticSunTileBindings, ViewLightEntities, ViewShadowBindings,
         check_views_need_specialization, prepare_mesh_view_bind_groups,
         prepare_preprocess_bind_groups,
     },
@@ -28,10 +28,11 @@ use bevy::{
     render::{
         Extract, ExtractSchedule, Render, RenderSystems,
         camera::{ExtractedCamera, TemporalJitter},
+        diagnostic::RawGpuPassSpans,
         render_resource::{
-            BufferInitDescriptor, BufferUsages, Extent3d, Texture, TextureDescriptor,
-            TextureDimension, TextureFormat, TextureId, TextureUsages, TextureView,
-            TextureViewDescriptor, TextureViewDimension,
+            BufferInitDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, Texture,
+            TextureDescriptor, TextureDimension, TextureFormat, TextureId, TextureUsages,
+            TextureView, TextureViewDescriptor, TextureViewDimension,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         view::ExtractedView,
@@ -577,49 +578,93 @@ fn record_comparison(
     } else {
         receiver.atlas.0
     };
-    for pass in &receiver.passes {
-        let Some(remaining) = receiver.deadline.checked_sub(started.elapsed()) else {
-            return;
-        };
-        let result = pass.encode(
-            world,
-            &mut ctx,
-            ShadowOverlayTarget {
-                texture: &receiver.target,
-                atlas_generation: target_generation,
-                cpu_budget: remaining,
-                timestamps: None,
-            },
-            |_| {},
-        );
-        let receipt = match result {
-            Ok(receipt) => receipt,
-            Err(reason) => {
-                debug!(
-                    frame = receiver.frame,
-                    expected = receiver.atlas.0,
-                    observed = target_generation,
-                    ?reason,
-                    "cooked sun optical overlay stayed dormant"
-                );
-                return;
+    let device = ctx.render_device().clone();
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("current C2/C3 tile overlay pair"),
+    });
+    let mut attempted = [0; 2];
+    let mut completed = [None, None];
+    let stage = (|| {
+        for (i, pass) in receiver.passes.iter().enumerate() {
+            let remaining = receiver
+                .deadline
+                .checked_sub(started.elapsed())
+                .ok_or(ShadowOverlayError::CpuBudgetExhausted)?;
+            let (draws, result) = pass.stage(
+                world,
+                &device,
+                &mut encoder,
+                ShadowOverlayTarget {
+                    texture: &receiver.target,
+                    atlas_generation: target_generation,
+                    cpu_budget: remaining,
+                    timestamps: None,
+                },
+                |_| {},
+            );
+            attempted[i] = draws;
+            let receipt = result?;
+            if &receipt.view != pass.view()
+                || receipt.atlas_generation != receiver.atlas.0
+                || receipt.overlay_texture != receiver.target.id()
+                || receipt.view.frame != receiver.frame
+            {
+                return Err(ShadowOverlayError::StaleViewOrAtlas);
             }
-        };
-        if &receipt.view != pass.view()
-            || receipt.atlas_generation != receiver.atlas.0
-            || receipt.overlay_texture != receiver.target.id()
-            || receipt.view.frame != receiver.frame
-        {
-            return;
+            completed[i] = Some(receipt);
         }
+        if !claims_current() {
+            return Err(if started.elapsed() >= receiver.deadline {
+                ShadowOverlayError::CpuBudgetExhausted
+            } else {
+                ShadowOverlayError::StaleViewOrAtlas
+            });
+        }
+        receiver.arm.record(&mut encoder);
+        if started.elapsed() >= receiver.deadline {
+            return Err(ShadowOverlayError::CpuBudgetExhausted);
+        }
+        Ok(())
+    })();
+    if let Err(reason) = stage {
+        let encode_us = started.elapsed().as_micros() as u64;
+        drop(encoder);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        debug!(
+            frame = receiver.frame,
+            expected = receiver.atlas.0,
+            observed = target_generation,
+            ?reason,
+            ?attempted,
+            encode_us,
+            discard_us = elapsed_us - encode_us,
+            elapsed_us,
+            "cooked sun optical overlay stayed dormant and discarded its encoder"
+        );
+        return;
+    }
+    // These markers bracket exactly the accepted paired encoder in the
+    // pending submit. The rejected path writes no raw-query slots.
+    let recorder = world
+        .contains_resource::<RawGpuPassSpans>()
+        .then(|| ctx.diagnostic_recorder())
+        .flatten();
+    let span = recorder.as_ref().map(|recorder| {
+        recorder.job_time_span(
+            ctx.command_encoder(),
+            "shadow_overlay_pair",
+            receiver.atlas.0,
+        )
+    });
+    ctx.add_command_encoder(encoder);
+    if let Some(span) = span {
+        span.end(ctx.command_encoder());
+    }
+    for receipt in completed.into_iter().flatten() {
         debug!(frame = receiver.frame, layer = receipt.view.layer, texture = ?receipt.overlay_texture,
             excluded = receipt.excluded, draw_commands = receipt.commands.draws,
             encode_us = receipt.encode_time.as_micros() as u64, "cooked sun optical overlay layer recorded");
     }
-    if !claims_current() {
-        return;
-    }
-    receiver.arm.record(&mut ctx);
     info!(frame = receiver.frame, submission = receiver.submission, atlas = ?receiver.atlas,
         overlay = ?receiver.target.id(), c2_layer = receiver.passes[0].view().layer,
         c3_layer = receiver.passes[1].view().layer, encode_us = started.elapsed().as_micros() as u64,

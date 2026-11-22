@@ -13,7 +13,7 @@ use bevy::{
     render::{
         render_phase::TrackedRenderPass,
         render_resource::{
-            Buffer, BufferDescriptor, BufferUsages, Extent3d, LoadOp, Operations,
+            Buffer, BufferDescriptor, BufferUsages, CommandEncoder, Extent3d, LoadOp, Operations,
             RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPassTimestampWrites,
             StoreOp, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureId,
             TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
@@ -87,14 +87,8 @@ impl TileReceiverArm {
 
     /// Record after encoding both current overlay layers, in the same command
     /// stream as the PBR read. The earlier GPU binding begins disabled.
-    pub fn record(&self, context: &mut RenderContext) {
-        context.command_encoder().copy_buffer_to_buffer(
-            &self.enable_selection,
-            0,
-            &self.table,
-            SELECTION_OFFSET,
-            8,
-        );
+    pub fn record(&self, encoder: &mut CommandEncoder) {
+        encoder.copy_buffer_to_buffer(&self.enable_selection, 0, &self.table, SELECTION_OFFSET, 8);
     }
 }
 use std::{

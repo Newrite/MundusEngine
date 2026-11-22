@@ -19,16 +19,17 @@ use bevy_render::{
     occlusion_culling::OcclusionCulling,
     render_asset::RenderAssets,
     render_phase::{
-        DrawCommandCensus, DrawError, DrawFunctionId, DrawFunctions, PhaseItem,
-        PhaseItemExtraIndex, PreparedBinnedItemKind, ViewBinnedRenderPhases,
+        BinnedRenderPhase, DrawCommandCensus, DrawError, DrawFunctionId, DrawFunctions, PhaseItem,
+        PhaseItemExtraIndex, PreparedBinnedItemKind, TrackedRenderPass, ViewBinnedRenderPhases,
     },
     render_resource::{
-        BindGroupId, BufferId, Face, FrontFace, IndexFormat, LoadOp, Operations, PipelineCache,
-        PrimitiveTopology, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+        BindGroupId, BufferId, CommandEncoder, Face, FrontFace, IndexFormat, LoadOp, Operations,
+        PipelineCache, PrimitiveTopology, RenderPassDepthStencilAttachment, RenderPassDescriptor,
         RenderPassTimestampWrites, RenderPipelineId, StoreOp, Texture, TextureAspect,
-        TextureDimension, TextureId, TextureUsages, TextureViewDescriptor, TextureViewDimension,
+        TextureDimension, TextureId, TextureUsages, TextureView, TextureViewDescriptor,
+        TextureViewDimension,
     },
-    renderer::RenderContext,
+    renderer::{RenderContext, RenderDevice},
     sync_world::{MainEntity, MainEntityHashMap},
     view::{ExtractedView, NoIndirectDrawing, RetainedViewEntity, ViewUniformOffset},
 };
@@ -231,6 +232,12 @@ pub struct ShadowOverlayTarget<'a> {
     pub timestamps: Option<RenderPassTimestampWrites<'a>>,
 }
 
+struct OverlayInputs<'w> {
+    phase: &'w BinnedRenderPhase<Shadow>,
+    commands: StockCommands,
+    layer: TextureView,
+}
+
 /// Same-frame partition for one exact stock view and atlas generation.
 pub struct PreparedShadowOverlay {
     view: ShadowOverlayView,
@@ -362,40 +369,10 @@ impl PreparedShadowOverlay {
         world: &World,
         ctx: &mut RenderContext,
         target: ShadowOverlayTarget<'_>,
-        mut observe: impl FnMut(ShadowOverlaySpan<'_>),
+        observe: impl FnMut(ShadowOverlaySpan<'_>),
     ) -> Result<EncodedShadowOverlay, ShadowOverlayError> {
-        let ShadowOverlayTarget {
-            texture,
-            atlas_generation: current_atlas_generation,
-            cpu_budget,
-            timestamps,
-        } = target;
         let started = Instant::now();
-        let stale = ShadowOverlayError::StaleViewOrAtlas;
-        if current_atlas_generation != self.atlas_generation
-            || ShadowOverlayView::prepared(world, self.view.view).as_ref() != Some(&self.view)
-        {
-            return Err(stale);
-        }
-        if !self.view.matches_target(texture) {
-            return Err(ShadowOverlayError::IncompatibleTarget);
-        }
-        let phase = world
-            .get_resource::<ViewBinnedRenderPhases<Shadow>>()
-            .and_then(|phases| phases.get(&self.view.retained))
-            .ok_or(stale)?;
-        let commands = StockCommands::get(world).ok_or(ShadowOverlayError::StaleViewOrAtlas)?;
-        if started.elapsed() >= cpu_budget {
-            return Err(ShadowOverlayError::CpuBudgetExhausted);
-        }
-        let layer = texture.create_view(&TextureViewDescriptor {
-            label: Some("private stock shadow overlay layer"),
-            dimension: Some(TextureViewDimension::D2),
-            aspect: TextureAspect::DepthOnly,
-            base_array_layer: self.view.layer,
-            array_layer_count: Some(1),
-            ..Default::default()
-        });
+        let inputs = self.encode_inputs(world, &target, started)?;
         // Both timestamps belong to the same pending encoder as this private pass.
         // A clear or partial replay still costs GPU time when selection later fails.
         let recorder = world
@@ -408,27 +385,121 @@ impl PreparedShadowOverlay {
                 3 => "shadow_overlay_c3",
                 _ => return None,
             };
-            Some(recorder.job_time_span(ctx.command_encoder(), owner, current_atlas_generation))
+            Some(recorder.job_time_span(ctx.command_encoder(), owner, target.atlas_generation))
         });
-        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("private directional shadow overlay"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                view: &layer,
-                depth_ops: Some(Operations {
-                    load: LoadOp::Clear(0.),
-                    store: StoreOp::Store,
+        let device = ctx.render_device().clone();
+        let (_, result) = self.record(
+            world,
+            &device,
+            ctx.command_encoder(),
+            target,
+            inputs,
+            started,
+            observe,
+        );
+        if let Some(span) = span {
+            span.end(ctx.command_encoder());
+        }
+        result
+    }
+
+    /// Record into an encoder owned by the caller. No raw diagnostics or
+    /// submission is registered here. The command count includes partial
+    /// attempts. On error, discard the encoder and any earlier work in it.
+    pub fn stage(
+        &self,
+        world: &World,
+        device: &RenderDevice,
+        encoder: &mut CommandEncoder,
+        target: ShadowOverlayTarget<'_>,
+        observe: impl FnMut(ShadowOverlaySpan<'_>),
+    ) -> (u64, Result<EncodedShadowOverlay, ShadowOverlayError>) {
+        let started = Instant::now();
+        let inputs = match self.encode_inputs(world, &target, started) {
+            Ok(inputs) => inputs,
+            Err(error) => return (0, Err(error)),
+        };
+        self.record(world, device, encoder, target, inputs, started, observe)
+    }
+
+    fn encode_inputs<'w>(
+        &self,
+        world: &'w World,
+        target: &ShadowOverlayTarget<'_>,
+        started: Instant,
+    ) -> Result<OverlayInputs<'w>, ShadowOverlayError> {
+        let stale = ShadowOverlayError::StaleViewOrAtlas;
+        if target.atlas_generation != self.atlas_generation
+            || ShadowOverlayView::prepared(world, self.view.view).as_ref() != Some(&self.view)
+        {
+            return Err(stale);
+        }
+        if !self.view.matches_target(target.texture) {
+            return Err(ShadowOverlayError::IncompatibleTarget);
+        }
+        let phase = world
+            .get_resource::<ViewBinnedRenderPhases<Shadow>>()
+            .and_then(|phases| phases.get(&self.view.retained))
+            .ok_or(stale)?;
+        let commands = StockCommands::get(world).ok_or(ShadowOverlayError::StaleViewOrAtlas)?;
+        if started.elapsed() >= target.cpu_budget {
+            return Err(ShadowOverlayError::CpuBudgetExhausted);
+        }
+        let layer = target.texture.create_view(&TextureViewDescriptor {
+            label: Some("private stock shadow overlay layer"),
+            dimension: Some(TextureViewDimension::D2),
+            aspect: TextureAspect::DepthOnly,
+            base_array_layer: self.view.layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        Ok(OverlayInputs {
+            phase,
+            commands,
+            layer,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &self,
+        world: &World,
+        device: &RenderDevice,
+        encoder: &mut CommandEncoder,
+        target: ShadowOverlayTarget<'_>,
+        inputs: OverlayInputs<'_>,
+        started: Instant,
+        mut observe: impl FnMut(ShadowOverlaySpan<'_>),
+    ) -> (u64, Result<EncodedShadowOverlay, ShadowOverlayError>) {
+        let ShadowOverlayTarget {
+            texture,
+            atlas_generation,
+            cpu_budget,
+            timestamps,
+        } = target;
+        let mut pass = TrackedRenderPass::new(
+            device,
+            encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("private directional shadow overlay"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &inputs.layer,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(0.),
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
+                timestamp_writes: timestamps,
+                occlusion_query_set: None,
+                multiview_mask: None,
             }),
-            timestamp_writes: timestamps,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        );
         pass.start_draw_census();
         let mut ordinal = 0;
         let mut excluded = 0;
-        let completed = phase
+        let completed = inputs
+            .phase
             .render_filtered(&mut pass, world, self.view.view, |item, kind| {
                 if started.elapsed() >= cpu_budget {
                     return ControlFlow::Break(());
@@ -437,7 +508,7 @@ impl PreparedShadowOverlay {
                     .then(|| self.draws.get(&item.main_entity()))
                     .flatten()
                     .filter(|(claim, stamp)| {
-                        opaque_draw(world, &self.view, item, *claim, &commands)
+                        opaque_draw(world, &self.view, item, *claim, &inputs.commands)
                             .ok()
                             .as_ref()
                             == Some(stamp)
@@ -455,26 +526,26 @@ impl PreparedShadowOverlay {
             })
             .map_err(ShadowOverlayError::StockDraw);
         let commands = pass.end_draw_census().unwrap_or_default();
+        let attempted_draws = commands.draws;
         drop(pass);
         let encode_time = started.elapsed();
-        if let Some(span) = span {
-            span.end(ctx.command_encoder());
-        }
-        let completed = completed?;
-        if !completed || encode_time >= cpu_budget {
-            return Err(ShadowOverlayError::CpuBudgetExhausted);
-        }
-        if excluded as usize != self.draws.len() {
-            return Err(ShadowOverlayError::StaleViewOrAtlas);
-        }
-        Ok(EncodedShadowOverlay {
-            view: self.view.clone(),
-            atlas_generation: self.atlas_generation,
-            overlay_texture: texture.id(),
-            excluded,
-            commands,
-            encode_time,
-        })
+        let receipt = completed.and_then(|completed| {
+            if !completed || encode_time >= cpu_budget {
+                return Err(ShadowOverlayError::CpuBudgetExhausted);
+            }
+            if excluded as usize != self.draws.len() {
+                return Err(ShadowOverlayError::StaleViewOrAtlas);
+            }
+            Ok(EncodedShadowOverlay {
+                view: self.view.clone(),
+                atlas_generation,
+                overlay_texture: texture.id(),
+                excluded,
+                commands,
+                encode_time,
+            })
+        });
+        (attempted_draws, receipt)
     }
 }
 

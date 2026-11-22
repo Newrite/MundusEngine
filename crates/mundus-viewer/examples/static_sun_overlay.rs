@@ -103,6 +103,7 @@ struct Capture {
     textures: [TextureId; 2],
     spans: [Vec<Span>; 2],
     counts: [u64; 2],
+    aborted_first_stage_draws: u64,
     bytes: u64,
     period_ns: f32,
     map: readback::PendingMap,
@@ -124,6 +125,7 @@ struct Report {
     nominal_allocated_bytes: u64,
     prepared_spans: [Vec<Span>; 2],
     actual_draws: [u64; 2],
+    aborted_first_stage_draws: u64,
     stock_vs_control_different_words: usize,
     stock_vs_overlay_different_words: usize,
     outside_certified_region: usize,
@@ -456,11 +458,15 @@ fn probe(
     ));
     let mut spans = [Vec::new(), Vec::new()];
     let mut counts = [0; 2];
-    for (i, plan) in [control, filtered].into_iter().enumerate() {
+    let mut accepted = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("accepted shadow overlay proof pair"),
+    });
+    for (i, plan) in [&control, &filtered].into_iter().enumerate() {
         let start = (i * 2) as u32;
-        let encoded = plan.encode(
+        let (_, encoded) = plan.stage(
             world,
-            &mut ctx,
+            &device,
+            &mut accepted,
             target(
                 &private[i],
                 EPOCH,
@@ -504,6 +510,36 @@ fn probe(
     {
         return;
     }
+    ctx.add_command_encoder(accepted);
+    // If this rejected encoder reached the submit it would overwrite the
+    // accepted full control with a filtered layer, changing real D32 words.
+    let mut aborted = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("rejected shadow overlay proof pair"),
+    });
+    let (aborted_first_stage_draws, first) = filtered.stage(
+        world,
+        &device,
+        &mut aborted,
+        target(&private[0], EPOCH, None),
+        |_| {},
+    );
+    let (_, second) = control.stage(
+        world,
+        &device,
+        &mut aborted,
+        ShadowOverlayTarget {
+            cpu_budget: Duration::ZERO,
+            ..target(&private[1], EPOCH, None)
+        },
+        |_| {},
+    );
+    if first.is_err()
+        || aborted_first_stage_draws != 4
+        || !matches!(second, Err(ShadowOverlayError::CpuBudgetExhausted))
+    {
+        return;
+    }
+    drop(aborted);
     let layers = [stock, &private[0], &private[1]].map(|texture| {
         texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2),
@@ -519,6 +555,7 @@ fn probe(
         textures: private.map(|target| target.id()),
         spans,
         counts,
+        aborted_first_stage_draws,
         bytes: 2 * TILE_BYTES * u64::from(stock.size().depth_or_array_layers)
             + readback::STAGING_BYTES
             - 2 * TILE_BYTES,
@@ -613,6 +650,7 @@ fn verify(capture: &Capture, snapshot: readback::Snapshot) -> Report {
         nominal_allocated_bytes: capture.bytes,
         prepared_spans: capture.spans.clone(),
         actual_draws: capture.counts,
+        aborted_first_stage_draws: capture.aborted_first_stage_draws,
         stock_vs_control_different_words: stock_difference,
         stock_vs_overlay_different_words: overlay_difference,
         outside_certified_region: outside,
