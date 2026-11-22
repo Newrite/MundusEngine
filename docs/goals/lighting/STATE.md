@@ -1142,3 +1142,177 @@ steps и реально выключенной permutation. Полная сто�
 трёх фаз в одном submission. Новый release и native
 0,15 мс gate ещё впереди.
 [Сценарий проверки](../../../artifacts/lighting/ao-contact/contact-trace-frozen/FORWARD.md).
+
+Исправленный отдельный RTGI sweep `70ae2d0` прошёл до
+запрошенной контрольной точки первого turn. Из архивного
+конфига убраны четыре неподдерживаемых Hi-Z поля, 27
+остальных полей и значения RTGI подтверждены по точному
+бинарнику и пинам. Получены 2 598 snapshots без dropped
+и 2 356 измеренных moving rows. 23 поколения имеют
+совпавшие GPU receipts BLAS/TLAS/atlas init/trace и свой
+физический atlas. Максимум по помеченным классам:
+108,16 МиБ суммарно, BLAS 306 464 Б, TLAS 25 856 Б,
+irradiance atlas 34 288 Б. Это диагностическая серия
+allocator на пути до первого turn. Она не заменяет
+ordinary timing полного маршрута или проверку памяти
+всех ресурсов пакета.
+[Пин и запуск](../../../artifacts/lighting/allocator-rtgi-sweep-70ae2d0/preflight-receipt.json) ·
+[Memory](../../../artifacts/lighting/allocator-rtgi-sweep-70ae2d0/rtgi-sweep-261123-060233-554/rtgi-sweep/memory/memory_report.json) ·
+[Физические поколения](../../../artifacts/lighting/allocator-rtgi-sweep-70ae2d0/rtgi-sweep-261123-060233-554/rtgi-sweep/memory/arm-receipt.json).
+
+### Следующая интеграция
+
+- `61bc1db`: подготовка C2/C3 после current instance и
+  preprocess bindings. Диагностика показывает, сколько
+  фактических phase items соответствуют admitted claims,
+  и конкретную причину отказа по физическому draw. В
+  первой Coastal записи cache claims имел min/median/max
+  14/30/41. Даже 41 полностью подтверждённый прямой draw
+  покрыл бы менее 0,9% команд C2 и 0,13% C3 при сохраняемой
+  геометрии. Нужен повторно используемый точный каталог по
+  актам публикации/отзыва residency, а затем независимая
+  проверка масок и себестоимости фактически снятой работы.
+  [Исправленный native witness](../../../artifacts/lighting/shadows/optical-c2c3/README.md).
+- `cfaa50f`: опциональный hardware shadow для
+  подтверждённой непрозрачной области основного глаза.
+  Заимствует физические TLAS, поверхности, нормали и
+  unknown volumes из GI. Не использует результат до
+  подтверждения submission, space и page generation.
+  Вне заявленной области, при неизвестном сегменте и
+  несоответствии depth остаётся stock visibility.
+  Native fixture проверяет physical rays и linear HDR для offscreen
+  blocker и отзыва живого кастера. Это узкий RT pilot.
+  [Команда и контракт](rt-sun/README.md).
+- `eb55f3a`: подготовка приватной authored GI сцены и
+  atlas параллельно readiness комнаты. Существующие gates
+  остаются перед GPU trace и публикацией. Физическая
+  инвентаризация наблюдает приватную allocation с её
+  создания. Претензия на улучшение cut требует новой
+  matched пары с `RayGroupAdaptive` и `RayGroupPrepared`.
+  [Точный baseline и native ABBA](gi/WALL.md).
+- `78ee845`: запуск AO capture валидирует разрешённый
+  quality profile после VFS override. Добавлен CPU тест
+  editor save → pack/loose → CLI. Смена пользовательского
+  preset в живом renderer и последующий native restart
+  остаются отдельной проверкой.
+  [Аудит сохранения](../../../artifacts/lighting/settings-profile-launch/README.md).
+- `b2d5f62`: four-tap half VBAO расширяет footprint
+  вокруг собственного 2×2 блока, меняя ось по subpixel
+  phase. Depth/normal gates и full path сохранены. Replay
+  на точных GPU guides `70ae2d0` дал wide rock motion
+  0,17609/0,17471 при лимитах 0,18164/0,17889. Оба
+  разрешения прошли исходные пороги в replay. Требуются
+  независимый нативный дубль, raw guide match и 0,45 мс.
+  [Кандидат и пины](../../../artifacts/lighting/ao-contact/ALTERNATING_CROSS.md).
+
+В сборке `b2d5f62` прозрачная фаза возвращала пару
+entity/item из `IndexMap`. `b074949` берёт значения
+того же физического phase без ключей. Выпуск
+`b074949b3b12e5fda3f96d181e9a3866b9aa4cb1` снова
+строится. Парсер нового последовательного native driver
+и пины AO fixtures прошли preflight. Проверки идут после
+успешной компиляции. Отдельные memory и quality артефакты
+предыдущего выпуска сохранены.
+[Сборка](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/build.log) ·
+[Native driver](../../../artifacts/lighting/integration-base/run-b074949-quality.ps1).
+
+### Нативная серия b074949
+
+Release собран за 6:31. В первом CPU-прогоне прошли
+327 viewer tests, три ignored и один отказ тестовой
+сцены ray-draw. Изолированный fixture создал действительный
+`MeshStream` и передал его в bind, но не установил
+ресурс до нового точного LOD0 запроса.
+`7b8e2e3` добавляет этот ресурс только тесту.
+Повтор полного CPU suite на исправленном fixture остаётся
+открыт. Тест сохранённого VFS quality profile прошёл.
+Нативные сценарии используют исходный неизменённый
+бинарник `b074949`.
+[CPU](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/tests.log) ·
+[Пин](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/binary.json).
+
+- Физические C2/C3 D32 примеры снова прошли.
+  [C2](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/quality-261123-061819-187/overlay-c2.json) ·
+  [C3](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/quality-261123-061819-187/overlay-c3.json).
+- На Coastal `B-261123-061821-839` 468 полных подготовок
+  C2/C3, CPU median 1,924 мс. У C2 из 4 681 элементов
+  реальной фазы пересечений с claims нет. В C3 из 32 964
+  элементов совпали все предложенные групповые claims
+  (14–41, медиана 32). Каждый отвергнут на effective
+  shadow LOD. Повторных draw и overlay activation ноль.
+  Файл точного caster witness теперь присутствует.
+  Следующее направление — постоянные строго отзываемые
+  claims по группам, затем представление атласа с проверкой
+  фактического теневого LOD, alpha policy и оптики.
+  [Нативный B](../../../artifacts/lighting/shadows/optical-c2c3/B-261123-061821-839/viewer.stderr.log).
+- Hardware RT sun fixture на RTX 4070 Vulkan подтвердил
+  actual packed offscreen blocker, lit control и linear
+  HDR main pass. Receiver 0,17761 при control 0,63037.
+  После live отзыва кастера поле выбора стало пустым и
+  receiver 0,62988, контроль 0,63037. Это узкая область
+  сертифицированных opaque LOD0 рисований. Цена «0,35 мс»
+  в конфиге является admission estimate. Нужны GPU timing
+  полных расходов и покрытие остальных режимов.
+  [Linear HDR и ray witness](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/quality-261123-061819-187/rt-sun/pixels/receiver.json).
+- Нативная half VBAO quality прошла на 3440×1440 и
+  960×720 без изменения порогов. Широкие half rock
+  motion 0,176105/0,174704, alpha-hole motion
+  0,063797/0,068450. Grass изменил 12 211 near pixels
+  и ноль open samples. Малый rock motion 0,164908/
+  0,162019. Simulated four-guide reconstruction на
+  физических тех же frame/normal/depth inputs совпала
+  с GPU с max abs 0,000489. Аналитические planar
+  witnesses прошли. Inclusive GPU предел 0,45 мс
+  всё ещё требует matched ordinary DLAA замера.
+  [3440](../../../artifacts/lighting/ao-contact/ao-alternating-cross-3440/report.json) ·
+  [960](../../../artifacts/lighting/ao-contact/ao-alternating-cross-960/report.json) ·
+  [Raw guide replay](../../../artifacts/lighting/ao-contact/ao-alternating-cross-3440/guide-replay.json).
+
+`7cebf27` подготовил native editor profile save/restart
+через общий apply/save, с одним доказанным GPU-кадром и
+теми же requested/effective значениями после четырёх
+отдельных запусков. Сборка и native ещё нужны.
+`fb4fc8d` добавил точную GPU attribution реального
+overlay encode с cascade, atlas generation, raw ticks
+и submit scope. Partial draws учитываются по фактическим
+командам. Лог без физического интервала остаётся
+`unobserved`. Пять тестов редьюсера прошли; runtime
+код требует сборки и positive pass.
+[Profile witness](settings/verify_profile.ps1) ·
+[Отрицательный overlay ledger](../../../artifacts/lighting/shadows/optical-c2c3/B-261123-061821-839/overlay-ledger/report.json).
+
+Обе GI серии записаны на одном `b074949`.
+`RayGroupAdaptive` и `RayGroupPrepared` сохранили HDR
+transfer и точное владение во всех arms. В контроле
+Turned 264,0–281,3 мс, Reopened 276,2–277,2 мс.
+Prepared дал 246,5–247,4 и 241,8–243,0 мс. На всех
+четырёх arms проходят первые 250 мс и 1 с устойчивости
+этого fixture. Private scene подготовлена за 43,3–48,2
+мс, физический atlas за 59,4–64,3 мс. Обычный
+admission перед GPU остаётся 126,3–131,8 мс, стабильные
+восемь отсчётов достигнуты не позднее 597,5 мс.
+Это приёмка восстановления в editor wall / portal
+условиях. Стоимость и покрытие движущегося открытого
+GI по всему пакету требуют отдельного evidence.
+[Adaptive](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/quality-261123-061819-187/gi-RayGroupAdaptive/comparison.json) ·
+[Prepared](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/quality-261123-061819-187/gi-RayGroupPrepared/comparison.json) ·
+[Стадии](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/quality-261123-061819-187/gi-stages.log).
+
+Frozen contact захват закончился с viewer exit 0.
+PowerShell раскрыл один `--forward` как набор символов
+вызова Python. Более существенный предел raw: сравнение
+layout descriptors принимало отличающуюся debug label
+за несовместимый layout, поэтому compiled-off отсутствует.
+В раннем opaque receipt ещё нет terrain, в transparent
+виден actual water pipeline. Для замера требуются
+ready-frame draw receipts и действительно отключённая
+permutation всех заявленных путей.
+[Native exits](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/quality-261123-061819-187/exits.json) ·
+[Contact log](../../../artifacts/lighting/integration-base/release-b074949b3b12e5fda3f96d181e9a3866b9aa4cb1/quality-261123-061819-187/contact-three-phases/viewer.stderr.log).
+
+После нативной AO quality запущены два встречных блока
+matched AO/contact на том же `b074949` при 3440×1440
+DLAA без guide export. Анализ сохраняет prepass,
+dedicated AO и применение в shading, а также повторы
+off/off и both/both.
+[Конфиги matched серии](../../../artifacts/lighting/ao-contact/budget-alternating-b074949/inputs.json).
