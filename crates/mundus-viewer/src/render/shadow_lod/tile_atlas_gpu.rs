@@ -1,0 +1,234 @@
+//! Render ownership for the shared static directional depth array.
+
+use super::{
+    tile_atlas::{
+        AtlasLayout, LightDepthRange, ResidentTile, StageUnavailable, TileAtlas, TileProjection,
+        TileStage,
+    },
+    tile_coverage::{ReceiverFootprint, TileCoord, TileGrid},
+    tile_pages::{CalibratedTileCost, TilePages},
+};
+use bevy::render::{
+    render_phase::TrackedRenderPass,
+    render_resource::{
+        Extent3d, LoadOp, Operations, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+        RenderPassTimestampWrites, StoreOp, Texture, TextureDescriptor, TextureDimension,
+        TextureFormat, TextureId, TextureUsages, TextureView, TextureViewDescriptor,
+        TextureViewDimension,
+    },
+    renderer::{RenderContext, RenderDevice, RenderQueue},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+struct Completion {
+    stage: TileStage,
+    complete: bool,
+    signaled: Arc<AtomicBool>,
+}
+
+pub struct EncodedTile {
+    stage: TileStage,
+    complete: bool,
+}
+
+pub struct StaticTileAtlas {
+    slots: TileAtlas,
+    texture: Texture,
+    queue: RenderQueue,
+    receiver_view: TextureView,
+    encoded: BTreeSet<u32>,
+    submitted: BTreeMap<u32, Completion>,
+    latest_reader: u64,
+    signaled_reader: Arc<AtomicU64>,
+}
+
+impl StaticTileAtlas {
+    pub fn new(
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        grid: Arc<TileGrid>,
+        layout: AtlasLayout,
+        staging_bytes: u64,
+    ) -> Option<Self> {
+        let limits = device.limits();
+        if layout.side() > limits.max_texture_dimension_2d
+            || layout.layers() > limits.max_texture_array_layers
+        {
+            return None;
+        }
+        let slots = TileAtlas::new(grid, layout, staging_bytes)?;
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("mundus_static_sun_tile_depth_atlas"),
+            size: Extent3d {
+                width: layout.side(),
+                height: layout.side(),
+                depth_or_array_layers: layout.layers(),
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let receiver_view = texture.create_view(&TextureViewDescriptor {
+            label: Some("mundus_static_sun_receiver_depth_array"),
+            dimension: Some(TextureViewDimension::D2Array),
+            usage: Some(TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        });
+        Some(Self {
+            slots,
+            texture,
+            queue: queue.clone(),
+            receiver_view,
+            encoded: BTreeSet::new(),
+            submitted: BTreeMap::new(),
+            latest_reader: 0,
+            signaled_reader: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    pub fn texture_id(&self) -> TextureId {
+        self.texture.id()
+    }
+
+    pub fn reserve<Id: Copy + Ord>(
+        &mut self,
+        tile: TileCoord,
+        receiver_depth: LightDepthRange,
+        catalog: &TilePages<Id>,
+        cost: Option<CalibratedTileCost>,
+        remaining: &mut Duration,
+    ) -> Result<TileStage, StageUnavailable> {
+        self.slots
+            .reserve(tile, receiver_depth, catalog, cost, remaining)
+    }
+
+    /// Check the receipt just before encoding. Revocation after encoding is
+    /// checked again when the actual GPU callback is polled.
+    pub fn encode<'w, Id: Copy + Ord>(
+        &mut self,
+        ctx: &'w mut RenderContext,
+        stage: &TileStage,
+        catalog: &TilePages<Id>,
+        timing: Option<RenderPassTimestampWrites<'_>>,
+        record: impl FnOnce(&mut TrackedRenderPass<'w>, TileProjection) -> bool,
+    ) -> Option<EncodedTile> {
+        let (layer, projection) = self.slots.target(stage, catalog)?;
+        if !self.encoded.insert(layer) {
+            return None;
+        }
+        let view = self.texture.create_view(&TextureViewDescriptor {
+            label: Some("mundus_static_sun_staging_layer"),
+            dimension: Some(TextureViewDimension::D2),
+            usage: Some(TextureUsages::RENDER_ATTACHMENT),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("mundus_static_sun_tile_stage"),
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &view,
+                depth_ops: Some(Operations {
+                    load: LoadOp::Clear(0.),
+                    store: StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: timing,
+            ..Default::default()
+        });
+        let complete = record(&mut pass, projection);
+        Some(EncodedTile {
+            stage: stage.clone(),
+            complete,
+        })
+    }
+
+    /// Call after submitting all the recorded draws for this stage. The callback
+    /// owns a signal that is set only when all preceding commands have finished.
+    pub fn acknowledge_after_submit(&mut self, encoded: EncodedTile) {
+        let EncodedTile { stage, complete } = encoded;
+        let layer = stage.layer();
+        if !self.slots.owns_stage(&stage) || self.submitted.contains_key(&layer) {
+            return;
+        }
+        let signaled = Arc::new(AtomicBool::new(false));
+        self.submitted.insert(
+            layer,
+            Completion {
+                stage,
+                complete,
+                signaled: signaled.clone(),
+            },
+        );
+        self.queue.on_submitted_work_done(move || {
+            signaled.store(true, Ordering::Release);
+        });
+    }
+
+    /// Discard a stage whose commands will never be submitted.
+    pub fn cancel<Id: Copy + Ord>(&mut self, stage: TileStage, catalog: &TilePages<Id>) {
+        if !self.encoded.contains(&stage.layer()) {
+            self.slots.acknowledge(stage, catalog, false);
+        }
+    }
+
+    /// Check every guarded tile before exposing the texture and matching table.
+    /// Submission serials increase in the same order as the owning queue.
+    pub fn receiver<Id: Copy + Ord>(
+        &mut self,
+        footprint: &ReceiverFootprint<'_>,
+        filter_apron: u32,
+        catalog: &TilePages<Id>,
+        submission: u64,
+    ) -> Option<(&TextureView, Vec<ResidentTile>)> {
+        if submission <= self.latest_reader {
+            return None;
+        }
+        let table = self
+            .slots
+            .receiver_table(footprint, filter_apron, catalog, submission)?;
+        Some((&self.receiver_view, table))
+    }
+
+    pub fn acknowledge_readers_after_submit(&mut self, submission: u64) {
+        if submission <= self.latest_reader {
+            return;
+        }
+        self.latest_reader = submission;
+        let signaled = self.signaled_reader.clone();
+        self.queue.on_submitted_work_done(move || {
+            signaled.fetch_max(submission, Ordering::AcqRel);
+        });
+    }
+
+    pub fn retire(&mut self, tile: TileCoord) {
+        self.slots.retire(tile);
+    }
+
+    /// Drain after polling the owning device. Only the current catalog is
+    /// consulted for publication, even if the recorded work had an older catalog.
+    pub fn apply_completions<Id: Copy + Ord>(&mut self, catalog: &TilePages<Id>) {
+        self.slots
+            .retire_completed(self.signaled_reader.load(Ordering::Acquire));
+        self.submitted.retain(|layer, completion| {
+            if !completion.signaled.load(Ordering::Acquire) {
+                return true;
+            }
+            self.slots
+                .acknowledge(completion.stage.clone(), catalog, completion.complete);
+            self.encoded.remove(layer);
+            false
+        });
+    }
+}

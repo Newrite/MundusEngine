@@ -101,6 +101,7 @@ pub struct TileGrid {
     // Positive Z points toward the sun. The grid has a fixed world origin.
     axes: [Point; 3],
     tile_meters: f64,
+    tile_texels: u32,
     tile_limit: u64,
 }
 
@@ -126,6 +127,7 @@ impl TileGrid {
         Ok(Self {
             axes: [right, cross(up_sun, right), up_sun],
             tile_meters,
+            tile_texels,
             tile_limit,
         })
     }
@@ -152,7 +154,63 @@ impl TileGrid {
         bounds: WorldBounds,
         apron_meters: f64,
     ) -> Result<TileRect, CoverageError> {
-        self.cover(&self.project(&bounds.corners(), apron_meters)?)
+        Ok(self.caster_coverage(bounds, apron_meters)?.0)
+    }
+
+    pub(crate) fn caster_coverage(
+        &self,
+        bounds: WorldBounds,
+        apron_meters: f64,
+    ) -> Result<(TileRect, [f64; 2]), CoverageError> {
+        let bounds = self.project(&bounds.corners(), apron_meters)?;
+        Ok((self.cover(&bounds)?, [bounds.min[2], bounds.max[2]]))
+    }
+
+    pub(crate) fn texel_meters(&self) -> f64 {
+        self.tile_meters / f64::from(self.tile_texels)
+    }
+
+    pub(crate) fn tile_texels(&self) -> u32 {
+        self.tile_texels
+    }
+
+    pub(crate) fn tile_projection(
+        &self,
+        tile: TileCoord,
+        apron: u32,
+        [low, high]: [f64; 2],
+    ) -> Option<[f32; 16]> {
+        let [x, y, z] = self.axes;
+        let apron_meters = f64::from(apron) * self.texel_meters();
+        let xy = 2. / (self.tile_meters + 2. * apron_meters);
+        let depth = 1. / (high - low);
+        let center_x = (f64::from(tile.x) + 0.5) * self.tile_meters;
+        let center_y = (f64::from(tile.y) + 0.5) * self.tile_meters;
+        let matrix = [
+            x[0] * xy,
+            y[0] * xy,
+            z[0] * depth,
+            0.,
+            x[1] * xy,
+            y[1] * xy,
+            z[1] * depth,
+            0.,
+            x[2] * xy,
+            y[2] * xy,
+            z[2] * depth,
+            0.,
+            -center_x * xy,
+            -center_y * xy,
+            -low * depth,
+            1.,
+        ]
+        .map(|entry| entry as f32);
+        (low < high
+            && xy > 0.
+            && depth > 0.
+            && (0..3).all(|row| (0..3).any(|col| matrix[4 * col + row] != 0.))
+            && matrix.into_iter().all(f32::is_finite))
+        .then_some(matrix)
     }
 
     fn project(&self, points: &[Point], guard: f64) -> Result<LightBounds, CoverageError> {
@@ -224,6 +282,14 @@ pub struct ReceiverFootprint<'a> {
 impl ReceiverFootprint<'_> {
     pub fn tiles(&self) -> TileRect {
         self.tiles
+    }
+
+    pub(crate) fn grid(&self) -> &TileGrid {
+        self.grid
+    }
+
+    pub(crate) fn depth(&self) -> [f64; 2] {
+        [self.bounds.min[2], self.bounds.max[2]]
     }
 
     /// Reject only complete projected separations or wholly down-sun casters.
