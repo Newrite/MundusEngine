@@ -543,6 +543,16 @@ pub(super) fn update(
     if let Some(span) = tlas_span {
         span.end(encoder);
     }
+    recording.shared_scene(|| super::timing::SharedSceneBuild {
+        job: job.id,
+        blas_built: build.created,
+        blas_referenced: room.products.len(),
+        tlas_instances: room.instances.len(),
+        handles: super::timing::handles(&tlas, &materials, &normals, &unknown),
+        surface_bytes: materials.size(),
+        normal_bytes: normals.size(),
+        unknown_bytes: unknown.size(),
+    });
     if let Some(mut shared) = shared_sun {
         shared.stage(encoder, job, tlas, materials, normals, unknown);
     }
