@@ -4,8 +4,8 @@ use super::{
     super::{
         tile_atlas_gpu::TileReceiverArm,
         tile_coverage::WorldBounds,
+        tile_group_proofs::CookedGroupProofs,
         tile_optics::{far_receiver_corners, receiver_guard},
-        tile_payload::{CasterAlpha, CasterGeometry},
         tile_receiver::ReceiverTable,
     },
     Upload,
@@ -18,8 +18,8 @@ use bevy::{
     diagnostic::FrameCount,
     light::ShadowFilteringMethod,
     pbr::{
-        ExtractedDirectionalLight, LightEntity, OpaqueShadowSource, PrepareStaticMeshInstances,
-        PreparedShadowOverlay, ShadowOverlayTarget, ShadowOverlayView, StaticMeshInstances,
+        ExtractedDirectionalLight, LightEntity, PrepareStaticMeshInstances, PreparedShadowOverlay,
+        ShadowOverlayTarget, ShadowOverlayView, StaticMeshInstanceBuffers, StaticMeshInstances,
         StaticSunTileBindings, ViewLightEntities, ViewShadowBindings,
         check_views_need_specialization, prepare_mesh_view_bind_groups,
         prepare_preprocess_bind_groups,
@@ -29,12 +29,11 @@ use bevy::{
         Extract, ExtractSchedule, Render, RenderSystems,
         camera::{ExtractedCamera, TemporalJitter},
         render_resource::{
-            BufferInitDescriptor, BufferUsages, Extent3d, Face, Texture, TextureDescriptor,
+            BufferInitDescriptor, BufferUsages, Extent3d, Texture, TextureDescriptor,
             TextureDimension, TextureFormat, TextureId, TextureUsages, TextureView,
             TextureViewDescriptor, TextureViewDimension,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
-        sync_world::MainEntityHashMap,
         view::ExtractedView,
     },
 };
@@ -55,7 +54,7 @@ pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
         overlay: None,
         retiring: None,
         rejected: None,
-        claims: MainEntityHashMap::default(),
+        claims: CookedGroupProofs::default(),
         revoke_for_proof: std::env::var_os("MUNDUS_STATIC_SUN_OPTICAL_REVOKE").as_deref()
             == Some(std::ffi::OsStr::new("1")),
     });
@@ -90,114 +89,48 @@ struct Optics {
     overlay: Option<Overlay>,
     retiring: Option<Retiring>,
     rejected: Option<&'static str>,
-    claims: MainEntityHashMap<OpaqueShadowSource>,
+    claims: CookedGroupProofs,
     revoke_for_proof: bool,
-}
-
-struct GroupClaim {
-    source: OpaqueShadowSource,
-    count: u32,
-    complete: bool,
 }
 
 fn collect_claims(
     stream: Extract<Res<Stream>>,
     geometry: Extract<Res<MeshStream>>,
-    materials: Extract<Res<Assets<StandardMaterial>>>,
-    instances: Extract<Query<(&GlobalTransform, &StaticMeshInstances)>>,
+    instances: Extract<Query<&StaticMeshInstances>>,
     upload: Res<Upload>,
     mut lane: ResMut<Optics>,
 ) {
-    lane.claims.clear();
-    let (Some(arena), Some(scene), Some(eye)) = (&upload.resident, &upload.wanted, upload.eye)
-    else {
+    lane.claims.suspend();
+    let (Some(arena), Some(scene), Some(eye), Some(producer)) = (
+        &upload.resident,
+        &upload.wanted,
+        upload.eye,
+        &upload.producer,
+    ) else {
         return;
     };
-    if upload.producer.is_none()
-        || upload.current_rays.is_none()
-        || upload.current_rays != upload.projected_rays
-    {
+    if upload.current_rays.is_none() || upload.current_rays != upload.projected_rays {
         return;
     }
     let space = &scene.placements.space().id;
     let Some(pages) = stream.cooked_shadow_pages(space, scene.room, &scene.placements, eye) else {
         return;
     };
+    let memory_budget =
+        u64::from(upload.settings.packet_bytes.get()).saturating_sub(arena.payloads.bytes());
+    let time_budget = Duration::from_micros(u64::from(lane.policy.membership_budget_us.get()));
     let start = Instant::now();
-    let budget = Duration::from_micros(u64::from(lane.policy.membership_budget_us.get()));
-    for page in pages {
-        if start.elapsed() >= budget {
-            break;
-        }
-        let Some(packet) = arena.payloads.current_payload(page) else {
-            continue;
-        };
-        let Some(members) =
-            stream.cooked_shadow_members(space, scene.room, &scene.placements, page, eye)
-        else {
-            continue;
-        };
-        let mut groups = MainEntityHashMap::<GroupClaim>::default();
-        for item in members {
-            if start.elapsed() >= budget {
-                break;
-            }
-            let Some(mesh) = item.mesh else {
-                continue;
-            };
-            if item.num_members < 2 {
-                continue;
-            }
-            let claim = groups
-                .entry(item.entity.into())
-                .or_insert_with(|| GroupClaim {
-                    source: OpaqueShadowSource {
-                        mesh,
-                        material: item.material,
-                        members: item.num_members,
-                    },
-                    count: 0,
-                    complete: true,
-                });
-            if !claim.complete {
-                continue;
-            }
-            claim.complete = (|| {
-                let (key, pose) = packet.caster(item.ordinal)?;
-                let CasterGeometry::Mesh(slot) = key.geometry else {
-                    return None;
-                };
-                let (tier, selected) = geometry.selected(slot)?;
-                let material = materials.get(item.material)?;
-                let (group, poses) = instances.get(item.entity).ok()?;
-                let affine = crate::transform(pose).compute_affine();
-                (key.alpha == CasterAlpha::Opaque
-                    && claim.source.mesh == mesh
-                    && claim.source.material == item.material
-                    && claim.source.members == item.num_members
-                    && selected.id() == mesh
-                    && tier.level == 0
-                    && pose == item.record.pose
-                    && material.alpha_mode == AlphaMode::Opaque
-                    && material.cull_mode == Some(Face::Back)
-                    && !material.double_sided
-                    && group.to_matrix() == Mat4::IDENTITY
-                    && affine.matrix3.determinant() > 0.
-                    && poses.transforms().len() == item.num_members as usize
-                    && poses.transforms().get(claim.count as usize) == Some(&affine))
-                .then_some(())
-            })()
-            .is_some();
-            claim.count += 1;
-        }
-        lane.claims
-            .extend(groups.into_iter().filter_map(|(entity, claim)| {
-                (claim.complete && claim.count == claim.source.members)
-                    .then_some((entity, claim.source))
-            }));
-    }
+    lane.claims.publish(
+        (producer.identity().0, eye),
+        &pages,
+        arena,
+        &geometry,
+        &instances,
+        memory_budget,
+        time_budget,
+    );
     debug!(
-        groups = lane.claims.len(),
+        groups = lane.claims.count(),
         elapsed_us = start.elapsed().as_micros() as u64,
         "current cooked sun opaque group proofs"
     );
@@ -407,16 +340,17 @@ fn prepare_frame(
         return Err("receiver table CPU preparation exceeded its time budget");
     }
 
-    if lane.claims.is_empty() {
+    if lane.claims.count() == 0 {
         return Err("no current cooked opaque group claims");
     }
+    let models = world.resource::<StaticMeshInstanceBuffers>();
     let make_pass = |view: &ShadowOverlayView| {
         PreparedShadowOverlay::prepare(
             world,
             view.view,
             atlas.0,
             budget.checked_sub(started.elapsed())?,
-            |entity| lane.claims.get(&entity).copied(),
+            |entity| lane.claims.claim(models, entity),
         )
     };
     let c2 = make_pass(&views[0])
@@ -429,7 +363,7 @@ fn prepare_frame(
     if c2.eligible_draw_count() == 0 || c3.eligible_draw_count() == 0 {
         debug!(
             frame = views[0].frame,
-            claims = lane.claims.len(),
+            claims = lane.claims.count(),
             proven_opaque_c2 = c2.eligible_draw_count(),
             proven_opaque_c3 = c3.eligible_draw_count(),
             c2 = ?c2.census(),
@@ -617,6 +551,25 @@ fn record_comparison(
         return;
     }
     let started = Instant::now();
+    let models = world.resource::<StaticMeshInstanceBuffers>();
+    let claims = &world.resource::<Optics>().claims;
+    let claims_current = || {
+        receiver
+            .passes
+            .iter()
+            .flat_map(PreparedShadowOverlay::source_claims)
+            .all(|(entity, expected)| {
+                started.elapsed() < receiver.deadline
+                    && claims.claim(models, entity) == Some(expected)
+            })
+    };
+    if !claims_current() {
+        debug!(
+            frame = receiver.frame,
+            "cooked sun overlay source membership was no longer current"
+        );
+        return;
+    }
     // Exercise the same stale-generation gate after real preflight and before any
     // private draw in the native control. The table still selects nothing.
     let target_generation = if receiver.revoke_for_proof {
@@ -663,7 +616,7 @@ fn record_comparison(
             excluded = receipt.excluded, draw_commands = receipt.commands.draws,
             encode_us = receipt.encode_time.as_micros() as u64, "cooked sun optical overlay layer recorded");
     }
-    if started.elapsed() >= receiver.deadline {
+    if !claims_current() {
         return;
     }
     receiver.arm.record(&mut ctx);

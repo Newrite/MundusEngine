@@ -23,10 +23,10 @@ use bevy_render::{
         PhaseItemExtraIndex, PreparedBinnedItemKind, ViewBinnedRenderPhases,
     },
     render_resource::{
-        BindGroupId, BufferId, IndexFormat, LoadOp, Operations, PipelineCache,
-        RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPassTimestampWrites,
-        RenderPipelineId, StoreOp, Texture, TextureAspect, TextureDimension, TextureId,
-        TextureUsages, TextureViewDescriptor, TextureViewDimension,
+        BindGroupId, BufferId, Face, FrontFace, IndexFormat, LoadOp, Operations, PipelineCache,
+        PrimitiveTopology, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+        RenderPassTimestampWrites, RenderPipelineId, StoreOp, Texture, TextureAspect,
+        TextureDimension, TextureId, TextureUsages, TextureViewDescriptor, TextureViewDimension,
     },
     renderer::RenderContext,
     sync_world::{MainEntity, MainEntityHashMap},
@@ -143,7 +143,7 @@ impl ShadowOverlayView {
 /// A current cooked/atlas source claim supplied by the owning renderer policy.
 /// The owner must attest every member of this group, including its ordered
 /// poses, and keep that atlas generation current when replaying this plan.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OpaqueShadowSource {
     pub mesh: AssetId<Mesh>,
     pub material: AssetId<StandardMaterial>,
@@ -266,6 +266,12 @@ impl PreparedShadowOverlay {
 
     pub fn eligible_draw_count(&self) -> usize {
         self.draws.len()
+    }
+
+    pub fn source_claims(&self) -> impl Iterator<Item = (MainEntity, OpaqueShadowSource)> + '_ {
+        self.draws
+            .iter()
+            .map(|(&entity, (claim, _))| (entity, *claim))
     }
 
     pub fn census(&self) -> ShadowOverlayCensus {
@@ -498,6 +504,19 @@ fn opaque_draw(
     }
 
     let pipelines = world.get_resource::<PipelineCache>().ok_or(Pipeline)?;
+    let pipeline = pipelines
+        .get_render_pipeline(key.pipeline)
+        .ok_or(Pipeline)?;
+    let descriptor = pipelines.get_render_pipeline_descriptor(key.pipeline);
+    if descriptor.primitive.cull_mode != Some(Face::Back)
+        || descriptor.primitive.front_face != FrontFace::Ccw
+        || descriptor.primitive.topology != PrimitiveTopology::TriangleList
+        || !descriptor.depth_stencil.as_ref().is_some_and(|depth| {
+            depth.bias.constant == 0 && depth.bias.slope_scale == 0. && depth.bias.clamp == 0.
+        })
+    {
+        return Err(Pipeline);
+    }
     let support = world
         .get_resource::<bevy_render::batching::gpu_preprocessing::GpuPreprocessingSupport>()
         .ok_or(Preprocessing)?;
@@ -582,10 +601,7 @@ fn opaque_draw(
         material: source.material,
         command: key.draw_function,
         cached_pipeline: key.pipeline,
-        pipeline: pipelines
-            .get_render_pipeline(key.pipeline)
-            .ok_or(Pipeline)?
-            .id(),
+        pipeline: pipeline.id(),
         material_binding,
         model_binding: model.id(),
         phase_range: item.batch_range().clone(),
