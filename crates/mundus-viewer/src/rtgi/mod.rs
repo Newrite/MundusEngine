@@ -252,6 +252,10 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
                 .before(drive),
         );
     } else if settings.receiver.is_some() {
+        if settings.receiver.is_some_and(|s| s.hdr_deferred_probe) {
+            app.sub_app_mut(RenderApp)
+                .init_resource::<crate::render::viewport_depth::DeferredProbeReadback>();
+        }
         crate::render::viewport_depth::install(app);
         view::install_flight_receipt(app);
         app.init_resource::<receiver::Receiver>()
