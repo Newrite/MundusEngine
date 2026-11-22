@@ -106,6 +106,7 @@ enum Layer {
 #[derive(Debug, PartialEq, Eq)]
 pub enum StageUnavailable {
     Projection,
+    EmptyCoverage,
     AtlasFull,
     Pending(Pending),
 }
@@ -115,6 +116,12 @@ pub struct ResidentTile {
     pub tile: TileCoord,
     pub layer: u32,
     pub projection: TileProjection,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ReceiverTile {
+    Empty(TileCoord),
+    Resident(ResidentTile),
 }
 
 pub struct TileAtlas {
@@ -151,6 +158,9 @@ impl TileAtlas {
     ) -> Result<TileStage, StageUnavailable> {
         if !catalog.covers_grid(&self.grid, self.layout.apron) {
             return Err(StageUnavailable::Projection);
+        }
+        if catalog.known_empty(tile) {
+            return Err(StageUnavailable::EmptyCoverage);
         }
         let layer = self
             .layers
@@ -278,13 +288,12 @@ impl TileAtlas {
         filter_apron: u32,
         catalog: &TilePages<Id>,
         submission: u64,
-    ) -> Option<Vec<ResidentTile>> {
+    ) -> Option<Vec<ReceiverTile>> {
         let tiles = footprint.tiles();
         if !std::ptr::eq(footprint.grid(), &*self.grid)
             || !catalog.covers_grid(&self.grid, self.layout.apron)
             || filter_apron > self.layout.apron
             || submission <= self.completed_submission
-            || tiles.count() > u64::from(self.layout.layers)
         {
             return None;
         }
@@ -293,22 +302,32 @@ impl TileAtlas {
             min: low,
             max: high,
         };
-        let table = tiles
-            .iter()
-            .map(|tile| {
-                let layer = *self.resident.get(&tile)?;
-                let Layer::Resident(resident) = &self.layers[layer as usize] else {
-                    return None;
-                };
-                (resident.projection.depth.covers(depth) && resident.completion.current(catalog))
-                    .then_some(ResidentTile {
-                        tile,
-                        layer,
-                        projection: resident.projection,
-                    })
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact(usize::try_from(tiles.count()).ok()?)
+            .ok()?;
+        for tile in tiles.iter() {
+            if catalog.known_empty(tile) {
+                table.push(ReceiverTile::Empty(tile));
+                continue;
+            }
+            let layer = *self.resident.get(&tile)?;
+            let Layer::Resident(resident) = &self.layers[layer as usize] else {
+                return None;
+            };
+            if !resident.projection.depth.covers(depth) || !resident.completion.current(catalog) {
+                return None;
+            }
+            table.push(ReceiverTile::Resident(ResidentTile {
+                tile,
+                layer,
+                projection: resident.projection,
+            }));
+        }
         for entry in &table {
+            let ReceiverTile::Resident(entry) = entry else {
+                continue;
+            };
             let Layer::Resident(resident) = &mut self.layers[entry.layer as usize] else {
                 unreachable!()
             };

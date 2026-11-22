@@ -105,6 +105,8 @@ The next staging gate needs physical page uploads and tighter per-tile caster bi
 
 The replay also coalesces the indexed page spans by the exact mesh, alpha texture and cutoff. Across the turn the candidate draw groups fell from 23/484 to 11/17 at p50/p95. Each checked tile preserved the same span and instance counts. This reduces draw preparation work while preserving the candidates for GPU culling.
 
+The exact catalog contains 79 nonempty rigid columns over the whole cooked space on the archived grid. The turn needs 72 of them and 58 empty columns. A certified-empty column carries a receiver table entry without a texture layer or clear pass. It becomes unknown on source revoke. An 80-layer 134² allocation is about 5.48 MiB of nominal D32 storage for this one grid. Prewarming the complete rigid grid is therefore practical to test during scene preparation. The costs of cooking, rasterizing and transitioning between sun grids still need native measurement.
+
 ## Packed caster compaction fixture
 
 The compaction fixture selects the densest and an empty column of the archived turn from the complete placement catalog. It prepares only those columns' cooked poses. The compute pass tests outward-bounded rigid geometry against the tile's actual X/Y clip rows and retains candidates within the filter apron. Each merged draw key has an exclusive output range. Readback detects duplicate indices, escaped ranges and false discards. The separate CPU comparison projects all eight conservative corners in f64. The five-degree control also classifies retained candidates wholly outside the eye frustum that may reach the receiver footprint.

@@ -78,11 +78,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut unique = BTreeSet::new();
     let mut touches = 0;
+    let mut empty_columns = 0;
     for tile in footprint.tiles().iter() {
         let pages = payloads
             .coverage()
             .required_pages(tile)
             .map_err(|e| fail(PayloadError::Catalog(e)))?;
+        if payloads.coverage().known_empty(tile) {
+            empty_columns += 1;
+        }
         for page in pages {
             unique.insert(page);
             touches += 1;
@@ -237,6 +241,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         unique.len(),
         payloads.bytes()
     );
+    let whole_space = payloads
+        .coverage()
+        .nonempty_columns()
+        .ok_or("incomplete published catalog")?
+        .len();
+    println!("known_empty_turn={empty_columns} world_nonempty_columns={whole_space}");
     println!(
         "fixed_alpha_textures={} fixed_alpha_bytes={alpha_bytes} sample_alpha_payload_read={alpha_read} sample_has_cutout={alpha_has_holes} gpu_tiles_published=0",
         alpha.len()

@@ -217,6 +217,14 @@ impl<Id: Copy + Ord> TilePages<Id> {
         self.page_links
     }
 
+    pub(crate) fn nonempty_columns(&self) -> Option<impl ExactSizeIterator<Item = TileCoord> + '_> {
+        matches!(self.state, CatalogState::Complete).then(|| self.columns.keys().copied())
+    }
+
+    pub(crate) fn known_empty(&self, tile: TileCoord) -> bool {
+        matches!(self.state, CatalogState::Complete) && !self.columns.contains_key(&tile)
+    }
+
     /// An edit without complete replacement bounds may influence even an empty
     /// column. Its prior catalog and every outstanding job become unusable.
     pub(crate) fn invalidate_source(&mut self) {
