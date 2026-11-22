@@ -310,9 +310,8 @@ fn capture(
     }
     let diagnostics = ctx.diagnostic_recorder();
     let encoder = ctx.command_encoder();
-    let span = diagnostics
-        .as_deref()
-        .time_span(encoder, "scene_cube_face_copy");
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(encoder, "scene_cube_face_copy");
     encoder.copy_texture_to_texture(
         src.as_image_copy(),
         TexelCopyTextureInfo {
