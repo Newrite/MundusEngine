@@ -39,8 +39,8 @@ use bevy_utils::prelude::default;
 use crate::{
     core_3d::CORE_3D_DEPTH_FORMAT,
     prepass::{
-        prepass_target_descriptors, MotionVectorPrepass, NormalPrepass, PreviousViewData,
-        PreviousViewUniforms,
+        prepass_target_descriptors, EarlyPrepassTimingHook, MotionVectorPrepass, NormalPrepass,
+        PreviousViewData, PreviousViewUniforms,
     },
     FullscreenShader,
 };
@@ -73,6 +73,11 @@ impl ExtractComponent<RenderApp> for NoBackgroundMotionVectors {
 /// Stores the background motion vectors pipeline ID on the camera entity. Used by the prepass node.
 #[derive(Component)]
 pub struct BackgroundMotionVectorsPipelineId(pub CachedRenderPipelineId);
+
+/// Diagnostic alternate prepared from the ordinary background motion pipeline.
+#[doc(hidden)]
+#[derive(Component)]
+pub struct BackgroundMotionWithoutNormals(pub CachedRenderPipelineId);
 
 /// Stores the background motion vectors bind group on the camera entity. Used by the prepass node.
 #[derive(Component)]
@@ -114,7 +119,8 @@ impl Plugin for BackgroundMotionVectorsPlugin {
         if !downlevel_flags.contains(BackgroundMotionVectorsPlugin::required_downlevel_flags()) {
             warn!(
                 "BackgroundMotionVectorsPlugin not loaded. GPU lacks support for required downlevel capability flags: {:?}.",
-                BackgroundMotionVectorsPlugin::required_downlevel_flags().difference(downlevel_flags)
+                BackgroundMotionVectorsPlugin::required_downlevel_flags()
+                    .difference(downlevel_flags)
             );
             return;
         }
@@ -230,6 +236,7 @@ fn cleanup_background_motion_vectors(
         commands.entity(entity).remove::<(
             BackgroundMotionVectorsPipelineId,
             BackgroundMotionVectorsBindGroup,
+            BackgroundMotionWithoutNormals,
         )>();
     }
 }
@@ -239,6 +246,7 @@ fn prepare_background_motion_vectors_pipelines(
     pipeline_cache: Res<PipelineCache>,
     mut pipelines: ResMut<SpecializedRenderPipelines<BackgroundMotionVectorsPipeline>>,
     pipeline: Res<BackgroundMotionVectorsPipeline>,
+    timing_hook: Option<Res<EarlyPrepassTimingHook>>,
     views: Query<
         (Entity, Has<NormalPrepass>, &Msaa),
         (
@@ -259,6 +267,19 @@ fn prepare_background_motion_vectors_pipelines(
         commands
             .entity(entity)
             .insert(BackgroundMotionVectorsPipelineId(id));
+        if timing_hook.is_some() && normal_prepass {
+            let without_normals = pipelines.specialize(
+                &pipeline_cache,
+                &pipeline,
+                BackgroundMotionVectorsPipelineKey {
+                    samples: msaa.samples(),
+                    normal_prepass: false,
+                },
+            );
+            commands
+                .entity(entity)
+                .insert(BackgroundMotionWithoutNormals(without_normals));
+        }
     }
 }
 

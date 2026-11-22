@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)] [string] $Evidence,
     [switch] $Forward,
     [switch] $AmbientOcclusion,
+    [switch] $NormalPrepass,
     [switch] $CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,7 @@ Confirm-Hash $fixed.harness $fixed.harness_sha256
 foreach ($mount in $fixed.mounts) { Confirm-Hash $mount.path $mount.sha256 }
 if ($binary.source -cnotmatch '^[0-9a-f]{40}$' -or $binary.tree -cnotmatch '^[0-9a-f]{40}$' -or
     $binary.dll.sha256 -ine $fixed.dll_sha256) { throw 'Wrong release or DLAA pin' }
+if ($NormalPrepass) { $AmbientOcclusion = $true }
 if ($Forward -and $AmbientOcclusion) { throw 'Select one replay effect' }
 if (-not ($settings.static_mesh_batch_deferred -and
     $settings.dlaa -and $settings.profiling.gpu_frame_timing -and $settings.profiling.gpu_pass_rows -and
@@ -47,7 +49,7 @@ $display = Get-CimInstance Win32_VideoController | Where-Object Name -like '*RTX
 if ($display.CurrentHorizontalResolution -ne 3440 -or $display.CurrentVerticalResolution -ne 1440 -or $display.CurrentRefreshRate -ne 120) {
     throw 'Expected RTX 4070 display mode 3440x1440 120 Hz'
 }
-$probes = @('MUNDUS_CONTACT_TIMING_PROBE','MUNDUS_CONTACT_FORWARD_TIMING_PROBE','MUNDUS_AO_SHADING_TIMING_PROBE','MUNDUS_CAPTURE_AO_GUIDES')
+$probes = @('MUNDUS_CONTACT_TIMING_PROBE','MUNDUS_CONTACT_FORWARD_TIMING_PROBE','MUNDUS_AO_SHADING_TIMING_PROBE','MUNDUS_CAPTURE_AO_GUIDES','MUNDUS_AO_NORMAL_PREPASS_TIMING_PROBE','MUNDUS_STATIC_SUN_OPTICAL_HOLD_SECONDS')
 $names = $probes + @('WGPU_BACKEND','MUNDUS_ROUTE_TRACY','RUST_LOG','MUNDUS_C3_DEPTH_PROBE','MUNDUS_C3_VALLEY_STILL_PNG')
 $saved = @{}
 foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -56,6 +58,10 @@ try {
     if ($AmbientOcclusion) { $env:MUNDUS_AO_SHADING_TIMING_PROBE = '1' }
     elseif ($Forward) { $env:MUNDUS_CONTACT_FORWARD_TIMING_PROBE = '1' }
     else { $env:MUNDUS_CONTACT_TIMING_PROBE = '1' }
+    if ($NormalPrepass) {
+        $env:MUNDUS_AO_NORMAL_PREPASS_TIMING_PROBE = '1'
+        $env:MUNDUS_STATIC_SUN_OPTICAL_HOLD_SECONDS = '32'
+    }
     $env:WGPU_BACKEND = 'vulkan'
     $env:MUNDUS_ROUTE_TRACY = '0'
     $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
@@ -69,7 +75,8 @@ try {
 }
 $reducerArgs = @('-B', "$PSScriptRoot/verify_contact_trace_probe.py", $Evidence,
     '--binary-pin', $BinaryPin, '--config', $Config, '--fixed-inputs', $FixedInputs)
-if ($AmbientOcclusion) { $reducerArgs += '--ao' }
+if ($NormalPrepass) { $reducerArgs += '--normal-prepass' }
+elseif ($AmbientOcclusion) { $reducerArgs += '--ao' }
 elseif ($Forward) { $reducerArgs += '--forward' }
 python @reducerArgs
 if ($LASTEXITCODE -ne 0) { throw "Lighting replay reduction failed at $Evidence" }

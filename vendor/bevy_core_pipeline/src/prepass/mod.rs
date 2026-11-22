@@ -28,6 +28,24 @@
 pub mod background_motion_vectors;
 pub mod node;
 
+use bevy_render::{render_resource::RenderPassDescriptor, renderer::RenderContext};
+
+/// A frozen timing cut at the stock early prepass.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum EarlyPrepassKind {
+    Forward,
+    Deferred,
+}
+
+/// Optional witness called with the original attachments immediately before
+/// the early prepass. The callback may record work to scratch attachments.
+#[doc(hidden)]
+#[derive(Resource)]
+pub struct EarlyPrepassTimingHook(
+    pub fn(&World, Entity, EarlyPrepassKind, &RenderPassDescriptor<'_>, &mut RenderContext<'_, '_>),
+);
+
 pub use background_motion_vectors::{
     BackgroundMotionVectorsBindGroup, BackgroundMotionVectorsPipelineId,
     BackgroundMotionVectorsPlugin, NoBackgroundMotionVectors,
