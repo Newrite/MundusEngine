@@ -1,6 +1,107 @@
-use super::{Build, Job};
+use super::{Build, Job, Product};
+use crate::terrain::ray::TerrainRayKey;
 use bevy::render::renderer::RenderQueue;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+const PROBES_PER_GROUP: u32 = 64;
+const HISTORY_CLASSES: usize = 16;
+// Charge all observed dispatch overhead to every proposed hardware workgroup.
+// The margin leaves room for occupancy and scene variation, not a GPU deadline.
+const GROUP_HEADROOM: f64 = 2.;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Workload {
+    terrain: TerrainRayKey,
+    grid: [u32; 3],
+    samples: u32,
+    domain_extent: [u32; 3],
+    field_extent: [u32; 3],
+    field_offset: [u32; 3],
+    sun_direction: [u32; 3],
+    sun_color: [u32; 3],
+    illuminance: u32,
+    unknown_boxes: usize,
+    grass_disjoint: bool,
+    horizon_bytes: usize,
+}
+
+impl Workload {
+    pub fn for_trace(job: &Job, grass_disjoint: bool, textured: bool) -> Option<Self> {
+        let room = &job.room;
+        let [geometry] = room.products.as_slice() else {
+            return None;
+        };
+        let Product::Terrain(terrain) = &geometry.key else {
+            return None;
+        };
+        if textured || room.instances.len() != 1 {
+            return None;
+        }
+        let difference =
+            |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|axis| (a[axis] - b[axis]).to_bits());
+        Some(Self {
+            terrain: terrain.clone(),
+            grid: job.settings.grid,
+            samples: job.settings.rays_per_probe,
+            domain_extent: difference(room.domain.max, room.domain.min),
+            field_extent: difference(room.bounds.max, room.bounds.min),
+            field_offset: difference(room.bounds.min, room.domain.min),
+            sun_direction: room.sun.direction.map(f32::to_bits),
+            sun_color: room.sun.color.map(f32::to_bits),
+            illuminance: room.sun.illuminance.to_bits(),
+            unknown_boxes: room.unknown_count(grass_disjoint),
+            grass_disjoint,
+            horizon_bytes: room.horizon.len(),
+        })
+    }
+}
+
+// This history lives with the render device's trace cache. A job-local sample
+// can only seed it after timing a populated workgroup, even though a single
+// probe can help calibrate the rest of that particular job.
+pub(super) struct History<K> {
+    recent: VecDeque<(K, f64)>,
+}
+
+impl<K> Default for History<K> {
+    fn default() -> Self {
+        Self {
+            recent: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Eq> History<K> {
+    pub fn cost(&self, workload: &K) -> Option<f64> {
+        self.recent
+            .iter()
+            .find_map(|(key, cost)| (key == workload).then_some(*cost))
+    }
+
+    pub fn observe(&mut self, workload: K, count: u32, elapsed: f64) {
+        if !(elapsed.is_finite() && elapsed > 0.) {
+            return;
+        }
+        if let Some(index) = self.recent.iter().position(|(key, _)| *key == workload) {
+            let entry = self.recent.remove(index).unwrap();
+            self.recent.push_back((entry.0, elapsed.max(entry.1)));
+        } else if count >= PROBES_PER_GROUP {
+            if self.recent.len() == HISTORY_CLASSES {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((workload, elapsed));
+        }
+    }
+}
+
+fn learned_batch(budget_us: u64, group_us: f64, available: u32) -> Option<u32> {
+    let groups = (budget_us as f64 / (group_us * GROUP_HEADROOM)) as u32;
+    (groups != 0).then(|| groups.saturating_mul(PROBES_PER_GROUP).min(available))
+}
 
 pub(super) struct Trace {
     pub albedo: Option<wgpu::Buffer>,
@@ -11,6 +112,12 @@ pub(super) struct Trace {
     pub peak_us: f64,
     pub first_us: f64,
     pub max_probes: u32,
+    pub first_learned: bool,
+    pub first_batch_probes: u32,
+    pub first_encode: Option<Instant>,
+    pub last_encode: Option<Instant>,
+    pub workload: Option<Workload>,
+    pub final_batch_count: u32,
     group: wgpu::BindGroup,
     params: wgpu::Buffer,
     times: wgpu::QuerySet,
@@ -30,6 +137,7 @@ impl Trace {
         params: wgpu::Buffer,
         counts: wgpu::Buffer,
         albedo: Option<wgpu::Buffer>,
+        workload: Option<Workload>,
     ) -> Self {
         let buffer = |label, usage| {
             raw.create_buffer(&wgpu::BufferDescriptor {
@@ -50,6 +158,12 @@ impl Trace {
             peak_us: 0.,
             first_us: 0.,
             max_probes: 0,
+            first_learned: false,
+            first_batch_probes: 0,
+            first_encode: None,
+            last_encode: None,
+            workload,
+            final_batch_count: 0,
             next: 0,
             last_count: 0,
             us_per_probe: None,
@@ -74,6 +188,15 @@ impl Trace {
         self.build.serial
     }
 
+    pub fn copy_final_timestamp(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        read: &wgpu::Buffer,
+        offset: u64,
+    ) {
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, read, offset, 16);
+    }
+
     pub fn step(
         &mut self,
         job: &Job,
@@ -81,6 +204,7 @@ impl Trace {
         encoder: &mut wgpu::CommandEncoder,
         queue: &RenderQueue,
         pipeline: &wgpu::ComputePipeline,
+        history: &Mutex<History<Workload>>,
     ) -> Result<bool, String> {
         if self.last_count > 0 {
             let Some(sample) = self.sample.lock().unwrap().take() else {
@@ -93,23 +217,36 @@ impl Trace {
             self.total_us += elapsed;
             self.peak_us = self.peak_us.max(elapsed);
             self.us_per_probe = Some(elapsed.max(0.001) / f64::from(self.last_count));
+            if let Some(workload) = &self.workload {
+                history
+                    .lock()
+                    .unwrap()
+                    .observe(workload.clone(), self.last_count, self.peak_us);
+            }
         }
         let total: u32 = job.settings.grid.into_iter().product();
         if self.next == total {
             return Ok(true);
         }
-        // Calibrate the actual room first. Each subsequent dispatch fits the previous
-        // measured throughput to this job's GPU-time budget. A probe is indivisible.
-        let remaining = total - self.next;
         let max_dispatch = raw
             .limits()
             .max_compute_workgroups_per_dimension
-            .saturating_mul(64);
-        let count = batch_size(
-            job.settings.gpu_budget_us,
-            self.us_per_probe,
-            remaining.min(max_dispatch),
-        );
+            .saturating_mul(PROBES_PER_GROUP);
+        let available = (total - self.next).min(max_dispatch);
+        let budget = job.settings.gpu_budget_us;
+        let learned = self
+            .workload
+            .as_ref()
+            .and_then(|key| history.lock().unwrap().cost(key))
+            .and_then(|group_us| learned_batch(budget, group_us, available));
+        let count = learned.unwrap_or_else(|| batch_size(budget, self.us_per_probe, available));
+        let now = Instant::now();
+        if self.batches == 0 {
+            self.first_learned = learned.is_some();
+            self.first_batch_probes = count;
+            self.first_encode = Some(now);
+        }
+        self.last_encode = Some(now);
         let end = self.next + count;
         let mut range = [0; 8];
         range[..4].copy_from_slice(&self.next.to_le_bytes());
@@ -122,10 +259,19 @@ impl Trace {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.group, &[]);
-        pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+        pass.dispatch_workgroups(count.div_ceil(PROBES_PER_GROUP), 1, 1);
         drop(pass);
         encoder.write_timestamp(&self.times, 1);
         encoder.resolve_query_set(&self.times, 0..2, &self.resolve, 0);
+        self.max_probes = self.max_probes.max(count);
+        self.next = end;
+        self.batches += 1;
+        if job.settings.adaptive_trace_batches && end == total {
+            // Final counts and timestamps can be copied in this encoder after the
+            // dispatch. The aggregate receipt is the only map on this path.
+            self.final_batch_count = count;
+            return Ok(true);
+        }
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
         let mapped = self.read.clone();
         let sample = self.sample.clone();
@@ -136,20 +282,22 @@ impl Trace {
                     .slice(..)
                     .get_mapped_range()
                     .map_err(|e| e.to_string())?;
-                let first = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-                let last = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                let elapsed = timestamp_us(&bytes, us);
                 drop(bytes);
                 mapped.unmap();
-                Ok(last.wrapping_sub(first) as f64 * us)
+                Ok(elapsed)
             });
             *sample.lock().unwrap() = Some(elapsed);
         });
         self.last_count = count;
-        self.max_probes = self.max_probes.max(count);
-        self.next = end;
-        self.batches += 1;
         Ok(false)
     }
+}
+
+pub(super) fn timestamp_us(bytes: &[u8], us_per_tick: f64) -> f64 {
+    let first = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let last = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    last.wrapping_sub(first) as f64 * us_per_tick
 }
 
 fn batch_size(budget_us: u64, us_per_probe: Option<f64>, available: u32) -> u32 {
@@ -160,7 +308,163 @@ fn batch_size(budget_us: u64, us_per_probe: Option<f64>, available: u32) -> u32 
 
 #[cfg(test)]
 mod tests {
-    use super::batch_size;
+    use super::{History, Workload, batch_size, learned_batch, timestamp_us};
+    use crate::{
+        rtgi::{Job, Owner, Settings, scene},
+        terrain::ray::{TerrainRayKey, TerrainRayTile},
+    };
+    use bevy::{camera::visibility::RenderLayers, prelude::*};
+    use mundus_world::{Bounds, Sun, TerrainTile};
+
+    fn terrain_job() -> Job {
+        let bounds = Bounds {
+            min: [0., 0., 0.],
+            max: [64., 64., 64.],
+        };
+        Job {
+            id: 1,
+            owner: Owner {
+                draws: None,
+                albedo: None,
+                uncertain_caster: None,
+                exterior_revision: 1,
+                space: "exterior".into(),
+                revision: 1,
+                crossing: 0,
+                layers: RenderLayers::layer(1),
+                eye: Entity::PLACEHOLDER,
+            },
+            settings: Settings::default(),
+            room: scene::Room {
+                products: vec![scene::Geometry {
+                    key: scene::Product::Terrain(TerrainRayKey {
+                        space: "exterior".into(),
+                        root: Entity::PLACEHOLDER,
+                        room_revision: 1,
+                        tile: TerrainRayTile::Overview {
+                            tile: TerrainTile {
+                                level: 3,
+                                coord: [1, 8],
+                            },
+                            stitch_mask: 4,
+                        },
+                        generation: 2,
+                        edit_epoch: 0,
+                        material: default(),
+                    }),
+                    vertices: vec![],
+                    first_face: 0,
+                }],
+                instances: vec![scene::Instance {
+                    product: 0,
+                    transform: [0.; 12],
+                }],
+                normals: vec![],
+                materials: vec![],
+                sun: Sun {
+                    direction: [0.76, -0.37, 0.53],
+                    color: [1.; 3],
+                    illuminance: 1000.,
+                    shadows: true,
+                    shadow_distance: 10_000.,
+                },
+                bounds,
+                domain: bounds,
+                world: bounds,
+                terrain_colors: vec![],
+                unknown: vec![0; 320],
+                grass_boxes: 9,
+                horizon: vec![0; 256],
+                corners: vec![],
+            },
+            atlas: default(),
+            receipt: default(),
+        }
+    }
+
+    #[test]
+    fn no_reuse_for_different_cut_shader_rays_or_unknown_geometry() {
+        let mut job = terrain_job();
+        let original = Workload::for_trace(&job, true, false).unwrap();
+        let mut history = History::default();
+        history.observe(original.clone(), 69, 72.7);
+        assert_eq!(history.cost(&original), Some(72.7));
+        assert_ne!(
+            Workload::for_trace(&job, false, false),
+            Some(original.clone())
+        );
+        assert!(Workload::for_trace(&job, true, true).is_none());
+
+        job.settings.rays_per_probe *= 2;
+        assert!(
+            history
+                .cost(&Workload::for_trace(&job, true, false).unwrap())
+                .is_none()
+        );
+        job.settings.rays_per_probe /= 2;
+        let scene::Product::Terrain(key) = &mut job.room.products[0].key else {
+            unreachable!()
+        };
+        key.generation += 1;
+        assert!(
+            history
+                .cost(&Workload::for_trace(&job, true, false).unwrap())
+                .is_none()
+        );
+
+        job.room.instances.push(scene::Instance {
+            product: 0,
+            transform: [0.; 12],
+        });
+        assert!(Workload::for_trace(&job, true, false).is_none());
+    }
+
+    #[test]
+    fn batch_timestamp_decoding_matches_aggregate_receipt_ticks() {
+        let ticks = [u64::MAX - 1, 3].map(u64::to_le_bytes).concat();
+        assert_eq!(timestamp_us(&ticks, 0.5), 2.5);
+    }
+
+    #[test]
+    fn adaptive_trace_is_opt_in_through_viewer_settings() {
+        let defaults: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!defaults.adaptive_trace_batches);
+        let enabled: Settings = serde_json::from_str(r#"{"adaptive_trace_batches":true}"#).unwrap();
+        assert!(enabled.adaptive_trace_batches);
+        assert_eq!(enabled.gpu_budget_us, defaults.gpu_budget_us);
+    }
+
+    #[test]
+    fn cold_workload_needs_populated_hardware_group_before_reuse() {
+        let mut history = History::default();
+        history.observe(1, 1, 39.94);
+        history.observe(1, 63, 72.70);
+        assert_eq!(history.cost(&1), None);
+        history.observe(1, 69, 72.70);
+        assert_eq!(history.cost(&1), Some(72.70));
+        assert_eq!(history.cost(&2), None);
+        assert_eq!(learned_batch(300, 72.70, 108), Some(108));
+        assert_eq!(learned_batch(291, 72.70, 128), Some(128));
+        assert_eq!(learned_batch(290, 72.70, 128), Some(64));
+    }
+
+    #[test]
+    fn overruns_increase_conservative_cost_even_after_partial_batches() {
+        let mut history = History::default();
+        history.observe(1, 64, 72.70);
+        history.observe(1, 1, 301.06);
+        history.observe(1, 64, 72.);
+        assert_eq!(history.cost(&1), Some(301.06));
+        assert_eq!(learned_batch(300, 301.06, 108), None);
+    }
+
+    #[test]
+    fn learned_ranges_are_bounded_by_available_probes_and_dispatch_geometry() {
+        assert_eq!(learned_batch(300, 76.80, 108), Some(64));
+        assert_eq!(learned_batch(300, 76.80, 19), Some(19));
+        assert_eq!(learned_batch(10_000, 72.70, 5), Some(5));
+        assert_eq!(learned_batch(1, 72.70, 108), None);
+    }
     #[test]
     fn measured_trace_time_sets_the_next_batch() {
         assert_eq!(batch_size(400, None, 500), 1);
