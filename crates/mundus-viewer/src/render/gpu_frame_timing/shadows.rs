@@ -299,16 +299,20 @@ fn observe(
         let mut direct_batches = [0u64; 2];
         if let Some(phase) = phase {
             if let Some(proof) = &witness {
-                for ((_, bin), group) in &phase.batchable_meshes {
+                for ((batch, bin), group) in &phase.batchable_meshes {
                     let source = bin.asset_id.typed::<Mesh>();
-                    for entity in group.entities().keys() {
-                        members_at_checkpoint.push(proof.member(
-                            "batchable",
+                    let undeformed = phases.meshes.get(source).is_some_and(|m| {
+                        !m.has_morph_targets()
+                            && !m.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+                            && !m.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+                    });
+                    for &entity in group.entities().keys() {
+                        members_at_checkpoint.push(proof.batch_member(
                             entity.id(),
                             source,
-                            source,
-                            1,
-                            false,
+                            phases.material_instances.mesh_material(entity),
+                            undeformed && phases.instances.mesh_asset_id(entity) == Some(source),
+                            phases.ready_mask(entity, batch.material_bind_group_index),
                         ));
                     }
                 }

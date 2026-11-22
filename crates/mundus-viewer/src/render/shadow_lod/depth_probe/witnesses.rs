@@ -9,6 +9,7 @@ pub(crate) struct Snapshot {
     target: Option<(u64, PathBuf)>,
     owner: Option<(Entity, Entity)>,
     keys: HashMap<Entity, (AssetId<Mesh>, String)>,
+    single_materials: HashMap<Entity, AssetId<StandardMaterial>>,
 }
 
 #[derive(Serialize)]
@@ -38,7 +39,8 @@ impl Snapshot {
             Item = (
                 Entity,
                 &'a GlobalTransform,
-                &'a StaticMeshInstances,
+                Option<&'a StaticMeshInstances>,
+                Option<&'a crate::stream::PlacementIdentity>,
                 &'a Mesh3d,
                 &'a MeshMaterial3d<StandardMaterial>,
             ),
@@ -48,6 +50,8 @@ impl Snapshot {
         self.target = Some((row, path));
         self.owner = owner;
         self.keys.clear();
+        self.single_materials.clear();
+        let space = &main.resource::<Pilot>().space;
         let textures = main
             .resource::<TextureStream>()
             .shadow_resident_mips()
@@ -55,7 +59,10 @@ impl Snapshot {
             .collect::<HashMap<_, _>>();
         let materials = main.resource::<Assets<StandardMaterial>>();
         let mut material_keys = HashMap::new();
-        for (entity, world, group, mesh, material) in groups {
+        for (entity, world, group, placement, mesh, material) in groups {
+            if group.is_none() && placement.is_none_or(|p| p.space.as_ref() != space.as_str()) {
+                continue;
+            }
             let key = material_keys.entry(material.id()).or_insert_with(|| {
                 let m = materials.get(material.id())?;
                 let texture = match &m.base_color_texture {
@@ -77,11 +84,27 @@ impl Snapshot {
             let mut hash = blake3::Hasher::new();
             hash.update(key.as_bytes());
             add_pose(&mut hash, world.affine());
-            for &pose in group.transforms() {
-                add_pose(&mut hash, pose);
+            if let Some(group) = group {
+                for &pose in group.transforms() {
+                    add_pose(&mut hash, pose);
+                }
+                self.keys
+                    .insert(entity, (mesh.id(), hash.finalize().to_hex().to_string()));
+            } else if let Some(placement) = placement {
+                for field in [
+                    placement.space.as_ref(),
+                    placement.record.id.as_str(),
+                    placement.record.base.as_str(),
+                ] {
+                    hash.update(&(field.len() as u64).to_le_bytes());
+                    hash.update(field.as_bytes());
+                }
+                self.keys.insert(
+                    entity,
+                    (mesh.id(), format!("placement:{}", hash.finalize().to_hex())),
+                );
+                self.single_materials.insert(entity, material.id());
             }
-            self.keys
-                .insert(entity, (mesh.id(), hash.finalize().to_hex().to_string()));
         }
         let terrain = main.resource::<TerrainStream>();
         for (entity, mesh, key) in terrain.shadow_witnesses(&main.resource::<Pilot>().space) {
@@ -129,6 +152,33 @@ impl Snapshot {
         }
     }
 
+    /// The ordinary mesh phase can batch many single-placement entities into one
+    /// issued draw. Resolve the specific prepared entity and stock material before
+    /// admitting its authored identity and world transform.
+    pub(crate) fn batch_member(
+        &self,
+        entity: Entity,
+        source: AssetId<Mesh>,
+        bound_material: Option<bevy::asset::UntypedAssetId>,
+        unchanged_mesh: bool,
+        mask: Option<bool>,
+    ) -> Member {
+        let mut member = self.member(
+            "batchable",
+            entity,
+            source,
+            source,
+            1,
+            mask.unwrap_or(false),
+        );
+        if let Some(material) = self.single_materials.get(&entity)
+            && (!unchanged_mesh || bound_material != Some(material.untyped()) || mask.is_none())
+        {
+            member.key = None;
+        }
+        member
+    }
+
     pub(crate) fn save(&mut self, row: u64, members: Vec<Member>, direct_batches: [u64; 2]) {
         let Some((target, path)) = self.target.take() else {
             return;
@@ -170,4 +220,27 @@ fn ordered_pose_content_distinguishes_same_count_and_parent_motion() {
     assert_ne!(digest(a, &[a, b]), digest(a, &[b, a]));
     assert_ne!(digest(a, &[a, b]), digest(b, &[a, b]));
     assert_eq!(digest(a, &[a, b]), digest(a, &[a, b]));
+}
+
+#[test]
+fn an_ordinary_placement_requires_matching_render_mesh_and_prepared_material() {
+    let mut data = Snapshot::default();
+    let entity = Entity::PLACEHOLDER;
+    let mesh = AssetId::<Mesh>::default();
+    let material = AssetId::<StandardMaterial>::default();
+    data.keys.insert(entity, (mesh, "placement:known".into()));
+    data.single_materials.insert(entity, material);
+    let record = |bound, undeformed, mask| data.batch_member(entity, mesh, bound, undeformed, mask);
+    assert!(
+        record(Some(material.untyped()), true, Some(true))
+            .key
+            .is_some()
+    );
+    assert!(record(Some(mesh.untyped()), true, Some(true)).key.is_none());
+    assert!(
+        record(Some(material.untyped()), false, Some(true))
+            .key
+            .is_none()
+    );
+    assert!(record(Some(material.untyped()), true, None).key.is_none());
 }
