@@ -155,6 +155,10 @@ pub const MESH_PIPELINE_VIEW_LAYOUT_SAFE_MAX_TEXTURES: usize = 10;
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
 pub struct MeshPipelineSystems;
 
+/// Current render-world bindings and instance ranges for static model draws.
+#[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
+pub struct PrepareStaticMeshInstances;
+
 impl Plugin for MeshRenderPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "forward_io.wesl");
@@ -225,7 +229,9 @@ impl Plugin for MeshRenderPlugin {
                         prepare_skins.in_set(RenderSystems::PrepareResources),
                         write_morph_buffers.in_set(RenderSystems::PrepareResourcesFlush),
                         prepare_mesh_bind_groups.in_set(RenderSystems::PrepareBindGroups),
-                        static_instances::prepare.in_set(RenderSystems::PrepareBindGroups),
+                        static_instances::prepare
+                            .in_set(RenderSystems::PrepareBindGroups)
+                            .in_set(PrepareStaticMeshInstances),
                         prepare_mesh_view_bind_groups
                             .in_set(RenderSystems::PrepareBindGroups)
                             .after(prepare_oit_buffers)
