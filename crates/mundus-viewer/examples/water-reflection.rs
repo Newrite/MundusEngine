@@ -135,24 +135,27 @@ fn main() -> AppExit {
             .expect("usage: water-reflection NEW_OUTPUT_DIRECTORY"),
     );
     std::fs::create_dir(&dir).expect("create new output directory");
+    let plugins = DefaultPlugins
+        .set(WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..default()
+        })
+        .set(RenderPlugin {
+            render_creation: WgpuSettings {
+                backends: Some(Backends::VULKAN),
+                ..default()
+            }
+            .into(),
+            synchronous_pipeline_compilation: true,
+            ..default()
+        })
+        .disable::<WinitPlugin>();
+    #[cfg(feature = "dlaa")]
+    let plugins = plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>();
     let mut app = App::new();
     app.add_plugins((
-        DefaultPlugins
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            })
-            .set(RenderPlugin {
-                render_creation: WgpuSettings {
-                    backends: Some(Backends::VULKAN),
-                    ..default()
-                }
-                .into(),
-                synchronous_pipeline_compilation: true,
-                ..default()
-            })
-            .disable::<WinitPlugin>(),
+        plugins,
         ScheduleRunnerPlugin::run_loop(Duration::from_millis(8)),
         WaterMaterialPlugin,
         OpaqueSnapshotPlugin,

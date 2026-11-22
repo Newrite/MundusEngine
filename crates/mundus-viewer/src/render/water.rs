@@ -63,7 +63,7 @@ pub(crate) struct Mirror {
     generation: u64,
 }
 
-pub(super) fn install(app: &mut App, water: ExteriorWater) {
+pub(crate) fn install(app: &mut App, water: ExteriorWater) {
     app.add_plugins(OpaqueSnapshotPlugin);
     if water.screen_reflections {
         app.add_systems(Update, screen.after(super::update_views));
