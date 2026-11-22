@@ -3070,6 +3070,10 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     time_span.end(ctx.command_encoder());
 }
 
+/// Optional functional-proof timestamp pair for a single direct shadow view.
+#[derive(Resource, Default)]
+pub struct ShadowPassTimeProbe(pub Option<(Entity, QuerySet)>);
+
 /// A common helper function to render a shadow map.
 fn view_shadow_pass<const IS_LATE: bool>(
     view_light_entity: Entity,
@@ -3099,14 +3103,30 @@ fn view_shadow_pass<const IS_LATE: bool>(
         label: Some(&view_light.pass_name),
         color_attachments: &[],
         depth_stencil_attachment,
-        timestamp_writes: None,
+        timestamp_writes: world.get_resource::<ShadowPassTimeProbe>()
+            .and_then(|probe| probe.0.as_ref())
+            .filter(|(entity,_)| !IS_LATE && *entity == view_light_entity)
+            .map(|(_, query_set)| RenderPassTimestampWrites {
+                query_set, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1),
+            }),
         occlusion_query_set: None,
         multiview_mask: None,
     });
 
     let pass_span = diagnostics
         .map(|recorder| recorder.pass_span(&mut render_pass, view_light.pass_name.clone()));
-    if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
+    let census = !IS_LATE && world.get_resource::<ShadowPassTimeProbe>()
+        .and_then(|probe| probe.0.as_ref())
+        .is_some_and(|(view, _)| *view == view_light_entity);
+    if census {
+        render_pass.start_draw_census();
+    }
+    let result = shadow_phase.render(&mut render_pass, world, view_light_entity);
+    if census && let Some(counts) = render_pass.end_draw_census() {
+        info!("c3_still_physical view={view_light_entity:?} draws={} private=0 raw={} completed={} pipeline_sets={} direct={} order={:016x}",
+            counts.draws, counts.raw_accesses, result.is_ok(), counts.pipeline_sets, counts.direct_draws, counts.direct_order);
+    }
+    if let Err(err) = result {
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
     if let Some(span) = pass_span {

@@ -125,6 +125,28 @@ impl DrawState {
     }
 }
 
+/// Counts commands issued by a single instrumented tracked pass.
+#[derive(Debug)]
+pub struct DrawCommandCensus {
+    pub draws: u64,
+    pub pipeline_sets: u64,
+    pub raw_accesses: u64,
+    pub direct_draws: u64,
+    pub direct_order: u64,
+}
+
+impl Default for DrawCommandCensus {
+    fn default() -> Self {
+        Self {
+            draws: 0,
+            pipeline_sets: 0,
+            raw_accesses: 0,
+            direct_draws: 0,
+            direct_order: 0xcbf29ce484222325,
+        }
+    }
+}
+
 /// A [`RenderPass`], which tracks the current pipeline state to skip redundant operations.
 ///
 /// It is used to set the current [`RenderPipeline`], [`BindGroup`]s and [`Buffer`]s.
@@ -132,6 +154,7 @@ impl DrawState {
 pub struct TrackedRenderPass<'a> {
     pass: RenderPass<'a>,
     state: DrawState,
+    draw_census: Option<Box<DrawCommandCensus>>,
 }
 
 impl<'a> TrackedRenderPass<'a> {
@@ -147,6 +170,31 @@ impl<'a> TrackedRenderPass<'a> {
                 ..default()
             },
             pass,
+            draw_census: None,
+        }
+    }
+
+    /// Begin a temporary command census on this render pass.
+    pub fn start_draw_census(&mut self) {
+        self.draw_census = Some(Box::default());
+    }
+
+    /// Finish the census and return the actual issued-command counts.
+    pub fn end_draw_census(&mut self) -> Option<DrawCommandCensus> {
+        self.draw_census.take().map(|census| *census)
+    }
+
+    #[inline]
+    fn observe_draw(&mut self, direct: Option<[u32; 6]>) {
+        if let Some(census) = self.draw_census.as_mut() {
+            census.draws += 1;
+            if let Some(words) = direct {
+                census.direct_draws += 1;
+                for word in words {
+                    census.direct_order = (census.direct_order ^ u64::from(word))
+                        .wrapping_mul(0x100000001b3);
+                }
+            }
         }
     }
 
@@ -155,6 +203,9 @@ impl<'a> TrackedRenderPass<'a> {
     /// Function invalidates internal tracking state,
     /// some redundant pipeline operations may not be skipped.
     pub fn wgpu_pass(&mut self) -> &mut RenderPass<'a> {
+        if let Some(census) = self.draw_census.as_mut() {
+            census.raw_accesses += 1;
+        }
         self.state.reset_tracking();
         &mut self.pass
     }
@@ -167,6 +218,9 @@ impl<'a> TrackedRenderPass<'a> {
         trace!("set pipeline: {:?}", pipeline);
         if self.state.is_pipeline_set(pipeline.id()) {
             return;
+        }
+        if let Some(census) = self.draw_census.as_mut() {
+            census.pipeline_sets += 1;
         }
         self.pass.set_pipeline(pipeline);
         self.state.set_pipeline(pipeline.id());
@@ -275,6 +329,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw: {:?} {:?}", vertices, instances);
+        self.observe_draw(Some([0, vertices.start, vertices.end, 0, instances.start, instances.end]));
         self.pass.draw(vertices, instances);
     }
 
@@ -293,6 +348,7 @@ impl<'a> TrackedRenderPass<'a> {
             group_count_y,
             group_count_z
         );
+        self.observe_draw(None);
         self.pass
             .draw_mesh_tasks(group_count_x, group_count_y, group_count_z);
     }
@@ -318,6 +374,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_buffer,
             indirect_offset
         );
+        self.observe_draw(None);
         self.pass
             .draw_mesh_tasks_indirect(indirect_buffer, indirect_offset);
     }
@@ -347,6 +404,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_offset,
             count
         );
+        self.observe_draw(None);
         self.pass
             .multi_draw_mesh_tasks_indirect(indirect_buffer, indirect_offset, count);
     }
@@ -382,6 +440,7 @@ impl<'a> TrackedRenderPass<'a> {
             count_offset,
             max_count
         );
+        self.observe_draw(None);
         self.pass.multi_draw_mesh_tasks_indirect_count(
             indirect_buffer,
             indirect_offset,
@@ -403,6 +462,7 @@ impl<'a> TrackedRenderPass<'a> {
             base_vertex,
             instances
         );
+        self.observe_draw(Some([1, indices.start, indices.end, base_vertex as u32, instances.start, instances.end]));
         self.pass.draw_indexed(indices, base_vertex, instances);
     }
 
@@ -426,6 +486,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw_indirect(&mut self, indirect_buffer: &'a Buffer, indirect_offset: u64) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw indirect: {:?} {}", indirect_buffer, indirect_offset);
+        self.observe_draw(None);
         self.pass.draw_indirect(indirect_buffer, indirect_offset);
     }
 
@@ -455,6 +516,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_buffer,
             indirect_offset
         );
+        self.observe_draw(None);
         self.pass
             .draw_indexed_indirect(indirect_buffer, indirect_offset);
     }
@@ -489,6 +551,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_offset,
             count
         );
+        self.observe_draw(None);
         self.pass
             .multi_draw_indirect(indirect_buffer, indirect_offset, count);
     }
@@ -532,6 +595,7 @@ impl<'a> TrackedRenderPass<'a> {
             count_offset,
             max_count
         );
+        self.observe_draw(None);
         self.pass.multi_draw_indirect_count(
             indirect_buffer,
             indirect_offset,
@@ -573,6 +637,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_offset,
             count
         );
+        self.observe_draw(None);
         self.pass
             .multi_draw_indexed_indirect(indirect_buffer, indirect_offset, count);
     }
@@ -618,6 +683,7 @@ impl<'a> TrackedRenderPass<'a> {
             count_offset,
             max_count
         );
+        self.observe_draw(None);
         self.pass.multi_draw_indexed_indirect_count(
             indirect_buffer,
             indirect_offset,

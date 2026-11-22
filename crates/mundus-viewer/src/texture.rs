@@ -269,6 +269,17 @@ impl TextureStream {
         Ok(())
     }
 
+    /// Actual published texture tails, including those held for off-camera casters.
+    pub(crate) fn shadow_resident_mips(&self) -> impl Iterator<Item = (AssetId<Image>, &str, u32)> {
+        self.resident.iter().map(|(&slot, a)| {
+            (
+                a.image.id(),
+                self.metadata[slot].asset.id.as_str(),
+                a.tier.mip,
+            )
+        })
+    }
+
     pub(crate) fn startup_main_targets(&self) -> impl Iterator<Item = StartupMip<'_>> {
         self.demands.iter().filter_map(|(&slot, demand)| {
             let required = demand.main?;

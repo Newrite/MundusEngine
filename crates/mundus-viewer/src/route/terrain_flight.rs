@@ -538,6 +538,19 @@ impl TerrainFlightRoute {
         self.directory.join("startup_coverage.json")
     }
 
+    /// Sample inside the verified fixed hold on an existing C3 workload-ledger row.
+    pub(crate) fn valley_depth_row(&self) -> Option<u64> {
+        let Phase::Standing(hold) = self.phase else {
+            return None;
+        };
+        let elapsed = self.last_frame?.checked_duration_since(hold.start?)?;
+        (self.camera.profile == FlightProfile::ValleyStill
+            && hold.number == 1
+            && (Duration::from_secs(4)..STANDING_HOLD).contains(&elapsed)
+            && self.recorded_rows.is_multiple_of(8))
+        .then_some(self.recorded_rows)
+    }
+
     pub(crate) fn recorded_rows(&self) -> u64 {
         self.recorded_rows
     }
