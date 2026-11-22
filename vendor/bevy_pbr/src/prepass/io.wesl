@@ -29,6 +29,8 @@ struct UncompressedVertex {
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
+    @if(PAIRED_DEFERRED_CARD)
+    @location(8) paired_back_normal: vec3<f32>,
     @if(VERTEX_POSITIONS_COMPRESSED)
     @location(0) compressed_position: vec4<f32>,
     @else
@@ -106,6 +108,8 @@ fn decompress_vertex(vertex_in: Vertex, instance_index: u32) -> UncompressedVert
 }
 
 struct VertexOutput {
+    @if(PAIRED_DEFERRED_CARD)
+    @location(10) paired_world_back_normal: vec3<f32>,
     /// This is `clip position` when the struct is used as a vertex stage output
     /// and `frag coord` when used as a fragment stage input
     @builtin(position) position: vec4<f32>,

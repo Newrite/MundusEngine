@@ -46,6 +46,8 @@ fn fragment(
     let is_front = true;
 
     var in = vertex_output;
+@if(PAIRED_DEFERRED_CARD)
+    in.world_normal = select(in.paired_world_back_normal, in.world_normal, is_front);
 
     // If we're in the crossfade section of a visibility range, conditionally
     // discard the fragment according to the visibility pattern.
@@ -60,6 +62,10 @@ fn fragment(
     in.uv = forward_decal_info.uv;
 
     // generate a PbrInput struct from the StandardMaterial bindings
+    // The stock culled mate that supplied either side was raster-front-facing.
+@if(PAIRED_DEFERRED_CARD)
+    var pbr_input = pbr_input_from_standard_material(in, true);
+@else
     var pbr_input = pbr_input_from_standard_material(in, is_front);
 
     // alpha discard

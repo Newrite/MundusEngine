@@ -70,6 +70,9 @@ fn morph_prev_vertex(vertex_in: UncompressedVertex, instance_index: u32) -> Unco
 @vertex
 fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var out: VertexOutput;
+@if(PAIRED_DEFERRED_CARD)
+    out.paired_world_back_normal = mesh_functions::mesh_normal_local_to_world(
+        vertex_no_morph.paired_back_normal, vertex_no_morph.instance_index);
     let uncompressed_vertex_no_morph = decompress_vertex(vertex_no_morph, vertex_no_morph.instance_index);
 @if(MORPH_TARGETS)
     var vertex = morph_vertex(uncompressed_vertex_no_morph, vertex_no_morph.instance_index);
