@@ -421,7 +421,7 @@ impl ShadowPagePayloads {
     pub fn column(
         &self,
         tile: TileCoord,
-    ) -> Option<impl Iterator<Item = (PlacementPageId, &PreparedShadowPage)>> {
+    ) -> Option<impl Iterator<Item = (PlacementPageId, &PreparedShadowPage)> + Clone> {
         for id in self.coverage.required_pages(tile).ok()? {
             self.current_payload(id)?;
         }

@@ -30,6 +30,8 @@ mod tile_atlas_gpu;
 )]
 #[path = "../src/render/shadow_lod/tile_coverage.rs"]
 mod tile_coverage;
+#[path = "../src/render/shadow_lod/tile_draws.rs"]
+mod tile_draws;
 #[allow(
     dead_code,
     reason = "the packed replay exercises the CPU activation gates"
@@ -44,6 +46,7 @@ mod tile_pages;
 mod tile_payload;
 use tile_atlas::{AtlasLayout, TileAtlas};
 use tile_coverage::TileGrid;
+use tile_draws::TileCasterBatches;
 use tile_payload::{CasterAlpha, CasterGeometry, PayloadError, ShadowPageSource};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -121,6 +124,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut unresolved_columns = 0;
     let mut instances_per_tile = Vec::new();
     let mut groups_per_tile = Vec::new();
+    let mut merged_per_tile = Vec::new();
     for tile in footprint.tiles().iter() {
         let packets = payloads
             .column(tile)
@@ -138,6 +142,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         unresolved_columns += u64::from(has_unresolved);
         instances_per_tile.push(tile_instances);
         groups_per_tile.push(tile_groups);
+        let merged = TileCasterBatches::plan(&payloads, tile, 256 << 10)
+            .ok_or("tile draw spans exceeded scratch or source coverage")?;
+        let mut merged_groups = 0;
+        let mut recovered_poses = 0;
+        let mut recovered_groups = 0;
+        for (_, spans) in merged.draws() {
+            merged_groups += 1;
+            recovered_groups += spans.len();
+            recovered_poses += spans.iter().map(|span| span.poses.len()).sum::<usize>();
+        }
+        assert_eq!(
+            (recovered_groups, recovered_poses),
+            (tile_groups, tile_instances)
+        );
+        assert_eq!(
+            TileCasterBatches::plan(&payloads, tile, 0).is_some(),
+            tile_groups == 0
+        );
+        merged_per_tile.push(merged_groups);
     }
     assert_eq!(repeated, touches);
     assert!(
@@ -223,9 +246,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         meshes.len()
     );
     println!(
-        "possible_rigid_instances_per_tile_p50_p95={:?} grouped_draws_per_tile_p50_p95={:?}",
+        "possible_rigid_instances_per_tile_p50_p95={:?} local_draws_per_tile_p50_p95={:?} merged_draws_per_tile_p50_p95={:?}",
         percentiles(&mut instances_per_tile),
-        percentiles(&mut groups_per_tile)
+        percentiles(&mut groups_per_tile),
+        percentiles(&mut merged_per_tile)
     );
     payloads.invalidate_source();
     assert_eq!(payloads.bytes(), 0);
