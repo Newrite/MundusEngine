@@ -633,6 +633,7 @@ mod tests {
             .unwrap();
         });
         queue.apply(world);
+        world.insert_resource(geometry);
         let room = &world.resource::<Stream>().resident[&space];
         let root = room.root;
         let layer = room.layer;
