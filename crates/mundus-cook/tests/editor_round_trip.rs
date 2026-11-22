@@ -100,15 +100,29 @@ fn authored_sun_undo_and_redo_round_trip_through_packed_and_loose_cook() {
     assert!(editor.install_scene(restored));
     assert_eq!(editor.scene(space).unwrap().sun, Some(original));
 
+    #[derive(serde::Deserialize)]
+    struct SavedLayer {
+        version: u32,
+        suns: Vec<SavedSun>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SavedSun {
+        space: String,
+        direction: [f32; 3],
+        illuminance: f32,
+    }
+
     let save = |editor: &WorldEditor| {
         editor
             .write_user_layer(fs::File::create(&edit_file).unwrap())
             .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&fs::read(&edit_file).unwrap()).unwrap()
+        serde_json::from_slice::<SavedLayer>(&fs::read(&edit_file).unwrap()).unwrap()
     };
     let undone = save(&editor);
-    assert_eq!(undone["version"], USER_LAYER_FORMAT_VERSION);
-    assert_eq!(undone["suns"], serde_json::json!([]));
+    assert_eq!(undone.version, USER_LAYER_FORMAT_VERSION);
+    assert!(undone.suns.is_empty());
     successful_stdout(cook(&source, &pack, Some(&user)));
     let baseline = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
     let sun = |vfs: &Vfs| {
@@ -120,11 +134,18 @@ fn authored_sun_undo_and_redo_round_trip_through_packed_and_loose_cook() {
 
     assert!(editor.redo());
     let saved = save(&editor);
+    assert_eq!(saved.version, USER_LAYER_FORMAT_VERSION);
+    let [saved_sun] = saved.suns.as_slice() else {
+        panic!("expected one authored sun override");
+    };
+    assert_eq!(saved_sun.space, space);
     assert_eq!(
-        saved["suns"],
-        serde_json::json!([{
-            "space": space, "direction": edited.direction, "illuminance": edited.illuminance
-        }])
+        saved_sun.direction.map(f32::to_bits),
+        edited.direction.map(f32::to_bits)
+    );
+    assert_eq!(
+        saved_sun.illuminance.to_bits(),
+        edited.illuminance.to_bits()
     );
     let user_mount = Vfs::new(vec![
         Mount::loose(&source).unwrap(),
