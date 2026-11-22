@@ -255,11 +255,18 @@ impl Default for ExteriorAtmosphere {
 #[serde(default, deny_unknown_fields)]
 pub struct ExteriorWater {
     pub roughness: f32,
+    pub screen_reflections: bool,
+    /// Space-local elevation of the horizontal water to capture, shared by all coplanar patches.
+    pub planar_height_meters: Option<f32>,
 }
 
 impl Default for ExteriorWater {
     fn default() -> Self {
-        Self { roughness: 0.24 }
+        Self {
+            roughness: 0.24,
+            screen_reflections: false,
+            planar_height_meters: None,
+        }
     }
 }
 
@@ -618,6 +625,12 @@ impl Overrides {
         {
             return Err("exterior_water.roughness must be between 0 and 1".into());
         }
+        if settings.exterior_view.water.is_some_and(|water| {
+            (water.screen_reflections || water.planar_height_meters.is_some())
+                && settings.exterior_view.atmosphere.is_none()
+        }) {
+            return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
+        }
         if let Some(lod) = &settings.static_shadow_lod {
             if !lod.max_error_texels.is_finite() || lod.max_error_texels <= 0.0 {
                 return Err(
@@ -636,7 +649,10 @@ impl Overrides {
                 );
             }
             if lod.paired_mask_pipeline_at_draw && lod.paired_mask_indices.is_none() {
-                return Err("static_shadow_lod.paired_mask_pipeline_at_draw needs paired_mask_indices".into());
+                return Err(
+                    "static_shadow_lod.paired_mask_pipeline_at_draw needs paired_mask_indices"
+                        .into(),
+                );
             }
             if let Some(card) = &lod.paired_mask_indices
                 && !lod.mesh_ids.contains(&card.mesh_id)
@@ -1122,7 +1138,7 @@ mod tests {
             br#"{
             "camera_far_meters": 4500.0,
             "exterior_atmosphere": {},
-            "exterior_water": {"roughness": 0.3},
+            "exterior_water": {"roughness": 0.3, "screen_reflections": true, "planar_height_meters": 0.0},
             "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]},
             "terrain_grass": {"radius_meters": 108.0, "density_scale": 0.8}
@@ -1142,6 +1158,8 @@ mod tests {
         assert_eq!(grass.instance_gpu_bytes.get(), 24_000_000);
         let water = scenic.exterior_view.water.unwrap();
         assert_eq!(water.roughness, 0.3);
+        assert!(water.screen_reflections);
+        assert_eq!(water.planar_height_meters, Some(0.));
         let shadows = scenic.exterior_view.shadows.unwrap();
         assert_eq!(shadows.cascade_count, 1);
         assert_eq!(shadows.first_cascade_far_meters, 50.0);
@@ -1166,6 +1184,8 @@ mod tests {
             r#"{"exterior_water":null}"#,
             r#"{"exterior_water":{"ripple_slope":0.2}}"#,
             r#"{"exterior_water":{"roughness":1.1}}"#,
+            r#"{"exterior_water":{"screen_reflections":true}}"#,
+            r#"{"exterior_water":{"planar_height_meters":0.0}}"#,
             r#"{"exterior_shadows":null}"#,
             r#"{"exterior_shadows":{"cascade_count":0}}"#,
             r#"{"exterior_shadows":{"cascade_count":5}}"#,

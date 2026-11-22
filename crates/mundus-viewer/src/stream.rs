@@ -155,7 +155,11 @@ impl PreparedPlacements {
 struct PreparedRoom {
     static_batches: batches::BatchPlan,
     placements: PreparedPlacements,
-    water: Vec<(Mesh, StandardWaterMaterial)>,
+    water: Vec<(
+        Mesh,
+        StandardWaterMaterial,
+        Option<crate::render::water::WaterBounds>,
+    )>,
     sun: Option<Sun>,
     grass_patch_count: usize,
     flat_grass: Option<crate::grass::Page>,
@@ -1814,20 +1818,33 @@ pub fn stream_spaces(
                                             .id(),
                                     );
                                 }
-                                for (mesh, mut material) in room.water {
+                                for (mesh, mut material, plane) in room.water {
                                     if let Some(water) = exterior.water {
                                         material.base.perceptual_roughness = water.roughness;
+                                        material.extension.screen_reflections =
+                                            water.screen_reflections;
+                                        material.extension.planar_reflections =
+                                            water.planar_height_meters.is_some()
+                                                && plane.as_ref().and_then(|p| p.horizontal_height)
+                                                    == water.planar_height_meters;
                                     }
                                     let mesh = meshes.add(mesh);
                                     let material = water_materials.add(material);
                                     let ids = (mesh.id(), material.id().untyped());
-                                    let entity = parent.spawn((
+                                    let mut entity = parent.spawn((
                                         Mesh3d(mesh),
                                         MeshMaterial3d(material),
                                         Transform::IDENTITY,
                                         layers.clone(),
                                         NotShadowCaster,
                                     ));
+                                    if let Some(plane) = plane.filter(|_| {
+                                        exterior.water.is_some_and(|w| {
+                                            w.screen_reflections || w.planar_height_meters.is_some()
+                                        })
+                                    }) {
+                                        entity.insert(plane);
+                                    }
                                     water_draws.push((entity.id(), Some(ids.0), ids.1));
                                 }
                             })
@@ -2293,7 +2310,10 @@ fn prepare(
     let water = scene
         .water_surfaces
         .into_iter()
-        .map(environment::water)
+        .map(|surface| {
+            let plane = crate::render::water::WaterBounds::from_vertices(&surface.vertices);
+            environment::water(surface).map(|(mesh, material)| (mesh, material, plane))
+        })
         .collect::<Result<_, _>>()?;
     let grass_patch_count = scene.grass_patches.len();
     use crate::terrain::{PageData, PageSource};

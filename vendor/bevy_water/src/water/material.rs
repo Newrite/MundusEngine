@@ -2,7 +2,7 @@ use bevy::{
   mesh::MeshVertexBufferLayoutRef,
   pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
   prelude::*,
-  reflect::{std_traits::ReflectDefault, Reflect},
+  reflect::{Reflect, std_traits::ReflectDefault},
   render::{render_asset::*, render_resource::*, texture::GpuImage},
   shader::*,
 };
@@ -38,6 +38,10 @@ pub struct WaterMaterial {
   pub flow: Option<Vec2>,
   /// Override Bevy's elapsed shader time for repeatable captures.
   pub wave_time_override: Option<f32>,
+  /// Use an opted-in camera's current opaque snapshot for low-roughness reflections.
+  pub screen_reflections: bool,
+  /// This surface belongs to the horizontal plane selected by its capture owner.
+  pub planar_reflections: bool,
   pub quality: u32,
 }
 
@@ -58,6 +62,8 @@ impl Default for WaterMaterial {
       wave_blend: 1.0,
       flow: None,
       wave_time_override: None,
+      screen_reflections: false,
+      planar_reflections: false,
       quality: 4,
     }
   }
@@ -65,6 +71,8 @@ impl Default for WaterMaterial {
 
 #[derive(Copy, Clone, Hash, Eq, PartialEq)]
 pub struct WaterMaterialKey {
+  screen_reflections: bool,
+  planar_reflections: bool,
   quality: u32,
   authored_surface: bool,
 }
@@ -72,6 +80,8 @@ pub struct WaterMaterialKey {
 impl From<&WaterMaterial> for WaterMaterialKey {
   fn from(material: &WaterMaterial) -> WaterMaterialKey {
     WaterMaterialKey {
+      screen_reflections: material.screen_reflections,
+      planar_reflections: material.planar_reflections,
       quality: material.quality,
       authored_surface: material.flow.is_some(),
     }
@@ -171,6 +181,30 @@ impl MaterialExtension for WaterMaterial {
         .shader_defs
         .retain(|def| def != &ShaderDefVal::from("LOAD_PREPASS_NORMALS"));
       fragment.shader_defs.push(quality.clone());
+      let screen = key.bind_group_data.screen_reflections
+        && key
+          .mesh_key
+          .contains(bevy::pbr::MeshPipelineKey::OPAQUE_SNAPSHOT);
+      let planar = key.bind_group_data.planar_reflections
+        && key
+          .mesh_key
+          .contains(bevy::pbr::MeshPipelineKey::PLANAR_WATER);
+      if (screen || planar)
+        && key
+          .mesh_key
+          .contains(bevy::pbr::MeshPipelineKey::ENVIRONMENT_MAP)
+        && !key
+          .mesh_key
+          .contains(bevy::pbr::MeshPipelineKey::SCREEN_SPACE_REFLECTIONS)
+      {
+        fragment.shader_defs.push("WATER_SCREEN_REFLECTION".into());
+        if !planar {
+          fragment.shader_defs.push("SKIP_WATER_PLANAR".into());
+        }
+        if !screen {
+          fragment.shader_defs.push("SKIP_WATER_SSR".into());
+        }
+      }
     }
     descriptor.vertex.shader_defs.push(quality);
     if key.bind_group_data.authored_surface {

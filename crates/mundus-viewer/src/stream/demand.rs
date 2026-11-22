@@ -34,6 +34,7 @@ pub(crate) struct PlacementDemand {
     previous: DemandInputs,
     pub(super) revision: u64,
     main_volume: Option<crate::texture::CullingVolume>,
+    mirror_volume: Option<crate::texture::CullingVolume>,
     portal_volume: Option<crate::texture::CullingVolume>,
 }
 
@@ -42,6 +43,7 @@ struct DemandInputs {
     placement_revision: u64,
     main_space: String,
     main: Option<TextureView>,
+    mirror: Option<TextureView>,
     portal_space: String,
     portal: Option<TextureView>,
     active: bool,
@@ -55,6 +57,7 @@ impl DemandInputs {
         main: &TextureView,
         portal: Option<(&str, &TextureView)>,
         active: bool,
+        mirror: Option<&TextureView>,
     ) -> bool {
         let (portal_space, portal_view) = portal.unzip();
         let portal_space = portal_space.unwrap_or_default();
@@ -62,6 +65,7 @@ impl DemandInputs {
             && self.active == active
             && self.main_space == main_space
             && self.portal_space == portal_space
+            && self.mirror.as_ref() == mirror
             && self.main.as_ref() == Some(main)
             && self.portal.as_ref() == portal_view
         {
@@ -72,6 +76,7 @@ impl DemandInputs {
         main_space.clone_into(&mut self.main_space);
         portal_space.clone_into(&mut self.portal_space);
         self.main = Some(main.clone());
+        self.mirror = mirror.cloned();
         self.portal = portal_view.cloned();
         true
     }
@@ -85,6 +90,8 @@ impl PlacementDemand {
     ) -> impl Fn(&super::SpatialDraw) -> u32 + '_ {
         let main = (self.previous.main.is_some() && self.previous.main_space == space)
             .then_some(self.main_volume.as_ref());
+        let mirror = (self.previous.main_space == space && self.previous.mirror.is_some())
+            .then_some(self.mirror_volume.as_ref());
         let portal = (self.previous.active
             && self.previous.portal_space == space
             && self
@@ -94,7 +101,7 @@ impl PlacementDemand {
                 .is_some_and(|view| !view.prefetch))
         .then_some(self.portal_volume.as_ref());
         move |draw| {
-            [main, portal]
+            [main, portal, mirror]
                 .into_iter()
                 .flatten()
                 .map(|volume| {
@@ -145,11 +152,16 @@ impl PlacementDemand {
         main: &TextureView,
         portal: Option<(&str, &TextureView)>,
         active: bool,
+        mirror: Option<&TextureView>,
     ) -> bool {
-        if !self
-            .previous
-            .update(stream.placement_revision, main_space, main, portal, active)
-        {
+        if !self.previous.update(
+            stream.placement_revision,
+            main_space,
+            main,
+            portal,
+            active,
+            mirror,
+        ) {
             return false;
         }
         #[cfg(feature = "tracy")]
@@ -160,6 +172,7 @@ impl PlacementDemand {
         self.revision += 1;
         if stream.static_mesh_batch_spatial_lod {
             self.main_volume = main.culling_volume();
+            self.mirror_volume = mirror.and_then(TextureView::culling_volume);
             self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
         }
         for (space, room) in &stream.resident {
@@ -173,6 +186,9 @@ impl PlacementDemand {
                 }
                 if is_main {
                     self.project(&draws.index, main, true, true);
+                    if let Some(view) = mirror {
+                        self.project(&draws.index, view, true, true);
+                    }
                 }
                 if let Some((target, view)) = portal
                     && target == space
@@ -196,6 +212,7 @@ pub(crate) fn update_placement_demand(
     pilot: Res<Pilot>,
     surface: Res<Surface>,
     window: Single<&Window, With<PrimaryWindow>>,
+    mirror: Option<Res<crate::render::water::Mirror>>,
     mut demand: ResMut<PlacementDemand>,
 ) {
     #[cfg(feature = "tracy")]
@@ -205,7 +222,14 @@ pub(crate) fn update_placement_demand(
         .texture_view
         .as_ref()
         .map(|(name, view)| (name.as_str(), view));
-    demand.collect(&stream, &pilot.space, &main, portal, surface.active);
+    demand.collect(
+        &stream,
+        &pilot.space,
+        &main,
+        portal,
+        surface.active,
+        mirror.as_deref().and_then(|m| m.demand.as_ref()),
+    );
 }
 
 #[cfg(test)]

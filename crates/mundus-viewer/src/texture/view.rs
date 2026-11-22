@@ -142,6 +142,14 @@ impl TextureView {
         }
     }
 
+    pub(crate) fn reflected(eye: Transform, size: UVec2, fov: f32, height: f32) -> Self {
+        let mut view = Self::main(eye, size);
+        view.focal = view.size.y * 0.5 / (fov * 0.5).tan();
+        view.near = 1e-5;
+        view.plane = Some((Vec3::Y * height, Vec3::Y));
+        view
+    }
+
     pub fn portal(&self, candidate: &Candidate<'_>, mapped: Transform) -> Option<Self> {
         let dest = transform(candidate.target.pose);
         let mut view = Self {

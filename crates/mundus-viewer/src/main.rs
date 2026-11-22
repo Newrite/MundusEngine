@@ -640,6 +640,11 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         )
             .chain(),
     );
+    if let Some(water) = settings.exterior_view.water
+        && (water.screen_reflections || water.planar_height_meters.is_some())
+    {
+        render::water::install(&mut app, water);
+    }
     #[cfg(feature = "dlaa")]
     if settings.dlaa {
         app.add_systems(PostStartup, render::enable_dlaa)

@@ -523,7 +523,8 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
         main,
         &main_view,
         None,
-        true
+        true,
+        None
     ));
     let bind = |app: &mut App, geometry: &mut MeshStream, demand: &PlacementDemand| {
         let mut queue = CommandQueue::default();
@@ -593,7 +594,8 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
         main,
         &main_view,
         None,
-        true
+        true,
+        None
     ));
     assert!(!bind(&mut app, &mut geometry, &demand));
     // Changing the assigned light alone must invalidate the cached draw sizes.
@@ -634,7 +636,8 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
         &source.space,
         &main_view,
         Some((main, &portal_view(true))),
-        true
+        true,
+        None
     ));
     assert!(bind(&mut app, &mut geometry, &demand));
     assert_eq!(
@@ -649,7 +652,8 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
             &source.space,
             &main_view,
             Some((main, &portal_view(visible))),
-            active
+            active,
+            None
         ));
         assert_eq!(bind(&mut app, &mut geometry, &demand), !active);
         assert_eq!(
@@ -673,7 +677,14 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
     let mut geometry = geometry.with_retained_detail_budget(2 << 20);
     let update = |app: &App, geometry: &mut MeshStream, demand: &mut PlacementDemand, z| {
         let view = TextureView::main(Transform::from_xyz(0., 0., z), size);
-        assert!(demand.collect(app.world().resource::<Stream>(), main, &view, None, true));
+        assert!(demand.collect(
+            app.world().resource::<Stream>(),
+            main,
+            &view,
+            None,
+            true,
+            None
+        ));
         geometry.update_test_demand(demand);
     };
     update(&app, &mut geometry, &mut demand, 90.);
@@ -1308,7 +1319,10 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
     let mut demand = PlacementDemand::default();
     let mut check = |app: &App, rebuilt| {
         let stream = app.world().resource::<Stream>();
-        assert_eq!(demand.collect(stream, main, &view, None, false), rebuilt);
+        assert_eq!(
+            demand.collect(stream, main, &view, None, false, None),
+            rebuilt
+        );
         let pixels = stream.resident[main]
             .placements
             .mesh_placements
