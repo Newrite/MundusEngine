@@ -6,7 +6,7 @@ pub(super) fn stream() -> MeshStream {
     stream_with_evidence(None)
 }
 
-fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments)>) -> MeshStream {
+fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments, bool)>) -> MeshStream {
     let mesh = MeshAsset {
         skin: None,
         id: "test".into(),
@@ -218,7 +218,7 @@ fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_p
         Some(MeshAttachments::Placements),
     ] {
         let directory = temp.path().join(format!("{mode:?}"));
-        let mut s = stream_with_evidence(mode.map(|v| (directory.as_path(), v)));
+        let mut s = stream_with_evidence(mode.map(|v| (directory.as_path(), v, true)));
         let mut assets = Assets::<Mesh>::default();
         publish(&mut s, &mut assets, 0);
         let (tier, handle) = s.selected(0).unwrap();
@@ -288,6 +288,34 @@ fn group_trace_counts_bindings_without_visiting_members_and_detail_keeps_their_p
             }
         }
     }
+}
+
+#[test]
+fn quiet_rigid_trace_preserves_residency_and_weighted_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = stream_with_evidence(Some((dir.path(), MeshAttachments::Summary, false)));
+    let mut assets = Assets::<Mesh>::default();
+    publish(&mut s, &mut assets, 0);
+    let (tier, bound) = s.selected(0).unwrap();
+    let handle = bound.id();
+    s.attachments(tier, "rigid", std::iter::empty());
+    Arc::get_mut(&mut s.index).unwrap().meshes[0].skin = Some(mundus_world::SkinLayout {
+        joint_count: 2,
+        rig_bytes: 123,
+        palette_translation_bound: 4.0,
+    });
+    s.attachments(tier, "weighted", std::iter::empty());
+    s.note("gpu_release", tier, None, None, 0, None);
+    s.flush().unwrap();
+    let csv = fs::read_to_string(dir.path().join("meshes.csv")).unwrap();
+    assert!(!csv.contains(",rigid,"));
+    assert_eq!(
+        csv.lines().filter(|r| r.contains(",attach_group,")).count(),
+        1
+    );
+    assert!(csv.contains(",weighted,"));
+    assert!(csv.contains(",gpu_release,"));
+    assert_eq!(s.selected(0).unwrap().1.id(), handle);
 }
 
 #[test]

@@ -441,6 +441,11 @@ fn oversized_main_room_exits_before_any_weighted_placement_is_published() {
 
 #[test]
 fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
+    check_spatial_batch_bindings(true);
+    check_spatial_batch_bindings(false);
+}
+
+fn check_spatial_batch_bindings(rigid_rows: bool) {
     use crate::texture::TextureView;
     use bevy::ecs::world::CommandQueue;
     use mundus_world::{Pose, WorldIndex};
@@ -487,7 +492,7 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
     {
         let mut stream = app.world_mut().resource_mut::<Stream>();
         stream.static_mesh_batch_spatial_lod = true;
-        stream.trace_draw_lods(layer.path()).unwrap();
+        stream.trace_draw_lods(layer.path(), rigid_rows).unwrap();
         // Headless admission supplies the device capacity above. Publication
         // and subsequent handle replacements run through their normal systems.
         stream.inflight = Some(Load {
@@ -659,14 +664,19 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
             ]
         );
     }
-    let ledger = fs::read_to_string(layer.path().join("mesh-draw-lods.csv")).unwrap();
-    assert_eq!(
-        ledger
-            .lines()
-            .filter(|line| line.contains(",bind,"))
-            .count(),
-        9
-    );
+    let ledger = layer.path().join("mesh-draw-lods.csv");
+    if rigid_rows {
+        assert_eq!(
+            fs::read_to_string(ledger)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(",bind,"))
+                .count(),
+            9
+        );
+    } else {
+        assert!(!ledger.exists());
+    }
 
     // Warm the middle LOD from a real view, then move so the two nearby
     // batches straddle its one-pixel threshold. The third batch stays coarse.

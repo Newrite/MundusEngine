@@ -529,7 +529,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     stream.placement_page_jobs = settings.placement_page_jobs;
     stream.placement_page_read_bytes = settings.placement_page_read_bytes.get();
     if let Some(dir) = output.filter(|_| settings.static_mesh_batch_spatial_lod) {
-        stream.trace_draw_lods(dir)?;
+        stream.trace_draw_lods(dir, settings.rigid_lod_binding_rows)?;
     }
     stream.skin_settings = settings.skin;
     if let (Some(dir), Some(editor)) = (output, &author) {
@@ -569,7 +569,13 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
             index.clone(),
             settings.mesh,
             settings.load_delay,
-            output.map(|dir| (dir, settings.mesh_attachments)),
+            output.map(|dir| {
+                (
+                    dir,
+                    settings.mesh_attachments,
+                    settings.rigid_lod_binding_rows,
+                )
+            }),
         )?
         .with_schedule_budget(settings.mesh_schedule_budget_us)
         .with_retained_detail_budget(settings.mesh_retained_detail_bytes),

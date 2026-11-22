@@ -551,8 +551,12 @@ impl Stream {
         Ok(())
     }
 
-    pub(crate) fn trace_draw_lods(&mut self, dir: &std::path::Path) -> io::Result<()> {
-        self.draw_lod_trace = Some(DrawLodTrace::new(dir)?);
+    pub(crate) fn trace_draw_lods(
+        &mut self,
+        dir: &std::path::Path,
+        enabled: bool,
+    ) -> io::Result<()> {
+        self.draw_lod_trace = enabled.then(|| DrawLodTrace::new(dir)).transpose()?;
         Ok(())
     }
 
