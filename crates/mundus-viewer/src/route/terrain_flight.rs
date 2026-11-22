@@ -34,6 +34,8 @@ const SWEEP_PITCH_AMPLITUDE: f64 = 8.0;
 const SWEEP_YAW_AMPLITUDE: f64 = 55.0;
 const SWEEP_MAX_RISE: f32 = 40.0;
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const STANDING_HOLD: Duration = Duration::from_secs(8);
+const SNAP_HOLDS: u32 = 6;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FlightPitch {
@@ -82,6 +84,9 @@ pub(crate) enum FlightProfile {
     #[default]
     Straight,
     Sweep,
+    ValleyStill,
+    SeaStill,
+    SnapTurn,
 }
 
 impl FromStr for FlightProfile {
@@ -91,16 +96,46 @@ impl FromStr for FlightProfile {
         match text {
             "straight" => Ok(Self::Straight),
             "sweep" => Ok(Self::Sweep),
-            _ => Err("--flight-profile must be straight or sweep"),
+            "valley-still" => Ok(Self::ValleyStill),
+            "sea-still" => Ok(Self::SeaStill),
+            "snap-turn" => Ok(Self::SnapTurn),
+            _ => Err(
+                "--flight-profile must be straight, sweep, valley-still, sea-still or snap-turn",
+            ),
         }
     }
 }
 
 impl FlightProfile {
+    pub(crate) fn is_standing(self) -> bool {
+        matches!(self, Self::ValleyStill | Self::SeaStill | Self::SnapTurn)
+    }
+
+    fn hold(self, number: u32) -> Option<StandingHold> {
+        let direction = match self {
+            Self::ValleyStill if number == 1 => Leg(2),
+            Self::SeaStill if number == 1 => Leg(1),
+            Self::SnapTurn if (1..=SNAP_HOLDS).contains(&number) => {
+                if number.is_multiple_of(2) {
+                    Leg(1)
+                } else {
+                    Leg(2)
+                }
+            }
+            _ => return None,
+        };
+        Some(StandingHold {
+            number,
+            direction,
+            start: None,
+        })
+    }
+
     pub(crate) fn with_pitch(self, pitch: Option<FlightPitch>) -> FlightCamera {
         let pitch = pitch.unwrap_or_else(|| match self {
             Self::Straight => FlightPitch::default(),
             Self::Sweep => FlightPitch::from_degrees(SWEEP_PITCH_DEGREES),
+            Self::ValleyStill | Self::SeaStill | Self::SnapTurn => FlightPitch::from_degrees(-4.0),
         });
         FlightCamera {
             profile: self,
@@ -271,12 +306,34 @@ impl FlightPath {
 enum Phase {
     Startup,
     Flying { leg: Leg, captured: bool },
+    FinishingStartupCapture,
+    Standing(StandingHold),
+}
+
+#[derive(Clone, Copy)]
+struct StandingHold {
+    number: u32,
+    direction: Leg,
+    start: Option<Instant>,
+}
+
+impl StandingHold {
+    fn boundary(&mut self, observed: Instant) -> Option<&'static str> {
+        match self.start {
+            None => {
+                self.start = Some(observed);
+                Some("hold_started")
+            }
+            Some(start) if observed.duration_since(start) >= STANDING_HOLD => Some("hold_finished"),
+            Some(_) => None,
+        }
+    }
 }
 
 impl Phase {
     fn leg(self) -> Option<Leg> {
         match self {
-            Self::Startup => None,
+            Self::Startup | Self::FinishingStartupCapture | Self::Standing(_) => None,
             Self::Flying { leg, .. } => Some(leg),
         }
     }
@@ -339,6 +396,7 @@ pub(crate) struct TerrainFlightRoute {
     directory: PathBuf,
     trace: BufWriter<File>,
     events: BufWriter<File>,
+    standing_events: Option<BufWriter<File>>,
     space: String,
     phase: Phase,
     legs: u32,
@@ -395,9 +453,24 @@ impl TerrainFlightRoute {
             "pitch_degrees": camera.pitch.degrees,
             "layout_prepare_ms": layout_prepare_ms,
         });
-        if camera.profile == FlightProfile::Sweep {
-            setup["profile"] = serde_json::json!("sweep");
+        let profile_name = match camera.profile {
+            FlightProfile::Straight => None,
+            FlightProfile::Sweep => Some("sweep"),
+            FlightProfile::ValleyStill => Some("valley-still"),
+            FlightProfile::SeaStill => Some("sea-still"),
+            FlightProfile::SnapTurn => Some("snap-turn"),
+        };
+        if let Some(name) = profile_name {
+            setup["profile"] = serde_json::json!(name);
         }
+        let standing_events = if camera.profile.is_standing() {
+            setup["hold_seconds"] = serde_json::json!(STANDING_HOLD.as_secs());
+            let mut file = BufWriter::new(File::create(directory.join("standing_events.csv"))?);
+            writeln!(file, "flight_row,elapsed_ms,event,hold,direction,cut")?;
+            Some(file)
+        } else {
+            None
+        };
         if let Some(altitude) = camera.altitude {
             setup["altitude_meters"] = serde_json::json!(altitude);
         }
@@ -440,6 +513,7 @@ impl TerrainFlightRoute {
             directory: directory.to_owned(),
             trace,
             events,
+            standing_events,
             space: space.id.clone(),
             phase: Phase::Startup,
             legs: u32::from(laps.unwrap_or(DEFAULT_LAPS).get()) * 2,
@@ -477,7 +551,14 @@ impl TerrainFlightRoute {
     }
 
     pub(crate) fn camera(&self) -> Pose {
-        pose(self.path.eye(self.path.west.x, Leg(1), self.camera))
+        let (x, direction) = self
+            .camera
+            .profile
+            .hold(1)
+            .map_or((self.path.west.x, Leg(1)), |hold| {
+                (self.path.east, hold.direction)
+            });
+        pose(self.path.eye(x, direction, self.camera))
     }
 
     fn event(
@@ -592,7 +673,7 @@ impl TerrainFlightRoute {
             self.coarse_save = self.screenshot_save.take();
             coverage.coarse_readback(ms(elapsed))?;
         } else {
-            self.start_leg(Leg(1), at)?;
+            self.start_after_capture(at)?;
         }
         Ok(())
     }
@@ -611,6 +692,15 @@ impl TerrainFlightRoute {
                 })
                 .map_err(|error| format!("{}: {error}", path.display()))
         }));
+    }
+
+    fn start_after_capture(&mut self, at: Vec3) -> io::Result<()> {
+        if self.camera.profile.is_standing() {
+            self.phase = Phase::FinishingStartupCapture;
+            Ok(())
+        } else {
+            self.start_leg(Leg(1), at)
+        }
     }
 
     fn start_leg(&mut self, leg: Leg, at: Vec3) -> io::Result<()> {
@@ -655,7 +745,10 @@ impl TerrainFlightRoute {
         let elapsed = ms(now - self.started);
         let delta = ms(sample.delta);
         let speed = sample.speed;
-        let (leg, direction) = leg_fields(self.phase.leg());
+        let (leg, direction) = match self.phase {
+            Phase::Standing(hold) => (hold.number, hold.direction.direction()),
+            _ => leg_fields(self.phase.leg()),
+        };
         let outcome = sample.outcome(self.phase, actual);
         let coverage = Coverage::at(terrain, &self.space, Vec3::from_array(actual.translation));
         let (coarse, fine) = terrain.counts(&self.space);
@@ -750,7 +843,7 @@ impl TerrainFlightRoute {
                     self.save_image(image, &self.directory.join("startup-target.png"));
                     probe.target_readback(ms(elapsed), receipt.clone())?;
                     self.event("target_readback", elapsed, None, camera.translation, size)?;
-                    self.start_leg(Leg(1), camera.translation)?;
+                    self.start_after_capture(camera.translation)?;
                     return Ok(false);
                 }
                 probe.invalidated()?;
@@ -803,6 +896,59 @@ impl TerrainFlightRoute {
                         "terrain flight startup capture requested"
                     );
                 }
+            }
+            Phase::FinishingStartupCapture => {
+                if self.screenshot_save.is_none()
+                    && self.coarse_save.is_none()
+                    && room_ready
+                    && coverage.ready()
+                    && let Some(hold) = self.camera.profile.hold(1)
+                {
+                    self.phase = Phase::Standing(hold);
+                }
+            }
+            Phase::Standing(mut hold) => {
+                if !room_ready
+                    || !coverage.ready()
+                    || !sample.room_ready
+                    || !sample.coverage.ready()
+                {
+                    return Err("standing camera lost its confirmed terrain coverage".into());
+                }
+                let expected = pose(self.path.eye(self.path.east, hold.direction, self.camera));
+                if actual != expected || sample.before.translation != expected.translation {
+                    return Err("standing camera did not render its requested fixed pose".into());
+                }
+                let observed = self.last_frame.expect("recorded this flight row");
+                if let Some(event) = hold.boundary(observed) {
+                    let cut = sample.before.rotation != actual.rotation;
+                    let events = self.standing_events.as_mut().expect("standing route");
+                    writeln!(
+                        events,
+                        "{},{:.3},{event},{},{},{cut}",
+                        self.recorded_rows,
+                        ms(observed - self.started),
+                        hold.number,
+                        hold.direction.direction()
+                    )?;
+                    events.flush()?;
+                    self.last_progress = observed;
+                    if event == "hold_finished" {
+                        if let Some(next) = self.camera.profile.hold(hold.number + 1) {
+                            self.phase = Phase::Standing(next);
+                            return Ok(false);
+                        }
+                        self.event(
+                            "completed",
+                            observed - self.started,
+                            None,
+                            camera.translation,
+                            UVec2::ZERO,
+                        )?;
+                        return Ok(true);
+                    }
+                }
+                self.phase = Phase::Standing(hold);
             }
             Phase::Flying { leg, captured } => {
                 if !room_ready || !coverage.ready() {
@@ -905,7 +1051,13 @@ pub(crate) fn drive(
 ) {
     let before = pilot.pose;
     let (eye, speed) = match route.phase {
-        Phase::Startup => (crate::transform(before), 0.0),
+        Phase::Startup | Phase::FinishingStartupCapture => (crate::transform(before), 0.0),
+        Phase::Standing(hold) => (
+            route
+                .path
+                .eye(route.path.east, hold.direction, route.camera),
+            0.0,
+        ),
         Phase::Flying { leg, captured } => {
             let speed = leg.speed(route.speed);
             let eye = route.path.step(
@@ -1007,6 +1159,47 @@ mod tests {
             dimensions: [1025; 2],
         };
         (space, layout)
+    }
+
+    #[test]
+    fn standing_holds_use_the_same_endpoint_and_start_the_clock_on_the_observed_pose() {
+        let (space, layout) = corpus();
+        let observed = Instant::now();
+        let mut directions = Vec::new();
+        for profile in [
+            FlightProfile::ValleyStill,
+            FlightProfile::SeaStill,
+            FlightProfile::SnapTurn,
+        ] {
+            let camera = profile
+                .with_pitch(Some("-4".parse().unwrap()))
+                .with_height(Some(12.), None);
+            let path = FlightPath::new(&space, layout, camera).unwrap();
+            let mut eyes = Vec::new();
+            for number in 1.. {
+                let Some(mut hold) = profile.hold(number) else {
+                    break;
+                };
+                let eye = path.eye(path.east, hold.direction, camera);
+                assert_eq!(eye.translation, Vec3::new(path.east, 12., path.west.z));
+                let now = observed + Duration::from_secs(u64::from(number) * 13);
+                assert_eq!(hold.boundary(now), Some("hold_started"));
+                assert_eq!(
+                    hold.boundary(now + STANDING_HOLD - Duration::from_millis(1)),
+                    None
+                );
+                assert_eq!(hold.boundary(now + STANDING_HOLD), Some("hold_finished"));
+                eyes.push(eye);
+            }
+            directions.push(eyes);
+        }
+        let [valley, sea, snap] = directions.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!((valley.len(), sea.len()), (1, 1));
+        assert!(valley[0].forward().x < -0.99 && sea[0].forward().x > 0.99);
+        assert_eq!(valley[0].forward().y, sea[0].forward().y);
+        assert_eq!(*snap, [valley[0], sea[0]].repeat(SNAP_HOLDS as usize / 2));
     }
 
     #[test]
