@@ -335,8 +335,22 @@ fn depth_raymarch_distance_fn_evaluate(
             return DistanceWithPenetration(0.0, false, 0.0);
         }
     }
-    let linear_depth = 1.0 / depth_sample_linear(interp_uv, (*distance_fn).depth_tex_size);
     let unfiltered_depth = 1.0 / nearest_depth;
+    let bias = 0.000002;
+
+    @if(CONTACT_SHADOWS) {
+        // Short contact rays only use the first valid hit. Both the nearest
+        // and linear surfaces must admit that candidate, so a nearest miss
+        // cannot become a hit after fetching the four bilinear texels.
+        // SSR may use the rejected sample in secant refinement.
+        let nearest_is_ahead = unfiltered_depth * (1.0 + bias) - ray_depth >= 0.0;
+        let past_nearest_thickness = ray_depth - unfiltered_depth >= (*distance_fn).depth_thickness;
+        if (*distance_fn).march_behind_surfaces && (nearest_is_ahead || past_nearest_thickness) {
+            return DistanceWithPenetration(0.0, false, 0.0);
+        }
+    }
+
+    let linear_depth = 1.0 / depth_sample_linear(interp_uv, (*distance_fn).depth_tex_size);
 
     var max_depth: f32;
     var min_depth: f32;
@@ -348,8 +362,6 @@ fn depth_raymarch_distance_fn_evaluate(
         max_depth = max(linear_depth, unfiltered_depth);
         min_depth = min(linear_depth, unfiltered_depth);
     }
-
-    let bias = 0.000002;
 
     var res: DistanceWithPenetration;
     res.distance = max_depth * (1.0 + bias) - ray_depth;
