@@ -86,6 +86,15 @@ struct CpuCost {
     active: AtomicU64,
     preparation: AtomicU64,
     expired_dispatch: AtomicU64,
+    original_triangles: [AtomicU64; 4],
+}
+impl CpuCost {
+    fn record_original(&self, phase: usize, draw: &StaticIndexedDraw) {
+        self.original_triangles[phase].fetch_add(
+            u64::from(draw.index_count / 3) * u64::from(draw.instances.end - draw.instances.start),
+            Relaxed,
+        );
+    }
 }
 struct Armed {
     eye: Entity,
@@ -106,6 +115,9 @@ impl StaticIndexedDrawSource for Armed {
         // frames, measure the cost of the remaining constant-time fallback.
         let sample = self.records.as_ref().map(|_| Instant::now());
         let phase = phase_index(draw.phase)?;
+        if sample.is_some() {
+            self.spent.record_original(phase, &draw);
+        }
         let limit = if phase >= 2 {
             self.early_limit
         } else {
@@ -635,6 +647,9 @@ fn readback(
             });
             let active=spent.active.load(Relaxed);
             let tail=spent.expired_dispatch.load(Relaxed);
+            if !staged::early_read(stage.as_ref()){
+                info!("static group ready inputs mesh_frame={frame} flight_row={row} triangles_before_indirect={:?}",spent.original_triangles.each_ref().map(|n|n.load(Relaxed)));
+            }
             if !staged::early_read(stage.as_ref()) {
                 info!("static group Hi-Z mesh_frame={frame} flight_row={row} candidates={} issued={:?} hidden={:?} removed_triangles={:?} surviving_indirect_triangles={:?} invalid={} cpu_us={} tile_query_gpu_us={gpu_us:?} prepare_us={} expired_dispatch_us={}", records.len(), &totals.issued[..2], &totals.hidden[..2], &totals.triangles[..2], &totals.surviving[..2], totals.invalid, (active+tail)/1000,spent.preparation.load(Relaxed)/1000,tail/1000);
             }

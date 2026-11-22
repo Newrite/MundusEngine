@@ -85,6 +85,11 @@ impl StaticIndexedDrawSource for Issued {
         }
         let idx = self.stage.index();
         let receipt_start = t.sample.then(Instant::now);
+        if t.sample
+            && let Some(phase) = phase_index(d.phase)
+        {
+            t.costs.record_original(phase, &d);
+        }
         let slot = current_slot(d.slot, t.frame, t.slots.len());
         if slot.is_none() || t.costs.active.load(Relaxed) >= self.ceiling {
             if let Some(start) = receipt_start {
