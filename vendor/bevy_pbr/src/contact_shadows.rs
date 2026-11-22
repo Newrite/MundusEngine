@@ -80,7 +80,11 @@ impl From<ContactShadows> for ContactShadowsUniform {
 }
 
 impl SyncComponent<RenderApp> for ContactShadows {
-    type Target = (Self, ViewContactShadowsUniformOffset);
+    type Target = (
+        Self,
+        ViewContactShadowsUniformOffset,
+        InactiveContactShadowsUniformOffset,
+    );
 }
 
 impl ExtractComponent<RenderApp> for ContactShadows {
@@ -96,6 +100,10 @@ impl ExtractComponent<RenderApp> for ContactShadows {
 /// A GPU buffer that stores the contact shadow settings for each view.
 #[derive(Resource, Default)]
 pub struct ContactShadowsBuffer(pub DynamicUniformBuffer<ContactShadowsUniform>);
+
+/// Opt-in frozen-input timings of the deferred contact trace.
+#[derive(Default, Resource)]
+pub struct ContactShadowTimingProbe;
 
 impl Plugin for ContactShadowsPlugin {
     fn build(&self, app: &mut App) {
@@ -121,20 +129,28 @@ fn prepare_contact_shadows_settings(
     mut contact_shadows_buffer: ResMut<ContactShadowsBuffer>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
+    probe: Option<Res<ContactShadowTimingProbe>>,
 ) {
-    let Some(mut writer) =
-        contact_shadows_buffer
-            .0
-            .get_writer(views.iter().len(), &render_device, &render_queue)
-    else {
+    let per_view = 1 + usize::from(probe.is_some());
+    let Some(mut writer) = contact_shadows_buffer.0.get_writer(
+        views.iter().len() * per_view,
+        &render_device,
+        &render_queue,
+    ) else {
         return;
     };
     for (entity, settings) in &views {
         let uniform = ContactShadowsUniform::from(*settings);
         let offset = writer.write(&uniform);
-        commands
-            .entity(entity)
-            .insert(ViewContactShadowsUniformOffset(offset));
+        let mut view = commands.entity(entity);
+        view.insert(ViewContactShadowsUniformOffset(offset));
+        if probe.is_some() {
+            let inactive = ContactShadowsUniform {
+                linear_steps: 0,
+                ..uniform
+            };
+            view.insert(InactiveContactShadowsUniformOffset(writer.write(&inactive)));
+        }
     }
 }
 
@@ -142,3 +158,7 @@ fn prepare_contact_shadows_settings(
 /// each view.
 #[derive(Component, Default, Deref, DerefMut)]
 pub struct ViewContactShadowsUniformOffset(pub u32);
+
+#[derive(Component)]
+#[doc(hidden)]
+pub struct InactiveContactShadowsUniformOffset(pub(crate) u32);

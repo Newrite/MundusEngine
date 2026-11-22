@@ -1,0 +1,55 @@
+param(
+    [Parameter(Mandatory)] [string] $BinaryPin,
+    [Parameter(Mandatory)] [string] $Config,
+    [Parameter(Mandatory)] [string] $FixedInputs,
+    [Parameter(Mandatory)] [string] $Evidence,
+    [switch] $CheckOnly
+)
+$ErrorActionPreference = 'Stop'
+$BinaryPin = (Resolve-Path -LiteralPath $BinaryPin).Path
+$Config = (Resolve-Path -LiteralPath $Config).Path
+$FixedInputs = (Resolve-Path -LiteralPath $FixedInputs).Path
+$Evidence = [IO.Path]::GetFullPath($Evidence)
+$binary = Get-Content -Raw -LiteralPath $BinaryPin | ConvertFrom-Json
+$fixed = Get-Content -Raw -LiteralPath $FixedInputs | ConvertFrom-Json
+$settings = Get-Content -Raw -LiteralPath $Config | ConvertFrom-Json
+function Confirm-Hash($Path, $Hash) {
+    if ((Get-FileHash -LiteralPath $Path).Hash -ine $Hash) { throw "Pin mismatch: $Path" }
+}
+Confirm-Hash $binary.viewer.path $binary.viewer.sha256
+Confirm-Hash $binary.dll.path $fixed.dll_sha256
+Confirm-Hash $fixed.harness $fixed.harness_sha256
+foreach ($mount in $fixed.mounts) { Confirm-Hash $mount.path $mount.sha256 }
+if ($binary.source -cnotmatch '^[0-9a-f]{40}$' -or $binary.tree -cnotmatch '^[0-9a-f]{40}$' -or
+    $binary.dll.sha256 -ine $fixed.dll_sha256) { throw 'Wrong release or DLAA pin' }
+if (-not ($settings.lighting.contact_shadows.enabled -and $settings.static_mesh_batch_deferred -and
+    $settings.dlaa -and $settings.profiling.gpu_frame_timing -and $settings.profiling.gpu_pass_rows -and
+    ($settings.window.resolution -join 'x') -eq '3440x1440')) {
+    throw 'Fixture requires 3440x1440 native DLAA, deferred scenery, contact and GPU rows'
+}
+if ($CheckOnly) { Write-Output "Verified probe launch inputs for $($binary.source)"; return }
+if (Test-Path -LiteralPath $Evidence) { throw "Evidence already exists: $Evidence" }
+$busy = @(Get-Process -Name 'Wow*','mundus-viewer*','PresentMon*','tracy-capture*','cargo','rustc','link','lld-link','mundus-cook' -ErrorAction SilentlyContinue)
+if ($busy.Count) { throw "Native host occupied: $($busy.ProcessName -join ', ')" }
+$display = Get-CimInstance Win32_VideoController | Where-Object Name -like '*RTX 4070*'
+if ($display.CurrentHorizontalResolution -ne 3440 -or $display.CurrentVerticalResolution -ne 1440 -or $display.CurrentRefreshRate -ne 120) {
+    throw 'Expected RTX 4070 display mode 3440x1440 120 Hz'
+}
+$names = @('MUNDUS_CONTACT_TIMING_PROBE','WGPU_BACKEND','MUNDUS_ROUTE_TRACY','RUST_LOG','MUNDUS_C3_DEPTH_PROBE','MUNDUS_C3_VALLEY_STILL_PNG')
+$saved = @{}
+foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+try {
+    $env:MUNDUS_CONTACT_TIMING_PROBE = '1'
+    $env:WGPU_BACKEND = 'vulkan'
+    $env:MUNDUS_ROUTE_TRACY = '0'
+    $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
+    Remove-Item Env:MUNDUS_C3_DEPTH_PROBE,Env:MUNDUS_C3_VALLEY_STILL_PNG -ErrorAction SilentlyContinue
+    & $fixed.harness -Mount $fixed.mounts[0].mount -AdditionalPackedMount @($fixed.mounts[1].mount,$fixed.mounts[2].mount) `
+        -Backend pack -SourceCommit $binary.source -Config $Config -Profile valley-still -Pitch -4 -Altitude 250 `
+        -TimeoutSeconds 145 -Viewer $binary.viewer.path -Evidence $Evidence | Out-Host
+    Copy-Item -LiteralPath $BinaryPin -Destination "$Evidence/binary.json"
+} finally {
+    foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+}
+python -B "$PSScriptRoot/verify_contact_trace_probe.py" $Evidence --binary-pin $BinaryPin --config $Config --fixed-inputs $FixedInputs
+if ($LASTEXITCODE -ne 0) { throw "Contact trace reduction failed at $Evidence" }
