@@ -905,6 +905,7 @@ mod tests {
             task: pool.spawn(async {
                 Some(Ok(PreparedPage {
                     placements: PreparedPlacements {
+                        ray: None,
                         records: Vec::new(),
                         index: PlacementIndex::new(Vec::new()),
                         pose_bytes: 0,

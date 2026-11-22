@@ -59,6 +59,8 @@ use mundus_world::{
 use spatial::{PlacementHit, PlacementIndex, PlacementSubject};
 
 mod authoring;
+#[cfg(test)]
+pub(crate) use authoring::tests::{test_app as test_editor_app, until as wait_for_editor_stream};
 mod batches;
 mod deferred;
 mod draw_lod;
@@ -80,6 +82,7 @@ type TerrainChanges = (
 type PlacementEyes = (String, Vec3, Option<(String, Vec3)>);
 
 struct PreparedPlacements {
+    ray: Option<Arc<crate::rtgi::authored::Manifest>>,
     records: Vec<Placement>,
     index: PlacementIndex,
     pose_bytes: u128,
@@ -140,6 +143,7 @@ impl PreparedPlacements {
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(Self {
+            ray: None,
             records,
             pose_bytes,
             skinned_bounds,
@@ -238,6 +242,7 @@ struct Resident {
 }
 
 struct PlacementDraws {
+    authored_ray: Option<Arc<crate::rtgi::authored::Manifest>>,
     ray_watch: placement_pages::RayDrawWatch,
     pose_bytes: u64,
     static_draws: StaticDraws,
@@ -279,6 +284,7 @@ impl PlacementDraws {
 
     fn empty(root: Entity) -> Self {
         Self {
+            authored_ray: None,
             ray_watch: default(),
             pose_bytes: 0,
             static_draws: default(),
@@ -498,6 +504,10 @@ impl Stream {
         })
     }
 
+    pub(crate) fn room_sun(&self, space: &str) -> Option<Entity> {
+        self.resident.get(space)?.sun
+    }
+
     pub(crate) fn exterior_sun(&self, space: &str) -> Option<Entity> {
         let resident = self.resident.get(space)?;
         resident.terrain.as_ref()?;
@@ -558,6 +568,17 @@ impl Stream {
     pub(crate) fn trace_draw_lods(&mut self, dir: &std::path::Path) -> io::Result<()> {
         self.draw_lod_trace = Some(DrawLodTrace::new(dir)?);
         Ok(())
+    }
+
+    pub(crate) fn authored_ray_scene(
+        &self,
+        space: &str,
+    ) -> Option<(Entity, &Arc<crate::rtgi::authored::Manifest>)> {
+        let room = self.resident.get(space)?;
+        if !self.ready(space) || self.terrain_changes.contains_key(space) || room.pages.is_some() {
+            return None;
+        }
+        Some((room.root, room.placements.authored_ray.as_ref()?))
     }
 
     pub fn placement_changed(&mut self, space: &str) {
@@ -1983,7 +2004,15 @@ pub fn stream_spaces(
     let author_revision = editor.as_ref().map_or(0, |e| e.world.scene_revision(name));
     let input = if let Some(e) = &editor {
         if let Some(scene) = e.world.scene(name) {
-            Some(authoring::EditorInput::Resident(scene.placements.clone()))
+            Some(authoring::EditorInput::Resident(
+                scene.placements.clone(),
+                stream.resident.get(name).and_then(|r| {
+                    r.placements
+                        .authored_ray
+                        .as_ref()
+                        .map(|ray| ray.context.clone())
+                }),
+            ))
         } else {
             match e.world.begin_scene_load(name) {
                 Ok(request) => Some(authoring::EditorInput::Load(request)),
@@ -2031,7 +2060,14 @@ pub fn stream_spaces(
             }
             let mut raw_bytes = 0;
             let result = if let Some(input) = input {
-                input.prepare(&vfs, space.bounds, &index, &slots, &mut raw_bytes)
+                input.prepare(
+                    &vfs,
+                    space.bounds,
+                    &index,
+                    &slots,
+                    &mut raw_bytes,
+                    ray_environment.as_ref(),
+                )
             } else {
                 placement_pages::read_room(&vfs, &space, &index, &slots, ray_environment.as_ref())
                     .and_then(|paged| match paged {
@@ -2084,7 +2120,10 @@ fn spawn_placements(
     materials: &mut Assets<StandardMaterial>,
 ) -> PlacementDraws {
     if prepared.records.is_empty() {
-        return PlacementDraws::empty(root);
+        return PlacementDraws {
+            authored_ray: prepared.ray,
+            ..PlacementDraws::empty(root)
+        };
     }
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.placement_draws.commands").entered();
@@ -2256,6 +2295,7 @@ fn spawn_placements(
         .into_iter()
         .collect();
     PlacementDraws {
+        authored_ray: prepared.ray,
         ray_watch: default(),
         pose_bytes: prepared.pose_bytes as u64, // already admitted against a u64 budget
         static_draws,

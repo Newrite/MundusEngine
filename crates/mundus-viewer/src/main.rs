@@ -513,9 +513,6 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         ..default()
     });
     let plugins = if settings.ray_irradiance.is_some() {
-        if author.is_some() {
-            return Err("ray_irradiance currently requires immutable mounted geometry without editor overrides".into());
-        }
         plugins.set(rtgi::render_plugin())
     } else {
         plugins

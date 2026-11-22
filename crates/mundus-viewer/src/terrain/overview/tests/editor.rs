@@ -609,7 +609,17 @@ fn brush_publishes_identical_wilderness_samples_on_both_sides_of_a_page_seam() {
     h.paint([16, 8], 9);
     h.tick(false);
     assert_eq!(page_key(&h, [1, 0]), original);
+    assert!(
+        h.f.terrain
+            .committed_editor_ray_layout("yard", root)
+            .is_none()
+    );
     h.until(true, |h| h.status().published == 2);
+    assert!(
+        h.f.terrain
+            .committed_editor_ray_layout("yard", root)
+            .is_some()
+    );
     let edited = page_key(&h, [1, 0]);
     assert_ne!(edited, original);
     assert!(
@@ -687,7 +697,17 @@ fn brush_publishes_identical_wilderness_samples_on_both_sides_of_a_page_seam() {
     }
     h.tick(false);
     assert_eq!(page_key(&h, [1, 0]), edited);
+    assert!(
+        h.f.terrain
+            .committed_editor_ray_layout("yard", root)
+            .is_none()
+    );
     h.until(true, |h| h.status().published == 4);
+    assert!(
+        h.f.terrain
+            .committed_editor_ray_layout("yard", root)
+            .is_some()
+    );
     for coord in [[0, 0], [1, 0]] {
         let page = h.f.terrain.ray_page_at("yard", root, coord).unwrap();
         let g = sources.capture(&page, &h.f.meshes, &mut budget).unwrap();

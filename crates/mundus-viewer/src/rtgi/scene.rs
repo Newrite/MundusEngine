@@ -1,13 +1,13 @@
-use super::Settings;
 use super::exterior::{Input, overlaps};
+use super::{Settings, authored::Placed, environment::Environment, exterior::Region};
 use crate::ModelSlots;
 use crate::terrain::ray::{TerrainRayGeometry, TerrainRayKey};
 use bevy::{mesh::VertexAttributeValues, prelude::*};
 use mundus_vfs::Vfs;
 use mundus_world::{
-    BaseGeometry, Bounds, Placement, PlacementPages, Pose, Primitive, Space, SpaceScene, Sun,
-    WorldIndex,
+    BaseGeometry, Bounds, PlacementPages, Pose, Primitive, Space, SpaceScene, Sun, WorldIndex,
 };
+use std::sync::Arc;
 use std::{collections::HashMap, io, time::Instant};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -280,6 +280,17 @@ pub(super) fn linear([r, g, b]: [f32; 3]) -> [f32; 3] {
     [c.red, c.green, c.blue]
 }
 
+fn mounted(placements: Vec<mundus_world::Placement>, slots: &ModelSlots) -> Vec<Placed> {
+    placements
+        .into_iter()
+        .map(|p| Placed {
+            base: slots.bases[&p.base],
+            pose: p.pose,
+            bounds: None,
+        })
+        .collect()
+}
+
 pub(super) fn load(
     vfs: &Vfs,
     world: &WorldIndex,
@@ -303,10 +314,6 @@ pub(super) fn load(
         .map_err(|e| e.to_string())?;
     let scene = SpaceScene::from_bytes(&scene_bytes.bytes).map_err(|e| e.to_string())?;
     drop(scene_bytes);
-    let extent = Vec3::from_array(space.bounds.max) - Vec3::from_array(space.bounds.min);
-    if !extent.length().is_finite() || extent.min_element() <= 0. {
-        return Err("room bounds cannot address a finite 3D irradiance field".into());
-    }
     scene
         .check_in_space(
             space,
@@ -330,7 +337,7 @@ pub(super) fn load(
         settings,
         Read {
             material: None,
-            placements: scene.placements,
+            placements: &mounted(scene.placements, slots),
             sun: scene.sun,
             bytes: len,
             start,
@@ -383,14 +390,16 @@ pub(super) fn paged(
             .map_err(|e| e.to_string())?;
         decoded += records.len();
         for p in records {
-            if overlaps(
-                input
-                    .source
-                    .placement_bounds(&p)
-                    .map_err(|e| e.to_string())?,
-                input.region.domain,
-            ) {
-                placements.push(p);
+            let bounds = input
+                .source
+                .placement_bounds(&p)
+                .map_err(|e| e.to_string())?;
+            if overlaps(bounds, input.region.domain) {
+                placements.push(Placed {
+                    base: slots.bases[&p.base],
+                    pose: p.pose,
+                    bounds: Some(bounds),
+                });
             }
         }
     }
@@ -410,20 +419,63 @@ pub(super) fn paged(
         settings,
         Read {
             material: sources.material,
-            placements,
+            placements: &placements,
             sun: input.source.sun(),
             bytes: total,
             start,
         },
-        Some(input),
+        Some(Local {
+            region: input.region,
+            terrain: input.terrain.as_ref(),
+            environment: &input.environment,
+            authored: false,
+        }),
     )?;
     room.horizon = horizon;
     Ok(room)
 }
 
-struct Read {
+pub(super) fn authored(
+    vfs: &Vfs,
+    world: &WorldIndex,
+    slots: &ModelSlots,
+    space: &Space,
+    settings: Settings,
+    source: &super::authored::Input,
+) -> Result<Room, String> {
+    let read = Read {
+        material: None,
+        placements: &source.manifest.placements,
+        sun: source.manifest.context.sun,
+        bytes: 0,
+        start: Instant::now(),
+    };
+    assemble(
+        vfs,
+        world,
+        slots,
+        space,
+        settings,
+        read,
+        Some(Local {
+            region: source.region,
+            terrain: source.terrain.as_ref(),
+            environment: &source.manifest.context.environment,
+            authored: true,
+        }),
+    )
+}
+
+struct Local<'a> {
+    region: Region,
+    terrain: Option<&'a (TerrainRayKey, Arc<TerrainRayGeometry>)>,
+    environment: &'a Environment,
+    authored: bool,
+}
+
+struct Read<'a> {
     material: Option<HitMaterial>,
-    placements: Vec<Placement>,
+    placements: &'a [Placed],
     sun: Option<Sun>,
     bytes: u64,
     start: Instant,
@@ -435,8 +487,8 @@ fn assemble(
     slots: &ModelSlots,
     space: &Space,
     settings: Settings,
-    input: Read,
-    paged: Option<&Input>,
+    input: Read<'_>,
+    local: Option<Local<'_>>,
 ) -> Result<Room, String> {
     let Read {
         material,
@@ -445,13 +497,13 @@ fn assemble(
         bytes: len,
         start,
     } = input;
+    let extent = Vec3::from_array(space.bounds.max) - Vec3::from_array(space.bounds.min);
+    if !extent.length().is_finite() || extent.min_element() <= 0. {
+        return Err("room bounds cannot address a finite 3D irradiance field".into());
+    }
     let sun = sun.ok_or("room has no authored bounce source")?;
     let (material, uncertain_caster) = match material {
-        Some(HitMaterial::Textured(s))
-            if placements
-                .iter()
-                .any(|p| p.base == world.base_objects[s.base].id) =>
-        {
+        Some(HitMaterial::Textured(s)) if placements.iter().any(|p| p.base == s.base) => {
             (Some(s), None)
         }
         Some(HitMaterial::UnknownOpacity(base)) => (None, Some(base)),
@@ -462,8 +514,9 @@ fn assemble(
             .map(|(e, _)| (e.pose, p.frame_half_size))
     });
     let portal_count = portals.clone().count();
-    let count =
-        placements.len() + portal_count + usize::from(paged.is_some_and(|p| p.terrain.is_some()));
+    let count = placements.len()
+        + portal_count
+        + usize::from(local.as_ref().is_some_and(|p| p.terrain.is_some()));
     // Vulkan's instance custom index has 24 bits; the selected device can
     // impose a lower TLAS capacity, checked before any acceleration build.
     if count == 0 || count > (1 << 24) {
@@ -487,8 +540,8 @@ fn assemble(
             normals: Vec::new(),
             materials: Vec::with_capacity(count * 32),
             sun,
-            bounds: paged.map_or(space.bounds, |p| p.region.field),
-            domain: paged.map_or(space.bounds, |p| p.region.domain),
+            bounds: local.as_ref().map_or(space.bounds, |p| p.region.field),
+            domain: local.as_ref().map_or(space.bounds, |p| p.region.domain),
             world: space.bounds,
             terrain_colors: Vec::new(),
             unknown: Vec::new(),
@@ -497,22 +550,27 @@ fn assemble(
             corners: Vec::new(),
         },
     };
-    for p in &placements {
-        let base_slot = slots.bases[&p.base];
+    for p in placements {
+        let base_slot = p.base;
         let base = &world.base_objects[base_slot];
-        // Only a matching current raster binding is allowed to produce candidates.
+        if p.bounds.is_some_and(|bounds| {
+            !Vec3::from_array(bounds.min).is_finite() || !Vec3::from_array(bounds.max).is_finite()
+        }) {
+            return Err("placement draw bounds are not finite".into());
+        }
+        if p.bounds
+            .is_some_and(|bounds| !overlaps(bounds, b.room.domain))
+        {
+            continue;
+        }
         let selected = material.is_some_and(|s| s.base == base_slot);
         let masked = selected && matches!(base.alpha, mundus_world::BaseAlpha::Mask { .. });
-        if !base.alpha.is_opaque() && !masked {
-            let input = paged.ok_or("masked or blended surface lacks validated ray visibility")?;
-            // Without matched mesh LOD/pose and alpha, even the footprint of
-            // the LOD0 triangles may differ from the raster geometry.
-            b.unknown_box(
-                input
-                    .source
-                    .placement_bounds(p)
-                    .map_err(|e| e.to_string())?,
-            )?;
+        // Direct authoring meshes have no exact raster LOD or pose receipt. The current
+        // draw's conservative bounds also cover masked or blended geometry.
+        let editor_mesh = local.as_ref().is_some_and(|input| input.authored)
+            && matches!(base.geometry, BaseGeometry::Mesh { .. });
+        if editor_mesh || (!base.alpha.is_opaque() && !masked) {
+            b.unknown_box(p.bounds.ok_or("surface lacks validated ray visibility")?)?;
             continue;
         }
         let key = match &base.geometry {
@@ -520,13 +578,8 @@ fn assemble(
             BaseGeometry::Mesh { mesh } => {
                 let i = slots.meshes[mesh];
                 if world.meshes[i].skin.is_some() {
-                    if let Some(input) = paged {
-                        b.unknown_box(
-                            input
-                                .source
-                                .placement_bounds(p)
-                                .map_err(|e| e.to_string())?,
-                        )?;
+                    if let Some(bounds) = p.bounds {
+                        b.unknown_box(bounds)?;
                         continue;
                     }
                     return Err("skinned surface lacks ray pose".into());
@@ -555,8 +608,8 @@ fn assemble(
             },
         )?;
     }
-    if let Some(input) = paged {
-        if let Some((key, geometry)) = &input.terrain {
+    if let Some(input) = local {
+        if let Some((key, geometry)) = input.terrain {
             b.terrain(key.clone(), geometry)?;
         }
         let (water, grass) = input
@@ -667,7 +720,7 @@ mod tests {
                 Settings::default(),
                 Read {
                     material,
-                    placements: raster.placements.clone(),
+                    placements: &mounted(raster.placements.clone(), &index.2),
                     sun: raster.sun,
                     bytes: 0,
                     start: Instant::now(),

@@ -120,6 +120,10 @@ pub(super) struct LiveRoom {
 }
 
 impl LiveRoom {
+    pub(super) fn revision_committed(&self) -> bool {
+        self.phase == EditPhase::Idle && self.epoch == self.published
+    }
+
     fn committed(&self, terrain: &Terrain, c: Cell) -> Option<TerrainSample> {
         self.before.get(&c).copied().or_else(|| terrain.sample(c))
     }

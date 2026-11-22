@@ -1050,7 +1050,7 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
     );
 }
 
-fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App {
+pub(crate) fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
     let (vfs, editor) = open_inputs(&[Source::Loose(base.to_owned())], Some(layer)).unwrap();
     let editor = editor.unwrap();
@@ -1080,7 +1080,7 @@ fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App 
     app
 }
 
-fn until(app: &mut App, condition: &dyn Fn(&Stream) -> bool) {
+pub(crate) fn until(app: &mut App, condition: &dyn Fn(&Stream) -> bool) {
     let start = Instant::now();
     loop {
         app.update();

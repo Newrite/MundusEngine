@@ -11,18 +11,18 @@ use std::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub(super) enum EditorInput {
     Load(AuthoringSceneRequest),
-    Resident(Vec<Placement>),
+    Resident(Vec<Placement>, Option<Arc<crate::rtgi::authored::Context>>),
 }
 
 impl EditorInput {
     pub(super) fn source(&self) -> &'static str {
         match self {
             Self::Load(_) => "authoring",
-            Self::Resident(_) => "resident",
+            Self::Resident(..) => "resident",
         }
     }
 
@@ -33,6 +33,7 @@ impl EditorInput {
         index: &WorldIndex,
         slots: &ModelSlots,
         raw_bytes: &mut usize,
+        budget: Option<&crate::rtgi::environment::EnvironmentBudget>,
     ) -> Result<LoadedRoom, String> {
         match self {
             Self::Load(request) => {
@@ -43,13 +44,65 @@ impl EditorInput {
                         Ok(bytes)
                     })
                     .map_err(|e| e.to_string())?;
-                let room = prepare(metadata(loaded.scene()), bounds, true, index, slots)?;
+                let scene = loaded.scene();
+                let mut room = prepare(metadata(scene), bounds, true, index, slots)?;
+                room.placements.ray = budget.and_then(|budget| {
+                    let context = crate::rtgi::authored::Context::reserve(
+                        budget,
+                        scene.placements.len(),
+                        scene,
+                        bounds,
+                    );
+                    if context.is_none() {
+                        bevy::log::warn!(
+                            "ray_irradiance editor_fallback space={} reason=editor_metadata_budget",
+                            scene.space
+                        );
+                    }
+                    room.placements.ray_manifest(context?, slots)
+                });
                 Ok(LoadedRoom::Admission(room, Some(Box::new(loaded))))
             }
-            Self::Resident(placements) => Ok(LoadedRoom::Refresh(PreparedPlacements::new(
-                placements, index, slots, true,
-            )?)),
+            Self::Resident(placements, previous) => {
+                let mut prepared = PreparedPlacements::new(placements, index, slots, true)?;
+                prepared.ray = previous.and_then(|context| prepared.ray_manifest(context, slots));
+                Ok(LoadedRoom::Refresh(prepared))
+            }
         }
+    }
+}
+
+impl PreparedPlacements {
+    fn ray_manifest(
+        &self,
+        context: Arc<crate::rtgi::authored::Context>,
+        slots: &ModelSlots,
+    ) -> Option<Arc<crate::rtgi::authored::Manifest>> {
+        use crate::rtgi::authored::{Manifest, Placed};
+        if self.records.len() != context.count {
+            return None;
+        }
+        let placements = self
+            .records
+            .iter()
+            .enumerate()
+            .map(|(ordinal, p)| {
+                let [lo, hi] = self.index.subject(ordinal).bounds.world_bounds();
+                let bounds = Bounds {
+                    min: lo.to_array(),
+                    max: hi.to_array(),
+                };
+                Placed {
+                    base: slots.bases[&p.base],
+                    pose: p.pose,
+                    bounds: Some(bounds),
+                }
+            })
+            .collect();
+        Some(Arc::new(Manifest {
+            placements,
+            context,
+        }))
     }
 }
 
@@ -90,6 +143,7 @@ pub(super) fn apply_poses(
             },
         ));
     }
+    room.authored_ray = updates.ray;
     room.index = updates.index;
 }
 

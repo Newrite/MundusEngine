@@ -27,7 +27,12 @@ pub(super) struct Region {
 }
 
 impl Region {
-    fn new(world: Bounds, eye: Vec3, meters: f32, terrain: Option<TerrainLayout>) -> Option<Self> {
+    pub(super) fn new(
+        world: Bounds,
+        eye: Vec3,
+        meters: f32,
+        terrain: Option<TerrainLayout>,
+    ) -> Option<Self> {
         if !world.contains(eye.to_array()) {
             return None;
         }
@@ -430,6 +435,43 @@ pub(super) fn sun_matches(
         && light.color == Color::srgb(r, g, b)
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct RasterSun<'w, 's> {
+    suns: Query<
+        'w,
+        's,
+        (
+            &'static ChildOf,
+            &'static Transform,
+            &'static GlobalTransform,
+            &'static DirectionalLight,
+            &'static RenderLayers,
+        ),
+    >,
+    roots: Query<'w, 's, (&'static Transform, &'static GlobalTransform), Without<ChildOf>>,
+}
+
+impl RasterSun<'_, '_> {
+    pub(super) fn current(
+        &self,
+        root: Entity,
+        authored: Option<Sun>,
+        entity: Option<Entity>,
+        layers: &RenderLayers,
+    ) -> bool {
+        self.roots.get(root).is_ok_and(|(pose, global)| {
+            *pose == Transform::IDENTITY && *global == GlobalTransform::IDENTITY
+        }) && authored
+            .zip(entity)
+            .and_then(|(sun, id)| Some((sun, self.suns.get(id).ok()?)))
+            .is_some_and(|(sun, (parent, pose, global, light, light_layers))| {
+                parent.parent() == root
+                    && light_layers == layers
+                    && sun_matches(sun, pose, global, light)
+            })
+    }
+}
+
 /// Poll confirmed draw identities before both launch and publication. Stable
 /// regions visit only the selected manifest rows, without rereading payloads.
 #[expect(
@@ -447,14 +489,7 @@ pub(super) fn update(
     pilot: Res<Pilot>,
     receiver: Option<Res<super::receiver::Receiver>>,
     index: Res<SceneIndex>,
-    suns: Query<(
-        &ChildOf,
-        &Transform,
-        &GlobalTransform,
-        &DirectionalLight,
-        &RenderLayers,
-    )>,
-    roots: Query<(&Transform, &GlobalTransform), Without<ChildOf>>,
+    sun_owner: RasterSun,
 ) {
     stream.ray_draw_allowance = Duration::from_micros(rt.settings.build_budget_us);
     let Some((root, source)) = stream
@@ -470,19 +505,12 @@ pub(super) fn update(
         .prewarm_successor_pages
         .then(|| Slice::new(limit, Instant::now));
     if settings.far_sun && source.terrain_layout().is_some() {
-        let identity = roots.get(root).is_ok_and(|(pose, global)| {
-            *pose == Transform::IDENTITY && *global == GlobalTransform::IDENTITY
-        });
-        let current = identity
-            && source
-                .sun()
-                .zip(stream.exterior_sun(&pilot.space))
-                .and_then(|(sun, id)| Some((sun, suns.get(id).ok()?)))
-                .is_some_and(|(sun, (parent, pose, global, light, layers))| {
-                    parent.parent() == root
-                        && sun_matches(sun, pose, global, light)
-                        && layers == &stream.layers(&pilot.space)
-                });
+        let current = sun_owner.current(
+            root,
+            source.sun(),
+            stream.exterior_sun(&pilot.space),
+            &stream.layers(&pilot.space),
+        );
         if !current {
             if state.withdraw() {
                 info!(

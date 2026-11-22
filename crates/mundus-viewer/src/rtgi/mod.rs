@@ -1,5 +1,6 @@
-//! A room-owned, static diffuse bounce field for immutable mounted rigid scenes.
+//! A room-owned, static diffuse bounce field for admitted mounted and editor geometry.
 mod albedo;
+pub(crate) mod authored;
 pub(crate) use albedo::raster_caster;
 pub(crate) mod environment;
 mod exterior;
@@ -234,7 +235,14 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     });
     let masked_base = material.filter(|s| !s.alpha.is_opaque()).map(|s| s.base);
     crate::stream::ray_draws::install(app, settings.geometry_bytes, masked_base);
-    if settings.receiver.is_some() {
+    if app.world().contains_resource::<crate::editor::Editor>() {
+        app.init_resource::<authored::State>().add_systems(
+            PostUpdate,
+            authored::update
+                .after(bevy_egui::EguiPostUpdateSet::EndPass)
+                .before(drive),
+        );
+    } else if settings.receiver.is_some() {
         crate::render::viewport_depth::install(app);
         view::install_flight_receipt(app);
         app.init_resource::<receiver::Receiver>()
@@ -316,6 +324,7 @@ fn drive(
     mut images: ResMut<Assets<Image>>,
     mut published: ResMut<view::Published>,
     exterior: Res<exterior::Exterior>,
+    authored: Option<Res<authored::State>>,
     textures: Res<crate::texture::TextureStream>,
     materials: Res<Assets<StandardMaterial>>,
     mut raster: Option<ResMut<albedo::Raster>>,
@@ -323,12 +332,27 @@ fn drive(
     // Compare the inexpensive stable fields without allocating an owner every frame.
     let layers = stream.layers(&pilot.space);
     let paged = stream.placement_page_source(&pilot.space).is_some();
-    let admitted = if paged {
+    let admitted = if let Some(state) = &authored {
+        state
+            .ready
+            .as_ref()
+            .is_some_and(|input| input.uses_index(&index.0))
+    } else if paged {
         exterior.ready.as_ref().is_some_and(|p| p.draws.current())
     } else {
         stream.ready(&pilot.space)
     };
-    let exterior_revision = if paged { exterior.serial } else { 0 };
+    let exterior_revision = authored
+        .as_ref()
+        .map_or(if paged { exterior.serial } else { 0 }, |s| s.serial);
+    let load_source = || {
+        match (&authored, paged) {
+            (Some(state), _) => state.ready.clone().map(LoadSource::Authored),
+            (None, true) => exterior.ready.clone().map(LoadSource::Paged),
+            (None, false) => Some(LoadSource::Mounted),
+        }
+        .expect("only an admitted current owner can start a ray load")
+    };
     let camera = eye
         .single()
         .ok()
@@ -449,12 +473,12 @@ fn drive(
                 }
             }
         } else if let Some(name) = rt.owner.as_ref().map(|o| o.space.clone()) {
-            start_load(&mut rt, &index, name, exterior.ready.clone());
+            start_load(&mut rt, &index, name, load_source());
         }
         return;
     }
     if !same && let Some(o) = rt.owner.clone() {
-        start_load(&mut rt, &index, o.space, exterior.ready.clone());
+        start_load(&mut rt, &index, o.space, load_source());
         return;
     }
     let Some(job) = dispatch.0.as_ref() else {
@@ -518,12 +542,13 @@ fn drive(
     dispatch.0 = None;
 }
 
-fn start_load(
-    rt: &mut Runtime,
-    index: &SceneIndex,
-    name: String,
-    paged: Option<Arc<exterior::Input>>,
-) {
+enum LoadSource {
+    Mounted,
+    Paged(Arc<exterior::Input>),
+    Authored(Arc<authored::Input>),
+}
+
+fn start_load(rt: &mut Runtime, index: &SceneIndex, name: String, source: LoadSource) {
     let space = index
         .space(&name)
         .expect("pilot has a validated current room")
@@ -545,8 +570,11 @@ fn start_load(
     rt.load = Some((
         rt.serial,
         IoTaskPool::get().spawn(async move {
-            match paged {
-                Some(input) => scene::paged(
+            match source {
+                LoadSource::Authored(input) => {
+                    scene::authored(&vfs, &world, &slots, &space, settings, &input)
+                }
+                LoadSource::Paged(input) => scene::paged(
                     &vfs,
                     &world,
                     &slots,
@@ -558,7 +586,7 @@ fn start_load(
                         material,
                     },
                 ),
-                None => scene::load(&vfs, &world, &slots, &space, settings),
+                LoadSource::Mounted => scene::load(&vfs, &world, &slots, &space, settings),
             }
         }),
     ));
