@@ -1,7 +1,7 @@
 //! Native packed-room proof using the actual main-eye depth and linear HDR target.
 use super::{DirectSunSegments, FrameOwner, Settings, cost};
 use crate::{SceneIndex, stream::PlacementIdentity};
-use bevy::ecs::entity::ContainsEntity;
+use bevy::ecs::{entity::ContainsEntity, system::SystemParam};
 use bevy::{
     app::AppExit,
     core_pipeline::schedule::{Core3d, Core3dSystems},
@@ -13,6 +13,11 @@ use bevy::{
         renderer::{RenderContext, RenderDevice, ViewQuery},
         view::{ExtractedView, ViewTarget},
     },
+};
+use bevy::{
+    light::IrradianceVolume,
+    pbr::{MeshPipelineKey, MeshViewBindGroup, RenderViewLightProbes, ViewKeyCache},
+    render::{render_asset::RenderAssets, texture::GpuImage},
 };
 use std::{
     path::PathBuf,
@@ -33,6 +38,81 @@ pub(super) enum Phase {
     Drain,
 }
 
+/// State of the single GI volume in this packed fixture, sampled on the HDR encoder's view.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(super) enum Gi {
+    Unconfirmed,
+    Withdrawn,
+    Active {
+        job: u64,
+        probe: u64,
+        texture: u32,
+        view: u32,
+        bytes: u64,
+        group: u32,
+        slot: usize,
+        intensity: f32,
+    },
+}
+#[derive(SystemParam)]
+struct GiInputs<'w> {
+    publication: Res<'w, crate::rtgi::Published>,
+    images: Res<'w, RenderAssets<GpuImage>>,
+    keys: Res<'w, ViewKeyCache>,
+}
+impl GiInputs<'_> {
+    fn sample(
+        &self,
+        eye: Entity,
+        view: &ExtractedView,
+        probes: Option<&RenderViewLightProbes<IrradianceVolume>>,
+        group: Option<&MeshViewBindGroup>,
+    ) -> Gi {
+        let Some((job, entity, atlas)) = self.publication.diagnostic_volume(eye) else {
+            return if self.publication.volume.is_none()
+                && group.is_some()
+                && probes.is_none_or(|p| {
+                    p.main_entity_to_render_light_probe_index.is_empty()
+                        && p.binding_index_to_textures.is_empty()
+                }) {
+                Gi::Withdrawn
+            } else {
+                Gi::Unconfirmed
+            };
+        };
+        let (Some(volume), Some(probes), Some(group)) =
+            (self.publication.volume.as_ref(), probes, group)
+        else {
+            return Gi::Unconfirmed;
+        };
+        let Some(active) = probes.active_coverage_probe(entity.into(), atlas) else {
+            return Gi::Unconfirmed;
+        };
+        if probes.binding_index_to_textures.as_slice() != [atlas]
+            || probes.main_entity_to_render_light_probe_index.len() != 1
+            || !volume.physical.matches(self.images.get(atlas))
+            || !self
+                .keys
+                .get(&view.retained_view_entity)
+                .is_some_and(|key| key.contains(MeshPipelineKey::IRRADIANCE_VOLUME))
+        {
+            return Gi::Unconfirmed;
+        }
+        let physical = volume.physical.receipt(job);
+        Gi::Active {
+            job,
+            probe: entity.to_bits(),
+            texture: physical.texture,
+            view: physical.view,
+            bytes: physical.bytes,
+            group: std::num::NonZeroU32::from(group.binding_array.id()).get(),
+            slot: active.binding,
+            intensity: active.intensity,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     phase: Phase,
@@ -43,6 +123,7 @@ struct Sample {
     serial: Option<u64>,
     settled: bool,
     has_output: bool,
+    gi: Option<Gi>,
 }
 
 #[derive(Clone, Default, Resource)]
@@ -109,7 +190,14 @@ const CLEAR: [u32; 2] = [200, 90];
 
 fn read(
     mut ctx: RenderContext,
-    view: ViewQuery<(Option<&DirectSunSegments>, &ExtractedView, &ViewTarget)>,
+    view: ViewQuery<(
+        Option<&DirectSunSegments>,
+        &ExtractedView,
+        &ViewTarget,
+        Option<&RenderViewLightProbes<IrradianceVolume>>,
+        Option<&MeshViewBindGroup>,
+    )>,
+    gi_inputs: GiInputs,
     owner: Option<Res<FrameOwner>>,
     config: Option<Res<Settings>>,
     mut frame: Option<ResMut<cost::Frame>>,
@@ -118,7 +206,7 @@ fn read(
     evidence: Res<Evidence>,
     phase: Res<Phase>,
 ) {
-    let (result, view, target) = view.into_inner();
+    let (result, view, target, probes, group) = view.into_inner();
     let tex = target.main_texture();
     if frame.is_some()
         && matches!(*phase, Phase::Held | Phase::SourceChanged)
@@ -147,9 +235,17 @@ fn read(
         return;
     }
     *last_read = Some((*phase, Instant::now()));
-    if let Some(frame) = frame.as_deref_mut() {
+    let gi = frame.as_deref_mut().map(|frame| {
+        let state = gi_inputs.sample(
+            view.retained_view_entity.main_entity.id(),
+            view,
+            probes,
+            group,
+        );
         frame.proof_read = true;
-    }
+        frame.hdr_gi = Some(state);
+        state
+    });
     let buffer = device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("RT sun pixel and HDR proof"),
         size: 520,
@@ -214,6 +310,7 @@ fn read(
                 serial,
                 settled,
                 has_output,
+                gi,
             });
             drop(range);
             mapped.unmap();
@@ -281,6 +378,11 @@ fn check(
             {
                 return;
             }
+            if cost.is_some()
+                && !matches!(s.gi, Some(Gi::Active{job, intensity:0.0, ..}) if Some(job)==s.generation)
+            {
+                return;
+            }
             let [shadow, clear] = s.depth;
             if route.direct
                 && (!s.has_output
@@ -329,16 +431,17 @@ fn check(
         }
         Phase::SourceChanged => {
             let before = route.before.unwrap();
-            if s.rect != [0; 4]
-                || (route.direct && s.hdr[0] <= before.hdr[0] + 0.15 * before.hdr[1])
-                || (!route.direct
-                    && (s.has_output || (s.hdr[0] - before.hdr[0]).abs() > 0.1 * before.hdr[1]))
-                || (s.hdr[1] - before.hdr[1]).abs() > 0.1 * before.hdr[1]
-            {
+            let single_arm_failure = cost.is_none()
+                && (s.hdr[0] <= before.hdr[0] + 0.15 * before.hdr[1]
+                    || (s.hdr[1] - before.hdr[1]).abs() > 0.1 * before.hdr[1]);
+            if s.rect != [0; 4] || s.has_output != route.direct || single_arm_failure {
                 error!(
                     "Stale RT sun or incorrect stock fallback after caster mutation: {before:?} -> {s:?}"
                 );
                 exit.write(AppExit::error());
+                return;
+            }
+            if cost.is_some() && !matches!(s.gi, Some(Gi::Withdrawn)) {
                 return;
             }
             if cost.is_some()
@@ -347,7 +450,7 @@ fn check(
             {
                 return;
             }
-            let receipt = serde_json::json!({"certified_generation":before.generation,"direct_enabled":route.direct,"held_serial":before.serial,"stale_serial":s.serial,"rect":before.rect,"depth_and_visibility":before.depth,
+            let receipt = serde_json::json!({"certified_generation":before.generation,"direct_enabled":route.direct,"held_serial":before.serial,"stale_serial":s.serial,"held_gi":before.gi,"stale_gi":s.gi,"rect":before.rect,"depth_and_visibility":before.depth,
             "shadowed_and_clear_hdr":before.hdr,"after_caster_change_rect":s.rect,"fallback_hdr":s.hdr});
             match std::fs::write(
                 route.dir.join("receiver.json"),

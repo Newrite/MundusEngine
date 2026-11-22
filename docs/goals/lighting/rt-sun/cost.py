@@ -39,6 +39,15 @@ def measure(directory, direct):
     for name, phase in (("held_serial", "Held"), ("stale_serial", "SourceChanged")):
         row = by_serial[proof[name]]
         require(row["phase"] == phase and row["proof_read"], f"missing matching {name} HDR copy")
+        gi = proof["held_gi" if phase == "Held" else "stale_gi"]
+        require(row["hdr_gi"] == gi, f"{name}: HDR copy and recorded GI state diverge")
+        if phase == "Held":
+            require(gi["state"] == "active" and gi["job"] == job and gi["slot"] == 0 and
+                    gi["intensity"] == 0 and all(gi[k] > 0 for k in ("probe","texture","view","group","bytes")),
+                    "held HDR lacks its active single muted GI binding")
+        else:
+            require(gi == {"state":"withdrawn"}, "fallback HDR retained a GI binding")
+
     eye = by_serial[proof["held_serial"]]["eye"]
     owner = by_serial[proof["held_serial"]]["owner"]
     require(owner and owner[0] == "wall" and eye is not None, "missing live room or eye")
@@ -138,7 +147,32 @@ def measure(directory, direct):
     return {"phases":counters,"rejected":rejected,"measurements":{k:stats(v) for k,v in measurements.items() if v},
             "shared_build":builds[0],"retained_shared":live_shared,"private_output_bytes":max_output,
             "private_uniform_bytes_per_dispatch":128 if direct else 0,
-            "source":owner,"proof_serials":[proof["held_serial"],proof["stale_serial"]]}
+            "held_gi":proof["held_gi"],"held_hdr":proof["shadowed_and_clear_hdr"],
+            "withdrawn_hdr":proof["fallback_hdr"],"source":owner,"proof_serials":[proof["held_serial"],proof["stale_serial"]]}
+
+
+def compare_hdr(ref, direct):
+    held_ref, held_direct = ref["held_hdr"], direct["held_hdr"]
+    fallback_ref, fallback_direct = ref["withdrawn_hdr"], direct["withdrawn_hdr"]
+    for pair in (held_ref, held_direct, fallback_ref, fallback_direct):
+        require(len(pair) == 2 and all(math.isfinite(v) and v >= 0 for v in pair), "invalid HDR witness")
+    require(ref["held_gi"]["bytes"] == direct["held_gi"]["bytes"], "different held GI volume sizes")
+
+    def same_fp16(a, b):
+        # Allow two representable Rgba16Float steps at the larger magnitude.
+        value = max(a, b)
+        ulp = 2.0 ** max(-24, math.frexp(value)[1] - 11) if value else 2.0 ** -24
+        return abs(a - b) <= 2 * ulp
+
+    require(held_ref[1] > 0 and same_fp16(held_ref[1],held_direct[1]),
+            "clear control differs across the two held GI states")
+    require(held_ref[0] - held_direct[0] > .15 * held_ref[1],
+            "certified blocker did not reduce held HDR relative to the GI reference")
+    require(all(b > 0 and same_fp16(a,b) for a,b in zip(fallback_direct,fallback_ref)),
+            "withdrawn HDR differs from the matched raster fallback")
+    return {"held_blocker_delta":held_ref[0]-held_direct[0],
+            "held_control_delta":held_direct[1]-held_ref[1],
+            "withdrawn_deltas":[a-b for a,b in zip(fallback_direct,fallback_ref)]}
 
 
 def run(root):
@@ -152,6 +186,7 @@ def run(root):
         return {k:v for k,v in arm["shared_build"].items() if k not in ("handles","job")}
     require(work(ref) == work(direct) and ref["source"] == direct["source"],
             "source build or room changed between arms")
+    result["paired_hdr"] = compare_hdr(ref,direct)
     result["main_camera_p95_delta_ms"] = (
         direct["measurements"]["held_camera"]["p95_ms"] - ref["measurements"]["held_camera"]["p95_ms"])
     (root / "cost.json").write_text(json.dumps(result,indent=2)+"\n")
