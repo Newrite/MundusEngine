@@ -105,7 +105,7 @@ impl Phase<'_> {
                 .collect(),
             Self::Transparent(phase) => phase
                 .items
-                .iter()
+                .values()
                 .map(|item| item.cached_pipeline())
                 .collect(),
         }
