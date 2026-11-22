@@ -660,6 +660,14 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
     if cull_receivers || settings.c3_reuse_diagnostics {
         render::gpu_frame_timing::install_c3_receivers(&mut app, cull_receivers);
     }
+    if settings.reuse_identical_mesh_transforms || settings.render_phase_timing {
+        app.sub_app_mut(bevy::render::RenderApp)
+            .insert_resource(bevy::pbr::MeshTransformHistory {
+                skip_identical: settings.reuse_identical_mesh_transforms,
+                count_writes: settings.render_phase_timing,
+                ..default()
+            });
+    }
     grass::install(
         &mut app,
         settings.terrain_grass.unwrap_or_default(),

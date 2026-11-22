@@ -18,6 +18,28 @@ pub(super) struct Marks {
     times: [u64; COUNT],
     count: usize,
     invalid: bool,
+    pub(super) mesh_history: Option<bevy::pbr::MeshTransformHistorySample>,
+}
+
+pub(super) const MESH_HISTORY_HEADER: &str = "flight_row,status,render_frame,collector_ns,parallel_occupied,parallel_skipped,queued_occupied,queued_skipped,new_slots";
+
+pub(super) fn write_mesh_history(frame: &Frame, out: &mut impl Write) -> io::Result<()> {
+    if let Some(sample) = frame.phases.as_ref().and_then(|marks| marks.mesh_history) {
+        writeln!(
+            out,
+            "{},observed,{},{},{},{},{},{},{}",
+            frame.row(),
+            sample.frame,
+            sample.collect_elapsed.as_nanos(),
+            sample.parallel_occupied,
+            sample.parallel_skipped,
+            sample.queued_occupied,
+            sample.queued_skipped,
+            sample.new_slots
+        )
+    } else {
+        writeln!(out, "{},unobserved,,,,,,,", frame.row())
+    }
 }
 
 pub(super) fn install(app: &mut App) {

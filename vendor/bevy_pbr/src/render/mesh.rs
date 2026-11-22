@@ -3,6 +3,8 @@ mod static_instances;
 pub use deferred_bin::install_deferred_static_bins;
 mod shadow_lods;
 mod paired_cards;
+mod previous_transforms;
+pub use previous_transforms::{MeshTransformHistory, MeshTransformHistorySample};
 pub use paired_cards::PairedShadowCards;
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
@@ -1584,14 +1586,16 @@ impl RenderMeshInstanceGpuPrepared {
     /// Flushes this mesh instance to the [`RenderMeshInstanceGpu`] and
     /// [`MeshInputUniform`] tables, replacing the existing entry if applicable.
     fn update(
-        mut self,
+        self,
         entity: MainEntity,
         render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
         current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
         previous_input_buffer: &PreviousInstanceInputUniformBuffer<PreviousMeshInputUniform>,
-    ) -> u32 {
+        skip_identical: bool,
+    ) -> (u32, Option<bool>) {
         // Did the last frame contain this entity as well?
         let current_uniform_index;
+        let skipped;
         match render_mesh_instances.entry(entity) {
             Entry::Occupied(mut occupied_entry) => {
                 // Yes, it did. Replace its entry with the new one.
@@ -1602,18 +1606,13 @@ impl RenderMeshInstanceGpuPrepared {
                     .gpu_specific
                     .current_uniform_index();
 
-                // Save the old mesh transform. The mesh preprocessing shader
-                // will need it to compute motion vectors.
-                let previous_world_from_local = current_input_buffer
-                    .get_unchecked(current_uniform_index)
-                    .world_from_local;
-                let previous_input_index = previous_input_buffer.push(PreviousMeshInputUniform {
-                    world_from_local: previous_world_from_local,
-                });
-                self.mesh_input_uniform.previous_input_index = previous_input_index;
-
-                // Write in the new mesh input uniform.
-                current_input_buffer.set(current_uniform_index, self.mesh_input_uniform);
+                // Preserve the previous transform while replacing the current uniform in full.
+                skipped = Some(self.mesh_input_uniform.replace_occupied(
+                    current_uniform_index,
+                    current_input_buffer,
+                    previous_input_buffer,
+                    skip_identical,
+                ));
 
                 // Write the instance.
                 let existing_instance = occupied_entry.get_mut();
@@ -1627,6 +1626,7 @@ impl RenderMeshInstanceGpuPrepared {
             Entry::Vacant(vacant_entry) => {
                 // No, this is a new entity. Push its data on to the buffer.
                 current_uniform_index = current_input_buffer.add(self.mesh_input_uniform);
+                skipped = None;
 
                 let new_instance = vacant_entry.insert(RenderMeshInstanceGpu {
                     shared: RenderMeshInstanceSharedFlatBlob::default(),
@@ -1641,7 +1641,7 @@ impl RenderMeshInstanceGpuPrepared {
             }
         }
 
-        current_uniform_index
+        (current_uniform_index, skipped)
     }
 }
 
@@ -2522,6 +2522,7 @@ pub fn collect_meshes_for_gpu_building(
     morph_indices: Res<MorphIndices>,
     frame_count: Res<FrameCount>,
     mut meshes_to_reextract_next_frame: ResMut<MeshesToReextractNextFrame>,
+    history: Option<ResMut<MeshTransformHistory>>,
 ) {
     let RenderMeshInstances::GpuBuilding(render_mesh_instances) =
         render_mesh_instances.into_inner()
@@ -2529,6 +2530,9 @@ pub fn collect_meshes_for_gpu_building(
         return;
     };
 
+    let skip_identical = history.as_deref().is_some_and(|h| h.skip_identical);
+    let count_writes = history.as_deref().is_some_and(|h| h.count_writes);
+    let started = count_writes.then(bevy_platform::time::Instant::now);
     // We're going to rebuild `meshes_to_reextract_next_frame`.
     meshes_to_reextract_next_frame.clear();
 
@@ -2546,6 +2550,8 @@ pub fn collect_meshes_for_gpu_building(
 
     // Pre-allocate the previous input buffer for concurrent pushes.
     previous_input_buffer.reserve(current_input_buffer.len() as u32);
+    let parallel_occupied = AtomicU64::new(0);
+    let parallel_skipped = AtomicU64::new(0);
 
     // We're going to build up the added, removed, and layers-changed lists on
     // `RenderGpuCulledEntities`, so clear them out.
@@ -2569,6 +2575,8 @@ pub fn collect_meshes_for_gpu_building(
         let previous_input_buffer = &*previous_input_buffer;
         let mesh_culling_data_buffer = &*mesh_culling_data_buffer;
         let morph_indices = &*morph_indices;
+        let parallel_occupied = &parallel_occupied;
+        let parallel_skipped = &parallel_skipped;
 
         // Spawn workers on the taskpool to prepare and update meshes in parallel.
         ComputeTaskPool::get().scope(|scope| {
@@ -2629,12 +2637,13 @@ pub fn collect_meshes_for_gpu_building(
                         scope.spawn(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
+                            let (mut occupied, mut skipped) = (0, 0);
                             for (entity, mesh_instance_builder, mesh_culling_builder) in
                                 changed_cpu_culling
                                     .drain(..)
                                     .chain(changed_gpu_culling.drain(..))
                             {
-                                let Some(mut prepared) = mesh_instance_builder.prepare(
+                                let Some(prepared) = mesh_instance_builder.prepare(
                                     entity,
                                     mesh_allocator,
                                     mesh_material_ids,
@@ -2692,22 +2701,24 @@ pub fn collect_meshes_for_gpu_building(
                                 let current_uniform_index =
                                     render_mesh_instance.gpu_specific.current_uniform_index();
 
-                                let previous_world_from_local = current_input_buffer
-                                    .get_unchecked(current_uniform_index)
-                                    .world_from_local;
-                                let previous_input_index =
-                                    previous_input_buffer.push(PreviousMeshInputUniform {
-                                        world_from_local: previous_world_from_local,
-                                    });
-                                prepared.mesh_input_uniform.previous_input_index =
-                                    previous_input_index;
-
-                                current_input_buffer
-                                    .set(current_uniform_index, prepared.mesh_input_uniform);
+                                let reused = prepared.mesh_input_uniform.replace_occupied(
+                                    current_uniform_index,
+                                    current_input_buffer,
+                                    previous_input_buffer,
+                                    skip_identical,
+                                );
+                                if count_writes {
+                                    occupied += 1;
+                                    skipped += u64::from(reused);
+                                }
                                 mesh_culling_data_buffer
                                     .set(current_uniform_index, mesh_culling_builder);
                             }
 
+                            if occupied != 0 {
+                                parallel_occupied.fetch_add(occupied, Ordering::Relaxed);
+                                parallel_skipped.fetch_add(skipped, Ordering::Relaxed);
+                            }
                             for entity in removed.drain(..) {
                                 removed_tx.send(entity).unwrap();
                             }
@@ -2725,14 +2736,29 @@ pub fn collect_meshes_for_gpu_building(
         });
     }
 
+    let mut counts = MeshTransformHistorySample {
+        frame: frame_count.0,
+        parallel_occupied: parallel_occupied.into_inner(),
+        parallel_skipped: parallel_skipped.into_inner(),
+        ..Default::default()
+    };
     while let Ok(batch) = prepared_rx.recv() {
         let (entity, prepared, mesh_culling_builder) = batch;
-        let instance_data_index = prepared.update(
+        let (instance_data_index, skipped) = prepared.update(
             entity,
             &mut *render_mesh_instances,
             current_input_buffer,
             previous_input_buffer,
+            skip_identical,
         );
+        if count_writes {
+            if let Some(skipped) = skipped {
+                counts.queued_occupied += 1;
+                counts.queued_skipped += u64::from(skipped);
+            } else {
+                counts.new_slots += 1;
+            }
+        }
         if let Some(mesh_culling_data) = mesh_culling_builder {
             mesh_culling_data.update(&mut mesh_culling_data_buffer, instance_data_index);
         }
@@ -2764,6 +2790,12 @@ pub fn collect_meshes_for_gpu_building(
     }
     // Buffers can't be empty. Make sure there's something in the previous input buffer.
     previous_input_buffer.ensure_nonempty();
+    if let Some(mut history) = history {
+        history.sample = started.map(|started| {
+            counts.collect_elapsed = started.elapsed();
+            counts
+        });
+    }
 }
 
 /// All data needed to construct a pipeline for rendering 3D meshes.

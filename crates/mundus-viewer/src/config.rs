@@ -101,6 +101,8 @@ pub struct Overrides {
     #[serde(deserialize_with = "specified")]
     static_group_hiz_terrain_seed: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    reuse_identical_mesh_transforms: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     static_group_hiz_native_mdi: Option<bool>,
     #[serde(deserialize_with = "specified")]
     static_group_hiz_bulk_draw: Option<bool>,
@@ -337,6 +339,7 @@ pub struct Settings {
     pub static_shadow_lod: Option<StaticShadowLod>,
     pub static_group_hiz_budget: Option<Duration>,
     pub static_group_hiz_terrain_seed: bool,
+    pub reuse_identical_mesh_transforms: bool,
     pub static_group_hiz_native_mdi: bool,
     pub static_group_hiz_bulk_draw: bool,
     pub skin: SkinSettings,
@@ -532,6 +535,10 @@ impl Overrides {
             static_group_hiz_terrain_seed: self
                 .static_group_hiz_terrain_seed
                 .or(file.static_group_hiz_terrain_seed)
+                .unwrap_or(false),
+            reuse_identical_mesh_transforms: self
+                .reuse_identical_mesh_transforms
+                .or(file.reuse_identical_mesh_transforms)
                 .unwrap_or(false),
             static_group_hiz_native_mdi: self
                 .static_group_hiz_native_mdi
@@ -1218,6 +1225,19 @@ mod tests {
         ] {
             assert!(Overrides::from_json(json.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn identical_mesh_transforms_are_opt_in_without_enabling_diagnostics() {
+        let resolve = |json: &[u8]| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, false)
+                .unwrap()
+        };
+        assert!(!resolve(b"{}").reuse_identical_mesh_transforms);
+        let enabled = resolve(br#"{"reuse_identical_mesh_transforms":true}"#);
+        assert!(enabled.reuse_identical_mesh_transforms && !enabled.render_phase_timing);
     }
 
     #[test]
