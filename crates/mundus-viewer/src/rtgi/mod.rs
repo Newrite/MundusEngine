@@ -41,6 +41,8 @@ pub(crate) struct Settings {
     rays_per_probe: u32,
     build_budget_us: u64,
     gpu_budget_us: u64,
+    /// Reuse comparable trace timing and combine the final timing and coverage readbacks.
+    adaptive_trace_batches: bool,
     geometry_bytes: u64,
     scene_read_bytes: u64,
     field_meters: f32,
@@ -58,6 +60,7 @@ impl Default for Settings {
             rays_per_probe: 32,
             build_budget_us: 600,
             gpu_budget_us: 300,
+            adaptive_trace_batches: false,
             geometry_bytes: 16 << 20,
             scene_read_bytes: 1 << 20,
             field_meters: 64.,

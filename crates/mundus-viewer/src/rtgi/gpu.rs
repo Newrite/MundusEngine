@@ -12,7 +12,7 @@ use bevy::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 use wgpu::util::DeviceExt;
@@ -33,6 +33,7 @@ pub(super) struct Cache {
     meshes: HashMap<Product, wgpu::Blas>,
     build: Option<Build>,
     trace: Option<batches::Trace>,
+    trace_history: Arc<Mutex<batches::History<batches::Workload>>>,
     submitted: u64,
 }
 
@@ -257,10 +258,18 @@ pub(super) fn update(
     };
     if let Some(mut trace) = cache.trace.take().filter(|t| t.serial() == job.id) {
         let encoder = ctx.command_encoder();
-        match trace.step(job, raw, encoder, &queue, pipeline) {
+        match trace.step(job, raw, encoder, &queue, pipeline, &cache.trace_history) {
             Ok(false) => cache.trace = Some(trace),
             Ok(true) => {
-                finish(raw, encoder, &queue, job, trace, clear_grass);
+                finish(
+                    raw,
+                    encoder,
+                    &queue,
+                    job,
+                    trace,
+                    clear_grass,
+                    &cache.trace_history,
+                );
                 cache.submitted = job.id;
             }
             Err(error) => {
@@ -455,6 +464,11 @@ pub(super) fn update(
         params,
         counts,
         texture_buffers.map(|(_, e, _)| e),
+        if job.settings.adaptive_trace_batches {
+            batches::Workload::for_trace(job, clear_grass, sampled.is_some())
+        } else {
+            None
+        },
     ));
 }
 
@@ -465,11 +479,27 @@ fn finish(
     job: &Job,
     trace: batches::Trace,
     clear_grass: bool,
+    history: &Arc<Mutex<batches::History<batches::Workload>>>,
 ) {
-    let first_us = trace.first_us;
     let max_probes = trace.max_probes;
-    let (build, trace_us, batches, peak_us) =
-        (trace.build, trace.total_us, trace.batches, trace.peak_us);
+    let (build, trace_us, batches, peak_us, first_us) = (
+        &trace.build,
+        trace.total_us,
+        trace.batches,
+        trace.peak_us,
+        trace.first_us,
+    );
+    let first_learned = trace.first_learned;
+    let first_batch_probes = trace.first_batch_probes;
+    let final_count = trace.final_batch_count;
+    let merged = final_count != 0;
+    let timing_maps = batches - u32::from(merged);
+    let trace_started = trace.first_encode.expect("completed trace encoded a batch");
+    let trace_submit_span_us = trace
+        .last_encode
+        .expect("completed trace encoded a batch")
+        .duration_since(trace_started)
+        .as_micros();
     let n = build.created.min(TIMED_BLAS);
     let times = u64::from(n * 2 + 2) * 8;
     let resolve = raw.create_buffer(&wgpu::BufferDescriptor {
@@ -478,9 +508,11 @@ fn finish(
         usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
+    let has_albedo = trace.albedo.is_some();
+    let timing_offset = times + 72 + if has_albedo { 64 } else { 0 };
     let read = raw.create_buffer(&wgpu::BufferDescriptor {
         label: Some("room ray receipt readback"),
-        size: times + 72 + if trace.albedo.is_some() { 64 } else { 0 },
+        size: timing_offset + if merged { 16 } else { 0 },
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -490,6 +522,12 @@ fn finish(
     if let Some(evidence) = &trace.albedo {
         encoder.copy_buffer_to_buffer(evidence, 0, &read, times + 72, 64);
     }
+    if merged {
+        trace.copy_final_timestamp(encoder, &read, timing_offset);
+    }
+    let learned = trace
+        .workload
+        .map(|workload| (Arc::clone(history), workload));
     let mapped = read.clone();
     let receipt = Arc::clone(&job.receipt);
     let owner = job.owner.clone();
@@ -503,6 +541,7 @@ fn finish(
     let upload_us = build.upload_us;
     let ms = f64::from(queue.get_timestamp_period()) / 1e6;
     let gpu_budget_us = job.settings.gpu_budget_us;
+    let trace_receipt_encode_us = trace_started.elapsed().as_micros();
     encoder.map_buffer_on_submit(&read, wgpu::MapMode::Read, .., move |result| {
         let outcome = result.map_err(|e| e.to_string()).and_then(|()| {
             let data = mapped.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
@@ -518,11 +557,24 @@ fn finish(
                     let offset = times as usize + i * 4;
                     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
                 });
-            if let Some(bytes) = data.get(times as usize + 72..).filter(|s| s.len() == 64) {
-                super::albedo::report(bytes, serial, owner.albedo.unwrap(), rigid_hits, rigid_lit)?;
-            }
+            let albedo = if has_albedo {
+                let bytes = &data[times as usize + 72..timing_offset as usize];
+                super::albedo::report(bytes, serial, owner.albedo.unwrap(), rigid_hits, rigid_lit)
+            } else {
+                Ok(())
+            };
+            let last_us = if merged {
+                batches::timestamp_us(&data[timing_offset as usize..], ms * 1000.)
+            } else {
+                0.
+            };
             drop(data);
             mapped.unmap();
+            albedo?;
+            let first_us = if merged && batches == 1 { last_us } else { first_us };
+            let trace_us = trace_us + last_us;
+            let peak_us = peak_us.max(last_us);
+            let trace_result_us = trace_started.elapsed().as_micros();
             let max_radiance = f32::from_bits(peak);
             info!(
                 "ray_irradiance gpu space={} room_revision={} generation={serial} crossing={} \
@@ -535,13 +587,21 @@ fn finish(
                  max_radiance={max_radiance} terrain_hits={terrain_hits} rigid_hits={rigid_hits} \
                  terrain_known={terrain_known} rigid_known={rigid_known} terrain_lit={terrain_lit} rigid_lit={rigid_lit} \
                  boundary_unknown={boundary_unknown} region_unknown={region_unknown} unknown_boxes={unknown_boxes} \
-                 far_terrain_lit={far_terrain_lit} far_rigid_lit={far_rigid_lit} grass_boxes={grass_boxes} grass_disjoint={clear_grass}",
+                 far_terrain_lit={far_terrain_lit} far_rigid_lit={far_rigid_lit} grass_boxes={grass_boxes} grass_disjoint={clear_grass} \
+                 first_learned={first_learned} first_batch_probes={first_batch_probes} \
+                 trace_timing_maps={timing_maps} merged_final_timestamp={merged} \
+                 trace_submit_span_us={trace_submit_span_us} trace_receipt_encode_us={trace_receipt_encode_us} \
+                 trace_result_us={trace_result_us}",
                 owner.space, owner.revision, owner.crossing
             );
             if known + unknown != rays || terrain_known + rigid_known != known
                 || terrain_lit + rigid_lit != lit || terrain_hits + rigid_hits != hits
                 || far_terrain_lit > terrain_lit || far_rigid_lit > rigid_lit || !max_radiance.is_finite() {
                 return Err("GPU ray count or radiance receipt is invalid".into());
+            }
+            if let Some((history, workload)) = learned {
+                // Use the aggregate's final measured peak as well as any intermediates.
+                history.lock().unwrap().observe(workload, final_count, peak_us);
             }
             Ok(covered_lobes > 0)
         });
