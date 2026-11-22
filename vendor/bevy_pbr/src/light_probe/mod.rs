@@ -41,6 +41,8 @@ use crate::{
     gpu::extract_clusters_for_gpu_clustering, light_probe::environment_map::EnvironmentMapIds,
 };
 
+mod diffuse_sh;
+pub use diffuse_sh::AtmosphereDiffuseShPlugin;
 pub mod environment_map;
 pub mod generate;
 pub mod irradiance_volume;

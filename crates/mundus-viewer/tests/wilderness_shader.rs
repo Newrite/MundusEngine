@@ -61,6 +61,28 @@ fn validate(label: &str, source: &str) -> naga::Module {
 }
 
 #[test]
+fn atmosphere_diffuse_sh_stages_link_and_validate_without_a_device() {
+    let (mut cache, ids) = shaders();
+    let id = ids["embedded://bevy_pbr/light_probe/diffuse_sh.wesl"];
+    let source = cache.get(0, id, &[]).expect("linked atmosphere diffuse SH");
+    let module = validate("atmosphere diffuse SH", &source);
+    assert_eq!(module.entry_points.len(), 3);
+    for (name, size) in [
+        ("project", [64, 1, 1]),
+        ("reduce", [64, 1, 1]),
+        ("reconstruct", [8, 8, 1]),
+    ] {
+        let stage = module
+            .entry_points
+            .iter()
+            .find(|ep| ep.name == name)
+            .unwrap();
+        assert_eq!(stage.stage, naga::ShaderStage::Compute);
+        assert_eq!(stage.workgroup_size, size);
+    }
+}
+
+#[test]
 fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
     let (mut cache, ids) = shaders();
     let terrain = ids["embedded://bevy_wilderness/terrain.wesl"];

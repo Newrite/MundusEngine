@@ -1,8 +1,8 @@
 use bevy_ecs::{entity::Entity, resource::Resource};
 use bevy_render::render_resource::{ComputePipelineId, SamplerId, TextureId, TextureViewId};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 /// Optional reuse for a single atmosphere camera that owns its generated cubemap.
@@ -72,6 +72,7 @@ pub(crate) struct CaptureKey {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct FilterBindings {
+    pub sh_pipelines: Option<[ComputePipelineId; 3]>,
     pub source: TextureId,
     pub outputs: [TextureId; 2],
     pub output_views: [TextureViewId; 2],
@@ -205,6 +206,7 @@ mod tests {
             },
         };
         let bindings = FilterBindings {
+            sh_pipelines: None,
             source: key.source,
             outputs: [TextureId::new(), TextureId::new()],
             output_views: [TextureViewId::new(), TextureViewId::new()],
@@ -272,6 +274,46 @@ mod tests {
             pipes[3],
             pipes[4]
         ));
+    }
+
+    #[test]
+    fn switching_filters_or_replacing_any_sh_pipeline_invalidates_filtered_data() {
+        let (key, cosine, pipes) = fixture();
+        let mut cache = AtmosphereEnvironmentReuse::default();
+        cache.begin_frame();
+        cache
+            .observe_capture(key.clone())
+            .unwrap()
+            .store(true, Ordering::Release);
+        let sh = FilterBindings {
+            sh_pipelines: Some([ComputePipelineId::new(); 3]),
+            ..cosine
+        };
+        let mut replaced = sh;
+        replaced.sh_pipelines.as_mut().unwrap()[1] = ComputePipelineId::new();
+        for (bindings, hit) in [
+            (cosine, false),
+            (sh, false),
+            (sh, true),
+            (replaced, false),
+            (cosine, false),
+        ] {
+            cache.begin_frame();
+            cache.plan_filter(key.owner, bindings, pipes);
+            assert_eq!(cache.filter_hit, hit);
+            if !hit {
+                cache
+                    .finish_filter()
+                    .unwrap()
+                    .store(true, Ordering::Release);
+                cache
+                    .observe_capture(key.clone())
+                    .unwrap()
+                    .store(true, Ordering::Release);
+            } else {
+                assert!(cache.observe_capture(key.clone()).is_none());
+            }
+        }
     }
 
     #[test]
