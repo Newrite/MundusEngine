@@ -293,3 +293,193 @@ Graph для environment/SSR/planar/hybrid составил
 0,538–0,540 мс p95 до применения AO. Half VBAO остаётся кандидатом
 до проверки шейдеров, реконструкции и стоимости на GPU.
 [Наземная пара](../../../artifacts/lighting/ao-contact/receiver-plane-6285304-261123-031913-809/comparison.json).
+
+Пересчёт двух открытых участков показал ноль из 288 670 пикселей
+с потемнением более двух кодов против 108 839 ранее. В остальной
+части кадра нужны отдельные контроли геометрии. Для этого подготовлен
+оптический witness с плоским склоном, тонкой сплошной преградой,
+отверстиями alpha и внеэкранной преградой.
+[Области проверки](../../../artifacts/lighting/ao-contact/receiver-plane-6285304-261123-031913-809/residual-regions.json) ·
+[Геометрия и условия](../../../artifacts/lighting/ao-contact/contact-witness/README.md).
+
+## Сборка 27f97fa и следующий нативный слот
+
+- `816cbab` добавляет GPU spans BLAS, TLAS, trace, передачи и
+  retirement с доказательством queue/submission/job. Независимый
+  редьюсер проверяет union каждого подтверждённого submission и
+  явно обозначает отсутствующие данные. Для direct uploads пока
+  есть только байты. Нужен нативный контроль с активными jobs и
+  полное покрытие памяти и CPU.
+- `1c2fe67` захватывает один и тот же входной cubemap, diffuse и
+  все GGX mips на границе фильтра. Для A/B подготовлен VFS override
+  солнца 5°; положение камеры подтверждено над водой.
+- `44b894d` и `4be261f` добавляют половинное вычисление VBAO и
+  реконструкцию по полноразмерным depth/normal. `27f97fa` заносит
+  этот выбор в сохраняемый профиль редактора. Реализация включается
+  явно, до приёмки профиля пределы остаются прежними.
+- `024c4f1` использует для GI только принятую редактором геометрию,
+  позы и ревизии. Изменение brush/placement отзывает старый atlas.
+  Полный тест с аппаратным trace и редакторским циклом ещё нужен.
+- `f4eb3fd`, `0f802f1`, `4364e54` добавляют модель footprint,
+  admission страниц и изолированную GPU проверку D32 для shadow tiles.
+  Они ещё не меняют shadow sampling главного renderer.
+
+Совместная release-сборка viewer и `c3_tile_stage` прошла за 6:56.
+Проверки CPU half-VBAO и contact, тесты SH2 и RTGI-редьюсеров прошли.
+Запущены последовательно D32 fixture, optical SH2 A/B,
+стационарный full/half VBAO и отдельный contact witness.
+[Пин и команда сборки](../../../artifacts/lighting/integration-base/release-27f97facdd6d5418633d01f1dedad7ea053b4b51/binary.json) ·
+[Команды native-проверок](../../../artifacts/lighting/integration-base/release-27f97facdd6d5418633d01f1dedad7ea053b4b51/verify-native.ps1).
+
+На 27f97fa контактная тень прошла девять нативных захватов
+960×720 с DLAA и контроли геометрии. Потемнели 386 из 386
+зарегистрированных пикселей сплошной преграды и 142 из 142
+сплошных пикселей alpha-маски, 0 из 153 пикселей отверстий,
+0 из 556 682 пикселей плоского склона и 0 из 52 пикселей
+отдельного внеэкранного отрицательного контроля. Измеримая
+атрибуция всей стоимости contact и стабильность в движении открыты.
+Проверяющие скрипты вошли в `bdb96ae`.
+[Отчёт, кадры и хеш выпуска](../../../artifacts/lighting/ao-contact/contact-witness/report.json).
+
+Шесть запусков AO off/full/full/half/half/full дали 107–110
+сопоставленных foreground-кадров на arm. p95 `ssao` снизился с
+0,371–0,373 до 0,241 мс. Evaluation 0,216 → 0,069 мс,
+resolve 0,099–0,100 → 0,117 мс. Прибавка p95 объединения
+`ssao` и forward prepass к AO-off снизилась с 0,543–0,557 до
+0,412–0,426 мс. Это пока до полной атрибуции применения и до
+визуальной проверки тонких границ и движения. Обычные Graph
+spans проверяются по общим serial, единице времени и вложению
+в интервал подтверждённой выдачи; отдельные tracked spans требуют
+собственную сверку queue/submission. Независимый RTGI-редьюсер
+подтвердил 361–364 idle-строк и отметил четыре неполных строки
+на arm. Запрошенный RTGI на этом ракурсе ожидал подтверждения
+страниц и террейна, измеренных trace jobs нет.
+[Повторяемые интервалы AO](../../../artifacts/lighting/integration-base/release-27f97facdd6d5418633d01f1dedad7ea053b4b51/ao-report.json).
+
+Первая пара cosine/SH2 дала побитово одинаковый source и восемь
+specular mip-уровней. Фактическая высота солнца 21,768°, потому что
+переопределён был raw scene, а paged runtime брал солнце из cooked
+index. `257148a` добавляет строгую проверку заявленного угла в
+зарегистрированном и нормализованном векторе света. Исправленный
+overlay переопределяет обе записи. VFS round-trip проверил 5,0000002°
+и неизменные 1 480 описателей страниц. Требуется нативный повтор.
+[Фактическая пара 21,768°](../../../artifacts/lighting/integration-base/release-27f97facdd6d5418633d01f1dedad7ea053b4b51/atmosphere-registered-5deg.json) ·
+[Новые входы 5°](../../../artifacts/lighting/atmosphere/registered-5deg-paged-844c155/inputs.json).
+
+Первая физическая проверка C3 не дошла до D32. Два запуска
+завершились кодом 1 при сочетании native Direct phase со
+старым CPU batched preparer. Скрипт теперь возвращает ненулевой
+код, если любая дочерняя проверка завершилась без отчёта.
+`264cc17` использует native GPU preprocessing с явно прямыми draws
+и проверяет фактические input/output instance slots и material
+receipts. Скомпилирован обновлённый пример; ждёт следующего
+GPU-слота вместе с исправленной парой 5°.
+[Лог сборки примера](../../../artifacts/lighting/integration-base/release-bdb96ae2187edd6588d43722f668106a2131d4b7/shadow-build.log).
+
+Повтор на том же viewer подтвердил фактическую высоту солнца
+5,00000049° в обоих arms над морем (глаз 2 м). Источник совпал
+побитово, как и все восемь GGX mip. При сравнении с прямым
+численным интегралом по освещённым texels p95 относительной
+ошибки luminance уменьшился с 4,49% для cosine до 1,40% для SH2.
+Нужны проверки при движении солнца, над сушей, и проверка свежести
+следующего кандидата reuse LUT. Стоимость была измерена в отдельной
+серии без readback.
+[Зарегистрированная пара 5°](../../../artifacts/lighting/integration-base/release-27f97facdd6d5418633d01f1dedad7ea053b4b51/atmosphere-registered-5deg-checked.json).
+
+Второй запуск C3 с native Direct устранил ошибки подготовки
+батчей и через 45 с завершился без приёмочного staging report.
+Причину отказа готовности следует зафиксировать по каждой границе
+cast/work-item, encode, completion и readback. Продолжается
+независимая разработка atlas с private slots и CPU replay cooked
+payload, без переключения runtime sampling.
+[Второй нативный лог C3](../../../artifacts/lighting/integration-base/release-bdb96ae2187edd6588d43722f668106a2131d4b7/shadow-stage-261123-034507-794/positive.log).
+
+Тестовая сборка `bdb96ae` выполнила 293 успешных теста, один
+неуспешный и два ignored. Прошли сохранение lighting profile в
+loose/pack, TLAS после редактирования и undo, точный стык samples
+террейна после brush. Упавший тест маски брал последнюю запись
+material table, которая является portal slab, вместо индекса
+`instance_custom_data` masked TLAS instance. `57e7a4a` проверяет
+реальные ordinal/UV/normal ranges и production resolution маски.
+`6e6b81c` и `3086ee2` добавляют независимый HDR optical witness
+со светлой и чёрной внеэкранной стеной, теневым receiver и
+G-buffer/light probe readback. CPU геометрия и негативный тест
+редьюсера прошли. Release и полный повтор viewer tests начаты на
+`57e7a4a`. Требуется native серия для нового GI witness.
+[Тестовый лог](../../../artifacts/lighting/integration-base/release-bdb96ae2187edd6588d43722f668106a2131d4b7/viewer-tests.log) ·
+[Шаги GI и строгая проверка](gi/WALL.md).
+
+Release `57e7a4a` и полный повтор прошли. 294 теста прошли,
+два ignored. CPU preflight также собрал авторский мир со стеной
+в placement-page pack (четыре записи). GPU результаты optical
+fixture проверяются отдельно.
+[Пин](../../../artifacts/lighting/integration-base/release-57e7a4a5437da6f2721cecfee5ab376ee0b34b99/binary.json) ·
+[Полный повтор](../../../artifacts/lighting/integration-base/release-57e7a4a5437da6f2721cecfee5ab376ee0b34b99/viewer-tests.log).
+
+`85fb7a4` учёл фактическую ротацию двух shadow instance buffers
+и добавил одно сообщение на причину ожидания. Проверка нашла
+рисуемый stock диапазон и точный mesh, но отклонила caster 0
+из-за ожидаемого DrawFunctionId(1) при реально поставленном
+DrawFunctionId(0). Следующая правка должна сверять функцию с
+фактическим stock specialization и контрактом opacity/alpha.
+[Диагностика](../../../artifacts/lighting/integration-base/release-85fb7a45332235f786aecdf07ac70216f3ba0aa8/shadow-positive.log).
+
+`4ec5a4b` сверяет обе штатные функции opaque draw по фактически
+поставленному stock материалу, а для mask сохраняет обязательный
+материальный путь. Positive и revoke завершились кодом 0 на RTX
+4070 Vulkan. Все 16 384 слова каждого private D32 совпали с
+независимым stock crop. Opaque-only control отличается на 648
+слов. В интерьере card 338 покрытых пикселей и 338 отверстий.
+Физически выполнены два и один draw. Время двух draw 3,072 мкс
+на этой фиксированной геометрии. Revoke отклонил публикацию;
+positive подтвердил текущую generation. Это проверка отдельного
+тайла, полноценные terrain и C2/C3 обновления ещё не измерены.
+[Positive](../../../artifacts/lighting/integration-base/release-4ec5a4b01a6712113d347cd4e437732c885d622a/shadow-positive.json) ·
+[Revoke](../../../artifacts/lighting/integration-base/release-4ec5a4b01a6712113d347cd4e437732c885d622a/shadow-revoked.json) ·
+[Бинарник](../../../artifacts/lighting/integration-base/release-4ec5a4b01a6712113d347cd4e437732c885d622a/shadow-binary.json).
+
+Стена GI дала восемь завершённых captures на `57e7a4a`, но
+строгий редьюсер не квалифицировал ни одной deferred HDR-фазы.
+Raw proof на готовом пикселе показывает `pass_id=0` и нулевой
+G-buffer. Непрозрачные процедурные примитивы обслуживает штатная
+forward ветка. Для заявленной
+проверки нужен меш, который проходит реальную deferred подготовку.
+Физическая геометрия, light/black donor, normal/muted и
+восемь фаз сохраняются. Полезный перенос пока не принят.
+[Восемь захватов и причина](../../../artifacts/lighting/gi/wall-57e7a4a-261123-035208-817/comparison.json).
+
+## Кандидаты в следующих интеграциях
+
+- `6ef4c0e` даёт отдельные ключи transmittance/multiscattering/sky/aerial
+  и подтверждённые по submission повторные использования.
+  Зависимости sky включают позицию и солнце; aerial также зависит от
+  фактической jittered projection. 11 standalone проверок и Rust
+  metadata пройдены. Нативные timings и image пары в движении нужны.
+- `ae62b6d` — один локальный cubemap с атомарной публикацией шести
+  граней и GGX для полностью резидентного помещения с примитивами.
+  `d6c1adb` — отдельно опциональная SSR history с reprojection
+  именно отражённой поверхности, проверкой depth и reset. Нужны
+  native image/age/cost и measured admission. В одном зарегистрированном
+  planar кадре зеркальный shadow parent занял 6,525 мс, экспорт
+  0,017 мс. Измерение по всем кадрам требует явного view stamp.
+- `ea0a9a2` сохраняет выбор каскада в fog через монотонный проход
+  по splits. `ae7caca` использует интеграл среды до плоскости воды из
+  того же half-march. `2d9a134` добавляет VFS record и одну
+  приоритетную shadowed SpotLight в объём. Проверки WESL и 22 теста
+  world прошли у исполнителя, требуются интеграция и native качество
+  с привязкой к слоям. В этой версии water prefix требует
+  соплоскостной воды, а spotlight fixture — активного солнца.
+- `6a2a664` — отдельный теневой D32 atlas, каталоги и CPU packed
+  payload. Для 130 тайлов на возврате подготовлены 1 424 страницы,
+  18 общих LOD0 мешей и восемь shared alpha mip chains (11 184 800 B),
+  при p95 26 066 входных instances на тайл. Эта стоимость до
+  консервативной компакции. Нативного потребителя атласа пока нет.
+
+Следующая общая сборка должна связать прототипы с фактическими
+ресурсами. В первую очередь проверяем deferred receiver GI и
+помеченные реальные RT jobs, raw visibility VBAO на тонких краях,
+последовательные timed LUT arms, затем fog на глубине воды и
+отдельном источнике, SSR history/scene probe и подготовку packed
+теневого тайла. Нужны единый ledger и движение с поворотами,
+порталами и стримингом. Принятие отдельных проверок не завершает
+Balanced, Hybrid или RT Quality.
