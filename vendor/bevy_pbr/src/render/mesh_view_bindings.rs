@@ -105,6 +105,7 @@ bitflags::bitflags! {
         const PLANAR_WATER                     = 1 << 18;
         const SUN_FOG_WATER                    = 1 << 19;
         const STATIC_SUN_TILES                 = 1 << 20;
+        const DIRECT_SUN_SEGMENTS              = 1 << 21;
     }
 }
 
@@ -181,6 +182,9 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         }
         if value.contains(MeshPipelineKey::CONTACT_SHADOWS) {
             result |= MeshPipelineViewLayoutKey::CONTACT_SHADOWS;
+        }
+        if value.contains(MeshPipelineKey::DIRECT_SUN_SEGMENTS) {
+            result |= MeshPipelineViewLayoutKey::DIRECT_SUN_SEGMENTS;
         }
         if value.contains(MeshPipelineKey::STATIC_SUN_TILES) {
             result |= MeshPipelineViewLayoutKey::STATIC_SUN_TILES;
@@ -522,6 +526,12 @@ fn layout_entries(
             (38, sampler(SamplerBindingType::Filtering)),
         ));
     }
+    if layout_key.contains(MeshPipelineViewLayoutKey::DIRECT_SUN_SEGMENTS) {
+        entries = entries.extend_with_indices(((
+            47,
+            storage_buffer_read_only_sized(false, NonZero::new(48)),
+        ),));
+    }
     if layout_key.contains(MeshPipelineViewLayoutKey::STATIC_SUN_TILES) {
         entries = entries.extend_with_indices((
             (42, storage_buffer_read_only_sized(false, NonZero::new(144))),
@@ -686,6 +696,10 @@ pub struct StaticSunTileBindings {
     pub overlay: TextureView,
 }
 
+/// Per-view direct-sun receipt. A zero extent or an unknown pixel selects the standard shadow path.
+#[derive(Component)]
+pub struct DirectSunSegments(pub Buffer);
+
 pub fn prepare_mesh_view_bind_groups(
     mut commands: Commands,
     (render_device, pipeline_cache, render_adapter): (
@@ -736,7 +750,7 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&crate::opaque_snapshot::PlanarBinding>,
             Option<&crate::SunVolumetricFog>,
             Option<&crate::volumetric_fog::SunFogTargets>,
-            Option<&StaticSunTileBindings>,
+            (Option<&StaticSunTileBindings>, Option<&DirectSunSegments>),
         ),
     )>,
     (images, fallback_image, fallback_image_zero): (
@@ -814,7 +828,7 @@ pub fn prepare_mesh_view_bind_groups(
                 planar,
                 sun_fog,
                 sun_fog_targets,
-                static_sun_tiles,
+                (static_sun_tiles, direct_sun_segments),
             ),
         ) in &views
         {
@@ -984,6 +998,10 @@ pub fn prepare_mesh_view_bind_groups(
                 entries_binding_array = entries_binding_array.extend_with_indices(((8, prefix),));
             }
 
+            if let Some(segments) = direct_sun_segments {
+                layout_key |= MeshPipelineViewLayoutKey::DIRECT_SUN_SEGMENTS;
+                entries = entries.extend_with_indices(((47, segments.0.as_entire_binding()),));
+            }
             if let Some(tiles) = static_sun_tiles {
                 layout_key |= MeshPipelineViewLayoutKey::STATIC_SUN_TILES;
                 entries = entries.extend_with_indices((

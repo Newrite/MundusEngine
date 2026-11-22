@@ -231,10 +231,14 @@ pub(super) fn update(
     images: Res<RenderAssets<GpuImage>>,
     raster: Option<Res<super::albedo::Raster>>,
     grass: Option<Res<super::grass::Gate>>,
+    mut shared_sun: Option<ResMut<super::direct_sun::Scenes>>,
     mut cache: Local<Cache>,
     mut observation: Option<ResMut<Frame>>,
     mut ctx: RenderContext,
 ) {
+    if let Some(shared) = shared_sun.as_deref_mut() {
+        shared.retire(&publication);
+    }
     if let Some(frame) = observation.as_deref_mut() {
         frame.update_seen = true;
         cache
@@ -536,6 +540,9 @@ pub(super) fn update(
     encoder.write_timestamp(&build.timestamp, base + 1);
     if let Some(span) = tlas_span {
         span.end(encoder);
+    }
+    if let Some(mut shared) = shared_sun {
+        shared.stage(encoder, job, tlas, materials, normals, unknown);
     }
     cache.trace = Some(batches::Trace::new(
         raw,

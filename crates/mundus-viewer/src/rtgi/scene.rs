@@ -45,6 +45,7 @@ pub(super) struct Instance {
 }
 
 pub(super) struct Room {
+    pub exact_shadow_pages: bool,
     pub products: Vec<Geometry>,
     pub instances: Vec<Instance>,
     pub normals: Vec<u8>,
@@ -411,6 +412,7 @@ pub(super) fn paged(
         placements.len(),
         input.environment.bytes()
     );
+    let direct_shadow = settings.direct_sun.is_some() && input.exact_shadow_pages;
     let mut room = assemble(
         vfs,
         world,
@@ -431,6 +433,15 @@ pub(super) fn paged(
             authored: false,
         }),
     )?;
+    // Portal markers, unresolved opacity and alpha-tested candidates need an
+    // independent direct-ray policy. Preserve the GI scene for its own queries.
+    room.exact_shadow_pages = direct_shadow
+        && room.materials.chunks_exact(32).all(|entry| {
+            matches!(
+                u32::from_le_bytes(entry[12..16].try_into().unwrap()),
+                0 | 1 | 4
+            )
+        });
     room.horizon = horizon;
     Ok(room)
 }
@@ -535,6 +546,7 @@ fn assemble(
         keys: HashMap::new(),
         payload_read: len,
         room: Room {
+            exact_shadow_pages: false,
             products: Vec::new(),
             instances: Vec::with_capacity(count),
             normals: Vec::new(),

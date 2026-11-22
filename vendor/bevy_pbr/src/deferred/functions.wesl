@@ -88,6 +88,9 @@ fn pbr_input_from_deferred_gbuffer(frag_coord: vec4<f32>, gbuffer: vec4<u32>) ->
     var pbr = pbr_input_new();
 
     let flags = deferred_types::unpack_flags(gbuffer.a);
+    @if(DIRECT_SUN_SEGMENTS) {
+        pbr.direct_sun_receiver = (flags & deferred_types::DEFERRED_FLAGS_OPAQUE_RECEIVER_BIT) != 0u;
+    }
     let deferred_flags = deferred_types::mesh_material_flags_from_deferred_flags(flags);
     pbr.flags = deferred_flags.x;
     pbr.material.flags = deferred_flags.y;

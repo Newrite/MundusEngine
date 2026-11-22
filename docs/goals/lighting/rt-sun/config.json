@@ -1,0 +1,65 @@
+{
+  "camera_far_meters": 60,
+  "exterior_atmosphere": {
+    "exposure_ev100": 11
+  },
+  "exterior_shadows": {
+    "cascade_count": 1,
+    "first_cascade_far_meters": 0.5
+  },
+  "static_mesh_batch_gpu_bytes": 0,
+  "dlaa": false,
+  "window": {
+    "resolution": [
+      320,
+      180
+    ],
+    "present_mode": "auto_vsync"
+  },
+  "ray_irradiance": {
+    "grid": [
+      3,
+      2,
+      3
+    ],
+    "rays_per_probe": 32,
+    "field_meters": 64,
+    "build_budget_us": 600,
+    "gpu_budget_us": 300,
+    "direct_sun": {
+      "region_pixels": [
+        96,
+        16
+      ],
+      "output_bytes": 8192,
+      "audit_budget_us": 80,
+      "gpu_budget_us": 350,
+      "estimated_ns_per_ray": 150,
+      "estimated_ns_per_unknown_box": 15
+    },
+    "receiver": {
+      "viewport_uv": [
+        0.5,
+        0.5
+      ],
+      "hdr_control_pixel": [
+        200,
+        90
+      ],
+      "hdr_mute_probe_rgb": true,
+      "sample_period_ms": 120,
+      "max_age_ms": 2000
+    }
+  },
+  "lighting": {
+    "ambient_occlusion": {
+      "enabled": false
+    },
+    "contact_shadows": {
+      "enabled": false
+    },
+    "volumetric_fog": {
+      "enabled": false
+    }
+  }
+}

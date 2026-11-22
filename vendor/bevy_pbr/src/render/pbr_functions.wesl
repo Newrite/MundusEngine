@@ -36,6 +36,35 @@ import bevy_render::maths::{E, powsafe};
 @if(TONEMAP_IN_SHADER) import bevy_core_pipeline::tonemapping::{tone_mapping, screen_space_dither};
 
 
+// One-light, opaque receiver pilot. The producer clears the header before every
+// camera schedule. A result belongs to this pixel's exact reverse-Z prepass value.
+@if(DIRECT_SUN_SEGMENTS)
+struct DirectSunReceipts {
+    rect: vec4u,
+    sun: vec4f,
+    depth_and_visible: array<u32>,
+}
+@if(DIRECT_SUN_SEGMENTS)
+@group(0) @binding(47) var<storage, read> direct_sun: DirectSunReceipts;
+@if(DIRECT_SUN_SEGMENTS)
+fn direct_sun_visibility(in: pbr_types::PbrInput, index: u32) -> f32 {
+    if !in.direct_sun_receiver { return -1.0; }
+    let frag_coord = in.frag_coord;
+    let flags = in.material.flags;
+    let rect = direct_sun.rect;
+    let pixel = vec2u(frag_coord.xy);
+    if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS) != pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE ||
+        index != 0u || view_bindings::lights.n_directional_lights != 1u ||
+        any(pixel < rect.xy) || any(pixel - rect.xy >= rect.zw) { return -1.0; }
+    let direction = view_bindings::lights.directional_lights[index].direction_to_light;
+    if any(abs(direction - direct_sun.sun.xyz) > vec3f(1e-5)) ||
+        dot(in.world_normal, direction) <= 0.0 { return -1.0; }
+    let at = pixel - rect.xy;
+    let receipt = direct_sun.depth_and_visible[at.y * rect.z + at.x];
+    if receipt == 0u || (receipt & 0x7fffffffu) != bitcast<u32>(frag_coord.z) { return -1.0; }
+    return select(1.0, 0.0, (receipt & 0x80000000u) != 0u);
+}
+
 /// Biasing info needed to sample from a texture. How this is done depends on
 /// whether we're rendering meshlets or regular meshes.
 struct SampleBias {
@@ -633,14 +662,25 @@ fn apply_pbr_lighting(
         let enable_diffuse = true;
 
         var shadow: f32 = 1.0;
+        var certified_segment = false;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+            @if(DIRECT_SUN_SEGMENTS) {
+                let segment = direct_sun_visibility(in, i);
+                if segment >= 0.0 {
+                    shadow = segment;
+                    certified_segment = true;
+                } else {
+                    shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+                }
+            } @else {
+                shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+            }
             shadow *= in.directional_shadow_factor;
         }
 
         @if(CONTACT_SHADOWS && DEPTH_PREPASS)
-        if contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
+        if !certified_segment && contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
                 (view_bindings::lights.directional_lights[i].flags &
                     mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
             let L = view_bindings::lights.directional_lights[i].direction_to_light;

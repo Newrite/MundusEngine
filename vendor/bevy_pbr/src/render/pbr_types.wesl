@@ -123,6 +123,7 @@ struct PbrInput {
     /// Multiplier applied to all directional lights before cascade and contact shadows,
     /// use this for custom shadow maps. Defaults to 1.0.
     directional_shadow_factor: f32,
+    @if(DIRECT_SUN_SEGMENTS) direct_sun_receiver: bool,
 };
 
 /// Creates a PbrInput with default values
@@ -151,6 +152,7 @@ fn pbr_input_new() -> PbrInput {
 
     pbr_input.flags = 0u;
     pbr_input.directional_shadow_factor = 1.0;
+    @if(DIRECT_SUN_SEGMENTS) { pbr_input.direct_sun_receiver = true; }
 
     return pbr_input;
 }
