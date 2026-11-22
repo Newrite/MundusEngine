@@ -287,6 +287,7 @@ pub fn on_insert_atmosphere_environment_map_light(
         TextureFormat::Rgba16Float,
         RenderAssetUsages::all(),
     );
+    environment_image.texture_descriptor.label = Some("mundus.lighting/environment/atmosphere_source");
     environment_image.texture_view_descriptor = Some(TextureViewDescriptor {
         dimension: Some(TextureViewDimension::Cube),
         ..Default::default()

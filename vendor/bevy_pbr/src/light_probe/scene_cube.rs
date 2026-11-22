@@ -79,6 +79,7 @@ impl SceneCubeGeneration {
             TextureFormat::Rgba16Float,
             RenderAssetUsages::all(),
         );
+        image.texture_descriptor.label = Some("mundus.lighting/environment/scene_source");
         image.texture_view_descriptor = Some(TextureViewDescriptor {
             dimension: Some(TextureViewDimension::Cube),
             ..Default::default()

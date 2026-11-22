@@ -229,12 +229,14 @@ fn update(
         if let Some((old, _, _)) = state.producer.take() {
             commands.entity(old).despawn();
         }
-        let target = images.add(Image::new_target_texture(
+        let mut target = Image::new_target_texture(
             size.x,
             size.y,
             TextureFormat::Rgba16Float,
             None,
-        ));
+        );
+        target.texture_descriptor.label = Some("mundus.lighting/reflection/planar_camera_target");
+        let target = images.add(target);
         let mut camera3d = Camera3d::default();
         camera3d.depth_texture_usages.0 |= TextureUsages::TEXTURE_BINDING.bits();
         let mut camera = commands.spawn((

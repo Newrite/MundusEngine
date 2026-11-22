@@ -121,9 +121,9 @@ pub(super) fn prepare_targets(
             )
         };
         commands.entity(entity).insert(SunFogTargets {
-            medium: texture("sun_fog_reduced_medium", MEDIUM_FORMAT),
-            near_depth: texture("sun_fog_reduced_depth", NEAR_DEPTH_FORMAT),
-            water_prefix: water.then(|| texture("sun_fog_water_prefix", MEDIUM_FORMAT)),
+            medium: texture("mundus.lighting/fog/medium", MEDIUM_FORMAT),
+            near_depth: texture("mundus.lighting/fog/depth", NEAR_DEPTH_FORMAT),
+            water_prefix: water.then(|| texture("mundus.lighting/fog/water_prefix", MEDIUM_FORMAT)),
             origin,
             full_extent,
             resolution,

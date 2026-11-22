@@ -215,6 +215,8 @@ pub struct ProfilingOverrides {
     #[serde(deserialize_with = "specified")]
     gpu_pass_rows: Option<bool>,
     #[serde(deserialize_with = "specified")]
+    lighting_allocator: Option<bool>,
+    #[serde(deserialize_with = "specified")]
     atmosphere_diffuse_proof_row: Option<NonZeroU64>,
     #[serde(deserialize_with = "specified")]
     shadow_cascade_diagnostics: Option<bool>,
@@ -421,6 +423,7 @@ pub struct Settings {
     pub tracy: bool,
     pub gpu_frame_timing: bool,
     pub gpu_pass_rows: bool,
+    pub lighting_allocator: bool,
     pub atmosphere_diffuse_proof_row: Option<NonZeroU64>,
     pub shadow_cascade_diagnostics: bool,
     pub camera_geometry_workload: bool,
@@ -605,6 +608,11 @@ impl Overrides {
                 .profiling
                 .atmosphere_diffuse_proof_row
                 .or(file.profiling.atmosphere_diffuse_proof_row),
+            lighting_allocator: self
+                .profiling
+                .lighting_allocator
+                .or(file.profiling.lighting_allocator)
+                .unwrap_or(false),
             gpu_pass_rows: self
                 .profiling
                 .gpu_pass_rows
@@ -831,6 +839,9 @@ impl Overrides {
             && (!terrain_flight_route || !settings.atmosphere_environment_reuse)
         {
             return Err("profiling.atmosphere_diffuse_proof_row requires --terrain-flight-route and atmosphere_environment_reuse for source provenance".into());
+        }
+        if settings.lighting_allocator && !settings.gpu_pass_rows {
+            return Err("profiling.lighting_allocator requires profiling.gpu_pass_rows".into());
         }
         if settings.gpu_pass_rows && !settings.gpu_frame_timing {
             return Err("profiling.gpu_pass_rows requires profiling.gpu_frame_timing".into());
@@ -1501,6 +1512,16 @@ mod tests {
         assert!(resolve(enabled, true).unwrap().camera_geometry_workload);
         assert!(resolve(enabled, false).is_err());
         assert!(resolve(br#"{"profiling":{"camera_geometry_workload":true}}"#, true).is_err());
+    }
+
+    #[test]
+    fn lighting_allocator_is_an_explicit_timed_route_mode() {
+        let resolve = |json: &[u8], route| Overrides::from_json(json).unwrap().resolve(None, false, route);
+        assert!(!resolve(br#"{}"#, true).unwrap().lighting_allocator);
+        assert!(resolve(br#"{"profiling":{"lighting_allocator":true}}"#, true).is_err());
+        let enabled = br#"{"profiling":{"lighting_allocator":true,"gpu_pass_rows":true,"gpu_frame_timing":true}}"#;
+        assert!(resolve(enabled, true).unwrap().lighting_allocator);
+        assert!(resolve(enabled, false).is_err());
     }
 
     #[test]

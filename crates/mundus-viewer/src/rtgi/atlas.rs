@@ -27,7 +27,7 @@ pub(super) fn image(grid: [u32; 3]) -> Image {
         wgpu::TextureFormat::Rgba16Float,
         RenderAssetUsages::RENDER_WORLD,
     );
-    image.texture_descriptor.label = Some("generation-owned RTGI irradiance atlas");
+    image.texture_descriptor.label = Some("mundus.lighting/gi/irradiance_atlas");
     image.texture_descriptor.usage |= wgpu::TextureUsages::STORAGE_BINDING;
     image.sampler = ImageSampler::linear();
     image

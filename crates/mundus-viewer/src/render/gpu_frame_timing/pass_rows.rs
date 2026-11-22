@@ -27,6 +27,7 @@ use std::{
 };
 
 mod lighting;
+pub(crate) mod memory;
 mod views;
 
 const CAPACITY: usize = 8;
@@ -111,6 +112,18 @@ struct Capture {
 }
 
 impl Capture {
+    fn submission(
+        &self,
+        queue: &RenderQueue,
+        pending: &PendingCommandBuffers,
+    ) -> Result<QueueSubmitSnapshot, &'static str> {
+        PendingSubmitBoundary::submitted_batch(
+            self.at_extract,
+            self.before_submit,
+            PendingSubmitBoundary::snapshot(queue, pending),
+        )
+    }
+
     fn close_unsubmitted(&mut self) {
         if let Some(tag) = self.extracted.take() {
             self.sink.send(tag, status("not_submitted"));
@@ -232,11 +245,7 @@ fn submit(
     tag.environment_actions = reuse
         .as_deref()
         .map_or(["disabled"; 2], |cache| cache.actions());
-    tag.submission = PendingSubmitBoundary::submitted_batch(
-        c.at_extract,
-        c.before_submit,
-        PendingSubmitBoundary::snapshot(&queue, &pending),
-    );
+    tag.submission = c.submission(&queue, &pending);
     let counts = &c.sink.counts;
     if counts
         .inflight
