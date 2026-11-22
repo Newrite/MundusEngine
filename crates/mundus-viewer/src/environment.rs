@@ -8,7 +8,7 @@ use bevy::{
     render::render_resource::PrimitiveTopology,
 };
 use bevy_water::water::material::{StandardWaterMaterial, WaterMaterial};
-use mundus_world::{Sun, WaterSurface};
+use mundus_world::{AuthoredSpotLight, Sun, WaterSurface};
 
 use crate::{config::ExteriorView, render::MainEye};
 
@@ -20,6 +20,9 @@ pub struct EnvironmentControls {
 
 #[derive(Component)]
 pub struct AuthoredShadows(pub(crate) bool);
+
+#[derive(Component)]
+pub(crate) struct AuthoredVolumetricSpot;
 
 fn shadow_cascades(shadow_distance: f32, exterior: ExteriorView) -> CascadeShadowConfig {
     let (camera_far, cascade_count, first_cascade_far) = exterior.shadows.map_or_else(
@@ -83,6 +86,27 @@ pub fn sunlight(sun: &Sun, exterior: ExteriorView) -> impl Bundle {
         sun_transform(sun),
         shadow_cascades(sun.shadow_distance, exterior),
         AuthoredShadows(sun.shadows),
+    )
+}
+
+pub(crate) fn spotlight(spot: &AuthoredSpotLight) -> impl Bundle {
+    let [r, g, b] = spot.color;
+    let direction = Vec3::from_array(spot.direction).as_dvec3().normalize().as_vec3();
+    (
+        Name::new(spot.id.clone()),
+        SpotLight {
+            color: Color::srgb(r, g, b),
+            intensity: spot.lumens,
+            range: spot.range_meters,
+            inner_angle: spot.inner_angle_degrees.to_radians(),
+            outer_angle: spot.outer_angle_degrees.to_radians(),
+            shadow_maps_enabled: spot.shadows,
+            shadow_map_near_z: SpotLight::default().shadow_map_near_z.min(spot.range_meters * 0.1),
+            ..default()
+        },
+        Transform::IDENTITY
+            .with_translation(Vec3::from_array(spot.position))
+            .looking_to(direction, Vec3::Y),
     )
 }
 

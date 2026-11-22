@@ -379,6 +379,11 @@ impl WorldIndex {
             }
         }
         for key in &resource_keys {
+            if key.starts_with(crate::LOCAL_LIGHTS_PREFIX) {
+                return Err(invalid(format!(
+                    "resource {key:?} uses the reserved local light namespace"
+                )));
+            }
             if key.starts_with(TERRAIN_PAGE_PREFIX) {
                 return Err(invalid(format!(
                     "resource {key:?} uses the reserved terrain page namespace"

@@ -15,7 +15,7 @@ use bevy_ecs::{
     system::{Commands, Local, Query, Res, ResMut},
 };
 use bevy_image::Image;
-use bevy_light::{FogVolume, VolumetricFog, VolumetricLight};
+use bevy_light::{FogVolume, SpotLight, VolumetricFog, VolumetricLight};
 use bevy_math::{vec4, Affine3A, Mat4, Vec3, Vec3A, Vec4};
 use bevy_mesh::{Mesh, MeshVertexBufferLayoutRef};
 use bevy_render::{
@@ -46,7 +46,10 @@ use bevy_transform::components::GlobalTransform;
 use bevy_utils::prelude::default;
 use bitflags::bitflags;
 
-use crate::{MeshPipelineViewLayoutKey, MeshPipelineViewLayouts, MeshViewBindGroup, ViewKeyCache};
+use crate::{
+    cluster::GlobalClusterableObjectMeta, ExtractedPointLight, MeshPipelineViewLayoutKey,
+    MeshPipelineViewLayouts, MeshViewBindGroup, ViewKeyCache,
+};
 
 use super::{half_resolution, FogAssets, SunVolumetricFog, SunVolumetricFogResolution};
 
@@ -136,6 +139,7 @@ pub struct VolumetricFogPipelineKey {
     has_density_texture: bool,
     pass: FogPass,
     water_prefix: bool,
+    local_spot: bool,
 }
 
 /// The same as [`VolumetricFog`] and [`FogVolume`], but formatted for
@@ -177,12 +181,17 @@ pub struct VolumetricFogUniform {
     sun_extinction: f32,
     sun_scattering_albedo: f32,
     water_plane_height: f32,
+    local_spot_index: u32,
 }
 
 /// Specifies the offset within the [`VolumetricFogUniformBuffer`] of the
 /// [`VolumetricFogUniform`] for a specific view.
 #[derive(Component, Deref, DerefMut)]
 pub struct ViewVolumetricFog(Vec<ViewFogVolume>);
+
+/// Live render-world identity of the selected authored spotlight.
+#[derive(Component)]
+pub struct RenderFogSpot(RenderEntity);
 
 /// Information that the render world needs to maintain about each fog volume.
 pub struct ViewFogVolume {
@@ -277,6 +286,7 @@ pub fn extract_volumetric_fog(
     view_targets: Extract<Query<(RenderEntity, &VolumetricFog, Option<&SunVolumetricFog>)>>,
     fog_volumes: Extract<Query<(RenderEntity, &FogVolume, &GlobalTransform)>>,
     volumetric_lights: Extract<Query<(), With<VolumetricLight>>>,
+    local_spots: Extract<Query<RenderEntity, With<SpotLight>>>,
 ) {
     if volumetric_lights.is_empty() {
         // TODO: needs better way to handle clean up in render world
@@ -286,6 +296,7 @@ pub fn extract_volumetric_fog(
                 ViewVolumetricFogPipelines,
                 ViewVolumetricFog,
                 half_resolution::SunFogTargets,
+                RenderFogSpot,
             )>();
         }
         for (entity, ..) in fog_volumes.iter() {
@@ -301,6 +312,14 @@ pub fn extract_volumetric_fog(
         view.insert(*volumetric_fog);
         if let Some(sun_fog) = sun_fog {
             view.insert(*sun_fog);
+            if let Some(spot) = sun_fog
+                .local_spot
+                .and_then(|spot| local_spots.get(spot).ok())
+            {
+                view.insert(RenderFogSpot(spot.into()));
+            } else {
+                view.remove::<RenderFogSpot>();
+            }
         }
     }
 
@@ -627,6 +646,9 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
         if key.pass != FogPass::Volume {
             shader_defs.push("SUN_ONLY".into());
         }
+        if key.local_spot {
+            shader_defs.push("SUN_LOCAL_SPOT".into());
+        }
 
         let (vertex, entry_point, targets) = if key.pass == FogPass::SunHalfMarch {
             shader_defs.push("SUN_HALF_RESOLUTION".into());
@@ -745,6 +767,7 @@ pub fn prepare_volumetric_fog_pipelines(
             has_density_texture: false,
             pass,
             water_prefix: sun_fog.is_some_and(|fog| fog.water_plane_height.is_some()),
+            local_spot: sun_fog.is_some_and(|fog| fog.local_spot.is_some()),
         };
         let textureless_pipeline_id = pipelines.specialize(
             &pipeline_cache,
@@ -789,10 +812,13 @@ pub fn prepare_volumetric_fog_uniforms(
         &ExtractedView,
         &VolumetricFog,
         Option<&SunVolumetricFog>,
+        Option<&RenderFogSpot>,
     )>,
     fog_volumes: Query<(Entity, &FogVolume, &GlobalTransform)>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
+    clustered: Res<GlobalClusterableObjectMeta>,
+    local_spots: Query<&ExtractedPointLight>,
     mut local_from_world_matrices: Local<Vec<Affine3A>>,
 ) {
     // Do this up front to avoid O(n^2) matrix inversion.
@@ -803,7 +829,7 @@ pub fn prepare_volumetric_fog_uniforms(
 
     let uniform_count = view_targets
         .iter()
-        .map(|(_, _, _, sun_fog)| {
+        .map(|(_, _, _, sun_fog, _)| {
             if sun_fog.is_some() {
                 1
             } else {
@@ -824,8 +850,21 @@ pub fn prepare_volumetric_fog_uniforms(
         return;
     };
 
-    for (view_entity, extracted_view, volumetric_fog, sun_fog) in view_targets.iter() {
+    for (view_entity, extracted_view, volumetric_fog, sun_fog, spot) in view_targets.iter() {
         if let Some(sun_fog) = sun_fog {
+            let local_spot_index = spot
+                .map(|spot| spot.0.id())
+                .filter(|&entity| {
+                    local_spots.get(entity).is_ok_and(|light| {
+                        light.volumetric
+                            && light.shadow_maps_enabled
+                            && light.spot_light_angles.is_some()
+                    })
+                })
+                .and_then(|entity| clustered.entity_to_index.get(&entity).copied())
+                .filter(|&index| index < clustered.gpu_clustered_lights.len())
+                .and_then(|index| u32::try_from(index).ok())
+                .unwrap_or(u32::MAX);
             let uniform_buffer_offset = writer.write(&VolumetricFogUniform {
                 clip_from_local: calculate_fog_volume_clip_from_local_transforms(
                     true,
@@ -838,6 +877,7 @@ pub fn prepare_volumetric_fog_uniforms(
                 sun_extinction: sun_fog.extinction_per_meter,
                 sun_scattering_albedo: sun_fog.scattering_albedo,
                 water_plane_height: sun_fog.water_plane_height.unwrap_or_default(),
+                local_spot_index,
                 ..default()
             });
             commands

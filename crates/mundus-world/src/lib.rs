@@ -8,6 +8,7 @@ use thiserror::Error;
 mod authoring;
 mod environment;
 mod grass_patch_index;
+mod local_lights;
 mod mesh;
 mod placement_pages;
 mod portal;
@@ -24,6 +25,7 @@ pub use authoring::{
 };
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};
+pub use local_lights::{AuthoredSpotLight, LOCAL_LIGHTS_PREFIX, LocalLights};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use placement_pages::{PlacementPage, PlacementPageId, PlacementPages};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};

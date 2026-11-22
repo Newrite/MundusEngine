@@ -35,7 +35,9 @@ use bevy_core_pipeline::{
     core_3d::{main_opaque_pass_3d, main_transparent_pass_3d, prepare_core_3d_depth_textures},
     schedule::{Core3d, Core3dSystems},
 };
-use bevy_ecs::{component::Component, resource::Resource, schedule::IntoScheduleConfigs as _};
+use bevy_ecs::{
+    component::Component, entity::Entity, resource::Resource, schedule::IntoScheduleConfigs as _,
+};
 use bevy_light::{FogVolume, VolumetricFog};
 use bevy_math::{Vec2, Vec3};
 use bevy_mesh::{Mesh, Meshable};
@@ -44,6 +46,7 @@ use bevy_render::{
     sync_component::{SyncComponent, SyncComponentPlugin},
     ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
 };
+use bevy_shader::load_shader_library;
 use bevy_shape::{Cuboid, Plane3d};
 use render::{volumetric_fog, VolumetricFogPipeline, VolumetricFogUniformBuffer};
 
@@ -67,6 +70,8 @@ pub struct SunVolumetricFog {
     /// Height of the authored horizontal transparent water receiving fog.
     /// This half-resolution mode integrates fog before water blending.
     pub water_plane_height: Option<f32>,
+    /// Main-world entity for the selected shadowed volumetric spotlight.
+    pub local_spot: Option<Entity>,
     /// Maximum world-space integration length along a view ray.
     pub distance_meters: f32,
     /// Sum of absorption and scattering coefficients per meter.
@@ -97,6 +102,7 @@ impl Plugin for VolumetricFogPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "volumetric_fog.wesl");
         embedded_asset!(app, "sun_fog_resolve.wesl");
+        load_shader_library!(app, "spot_scattering.wesl");
 
         let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
         let plane_mesh = meshes.add(Plane3d::new(Vec3::Z, Vec2::ONE).mesh());
@@ -167,5 +173,5 @@ impl SyncComponent<RenderApp, VolumetricFogPlugin> for VolumetricFog {
 }
 
 impl SyncComponent<RenderApp, VolumetricFogPlugin> for SunVolumetricFog {
-    type Target = (Self, half_resolution::SunFogTargets);
+    type Target = (Self, half_resolution::SunFogTargets, render::RenderFogSpot);
 }
