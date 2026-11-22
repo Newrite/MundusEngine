@@ -271,8 +271,18 @@ impl Default for ExteriorAtmosphere {
 pub struct ExteriorWater {
     pub roughness: f32,
     pub screen_reflections: bool,
+    /// Incremental per-eye budget for temporal filtering of SSR donor radiance.
+    pub screen_history: Option<WaterHistoryBudget>,
     /// Space-local elevation of the horizontal water to capture, shared by all coplanar patches.
     pub planar_height_meters: Option<f32>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaterHistoryBudget {
+    pub max_bytes: u64,
+    pub max_gpu_us: u32,
+    pub estimated_ns_per_pixel: u32,
 }
 
 impl Default for ExteriorWater {
@@ -280,6 +290,7 @@ impl Default for ExteriorWater {
         Self {
             roughness: 0.24,
             screen_reflections: false,
+            screen_history: None,
             planar_height_meters: None,
         }
     }
@@ -656,6 +667,12 @@ impl Overrides {
             && !(0.0..=1.0).contains(&water.roughness)
         {
             return Err("exterior_water.roughness must be between 0 and 1".into());
+        }
+        if let Some(water) = settings.exterior_view.water
+            && let Some(budget) = water.screen_history
+            && (!water.screen_reflections || budget.estimated_ns_per_pixel == 0)
+        {
+            return Err("exterior_water.screen_history requires screen_reflections and a positive estimated_ns_per_pixel".into());
         }
         if settings.exterior_view.water.is_some_and(|water| {
             (water.screen_reflections || water.planar_height_meters.is_some())
@@ -1190,7 +1207,8 @@ mod tests {
             br#"{
             "camera_far_meters": 4500.0,
             "exterior_atmosphere": {},
-            "exterior_water": {"roughness": 0.3, "screen_reflections": true, "planar_height_meters": 0.0},
+            "exterior_water": {"roughness": 0.3, "screen_reflections": true, "planar_height_meters": 0.0,
+                "screen_history":{"max_bytes":8388608,"max_gpu_us":1500,"estimated_ns_per_pixel":4}},
             "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]},
             "terrain_grass": {"radius_meters": 108.0, "density_scale": 0.8}
@@ -1211,6 +1229,7 @@ mod tests {
         let water = scenic.exterior_view.water.unwrap();
         assert_eq!(water.roughness, 0.3);
         assert!(water.screen_reflections);
+        assert_eq!(water.screen_history.unwrap().estimated_ns_per_pixel, 4);
         assert_eq!(water.planar_height_meters, Some(0.));
         let shadows = scenic.exterior_view.shadows.unwrap();
         assert_eq!(shadows.cascade_count, 1);
@@ -1236,6 +1255,8 @@ mod tests {
             r#"{"exterior_water":null}"#,
             r#"{"exterior_water":{"ripple_slope":0.2}}"#,
             r#"{"exterior_water":{"roughness":1.1}}"#,
+            r#"{"exterior_atmosphere":{},"exterior_water":{"screen_history":{"max_bytes":1024,"max_gpu_us":1,"estimated_ns_per_pixel":4}}}"#,
+            r#"{"exterior_atmosphere":{},"exterior_water":{"screen_reflections":true,"screen_history":{"max_bytes":1024,"max_gpu_us":1,"estimated_ns_per_pixel":0}}}"#,
             r#"{"exterior_water":{"screen_reflections":true}}"#,
             r#"{"exterior_water":{"planar_height_meters":0.0}}"#,
             r#"{"exterior_shadows":null}"#,

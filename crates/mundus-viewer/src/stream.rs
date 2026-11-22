@@ -592,6 +592,12 @@ impl Stream {
         self.resident.get(space).map_or(0, |r| r.requested_revision)
     }
 
+    pub(crate) fn reflection_room(&self, space: &str) -> Option<(Entity, u64, u64)> {
+        let room = self.resident.get(space)?;
+        let terrain_epoch = self.terrain_changes.get(space).map_or(0, |changes| changes.0);
+        Some((room.root, room.requested_revision, terrain_epoch))
+    }
+
     pub fn terrain_changed(
         &mut self,
         space: String,

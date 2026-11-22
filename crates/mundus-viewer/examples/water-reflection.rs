@@ -30,6 +30,7 @@ use std::{
 
 #[derive(Resource)]
 struct Proof {
+    history: bool,
     dir: PathBuf,
     start: Instant,
     stage: usize,
@@ -161,6 +162,9 @@ fn main() -> AppExit {
         OpaqueSnapshotPlugin,
     ))
     .insert_resource(Proof {
+        history: std::env::args()
+            .nth(2)
+            .is_some_and(|flag| flag == "--history"),
         dir,
         start: Instant::now(),
         stage: 0,
@@ -418,6 +422,15 @@ fn capture(
                 main[2] > 12. && close(main, other)
             }
             1 => {
+                if proof.history {
+                    commands
+                        .entity(scene.cameras[0])
+                        .insert(bevy::pbr::SsrHistoryBudget {
+                            max_bytes: 8 * 1024 * 1024,
+                            max_gpu_us: 1_500,
+                            estimated_ns_per_pixel: 4,
+                        });
+                }
                 proof.reflected = main;
                 main[0] > proof.baseline[0] + 12.
                     && main[2] < proof.baseline[2] - 5.

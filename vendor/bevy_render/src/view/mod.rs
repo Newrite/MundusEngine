@@ -766,6 +766,8 @@ impl FromWorld for ViewUniforms {
     fn from_world(world: &mut World) -> Self {
         let mut uniforms = DynamicUniformBuffer::default();
         uniforms.set_label(Some("view_uniforms_buffer"));
+        // Temporal consumers can retain the exact jittered producing uniform.
+        uniforms.add_usages(BufferUsages::COPY_SRC);
 
         let render_device = world.resource::<RenderDevice>();
         if render_device.limits().max_storage_buffers_per_shader_stage > 0 {
