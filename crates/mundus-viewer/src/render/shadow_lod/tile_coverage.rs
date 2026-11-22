@@ -5,10 +5,10 @@ use std::{error::Error, fmt};
 
 type Point = [f64; 3];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TileCoord {
-    pub x: i32,
     pub y: i32,
+    pub x: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
