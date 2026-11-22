@@ -31,18 +31,19 @@ mod rangefinder;
 use bevy_app::{App, Plugin};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::entity::EntityHash;
-use bevy_platform::collections::{hash_map::Entry, HashMap};
+use bevy_platform::collections::{HashMap, hash_map::Entry};
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
 pub use draw::*;
 pub use draw_state::*;
 use encase::ShaderType;
-use encase::{internal::WriteInto, ShaderSize};
+use encase::{ShaderSize, internal::WriteInto};
 use indexmap::IndexMap;
 use nonmax::NonMaxU32;
 pub use rangefinder::*;
 use wgpu::{BufferUsages, Features};
 
+use crate::RenderDebugFlags;
 use crate::batching::gpu_preprocessing::{
     GpuBinMetadata, GpuPreprocessingMode, GpuPreprocessingSupport, PhaseBatchedInstanceBuffers,
     PhaseIndirectParametersBuffers,
@@ -51,22 +52,20 @@ use crate::render_resource::{RawBufferVec, UninitBufferVec};
 use crate::renderer::RenderDevice;
 use crate::sync_world::{MainEntity, MainEntityHashMap};
 use crate::view::{ExtractedView, RetainedViewEntity};
-use crate::RenderDebugFlags;
 use bevy_material::descriptor::CachedRenderPipelineId;
 
 use crate::{
+    GpuResourceAppExt, Render, RenderApp, RenderSystems,
     batching::{
-        self,
+        self, GetFullBatchData,
         gpu_preprocessing::{self, BatchedInstanceBuffers},
         no_gpu_preprocessing::{self, BatchedInstanceBuffer},
-        GetFullBatchData,
     },
     render_resource::{GpuArrayBufferIndex, PipelineCache},
-    GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
 use bevy_ecs::{
     prelude::*,
-    system::{lifetimeless::SRes, SystemParamItem},
+    system::{SystemParamItem, lifetimeless::SRes},
 };
 use bevy_log::warn;
 pub use bevy_material::labels::DrawFunctionId;
@@ -78,7 +77,7 @@ use core::{
     hash::Hash,
     iter,
     marker::PhantomData,
-    ops::{Range, RangeBounds},
+    ops::{ControlFlow, Range, RangeBounds},
 };
 use smallvec::SmallVec;
 
@@ -167,6 +166,17 @@ where
     /// The gpu preprocessing mode configured for the view this phase is associated
     /// with.
     gpu_preprocessing_mode: GpuPreprocessingMode,
+}
+
+/// Position of a prepared item in the stock binned traversal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreparedBinnedItemKind {
+    /// A prepared batch or multidraw batch set.
+    Batchable,
+    /// An individually prepared draw.
+    Unbatchable,
+    /// An application-provided custom draw.
+    NonMesh,
 }
 
 /// All entities that share a mesh and a material and can be batched as part of
@@ -1172,19 +1182,48 @@ where
         world: &'w World,
         view: Entity,
     ) -> Result<(), DrawError> {
+        self.render_filtered(render_pass, world, view, |_, _| ControlFlow::Continue(true))
+            .map(|_| ())
+    }
+
+    /// Replays the exact stock items and commands on this pass. A break returns
+    /// false immediately and leaves the caller responsible for the partial target.
+    /// The filter runs under the draw-function lock and must not acquire it.
+    pub fn render_filtered<'w>(
+        &self,
+        render_pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        mut filter: impl FnMut(&BPI, PreparedBinnedItemKind) -> ControlFlow<(), bool>,
+    ) -> Result<bool, DrawError> {
+        let draw_functions = world.resource::<DrawFunctions<BPI>>();
         {
-            let draw_functions = world.resource::<DrawFunctions<BPI>>();
             let mut draw_functions = draw_functions.write();
             draw_functions.prepare(world);
-            // Make sure to drop the reader-writer lock here to avoid recursive
-            // locks.
         }
+        let mut draw_functions = draw_functions.write();
+        self.visit_prepared(world, |item, kind| {
+            let ControlFlow::Continue(include) = filter(&item, kind) else {
+                return Ok(false);
+            };
+            if include && let Some(draw) = draw_functions.get_mut(item.draw_function()) {
+                draw.draw(world, render_pass, view, &item)?;
+            }
+            Ok(true)
+        })
+    }
 
-        self.render_batchable_meshes(render_pass, world, view)?;
-        self.render_unbatchable_meshes(render_pass, world, view)?;
-        self.render_non_meshes(render_pass, world, view)?;
-
-        Ok(())
+    /// Visits every stock phase item in the order used by the physical pass.
+    /// Returns false if the callback stops traversal.
+    pub fn visit_prepared<E>(
+        &self,
+        world: &World,
+        mut visit: impl FnMut(BPI, PreparedBinnedItemKind) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        if !self.visit_batchable(world, &mut visit)? || !self.visit_unbatchable(&mut visit)? {
+            return Ok(false);
+        }
+        self.visit_non_mesh(&mut visit)
     }
 
     /// Visits the exact prepared direct batch ranges in the same order as render.
@@ -1214,24 +1253,11 @@ where
         }
     }
 
-    /// Renders all batchable meshes queued in this phase.
-    fn render_batchable_meshes<'w>(
+    fn visit_batchable<E>(
         &self,
-        render_pass: &mut TrackedRenderPass<'w>,
-        world: &'w World,
-        view: Entity,
-    ) -> Result<(), DrawError> {
-        let draw_functions = world.resource::<DrawFunctions<BPI>>();
-        let mut draw_functions = draw_functions.write();
-
-        let render_device = world.resource::<RenderDevice>();
-        let render_adapter_info = world.resource::<RenderAdapterInfo>();
-        let multi_draw_indirect_count_supported = render_device
-            .features()
-            .contains(Features::MULTI_DRAW_INDIRECT_COUNT)
-            // TODO: https://github.com/gfx-rs/wgpu/issues/7974
-            && !matches!(render_adapter_info.backend, wgpu::Backend::Dx12);
-
+        world: &World,
+        visit: &mut impl FnMut(BPI, PreparedBinnedItemKind) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         match self.batch_sets {
             BinnedRenderPhaseBatchSets::DynamicUniforms(ref batch_sets) => {
                 debug_assert_eq!(self.batchable_meshes.len(), batch_sets.len());
@@ -1248,14 +1274,9 @@ where
                             batch.extra_index.clone(),
                         );
 
-                        // Fetch the draw function.
-                        let Some(draw_function) =
-                            draw_functions.get_mut(binned_phase_item.draw_function())
-                        else {
-                            continue;
-                        };
-
-                        draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                        if !visit(binned_phase_item, PreparedBinnedItemKind::Batchable)? {
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -1272,18 +1293,21 @@ where
                         batch.extra_index.clone(),
                     );
 
-                    // Fetch the draw function.
-                    let Some(draw_function) =
-                        draw_functions.get_mut(binned_phase_item.draw_function())
-                    else {
-                        continue;
-                    };
-
-                    draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                    if !visit(binned_phase_item, PreparedBinnedItemKind::Batchable)? {
+                        return Ok(false);
+                    }
                 }
             }
 
             BinnedRenderPhaseBatchSets::MultidrawIndirect(ref batch_sets) => {
+                let render_device = world.resource::<RenderDevice>();
+                let render_adapter_info = world.resource::<RenderAdapterInfo>();
+                let multi_draw_indirect_count_supported = render_device
+                    .features()
+                    .contains(Features::MULTI_DRAW_INDIRECT_COUNT)
+                    // wgpu does not support multi-draw indirect count on Dx12.
+                    && !matches!(render_adapter_info.backend, wgpu::Backend::Dx12);
+
                 for (batch_set_key, batch_set) in self
                     .multidrawable_meshes
                     .keys()
@@ -1321,31 +1345,20 @@ where
                         },
                     );
 
-                    // Fetch the draw function.
-                    let Some(draw_function) =
-                        draw_functions.get_mut(binned_phase_item.draw_function())
-                    else {
-                        continue;
-                    };
-
-                    draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                    if !visit(binned_phase_item, PreparedBinnedItemKind::Batchable)? {
+                        return Ok(false);
+                    }
                 }
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
-    /// Renders all unbatchable meshes queued in this phase.
-    fn render_unbatchable_meshes<'w>(
+    fn visit_unbatchable<E>(
         &self,
-        render_pass: &mut TrackedRenderPass<'w>,
-        world: &'w World,
-        view: Entity,
-    ) -> Result<(), DrawError> {
-        let draw_functions = world.resource::<DrawFunctions<BPI>>();
-        let mut draw_functions = draw_functions.write();
-
+        visit: &mut impl FnMut(BPI, PreparedBinnedItemKind) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         for (batch_set_key, bin_key) in self.unbatchable_meshes.keys() {
             let unbatchable_entities =
                 &self.unbatchable_meshes[&(batch_set_key.clone(), bin_key.clone())];
@@ -1388,30 +1401,18 @@ where
                     unbatchable_dynamic_offset.extra_index,
                 );
 
-                // Fetch the draw function.
-                let Some(draw_function) = draw_functions.get_mut(binned_phase_item.draw_function())
-                else {
-                    continue;
-                };
-
-                draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                if !visit(binned_phase_item, PreparedBinnedItemKind::Unbatchable)? {
+                    return Ok(false);
+                }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Renders all objects of type [`BinnedRenderPhaseType::NonMesh`].
-    ///
-    /// These will have been added by plugins or the application.
-    fn render_non_meshes<'w>(
+    fn visit_non_mesh<E>(
         &self,
-        render_pass: &mut TrackedRenderPass<'w>,
-        world: &'w World,
-        view: Entity,
-    ) -> Result<(), DrawError> {
-        let draw_functions = world.resource::<DrawFunctions<BPI>>();
-        let mut draw_functions = draw_functions.write();
-
+        visit: &mut impl FnMut(BPI, PreparedBinnedItemKind) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         for ((batch_set_key, bin_key), non_mesh_entities) in &self.non_mesh_items {
             for (main_entity, entity) in non_mesh_entities.entities.iter() {
                 // Come up with a fake batch range and extra index. The draw
@@ -1424,16 +1425,13 @@ where
                     PhaseItemExtraIndex::None,
                 );
 
-                let Some(draw_function) = draw_functions.get_mut(binned_phase_item.draw_function())
-                else {
-                    continue;
-                };
-
-                draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                if !visit(binned_phase_item, PreparedBinnedItemKind::NonMesh)? {
+                    return Ok(false);
+                }
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2396,8 +2394,11 @@ mod tests {
         };
 
         /// A fake `BinnedPhaseItem` that we use for testing.
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-        struct MockBinnedPhaseItem;
+        #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+        struct MockBinnedPhaseItem {
+            entity: (Entity, MainEntity),
+            range: Range<u32>,
+        }
 
         /// A fake `BinnedPhaseItem::BinKey` that we use for testing.
         ///
@@ -2417,21 +2418,21 @@ mod tests {
             fn new(
                 _: Self::BatchSetKey,
                 _: Self::BinKey,
-                _: (Entity, MainEntity),
-                _: Range<u32>,
+                entity: (Entity, MainEntity),
+                range: Range<u32>,
                 _: super::PhaseItemExtraIndex,
             ) -> Self {
-                Self
+                Self { entity, range }
             }
         }
 
         impl PhaseItem for MockBinnedPhaseItem {
             fn entity(&self) -> Entity {
-                unimplemented!()
+                self.entity.0
             }
 
             fn main_entity(&self) -> MainEntity {
-                unimplemented!()
+                self.entity.1
             }
 
             fn draw_function(&self) -> DrawFunctionId {
@@ -2439,11 +2440,11 @@ mod tests {
             }
 
             fn batch_range(&self) -> &Range<u32> {
-                unimplemented!()
+                &self.range
             }
 
             fn batch_range_mut(&mut self) -> &mut Range<u32> {
-                unimplemented!()
+                &mut self.range
             }
 
             fn extra_index(&self) -> super::PhaseItemExtraIndex {
@@ -2462,6 +2463,78 @@ mod tests {
                 // Doesn't matter. We arbitrarily return true.
                 true
             }
+        }
+
+        #[test]
+        fn prepared_traversal_preserves_exact_order_and_can_abort() {
+            use crate::batching::gpu_preprocessing::GpuPreprocessingMode;
+            use crate::render_phase::{
+                BinnedRenderPhase, BinnedRenderPhaseBatch, BinnedRenderPhaseBatchSets,
+                BinnedRenderPhaseType, PhaseItemExtraIndex, PreparedBinnedItemKind,
+                UnbatchableBinnedEntityIndices,
+            };
+            use bevy_ecs::world::World;
+            use core::convert::Infallible;
+
+            let mut world = World::new();
+            let entity = [0, 1, 2].map(|_| world.spawn_empty().id());
+            let batch = MockBinnedPhaseItemBatchSetKey;
+            let bins = [0, 1, 2].map(MockBinnedPhaseItemBinKey);
+            let mut phase = BinnedRenderPhase::<MockBinnedPhaseItem>::new(
+                GpuPreprocessingMode::PreprocessingOnly,
+            );
+            for (i, kind) in [
+                BinnedRenderPhaseType::NonMesh,
+                BinnedRenderPhaseType::UnbatchableMesh,
+                BinnedRenderPhaseType::BatchableMesh,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                phase.add(
+                    batch,
+                    bins[i],
+                    (entity[i], entity[i].into()),
+                    InputUniformIndex(i as u32),
+                    kind,
+                );
+            }
+            phase.batch_sets = BinnedRenderPhaseBatchSets::Direct(vec![BinnedRenderPhaseBatch {
+                representative_entity: (entity[2], entity[2].into()),
+                instance_range: 11..13,
+                extra_index: PhaseItemExtraIndex::None,
+            }]);
+            phase.unbatchable_meshes[&(batch, bins[1])]
+                .buffer_indices
+                .add(UnbatchableBinnedEntityIndices {
+                    instance_index: 17,
+                    extra_index: PhaseItemExtraIndex::None,
+                });
+            let mut spans = vec![];
+            let complete = phase
+                .visit_prepared::<Infallible>(&world, |item, kind| {
+                    spans.push((item.entity(), item.batch_range().clone(), kind));
+                    Ok(true)
+                })
+                .unwrap();
+            assert!(complete);
+            assert_eq!(
+                spans,
+                [
+                    (entity[2], 11..13, PreparedBinnedItemKind::Batchable),
+                    (entity[1], 17..18, PreparedBinnedItemKind::Unbatchable),
+                    (entity[0], 0..1, PreparedBinnedItemKind::NonMesh),
+                ]
+            );
+            let mut order = vec![];
+            let complete = phase
+                .visit_prepared::<Infallible>(&world, |item, kind| {
+                    order.push(item.entity());
+                    Ok(kind != PreparedBinnedItemKind::Unbatchable)
+                })
+                .unwrap();
+            assert!(!complete);
+            assert_eq!(order, [entity[2], entity[1]]);
         }
 
         /// A single operation that we perform on the multidrawable batch set.
