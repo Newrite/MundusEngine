@@ -108,15 +108,29 @@ pub fn enable_dlaa(
 }
 
 #[cfg(feature = "dlaa")]
-pub fn reset_dlaa_on_crossing(
+pub fn reset_dlaa_on_camera_cut(
     pilot: Res<Pilot>,
+    route: Option<Res<crate::route::TerrainFlightRoute>>,
     mut previous_crossings: Local<u32>,
-    mut main_eye: Query<&mut bevy::anti_alias::dlss::Dlss, With<MainEye>>,
+    mut previous_rotation: Local<Option<Quat>>,
+    mut main_eye: Query<(&Transform, &mut bevy::anti_alias::dlss::Dlss), With<MainEye>>,
 ) {
-    if *previous_crossings != pilot.crossings {
-        *previous_crossings = pilot.crossings;
-        if let Ok(mut dlaa) = main_eye.single_mut() {
-            dlaa.reset = true;
+    let Ok((eye, mut dlaa)) = main_eye.single_mut() else {
+        return;
+    };
+    let rotation = eye.rotation.normalize();
+    // Unit quaternions encode half the turn angle, and q and -q are the same rotation.
+    let angular_cut = previous_rotation
+        .replace(rotation)
+        .is_some_and(|last| last.dot(rotation).abs() <= std::f32::consts::FRAC_1_SQRT_2);
+    let crossing = std::mem::replace(&mut *previous_crossings, pilot.crossings) != pilot.crossings;
+    if crossing || angular_cut {
+        dlaa.reset = true;
+        if let Some(route) = route {
+            info!(
+                "native DLAA history reset flight_row={} crossing={crossing} angular_cut={angular_cut}",
+                route.recorded_rows()
+            );
         }
     }
 }
@@ -468,7 +482,7 @@ mod tests {
                 blocked: 0,
             })
             .add_systems(PostStartup, enable_dlaa)
-            .add_systems(PostUpdate, reset_dlaa_on_crossing);
+            .add_systems(PostUpdate, reset_dlaa_on_camera_cut);
         app.update();
         let mut dlss = app.world_mut().get_mut::<Dlss>(main).unwrap();
         assert_eq!(dlss.perf_quality_mode, DlssPerfQualityMode::Dlaa);
@@ -480,6 +494,53 @@ mod tests {
         app.update();
         assert!(app.world().get::<Dlss>(main).unwrap().reset);
         assert!(app.world().get::<Dlss>(portal).is_none());
+    }
+
+    #[cfg(feature = "dlaa")]
+    #[test]
+    fn native_dlaa_resets_once_on_a_rotation_only_main_eye_cut() {
+        use bevy::anti_alias::dlss::Dlss;
+
+        let mut app = App::new();
+        let eye = Transform::from_xyz(42., 27., -18.);
+        let dlaa: Dlss = crate::dlaa::native();
+        let main = app.world_mut().spawn((MainEye, eye, dlaa.clone())).id();
+        let portal = app.world_mut().spawn((PortalEye, eye, dlaa)).id();
+        app.insert_resource(Pilot {
+            space: "yard".into(),
+            pose: crate::pose(eye),
+            open: false,
+            crossings: 0,
+            blocked: 0,
+        })
+        .add_systems(PostUpdate, reset_dlaa_on_camera_cut);
+
+        // Active camera extraction takes the request once per rendered update.
+        let take_reset = |app: &mut App, camera| {
+            std::mem::take(&mut app.world_mut().get_mut::<Dlss>(camera).unwrap().reset)
+        };
+        app.update();
+        assert!(take_reset(&mut app, main));
+        assert!(take_reset(&mut app, portal));
+
+        let smooth = Quat::from_rotation_y(0.1);
+        let cut = smooth * Quat::from_rotation_y(179.93_f32.to_radians());
+        for (step, rotation, reset) in [
+            ("smooth turn", smooth, false),
+            ("same orientation", -smooth, false),
+            ("held-position cut", cut, true),
+            ("following frame", cut, false),
+        ] {
+            for camera in [main, portal] {
+                app.world_mut()
+                    .get_mut::<Transform>(camera)
+                    .unwrap()
+                    .rotation = rotation;
+            }
+            app.update();
+            assert_eq!(take_reset(&mut app, main), reset, "{step}");
+            assert!(!take_reset(&mut app, portal), "{step}");
+        }
     }
 
     #[test]
