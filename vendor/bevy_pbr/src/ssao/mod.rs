@@ -38,6 +38,7 @@ use bevy_render::{
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
 use bevy_utils::prelude::default;
 use core::mem;
+use std::sync::OnceLock;
 use tracing::{error, warn};
 
 /// Plugin for screen space ambient occlusion.
@@ -222,6 +223,12 @@ fn ssao(
 ) {
     let (camera, pipeline_id, bind_groups, view_uniform_offset) = view.into_inner();
 
+    let resolve_id = match bind_groups.resolution {
+        ScreenSpaceAmbientOcclusionResolution::Full => Some(pipelines.spatial_denoise_pipeline),
+        ScreenSpaceAmbientOcclusionResolution::Half => {
+            pipelines.reconstruct_half_pipeline.get().copied()
+        }
+    };
     let (
         Some(camera_size),
         Some(preprocess_depth_pipeline),
@@ -230,10 +237,7 @@ fn ssao(
     ) = (
         camera.physical_viewport_size,
         pipeline_cache.get_compute_pipeline(pipelines.preprocess_depth_pipeline),
-        pipeline_cache.get_compute_pipeline(match bind_groups.resolution {
-            ScreenSpaceAmbientOcclusionResolution::Full => pipelines.spatial_denoise_pipeline,
-            ScreenSpaceAmbientOcclusionResolution::Half => pipelines.reconstruct_half_pipeline,
-        }),
+        resolve_id.and_then(|id| pipeline_cache.get_compute_pipeline(id)),
         pipeline_cache.get_compute_pipeline(pipeline_id.0),
     )
     else {
@@ -320,7 +324,7 @@ fn ssao(
 struct SsaoPipelines {
     preprocess_depth_pipeline: CachedComputePipelineId,
     spatial_denoise_pipeline: CachedComputePipelineId,
-    reconstruct_half_pipeline: CachedComputePipelineId,
+    reconstruct_half_pipeline: OnceLock<CachedComputePipelineId>,
 
     common_bind_group_layout: BindGroupLayoutDescriptor,
     preprocess_depth_bind_group_layout: BindGroupLayoutDescriptor,
@@ -334,6 +338,7 @@ struct SsaoPipelines {
     linear_clamp_sampler: Sampler,
 
     shader: Handle<Shader>,
+    reconstruct_half_shader: Handle<Shader>,
     depth_format: TextureFormat,
 }
 
@@ -509,18 +514,6 @@ impl FromWorld for SsaoPipelines {
                     common_bind_group_layout.clone(),
                 ],
                 shader: load_embedded_asset!(world, "spatial_denoise.wesl"),
-                shader_defs: shader_defs.clone(),
-                ..default()
-            });
-
-        let reconstruct_half_pipeline =
-            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-                label: Some("ssao_reconstruct_half_pipeline".into()),
-                layout: vec![
-                    reconstruct_half_bind_group_layout.clone(),
-                    common_bind_group_layout.clone(),
-                ],
-                shader: load_embedded_asset!(world, "reconstruct_half.wesl"),
                 shader_defs,
                 ..default()
             });
@@ -528,7 +521,7 @@ impl FromWorld for SsaoPipelines {
         Self {
             preprocess_depth_pipeline,
             spatial_denoise_pipeline,
-            reconstruct_half_pipeline,
+            reconstruct_half_pipeline: OnceLock::new(),
 
             common_bind_group_layout,
             preprocess_depth_bind_group_layout,
@@ -542,6 +535,7 @@ impl FromWorld for SsaoPipelines {
             linear_clamp_sampler,
 
             shader: load_embedded_asset!(world, "ssao.wesl"),
+            reconstruct_half_shader: load_embedded_asset!(world, "reconstruct_half.wesl"),
             depth_format,
         }
     }
@@ -739,6 +733,24 @@ fn prepare_ssao_pipelines(
     views: Query<(Entity, &ScreenSpaceAmbientOcclusion, Has<TemporalJitter>)>,
 ) {
     for (entity, ssao_settings, temporal_jitter) in &views {
+        if ssao_settings.resolution == ScreenSpaceAmbientOcclusionResolution::Half {
+            pipeline.reconstruct_half_pipeline.get_or_init(|| {
+                let mut shader_defs = Vec::new();
+                if pipeline.depth_format == TextureFormat::R16Float {
+                    shader_defs.push("USE_R16FLOAT".into());
+                }
+                pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                    label: Some("ssao_reconstruct_half_pipeline".into()),
+                    layout: vec![
+                        pipeline.reconstruct_half_bind_group_layout.clone(),
+                        pipeline.common_bind_group_layout.clone(),
+                    ],
+                    shader: pipeline.reconstruct_half_shader.clone(),
+                    shader_defs,
+                    ..default()
+                })
+            });
+        }
         let pipeline_id = pipelines.specialize(
             &pipeline_cache,
             &pipeline,
