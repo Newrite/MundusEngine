@@ -3119,12 +3119,13 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .and_then(|probe| probe.0.as_ref())
         .is_some_and(|(view, _)| *view == view_light_entity);
     if census {
-        render_pass.start_indexed_runs();
+        render_pass.start_direct_draw_census();
     }
     let result = shadow_phase.render(&mut render_pass, world, view_light_entity);
     if census && let Some(counts) = render_pass.end_indexed_runs(result.is_ok()) {
-        tracing::info!("c3_still_physical view={view_light_entity:?} draws={} private={} raw={} completed={}",
-            counts.other_draw_calls, counts.private_draws, counts.raw_accesses, result.is_ok());
+        let [direct, order] = counts.direct_order.expect("single direct draw census");
+        tracing::info!("c3_still_physical view={view_light_entity:?} draws={} private={} raw={} completed={} pipeline_sets={} direct={} order={order:016x}",
+            counts.other_draw_calls, counts.private_draws, counts.raw_accesses, result.is_ok(), counts.pipeline_sets, direct);
     }
     if let Err(err) = result {
         error!("Error encountered while rendering the shadow phase {err:?}");

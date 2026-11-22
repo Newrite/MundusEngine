@@ -3,7 +3,7 @@ mod static_instances;
 pub use deferred_bin::install_deferred_static_bins;
 mod shadow_lods;
 mod paired_cards;
-pub use paired_cards::PairedShadowCards;
+pub use paired_cards::{DrawMaterialShadow, PairedShadowCards};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{install_static_descriptor_extraction, StaticDescriptorChanges, StaticDescriptorRows, StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
@@ -4775,7 +4775,7 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for DrawMaterialMesh {
     ) -> RenderCommandResult {
         let source = source.map(|s| s.into_inner());
         DrawMesh::render_geometry(
-            item, preprocess, params, pass,
+            item, preprocess, params, pass, None,
             |_, _, _, _| None,
             |mesh, first_index, index_count, instances, slot, index_end, index_buffer| {
                 let phase = TypeId::of::<P>();
@@ -4821,14 +4821,28 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
         item: &Shadow,
         (view, preprocess): ROQueryItem<Self::ViewQuery>,
         _: Option<()>,
-        (params, lods, materials, cards, prepared): SystemParamItem<'w, '_, Self::Param>,
+        params: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render_with_stock(item, view, preprocess, params, pass, None)
+    }
+}
+
+impl DrawShadowMesh {
+    fn render_with_stock<'w>(
+        item: &Shadow,
+        view: Entity,
+        preprocess: bool,
+        (params, lods, materials, cards, prepared): SystemParamItem<'w, '_, <Self as RenderCommand<Shadow>>::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+        deferred_stock: Option<&'w RenderPipeline>,
     ) -> RenderCommandResult {
         DrawMesh::render_geometry(
             item,
             preprocess,
             params,
             pass,
+            deferred_stock,
             |source, meshes, allocator, pipelines| {
                 if item.bin_key.asset_id != source.untyped() {
                     return None;
@@ -4889,6 +4903,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
             has_preprocess_bind_group,
             params,
             pass,
+            None,
             |_, _, _, _| None,
             |_, _, _, _, _, _, _| None,
             |_, _, _, _| {},
@@ -4912,6 +4927,7 @@ impl DrawMesh {
             static_instances,
         ): SystemParamItem<'w, '_, <Self as RenderCommand<P>>::Param>,
         pass: &mut TrackedRenderPass<'w>,
+        deferred_stock: Option<&'w RenderPipeline>,
         replacement: impl FnOnce(
             AssetId<Mesh>,
             &'w RenderAssets<RenderMesh>,
@@ -4976,11 +4992,13 @@ impl DrawMesh {
         let batch_range = static_range.unwrap_or_else(|| item.batch_range().clone());
 
         if let Some(cards) = geometry.paired {
-            // DrawShadowMesh is last in the stock material tuple. The tracked pass
-            // records this pipeline, so the next item's SetItemPipeline rebinds
-            // the stock pipeline if necessary.
             cards.draw(pass, vertices.start as i32, batch_range);
             return RenderCommandResult::Success;
+        }
+        // A target bin can still fail material, source, or allocator validation.
+        // In that case, bind the original pipeline for the actual fallback draw.
+        if let Some(stock) = deferred_stock {
+            pass.set_render_pipeline(stock);
         }
 
         // Draw either directly or indirectly, as appropriate. If we're in

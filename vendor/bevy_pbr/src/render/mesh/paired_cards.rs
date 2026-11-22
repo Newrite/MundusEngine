@@ -11,6 +11,66 @@ use core::{
 };
 use std::time::Instant;
 
+// The four commands and their order are the stock material prepass bindings.
+type ShadowBindings = (
+    SetPrepassViewBindGroup<0>,
+    SetPrepassViewEmptyBindGroup<1>,
+    SetMeshBindGroup<2>,
+    SetMaterialBindGroup<3>,
+);
+
+/// Draw the material shadow with its stock bind groups and dynamic offsets. A
+/// certified variant differs only by cull mode, so the pipeline may be bound
+/// after those groups and before the indexed draw. The fallback belongs to
+/// this item and never survives a skipped command.
+pub struct DrawMaterialShadow;
+
+fn bind_or_defer<T>(stock: T, defer: bool, bind: impl FnOnce(T)) -> Option<T> {
+    if defer {
+        Some(stock)
+    } else {
+        bind(stock);
+        None
+    }
+}
+
+impl RenderCommand<Shadow> for DrawMaterialShadow {
+    type Param = (
+        SRes<PipelineCache>,
+        <ShadowBindings as RenderCommand<Shadow>>::Param,
+        <DrawShadowMesh as RenderCommand<Shadow>>::Param,
+    );
+    type ViewQuery = (
+        <ShadowBindings as RenderCommand<Shadow>>::ViewQuery,
+        <DrawShadowMesh as RenderCommand<Shadow>>::ViewQuery,
+    );
+    type ItemQuery = <ShadowBindings as RenderCommand<Shadow>>::ItemQuery;
+
+    fn render<'w>(
+        item: &Shadow,
+        (bindings_view, (view, preprocess)): ROQueryItem<'w, '_, Self::ViewQuery>,
+        entity: Option<ROQueryItem<'w, '_, Self::ItemQuery>>,
+        (cache, bindings, geometry): SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let cache = cache.into_inner();
+        let Some(stock) = cache.get_render_pipeline(item.cached_pipeline()) else {
+            return RenderCommandResult::Skip;
+        };
+        let defer = geometry
+            .3
+            .as_ref()
+            .is_some_and(|cards| cards.defers_stock(view, item, geometry.1.as_deref()));
+        let fallback = bind_or_defer(stock, defer, |pipeline| pass.set_render_pipeline(pipeline));
+        match ShadowBindings::render(item, bindings_view, entity, bindings, pass) {
+            RenderCommandResult::Success => {
+                DrawShadowMesh::render_with_stock(item, view, preprocess, geometry, pass, fallback)
+            }
+            other => other,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Measurement {
     draws: AtomicU64,
@@ -21,6 +81,7 @@ struct Measurement {
 /// Frame-local selection backed by one immutable, source-identified GPU index buffer.
 #[derive(Resource, Default)]
 pub struct PairedShadowCards {
+    bind_at_draw: bool,
     active: Option<(Entity, AssetId<Mesh>)>,
     index: Option<(AssetId<Mesh>, Buffer, u32)>,
     variants: HashMap<CachedRenderPipelineId, CachedRenderPipelineId>,
@@ -63,6 +124,34 @@ fn qualifies(desc: &RenderPipelineDescriptor) -> bool {
 }
 
 impl PairedShadowCards {
+    /// Enable late stock binding only for this frame's supported paired shadow view and bins.
+    pub fn new(bind_at_draw: bool) -> Self {
+        Self {
+            bind_at_draw,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn defers_stock(
+        &self,
+        view: Entity,
+        item: &Shadow,
+        lods: Option<&StaticMeshShadowLods>,
+    ) -> bool {
+        if !self.bind_at_draw {
+            return false;
+        }
+        let Some((owner, target)) = self.active else {
+            return false;
+        };
+        if view != owner || item.bin_key.asset_id.type_id() != TypeId::of::<Mesh>() {
+            return false;
+        }
+        let source = item.bin_key.asset_id.typed::<Mesh>();
+        (source == target || lods.is_some_and(|l| l.effective_candidate(source) == target))
+            && self.variants.contains_key(&item.cached_pipeline())
+    }
+
     /// Revoke the old selection on every frame. An absent source retires its allocation.
     pub fn begin(&mut self, source: Option<AssetId<Mesh>>, frame: Option<u64>) {
         self.active = None;
@@ -113,10 +202,17 @@ impl PairedShadowCards {
                 let desc = cache.get_render_pipeline_descriptor(id);
                 tracing::info!(
                     "c3_card_pipeline frame={frame} stock={id:?} compiled={} qualifies={} alternate_ready={} vertex={:?} fragment={:?} cull={:?} vertex_defs={:?} fragment_defs={:?} target_count={:?}",
-                    cache.get_render_pipeline(id).is_some(), qualifies(desc),
-                    self.variants.get(&id).is_some_and(|&v| cache.get_render_pipeline(v).is_some()),
-                    desc.vertex.shader.path(), desc.fragment.as_ref().and_then(|f| f.shader.path()),
-                    desc.primitive.cull_mode, desc.vertex.shader_defs, desc.fragment.as_ref().map(|f| &f.shader_defs), desc.fragment.as_ref().map(|f| f.targets.len())
+                    cache.get_render_pipeline(id).is_some(),
+                    qualifies(desc),
+                    self.variants
+                        .get(&id)
+                        .is_some_and(|&v| cache.get_render_pipeline(v).is_some()),
+                    desc.vertex.shader.path(),
+                    desc.fragment.as_ref().and_then(|f| f.shader.path()),
+                    desc.primitive.cull_mode,
+                    desc.vertex.shader_defs,
+                    desc.fragment.as_ref().map(|f| &f.shader_defs),
+                    desc.fragment.as_ref().map(|f| f.targets.len())
                 );
             }
             if self.variants.contains_key(&id) || cache.get_render_pipeline(id).is_none() {
@@ -208,5 +304,53 @@ impl<'a> CardDraw<'a> {
                 .ns
                 .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_or_defer;
+
+    #[test]
+    fn paired_neighbors_bind_once_and_fallback_uses_the_current_items_stock() {
+        // Bind groups and offsets have already passed through the stock commands
+        // when the geometry selects paired, ordinary, or skips its draw entirely.
+        fn encode(late: bool) -> (Vec<u8>, Vec<(u8, u32)>) {
+            let mut binds = Vec::new();
+            let mut draws = Vec::new();
+            let mut current = None;
+            let mut set = |p| {
+                if current != Some(p) {
+                    binds.push(p);
+                    current = Some(p);
+                }
+            };
+            for (stock, eligible_bin, issued, offset) in [
+                (1, true, Some(true), 0),
+                (1, true, Some(true), 256),
+                (2, true, None, 512),
+                (3, true, Some(false), 768),
+                (4, false, Some(false), 1024),
+            ] {
+                let held = bind_or_defer(stock, late && eligible_bin, &mut set);
+                if let Some(paired) = issued {
+                    let actual = if paired { 10 + stock } else { stock };
+                    if paired {
+                        set(actual);
+                    } else if let Some(fallback) = held {
+                        assert_eq!(fallback, actual);
+                        set(fallback);
+                    }
+                    draws.push((actual, offset));
+                }
+            }
+            (binds, draws)
+        }
+        let (old, old_draws) = encode(false);
+        let (new, new_draws) = encode(true);
+        assert_eq!(old, [1, 11, 1, 11, 2, 3, 4]);
+        assert_eq!(new, [11, 3, 4]);
+        assert_eq!(old_draws, new_draws);
+        assert_eq!(new_draws, [(11, 0), (11, 256), (3, 768), (4, 1024)]);
     }
 }

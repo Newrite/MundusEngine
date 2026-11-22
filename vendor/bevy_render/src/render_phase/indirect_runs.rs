@@ -46,6 +46,10 @@ pub struct IndexedRunSummary {
     pub private_draws: u64,
     /// Other observed draw API calls (a multidraw call counts once).
     pub other_draw_calls: u64,
+    /// Physical pipeline binds after tracked-state suppression.
+    pub pipeline_sets: u64,
+    /// Single-pass direct draw count and ordered argument fingerprint, when requested.
+    pub direct_order: Option<[u64; 2]>,
     /// Number of raw-pass escapes. The operations inside them are unknowable.
     pub raw_accesses: u64,
     /// Private commands after escape, or with incomplete tracked state.
@@ -78,6 +82,9 @@ impl IndexedRunSummary {
         }
         self.private_draws += other.private_draws;
         self.other_draw_calls += other.other_draw_calls;
+        self.pipeline_sets += other.pipeline_sets;
+        // Ordered receipts belong to a single explicitly sampled pass.
+        debug_assert!(self.direct_order.is_none() && other.direct_order.is_none());
         self.raw_accesses += other.raw_accesses;
         self.unknown_private += other.unknown_private;
         self.runs += other.runs;
@@ -146,6 +153,19 @@ impl<Id: Copy + Eq> IndexedRuns<Id> {
         }
     }
 
+    pub(super) fn start_direct_order(&mut self) {
+        self.summary.direct_order = Some([0, 0xcbf29ce484222325]);
+    }
+
+    pub(super) fn direct(&mut self, words: [u32; 6]) {
+        if let Some([count, digest]) = &mut self.summary.direct_order {
+            *count += 1;
+            for word in words {
+                *digest = (*digest ^ u64::from(word)).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+
     pub(super) fn change(&mut self, change: Change) {
         match change {
             Change::RawAccess => {
@@ -153,6 +173,7 @@ impl<Id: Copy + Eq> IndexedRuns<Id> {
                 self.summary.raw_accesses += 1;
             }
             Change::OtherDraw => self.summary.other_draw_calls += 1,
+            Change::Pipeline => self.summary.pipeline_sets += 1,
             _ => {}
         }
         if self.length == 0 {
@@ -270,6 +291,29 @@ impl<B: Copy> PrivateBatch<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_census_counts_binds_and_preserves_direct_argument_order() {
+        fn sample(words: &[[u32; 6]]) -> IndexedRunSummary {
+            let mut runs = IndexedRuns::<u64>::new();
+            runs.start_direct_order();
+            runs.change(Change::Pipeline);
+            for &word in words {
+                runs.change(Change::OtherDraw);
+                runs.direct(word);
+            }
+            runs.finish(true)
+        }
+
+        let a = [1, 0, 30, 0, 1, 5];
+        let b = [1, 0, 30, 0, 5, 9];
+        let sampled = sample(&[a, b]);
+        assert_eq!(sampled.pipeline_sets, 1);
+        assert_eq!(sampled.other_draw_calls, 2);
+        assert_eq!(sampled.direct_order.unwrap()[0], 2);
+        assert_eq!(sampled.direct_order, sample(&[a, b]).direct_order);
+        assert_ne!(sampled.direct_order, sample(&[b, a]).direct_order);
+    }
 
     #[test]
     fn native_batches_preserve_every_offset_order_and_backend_limit() {

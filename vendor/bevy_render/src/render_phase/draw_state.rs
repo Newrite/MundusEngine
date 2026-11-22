@@ -145,6 +145,13 @@ impl<'a> TrackedRenderPass<'a> {
 
     #[inline]
     fn command(&mut self, change: Change) -> &mut RenderPass<'a> {
+        self.command_observed(change, |_| {})
+    }
+
+    #[inline]
+    fn command_observed(
+        &mut self, change: Change, observe: impl FnOnce(&mut IndexedRuns<BufferId>),
+    ) -> &mut RenderPass<'a> {
         if let Some(batch) = &mut self.private_batch
             && let Some(span) = batch.barrier(change)
         {
@@ -152,6 +159,7 @@ impl<'a> TrackedRenderPass<'a> {
         }
         if let Some(runs) = self.runs.as_mut() {
             runs.change(change);
+            observe(runs);
         }
         &mut self.pass
     }
@@ -159,6 +167,13 @@ impl<'a> TrackedRenderPass<'a> {
     /// Begin a temporary command census on this render pass.
     pub fn start_indexed_runs(&mut self) {
         self.runs = Some(Box::new(IndexedRuns::new()));
+    }
+
+    /// Observe physical pipeline binds and ordered direct arguments for one shadow pass.
+    pub fn start_direct_draw_census(&mut self) {
+        let mut runs = IndexedRuns::new();
+        runs.start_direct_order();
+        self.runs = Some(Box::new(runs));
     }
 
     /// Finish the temporary census and return its actual issued-command counts.
@@ -378,7 +393,9 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw: {:?} {:?}", vertices, instances);
-        self.command(Change::OtherDraw).draw(vertices, instances);
+        self.command_observed(Change::OtherDraw, |runs| {
+            runs.direct([0, vertices.start, vertices.end, 0, instances.start, instances.end]);
+        }).draw(vertices, instances);
     }
 
     /// Draws using a mesh pipeline.
@@ -499,8 +516,9 @@ impl<'a> TrackedRenderPass<'a> {
             "draw indexed: {:?} {} {:?}",
             indices, base_vertex, instances
         );
-        self.command(Change::OtherDraw)
-            .draw_indexed(indices, base_vertex, instances);
+        self.command_observed(Change::OtherDraw, |runs| {
+            runs.direct([1, indices.start, indices.end, base_vertex as u32, instances.start, instances.end]);
+        }).draw_indexed(indices, base_vertex, instances);
     }
 
     /// Draws primitives from the active vertex buffer(s) based on the contents of the
