@@ -3,6 +3,7 @@
 use super::{
     super::Surface,
     tile_arena::{ArenaError, ArenaLimits, CasterArenaUpload, build_caster_upload},
+    tile_atlas_gpu::TileCapture,
     tile_coverage::TileGrid,
     tile_producer::PackedTileProducer,
     tile_transfer::WriteBudget,
@@ -11,9 +12,11 @@ use super::{
 use crate::{Pilot, config::CookedShadowUpload, stream::Stream};
 use bevy::{
     core_pipeline::{Core3d, Core3dSystems},
+    diagnostic::FrameCount,
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        diagnostic::RawGpuPassSpans,
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         view::ExtractedView,
     },
@@ -399,6 +402,8 @@ fn acknowledge(queue: Res<RenderQueue>, mut upload: ResMut<Upload>) {
 
 fn private_raster(
     eye: ViewQuery<&ExtractedView>,
+    frame: Res<FrameCount>,
+    raw: Option<Res<RawGpuPassSpans>>,
     queue: Res<RenderQueue>,
     device: Res<RenderDevice>,
     mut upload: ResMut<Upload>,
@@ -434,6 +439,10 @@ fn private_raster(
         );
     }
     if let Some(producer) = &mut lane.producer {
-        producer.raster(&mut ctx, arena, lane.submission);
+        let capture = raw.map(|_| TileCapture {
+            app_frame: frame.0,
+            camera: view.retained_view_entity.main_entity.id().to_bits(),
+        });
+        producer.raster(&mut ctx, arena, lane.submission, capture);
     }
 }
