@@ -1,4 +1,5 @@
 use super::*;
+use bevy::asset::RenderAssetUsages;
 
 fn capacity(transient_free: u64, steady_free: u64, other_can_downgrade: bool) -> GpuCapacity {
     GpuCapacity {
