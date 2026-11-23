@@ -302,6 +302,9 @@ pub struct ExteriorWater {
     /// Overrides the optional VFS planar mesh policy for this viewer session.
     #[serde(default, deserialize_with = "optional_object")]
     pub planar_mesh_lods: Option<PlanarMeshLodSettings>,
+    /// Overrides the optional VFS compact planar policy for this viewer session.
+    #[serde(default, deserialize_with = "optional_object")]
+    pub(crate) compact_planar: Option<CompactPlanarPolicy>,
     pub planar_surface_shadows: bool,
     /// Incremental copy work and private D32 residency for certified mirror shadow draws.
     pub planar_shadow_retention: Option<MirrorShadowRetention>,
@@ -320,7 +323,50 @@ pub struct PlanarMeshLodSettings {
     pub receipts: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompactPlanarPolicy {
+    #[serde(rename = "version", deserialize_with = "compact_planar_version")]
+    _version: u32,
+    pub resolution_divisor: NonZeroU32,
+    pub target_bytes: NonZeroU64,
+    pub donor_cache: CompactDonorCache,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompactDonorCache {
+    pub group: mundus_world::hlod::HlodGroupCell,
+    pub reference_bytes: NonZeroU64,
+    pub read_bytes: NonZeroU64,
+    pub work_bytes: NonZeroU64,
+    pub gpu_bytes: NonZeroU64,
+    pub upload_bytes_per_frame: NonZeroU32,
+}
+
+fn compact_planar_version<'de, D: Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
+    let version = u32::deserialize(de)?;
+    if version != 1 {
+        return Err(<D::Error as serde::de::Error>::custom(format!(
+            "unsupported compact planar record version {version}, expected 1"
+        )));
+    }
+    Ok(version)
+}
+
 impl ExteriorWater {
+    pub(crate) fn resolve_compact_planar(&mut self, world: &mundus_vfs::Vfs) -> Result<(), Box<dyn Error>> {
+        const KEY: &str = "settings/compact-planar.json";
+        if self.compact_planar.is_some() && self.planar_height_meters.is_none() {
+            return Err("compact planar donor requires a configured planar water height".into());
+        }
+        if self.planar_height_meters.is_some() && self.compact_planar.is_none() {
+            self.compact_planar = quality::optional(world, KEY)?
+                .as_deref().map(|bytes| quality::parse(KEY, bytes)).transpose()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolve_planar_mesh_lods(
         &mut self,
         world: &mundus_vfs::Vfs,
@@ -365,6 +411,7 @@ impl Default for ExteriorWater {
             screen_history: None,
             planar_height_meters: None,
             planar_mesh_lods: None,
+            compact_planar: None,
             planar_surface_shadows: false,
             planar_shadow_retention: None,
             planar_shadow_census: None,

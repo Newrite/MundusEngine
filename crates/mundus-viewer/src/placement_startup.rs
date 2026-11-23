@@ -21,6 +21,7 @@ const POLICY_BYTES: u64 = 64 << 10;
 pub(crate) struct Startup {
     pub(crate) world: Arc<WorldIndex>,
     pub(crate) cut: Option<StartupPlacementCut>,
+    pub(crate) products: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -73,12 +74,13 @@ impl Startup {
         base_pack: &Path,
         authored: &[&Path],
         cache_root: Option<&Path>,
+        donor_room: Option<(&str, &str)>,
     ) -> Result<Self, Box<dyn Error>> {
         let policy = read_policy(&vfs)?;
         let Some(policy) = policy else {
             let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
-            selected_rooms(&world, &vfs, None)?;
-            return Ok(Self { world, cut: None });
+            selected_rooms(&world, &vfs, None, donor_room)?;
+            return Ok(Self { world, cut: None, products: None });
         };
         if !vfs.is_packed_snapshot() {
             return Err("packed placement startup requires an immutable packed mount list".into());
@@ -97,17 +99,19 @@ impl Startup {
             authored,
         )?;
         let placement_store = cache_directory(&namespace.join("placements"), authored)?;
+        let products = donor_room.map(|_| mundus_cook::hlod::dedicated_output(&namespace.join("products"), authored.iter().copied())).transpose()?;
         let budget = policy.budget;
         let cut = StartupPlacementCut::resolve_scoped(
             vfs,
             &placement_store,
             budget.world_bytes.get(),
             budget.per_room(),
-            |world, vfs| selected_rooms(world, vfs, Some(budget)).map_err(|e| e.to_string()),
+            |world, vfs| selected_rooms(world, vfs, Some(budget), donor_room).map_err(|e| e.to_string()),
         )?;
         Ok(Self {
             world: cut.world().clone(),
             cut: Some(cut),
+            products,
         })
     }
 
@@ -151,8 +155,21 @@ fn selected_rooms(
     world: &WorldIndex,
     vfs: &Vfs,
     budget: Option<PlacementStartupBudget>,
+    donor_room: Option<(&str, &str)>,
 ) -> Result<StartupPlacementRooms, Box<dyn Error>> {
     let mut rooms = StartupPlacementRooms::new();
+    if let Some((world_id, room)) = donor_room {
+        if world.id != world_id || world.space(room).is_none() {
+            return Err("compact HLOD recipe names a different world or an unknown room".into());
+        }
+        if budget.is_none() {
+            return Err(format!(
+                "compact HLOD needs authored placement startup grants in {POLICY_KEY}"
+            )
+            .into());
+        }
+        rooms.entry(room.to_owned()).or_default();
+    }
     let prefix = format!("placement-overrides/{}", world.id);
     for key in packed_candidates(vfs, &prefix, 0, budget.map(|b| b.max_override_ids.get()))? {
         let (room, file) = key[prefix.len() + 1..]
@@ -398,7 +415,7 @@ mod tests {
                     .collect(),
             ))
         };
-        let ordinary = Startup::prepare(mounts(&[&base]), &base, &[&base], None).unwrap();
+        let ordinary = Startup::prepare(mounts(&[&base]), &base, &[&base], None, None).unwrap();
         assert!(ordinary.cut.is_none());
         assert!(
             mounts(&[&base])
@@ -415,12 +432,12 @@ mod tests {
             .map(|page| pages.read_page(page.id).unwrap().len())
             .sum::<usize>();
         assert_eq!(count, original.placements.len() - 1);
-        let error = Startup::prepare(inputs, &base, &[&base, &wrong], None)
+        let error = Startup::prepare(inputs, &base, &[&base, &wrong], None, None)
             .err()
             .expect("later first page index needs an authored grant");
         assert!(error.to_string().contains(POLICY_KEY));
         let paths = [&*base, &*wrong, &*policy];
-        let error = Startup::prepare(mounts(&paths), &base, &paths, Some(&cache))
+        let error = Startup::prepare(mounts(&paths), &base, &paths, Some(&cache), None)
             .err()
             .expect("a compatible index and its shards must describe the canonical scene");
         assert!(
@@ -430,7 +447,7 @@ mod tests {
         );
         let equivalent = pack("equivalent");
         let paths = [&*base, &*equivalent, &*policy];
-        let resolved = Startup::prepare(mounts(&paths), &base, &paths, Some(&cache)).unwrap();
+        let resolved = Startup::prepare(mounts(&paths), &base, &paths, Some(&cache), None).unwrap();
         let cut = resolved.cut.unwrap();
         assert!(cut.receipts[room].legacy_index_matches);
         assert_eq!(
@@ -475,30 +492,30 @@ mod tests {
             &[(scene, "scene"), (&index, "index"), (&body, "body")],
         );
         assert!(
-            selected_rooms(&world, &Vfs::new(vec![base.clone()]), None)
+            selected_rooms(&world, &Vfs::new(vec![base.clone()]), None, None)
                 .unwrap()
                 .is_empty()
         );
         let mod_only = packed("mod", &[(&overlay_key, "remove")]);
         let mounts = Vfs::new(vec![base.clone(), mod_only]);
         assert!(
-            selected_rooms(&world, &mounts, None)
+            selected_rooms(&world, &mounts, None, None)
                 .unwrap_err()
                 .to_string()
                 .contains(POLICY_KEY)
         );
-        let selected = selected_rooms(&world, &mounts, Some(budget)).unwrap();
+        let selected = selected_rooms(&world, &mounts, Some(budget), None).unwrap();
         assert!(selected["observatory"].is_empty());
         assert!(!selected.contains_key("courtyard"));
         let coincident = packed("coincident", &[(scene, "new scene"), (&index, "new index")]);
         let mounts = Vfs::new(vec![base.clone(), coincident]);
         assert!(
-            selected_rooms(&world, &mounts, Some(budget)).unwrap()["observatory"].contains(&index)
+            selected_rooms(&world, &mounts, Some(budget), None).unwrap()["observatory"].contains(&index)
         );
         let body_only = packed("body-only", &[(&body, "orphan")]);
         let mounts = Vfs::new(vec![base, body_only]);
         assert!(
-            selected_rooms(&world, &mounts, Some(budget)).unwrap()["observatory"].contains(&body)
+            selected_rooms(&world, &mounts, Some(budget), None).unwrap()["observatory"].contains(&body)
         );
     }
 }

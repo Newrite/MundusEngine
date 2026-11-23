@@ -98,6 +98,7 @@ struct MirrorOwner {
     plane: u32,
 }
 
+pub(crate) mod cache;
 mod view_lods;
 
 pub(crate) fn install(app: &mut App, water: ExteriorWater) {

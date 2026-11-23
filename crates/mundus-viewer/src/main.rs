@@ -621,7 +621,19 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     {
         return Err("--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into());
     }
-    let (index, placements) = if let Some(editor) = &mut author {
+    let mut water_settings = settings.exterior_view.water
+        .filter(|water| water.planar_height_meters.is_some() || water.screen_reflections);
+    if let Some(water) = &mut water_settings {
+        if author.is_none() {
+            water.resolve_compact_planar(&vfs)?;
+        } else {
+            water.compact_planar = None;
+        }
+        if water.compact_planar.is_none() {
+            water.resolve_planar_mesh_lods(&vfs)?;
+        }
+    }
+    let (index, placements, donor) = if let Some(editor) = &mut author {
         if let (Some(pack), Some(cache)) = (hlod_editor_base.as_deref(), hlod_cache.as_deref()) {
             let [Source::Loose(source)] = sources.as_slice() else {
                 return Err("--hlod-editor-base requires one loose authoring source".into());
@@ -639,7 +651,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             editor.enable_hlod(recipe, output)?;
             editor.attach_hlod_base(pack, source, vfs.clone())?;
         }
-        (Arc::new(editor.world.index().clone()), None)
+        (Arc::new(editor.world.index().clone()), None, None)
     } else {
         let base = sources
             .first()
@@ -649,14 +661,28 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .map(Source::path)
             .chain(sources.is_empty().then_some(base))
             .collect();
-        let placements =
-            placement_startup::Startup::prepare(vfs.clone(), base, &authored, hlod_cache.as_deref())?;
+        let policy = water_settings.and_then(|water| water.compact_planar).map(|p| p.donor_cache);
+        let recipe = policy
+            .map(|_| render::water::cache::read_recipe(&vfs, None))
+            .transpose()?;
+        let target = recipe.as_ref().map(|recipe| recipe.target()).transpose()?;
+        let placements = placement_startup::Startup::prepare(
+            vfs.clone(), base, &authored, hlod_cache.as_deref(),
+            target.as_ref().map(|t| (t.world.as_str(), t.space.as_str())),
+        )?;
         if hlod_cache.is_some() && placements.cut.is_none() {
             return Err(
                 "--hlod-cache requires settings/packed-placements.json in the packed game".into(),
             );
         }
-        (placements.world.clone(), Some(placements))
+        let donor = if let Some((recipe, policy)) = recipe.zip(policy) {
+            Some(render::water::cache::Startup::prepare(
+                placements.cut.as_ref().ok_or("missing packed donor room")?, recipe,
+                placements.products.as_deref().ok_or("missing packed donor store")?, policy)?)
+        } else {
+            None
+        };
+        (placements.world.clone(), Some(placements), donor)
     };
     if placements
         .as_ref()
@@ -920,10 +946,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .before(stream::update_placement_demand),
         );
     }
-    if let Some(mut water) = settings.exterior_view.water
-        && (water.screen_reflections || water.planar_height_meters.is_some())
-    {
-        water.resolve_planar_mesh_lods(&vfs)?;
+    if let Some(donor) = donor.and_then(render::water::cache::Startup::finish) {
+        app.insert_resource(donor);
+    }
+    if let Some(water) = water_settings {
         render::water::install(&mut app, water);
     }
     #[cfg(feature = "dlaa")]

@@ -8,13 +8,13 @@ use std::sync::Arc;
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::hlod::donors::geometry::codec::{self, ReferencePlan};
 use mundus_world::hlod::donors::geometry::{
-    GeometryReads, TerrainAppearance, TerrainDetail, TerrainPolicy,
+    GeometryProduct, GeometryReads, TerrainAppearance, TerrainDetail, TerrainPolicy,
 };
 use mundus_world::hlod::donors::{
     DonorCoverage, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
 };
 use mundus_world::hlod::service::{
-    HlodBuild, HlodProductService, HlodProductTarget, HlodPublicationGrant, HlodPublished,
+    HlodBuild, HlodProduct, HlodProductService, HlodProductTarget, HlodPublicationGrant, HlodPublished,
 };
 use mundus_world::hlod::{
     HlodGroupCell, HlodPageProgress, HlodPlacementIndex, HlodReadBudget, HlodRequest, HlodScope,
@@ -361,6 +361,72 @@ pub struct HlodCookReceipt {
     pub placement_payload_bytes: u64,
     pub decoded_pages: usize,
     pub build_reads: GeometryReads,
+}
+
+pub struct ReopenedHlodProduct {
+    pub geometry: GeometryProduct,
+    pub reference_payload_bytes: u64,
+}
+
+/// Revalidate a committed product against the live packed source before bounded
+/// materialization. The reference read and mesh, texture, and terrain reads share
+/// the payload grant. The codec verifies the body against the committed receipt.
+pub fn reopen(
+    pages: &PlacementPages,
+    recipe: &HlodCookRecipe,
+    derived: &Vfs,
+    key: &str,
+    product: &HlodProduct,
+    reference_bytes: u64,
+    mut grant: DonorReadGrant,
+) -> Result<ReopenedHlodProduct, WorldError> {
+    if !derived.is_packed_snapshot()
+        || pages.source().1.id != recipe.world
+        || pages.space().id != recipe.space
+        || !recipe.scope.tier.includes(product.cell)
+    {
+        return Err(invalid(
+            "HLOD product does not belong to the current packed recipe owner",
+        ));
+    }
+    let terrain = recipe.terrain.as_ref().map(Terrain::policy).transpose()?;
+    let plan = reference_plan(pages, recipe, terrain, product.cell)?;
+    if plan.fingerprint() != product.donors {
+        return Err(invalid(
+            "HLOD product dependencies changed since publication",
+        ));
+    }
+    let expected = product.fingerprint();
+    let available = reference_bytes
+        .min(grant.max_payload_bytes)
+        .min(grant.max_buffer_bytes);
+    if expected.len > available {
+        return Err(WorldError::ReadGrant {
+            key: key.to_owned(),
+            required_bytes: expected.len,
+            available_bytes: available,
+        });
+    }
+    let winner = derived
+        .resource_fingerprint(key, 0)
+        .map_err(|source| io(key, source))?;
+    if winner.fingerprint != expected {
+        return Err(invalid(
+            "HLOD reference winner differs from the committed product",
+        ));
+    }
+    let read = derived
+        .read_range_exact_measured(key, 0..expected.len, expected.len)
+        .map_err(|source| io(key, source))?;
+    grant.max_payload_bytes = grant
+        .max_payload_bytes
+        .checked_sub(read.payload_bytes_read)
+        .ok_or_else(|| invalid("HLOD reference exceeded its payload read grant"))?;
+    let geometry = plan.reopen(&read.bytes, expected, reference_bytes, grant)?;
+    Ok(ReopenedHlodProduct {
+        geometry,
+        reference_payload_bytes: read.payload_bytes_read,
+    })
 }
 
 /// Resolve a writable derived store separately from every authored input root.
