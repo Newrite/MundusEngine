@@ -1952,3 +1952,48 @@ extract и возвращает conservative bounds. Заморожены
 для 0,5 с и 0 для envelope контроля.
 [Headless build log](../../../artifacts/lighting/integration-base/release-f6382faf1bab11bcb2a7f099b43a9c7a88fffed2/build.log) ·
 [New oracle](../../../artifacts/lighting/gi-skin/deformed-oracle-proof/control.json).
+
+### Нативный release 9dbeb4a
+
+Release собрался за 2:27. Viewer прошёл 352 теста,
+три ignored. World 22, portal lab 29, editor cook 8.
+CPU-проверка tiled AO повторно дала ровно те же
+четыре donor words для всех 289 размеров до 17×17
+и шести архивных снимков. GPU timing tiled AO
+ещё нужен.
+[Release pin](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/binary.json) ·
+[CPU tests](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/tests.log).
+
+Headless planar transition прошёл. Старое освещённое
+отражение в app frame 390 связано с producer/receiver
+revision 2. В frame 393 old producer ещё записывал
+revision 2 при receiver revision 4, bind отсутствовал
+и оба eye дали синий environment. В следующем frame
+394 принята revision 4, основное отражение затенено,
+второй eye сохранил environment. Graphics queue 1,
+submissions 1, 7, 9. От cut до GPU completion
+10,233 мс fallback и 19,579 мс current. Это
+headless optical recovery без физического показа
+и без проверки бюджета Coastal.
+[Planar log](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/planar-transition.log) ·
+[Six readbacks](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/planar-transition).
+
+Все восемь headless A/B/B/A controls retained rigid
+прошли для C2 и C3. Control получил ноль отличий
+stock D32, разница с filtered overlay осталась
+в сертифицированной области. Опция B разрешила два
+rigid calls в overlay, A ноль, оба пути записали
+те же 5/4 физических draws. Stale generation,
+stock alias и forced second-encoder refusal
+сохранили проверки. Так подтверждён малый fixture,
+Coastal A/B/B/A с тем же 3,5 мс ещё идёт.
+[Headless controls](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/retained-resolve-ab/controls.json).
+
+Сверены точные release pins для deformed skin,
+retained resolver и local spot optical. Пять
+собранных GI alpha packs и 67 файлов перенесены
+из временного каталога в устойчивый evidence root.
+Alpha admission `e3f8729`, stock mixed D32
+`2e4f2ce` и receiver census `cc2cfc2`–`0a347e5`
+ожидают интеграции и нового release.
+[Alpha fixture pin](../../../artifacts/lighting/gi-alpha/paged-native-inputs/pinned-inputs.json).
