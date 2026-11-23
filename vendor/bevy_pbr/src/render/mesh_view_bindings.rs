@@ -1168,12 +1168,12 @@ pub fn prepare_mesh_view_bind_groups(
                 commands.entity(entity).remove::<InactiveContactOffsets>();
             }
             if let Some(probe) = shading_probe.as_deref().filter(|probe| probe.paired()) {
-                let (flag, disabled_binding) = probe.disabled_binding();
+                let (flags, disabled_bindings) = probe.disabled_bindings();
                 let mut view = commands.entity(entity);
-                let off = mesh_pipeline.get_view_layout(layout_key.difference(flag));
+                let off = mesh_pipeline.get_view_layout(layout_key.difference(flags));
                 // GPU compatibility depends on entries. Debug labels include
                 // the full specialization key even for untouched layouts.
-                if layout_key.contains(flag)
+                if layout_key.contains(flags)
                     && (*probe != ScreenSpaceTimingProbe::ContactShadows || inactive_contact.is_some())
                     && off.binding_array_layout.entries == layout.binding_array_layout.entries
                     && off.empty_layout.entries == layout.empty_layout.entries
@@ -1181,12 +1181,12 @@ pub fn prepare_mesh_view_bind_groups(
                         .main_layout
                         .entries
                         .iter()
-                        .filter(|entry| entry.binding != disabled_binding)
+                            .filter(|entry| !disabled_bindings.contains(&entry.binding))
                         .eq(off.main_layout.entries.iter())
                 {
                     let entries: Vec<_> = entries
                         .iter()
-                        .filter(|entry| entry.binding != disabled_binding)
+                        .filter(|entry| !disabled_bindings.contains(&entry.binding))
                         .cloned()
                         .collect();
                     let mut off_offsets = offsets.clone();
