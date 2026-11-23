@@ -524,7 +524,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             "The packed game reads placement startup policy from settings/packed-placements.json. --hlod-cache DIR overrides its private placement cache location."
         );
         println!(
-            "For editor HLOD file builds, supply --hlod-editor-base PACK and --hlod-cache DIR with --editor. Cook PACK with mundus-cook --placement-pages --authoring-provenance. --hlod-recipe-root DIR supplies a loose recipe overlay."
+            "For editor HLOD file builds, supply --hlod-editor-base PACK and --hlod-cache DIR with --editor. Cook PACK with mundus-cook --placement-pages --authoring-provenance. --hlod-recipe-root DIR supplies a loose recipe overlay for editor builds or an opted-in packed game donor."
         );
         println!(
             "Use --export-shadow-atlas DIR --shadow-atlas-export-staging-bytes N --shadow-atlas-export-storage-bytes N with a packed world and stock shadow consumers. Add --shadow-atlas-export-resident-layers N for a standalone bounded bake, or --terrain-flight-route to export the whole resident atlas."
@@ -534,8 +534,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if hlod_editor_base.is_some() && (user_dir.is_none() || hlod_cache.is_none()) {
         return Err("--hlod-editor-base requires --editor and --hlod-cache".into());
     }
-    if hlod_editor_base.is_none()
-        && (hlod_recipe_root.is_some() || user_dir.is_some() && hlod_cache.is_some())
+    if user_dir.is_some() && hlod_editor_base.is_none()
+        && (hlod_recipe_root.is_some() || hlod_cache.is_some())
     {
         return Err("editor HLOD cache and recipe options require --hlod-editor-base".into());
     }
@@ -660,10 +660,14 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .iter()
             .map(Source::path)
             .chain(sources.is_empty().then_some(base))
+            .chain(hlod_recipe_root.as_deref())
             .collect();
         let policy = water_settings.and_then(|water| water.compact_planar).map(|p| p.donor_cache);
+        if hlod_recipe_root.is_some() && policy.is_none() {
+            return Err("game --hlod-recipe-root requires a compact donor cache policy".into());
+        }
         let recipe = policy
-            .map(|_| render::water::cache::read_recipe(&vfs, None))
+            .map(|_| render::water::cache::read_recipe(&vfs, hlod_recipe_root.as_deref()))
             .transpose()?;
         let target = recipe.as_ref().map(|recipe| recipe.target()).transpose()?;
         let placements = placement_startup::Startup::prepare(
