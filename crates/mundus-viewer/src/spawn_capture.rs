@@ -24,8 +24,8 @@ use bevy::{
 };
 
 use crate::{
-    Pilot, geometry::MeshStream, render::MainEye, route::contains_pixel_variation, stream::Stream,
-    terrain, texture::TextureStream,
+    Pilot, environment::EnvironmentControls, geometry::MeshStream, render::MainEye,
+    route::contains_pixel_variation, stream::Stream, terrain, texture::TextureStream,
 };
 
 const SETTLED_FRAMES: u8 = 4;
@@ -109,6 +109,7 @@ pub(crate) fn install(
 
 #[derive(SystemParam)]
 struct CaptureStreams<'w> {
+    environment: Res<'w, EnvironmentControls>,
     stream: Res<'w, Stream>,
     textures: Res<'w, TextureStream>,
     meshes: Res<'w, MeshStream>,
@@ -153,6 +154,7 @@ fn request_capture(
         return;
     }
     let CaptureStreams {
+        environment,
         stream,
         textures,
         meshes,
@@ -221,6 +223,13 @@ fn request_capture(
     }
     let frame = meshes.frame();
     capture.progress = Progress::Capturing(frame);
+    if let Some(scripted_water_seconds) = environment.scripted_seconds {
+        info!(
+            scripted_water_seconds,
+            mesh_frame = frame,
+            "spawn capture environment"
+        );
+    }
     info!("spawn capture request mesh_frame={frame}");
     if let Some(readback) = &capture.ambient_occlusion {
         if !readback.request(*camera, frame) {

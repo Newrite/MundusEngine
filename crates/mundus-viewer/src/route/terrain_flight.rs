@@ -79,6 +79,22 @@ impl FromStr for FlightPitch {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FlightWestHold(Duration);
+
+impl FromStr for FlightWestHold {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "--flight-west-hold-seconds must be between 8 and 59 seconds";
+        let seconds = text.parse().map_err(|_| INVALID)?;
+        if !(STANDING_HOLD.as_secs()..STALL_TIMEOUT.as_secs()).contains(&seconds) {
+            return Err(INVALID);
+        }
+        Ok(Self(Duration::from_secs(seconds)))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum FlightProfile {
     #[default]
@@ -142,6 +158,7 @@ impl FlightProfile {
             pitch,
             altitude: None,
             sweep_rise: None,
+            west_hold: None,
         }
     }
 }
@@ -152,9 +169,22 @@ pub(crate) struct FlightCamera {
     pitch: FlightPitch,
     altitude: Option<f32>,
     sweep_rise: Option<f32>,
+    west_hold: Option<FlightWestHold>,
 }
 
 impl FlightCamera {
+    pub(crate) fn with_west_hold(mut self, west_hold: Option<FlightWestHold>) -> Self {
+        self.west_hold = west_hold;
+        self
+    }
+
+    fn hold_duration(self, direction: Leg, standard: Duration) -> Duration {
+        match self.west_hold {
+            Some(hold) if self.profile == FlightProfile::SnapTurn && !direction.east() => hold.0,
+            _ => standard,
+        }
+    }
+
     pub(crate) fn with_height(mut self, altitude: Option<f32>, sweep_rise: Option<f32>) -> Self {
         self.altitude = altitude;
         self.sweep_rise = sweep_rise;
@@ -476,6 +506,9 @@ impl TerrainFlightRoute {
         };
         let standing_events = if camera.profile.is_standing() {
             setup["hold_seconds"] = serde_json::json!(standing_hold.as_secs());
+            if let Some(hold) = camera.west_hold {
+                setup["west_hold_seconds"] = serde_json::json!(hold.0.as_secs());
+            }
             if standing_hold != STANDING_HOLD {
                 setup["depth_capture_after_seconds"] = serde_json::json!(standing_depth_after.as_secs());
             }
@@ -949,7 +982,10 @@ impl TerrainFlightRoute {
                     return Err("standing camera did not render its requested fixed pose".into());
                 }
                 let observed = self.last_frame.expect("recorded this flight row");
-                if let Some(event) = hold.boundary(observed, self.standing_hold) {
+                let duration = self
+                    .camera
+                    .hold_duration(hold.direction, self.standing_hold);
+                if let Some(event) = hold.boundary(observed, duration) {
                     let cut = sample.before.rotation != actual.rotation;
                     let events = self.standing_events.as_mut().expect("standing route");
                     writeln!(
@@ -1188,6 +1224,35 @@ mod tests {
             dimensions: [1025; 2],
         };
         (space, layout)
+    }
+
+    #[test]
+    fn extended_snap_west_hold_leaves_east_and_default_durations_intact() {
+        let profile = FlightProfile::SnapTurn;
+        let default_camera = profile.with_pitch(None);
+        let extended_camera = profile
+            .with_pitch(None)
+            .with_west_hold(Some("16".parse().unwrap()));
+        let now = Instant::now();
+        for number in 1..=SNAP_HOLDS {
+            let mut hold = profile.hold(number).unwrap();
+            let default = default_camera.hold_duration(hold.direction, STANDING_HOLD);
+            let duration = extended_camera.hold_duration(hold.direction, STANDING_HOLD);
+            assert_eq!(default, Duration::from_secs(8));
+            assert_eq!(
+                duration,
+                Duration::from_secs(if hold.direction.east() { 8 } else { 16 })
+            );
+            assert_eq!(hold.boundary(now, duration), Some("hold_started"));
+            assert_eq!(
+                hold.boundary(now + duration - Duration::from_millis(1), duration),
+                None
+            );
+            assert_eq!(
+                hold.boundary(now + duration, duration),
+                Some("hold_finished")
+            );
+        }
     }
 
     #[test]
