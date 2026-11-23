@@ -1,8 +1,10 @@
 //! Live validity of the entire immutable packed writer domain.
 
-use super::{super::tile_upload::CasterArena, Early, Upload};
+use super::{Early, Upload};
 use crate::{
-    geometry::MeshStream, render::shadow_lod::tile_payload::CasterAlpha, stream::Stream,
+    geometry::MeshStream,
+    render::shadow_lod::{tile_payload::CasterAlpha, tile_upload::CasterArena},
+    stream::Stream,
     texture::TextureStream,
 };
 use bevy::{
