@@ -299,7 +299,7 @@ impl PairedShadowCards {
                     .and_then(|i| self.direct.get(i as usize)),
             )
             .into_iter()
-            .flat_map(|(frame, cards)| {
+            .flat_map(move |(frame, cards)| {
                 cards.counts.iter().filter_map(move |(source, counts)| {
                     let (_, count) = self.indices.get(source)?;
                     Some((
