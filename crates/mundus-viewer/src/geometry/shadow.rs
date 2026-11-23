@@ -45,6 +45,7 @@ pub(super) struct Prefetch {
     pub(super) paired_tier: Option<Tier>,
     paired_c2: BTreeSet<Tier>,
     paired_c3: BTreeSet<usize>,
+    paired_mirror_c3: BTreeSet<usize>,
     pub(super) paired_indices: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     pub(super) budget: u64,
     error_texels: f32,
@@ -82,9 +83,15 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
             .iter()
             .filter_map(|id| tier(id, 0).map(|tier| tier.slot))
             .collect();
+        let paired_mirror_c3 = policy
+            .paired_mask_mirror_c3_mesh_ids
+            .iter()
+            .filter_map(|id| tier(id, 0).map(|tier| tier.slot))
+            .collect();
         meshes.shadow.paired_tier = paired_tier;
         meshes.shadow.paired_c2 = paired_c2;
         meshes.shadow.paired_c3 = paired_c3;
+        meshes.shadow.paired_mirror_c3 = paired_mirror_c3;
         app.add_systems(
             PostUpdate,
             invalidate_modified_card_mesh.after(bevy::asset::AssetEventSystems),
@@ -138,8 +145,18 @@ impl MeshStream {
     }
 
     pub(crate) fn paired_c3_shadow_indices(&self) -> impl Iterator<Item = PairedIndices> + '_ {
-        self.shadow
-            .paired_c3
+        self.paired_shadow_tiers(&self.shadow.paired_c3)
+    }
+
+    pub(crate) fn paired_mirror_c3_shadow_indices(&self) -> impl Iterator<Item = PairedIndices> + '_ {
+        self.paired_shadow_tiers(&self.shadow.paired_mirror_c3)
+    }
+
+    fn paired_shadow_tiers<'a>(
+        &'a self,
+        slots: &'a BTreeSet<usize>,
+    ) -> impl Iterator<Item = PairedIndices> + 'a {
+        slots
             .iter()
             .filter_map(|&slot| self.rigid_shadow_levels(&self.index.meshes[slot].id))
             .flatten()
@@ -261,6 +278,7 @@ impl Prefetch {
         self.paired_tier == Some(tier)
             || self.paired_c2.contains(&tier)
             || self.paired_c3.contains(&tier.slot)
+            || self.paired_mirror_c3.contains(&tier.slot)
     }
 
     fn set_target(&mut self, slot: usize, target: Option<usize>, main_draw: bool) {

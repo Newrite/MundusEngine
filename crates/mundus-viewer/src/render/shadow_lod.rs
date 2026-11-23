@@ -35,9 +35,9 @@ use crate::{
 use bevy::{
     ecs::query::QueryState,
     pbr::{
-        ExtractedDirectionalLight, LightEntity, PlanarBinding, PlanarWaterCapture,
-        PlanarWaterReceiver, ShadowOverlayView, ShadowView, StaticMeshShadowLods,
-        ViewLightEntities, ViewShadowBindings,
+        ExtractedDirectionalLight, LightEntity, PlanarBinding, PlanarShadowFootprints,
+        PlanarWaterCapture, PlanarWaterReceiver, ShadowOverlayView, ShadowView,
+        StaticMeshShadowLods, ViewLightEntities, ViewShadowBindings,
     },
     prelude::*,
     render::{
@@ -70,6 +70,7 @@ struct Candidates {
     paired: Option<PairedIndices>,
     paired_c2: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     paired_c3: HashMap<AssetId<Mesh>, Arc<[u32]>>,
+    paired_mirror_c3: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     paired_certificates: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     paired_gpu_bytes: u64,
 }
@@ -124,6 +125,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
             paired: None,
             paired_c2: HashMap::default(),
             paired_c3: HashMap::default(),
+            paired_mirror_c3: HashMap::default(),
             paired_certificates: HashMap::default(),
             paired_gpu_bytes: 0,
         })
@@ -162,6 +164,7 @@ fn extract(
     };
     c.paired_c2.clear();
     c.paired_c3.clear();
+    c.paired_mirror_c3.clear();
     c.paired_certificates.clear();
     c.paired_certificates
         .extend(meshes.paired_index_certificates());
@@ -169,6 +172,8 @@ fn extract(
     if c.camera_sun.is_some() {
         c.paired_c2.extend(meshes.paired_c2_shadow_indices());
         c.paired_c3.extend(meshes.paired_c3_shadow_indices());
+        c.paired_mirror_c3
+            .extend(meshes.paired_mirror_c3_shadow_indices());
         c.assets.extend(
             c.policy
                 .mesh_ids
@@ -237,7 +242,8 @@ fn paired_render_mesh(mesh: Option<&RenderMesh>, index_count: usize) -> bool {
 fn prepare_paired(
     world: &mut World,
     cameras: &mut QueryState<ShadowCamera<'static>, With<ExtractedCamera>>,
-    mut bins: Local<[PairedBins; 2]>,
+    mirrors: &mut QueryState<MirrorCamera<'static>, With<ExtractedCamera>>,
+    mut bins: Local<[PairedBins; 3]>,
 ) {
     for bins in &mut *bins {
         bins.sources.clear();
@@ -257,28 +263,35 @@ fn prepare_paired(
         stage_primary_cards(world, c, &mut cards);
         let assigned = (|| {
             let (main, sun) = c.camera_sun?;
-            if c.paired_c2.is_empty() && c.paired_c3.is_empty() {
+            if c.paired_c2.is_empty() && c.paired_c3.is_empty() && c.paired_mirror_c3.is_empty() {
                 return None;
             }
             let camera = cameras
                 .iter(world)
                 .find(|(_, view, _, _)| owns_camera(view.retained_view_entity, main))?;
-            Some((camera, sun))
+            let mirror = (!c.paired_mirror_c3.is_empty())
+                .then(|| linked_mirror_camera(world, main, camera.0, mirrors))
+                .flatten();
+            Some((camera, mirror, sun))
         })();
-        let mut prepared = [None; 2];
-        if let Some((camera, sun)) = assigned {
+        let mut prepared = [None; 3];
+        if let Some((camera, mirror, sun)) = assigned {
             let (phases, meshes, allocator, lods) = (
                 world.resource::<ViewBinnedRenderPhases<Shadow>>(),
                 world.resource::<RenderAssets<RenderMesh>>(),
                 world.resource::<MeshAllocator>(),
                 world.resource::<StaticMeshShadowLods>(),
             );
-            for (entity, _) in far_cascades(world, camera, sun, 2..=3) {
+            let mirror_c3 = mirror.and_then(|mirror| scissored_mirror_c3(world, mirror, sun));
+            let direct = far_cascades(world, camera, sun, 2..=3).map(|(view, _)| (view, false));
+            for (entity, mirror) in direct.chain(mirror_c3.map(|(view, _)| (view.view, true))) {
                 let Some(view) = world.get::<ExtractedView>(entity) else {
                     continue;
                 };
                 let cascade = view.retained_view_entity.subview_index;
-                let (slot, indices) = if cascade == 2 {
+                let (slot, indices) = if mirror {
+                    (2, &c.paired_mirror_c3)
+                } else if cascade == 2 {
                     (0, &c.paired_c2)
                 } else if lods.prepared_view() == Some(entity) {
                     (1, &c.paired_c3)
@@ -363,6 +376,13 @@ fn report_paired(c: Res<PairedShadowCards>) {
                 triangles * 3
             );
         }
+    }
+    for (frame, view, source, draws, triangles, ns, index_bytes) in c.mirror_measurements() {
+        info!(
+            "mirror_c3_paired_mask_shadow mesh_frame={frame} view={view:?} source={} draws={draws} indexed_triangles={triangles} eliminated_indices={} command_encode_ns={ns} index_bytes={index_bytes}",
+            crate::geometry::handle_text(source),
+            triangles * 3
+        );
     }
 }
 
@@ -454,13 +474,42 @@ type ShadowCamera<'w> = (
     &'w ViewShadowBindings,
 );
 
+type MirrorCamera<'w> = (ShadowCamera<'w>, &'w PlanarWaterCapture);
+
+fn linked_mirror_camera<'w>(
+    world: &'w World,
+    main: Entity,
+    eye: Entity,
+    mirrors: &mut QueryState<MirrorCamera<'static>, With<ExtractedCamera>>,
+) -> Option<ShadowCamera<'w>> {
+    let receiver = world.get::<PlanarWaterReceiver>(eye)?;
+    // Emitted only for the current reciprocal link, target, and pose.
+    world.get::<PlanarBinding>(eye)?;
+    let (view, capture) = mirrors.single(world).ok()?;
+    linked_mirror(main, receiver, capture, view.1.retained_view_entity).then_some(view)
+}
+
+fn scissored_mirror_c3(
+    world: &World,
+    mirror: ShadowCamera<'_>,
+    sun: Entity,
+) -> Option<(ShadowOverlayView, UVec4)> {
+    let mut candidates = far_cascades(world, mirror, sun, 3..=3);
+    let (entity, _) = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let view = ShadowOverlayView::current(world, entity)?;
+    let rect = world
+        .get_resource::<PlanarShadowFootprints>()?
+        .scissor(entity, view.frame)?;
+    Some((view, rect))
+}
+
 fn prepare_far(
     world: &mut World,
     cameras: &mut QueryState<ShadowCamera<'static>, With<ExtractedCamera>>,
-    mirrors: &mut QueryState<
-        (ShadowCamera<'static>, &'static PlanarWaterCapture),
-        With<ExtractedCamera>,
-    >,
+    mirrors: &mut QueryState<MirrorCamera<'static>, With<ExtractedCamera>>,
 ) {
     world.resource_scope(|world, mut choices: Mut<StaticMeshShadowLods>| {
         let c = world.resource::<Candidates>();
@@ -476,14 +525,7 @@ fn prepare_far(
         else {
             return;
         };
-        let mirror = (|| {
-            let receiver = world.get::<PlanarWaterReceiver>(main_view.0)?;
-            // The renderer validates the current target, pose, and link revision
-            // before granting this binding in PrepareResources.
-            world.get::<PlanarBinding>(main_view.0)?;
-            let (view, capture) = mirrors.single(world).ok()?;
-            linked_mirror(main, receiver, capture, view.1.retained_view_entity).then_some(view)
-        })();
+        let mirror = linked_mirror_camera(world, main, main_view.0, mirrors);
         let meshes = world.resource::<RenderAssets<RenderMesh>>();
         let allocator = world.resource::<MeshAllocator>();
         for (camera, indices) in [(Some(main_view), 2..=2), (mirror, 2..=3)] {

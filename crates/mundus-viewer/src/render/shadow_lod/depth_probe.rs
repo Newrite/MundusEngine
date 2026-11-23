@@ -1,16 +1,23 @@
 //! One-shot native proof of the actual owned cascade layer on the capture frame.
 mod standing;
 pub(crate) mod witnesses;
-use super::{Candidates, tile_arena::MeshVariantRequest};
+use super::{
+    Candidates, MirrorCamera, ShadowCamera, linked_mirror_camera, scissored_mirror_c3,
+    tile_arena::MeshVariantRequest,
+};
 use bevy::{
     core_pipeline::{Core3d, Core3dSystems},
+    ecs::query::QueryState,
     pbr::{
-        LATE_SHADOW_PASS, ShadowPassTimeProbe, ShadowView, StaticMeshShadowLods, ViewLightEntities,
+        LATE_SHADOW_PASS, PlanarShadowFootprints, PlanarWaterCapture, ShadowOverlayView,
+        ShadowPassTimeProbe, ShadowView, StaticMeshShadowLods, ViewLightEntities,
         ViewShadowBindings, per_view_shadow_pass, shared_shadow_pass,
     },
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems,
+        camera::ExtractedCamera,
+        render_resource::{LoadOp, Operations, StoreOp},
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         sync_world::MainEntity,
         view::ExtractedView,
@@ -21,7 +28,28 @@ use std::{fs::OpenOptions, io::Write, path::PathBuf};
 #[derive(Resource)]
 struct Output {
     path: PathBuf,
-    cascade: u32,
+    scope: Scope,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    MainC2,
+    MainC3,
+    MirrorC3,
+}
+
+impl Scope {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::MainC2 => "c2",
+            Self::MainC3 => "c3",
+            Self::MirrorC3 => "mirror_c3",
+        }
+    }
+
+    fn cascade(self) -> u32 {
+        if self == Self::MainC2 { 2 } else { 3 }
+    }
 }
 
 const SPRUCE_CASTER: &str = "coast-spruce-crown";
@@ -51,31 +79,37 @@ pub(super) fn arena_mesh_variants() -> &'static [MeshVariantRequest] {
 }
 
 pub(super) fn install(app: &mut App) {
-    let c2 = std::env::var_os("MUNDUS_C2_PAIRED_DEPTH_PROBE");
-    let cascade = if c2.is_some() { 2 } else { 3 };
-    let Some(path) = c2.or_else(|| std::env::var_os("MUNDUS_C3_DEPTH_PROBE")) else {
-        return;
-    };
-    let still = if cascade == 2 {
-        "MUNDUS_C2_PAIRED_STILL_PNG"
-    } else {
-        "MUNDUS_C3_VALLEY_STILL_PNG"
-    };
-    if let Some(png) = std::env::var_os(still) {
-        standing::install(app, png.into());
+    let (scope, path, still) =
+        if let Some(path) = std::env::var_os("MUNDUS_MIRROR_C3_FINAL_DEPTH_PROBE") {
+            let path = PathBuf::from(path);
+            if path.extension().and_then(|ext| ext.to_str()) != Some("d32") {
+                error!("MUNDUS_MIRROR_C3_FINAL_DEPTH_PROBE requires a .d32 output path");
+                return;
+            }
+            let still = path.with_extension("png");
+            (Scope::MirrorC3, path, Some(still))
+        } else if let Some(path) = std::env::var_os("MUNDUS_C2_PAIRED_DEPTH_PROBE") {
+            (
+                Scope::MainC2,
+                path.into(),
+                std::env::var_os("MUNDUS_C2_PAIRED_STILL_PNG").map(PathBuf::from),
+            )
+        } else if let Some(path) = std::env::var_os("MUNDUS_C3_DEPTH_PROBE") {
+            (
+                Scope::MainC3,
+                path.into(),
+                std::env::var_os("MUNDUS_C3_VALLEY_STILL_PNG").map(PathBuf::from),
+            )
+        } else {
+            return;
+        };
+    if let Some(png) = still {
+        standing::install(app, png);
     }
-    app.sub_app_mut(RenderApp)
-        .insert_resource(Output {
-            path: path.into(),
-            cascade,
-        })
+    let render = app.sub_app_mut(RenderApp);
+    render
+        .insert_resource(Output { path, scope })
         .init_resource::<ShadowPassTimeProbe>()
-        .add_systems(
-            Render,
-            prepare_timer
-                .after(super::PrepareShadowLods)
-                .before(RenderSystems::Render),
-        )
         .add_systems(
             Core3d,
             sample
@@ -83,6 +117,21 @@ pub(super) fn install(app: &mut App) {
                 .after(shared_shadow_pass::<LATE_SHADOW_PASS>)
                 .before(Core3dSystems::MainPass),
         );
+    if scope == Scope::MirrorC3 {
+        render.add_systems(
+            Render,
+            prepare_mirror_timer
+                .after(super::PrepareShadowLods)
+                .before(RenderSystems::Render),
+        );
+    } else {
+        render.add_systems(
+            Render,
+            prepare_timer
+                .after(super::PrepareShadowLods)
+                .before(RenderSystems::Render),
+        );
+    }
 }
 
 fn prepare_timer(
@@ -97,7 +146,7 @@ fn prepare_timer(
     probe.0 = c
         .capture_frame
         .and_then(|_| {
-            if output.cascade == 3 {
+            if output.scope == Scope::MainC3 {
                 return choices.prepared_view();
             }
             let (main, sun) = c.camera_sun?;
@@ -109,25 +158,47 @@ fn prepare_timer(
                 })
             })
         })
-        .and_then(|entity| {
-            if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-                warn!(
-                    "c{}_depth_probe no hardware timestamp feature",
-                    output.cascade
-                );
-                return None;
-            }
-            Some((
-                entity,
-                device
-                    .wgpu_device()
-                    .create_query_set(&wgpu::QuerySetDescriptor {
-                        label: Some("far cascade early shadow draw"),
-                        ty: wgpu::QueryType::Timestamp,
-                        count: 2,
-                    }),
-            ))
-        });
+        .and_then(|entity| time_probe(&device, entity, output.scope));
+}
+
+fn prepare_mirror_timer(
+    world: &mut World,
+    cameras: &mut QueryState<ShadowCamera<'static>, With<ExtractedCamera>>,
+    mirrors: &mut QueryState<MirrorCamera<'static>, With<ExtractedCamera>>,
+) {
+    let prepared = (|| {
+        let c = world.resource::<Candidates>();
+        c.capture_frame?;
+        let (main, sun) = c.camera_sun?;
+        let eye = cameras
+            .iter(world)
+            .find(|(_, view, _, _)| super::owns_camera(view.retained_view_entity, main))?;
+        let mirror = linked_mirror_camera(world, main, eye.0, mirrors)?;
+        let (view, _) = scissored_mirror_c3(world, mirror, sun)?;
+        time_probe(world.resource::<RenderDevice>(), view.view, Scope::MirrorC3)
+    })();
+    world.resource_mut::<ShadowPassTimeProbe>().0 = prepared;
+}
+
+fn time_probe(
+    device: &RenderDevice,
+    entity: Entity,
+    scope: Scope,
+) -> Option<(Entity, wgpu::QuerySet)> {
+    if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        warn!("{}_depth_probe no hardware timestamp feature", scope.tag());
+        return None;
+    }
+    Some((
+        entity,
+        device
+            .wgpu_device()
+            .create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("far cascade early shadow draw"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+    ))
 }
 
 const STORE: &str = "
@@ -141,7 +212,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }";
 
 fn sample(
-    eye: ViewQuery<(&ExtractedView, &ViewShadowBindings)>,
+    world: &World,
+    eye: ViewQuery<(
+        Entity,
+        &ExtractedView,
+        &ViewShadowBindings,
+        Option<&PlanarWaterCapture>,
+    )>,
     candidates: Res<Candidates>,
     choices: Res<StaticMeshShadowLods>,
     shadows: Query<(&ShadowView, &ExtractedView)>,
@@ -149,8 +226,10 @@ fn sample(
     mut issued: Local<bool>,
     mut ctx: RenderContext,
 ) {
-    let cascade = output_path.cascade;
-    let target = if cascade == 3 {
+    let scope = output_path.scope;
+    let cascade = scope.cascade();
+    let tag = scope.tag();
+    let target = if scope == Scope::MainC3 {
         choices.prepared_view()
     } else {
         timer.0.as_ref().map(|(view, _)| *view)
@@ -160,18 +239,16 @@ fn sample(
     else {
         return;
     };
-    let (eye, bindings) = eye.into_inner();
-    if *issued
-        || eye.retained_view_entity.main_entity.id() != main
-        || eye.retained_view_entity.auxiliary_entity.is_some()
-    {
+    let (camera, eye, bindings, mirror) = eye.into_inner();
+    if *issued || eye.retained_view_entity.auxiliary_entity.is_some() {
         return;
     }
     let Ok((shadow, light_view)) = shadows.get(entity) else {
         return;
     };
     let retained = light_view.retained_view_entity;
-    if !super::owns_cascade(retained, main, sun) || retained.subview_index != cascade {
+    let owner = eye.retained_view_entity.main_entity.id();
+    if !super::owns_cascade(retained, owner, sun) || retained.subview_index != cascade {
         return;
     }
     let Some(depth) = shadow
@@ -183,6 +260,50 @@ fn sample(
     };
     let tex = &bindings.directional_light_depth_texture;
     let (width, height) = (tex.width(), tex.height());
+    let manifest = if scope == Scope::MirrorC3 {
+        let Some(mirror) = mirror
+            .filter(|capture| capture.0.eye == main && capture.0.mirror == owner && owner != main)
+        else {
+            return;
+        };
+        let Some(view) = ShadowOverlayView::current(world, entity) else {
+            return;
+        };
+        let Some(rect) = world
+            .get_resource::<PlanarShadowFootprints>()
+            .and_then(|footprints| footprints.scissor(entity, view.frame))
+        else {
+            return;
+        };
+        if view.stock_texture != tex.id()
+            || view.size != [width, height]
+            || !matches!(
+                shadow
+                    .depth_attachment
+                    .get_attachment(StoreOp::Discard)
+                    .depth_ops,
+                Some(Operations {
+                    load: LoadOp::Load,
+                    ..
+                })
+            )
+        {
+            return;
+        }
+        Some(serde_json::json!({
+            "mesh_frame": frame, "app_frame": view.frame,
+            "eye": main.to_bits(), "mirror": owner.to_bits(), "camera": camera.to_bits(),
+            "sun": sun.to_bits(), "water_revision": mirror.0.revision,
+            "shadow_view": entity.to_bits(), "stock_texture": format!("{:?}", tex.id()),
+            "stock_attachment": format!("{:?}", depth.id()), "light_index": view.light_index,
+            "cascade": cascade, "layer": view.layer, "size": view.size,
+            "clip_from_world_bits": view.clip_from_world, "raster_rect": rect.to_array(),
+        }))
+    } else if owner == main {
+        None
+    } else {
+        return;
+    };
     let size = u64::from(width) * u64::from(height) * 4;
     let device = ctx.render_device().wgpu_device();
     if tex.format() != wgpu::TextureFormat::Depth32Float
@@ -191,7 +312,7 @@ fn sample(
         || size > device.limits().max_storage_buffer_binding_size
     {
         error!(
-            "c{cascade}_depth_probe unsupported source format={:?} bytes={size}",
+            "{tag}_depth_probe unsupported source format={:?} bytes={size}",
             tex.format()
         );
         return;
@@ -259,15 +380,15 @@ fn sample(
         let mapped = times.clone();
         let period = queue.get_timestamp_period();
         encoder.map_buffer_on_submit(&times, wgpu::MapMode::Read, .., move |result| {
-            if let Err(error) = result { error!("c{cascade}_gpu_ns map failed {error}"); return; }
-            let Ok(bytes) = mapped.slice(..).get_mapped_range() else {error!("c{cascade}_gpu_ns invalid range");return;};
+            if let Err(error) = result { error!("{tag}_gpu_ns map failed {error}"); return; }
+            let Ok(bytes) = mapped.slice(..).get_mapped_range() else {error!("{tag}_gpu_ns invalid range");return;};
             let start = u64::from_le_bytes(bytes[..8].try_into().unwrap());
             let end = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
             drop(bytes);
             mapped.unmap();
             if start != 0 && end > start {
-                info!("c{cascade}_gpu_ns frame={frame} start={start} end={end} period_ns={period} elapsed_ns={}", (end-start) as f64 * f64::from(period));
-            } else { error!("c{cascade}_gpu_ns invalid ticks {start} {end}"); }
+                info!("{tag}_gpu_ns frame={frame} start={start} end={end} period_ns={period} elapsed_ns={}", (end-start) as f64 * f64::from(period));
+            } else { error!("{tag}_gpu_ns invalid ticks {start} {end}"); }
         });
     }
     {
@@ -289,31 +410,41 @@ fn sample(
         })
         .to_cols_array();
     info!(
-        "c{cascade}_depth_probe_issue frame={frame} owner={main:?} sun={sun:?} view={entity:?} pass={} size={width}x{height} clip_from_world={matrix:?}",
+        "{tag}_depth_probe_issue frame={frame} owner={owner:?} sun={sun:?} view={entity:?} pass={} size={width}x{height} clip_from_world={matrix:?}",
         shadow.pass_name
     );
     encoder.map_buffer_on_submit(&staging, wgpu::MapMode::Read, .., move |result| {
         if let Err(error) = result {
-            error!("c{cascade}_depth_probe map failed {error}");
+            error!("{tag}_depth_probe map failed {error}");
             return;
         }
         let Ok(bytes) = mapped.slice(..).get_mapped_range() else {
-            error!("c{cascade}_depth_probe mapped range failed");
+            error!("{tag}_depth_probe mapped range failed");
             return;
         };
         let result = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
-            .and_then(|mut file| file.write_all(&bytes));
+            .and_then(|mut file| file.write_all(&bytes))
+            .and_then(|()| {
+                if let Some(manifest) = manifest {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path.with_extension("json"))?;
+                    serde_json::to_writer_pretty(file, &manifest).map_err(std::io::Error::other)?;
+                }
+                Ok(())
+            });
         drop(bytes);
         mapped.unmap();
         match result {
             Ok(()) => info!(
-                "c{cascade}_depth_probe_saved frame={frame} bytes={size} path={}",
+                "{tag}_depth_probe_saved frame={frame} bytes={size} path={}",
                 path.display()
             ),
-            Err(error) => error!("c{cascade}_depth_probe write failed {error}"),
+            Err(error) => error!("{tag}_depth_probe write failed {error}"),
         }
     });
 }

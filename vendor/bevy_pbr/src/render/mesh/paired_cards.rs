@@ -25,7 +25,7 @@ struct Variant {
 
 /// Prepared inputs for one direct directional shadow view.
 pub struct PairedShadowView<'a> {
-    /// Physical shadow view owned by the current main camera.
+    /// Physical shadow view owned by the current main camera or linked mirror.
     pub entity: Entity,
     /// Exact index streams keyed by the effective resident mesh.
     pub sources: &'a HashMap<AssetId<Mesh>, Arc<[u32]>>,
@@ -89,7 +89,7 @@ impl IndexBudget {
 pub struct PairedShadowCards {
     primary_bind_at_draw: bool,
     primary: Option<(Entity, AssetId<Mesh>)>,
-    direct: [DirectCards; 2],
+    direct: [DirectCards; 3],
     indices: HashMap<AssetId<Mesh>, IndexAllocation>,
     index_budget: IndexBudget,
     variants: HashMap<CachedRenderPipelineId, Variant>,
@@ -185,12 +185,12 @@ impl PairedShadowCards {
         self.prepare_variants(pipelines, cache, self.measure);
     }
 
-    /// Reserve the single-source C3, C2, and additional C3 requirements in that
+    /// Reserve legacy main C3, main C2, expanded main C3, and mirror C3 in that
     /// order. Keep idle resident buffers in the space left by current draws.
     pub fn prepare_cascades(
         &mut self,
         primary: Option<&(AssetId<Mesh>, Arc<[u32]>)>,
-        views: [Option<PairedShadowView<'_>>; 2],
+        views: [Option<PairedShadowView<'_>>; 3],
         (cache, device): (&PipelineCache, &RenderDevice),
         max_bytes: u64,
     ) {
@@ -319,12 +319,26 @@ impl PairedShadowCards {
         &self,
         cascade: u32,
     ) -> impl Iterator<Item = (u64, Entity, AssetId<Mesh>, u64, u64, u64, u64)> + '_ {
+        self.direct_measurements(match cascade {
+            2 => self.direct.first(),
+            3 => self.direct.get(1),
+            _ => None,
+        })
+    }
+
+    /// Physical indexed commands issued for each source in the linked mirror C3.
+    pub fn mirror_measurements(
+        &self,
+    ) -> impl Iterator<Item = (u64, Entity, AssetId<Mesh>, u64, u64, u64, u64)> + '_ {
+        self.direct_measurements(self.direct.get(2))
+    }
+
+    fn direct_measurements<'a>(
+        &'a self,
+        cards: Option<&'a DirectCards>,
+    ) -> impl Iterator<Item = (u64, Entity, AssetId<Mesh>, u64, u64, u64, u64)> + 'a {
         self.measure
-            .zip(
-                cascade
-                    .checked_sub(2)
-                    .and_then(|i| self.direct.get(i as usize)),
-            )
+            .zip(cards)
             .into_iter()
             .flat_map(move |(frame, cards)| {
                 cards.counts.iter().filter_map(move |(source, counts)| {
@@ -432,6 +446,7 @@ mod tests {
         let mut world = World::new();
         let primary = world.spawn_empty().id();
         let c2 = world.spawn_empty().id();
+        let mirror = world.spawn_empty().id();
         let unrelated = world.spawn_empty().id();
         let source = AssetId::default();
         for primary_bind_at_draw in [false, true] {
@@ -443,6 +458,7 @@ mod tests {
                 .insert(source, Measurement::default());
             assert_eq!(cards.defers_pipeline(primary), primary_bind_at_draw);
             assert!(cards.defers_pipeline(c2));
+            assert!(!cards.defers_pipeline(mirror));
             assert!(!cards.defers_pipeline(unrelated));
             assert_eq!(cards.legacy_source(primary), Some(source));
             assert_eq!(cards.legacy_source(c2), None);
@@ -451,10 +467,13 @@ mod tests {
                 .counts
                 .insert(source, Measurement::default());
             assert!(cards.defers_pipeline(primary));
+            cards.direct[2].view = Some(mirror);
+            assert!(cards.defers_pipeline(mirror));
             assert!(!cards.defers_pipeline(unrelated));
             cards.begin(|id, _| id == source, Some(1));
             assert!(!cards.defers_pipeline(primary));
             assert!(!cards.defers_pipeline(c2));
+            assert!(!cards.defers_pipeline(mirror));
             assert!(cards.direct[0].counts.is_empty());
             assert!(cards.direct[1].counts.is_empty());
             assert_eq!(cards.cascade_measurements(2).count(), 0);
