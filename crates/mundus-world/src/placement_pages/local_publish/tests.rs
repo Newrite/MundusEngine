@@ -616,3 +616,144 @@ fn persistent_pages_source_change_rejects_old_namespace_and_stale_writer_loses_c
         scene.placements
     );
 }
+
+#[test]
+fn persistent_pages_private_repair_reauthenticates_mods_and_loses_stale_cas() {
+    use std::cell::Cell;
+    let temp = tempfile::tempdir().unwrap();
+    let (world, mut scene) = records();
+    scene.placements = vec![row("one", 1.)];
+    let assets = ordinary(&temp.path().join("authored"), &world, &scene);
+    let source = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let cache = temp.path().join("cache");
+    let prior = source
+        .resolve("coast", &assets, &cache, limits(1 << 20), || true)
+        .unwrap();
+    let directory = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old = packed(&directory).unwrap();
+    let prefix = space_prefix(&world.id, "coast");
+    let state = format!("{prefix}/state.json");
+    let obsolete = format!("{prefix}/obsolete-derived");
+    let unrelated = "unrelated/product";
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&old.read(&state).unwrap()).unwrap();
+    document["version"] = 0.into();
+    let invalid_state = serde_json::to_vec(&document).unwrap();
+    let bad = layer(
+        &temp.path().join("obsolete"),
+        &[
+            (&state, invalid_state.clone()),
+            (&obsolete, vec![1]),
+            (unrelated, vec![2]),
+        ],
+    );
+    publish_delta(
+        &Vfs::new(vec![bad]),
+        &directory,
+        DeltaPublication {
+            marker: &state,
+            expected_marker: Some(old.resource_fingerprint(&state, 0).unwrap().fingerprint),
+            changed: &[&state, &obsolete, unrelated],
+            removed: &[],
+            max_written_bytes: 1 << 20,
+        },
+    )
+    .unwrap();
+    let removed = Vfs::new(vec![mod_mount(
+        &temp.path().join("remove"),
+        "one",
+        PlacementOverride::Remove {},
+    )]);
+    assert!(matches!(
+        source.resolve("coast", &removed, &cache, limits(0), || true),
+        Err(WorldError::ReadGrant { .. })
+    ));
+    let malformed_mod = Vfs::new(vec![layer(
+        &temp.path().join("malformed"),
+        &[(
+            &key(&world.id, "coast", "one").unwrap(),
+            b"invalid json".to_vec(),
+        )],
+    )]);
+    assert!(
+        source
+            .resolve("coast", &malformed_mod, &cache, limits(1 << 20), || true)
+            .is_err()
+    );
+    assert_eq!(
+        packed(&directory).unwrap().read(&state).unwrap(),
+        invalid_state
+    );
+    let calls = Cell::new(0);
+    let stale = source.resolve("coast", &assets, &cache, limits(1 << 20), || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 3 {
+            let winner = source
+                .resolve("coast", &removed, &cache, limits(1 << 20), || true)
+                .unwrap();
+            assert!(winner.reads.repaired && winner.reads.canonical_scene_bytes > 0);
+            assert_eq!(winner.pages.placement_count(), 0);
+        }
+        true
+    });
+    assert!(
+        matches!(stale, Err(WorldError::Io {source,..}) if source.kind() == io::ErrorKind::WouldBlock)
+    );
+    let now = packed(&directory).unwrap();
+    assert_eq!(now.read(unrelated).unwrap(), vec![2]);
+    assert_eq!(
+        now.read(&obsolete).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    let restart = source
+        .resolve("coast", &removed, &cache, limits(0), || true)
+        .unwrap();
+    assert_eq!(restart.pages.placement_count(), 0);
+    assert!(restart.publication.is_none() && !restart.reads.repaired);
+    assert_eq!(
+        prior.pages.read_page(prior.pages.pages()[0].id).unwrap(),
+        scene.placements
+    );
+}
+
+#[test]
+fn persistent_pages_private_repair_uses_catalog_checked_marker_absence() {
+    let temp = tempfile::tempdir().unwrap();
+    let (world, mut scene) = records();
+    scene.placements = vec![row("one", 1.)];
+    let assets = ordinary(&temp.path().join("authored"), &world, &scene);
+    let source = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let cache = temp.path().join("cache");
+    let old = source
+        .resolve("coast", &assets, &cache, limits(1 << 20), || true)
+        .unwrap();
+    let directory = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let orphan = format!("{}/orphan", space_prefix(&world.id, "coast"));
+    let unrelated = "other-space/receipt";
+    let staged = Vfs::new(vec![layer(
+        &temp.path().join("obsolete"),
+        &[(&orphan, vec![1]), (unrelated, vec![2])],
+    )]);
+    mundus_vfs::publish(&staged, &directory).unwrap();
+    let repaired = source
+        .resolve("coast", &assets, &cache, limits(1 << 20), || true)
+        .unwrap();
+    assert!(repaired.reads.repaired);
+    assert_eq!(repaired.authority, old.authority);
+    let restored = packed(&directory).unwrap();
+    assert_eq!(
+        restored.read(&orphan).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(restored.read(unrelated).unwrap(), vec![2]);
+}

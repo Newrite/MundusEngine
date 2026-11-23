@@ -20,6 +20,14 @@ pub struct PublishStats {
     /// Bytes streamed into candidate shards, excluding catalog metadata.
     pub written_bytes: u64,
     pub new_shards: usize,
+    /// Existing content-addressed files restored from independently verified staged bytes.
+    pub restored_shards: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Publication {
+    Strict,
+    PrivateRepair,
 }
 
 struct Shard {
@@ -68,7 +76,13 @@ impl Shard {
         Ok(())
     }
 
-    fn finish(self, dir: &Path, catalog: &mut Catalog, stats: &mut PublishStats) -> io::Result<()> {
+    fn finish(
+        self,
+        dir: &Path,
+        catalog: &mut Catalog,
+        stats: &mut PublishStats,
+        mode: Publication,
+    ) -> io::Result<()> {
         let digest = *self.hash.finalize().as_bytes();
         let path = dir.join(catalog::shard_name(digest));
         let file = self.file.into_inner().map_err(|e| e.into_error())?;
@@ -81,7 +95,16 @@ impl Shard {
                 let mut hash = blake3::Hasher::new();
                 io::copy(&mut File::open(&path)?, &mut hash)?;
                 if hash.finalize().as_bytes() != &digest {
-                    return Err(invalid("existing content-addressed shard is damaged"));
+                    if mode != Publication::PrivateRepair {
+                        return Err(invalid("existing content-addressed shard is damaged"));
+                    }
+                    let mut actual = blake3::Hasher::new();
+                    io::copy(&mut File::open(e.file.path())?, &mut actual)?;
+                    if actual.finalize().as_bytes() != &digest {
+                        return Err(invalid("staged private repair shard failed verification"));
+                    }
+                    e.file.persist(&path).map_err(|err| err.error)?;
+                    stats.restored_shards += 1;
                 }
             }
             Err(e) => return Err(e.error),
@@ -194,12 +217,16 @@ fn append_candidate(
     stats: &mut PublishStats,
     key: String,
     input: &mut Resource<'_>,
+    mode: Publication,
 ) -> io::Result<()> {
     if pending
         .as_ref()
         .is_some_and(|s| s.len.saturating_add(input.len) > SHARD_TARGET)
     {
-        pending.take().unwrap().finish(output, catalog, stats)?;
+        pending
+            .take()
+            .unwrap()
+            .finish(output, catalog, stats, mode)?;
     }
     let shard = match pending {
         Some(shard) => shard,
@@ -245,10 +272,11 @@ pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
             &mut stats,
             key,
             &mut input,
+            Publication::Strict,
         )?;
     }
     if let Some(shard) = pending {
-        shard.finish(&output, &mut next, &mut stats)?;
+        shard.finish(&output, &mut next, &mut stats, Publication::Strict)?;
     }
     if changed || !previous.is_empty() {
         let temp = NamedTempFile::new_in(&output)?;
@@ -319,6 +347,26 @@ pub fn publish_delta(
     output: &Path,
     delta: DeltaPublication<'_>,
 ) -> io::Result<DeltaPublishStats> {
+    write_delta(staged, output, delta, Publication::Strict)
+}
+
+/// Rebuild a private derived pack from independently authenticated inputs. The observed
+/// marker is still checked under the publisher lock. Rebuilding unchanged logical data
+/// can restore damaged physical bytes without changing their expected content identity.
+pub fn repair_private_delta(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+) -> io::Result<DeltaPublishStats> {
+    write_delta(staged, output, delta, Publication::PrivateRepair)
+}
+
+fn write_delta(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+    mode: Publication,
+) -> io::Result<DeltaPublishStats> {
     validate_key(delta.marker)?;
     let mut keys = BTreeSet::new();
     for &key in delta.changed.iter().chain(delta.removed) {
@@ -379,12 +427,15 @@ pub fn publish_delta(
             &mut stats.entries,
             key.to_owned(),
             &mut input,
+            mode,
         )?;
     }
     if let Some(shard) = pending {
-        shard.finish(&output, &mut next, &mut stats.entries)?;
+        shard.finish(&output, &mut next, &mut stats.entries, mode)?;
     }
-    if next.get(delta.marker).map(entry_fingerprint) == delta.expected_marker {
+    if mode == Publication::Strict
+        && next.get(delta.marker).map(entry_fingerprint) == delta.expected_marker
+    {
         return Err(argument("delta manifest marker did not advance"));
     }
     let budget = delta.max_written_bytes - stats.entries.written_bytes;

@@ -181,3 +181,49 @@ fn failed_or_conflicting_delta_never_replaces_the_active_catalog() -> io::Result
     assert_eq!(old.read(MARKER)?, b"first");
     Ok(())
 }
+
+#[test]
+fn private_repair_restores_exact_shard_only_after_marker_cas() -> io::Result<()> {
+    use mundus_vfs::repair_private_delta;
+    let root = tempfile::tempdir()?;
+    let stage = root.path().join("stage");
+    let output = root.path().join("derived");
+    fs::create_dir(&stage)?;
+    fs::write(stage.join(MARKER), b"same marker")?;
+    fs::write(stage.join("body"), b"verified body")?;
+    let staged = Vfs::new(vec![Mount::loose(&stage)?]);
+    let keys = [MARKER, "body"];
+    publish_delta(&staged, &output, patch(None, &keys, &[], 4096))?;
+    let pinned = snapshot(&output)?;
+    let expected = marker(&pinned)?;
+    let shard = fs::read_dir(&output)?
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "raw"))
+        .unwrap();
+    let original = fs::read(&shard)?;
+    let mut damaged = original.clone();
+    damaged[0] ^= 1;
+    fs::write(&shard, &damaged)?;
+    assert_eq!(
+        repair_private_delta(&staged, &output, patch(None, &keys, &[], 4096))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(&shard)?, damaged);
+    assert_eq!(
+        publish_delta(&staged, &output, patch(expected, &keys, &[], 4096))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(&shard)?, damaged);
+    let repaired = repair_private_delta(&staged, &output, patch(expected, &keys, &[], 4096))?;
+    assert_eq!(repaired.entries.restored_shards, 1);
+    assert_eq!(fs::read(&shard)?, original);
+    assert_eq!(pinned.read("body")?, b"verified body");
+    assert_eq!(snapshot(&output)?.read(MARKER)?, b"same marker");
+    Ok(())
+}

@@ -98,6 +98,46 @@ pub struct PlacementResolveReads {
     pub override_bytes: u64,
     pub canonical_page_bytes: u64,
     pub effective_page_bytes: u64,
+    /// The private namespace was rebuilt after a checked derived resource failed validation.
+    pub repaired: bool,
+}
+
+struct AttemptError {
+    error: WorldError,
+    repair: bool,
+}
+impl From<WorldError> for AttemptError {
+    fn from(error: WorldError) -> Self {
+        Self {
+            error,
+            repair: false,
+        }
+    }
+}
+
+// Only call at reads/validation of private derived resources. Authored source errors,
+// admission denials, filesystem permissions and CAS races always reach the owner.
+fn private(error: WorldError) -> AttemptError {
+    fn damaged(error: &WorldError) -> bool {
+        match error {
+            WorldError::Io { source, .. } => matches!(
+                source.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+            ),
+            WorldError::Resource { source, .. } => damaged(source),
+            WorldError::Json { .. } | WorldError::Version { .. } | WorldError::Invalid(_) => true,
+            WorldError::ReadGrant { .. } => false,
+        }
+    }
+    AttemptError {
+        repair: damaged(&error),
+        error,
+    }
+}
+
+struct Repair {
+    marker: Option<Stamp>,
+    previous: Vfs,
 }
 
 pub struct ResolvedPlacements {
@@ -236,8 +276,8 @@ impl PackedPlacementSource {
             reads: Default::default(),
         };
         let result = match Mount::packed(&ctx.directory) {
-            Ok(m) => ctx.warm(Vfs::new(vec![m]), &current),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => ctx.cold(&current),
+            Ok(m) => ctx.restore(Vfs::new(vec![m]), &current),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ctx.cold(&current, None),
             Err(e) => Err(resource_io("placement cache catalog", e)),
         }?;
         if !current() {
@@ -323,10 +363,12 @@ impl Resolution<'_> {
         }
         Ok(())
     }
-    fn pages(&mut self, bodies: &Vfs, index: Stamp) -> Result<Arc<PlacementPages>, WorldError> {
+    fn pages(&mut self, bodies: &Vfs, index: Stamp) -> Result<Arc<PlacementPages>, AttemptError> {
         let key = index_key(&self.prefix);
-        if stamp(bodies, &key)? != index {
-            return Err(invalid("effective placement index differs from state"));
+        if stamp(bodies, &key).map_err(private)? != index {
+            return Err(private(invalid(
+                "effective placement index differs from state",
+            )));
         }
         admit(&mut self.metadata, &key, index.len)?;
         let mut pages = PlacementPages::read_from(
@@ -334,13 +376,14 @@ impl Resolution<'_> {
             bodies,
             self.owner.world.clone(),
             &self.space.id,
-        )?;
+        )
+        .map_err(private)?;
         pages.private_environment = true;
         if pages.placement_count() > self.budget.max_placements as u64 {
-            return Err(invalid("effective placement count exceeds grant"));
+            return Err(invalid("effective placement count exceeds grant").into());
         }
         for p in pages.pages() {
-            pages.page_fingerprint(p.id, 0)?;
+            pages.page_fingerprint(p.id, 0).map_err(private)?;
         }
         Ok(Arc::new(pages))
     }
@@ -363,7 +406,11 @@ impl Resolution<'_> {
         }
     }
 
-    fn cold(&mut self, current: &impl Fn() -> bool) -> Result<ResolvedPlacements, WorldError> {
+    fn cold(
+        &mut self,
+        current: &impl Fn() -> bool,
+        repair: Option<Repair>,
+    ) -> Result<ResolvedPlacements, WorldError> {
         let bytes = read_checked(
             &self.owner.assets,
             &self.space.scene,
@@ -523,20 +570,44 @@ impl Resolution<'_> {
         }
         put(&key, &bytes).map_err(|e| resource_io(&key, e))?;
         let expected = fingerprint(&bytes).into();
-        if !current() {
-            return Err(invalid("placement source changed before bootstrap"));
-        }
+
         let staged = Vfs::new(vec![
             Mount::loose(stage.path()).map_err(|e| resource_io(&key, e))?,
         ]);
-        let stats = publish_delta(
+        let (expected_marker, removed) = if let Some(previous) = &repair {
+            let max_keys = self
+                .budget
+                .max_placements
+                .saturating_mul(2)
+                .saturating_add(261);
+            let keys_kept: BTreeSet<_> = keys.iter().map(String::as_str).collect();
+            let removed = previous
+                .previous
+                .packed_directory_keys(&self.prefix, max_keys)
+                .map_err(|e| resource_io(&self.prefix, e))?
+                .into_iter()
+                .filter(|k| !keys_kept.contains(k.as_str()))
+                .collect::<Vec<_>>();
+            (previous.marker.map(Into::into), removed)
+        } else {
+            (None, Vec::new())
+        };
+        let publish = if repair.is_some() {
+            mundus_vfs::repair_private_delta
+        } else {
+            publish_delta
+        };
+        if !current() {
+            return Err(invalid("placement source changed before bootstrap"));
+        }
+        let stats = publish(
             &staged,
             &self.directory,
             DeltaPublication {
                 marker: &key,
-                expected_marker: None,
+                expected_marker,
                 changed: &keys.iter().map(String::as_str).collect::<Vec<_>>(),
-                removed: &[],
+                removed: &removed.iter().map(String::as_str).collect::<Vec<_>>(),
                 max_written_bytes: self.budget.published_bytes,
             },
         )
@@ -545,34 +616,70 @@ impl Resolution<'_> {
         if stamp(&packed, &key)? != expected {
             return Err(invalid("placement seed superseded before handoff"));
         }
-        let pages = self.pages(&packed, state.index)?;
+        let pages = self.pages(&packed, state.index).map_err(|e| e.error)?;
+        self.reads.repaired = repair.is_some();
         Ok(self.finish(pages, expected, Some(stats)))
     }
 
-    fn warm(
+    fn restore(
         &mut self,
         pack: Vfs,
         current: &impl Fn() -> bool,
     ) -> Result<ResolvedPlacements, WorldError> {
         let key = state_key(&self.prefix);
-        let saved = stamp(&pack, &key)?;
-        let bytes = read_checked(&pack, &key, saved, &mut self.metadata)?;
-        let mut state: PersistentState = decode(&bytes)?;
+        let saved = match pack.resource_fingerprint(&key, 0) {
+            Ok(read) => Some(read.fingerprint.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(resource_io(&key, e)),
+        };
+        if let Some(saved) = saved {
+            match self.warm(&pack, saved, current) {
+                Ok(value) => return Ok(value),
+                Err(error) if !error.repair => return Err(error.error),
+                Err(_) => (),
+            }
+        }
+        if !current() {
+            return Err(invalid("placement source changed before private repair"));
+        }
+        self.cold(
+            current,
+            Some(Repair {
+                marker: saved,
+                previous: pack,
+            }),
+        )
+    }
+
+    fn warm(
+        &mut self,
+        pack: &Vfs,
+        saved: Stamp,
+        current: &impl Fn() -> bool,
+    ) -> Result<ResolvedPlacements, AttemptError> {
+        let key = state_key(&self.prefix);
+        let bytes = read_checked(pack, &key, saved, &mut self.metadata).map_err(private)?;
+        let mut state: PersistentState = decode(&bytes).map_err(private)?;
         drop(bytes);
         if state.world != self.owner.world.id
             || state.space != self.space.id
             || state.source != self.source
-            || state.winners.len() > self.budget.max_override_ids
         {
-            return Err(invalid(
-                "persistent placement state does not match source or grant",
-            ));
+            return Err(private(invalid(
+                "persistent placement state does not match source",
+            )));
+        }
+        if state.winners.len() > self.budget.max_override_ids {
+            return Err(invalid("previous placement winners exceed grant").into());
         }
         for id in state.winners.keys() {
-            placement_overrides::key(&state.world, &state.space, id)?;
+            placement_overrides::key(&state.world, &state.space, id).map_err(private)?;
         }
-        let pages = self.pages(&pack, state.index)?;
-        self.check_environment(pages.environment_fingerprint()?, state.base_index)?;
+        let pages = self.pages(pack, state.index)?;
+        self.check_environment(
+            pages.environment_fingerprint().map_err(private)?,
+            state.base_index,
+        )?;
         let ids: BTreeSet<String> = self
             .inputs
             .keys()
@@ -582,9 +689,9 @@ impl Resolution<'_> {
             .collect();
         if ids.is_empty() {
             if stamp(&packed(&self.directory)?, &key)? != saved {
-                return Err(invalid(
-                    "placement state was superseded during warm validation",
-                ));
+                return Err(
+                    invalid("placement state was superseded during warm validation").into(),
+                );
             }
             return Ok(self.finish(pages, saved, None));
         }
@@ -595,7 +702,7 @@ impl Resolution<'_> {
             .filter(|id| !state.winners.contains_key(*id) || !self.inputs.contains_key(*id))
             .map(String::as_str)
             .collect();
-        let mut base_rows = self.base_rows(&pack, &state, &need_base, &pages)?;
+        let mut base_rows = self.base_rows(pack, &state, &need_base, &pages)?;
         let mut edits = PlacementChanges {
             world: state.world.clone(),
             space: state.space.clone(),
@@ -615,23 +722,27 @@ impl Resolution<'_> {
                     let tail = &pages.pages()[first..];
                     let length = tail.partition_point(|p| p.id.cell == cell);
                     let prev = self.data;
-                    entry.insert(load_cell(&pages, &tail[..length], &mut self.data)?);
+                    entry.insert(
+                        load_cell(&pages, &tail[..length], &mut self.data).map_err(private)?,
+                    );
                     self.reads.effective_page_bytes += prev - self.data;
                 }
                 homes.insert(id.clone(), cell);
                 Some(
                     loaded[&cell]
                         .get(&id)
-                        .ok_or_else(|| invalid("effective placement missing from recorded home"))?
+                        .ok_or_else(|| {
+                            private(invalid("effective placement missing from recorded home"))
+                        })?
                         .clone(),
                 )
             } else {
                 None
             };
             if !state.winners.contains_key(&id) && before != base {
-                return Err(invalid(
+                return Err(private(invalid(
                     "unoverridden placement disagrees with canonical source",
-                ));
+                )));
             }
             let after = if let Some(body) = self.inputs.get(&id).copied() {
                 let key = placement_overrides::key(&state.world, &state.space, &id)?;
@@ -675,12 +786,12 @@ impl Resolution<'_> {
                 let tail = &pages.pages()[first..];
                 let length = tail.partition_point(|p| p.id.cell == cell);
                 let prev = self.data;
-                entry.insert(load_cell(&pages, &tail[..length], &mut self.data)?);
+                entry.insert(load_cell(&pages, &tail[..length], &mut self.data).map_err(private)?);
                 self.reads.effective_page_bytes += prev - self.data;
             }
         }
         if count < 0 || count > self.budget.max_placements as i128 {
-            return Err(invalid("effective placement count exceeds grant"));
+            return Err(invalid("effective placement count exceeds grant").into());
         }
         let mut store = Store {
             directory: self.directory.clone(),
@@ -723,7 +834,7 @@ impl Resolution<'_> {
         state: &PersistentState,
         ids: &BTreeSet<&str>,
         pages: &PlacementPages,
-    ) -> Result<BTreeMap<String, Placement>, WorldError> {
+    ) -> Result<BTreeMap<String, Placement>, AttemptError> {
         let mut groups = BTreeMap::<u8, Vec<&str>>::new();
         for &id in ids {
             groups.entry(bucket(id)).or_default().push(id);
@@ -734,16 +845,18 @@ impl Resolution<'_> {
                 continue;
             };
             let key = bucket_key(&self.prefix, b);
-            let bytes = read_checked(pack, &key, fp, &mut self.metadata)?;
-            let loc: Locator = decode(&bytes)?;
+            let bytes = read_checked(pack, &key, fp, &mut self.metadata).map_err(private)?;
+            let loc: Locator = decode(&bytes).map_err(private)?;
+            if loc.rows.len() > self.budget.max_placements {
+                return Err(invalid("stable placement bucket exceeds grant").into());
+            }
             if loc.bucket != b
-                || loc.rows.len() > self.budget.max_placements
                 || loc
                     .rows
                     .keys()
                     .any(|id| bucket(id) != b || validate_id(id).is_err())
             {
-                return Err(invalid("invalid stable placement bucket"));
+                return Err(private(invalid("invalid stable placement bucket")));
             }
             for id in ids {
                 if let Some(&address) = loc.rows.get(id) {
@@ -756,28 +869,31 @@ impl Resolution<'_> {
             return Ok(result);
         }
         let key = canonical_key(&self.prefix, &index_key(&self.prefix));
-        let bytes = read_checked(pack, &key, state.base_index, &mut self.metadata)?;
-        let index: PageIndex = decode(&bytes)?;
-        index.validate(&pages.world, self.space, &pages.geometry)?;
+        let bytes =
+            read_checked(pack, &key, state.base_index, &mut self.metadata).map_err(private)?;
+        let index: PageIndex = decode(&bytes).map_err(private)?;
+        index
+            .validate(&pages.world, self.space, &pages.geometry)
+            .map_err(private)?;
         for (id, mut needed) in wanted {
             let slot = index
                 .pages
                 .binary_search_by_key(&id, |p| p.id)
-                .map_err(|_| invalid("locator points outside canonical page index"))?;
+                .map_err(|_| private(invalid("locator points outside canonical page index")))?;
             let desc = &index.pages[slot];
             let key = canonical_key(&self.prefix, &pages.page_key(id));
             admit(&mut self.data, &key, desc.byte_len())?;
-            let bytes = desc.payload.read(pack, &key)?;
+            let bytes = desc.payload.read(pack, &key).map_err(private)?;
             self.reads.canonical_page_bytes += desc.byte_len();
-            for row in pages.decode_page(desc, &bytes)? {
+            for row in pages.decode_page(desc, &bytes).map_err(private)? {
                 if needed.remove(row.id.as_str()) {
                     result.insert(row.id.clone(), row);
                 }
             }
             if !needed.is_empty() {
-                return Err(invalid(
+                return Err(private(invalid(
                     "canonical placement is absent from its recorded shard",
-                ));
+                )));
             }
         }
         Ok(result)
