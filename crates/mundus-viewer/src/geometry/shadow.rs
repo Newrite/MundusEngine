@@ -44,6 +44,7 @@ pub(super) struct ShadowAllocation {
 pub(super) struct Prefetch {
     pub(super) paired_tier: Option<Tier>,
     paired_c2: BTreeSet<Tier>,
+    paired_c3: BTreeSet<usize>,
     pub(super) paired_indices: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     pub(super) budget: u64,
     error_texels: f32,
@@ -60,7 +61,7 @@ pub(super) struct Prefetch {
 pub(crate) type PairedIndices = (AssetId<Mesh>, Arc<[u32]>);
 
 pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
-    if policy.paired_mask_indices.is_some() || !policy.paired_mask_c2_mesh_ids.is_empty() {
+    if policy.has_paired_mask() {
         let mut meshes = app.world_mut().resource_mut::<MeshStream>();
         let tier = |id: &str, level: usize| {
             let slot = *meshes.slots.get(id)?;
@@ -76,8 +77,14 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
             .iter()
             .filter_map(|id| tier(id, 0))
             .collect();
+        let paired_c3 = policy
+            .paired_mask_c3_mesh_ids
+            .iter()
+            .filter_map(|id| tier(id, 0).map(|tier| tier.slot))
+            .collect();
         meshes.shadow.paired_tier = paired_tier;
         meshes.shadow.paired_c2 = paired_c2;
+        meshes.shadow.paired_c3 = paired_c3;
         app.add_systems(
             PostUpdate,
             invalidate_modified_card_mesh.after(bevy::asset::AssetEventSystems),
@@ -130,9 +137,19 @@ impl MeshStream {
             .filter_map(|&tier| self.paired_indices_for(tier))
     }
 
-    /// C2 payloads have their own ceiling. Each needs half the distinct source
-    /// index allocation, which is already part of the stock geometry budget.
-    pub(crate) fn paired_c2_gpu_bytes(&self) -> u64 {
+    pub(crate) fn paired_c3_shadow_indices(&self) -> impl Iterator<Item = PairedIndices> + '_ {
+        self.shadow
+            .paired_c3
+            .iter()
+            .filter_map(|&slot| self.rigid_shadow_levels(&self.index.meshes[slot].id))
+            .flatten()
+            .flatten()
+            .filter_map(|(id, _)| Some((id, self.shadow.paired_indices.get(&id)?.clone())))
+    }
+
+    /// Shared alternate-index ceiling for the direct view scopes. Each payload
+    /// is half its distinct source index allocation in the stock geometry budget.
+    pub(crate) fn paired_gpu_bytes(&self) -> u64 {
         self.budgets.gpu_bytes / 2
     }
 
@@ -232,7 +249,9 @@ fn update_view(
 
 impl Prefetch {
     pub(super) fn certifies_pair(&self, tier: Tier) -> bool {
-        self.paired_tier == Some(tier) || self.paired_c2.contains(&tier)
+        self.paired_tier == Some(tier)
+            || self.paired_c2.contains(&tier)
+            || self.paired_c3.contains(&tier.slot)
     }
 
     fn set_target(&mut self, slot: usize, target: Option<usize>, main_draw: bool) {
@@ -543,6 +562,40 @@ mod tests {
         stream.retire(old, "evict");
         assert_eq!(resident(&stream), expected);
         assert!(!stream.shadow.paired_indices.contains_key(&id));
+    }
+
+    #[test]
+    fn paired_main_c3_certifies_resident_tiers_and_revokes_a_foreign_shadow_tier() {
+        let (mut stream, _assets) = warm(1);
+        stream.shadow.paired_c3.insert(0);
+        let shadow = stream.shadow.confirmed(0).unwrap().mesh.id();
+        let resident = |stream: &MeshStream| {
+            stream
+                .paired_c3_shadow_indices()
+                .map(|(id, _)| id)
+                .collect::<BTreeSet<_>>()
+        };
+        let mut expected = BTreeSet::from([shadow]);
+        for level in [0, 3] {
+            let tier = Tier { slot: 0, level };
+            assert!(stream.shadow.certifies_pair(tier));
+            expected.insert(stream.confirmed_handle(tier).id());
+        }
+        for &id in &expected {
+            stream
+                .shadow
+                .paired_indices
+                .insert(id, Arc::from([0, 1, 2]));
+        }
+        assert_eq!(resident(&stream), expected);
+        assert!(stream.paired_c2_shadow_indices().next().is_none());
+        let previous = stream.shadow.view.unwrap();
+        stream.set_shadow_view(Some(ShadowView {
+            room: previous.camera,
+            ..previous
+        }));
+        expected.remove(&shadow);
+        assert_eq!(resident(&stream), expected);
     }
 
     fn warm(slots: usize) -> (MeshStream, Assets<Mesh>) {

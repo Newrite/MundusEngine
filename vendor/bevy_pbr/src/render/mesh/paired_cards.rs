@@ -23,13 +23,28 @@ struct Variant {
     accepts_uv0: bool,
 }
 
+/// Prepared inputs for one direct directional shadow view.
+pub struct PairedShadowView<'a> {
+    /// Physical shadow view owned by the current main camera.
+    pub entity: Entity,
+    /// Exact index streams keyed by the effective resident mesh.
+    pub sources: &'a HashMap<AssetId<Mesh>, Arc<[u32]>>,
+    /// Stock pipeline descriptors used by the matching phase bins.
+    pub pipelines: &'a HashSet<CachedRenderPipelineId>,
+}
+
+#[derive(Default)]
+struct DirectCards {
+    view: Option<Entity>,
+    counts: HashMap<AssetId<Mesh>, Measurement>,
+}
+
 /// Frame-local selections backed by immutable, source-identified GPU index buffers.
 #[derive(Resource, Default)]
 pub struct PairedShadowCards {
     primary_bind_at_draw: bool,
     primary: Option<(Entity, AssetId<Mesh>)>,
-    c2_view: Option<Entity>,
-    c2_counts: HashMap<AssetId<Mesh>, Measurement>,
+    direct: [DirectCards; 2],
     indices: HashMap<AssetId<Mesh>, (Buffer, u32)>,
     variants: HashMap<CachedRenderPipelineId, Variant>,
     measure: Option<u64>,
@@ -88,9 +103,9 @@ impl PairedShadowCards {
     }
 
     pub(crate) fn defers_pipeline(&self, view: Entity) -> bool {
-        // Paired C2 already admits an exact direct view. A rejected alternate
-        // leaves the stock pipeline pending for that item's draw.
-        self.c2_view == Some(view)
+        // A rejected alternate in an admitted direct view leaves the stock
+        // pipeline pending for that item's draw.
+        self.direct.iter().any(|cards| cards.view == Some(view))
             || (self.primary_bind_at_draw && self.primary.is_some_and(|(owner, _)| owner == view))
     }
 
@@ -98,14 +113,16 @@ impl PairedShadowCards {
     pub fn begin(
         &mut self,
         source: Option<AssetId<Mesh>>,
-        resident_c2: impl Fn(AssetId<Mesh>) -> bool,
+        resident: impl Fn(AssetId<Mesh>) -> bool,
         frame: Option<u64>,
     ) {
         self.primary = None;
-        self.c2_view = None;
-        self.c2_counts.clear();
+        for cards in &mut self.direct {
+            cards.view = None;
+            cards.counts.clear();
+        }
         self.indices
-            .retain(|id, _| source == Some(*id) || resident_c2(*id));
+            .retain(|id, _| source == Some(*id) || resident(*id));
         self.measure = frame;
         if frame.is_some() {
             self.counts = Measurement::default();
@@ -129,37 +146,54 @@ impl PairedShadowCards {
         }
     }
 
-    /// Admit exact LOD0 certificates for the current direct main C2 view.
-    pub fn prepare_c2(
+    /// Admit exact certificates for the current main C2 and C3 views, in that order.
+    /// A resident source used in both views needs only one immutable GPU buffer.
+    pub fn prepare_cascades(
         &mut self,
-        view: Option<Entity>,
         primary: Option<AssetId<Mesh>>,
-        sources: &HashMap<AssetId<Mesh>, impl AsRef<[u32]>>,
-        pipelines: impl Iterator<Item = CachedRenderPipelineId>,
+        views: [Option<PairedShadowView<'_>>; 2],
         (cache, device): (&PipelineCache, &RenderDevice),
         mut remaining_bytes: u64,
     ) {
-        self.indices
-            .retain(|id, _| Some(*id) == primary || (view.is_some() && sources.contains_key(id)));
-        let Some(view) = view else {
-            return;
-        };
-        for (&id, indices) in sources {
-            let indices = indices.as_ref();
-            let bytes = core::mem::size_of_val(indices) as u64;
-            if let Some(left) = remaining_bytes.checked_sub(bytes)
-                && self.prepare_indices(id, indices, device)
-            {
-                self.c2_counts.insert(id, Measurement::default());
-                remaining_bytes = left;
-            } else if Some(id) != primary {
-                self.indices.remove(&id);
+        self.indices.retain(|id, _| {
+            Some(*id) == primary
+                || views
+                    .iter()
+                    .flatten()
+                    .any(|view| view.sources.contains_key(id))
+        });
+        for (scope, view) in views.into_iter().enumerate() {
+            let Some(view) = view else { continue };
+            for (&id, indices) in view.sources {
+                let shared = self.direct[..scope]
+                    .iter()
+                    .any(|cards| cards.counts.contains_key(&id));
+                let bytes = if shared {
+                    0
+                } else {
+                    core::mem::size_of_val(indices.as_ref()) as u64
+                };
+                if let Some(left) = remaining_bytes.checked_sub(bytes)
+                    && self.prepare_indices(id, indices, device)
+                {
+                    self.direct[scope].counts.insert(id, Measurement::default());
+                    remaining_bytes = left;
+                } else if !shared && Some(id) != primary {
+                    self.indices.remove(&id);
+                }
+            }
+            if !self.direct[scope].counts.is_empty() {
+                self.direct[scope].view = Some(view.entity);
+                self.prepare_variants(view.pipelines.iter().copied(), cache, None);
             }
         }
-        if !self.c2_counts.is_empty() {
-            self.c2_view = Some(view);
-            self.prepare_variants(pipelines, cache, None);
-        }
+    }
+
+    /// The existing single-source C3 selection takes priority for that source.
+    pub fn legacy_source(&self, view: Entity) -> Option<AssetId<Mesh>> {
+        self.primary
+            .filter(|&(owner, _)| owner == view)
+            .map(|(_, source)| source)
     }
 
     fn prepare_indices(
@@ -253,22 +287,32 @@ impl PairedShadowCards {
         ))
     }
 
-    /// Physical indexed commands issued for each selected C2 source on the capture frame.
-    pub fn c2_measurements(
+    /// Physical indexed commands issued for each source in main C2 or C3.
+    pub fn cascade_measurements(
         &self,
+        cascade: u32,
     ) -> impl Iterator<Item = (u64, Entity, AssetId<Mesh>, u64, u64, u64, u64)> + '_ {
-        self.c2_counts.iter().filter_map(|(source, counts)| {
-            let (_, count) = self.indices.get(source)?;
-            Some((
-                self.measure?,
-                self.c2_view?,
-                *source,
-                counts.draws.load(Ordering::Relaxed),
-                counts.triangles.load(Ordering::Relaxed),
-                counts.ns.load(Ordering::Relaxed),
-                u64::from(*count) * 4,
-            ))
-        })
+        self.measure
+            .zip(
+                cascade
+                    .checked_sub(2)
+                    .and_then(|i| self.direct.get(i as usize)),
+            )
+            .into_iter()
+            .flat_map(|(frame, cards)| {
+                cards.counts.iter().filter_map(move |(source, counts)| {
+                    let (_, count) = self.indices.get(source)?;
+                    Some((
+                        frame,
+                        cards.view?,
+                        *source,
+                        counts.draws.load(Ordering::Relaxed),
+                        counts.triangles.load(Ordering::Relaxed),
+                        counts.ns.load(Ordering::Relaxed),
+                        u64::from(*count) * 4,
+                    ))
+                })
+            })
     }
 
     pub(super) fn draw<'w>(
@@ -282,10 +326,9 @@ impl PairedShadowCards {
     ) -> Option<CardDraw<'w>> {
         let (counts, strict) = if self.primary == Some((view, effective)) {
             (&self.counts, false)
-        } else if self.c2_view == Some(view) {
-            (self.c2_counts.get(&effective)?, true)
         } else {
-            return None;
+            let cards = self.direct.iter().find(|cards| cards.view == Some(view))?;
+            (cards.counts.get(&effective)?, true)
         };
         if !matches!(
             item.extra_index(),
@@ -358,7 +401,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn c2_deferral_is_view_owned_and_independent_of_c3_policy() {
+    fn strict_scopes_defer_only_their_views_and_leave_legacy_c3_policy_available() {
         let mut world = World::new();
         let primary = world.spawn_empty().id();
         let c2 = world.spawn_empty().id();
@@ -367,16 +410,28 @@ mod tests {
         for primary_bind_at_draw in [false, true] {
             let mut cards = PairedShadowCards::new(primary_bind_at_draw);
             cards.primary = Some((primary, source));
-            cards.c2_view = Some(c2);
-            cards.c2_counts.insert(source, Measurement::default());
+            cards.direct[0].view = Some(c2);
+            cards.direct[0]
+                .counts
+                .insert(source, Measurement::default());
             assert_eq!(cards.defers_pipeline(primary), primary_bind_at_draw);
             assert!(cards.defers_pipeline(c2));
+            assert!(!cards.defers_pipeline(unrelated));
+            assert_eq!(cards.legacy_source(primary), Some(source));
+            assert_eq!(cards.legacy_source(c2), None);
+            cards.direct[1].view = Some(primary);
+            cards.direct[1]
+                .counts
+                .insert(source, Measurement::default());
+            assert!(cards.defers_pipeline(primary));
             assert!(!cards.defers_pipeline(unrelated));
             cards.begin(Some(source), |id| id == source, Some(1));
             assert!(!cards.defers_pipeline(primary));
             assert!(!cards.defers_pipeline(c2));
-            assert!(cards.c2_counts.is_empty());
-            assert_eq!(cards.c2_measurements().count(), 0);
+            assert!(cards.direct[0].counts.is_empty());
+            assert!(cards.direct[1].counts.is_empty());
+            assert_eq!(cards.cascade_measurements(2).count(), 0);
+            assert_eq!(cards.cascade_measurements(3).count(), 0);
         }
     }
 }
