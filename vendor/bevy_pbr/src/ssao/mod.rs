@@ -50,6 +50,10 @@ use tracing::{error, info, warn};
 /// Plugin for screen space ambient occlusion.
 pub struct ScreenSpaceAmbientOcclusionPlugin;
 
+/// Opt in to cooperative guide loading in the depth-derived half-resolution AO resolve.
+#[derive(Resource)]
+pub struct TileDepthAoReconstructionGuides;
+
 impl ScreenSpaceAmbientOcclusionPlugin {
     /// Returns whether the device meets the renderer's storage texture requirement.
     pub fn is_supported(device: &RenderDevice) -> bool {
@@ -403,6 +407,7 @@ struct SsaoPipelines {
     reconstruct_half_shader: Handle<Shader>,
     depth_format: TextureFormat,
     capture_guides: bool,
+    tile_depth_reconstruction_guides: bool,
 }
 
 impl FromWorld for SsaoPipelines {
@@ -413,6 +418,8 @@ impl FromWorld for SsaoPipelines {
         let capture_guides = world
             .get_resource::<ScreenSpaceAmbientOcclusionReadback>()
             .is_some_and(ScreenSpaceAmbientOcclusionReadback::guides_enabled);
+        let tile_depth_reconstruction_guides =
+            world.contains_resource::<TileDepthAoReconstructionGuides>();
 
         // Detect the depth format support
         let render_adapter = world.resource::<RenderAdapter>();
@@ -636,6 +643,7 @@ impl FromWorld for SsaoPipelines {
             reconstruct_half_shader: load_embedded_asset!(world, "reconstruct_half.wesl"),
             depth_format,
             capture_guides,
+            tile_depth_reconstruction_guides,
         }
     }
 }
@@ -930,6 +938,9 @@ fn prepare_ssao_pipelines(
                 }
                 if ssao_settings.depth_normals {
                     shader_defs.push("AO_DEPTH_NORMALS".into());
+                    if pipeline.tile_depth_reconstruction_guides {
+                        shader_defs.push("AO_TILED_GUIDES".into());
+                    }
                 }
                 pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
                     label: Some("ssao_reconstruct_half_pipeline".into()),
@@ -1004,7 +1015,9 @@ fn prepare_ssao_bind_groups(
             if *reported_geometry != Some((entity, normal_attachment)) {
                 info!(
                     ?entity,
-                    normal_attachment, "VBAO geometry bound from native depth"
+                    normal_attachment,
+                    tiled_guides = pipelines.tile_depth_reconstruction_guides,
+                    "VBAO geometry bound from native depth"
                 );
                 *reported_geometry = Some((entity, normal_attachment));
             }
