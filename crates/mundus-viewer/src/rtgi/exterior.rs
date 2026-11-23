@@ -798,10 +798,7 @@ mod tests {
             color: [1.; 3],
             alpha: mundus_world::BaseAlpha::Mask { cutoff: 0.5 },
         };
-        for (present, expected) in [
-            (false, MaterialMatch::Empty),
-            (true, MaterialMatch::Ambiguous),
-        ] {
+        for present in [false, true] {
             let mut plan = Plan::new(root, 0, 0, region, source.clone());
             assert_eq!(
                 plan.advance(
@@ -813,7 +810,10 @@ mod tests {
                 ),
                 Ok(true)
             );
-            assert_eq!(plan.admission.material, expected);
+            assert!(matches!(
+                (present, plan.admission.material),
+                (false, MaterialMatch::Empty) | (true, MaterialMatch::Ambiguous)
+            ));
             assert!(plan.admission.set.current());
             reprepare(&mut stream, &space, page);
             assert!(!plan.admission.set.current());
