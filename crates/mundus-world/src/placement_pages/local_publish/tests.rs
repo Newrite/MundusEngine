@@ -1,3 +1,5 @@
+use mundus_vfs::publish_delta;
+
 use super::persistent::{PackedPlacementSource, PlacementResolveBudget};
 use super::*;
 use crate::placement_overrides::{PlacementOverride, key};

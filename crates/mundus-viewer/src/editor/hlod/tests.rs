@@ -107,7 +107,7 @@ fn held_pack_lock_keeps_editor_updates_live_and_withdrawn_publish_cancels() {
 }
 
 #[test]
-fn undo_supersedes_source_backed_move_while_placement_publish_is_locked() {
+fn undo_supersedes_source_backed_move_while_placement_catalog_is_locked() {
     const SPACE: &str = "courtyard";
     const ID: &str = "sculpture-west";
     let directory = tempfile::tempdir().unwrap();
@@ -155,9 +155,10 @@ fn undo_supersedes_source_backed_move_while_placement_publish_is_locked() {
     assert!(caches.next().is_none());
     let active = cache.join("active.idx");
     let original_catalog = fs::read(&active).unwrap();
-    let lock_path = cache.join("publish.lock");
-    let held = open_lock(&lock_path);
-    held.lock().unwrap();
+    let catalog_gate = cache.join("catalog.lock");
+    let held = open_lock(&catalog_gate);
+    held.lock_shared().unwrap();
+    let publisher_gate = open_lock(&cache.join("publish.lock"));
 
     assert!(
         app.world_mut()
@@ -166,16 +167,27 @@ fn undo_supersedes_source_backed_move_while_placement_publish_is_locked() {
             .set_placement_pose(SPACE, ID, moved)
             .unwrap()
     );
-    let wait_started = Instant::now();
     let before = app.world().resource::<Updates>().0;
-    // Let the tiny real warm resolve reach the held publisher gate and
-    // keep updating while it waits. No direct page offer participates.
+    // The shared catalog gate permits the warm read and prevents atomic
+    // replacement. Observing the Move holding the separate publisher lock
+    // proves it reached publication, past the old last cancellation check.
     wait_until(&mut app, |editor| {
-        matches!(
+        if !matches!(
             &editor.hlod.as_ref().unwrap().worker,
             Some((request, Worker::Source(_))) if request.sequence > previous.sequence
-        ) && wait_started.elapsed() >= Duration::from_millis(150)
+        ) {
+            return false;
+        }
+        match publisher_gate.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => true,
+            Ok(()) => {
+                publisher_gate.unlock().unwrap();
+                false
+            }
+            Err(error) => panic!("could not inspect placement publisher lock: {error}"),
+        }
     });
+    app.update();
     assert!(app.world().resource::<Updates>().0 > before + 1);
     let moved_request = app
         .world()
@@ -196,7 +208,7 @@ fn undo_supersedes_source_backed_move_while_placement_publish_is_locked() {
             .is_some_and(|published| published.index.request().sequence > moved_request.sequence)
     });
     assert!(matches!(
-        open_lock(&lock_path).try_lock(),
+        open_lock(&catalog_gate).try_lock(),
         Err(TryLockError::WouldBlock)
     ));
     assert_eq!(fs::read(&active).unwrap(), original_catalog);
