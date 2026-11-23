@@ -440,7 +440,7 @@ pub struct CookedShadowUpload {
     pub raster: Option<CookedShadowRaster>,
 }
 
-/// Offline native restoration of the static atlas before consumer integration.
+/// Offline native restoration of the immutable static atlas.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CookedShadowRestore {
@@ -861,10 +861,16 @@ impl Overrides {
         if let Some(lod) = &settings.static_shadow_lod {
             if let Some(restore) = &lod.cooked_restore
                 && (restore.pack.as_os_str().is_empty()
-                    || !lod.cooked_upload.and_then(|upload| upload.raster)
-                        .is_some_and(|raster| raster.receiver.is_none()))
+                    || !lod
+                        .cooked_upload
+                        .and_then(|upload| upload.raster)
+                        .is_some_and(|raster| {
+                            raster
+                                .receiver
+                                .is_none_or(|receiver| receiver.early_complete_c3)
+                        }))
             {
-                return Err("cooked shadow restore requires an isolated pack and the cooked raster layout without a receiver override".into());
+                return Err("cooked shadow restore requires an isolated pack and the cooked raster layout; only the complete C3 receiver is supported".into());
             }
             if let Some(upload) = lod.cooked_upload
                 && (!upload.texel_meters.is_finite()

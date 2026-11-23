@@ -1,10 +1,8 @@
 //! Live validity of the entire immutable packed writer domain.
 
-use super::{Early, Upload};
+use super::{AuthoredAssets, Early, SourceInputs};
 use crate::{
-    geometry::MeshStream,
-    render::shadow_lod::{tile_payload::CasterAlpha, tile_upload::CasterArena},
-    stream::Stream,
+    geometry::MeshStream, render::shadow_lod::tile_payload::CasterAlpha, stream::Stream,
     texture::TextureStream,
 };
 use bevy::{
@@ -313,7 +311,7 @@ impl Removed<'_, '_> {
 }
 
 pub(super) fn check(
-    upload: Res<Upload>,
+    sources: SourceInputs,
     mut early: ResMut<Early>,
     stream: Extract<Res<Stream>>,
     geometry: Extract<Res<MeshStream>>,
@@ -324,22 +322,22 @@ pub(super) fn check(
     mut removed: Extract<Removed>,
     mut material_events: Extract<MessageReader<AssetEvent<StandardMaterial>>>,
 ) {
-    let Some(scene) = &upload.wanted else { return };
-    if early.authority.select(&scene.placements, scene.room) {
+    let Some(scene) = sources.writer_source() else {
+        return;
+    };
+    if early.authority.select(scene.placements, scene.room) {
         early.writers = Writers::default();
         early.draft = None;
         early.ready = None;
         early.revision = None;
     }
-    if !early.authority.current(&scene.placements, scene.room) {
+    if !early.authority.current(scene.placements, scene.room) {
         return;
     }
-    let source = &scene.placements;
-    early.asset_wait = upload
-        .resident
-        .as_ref()
-        .filter(|arena| Arc::ptr_eq(arena.source.placements(), source))
-        .and_then(|arena| asset_wait(arena, &geometry, textures.as_deref()));
+    let source = scene.placements;
+    early.asset_wait = scene
+        .assets
+        .and_then(|assets| asset_wait(assets, &geometry, textures.as_deref()));
     let retained_page =
         |page, root| stream.packed_shadow_page_root(source, scene.room, page) == Some(root);
     let registries =
@@ -461,23 +459,30 @@ pub(super) fn check(
 // Inspect the arena's logical asset variants, including ones whose writer pages
 // are dormant. The leases already carry their trust across scene selection.
 fn asset_wait(
-    arena: &CasterArena,
+    assets: AuthoredAssets<'_>,
     geometry: &MeshStream,
     textures: Option<&TextureStream>,
 ) -> Option<&'static str> {
-    if arena
-        .meshes
-        .keys()
-        .any(|variant| geometry.shadow_mesh_bytes_tainted(variant.slot))
-    {
+    let tainted_mesh = |slot| geometry.shadow_mesh_bytes_tainted(slot);
+    let tainted_alpha =
+        |slot| textures.is_some_and(|stream| stream.shadow_tail_bytes_tainted(slot));
+    let (mesh, alpha) = match assets {
+        AuthoredAssets::Live(arena) => (
+            arena
+                .meshes
+                .keys()
+                .any(|variant| tainted_mesh(variant.slot)),
+            arena.alpha.keys().copied().any(tainted_alpha),
+        ),
+        AuthoredAssets::Restored(caster) => (
+            caster.mesh_slots.iter().copied().any(tainted_mesh),
+            caster.alpha_slots.iter().copied().any(tainted_alpha),
+        ),
+    };
+    if mesh {
         return Some("current packed caster mesh bytes changed");
     }
-    if textures.is_some_and(|textures| {
-        arena
-            .alpha
-            .keys()
-            .any(|&slot| textures.shadow_tail_bytes_tainted(slot))
-    }) {
+    if alpha {
         return Some("current packed caster alpha bytes changed");
     }
     None

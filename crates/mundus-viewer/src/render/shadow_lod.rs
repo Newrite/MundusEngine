@@ -89,8 +89,12 @@ pub(super) struct PrepareShadowLods;
 
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
     depth_probe::install(app);
-    if let Some(upload) = policy.cooked_upload && policy.cooked_restore.is_none() {
-        tile_runtime::install(app, upload);
+    if let Some(upload) = policy.cooked_upload {
+        if policy.cooked_restore.is_some() {
+            tile_runtime::install_restored_receiver(app, upload);
+        } else {
+            tile_runtime::install(app, upload);
+        }
     }
     crate::geometry::shadow::install(app, &policy);
     if policy.far_cascade_lods {

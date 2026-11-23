@@ -1,37 +1,46 @@
 //! Complete fixed-sun authored depth, selected before stock C3 queueing.
 
-use super::{
-    super::{tile_coverage::WorldBounds, tile_payload::CasterAlpha, tile_receiver::ReceiverTable},
-    Upload,
-};
+use super::Upload;
 use crate::{
-    config::CookedShadowReceiver,
+    config::{CookedShadowReceiver, CookedShadowUpload},
     geometry::MeshStream,
+    render::shadow_lod::{
+        tile_coverage::{ReceiverFootprint, WorldBounds},
+        tile_payload::CasterAlpha,
+        tile_producer::PackedTileProducer,
+        tile_receiver::ReceiverTable,
+        tile_restore::{
+            Restore, RestoreOwnerExtract, RestoredAtlasKey, RestoredCasterSource,
+            early_receiver_buffer_bytes,
+        },
+        tile_upload::CasterArena,
+    },
     stream::{CertifiedPackedShadowDraw, PackedShadowProofBudget, Stream},
     texture::TextureStream,
 };
 use bevy::{
     app::SubApp,
     camera::visibility::{NoFrustumCulling, RenderLayers},
-    ecs::world::EntityRef,
+    ecs::{system::SystemParam, world::EntityRef},
     pbr::{
-        CoveredShadowCasters, PlanarWaterCapture, PlanarWaterReceiver, ShadowOverlayView,
-        StaticShadowDepthGeneration, StaticShadowSeed, ViewLightEntities,
-        offer_static_shadow_depth, withdraw_static_shadow_depth,
+        CoveredShadowCasters, ExtractedDirectionalLight, LightEntity, PlanarWaterCapture,
+        PlanarWaterReceiver, ShadowOverlayView, StaticShadowDepthGeneration, StaticShadowSeed,
+        ViewLightEntities, offer_static_shadow_depth, withdraw_static_shadow_depth,
     },
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderStartup, RenderSystems,
         camera::ExtractedCamera,
         render_resource::{
-            BindGroup, Buffer, BufferDescriptor, BufferUsages, RenderPipeline, TextureView,
+            BindGroup, Buffer, BufferDescriptor, BufferUsages, RenderPipeline, TextureId,
+            TextureView,
         },
         renderer::{RenderDevice, RenderQueue},
         sync_world::MainEntity,
         view::ExtractedView,
     },
 };
-use mundus_world::{BaseAlpha, PlacementPageId};
+use mundus_world::{BaseAlpha, PlacementPageId, PlacementPages};
 use std::{
     mem::size_of,
     num::{NonZeroU32, NonZeroU64},
@@ -44,9 +53,15 @@ mod authority;
 
 use authority::{Authority, ProofFailure, Writer, Writers};
 
-pub(super) fn install(render: &mut SubApp, policy: CookedShadowReceiver) {
+pub(super) fn install(
+    render: &mut SubApp,
+    settings: CookedShadowUpload,
+    policy: CookedShadowReceiver,
+    restored: bool,
+) {
     render
         .insert_resource(Early {
+            settings,
             policy,
             pipeline: None,
             resolve: [None, None],
@@ -60,21 +75,32 @@ pub(super) fn install(render: &mut SubApp, policy: CookedShadowReceiver) {
             member_wait: None,
             asset_wait: None,
             last_result: None,
+            restored_submission: 0,
+            restored_reader: None,
         })
         .add_systems(RenderStartup, prepare_pipeline)
-        .add_systems(
-            ExtractSchedule,
-            (authority::check, collect).chain().after(super::extract),
-        )
         .add_systems(Render, choose.in_set(RenderSystems::PrepareViews));
+    let certificate = (authority::check, collect).chain();
+    if restored {
+        render.add_systems(ExtractSchedule, certificate.after(RestoreOwnerExtract));
+        render.add_systems(
+            Render,
+            acknowledge_restored
+                .after(RenderSystems::Render)
+                .before(RenderSystems::Cleanup),
+        );
+    } else {
+        render.add_systems(ExtractSchedule, certificate.after(super::extract));
+    }
 }
 
 #[derive(Resource)]
 struct Early {
+    settings: CookedShadowUpload,
     policy: CookedShadowReceiver,
     pipeline: Option<RenderPipeline>,
     resolve: [Option<Resolve>; 2],
-    source: Option<(u64, Entity)>,
+    source: Option<(SourceGeneration, Entity)>,
     revision: Option<u64>,
     room_layers: RenderLayers,
     draft: Option<Draft>,
@@ -84,6 +110,63 @@ struct Early {
     member_wait: Option<&'static str>,
     asset_wait: Option<&'static str>,
     last_result: Option<Result<bool, &'static str>>,
+    restored_submission: u64,
+    restored_reader: Option<(RestoredAtlasKey, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceGeneration {
+    Live(u64),
+    Restored(TextureId),
+}
+
+#[derive(Clone, Copy)]
+enum AuthoredAssets<'a> {
+    Live(&'a CasterArena),
+    Restored(&'a RestoredCasterSource),
+}
+
+struct WriterSource<'a> {
+    placements: &'a Arc<PlacementPages>,
+    room: Entity,
+    eye: Option<Entity>,
+    generation: Option<SourceGeneration>,
+    assets: Option<AuthoredAssets<'a>>,
+}
+
+#[derive(SystemParam)]
+struct SourceInputs<'w> {
+    live: Option<Res<'w, Upload>>,
+    restored: Option<Res<'w, Restore>>,
+}
+
+impl SourceInputs<'_> {
+    fn writer_source(&self) -> Option<WriterSource<'_>> {
+        if let Some(upload) = &self.live {
+            let scene = upload.wanted.as_ref()?;
+            let arena = upload
+                .resident
+                .as_ref()
+                .filter(|arena| Arc::ptr_eq(arena.source.placements(), &scene.placements));
+            return Some(WriterSource {
+                placements: &scene.placements,
+                room: scene.room,
+                eye: upload.eye,
+                generation: arena
+                    .and(upload.producer.as_ref())
+                    .map(|producer| SourceGeneration::Live(producer.identity().0)),
+                assets: arena.map(AuthoredAssets::Live),
+            });
+        }
+        let proof = self.restored.as_ref()?.proof_source()?;
+        Some(WriterSource {
+            placements: proof.caster.source.placements(),
+            room: proof.room,
+            eye: Some(proof.eye),
+            generation: Some(SourceGeneration::Restored(proof.texture)),
+            assets: Some(AuthoredAssets::Restored(proof.caster)),
+        })
+    }
 }
 
 struct Draft {
@@ -109,25 +192,33 @@ fn collect(
     materials: Extract<Res<Assets<StandardMaterial>>>,
     textures: Extract<Option<Res<TextureStream>>>,
     certificate_budget: Extract<Res<PackedShadowProofBudget>>,
-    upload: Res<Upload>,
+    sources: SourceInputs,
     mut early: ResMut<Early>,
 ) {
+    if sources.restored.is_some() {
+        early.restored_submission = early
+            .restored_submission
+            .checked_add(1)
+            .expect("restored shadow submission serial");
+    }
     let inputs = (|| {
-        let arena = upload.resident.as_ref()?;
-        let scene = upload.wanted.as_ref()?;
-        if !Arc::ptr_eq(arena.source.placements(), &scene.placements) {
+        let source = sources.writer_source()?;
+        if early.asset_wait.is_some() || !early.authority.current(source.placements, source.room) {
             return None;
         }
-        if early.asset_wait.is_some() || !early.authority.current(&scene.placements, scene.room) {
-            return None;
-        }
-        let eye = upload.eye?;
-        let generation = upload.producer.as_ref()?.identity().0;
-        let space = &scene.placements.space().id;
-        let pages = stream.cooked_shadow_pages(space, scene.room, &scene.placements, eye)?;
-        Some((arena, scene.room, generation, stream.layers(space), pages))
+        let eye = source.eye?;
+        let generation = source.generation?;
+        let space = &source.placements.space().id;
+        let pages = stream.cooked_shadow_pages(space, source.room, source.placements, eye)?;
+        Some((
+            source.assets?,
+            source.room,
+            generation,
+            stream.layers(space),
+            pages,
+        ))
     })();
-    let Some((arena, room, generation, layers, pages)) = inputs else {
+    let Some((assets, room, generation, layers, pages)) = inputs else {
         early.ready = None;
         early.revision = None;
         early.draft = None;
@@ -154,8 +245,12 @@ fn collect(
     let per_group =
         (3 * (size_of::<Writer>() + size_of::<MainEntity>() + 2 * size_of::<Entity>())) as u64;
     let old_registry = per_group.saturating_mul(early.writers.draws.len() as u64);
-    let limit = u64::from(upload.settings.packet_bytes.get())
-        .saturating_sub(arena.packet_bytes())
+    let published_packet_bytes = match assets {
+        AuthoredAssets::Live(arena) => arena.packet_bytes(),
+        AuthoredAssets::Restored(_) => 0,
+    };
+    let limit = u64::from(early.settings.packet_bytes.get())
+        .saturating_sub(published_packet_bytes)
         .saturating_sub(certificate_budget.used_bytes())
         .saturating_sub(old_registry)
         / per_group;
@@ -306,7 +401,7 @@ fn collect(
                 .expect("complete authored C3 writer scan");
             if pages.revision() == revision && !draft.casters.is_empty() {
                 info!(
-                    generation,
+                    ?generation,
                     revision,
                     groups = draft.casters.len(),
                     poses = draft.poses,
@@ -384,9 +479,15 @@ fn choose(world: &mut World) {
         return;
     }
     let outcome = world.resource_scope(|world, mut early: Mut<Early>| {
-        world.resource_scope(|world, mut upload: Mut<Upload>| {
-            prepare(world, &mut early, &mut upload)
-        })
+        if world.contains_resource::<Upload>() {
+            world.resource_scope(|world, mut upload: Mut<Upload>| {
+                prepare(world, &mut early, DepthSource::Live(&mut upload))
+            })
+        } else {
+            world.resource_scope(|world, mut restore: Mut<Restore>| {
+                prepare(world, &mut early, DepthSource::Restored(&mut restore))
+            })
+        }
     });
     let result = match outcome {
         Ok((generation, camera, seed, mirror)) => {
@@ -409,6 +510,12 @@ fn choose(world: &mut World) {
             Err(reason) => info!(reason, "complete authored C3 retained stock before queue"),
         }
         early.last_result = Some(result);
+    }
+}
+
+fn acknowledge_restored(mut early: ResMut<Early>, mut restore: ResMut<Restore>) {
+    if let Some((key, submission)) = early.restored_reader.take() {
+        restore.acknowledge_reader(key, submission);
     }
 }
 
@@ -452,22 +559,81 @@ type Offer = (
     Option<(Entity, StaticShadowSeed)>,
 );
 
+enum DepthSource<'a> {
+    Live(&'a mut Upload),
+    Restored(&'a mut Restore),
+}
+
+enum DepthReceiver<'a> {
+    Live {
+        arena: &'a CasterArena,
+        producer: &'a mut PackedTileProducer,
+    },
+    Restored {
+        restore: &'a mut Restore,
+        key: RestoredAtlasKey,
+        light: &'a ExtractedDirectionalLight,
+    },
+}
+
+impl DepthReceiver<'_> {
+    fn table(
+        &mut self,
+        footprint: &ReceiverFootprint,
+        submission: u64,
+        byte_limit: usize,
+    ) -> Option<(TextureView, ReceiverTable)> {
+        match self {
+            Self::Live { arena, producer } => {
+                producer.receiver(footprint, arena, submission, byte_limit)
+            }
+            Self::Restored {
+                restore,
+                key,
+                light,
+            } => restore.receiver(*key, light, footprint, submission, byte_limit),
+        }
+    }
+}
+
 fn prepare(
     world: &mut World,
     early: &mut Early,
-    upload: &mut Upload,
+    source: DepthSource<'_>,
 ) -> Result<Offer, &'static str> {
-    let (Some(owner), Some(sun), Some(scene), Some(rays), Some(arena), Some(producer)) = (
-        upload.eye,
-        upload.sun,
-        upload.wanted.as_ref(),
-        upload.projected_rays,
-        upload.resident.as_ref(),
-        upload.producer.as_mut(),
-    ) else {
-        return Err("whole authored atlas producer or scene is pending");
+    let (owner, sun, room, placements, expected) = match &source {
+        DepthSource::Live(upload) => {
+            let (Some(owner), Some(sun), Some(scene), Some(producer), Some(_)) = (
+                upload.eye,
+                upload.sun,
+                upload.wanted.as_ref(),
+                upload.producer.as_ref(),
+                upload.resident.as_ref(),
+            ) else {
+                return Err("whole authored atlas producer or scene is pending");
+            };
+            (
+                owner,
+                sun,
+                scene.room,
+                &scene.placements,
+                SourceGeneration::Live(producer.identity().0),
+            )
+        }
+        DepthSource::Restored(restore) => {
+            let proof = restore
+                .proof_source()
+                .ok_or("restored authored C3 atlas is not ready")?;
+            (
+                proof.eye,
+                proof.sun,
+                proof.room,
+                proof.caster.source.placements(),
+                SourceGeneration::Restored(proof.texture),
+            )
+        }
     };
-    if !early.authority.current(&scene.placements, scene.room) {
+    if !early.authority.current(placements, room) {
         return Err("whole authored writer source is no longer current");
     }
     if let Some(reason) = early.asset_wait {
@@ -480,14 +646,19 @@ fn prepare(
     {
         return Err("complete source requires hardware directional unclipped depth");
     }
-    if upload.current_rays != Some(rays) {
-        return Err("authored sun differs from the rasterized atlas");
+    if let DepthSource::Live(upload) = &source {
+        if upload.projected_rays.is_none() || upload.current_rays != upload.projected_rays {
+            return Err("authored sun differs from the rasterized atlas");
+        }
+        if !upload
+            .producer
+            .as_ref()
+            .is_some_and(PackedTileProducer::complete)
+        {
+            return Err("whole authored atlas has unpublished tiles");
+        }
     }
-    if !producer.complete() {
-        return Err("whole authored atlas has unpublished tiles");
-    }
-    let (revision, atlas) = producer.identity();
-    if early.source != Some((revision, scene.room)) {
+    if early.source != Some((expected, room)) {
         return Err("current authored placement membership does not own the atlas");
     }
     if let Some(reason) = early.member_wait {
@@ -500,7 +671,7 @@ fn prepare(
     let camera = camera(world, owner).ok_or("current primary camera is unavailable")?;
     let primary =
         c3(world, camera, sun, &early.room_layers).ok_or("current primary C3 is unavailable")?;
-    let mirror = world
+    let mut mirror = world
         .get::<PlanarWaterReceiver>(camera)
         .map(|receiver| receiver.0)
         .and_then(|link| {
@@ -508,30 +679,95 @@ fn prepare(
             (world.get::<PlanarWaterCapture>(camera)?.0 == link).then_some(camera)
         })
         .and_then(|camera| Some((camera, c3(world, camera, sun, &early.room_layers)?)));
+    let bounds = placements.space().bounds;
+    let bounds = WorldBounds::new(bounds.min.map(f64::from), bounds.max.map(f64::from))
+        .ok_or("cooked world bounds are invalid")?;
+    let started = Instant::now();
+    let (generation, grid, source_bytes, submission, mut receiver) = match source {
+        DepthSource::Live(upload) => {
+            let (Some(arena), Some(producer), Some(rays)) = (
+                upload.resident.as_ref(),
+                upload.producer.as_mut(),
+                upload.projected_rays,
+            ) else {
+                return Err("whole authored atlas producer is pending");
+            };
+            let grid = arena
+                .payloads
+                .coverage()
+                .grid()
+                .ok_or("cooked light grid is unavailable")?
+                .clone();
+            let (revision, atlas) = producer.identity();
+            let generation = StaticShadowDepthGeneration {
+                revision: NonZeroU64::new(revision).ok_or("invalid atlas generation")?,
+                atlas,
+                rays,
+            };
+            (
+                generation,
+                grid,
+                arena.body_bytes.saturating_add(producer.reserved_bytes()),
+                upload.submission,
+                DepthReceiver::Live { arena, producer },
+            )
+        }
+        DepthSource::Restored(restore) => {
+            let Some(LightEntity::Directional { light_entity, .. }) =
+                world.get::<LightEntity>(primary.view)
+            else {
+                return Err("restored C3 has no current physical sun");
+            };
+            let light = world
+                .get::<ExtractedDirectionalLight>(*light_entity)
+                .ok_or("restored C3 has no current extracted sun")?;
+            mirror = mirror.filter(|(_, view)| {
+                matches!(
+                    world.get::<LightEntity>(view.view),
+                    Some(LightEntity::Directional { light_entity: mirror_light, .. })
+                        if mirror_light == light_entity
+                )
+            });
+            let restored = restore
+                .ready(owner, sun, light)
+                .ok_or("restored C3 no longer matches the current sun and raster bias")?;
+            let key = restored.key;
+            if expected != SourceGeneration::Restored(key.texture) {
+                return Err("restored C3 physical generation changed");
+            }
+            // Restore installs once. Its unmoving texture ID is the physical generation.
+            let generation = StaticShadowDepthGeneration {
+                revision: NonZeroU64::MIN,
+                atlas: key.texture,
+                rays: restored.identity.raster_sun_bits,
+            };
+            let submission = early.restored_submission;
+            let grid = restored.grid.clone();
+            let source_bytes = restored.atlas_bytes;
+            (
+                generation,
+                grid,
+                source_bytes,
+                submission,
+                DepthReceiver::Restored {
+                    restore,
+                    key,
+                    light,
+                },
+            )
+        }
+    };
     let policy = early.policy;
-    let bytes = 2 * (u64::from(policy.table_bytes.get()) + 80);
-    if arena
-        .body_bytes
-        .saturating_add(producer.reserved_bytes())
-        .saturating_add(bytes)
-        > u64::from(upload.settings.gpu_bytes.get())
-    {
+    let resolve_bytes = early_receiver_buffer_bytes(policy.table_bytes.get());
+    if source_bytes.saturating_add(resolve_bytes) > u64::from(early.settings.gpu_bytes.get()) {
         return Err("complete C3 resolve exceeds the arena byte ceiling");
     }
-    let started = Instant::now();
     let budget = Duration::from_micros(u64::from(policy.prepare_budget_us.get()));
     let pipeline = early
         .pipeline
         .as_ref()
         .ok_or("complete C3 resolve pipeline is unavailable")?;
-    let grid = arena
-        .payloads
-        .coverage()
-        .grid()
-        .ok_or("cooked light grid is unavailable")?;
-    let bounds = scene.placements.space().bounds;
-    let bounds = WorldBounds::new(bounds.min.map(f64::from), bounds.max.map(f64::from))
-        .ok_or("cooked world bounds are invalid")?;
+    let mut requested = false;
     let mut seed = |view: ShadowOverlayView, resolve: &mut Option<Resolve>| {
         if started.elapsed() >= budget {
             return None;
@@ -539,15 +775,18 @@ fn prepare(
         let clip = Mat4::from_cols_array(&view.clip_from_world.map(f32::from_bits));
         let (footprint, inverse) = grid.stock_layer_footprint(clip, view.size, bounds)?;
         let tiles = NonZeroU32::new(u32::try_from(footprint.tiles().count()).ok()?)?;
-        let (depth, table) = producer.receiver(
-            &footprint,
-            arena,
-            upload.submission,
-            policy.table_bytes.get() as usize,
-        )?;
-        let inputs = resolve
-            .as_mut()?
-            .bind(world, pipeline, atlas, &depth, table, inverse, view.size);
+        requested = true;
+        let (depth, table) =
+            receiver.table(&footprint, submission, policy.table_bytes.get() as usize)?;
+        let inputs = resolve.as_mut()?.bind(
+            world,
+            pipeline,
+            generation.atlas,
+            &depth,
+            table,
+            inverse,
+            view.size,
+        );
         (started.elapsed() < budget).then(|| StaticShadowSeed {
             view,
             covered: covered.clone(),
@@ -557,14 +796,16 @@ fn prepare(
         })
     };
     let [primary_buffers, mirror_buffers] = &mut early.resolve;
-    let main = seed(primary, primary_buffers)
-        .ok_or("whole atlas did not cover the current primary C3 within budget")?;
-    let mirror = mirror.and_then(|(camera, view)| Some((camera, seed(view, mirror_buffers)?)));
-    let generation = StaticShadowDepthGeneration {
-        revision: NonZeroU64::new(revision).ok_or("invalid atlas generation")?,
-        atlas,
-        rays,
-    };
+    let main = seed(primary, primary_buffers);
+    let mirror = main
+        .as_ref()
+        .and(mirror)
+        .and_then(|(camera, view)| Some((camera, seed(view, mirror_buffers)?)));
+    if requested && let DepthReceiver::Restored { key, .. } = receiver {
+        // A table attempt may have reserved readers even when the view falls back.
+        early.restored_reader = Some((key, submission));
+    }
+    let main = main.ok_or("whole atlas did not cover the current primary C3 within budget")?;
     Ok((generation, camera, main, mirror))
 }
 

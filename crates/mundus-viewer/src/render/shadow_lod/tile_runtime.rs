@@ -10,7 +10,11 @@ use super::{
     tile_transfer::WriteBudget,
     tile_upload::{ArenaUploader, CasterArena},
 };
-use crate::{Pilot, config::CookedShadowUpload, stream::Stream};
+use crate::{
+    Pilot,
+    config::{CookedShadowReceiver, CookedShadowUpload},
+    stream::Stream,
+};
 use bevy::{
     app::SubApp,
     core_pipeline::{Core3d, Core3dSystems},
@@ -75,22 +79,39 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
     }
     if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver) {
         if receiver.early_complete_c3 {
-            app.insert_resource(crate::stream::PackedShadowProofBudget::new(u64::from(
-                settings.packet_bytes.get(),
-            )))
-            .add_systems(
-                PostUpdate,
-                (
-                    crate::geometry::track_authored_mesh_changes,
-                    crate::texture::track_authored_image_changes,
-                )
-                    .after(bevy::asset::AssetEventSystems),
-            );
-            early::install(app.sub_app_mut(RenderApp), receiver);
+            install_early_receiver(app, settings, receiver, false);
         } else {
             optics::install(app.sub_app_mut(RenderApp), receiver);
         }
     }
+}
+
+pub(super) fn install_restored_receiver(app: &mut App, settings: CookedShadowUpload) {
+    if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver)
+        && receiver.early_complete_c3
+    {
+        install_early_receiver(app, settings, receiver, true);
+    }
+}
+
+fn install_early_receiver(
+    app: &mut App,
+    settings: CookedShadowUpload,
+    receiver: CookedShadowReceiver,
+    restored: bool,
+) {
+    app.insert_resource(crate::stream::PackedShadowProofBudget::new(u64::from(
+        settings.packet_bytes.get(),
+    )))
+    .add_systems(
+        PostUpdate,
+        (
+            crate::geometry::track_authored_mesh_changes,
+            crate::texture::track_authored_image_changes,
+        )
+            .after(bevy::asset::AssetEventSystems),
+    );
+    early::install(app.sub_app_mut(RenderApp), settings, receiver, restored);
 }
 
 #[derive(Clone)]
