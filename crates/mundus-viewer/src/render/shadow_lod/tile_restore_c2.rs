@@ -18,6 +18,7 @@ use mundus_vfs::Vfs;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
+    time::{Duration, Instant},
 };
 
 #[derive(SystemSet, Clone, Debug, Eq, Hash, PartialEq)]
@@ -99,10 +100,11 @@ pub(super) struct WorkingSet {
     revision: NonZeroU64,
     ready: bool,
     body: Option<Body>,
-    pending: Option<Write>,
+    pending: BTreeMap<TileCoord, Write>,
     last_issue: Option<u32>,
     rejected: Option<&'static str>,
     reported_read_limit: bool,
+    read_budget: BodyReadBudget,
     body_reads: u64,
     discarded_bodies: u64,
     pressure_evictions: u64,
@@ -128,12 +130,75 @@ impl Body {
 }
 
 struct Write {
-    tile: TileCoord,
+    layer: u32,
     demand_revision: NonZeroU64,
     app_frame: u32,
     job_id: Option<u64>,
     // The command must be moved to the native queue fence before publication.
     encoded: Option<EncodedTile>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReadWindow {
+    pub(super) burst_bytes: u64,
+    pub(super) duration: Duration,
+}
+
+enum BodyReadBudget {
+    Cumulative(u64),
+    Window {
+        policy: ReadWindow,
+        // Byte-nanoseconds retain fractional refill credit between updates.
+        credit: u128,
+        updated: Instant,
+    },
+}
+
+impl BodyReadBudget {
+    fn new(initial_bytes: u64, window: Option<ReadWindow>, now: Instant) -> Self {
+        match window {
+            None => Self::Cumulative(initial_bytes),
+            Some(policy) => Self::Window {
+                policy,
+                credit: u128::from(initial_bytes) * policy.duration.as_nanos(),
+                updated: now,
+            },
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        match self {
+            Self::Cumulative(bytes) => *bytes,
+            Self::Window { policy, credit, .. } => (*credit / policy.duration.as_nanos()) as u64,
+        }
+    }
+
+    fn charge(&mut self, bytes: u64, now: Instant) -> bool {
+        match self {
+            Self::Cumulative(available) => {
+                let Some(next) = available.checked_sub(bytes) else {
+                    return false;
+                };
+                *available = next;
+            }
+            Self::Window {
+                policy,
+                credit,
+                updated,
+            } => {
+                let period = policy.duration.as_nanos();
+                let elapsed = now.saturating_duration_since(*updated).min(policy.duration);
+                let burst = u128::from(policy.burst_bytes);
+                *credit = (*credit + burst * elapsed.as_nanos()).min(burst * period);
+                *updated = (*updated).max(now);
+                let Some(next) = credit.checked_sub(u128::from(bytes) * period) else {
+                    return false;
+                };
+                *credit = next;
+            }
+        }
+        true
+    }
 }
 
 impl WorkingSet {
@@ -146,10 +211,15 @@ impl WorkingSet {
             resident_slots = plan.layout.layers(),
             atlas_bytes = plan.layout.bytes(),
             gpu_staging_bytes = plan.staging_bytes,
+            in_flight_limit = plan.c2_in_flight,
             cpu_body_bytes = plan.layer_bytes,
             remaining_body_read_bytes = plan.remaining_read,
+            body_read_window_ms = ?plan.c2_read_window.map(|window| window.duration.as_millis()),
+            body_read_burst_bytes = ?plan.c2_read_window.map(|window| window.burst_bytes),
             "C2 packed shadow residency admitted"
         );
+        let read_budget =
+            BodyReadBudget::new(plan.remaining_read, plan.c2_read_window, Instant::now());
         Ok(Self {
             plan,
             atlas,
@@ -161,10 +231,11 @@ impl WorkingSet {
             revision: NonZeroU64::MIN,
             ready: false,
             body: None,
-            pending: None,
+            pending: BTreeMap::new(),
             last_issue: None,
             rejected: None,
             reported_read_limit: false,
+            read_budget,
             body_reads: 0,
             discarded_bodies: 0,
             pressure_evictions: 0,
@@ -182,12 +253,10 @@ impl WorkingSet {
     }
 
     pub(super) fn acknowledge_after_submit(&mut self) {
-        if let Some(encoded) = self
-            .pending
-            .as_mut()
-            .and_then(|pending| pending.encoded.take())
-        {
-            self.atlas.acknowledge_after_submit(encoded);
+        for upload in self.pending.values_mut() {
+            if let Some(encoded) = upload.encoded.take() {
+                self.atlas.acknowledge_after_submit(encoded);
+            }
         }
     }
 
@@ -223,9 +292,9 @@ impl WorkingSet {
                 app_frame, occupied = self.required_layers(), resident_layers = self.resident.len(),
                 retained_layers = self.resident.len() - self.required_layers(),
                 capacity = self.plan.layout.layers(), body_reads = self.body_reads,
-                body_read_bytes = self.body_reads * self.plan.layer_bytes,
+                body_read_bytes = self.body_reads.saturating_mul(self.plan.layer_bytes),
                 discarded_bodies = self.discarded_bodies, pressure_evictions = self.pressure_evictions,
-                reader_wait_frames = self.reader_wait_frames,
+                reader_wait_frames = self.reader_wait_frames, in_flight = self.pending.len(),
                 total_uploads = self.uploads, uploaded_bytes = self.uploads * self.plan.layer_bytes,
                 caster_raster_jobs = 0, bitwise_readbacks = 0,
                 "C2 packed shadow working set published");
@@ -284,69 +353,68 @@ impl WorkingSet {
             resident_layers = self.resident.len(), capacity = self.plan.layout.layers(),
             active_layers = active, retained_layers = self.resident.len() - active,
             reused_layers = reused, missing_layers = wanted.as_ref().map_or(0, BTreeSet::len) - active,
-            body_reads = self.body_reads, body_read_bytes = self.body_reads * self.plan.layer_bytes,
+            body_reads = self.body_reads, body_read_bytes = self.body_reads.saturating_mul(self.plan.layer_bytes),
             pressure_evictions = self.pressure_evictions, reader_wait_frames = self.reader_wait_frames,
+            in_flight = self.pending.len(),
             "C2 packed shadow working set demand");
         self.wanted = wanted;
         Ok(())
     }
 
     fn poll_fences(&mut self, app_frame: u32) -> Status<()> {
-        let mut rejected = false;
-        self.atlas
-            .apply_completions(&self.plan.coverage, |_, _, _, published| {
-                rejected |= !published;
-            });
-        if rejected {
-            return Err("C2 restored tile lost current coverage before its fence".into());
+        let mut rejected = None;
+        let pending = &mut self.pending;
+        let resident = &mut self.resident;
+        let wanted = self.wanted.as_ref();
+        let revision = self.revision;
+        let texture = self.atlas.texture_id();
+        self.atlas.apply_completions(
+            &self.plan.coverage,
+            |tile, layer, _, published| match take_completion(pending, tile, layer, published) {
+                Ok(write) => {
+                    let active = wanted.is_some_and(|wanted| wanted.contains(&tile));
+                    let last_use = if active { revision } else { write.demand_revision };
+                    resident.insert(tile, last_use);
+                    info!(?texture, tile_x = tile.x, tile_y = tile.y,
+                        layer, issued_frame = write.app_frame, fence_frame = app_frame,
+                        job_id = ?write.job_id, retained = true, active, resident_layers = resident.len(),
+                        issued_revision = write.demand_revision.get(), demand_revision = revision.get(),
+                        in_flight = pending.len(), "C2 packed shadow layer completed");
+                }
+                Err(reason) => {
+                    rejected.get_or_insert(reason);
+                }
+            },
+        );
+        if let Some(reason) = rejected {
+            return Err(reason.into());
         }
         if let Some(retired) = self.retiring
             && self.atlas.has_free_layer()
         {
             self.retiring = None;
-            info!(texture = ?self.atlas.texture_id(), app_frame,
-                victim_x = retired.x, victim_y = retired.y,
-                "C2 packed shadow pressure retirement fence released");
+            info!(
+                ?texture,
+                app_frame,
+                victim_x = retired.x,
+                victim_y = retired.y,
+                "C2 packed shadow pressure retirement fence released"
+            );
         }
-        let Some(write) = self.pending.as_ref() else {
-            return Ok(());
-        };
-        let Some(layer) = self.atlas.published_tile(write.tile, &self.plan.coverage) else {
-            return Ok(());
-        };
-        let write = self.pending.take().expect("published C2 write");
-        let active = self
-            .wanted
-            .as_ref()
-            .is_some_and(|wanted| wanted.contains(&write.tile));
-        let last_use = if active {
-            self.revision
-        } else {
-            write.demand_revision
-        };
-        self.resident.insert(write.tile, last_use);
-        info!(texture = ?self.atlas.texture_id(), tile_x = write.tile.x, tile_y = write.tile.y,
-            layer = layer.layer, issued_frame = write.app_frame, fence_frame = app_frame,
-            job_id = ?write.job_id, retained = true, active, resident_layers = self.resident.len(),
-            issued_revision = write.demand_revision.get(), demand_revision = self.revision.get(),
-            "C2 packed shadow layer completed");
         Ok(())
     }
 
     fn issue(&mut self, ctx: &mut RenderContext, app_frame: u32, capture: bool) -> Status<()> {
-        if self.pending.is_some() || self.last_issue == Some(app_frame) {
-            return Ok(());
-        }
         let Some(Body::Buffered(tile, _)) = self.body.as_ref() else {
             return Ok(());
         };
-        if self
-            .wanted
-            .as_ref()
-            .is_none_or(|wanted| !wanted.contains(tile))
-        {
+        // The GPU limit must not hold the only CPU buffer across a cut.
+        if !self.needs_tile(*tile) {
             self.body = None;
             self.discarded_bodies += 1;
+            return Ok(());
+        }
+        if self.pending.len() >= self.plan.c2_in_flight || self.last_issue == Some(app_frame) {
             return Ok(());
         }
         let tile = *tile;
@@ -370,18 +438,22 @@ impl WorkingSet {
             return Ok(()); // Retiring layers are fenced. Keep the authenticated body.
         };
         self.body = None;
-        self.pending = Some(Write {
+        let previous = self.pending.insert(
             tile,
-            demand_revision: self.revision,
-            app_frame,
-            job_id,
-            encoded: Some(encoded),
-        });
+            Write {
+                layer: encoded.stage().layer(),
+                demand_revision: self.revision,
+                app_frame,
+                job_id,
+                encoded: Some(encoded),
+            },
+        );
+        debug_assert!(previous.is_none());
         self.last_issue = Some(app_frame);
         self.uploads += 1;
         info!(texture = ?self.atlas.texture_id(), tile_x = tile.x, tile_y = tile.y, app_frame,
             job_id = ?job_id, upload_bytes = self.plan.layer_bytes,
-            in_flight = 1, resident_layers = self.resident.len(),
+            in_flight = self.pending.len(), resident_layers = self.resident.len(),
             depth_pixels = self.plan.layer_bytes / 4, "C2 packed shadow layer encoded");
         Ok(())
     }
@@ -416,30 +488,43 @@ impl WorkingSet {
         !waiting_for_reader
     }
 
+    fn needs_tile(&self, tile: TileCoord) -> bool {
+        self.wanted
+            .as_ref()
+            .is_some_and(|wanted| wanted.contains(&tile))
+            && !self.resident.contains_key(&tile)
+            && !self.pending.contains_key(&tile)
+    }
+
     fn start_read(&mut self, derived: &Vfs, app_frame: u32) {
-        let queued = self.pending.as_ref().map(|write| write.tile);
-        let Some(tile) = self.wanted.as_ref().and_then(|wanted| {
-            wanted
-                .iter()
-                .copied()
-                .find(|tile| Some(*tile) != queued && !self.resident.contains_key(tile))
-        }) else {
+        let Some(tile) = self
+            .wanted
+            .iter()
+            .flatten()
+            .copied()
+            .find(|&tile| self.needs_tile(tile))
+        else {
             return;
         };
         let layer_bytes = self.plan.layer_bytes;
-        let Some(remaining) = self.plan.remaining_read.checked_sub(layer_bytes) else {
+        // Charge before initiating I/O. Neither a cut nor a discarded body
+        // refunds a read that may have reached the VFS.
+        if !self.read_budget.charge(layer_bytes, Instant::now()) {
             if !self.reported_read_limit {
                 self.reported_read_limit = true;
                 info!(app_frame, texture = ?self.atlas.texture_id(),
-                    remaining_body_read_bytes = self.plan.remaining_read, layer_bytes,
+                    remaining_body_read_bytes = self.read_budget.remaining(), layer_bytes,
+                    windowed = self.plan.c2_read_window.is_some(), body_reads = self.body_reads,
                     "C2 packed shadow body read grant exhausted");
             }
             return;
-        };
-        // Charge before initiating I/O. A turn may discard the result, but it
-        // may already have been read and is never refunded.
-        self.plan.remaining_read = remaining;
-        self.body_reads += 1;
+        }
+        self.body_reads = self.body_reads.saturating_add(1);
+        if std::mem::take(&mut self.reported_read_limit) {
+            info!(app_frame, texture = ?self.atlas.texture_id(),
+                remaining_body_read_bytes = self.read_budget.remaining(), body_reads = self.body_reads,
+                "C2 packed shadow body read window resumed");
+        }
         let record = self.plan.atlas_record.clone();
         let vfs = derived.clone();
         let task = IoTaskPool::get().spawn(async move {
@@ -451,6 +536,24 @@ impl WorkingSet {
         });
         self.body = Some(Body::Reading(tile, task));
     }
+}
+
+fn take_completion(
+    pending: &mut BTreeMap<TileCoord, Write>,
+    tile: TileCoord,
+    layer: u32,
+    published: bool,
+) -> Result<Write, &'static str> {
+    if !published {
+        return Err("C2 restored tile lost current coverage before its fence");
+    }
+    let Some(write) = pending.remove(&tile) else {
+        return Err("C2 restore fence has no matching pending coordinate");
+    };
+    if write.layer != layer || write.encoded.is_some() {
+        return Err("C2 restore fence does not own the submitted layer");
+    }
+    Ok(write)
 }
 
 fn refresh_active(
@@ -513,7 +616,7 @@ mod tests {
         tile_atlas::{AtlasLayout, LightDepthRange, StageUnavailable, TileAtlas},
         tile_coverage::{TileGrid, WorldBounds},
     };
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
 
     #[test]
     fn working_set_counts_only_certified_occupied_rows_and_never_truncates() {
@@ -636,5 +739,94 @@ mod tests {
         assert_eq!(load.layer(), old_layer);
         assert!(atlas.receiver_table(&current, 3, &coverage, 10).is_some());
         assert!(atlas.receiver_table(&old_view, 3, &coverage, 10).is_none());
+    }
+
+    #[test]
+    fn staggered_c2_fences_publish_current_tiles_before_an_off_demand_write() {
+        let grid = Arc::new(TileGrid::new([0., 0., -1.], 1., 16, 64).unwrap());
+        let [old, first, second, spare] = [0, 1, 2, 3].map(|x| TileCoord { x, y: 0 });
+        let mut coverage = TilePages::for_packed_depth(4, 64, grid.clone(), 3, 512);
+        for (id, tile) in [old, first, second, spare].into_iter().enumerate() {
+            let x = 8. + 16. * f64::from(tile.x);
+            coverage
+                .set_bounded_page(
+                    id,
+                    WorldBounds::new([x, 8., -1.], [x + 1., 9., 1.]).unwrap(),
+                    false,
+                )
+                .unwrap();
+        }
+        coverage.finish_catalog().unwrap();
+        let layout = AtlasLayout::new(16, 3, 3, 1 << 20).unwrap();
+        let mut atlas = TileAtlas::new(grid.clone(), layout, 3 * 512).unwrap();
+        let reserve = |atlas: &mut TileAtlas, tile| {
+            let mut time = Duration::ZERO;
+            atlas.reserve(
+                tile,
+                LightDepthRange::new(-20., 20.).unwrap(),
+                &coverage,
+                None,
+                &mut time,
+            )
+        };
+        let revision = NonZeroU64::MIN;
+        let mut pending = BTreeMap::new();
+        let stages = [old, first, second].map(|tile| {
+            let stage = reserve(&mut atlas, tile).unwrap();
+            pending.insert(
+                tile,
+                Write {
+                    layer: stage.layer(),
+                    demand_revision: revision,
+                    app_frame: 1,
+                    job_id: None,
+                    encoded: None,
+                },
+            );
+            stage
+        });
+        assert!(matches!(
+            reserve(&mut atlas, spare),
+            Err(StageUnavailable::AtlasFull)
+        ));
+        let [old_stage, first_stage, second_stage] = stages;
+        let current = grid
+            .receiver_footprint(&[[24., 8., 0.], [40., 8., 0.]], 1.)
+            .unwrap();
+        for (tile, stage) in [(second, second_stage), (first, first_stage)] {
+            let layer = stage.layer();
+            let published = atlas.acknowledge(stage, &coverage, true);
+            assert!(take_completion(&mut pending, tile, layer, published).is_ok());
+        }
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key(&old));
+        assert!(atlas.receiver_table(&current, 3, &coverage, 8).is_some());
+        let old_layer = old_stage.layer();
+        let published = atlas.acknowledge(old_stage, &coverage, true);
+        assert!(take_completion(&mut pending, old, old_layer, published).is_ok());
+        assert!(take_completion(&mut pending, old, old_layer, true).is_err());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn body_read_window_refills_fractionally_with_a_finite_burst() {
+        let start = Instant::now();
+        let window = ReadWindow {
+            burst_bytes: 10,
+            duration: Duration::from_millis(100),
+        };
+        let mut budget = BodyReadBudget::new(7, Some(window), start);
+        assert!(budget.charge(7, start));
+        assert!(!budget.charge(1, start + Duration::from_millis(5)));
+        assert!(budget.charge(1, start + Duration::from_millis(10)));
+        assert!(budget.charge(10, start + Duration::from_secs(20)));
+        assert!(!budget.charge(1, start + Duration::from_secs(20)));
+        assert!(!budget.charge(11, start + Duration::from_secs(21)));
+        assert_eq!(budget.remaining(), 10);
+
+        let mut old = BodyReadBudget::new(7, None, start);
+        assert!(old.charge(7, start));
+        assert!(!old.charge(1, start + Duration::from_secs(20)));
+        assert_eq!(old.remaining(), 0);
     }
 }

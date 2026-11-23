@@ -1,5 +1,6 @@
 pub(crate) mod lighting;
 pub(crate) mod quality;
+pub(crate) mod texture_retention;
 
 use bevy::{
     camera::{Exposure, PerspectiveProjection},
@@ -69,6 +70,8 @@ pub struct Overrides {
     pub texture: BudgetOverrides,
     #[serde(deserialize_with = "specified")]
     pub texture_read_ahead: Option<bool>,
+    #[serde(deserialize_with = "optional_object")]
+    texture_retention: Option<texture_retention::TextureRetention>,
     #[serde(deserialize_with = "specified")]
     pub static_mesh_batch_gpu_bytes: Option<u64>,
     #[serde(deserialize_with = "specified")]
@@ -481,6 +484,12 @@ pub struct CookedShadowRestore {
     pub mode: CookedShadowRestoreMode,
     /// Restore the exact current C2 footprint within this physical layer cap.
     pub c2_resident_layers: Option<NonZeroU32>,
+    /// Maximum independently fenced C2 uploads. The physical allowance can
+    /// admit fewer. An omitted value preserves serial submission.
+    pub c2_in_flight_layers: Option<NonZeroU32>,
+    /// Replenish the C2 I/O bucket over this duration. Read bytes set the
+    /// burst and the refill per interval. Omit for the cumulative grant.
+    pub c2_read_window_ms: Option<NonZeroU32>,
 }
 
 /// A simultaneously owned primary C2 atlas with its own packed grid and cap.
@@ -501,6 +510,8 @@ impl CookedShadowC2Restore {
         let raster = upload.raster?;
         let early = raster.receiver.filter(|receiver| receiver.early_complete_c3)?;
         if c3.c2_resident_layers.is_some()
+            || c3.c2_in_flight_layers.is_some()
+            || c3.c2_read_window_ms.is_some()
             || c3.mode != CookedShadowRestoreMode::Fenced
             || self.source.c2_resident_layers.is_none()
             || self.source.shadow_tail_retention_bytes.is_some()
@@ -610,6 +621,7 @@ pub struct Settings {
     pub placement_page_jobs: usize,
     pub texture: Budgets,
     pub texture_read_ahead: bool,
+    pub texture_retention: Option<texture_retention::TextureRetention>,
     pub mesh: Budgets,
     pub terrain: Budgets,
     pub terrain_coarse_jobs: usize,
@@ -709,6 +721,7 @@ impl Overrides {
                 .texture_read_ahead
                 .or(file.texture_read_ahead)
                 .unwrap_or(true),
+            texture_retention: self.texture_retention.or(file.texture_retention),
             mesh: self.mesh.resolve(file.mesh),
             mesh_schedule_budget_us: self
                 .mesh_schedule_budget_us
@@ -987,6 +1000,12 @@ impl Overrides {
                     && restore.mode != CookedShadowRestoreMode::Fenced
             }) {
                 return Err("current C2 atlas residency requires fenced restore mode".into());
+            }
+            if lod.cooked_restore.as_ref().is_some_and(|restore| {
+                restore.c2_resident_layers.is_none()
+                    && (restore.c2_in_flight_layers.is_some() || restore.c2_read_window_ms.is_some())
+            }) {
+                return Err("C2 upload and read window settings require C2 residency".into());
             }
             if let Some(restore) = &lod.cooked_restore
                 && (restore.pack.as_os_str().is_empty()
