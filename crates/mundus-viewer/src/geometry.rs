@@ -102,21 +102,21 @@ impl SpatialLods {
     pub(crate) fn planar_choice(
         &self,
         source: AssetId<Mesh>,
-        pixels: u32,
+        pixels_per_meter: f64,
         cooked: &std::collections::HashSet<AssetId<Mesh>>,
     ) -> Option<(usize, usize, AssetId<Mesh>)> {
-        let (source_tier, _, _) = self
+        let (source_tier, _, source_error) = self
             .levels
             .iter()
             .flatten()
             .find(|(_, id, _)| *id == source)?;
-        if !cooked.contains(&source) {
+        if !pixels_per_meter.is_finite() || pixels_per_meter <= 0.0 || !cooked.contains(&source) {
             return None;
         }
         self.levels.iter().flatten().find_map(|&(tier, id, error)| {
             (tier.level > source_tier.level
                 && cooked.contains(&id)
-                && error * pixels as f32 <= self.diameter)
+                && (f64::from(*source_error) + f64::from(error)) * pixels_per_meter <= 1.0)
                 .then_some((source_tier.level, tier.level, id))
         })
     }

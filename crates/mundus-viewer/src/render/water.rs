@@ -145,7 +145,6 @@ pub(crate) fn forward_capture_policy(
 ) -> Result<ForwardCapturePolicy, Box<dyn std::error::Error>> {
     use mundus_vfs::{Mount, Vfs};
     use std::{io, path::PathBuf};
-    use mundus_vfs::{Mount, Vfs};
 
     const KEY: &str = "settings/planar-forward-capture.json";
     #[derive(serde::Deserialize)]

@@ -129,6 +129,32 @@ impl TextureView {
         })
     }
 
+    /// The color LOD estimate models a centered, symmetric perspective frustum.
+    /// Only accept the actual capture projection when its X/Y rows match that model.
+    pub(crate) fn planar_culling_volume(&self, projection: Mat4) -> Option<CullingVolume> {
+        let mut volume = self.culling_volume()?;
+        let x = projection.row(0);
+        let y = projection.row(1);
+        let focal_x = f64::from(x.x) * f64::from(self.size.x) * 0.5;
+        let focal_y = f64::from(y.y) * f64::from(self.size.y) * 0.5;
+        let tolerance = volume.focal * 16.0 * f64::from(f32::EPSILON);
+        if !projection.is_finite()
+            || x.y != 0.
+            || x.z != 0.
+            || x.w != 0.
+            || y.x != 0.
+            || y.z != 0.
+            || y.w != 0.
+            || projection.row(3) != -Vec4::Z
+            || (focal_x - volume.focal).abs() > tolerance
+            || (focal_y - volume.focal).abs() > tolerance
+        {
+            return None;
+        }
+        volume.focal = volume.focal.max(focal_x).max(focal_y);
+        Some(volume)
+    }
+
     pub fn main(eye: Transform, size: UVec2) -> Self {
         let size = size.max(UVec2::ONE).as_vec2();
         Self {
@@ -230,6 +256,40 @@ pub(crate) struct CullingVolume {
 }
 
 impl CullingVolume {
+    /// Upper bound on a projected displacement in the uncropped reflected image.
+    /// Both endpoints are inside the batch's cooked all-tier world AABB.
+    pub(crate) fn planar_pixels_per_meter(&self, bounds: [Vec3; 2]) -> Option<f64> {
+        let [min, max] = bounds.map(|v| v.as_dvec3());
+        if !min.is_finite()
+            || !max.is_finite()
+            || !min.cmple(max).all()
+            || self.outside_crop(bounds)
+        {
+            return None;
+        }
+        let center = min.midpoint(max);
+        let half = (max - min) * 0.5;
+        let offset = center - self.eye;
+        let pad = 64.0 * f64::from(f32::EPSILON) * (offset.abs() + half).max_element().max(1.0);
+        if let Some((origin, normal)) = self.entrance
+            && normal.dot(center - origin) - normal.abs().dot(half) <= pad
+        {
+            return None;
+        }
+        let closest = self.depth.dot(offset) - self.depth.abs().dot(half) - pad;
+        if closest <= self.near {
+            return None;
+        }
+        // For q=x/z, |Δq| ≤ (|Δx| + max|q| |Δz|) / min(z).
+        // The row bounds combine into a conservative Euclidean pixel distance.
+        let row = |axis: DVec3| {
+            let extent = axis.dot(offset).abs() + axis.abs().dot(half) + pad;
+            axis.length() + extent / closest * self.depth.length()
+        };
+        let bound = self.focal / closest * row(self.right).hypot(row(self.up));
+        (bound.is_finite() && bound > 0.0).then_some(bound)
+    }
+
     /// Keep nearby casters detailed even when their triangles are outside the
     /// color frustum. Use the nearest point of the draw and one member's span.
     pub(crate) fn draw_pixels(
@@ -371,6 +431,45 @@ impl CullingVolume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_uses_full_perspective_error_at_the_crop_edge() {
+        let volume = TextureView::main(Transform::IDENTITY, UVec2::new(900, 600))
+            .culling_volume()
+            .unwrap();
+        let edge = volume.crop.max.x as f64 * 100.0 / volume.focal;
+        let bounds = [
+            Vec3::new(edge as f32 - 0.02, 0.0, -101.0),
+            Vec3::new(edge as f32 + 1.0, 1.0, -99.0),
+        ];
+        let bound = volume.planar_pixels_per_meter(bounds).unwrap();
+        // Endpoints on opposite sides of the screen edge have an uncropped displacement.
+        let a = DVec3::new(edge, 0.1, -100.0);
+        let b = DVec3::new(edge + 0.8, 0.6, -99.5);
+        let screen = |p: DVec3| p.truncate() * (-volume.focal / p.z);
+        assert!(screen(b).distance(screen(a)) <= bound * a.distance(b));
+        assert!(
+            volume
+                .planar_pixels_per_meter([
+                    Vec3::new(500.0, 0.0, -101.0),
+                    Vec3::new(501.0, 1.0, -99.0)
+                ])
+                .is_none()
+        );
+        assert!(
+            volume
+                .planar_pixels_per_meter([-Vec3::ONE, Vec3::ONE])
+                .is_none()
+        );
+        let reflected = TextureView::reflected(Transform::IDENTITY, UVec2::new(900, 600), 0.8, 0.)
+            .culling_volume()
+            .unwrap();
+        assert!(
+            reflected
+                .planar_pixels_per_meter([Vec3::new(-1., -1., -100.), Vec3::new(1., 1., -98.)])
+                .is_none()
+        );
+    }
 
     #[test]
     fn near_plane_crossing_outside_the_crop_uses_only_the_shadow_bound() {

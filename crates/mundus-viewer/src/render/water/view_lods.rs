@@ -76,7 +76,7 @@ fn extract(
                 demand: demand.revision,
                 tiers: meshes.planar_tier_signature(),
             },
-            view.culling_volume()?,
+            view.planar_culling_volume(camera.clip_from_view())?,
         ))
     })();
     let Some((snapshot, volume)) = snapshot else {

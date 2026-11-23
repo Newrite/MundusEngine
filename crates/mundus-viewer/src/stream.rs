@@ -301,7 +301,7 @@ struct StaticDraws {
     start: usize,
     counts: Vec<u32>,
     lods: Vec<Option<SpatialDraw>>,
-    planar_poses: Vec<std::sync::Weak<[bevy::math::Affine3A]>>,
+    planar_poses: Vec<draw_lod::PlanarPoses>,
     reserved_bytes: u64,
 }
 
@@ -748,24 +748,28 @@ impl Stream {
                     let Some(spatial) = draws.static_draws.lod(draw) else {
                         continue;
                     };
-                    let pixels =
-                        view.draw_pixels(spatial.bounds, spatial.widths, spatial.diameter, false);
-                    if let Some((from, to, target)) = tiers.planar_choice(source, pixels, cooked) {
-                        if let Some(poses) = draws
-                            .static_draws
-                            .planar_poses
-                            .get(draw - draws.static_draws.start)
-                        {
-                            choices.insert(
-                                entity,
-                                source,
-                                material,
-                                target,
-                                from,
-                                to,
-                                poses.clone(),
-                            );
-                        }
+                    let Some(poses) = draws
+                        .static_draws
+                        .planar_poses
+                        .get(draw - draws.static_draws.start)
+                    else {
+                        continue;
+                    };
+                    let Some(scale) = view.planar_pixels_per_meter(spatial.bounds) else {
+                        continue;
+                    };
+                    if let Some((from, to, target)) =
+                        tiers.planar_choice(source, scale * poses.max_scale, cooked)
+                    {
+                        choices.insert(
+                            entity,
+                            source,
+                            material,
+                            target,
+                            from,
+                            to,
+                            poses.identity.clone(),
+                        );
                     }
                 }
             }
@@ -2452,7 +2456,7 @@ fn spawn_placements(
         if planar_lods && spatial_lod {
             static_draws
                 .planar_poses
-                .push(batch.instances.pose_lifetime());
+                .push(draw_lod::PlanarPoses::new(&batch.instances));
         }
         let mut entity = commands.spawn((
             ChildOf(root),
