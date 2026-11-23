@@ -2802,6 +2802,7 @@ pub fn collect_meshes_for_gpu_building(
 /// All data needed to construct a pipeline for rendering 3D meshes.
 #[derive(Resource, Clone)]
 pub struct MeshPipeline {
+    pub(crate) spot_shadow_fades: bool,
     /// A reference to all the mesh pipeline view layouts.
     pub view_layouts: MeshPipelineViewLayouts,
     pub clustered_forward_buffer_binding_type: BufferBindingType,
@@ -2844,6 +2845,7 @@ fn init_mesh_pipeline(
     render_adapter: Res<RenderAdapter>,
     view_layouts: Res<MeshPipelineViewLayouts>,
     asset_server: Res<AssetServer>,
+    spot_shadow_fades: Option<Res<crate::SpotShadowFades>>,
 ) {
     let shader = load_embedded_asset!(asset_server.as_ref(), "mesh.wesl");
 
@@ -2851,6 +2853,7 @@ fn init_mesh_pipeline(
         render_device.get_supported_read_only_binding_type(CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT);
 
     let res = MeshPipeline {
+        spot_shadow_fades: spot_shadow_fades.is_some(),
         view_layouts: view_layouts.clone(),
         clustered_forward_buffer_binding_type,
         mesh_layouts: MeshLayouts::new(&render_device, &render_adapter),
@@ -3456,6 +3459,9 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         // Let the shader code know that it's running in a mesh pipeline.
         shader_defs.push("MESH_PIPELINE".into());
+        if self.spot_shadow_fades {
+            shader_defs.push("SPOT_SHADOW_FADES".into());
+        }
 
         shader_defs.push("VERTEX_OUTPUT_INSTANCE_INDEX".into());
 

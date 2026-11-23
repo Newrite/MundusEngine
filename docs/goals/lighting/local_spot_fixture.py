@@ -98,6 +98,10 @@ def prepare(directory):
         }
         write_json(directory, f"{name}.json", settings)
     settings["local_spot_shadows"]["active_depth_bytes"] = PLANE_BYTES
+    write_json(directory, "one-plane-fade.json", {
+        **settings,
+        "local_spot_shadows": {**settings["local_spot_shadows"], "fade_ms": 250},
+    })
     settings["lighting"] = {"volumetric_fog": {
         "enabled": True,
         "steps": 32,

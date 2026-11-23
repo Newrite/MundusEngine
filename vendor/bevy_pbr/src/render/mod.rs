@@ -7,6 +7,7 @@ mod mesh_view_bindings;
 mod morph;
 mod shadow_draw_probe;
 mod shadow_tile_overlay;
+mod spot_shadow_fade;
 pub(crate) mod skin;
 
 pub use fog::*;
@@ -18,6 +19,7 @@ pub use mesh_view_bindings::*;
 pub use morph::*;
 pub use shadow_draw_probe::*;
 pub use shadow_tile_overlay::*;
+pub use spot_shadow_fade::{SpotShadowFade, SpotShadowFades};
 pub use skin::{extract_skins, prepare_skins, skins_use_uniform_buffers, SkinUniforms, MAX_JOINTS};
 
 pub const CORE_3D_SHADOW_MAP_FORMAT: wgpu_types::TextureFormat =
