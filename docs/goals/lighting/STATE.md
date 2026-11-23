@@ -1720,3 +1720,65 @@ Release `dbf3749` собрался за 8:30. Один тестовый
   сцено-владельца. Другие источники, полная
   стоимость GI и открытая сцена остаются в работе.
   [Spot report](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/retention-quality-261123-103208-942/gi-spot-proof/comparison.json).
+
+### Повтор зеркала и depth VBAO
+
+CPU `b4bdb5a` подтвердил 341 viewer test, три ignored,
+22 world unit, 29 portal lab и 8 cook editor tests.
+Оба исправленных widget tests и тесты lease/retry
+прошли. Тот же набор повторно прошёл на release
+`83fa808` с `794d155` и измерительным receipt
+фактического D32 geometry input.
+[CPU b4bdb5a](../../../artifacts/lighting/integration-base/cpu-b4bdb5ad30212ff956d3d969df185fce349764d8/tests.log) ·
+[CPU 83fa808](../../../artifacts/lighting/integration-base/release-83fa808055c1bfd87acfd10f99cf2af93b32d1ce/tests.log).
+
+Mirror на `83fa808` прошёл stock receipt с sibling
+slice negative и все stages 34–43. После изменений
+поз, mesh bytes, source и camera/sun восстанавливается
+корректный слой. Маска оставалась на stock. В конце
+11 captures и 106 restores на каждом слое, без
+отказов по copy allowance в этом headless fixture.
+На Coastal ещё нужны реальные время и покрытие
+слоёв со смешанным набором кастеров.
+[Mirror log](../../../artifacts/lighting/integration-base/release-83fa808055c1bfd87acfd10f99cf2af93b32d1ce/depth-vbao-mirror-261123-104710-067/mirror-retention.log).
+
+Depth VBAO на `83fa808` прошёл native image,
+guide replay и геометрические проверки на 960×720
+и 3440×1440. Включались terrain slope, alpha,
+grass и rock under reprojection. В cost 3440×1440
+с native DLAA физическое отсутствие normal attachment
+подтверждено. 205/205 строк на порядок, inclusive
+p95 0,58726/0,68045 мс. Dedicated увеличился
+с 0,22118 до 0,28570 мс. В opaque повтор одного
+режима даёт p95 0,343–0,567 мс, при медиане
+парной разницы 0,026–0,027 мс. Статус бюджета
+`unresolved_repeat_spread`; измеренный p95 выше
+0,45 мс. Сравнить условия exact opaque replay
+и снизить его вариативность на подтверждённой работе,
+не убирать хвосты из приёмочного набора.
+[960](../../../artifacts/lighting/ao-contact/ao-depth-normals-960/report.json) ·
+[3440](../../../artifacts/lighting/ao-contact/ao-depth-normals-3440/report.json) ·
+[Cost](../../../artifacts/lighting/integration-base/release-83fa808055c1bfd87acfd10f99cf2af93b32d1ce/depth-vbao-mirror-261123-104710-067/ao-cost/ao-depth-normals-report.json).
+
+На текущую ветку перенесены `47d8d44` (физическая
+атрибуция atlas tile и точные receiver upload bytes),
+`f36134c` (переиспользование подготовленных stock bin
+ranges и замер только дополнительного seal),
+`e75fc16` с `6b08dfc` (live masked material,
+texture-mip и LOD receipt), `adcc17a` и `bb2c35d`
+(elapsed приоритизация local spot и независимый
+authored GI intent), `a738f14` (границы unknown у
+skinned в существующем mounted GI). Новым сценариям
+нужны точные release и native checks. Переключение
+local shadows пока бинарное, stock spot продолжает
+отрисовывать допущенные карты каждый кадр.
+`a9a4187` / `3a764c2` сохраняют отражённый
+stream demand даже при холодном или отозванном
+источнике. Камера рефлексии создаётся или снова
+включается после подтверждения точного eye/root
+и committed near terrain. Нужен тест реального
+переключения и восстановление по бюджету возраста.
+11 Python ledger и atlas verification tests прошли.
+[Masked receipt](MASKED_SHADOW_RECEIPT.md) ·
+[Local slots](LOCAL_SPOT_SHADOWS.md) ·
+[Skinned](gi/SKIN.md).
