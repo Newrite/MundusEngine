@@ -8,7 +8,7 @@ pub(crate) struct PlanarChoice {
     pub source: AssetId<Mesh>,
     pub target: AssetId<Mesh>,
     pub levels: (usize, usize),
-    material: AssetId<crate::StandardMaterial>,
+    pub(super) material: AssetId<crate::StandardMaterial>,
     poses: Weak<[Affine3A]>,
 }
 
@@ -17,7 +17,7 @@ pub(crate) struct PlanarChoice {
 #[derive(Default, Resource)]
 pub struct PlanarMeshLods {
     owner: Option<(crate::PlanarWaterLink, Mat4, Mat4, UVec2)>,
-    choices: MainEntityHashMap<PlanarChoice>,
+    pub(super) choices: MainEntityHashMap<PlanarChoice>,
 }
 
 impl PlanarMeshLods {
@@ -90,16 +90,23 @@ impl PlanarMeshLods {
         models: &StaticMeshInstanceBuffers,
     ) -> Option<&PlanarChoice> {
         let choice = self.choices.get(&entity)?;
-        let model = models.depth_source(entity)?;
-        (choice.source == source
-            && model.mesh == source
-            && model.material == choice.material
-            && models.matches_cooked_poses(entity, &choice.poses))
-        .then_some(choice)
+        choice.current(entity, source, models).then_some(choice)
     }
 }
 
 impl PlanarChoice {
+    pub(super) fn current(
+        &self,
+        entity: MainEntity,
+        source: AssetId<Mesh>,
+        models: &StaticMeshInstanceBuffers,
+    ) -> bool {
+        self.source == source && models.depth_source(entity).is_some_and(|model| {
+            model.mesh == source && model.material == self.material &&
+                models.matches_cooked_poses(entity, &self.poses)
+        })
+    }
+
     pub(crate) fn geometry<'a>(
         &self,
         meshes: &'a RenderAssets<RenderMesh>,
@@ -126,7 +133,7 @@ impl PlanarChoice {
 pub(crate) struct DrawPlanarMesh;
 impl<P: PhaseItem> RenderCommand<P> for DrawPlanarMesh {
     type Param = (
-        <DrawMesh as RenderCommand<P>>::Param,
+        MeshGeometryParams,
         SRes<PlanarMeshLods>,
         SRes<StaticMeshInstanceBuffers>,
     );
@@ -155,6 +162,76 @@ impl<P: PhaseItem> RenderCommand<P> for DrawPlanarMesh {
                 lods.choice(item.main_entity(), source, &models)?
                     .geometry(meshes, allocator)
             },
+            |_, _, _| {},
         )
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IndexedOperands {
+    pub start: u32,
+    pub end: u32,
+    pub base: u32,
+    pub vertex: (BufferId, u64),
+    pub index: (BufferId, IndexFormat),
+}
+
+pub(crate) fn indexed_operands(
+    meshes: &RenderAssets<RenderMesh>,
+    allocator: &MeshAllocator,
+    mesh: AssetId<Mesh>,
+    static_model: bool,
+) -> Result<IndexedOperands, &'static str> {
+    let prepared = meshes.get(mesh).ok_or("render mesh")?;
+    let RenderMeshBufferInfo::Indexed {
+        count,
+        index_format,
+    } = prepared.buffer_info
+    else {
+        return Err("nonindexed color mesh");
+    };
+    let vertex = allocator
+        .mesh_vertex_slice(&mesh)
+        .ok_or("current vertex slice")?;
+    let index = allocator
+        .mesh_index_slice(&mesh)
+        .ok_or("current index slice")?;
+    let stride = prepared.layout.0.layout().array_stride;
+    let index_width = match index_format {
+        IndexFormat::Uint16 => 2,
+        IndexFormat::Uint32 => 4,
+    };
+    let vertex_end = vertex
+        .range
+        .start
+        .checked_add(prepared.vertex_count)
+        .ok_or("vertex count")?;
+    let index_end = index.range.start.checked_add(count).ok_or("index count")?;
+    if count == 0
+        || prepared.vertex_count == 0
+        || stride == 0
+        || vertex_end > vertex.range.end
+        || index_end > index.range.end
+        || u64::from(vertex_end)
+            .checked_mul(stride)
+            .is_none_or(|end| end > vertex.buffer.size())
+        || u64::from(index_end) * index_width > index.buffer.size()
+    {
+        return Err("current mesh slice bounds");
+    }
+    let (base, vertex_offset) = if static_model {
+        (0, u64::from(vertex.range.start) * stride)
+    } else {
+        (
+            i32::try_from(vertex.range.start).map_err(|_| "base vertex")? as u32,
+            0,
+        )
+    };
+    Ok(IndexedOperands {
+        start: index.range.start,
+        end: index_end,
+        base,
+        vertex: (vertex.buffer.id(), vertex_offset),
+        index: (index.buffer.id(), index_format),
+    })
 }

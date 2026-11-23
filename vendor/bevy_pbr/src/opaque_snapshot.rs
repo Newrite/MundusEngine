@@ -384,7 +384,7 @@ fn matches_mirror(eye: &ExtractedView, mirror: &ExtractedView, plane_height: f32
         && (eye.clip_from_view.y_axis.y - mirror.clip_from_view.y_axis.y).abs() < 1e-4
 }
 
-fn prepare_planar(
+pub(crate) fn prepare_planar(
     mut commands: Commands,
     opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
     mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>,

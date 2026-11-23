@@ -36,7 +36,7 @@ use bevy_render::{
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     material_bind_groups::MaterialBindGroupAllocators,
     mesh::{
-        RenderMesh, RenderMeshBufferInfo,
+        RenderMesh,
         allocator::{MeshAllocator, MeshSlabs},
     },
     occlusion_culling::OcclusionCulling,
@@ -47,7 +47,7 @@ use bevy_render::{
         PreparedBinnedItemKind, TrackedRenderPass, VerifiedIndexedDraw, ViewBinnedRenderPhases,
     },
     render_resource::{
-        BindGroupId, BufferId, CachedRenderPipelineId, CommandEncoderDescriptor, IndexFormat, LoadOp,
+        BindGroupId, CachedRenderPipelineId, CommandEncoderDescriptor, LoadOp,
         PipelineCache, RenderPassDescriptor, StoreOp, TextureId,
     },
     renderer::{PendingCommandBuffers, RenderContext, RenderDevice, ViewQuery},
@@ -282,14 +282,6 @@ impl DirectModelRows<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct IndexedOperands {
-    start: u32,
-    end: u32,
-    base: u32,
-    vertex: (BufferId, u64),
-    index: (BufferId, IndexFormat),
-}
 
 impl Inputs<'_, '_> {
     fn direct_model_rows<P: PlanarItem>(
@@ -484,67 +476,6 @@ impl Inputs<'_, '_> {
         Ok(owners)
     }
 
-    fn indexed_operands(
-        &self,
-        mesh: AssetId<Mesh>,
-        static_model: bool,
-    ) -> Result<IndexedOperands, &'static str> {
-        let prepared = self.meshes.get(mesh).ok_or("render mesh")?;
-        let RenderMeshBufferInfo::Indexed {
-            count,
-            index_format,
-        } = prepared.buffer_info
-        else {
-            return Err("nonindexed color mesh");
-        };
-        let vertex = self
-            .allocator
-            .mesh_vertex_slice(&mesh)
-            .ok_or("current vertex slice")?;
-        let index = self
-            .allocator
-            .mesh_index_slice(&mesh)
-            .ok_or("current index slice")?;
-        let stride = prepared.layout.0.layout().array_stride;
-        let index_width = match index_format {
-            IndexFormat::Uint16 => 2,
-            IndexFormat::Uint32 => 4,
-        };
-        let vertex_end = vertex
-            .range
-            .start
-            .checked_add(prepared.vertex_count)
-            .ok_or("vertex count")?;
-        let index_end = index.range.start.checked_add(count).ok_or("index count")?;
-        if count == 0
-            || prepared.vertex_count == 0
-            || stride == 0
-            || vertex_end > vertex.range.end
-            || index_end > index.range.end
-            || u64::from(vertex_end)
-                .checked_mul(stride)
-                .is_none_or(|end| end > vertex.buffer.size())
-            || u64::from(index_end) * index_width > index.buffer.size()
-        {
-            return Err("current mesh slice bounds");
-        }
-        let (base, vertex_offset) = if static_model {
-            (0, u64::from(vertex.range.start) * stride)
-        } else {
-            (
-                i32::try_from(vertex.range.start).map_err(|_| "base vertex")? as u32,
-                0,
-            )
-        };
-        Ok(IndexedOperands {
-            start: index.range.start,
-            end: index_end,
-            base,
-            vertex: (vertex.buffer.id(), vertex_offset),
-            index: (index.buffer.id(), index_format),
-        })
-    }
-
     fn check_phase<P: PlanarItem>(
         &self,
         world: &World,
@@ -662,13 +593,17 @@ impl Inputs<'_, '_> {
             if instances.is_empty() {
                 return Err("empty instance range");
             }
-            let stock = self.indexed_operands(owner.mesh, model_group.is_some())?;
+            let stock = crate::render::indexed_operands(
+                &self.meshes, &self.allocator, owner.mesh, model_group.is_some(),
+            )?;
             let selected = choices
                 .filter(|_| model_group.is_some())
                 .and_then(|choices| {
                     let choice = choices.choice(entity, owner.mesh, &self.models)?;
                     choice.geometry(&self.meshes, &self.allocator)?;
-                    let replacement = self.indexed_operands(choice.target, true).ok()?;
+                    let replacement = crate::render::indexed_operands(
+                        &self.meshes, &self.allocator, choice.target, true,
+                    ).ok()?;
                     Some((choice, replacement))
                 });
             let physical = selected.map_or(stock, |(_, replacement)| replacement);

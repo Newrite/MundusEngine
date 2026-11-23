@@ -134,10 +134,16 @@ pub(crate) fn enable_forward_capture(app: &mut App, authored_lods: bool) {
     bevy::pbr::install_planar_forward_capture::<bevy_wilderness::streamed::SurfaceMaterial>(app);
 }
 
+pub(crate) fn enable_stock_lods(app: &mut App, apply: bool) {
+    view_lods::install(app);
+    bevy::pbr::install_stock_planar_lods(app, apply);
+}
+
 #[derive(Default)]
 pub(crate) struct ForwardCapturePolicy {
     pub enabled: bool,
     pub authored_lods: bool,
+    pub stock_authored_lods: Option<bool>,
 }
 
 pub(crate) fn forward_capture_policy(
@@ -154,6 +160,7 @@ pub(crate) fn forward_capture_policy(
         enabled: bool,
         #[serde(default)]
         authored_lods: bool,
+        stock_authored_lods: Option<bool>,
     }
 
     // A proof settings pack does not change the mounted world input stamp.
@@ -173,9 +180,13 @@ pub(crate) fn forward_capture_policy(
     if policy.authored_lods && !policy.enabled {
         return Err("planar authored LODs require the verified forward capture".into());
     }
+    if policy.stock_authored_lods.is_some() && policy.enabled {
+        return Err("stock planar LODs require the stock producer".into());
+    }
     Ok(ForwardCapturePolicy {
         enabled: policy.enabled,
         authored_lods: policy.authored_lods,
+        stock_authored_lods: policy.stock_authored_lods,
     })
 }
 

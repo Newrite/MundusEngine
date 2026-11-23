@@ -765,8 +765,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         && (water.screen_reflections || water.planar_height_meters.is_some())
     {
         render::water::install(&mut app, water);
-        if planar_forward.enabled && water.planar_height_meters.is_some() {
-            render::water::enable_forward_capture(&mut app, planar_forward.authored_lods);
+        if water.planar_height_meters.is_some() {
+            if planar_forward.enabled {
+                render::water::enable_forward_capture(&mut app, planar_forward.authored_lods);
+            } else if let Some(apply) = planar_forward.stock_authored_lods {
+                render::water::enable_stock_lods(&mut app, apply);
+            }
         }
     }
     #[cfg(feature = "dlaa")]

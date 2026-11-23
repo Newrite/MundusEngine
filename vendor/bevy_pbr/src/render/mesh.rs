@@ -1,10 +1,12 @@
 mod masked_shadow;
 mod paired_cards;
 mod planar_lods;
+mod stock_planar_lods;
 mod shadow_lods;
 mod static_instances;
 
-pub(crate) use planar_lods::DrawPlanarMesh;
+pub(crate) use planar_lods::{DrawPlanarMesh, indexed_operands};
+pub use stock_planar_lods::{StockPlanarLods, install_stock_planar_lods};
 pub use planar_lods::PlanarMeshLods;
 pub use masked_shadow::PreparedMaskedShadowDraw;
 pub use paired_cards::{PairedShadowCards, PairedShadowView};
@@ -4782,7 +4784,7 @@ pub struct DrawShadowMesh;
 
 impl RenderCommand<Shadow> for DrawShadowMesh {
     type Param = (
-        <DrawMesh as RenderCommand<Shadow>>::Param,
+        MeshGeometryParams,
         Option<SRes<StaticMeshShadowLods>>,
         SRes<RenderMaterialInstances>,
         Option<SRes<PairedShadowCards>>,
@@ -4817,6 +4819,7 @@ impl RenderCommand<Shadow> for DrawShadowMesh {
                     pipelines,
                 )
             },
+            |_, _, _| {},
         )
     }
 }
@@ -4860,30 +4863,43 @@ impl DrawShadowMesh {
     }
 }
 
+type MeshGeometryParams = (
+    SRes<RenderAssets<RenderMesh>>,
+    SRes<RenderMeshInstances>,
+    SRes<IndirectParametersBuffers>,
+    SRes<PipelineCache>,
+    SRes<MeshAllocator>,
+    Option<SRes<PreprocessPipelines>>,
+    SRes<GpuPreprocessingSupport>,
+    SRes<StaticMeshInstanceBuffers>,
+);
+
 impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
-    type Param = (
-        SRes<RenderAssets<RenderMesh>>,
-        SRes<RenderMeshInstances>,
-        SRes<IndirectParametersBuffers>,
-        SRes<PipelineCache>,
-        SRes<MeshAllocator>,
-        Option<SRes<PreprocessPipelines>>,
-        SRes<GpuPreprocessingSupport>,
-        SRes<StaticMeshInstanceBuffers>,
-    );
-    type ViewQuery = Has<PreprocessBindGroups>;
+    type Param = (MeshGeometryParams, Option<SRes<StockPlanarLods>>);
+    type ViewQuery = (Entity, Has<PreprocessBindGroups>);
     type ItemQuery = ();
     #[inline]
     fn render<'w>(
         item: &P,
-        has_preprocess_bind_group: ROQueryItem<Self::ViewQuery>,
+        (view, preprocess): ROQueryItem<Self::ViewQuery>,
         _item_query: Option<()>,
-        params: SystemParamItem<'w, '_, Self::Param>,
+        (params, stock): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        Self::render_geometry(item, has_preprocess_bind_group, params, pass, |_, _, _, _| {
-            None
-        })
+        let phase = stock.as_deref().and_then(|stock| stock.phase::<P>(view));
+        let choice = phase.and_then(|phase| phase.choice(item.main_entity()));
+        Self::render_geometry(
+            item, preprocess, params, pass,
+            |source, meshes, allocator, _| {
+                let choice = choice.filter(|choice| choice.source == source)?;
+                ShadowDrawGeometry::get(choice.target, meshes, allocator)
+            },
+            |mesh, count, instances| {
+                if let Some(phase) = phase {
+                    phase.record(choice, mesh, count, instances);
+                }
+            },
+        )
     }
 }
 
@@ -4901,7 +4917,7 @@ impl DrawMesh {
             preprocess_pipelines,
             preprocessing_support,
             static_instances,
-        ): SystemParamItem<'w, '_, <Self as RenderCommand<P>>::Param>,
+        ): SystemParamItem<'w, '_, MeshGeometryParams>,
         pass: &mut TrackedRenderPass<'w>,
         replacement: impl FnOnce(
             AssetId<Mesh>,
@@ -4909,6 +4925,7 @@ impl DrawMesh {
             &'w MeshAllocator,
             &'w PipelineCache,
         ) -> Option<ShadowDrawGeometry<'w>>,
+        submitted_static: impl FnOnce(AssetId<Mesh>, u32, u32),
     ) -> RenderCommandResult {
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
@@ -4954,6 +4971,9 @@ impl DrawMesh {
         if let Some(instances) = static_range.as_ref()
             && geometry.draw_ready_indexed(pass, instances.clone(), |_| {})
         {
+            if let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info {
+                submitted_static(geometry.id, count, instances.end - instances.start);
+            }
             return RenderCommandResult::Success;
         }
         let vertex_buffer_slice = geometry.vertex;
