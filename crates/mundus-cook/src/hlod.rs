@@ -14,8 +14,7 @@ use mundus_world::hlod::donors::{
     DonorCoverage, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
 };
 use mundus_world::hlod::service::{
-    HlodBuild, HlodProductService, HlodProductTarget, HlodPublicationGrant,
-    HlodPublished,
+    HlodBuild, HlodProductService, HlodProductTarget, HlodPublicationGrant, HlodPublished,
 };
 use mundus_world::hlod::{
     HlodGroupCell, HlodPageProgress, HlodPlacementIndex, HlodReadBudget, HlodRequest, HlodScope,
@@ -312,16 +311,29 @@ impl HlodCookRecipe {
     }
 
     pub fn open_store(&self, output: &Path) -> Result<HlodProductService, WorldError> {
-        HlodProductService::open(
+        HlodProductService::open(output, self.target()?, self.publication_grant())
+    }
+
+    pub fn open_store_if_current(
+        &self,
+        output: &Path,
+        current: impl Fn() -> bool,
+    ) -> Result<HlodProductService, WorldError> {
+        HlodProductService::open_if_current(
             output,
             self.target()?,
-            HlodPublicationGrant {
-                metadata_bytes: self.limits.metadata_bytes.get(),
-                product_bytes: self.limits.product_bytes.get(),
-                staged_product_bytes: self.limits.staged_product_bytes.get(),
-                write_bytes: self.limits.write_bytes.get(),
-            },
+            self.publication_grant(),
+            current,
         )
+    }
+
+    fn publication_grant(&self) -> HlodPublicationGrant {
+        HlodPublicationGrant {
+            metadata_bytes: self.limits.metadata_bytes.get(),
+            product_bytes: self.limits.product_bytes.get(),
+            staged_product_bytes: self.limits.staged_product_bytes.get(),
+            write_bytes: self.limits.write_bytes.get(),
+        }
     }
 
     fn donors(&self) -> DonorRecipe<'_> {

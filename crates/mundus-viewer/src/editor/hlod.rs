@@ -281,14 +281,20 @@ impl Rebuild {
         let pages = pages.clone();
         let recipe = self.recipe.clone();
         let output = self.output.clone();
+        let sequence = self.sequence.clone();
         self.issued = true;
         self.status = "Preparing current HLOD changes".into();
         self.worker = Some((
             request,
             Worker::Cook(AsyncComputeTaskPool::get().spawn(async move {
                 let store = recipe
-                    .open_store(&output)
+                    .open_store_if_current(&output, || {
+                        sequence.load(Ordering::Acquire) == request.sequence
+                    })
                     .map_err(|error| error.to_string())?;
+                if sequence.load(Ordering::Acquire) != request.sequence {
+                    return Err("editor HLOD source request was withdrawn".into());
+                }
                 hlod::prepare_pages(&pages, &recipe, &store, request, None)
                     .map_err(|error| error.to_string())
             })),

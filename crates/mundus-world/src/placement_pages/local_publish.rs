@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mundus_vfs::{DeltaPublication, DeltaPublishStats, Mount, publish_delta};
+use mundus_vfs::{DeltaPublication, DeltaPublishStats, Mount, publish_delta_if_current};
 
 use super::*;
 use crate::placement_overrides::{
@@ -177,7 +177,7 @@ impl Store {
         &mut self,
         edits: &PlacementChanges,
         budget: PlacementPublishBudget,
-        current: impl FnOnce() -> bool,
+        current: impl Fn() -> bool,
         mut loaded: BTreeMap<[i128; 2], BTreeMap<String, Placement>>,
         owner: &str,
         owner_bytes: impl FnOnce(ResourceFingerprint) -> Result<Vec<u8>, WorldError>,
@@ -302,7 +302,7 @@ impl Store {
         if !current() {
             return Err(invalid("placement source changed before page publication"));
         }
-        let stats = publish_delta(
+        let stats = publish_delta_if_current(
             &staged,
             &self.directory,
             DeltaPublication {
@@ -312,10 +312,11 @@ impl Store {
                 removed: &removed.iter().map(String::as_str).collect::<Vec<_>>(),
                 max_written_bytes: budget.published_bytes,
             },
+            &current,
         )
         .map_err(|e| resource_io(&marker, e))?;
         if Some(next_owner) != self.marker {
-            let bodies = packed(&self.directory)?;
+            let bodies = packed_if_current(&self.directory, current)?;
             let published = bodies
                 .resource_fingerprint(&owner, 0)
                 .map_err(|e| resource_io(&owner, e))?
@@ -425,6 +426,12 @@ fn asset(
 
 fn packed(directory: &Path) -> Result<Vfs, WorldError> {
     Mount::packed(directory)
+        .map(|m| Vfs::new(vec![m]))
+        .map_err(|e| resource_io("placement page pack", e))
+}
+
+fn packed_if_current(directory: &Path, current: impl Fn() -> bool) -> Result<Vfs, WorldError> {
+    Mount::packed_if_current(directory, current)
         .map(|m| Vfs::new(vec![m]))
         .map_err(|e| resource_io("placement page pack", e))
 }

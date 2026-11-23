@@ -295,7 +295,7 @@ impl PackedPlacementSource {
             data: budget.source_bytes,
             reads: Default::default(),
         };
-        let result = match Mount::packed(&ctx.directory) {
+        let result = match Mount::packed_if_current(&ctx.directory, &current) {
             Ok(m) => ctx.restore(Vfs::new(vec![m]), &current),
             Err(e) if e.kind() == io::ErrorKind::NotFound => ctx.cold(&current, None),
             Err(e) => Err(resource_io("placement cache catalog", e)),
@@ -691,27 +691,22 @@ impl Resolution<'_> {
         } else {
             (None, Vec::new())
         };
-        let publish = if repair.is_some() {
-            mundus_vfs::repair_private_delta
-        } else {
-            publish_delta
+        let changed: Vec<_> = keys.iter().map(String::as_str).collect();
+        let removed: Vec<_> = removed.iter().map(String::as_str).collect();
+        let delta = DeltaPublication {
+            marker: &key,
+            expected_marker,
+            changed: &changed,
+            removed: &removed,
+            max_written_bytes: self.budget.published_bytes,
         };
-        if !current() {
-            return Err(invalid("placement source changed before bootstrap"));
+        let stats = if repair.is_some() {
+            mundus_vfs::repair_private_delta_if_current(&staged, &self.directory, delta, current)
+        } else {
+            publish_delta_if_current(&staged, &self.directory, delta, current)
         }
-        let stats = publish(
-            &staged,
-            &self.directory,
-            DeltaPublication {
-                marker: &key,
-                expected_marker,
-                changed: &keys.iter().map(String::as_str).collect::<Vec<_>>(),
-                removed: &removed.iter().map(String::as_str).collect::<Vec<_>>(),
-                max_written_bytes: self.budget.published_bytes,
-            },
-        )
         .map_err(|e| resource_io(&key, e))?;
-        let packed = packed(&self.directory)?;
+        let packed = packed_if_current(&self.directory, current)?;
         if stamp(&packed, &key)? != expected {
             return Err(invalid("placement seed superseded before handoff"));
         }
@@ -794,7 +789,7 @@ impl Resolution<'_> {
             .cloned()
             .collect();
         if ids.is_empty() {
-            if stamp(&packed(&self.directory)?, &key)? != saved {
+            if stamp(&packed_if_current(&self.directory, current)?, &key)? != saved {
                 return Err(
                     invalid("placement state was superseded during warm validation").into(),
                 );

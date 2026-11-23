@@ -174,33 +174,44 @@ fn destination(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[derive(Clone, Copy)]
-enum Current<'a> {
+pub(super) enum Current<'a> {
     Unconditional,
     Request(&'a dyn Fn() -> bool),
 }
 
 impl Current<'_> {
-    fn check(self) -> io::Result<()> {
+    pub(super) fn check(self) -> io::Result<()> {
         if let Self::Request(current) = self
             && !current()
         {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "delta source request was withdrawn",
+                "pack source request was withdrawn",
             ));
         }
         Ok(())
     }
 
     fn lock(self, file: &File) -> io::Result<()> {
-        if let Self::Unconditional = self {
-            return file.lock();
+        match self {
+            Self::Unconditional => file.lock(),
+            Self::Request(_) => self.wait_for_lock(|| file.try_lock()),
         }
-        // This lives on the publisher's worker. A held external lock must
-        // not keep a withdrawn request at the head of that worker's queue.
+    }
+
+    pub(super) fn lock_shared(self, file: &File) -> io::Result<()> {
+        match self {
+            Self::Unconditional => file.lock_shared(),
+            Self::Request(_) => self.wait_for_lock(|| file.try_lock_shared()),
+        }
+    }
+
+    fn wait_for_lock(self, attempt: impl Fn() -> Result<(), TryLockError>) -> io::Result<()> {
+        // A held external lock must not keep a withdrawn request at the head
+        // of the caller's work queue.
         loop {
             self.check()?;
-            match file.try_lock() {
+            match attempt() {
                 Ok(()) => return self.check(),
                 Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
                 Err(TryLockError::Error(error)) => return Err(error),
@@ -439,6 +450,23 @@ pub fn repair_private_delta(
         delta,
         Publication::PrivateRepair,
         Current::Unconditional,
+    )
+}
+
+/// Repair a private pack with the same cancellation and commit boundary as
+/// `publish_delta_if_current`.
+pub fn repair_private_delta_if_current(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+    current: impl Fn() -> bool,
+) -> io::Result<DeltaPublishStats> {
+    write_delta(
+        staged,
+        output,
+        delta,
+        Publication::PrivateRepair,
+        Current::Request(&current),
     )
 }
 

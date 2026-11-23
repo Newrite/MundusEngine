@@ -1,9 +1,11 @@
+use std::cell::RefCell;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bevy::tasks::TaskPool;
+use mundus_cook::source_provenance::{AuthoringProvenance, KEY as PROVENANCE_KEY};
 use mundus_vfs::Mount;
 use mundus_world::{CookOptions, WORLD_INDEX_KEY, WorldIndex};
 use serde_json::Value;
@@ -19,8 +21,13 @@ fn held_pack_lock_keeps_editor_updates_live_and_withdrawn_publish_cancels() {
     let directory = tempfile::tempdir().unwrap();
     let output = directory.path().join("derived");
     fs::create_dir(&output).unwrap();
-    let (world, pages, recipe) = sculpture_fixture(directory.path());
+    let SculptureFixture {
+        raw, pages, recipe, ..
+    } = sculpture_fixture(directory.path());
+    let raw = Vfs::new(vec![Mount::loose(&raw).unwrap()]);
+    let world = WorldEditor::open_index(|key| raw.read(key)).unwrap();
     let mut editor = Editor::new(world, directory.path().join("edits"));
+    load_courtyard(&mut editor, &raw);
     editor.enable_hlod(recipe, output.clone()).unwrap();
     let first = offer(&mut editor, pages.clone());
 
@@ -99,6 +106,118 @@ fn held_pack_lock_keeps_editor_updates_live_and_withdrawn_publish_cancels() {
     );
 }
 
+#[test]
+fn undo_supersedes_source_backed_move_while_placement_publish_is_locked() {
+    const SPACE: &str = "courtyard";
+    const ID: &str = "sculpture-west";
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("derived");
+    let SculptureFixture {
+        raw,
+        cooked,
+        recipe,
+        ..
+    } = sculpture_fixture(directory.path());
+    let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
+    let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+    let mut editor = Editor::new(world, directory.path().join("edits"));
+    editor.enable_hlod(recipe, output.clone()).unwrap();
+    editor
+        .attach_hlod_base(&cooked, &raw, loose.clone())
+        .unwrap();
+    load_courtyard(&mut editor, &loose);
+    let original = editor.world.scene(SPACE).unwrap().placements[0].pose;
+    let mut moved = original;
+    moved.translation[0] = 0.25;
+
+    AsyncComputeTaskPool::get_or_init(TaskPool::default);
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut app = App::new();
+    app.insert_resource(editor)
+        .init_resource::<Updates>()
+        .add_systems(
+            Update,
+            (editor::poll_hlod, |mut updates: ResMut<Updates>| {
+                updates.0 += 1
+            }),
+        );
+    wait_until(&mut app, |editor| editor.published_hlod().is_some());
+    let previous = app
+        .world()
+        .resource::<Editor>()
+        .published_hlod()
+        .unwrap()
+        .index
+        .request();
+    let caches = output.join("editor-placement-source");
+    let mut caches = fs::read_dir(caches).unwrap();
+    let cache = caches.next().unwrap().unwrap().path();
+    assert!(caches.next().is_none());
+    let active = cache.join("active.idx");
+    let original_catalog = fs::read(&active).unwrap();
+    let lock_path = cache.join("publish.lock");
+    let held = open_lock(&lock_path);
+    held.lock().unwrap();
+
+    assert!(
+        app.world_mut()
+            .resource_mut::<Editor>()
+            .world
+            .set_placement_pose(SPACE, ID, moved)
+            .unwrap()
+    );
+    let wait_started = Instant::now();
+    let before = app.world().resource::<Updates>().0;
+    // Let the tiny real warm resolve reach the held publisher gate and
+    // keep updating while it waits. No direct page offer participates.
+    wait_until(&mut app, |editor| {
+        matches!(
+            &editor.hlod.as_ref().unwrap().worker,
+            Some((request, Worker::Source(_))) if request.sequence > previous.sequence
+        ) && wait_started.elapsed() >= Duration::from_millis(150)
+    });
+    assert!(app.world().resource::<Updates>().0 > before + 1);
+    let moved_request = app
+        .world()
+        .resource::<Editor>()
+        .hlod
+        .as_ref()
+        .unwrap()
+        .request();
+    assert!(app.world().resource::<Editor>().published_hlod().is_none());
+    assert!(app.world_mut().resource_mut::<Editor>().world.undo());
+
+    // Undo needs no placement write because the private catalog must still
+    // describe the original state. An obsolete Move must release the sole
+    // worker slot without first obtaining permission to publish its catalog.
+    wait_until(&mut app, |editor| {
+        editor
+            .published_hlod()
+            .is_some_and(|published| published.index.request().sequence > moved_request.sequence)
+    });
+    assert!(matches!(
+        open_lock(&lock_path).try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+    assert_eq!(fs::read(&active).unwrap(), original_catalog);
+    let editor = app.world().resource::<Editor>();
+    assert_eq!(
+        editor.world.scene(SPACE).unwrap().placements[0].pose,
+        original
+    );
+    assert_eq!(editor.published_hlod().unwrap().reused, 1);
+}
+
+fn load_courtyard(editor: &mut Editor, source: &Vfs) {
+    let scene = editor
+        .world
+        .begin_scene_load("courtyard")
+        .unwrap()
+        .load(|key| source.read(key))
+        .unwrap();
+    assert!(editor.world.install_scene(scene));
+}
+
 fn offer(editor: &mut Editor, pages: Arc<PlacementPages>) -> HlodRequest {
     let rebuild = editor.hlod.as_mut().unwrap();
     let request = rebuild.request.unwrap();
@@ -135,7 +254,14 @@ fn open_lock(path: &Path) -> File {
 
 // Use one supported mesh from the real Portal Lab authoring source. The
 // surrounding primitives and terrain are outside this publication test.
-fn sculpture_fixture(root: &Path) -> (WorldEditor, Arc<PlacementPages>, HlodCookRecipe) {
+struct SculptureFixture {
+    raw: PathBuf,
+    cooked: PathBuf,
+    pages: Arc<PlacementPages>,
+    recipe: HlodCookRecipe,
+}
+
+fn sculpture_fixture(root: &Path) -> SculptureFixture {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
     let index = WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap();
@@ -157,11 +283,11 @@ fn sculpture_fixture(root: &Path) -> (WorldEditor, Arc<PlacementPages>, HlodCook
             source.read(resource)
         }
     };
-    let editor = WorldEditor::open(&read).unwrap();
-
+    let raw = root.join("raw-world");
     let stage = root.join("staged-world");
-    let file = |resource: &str| {
-        let path = stage.join(resource);
+    let provenance = RefCell::new(AuthoringProvenance::new());
+    let file = |root: &Path, resource: &str| {
+        let path = root.join(resource);
         fs::create_dir_all(path.parent().unwrap())?;
         File::create(path)
     };
@@ -170,11 +296,26 @@ fn sculpture_fixture(root: &Path) -> (WorldEditor, Arc<PlacementPages>, HlodCook
         placement_pages: true,
     }
     .cook_to(
-        read,
-        |resource, bytes| file(resource)?.write_all(bytes),
-        |resource, len| source.copy_exact_to(resource, len, &mut file(resource)?),
+        |resource| {
+            let bytes = read(resource)?;
+            file(&raw, resource)?.write_all(&bytes)?;
+            provenance.borrow_mut().observe_record(resource, &bytes);
+            Ok(bytes)
+        },
+        |resource, bytes| file(&stage, resource)?.write_all(bytes),
+        |resource, len| {
+            source.copy_exact_to(resource, len, &mut file(&raw, resource)?)?;
+            source.copy_exact_to(resource, len, &mut file(&stage, resource)?)?;
+            let fingerprint = source.resource_fingerprint(resource, len)?.fingerprint;
+            provenance.borrow_mut().observe_asset(resource, fingerprint);
+            Ok(())
+        },
     )
     .unwrap();
+    file(&stage, PROVENANCE_KEY)
+        .unwrap()
+        .write_all(&provenance.into_inner().to_bytes().unwrap())
+        .unwrap();
     let staged = Vfs::new(vec![Mount::loose(&stage).unwrap()]);
     let cooked = root.join("cooked-world");
     mundus_vfs::publish(&staged, &cooked).unwrap();
@@ -190,10 +331,27 @@ fn sculpture_fixture(root: &Path) -> (WorldEditor, Arc<PlacementPages>, HlodCook
     recipe["scope"]["min_cell"] = serde_json::json!([-1, 0]);
     recipe["scope"]["max_cell"] = serde_json::json!([-1, 0]);
     recipe["terrain"] = Value::Null;
+    recipe["limits"]["editor_source"] = serde_json::json!({
+        "world_bytes": 1048576,
+        "provenance_bytes": 1048576,
+        "raw_input_bytes": 134217728,
+        "asset_resources": 64,
+        "placement_source_bytes": 134217728,
+        "placement_metadata_bytes": 67108864,
+        "placement_staged_bytes": 16777216,
+        "placement_write_bytes": 16777216,
+        "placements": 10000,
+        "move_records": 4096
+    });
     let recipes = root.join("recipes");
     fs::create_dir(&recipes).unwrap();
     fs::write(recipes.join("recipe.json"), recipe.to_string()).unwrap();
     let recipes = Vfs::new(vec![Mount::loose(&recipes).unwrap()]);
     let recipe = HlodCookRecipe::read(&recipes, "recipe.json").unwrap();
-    (editor, pages, recipe)
+    SculptureFixture {
+        raw,
+        cooked,
+        pages,
+        recipe,
+    }
 }

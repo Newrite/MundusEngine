@@ -4,7 +4,7 @@ mod publish;
 
 pub use publish::{
     DeltaPublication, DeltaPublishStats, PublishStats, publish, publish_delta,
-    publish_delta_if_current, repair_private_delta,
+    publish_delta_if_current, repair_private_delta, repair_private_delta_if_current,
 };
 
 use catalog::{Catalog, Entry};
@@ -95,16 +95,28 @@ impl Mount {
         })
     }
     pub fn packed(root: &Path) -> io::Result<Self> {
+        Self::packed_with(root, publish::Current::Unconditional)
+    }
+
+    /// Copy a packed catalog into memory, interrupting a lock wait when the
+    /// caller's request is withdrawn. The predicate must be cheap and sticky.
+    pub fn packed_if_current(root: &Path, current: impl Fn() -> bool) -> io::Result<Self> {
+        Self::packed_with(root, publish::Current::Request(&current))
+    }
+
+    fn packed_with(root: &Path, current: publish::Current<'_>) -> io::Result<Self> {
+        current.check()?;
         let root = root_dir(root)?;
         // Windows cannot replace an open destination on all supported volumes.
         // This lock is held only while a mount copies the index into memory.
         let gate = root.join(catalog::LOCK);
         check_node(&fs::symlink_metadata(&gate)?)?;
         let gate = File::open(gate)?;
-        gate.lock_shared()?;
+        current.lock_shared(&gate)?;
         let index = root.join(catalog::ACTIVE);
         check_node(&fs::symlink_metadata(&index)?)?;
         let entries = catalog::open(&index)?;
+        current.check()?;
         Ok(Self {
             root,
             backend: Arc::new(Backend::Packed(entries)),

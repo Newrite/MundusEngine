@@ -159,10 +159,30 @@ impl HlodProductService {
         target: HlodProductTarget,
         grant: HlodPublicationGrant,
     ) -> Result<Self, WorldError> {
+        Self::open_with(output, target, grant, Mount::packed)
+    }
+
+    pub fn open_if_current(
+        output: &Path,
+        target: HlodProductTarget,
+        grant: HlodPublicationGrant,
+        current: impl Fn() -> bool,
+    ) -> Result<Self, WorldError> {
+        Self::open_with(output, target, grant, |path| {
+            Mount::packed_if_current(path, current)
+        })
+    }
+
+    fn open_with(
+        output: &Path,
+        target: HlodProductTarget,
+        grant: HlodPublicationGrant,
+        open_mount: impl FnOnce(&Path) -> io::Result<Mount>,
+    ) -> Result<Self, WorldError> {
         let prefix = target.prefix()?;
         let marker = format!("{prefix}/manifest.json");
         let cache_key = format!("{prefix}/placements.bin");
-        let derived = match Mount::packed(output) {
+        let derived = match open_mount(output) {
             Ok(mount) => Vfs::new(vec![mount]),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vfs::new(vec![]),
             Err(error) => return Err(resource_io(&output.display().to_string(), error)),

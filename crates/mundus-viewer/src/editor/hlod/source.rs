@@ -97,7 +97,8 @@ impl Source {
         snapshot: &EditorPlacementSource,
         current: impl Fn() -> bool,
     ) -> Result<Verified, String> {
-        let pack = Mount::packed(&self.pack).map_err(|error| error.to_string())?;
+        let pack =
+            Mount::packed_if_current(&self.pack, &current).map_err(|error| error.to_string())?;
         let pack = Vfs::new(vec![pack]);
         let provenance = AuthoringProvenance::read(&pack, self.grant.provenance_bytes.get())
             .map_err(|error| error.to_string())?;
@@ -214,7 +215,8 @@ impl Source {
         )?;
         let overrides = match &staged {
             Some(directory) => Vfs::new(vec![
-                Mount::packed(&directory.path().join("pack")).map_err(|error| error.to_string())?,
+                Mount::packed_if_current(&directory.path().join("pack"), &current)
+                    .map_err(|error| error.to_string())?,
             ]),
             None => verified.unmodified.clone(),
         };
@@ -225,9 +227,12 @@ impl Source {
                 &overrides,
                 &output.join("editor-placement-source"),
                 self.grant.placement(),
-                || current() && verified.current(),
+                &current,
             )
             .map_err(|error| error.to_string())?;
+        if !verified.current() {
+            return Err("editor raw source changed during placement resolution".into());
+        }
         Ok((pages, verified))
     }
 }
