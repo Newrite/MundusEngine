@@ -2,7 +2,7 @@
 mod catalog;
 mod publish;
 
-pub use publish::{PublishStats, publish};
+pub use publish::{DeltaPublication, DeltaPublishStats, PublishStats, publish, publish_delta};
 
 use catalog::{Catalog, Entry};
 use std::{

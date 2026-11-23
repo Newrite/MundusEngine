@@ -107,7 +107,7 @@ pub(crate) fn open(path: &Path) -> io::Result<Catalog> {
     Ok(catalog)
 }
 
-pub(crate) fn write(catalog: &Catalog, file: &File) -> io::Result<()> {
+pub(crate) fn write(catalog: &Catalog, file: impl Write) -> io::Result<()> {
     let mut out = BufWriter::new(file);
     let mut hash = blake3::Hasher::new();
     let mut field = |bytes: &[u8]| -> io::Result<()> {

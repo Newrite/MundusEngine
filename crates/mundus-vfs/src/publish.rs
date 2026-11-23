@@ -1,9 +1,10 @@
 use crate::{
-    BLOCK, Backend, Resource, Vfs, argument,
+    BLOCK, Backend, Resource, ResourceFingerprint, Vfs, argument,
     catalog::{self, Catalog, Digest, Entry},
-    check_node, invalid,
+    check_node, invalid, validate_key,
 };
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
     path::{Component, Path, PathBuf},
@@ -147,9 +148,7 @@ fn destination(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-/// Publishes the complete resolved source namespace. Publishers to one output
-/// serialize. Open packed mounts retain their original immutable shards.
-pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
+fn open_for_publish(source: &Vfs, output: &Path) -> io::Result<(PathBuf, File, Option<Catalog>)> {
     let output = destination(output)?;
     if source
         .mounts
@@ -170,6 +169,55 @@ pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    Ok((output, lock, previous))
+}
+
+fn replace_catalog(output: &Path, temp: NamedTempFile) -> io::Result<()> {
+    temp.as_file().sync_all()?;
+    let gate = lock_file(&output.join(catalog::LOCK))?;
+    gate.lock()?;
+    sync_dir(output)?;
+    let active = output.join(catalog::ACTIVE);
+    temp.persist(&active).map_err(|e| {
+        io::Error::new(
+            e.error.kind(),
+            format!("replace {}: {}", active.display(), e.error),
+        )
+    })?;
+    sync_dir(output)
+}
+
+fn append_candidate(
+    output: &Path,
+    catalog: &mut Catalog,
+    pending: &mut Option<Shard>,
+    stats: &mut PublishStats,
+    key: String,
+    input: &mut Resource<'_>,
+) -> io::Result<()> {
+    if pending
+        .as_ref()
+        .is_some_and(|s| s.len.saturating_add(input.len) > SHARD_TARGET)
+    {
+        pending.take().unwrap().finish(output, catalog, stats)?;
+    }
+    let shard = match pending {
+        Some(shard) => shard,
+        slot @ None => slot.insert(Shard::new(output)?),
+    };
+    shard.append(key, input)?;
+    stats.written_entries += 1;
+    stats.written_bytes = stats
+        .written_bytes
+        .checked_add(input.len)
+        .ok_or_else(|| invalid("dataset too large"))?;
+    Ok(())
+}
+
+/// Publishes the complete resolved source namespace. Publishers to one output
+/// serialize. Open packed mounts retain their original immutable shards.
+pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
+    let (output, _lock, previous) = open_for_publish(source, output)?;
     let mut changed = previous.is_none();
     let mut previous = previous.unwrap_or_default();
     let mut next = Catalog::new();
@@ -190,25 +238,14 @@ pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
         }
 
         changed = true;
-        if pending
-            .as_ref()
-            .is_some_and(|s| s.len.saturating_add(input.len) > SHARD_TARGET)
-        {
-            pending
-                .take()
-                .unwrap()
-                .finish(&output, &mut next, &mut stats)?;
-        }
-        let shard = match &mut pending {
-            Some(shard) => shard,
-            slot @ None => slot.insert(Shard::new(&output)?),
-        };
-        shard.append(key, &mut input)?;
-        stats.written_entries += 1;
-        stats.written_bytes = stats
-            .written_bytes
-            .checked_add(input.len)
-            .ok_or_else(|| invalid("dataset too large"))?;
+        append_candidate(
+            &output,
+            &mut next,
+            &mut pending,
+            &mut stats,
+            key,
+            &mut input,
+        )?;
     }
     if let Some(shard) = pending {
         shard.finish(&output, &mut next, &mut stats)?;
@@ -216,17 +253,148 @@ pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
     if changed || !previous.is_empty() {
         let temp = NamedTempFile::new_in(&output)?;
         catalog::write(&next, temp.as_file())?;
-        temp.as_file().sync_all()?;
-        let gate = lock_file(&output.join(catalog::LOCK))?;
-        gate.lock()?;
-        sync_dir(&output)?;
-        temp.persist(&active).map_err(|e| {
-            io::Error::new(
-                e.error.kind(),
-                format!("replace {}: {}", active.display(), e.error),
-            )
-        })?;
-        sync_dir(&output)?;
+        replace_catalog(&output, temp)?;
     }
+    Ok(stats)
+}
+
+/// A transaction on a dedicated derived pack. Every nonempty transaction
+/// includes a new marker in `changed`. Its bytes identify the caller's new
+/// manifest. `None` expects the marker to be absent.
+pub struct DeltaPublication<'a> {
+    pub marker: &'a str,
+    pub expected_marker: Option<ResourceFingerprint>,
+    pub changed: &'a [&'a str],
+    pub removed: &'a [&'a str],
+    /// Includes candidate shard bytes and the complete new catalog encoding.
+    pub max_written_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct DeltaPublishStats {
+    /// Reuse counts retained catalog entries. Written bytes count every staged payload.
+    pub entries: PublishStats,
+    pub removed_entries: usize,
+    pub catalog_bytes: u64,
+}
+
+fn entry_fingerprint(entry: &Entry) -> ResourceFingerprint {
+    ResourceFingerprint {
+        len: entry.len,
+        digest: entry.digest,
+    }
+}
+
+fn delta_limit() -> io::Error {
+    argument("delta exceeds the output write budget")
+}
+
+struct CatalogWriter<'a> {
+    file: &'a File,
+    remaining: u64,
+}
+
+impl Write for CatalogWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(delta_limit());
+        }
+        let written = self.file.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Apply exactly the designated logical keys under the pack's publisher lock.
+/// Unlisted resources retain their prior shard entries without payload I/O.
+/// The caller owns stable staged inputs and must validate their source revision
+/// before publishing. Readers validate immutable payloads on demand. A failed
+/// candidate can leave unreferenced immutable shards for later collection.
+pub fn publish_delta(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+) -> io::Result<DeltaPublishStats> {
+    validate_key(delta.marker)?;
+    let mut keys = BTreeSet::new();
+    for &key in delta.changed.iter().chain(delta.removed) {
+        validate_key(key)?;
+        if !keys.insert(key) {
+            return Err(argument("duplicate or conflicting delta key"));
+        }
+    }
+    if !keys.is_empty() && !delta.changed.contains(&delta.marker) {
+        return Err(argument("a delta must replace its manifest marker"));
+    }
+    let (output, _lock, previous) = open_for_publish(staged, output)?;
+    let mut next = previous.unwrap_or_default();
+    if next.get(delta.marker).map(entry_fingerprint) != delta.expected_marker {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "delta manifest predecessor changed",
+        ));
+    }
+    let mut stats = DeltaPublishStats::default();
+    if keys.is_empty() {
+        stats.entries.reused_entries = next.len();
+        return Ok(stats);
+    }
+    for &key in delta.removed {
+        stats.removed_entries += usize::from(next.remove(key).is_some());
+        keys.remove(key);
+    }
+    // The remaining keys are replacements in stable packing order.
+    for &key in &keys {
+        next.remove(key);
+    }
+    stats.entries.reused_entries = next.len();
+
+    for &key in &keys {
+        let prefix = format!("{key}/");
+        if key
+            .match_indices('/')
+            .any(|(i, _)| next.contains_key(&key[..i]) || keys.contains(&key[..i]))
+            || next
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(child, _)| child.starts_with(&prefix))
+        {
+            return Err(argument("delta creates a file/directory conflict"));
+        }
+    }
+    let mut pending = None;
+    for key in keys {
+        let mut input = staged.locate(key)?;
+        if input.len > delta.max_written_bytes - stats.entries.written_bytes {
+            return Err(delta_limit());
+        }
+        append_candidate(
+            &output,
+            &mut next,
+            &mut pending,
+            &mut stats.entries,
+            key.to_owned(),
+            &mut input,
+        )?;
+    }
+    if let Some(shard) = pending {
+        shard.finish(&output, &mut next, &mut stats.entries)?;
+    }
+    if next.get(delta.marker).map(entry_fingerprint) == delta.expected_marker {
+        return Err(argument("delta manifest marker did not advance"));
+    }
+    let budget = delta.max_written_bytes - stats.entries.written_bytes;
+    let temp = NamedTempFile::new_in(&output)?;
+    let mut writer = CatalogWriter {
+        file: temp.as_file(),
+        remaining: budget,
+    };
+    catalog::write(&next, &mut writer)?;
+    stats.catalog_bytes = budget - writer.remaining;
+    replace_catalog(&output, temp)?;
     Ok(stats)
 }

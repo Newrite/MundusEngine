@@ -1,0 +1,183 @@
+use mundus_vfs::{DeltaPublication, Mount, ResourceFingerprint, Vfs, publish_delta};
+use std::{fs, io, path::Path};
+
+const MARKER: &str = "manifest";
+
+fn patch<'a>(
+    expected_marker: Option<ResourceFingerprint>,
+    changed: &'a [&'a str],
+    removed: &'a [&'a str],
+    max_written_bytes: u64,
+) -> DeltaPublication<'a> {
+    DeltaPublication {
+        marker: MARKER,
+        expected_marker,
+        changed,
+        removed,
+        max_written_bytes,
+    }
+}
+
+fn snapshot(path: &Path) -> io::Result<Vfs> {
+    Ok(Vfs::new(vec![Mount::packed(path)?]))
+}
+
+fn marker(vfs: &Vfs) -> io::Result<Option<ResourceFingerprint>> {
+    Ok(Some(vfs.resource_fingerprint(MARKER, 0)?.fingerprint))
+}
+
+#[test]
+fn additions_move_and_delete_keep_each_pinned_snapshot() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let staged = root.path().join("source");
+    let output = root.path().join("derived");
+    fs::create_dir(&staged)?;
+    let source = Vfs::new(vec![Mount::loose(&staged)?]);
+    fs::write(staged.join(MARKER), b"g0")?;
+    fs::write(staged.join("west"), b"west-geometry")?;
+    fs::write(staged.join("other"), b"other-geometry")?;
+    fs::write(staged.join("unlisted"), b"unused")?;
+    let first = publish_delta(
+        &source,
+        &output,
+        patch(None, &[MARKER, "west", "other"], &[], 4096),
+    )?;
+    assert_eq!(first.entries.written_entries, 3);
+    assert_eq!(
+        first.catalog_bytes,
+        fs::metadata(output.join("active.idx"))?.len()
+    );
+    let old = snapshot(&output)?;
+    assert!(old.read("unlisted").is_err());
+    let predecessor = marker(&old)?;
+    let warm = publish_delta(&source, &output, patch(predecessor, &[], &[], 0))?;
+    assert_eq!(
+        (
+            warm.entries.reused_entries,
+            warm.entries.written_bytes,
+            warm.catalog_bytes
+        ),
+        (3, 0, 0)
+    );
+
+    // Temporarily withhold every byte of the previous generation. The marker
+    // comparison and the untouched 'other' entry need only its catalog.
+    let old_shard = fs::read_dir(&output)?
+        .map(|entry| entry.map(|file| file.path()))
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|file| file.extension().is_some_and(|ext| ext == "raw"))
+        .unwrap();
+    let saved = old_shard.with_extension("saved");
+    fs::rename(&old_shard, &saved)?;
+    fs::write(staged.join(MARKER), b"g1")?;
+    fs::write(staged.join("east"), b"east-geometry")?;
+    let moved = publish_delta(
+        &source,
+        &output,
+        patch(predecessor, &[MARKER, "east"], &["west"], 4096),
+    )?;
+    assert_eq!(
+        (
+            moved.entries.reused_entries,
+            moved.removed_entries,
+            moved.entries.written_entries
+        ),
+        (1, 1, 2)
+    );
+    assert_eq!(moved.entries.written_bytes, 15);
+    let east = snapshot(&output)?;
+    assert_eq!(east.read("east")?, b"east-geometry");
+    assert!(east.read("west").is_err());
+    assert!(east.read("other").is_err());
+    fs::rename(&saved, &old_shard)?;
+    assert_eq!(old.read("west")?, b"west-geometry");
+    assert_eq!(east.read("other")?, old.read("other")?);
+
+    let before = fs::read(output.join("active.idx"))?;
+    let files = fs::read_dir(&output)?.count();
+    for stale in [None, predecessor] {
+        let error = publish_delta(
+            &source,
+            &output,
+            patch(stale, &[MARKER, "missing"], &[], 4096),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+    assert_eq!(before, fs::read(output.join("active.idx"))?);
+    assert_eq!(files, fs::read_dir(&output)?.count());
+    fs::write(staged.join(MARKER), b"g2")?;
+    publish_delta(
+        &source,
+        &output,
+        patch(marker(&east)?, &[MARKER], &["east"], 4096),
+    )?;
+    let last = snapshot(&output)?;
+    assert_eq!(last.read(MARKER)?, b"g2");
+    assert!(last.read("east").is_err());
+    assert_eq!(last.read("other")?, b"other-geometry");
+    assert_eq!(east.read("east")?, b"east-geometry");
+    assert_eq!(old.read(MARKER)?, b"g0");
+    Ok(())
+}
+
+#[test]
+fn failed_or_conflicting_delta_never_replaces_the_active_catalog() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let staged = root.path().join("stage");
+    let output = root.path().join("derived");
+    fs::create_dir(&staged)?;
+    let source = Vfs::new(vec![Mount::loose(&staged)?]);
+    fs::write(staged.join(MARKER), b"first")?;
+    fs::write(staged.join("occupied"), b"old")?;
+    publish_delta(
+        &source,
+        &output,
+        patch(None, &[MARKER, "occupied"], &[], 4096),
+    )?;
+    let old = snapshot(&output)?;
+    let expected = marker(&old)?;
+    let active = fs::read(output.join("active.idx"))?;
+    assert!(
+        publish_delta(
+            &source,
+            &output,
+            patch(expected, &[MARKER], &["occupied"], 4096)
+        )
+        .is_err()
+    );
+
+    fs::remove_file(staged.join("occupied"))?;
+    fs::create_dir(staged.join("occupied"))?;
+    fs::write(staged.join("occupied/child"), b"new")?;
+    fs::write(staged.join(MARKER), b"second")?;
+    for invalid in [
+        patch(expected, &[MARKER, "occupied/child"], &[], 4096),
+        patch(expected, &[MARKER, MARKER], &[], 4096),
+        patch(expected, &[MARKER], &[MARKER], 4096),
+        patch(expected, &[], &["occupied"], 4096),
+        patch(expected, &[MARKER, "absent"], &[], 4096),
+        // Payload grant is sufficient and the immutable shard completes.
+        // Catalog metadata has no remaining grant.
+        patch(expected, &[MARKER], &[], 6),
+    ] {
+        assert!(publish_delta(&source, &output, invalid).is_err());
+        assert_eq!(fs::read(output.join("active.idx"))?, active);
+        assert_eq!(snapshot(&output)?.read("occupied")?, b"old");
+    }
+    let required = 6 + active.len() as u64;
+    assert!(
+        publish_delta(
+            &source,
+            &output,
+            patch(expected, &[MARKER], &[], required - 1)
+        )
+        .is_err()
+    );
+    let exact = publish_delta(&source, &output, patch(expected, &[MARKER], &[], required))?;
+    assert_eq!(exact.entries.written_bytes + exact.catalog_bytes, required);
+    assert_eq!(snapshot(&output)?.read(MARKER)?, b"second");
+    assert_eq!(old.read(MARKER)?, b"first");
+    Ok(())
+}
