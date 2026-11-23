@@ -308,12 +308,15 @@ fn ordinary_texture_cut_preserves_exact_ids_without_synthetic_demand_or_reads() 
 
     textures.demands.entry(0).or_default().add(true, 4, 0);
     textures.evict_unrequested(None, retain_at(8, &materials, 84));
+    textures.mark_current_textures(Duration::from_secs(8));
     textures.schedule();
     assert_eq!(textures.confirmed_tail(0), Some(original));
     assert!(textures.read.is_none() && textures.upload.is_none());
 
     textures.demands.clear();
-    textures.evict_unrequested(None, retain_at(10, &materials, 84));
+    textures.evict_unrequested(None, retain_at(17, &materials, 84));
+    assert_eq!(textures.confirmed_tail(0), Some(original));
+    textures.evict_unrequested(None, retain_at(18, &materials, 84));
     assert!(textures.confirmed_tail(0).is_none());
     assert_eq!(textures.retired[0].image, original.0);
     textures.schedule();
@@ -355,11 +358,12 @@ fn ordinary_texture_pressure_releases_coldest_and_waits_for_the_physical_grant()
 
 #[test]
 fn ordinary_texture_baseline_requires_current_opaque_role_and_source_bytes() {
-    for (changed_alpha, changed_room, changed_bytes) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (changed_alpha, masked_alias, changed_room, changed_bytes) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
     ] {
         let (_dir, mut textures) = scheduler(false, 112, &[1]);
         let mut images = Assets::default();
@@ -374,6 +378,17 @@ fn ordinary_texture_baseline_requires_current_opaque_role_and_source_bytes() {
         if changed_alpha {
             materials.get_mut(&material).unwrap().alpha_mode = AlphaMode::Mask(0.45);
         }
+        if masked_alias {
+            let mask = materials.add(StandardMaterial {
+                alpha_mode: AlphaMode::Mask(0.45),
+                ..default()
+            });
+            textures.room_textures.select(
+                Some((room, 0, 1)),
+                [(0, true, material.id()), (0, false, mask.id())],
+                &mut textures.resident,
+            );
+        }
         if changed_room {
             select_texture_room(&mut textures, (room, 1, 1), [(0, material.id())]);
         }
@@ -382,7 +397,7 @@ fn ordinary_texture_baseline_requires_current_opaque_role_and_source_bytes() {
         }
         textures.evict_unrequested(None, retain_at(10, &materials, 20));
         textures.schedule();
-        let expected = !(changed_alpha || changed_room || changed_bytes);
+        let expected = !(changed_alpha || masked_alias || changed_room || changed_bytes);
         assert_eq!(textures.confirmed_tail(0), expected.then_some(original));
         assert!(textures.read.is_none() && textures.upload.is_none());
     }
