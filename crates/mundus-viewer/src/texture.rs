@@ -18,6 +18,7 @@ use std::{
 
 use bevy::{
     app::AppExit,
+    asset::AssetEvent,
     prelude::*,
     render::{
         MainWorld, render_asset::RenderAssets, render_resource::TextureId, renderer::RenderDevice,
@@ -151,6 +152,7 @@ struct Upload {
     image: Handle<Image>,
     confirmed: Option<TextureId>,
     digest: blake3::Hash,
+    authored_bytes_current: bool,
 }
 
 struct TailRead {
@@ -177,6 +179,7 @@ struct Allocation {
     image: Handle<Image>,
     gpu: TextureId,
     digest: blake3::Hash,
+    authored_bytes_current: bool,
 }
 
 struct Retired {
@@ -268,6 +271,27 @@ impl TextureStream {
     pub(crate) fn confirmed_tail(&self, slot: usize) -> Option<(AssetId<Image>, TextureId, u32)> {
         let resident = self.resident.get(&slot)?;
         Some((resident.image.id(), resident.gpu, resident.tier.mip))
+    }
+
+    pub(crate) fn shadow_tail_bytes_tainted(&self, slot: usize) -> bool {
+        self.resident
+            .get(&slot)
+            .is_some_and(|resident| !resident.authored_bytes_current)
+    }
+
+    fn taint_authored_image(&mut self, id: AssetId<Image>) {
+        if let Some(upload) = &mut self.upload
+            && upload.stage.image.id() == id
+        {
+            upload.stage.authored_bytes_current = false;
+        }
+        if let Some(resident) = self
+            .resident
+            .values_mut()
+            .find(|tail| tail.image.id() == id)
+        {
+            resident.authored_bytes_current = false;
+        }
     }
 
     /// Capture-only provenance from the same publication used by material binding.
@@ -446,6 +470,7 @@ impl TextureStream {
                 image: job.stage.image,
                 gpu,
                 digest: job.stage.digest,
+                authored_bytes_current: job.stage.authored_bytes_current,
             };
             if job.stale {
                 self.retire(next, "discard_gpu");
@@ -506,6 +531,7 @@ impl TextureStream {
                 image,
                 confirmed: None,
                 digest,
+                authored_bytes_current: true,
             },
         });
         self.note("read", slot, Some(mip), read.payload_bytes_read, None);
@@ -694,6 +720,18 @@ pub fn update(
     if let Some(error) = textures.trace_error.take() {
         error!("texture trace: {error}");
         exit.write(AppExit::error());
+    }
+}
+
+/// Record edits against the current cooked mip allocation, even with no active atlas.
+pub(crate) fn track_authored_image_changes(
+    mut events: MessageReader<AssetEvent<Image>>,
+    mut textures: ResMut<TextureStream>,
+) {
+    for event in events.read() {
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
+            textures.taint_authored_image(id);
+        }
     }
 }
 

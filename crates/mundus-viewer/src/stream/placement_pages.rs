@@ -33,7 +33,7 @@ impl PackedShadowProofBudget {
         let bytes =
             u64::try_from(draws.checked_mul(std::mem::size_of::<PackedShadowWriter>())?).ok()?;
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|&next| next <= self.limit)
             })
             .ok()?;
@@ -78,7 +78,7 @@ pub(crate) struct PackedShadowWriter {
     pub(crate) pose: bevy::math::Affine3A,
     pub(crate) instances: Option<Weak<[bevy::math::Affine3A]>>,
     pub(crate) members: u32,
-    pub(crate) bounds: bevy::camera::primitives::Aabb,
+    pub(crate) group_bounds: Option<bevy::camera::primitives::Aabb>,
 }
 
 pub(crate) struct CertifiedPackedShadowDraw<'a> {
@@ -296,7 +296,7 @@ impl CookedShadowPage<'_> {
     pub fn member(&self, offset: usize) -> Option<CookedShadowMember<'_>> {
         let draws = &self.0.draws;
         let member = draws.mesh_placements.get(offset)?;
-        let (entity, mesh, material) = draws.assets[member.draw];
+        let (entity, _, material) = draws.assets[member.draw];
         let num_members = member
             .draw
             .checked_sub(draws.static_draws.start)
@@ -304,8 +304,6 @@ impl CookedShadowPage<'_> {
             .unwrap_or(1);
         Some(CookedShadowMember {
             entity,
-            draw: member.draw,
-            mesh,
             material,
             ordinal: member.ordinal,
             record: &member.record,
@@ -316,8 +314,6 @@ impl CookedShadowPage<'_> {
 
 pub(crate) struct CookedShadowMember<'a> {
     pub entity: Entity,
-    pub draw: usize,
-    pub mesh: Option<AssetId<Mesh>>,
     pub material: AssetId<StandardMaterial>,
     pub ordinal: usize,
     pub record: &'a Placement,

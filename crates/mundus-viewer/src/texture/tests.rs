@@ -151,6 +151,41 @@ fn await_read(stream: &TextureStream) {
 }
 
 #[test]
+fn dormant_alpha_edit_survives_confirmation_and_a_new_tail_restores_proof() {
+    let (_dir, mut textures) = scheduler(false, 192, &[1]);
+    let mut images = Assets::default();
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images).unwrap();
+    let old = textures.upload.as_ref().unwrap().stage.image.id();
+
+    let mut app = App::new();
+    app.insert_resource(textures)
+        .add_message::<AssetEvent<Image>>()
+        .add_systems(Update, track_authored_image_changes);
+    app.world_mut()
+        .write_message(AssetEvent::Modified { id: old });
+    app.update();
+    let mut textures = app.world_mut().resource_mut::<TextureStream>();
+    textures.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    textures.poll_jobs(&mut images).unwrap();
+    assert_eq!(textures.confirmed_tail(0).unwrap().0, old);
+    assert!(textures.shadow_tail_bytes_tainted(0));
+
+    textures.demands.get_mut(&0).unwrap().main = Some(0);
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images).unwrap();
+    assert!(textures.shadow_tail_bytes_tainted(0));
+    textures.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    textures.poll_jobs(&mut images).unwrap();
+    let (current, _, mip) = textures.confirmed_tail(0).unwrap();
+    assert_ne!(current, old);
+    assert_eq!(mip, 0);
+    assert!(!textures.shadow_tail_bytes_tainted(0));
+}
+
+#[test]
 fn one_finished_read_waits_behind_one_upload_and_transfers_its_reservation() {
     let (_dir, mut stream) = scheduler(true, 192, &[1, 0, 0]);
     let mut images = Assets::default();

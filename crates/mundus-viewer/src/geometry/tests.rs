@@ -62,6 +62,35 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
     stream.publish_test_lod(assets, 0, level);
 }
 
+#[test]
+fn dormant_mesh_edit_taints_the_generation_until_it_is_replaced() {
+    let mut app = App::new();
+    let mut meshes = stream();
+    let mut assets = Assets::default();
+    publish(&mut meshes, &mut assets, 2);
+    let old = meshes.selected(0).unwrap().1.id();
+    app.insert_resource(meshes)
+        .add_message::<AssetEvent<Mesh>>()
+        .add_systems(Update, track_authored_mesh_changes);
+    assert!(
+        !app.world()
+            .resource::<MeshStream>()
+            .shadow_mesh_bytes_tainted(0)
+    );
+
+    // No scene or render sub-app is using the mesh at the time of the edit.
+    app.world_mut()
+        .write_message(AssetEvent::Modified { id: old });
+    app.update();
+    app.world_mut().write_message(AssetEvent::Added { id: old });
+    app.update();
+    let mut meshes = app.world_mut().resource_mut::<MeshStream>();
+    assert!(meshes.shadow_mesh_bytes_tainted(0));
+    publish(&mut meshes, &mut assets, 2);
+    assert_ne!(meshes.selected(0).unwrap().1.id(), old);
+    assert!(!meshes.shadow_mesh_bytes_tainted(0));
+}
+
 impl MeshStream {
     pub(super) fn reconcile(&mut self) {
         self.reconcile_with_budget(&mut FrameBudget::new(Duration::MAX, Instant::now));
@@ -95,6 +124,7 @@ impl MeshStream {
                 origin: shadow::Owner::Visible,
                 owner: shadow::Owner::Visible,
                 bytes: self.range_size(tier).1,
+                authored_bytes_current: true,
             },
             wanted: self.demand[&slot].level(),
             stale: false,
@@ -143,6 +173,7 @@ impl MeshStream {
                     origin: shadow::Owner::Visible,
                     owner: shadow::Owner::Visible,
                     bytes,
+                    authored_bytes_current: true,
                 },
                 mesh,
                 skin: None,

@@ -73,7 +73,15 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
         if receiver.early_complete_c3 {
             app.insert_resource(crate::stream::PackedShadowProofBudget::new(u64::from(
                 settings.packet_bytes.get(),
-            )));
+            )))
+            .add_systems(
+                PostUpdate,
+                (
+                    crate::geometry::track_authored_mesh_changes,
+                    crate::texture::track_authored_image_changes,
+                )
+                    .after(bevy::asset::AssetEventSystems),
+            );
             early::install(app.sub_app_mut(RenderApp), receiver);
         } else {
             optics::install(app.sub_app_mut(RenderApp), receiver);

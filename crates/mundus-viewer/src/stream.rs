@@ -2413,7 +2413,7 @@ fn spawn_placements(
                         pose: bevy::math::Affine3A::IDENTITY,
                         instances: Some(batch.instances.pose_lifetime()),
                         members: batch.count,
-                        bounds: batch.bounds,
+                        group_bounds: Some(batch.bounds),
                     }) {
                         packed_shadow_proofs = None;
                     }
@@ -2504,7 +2504,6 @@ fn spawn_placements(
                         && !matches!(base.alpha, BaseAlpha::Blend { .. })
                 });
                 if let Some(slot) = logical_mesh {
-                    let bounds = index.0.meshes[slot].bounds;
                     if !proofs.push(placement_pages::PackedShadowWriter {
                         slot,
                         alpha: base.alpha,
@@ -2512,10 +2511,7 @@ fn spawn_placements(
                         pose: placement_transform.compute_affine(),
                         instances: None,
                         members: 1,
-                        bounds: bevy::camera::primitives::Aabb::from_min_max(
-                            bounds.min.into(),
-                            bounds.max.into(),
-                        ),
+                        group_bounds: None,
                     }) {
                         packed_shadow_proofs = None;
                     }

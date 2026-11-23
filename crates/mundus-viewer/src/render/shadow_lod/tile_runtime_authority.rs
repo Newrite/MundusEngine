@@ -1,6 +1,6 @@
 //! Live validity of the entire immutable packed writer domain.
 
-use super::{Early, Upload};
+use super::{super::tile_upload::CasterArena, Early, Upload};
 use crate::{
     geometry::MeshStream, render::shadow_lod::tile_payload::CasterAlpha, stream::Stream,
     texture::TextureStream,
@@ -8,7 +8,7 @@ use crate::{
 use bevy::{
     camera::{
         primitives::Aabb,
-        visibility::{NoCpuCulling, NoFrustumCulling, RenderLayers, VisibilityRange},
+        visibility::{NoAutoAabb, RenderLayers, VisibilityRange},
     },
     ecs::{system::SystemParam, world::EntityRef},
     light::NotShadowCaster,
@@ -82,9 +82,7 @@ pub(super) struct Writer {
     pub(super) render: Entity,
     pub(super) pose: Affine3A,
     pub(super) instances: Option<Weak<[Affine3A]>>,
-    pub(super) bounds: Option<Aabb>,
-    pub(super) no_cpu_culling: bool,
-    pub(super) no_frustum_culling: bool,
+    pub(super) group_bounds: Option<Aabb>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,11 +132,15 @@ impl Writer {
         } {
             return Err(Changed("writer ordered pose owner changed"));
         }
-        if entity.get::<Aabb>() != self.bounds.as_ref()
-            || entity.contains::<NoCpuCulling>() != self.no_cpu_culling
-            || entity.contains::<NoFrustumCulling>() != self.no_frustum_culling
-        {
-            return Err(Changed("writer stock culling inputs changed"));
+        // Bevy recomputes singleton Aabbs from the selected stock Mesh3d tier.
+        // Only a group's stream-owned aggregate bounds are part of its certificate.
+        if let Some(bounds) = &self.group_bounds {
+            if !entity.contains::<NoAutoAabb>() {
+                return Err(Changed("writer group allows automatic bounds replacement"));
+            }
+            if entity.get::<Aabb>() != Some(bounds) {
+                return Err(Changed("writer group lost its authored aggregate bounds"));
+            }
         }
         let material = entity
             .get::<MeshMaterial3d<StandardMaterial>>()
@@ -271,12 +273,7 @@ type ChangedWriter = Or<(
     Added<NotShadowCaster>,
     Added<SkinnedMesh>,
     Added<MeshMorphWeights>,
-    Or<(
-        Changed<Aabb>,
-        Added<VisibilityRange>,
-        Added<NoCpuCulling>,
-        Added<NoFrustumCulling>,
-    )>,
+    Or<(Changed<Aabb>, Changed<NoAutoAabb>, Added<VisibilityRange>)>,
 )>;
 
 #[derive(SystemParam)]
@@ -292,8 +289,7 @@ pub(super) struct Removed<'w, 's> {
     instances: RemovedComponents<'w, 's, StaticMeshInstances>,
     render: RemovedComponents<'w, 's, RenderEntity>,
     bounds: RemovedComponents<'w, 's, Aabb>,
-    no_cpu: RemovedComponents<'w, 's, NoCpuCulling>,
-    no_frustum: RemovedComponents<'w, 's, NoFrustumCulling>,
+    aggregate_bounds: RemovedComponents<'w, 's, NoAutoAabb>,
 }
 
 impl Removed<'_, '_> {
@@ -310,8 +306,7 @@ impl Removed<'_, '_> {
             .chain(self.instances.read())
             .chain(self.render.read())
             .chain(self.bounds.read())
-            .chain(self.no_cpu.read())
-            .chain(self.no_frustum.read())
+            .chain(self.aggregate_bounds.read())
     }
 }
 
@@ -325,9 +320,7 @@ pub(super) fn check(
     changed: Extract<Query<Entity, (With<ChildOf>, ChangedWriter)>>,
     entities: Extract<Query<EntityRef>>,
     mut removed: Extract<Removed>,
-    mut mesh_events: Extract<MessageReader<AssetEvent<Mesh>>>,
     mut material_events: Extract<MessageReader<AssetEvent<StandardMaterial>>>,
-    mut image_events: Extract<MessageReader<AssetEvent<Image>>>,
 ) {
     let Some(scene) = &upload.wanted else { return };
     if early.authority.select(&scene.placements, scene.room) {
@@ -340,36 +333,15 @@ pub(super) fn check(
         return;
     }
     let source = &scene.placements;
+    early.asset_wait = upload
+        .resident
+        .as_ref()
+        .filter(|arena| Arc::ptr_eq(arena.source.placements(), source))
+        .and_then(|arena| asset_wait(arena, &geometry, textures.as_deref()));
     let retained_page =
         |page, root| stream.packed_shadow_page_root(source, scene.room, page) == Some(root);
     let registries =
         std::iter::once(&early.writers).chain(early.draft.iter().map(|draft| &draft.writers));
-    let mesh_modified = mesh_events.read().any(|event| {
-        let (AssetEvent::Modified { id } | AssetEvent::Removed { id }) = *event else {
-            return false;
-        };
-        geometry.shadow_capture_tiers().any(|(mesh, slot, _, _)| {
-            mesh == id
-                && upload
-                    .resident
-                    .as_ref()
-                    .is_none_or(|arena| arena.meshes.keys().any(|variant| variant.slot == slot))
-        })
-    });
-    let image_modified = image_events.read().any(|event| {
-        let (AssetEvent::Modified { id } | AssetEvent::Removed { id }) = *event else {
-            return false;
-        };
-        textures.as_ref().is_some_and(|textures| {
-            textures.shadow_tails().any(|(_, tail)| {
-                tail.image == id
-                    && upload
-                        .resident
-                        .as_ref()
-                        .is_none_or(|arena| arena.alpha_texture(tail.slot).is_some())
-            })
-        })
-    });
     let current_image = |slot| {
         textures
             .as_ref()?
@@ -456,10 +428,6 @@ pub(super) fn check(
         .is_ok_and(|root| root_current(root, None));
     let reason = if !root_current_now {
         Some("authored room root moved or was hidden")
-    } else if mesh_modified {
-        Some("in-place authored caster mesh change")
-    } else if image_modified {
-        Some("in-place authored alpha image change")
     } else if material_modified.is_some() {
         material_modified
     } else if !early.writers.draws.is_empty() || early.draft.is_some() {
@@ -480,12 +448,37 @@ pub(super) fn check(
         early.authority.revoke(reason);
         early.ready = None;
         early.draft = None;
-    } else if let Some(reason) = pending {
+    } else if let Some(reason) = early.asset_wait.or(pending) {
         early.ready = None;
         early.revision = None;
         early.draft = None;
         early.member_wait = Some(reason);
     }
+}
+
+// Inspect the arena's logical asset variants, including ones whose writer pages
+// are dormant. The leases already carry their trust across scene selection.
+fn asset_wait(
+    arena: &CasterArena,
+    geometry: &MeshStream,
+    textures: Option<&TextureStream>,
+) -> Option<&'static str> {
+    if arena
+        .meshes
+        .keys()
+        .any(|variant| geometry.shadow_mesh_bytes_tainted(variant.slot))
+    {
+        return Some("current packed caster mesh bytes changed");
+    }
+    if textures.is_some_and(|textures| {
+        arena
+            .alpha
+            .keys()
+            .any(|&slot| textures.shadow_tail_bytes_tainted(slot))
+    }) {
+        return Some("current packed caster alpha bytes changed");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -503,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn same_registered_writer_cannot_contribute_after_moving_or_hiding() {
+    fn packed_writer_allows_automatic_singleton_bounds_but_guards_authored_state() {
         let mut world = World::new();
         let root = world.spawn_empty().id();
         let render = world.spawn_empty().id();
@@ -523,7 +516,7 @@ mod tests {
                 RenderEntity::from(render),
             ))
             .id();
-        let registered = Writer {
+        let mut registered = Writer {
             draw: 0,
             page: PlacementPageId {
                 cell: [1, 2],
@@ -535,9 +528,7 @@ mod tests {
             render,
             pose: Affine3A::IDENTITY,
             instances: None,
-            bounds: None,
-            no_cpu_culling: false,
-            no_frustum_culling: false,
+            group_bounds: None,
         };
         let matches = |world: &World| {
             registered
@@ -563,6 +554,31 @@ mod tests {
             .entity_mut(draw)
             .insert((Visibility::Inherited, NotShadowCaster));
         assert!(!matches(&world));
+
+        world.entity_mut(draw).remove::<NotShadowCaster>();
+        let union = Aabb::from_min_max(Vec3::splat(-2.0), Vec3::splat(2.0));
+        let coarse = Aabb::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0));
+        world.entity_mut(draw).insert(union);
+        assert!(matches(&world));
+        world.entity_mut(draw).insert(coarse);
+        assert!(matches(&world));
+
+        let instances = StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).unwrap();
+        registered.instances = Some(instances.pose_lifetime());
+        registered.group_bounds = Some(union);
+        world.entity_mut(draw).insert((instances, union));
+        assert!(
+            registered
+                .validate(world.entity(draw), &layers, Some(mesh.id()), |_| false)
+                .is_ok()
+        );
+        world.entity_mut(draw).insert(coarse);
+        assert_eq!(
+            registered.validate(world.entity(draw), &layers, Some(mesh.id()), |_| false),
+            Err(ProofFailure::Changed(
+                "writer group lost its authored aggregate bounds"
+            )),
+        );
     }
 
     #[test]

@@ -58,6 +58,7 @@ pub(super) fn install(render: &mut SubApp, policy: CookedShadowReceiver) {
             authority: Authority::default(),
             writers: Writers::default(),
             member_wait: None,
+            asset_wait: None,
             last_result: None,
         })
         .add_systems(RenderStartup, prepare_pipeline)
@@ -81,6 +82,7 @@ struct Early {
     authority: Authority,
     writers: Writers,
     member_wait: Option<&'static str>,
+    asset_wait: Option<&'static str>,
     last_result: Option<Result<bool, &'static str>>,
 }
 
@@ -116,7 +118,7 @@ fn collect(
         if !Arc::ptr_eq(arena.source.placements(), &scene.placements) {
             return None;
         }
-        if !early.authority.current(&scene.placements, scene.room) {
+        if early.asset_wait.is_some() || !early.authority.current(&scene.placements, scene.room) {
             return None;
         }
         let eye = upload.eye?;
@@ -368,9 +370,7 @@ impl Page {
             render: authority::phase_render_entity(entity),
             pose: recipe.pose,
             instances: recipe.instances.clone(),
-            bounds: Some(recipe.bounds),
-            no_cpu_culling: false,
-            no_frustum_culling: false,
+            group_bounds: recipe.group_bounds,
         };
         writer.validate(entity, layers, draw.mesh, |mesh| {
             authority::authored_mesh(geometry, recipe.slot, mesh)
@@ -469,6 +469,9 @@ fn prepare(
     };
     if !early.authority.current(&scene.placements, scene.room) {
         return Err("whole authored writer source is no longer current");
+    }
+    if let Some(reason) = early.asset_wait {
+        return Err(reason);
     }
     if !world
         .resource::<RenderDevice>()
