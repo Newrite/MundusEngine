@@ -3,7 +3,10 @@
 use super::{super::tile_payload::CasterAlpha, Early, Upload};
 use crate::{geometry::MeshStream, stream::Stream, texture::TextureStream};
 use bevy::{
-    camera::visibility::RenderLayers,
+    camera::{
+        primitives::Aabb,
+        visibility::{NoCpuCulling, NoFrustumCulling, RenderLayers, VisibilityRange},
+    },
     ecs::{system::SystemParam, world::EntityRef},
     light::NotShadowCaster,
     math::{Affine2, Affine3A},
@@ -75,6 +78,9 @@ pub(super) struct Writer {
     pub(super) render: Entity,
     pub(super) pose: Affine3A,
     pub(super) instances: Option<Weak<[Affine3A]>>,
+    pub(super) bounds: Option<Aabb>,
+    pub(super) no_cpu_culling: bool,
+    pub(super) no_frustum_culling: bool,
 }
 
 impl Writer {
@@ -107,6 +113,10 @@ impl Writer {
             && !entity.contains::<NotShadowCaster>()
             && !entity.contains::<SkinnedMesh>()
             && !entity.contains::<MeshMorphWeights>()
+            && !entity.contains::<VisibilityRange>()
+            && entity.get::<Aabb>() == self.bounds.as_ref()
+            && entity.contains::<NoCpuCulling>() == self.no_cpu_culling
+            && entity.contains::<NoFrustumCulling>() == self.no_frustum_culling
             && match (&self.instances, entity.get::<StaticMeshInstances>()) {
                 (None, None) => true,
                 (Some(expected), Some(instances)) => expected.ptr_eq(&instances.pose_lifetime()),
@@ -184,6 +194,12 @@ type ChangedWriter = Or<(
     Added<NotShadowCaster>,
     Added<SkinnedMesh>,
     Added<MeshMorphWeights>,
+    Or<(
+        Changed<Aabb>,
+        Added<VisibilityRange>,
+        Added<NoCpuCulling>,
+        Added<NoFrustumCulling>,
+    )>,
 )>;
 
 #[derive(SystemParam)]
@@ -198,6 +214,9 @@ pub(super) struct Removed<'w, 's> {
     inherited: RemovedComponents<'w, 's, InheritedVisibility>,
     instances: RemovedComponents<'w, 's, StaticMeshInstances>,
     render: RemovedComponents<'w, 's, RenderEntity>,
+    bounds: RemovedComponents<'w, 's, Aabb>,
+    no_cpu: RemovedComponents<'w, 's, NoCpuCulling>,
+    no_frustum: RemovedComponents<'w, 's, NoFrustumCulling>,
 }
 
 impl Removed<'_, '_> {
@@ -213,6 +232,9 @@ impl Removed<'_, '_> {
             .chain(self.inherited.read())
             .chain(self.instances.read())
             .chain(self.render.read())
+            .chain(self.bounds.read())
+            .chain(self.no_cpu.read())
+            .chain(self.no_frustum.read())
     }
 }
 
@@ -376,6 +398,9 @@ mod tests {
             render,
             pose: Affine3A::IDENTITY,
             instances: None,
+            bounds: None,
+            no_cpu_culling: false,
+            no_frustum_culling: false,
         };
         let matches =
             |world: &World| registered.matches(world.entity(draw), &layers, |id| id == mesh.id());

@@ -17,7 +17,10 @@ use crate::{
 };
 use bevy::{
     app::SubApp,
-    camera::visibility::RenderLayers,
+    camera::{
+        primitives::Aabb,
+        visibility::{NoCpuCulling, NoFrustumCulling, RenderLayers},
+    },
     ecs::world::EntityRef,
     pbr::{
         CoveredShadowCasters, PlanarWaterCapture, PlanarWaterReceiver, ShadowOverlayView,
@@ -184,8 +187,8 @@ fn collect(
                 .zip(arena.payloads.current_payload(page.id))
                 .filter(|(owner, _)| page.owner.ptr_eq(&owner.lease()))
             else {
-                draft.page = None;
-                continue;
+                early.draft = None;
+                return; // The whole resident writer domain did not close.
             };
             if let Some(offset) = page.offset {
                 if let Some(member) = owner.member(offset) {
@@ -341,6 +344,9 @@ impl Page {
                     affine
                 },
                 instances: instances.map(StaticMeshInstances::pose_lifetime),
+                bounds: entity.get::<Aabb>().copied(),
+                no_cpu_culling: entity.contains::<NoCpuCulling>(),
+                no_frustum_culling: entity.contains::<NoFrustumCulling>(),
             },
             alpha: key.alpha,
             members: member.num_members,
