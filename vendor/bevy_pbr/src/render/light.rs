@@ -1,4 +1,5 @@
 use super::spot_shadow_fade::{SpotShadowTarget, VISIBILITY_SHIFT};
+use super::directional_shadow_source::{self, ShadowQueueCoverage, StaticShadowPlans};
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
@@ -2793,20 +2794,28 @@ pub fn queue_shadows(
     mut shadow_render_phases: ResMut<ViewBinnedRenderPhases<Shadow>>,
     gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
     mesh_allocator: Res<MeshAllocator>,
-    view_light_entities: Query<(&LightEntity, &ExtractedView, &RenderLayers)>,
+    view_light_entities: Query<(Entity, &LightEntity, &ExtractedView, &RenderLayers)>,
     shadow_map_visible_entities_query: Query<&RenderShadowMapVisibleEntities>,
     specialized_material_pipeline_cache: Res<SpecializedShadowMaterialPipelineCache>,
     mut pending_shadow_queues: ResMut<PendingShadowQueues>,
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
+    frame: Res<FrameCount>,
+    mut static_depth: Option<ResMut<StaticShadowPlans>>,
+    mut static_coverage: Local<ShadowQueueCoverage>,
+    mut restored: Local<MainEntityHashMap<Entity>>,
 ) {
-    for (light_entity, extracted_view_light, view_light_render_layers) in &view_light_entities {
+    if let Some(plans) = static_depth.as_deref_mut() {
+        directional_shadow_source::begin_queue(plans, frame.0);
+    }
+    for (view_entity, light_entity, extracted_view_light, view_light_render_layers) in &view_light_entities {
         let Some(shadow_phase) =
             shadow_render_phases.get_mut(&extracted_view_light.retained_view_entity)
         else {
             continue;
         };
 
+        static_coverage.keep(extracted_view_light.retained_view_entity);
         let Some(view_specialized_material_pipeline_cache) =
             specialized_material_pipeline_cache.get(&extracted_view_light.retained_view_entity)
         else {
@@ -2828,6 +2837,25 @@ pub fn queue_shadows(
             continue;
         };
 
+        let ready =
+            directional_shadow_source::queued_seed(static_depth.as_deref(), view_entity, frame.0);
+        let coverage = ready.map(|(seed, _)| &seed.covered);
+        restored.clear();
+        let mut removed_binned = 0_u32;
+        static_coverage.update(
+            extracted_view_light.retained_view_entity,
+            coverage,
+            |main| {
+                if shadow_phase.queued_batch(main).is_some() {
+                    shadow_phase.remove(main);
+                    removed_binned += 1;
+                }
+            },
+            |main, render| {
+                restored.insert(main, render);
+            },
+        );
+
         // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
         for &main_entity in dirty_specializations
             .iter_to_dequeue(extracted_view_light.retained_view_entity, visible_entities)
@@ -2835,62 +2863,58 @@ pub fn queue_shadows(
             shadow_phase.remove(main_entity);
         }
 
-        // Now iterate through all newly-visible entities and those needing respecialization.
-        for (render_entity, main_entity) in dirty_specializations.iter_to_queue(
-            extracted_view_light.retained_view_entity,
-            visible_entities,
-            &view_pending_shadow_queues.prev_frame,
-            &mut mesh_instances_queued_this_iteration_scratch_space,
-        ) {
+        let mut skipped = 0_u32;
+        let pending = &mut view_pending_shadow_queues.current_frame;
+        let mut queue = |render_entity, main_entity| {
+            if directional_shadow_source::covered(coverage.map(|map| &**map), main_entity, render_entity) {
+                skipped += 1;
+                return;
+            }
             let Some(&(pipeline_id, draw_function, is_depth_only_opaque)) =
-                view_specialized_material_pipeline_cache.get(main_entity)
+                view_specialized_material_pipeline_cache.get(&main_entity)
             else {
-                continue;
+                return;
             };
 
-            let Some(mesh_instance) = render_mesh_instances.render_mesh_queue_data(*main_entity)
+            let Some(mesh_instance) = render_mesh_instances.render_mesh_queue_data(main_entity)
             else {
                 // We couldn't fetch the mesh, probably because it hasn't
                 // loaded yet. Add the entity to the list of pending shadows
                 // and bail.
-                view_pending_shadow_queues
-                    .current_frame
-                    .insert((*render_entity, *main_entity));
-                continue;
+                pending.insert((render_entity, main_entity));
+                return;
             };
             if !mesh_instance
                 .flags()
                 .contains(RenderMeshInstanceFlags::SHADOW_CASTER)
             {
-                continue;
+                return;
             }
 
             let mesh_layers = mesh_instance.render_layers.as_ref().unwrap_or_default();
             if !view_light_render_layers.intersects(mesh_layers) {
-                continue;
+                return;
             }
 
             let material_bind_group_index = if is_depth_only_opaque {
                 None
             } else {
-                let Some(material_instance) = render_material_instances.instances.get(main_entity)
+                let Some(material_instance) = render_material_instances.instances.get(&main_entity)
                 else {
-                    continue;
+                    return;
                 };
                 let Some(material) = render_materials.get(material_instance.asset_id) else {
                     // We couldn't fetch the material, probably because the
                     // material hasn't been loaded yet. Add the entity to the
                     // list of pending shadows and bail.
-                    view_pending_shadow_queues
-                        .current_frame
-                        .insert((*render_entity, *main_entity));
-                    continue;
+                    pending.insert((render_entity, main_entity));
+                    return;
                 };
                 Some(material.binding.group.0)
             };
 
             let Some(mesh_slabs) = mesh_allocator.mesh_slabs(&mesh_instance.mesh_asset_id()) else {
-                continue;
+                return;
             };
 
             let batch_set_key = ShadowBatchSetKey {
@@ -2905,15 +2929,41 @@ pub fn queue_shadows(
                 ShadowBinKey {
                     asset_id: mesh_instance.mesh_asset_id().into(),
                 },
-                (*render_entity, *main_entity),
+                (render_entity, main_entity),
                 mesh_instance.current_uniform_index,
                 BinnedRenderPhaseType::mesh(
                     mesh_instance.should_batch(),
                     &gpu_preprocessing_support,
                 ),
             );
+        };
+
+        // Normal visibility and material deltas still drive the stock phase.
+        // Coverage withdrawal also requeues unchanged visible entity pairs.
+        for (&render_entity, &main_entity) in dirty_specializations.iter_to_queue(
+            extracted_view_light.retained_view_entity,
+            visible_entities,
+            &view_pending_shadow_queues.prev_frame,
+            &mut mesh_instances_queued_this_iteration_scratch_space,
+        ) {
+            restored.remove(&main_entity);
+            queue(render_entity, main_entity);
+        }
+        let mut restored_visible = 0_usize;
+        for (&main, &render) in restored.iter() {
+            if visible_entities.entity_pair_is_visible(render, main) {
+                queue(render, main);
+                restored_visible += 1;
+            }
+        }
+        if ready.is_some() || restored_visible != 0 {
+            tracing::debug!(frame = frame.0, view = ?view_entity,
+                retained = ?extracted_view_light.retained_view_entity,
+                generation = ?ready.map(|(_, generation)| generation.revision),
+                removed_binned, skipped, restored_visible, "directional C3 source queue");
         }
     }
+    static_coverage.finish();
 }
 
 pub struct Shadow {
@@ -3222,12 +3272,21 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .get_resource::<PlanarShadowFootprints>()
         .map_or(Footprint::Full, |regions| regions.get(view_light_entity));
 
+    let static_depth = (!IS_LATE)
+        .then(|| {
+            directional_shadow_source::queued_seed(
+                world.get_resource::<StaticShadowPlans>(),
+                view_light_entity,
+                world.get_resource::<FrameCount>()?.0,
+            )
+        })
+        .flatten();
     let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
     let depth_load = depth_stencil_attachment
         .as_ref()
         .and_then(|d| d.depth_ops.map(|ops| ops.load));
     let clear = matches!(depth_load, Some(LoadOp::Clear(value)) if value == 0.0);
-    let mirror = mirror.filter(|_| clear && !IS_LATE && !occlusion_culling);
+    let mirror = mirror.filter(|_| clear && !IS_LATE && !occlusion_culling && static_depth.is_none());
     let stock_observation = mirror.and_then(|view| {
         super::mirror_depth::observe_stock(
             world,
@@ -3283,6 +3342,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
 
     let pass_span = diagnostics.map(|recorder| {
         let name = match footprint {
+            Footprint::Full if static_depth.is_some() => format!("{}_cached", view_light.pass_name),
+            Footprint::Scissor(_) if static_depth.is_some() => format!("{}_mirror_scissor_cached", view_light.pass_name),
             Footprint::Full => view_light.pass_name.clone(),
             Footprint::ClearOnly => format!("{}_mirror_clear", view_light.pass_name),
             Footprint::Scissor(_) => format!("{}_mirror_scissor", view_light.pass_name),
@@ -3298,13 +3359,16 @@ fn view_shadow_pass<const IS_LATE: bool>(
         }
         Footprint::Scissor(rect) => render_pass.set_scissor_rect(rect.x, rect.y, rect.z, rect.w),
     }
+    if let Some((seed, _)) = static_depth {
+        seed.record(&mut render_pass);
+    }
     let census = !IS_LATE
         && world
             .get_resource::<ShadowPassTimeProbe>()
             .and_then(|probe| probe.0.as_ref())
             .is_some_and(|(view, _)| *view == view_light_entity);
     let observe_items = observed_view.is_some() || retention.is_some();
-    let measure_commands = census || observe_items;
+    let measure_commands = census || observe_items || static_depth.is_some();
     if measure_commands {
         render_pass.start_draw_census();
     }
@@ -3334,6 +3398,12 @@ fn view_shadow_pass<const IS_LATE: bool>(
         let cascade = extracted_light_view.retained_view_entity.subview_index;
         tracing::info!("c{cascade}_still_physical view={view_light_entity:?} draws={} private=0 raw={} completed={} pipeline_sets={} direct={} order={:016x}",
             counts.draws, counts.raw_accesses, result.is_ok(), counts.pipeline_sets, counts.direct_draws, counts.direct_order);
+    }
+    if let Some((seed, generation)) = static_depth {
+        tracing::debug!(frame = seed.view.frame, view = ?view_light_entity, layer = seed.view.layer,
+            ?generation, tiles = seed.tiles.get(), coverage_groups = seed.covered.len(),
+            residual_draws = ?counts.as_ref().map(|counts| counts.draws), complete = result.is_ok(),
+            "recorded static depth and directional C3 residual");
     }
     if let Err(err) = &result {
         error!("Error encountered while rendering the shadow phase {err:?}");

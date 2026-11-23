@@ -1,3 +1,4 @@
+mod directional_shadow_source;
 mod fog;
 mod gpu_preprocess;
 mod light;
@@ -11,6 +12,10 @@ mod shadow_tile_overlay;
 mod spot_shadow_fade;
 pub(crate) mod skin;
 
+pub use directional_shadow_source::{
+    offer_static_shadow_depth, static_shadow_depth_queued, CoveredShadowCasters,
+    StaticShadowDepthGeneration, StaticShadowSeed,
+};
 pub use fog::*;
 pub use gpu_preprocess::*;
 pub use light::*;
