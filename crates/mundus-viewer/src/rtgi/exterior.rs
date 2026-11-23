@@ -1014,6 +1014,7 @@ mod tests {
         assert_eq!(step(&mut plan, &mut stream), Ok(true));
         let owner = Owner {
             mounted_skin_root: None,
+            skin_pose: None,
             spot: None,
             draws: Some(current),
             albedo: None,

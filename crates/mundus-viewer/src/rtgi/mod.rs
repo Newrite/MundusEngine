@@ -2,6 +2,7 @@
 mod albedo;
 mod atlas;
 pub(crate) mod authored;
+mod deformed_skin;
 pub(crate) mod editor_route;
 pub(crate) use albedo::raster_caster;
 pub(crate) mod environment;
@@ -19,6 +20,7 @@ mod spot;
 pub(crate) mod timing;
 mod view;
 
+pub(crate) use deformed_skin::Probe as SkinPoseProbe;
 pub(crate) use scene::MountedSkinScene;
 pub(crate) use view::Published;
 
@@ -68,6 +70,7 @@ pub(crate) struct Settings {
     direct_sun: Option<direct_sun::Settings>,
     local_spot_id: Option<String>,
     spot_source_probe: bool,
+    deformed_skin: Option<deformed_skin::Settings>,
 }
 
 impl Default for Settings {
@@ -92,12 +95,24 @@ impl Default for Settings {
             direct_sun: None,
             local_spot_id: None,
             spot_source_probe: false,
+            deformed_skin: None,
         }
     }
 }
 
 impl Settings {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
+        if self.deformed_skin.as_ref().is_some_and(|s| {
+            s.space.is_empty()
+                || s.placement.is_empty()
+                || s.proof
+                    .as_ref()
+                    .is_some_and(|proof| !proof.held_seconds.is_finite())
+        }) {
+            return Err(
+                "ray_irradiance deformed_skin requires space and placement IDs and a finite proof clock",
+            );
+        }
         if self.local_spot_id.as_ref().is_some_and(String::is_empty) {
             return Err("ray_irradiance local_spot_id must name an authored light");
         }
@@ -197,6 +212,7 @@ fn verify_device(
 #[derive(Clone, Debug)]
 struct Owner {
     mounted_skin_root: Option<Entity>,
+    skin_pose: Option<u64>,
     spot: Option<spot::Sample>,
     draws: Option<crate::stream::RayPageSet>,
     albedo: Option<albedo::Binding>,
@@ -252,6 +268,7 @@ struct Runtime {
     packed_stamp: Arc<OnceLock<Option<[u8; 32]>>>,
     settings: Settings,
     owner: Option<Owner>,
+    failed_skin: Option<u64>,
     serial: u64,
     load: Option<(u64, Task<Result<scene::Room, String>>)>,
     prepared: Option<Arc<Job>>,
@@ -267,6 +284,13 @@ pub(super) fn capture_phase_count(app: &App) -> Option<std::num::NonZeroUsize> {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    if let Some(skin) = &settings.deformed_skin {
+        if vfs.is_packed_snapshot() && !app.world().contains_resource::<crate::editor::Editor>() {
+            deformed_skin::install(app, skin.clone());
+        } else {
+            info!("ray_irradiance skin_pose_fallback reason=mounted_source_is_mutable");
+        }
+    }
     if let Some(id) = &settings.local_spot_id {
         app.world_mut().resource_mut::<Stream>().ray_spot_id = Some(id.clone());
         app.add_systems(PostUpdate, spot::track.before(drive));
@@ -333,6 +357,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
         packed_stamp: Arc::default(),
         settings,
         owner: None,
+        failed_skin: None,
         serial: 0,
         load: None,
         prepared: None,
@@ -418,6 +443,7 @@ fn drive(
     materials: Res<Assets<StandardMaterial>>,
     mut raster: Option<ResMut<albedo::Raster>>,
     sun: exterior::RasterSun,
+    deformed: Option<Res<deformed_skin::Current>>,
 ) {
     // Compare the inexpensive stable fields without allocating an owner every frame.
     let layers = stream.layers(&pilot.space);
@@ -431,6 +457,12 @@ fn drive(
             sun.current(*root, source.sun, stream.room_sun(&pilot.space), &layers)
         });
     let mounted_skin_root = skin.map(|(root, _)| root);
+    let revision = stream.room_revision(&pilot.space);
+    let skin_pose = deformed.and_then(|poses| poses.lease()).filter(|pose| {
+        Some(pose.generation) != rt.failed_skin
+            && mounted_skin_root.is_some_and(|root| pose.belongs_to(root, revision))
+    });
+    let skin_epoch = skin_pose.as_ref().map(|pose| pose.generation);
     let admitted = if let Some(state) = &authored {
         state
             .ready
@@ -450,7 +482,9 @@ fn drive(
         match (&authored, paged) {
             (Some(state), _) => state.ready.clone().map(LoadSource::Authored),
             (None, true) => exterior.ready.clone().map(LoadSource::Paged),
-            (None, false) if needs_skin => skin.map(|(_, s)| LoadSource::MountedSkin(s.clone())),
+            (None, false) if needs_skin => {
+                skin.map(|(_, s)| LoadSource::MountedSkin(s.clone(), skin_pose.clone()))
+            }
             (None, false) => Some(LoadSource::Mounted),
         }
         .expect("only an admitted current owner can start a ray load")
@@ -465,7 +499,6 @@ fn drive(
             l.intersects(&layers) && spot_available && admitted && (draw_ready || private)
         })
         .map(|(e, _)| e);
-    let revision = stream.room_revision(&pilot.space);
     let page_material = exterior.ready.as_ref().and_then(|p| p.material);
     let uncertain_caster = rt
         .material
@@ -486,6 +519,7 @@ fn drive(
             o.eye == e
                 && !published.rejected(rt.serial)
                 && o.mounted_skin_root == mounted_skin_root
+                && o.skin_pose == skin_epoch
                 && o.spot == spot
                 && o.albedo == albedo
                 && o.uncertain_caster == uncertain_caster
@@ -519,6 +553,7 @@ fn drive(
             published.expected = Some(rt.serial);
             rt.owner = Some(Owner {
                 mounted_skin_root,
+                skin_pose: skin_epoch,
                 spot,
                 draws: paged.then(|| {
                     exterior
@@ -554,6 +589,16 @@ fn drive(
                 .expect("generation belongs to current room");
             match result {
                 Ok(room) => {
+                    if let Some(epoch) = owner.skin_pose
+                        && !room
+                            .products
+                            .iter()
+                            .any(|product| product.key == scene::Product::SkinnedPose(epoch))
+                    {
+                        rt.failed_skin = Some(epoch);
+                        published.reject(id);
+                        return;
+                    }
                     let atlas = images.add(atlas::image(rt.settings.grid));
                     if rt.settings.grass_clearance_budget_us.is_some() && room.grass_boxes > 0 {
                         published.grass = exterior.ready.as_ref().and_then(|input| {
@@ -705,7 +750,7 @@ fn drive(
 }
 
 enum LoadSource {
-    MountedSkin(Arc<MountedSkinScene>),
+    MountedSkin(Arc<MountedSkinScene>, Option<Arc<deformed_skin::PoseLease>>),
     Mounted,
     Paged(Arc<exterior::Input>),
     Authored(Arc<authored::Input>),
@@ -749,9 +794,15 @@ fn start_load(rt: &mut Runtime, index: &SceneIndex, name: String, source: LoadSo
                         material,
                     },
                 ),
-                LoadSource::MountedSkin(source) => {
-                    scene::mounted_skin(&vfs, &world, &slots, &space, settings, &source)
-                }
+                LoadSource::MountedSkin(source, pose) => scene::mounted_skin(
+                    &vfs,
+                    &world,
+                    &slots,
+                    &space,
+                    settings,
+                    &source,
+                    pose.as_deref(),
+                ),
                 LoadSource::Mounted => scene::load(&vfs, &world, &slots, &space, settings),
             }
         }),
