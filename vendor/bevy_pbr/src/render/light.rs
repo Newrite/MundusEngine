@@ -2018,6 +2018,7 @@ pub fn prepare_lights(
                     },
                     DirectionalShadowLayer {
                         stock_texture: directional_light_depth_texture.texture.id(),
+                        attachment: depth_texture_view.id(),
                         layer: physical_layer,
                         light_index: light_index as u32,
                         frame: frame.0,
@@ -3036,6 +3037,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     view: ViewQuery<(
         &ViewLightEntities,
         Option<(
+            Entity,
             &PlanarWaterCapture,
             &PlanarDepthRetention,
             &ViewShadowBindings,

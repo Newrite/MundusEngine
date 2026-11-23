@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 mod census;
 
 pub(crate) type MirrorView<'a> = (
+    Entity,
     &'a PlanarWaterCapture,
     &'a PlanarDepthRetention,
     &'a ViewShadowBindings,
@@ -175,6 +176,9 @@ struct Stamp {
     viewport: [u32; 4],
     layers: Option<RenderLayers>,
     sun: [u32; 16],
+    texel_size: u32,
+    far_bound: u32,
+    cascade_overlap: u32,
     rect: [u32; 4],
     mesh_generation: u64,
     draw: OpaqueShadowDraw,
@@ -217,7 +221,7 @@ pub(super) fn candidate<'a>(
     phase: &BinnedRenderPhase<Shadow>,
     footprint: Footprint,
 ) -> Option<Candidate<'a>> {
-    let (capture, owner, bindings, camera, target_camera, layers) = mirror;
+    let (camera_entity, capture, owner, bindings, camera, target_camera, layers) = mirror;
     let view = ShadowOverlayView::current(world, entity)?;
     let frame = view.frame;
     let slot = view.retained.subview_index.checked_sub(2)? as usize;
@@ -266,11 +270,29 @@ pub(super) fn candidate<'a>(
             return None;
         };
         let light = world.get::<ExtractedDirectionalLight>(*light_entity)?;
+        let cascade_index = view.retained.subview_index as usize;
+        let texel_size = light
+            .cascades
+            .get(&camera_entity)?
+            .get(cascade_index)?
+            .texel_size;
+        let far_bound = *light.cascade_shadow_config.bounds.get(cascade_index)?;
+        let overlap = light.cascade_shadow_config.overlap_proportion;
+        if !texel_size.is_finite()
+            || texel_size <= 0.
+            || !far_bound.is_finite()
+            || !overlap.is_finite()
+        {
+            return None;
+        }
         let mesh_generation = world
             .get_resource::<MeshAllocator>()?
             .content_generation()?;
         Some(Stamp {
             producer: LayerProducer(view),
+            texel_size: texel_size.to_bits(),
+            far_bound: far_bound.to_bits(),
+            cascade_overlap: overlap.to_bits(),
             link,
             target,
             draw,
