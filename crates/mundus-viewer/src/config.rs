@@ -448,6 +448,17 @@ pub struct CookedShadowRestore {
     pub catalog_bytes: NonZeroU64,
     pub read_bytes: NonZeroU64,
     pub staging_bytes: NonZeroU64,
+    #[serde(default)]
+    pub mode: CookedShadowRestoreMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum CookedShadowRestoreMode {
+    // Retain the default of the original offline verification fixture.
+    #[default]
+    VerifyBitwise,
+    Fenced,
 }
 
 /// Measured upper bounds for private directional tile raster work.

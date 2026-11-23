@@ -11,17 +11,19 @@ use super::{
 };
 use crate::{
     Pilot,
-    config::{CookedShadowRestore, CookedShadowUpload},
+    config::{CookedShadowRestore, CookedShadowRestoreMode, CookedShadowUpload},
     stream::Stream,
 };
 use bevy::{
     core_pipeline::{Core3d, Core3dSystems},
+    diagnostic::FrameCount,
     pbr::ExtractedDirectionalLight,
     prelude::*,
     render::{
         Extract, ExtractSchedule, RenderApp,
+        diagnostic::RawGpuPassSpans,
         render_resource::{TextureId, TextureView},
-        renderer::{RenderContext, RenderQueue, ViewQuery},
+        renderer::{RenderContext, RenderGraph, RenderGraphSystems, RenderQueue, ViewQuery},
         sync_world::MainEntity,
         view::ExtractedView,
     },
@@ -35,11 +37,21 @@ use mundus_world::{
         ShadowAtlas, TileCoord as PackedCoord, packed_input_stamp,
     },
 };
-use std::{collections::BTreeSet, error::Error, num::NonZeroU64, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use wgpu::util::DeviceExt;
 
 type Status<T> = Result<T, Box<dyn Error>>;
 type IoResult<T> = Result<T, String>;
+type ReadLayer = Task<IoResult<(Vec<u8>, u64)>>;
 
 /// Two prepared C3 views, with one bounded table and resolve parameters each.
 pub(super) fn early_receiver_buffer_bytes(table_bytes: u32) -> u64 {
@@ -113,7 +125,9 @@ pub(crate) fn install(
         return Err("shadow atlas restore pack mixes authored and derived keys".into());
     }
     let outcome = Outcome::default();
-    app.sub_app_mut(RenderApp)
+    let mode = config.mode;
+    let render = app.sub_app_mut(RenderApp);
+    render
         .insert_resource(Restore {
             config,
             upload,
@@ -128,6 +142,14 @@ pub(crate) fn install(
         })
         .add_systems(ExtractSchedule, extract_owner.in_set(RestoreOwnerExtract))
         .add_systems(Core3d, restore.before(Core3dSystems::MainPass));
+    if mode == CookedShadowRestoreMode::Fenced {
+        render.add_systems(
+            RenderGraph,
+            acknowledge_restore
+                .after(RenderGraphSystems::Submit)
+                .before(RenderGraphSystems::Finish),
+        );
+    }
     Ok(outcome)
 }
 
@@ -358,6 +380,8 @@ fn restore(
     view: ViewQuery<&ExtractedView>,
     lights: Query<(&MainEntity, &ExtractedDirectionalLight)>,
     queue: Res<RenderQueue>,
+    frame: Res<FrameCount>,
+    diagnostics: Option<Res<RawGpuPassSpans>>,
     mut state: ResMut<Restore>,
     mut ctx: RenderContext,
 ) {
@@ -380,8 +404,21 @@ fn restore(
         }
         return;
     };
-    if let Err(error) = state.step(&mut ctx, &queue, owner, light) {
+    if let Err(error) = state.step(
+        &mut ctx,
+        &queue,
+        owner,
+        light,
+        frame.0,
+        diagnostics.is_some(),
+    ) {
         state.fail(error.to_string());
+    }
+}
+
+fn acknowledge_restore(mut state: ResMut<Restore>) {
+    if let Phase::Filling(fill) = &mut state.phase {
+        fill.acknowledge_after_submit();
     }
 }
 
@@ -398,6 +435,8 @@ impl Restore {
         queue: &RenderQueue,
         owner: Owner,
         light: &ExtractedDirectionalLight,
+        app_frame: u32,
+        capture: bool,
     ) -> Status<()> {
         let current = SunPin::current(light);
         if self.pin.is_some_and(|pin| pin != current) {
@@ -440,12 +479,24 @@ impl Restore {
                 }
             }
             Phase::Filling(mut fill) => {
-                if fill.step(ctx, &self.derived)? {
+                if fill.step(ctx, &self.derived, app_frame, capture)? {
                     let id = fill.atlas.texture_id();
-                    info!(texture = ?id, tiles = fill.next, layer_bytes = fill.plan.layer_bytes,
-                        body_bytes = fill.next as u64 * fill.plan.layer_bytes,
-                        gpu_staging_bytes = fill.plan.staging_bytes, caster_raster_jobs = 0,
-                        "offline shadow atlas restored bitwise");
+                    let body_bytes = fill.next as u64 * fill.plan.layer_bytes;
+                    match fill.plan.mode {
+                        CookedShadowRestoreMode::VerifyBitwise => {
+                            info!(texture = ?id, tiles = fill.next, layer_bytes = fill.plan.layer_bytes,
+                                body_bytes, gpu_staging_bytes = fill.plan.staging_bytes,
+                                caster_raster_jobs = 0, "offline shadow atlas restored bitwise");
+                        }
+                        CookedShadowRestoreMode::Fenced => {
+                            info!(texture = ?id, tiles = fill.next, app_frame, body_bytes,
+                                atlas_bytes = fill.plan.layout.bytes(),
+                                gpu_staging_bytes = fill.plan.staging_bytes,
+                                depth_passes = fill.next, depth_pixels = body_bytes / 4,
+                                bitwise_readbacks = 0, caster_raster_jobs = 0,
+                                "fenced shadow atlas published");
+                        }
+                    }
                     self.outcome.complete(Ok(()));
                     Phase::Ready {
                         atlas: fill.atlas,
@@ -476,6 +527,7 @@ struct Plan {
     layer_bytes: u64,
     staging_bytes: u64,
     remaining_read: u64,
+    mode: CookedShadowRestoreMode,
 }
 
 impl Plan {
@@ -499,13 +551,9 @@ impl Plan {
             .raster
             .ok_or("restore needs the cooked raster layout")?;
         let layer_bytes = identity.grid.body_bytes()?;
-        let staging_bytes = layer_bytes
-            .checked_mul(3)
-            .and_then(|bytes| bytes.checked_add(4))
+        let staging_bytes = staging_bytes(config.mode, layer_bytes)
             .filter(|bytes| *bytes <= config.staging_bytes.get())
-            .ok_or(
-                "restore staging grant must hold upload, two readback buffers and tile dimensions",
-            )?;
+            .ok_or("restore staging grant must hold the layer buffers and tile dimensions")?;
         let max_atlas = u64::from(upload.gpu_bytes.get())
             .checked_sub(staging_bytes)
             .and_then(|available| {
@@ -611,8 +659,17 @@ impl Plan {
             layer_bytes,
             staging_bytes,
             remaining_read,
+            mode: config.mode,
         })
     }
+}
+
+fn staging_bytes(mode: CookedShadowRestoreMode, layer: u64) -> Option<u64> {
+    let buffers = match mode {
+        CookedShadowRestoreMode::VerifyBitwise => 3, // Upload and two readback buffers.
+        CookedShadowRestoreMode::Fenced => 1,
+    };
+    layer.checked_mul(buffers)?.checked_add(4)
 }
 
 fn world_bounds(bounds: mundus_world::Bounds) -> Status<WorldBounds> {
@@ -630,20 +687,31 @@ fn packed(tile: TileCoord) -> PackedCoord {
 struct Fill {
     plan: Plan,
     atlas: StaticTileAtlas,
-    readback: Readback,
+    readback: Option<Readback>,
     write: DepthWrite,
     next: usize,
+    read: Option<ReadLayer>,
     layer: Layer,
+    last_issue: Option<u32>,
 }
 
 enum Layer {
     Idle,
-    Reading(Task<IoResult<(Vec<u8>, u64)>>),
+    Encoded {
+        encoded: EncodedTile,
+        work: RestoreWork,
+    },
     Mapping {
         encoded: EncodedTile,
         expected: Vec<u8>,
     },
-    Fence,
+    Fence(Option<RestoreWork>),
+}
+
+#[derive(Clone, Copy)]
+struct RestoreWork {
+    app_frame: u32,
+    job_id: Option<u64>,
 }
 
 impl Fill {
@@ -661,9 +729,18 @@ impl Fill {
             staging_grant.get(),
         )
         .ok_or("native restore atlas exceeds the device's texture limits")?;
-        let map_grant =
-            NonZeroU64::new(plan.layer_bytes * 2).ok_or("invalid restore readback size")?;
-        let readback = Readback::new(ctx, plan.layout.side(), plan.layer_bytes, map_grant)?;
+        let readback = if plan.mode == CookedShadowRestoreMode::VerifyBitwise {
+            let map_grant =
+                NonZeroU64::new(plan.layer_bytes * 2).ok_or("invalid restore readback size")?;
+            Some(Readback::new(
+                ctx,
+                plan.layout.side(),
+                plan.layer_bytes,
+                map_grant,
+            )?)
+        } else {
+            None
+        };
         let write = DepthWrite::new(ctx.render_device().wgpu_device(), plan.layout.side());
         info!(
             tiles = plan.tiles.len(),
@@ -671,6 +748,7 @@ impl Fill {
             gpu_staging_bytes = plan.staging_bytes,
             remaining_read_bytes = plan.remaining_read,
             caster_raster_jobs = 0,
+            mode = ?plan.mode,
             "offline shadow atlas restore admitted"
         );
         Ok(Self {
@@ -679,41 +757,34 @@ impl Fill {
             readback,
             write,
             next: 0,
+            read: None,
             layer: Layer::Idle,
+            last_issue: None,
         })
     }
 
-    fn step(&mut self, ctx: &mut RenderContext, derived: &Vfs) -> Status<bool> {
+    fn step(
+        &mut self,
+        ctx: &mut RenderContext,
+        derived: &Vfs,
+        app_frame: u32,
+        capture: bool,
+    ) -> Status<bool> {
         let tile = self.plan.tiles[self.next];
-        self.layer = match std::mem::replace(&mut self.layer, Layer::Idle) {
-            Layer::Idle => {
-                let atlas = self.plan.atlas_record.clone();
-                let vfs = derived.clone();
-                let mut grant = self.plan.remaining_read;
-                Layer::Reading(IoTaskPool::get().spawn(async move {
-                    let body = atlas
-                        .read_tile(&vfs, packed(tile), &mut grant)
-                        .map_err(|error| error.to_string())?
-                        .ok_or_else(|| "restore tile body is missing".to_owned())?;
-                    Ok((body, grant))
-                }))
-            }
-            Layer::Reading(mut task) => {
-                if let Some(data) = block_on(poll_once(&mut task)) {
-                    let (expected, grant) = data?;
-                    self.plan.remaining_read = grant;
-                    let encoded = self.encode(ctx, tile, &expected)?;
-                    self.readback
-                        .copy(ctx, &self.atlas.sampled_layer(encoded.stage().layer()));
-                    Layer::Mapping { encoded, expected }
-                } else {
-                    Layer::Reading(task)
-                }
+        match std::mem::replace(&mut self.layer, Layer::Idle) {
+            Layer::Idle => {}
+            pending @ Layer::Encoded { .. } => {
+                self.layer = pending;
+                return Ok(false);
             }
             Layer::Mapping { encoded, expected } => {
-                if let Some(ready) = self.readback.result() {
+                let readback = self
+                    .readback
+                    .as_mut()
+                    .ok_or("missing verification readback")?;
+                self.layer = if let Some(ready) = readback.result() {
                     ready?;
-                    self.readback.consume(|actual| {
+                    readback.consume(|actual| {
                         if actual != expected.as_slice() {
                             return Err(
                                 "restored D32 readback differs from the packed layer".into()
@@ -724,12 +795,13 @@ impl Fill {
                     // The map was recorded after the depth pass on this
                     // encoder. Physical slot publication still waits its queue fence.
                     self.atlas.acknowledge_after_submit(encoded);
-                    Layer::Fence
+                    Layer::Fence(None)
                 } else {
                     Layer::Mapping { encoded, expected }
-                }
+                };
+                return Ok(false);
             }
-            Layer::Fence => {
+            Layer::Fence(work) => {
                 let mut rejected = false;
                 self.atlas
                     .apply_completions(&self.plan.coverage, |_, _, _, ok| rejected |= !ok);
@@ -737,19 +809,108 @@ impl Fill {
                     return Err("restored tile lost current coverage before publication".into());
                 }
                 let Some(layer) = self.atlas.published_tile(tile, &self.plan.coverage) else {
-                    self.layer = Layer::Fence;
+                    self.layer = Layer::Fence(work);
                     return Ok(false);
                 };
-                info!(tile_x = tile.x, tile_y = tile.y, layer = layer.layer,
-                    texture = ?self.atlas.texture_id(), compared_words = self.plan.layer_bytes / 4,
-                    "offline shadow atlas layer restored bitwise");
+                if let Some(work) = work {
+                    info!(tile_x = tile.x, tile_y = tile.y, layer = layer.layer,
+                        texture = ?self.atlas.texture_id(), job_id = ?work.job_id,
+                        issued_frame = work.app_frame, fence_frame = app_frame,
+                        "fenced shadow atlas layer completed");
+                } else {
+                    info!(tile_x = tile.x, tile_y = tile.y, layer = layer.layer,
+                        texture = ?self.atlas.texture_id(), compared_words = self.plan.layer_bytes / 4,
+                        "offline shadow atlas layer restored bitwise");
+                }
                 self.next += 1;
-                Layer::Idle
+                if self.next == self.plan.tiles.len() {
+                    return self.settled();
+                }
+                if work.is_none() {
+                    return Ok(false);
+                }
+            }
+        }
+        self.issue(ctx, derived, app_frame, capture)?;
+        Ok(false)
+    }
+
+    fn acknowledge_after_submit(&mut self) {
+        self.layer = match std::mem::replace(&mut self.layer, Layer::Idle) {
+            Layer::Encoded { encoded, work } => {
+                self.atlas.acknowledge_after_submit(encoded);
+                Layer::Fence(Some(work))
+            }
+            current => current,
+        };
+    }
+
+    fn start_read(&mut self, derived: &Vfs, index: usize) {
+        let Some(&tile) = self.plan.tiles.get(index) else {
+            return;
+        };
+        let atlas = self.plan.atlas_record.clone();
+        let vfs = derived.clone();
+        let mut grant = self.plan.remaining_read;
+        self.read = Some(IoTaskPool::get().spawn(async move {
+            let body = atlas
+                .read_tile(&vfs, packed(tile), &mut grant)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "restore tile body is missing".to_owned())?;
+            Ok((body, grant))
+        }));
+    }
+
+    fn issue(
+        &mut self,
+        ctx: &mut RenderContext,
+        derived: &Vfs,
+        app_frame: u32,
+        capture: bool,
+    ) -> Status<()> {
+        if self.last_issue == Some(app_frame) {
+            return Ok(());
+        }
+        let Some(read) = self.read.as_mut() else {
+            self.start_read(derived, self.next);
+            return Ok(());
+        };
+        let Some(data) = block_on(poll_once(read)) else {
+            return Ok(());
+        };
+        self.read = None;
+        let (body, grant) = data?;
+        self.plan.remaining_read = grant;
+        let tile = self.plan.tiles[self.next];
+        static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+        let job_id =
+            (capture && self.readback.is_none()).then(|| NEXT_JOB.fetch_add(1, Ordering::Relaxed));
+        let encoded = self.encode(ctx, tile, &body, job_id)?;
+        self.last_issue = Some(app_frame);
+        self.layer = if let Some(readback) = &mut self.readback {
+            readback.copy(ctx, &self.atlas.sampled_layer(encoded.stage().layer()));
+            Layer::Mapping {
+                encoded,
+                expected: body,
+            }
+        } else {
+            info!(tile_x = tile.x, tile_y = tile.y, layer = encoded.stage().layer(),
+                texture = ?self.atlas.texture_id(), app_frame, job_id = ?job_id,
+                upload_bytes = self.plan.layer_bytes, depth_pixels = self.plan.layer_bytes / 4,
+                "fenced shadow atlas layer encoded");
+            // The current GPU upload buffer is held by the pending command
+            // buffer. While its slot is fenced, only the next CPU body is read.
+            drop(body);
+            self.start_read(derived, self.next + 1);
+            Layer::Encoded {
+                encoded,
+                work: RestoreWork { app_frame, job_id },
             }
         };
-        if self.next < self.plan.tiles.len() {
-            return Ok(false);
-        }
+        Ok(())
+    }
+
+    fn settled(&self) -> Status<bool> {
         if self.atlas.settled_resident_count() != Some(self.plan.tiles.len())
             || self.plan.tiles.iter().any(|&tile| {
                 self.atlas
@@ -767,6 +928,7 @@ impl Fill {
         ctx: &mut RenderContext,
         tile: TileCoord,
         expected: &[u8],
+        job_id: Option<u64>,
     ) -> Status<EncodedTile> {
         let catalog = &self.plan.coverage;
         let mut gpu_charge = Duration::ZERO;
@@ -794,20 +956,48 @@ impl Fill {
             return Err("restore projection differs from the current native reservation".into());
         }
         let group = self.write.bind(ctx.render_device().wgpu_device(), expected);
-        self.atlas
-            .encode(ctx, &stage, catalog, None, |pass, _| {
-                let pass = pass.wgpu_pass();
-                pass.set_pipeline(&self.write.pipeline);
-                pass.set_bind_group(0, &group, &[]);
-                pass.draw(0..3, 0..1);
-                true
-            })
-            .ok_or_else(|| "restore native depth encoding was rejected".into())
+        let recorder = job_id.and_then(|_| ctx.diagnostic_recorder());
+        let span = recorder.as_ref().zip(job_id).map(|(recorder, job_id)| {
+            recorder.job_time_span(ctx.command_encoder(), "shadow_atlas_restore", job_id)
+        });
+        let encoded = self.atlas.encode(ctx, &stage, catalog, None, |pass, _| {
+            let pass = pass.wgpu_pass();
+            pass.set_pipeline(&self.write.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+            true
+        });
+        if let Some(span) = span {
+            span.end(ctx.command_encoder());
+        }
+        encoded.ok_or_else(|| "restore native depth encoding was rejected".into())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{CookedShadowRestore, CookedShadowRestoreMode, staging_bytes};
+
+    #[test]
+    fn restore_mode_only_reserves_the_buffers_it_uses() {
+        let legacy = serde_json::json!({
+            "pack": "derived",
+            "catalog_bytes": 131072,
+            "read_bytes": 8388608,
+            "staging_bytes": 262144,
+        });
+        let config: CookedShadowRestore = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(config.mode, CookedShadowRestoreMode::VerifyBitwise);
+        assert_eq!(staging_bytes(config.mode, 71_824), Some(215_476));
+
+        let mut fenced = legacy;
+        fenced["mode"] = serde_json::json!("fenced");
+        let config: CookedShadowRestore = serde_json::from_value(fenced).unwrap();
+        assert_eq!(config.mode, CookedShadowRestoreMode::Fenced);
+        assert_eq!(staging_bytes(config.mode, 71_824), Some(71_828));
+        assert_eq!(staging_bytes(config.mode, u64::MAX), None);
+    }
+
     #[test]
     fn depth_write_shader_validates() {
         use wgpu::naga::{
