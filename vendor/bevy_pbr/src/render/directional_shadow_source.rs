@@ -83,6 +83,20 @@ impl StaticShadowSeed {
             )
     }
 
+    fn matches_offer(
+        &self,
+        world: &World,
+        primary_camera: Entity,
+        camera: Entity,
+        generation: StaticShadowDepthGeneration,
+        frame: u32,
+    ) -> bool {
+        self.view.frame == frame
+            && generation.atlas != self.view.stock_texture
+            && self.matches_view(world, camera, generation.rays)
+            && (camera == primary_camera || linked_planar_camera(world, primary_camera, camera))
+    }
+
     pub(super) fn record<'pass>(&'pass self, pass: &mut TrackedRenderPass<'pass>) {
         pass.set_render_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.inputs, &[]);
@@ -107,18 +121,6 @@ pub struct StaticShadowViewOffer {
     pub camera: Entity,
     pub generation: StaticShadowDepthGeneration,
     pub seed: StaticShadowSeed,
-}
-
-impl StaticShadowViewOffer {
-    fn matches(&self, world: &World, primary_camera: Entity, frame: u32) -> bool {
-        self.seed.view.frame == frame
-            && self.generation.atlas != self.seed.view.stock_texture
-            && self
-                .seed
-                .matches_view(world, self.camera, self.generation.rays)
-            && (self.camera == primary_camera
-                || linked_planar_camera(world, primary_camera, self.camera))
-    }
 }
 
 fn linked_planar_camera(world: &World, primary: Entity, mirror: Entity) -> bool {
@@ -166,7 +168,8 @@ pub fn offer_static_shadow_depths(
     };
     let views = collect_view_offers(offers.into_iter().filter_map(|offer| {
         offer
-            .matches(world, primary_camera, frame)
+            .seed
+            .matches_offer(world, primary_camera, offer.camera, offer.generation, frame)
             .then_some((offer.seed.view.view, (offer.seed, offer.generation)))
     }));
     let mut accepted: Vec<_> = views.keys().copied().collect();
@@ -187,6 +190,37 @@ fn collect_view_offers<T>(offers: impl Iterator<Item = (Entity, T)>) -> HashMap<
     views
 }
 
+/// Check the legacy C3 offer before composing the frame's complete shadow plan.
+/// A supplied mirror must validate with the primary. An absent mirror permits
+/// a primary-only offer. This check does not change the pending or queued plan.
+pub fn validate_static_shadow_c3_pair(
+    world: &World,
+    generation: StaticShadowDepthGeneration,
+    primary_camera: Entity,
+    primary: &StaticShadowSeed,
+    mirror: Option<&(Entity, StaticShadowSeed)>,
+) -> bool {
+    let Some(frame) = world.get_resource::<FrameCount>().map(|frame| frame.0) else {
+        return false;
+    };
+    if world
+        .get_resource::<StaticShadowPlans>()
+        .is_some_and(|plans| plans.committed_frame == Some(frame))
+        || world.get::<PlanarWaterCapture>(primary_camera).is_some()
+        || primary.view.retained.subview_index != 3
+        || !primary.matches_offer(world, primary_camera, primary_camera, generation, frame)
+    {
+        return false;
+    }
+    mirror.is_none_or(|(camera, seed)| {
+        *camera != primary_camera
+            && seed.view.retained.subview_index == 3
+            && seed.view.retained.main_entity == primary.view.retained.main_entity
+            && seed.view.view != primary.view.view
+            && seed.matches_offer(world, primary_camera, *camera, generation, frame)
+    })
+}
+
 /// Offer a single C3 source for the primary and optionally its linked planar
 /// camera. The pair shares a generation and is admitted or rejected together.
 ///
@@ -200,34 +234,23 @@ pub fn offer_static_shadow_depth(
     primary: StaticShadowSeed,
     mirror: Option<(Entity, StaticShadowSeed)>,
 ) -> bool {
-    let Some(frame) = replace_offer(world, primary_camera) else {
-        return false;
-    };
-    if primary.view.retained.subview_index != 3
-        || mirror.as_ref().is_some_and(|(camera, seed)| {
-            *camera == primary_camera
-                || seed.view.retained.subview_index != 3
-                || seed.view.retained.main_entity != primary.view.retained.main_entity
-                || seed.view.view == primary.view.view
-        })
+    if !withdraw_static_shadow_depth(world)
+        || !validate_static_shadow_c3_pair(
+            world,
+            generation,
+            primary_camera,
+            &primary,
+            mirror.as_ref(),
+        )
     {
         return false;
     }
-    let mut views = HashMap::new();
-    for (camera, seed) in [Some((primary_camera, primary)), mirror]
+    let frame = primary.view.frame;
+    let views = [Some(primary), mirror.map(|(_, seed)| seed)]
         .into_iter()
         .flatten()
-    {
-        let offer = StaticShadowViewOffer {
-            camera,
-            generation,
-            seed,
-        };
-        if !offer.matches(world, primary_camera, frame) {
-            return false;
-        }
-        views.insert(offer.seed.view.view, (offer.seed, offer.generation));
-    }
+        .map(|seed| (seed.view.view, (seed, generation)))
+        .collect();
     publish_offer(world, frame, views);
     true
 }
