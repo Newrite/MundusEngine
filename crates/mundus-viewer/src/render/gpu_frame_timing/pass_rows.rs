@@ -1,6 +1,9 @@
 //! Optional raw recorder spans for the exact extracted flight row.
 use super::{Timing, extract_row};
-use crate::{route::TerrainFlightRoute, rtgi::timing::Frame as RtgiFrame};
+use crate::{
+    render::shared_updates::TileEnvelopeCalibration, route::TerrainFlightRoute,
+    rtgi::timing::Frame as RtgiFrame,
+};
 use bevy::{
     diagnostic::FrameCount,
     pbr::AtmosphereLutCounts,
@@ -86,11 +89,15 @@ impl Sink {
 struct Ticket {
     tag: Option<Tag>,
     sink: Sink,
+    tiles: Option<TileEnvelopeCalibration>,
 }
 
 impl Ticket {
     fn complete(mut self, spans: RawGpuSpans) {
         if let Some(tag) = self.tag.take() {
+            if let Some(tiles) = &self.tiles {
+                tiles.observe(tag.app_frame, tag.submission, Some(&spans));
+            }
             self.sink.send(tag, spans);
         }
     }
@@ -100,6 +107,9 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         self.sink.counts.inflight.fetch_sub(1, Relaxed);
         if let Some(tag) = self.tag.take() {
+            if let Some(tiles) = &self.tiles {
+                tiles.observe(tag.app_frame, tag.submission, None);
+            }
             self.sink.send(tag, status("pending_at_exit"));
         }
     }
@@ -241,6 +251,7 @@ fn submit(
     luts: Res<AtmosphereLutCounts>,
     queue: Res<RenderQueue>,
     pending: Res<PendingCommandBuffers>,
+    tiles: Option<Res<TileEnvelopeCalibration>>,
 ) {
     let Some(mut tag) = c.extracted.take() else {
         return;
@@ -258,12 +269,16 @@ fn submit(
         .is_err()
     {
         counts.inflight_full.fetch_add(1, Relaxed);
+        if let Some(tiles) = tiles.as_deref() {
+            tiles.observe(tag.app_frame, tag.submission, None);
+        }
         c.sink.send(tag, status("observer_inflight_limit"));
         return;
     }
     let ticket = Ticket {
         tag: Some(tag),
         sink: c.sink.clone(),
+        tiles: tiles.as_deref().cloned(),
     };
     recorder.observe_submitted_gpu_spans(move |spans| ticket.complete(spans));
 }
@@ -712,6 +727,7 @@ mod tests {
                 submission: Err("not_submitted"),
             }),
             sink: sink.clone(),
+            tiles: None,
         });
         sink.send(
             Tag {

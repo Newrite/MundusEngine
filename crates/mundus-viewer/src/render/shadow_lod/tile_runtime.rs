@@ -1,6 +1,6 @@
 //! Opt-in prewarm of the active exterior's fixed cooked caster buffers.
 
-use crate::render::shared_updates::{SharedUpdates, UpdateAdmission};
+use crate::render::shared_updates::{SharedUpdates, TileEnvelopeCalibration, UpdateAdmission};
 
 use super::{
     super::Surface,
@@ -522,6 +522,7 @@ fn private_raster(
     device: Res<RenderDevice>,
     mut upload: ResMut<Upload>,
     mut shared: Option<ResMut<SharedUpdates>>,
+    calibration: Option<Res<TileEnvelopeCalibration>>,
     mut ctx: RenderContext,
 ) {
     let view = eye.into_inner();
@@ -542,7 +543,14 @@ fn private_raster(
         let grant = shared
             .as_deref()
             .map(|updates| (updates.frame(), updates.tile_grant()));
-        let charged = producer.raster(&mut ctx, arena, lane.submission, capture, grant);
+        let charged = producer.raster(
+            &mut ctx,
+            arena,
+            lane.submission,
+            capture,
+            grant,
+            calibration.as_deref(),
+        );
         if let Some(updates) = shared.as_deref_mut() {
             updates.charge_tiles(charged);
         }
@@ -557,6 +565,7 @@ fn preview_tiles(
     device: Res<RenderDevice>,
     mut upload: ResMut<Upload>,
     mut shared: ResMut<SharedUpdates>,
+    calibration: Option<Res<TileEnvelopeCalibration>>,
 ) {
     let lane = upload.as_mut();
     let frame = shared.frame();
@@ -586,8 +595,13 @@ fn preview_tiles(
         return;
     }
     prepare_producer(lane, &device, &queue);
+    let floors = calibration
+        .as_deref()
+        .map(TileEnvelopeCalibration::floors)
+        .unwrap_or_default();
     if let (Some(producer), Some(arena)) = (&mut lane.producer, &lane.resident)
-        && let Some((tile, minimum)) = producer.preview(&device, arena, frame, shared.tile_grant())
+        && let Some((tile, minimum)) =
+            producer.preview(&device, arena, frame, shared.tile_grant(), floors)
     {
         shared.offer_tile(producer.identity().0, [tile.x, tile.y], minimum);
     }

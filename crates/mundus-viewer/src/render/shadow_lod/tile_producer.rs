@@ -12,7 +12,10 @@ use super::{
     tile_timing::{TileCosts, TileTiming},
     tile_upload::CasterArena,
 };
-use crate::config::CookedShadowRaster;
+use crate::{
+    config::CookedShadowRaster,
+    render::shared_updates::{TILE_OWNER, TileEnvelopeCalibration, TileEnvelopeFloors, TilePass},
+};
 use bevy::{
     log::info,
     render::renderer::{RenderContext, RenderDevice, RenderQueue},
@@ -48,6 +51,7 @@ pub(super) struct PackedTileProducer {
     reported: bool,
     preview: Option<TilePreview>,
     planned: Option<(TileCoord, TileDispatch)>,
+    owner_blocked_since: Option<u32>,
 }
 
 type TileTicks = Arc<Mutex<Option<[u64; 4]>>>;
@@ -96,6 +100,8 @@ struct TilePreview {
     frame: u32,
     planning_elapsed: Duration,
     ready: Option<ReadyTile>,
+    // Preview and encode use the same floor snapshot for this admission frame.
+    floors: TileEnvelopeFloors,
 }
 
 #[derive(Clone, Copy)]
@@ -197,6 +203,7 @@ impl PackedTileProducer {
             reported: false,
             preview: None,
             planned: None,
+            owner_blocked_since: None,
             timestamp_period: queue.get_timestamp_period(),
             costs: TileCosts::new(policy.fixed_ns.get(), policy.ns_per_index),
             reserved_bytes: layout.bytes() + staging_limit,
@@ -457,14 +464,23 @@ impl PackedTileProducer {
         arena: &CasterArena,
         allowance: Duration,
         deadline: Instant,
+        floors: TileEnvelopeFloors,
     ) -> Option<ReadyTile> {
+        let allowance = allowance.min(self.hard_budget());
         if allowance.is_zero() {
             return None;
         }
         let mut capacity = self.capacity(device);
         let catalog = arena.payloads.coverage();
         self.release_next_retry();
-        for _ in 0..self.partial.len() {
+        let load_floor = floors.charge(TilePass::Load, Duration::ZERO);
+        let clear_floor = floors.charge(TilePass::Clear, Duration::ZERO);
+        let partial_count = if load_floor <= allowance {
+            self.partial.len()
+        } else {
+            0
+        };
+        for _ in 0..partial_count {
             if Instant::now() >= deadline {
                 return None;
             }
@@ -472,6 +488,7 @@ impl PackedTileProducer {
             let pending = &partial.continuation;
             capacity.scratch = pending.scratch;
             if let Some(minimum) = self.minimum_chunk(&pending.full, pending.cursor, capacity) {
+                let minimum = minimum.max(load_floor);
                 if minimum <= allowance {
                     return (Instant::now() < deadline).then_some(ReadyTile {
                         tile: partial.tile,
@@ -486,6 +503,9 @@ impl PackedTileProducer {
             self.reject_partial(partial, "remaining draw cannot fit the calibrated update");
         }
 
+        if clear_floor > allowance {
+            return None;
+        }
         for _ in 0..self.remaining.len() {
             if Instant::now() >= deadline {
                 return None;
@@ -522,6 +542,7 @@ impl PackedTileProducer {
                 );
                 continue;
             };
+            let minimum = minimum.max(clear_floor);
             self.remaining
                 .front_mut()
                 .expect("planned tile")
@@ -565,11 +586,42 @@ impl PackedTileProducer {
         arena: &CasterArena,
         frame: u32,
         allowance: Duration,
+        floors: TileEnvelopeFloors,
     ) -> Option<(TileCoord, Duration)> {
         self.maintain(arena, Some(frame));
         let started = Instant::now();
-        let ready = self.select_ready(device, arena, allowance, started + self.planning_budget());
+        let ready = self.select_ready(
+            device,
+            arena,
+            allowance,
+            started + self.planning_budget(),
+            floors,
+        );
         let planning_elapsed = started.elapsed();
+        let owner_floor = [
+            (!self.remaining.is_empty()).then(|| floors.charge(TilePass::Clear, Duration::ZERO)),
+            (!self.partial.is_empty()).then(|| floors.charge(TilePass::Load, Duration::ZERO)),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let blocked = owner_floor.filter(|&floor| {
+            ready.is_none() && !allowance.is_zero() && floor > allowance.min(self.hard_budget())
+        });
+        if let Some(minimum) = blocked {
+            let first = *self.owner_blocked_since.get_or_insert(frame);
+            bevy::log::debug!(
+                app_frame = frame,
+                generation = self.generation,
+                age_frames = frame.wrapping_sub(first),
+                minimum_us = minimum.as_secs_f64() * 1e6,
+                allowance_us = allowance.as_secs_f64() * 1e6,
+                local_cap_us = self.hard_budget().as_secs_f64() * 1e6,
+                "lighting tile headroom below measured encoder floor"
+            );
+        } else {
+            self.owner_blocked_since = None;
+        }
         bevy::log::debug!(
             app_frame = frame,
             generation = self.generation,
@@ -585,6 +637,7 @@ impl PackedTileProducer {
             frame,
             planning_elapsed,
             ready,
+            floors,
         });
         ready.map(|ready| (ready.tile, ready.minimum))
     }
@@ -596,6 +649,7 @@ impl PackedTileProducer {
         frame: u64,
         capture: Option<TileCapture>,
         grant: Option<(u32, Duration)>,
+        calibration: Option<&TileEnvelopeCalibration>,
     ) -> Duration {
         let hard_budget = self.hard_budget();
         let frame_budget = grant.map_or(hard_budget, |(_, budget)| budget.min(hard_budget));
@@ -615,12 +669,24 @@ impl PackedTileProducer {
             return Duration::ZERO;
         }
         let mut remaining = frame_budget;
-        let (preview_elapsed, mut ready) = preview.map_or((Duration::ZERO, None), |preview| {
-            (
-                preview.planning_elapsed,
-                preview.ready.filter(|tile| tile.minimum <= frame_budget),
-            )
-        });
+        let (preview_elapsed, mut ready, floors) = preview.map_or_else(
+            || {
+                (
+                    Duration::ZERO,
+                    None,
+                    calibration
+                        .map(TileEnvelopeCalibration::floors)
+                        .unwrap_or_default(),
+                )
+            },
+            |preview| {
+                (
+                    preview.planning_elapsed,
+                    preview.ready.filter(|tile| tile.minimum <= frame_budget),
+                    preview.floors,
+                )
+            },
+        );
         let deadline = Instant::now() + self.planning_budget().saturating_sub(preview_elapsed);
         let device = ctx.render_device().clone();
         let mut capacity = self.capacity(&device);
@@ -628,7 +694,7 @@ impl PackedTileProducer {
             let use_continuation = if app_frame.is_some() {
                 let Some(tile) = ready
                     .take()
-                    .or_else(|| self.select_ready(&device, arena, remaining, deadline))
+                    .or_else(|| self.select_ready(&device, arena, remaining, deadline, floors))
                 else {
                     break;
                 };
@@ -658,10 +724,11 @@ impl PackedTileProducer {
                     self.reject_partial(partial, "remaining draw cannot fit the calibrated update");
                     continue;
                 };
-                let Some(planned) = self
+                let Some((planned, charged)) = self
                     .costs
                     .cost(dispatch.index_work)
-                    .filter(|&cost| cost <= remaining)
+                    .map(|body| (body, floors.charge(TilePass::Load, body)))
+                    .filter(|&(_, charge)| charge <= remaining)
                 else {
                     self.partial.push_front(partial);
                     break;
@@ -676,7 +743,7 @@ impl PackedTileProducer {
                     self.partial.push_front(partial);
                     break;
                 }
-                remaining -= planned;
+                remaining -= charged;
                 partial.continuation.cursor = cursor;
                 let continuation =
                     (!partial.continuation.full.complete(cursor)).then_some(partial.continuation);
@@ -689,11 +756,13 @@ impl PackedTileProducer {
                     projection,
                     dispatch,
                     planned,
+                    charged,
                     Some(partial.encoded),
                     continuation,
                     frame,
                     app_frame,
                     capture,
+                    calibration,
                 );
                 continue;
             }
@@ -720,10 +789,11 @@ impl PackedTileProducer {
                 );
                 continue;
             };
-            let Some(upper) = self
+            let Some((planned, charged)) = self
                 .costs
                 .cost(dispatch.index_work)
-                .filter(|&cost| cost <= remaining)
+                .map(|body| (body, floors.charge(TilePass::Clear, body)))
+                .filter(|&(_, charge)| charge <= remaining)
             else {
                 if app_frame.is_some() {
                     self.planned = Some((tile, full));
@@ -736,7 +806,7 @@ impl PackedTileProducer {
                 capacity.scratch
             };
             let cost = CalibratedTileCost {
-                gpu_upper_bound: upper,
+                gpu_upper_bound: charged,
                 staging_bytes: scratch,
             };
             if app_frame.is_some() && Instant::now() >= deadline {
@@ -757,14 +827,14 @@ impl PackedTileProducer {
                         self.atlas.cancel(stage, arena.payloads.coverage());
                         if app_frame.is_some() {
                             // The experiment charges work only after encoding begins.
-                            remaining += upper;
+                            remaining += charged;
                         }
                         self.deny(tile, "initial staging receipt rejected");
                         continue;
                     };
                     if app_frame.is_some() && Instant::now() >= deadline {
                         self.atlas.cancel(stage, arena.payloads.coverage());
-                        remaining += upper;
+                        remaining += charged;
                         self.planned = Some((tile, full));
                         break;
                     }
@@ -782,12 +852,14 @@ impl PackedTileProducer {
                         stage,
                         projection,
                         dispatch,
-                        upper,
+                        planned,
+                        charged,
                         None,
                         continuation,
                         frame,
                         app_frame,
                         capture,
+                        calibration,
                     );
                     if retry && recorded {
                         self.retried += 1;
@@ -795,7 +867,7 @@ impl PackedTileProducer {
                             tile_x = tile.x,
                             tile_y = tile.y,
                             issued_frame = frame,
-                            planned_us = upper.as_secs_f64() * 1e6,
+                            planned_us = planned.as_secs_f64() * 1e6,
                             fixed_ns = self.costs.fixed_ns(),
                             "cooked sun private tile retry admitted from clear"
                         );
@@ -873,11 +945,13 @@ impl PackedTileProducer {
         projection: super::tile_atlas::TileProjection,
         dispatch: TileDispatch,
         planned: Duration,
+        charged: Duration,
         previous: Option<EncodedTile>,
         continuation: Option<RemainingDraws>,
         issued_frame: u64,
         app_frame: Option<u32>,
         capture: Option<TileCapture>,
+        calibration: Option<&TileEnvelopeCalibration>,
     ) -> bool {
         let raw = device.wgpu_device();
         let matrix = projection.clip_from_world();
@@ -971,9 +1045,21 @@ impl PackedTileProducer {
             }
         };
         let encoder = ctx.command_encoder();
-        let span = recorder.as_ref().zip(job_id).map(|(recorder, job_id)| {
-            recorder.job_time_span(encoder, "shadow_atlas_chunk", job_id)
-        });
+        let span = recorder
+            .as_ref()
+            .zip(job_id)
+            .map(|(recorder, job_id)| recorder.job_time_span(encoder, TILE_OWNER, job_id));
+        if let (Some(calibration), Some(app_frame), Some((capture, job))) =
+            (calibration, app_frame, capture.zip(job_id))
+            && capture.app_frame == app_frame
+        {
+            let pass = if previous.is_some() {
+                TilePass::Load
+            } else {
+                TilePass::Clear
+            };
+            calibration.issued(app_frame, job, pass, charged);
+        }
         encoder.clear_buffer(&counts, 0, None);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1052,6 +1138,7 @@ impl PackedTileProducer {
             app_frame,
             job_id,
             fixed_ns: self.costs.fixed_ns(),
+            // Only the inner timing decides whether to publish or retry depth.
             planned,
             draw_commands: dispatch.draws.len(),
             index_work: dispatch.index_work,

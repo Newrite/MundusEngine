@@ -7,6 +7,11 @@ use bevy::{
 };
 use std::time::Duration;
 
+mod tile_envelopes;
+pub(crate) use tile_envelopes::{
+    TILE_OWNER, TileEnvelopeCalibration, TileEnvelopeFloors, TilePass,
+};
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
 pub(crate) enum UpdateAdmission {
     Begin,
@@ -14,6 +19,9 @@ pub(crate) enum UpdateAdmission {
 }
 
 pub(crate) fn install(render: &mut SubApp, budget: LightingUpdateBudget) {
+    if budget.tile_envelope_calibration {
+        render.init_resource::<TileEnvelopeCalibration>();
+    }
     render
         .insert_resource(SharedUpdates {
             budget,

@@ -470,6 +470,8 @@ pub struct LightingUpdateBudget {
     pub bootstrap: LightingUpdateEnvelope,
     pub bootstrap_frames: NonZeroU32,
     pub cold_probe_us: NonZeroU64,
+    #[serde(default)]
+    pub tile_envelope_calibration: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -993,6 +995,15 @@ impl Overrides {
             }
         }
         if let Some(budget) = settings.lighting_update_budget {
+            if budget.tile_envelope_calibration && !settings.gpu_pass_rows {
+                return Err(
+                    concat!(
+                        "lighting_update_budget.tile_envelope_calibration ",
+                        "requires profiling.gpu_pass_rows"
+                    )
+                    .into(),
+                );
+            }
             let ray = settings
                 .ray_irradiance
                 .as_ref()
@@ -1390,7 +1401,28 @@ mod tests {
         });
         let configured = parse(&viewer).unwrap().lighting_update_budget.unwrap();
         assert_eq!(configured.mode, LightingUpdateMode::Pooled);
+        assert!(!configured.tile_envelope_calibration);
         assert!(configured.steady.mandatory_reserve_us > configured.steady.envelope_us);
+        viewer["lighting_update_budget"]["tile_envelope_calibration"] = true.into();
+        assert!(
+            parse(&viewer)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("requires profiling.gpu_pass_rows")
+        );
+        viewer["profiling"] = serde_json::json!({"gpu_frame_timing": true, "gpu_pass_rows": true});
+        assert!(
+            Overrides::from_json(&serde_json::to_vec(&viewer).unwrap())
+                .unwrap()
+                .resolve(None, false, true)
+                .unwrap()
+                .lighting_update_budget
+                .unwrap()
+                .tile_envelope_calibration
+        );
+        viewer.as_object_mut().unwrap().remove("profiling");
+        viewer["lighting_update_budget"]["tile_envelope_calibration"] = false.into();
         viewer["lighting_update_budget"]["steady"]
             .as_object_mut()
             .unwrap()
