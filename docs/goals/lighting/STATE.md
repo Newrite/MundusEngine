@@ -1997,3 +1997,62 @@ Alpha admission `e3f8729`, stock mixed D32
 `2e4f2ce` и receiver census `cc2cfc2`–`0a347e5`
 ожидают интеграции и нового release.
 [Alpha fixture pin](../../../artifacts/lighting/gi-alpha/paged-native-inputs/pinned-inputs.json).
+
+### Coastal resolver, held skin и локальный spot
+
+На `9dbeb4a` завершён Coastal A/B/B/A.
+Для одинакового cohort matching phase и исключений в
+обеих картах подготовлено 4 681/32 964 calls,
+из них исключено 2 140/1 954. При тех же 3,5 мс
+число записанных до отказа C3 calls p50
+1 007,5 / 6 590 / 6 586 / 1 128. В этой когорте
+192/187/151/159 подтверждённых foreground попыток.
+Полная серия дала 1 635 raw confirmed discards,
+12 ожидавших raw receipt при выходе и ноль
+подтверждённых отправок пары. Штатные C2+C3
+потребляли 18,365–18,953 мс p95 в matched cohort.
+Нужны гораздо меньший residual и устранение
+повторного GPU raster. На очереди resident mesh
+tier/mip owner и проверяемый packed masked draw.
+[Matched cohorts](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/retained-resolve-ab/cohort-comparison.json).
+
+На том же release все 16 deformed skin процессов
+вышли штатно. Held poses добавили 160 треугольников,
+ровно 8 353 Б чтения и 5 760 Б позиции. В обоих
+повторах delta RGB для box / 0 / 0,5 с составила
+(0, 0, 0) / (8, 8, 7) / (10, 9, 8). Оба held
+варианта привязали фактический atlas generation 2.
+В четырёх motion logs есть revoke generation 2 и
+поздний bound conservative generation 3, но
+полный gate отклонён из-за отсутствия raw
+`skin_pose_raster_drop`. Общая albedo suppression
+выполняется раньше atlas witness, нужно наблюдать
+первый точный переход в текущем sampling path.
+[Held optics](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/deformed-skin-native/held-optical.json) ·
+[Motion gate](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/deformed-skin-native/comparison.json).
+
+EV100 2 и выдержка 2 с дали восемь native spot
+captures. Отдельные visible, linear HDR и
+двусторонний fade редьюсеры прошли. Fog donor
+перешёл ShadowedSpot → NoEligibleSpot и sun fog
+продолжал исполняться, а PNG при конечном повороте
+не получен до deadline. Callback наблюдал старую
+дочернюю shared map без живой подготовленной
+фазы. Нужен независимый текущий phase witness и
+содержательный конечный camera exercise.
+[Spot logs and images](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/local-spot-optical).
+
+Tiled AO фактически привязал guides c
+`normal_attachment=false tiled_guides=true`.
+Первый B отработал без ошибки GPU, но не имел ни
+одной foreground пары в hold. A1 и A2 прошли
+свой replay gate. Запущен отдельный focused repeat
+на тех же binary и config, прежняя серия сохранена.
+[AO raw runs](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/ao-tiled-aba).
+
+На следующий release перенесены `3810103` для
+mixed stock alpha D32, `ce47f7c`–`c471e44` для
+текущего mirror receiver census и `458d109` /
+`4d1b55b` для paged alpha admission и native HDR.
+Alpha input preflight прошёл для сохранённых пяти
+packs. Native проверка этих исходников в очереди.

@@ -17,12 +17,16 @@ python -B $reduce $fixture | Set-Content -Encoding utf8NoBOM -LiteralPath "$out/
 if ($LASTEXITCODE -ne 0) { throw "Input verification failed. Read $out/pinned-inputs.json." }
 $env:WGPU_BACKEND = 'vulkan'
 $env:RUST_LOG = 'info,mundus_viewer::rtgi::receiver=debug,wgpu_core=warn,wgpu_hal=error'
+$env:MUNDUS_ROUTE_TRACY = '0'
 $env:NO_COLOR = '1'
 foreach ($mode in @('opaque', 'covered', 'holes', 'ambiguous', 'batched', 'coarse')) {
     $pack = if ($mode -eq 'coarse') { 'covered' } else { $mode }
     $extra = if ($mode -eq 'coarse') { @('--texture-gpu-bytes','100') } else { @() }
     $run = (New-Item -ItemType Directory -Path "$out/$mode").FullName
     foreach ($arm in @('a1', 'b1', 'b2', 'a2')) {
+        $busy = @(Get-Process -Name 'Wow*','WorldOfWarcraft*','mundus-viewer*','PresentMon*',
+            'tracy-capture*','cargo','rustc','link','lld-link','mundus-cook' -ErrorAction SilentlyContinue)
+        if ($busy.Count) { throw "Native host occupied: $($busy.ProcessName -join ', ')" }
         $stage = if ($arm.StartsWith('a')) { 'muted' } else { 'normal' }
         & $exe --pack "$fixture/$pack/pack" --config "$fixture/$stage.json" @extra --capture-spawn "$run/$arm.png" --capture-spawn-wait-ray-volume *> "$run/$arm.log"
         if ($LASTEXITCODE -ne 0) { throw "Viewer failed. Read $run/$arm.log." }
