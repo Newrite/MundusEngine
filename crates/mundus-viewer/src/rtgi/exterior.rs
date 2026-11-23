@@ -256,24 +256,29 @@ impl Plan {
         let candidates = material
             .filter(|s| s.alpha.is_opaque())
             .map(|s| stream.ray_material_candidates(s.texture, s.color));
+        let masked_base = material
+            .filter(|s| !s.alpha.is_opaque())
+            .map(|s| self.source.source().1.base_objects[s.base].id.as_str());
         while let Some(&slot) = self.pages.get(admission.page) {
             if !slice.available() {
                 return Ok(false);
             }
+            let indexed = &self.source.pages()[slot];
             let page = stream
-                .watch_ray_page(
-                    space,
-                    self.root,
-                    self.source.pages()[slot].id,
-                    &admission.set,
-                    self.eye,
-                )
+                .watch_ray_page(space, self.root, indexed.id, &admission.set, self.eye)
                 .ok_or(Status::PlacementUnconfirmed(slot))?;
             admission.coarse_page |= !page.exact_lod0;
-            if material.is_some_and(|s| !s.alpha.is_opaque()) {
-                // This page receipt names the material of every actual selected
-                // LOD0 draw. A batched/coarse page cannot certify mask holes.
-                admission.material.merge(page.mask_material);
+            if let Some(base) = masked_base {
+                // Room streaming validated the payload's complete base inventory
+                // against this descriptor. Every page still owns geometry coverage.
+                // Only pages with this base owe an independent mask draw proof.
+                if indexed
+                    .bases
+                    .binary_search_by(|id| id.as_str().cmp(base))
+                    .is_ok()
+                {
+                    admission.material.merge(page.mask_material);
+                }
             } else if let (Some(s), Some(candidates)) = (material, candidates) {
                 while admission.binding < page.len()
                     && !matches!(admission.material, MaterialMatch::Ambiguous)
@@ -758,6 +763,63 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_page_ambiguity_keeps_its_geometry_lease_without_poisoning_mask_material() {
+        use crate::stream::placement_page_tests::{acknowledge, cooked_ray_pages, reprepare};
+
+        let (_scratch, mut app, space) = cooked_ray_pages();
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        let (root, source) = stream.placement_page_source(&space).unwrap();
+        let source = source.clone();
+        let indexed = source
+            .pages()
+            .iter()
+            .find(|p| p.bounds.contains([0., 1., 3.]))
+            .unwrap();
+        let page = indexed.id;
+        let world = source.source().1;
+        let slot = |present| {
+            world
+                .base_objects
+                .iter()
+                .position(|b| indexed.bases.contains(&b.id) == present)
+                .unwrap()
+        };
+        let region = Region {
+            domain: indexed.bounds,
+            field: indexed.bounds,
+            coord: None,
+        };
+        let selection = |base| super::super::albedo::Selection {
+            base,
+            mesh: 0,
+            texture: 0,
+            color: [1.; 3],
+            alpha: mundus_world::BaseAlpha::Mask { cutoff: 0.5 },
+        };
+        for (present, expected) in [
+            (false, MaterialMatch::Empty),
+            (true, MaterialMatch::Ambiguous),
+        ] {
+            let mut plan = Plan::new(root, 0, 0, region, source.clone());
+            assert_eq!(
+                plan.advance(
+                    &mut stream,
+                    &space,
+                    1024,
+                    Some(selection(slot(present))),
+                    &mut Slice::new(Duration::from_secs(1), Instant::now)
+                ),
+                Ok(true)
+            );
+            assert_eq!(plan.admission.material, expected);
+            assert!(plan.admission.set.current());
+            reprepare(&mut stream, &space, page);
+            assert!(!plan.admission.set.current());
+            acknowledge(&mut stream, &space, page);
+        }
+    }
     use crate::stream::placement_page_tests::{acknowledge, cooked_ray_pages, reprepare, retire};
     use bevy::ecs::system::RunSystemOnce;
 
