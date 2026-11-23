@@ -538,7 +538,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .map(spawn_capture::Fixture::read)
         .transpose()?;
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
-    let planar_forward_capture = render::water::forward_capture_enabled(&vfs)?;
+    let planar_forward = render::water::forward_capture_policy(&vfs)?;
     let (quality, lighting) = config::quality::QualityProfile::open(
         &vfs,
         user_dir.as_deref(),
@@ -765,8 +765,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         && (water.screen_reflections || water.planar_height_meters.is_some())
     {
         render::water::install(&mut app, water);
-        if planar_forward_capture && water.planar_height_meters.is_some() {
-            render::water::enable_forward_capture(&mut app);
+        if planar_forward.enabled && water.planar_height_meters.is_some() {
+            render::water::enable_forward_capture(&mut app, planar_forward.authored_lods);
         }
     }
     #[cfg(feature = "dlaa")]

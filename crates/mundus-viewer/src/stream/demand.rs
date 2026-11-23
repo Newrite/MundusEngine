@@ -32,7 +32,7 @@ pub(crate) struct PlacementDemand {
     pub meshes: HashMap<usize, ViewPixels>,
     pub spatial_meshes: HashSet<usize>,
     previous: DemandInputs,
-    pub(super) revision: u64,
+    pub(crate) revision: u64,
     main_volume: Option<crate::texture::CullingVolume>,
     mirror_volume: Option<crate::texture::CullingVolume>,
     portal_volume: Option<crate::texture::CullingVolume>,

@@ -67,6 +67,8 @@ pub struct RequestPlanarForwardCapture;
 
 // Same exact draw tuple, separate draw-function IDs to keep stock bins intact.
 pub(super) type DrawConvertedMaterial = (DrawMaterial,);
+type DrawAuthoredLod = crate::material::DrawMaterialWith<crate::render::DrawPlanarMesh>;
+type LodCounts = std::collections::BTreeMap<(usize, usize), [u64; 4]>;
 
 #[derive(Resource)]
 struct TerrainMaterial(TypeId);
@@ -101,7 +103,7 @@ impl From<DrawCommandCensus> for Work {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Receipt {
     view: RetainedViewEntity,
     link: PlanarWaterLink,
@@ -110,6 +112,8 @@ struct Receipt {
     depth: TextureId,
     opaque: Work,
     alpha_mask: Work,
+    // Per (stock, selected) tier: physical draws, instances, stock and selected index references.
+    lods: Option<std::sync::Arc<[LodCounts; 2]>>,
 }
 
 impl ForwardCaptures {
@@ -120,7 +124,12 @@ impl ForwardCaptures {
         frame: u32,
         [hdr, depth, export]: [TextureId; 3],
     ) -> Option<impl FnOnce() + Send + 'static + use<>> {
-        let receipt = self.0.lock().expect("forward capture state").submitted?;
+        let receipt = self
+            .0
+            .lock()
+            .expect("forward capture state")
+            .submitted
+            .clone()?;
         (receipt.view == view
             && receipt.link == link
             && receipt.frame == frame
@@ -143,6 +152,7 @@ impl ForwardCaptures {
                     alpha_mask_instances = alpha_mask.instances,
                     alpha_mask_index_references = alpha_mask.index_references,
                     alpha_mask_ordered_commands = alpha_mask.ordered_commands,
+                    authored_lod_opaque_mask = ?receipt.lods,
                     ?hdr,
                     ?depth,
                     ?export,
@@ -157,6 +167,8 @@ pub fn install_planar_forward_capture<M: Material>(app: &mut App) {
     app.add_plugins(ExtractComponentPlugin::<RequestPlanarForwardCapture>::default());
     let render_app = app.sub_app_mut(RenderApp);
     render_app
+        .add_render_command::<Opaque3d, DrawAuthoredLod>()
+        .add_render_command::<AlphaMask3d, DrawAuthoredLod>()
         .add_render_command::<Opaque3d, DrawConvertedMaterial>()
         .add_render_command::<AlphaMask3d, DrawConvertedMaterial>();
     let world = render_app.world();
@@ -173,6 +185,7 @@ pub fn install_planar_forward_capture<M: Material>(app: &mut App) {
     render_app
         .insert_resource(ids)
         .insert_resource(TerrainMaterial(TypeId::of::<M>()))
+        .init_resource::<crate::PlanarMeshLods>()
         .init_resource::<ForwardCaptures>()
         .add_systems(Render, reset.in_set(RenderSystems::PrepareBindGroups))
         .add_systems(
@@ -468,7 +481,9 @@ impl Inputs<'_, '_> {
         view: (Entity, RetainedViewEntity, &MeshViewBindGroup),
         phase: &BinnedRenderPhase<P>,
         owners: &mut MainEntityHashMap<Owner>,
-    ) -> Result<Vec<VerifiedIndexedDraw>, &'static str> {
+        choices: Option<&crate::PlanarMeshLods>,
+        lods: &mut LodCounts,
+    ) -> Result<Vec<(Option<DrawFunctionId>, VerifiedIndexedDraw)>, &'static str> {
         let (view_entity, retained, view_groups) = view;
         let view_groups = [view_groups.main.id(), view_groups.binding_array.id()];
         let rows = (matches!(&*self.instances, RenderMeshInstances::GpuBuilding(_))
@@ -485,6 +500,12 @@ impl Inputs<'_, '_> {
             .resource::<DrawFunctions<P>>()
             .read()
             .id::<DrawConvertedMaterial>();
+        let alternate_draw = choices.map(|_| {
+            world
+                .resource::<DrawFunctions<P>>()
+                .read()
+                .id::<DrawAuthoredLod>()
+        });
         let mut commands = Vec::new();
         phase.visit_prepared(world, |item, kind| {
             let draw = item.draw_function();
@@ -571,7 +592,17 @@ impl Inputs<'_, '_> {
             if instances.is_empty() {
                 return Err("empty instance range");
             }
-            let prepared = self.meshes.get(owner.mesh).ok_or("render mesh")?;
+            // The ordinary bin, pipeline, bindings and static membership have
+            // already been proved. Only a prepared alternate may change operands.
+            let selected = choices
+                .filter(|_| model_group.is_some())
+                .and_then(|choices| {
+                    let choice = choices.choice(entity, owner.mesh, &self.models)?;
+                    choice.geometry(&self.meshes, &self.allocator)?;
+                    Some(choice)
+                });
+            let effective = selected.map_or(owner.mesh, |choice| choice.target);
+            let prepared = self.meshes.get(effective).ok_or("render mesh")?;
             let RenderMeshBufferInfo::Indexed {
                 count,
                 index_format,
@@ -581,11 +612,11 @@ impl Inputs<'_, '_> {
             };
             let vertex = self
                 .allocator
-                .mesh_vertex_slice(&owner.mesh)
+                .mesh_vertex_slice(&effective)
                 .ok_or("current vertex slice")?;
             let index = self
                 .allocator
-                .mesh_index_slice(&owner.mesh)
+                .mesh_index_slice(&effective)
                 .ok_or("current index slice")?;
             let stride = prepared.layout.0.layout().array_stride;
             let index_width = match index_format {
@@ -622,22 +653,40 @@ impl Inputs<'_, '_> {
                 .cache
                 .get_render_pipeline(owner.pipeline)
                 .ok_or("current physical pipeline")?;
-            commands.push(VerifiedIndexedDraw {
-                arguments: [
-                    1,
-                    index.range.start,
-                    index_end,
-                    base,
-                    instances.start,
-                    instances.end,
-                ],
-                pipeline: pipeline.id(),
-                view_groups,
-                model_group,
-                material_group: owner.binding,
-                vertex: (vertex.buffer.id(), vertex_offset),
-                index: (index.buffer.id(), index_format),
-            });
+            if let Some(choice) = selected {
+                let source = self.meshes.get(owner.mesh).ok_or("source mesh")?;
+                let RenderMeshBufferInfo::Indexed {
+                    count: original, ..
+                } = source.buffer_info
+                else {
+                    return Err("nonindexed source");
+                };
+                let members = instances.len() as u64;
+                let row = lods.entry(choice.levels).or_default();
+                row[0] += 1;
+                row[1] += members;
+                row[2] += u64::from(original) * members;
+                row[3] += u64::from(count) * members;
+            }
+            commands.push((
+                selected.and(alternate_draw),
+                VerifiedIndexedDraw {
+                    arguments: [
+                        1,
+                        index.range.start,
+                        index_end,
+                        base,
+                        instances.start,
+                        instances.end,
+                    ],
+                    pipeline: pipeline.id(),
+                    view_groups,
+                    model_group,
+                    material_group: owner.binding,
+                    vertex: (vertex.buffer.id(), vertex_offset),
+                    index: (index.buffer.id(), index_format),
+                },
+            ));
             Ok(true)
         })?;
         Ok(commands)
@@ -781,8 +830,26 @@ fn record(
             .get(&retained)
             .ok_or("ordinary alpha phase")?;
         let bindings = (view_entity, retained, view_groups);
-        let opaque_commands = inputs.check_phase(world, bindings, opaque, &mut owners)?;
-        let mask_commands = inputs.check_phase(world, bindings, alpha_mask, &mut owners)?;
+        let choices = world
+            .get_resource::<crate::PlanarMeshLods>()
+            .filter(|s| resolution.is_none() && s.matches(view, link));
+        let mut counts = [LodCounts::new(), LodCounts::new()];
+        let opaque_commands = inputs.check_phase(
+            world,
+            bindings,
+            opaque,
+            &mut owners,
+            choices,
+            &mut counts[0],
+        )?;
+        let mask_commands = inputs.check_phase(
+            world,
+            bindings,
+            alpha_mask,
+            &mut owners,
+            choices,
+            &mut counts[1],
+        )?;
         if !owners.is_empty() {
             return Err("visible sources missing from prepared phases");
         }
@@ -829,6 +896,7 @@ fn record(
             depth: depth.texture().id(),
             opaque: opaque.into(),
             alpha_mask: alpha_mask.into(),
+            lods: choices.map(|_| std::sync::Arc::new(counts)),
         });
         decision.commit();
         Ok(())

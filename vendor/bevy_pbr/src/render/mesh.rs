@@ -1,5 +1,7 @@
 mod static_instances;
-mod shadow_lods;
+pub(crate) use planar_lods::DrawPlanarMesh;
+pub use planar_lods::PlanarMeshLods;
+mod masked_shadow;
 mod paired_cards;
 mod masked_shadow;
 pub use masked_shadow::PreparedMaskedShadowDraw;

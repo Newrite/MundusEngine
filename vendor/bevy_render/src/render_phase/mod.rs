@@ -1267,15 +1267,15 @@ where
         pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
-        expected: impl IntoIterator<Item = VerifiedIndexedDraw>,
+        expected: impl IntoIterator<Item = (Option<DrawFunctionId>, VerifiedIndexedDraw)>,
     ) -> Result<Option<DrawCommandCensus>, DrawError> {
         let mut expected = expected.into_iter();
         pass.start_draw_census();
         let result = self.with_prepared_draws(world, |functions, item, _| {
-            let Some(expected) = expected.next() else {
+            let Some((replacement, expected)) = expected.next() else {
                 return Ok(false);
             };
-            let Some(draw) = functions.get_mut(item.draw_function()) else {
+            let Some(draw) = functions.get_mut(replacement.unwrap_or(item.draw_function())) else {
                 return Ok(false);
             };
             let (draws, raw) = pass.command_cursor().expect("active census");

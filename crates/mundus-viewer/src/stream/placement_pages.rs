@@ -944,6 +944,7 @@ fn publish_page(
         prepared.batches,
         &index,
         stream.static_mesh_batch_spatial_lod,
+        stream.planar_lods,
         stream.static_mesh_batch_deferred,
         &mut commands,
         &mut stream.placement_assets,

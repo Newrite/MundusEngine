@@ -301,6 +301,7 @@ struct StaticDraws {
     start: usize,
     counts: Vec<u32>,
     lods: Vec<Option<SpatialDraw>>,
+    planar_poses: Vec<std::sync::Weak<[bevy::math::Affine3A]>>,
     reserved_bytes: u64,
 }
 
@@ -494,6 +495,7 @@ pub struct Stream {
     pub(crate) static_mesh_batch_gpu_bytes: u64,
     pub(crate) static_mesh_batch_cell_meters: NonZeroU32,
     pub(crate) static_mesh_batch_spatial_lod: bool,
+    pub(crate) planar_lods: bool,
     pub(crate) static_mesh_batch_deferred: bool,
     draw_lod_trace: Option<DrawLodTrace>,
     pub(crate) skin_settings: crate::config::SkinSettings,
@@ -629,6 +631,7 @@ impl Stream {
             static_mesh_batch_gpu_bytes: 0,
             static_mesh_batch_cell_meters: DEFAULT_STATIC_MESH_BATCH_CELL_METERS,
             static_mesh_batch_spatial_lod: false,
+            planar_lods: false,
             static_mesh_batch_deferred: false,
             draw_lod_trace: None,
             skin_settings: default(),
@@ -720,6 +723,53 @@ impl Stream {
 
     fn requested_placement_revision(&self, space: &str) -> u64 {
         self.resident.get(space).map_or(0, |r| r.requested_revision)
+    }
+
+    pub(crate) fn planar_draw_lods(
+        &self,
+        space: &str,
+        geometry: &MeshStream,
+        view: &crate::texture::CullingVolume,
+        choices: &mut bevy::pbr::PlanarMeshLods,
+    ) {
+        let Some(room) = self.resident.get(space) else {
+            return;
+        };
+        let Some(cooked) = geometry.planar_sources.as_ref() else {
+            return;
+        };
+        for draws in room.draw_sets() {
+            for (&slot, group) in &draws.mesh_groups {
+                let tiers = geometry.spatial_lods(slot);
+                for &draw in &group.draws[..group.spatial_count] {
+                    let (entity, Some(source), material) = draws.assets[draw] else {
+                        continue;
+                    };
+                    let Some(spatial) = draws.static_draws.lod(draw) else {
+                        continue;
+                    };
+                    let pixels =
+                        view.draw_pixels(spatial.bounds, spatial.widths, spatial.diameter, false);
+                    if let Some((from, to, target)) = tiers.planar_choice(source, pixels, cooked) {
+                        if let Some(poses) = draws
+                            .static_draws
+                            .planar_poses
+                            .get(draw - draws.static_draws.start)
+                        {
+                            choices.insert(
+                                entity,
+                                source,
+                                material,
+                                target,
+                                from,
+                                to,
+                                poses.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn reflection_room(&self, space: &str) -> Option<(Entity, u64, u64)> {
@@ -2123,6 +2173,7 @@ pub fn stream_spaces(
                             room.static_batches,
                             &index,
                             stream.static_mesh_batch_spatial_lod,
+                            stream.planar_lods,
                             stream.static_mesh_batch_deferred,
                             &mut commands,
                             &mut stream.placement_assets,
@@ -2361,6 +2412,7 @@ fn spawn_placements(
     batches: batches::BatchPlan,
     index: &SceneIndex,
     spatial_lod: bool,
+    planar_lods: bool,
     deferred: bool,
     commands: &mut Commands,
     shared: &mut PlacementAssets,
@@ -2397,6 +2449,11 @@ fn spawn_placements(
         let subject = prepared.index.subject(batch.first);
         let mat = shared.material(base.color, base.alpha, subject.texture, deferred, materials);
         let material = mat.id();
+        if planar_lods && spatial_lod {
+            static_draws
+                .planar_poses
+                .push(batch.instances.pose_lifetime());
+        }
         let mut entity = commands.spawn((
             ChildOf(root),
             Transform::IDENTITY,

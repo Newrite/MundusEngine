@@ -99,6 +99,28 @@ pub(crate) struct SpatialLods {
 pub(crate) type RigidShadowLevels = [Option<(AssetId<Mesh>, f32)>; 4];
 
 impl SpatialLods {
+    pub(crate) fn planar_choice(
+        &self,
+        source: AssetId<Mesh>,
+        pixels: u32,
+        cooked: &std::collections::HashSet<AssetId<Mesh>>,
+    ) -> Option<(usize, usize, AssetId<Mesh>)> {
+        let (source_tier, _, _) = self
+            .levels
+            .iter()
+            .flatten()
+            .find(|(_, id, _)| *id == source)?;
+        if !cooked.contains(&source) {
+            return None;
+        }
+        self.levels.iter().flatten().find_map(|&(tier, id, error)| {
+            (tier.level > source_tier.level
+                && cooked.contains(&id)
+                && error * pixels as f32 <= self.diameter)
+                .then_some((source_tier.level, tier.level, id))
+        })
+    }
+
     pub fn handles(&self) -> [Option<AssetId<Mesh>>; 3] {
         self.levels.map(|level| level.map(|(_, handle, _)| handle))
     }
@@ -187,6 +209,8 @@ pub struct MeshStream {
     retained_bytes: u64,
     retained_budget: u64,
     shadow: shadow::Prefetch,
+    // Populated only by fresh, validated mesh decodes when the mirror requests authored LODs.
+    pub(crate) planar_sources: Option<std::collections::HashSet<AssetId<Mesh>>>,
     // The asset ID addresses the real render allocation. Dropping strong
     // main-world handles triggers Unused, which Bevy needs to free the slices.
     retired: Vec<(Reservation, AssetId<Mesh>)>,
@@ -244,6 +268,7 @@ impl MeshStream {
             retained_bytes: 0,
             retained_budget: 0,
             shadow: default(),
+            planar_sources: None,
             retired: default(),
             job: None,
             held: default(),
@@ -438,6 +463,17 @@ impl MeshStream {
         };
         let (tier, _) = self.spatial_lods(slot).choose(pixels)?;
         Some((tier, self.confirmed_handle(tier)))
+    }
+
+    pub(crate) fn planar_tier_signature(&self) -> Vec<(usize, [Option<AssetId<Mesh>>; 3])> {
+        self.main_slots()
+            .map(|slot| {
+                let levels = self.spatial_lods(slot).handles().map(|id| {
+                    id.filter(|id| self.planar_sources.as_ref().is_some_and(|s| s.contains(id)))
+                });
+                (slot, levels)
+            })
+            .collect()
     }
 
     pub(crate) fn asset_name(&self, slot: usize) -> &str {
@@ -730,6 +766,9 @@ impl MeshStream {
                     };
                     let handle = meshes.add(decoded.mesh);
                     let id = handle.id();
+                    if let Some(sources) = &mut self.planar_sources {
+                        sources.insert(id);
+                    }
                     if let Some(indices) = decoded.paired_indices {
                         self.shadow.paired_indices.insert(id, indices);
                     }

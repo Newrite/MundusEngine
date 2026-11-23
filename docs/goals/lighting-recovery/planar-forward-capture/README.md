@@ -64,3 +64,9 @@ Record physical mirror camera, shadow, forward opaque and export GPU times separ
 ## Reflection quality and movement
 
 Run matched same-pose stock/forward controls with fixed exposure and water phase. Read actual mirror D32 and HDR/linear-depth export before the receiving water shades. Require a visible mixed alpha, terrain, and offscreen moving donor witness in the water. Inspect the water result before DLAA. Compare a stock repeat first and retain an outside-donor control. Repeat across a cut or change of room/link and include the first submitted fallback frame. The stable color-only experiment carries no retained image or cadence policy.
+
+## Authored mesh LOD control
+
+Use the same binary and mounts for four registered west holds. Pack the `policy` directory for A and the `lod-policy` directory for B. Both request the verified forward producer. Only B selects coarser authored geometry. Register the east hold and the cut/restore before comparing images. The separate stock producer run measures the forward conversion cost.
+
+Each exported receipt reports `authored_lod_opaque_mask` in opaque, then alpha-mask order. For each source/selected tier pair it contains physical group draws, placed instances, original index references and submitted index references. The recorded command must match the selected vertex/index buffers, draw arguments, pipeline and bindings. Compare the total references saved to the full-geometry A receipt for that same held cohort. Record checksum/size, generation, cold and warm counts, declined candidates, CPU busy, uploads, residency, whole mirror and reflection-package GPU intervals including updates. Check main depth and off-water color, reflected silhouette, card holes and cut/restore stability against preregistered A/A and B/B water regions. A numerically smaller index count alone does not establish optical or budget acceptance.

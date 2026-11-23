@@ -593,13 +593,15 @@ pub fn init_material_pipeline(mut commands: Commands, mesh_pipeline: Res<MeshPip
     });
 }
 
-pub type DrawMaterial = (
+pub type DrawMaterial = DrawMaterialWith<DrawMesh>;
+
+pub(crate) type DrawMaterialWith<Geometry> = (
     SetItemPipeline,
     SetMeshViewBindGroup<0>,
     SetMeshViewBindingArrayBindGroup<1>,
     SetMeshBindGroup<2>,
     SetMaterialBindGroup<MATERIAL_BIND_GROUP_INDEX>,
-    DrawMesh,
+    Geometry,
 );
 
 /// Sets the bind group for a given [`Material`] at the configured `I` index.

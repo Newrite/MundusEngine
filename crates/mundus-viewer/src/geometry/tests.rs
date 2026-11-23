@@ -409,6 +409,21 @@ fn warm_detail_reversal_reuses_handles_and_selects_all_three_spatial_tiers() {
     for (px, expected) in [(500, fine), (50, middle), (3, coarse)] {
         assert_eq!(s.selected_for_draw(0, Some(px)).unwrap().1.id(), expected);
     }
+    let cooked = [fine, middle, coarse].into_iter().collect();
+    let tiers = s.spatial_lods(0);
+    assert_eq!(tiers.planar_choice(fine, 500, &cooked), None);
+    assert_eq!(tiers.planar_choice(fine, 50, &cooked), Some((0, 1, middle)));
+    assert_eq!(tiers.planar_choice(fine, 3, &cooked), Some((0, 2, coarse)));
+    assert_eq!(tiers.planar_choice(coarse, 3, &cooked), None);
+    assert_eq!(
+        tiers.planar_choice(fine, 3, &[fine, middle].into_iter().collect()),
+        Some((0, 1, middle))
+    );
+    assert_eq!(
+        tiers.planar_choice(fine, 3, &[middle, coarse].into_iter().collect()),
+        None
+    );
+    assert_eq!(s.selected(0).unwrap().1.id(), fine);
     assert_eq!(s.reserved(), charge);
     s.demand.clear();
     s.reconcile();

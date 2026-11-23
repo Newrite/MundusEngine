@@ -155,6 +155,24 @@ impl ShadowLodView {
     }
 }
 
+pub(super) fn compatible_static_mesh(
+    original: &RenderMesh,
+    alternate: &RenderMesh,
+    source_count: u32,
+    count: u32,
+) -> bool {
+    !(count == 0
+        || count >= source_count
+        || original.primitive_topology() != PrimitiveTopology::TriangleList
+        || original.layout != alternate.layout
+        || original.key_bits.bits() != alternate.key_bits.bits()
+        || original.has_morph_targets()
+        || alternate.has_morph_targets()
+        || original.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+        || original.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+        || !original.layout.0.get_attribute_compression().is_empty())
+}
+
 /// Optional direct static geometry choices for the current prepared shadow views.
 /// Contains weak IDs only. Rebuild after asset preparation each render frame,
 /// before shadow diagnostics and draws read the same immutable resources.
@@ -259,16 +277,7 @@ impl StaticMeshShadowLods {
         else {
             return false;
         };
-        if *count == 0
-            || count >= source_count
-            || original.primitive_topology() != PrimitiveTopology::TriangleList
-            || original.layout != alternate.layout
-            || original.key_bits.bits() != alternate.key_bits.bits()
-            || original.has_morph_targets()
-            || alternate.has_morph_targets()
-            || original.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
-            || original.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
-            || !original.layout.0.get_attribute_compression().is_empty()
+        if !compatible_static_mesh(original, alternate, *source_count, *count)
             || [source, target].into_iter().any(|id| {
                 allocator.mesh_vertex_slice(&id).is_none()
                     || allocator.mesh_index_slice(&id).is_none()
