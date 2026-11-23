@@ -1,0 +1,737 @@
+//! Restartable per-space placement authority in a private, immutable-source namespace.
+use super::*;
+use crate::WORLD_INDEX_KEY;
+use crate::placement_overrides::{self, PlacementOverride};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Stamp {
+    len: u64,
+    digest: [u8; 32],
+}
+impl From<ResourceFingerprint> for Stamp {
+    fn from(fp: ResourceFingerprint) -> Self {
+        Self {
+            len: fp.len,
+            digest: fp.digest,
+        }
+    }
+}
+impl From<Stamp> for ResourceFingerprint {
+    fn from(fp: Stamp) -> Self {
+        Self {
+            len: fp.len,
+            digest: fp.digest,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ModWinner {
+    body: Stamp,
+    home: Option<[i128; 2]>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistentState {
+    version: u32,
+    world: String,
+    space: String,
+    source: [Stamp; 2],
+    base_index: Stamp,
+    index: Stamp,
+    // A bucket is selected by the first byte of the stable ID's hash. The bucket count
+    // controls metadata locality, not the number of placements in a space.
+    buckets: BTreeMap<u8, Stamp>,
+    winners: BTreeMap<String, ModWinner>,
+}
+impl Record for PersistentState {
+    const NAME: &'static str = "persistent placement state";
+    const CURRENT_VERSION: u32 = 1;
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Locator {
+    version: u32,
+    bucket: u8,
+    rows: BTreeMap<String, PlacementPageId>,
+}
+impl Record for Locator {
+    const NAME: &'static str = "placement ID locator";
+    const CURRENT_VERSION: u32 = 1;
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+pub struct PackedPlacementSource {
+    assets: Vfs,
+    world: Arc<WorldIndex>,
+    stamp: Stamp,
+    asset_inputs: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+pub struct PlacementResolveBudget {
+    /// Combined canonical scene, mod record, original shard and effective shard reads.
+    pub source_bytes: u64,
+    /// Private state, page-index and locator payload reads. VFS catalog opening is separate.
+    pub metadata_bytes: u64,
+    /// Temporary payload writes before the atomic catalog publication.
+    pub staged_bytes: u64,
+    /// Immutable payload and catalog writes in the final publication.
+    pub published_bytes: u64,
+    pub max_placements: usize,
+    pub max_override_ids: usize,
+}
+
+#[derive(Default, Debug)]
+pub struct PlacementResolveReads {
+    pub metadata_bytes: u64,
+    pub canonical_scene_bytes: u64,
+    pub override_bytes: u64,
+    pub canonical_page_bytes: u64,
+    pub effective_page_bytes: u64,
+}
+
+pub struct ResolvedPlacements {
+    pub pages: Arc<PlacementPages>,
+    /// Includes mounted world asset inputs, space, scene, effective page index and mod winners.
+    pub authority: [u8; 32],
+    pub reads: PlacementResolveReads,
+    pub publication: Option<DeltaPublishStats>,
+}
+
+fn bucket(id: &str) -> u8 {
+    blake3::hash(id.as_bytes()).as_bytes()[0]
+}
+fn bucket_key(prefix: &str, b: u8) -> String {
+    format!("{prefix}/canonical/ids-{b:02x}.json")
+}
+fn canonical_key(prefix: &str, key: &str) -> String {
+    format!(
+        "{prefix}/canonical/{}",
+        key.strip_prefix(prefix).unwrap().trim_start_matches('/')
+    )
+}
+fn state_key(prefix: &str) -> String {
+    format!("{prefix}/state.json")
+}
+
+fn stamp(vfs: &Vfs, key: &str) -> Result<Stamp, WorldError> {
+    Ok(vfs
+        .resource_fingerprint(key, 0)
+        .map_err(|e| resource_io(key, e))?
+        .fingerprint
+        .into())
+}
+
+fn read_checked(
+    vfs: &Vfs,
+    key: &str,
+    expected: Stamp,
+    remaining: &mut u64,
+) -> Result<Vec<u8>, WorldError> {
+    if stamp(vfs, key)? != expected {
+        return Err(resource_validation(
+            key,
+            invalid("persistent placement resource identity mismatch"),
+        ));
+    }
+    admit(remaining, key, expected.len)?;
+    Ok(vfs
+        .read_range_exact_measured(key, 0..expected.len, expected.len)
+        .map_err(|e| resource_io(key, e))?
+        .bytes)
+}
+
+impl PackedPlacementSource {
+    /// Load the authoritative world once as part of ordinary game startup.
+    pub fn load(assets: &Vfs, max_world_bytes: u64) -> Result<Self, WorldError> {
+        if !assets.is_packed_snapshot() {
+            return Err(invalid("placement source requires immutable packed assets"));
+        }
+        let mut remaining = max_world_bytes;
+        let (bytes, fp) = asset(assets, WORLD_INDEX_KEY, &mut remaining)?;
+        let world = WorldIndex::from_bytes(&bytes)?;
+        if world.representation != WorldRepresentation::Cooked {
+            return Err(invalid(
+                "persistent placement source requires a cooked world",
+            ));
+        }
+        let asset_inputs = assets
+            .packed_input_digest(PREFIX)
+            .expect("packed source was checked");
+        Ok(Self {
+            world: Arc::new(world),
+            assets: assets.clone(),
+            stamp: fp.into(),
+            asset_inputs,
+        })
+    }
+    pub fn world(&self) -> &Arc<WorldIndex> {
+        &self.world
+    }
+
+    /// Mounts contain the complete current precedence order for per-ID mod records.
+    /// Hold the source owner's generation fence through this call. The callback is
+    /// checked at admission, immediately before publication and before returning pages.
+    pub fn resolve(
+        &self,
+        space: &str,
+        mounts: &Vfs,
+        cache_root: &Path,
+        budget: PlacementResolveBudget,
+        current: impl Fn() -> bool,
+    ) -> Result<ResolvedPlacements, WorldError> {
+        if !current() {
+            return Err(invalid("placement source generation changed"));
+        }
+        let space = self.world.require_space(space)?;
+        let source = [self.stamp, stamp(&self.assets, &space.scene)?];
+        let prefix = space_prefix(&self.world.id, &space.id);
+        let mut hash = blake3::Hasher::new_derive_key("mundus.persistent-placement-namespace/v1");
+        hash.update(prefix.as_bytes());
+        for s in source {
+            hash.update(&s.len.to_le_bytes());
+            hash.update(&s.digest);
+        }
+        let directory = cache_root.join(hash.finalize().to_hex().as_str());
+        let override_dir = format!("placement-overrides/{}/{}", self.world.id, space.id);
+        let mut inputs = BTreeMap::new();
+        for key in mounts
+            .packed_directory_keys(&override_dir, budget.max_override_ids)
+            .map_err(|e| resource_io(&override_dir, e))?
+        {
+            let id = key[override_dir.len() + 1..]
+                .strip_suffix(".json")
+                .ok_or_else(|| invalid("unexpected placement override key"))?;
+            if placement_overrides::key(&self.world.id, &space.id, id)? != key {
+                return Err(invalid("noncanonical placement override key"));
+            }
+            inputs.insert(id.to_owned(), stamp(mounts, &key)?);
+        }
+        let mut ctx = Resolution {
+            owner: self,
+            space,
+            source,
+            prefix,
+            directory,
+            mounts,
+            inputs,
+            budget,
+            metadata: budget.metadata_bytes,
+            data: budget.source_bytes,
+            reads: Default::default(),
+        };
+        let result = match Mount::packed(&ctx.directory) {
+            Ok(m) => ctx.warm(Vfs::new(vec![m]), &current),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ctx.cold(&current),
+            Err(e) => Err(resource_io("placement cache catalog", e)),
+        }?;
+        if !current() {
+            return Err(invalid(
+                "placement source generation changed before handoff",
+            ));
+        }
+        Ok(result)
+    }
+}
+
+struct Resolution<'a> {
+    owner: &'a PackedPlacementSource,
+    space: &'a Space,
+    source: [Stamp; 2],
+    prefix: String,
+    directory: PathBuf,
+    mounts: &'a Vfs,
+    inputs: BTreeMap<String, Stamp>,
+    budget: PlacementResolveBudget,
+    metadata: u64,
+    data: u64,
+    reads: PlacementResolveReads,
+}
+
+impl Resolution<'_> {
+    fn check_environment(&self, canonical: Option<ResourceFingerprint>) -> Result<(), WorldError> {
+        let optional = |key: &str| match self.owner.assets.resource_fingerprint(key, 0) {
+            Ok(read) => Ok(Some(read.fingerprint)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(resource_io(key, e)),
+        };
+        let authored = optional(&environment_key(&self.prefix))?;
+        if (authored.is_some() || optional(&index_key(&self.prefix))?.is_some())
+            && authored != canonical
+        {
+            return Err(invalid(
+                "current packed placement environment disagrees with the canonical scene",
+            ));
+        }
+        Ok(())
+    }
+    fn pages(&mut self, bodies: &Vfs, index: Stamp) -> Result<Arc<PlacementPages>, WorldError> {
+        let key = index_key(&self.prefix);
+        if stamp(bodies, &key)? != index {
+            return Err(invalid("effective placement index differs from state"));
+        }
+        admit(&mut self.metadata, &key, index.len)?;
+        let mut pages = PlacementPages::read_from(
+            &self.owner.assets,
+            bodies,
+            self.owner.world.clone(),
+            &self.space.id,
+        )?;
+        pages.private_environment = true;
+        if pages.placement_count() > self.budget.max_placements as u64 {
+            return Err(invalid("effective placement count exceeds grant"));
+        }
+        for p in pages.pages() {
+            pages.page_fingerprint(p.id, 0)?;
+        }
+        self.check_environment(pages.environment_fingerprint()?)?;
+        Ok(Arc::new(pages))
+    }
+
+    fn finish(
+        &mut self,
+        pages: Arc<PlacementPages>,
+        state: Stamp,
+        publication: Option<DeltaPublishStats>,
+    ) -> ResolvedPlacements {
+        self.reads.metadata_bytes = self.budget.metadata_bytes - self.metadata;
+        let mut authority = blake3::Hasher::new_derive_key("mundus.effective-placement-input/v1");
+        authority.update(&self.owner.asset_inputs);
+        authority.update(&state.digest);
+        ResolvedPlacements {
+            pages,
+            authority: *authority.finalize().as_bytes(),
+            reads: std::mem::take(&mut self.reads),
+            publication,
+        }
+    }
+
+    fn cold(&mut self, current: &impl Fn() -> bool) -> Result<ResolvedPlacements, WorldError> {
+        let bytes = read_checked(
+            &self.owner.assets,
+            &self.space.scene,
+            self.source[1],
+            &mut self.data,
+        )?;
+        self.reads.canonical_scene_bytes = bytes.len() as u64;
+        let mut scene = SpaceScene::from_bytes(&bytes)?;
+        drop(bytes);
+        if scene.space != self.space.id || scene.placements.len() > self.budget.max_placements {
+            return Err(invalid(
+                "wrong canonical placement scene or count exceeds grant",
+            ));
+        }
+        let world = &self.owner.world;
+        let geometry = world.geometry_lookup();
+        let (winners, effective_scene) = if self.inputs.is_empty() {
+            scene.check_in_space(
+                self.space,
+                world.representation,
+                |id| geometry.base(world, id),
+                |id| geometry.mesh(world, id),
+            )?;
+            (BTreeMap::new(), None)
+        } else {
+            let mut resolver = ResidentPlacementOverrides::new(world, &scene, 0)?;
+            let ids = self.inputs.keys().cloned().collect();
+            let plan = resolver.prepare(
+                self.mounts,
+                &ids,
+                PlacementSource { base: 0, mounts: 0 },
+                self.data,
+            )?;
+            admit(
+                &mut self.data,
+                "placement override inputs",
+                plan.payload_bytes_read(),
+            )?;
+            self.reads.override_bytes = plan.payload_bytes_read();
+            resolver.apply(plan, PlacementSource { base: 0, mounts: 0 })?;
+            let winners = self
+                .inputs
+                .iter()
+                .map(|(id, &body)| {
+                    (
+                        id.clone(),
+                        ModWinner {
+                            body,
+                            home: resolver.effective(id).map(placement_cell),
+                        },
+                    )
+                })
+                .collect();
+            let mut effective = Vec::new();
+            for p in resolver.effective_rows() {
+                if effective.len() >= self.budget.max_placements {
+                    return Err(invalid("effective placement count exceeds grant"));
+                }
+                effective.push(p.clone());
+            }
+            drop(resolver);
+            let base_rows = std::mem::take(&mut scene.placements);
+            let effective_scene = SpaceScene {
+                placements: effective,
+                ..scene.clone()
+            };
+            scene.placements = base_rows;
+            (winners, Some(effective_scene))
+        };
+        let stage = tempfile::tempdir().map_err(|e| resource_io("placement seed stage", e))?;
+        let mut left = self.budget.staged_bytes;
+        let mut keys = Vec::new();
+        let mut buckets = BTreeMap::<u8, BTreeMap<String, PlacementPageId>>::new();
+        let mut put = |key: &str, bytes: &[u8]| -> io::Result<()> {
+            stage_bytes(stage.path(), key, bytes, &mut left).map_err(io::Error::other)?;
+            keys.push(key.to_owned());
+            Ok(())
+        };
+        let mut base_index = None;
+        let mut index = None;
+        let mut environment = None;
+        let index_resource = index_key(&self.prefix);
+        let environment_resource = environment_key(&self.prefix);
+        write_located_pages(
+            scene,
+            world,
+            self.space,
+            &geometry,
+            &mut |key, bytes| {
+                if effective_scene.is_none() {
+                    put(key, bytes)?;
+                    if key == index_resource {
+                        index = Some(fingerprint(bytes).into());
+                    }
+                }
+                if key == environment_resource {
+                    environment = Some(fingerprint(bytes));
+                    return Ok(());
+                }
+                if key == index_resource {
+                    base_index = Some(fingerprint(bytes).into());
+                }
+                put(&canonical_key(&self.prefix, key), bytes)
+            },
+            |p, id| {
+                buckets
+                    .entry(bucket(&p.id))
+                    .or_default()
+                    .insert(p.id.clone(), id);
+            },
+        )?;
+        let mut stamps = BTreeMap::new();
+        for (bucket, rows) in buckets {
+            let key = bucket_key(&self.prefix, bucket);
+            let bytes = encode(&Locator {
+                version: 1,
+                bucket,
+                rows,
+            })?;
+            put(&key, &bytes).map_err(|e| resource_io(&key, e))?;
+            stamps.insert(bucket, fingerprint(&bytes).into());
+        }
+        if let Some(effective_scene) = effective_scene {
+            write_pages(
+                effective_scene,
+                world,
+                self.space,
+                &geometry,
+                &mut |key, bytes| {
+                    if key == index_resource {
+                        index = Some(fingerprint(bytes).into());
+                    }
+                    put(key, bytes)
+                },
+            )?;
+        }
+        self.check_environment(environment)?;
+        let state = PersistentState {
+            version: 1,
+            world: world.id.clone(),
+            space: self.space.id.clone(),
+            source: self.source,
+            base_index: base_index.expect("canonical index emitted"),
+            index: index.expect("effective index emitted"),
+            buckets: stamps,
+            winners,
+        };
+        let key = state_key(&self.prefix);
+        let bytes = encode(&state)?;
+        if (bytes.len() as u64)
+            .checked_add(state.index.len)
+            .is_none_or(|n| n > self.budget.metadata_bytes)
+        {
+            return Err(invalid(
+                "persistent state and page index exceed metadata grant",
+            ));
+        }
+        put(&key, &bytes).map_err(|e| resource_io(&key, e))?;
+        let expected = fingerprint(&bytes).into();
+        if !current() {
+            return Err(invalid("placement source changed before bootstrap"));
+        }
+        let staged = Vfs::new(vec![
+            Mount::loose(stage.path()).map_err(|e| resource_io(&key, e))?,
+        ]);
+        let stats = publish_delta(
+            &staged,
+            &self.directory,
+            DeltaPublication {
+                marker: &key,
+                expected_marker: None,
+                changed: &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+                removed: &[],
+                max_written_bytes: self.budget.published_bytes,
+            },
+        )
+        .map_err(|e| resource_io(&key, e))?;
+        let packed = packed(&self.directory)?;
+        if stamp(&packed, &key)? != expected {
+            return Err(invalid("placement seed superseded before handoff"));
+        }
+        let pages = self.pages(&packed, state.index)?;
+        Ok(self.finish(pages, expected, Some(stats)))
+    }
+
+    fn warm(
+        &mut self,
+        pack: Vfs,
+        current: &impl Fn() -> bool,
+    ) -> Result<ResolvedPlacements, WorldError> {
+        let key = state_key(&self.prefix);
+        let saved = stamp(&pack, &key)?;
+        let bytes = read_checked(&pack, &key, saved, &mut self.metadata)?;
+        let mut state: PersistentState = decode(&bytes)?;
+        drop(bytes);
+        if state.world != self.owner.world.id
+            || state.space != self.space.id
+            || state.source != self.source
+            || state.winners.len() > self.budget.max_override_ids
+        {
+            return Err(invalid(
+                "persistent placement state does not match source or grant",
+            ));
+        }
+        for id in state.winners.keys() {
+            placement_overrides::key(&state.world, &state.space, id)?;
+        }
+        let pages = self.pages(&pack, state.index)?;
+        let ids: BTreeSet<String> = self
+            .inputs
+            .keys()
+            .chain(state.winners.keys())
+            .filter(|id| self.inputs.get(*id).copied() != state.winners.get(*id).map(|w| w.body))
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            if stamp(&packed(&self.directory)?, &key)? != saved {
+                return Err(invalid(
+                    "placement state was superseded during warm validation",
+                ));
+            }
+            return Ok(self.finish(pages, saved, None));
+        }
+        // Only a new mod or a withdrawal needs the immutable base placement. Replacing
+        // one active Put/Remove with another uses the old writer's verified effective cell.
+        let need_base: BTreeSet<_> = ids
+            .iter()
+            .filter(|id| !state.winners.contains_key(*id) || !self.inputs.contains_key(*id))
+            .map(String::as_str)
+            .collect();
+        let mut base_rows = self.base_rows(&pack, &state, &need_base, &pages)?;
+        let mut edits = PlacementChanges {
+            world: state.world.clone(),
+            space: state.space.clone(),
+            changes: Vec::new(),
+        };
+        let mut homes = HashMap::new();
+        let mut loaded = BTreeMap::new();
+        for id in ids {
+            let base = base_rows.remove(&id);
+            let old = match state.winners.get(&id) {
+                Some(w) => w.home,
+                None => base.as_ref().map(placement_cell),
+            };
+            let before = if let Some(cell) = old {
+                if let std::collections::btree_map::Entry::Vacant(entry) = loaded.entry(cell) {
+                    let first = pages.pages().partition_point(|p| p.id.cell < cell);
+                    let tail = &pages.pages()[first..];
+                    let length = tail.partition_point(|p| p.id.cell == cell);
+                    let prev = self.data;
+                    entry.insert(load_cell(&pages, &tail[..length], &mut self.data)?);
+                    self.reads.effective_page_bytes += prev - self.data;
+                }
+                homes.insert(id.clone(), cell);
+                Some(
+                    loaded[&cell]
+                        .get(&id)
+                        .ok_or_else(|| invalid("effective placement missing from recorded home"))?
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            if !state.winners.contains_key(&id) && before != base {
+                return Err(invalid(
+                    "unoverridden placement disagrees with canonical source",
+                ));
+            }
+            let after = if let Some(body) = self.inputs.get(&id).copied() {
+                let key = placement_overrides::key(&state.world, &state.space, &id)?;
+                let bytes = read_checked(self.mounts, &key, body, &mut self.data)?;
+                self.reads.override_bytes += body.len;
+                let change = placement_overrides::decode_winner(
+                    &pages.world,
+                    self.space,
+                    &pages.geometry,
+                    &id,
+                    &bytes,
+                    body.into(),
+                )?;
+                let row = match change {
+                    PlacementOverride::Put { placement } => Some(placement),
+                    PlacementOverride::Remove {} => None,
+                };
+                state.winners.insert(
+                    id.clone(),
+                    ModWinner {
+                        body,
+                        home: row.as_ref().map(placement_cell),
+                    },
+                );
+                row
+            } else {
+                state.winners.remove(&id);
+                base
+            };
+            if before != after {
+                edits.changes.push(PlacementChange { id, before, after });
+            }
+        }
+        let mut count = pages.placement_count() as i128;
+        for delta in &edits.changes {
+            count += i128::from(delta.after.is_some()) - i128::from(delta.before.is_some());
+            if let Some(cell) = delta.new_cell()
+                && let std::collections::btree_map::Entry::Vacant(entry) = loaded.entry(cell)
+            {
+                let first = pages.pages().partition_point(|p| p.id.cell < cell);
+                let tail = &pages.pages()[first..];
+                let length = tail.partition_point(|p| p.id.cell == cell);
+                let prev = self.data;
+                entry.insert(load_cell(&pages, &tail[..length], &mut self.data)?);
+                self.reads.effective_page_bytes += prev - self.data;
+            }
+        }
+        if count < 0 || count > self.budget.max_placements as i128 {
+            return Err(invalid("effective placement count exceeds grant"));
+        }
+        let mut store = Store {
+            directory: self.directory.clone(),
+            pages,
+            homes,
+            source: self.source.map(Into::into),
+            marker: Some(saved.into()),
+        };
+        let stats = store.publish(
+            &edits,
+            PlacementPublishBudget {
+                read_body_bytes: 0,
+                staged_bytes: self.budget.staged_bytes,
+                published_bytes: self.budget.published_bytes,
+            },
+            current,
+            loaded,
+            &key,
+            |index| {
+                state.index = index.into();
+                let bytes = encode(&state)?;
+                if (bytes.len() as u64)
+                    .checked_add(index.len)
+                    .is_none_or(|bytes| bytes > self.budget.metadata_bytes)
+                {
+                    return Err(invalid(
+                        "next persistent placement state exceeds metadata grant",
+                    ));
+                }
+                Ok(bytes)
+            },
+        )?;
+        let marker = store.marker.expect("current persistent state");
+        Ok(self.finish(store.pages, marker.into(), Some(stats)))
+    }
+
+    fn base_rows(
+        &mut self,
+        pack: &Vfs,
+        state: &PersistentState,
+        ids: &BTreeSet<&str>,
+        pages: &PlacementPages,
+    ) -> Result<BTreeMap<String, Placement>, WorldError> {
+        let mut groups = BTreeMap::<u8, Vec<&str>>::new();
+        for &id in ids {
+            groups.entry(bucket(id)).or_default().push(id);
+        }
+        let mut wanted = BTreeMap::<PlacementPageId, BTreeSet<&str>>::new();
+        for (b, ids) in groups {
+            let Some(&fp) = state.buckets.get(&b) else {
+                continue;
+            };
+            let key = bucket_key(&self.prefix, b);
+            let bytes = read_checked(pack, &key, fp, &mut self.metadata)?;
+            let loc: Locator = decode(&bytes)?;
+            if loc.bucket != b
+                || loc.rows.len() > self.budget.max_placements
+                || loc
+                    .rows
+                    .keys()
+                    .any(|id| bucket(id) != b || validate_id(id).is_err())
+            {
+                return Err(invalid("invalid stable placement bucket"));
+            }
+            for id in ids {
+                if let Some(&address) = loc.rows.get(id) {
+                    wanted.entry(address).or_default().insert(id);
+                }
+            }
+        }
+        let mut result = BTreeMap::new();
+        if wanted.is_empty() {
+            return Ok(result);
+        }
+        let key = canonical_key(&self.prefix, &index_key(&self.prefix));
+        let bytes = read_checked(pack, &key, state.base_index, &mut self.metadata)?;
+        let index: PageIndex = decode(&bytes)?;
+        index.validate(&pages.world, self.space, &pages.geometry)?;
+        for (id, mut needed) in wanted {
+            let slot = index
+                .pages
+                .binary_search_by_key(&id, |p| p.id)
+                .map_err(|_| invalid("locator points outside canonical page index"))?;
+            let desc = &index.pages[slot];
+            let key = canonical_key(&self.prefix, &pages.page_key(id));
+            admit(&mut self.data, &key, desc.byte_len())?;
+            let bytes = desc.payload.read(pack, &key)?;
+            self.reads.canonical_page_bytes += desc.byte_len();
+            for row in pages.decode_page(desc, &bytes)? {
+                if needed.remove(row.id.as_str()) {
+                    result.insert(row.id.clone(), row);
+                }
+            }
+            if !needed.is_empty() {
+                return Err(invalid(
+                    "canonical placement is absent from its recorded shard",
+                ));
+            }
+        }
+        Ok(result)
+    }
+}

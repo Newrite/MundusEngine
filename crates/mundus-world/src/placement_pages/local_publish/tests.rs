@@ -1,3 +1,4 @@
+use super::persistent::{PackedPlacementSource, PlacementResolveBudget};
 use super::*;
 use crate::placement_overrides::{PlacementOverride, key};
 use crate::{
@@ -307,4 +308,212 @@ fn local_pages_last_removal_checks_source_again_at_the_publication_cut() {
     assert_eq!(owner.pages().placement_count(), 0);
     assert!(owner.pages().pages().is_empty());
     assert_eq!(old.read_page(old.pages()[0].id).unwrap(), scene.placements);
+}
+
+fn ordinary(root: &Path, world: &WorldIndex, scene: &SpaceScene) -> Vfs {
+    let src = root.join("loose");
+    for (key, bytes) in [
+        (crate::WORLD_INDEX_KEY, encode(world).unwrap()),
+        (&world.spaces[0].scene, encode(scene).unwrap()),
+    ] {
+        let path = src.join(key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let out = root.join("pack");
+    mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&src).unwrap()]), &out).unwrap();
+    packed(&out).unwrap()
+}
+
+fn mod_mount(root: &Path, id: &str, action: PlacementOverride) -> Mount {
+    let (loose, _) = mods(&root.join("loose"), vec![(id, action)]);
+    let pack = root.join("pack");
+    mundus_vfs::publish(&loose, &pack).unwrap();
+    Mount::packed(&pack).unwrap()
+}
+
+fn limits(bytes: u64) -> PlacementResolveBudget {
+    PlacementResolveBudget {
+        source_bytes: bytes,
+        metadata_bytes: 1 << 21,
+        staged_bytes: 1 << 22,
+        published_bytes: 1 << 23,
+        max_placements: 2048,
+        max_override_ids: 100,
+    }
+}
+
+#[test]
+fn persistent_pages_cold_from_ordinary_source_and_warm_local_mod_restoration() {
+    let temp = tempfile::tempdir().unwrap();
+    let (world, mut scene) = records();
+    scene.water_surfaces.push(WaterSurface {
+        id: "pool".into(),
+        vertices: vec![[0., 0., 0.], [0., 0., 1.], [1., 0., 0.]],
+        triangles: vec![[0, 1, 2]],
+        color: [0.1; 3],
+        opacity: 0.7,
+        flow: [0.; 2],
+        wave_scale: 1.,
+    });
+    let assets = ordinary(&temp.path().join("source"), &world, &scene);
+    let root = temp.path().join("cache");
+    let source = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let base = source
+        .resolve("coast", &assets, &root, limits(1 << 21), || true)
+        .unwrap();
+    assert!(base.reads.canonical_scene_bytes > 0 && base.publication.is_some());
+    assert_eq!(
+        base.pages.read_metadata().unwrap().water_surfaces,
+        scene.water_surfaces
+    );
+    let restart = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let warm = restart
+        .resolve("coast", &assets, &root, limits(0), || true)
+        .unwrap();
+    assert_eq!(warm.authority, base.authority);
+    assert!(warm.publication.is_none() && warm.reads.metadata_bytes > 0);
+
+    let lower = mod_mount(
+        &temp.path().join("lower"),
+        "id-0000",
+        PlacementOverride::Put {
+            placement: row("id-0000", -520.),
+        },
+    );
+    let upper = mod_mount(
+        &temp.path().join("upper"),
+        "id-0000",
+        PlacementOverride::Remove {},
+    );
+    let lower_only = Vfs::new(vec![lower.clone()]);
+    let moved = restart
+        .resolve("coast", &lower_only, &root, limits(1 << 21), || true)
+        .unwrap();
+    assert_ne!(moved.authority, base.authority);
+    assert_eq!(moved.reads.canonical_scene_bytes, 0);
+    let old_home = PlacementPageId {
+        cell: [0, 0],
+        shard: 0,
+    };
+    let tail = PlacementPageId {
+        cell: [0, 0],
+        shard: 1,
+    };
+    assert_eq!(
+        moved.reads.canonical_page_bytes,
+        base.pages.descriptor(old_home).unwrap().byte_len()
+    );
+    assert_eq!(
+        moved.reads.effective_page_bytes,
+        base.pages.descriptor(old_home).unwrap().byte_len()
+            + base.pages.descriptor(tail).unwrap().byte_len()
+    );
+    let moved_id = PlacementPageId {
+        cell: [-3, 0],
+        shard: 0,
+    };
+    assert_eq!(
+        moved.pages.read_page(moved_id).unwrap(),
+        vec![row("id-0000", -520.)]
+    );
+    let all = Vfs::new(vec![lower, upper]);
+    let removed = restart
+        .resolve("coast", &all, &root, limits(1 << 21), || true)
+        .unwrap();
+    assert!(removed.pages.read_page(moved_id).is_err());
+    assert_eq!(removed.reads.canonical_page_bytes, 0);
+    let lower_again = restart
+        .resolve("coast", &lower_only, &root, limits(1 << 21), || true)
+        .unwrap();
+    assert_eq!(lower_again.authority, moved.authority);
+    let restored = restart
+        .resolve("coast", &assets, &root, limits(1 << 21), || true)
+        .unwrap();
+    assert_eq!(restored.authority, base.authority);
+    assert_eq!(
+        restored.pages.read_page(tail).unwrap(),
+        base.pages.read_page(tail).unwrap()
+    );
+    assert!(
+        restart
+            .resolve("coast", &assets, &root, limits(0), || true)
+            .unwrap()
+            .publication
+            .is_none()
+    );
+}
+
+#[test]
+fn persistent_pages_source_change_rejects_old_namespace_and_stale_writer_loses_cas() {
+    use std::cell::Cell;
+    let temp = tempfile::tempdir().unwrap();
+    let (world, mut scene) = records();
+    scene.placements = vec![row("one", 1.)];
+    let assets = ordinary(&temp.path().join("first"), &world, &scene);
+    let source = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let root = temp.path().join("cache");
+    let existing = source
+        .resolve("coast", &assets, &root, limits(1 << 21), || true)
+        .unwrap();
+    let a = Vfs::new(vec![mod_mount(
+        &temp.path().join("a"),
+        "one",
+        PlacementOverride::Remove {},
+    )]);
+    let b = Vfs::new(vec![mod_mount(
+        &temp.path().join("b"),
+        "two",
+        PlacementOverride::Put {
+            placement: row("two", 800.),
+        },
+    )]);
+    let calls = Cell::new(0);
+    let rejected = source.resolve("coast", &a, &root, limits(1 << 21), || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            source
+                .resolve("coast", &b, &root, limits(1 << 21), || true)
+                .unwrap();
+        }
+        true
+    });
+    assert!(
+        matches!(rejected,Err(WorldError::Io{source,..}) if source.kind()==io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(
+        source
+            .resolve("coast", &b, &root, limits(0), || true)
+            .unwrap()
+            .pages
+            .placement_count(),
+        2
+    );
+    assert_eq!(existing.pages.placement_count(), 1);
+    scene.placements[0] = row("one", -500.);
+    let assets2 = ordinary(&temp.path().join("second"), &world, &scene);
+    let newer = PackedPlacementSource::load(&assets2, 1 << 18).unwrap();
+    assert!(
+        newer
+            .resolve("coast", &assets2, &root, limits(0), || true)
+            .is_err()
+    );
+    assert!(
+        source
+            .resolve("coast", &a, &root, limits(1 << 21), || false)
+            .is_err()
+    );
+    let new = newer
+        .resolve("coast", &assets2, &root, limits(1 << 21), || true)
+        .unwrap();
+    assert_ne!(new.authority, existing.authority);
+    assert_eq!(
+        new.pages
+            .read_page(PlacementPageId {
+                cell: [-2, 0],
+                shard: 0
+            })
+            .unwrap(),
+        scene.placements
+    );
 }

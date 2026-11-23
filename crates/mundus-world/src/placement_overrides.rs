@@ -49,7 +49,7 @@ impl Record for OverrideRecord {
 }
 
 impl PlacementOverride {
-    fn row(&self) -> Option<&Placement> {
+    pub(crate) fn row(&self) -> Option<&Placement> {
         match self {
             Self::Put { placement } => Some(placement),
             Self::Remove {} => None,
@@ -340,25 +340,45 @@ impl<'a> ResidentPlacementOverrides<'a> {
         bytes: &[u8],
         fingerprint: ResourceFingerprint,
     ) -> Result<PlacementOverride, WorldError> {
-        if blake3::hash(bytes).as_bytes() != &fingerprint.digest {
-            return Err(invalid("placement override changed during read"));
-        }
-        let record: OverrideRecord = decode(bytes)?;
-        if record.world != self.world.id || record.space != self.space.id || record.id != id {
-            return Err(invalid("placement override record does not match its key"));
-        }
-        record.change.validate(id)?;
-        if let Some(row) = record.change.row() {
-            row.check_pose(
-                row.pose,
-                self.space,
-                |id| self.geometry.base(self.world, id),
-                |id| self.geometry.mesh(self.world, id),
-            )?;
-        }
-        Ok(record.change)
+        decode_winner(
+            self.world,
+            self.space,
+            &self.geometry,
+            id,
+            bytes,
+            fingerprint,
+        )
     }
+}
 
+pub(crate) fn decode_winner(
+    world: &WorldIndex,
+    space: &Space,
+    geometry: &GeometryLookup,
+    id: &str,
+    bytes: &[u8],
+    fingerprint: ResourceFingerprint,
+) -> Result<PlacementOverride, WorldError> {
+    if blake3::hash(bytes).as_bytes() != &fingerprint.digest {
+        return Err(invalid("placement override changed during read"));
+    }
+    let record: OverrideRecord = decode(bytes)?;
+    if record.world != world.id || record.space != space.id || record.id != id {
+        return Err(invalid("placement override record does not match its key"));
+    }
+    record.change.validate(id)?;
+    if let Some(row) = record.change.row() {
+        row.check_pose(
+            row.pose,
+            space,
+            |id| geometry.base(world, id),
+            |id| geometry.mesh(world, id),
+        )?;
+    }
+    Ok(record.change)
+}
+
+impl ResidentPlacementOverrides<'_> {
     /// Commit all changes together after checking the owner's live revisions. Concurrent
     /// plans from the same predecessor cannot overwrite one another.
     pub fn apply(

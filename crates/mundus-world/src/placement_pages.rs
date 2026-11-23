@@ -13,6 +13,9 @@ use crate::{
 };
 
 mod local_publish;
+pub use local_publish::persistent::{
+    PackedPlacementSource, PlacementResolveBudget, PlacementResolveReads, ResolvedPlacements,
+};
 pub use local_publish::{PlacementPagePublisher, PlacementPublishBudget};
 
 const PREFIX: &str = "placement-pages/";
@@ -92,6 +95,7 @@ impl Payload {
 pub struct PlacementPages {
     assets: Vfs,
     bodies: Vfs,
+    private_environment: bool,
     world: Arc<WorldIndex>,
     geometry: Arc<GeometryLookup>,
     space_slot: usize,
@@ -201,6 +205,7 @@ impl PlacementPages {
         Ok(Self {
             assets: assets.clone(),
             bodies: bodies.clone(),
+            private_environment: false,
             world,
             geometry: Arc::new(geometry),
             space_slot,
@@ -225,7 +230,7 @@ impl PlacementPages {
             return Ok(scene);
         };
         let key = environment_key(&self.prefix);
-        let bytes = payload.read(&self.assets, &key)?;
+        let bytes = payload.read(self.environment_source(), &key)?;
         let load = || {
             let environment: EnvironmentRecord = decode(&bytes)?;
             if environment.space != scene.space
@@ -259,7 +264,7 @@ impl PlacementPages {
     /// Check the effective environment against the current packed page index
     /// without reading the grass and water payload.
     pub fn environment_fingerprint(&self) -> Result<Option<ResourceFingerprint>, WorldError> {
-        if !self.assets.is_packed_snapshot() {
+        if !self.environment_source().is_packed_snapshot() {
             return Err(invalid(
                 "placement environment fingerprint requires a packed snapshot",
             ));
@@ -269,7 +274,7 @@ impl PlacementPages {
         };
         let key = environment_key(&self.prefix);
         let fingerprint = self
-            .assets
+            .environment_source()
             .resource_fingerprint(&key, 0)
             .map_err(|error| resource_io(&key, error))?
             .fingerprint;
@@ -285,6 +290,14 @@ impl PlacementPages {
             ));
         }
         Ok(Some(fingerprint))
+    }
+
+    fn environment_source(&self) -> &Vfs {
+        if self.private_environment {
+            &self.bodies
+        } else {
+            &self.assets
+        }
     }
 
     /// Mesh supplying the envelope of this placement in the validated snapshot.
@@ -577,11 +590,22 @@ pub(crate) fn check_namespace(world: &WorldIndex) -> Result<(), WorldError> {
 }
 
 pub(crate) fn write_pages(
+    scene: SpaceScene,
+    world: &WorldIndex,
+    space: &Space,
+    geometry: &GeometryLookup,
+    write: &mut impl FnMut(&str, &[u8]) -> io::Result<()>,
+) -> Result<(), WorldError> {
+    write_located_pages(scene, world, space, geometry, write, |_, _| {})
+}
+
+fn write_located_pages(
     mut scene: SpaceScene,
     world: &WorldIndex,
     space: &Space,
     geometry: &GeometryLookup,
     write: &mut impl FnMut(&str, &[u8]) -> io::Result<()>,
+    mut locate: impl FnMut(&Placement, PlacementPageId),
 ) -> Result<(), WorldError> {
     let placements = std::mem::take(&mut scene.placements);
     let mut cells = BTreeMap::<_, Vec<_>>::new();
@@ -603,8 +627,11 @@ pub(crate) fn write_pages(
             world,
             space,
             geometry,
-            |page, key, bytes| {
+            |page, key, bytes, rows| {
                 write(key, bytes).map_err(|error| resource_io(key, error))?;
+                for row in rows {
+                    locate(row, page.id);
+                }
                 pages.push(page);
                 Ok(())
             },
@@ -631,7 +658,7 @@ fn encode_cell(
     world: &WorldIndex,
     space: &Space,
     geometry: &GeometryLookup,
-    mut emit: impl FnMut(PlacementPage, &str, &[u8]) -> Result<(), WorldError>,
+    mut emit: impl FnMut(PlacementPage, &str, &[u8], &[&Placement]) -> Result<(), WorldError>,
 ) -> Result<(), WorldError> {
     rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     for (shard, rows) in rows.chunks(PAGE_ROWS).enumerate() {
@@ -658,7 +685,7 @@ fn encode_cell(
             placement_count: rows.len(),
             payload: Payload::new(&bytes),
         };
-        emit(page, &key, &bytes)?;
+        emit(page, &key, &bytes, rows)?;
     }
     Ok(())
 }

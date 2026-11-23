@@ -10,6 +10,8 @@ use crate::placement_overrides::{
     ResidentPlacementOverrides,
 };
 
+pub(super) mod persistent;
+
 /// Separate limits for existing placement bodies, temporary staged payloads and final
 /// immutable pack writes (which include the catalog). Index metadata is read separately.
 pub struct PlacementPublishBudget {
@@ -150,9 +152,22 @@ impl<'a> PlacementPagePublisher<'a> {
     ) -> Result<(PlacementChanges, DeltaPublishStats), WorldError> {
         let winners = self.overrides.winner_stamp(Some(&plan));
         let live = current_source();
+        let source = self.store.source;
+        let owner = owner_key(&self.store.pages);
         self.overrides.commit_with(plan, live, |edits| {
-            self.store
-                .publish(edits, live, winners, budget, || current_source() == live)
+            self.store.publish(
+                edits,
+                budget,
+                || current_source() == live,
+                BTreeMap::new(),
+                &owner,
+                |index| {
+                    Ok(
+                        owner_bytes(&source, index, (live.base, Some(live.mounts)), winners)
+                            .to_vec(),
+                    )
+                },
+            )
         })
     }
 }
@@ -161,10 +176,11 @@ impl Store {
     fn publish(
         &mut self,
         edits: &PlacementChanges,
-        live: PlacementSource,
-        winners: [u8; 32],
         budget: PlacementPublishBudget,
         current: impl FnOnce() -> bool,
+        mut loaded: BTreeMap<[i128; 2], BTreeMap<String, Placement>>,
+        owner: &str,
+        owner_bytes: impl FnOnce(ResourceFingerprint) -> Result<Vec<u8>, WorldError>,
     ) -> Result<DeltaPublishStats, WorldError> {
         let pages = &self.pages;
         let expected = pages.index_fingerprint;
@@ -206,14 +222,10 @@ impl Store {
             let first = pages.pages().partition_point(|p| p.id.cell < cell);
             let old = &pages.pages()[first..];
             let old = &old[..old.partition_point(|p| p.id.cell == cell)];
-            let mut rows = BTreeMap::new();
-            for page in old {
-                for row in read_page(pages, page, &mut read_remaining)? {
-                    if rows.insert(row.id.clone(), row).is_some() {
-                        return Err(invalid("duplicate stable ID in current placement cell"));
-                    }
-                }
-            }
+            let mut rows = match loaded.remove(&cell) {
+                Some(rows) => rows,
+                None => load_cell(pages, old, &mut read_remaining)?,
+            };
             for &edit in edits {
                 if edit.old_cell() == Some(cell)
                     && rows.remove(&edit.id).as_ref() != edit.before.as_ref()
@@ -243,7 +255,7 @@ impl Store {
                 &pages.world,
                 pages.space(),
                 &pages.geometry,
-                |page, key, bytes| {
+                |page, key, bytes, _| {
                     if old
                         .get(page.id.shard as usize)
                         .is_none_or(|p| p.payload_digest() != page.payload_digest())
@@ -278,17 +290,11 @@ impl Store {
             changed.push(marker.clone());
             (Some(next), fingerprint(&bytes))
         };
-        let owner = owner_key(pages);
-        let bytes = owner_bytes(
-            &self.source,
-            next_marker,
-            (live.base, Some(live.mounts)),
-            winners,
-        );
+        let bytes = owner_bytes(next_marker)?;
         let next_owner = fingerprint(&bytes);
         if Some(next_owner) != self.marker {
             stage_bytes(stage.path(), &owner, &bytes, &mut stage_remaining)?;
-            changed.push(owner.clone());
+            changed.push(owner.to_owned());
         }
         let staged = Vfs::new(vec![
             Mount::loose(stage.path()).map_err(|e| resource_io(&marker, e))?,
@@ -327,6 +333,7 @@ impl Store {
                     space_slot: pages.space_slot,
                     prefix: pages.prefix.clone(),
                     geometry: pages.geometry.clone(),
+                    private_environment: pages.private_environment,
                     index: next,
                     index_fingerprint: next_marker,
                 });
@@ -342,6 +349,22 @@ impl Store {
         }
         Ok(stats)
     }
+}
+
+fn load_cell(
+    pages: &PlacementPages,
+    old: &[PlacementPage],
+    remaining: &mut u64,
+) -> Result<BTreeMap<String, Placement>, WorldError> {
+    let mut rows = BTreeMap::new();
+    for page in old {
+        for row in read_page(pages, page, remaining)? {
+            if rows.insert(row.id.clone(), row).is_some() {
+                return Err(invalid("duplicate stable ID in current placement cell"));
+            }
+        }
+    }
+    Ok(rows)
 }
 
 fn owner_key(pages: &PlacementPages) -> String {

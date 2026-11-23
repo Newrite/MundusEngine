@@ -321,6 +321,51 @@ impl Vfs {
         Ok(keys.into_iter().collect())
     }
 
+    /// Complete distinct winners below one canonical directory in immutable mounts.
+    /// Visit only the matching catalog ranges. A conflicting file cannot hide a subtree.
+    pub fn packed_directory_keys(
+        &self,
+        directory: &str,
+        max_keys: usize,
+    ) -> io::Result<Vec<String>> {
+        validate_key(directory)?;
+        if !self.is_packed_snapshot() {
+            return Err(argument("directory lookup requires packed mounts"));
+        }
+        let prefix = format!("{directory}/");
+        let mut keys = BTreeSet::new();
+        for mount in &self.mounts {
+            let Backend::Packed(catalog) = mount.backend.as_ref() else {
+                unreachable!()
+            };
+            if catalog.contains_key(directory)
+                || directory
+                    .match_indices('/')
+                    .any(|(i, _)| catalog.contains_key(&directory[..i]))
+            {
+                return Err(invalid("packed directory conflicts with a file"));
+            }
+            for (key, _) in catalog
+                .range(prefix.clone()..)
+                .take_while(|(key, _)| key.starts_with(&prefix))
+            {
+                keys.insert(key.clone());
+                if keys.len() > max_keys {
+                    return Err(argument("packed directory exceeds key budget"));
+                }
+            }
+        }
+        for key in &keys {
+            if key
+                .match_indices('/')
+                .any(|(i, _)| keys.contains(&key[..i]))
+            {
+                return Err(invalid("packed directory contains conflicting keys"));
+            }
+        }
+        Ok(keys.into_iter().collect())
+    }
+
     pub fn read(&self, key: &str) -> io::Result<Vec<u8>> {
         let mut resource = self.locate(key)?;
         Ok(resource.bytes(0..resource.len)?.bytes)
