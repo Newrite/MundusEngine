@@ -25,6 +25,13 @@ struct Request {
     id: u64,
     camera: Entity,
     location: Location,
+    client: Client,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Client {
+    Live,
+    Fixture,
 }
 
 #[derive(Clone, Copy)]
@@ -53,16 +60,22 @@ fn receiver_depth(main: Option<f32>, geometry: Option<f32>) -> Option<f32> {
     main.filter(|&z| z > 0. && geometry == Some(z))
 }
 
-#[derive(Resource, Default)]
-pub(crate) struct ViewportDepth {
-    sequence: u64,
+#[derive(Default)]
+struct RequestSlot {
     latest: Option<Request>,
     result: Option<DepthResult>,
 }
 
+#[derive(Resource, Default)]
+pub(crate) struct ViewportDepth {
+    sequence: u64,
+    live: RequestSlot,
+    fixture: RequestSlot,
+}
+
 impl ViewportDepth {
     pub(crate) fn submit(&mut self, camera: Entity, pixel: UVec2) -> u64 {
-        self.request(camera, Location::Physical(pixel))
+        self.request(camera, Location::Physical(pixel), Client::Live)
     }
 
     pub(crate) fn submit_viewport(
@@ -79,34 +92,62 @@ impl ViewportDepth {
                 hdr_control,
                 after_generation,
             },
+            Client::Live,
         )
     }
 
-    fn request(&mut self, camera: Entity, location: Location) -> u64 {
+    pub(crate) fn submit_fixture_hdr(&mut self, camera: Entity, uv: Vec2, control: UVec2) -> u64 {
+        self.request(
+            camera,
+            Location::Viewport {
+                uv,
+                hdr_control: Some(control),
+                after_generation: None,
+            },
+            Client::Fixture,
+        )
+    }
+
+    fn request(&mut self, camera: Entity, location: Location, client: Client) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         let id = self.sequence;
-        self.latest = Some(Request {
+        let slot = match client {
+            Client::Live => &mut self.live,
+            Client::Fixture => &mut self.fixture,
+        };
+        slot.latest = Some(Request {
             id,
             camera,
             location,
+            client,
         });
-        self.result = None;
+        slot.result = None;
         id
     }
 
+    fn next_request(&self) -> Option<Request> {
+        self.fixture.latest.or(self.live.latest)
+    }
+
     pub(crate) fn clear(&mut self) {
-        self.latest = None;
-        self.result = None;
+        self.live = RequestSlot::default();
     }
 
     pub(crate) fn take_result(&mut self) -> Option<DepthResult> {
-        self.result.take()
+        self.live.result.take()
+    }
+
+    pub(crate) fn take_fixture_result(&mut self) -> Option<DepthResult> {
+        self.fixture.result.take()
     }
 
     fn finish(&mut self, result: DepthResult) {
-        if self.latest.is_some_and(|request| request.id == result.id) {
-            self.latest = None;
-            self.result = Some(result);
+        for slot in [&mut self.live, &mut self.fixture] {
+            if slot.latest.is_some_and(|request| request.id == result.id) {
+                slot.latest = None;
+                slot.result = Some(result);
+                return;
+            }
         }
     }
 }
@@ -121,6 +162,14 @@ struct RenderRequests {
 }
 
 pub(crate) fn install(app: &mut App) {
+    // RTGI, the editor and spawn fixtures can all request the same sampler.
+    if app
+        .sub_app(RenderApp)
+        .world()
+        .contains_resource::<RenderRequests>()
+    {
+        return;
+    }
     app.init_resource::<ViewportDepth>();
     app.sub_app_mut(RenderApp)
         .init_resource::<RenderRequests>()
@@ -134,14 +183,18 @@ pub(crate) fn install(app: &mut App) {
 }
 
 fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
-    // A duplicate phase deliberately held this one receiver request. Keep it
-    // across render frames only while main still owns exactly the same request.
+    // A duplicate phase deliberately held this request. A fixture may take the
+    // next sample while the live request remains owned by its original slot.
     if std::mem::take(&mut requests.defer_for_phase) {
-        let latest = main.resource::<ViewportDepth>().latest.map(|r| r.id);
-        if latest.is_some() && requests.pending.map(|r| r.id) == latest {
+        let next = main
+            .resource::<ViewportDepth>()
+            .next_request()
+            .map(|r| r.id);
+        if next.is_some() && requests.pending.map(|r| r.id) == next {
             return;
         }
         requests.pending = None;
+        requests.unavailable = None;
     }
     // A missing camera, skipped render pass or unusable attachment must complete the click.
     if let Some(missed) = requests.pending.take() {
@@ -174,7 +227,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
         requests.in_flight = None;
         main.resource_mut::<ViewportDepth>().finish(result);
     }
-    if let Some(request) = main.resource::<ViewportDepth>().latest {
+    if let Some(request) = main.resource::<ViewportDepth>().next_request() {
         if main.get::<MainEye>(request.camera).is_some() {
             requests.pending = Some(request);
         } else {
@@ -372,6 +425,10 @@ fn sample(
                 prepass,
             ) {
                 Ok(hdr) => Some(hdr),
+                Err(reason) if request.client == Client::Fixture => {
+                    requests.unavailable = Some(reason);
+                    return;
+                }
                 Err(reason) => {
                     warn!("viewport_hdr id={} unavailable={reason}", request.id);
                     None
@@ -506,7 +563,12 @@ fn sample(
                 .ok()
                 .and_then(|bytes| {
                     if let Some(capture) = &hdr {
-                        return capture.report(request.id, &bytes, world_from_clip);
+                        return capture.report(
+                            request.id,
+                            &bytes,
+                            world_from_clip,
+                            request.client == Client::Fixture,
+                        );
                     }
                     let read = |offset| {
                         let z = f32::from_le_bytes(bytes.get(offset..offset+4)?.try_into().ok()?);
@@ -566,6 +628,32 @@ mod tests {
         assert_eq!(receiver_depth(Some(0.9), None), None);
         assert_eq!(receiver_depth(Some(0.), Some(0.)), None);
         assert!(!crate::render::Aperture::enable_prepass());
+    }
+
+    #[test]
+    fn live_receiver_does_not_consume_or_cancel_a_fixture_sample() {
+        let mut depth = ViewportDepth::default();
+        let camera = Entity::PLACEHOLDER;
+        let live = depth.submit(camera, UVec2::ZERO);
+        let fixture = depth.submit_fixture_hdr(camera, Vec2::splat(0.5), UVec2::ONE);
+        let result = |id| DepthResult {
+            id,
+            submitted_render_frame: Some(10),
+            raster_shadow_filter: None,
+            depth: Some(0.5),
+            world: Some(Vec3::ONE),
+        };
+
+        assert_eq!(depth.next_request().unwrap().id, fixture);
+        depth.finish(result(live));
+        assert_eq!(depth.take_result().unwrap().id, live);
+        assert!(depth.take_fixture_result().is_none());
+        depth.clear();
+        assert_eq!(depth.next_request().unwrap().id, fixture);
+        depth.finish(result(fixture));
+        assert!(depth.take_result().is_none());
+        assert_eq!(depth.take_fixture_result().unwrap().id, fixture);
+        assert!(depth.next_request().is_none());
     }
 
     #[test]

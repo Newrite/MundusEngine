@@ -288,10 +288,12 @@ impl HdrCapture {
         id: u64,
         bytes: &[u8],
         world_from_clip: Mat4,
+        require_opaque_pair: bool,
     ) -> Option<(f32, Option<f32>)> {
         let completed_us = self.phase_gate.as_ref().map(|(gate, ..)| gate.elapsed_us());
         let mut receiver = None;
         let mut valid_pair = true;
+        let mut opaque_pair = true;
         for (i, pixel) in self.pixels.iter().copied().enumerate() {
             let stride = if self.bindings.is_some() {
                 PROBE_PIXEL_BYTES
@@ -320,7 +322,9 @@ impl HdrCapture {
             } else {
                 "matched_opaque_depth"
             };
-            valid_pair &= status == "matched_opaque_depth"
+            let matched_opaque = status == "matched_opaque_depth";
+            opaque_pair &= matched_opaque;
+            valid_pair &= matched_opaque
                 && boundary_weight.is_some_and(|w| if i == 0 { w > 0. } else { w == 0. });
             info!(
                 "viewport_hdr id={id} frame={} eye={:?} role={role} status={status} pixel={pixel:?} viewport_min={:?} size={:?} eye_position={:?} eye_rotation={:?} jitter={:?} exposure={} main={main} prepass={prepass} opaque_world={world:?} boundary_weight={boundary_weight:?} scene_linear_rgba={:?} {}",
@@ -366,7 +370,7 @@ impl HdrCapture {
             );
             gate.record(*generation, self.jitter);
         }
-        receiver
+        receiver.filter(|_| !require_opaque_pair || opaque_pair)
     }
 }
 
@@ -403,6 +407,46 @@ mod tests {
         assert!(deferred_sample_ready(1, outside, &lobes));
         lobes[0][3] = -1.;
         assert!(!deferred_sample_ready(1, outside, &lobes));
+    }
+
+    #[test]
+    fn fixture_requires_valid_hdr_and_opaque_depth_for_both_pixels() {
+        let capture = HdrCapture {
+            eye: Entity::PLACEHOLDER,
+            frame: 42,
+            exposure: 1.0,
+            jitter: None,
+            eye_position: Vec3::ZERO,
+            eye_rotation: Quat::IDENTITY,
+            viewport_min: UVec2::ZERO,
+            size: UVec2::splat(2),
+            pixels: [UVec2::ZERO, UVec2::ONE],
+            identity: String::new(),
+            bindings: None,
+            probe: None,
+            phase_gate: None,
+        };
+        let samples = |control_depth: f32, control_prepass: f32, control_rgb: f32| {
+            let mut bytes = [0; 64];
+            for (row, values) in bytes.chunks_exact_mut(32).zip([
+                [1., 0.5, 0.25, 1., 0.8, 0.8],
+                [control_rgb, 0.125, 2., 1., control_depth, control_prepass],
+            ]) {
+                for (channel, value) in row.chunks_exact_mut(4).zip(values) {
+                    channel.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            bytes
+        };
+        for invalid in [samples(0.5, 0.7, 0.1), samples(0.5, 0.5, f32::NAN)] {
+            assert!(capture.report(1, &invalid, Mat4::IDENTITY, true).is_none());
+            assert!(capture.report(1, &invalid, Mat4::IDENTITY, false).is_some());
+        }
+        assert!(
+            capture
+                .report(1, &samples(0.5, 0.5, 0.1), Mat4::IDENTITY, true)
+                .is_some()
+        );
     }
 
     #[test]

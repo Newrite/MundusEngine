@@ -136,7 +136,7 @@ impl Run {
         };
         let viewport = viewport.ok_or("no HDR viewport reader")?;
         if let Some(id) = self.readback {
-            let Some(result) = viewport.take_result() else {
+            let Some(result) = viewport.take_fixture_result() else {
                 return Ok(false);
             };
             let frame = result
@@ -162,7 +162,7 @@ impl Run {
         let receiver = project(points[0]).ok_or("HDR receiver outside the viewport")?;
         let control = project(points[1]).ok_or("HDR control outside the viewport")?;
         let control = rect.min + (control * rect.size().as_vec2()).as_uvec2();
-        self.readback = Some(viewport.submit_viewport(entity, receiver, Some(control), None));
+        self.readback = Some(viewport.submit_fixture_hdr(entity, receiver, control));
         Ok(false)
     }
 }
