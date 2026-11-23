@@ -345,8 +345,10 @@ fn qualified_draw(
     let pipeline = world
         .get_resource::<PipelineCache>()?
         .get_render_pipeline_descriptor(draw.cached_pipeline);
-    if draw.material_binding.is_some()
-        || pipeline.fragment.is_some()
+    // The stock tuple can bind StandardMaterial for its registered prepass
+    // fragment shader. With no fragment stage the stock vertex shader reads
+    // no material data. Keep the actual bind group in the resolved draw stamp.
+    if pipeline.fragment.is_some()
         || pipeline.vertex.shader
             != world
                 .get_resource::<PrepassPipeline>()?
