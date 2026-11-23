@@ -567,6 +567,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .map(spawn_capture::Fixture::read)
         .transpose()?;
     let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
+    let texture_retention = config::texture_retention::TextureRetention::open(
+        &vfs,
+        user_dir.as_deref(),
+        settings.texture_retention,
+    )?;
     let (quality, lighting) = config::quality::QualityProfile::open(
         &vfs,
         user_dir.as_deref(),
@@ -741,6 +746,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         settings.load_delay,
         output,
     )?)
+    .insert_resource(texture_retention)
+    .add_systems(
+        PostUpdate,
+        texture::track_authored_image_changes.after(bevy::asset::AssetEventSystems),
+    )
     .insert_resource(
         geometry::MeshStream::new(
             vfs.clone(),
@@ -900,7 +910,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         {
             app.add_plugins(EguiPlugin::default()).add_systems(
                 EguiPrimaryContextPass,
-                (editor::panel, editor::lighting::panel).chain(),
+                (
+                    editor::panel,
+                    editor::lighting::panel,
+                    editor::texture_retention::panel,
+                )
+                    .chain(),
             );
             if output.is_none() && capture_spawn.is_none() {
                 render::viewport_depth::install(&mut app);

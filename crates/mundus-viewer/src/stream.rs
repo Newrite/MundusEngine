@@ -1081,6 +1081,16 @@ impl Stream {
         })
     }
 
+    /// Current installed source and binding revision for the main room's texture owners.
+    pub(crate) fn texture_retention_owner(&self, space: &str) -> Option<(Entity, u64, u64)> {
+        let room = self.resident.get(space)?;
+        (room.revision == room.requested_revision).then_some((
+            room.root,
+            room.revision,
+            self.placement_revision,
+        ))
+    }
+
     pub fn mesh_bounds(&self, space: &str, id: &str) -> Option<SubjectBounds> {
         let room = self.resident.get(space)?;
         room.draw_sets().find_map(|draws| {
