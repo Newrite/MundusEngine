@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
-use mundus_vfs::Vfs;
+use mundus_vfs::{ResourceFingerprint, Vfs};
 use serde::{Deserialize, Serialize};
 
 use crate::records::GeometryLookup;
@@ -229,6 +229,37 @@ impl PlacementPages {
             .environment
             .as_ref()
             .map_or(0, |env| env.byte_len)
+    }
+
+    /// Check the effective environment against the current packed page index
+    /// without reading the grass and water payload.
+    pub fn environment_fingerprint(&self) -> Result<Option<ResourceFingerprint>, WorldError> {
+        if !self.vfs.is_packed_snapshot() {
+            return Err(invalid(
+                "placement environment fingerprint requires a packed snapshot",
+            ));
+        }
+        let Some(payload) = &self.index.environment else {
+            return Ok(None);
+        };
+        let key = environment_key(&self.prefix);
+        let fingerprint = self
+            .vfs
+            .resource_fingerprint(&key, 0)
+            .map_err(|error| resource_io(&key, error))?
+            .fingerprint;
+        if fingerprint.len != payload.byte_len
+            || blake3::Hash::from_bytes(fingerprint.digest)
+                .to_hex()
+                .as_str()
+                != payload.digest
+        {
+            return Err(resource_validation(
+                &key,
+                invalid("placement environment digest mismatch"),
+            ));
+        }
+        Ok(Some(fingerprint))
     }
 
     /// Mesh supplying the envelope of this placement in the validated snapshot.
