@@ -14,7 +14,7 @@ use bevy_mesh::Mesh;
 use bevy_render::{
     diagnostic::RawGpuPassSpans,
     erased_render_asset::ErasedRenderAssets,
-    material_bind_groups::MaterialBindGroupAllocators,
+    material_bind_groups::{MaterialBindGroupAllocator, MaterialBindGroupAllocators},
     mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
     occlusion_culling::OcclusionCulling,
     render_asset::RenderAssets,
@@ -199,7 +199,9 @@ impl OpaqueShadowDraw {
         {
             return None;
         }
-        resolved_opaque_draw(world, view, item, source, &StockCommands::get(world)?, true).ok()
+        OpaqueDraws::new(world, view.view)?
+            .resolve(item, source, true)
+            .ok()
     }
 }
 
@@ -243,7 +245,7 @@ pub struct ShadowOverlayTarget<'a> {
 
 struct OverlayInputs<'w> {
     phase: &'w BinnedRenderPhase<Shadow>,
-    commands: StockCommands,
+    opaque_draws: OpaqueDraws<'w>,
     layer: TextureView,
     capture: Option<PreparedDirectCapture<'w, Shadow>>,
 }
@@ -340,7 +342,7 @@ impl PreparedShadowOverlay {
         let phase = world
             .get_resource::<ViewBinnedRenderPhases<Shadow>>()?
             .get(&view.retained)?;
-        let commands = StockCommands::get(world)?;
+        let opaque_draws = OpaqueDraws::new(world, view.view)?;
         let mut draws = MainEntityHashMap::default();
         let mut census = ShadowOverlayCensus::default();
         let ok = phase
@@ -357,7 +359,7 @@ impl PreparedShadowOverlay {
                     census.batch_kind += 1;
                     return Ok(true);
                 }
-                match opaque_draw(world, &view, &item, claim, &commands) {
+                match opaque_draws.resolve(&item, claim, false) {
                     // Multiple physical occurrences cannot use one entity claim.
                     Ok(draw) => {
                         census.excluded_instances += draw.instances.len() as u64;
@@ -397,7 +399,7 @@ impl PreparedShadowOverlay {
         let capture = phases
             .get(&view.retained)?
             .prepared_direct_capture(view.frame)?;
-        let commands = StockCommands::get(world)?;
+        let opaque_draws = OpaqueDraws::new(world, view.view)?;
         let mut draws = MainEntityHashMap::default();
         let mut omitted = Vec::new();
         let mut census = ShadowOverlayCensus {
@@ -417,7 +419,7 @@ impl PreparedShadowOverlay {
             };
             let item = candidate.into_phase_item();
             census.matched_claims += 1;
-            match opaque_draw(world, &view, &item, claim, &commands) {
+            match opaque_draws.resolve(&item, claim, false) {
                 Ok(draw) => {
                     census.excluded_instances += draw.instances.len() as u64;
                     census.excluded_index_work +=
@@ -522,7 +524,7 @@ impl PreparedShadowOverlay {
             .get_resource::<ViewBinnedRenderPhases<Shadow>>()
             .and_then(|phases| phases.get(&self.view.retained))
             .ok_or(STALE)?;
-        let commands = StockCommands::get(world).ok_or(STALE)?;
+        let opaque_draws = OpaqueDraws::new(world, self.view.view).ok_or(STALE)?;
         let capture = if let Some(retained) = &self.retained {
             let capture = phase
                 .prepared_direct_capture(self.view.frame)
@@ -530,15 +532,14 @@ impl PreparedShadowOverlay {
             if capture.generation() != retained.capture_generation {
                 return Err(STALE);
             }
+            #[cfg(feature = "trace")]
+            let _span = tracing::info_span!("shadow_overlay.validate_opaque_draws").entered();
             let current = capture.visit_selected(&retained.omitted, |item| {
                 if started.elapsed() >= target.cpu_budget {
                     return Err(ShadowOverlayError::CpuBudgetExhausted);
                 }
                 let (claim, stamp) = self.draws.get(&item.main_entity()).ok_or(STALE)?;
-                Ok(opaque_draw(world, &self.view, &item, *claim, &commands)
-                    .ok()
-                    .as_ref()
-                    == Some(stamp))
+                Ok(opaque_draws.resolve(&item, *claim, false).ok().as_ref() == Some(stamp))
             })?;
             if !current {
                 return Err(STALE);
@@ -560,7 +561,7 @@ impl PreparedShadowOverlay {
         });
         Ok(OverlayInputs {
             phase,
-            commands,
+            opaque_draws,
             layer,
             capture,
         })
@@ -637,7 +638,9 @@ impl PreparedShadowOverlay {
                             .then(|| self.draws.get(&item.main_entity()))
                             .flatten()
                             .filter(|(claim, stamp)| {
-                                opaque_draw(world, &self.view, item, *claim, &inputs.commands)
+                                inputs
+                                    .opaque_draws
+                                    .resolve(item, *claim, false)
                                     .ok()
                                     .as_ref()
                                     == Some(stamp)
@@ -694,171 +697,191 @@ impl StockCommands {
     }
 }
 
-fn opaque_draw(
-    world: &World,
-    view: &ShadowOverlayView,
-    item: &Shadow,
-    source: OpaqueShadowSource,
-    stock: &StockCommands,
-) -> Result<OpaqueShadowDraw, OpaqueShadowMismatch> {
-    resolved_opaque_draw(world, view, item, source, stock, false)
+/// Invariant inputs for one read-only scan. Prepare and stage both borrow fresh
+/// render state. The per-item physical receipt is resolved anew on each scan.
+struct OpaqueDraws<'w> {
+    view: Entity,
+    stock: StockCommands,
+    pipelines: Option<&'w PipelineCache>,
+    preprocessing_ready: bool,
+    instances: Option<&'w RenderMeshInstances>,
+    models: Option<&'w StaticMeshInstanceBuffers>,
+    materials: Option<&'w RenderMaterialInstances>,
+    prepared_materials: Option<&'w ErasedRenderAssets<PreparedMaterial>>,
+    standard_materials: Option<&'w MaterialBindGroupAllocator>,
+    meshes: Option<&'w RenderAssets<RenderMesh>>,
+    allocator: Option<&'w MeshAllocator>,
+    lods: Option<&'w StaticMeshShadowLods>,
+    cards: Option<&'w PairedShadowCards>,
 }
 
-fn resolved_opaque_draw(
-    world: &World,
-    view: &ShadowOverlayView,
-    item: &Shadow,
-    source: OpaqueShadowSource,
-    stock: &StockCommands,
-    allow_shadow_lod: bool,
-) -> Result<OpaqueShadowDraw, OpaqueShadowMismatch> {
-    use OpaqueShadowMismatch::*;
-    let entity = item.main_entity();
-    let mesh = source.mesh;
-    let key = &item.batch_set_key;
-    let reads_material = key.draw_function == stock.material;
-    if (!reads_material && key.draw_function != stock.depth_only)
-        || !matches!(item.extra_index(), PhaseItemExtraIndex::None)
-        || item.batch_range().len() != 1
-        || item.bin_key.asset_id != mesh.untyped()
-        || world
-            .get_resource::<RenderMeshInstances>()
-            .and_then(|instances| instances.mesh_asset_id(entity))
-            != Some(mesh)
-    {
-        return Err(QueueItem);
-    }
-    let lods = world.get_resource::<StaticMeshShadowLods>();
-    if !allow_shadow_lod
-        && lods.is_some_and(|lods| {
-            lods.prepared_view() == Some(view.view) && lods.effective_candidate(mesh) != mesh
-        })
-    {
-        return Err(ShadowLod);
-    }
-    let pipelines = world.get_resource::<PipelineCache>().ok_or(Pipeline)?;
-    let pipeline = pipelines
-        .get_render_pipeline(key.pipeline)
-        .ok_or(Pipeline)?;
-    let descriptor = pipelines.get_render_pipeline_descriptor(key.pipeline);
-    if descriptor.primitive.cull_mode != Some(Face::Back)
-        || descriptor.primitive.front_face != FrontFace::Ccw
-        || descriptor.primitive.topology != PrimitiveTopology::TriangleList
-        || !descriptor.depth_stencil.as_ref().is_some_and(|depth| {
-            depth.bias.constant == 0 && depth.bias.slope_scale == 0. && depth.bias.clamp == 0.
-        })
-    {
-        return Err(Pipeline);
-    }
-    let support = world
-        .get_resource::<bevy_render::batching::gpu_preprocessing::GpuPreprocessingSupport>()
-        .ok_or(Preprocessing)?;
-    if world
-        .get_resource::<crate::PreprocessPipelines>()
-        .is_some_and(|preprocess| {
+impl<'w> OpaqueDraws<'w> {
+    fn new(world: &'w World, view: Entity) -> Option<Self> {
+        let stock = StockCommands::get(world)?;
+        let pipelines = world.get_resource::<PipelineCache>();
+        let support = world
+            .get_resource::<bevy_render::batching::gpu_preprocessing::GpuPreprocessingSupport>();
+        let preprocessing_ready = pipelines.zip(support).is_some_and(|(pipelines, support)| {
             world
-                .get::<crate::PreprocessBindGroups>(view.view)
-                .is_none()
-                || !preprocess.pipelines_are_loaded(pipelines, support)
-        })
-    {
-        return Err(Preprocessing);
-    }
-    let models = world
-        .get_resource::<StaticMeshInstanceBuffers>()
-        .ok_or(ModelRange)?;
-    let StaticInstanceDraw::Ready(model, instances) = models.draw(item, Some(mesh)) else {
-        return Err(ModelRange);
-    };
-    if instances.is_empty() || instances.len() != source.members as usize {
-        return Err(ModelRange);
-    }
-    let material_instances = world
-        .get_resource::<RenderMaterialInstances>()
-        .ok_or(Material)?;
-    let material = material_instances.mesh_material(entity).ok_or(Material)?;
-    if material != source.material.untyped() {
-        return Err(Material);
-    }
-    let prepared = world
-        .get_resource::<ErasedRenderAssets<PreparedMaterial>>()
-        .ok_or(Material)?;
-    let material = prepared.get(material).ok_or(Material)?;
-    // A masked group also needs the exact bound alpha view and sampler stamp.
-    if !matches!(material.properties.alpha_mode, AlphaMode::Opaque)
-        || key.material_bind_group_index != reads_material.then_some(material.binding.group.0)
-    {
-        return Err(Material);
-    }
-    let material_binding = if reads_material {
-        Some(
-            world
+                .get_resource::<crate::PreprocessPipelines>()
+                .is_none_or(|preprocess| {
+                    world.get::<crate::PreprocessBindGroups>(view).is_some()
+                        && preprocess.pipelines_are_loaded(pipelines, support)
+                })
+        });
+        Some(Self {
+            view,
+            stock,
+            pipelines,
+            preprocessing_ready,
+            instances: world.get_resource(),
+            models: world.get_resource(),
+            materials: world.get_resource(),
+            prepared_materials: world.get_resource(),
+            standard_materials: world
                 .get_resource::<MaterialBindGroupAllocators>()
-                .and_then(|allocators| allocators.get(&TypeId::of::<StandardMaterial>()))
-                .and_then(|allocated| allocated.get(material.binding.group))
-                .and_then(|group| group.bind_group())
-                .ok_or(Material)?
-                .id(),
+                .and_then(|allocators| allocators.get(&TypeId::of::<StandardMaterial>())),
+            meshes: world.get_resource(),
+            allocator: world.get_resource(),
+            lods: world.get_resource(),
+            cards: world.get_resource(),
+        })
+    }
+
+    fn resolve(
+        &self,
+        item: &Shadow,
+        source: OpaqueShadowSource,
+        allow_shadow_lod: bool,
+    ) -> Result<OpaqueShadowDraw, OpaqueShadowMismatch> {
+        use OpaqueShadowMismatch::*;
+        let entity = item.main_entity();
+        let mesh = source.mesh;
+        let key = &item.batch_set_key;
+        let reads_material = key.draw_function == self.stock.material;
+        if (!reads_material && key.draw_function != self.stock.depth_only)
+            || !matches!(item.extra_index(), PhaseItemExtraIndex::None)
+            || item.batch_range().len() != 1
+            || item.bin_key.asset_id != mesh.untyped()
+            || self
+                .instances
+                .and_then(|instances| instances.mesh_asset_id(entity))
+                != Some(mesh)
+        {
+            return Err(QueueItem);
+        }
+        let lods = self.lods;
+        if !allow_shadow_lod
+            && lods.is_some_and(|lods| {
+                lods.prepared_view() == Some(self.view) && lods.effective_candidate(mesh) != mesh
+            })
+        {
+            return Err(ShadowLod);
+        }
+        let pipelines = self.pipelines.ok_or(Pipeline)?;
+        let pipeline = pipelines
+            .get_render_pipeline(key.pipeline)
+            .ok_or(Pipeline)?;
+        let descriptor = pipelines.get_render_pipeline_descriptor(key.pipeline);
+        if descriptor.primitive.cull_mode != Some(Face::Back)
+            || descriptor.primitive.front_face != FrontFace::Ccw
+            || descriptor.primitive.topology != PrimitiveTopology::TriangleList
+            || !descriptor.depth_stencil.as_ref().is_some_and(|depth| {
+                depth.bias.constant == 0 && depth.bias.slope_scale == 0. && depth.bias.clamp == 0.
+            })
+        {
+            return Err(Pipeline);
+        }
+        if !self.preprocessing_ready {
+            return Err(Preprocessing);
+        }
+        let models = self.models.ok_or(ModelRange)?;
+        let StaticInstanceDraw::Ready(model, instances) = models.draw(item, Some(mesh)) else {
+            return Err(ModelRange);
+        };
+        if instances.is_empty() || instances.len() != source.members as usize {
+            return Err(ModelRange);
+        }
+        let material_instances = self.materials.ok_or(Material)?;
+        let material = material_instances.mesh_material(entity).ok_or(Material)?;
+        if material != source.material.untyped() {
+            return Err(Material);
+        }
+        let prepared = self.prepared_materials.ok_or(Material)?;
+        let material = prepared.get(material).ok_or(Material)?;
+        // A masked group also needs the exact bound alpha view and sampler stamp.
+        if !matches!(material.properties.alpha_mode, AlphaMode::Opaque)
+            || key.material_bind_group_index != reads_material.then_some(material.binding.group.0)
+        {
+            return Err(Material);
+        }
+        let material_binding = if reads_material {
+            Some(
+                self.standard_materials
+                    .and_then(|allocated| allocated.get(material.binding.group))
+                    .and_then(|group| group.bind_group())
+                    .ok_or(Material)?
+                    .id(),
+            )
+        } else {
+            None
+        };
+        let meshes = self.meshes.ok_or(MeshBuffers)?;
+        let allocator = self.allocator.ok_or(MeshBuffers)?;
+        let geometry = DrawShadowMesh::geometry_override(
+            item,
+            self.view,
+            mesh,
+            lods,
+            self.cards,
+            material_instances,
+            prepared,
+            meshes,
+            allocator,
+            pipelines,
         )
-    } else {
-        None
-    };
-    let meshes = world
-        .get_resource::<RenderAssets<RenderMesh>>()
+        .or_else(|| ShadowDrawGeometry::get(mesh, meshes, allocator))
         .ok_or(MeshBuffers)?;
-    let allocator = world.get_resource::<MeshAllocator>().ok_or(MeshBuffers)?;
-    let geometry = DrawShadowMesh::geometry_override(
-        item,
-        view.view,
-        mesh,
-        lods,
-        world.get_resource::<PairedShadowCards>(),
-        material_instances,
-        prepared,
-        meshes,
-        allocator,
-        pipelines,
-    )
-    .or_else(|| ShadowDrawGeometry::get(mesh, meshes, allocator))
-    .ok_or(MeshBuffers)?;
-    if !allow_shadow_lod && geometry.id != mesh {
-        return Err(ShadowLod);
+        if !allow_shadow_lod && geometry.id != mesh {
+            return Err(ShadowLod);
+        }
+        let (render_mesh, vertex, index) = geometry.stock_indexed().ok_or(MeshBuffers)?;
+        if render_mesh.has_morph_targets()
+            || render_mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+            || render_mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+        {
+            return Err(MeshBuffers);
+        }
+        let RenderMeshBufferInfo::Indexed {
+            count,
+            index_format,
+        } = render_mesh.buffer_info
+        else {
+            return Err(MeshBuffers);
+        };
+        let end = index.range.start.checked_add(count).ok_or(MeshBuffers)?;
+        if count == 0 || end > index.range.end {
+            return Err(MeshBuffers);
+        }
+        Ok(OpaqueShadowDraw {
+            entity,
+            render_entity: item.entity(),
+            mesh,
+            effective_mesh: geometry.id,
+            material: source.material,
+            command: key.draw_function,
+            cached_pipeline: key.pipeline,
+            pipeline: pipeline.id(),
+            material_binding,
+            model_binding: model.id(),
+            phase_range: item.batch_range().clone(),
+            instances,
+            vertex_buffer: vertex.buffer.id(),
+            vertex_offset: u64::from(vertex.range.start)
+                * render_mesh.layout.0.layout().array_stride,
+            index_buffer: index.buffer.id(),
+            index_format,
+            indices: index.range.start..end,
+        })
     }
-    let (render_mesh, vertex, index) = geometry.stock_indexed().ok_or(MeshBuffers)?;
-    if render_mesh.has_morph_targets()
-        || render_mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
-        || render_mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
-    {
-        return Err(MeshBuffers);
-    }
-    let RenderMeshBufferInfo::Indexed {
-        count,
-        index_format,
-    } = render_mesh.buffer_info
-    else {
-        return Err(MeshBuffers);
-    };
-    let end = index.range.start.checked_add(count).ok_or(MeshBuffers)?;
-    if count == 0 || end > index.range.end {
-        return Err(MeshBuffers);
-    }
-    Ok(OpaqueShadowDraw {
-        entity,
-        render_entity: item.entity(),
-        mesh,
-        effective_mesh: geometry.id,
-        material: source.material,
-        command: key.draw_function,
-        cached_pipeline: key.pipeline,
-        pipeline: pipeline.id(),
-        material_binding,
-        model_binding: model.id(),
-        phase_range: item.batch_range().clone(),
-        instances,
-        vertex_buffer: vertex.buffer.id(),
-        vertex_offset: u64::from(vertex.range.start) * render_mesh.layout.0.layout().array_stride,
-        index_buffer: index.buffer.id(),
-        index_format,
-        indices: index.range.start..end,
-    })
 }
