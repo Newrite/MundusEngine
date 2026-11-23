@@ -297,19 +297,26 @@ pub(super) fn check(
         let (AssetEvent::Modified { id } | AssetEvent::Removed { id }) = *event else {
             return false;
         };
-        registries
-            .clone()
-            .filter_map(|writers| writers.materials.get(&id))
-            .any(|&recipe| {
-                materials.get(id).is_none_or(|material| {
-                    !authored_material(recipe, material, |slot| {
-                        textures
-                            .as_ref()?
-                            .confirmed_tail(slot)
-                            .map(|(image, _, _)| image)
-                    })
+        registries.clone().any(|writers| {
+            let Some(&recipe) = writers.materials.get(&id) else {
+                return false;
+            };
+            let incompatible = materials.get(id).is_none_or(|material| {
+                !authored_material(recipe, material, |slot| {
+                    textures
+                        .as_ref()?
+                        .confirmed_tail(slot)
+                        .map(|(image, _, _)| image)
                 })
-            })
+            });
+            // A shared asset may disappear after the last ordinary streamer
+            // eviction. Only an incompatible asset still used by an authored
+            // writer can invalidate the atlas for this source epoch.
+            incompatible
+                && writers.draws.values().any(|writer| {
+                    writer.material == id && retained_page(writer.page, writer.parent)
+                })
+        })
     });
     let check_entity = |id| {
         if id == scene.room {
