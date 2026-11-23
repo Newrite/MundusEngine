@@ -1,6 +1,7 @@
 use super::*;
 use crate::{RenderMaterialInstances, StandardMaterial};
 use bevy_render::mesh::allocator::MeshBufferSlice;
+use core::ops::Range;
 
 /// All physical inputs for one mesh, resolved together before binding a buffer.
 pub struct ShadowDrawGeometry<'a> {
@@ -10,6 +11,15 @@ pub struct ShadowDrawGeometry<'a> {
     pub(super) vertex: MeshBufferSlice<'a>,
     pub(super) index: Option<MeshBufferSlice<'a>>,
     pub(super) paired: Option<paired_cards::CardDraw<'a>>,
+}
+
+pub(crate) struct PreparedShadowGeometry<'a> {
+    pub mesh: &'a RenderMesh,
+    pub vertex: &'a MeshBufferSlice<'a>,
+    pub index_buffer: BufferId,
+    pub index_format: IndexFormat,
+    pub indices: Range<u32>,
+    pub paired_pipeline: Option<(CachedRenderPipelineId, RenderPipelineId)>,
 }
 
 impl<'a> ShadowDrawGeometry<'a> {
@@ -30,6 +40,46 @@ impl<'a> ShadowDrawGeometry<'a> {
             vertex,
             index,
             paired: None,
+        })
+    }
+
+    pub(crate) fn prepared_indexed(&self) -> Option<PreparedShadowGeometry<'_>> {
+        let (index_buffer, index_format, indices, paired_pipeline) =
+            if let Some(cards) = &self.paired {
+                let (buffer, range, pipeline) = cards.indexed();
+                (
+                    buffer,
+                    IndexFormat::Uint32,
+                    range,
+                    Some((cards.cached, pipeline)),
+                )
+            } else {
+                let index = self.index.as_ref()?;
+                let RenderMeshBufferInfo::Indexed {
+                    count,
+                    index_format,
+                } = self.mesh.buffer_info
+                else {
+                    return None;
+                };
+                let end = index.range.start.checked_add(count)?;
+                if count == 0 || end > index.range.end {
+                    return None;
+                }
+                (
+                    index.buffer.id(),
+                    index_format,
+                    index.range.start..end,
+                    None,
+                )
+            };
+        Some(PreparedShadowGeometry {
+            mesh: self.mesh,
+            vertex: &self.vertex,
+            index_buffer,
+            index_format,
+            indices,
+            paired_pipeline,
         })
     }
 

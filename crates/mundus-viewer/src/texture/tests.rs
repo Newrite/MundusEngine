@@ -72,7 +72,7 @@ fn tail_image_owns_exact_non_square_mips_and_both_views_choose_finer_level() {
     let layout = TextureLayout::new(255, 127).unwrap();
     let tail = layout.tail(2).unwrap();
     let bytes = vec![42; (tail.range.end - tail.range.start) as usize];
-    let image = image_from_tail(tail.clone(), bytes.clone());
+    let image = super::tail::image_from_tail(&tail, bytes.clone());
     assert_eq!(image.data.as_deref(), Some(bytes.as_slice()));
     assert_eq!(
         (
@@ -83,6 +83,12 @@ fn tail_image_owns_exact_non_square_mips_and_both_views_choose_finer_level() {
         (63, 31, tail.mip_count)
     );
     assert_eq!(image.asset_usage, RenderAssetUsages::RENDER_WORLD);
+    assert!(
+        !image
+            .texture_descriptor
+            .usage
+            .contains(bevy::render::render_resource::TextureUsages::COPY_DST)
+    );
     let mut demand = Demand::default();
     demand.add(true, 30, 3);
     demand.add(false, 120, 1);
@@ -153,6 +159,10 @@ fn one_finished_read_waits_behind_one_upload_and_transfers_its_reservation() {
     stream.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
     stream.poll_jobs(&mut images).unwrap();
     assert_eq!(stream.reserved(), 20);
+    let (_, resident) = stream.shadow_tails().next().unwrap();
+    assert_eq!(resident.base_mip, 1);
+    assert_eq!(resident.tail.range, 64..84);
+    assert_eq!(resident.digest, blake3::hash(&[0; 20]));
 
     stream.demands.get_mut(&0).unwrap().main = Some(0);
     stream.schedule();
