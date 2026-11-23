@@ -35,7 +35,7 @@ use bevy_core_pipeline::{
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{
-    component::Component, entity::Entity, resource::Resource, schedule::IntoScheduleConfigs as _,
+    component::Component, entity::Entity, resource::Resource, schedule::{IntoScheduleConfigs as _, SystemSet},
 };
 use bevy_light::{FogVolume, VolumetricFog};
 use bevy_math::{Vec2, Vec3};
@@ -80,7 +80,7 @@ pub struct SunVolumetricFog {
     pub extinction_per_meter: f32,
     /// Fraction of extinction due to scattering, in the range 0 to 1.
     pub scattering_albedo: f32,
-    /// Henyey–Greenstein asymmetry parameter, strictly between -1 and 1.
+    /// HenyeyвЂ“Greenstein asymmetry parameter, strictly between -1 and 1.
     pub anisotropy: f32,
 }
 
@@ -111,6 +111,10 @@ pub struct FogAssets {
     plane_mesh: Handle<Mesh>,
     cube_mesh: Handle<Mesh>,
 }
+
+/// Post-main volumetric fog composition before temporal reconstruction.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
+pub struct VolumetricFogPostPass;
 
 impl Plugin for VolumetricFogPlugin {
     fn build(&self, app: &mut App) {
@@ -159,6 +163,7 @@ impl Plugin for VolumetricFogPlugin {
                 Core3d,
                 (
                     volumetric_fog::<false>
+                        .in_set(VolumetricFogPostPass)
                         .after(Core3dSystems::MainPass)
                         .before(Core3dSystems::EarlyPostProcess),
                     volumetric_fog::<true>

@@ -87,7 +87,9 @@ pub use opaque_snapshot::{
 pub use opaque_snapshot::PlanarBinding;
 pub use opaque_snapshot::PlanarSurfaceSource;
 pub use transmission::*;
-pub use volumetric_fog::{SunVolumetricFog, SunVolumetricFogResolution, VolumetricFogPlugin};
+pub use volumetric_fog::{
+    SunVolumetricFog, SunVolumetricFogResolution, VolumetricFogPlugin, VolumetricFogPostPass,
+};
 
 /// The PBR prelude.
 ///

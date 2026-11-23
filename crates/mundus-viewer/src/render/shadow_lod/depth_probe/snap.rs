@@ -1,6 +1,9 @@
 //! One-shot physical main and linked-mirror C3 readback on a snap-turn west hold.
 use super::{Candidates, DepthOutput, MirrorCamera, ShadowCamera, read_depth};
-use crate::route::TerrainFlightRoute;
+use crate::{
+    render::viewport_depth::hdr_roi::{self, HdrRoi, SnapFrame},
+    route::TerrainFlightRoute,
+};
 use bevy::{
     core_pipeline::{Core3d, Core3dSystems},
     ecs::query::QueryState,
@@ -61,7 +64,7 @@ pub(super) fn install(app: &mut App) -> bool {
     };
     let (Some(hold @ (1 | 3 | 5)), Some(after @ 0..=58), Some(baked)) = (hold, after, baked) else {
         error!(
-            "snap C3 probe requires west hold 1, 3 or 5, an offset of 0–58 seconds, and stock or baked source"
+            "snap C3 probe requires west hold 1, 3 or 5, an offset of 0РІР‚вЂњ58 seconds, and stock or baked source"
         );
         return true;
     };
@@ -70,6 +73,7 @@ pub(super) fn install(app: &mut App) -> bool {
         error!("MUNDUS_C3_SNAP_DEPTH_PAIR requires an existing output directory");
         return true;
     }
+    hdr_roi::install(app);
     app.sub_app_mut(RenderApp)
         .insert_resource(Probe {
             directory,
@@ -142,8 +146,20 @@ fn prepare(
         || main.view == mirror.view
         || static_shadow_depth_queued(world, &main) != probe.baked
         || static_shadow_depth_queued(world, &mirror) != probe.baked
+        || (world.contains_resource::<HdrRoi>() && !main.frame.is_multiple_of(8))
     {
         return;
+    }
+    let hdr_frame = SnapFrame {
+        eye,
+        camera,
+        flight_row,
+        app_frame: main.frame,
+        shadows: [main.view, mirror.view],
+        baked: probe.baked,
+    };
+    if let Some(mut hdr) = world.get_resource_mut::<HdrRoi>() {
+        hdr.arm(hdr_frame);
     }
     let [width, height] = main.size;
     world.resource_mut::<Probe>().pair = Some(Pair {
@@ -280,4 +296,7 @@ fn sample(
             manifest: Some(manifest),
         },
     );
+    if let Some(hdr) = world.get_resource::<HdrRoi>() {
+        hdr.depth_encoded(view.frame, view.view);
+    }
 }

@@ -1,5 +1,6 @@
 //! One asynchronous opaque-depth sample from the main camera after its main pass.
 mod hdr;
+pub(crate) mod hdr_roi;
 pub(crate) use hdr::DeferredProbeReadback;
 mod phases;
 use super::MainEye;
