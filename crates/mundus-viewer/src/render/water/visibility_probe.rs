@@ -37,8 +37,6 @@ use bevy::{
 use bevy_water::water::material::StandardWaterMaterial;
 use std::path::PathBuf;
 
-const RESULT_BYTES: u64 = 16;
-
 #[derive(Resource)]
 struct Probe {
     min_frame: u32,
@@ -46,6 +44,7 @@ struct Probe {
     link: Option<PlanarWaterLink>,
     surfaces: Vec<Surface>,
     tap_path: Option<PathBuf>,
+    tap_roi: Option<[u32; 4]>,
 }
 
 struct Surface {
@@ -62,13 +61,30 @@ pub(super) fn install(app: &mut App) {
     else {
         return;
     };
+    let tap_path = std::env::var_os("MUNDUS_PLANAR_WATER_TAPS").map(PathBuf::from);
+    let mut tap_roi = None;
+    if tap_path.is_some()
+        && let Ok(value) = std::env::var("MUNDUS_PLANAR_WATER_TAPS_ROI")
+    {
+        let values: Result<Vec<u32>, _> = value.split(',').map(str::parse).collect();
+        tap_roi = values
+            .ok()
+            .and_then(|values| <[u32; 4]>::try_from(values).ok());
+        if !tap_roi.is_some_and(|[_, _, w, h]| {
+            w != 0 && h != 0 && u64::from(w) * u64::from(h) <= taps::MAX_RECORDS
+        }) {
+            warn!("planar water tap ROI must be x,y,w,h with nonzero bounded area");
+            return;
+        }
+    }
     app.sub_app_mut(RenderApp)
         .insert_resource(Probe {
             min_frame,
             frame: 0,
             link: None,
             surfaces: Vec::new(),
-            tap_path: std::env::var_os("MUNDUS_PLANAR_WATER_TAPS").map(PathBuf::from),
+            tap_path,
+            tap_roi,
         })
         .add_systems(ExtractSchedule, extract)
         .add_systems(
@@ -350,7 +366,15 @@ fn record(
         decline("primary D32 view missing");
         return;
     };
+    let roi = probe.tap_roi;
     if let Some(path) = &probe.tap_path {
+        if roi.is_some_and(|[x, y, w, h]| {
+            x.checked_add(w).is_none_or(|right| right > extent.width)
+                || y.checked_add(h).is_none_or(|bottom| bottom > extent.height)
+        }) {
+            decline("tap ROI lies outside the physical receiving viewport");
+            return;
+        }
         let Some(snapshot) = current_mirror.and_then(|(_, snapshot)| snapshot) else {
             decline("current planar tap export missing");
             return;
@@ -369,9 +393,11 @@ fn record(
             mirror: link.mirror.to_bits(),
             generation: link.revision,
             screen: [extent.width, extent.height],
+            roi,
             export: [export.width(), export.height()],
             depth_texture: format!("{:?}", primary.id()),
             export_texture: format!("{:?}", export.id()),
+            order: 0,
             world_from_view: view.world_from_view.to_matrix().to_cols_array(),
             clip_from_view: view.clip_from_view.to_cols_array(),
             jitter: jitter.map(|jitter| jitter.offset.to_array()),
@@ -389,9 +415,11 @@ fn record(
             &mut ctx,
         ) {
             Ok(()) => *sampled = true,
-            Err(reason) => decline(reason),
+            Err(reason) => {
+                decline(reason);
+                return;
+            }
         }
-        return;
     }
     let device = ctx.render_device();
     let make_target = |format, label| {
@@ -413,17 +441,19 @@ fn record(
     let clear_depth = make_target(primary.format(), "planar water query clear D32");
     let color_view = color_capture.create_view(&default());
     let clear_view = clear_depth.create_view(&default());
+    let query_count = if roi.is_some() { 4 } else { 2 };
+    let result_bytes = u64::from(query_count) * 8;
     let queries = device
         .wgpu_device()
         .create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("planar water opaque-depth and clear-depth queries"),
             ty: wgpu::QueryType::Occlusion,
-            count: 2,
+            count: query_count,
         });
     let small = |usage| {
         device.create_buffer(&BufferDescriptor {
             label: Some("planar water query readback"),
-            size: RESULT_BYTES,
+            size: result_bytes,
             usage,
             mapped_at_creation: false,
         })
@@ -433,12 +463,15 @@ fn record(
     let viewport = Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution);
     let mut draw_functions = world.resource::<DrawFunctions<Transparent3d>>().write();
     draw_functions.prepare(world);
-    let mut orders = [0; 2];
+    let mut orders = [0; 4];
     for (index, (attachment, load)) in [
+        (depth_view, LoadOp::Load),
+        (&clear_view, LoadOp::Clear(0.0)),
         (depth_view, LoadOp::Load),
         (&clear_view, LoadOp::Clear(0.0)),
     ]
     .into_iter()
+    .take(query_count as usize)
     .enumerate()
     {
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -466,6 +499,11 @@ fn record(
         if let Some(viewport) = &viewport {
             pass.set_camera_viewport(viewport);
         }
+        if index >= 2
+            && let Some([x, y, w, h]) = roi
+        {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         pass.start_draw_census();
         pass.begin_occlusion_query(index as u32);
         let drawn = roster.iter().all(|item| {
@@ -490,13 +528,16 @@ fn record(
         }
         orders[index] = census.direct_order;
     }
-    if orders[0] != orders[1] {
+    if orders[..query_count as usize]
+        .iter()
+        .any(|&order| order != orders[0])
+    {
         decline("real and clear-depth draws differ");
         return;
     }
     let encoder = ctx.command_encoder();
-    encoder.resolve_query_set(&queries, 0..2, &resolve, 0);
-    encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, RESULT_BYTES);
+    encoder.resolve_query_set(&queries, 0..query_count, &resolve, 0);
+    encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, result_bytes);
     let mapped = readback.clone();
     let depth_id = primary.id();
     let view_matrix = view.world_from_view.to_matrix().to_cols_array();
@@ -534,6 +575,9 @@ fn record(
         };
         let raw_depth_test = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let raw_clear_depth = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let raw_roi_depth_test = roi.map(|_| u64::from_le_bytes(bytes[16..24].try_into().unwrap()));
+        let raw_roi_clear_depth =
+            roi.map(|_| u64::from_le_bytes(bytes[24..32].try_into().unwrap()));
         drop(bytes);
         mapped.unmap();
         let status = if raw_clear_depth == 0 || raw_depth_test > raw_clear_depth {
@@ -559,6 +603,8 @@ fn record(
             order,
             raw_depth_test,
             raw_clear_depth,
+            ?raw_roi_depth_test,
+            ?raw_roi_clear_depth,
             status,
             "planar water visibility submitted"
         );

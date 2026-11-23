@@ -6,7 +6,7 @@ use bevy::render::{
 };
 use std::path::Path;
 
-const MAX_RECORDS: u64 = 65_536;
+pub(super) const MAX_RECORDS: u64 = 65_536;
 const HEADER: u64 = 16;
 const RECORD: u64 = 48;
 const BYTES: u64 = HEADER + MAX_RECORDS * RECORD;
@@ -21,9 +21,11 @@ pub(super) struct Source {
     pub mirror: u64,
     pub generation: u64,
     pub screen: [u32; 2],
+    pub roi: Option<[u32; 4]>,
     pub export: [u32; 2],
     pub depth_texture: String,
     pub export_texture: String,
+    pub order: u64,
     pub world_from_view: [f32; 16],
     pub clip_from_view: [f32; 16],
     pub jitter: Option<[f32; 2]>,
@@ -35,7 +37,7 @@ pub(super) fn record(
     stock: &Transparent3d,
     depth: &TextureView,
     viewport: Option<&Viewport>,
-    source: Source,
+    mut source: Source,
     path: &Path,
     state: &mut Pipeline,
     ctx: &mut RenderContext,
@@ -149,6 +151,9 @@ pub(super) fn record(
         if let Some(viewport) = viewport {
             pass.set_camera_viewport(viewport);
         }
+        if let Some([x, y, w, h]) = source.roi {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         pass.override_render_pipeline(stock_pipeline.id(), pipeline);
         let mut functions = world.resource::<DrawFunctions<Transparent3d>>().write();
         functions.prepare(world);
@@ -168,6 +173,7 @@ pub(super) fn record(
         {
             return Err("water tap replay did not issue exactly one verified direct draw");
         }
+        source.order = census.direct_order;
     }
     let shader = raw.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("planar tap compaction"),
@@ -226,7 +232,7 @@ pub(super) fn record(
         };
         let records = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
         let samples = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
-        if records == 0 || records > MAX_RECORDS || samples != records {
+        if records > MAX_RECORDS || samples != records {
             warn!(
                 records,
                 samples,
