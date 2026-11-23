@@ -210,6 +210,7 @@ struct LaunchOptions {
     shadow_atlas_export: Option<PathBuf>,
     shadow_atlas_export_staging_bytes: Option<std::num::NonZeroU64>,
     shadow_atlas_export_storage_bytes: Option<std::num::NonZeroU64>,
+    shadow_atlas_export_resident_layers: Option<std::num::NonZeroU32>,
     large_edit_evidence: Option<PathBuf>,
     authoring_evidence: Option<PathBuf>,
     ray_editor_evidence: Option<PathBuf>,
@@ -332,6 +333,9 @@ fn parse_args(
             }
             "--shadow-atlas-export-storage-bytes" => {
                 options.shadow_atlas_export_storage_bytes = Some(text()?.parse()?);
+            }
+            "--shadow-atlas-export-resident-layers" => {
+                options.shadow_atlas_export_resident_layers = Some(text()?.parse()?);
             }
             "--large-terrain-edit-route" => {
                 options.large_edit_evidence = Some(PathBuf::from(value))
@@ -476,6 +480,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         shadow_atlas_export,
         shadow_atlas_export_staging_bytes,
         shadow_atlas_export_storage_bytes,
+        shadow_atlas_export_resident_layers,
         large_edit_evidence,
         authoring_evidence,
         ray_editor_evidence,
@@ -500,7 +505,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     else {
         println!("{USAGE}");
         println!(
-            "Use --export-shadow-atlas DIR --shadow-atlas-export-staging-bytes N --shadow-atlas-export-storage-bytes N with a packed, stock-consumer --terrain-flight-route to export completed fixed-sun D32 layers."
+            "Use --export-shadow-atlas DIR --shadow-atlas-export-staging-bytes N --shadow-atlas-export-storage-bytes N with a packed world and stock shadow consumers. Add --shadow-atlas-export-resident-layers N for a standalone bounded bake, or --terrain-flight-route to export the whole resident atlas."
         );
         return Ok(AppExit::Success);
     };
@@ -583,21 +588,22 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         shadow_atlas_export,
         shadow_atlas_export_staging_bytes,
         shadow_atlas_export_storage_bytes,
+        shadow_atlas_export_resident_layers,
     ) {
-        (None, None, None) => None,
-        (Some(output), Some(staging_bytes), Some(storage_bytes))
-            if flight_evidence.is_some() && author.is_none()
+        (None, None, None, None) => None,
+        (Some(output), Some(staging_bytes), Some(storage_bytes), resident_layers)
+            if resident_layers.is_some() != flight_evidence.is_some() && author.is_none()
                 && settings.static_shadow_lod.as_ref()
                     .and_then(|policy| policy.cooked_upload)
                     .and_then(|upload| upload.raster)
                     .is_some_and(|raster| raster.receiver.is_none()) =>
         {
             Some(render::shadow_lod::tile_export::Request {
-                output, staging_bytes, storage_bytes,
+                output, staging_bytes, storage_bytes, resident_layers,
             })
         }
         _ => return Err(
-            "offline shadow atlas export requires a flight route, both byte grants and cooked raster with no receiver override".into()
+            "offline shadow atlas export needs both byte grants and cooked raster with stock consumers. Choose a flight route or a standalone resident layer allowance".into()
         ),
     };
     let cooked_restore = settings.static_shadow_lod.as_ref().and_then(|policy| {
@@ -1073,6 +1079,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_shadow_bake_resident_layer_allowance_is_nonzero() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(|arg| OsString::from(*arg)));
+        let bake = parse(&["--shadow-atlas-export-resident-layers", "32"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(bake.shadow_atlas_export_resident_layers.unwrap().get(), 32);
+        assert!(parse(&["--shadow-atlas-export-resident-layers", "0"]).is_err());
+    }
 
     #[test]
     fn capture_spawn_cli_accepts_one_path_and_rejects_routes() {

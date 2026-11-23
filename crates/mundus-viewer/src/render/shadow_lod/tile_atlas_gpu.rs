@@ -238,6 +238,10 @@ impl StaticTileAtlas {
         self.encoded.is_empty().then(|| self.slots.resident_count())
     }
 
+    pub(super) fn has_free_layer(&self) -> bool {
+        self.slots.has_free_layer()
+    }
+
     pub(super) fn export_grid(&self) -> Option<mundus_world::shadow_atlas::AtlasGrid> {
         self.slots.export_grid()
     }

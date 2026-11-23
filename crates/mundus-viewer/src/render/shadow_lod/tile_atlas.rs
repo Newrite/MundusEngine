@@ -156,6 +156,10 @@ impl TileAtlas {
         self.resident.len()
     }
 
+    pub(super) fn has_free_layer(&self) -> bool {
+        self.layers.iter().any(|layer| matches!(layer, Layer::Free))
+    }
+
     pub(super) fn export_grid(&self) -> Option<mundus_world::shadow_atlas::AtlasGrid> {
         self.grid.export_grid(self.layout.apron)
     }

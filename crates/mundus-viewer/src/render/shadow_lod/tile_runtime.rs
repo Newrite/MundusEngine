@@ -5,7 +5,7 @@ use super::{
     tile_arena::{ArenaError, ArenaLimits, CasterArenaUpload, build_caster_upload},
     tile_atlas_gpu::TileCapture,
     tile_coverage::TileGrid,
-    tile_export::Export,
+    tile_export::{Export, OfflineExport},
     tile_producer::PackedTileProducer,
     tile_transfer::WriteBudget,
     tile_upload::{ArenaUploader, CasterArena},
@@ -168,6 +168,7 @@ fn prepare_scene(
     pilot: Res<Pilot>,
     stream: Res<Stream>,
     transforms: Query<&GlobalTransform>,
+    offline: Option<Res<OfflineExport>>,
     mut build: ResMut<Build>,
 ) {
     build.eye = surface.map(|surface| surface.main_camera);
@@ -241,10 +242,14 @@ fn prepare_scene(
                     *build.ready.get_mut().expect("cooked sun warm result") =
                         Some((job.scene, job.projected_rays, plan));
                 }
-                Err(ArenaError::Source(error)) => {
-                    warn!(reason = ?error, "cooked sun arena source rejected")
+                Err(error) => {
+                    warn!(reason = ?error, "cooked sun arena preparation rejected");
+                    if let Some(offline) = &offline {
+                        offline.fail(format!(
+                            "offline caster arena preparation rejected: {error:?}"
+                        ));
+                    }
                 }
-                Err(error) => warn!(reason = ?error, "cooked sun arena preparation rejected"),
             }
         }
     }
@@ -324,6 +329,7 @@ struct Retired {
 
 fn extract(
     build: Extract<Res<Build>>,
+    offline: Extract<Option<Res<OfflineExport>>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut upload: ResMut<Upload>,
@@ -374,6 +380,11 @@ fn extract(
     }
     let started = Instant::now();
     upload.pending = ArenaUploader::new(&device, result);
+    if upload.pending.is_none()
+        && let Some(offline) = offline.as_ref()
+    {
+        offline.fail("offline caster arena GPU allocations were rejected".to_owned());
+    }
     upload.projected_rays = Some(projected_rays);
     info!(
         accepted = upload.pending.is_some(),
@@ -467,6 +478,7 @@ fn private_raster(
     queue: Res<RenderQueue>,
     device: Res<RenderDevice>,
     mut upload: ResMut<Upload>,
+    mut export: Option<ResMut<Export>>,
     mut ctx: RenderContext,
 ) {
     let view = eye.into_inner();
@@ -484,14 +496,26 @@ fn private_raster(
     if !lane.attempted_raster {
         lane.attempted_raster = true;
         let started = Instant::now();
-        lane.producer = PackedTileProducer::new(
-            &device,
-            &queue,
-            arena,
-            policy,
-            u64::from(lane.settings.gpu_bytes.get()),
-            lane.submission,
-        );
+        let layers = export.as_ref().and_then(|export| export.resident_layers());
+        let readback = export.as_ref().map_or(0, |export| export.readback_bytes());
+        lane.producer = u64::from(lane.settings.gpu_bytes.get())
+            .checked_sub(readback)
+            .and_then(|available| {
+                PackedTileProducer::new(
+                    &device,
+                    &queue,
+                    arena,
+                    policy,
+                    available,
+                    lane.submission,
+                    layers,
+                )
+            });
+        if lane.producer.is_none()
+            && let Some(export) = &mut export
+        {
+            export.raster_admission_failed();
+        }
         info!(
             prepared = lane.producer.is_some(),
             prepare_us = started.elapsed().as_micros() as u64,
@@ -518,7 +542,7 @@ pub(super) fn install_export(render: &mut SubApp) {
 
 fn export_completed(
     eye: ViewQuery<&ExtractedView>,
-    upload: Res<Upload>,
+    mut upload: ResMut<Upload>,
     mut export: ResMut<Export>,
     lights: Query<(&MainEntity, &ExtractedDirectionalLight)>,
     mut ctx: RenderContext,
@@ -538,7 +562,9 @@ fn export_completed(
             && upload.projected_rays == Some(rays))
         .then_some(light)
     });
-    if let (Some(producer), Some(arena), Some(light)) = (&upload.producer, &upload.resident, light)
+    let upload = &mut *upload;
+    if let (Some(producer), Some(arena), Some(light)) =
+        (&mut upload.producer, &upload.resident, light)
     {
         export.step(&mut ctx, producer, arena, light);
     } else {

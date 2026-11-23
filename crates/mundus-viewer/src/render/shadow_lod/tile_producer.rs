@@ -2,7 +2,7 @@
 
 use super::{
     tile_arena::MeshVariant,
-    tile_atlas::{AtlasLayout, LightDepthRange, StageUnavailable, TileStage},
+    tile_atlas::{AtlasLayout, LightDepthRange, ResidentTile, StageUnavailable, TileStage},
     tile_atlas_gpu::{EncodedTile, StaticTileAtlas, TileCapture},
     tile_coverage::{ReceiverFootprint, TileCoord, WorldBounds},
     tile_draws::{DispatchCapacity, DispatchCursor, TileCasterBatches, TileDispatch},
@@ -20,6 +20,7 @@ use bevy::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    num::NonZeroU32,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -34,6 +35,7 @@ pub(super) struct PackedTileProducer {
     compact: wgpu::ComputePipeline,
     materials: BTreeMap<CasterAlpha, wgpu::BindGroup>,
     remaining: VecDeque<QueuedTile>,
+    export_ready: Option<VecDeque<TileCoord>>,
     waiting: VecDeque<TimedDraw>,
     partial: VecDeque<PartialDraw>,
     retry_after_release: VecDeque<RetryAfterRelease>,
@@ -97,6 +99,7 @@ impl PackedTileProducer {
         policy: CookedShadowRaster,
         arena_limit: u64,
         generation: u64,
+        export_layers: Option<NonZeroU32>,
     ) -> Option<Self> {
         if !device
             .features()
@@ -111,21 +114,23 @@ impl PackedTileProducer {
             .nonempty_columns()?
             .map(|tile| QueuedTile { tile, retry: false })
             .collect();
-        let layout = AtlasLayout::new(
-            128,
-            3,
-            u32::try_from(remaining.len()).ok()?,
-            u64::from(policy.atlas_bytes.get()),
-        )?;
         let staging_limit = u64::from(policy.staging_bytes.get());
-        if arena
-            .body_bytes
-            .checked_add(layout.bytes())?
-            .checked_add(staging_limit)?
-            > arena_limit
-        {
-            return None;
-        }
+        let resident_limit = arena_limit
+            .checked_sub(arena.body_bytes)?
+            .checked_sub(staging_limit)?
+            .min(u64::from(policy.atlas_bytes.get()));
+        let layers = if let Some(grant) = export_layers {
+            let layer_bytes = AtlasLayout::new(128, 3, 1, u64::MAX)?.bytes();
+            let affordable = u32::try_from(resident_limit / layer_bytes).unwrap_or(u32::MAX);
+            u32::try_from(remaining.len())
+                .unwrap_or(u32::MAX)
+                .min(grant.get())
+                .min(device.limits().max_texture_array_layers)
+                .min(affordable)
+        } else {
+            u32::try_from(remaining.len()).ok()?
+        };
+        let layout = AtlasLayout::new(128, 3, layers, resident_limit)?;
         let bounds = arena.source.placements().space().bounds;
         let bounds = WorldBounds::new(bounds.min.map(f64::from), bounds.max.map(f64::from))?;
         let [low, high] = grid.projected_depth(bounds).ok()?;
@@ -158,7 +163,7 @@ impl PackedTileProducer {
                 )
                 .ok()?;
         }
-        info!(tiles = remaining.len(), atlas_bytes = layout.bytes(), staging_limit,
+        info!(tiles = remaining.len(), atlas_bytes = layout.bytes(), staging_limit, resident_layers = layers,
             allocation = ?atlas.texture_id(), "cooked sun private atlas created");
         Some(Self {
             atlas,
@@ -166,6 +171,7 @@ impl PackedTileProducer {
             compact,
             materials,
             remaining,
+            export_ready: export_layers.map(|_| VecDeque::new()),
             receiver_depth,
             policy,
             waiting: VecDeque::new(),
@@ -191,13 +197,46 @@ impl PackedTileProducer {
     }
 
     pub(super) fn atlas_for_export(&self) -> Option<Result<&StaticTileAtlas, &'static str>> {
-        self.reported.then(|| {
+        (self.reported || self.export_ready.is_some()).then(|| {
             if self.denied != 0 {
                 Err("the native producer did not publish every requested tile")
             } else {
                 Ok(&self.atlas)
             }
         })
+    }
+
+    pub(super) fn next_export_tile(
+        &self,
+        arena: &CasterArena,
+    ) -> Result<Option<ResidentTile>, &'static str> {
+        let Some(&tile) = self.export_ready.as_ref().and_then(|ready| ready.front()) else {
+            return if self.reported {
+                Err("the native producer drained before all authored coordinates were written")
+            } else {
+                Ok(None)
+            };
+        };
+        self.atlas
+            .published_tile(tile, arena.payloads.coverage())
+            .map(Some)
+            .ok_or("the completed coordinate lost its current GPU lease")
+    }
+
+    pub(super) fn retire_exported_tile(
+        &mut self,
+        coordinate: TileCoord,
+    ) -> Result<(), &'static str> {
+        let ready = self
+            .export_ready
+            .as_mut()
+            .ok_or("producer is not a streaming exporter")?;
+        if ready.front().copied() != Some(coordinate) {
+            return Err("export tried to retire a different GPU coordinate");
+        }
+        ready.pop_front();
+        self.atlas.retire(coordinate);
+        Ok(())
     }
 
     pub fn receiver(
@@ -218,7 +257,7 @@ impl PackedTileProducer {
     }
 
     pub(super) fn complete(&self) -> bool {
-        self.reported && self.denied == 0
+        self.export_ready.is_none() && self.reported && self.denied == 0
     }
 
     pub fn acknowledge_reader(&mut self, submission: u64) {
@@ -235,10 +274,13 @@ impl PackedTileProducer {
         let catalog = arena.payloads.coverage();
         let frame_budget = Duration::from_micros(u64::from(self.policy.update_budget_us.get()));
         let denied = &mut self.denied;
+        let export_ready = &mut self.export_ready;
         self.atlas
             .apply_completions(catalog, |tile, layer, expected_publish, published| {
                 if expected_publish && !published {
                     *denied += 1;
+                } else if published && let Some(ready) = export_ready {
+                    ready.push_back(tile);
                 }
                 info!(
                     tile_x = tile.x,
@@ -431,6 +473,9 @@ impl PackedTileProducer {
                 );
                 continue;
             }
+            if self.export_ready.is_some() && !self.atlas.has_free_layer() {
+                break;
+            }
             let Some(&QueuedTile { tile, retry }) = self.remaining.front() else {
                 break;
             };
@@ -520,6 +565,7 @@ impl PackedTileProducer {
                 Err(StageUnavailable::Pending(Pending::FrameTime | Pending::StagingMemory)) => {
                     break;
                 }
+                Err(StageUnavailable::AtlasFull) if self.export_ready.is_some() => break,
                 Err(_) => self.deny(tile, "atlas or producing coverage is unavailable"),
             }
         }
