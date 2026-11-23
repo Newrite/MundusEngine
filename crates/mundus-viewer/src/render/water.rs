@@ -24,6 +24,8 @@ use bevy::{
 use bevy_water::water::material::StandardWaterMaterial;
 use std::any::TypeId;
 
+mod visibility_probe;
+
 #[derive(Component)]
 pub(crate) struct WaterBounds {
     pub horizontal_height: Option<f32>,
@@ -106,6 +108,7 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
         app.add_systems(Update, screen.after(crate::terrain::update));
     }
     if water.planar_height_meters.is_some() {
+        visibility_probe::install(app);
         app.init_resource::<Mirror>()
             .add_systems(
                 Update,
