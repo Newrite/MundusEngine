@@ -241,6 +241,17 @@ impl StaticTileAtlas {
         self.slots.owns_stage(stage)
     }
 
+    pub(super) fn check_staging<Id: Copy + Ord>(
+        &self,
+        tile: TileCoord,
+        receiver_depth: LightDepthRange,
+        catalog: &TilePages<Id>,
+        bytes: u64,
+    ) -> Result<(), StageUnavailable> {
+        self.slots
+            .check_staging(tile, receiver_depth, catalog, bytes)
+    }
+
     pub fn reserve<Id: Copy + Ord>(
         &mut self,
         tile: TileCoord,

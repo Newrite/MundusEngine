@@ -152,14 +152,12 @@ impl TileAtlas {
         self.resident.len()
     }
 
-    pub fn reserve<Id: Copy + Ord>(
-        &mut self,
+    fn stage_projection<Id: Copy + Ord>(
+        &self,
         tile: TileCoord,
         receiver_depth: LightDepthRange,
         catalog: &TilePages<Id>,
-        cost: Option<CalibratedTileCost>,
-        remaining: &mut Duration,
-    ) -> Result<TileStage, StageUnavailable> {
+    ) -> Result<(usize, TileProjection), StageUnavailable> {
         if !catalog.covers_grid(&self.grid, self.layout.apron) {
             return Err(StageUnavailable::Projection);
         }
@@ -180,10 +178,37 @@ impl TileAtlas {
             .grid
             .tile_projection(tile, self.layout.apron, [low, high])
             .ok_or(StageUnavailable::Projection)?;
-        let projection = TileProjection {
-            clip_from_world,
-            depth,
-        };
+        Ok((
+            layer,
+            TileProjection {
+                clip_from_world,
+                depth,
+            },
+        ))
+    }
+
+    pub(super) fn check_staging<Id: Copy + Ord>(
+        &self,
+        tile: TileCoord,
+        receiver_depth: LightDepthRange,
+        catalog: &TilePages<Id>,
+        bytes: u64,
+    ) -> Result<(), StageUnavailable> {
+        self.stage_projection(tile, receiver_depth, catalog)?;
+        self.admission
+            .check_staging(tile, catalog, bytes)
+            .map_err(StageUnavailable::Pending)
+    }
+
+    pub fn reserve<Id: Copy + Ord>(
+        &mut self,
+        tile: TileCoord,
+        receiver_depth: LightDepthRange,
+        catalog: &TilePages<Id>,
+        cost: Option<CalibratedTileCost>,
+        remaining: &mut Duration,
+    ) -> Result<TileStage, StageUnavailable> {
+        let (layer, projection) = self.stage_projection(tile, receiver_depth, catalog)?;
         let work = self
             .admission
             .reserve(tile, catalog, cost, remaining)

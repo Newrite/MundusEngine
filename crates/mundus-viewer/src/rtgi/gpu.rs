@@ -4,6 +4,7 @@ use super::{
     scene::{Geometry, Product, linear, write_floats},
     timing::{Frame, Recording, Stage},
 };
+use crate::render::shared_updates::SharedUpdates;
 use bevy::{
     prelude::*,
     render::{
@@ -236,6 +237,7 @@ pub(super) fn update(
     mut shared_sun: Option<ResMut<super::direct_sun::Scenes>>,
     mut cache: Local<Cache>,
     mut observation: Option<ResMut<Frame>>,
+    shared_updates: Option<ResMut<SharedUpdates>>,
     mut ctx: RenderContext,
 ) {
     if let Some(shared) = shared_sun.as_deref_mut() {
@@ -311,21 +313,21 @@ pub(super) fn update(
     let recorder = observation.as_ref().and_then(|_| ctx.diagnostic_recorder());
     let mut recording = Recording::new(observation.as_deref_mut(), recorder.as_deref());
     if let Some(mut trace) = cache.trace.take().filter(|t| t.serial() == job.id) {
-        let encoder = ctx.command_encoder();
         match trace.step(
             job,
             raw,
-            encoder,
+            &mut ctx,
             &queue,
             pipeline,
             &cache.trace_history,
             &mut recording,
+            shared_updates.map(ResMut::into_inner),
         ) {
             Ok(false) => cache.trace = Some(trace),
             Ok(true) => {
                 finish(
                     raw,
-                    encoder,
+                    ctx.command_encoder(),
                     &queue,
                     job,
                     trace,
@@ -664,8 +666,14 @@ fn finish(
     let gpu_budget_us = job.settings.gpu_budget_us;
     let trace_receipt_encode_us = trace_started.elapsed().as_micros();
     encoder.map_buffer_on_submit(&read, wgpu::MapMode::Read, .., move |result| {
-        let outcome = result.map_err(|e| e.to_string()).and_then(|()| {
-            let data = mapped.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+        let outcome = result.map_err(|error| match final_stamp {
+            Some(stamp) => stamp.timing_error(error),
+            None => error.to_string(),
+        }).and_then(|()| {
+            let data = mapped.slice(..).get_mapped_range().map_err(|error| match final_stamp {
+                Some(stamp) => stamp.timing_error(error),
+                None => error.to_string(),
+            })?;
             let tick = |i: usize| u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
             let n = n as usize;
             let blas_ticks = (0..n).map(|i| tick(2 * i + 1).wrapping_sub(tick(2 * i))).sum::<u64>();
@@ -685,13 +693,15 @@ fn finish(
                 Ok(())
             };
             let last_us = if merged {
-                final_stamp.expect("final batch timing receipt").report(&data[timing_offset as usize..], ms * 1000.)
+                final_stamp.expect("final batch timing receipt")
+                    .report(&data[timing_offset as usize..], ms * 1000., gpu_budget_us)
             } else {
-                0.
+                Ok(0.)
             };
             drop(data);
             mapped.unmap();
             albedo?;
+            let last_us = last_us?;
             let first_us = if merged && batches == 1 { last_us } else { first_us };
             let trace_us = trace_us + last_us;
             let peak_us = peak_us.max(last_us);

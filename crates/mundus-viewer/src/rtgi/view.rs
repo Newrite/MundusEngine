@@ -285,6 +285,7 @@ pub(super) fn observe(
     cache: Res<PipelineCache>,
     flight: Option<Res<FlightReceiver>>,
     inspect_deferred: Option<Res<crate::render::viewport_depth::DeferredProbeReadback>>,
+    shared_updates: Option<Res<crate::render::shared_updates::SharedUpdates>>,
     mut last: Local<Option<RasterReceipt>>,
 ) {
     let Some(Volume {
@@ -350,6 +351,15 @@ pub(super) fn observe(
     };
     if state.ready() {
         published.acknowledge(*id);
+        if let Some(updates) = shared_updates
+            && !last.is_some_and(|previous| previous.generation == *id && previous.ready())
+        {
+            info!(
+                app_frame = updates.frame(),
+                generation = *id,
+                "lighting trace bound receiver"
+            );
+        }
         if let Some(s) = row {
             // A listed atlas can be shared. Require the exact published probe
             // on the current view as well as the same retained field owner.

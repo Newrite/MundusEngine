@@ -1,10 +1,13 @@
 use super::{Build, Job, Product, Recording, Stage};
-use crate::terrain::ray::TerrainRayKey;
-use bevy::render::renderer::RenderQueue;
+use crate::{
+    render::shared_updates::{SharedUpdates, micros},
+    terrain::ray::TerrainRayKey,
+};
+use bevy::render::renderer::{RenderContext, RenderQueue};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const CALIBRATION_PROBES: u32 = 64;
@@ -198,6 +201,113 @@ fn learned_batch(budget_us: u64, group_us: f64, available: u32) -> Option<u32> {
 }
 
 #[derive(Clone, Copy)]
+struct BatchPlan {
+    count: u32,
+    predicted: Duration,
+    cold: bool,
+    learned: bool,
+}
+
+struct TraceEstimate {
+    available: u32,
+    full_field_us: Option<f64>,
+    history_us: Option<f64>,
+    last_us_per_probe: Option<f64>,
+    single_probe_us: Option<f64>,
+    cold_probe: Duration,
+}
+
+impl TraceEstimate {
+    fn single_probe_floor(&self) -> Duration {
+        self.single_probe_us
+            .and_then(prediction)
+            .unwrap_or(self.cold_probe)
+    }
+
+    fn minimum(&self) -> Duration {
+        let block = self
+            .history_us
+            .and_then(prediction)
+            .unwrap_or(Duration::MAX);
+        let field = self
+            .full_field_us
+            .and_then(prediction)
+            .unwrap_or(Duration::MAX);
+        let single = self.last_us_per_probe.map_or(self.cold_probe, |per_probe| {
+            prediction(per_probe)
+                .unwrap_or(Duration::MAX)
+                .max(self.single_probe_floor())
+        });
+        single.min(block).min(field)
+    }
+
+    fn batch(&self, limit: Duration) -> Option<BatchPlan> {
+        if limit.is_zero() || self.available == 0 {
+            return None;
+        }
+        if let Some(predicted) = self
+            .full_field_us
+            .and_then(prediction)
+            .filter(|&cost| cost <= limit)
+        {
+            return Some(BatchPlan {
+                count: self.available,
+                predicted,
+                cold: false,
+                learned: true,
+            });
+        }
+        if let Some(block) = self.history_us.and_then(prediction) {
+            let groups = (limit.as_nanos() / block.as_nanos())
+                .min(u128::from(self.available.div_ceil(CALIBRATION_PROBES)))
+                as u32;
+            if groups > 0 {
+                return Some(BatchPlan {
+                    count: self
+                        .available
+                        .min(groups.saturating_mul(CALIBRATION_PROBES)),
+                    predicted: block * groups,
+                    cold: false,
+                    learned: true,
+                });
+            }
+        }
+        if let Some(per_probe) = self.last_us_per_probe {
+            let unit = prediction(per_probe)?;
+            let minimum = unit.max(self.single_probe_floor());
+            let extra = limit.checked_sub(minimum)?;
+            let more =
+                (extra.as_nanos() / unit.as_nanos()).min(u128::from(self.available - 1)) as u32;
+            return Some(BatchPlan {
+                count: 1 + more,
+                predicted: minimum + unit * more,
+                cold: false,
+                learned: false,
+            });
+        }
+        (self.cold_probe <= limit).then_some(BatchPlan {
+            count: 1,
+            predicted: self.cold_probe,
+            cold: true,
+            learned: false,
+        })
+    }
+}
+
+fn prediction(measured_us: f64) -> Option<Duration> {
+    let ns = (measured_us * GROUP_HEADROOM * 1000.).ceil();
+    (ns > 0. && ns < u64::MAX as f64).then(|| Duration::from_nanos(ns as u64))
+}
+
+fn take_completed_sample(
+    pending_count: &mut u32,
+    sample: &Mutex<Option<Result<f64, String>>>,
+) -> Option<(u32, Result<f64, String>)> {
+    let completed = sample.lock().unwrap().take()?;
+    Some((std::mem::take(pending_count), completed))
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct BatchStamp {
     generation: u64,
     batch: u32,
@@ -206,10 +316,19 @@ pub(super) struct BatchStamp {
     groups: u32,
     trace_origin: Instant,
     encoded: Instant,
+    admission: Option<(u32, BatchPlan)>,
 }
 
 impl BatchStamp {
-    pub fn report(self, bytes: &[u8], us_per_tick: f64) -> f64 {
+    pub fn timing_error(self, reason: impl std::fmt::Display) -> String {
+        if let Some((app_frame, _)) = self.admission {
+            bevy::log::warn!(app_frame, generation = self.generation, batch = self.batch,
+                %reason, "lighting trace GPU timing invalid");
+        }
+        reason.to_string()
+    }
+
+    pub fn report(self, bytes: &[u8], us_per_tick: f64, local_us: u64) -> Result<f64, String> {
         let (begin, end) = ticks(bytes);
         bevy::log::debug!(
             "ray_irradiance batch generation={} batch={} first_probe={} probes={} groups={} gpu_begin={} gpu_end={} ns_per_tick={} encoded_us={} mapped_us={}",
@@ -224,7 +343,32 @@ impl BatchStamp {
             self.encoded.duration_since(self.trace_origin).as_micros(),
             self.trace_origin.elapsed().as_micros()
         );
-        end.wrapping_sub(begin) as f64 * us_per_tick
+        if self.admission.is_some()
+            && (begin == 0 || end <= begin || !us_per_tick.is_finite() || us_per_tick <= 0.)
+        {
+            return Err(
+                self.timing_error("missing or invalid GI GPU timestamp pair or tick period")
+            );
+        }
+        let actual_us = end.wrapping_sub(begin) as f64 * us_per_tick;
+        if let Some((app_frame, plan)) = self.admission {
+            bevy::log::info!(
+                app_frame,
+                generation = self.generation,
+                batch = self.batch,
+                cold = plan.cold,
+                probes = self.probes,
+                predicted_us = micros(plan.predicted),
+                actual_us,
+                "lighting trace GPU receipt"
+            );
+            if self.probes == 1 && actual_us > local_us as f64 {
+                return Err(format!(
+                    "indivisible GI probe cost {actual_us:.2} μs exceeded the local ceiling of {local_us} μs"
+                ));
+            }
+        }
+        Ok(actual_us)
     }
 }
 
@@ -255,6 +399,7 @@ pub(super) struct Trace {
     next: u32,
     last_count: u32,
     us_per_probe: Option<f64>,
+    single_probe_us: Option<f64>,
 }
 
 impl Trace {
@@ -301,6 +446,7 @@ impl Trace {
             next: 0,
             last_count: 0,
             us_per_probe: None,
+            single_probe_us: None,
             sample: Arc::default(),
             times: raw.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("probe batch time"),
@@ -335,14 +481,17 @@ impl Trace {
         &mut self,
         job: &Job,
         raw: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        ctx: &mut RenderContext,
         queue: &RenderQueue,
         pipeline: &wgpu::ComputePipeline,
         history: &Mutex<History<Workload>>,
         recording: &mut Recording,
+        shared: Option<&mut SharedUpdates>,
     ) -> Result<bool, String> {
         if self.last_count > 0 {
-            let Some(sample) = self.sample.lock().unwrap().take() else {
+            let Some((completed, sample)) =
+                take_completed_sample(&mut self.last_count, &self.sample)
+            else {
                 return Ok(false);
             };
             let elapsed = sample?;
@@ -351,12 +500,19 @@ impl Trace {
             }
             self.total_us += elapsed;
             self.peak_us = self.peak_us.max(elapsed);
-            self.us_per_probe = Some(elapsed.max(0.001) / f64::from(self.last_count));
+            self.us_per_probe = Some(elapsed.max(0.001) / f64::from(completed));
+            if shared.is_some() && completed == 1 {
+                self.single_probe_us = Some(
+                    self.single_probe_us
+                        .unwrap_or_default()
+                        .max(elapsed.max(0.001)),
+                );
+            }
             if let Some(workload) = &self.workload {
                 history
                     .lock()
                     .unwrap()
-                    .observe(workload.clone(), self.last_count, self.peak_us);
+                    .observe(workload.clone(), completed, self.peak_us);
             }
         }
         let total: u32 = job.settings.grid.into_iter().product();
@@ -370,24 +526,60 @@ impl Trace {
             .saturating_mul(probes_per_group);
         let available = (total - self.next).min(max_dispatch);
         let budget = job.settings.gpu_budget_us;
-        let learned = self
+        let history_us = self
             .workload
             .as_ref()
-            .and_then(|key| history.lock().unwrap().cost(key))
-            .and_then(|group_us| learned_batch(budget, group_us, available));
+            .and_then(|key| history.lock().unwrap().cost(key));
         // A previous completed *whole grid* (including all dispatch overhead)
         // cost at most half the configured budget. Never combine it with BLAS
         // or TLAS in their build encoder, or split at a device workgroup limit.
-        let full_field = self.batches == 0
-            && available == total
-            && self
-                .calibrated_us
-                .is_some_and(|us| us * GROUP_HEADROOM <= budget.min(650) as f64);
-        let learned = if full_field { Some(total) } else { learned };
-        let count = learned.unwrap_or_else(|| batch_size(budget, self.us_per_probe, available));
+        let full_field_us = self.calibrated_us.filter(|&us| {
+            self.batches == 0 && available == total && us * GROUP_HEADROOM <= budget.min(650) as f64
+        });
+        let (count, learned, admission) = if let Some(updates) = shared {
+            let estimate = TraceEstimate {
+                available,
+                full_field_us,
+                history_us,
+                last_us_per_probe: self.us_per_probe,
+                single_probe_us: self.single_probe_us,
+                cold_probe: updates.cold_probe_cost(),
+            };
+            let local = Duration::from_micros(budget);
+            let minimum = estimate.minimum();
+            if minimum > local {
+                bevy::log::warn!(
+                    app_frame = updates.frame(),
+                    generation = job.id,
+                    minimum_us = micros(minimum),
+                    local_us = budget,
+                    "lighting trace minimum exceeds local budget"
+                );
+                return Err(format!(
+                    "smallest calibrated GI batch estimate {:.2} μs exceeded the local ceiling of {budget} μs",
+                    micros(minimum)
+                ));
+            }
+            let grant = updates.trace_grant(job.id, minimum).min(local);
+            let Some(plan) = estimate.batch(grant) else {
+                return Ok(false);
+            };
+            updates.charge_trace(plan.predicted);
+            (plan.count, plan.learned, Some((updates.frame(), plan)))
+        } else {
+            let learned = full_field_us.map(|_| total).or_else(|| {
+                history_us.and_then(|group_us| learned_batch(budget, group_us, available))
+            });
+            (
+                learned.unwrap_or_else(|| batch_size(budget, self.us_per_probe, available)),
+                learned.is_some(),
+                None,
+            )
+        };
+        let encoder = ctx.command_encoder();
         let now = Instant::now();
         if self.batches == 0 {
-            self.first_learned = learned.is_some();
+            self.first_learned = learned;
             self.first_batch_probes = count;
             self.first_encode = Some(now);
         }
@@ -424,6 +616,7 @@ impl Trace {
             groups: count.div_ceil(probes_per_group),
             trace_origin: self.first_encode.unwrap(),
             encoded: now,
+            admission,
         };
         self.next = end;
         if job.settings.adaptive_trace_batches && end == total {
@@ -443,15 +636,15 @@ impl Trace {
         let sample = self.sample.clone();
         let us = f64::from(queue.get_timestamp_period()) / 1000.;
         encoder.map_buffer_on_submit(&self.read, wgpu::MapMode::Read, .., move |result| {
-            let elapsed = result.map_err(|e| e.to_string()).and_then(|()| {
+            let elapsed = result.map_err(|e| stamp.timing_error(e)).and_then(|()| {
                 let bytes = mapped
                     .slice(..)
                     .get_mapped_range()
-                    .map_err(|e| e.to_string())?;
-                let elapsed = stamp.report(&bytes, us);
+                    .map_err(|e| stamp.timing_error(e))?;
+                let elapsed = stamp.report(&bytes, us, budget);
                 drop(bytes);
                 mapped.unmap();
-                Ok(elapsed)
+                elapsed
             });
             *sample.lock().unwrap() = Some(elapsed);
         });
@@ -474,13 +667,106 @@ fn batch_size(budget_us: u64, us_per_probe: Option<f64>, available: u32) -> u32 
 
 #[cfg(test)]
 mod tests {
-    use super::{BatchStamp, Boxes, History, Workload, batch_size, learned_batch};
+    use super::{
+        BatchStamp, Boxes, History, TraceEstimate, Workload, batch_size, learned_batch,
+        take_completed_sample,
+    };
     use crate::{
         rtgi::{Job, Owner, Settings, scene},
         terrain::ray::{TerrainRayKey, TerrainRayTile},
     };
     use bevy::{camera::visibility::RenderLayers, prelude::*};
     use mundus_world::{Bounds, Sun, TerrainTile};
+    use std::{sync::Mutex, time::Duration};
+
+    #[test]
+    fn trace_budget_denial_is_a_real_non_dispatch_even_for_cold_and_one_probe() {
+        let us = Duration::from_micros;
+        let mut estimate = TraceEstimate {
+            available: 64,
+            full_field_us: None,
+            history_us: None,
+            last_us_per_probe: None,
+            single_probe_us: None,
+            cold_probe: us(60),
+        };
+        assert!(estimate.batch(Duration::ZERO).is_none());
+        assert!(estimate.batch(us(59)).is_none());
+        let cold = estimate.batch(us(60)).unwrap();
+        assert!(cold.cold);
+        assert_eq!((cold.count, cold.predicted), (1, us(60)));
+
+        let sample = Mutex::new(None);
+        let mut pending = cold.count;
+        assert!(take_completed_sample(&mut pending, &sample).is_none());
+        assert_eq!(pending, 1);
+        *sample.lock().unwrap() = Some(Ok(20.));
+        let (_, elapsed) = take_completed_sample(&mut pending, &sample).unwrap();
+        let elapsed = elapsed.unwrap();
+        estimate.last_us_per_probe = Some(elapsed);
+        estimate.single_probe_us = Some(elapsed);
+        assert!(estimate.batch(us(39)).is_none());
+        assert_eq!(pending, 0);
+        assert_eq!(estimate.batch(us(80)).unwrap().count, 2);
+    }
+
+    #[test]
+    fn trace_budget_preserves_calibrated_cost_and_available_dispatch_range() {
+        let us = Duration::from_micros;
+        let mut estimate = TraceEstimate {
+            available: 65,
+            full_field_us: None,
+            history_us: Some(36.),
+            last_us_per_probe: None,
+            single_probe_us: None,
+            cold_probe: us(100),
+        };
+        assert!(estimate.batch(us(71)).is_none());
+        let one_block = estimate.batch(us(143)).unwrap();
+        assert_eq!((one_block.count, one_block.predicted), (64, us(72)));
+        let two_blocks = estimate.batch(us(144)).unwrap();
+        assert_eq!((two_blocks.count, two_blocks.predicted), (65, us(144)));
+        estimate.full_field_us = Some(24.);
+        assert_eq!(estimate.minimum(), us(48));
+        assert_eq!(estimate.batch(us(48)).unwrap().count, 65);
+    }
+
+    #[test]
+    fn trace_budget_can_calibrate_one_probe_when_the_historical_block_is_too_large() {
+        let us = Duration::from_micros;
+        let estimate = TraceEstimate {
+            available: 128,
+            full_field_us: None,
+            history_us: Some(180.),
+            last_us_per_probe: None,
+            single_probe_us: None,
+            cold_probe: us(80),
+        };
+        assert_eq!(estimate.minimum(), us(80));
+        assert!(estimate.batch(us(79)).is_none());
+        let single = estimate.batch(us(300)).unwrap();
+        assert_eq!(
+            (single.count, single.predicted, single.cold),
+            (1, us(80), true)
+        );
+    }
+
+    #[test]
+    fn trace_budget_requires_submission_overhead_for_ranges_after_a_learned_batch() {
+        let us = Duration::from_micros;
+        let estimate = TraceEstimate {
+            available: 64,
+            full_field_us: None,
+            history_us: Some(120.),
+            last_us_per_probe: Some(1.),
+            single_probe_us: None,
+            cold_probe: us(47),
+        };
+        assert_eq!(estimate.minimum(), us(47));
+        assert!(estimate.batch(us(4)).is_none());
+        let batch = estimate.batch(us(49)).unwrap();
+        assert_eq!((batch.count, batch.predicted), (2, us(49)));
+    }
 
     fn terrain_job() -> Job {
         let bounds = Bounds {
@@ -642,8 +928,30 @@ mod tests {
             groups: 1,
             trace_origin: now,
             encoded: now,
+            admission: None,
         };
-        assert_eq!(stamp.report(&ticks, 0.5), 2.5);
+        assert_eq!(stamp.report(&ticks, 0.5, 2).unwrap(), 2.5);
+        let stamp = BatchStamp {
+            admission: Some((
+                1,
+                super::BatchPlan {
+                    count: 1,
+                    predicted: Duration::from_micros(2),
+                    cold: true,
+                    learned: false,
+                },
+            )),
+            ..stamp
+        };
+        for pair in [[0, 5], [4, 4], [5, 4], [u64::MAX - 1, 3]] {
+            let ticks = pair.map(u64::to_le_bytes).concat();
+            assert!(stamp.report(&ticks, 0.5, 3).is_err());
+        }
+        let ticks = [1_u64, 6].map(u64::to_le_bytes).concat();
+        assert!(stamp.report(&ticks, 0., 3).is_err());
+        assert!(stamp.report(&ticks, f64::NAN, 3).is_err());
+        assert!(stamp.report(&ticks, 0.5, 2).is_err());
+        assert_eq!(stamp.report(&ticks, 0.5, 3).unwrap(), 2.5);
     }
 
     #[test]

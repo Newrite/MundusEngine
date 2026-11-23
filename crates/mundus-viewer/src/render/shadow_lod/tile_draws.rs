@@ -40,6 +40,7 @@ pub struct DispatchCursor {
     used: u32,
 }
 
+#[derive(Clone, Copy)]
 pub struct DispatchCapacity {
     pub work: u64,
     pub scratch: u64,
@@ -145,6 +146,11 @@ impl TileDispatch {
         cursor.span == self.spans.len()
     }
 
+    pub fn minimum_work(&self, cursor: DispatchCursor) -> Option<u64> {
+        let draw = self.spans.get(cursor.span)?[2] as usize;
+        Some(u64::from(self.draws.get(draw)?.index_count))
+    }
+
     /// Take the next contiguous range of source poses fitting the measured
     /// frame time and the GPU buffer limits. A span can cross frame boundaries.
     pub fn chunk(
@@ -245,11 +251,13 @@ mod tests {
             storage_buffer: 256,
             indirect_buffer: 256,
         };
+        assert_eq!(full.minimum_work(DispatchCursor::default()), Some(3));
         let (first, cursor) = full.chunk(DispatchCursor::default(), &capacity).unwrap();
         assert_eq!(first.spans, [[18, 3, 0, 0], [50, 3, 0, 0]]);
         let (second, cursor) = full.chunk(cursor, &capacity).unwrap();
         assert_eq!(second.spans, [[53, 3, 0, 0], [234, 2, 1, 3]]);
         assert_eq!(second.draws[1].first_output, 3);
+        assert_eq!(full.minimum_work(cursor), Some(5));
         let (third, cursor) = full.chunk(cursor, &capacity).unwrap();
         assert_eq!(third.spans, [[236, 2, 0, 0]]);
         assert_eq!(third.draws[0].key, key(1));
@@ -258,6 +266,7 @@ mod tests {
             full.index_work
         );
         assert!(full.complete(cursor));
+        assert!(full.minimum_work(cursor).is_none());
         assert!(full.chunk(cursor, &capacity).is_none());
         assert!(
             full.chunk(

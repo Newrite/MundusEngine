@@ -1,5 +1,7 @@
 //! Opt-in prewarm of the active exterior's fixed cooked caster buffers.
 
+use crate::render::shared_updates::{SharedUpdates, UpdateAdmission};
+
 use super::{
     super::Surface,
     tile_arena::{ArenaError, ArenaLimits, CasterArenaUpload, build_caster_upload},
@@ -12,14 +14,18 @@ use super::{
 };
 use crate::{Pilot, config::CookedShadowUpload, stream::Stream};
 use bevy::{
+    camera::NormalizedRenderTarget,
     core_pipeline::{Core3d, Core3dSystems},
     diagnostic::FrameCount,
+    ecs::schedule::ScheduleLabel,
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        camera::{ExtractedCamera, SortedCameras},
         diagnostic::RawGpuPassSpans,
-        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
-        view::ExtractedView,
+        renderer::{RenderContext, RenderDevice, RenderGraph, RenderQueue, ViewQuery},
+        sync_world::MainEntity,
+        view::{ExtractedView, ExtractedWindow},
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
@@ -65,8 +71,14 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload, mesh_ids: &[S
             ),
         );
     if settings.raster.is_some() {
-        app.sub_app_mut(RenderApp)
-            .add_systems(Core3d, private_raster.before(Core3dSystems::MainPass));
+        let render = app.sub_app_mut(RenderApp);
+        render.add_systems(Core3d, private_raster.before(Core3dSystems::MainPass));
+        if render.world().contains_resource::<SharedUpdates>() {
+            render.add_systems(
+                RenderGraph,
+                preview_tiles.in_set(UpdateAdmission::PreviewTiles),
+            );
+        }
     }
     if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver) {
         optics::install(app.sub_app_mut(RenderApp), receiver);
@@ -429,6 +441,7 @@ fn private_raster(
     queue: Res<RenderQueue>,
     device: Res<RenderDevice>,
     mut upload: ResMut<Upload>,
+    mut shared: Option<ResMut<SharedUpdates>>,
     mut ctx: RenderContext,
 ) {
     let view = eye.into_inner();
@@ -440,6 +453,67 @@ fn private_raster(
     {
         return;
     }
+    prepare_producer(lane, &device, &queue);
+    if let (Some(producer), Some(arena)) = (&mut lane.producer, &lane.resident) {
+        let capture = raw.map(|_| TileCapture {
+            app_frame: frame.0,
+            camera: view.retained_view_entity.main_entity.id().to_bits(),
+        });
+        let grant = shared
+            .as_deref()
+            .map(|updates| (updates.frame(), updates.tile_grant()));
+        let charged = producer.raster(&mut ctx, arena, lane.submission, capture, grant);
+        if let Some(updates) = shared.as_deref_mut() {
+            updates.charge_tiles(charged);
+        }
+    }
+}
+
+fn preview_tiles(
+    sorted: Res<SortedCameras>,
+    views: Query<(&ExtractedView, &ExtractedCamera)>,
+    windows: Query<(&MainEntity, &ExtractedWindow)>,
+    queue: Res<RenderQueue>,
+    device: Res<RenderDevice>,
+    mut upload: ResMut<Upload>,
+    mut shared: ResMut<SharedUpdates>,
+) {
+    let lane = upload.as_mut();
+    let frame = shared.frame();
+    let renders_eye = lane.eye.is_some()
+        && sorted.0.iter().any(|sorted| {
+            let Ok((view, camera)) = views.get(sorted.entity) else {
+                return false;
+            };
+            lane.eye == Some(view.retained_view_entity.main_entity.id())
+                && view.retained_view_entity.auxiliary_entity.is_none()
+                && camera.schedule == Core3d.intern()
+                && match camera.target.as_ref() {
+                    Some(NormalizedRenderTarget::Window(window)) => {
+                        windows.iter().any(|(entity, window_state)| {
+                            entity.id() == window.entity()
+                                && window_state.physical_width > 0
+                                && window_state.physical_height > 0
+                        })
+                    }
+                    _ => true,
+                }
+        });
+    if !renders_eye || lane.current_rays.is_none() || lane.current_rays != lane.projected_rays {
+        if let (Some(producer), Some(arena)) = (&mut lane.producer, &lane.resident) {
+            producer.maintain(arena, Some(frame));
+        }
+        return;
+    }
+    prepare_producer(lane, &device, &queue);
+    if let (Some(producer), Some(arena)) = (&mut lane.producer, &lane.resident)
+        && let Some((tile, minimum)) = producer.preview(&device, arena, frame, shared.tile_grant())
+    {
+        shared.offer_tile(producer.identity().0, [tile.x, tile.y], minimum);
+    }
+}
+
+fn prepare_producer(lane: &mut Upload, device: &RenderDevice, queue: &RenderQueue) {
     let (Some(policy), Some(arena)) = (lane.settings.raster, lane.resident.as_mut()) else {
         return;
     };
@@ -447,8 +521,8 @@ fn private_raster(
         lane.attempted_raster = true;
         let started = Instant::now();
         lane.producer = PackedTileProducer::new(
-            &device,
-            &queue,
+            device,
+            queue,
             arena,
             policy,
             u64::from(lane.settings.gpu_bytes.get()),
@@ -459,12 +533,5 @@ fn private_raster(
             prepare_us = started.elapsed().as_micros() as u64,
             "cooked sun private raster preparation"
         );
-    }
-    if let Some(producer) = &mut lane.producer {
-        let capture = raw.map(|_| TileCapture {
-            app_frame: frame.0,
-            camera: view.retained_view_entity.main_entity.id().to_bits(),
-        });
-        producer.raster(&mut ctx, arena, lane.submission, capture);
     }
 }
