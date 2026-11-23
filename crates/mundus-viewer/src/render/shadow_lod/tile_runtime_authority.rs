@@ -75,6 +75,7 @@ pub(super) struct Writers {
 
 pub(super) struct Writer {
     pub(super) page: PlacementPageId,
+    pub(super) draw: usize,
     pub(super) parent: Entity,
     pub(super) material: AssetId<StandardMaterial>,
     pub(super) slot: usize,
@@ -86,45 +87,93 @@ pub(super) struct Writer {
     pub(super) no_frustum_culling: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProofFailure {
+    Pending(&'static str),
+    Changed(&'static str),
+}
+
 impl Writer {
-    pub(super) fn matches(
+    pub(super) fn validate(
         &self,
         entity: EntityRef,
         layers: &RenderLayers,
-        mesh_allowed: impl FnOnce(AssetId<Mesh>) -> bool,
-    ) -> bool {
-        entity
+        assigned_mesh: Option<AssetId<Mesh>>,
+        may_still_use_mesh: impl FnOnce(AssetId<Mesh>) -> bool,
+    ) -> Result<(), ProofFailure> {
+        use ProofFailure::{Changed, Pending};
+        if entity
+            .get::<ChildOf>()
+            .is_none_or(|parent| parent.parent() != self.parent)
+            || entity.get::<RenderLayers>() != Some(layers)
+        {
+            return Err(Changed(
+                "writer parent or render layers differ from packed owner",
+            ));
+        }
+        if entity.get::<Visibility>() == Some(&Visibility::Hidden)
+            || entity.contains::<NotShadowCaster>()
+            || entity.contains::<SkinnedMesh>()
+            || entity.contains::<MeshMorphWeights>()
+            || entity.contains::<VisibilityRange>()
+        {
+            return Err(Changed(
+                "writer visibility or caster representation differs from authored data",
+            ));
+        }
+        if entity
+            .get::<Transform>()
+            .is_none_or(|transform| transform.compute_affine() != self.pose)
+        {
+            return Err(Changed("writer local pose differs from authored data"));
+        }
+        if !match (&self.instances, entity.get::<StaticMeshInstances>()) {
+            (None, None) => true,
+            (Some(expected), Some(instances)) => expected.ptr_eq(&instances.pose_lifetime()),
+            _ => false,
+        } {
+            return Err(Changed("writer ordered pose owner changed"));
+        }
+        if entity.get::<Aabb>() != self.bounds.as_ref()
+            || entity.contains::<NoCpuCulling>() != self.no_cpu_culling
+            || entity.contains::<NoFrustumCulling>() != self.no_frustum_culling
+        {
+            return Err(Changed("writer stock culling inputs changed"));
+        }
+        let material = entity
+            .get::<MeshMaterial3d<StandardMaterial>>()
+            .ok_or(Pending("writer material component is pending"))?;
+        if material.id() != self.material {
+            return Err(Changed("writer material handle differs from packed owner"));
+        }
+        let render = entity
             .get::<RenderEntity>()
-            .is_some_and(|render| render.id() == self.render)
-            && entity
-                .get::<ChildOf>()
-                .is_some_and(|parent| parent.parent() == self.parent)
-            && entity
-                .get::<MeshMaterial3d<StandardMaterial>>()
-                .is_some_and(|material| material.id() == self.material)
-            && entity
-                .get::<Mesh3d>()
-                .is_some_and(|mesh| mesh_allowed(mesh.id()))
-            && entity.get::<RenderLayers>() == Some(layers)
-            && visible(entity)
-            && entity
-                .get::<Transform>()
-                .is_some_and(|transform| transform.compute_affine() == self.pose)
-            && entity
+            .ok_or(Pending("writer render identity is pending"))?;
+        if render.id() != self.render {
+            return Err(Pending("writer render identity was replaced"));
+        }
+        if !visible(entity)
+            || entity
                 .get::<GlobalTransform>()
-                .is_some_and(|transform| transform.affine() == self.pose)
-            && !entity.contains::<NotShadowCaster>()
-            && !entity.contains::<SkinnedMesh>()
-            && !entity.contains::<MeshMorphWeights>()
-            && !entity.contains::<VisibilityRange>()
-            && entity.get::<Aabb>() == self.bounds.as_ref()
-            && entity.contains::<NoCpuCulling>() == self.no_cpu_culling
-            && entity.contains::<NoFrustumCulling>() == self.no_frustum_culling
-            && match (&self.instances, entity.get::<StaticMeshInstances>()) {
-                (None, None) => true,
-                (Some(expected), Some(instances)) => expected.ptr_eq(&instances.pose_lifetime()),
-                _ => false,
-            }
+                .is_none_or(|transform| transform.affine() != self.pose)
+        {
+            return Err(Pending(
+                "writer inherited visibility or global pose is pending",
+            ));
+        }
+        let mesh = entity
+            .get::<Mesh3d>()
+            .ok_or(Pending("writer Mesh3d is pending"))?
+            .id();
+        let assigned = assigned_mesh.ok_or(Pending("stream-owned mesh assignment is pending"))?;
+        if mesh != assigned {
+            return Err(if may_still_use_mesh(mesh) {
+                Pending("writer is waiting for its current stream-owned mesh")
+            } else {
+                Changed("writer mesh handle is foreign to its packed owner")
+            });
+        }
+        Ok(())
     }
 }
 
@@ -147,11 +196,14 @@ pub(super) fn root_current(root: EntityRef, parent: Option<Entity>) -> bool {
         })
 }
 
-pub(super) fn authored_material(
+pub(super) fn validate_material(
     recipe: CasterAlpha,
-    material: &StandardMaterial,
+    material: Option<&StandardMaterial>,
     current_image: impl FnOnce(usize) -> Option<AssetId<Image>>,
-) -> bool {
+    image_may_be_pending: impl FnOnce(usize, AssetId<Image>) -> bool,
+) -> Result<(), ProofFailure> {
+    use ProofFailure::{Changed, Pending};
+    let material = material.ok_or(Pending("writer material asset is pending"))?;
     let (alpha, texture) = match recipe {
         CasterAlpha::Opaque => (BaseAlpha::Opaque {}, None),
         CasterAlpha::Mask { cutoff, texture } => (
@@ -161,17 +213,34 @@ pub(super) fn authored_material(
             texture,
         ),
     };
-    crate::rtgi::raster_caster(alpha, material)
-        && material.base_color.to_linear().alpha.to_bits() == 1_f32.to_bits()
-        && material.uv_transform == Affine2::IDENTITY
-        && material.base_color_channel == UvChannel::Uv0
-        && match recipe {
-            CasterAlpha::Opaque => true,
-            _ => {
-                material.base_color_texture.as_ref().map(Handle::id)
-                    == texture.map(|slot| current_image(slot).unwrap_or_default())
-            }
+    if !crate::rtgi::raster_caster(alpha, material)
+        || material.base_color.to_linear().alpha.to_bits() != 1_f32.to_bits()
+        || material.uv_transform != Affine2::IDENTITY
+        || material.base_color_channel != UvChannel::Uv0
+    {
+        return Err(Changed(
+            "writer material shader properties differ from its authored recipe",
+        ));
+    }
+    if recipe == CasterAlpha::Opaque {
+        return Ok(());
+    }
+    let actual = material.base_color_texture.as_ref().map(Handle::id);
+    if let Some(slot) = texture {
+        let image = actual
+            .filter(|id| *id != AssetId::default())
+            .ok_or(Pending("writer authored alpha uses a placeholder texture"))?;
+        if current_image(slot) != Some(image) {
+            return Err(if image_may_be_pending(slot, image) {
+                Pending("writer authored alpha residency is pending")
+            } else {
+                Changed("writer alpha image is foreign to its packed texture slot")
+            });
         }
+    } else if actual.is_some() {
+        return Err(Changed("writer has no authored alpha texture"));
+    }
+    Ok(())
 }
 
 pub(super) fn authored_mesh(geometry: &MeshStream, slot: usize, id: AssetId<Mesh>) -> bool {
@@ -296,55 +365,85 @@ pub(super) fn check(
             })
         })
     });
-    let material_modified = material_events.read().any(|event| {
+    let current_image = |slot| {
+        textures
+            .as_ref()?
+            .confirmed_tail(slot)
+            .map(|(image, _, _)| image)
+    };
+    let transitioning_image = |slot, id| {
+        textures
+            .as_ref()
+            .is_some_and(|textures| textures.active_images(slot).contains(&Some(id)))
+    };
+    let mut pending = None;
+    let material_modified = material_events.read().find_map(|event| {
         let (AssetEvent::Modified { id } | AssetEvent::Removed { id }) = *event else {
-            return false;
+            return None;
         };
-        registries.clone().any(|writers| {
-            let Some(&recipe) = writers.materials.get(&id) else {
-                return false;
-            };
-            let incompatible = materials.get(id).is_none_or(|material| {
-                !authored_material(recipe, material, |slot| {
-                    textures
-                        .as_ref()?
-                        .confirmed_tail(slot)
-                        .map(|(image, _, _)| image)
-                })
-            });
-            // A shared asset may disappear after the last ordinary streamer
-            // eviction. Only an incompatible asset still used by an authored
-            // writer can invalidate the atlas for this source epoch.
-            incompatible
-                && writers.draws.values().any(|writer| {
-                    writer.material == id && retained_page(writer.page, writer.parent)
-                })
+        registries.clone().find_map(|writers| {
+            let &recipe = writers.materials.get(&id)?;
+            let result = validate_material(
+                recipe,
+                materials.get(id),
+                current_image,
+                transitioning_image,
+            );
+            let Err(failure) = result else { return None };
+            let live = writers
+                .draws
+                .values()
+                .any(|writer| writer.material == id && retained_page(writer.page, writer.parent));
+            if !live {
+                return None;
+            }
+            match failure {
+                ProofFailure::Pending(reason) => {
+                    pending = Some(reason);
+                    None
+                }
+                ProofFailure::Changed(reason) => Some(reason),
+            }
         })
     });
     let check_entity = |id| {
-        if id == scene.room {
-            return !entities.get(id).is_ok_and(|root| root_current(root, None));
-        }
-        let mut registries =
+        use ProofFailure::{Changed, Pending};
+        let mut by_registry =
             std::iter::once(&early.writers).chain(early.draft.iter().map(|draft| &draft.writers));
-        registries.any(|writers| {
+        by_registry.find_map(|writers| {
             if let Some(&page) = writers.pages.get(&id)
                 && retained_page(page, id)
             {
-                return !entities
+                return (!entities
                     .get(id)
-                    .is_ok_and(|root| root_current(root, Some(scene.room)));
+                    .is_ok_and(|root| root_current(root, Some(scene.room))))
+                .then_some(Changed("authored page root moved or was hidden"));
             }
-            if let Some(writer) = writers.draws.get(&id)
-                && retained_page(writer.page, writer.parent)
-            {
-                return !entities.get(id).is_ok_and(|entity| {
-                    writer.matches(entity, &early.room_layers, |mesh| {
-                        authored_mesh(&geometry, writer.slot, mesh)
-                    })
-                });
+            let writer = writers.draws.get(&id)?;
+            if !retained_page(writer.page, writer.parent) {
+                return None;
             }
-            false
+            let Ok(entity) = entities.get(id) else {
+                return Some(Changed("live stream-owned writer was removed"));
+            };
+            let Some((mesh, material)) = stream.packed_shadow_draw(
+                source,
+                scene.room,
+                writer.page,
+                writer.parent,
+                writer.draw,
+                id,
+            ) else {
+                return Some(Pending("writer is waiting for its packed draw owner"));
+            };
+            if material != writer.material {
+                return Some(Changed("stream changed authored writer material identity"));
+            }
+            writer
+                .validate(entity, &early.room_layers, mesh, |actual| {
+                    authored_mesh(&geometry, writer.slot, actual)
+                })
+                .err()
         })
     };
     let root_current_now = entities
@@ -356,12 +455,19 @@ pub(super) fn check(
         Some("in-place authored caster mesh change")
     } else if image_modified {
         Some("in-place authored alpha image change")
-    } else if material_modified {
-        Some("current material differs from the authored shadow recipe")
-    } else if (!early.writers.draws.is_empty() || early.draft.is_some())
-        && changed.iter().chain(removed.entities()).any(check_entity)
-    {
-        Some("live authored caster or its root changed outside stream ownership")
+    } else if material_modified.is_some() {
+        material_modified
+    } else if !early.writers.draws.is_empty() || early.draft.is_some() {
+        changed
+            .iter()
+            .chain(removed.entities())
+            .find_map(|id| match check_entity(id)? {
+                ProofFailure::Pending(reason) => {
+                    pending = Some(reason);
+                    None
+                }
+                ProofFailure::Changed(reason) => Some(reason),
+            })
     } else {
         None
     };
@@ -369,6 +475,11 @@ pub(super) fn check(
         early.authority.revoke(reason);
         early.ready = None;
         early.draft = None;
+    } else if let Some(reason) = pending {
+        early.ready = None;
+        early.revision = None;
+        early.draft = None;
+        early.member_wait = Some(reason);
     }
 }
 
@@ -398,6 +509,7 @@ mod tests {
             ))
             .id();
         let registered = Writer {
+            draw: 0,
             page: PlacementPageId {
                 cell: [1, 2],
                 shard: 0,
@@ -412,9 +524,18 @@ mod tests {
             no_cpu_culling: false,
             no_frustum_culling: false,
         };
-        let matches =
-            |world: &World| registered.matches(world.entity(draw), &layers, |id| id == mesh.id());
+        let matches = |world: &World| {
+            registered
+                .validate(world.entity(draw), &layers, Some(mesh.id()), |_| false)
+                .is_ok()
+        };
         assert!(matches(&world));
+        assert_eq!(
+            registered.validate(world.entity(draw), &layers, None, |_| false),
+            Err(ProofFailure::Pending(
+                "stream-owned mesh assignment is pending"
+            )),
+        );
         world
             .entity_mut(draw)
             .insert(Transform::from_xyz(1., 0., 0.));
@@ -445,11 +566,22 @@ mod tests {
             texture: Some(7),
         };
         let matches = |assets: &Assets<StandardMaterial>, image| {
-            authored_material(recipe, assets.get(material.id()).unwrap(), |slot| {
-                (slot == 7).then_some(image)
-            })
+            validate_material(
+                recipe,
+                assets.get(material.id()),
+                |slot| (slot == 7).then_some(image),
+                |_, _| false,
+            )
+            .is_ok()
         };
         assert!(matches(&materials, tail_a.id()));
+        materials.get_mut(material.id()).unwrap().base_color_texture = Some(Handle::default());
+        assert_eq!(
+            validate_material(recipe, materials.get(material.id()), |_| None, |_, _| false),
+            Err(ProofFailure::Pending(
+                "writer authored alpha uses a placeholder texture"
+            )),
+        );
         materials.get_mut(material.id()).unwrap().base_color_texture = Some(tail_b.clone());
         assert!(matches(&materials, tail_b.id()));
         materials.get_mut(material.id()).unwrap().alpha_mode = AlphaMode::Mask(0.6);

@@ -87,6 +87,24 @@ impl Stream {
         Some(pages.resident.get(&page)?.draws.root)
     }
 
+    /// The current mesh and material assigned by the packed page owner.
+    pub(crate) fn packed_shadow_draw(
+        &self,
+        source: &Arc<PlacementPages>,
+        room: Entity,
+        page: PlacementPageId,
+        root: Entity,
+        draw: usize,
+        entity: Entity,
+    ) -> Option<(Option<AssetId<Mesh>>, AssetId<StandardMaterial>)> {
+        if self.packed_shadow_page_root(source, room, page) != Some(root) {
+            return None;
+        }
+        let pages = self.resident.get(&source.space().id)?.pages.as_ref()?;
+        let &(owner, mesh, material) = pages.resident.get(&page)?.draws.assets.get(draw)?;
+        (owner == entity).then_some((mesh, material))
+    }
+
     pub(crate) fn watch_ray_page(
         &mut self,
         space: &str,
@@ -182,7 +200,7 @@ impl CookedShadowPage<'_> {
     pub fn member(&self, offset: usize) -> Option<CookedShadowMember<'_>> {
         let draws = &self.0.draws;
         let member = draws.mesh_placements.get(offset)?;
-        let (entity, _, material) = draws.assets[member.draw];
+        let (entity, mesh, material) = draws.assets[member.draw];
         let num_members = member
             .draw
             .checked_sub(draws.static_draws.start)
@@ -190,6 +208,8 @@ impl CookedShadowPage<'_> {
             .unwrap_or(1);
         Some(CookedShadowMember {
             entity,
+            draw: member.draw,
+            mesh,
             material,
             ordinal: member.ordinal,
             record: &member.record,
@@ -200,6 +220,8 @@ impl CookedShadowPage<'_> {
 
 pub(crate) struct CookedShadowMember<'a> {
     pub entity: Entity,
+    pub draw: usize,
+    pub mesh: Option<AssetId<Mesh>>,
     pub material: AssetId<StandardMaterial>,
     pub ordinal: usize,
     pub record: &'a Placement,

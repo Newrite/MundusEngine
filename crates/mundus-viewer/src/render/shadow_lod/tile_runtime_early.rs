@@ -51,7 +51,7 @@ use std::{
 #[path = "tile_runtime_authority.rs"]
 mod authority;
 
-use authority::{Authority, Writer, Writers};
+use authority::{Authority, ProofFailure, Writer, Writers};
 
 pub(super) fn install(render: &mut SubApp, policy: CookedShadowReceiver) {
     render
@@ -66,6 +66,7 @@ pub(super) fn install(render: &mut SubApp, policy: CookedShadowReceiver) {
             ready: None,
             authority: Authority::default(),
             writers: Writers::default(),
+            member_wait: None,
             last_result: None,
         })
         .add_systems(RenderStartup, prepare_pipeline)
@@ -88,6 +89,7 @@ struct Early {
     ready: Option<Arc<CoveredShadowCasters>>,
     authority: Authority,
     writers: Writers,
+    member_wait: Option<&'static str>,
     last_result: Option<Result<bool, &'static str>>,
 }
 
@@ -177,6 +179,12 @@ fn collect(
         return;
     }
     let current_image = |slot| textures.as_ref()?.confirmed_tail(slot).map(|(id, _, _)| id);
+    let image_may_be_pending = |slot, id| {
+        textures.as_ref().is_none_or(|textures| {
+            textures.confirmed_tail(slot).is_none()
+                || textures.active_images(slot).contains(&Some(id))
+        })
+    };
     let Some(draft) = &mut early.draft else {
         return;
     };
@@ -200,7 +208,9 @@ fn collect(
                         warn!("complete authored C3 writer proof exceeded its packet allowance");
                         return;
                     }
-                    if !page.verify(
+                    let member_entity = member.entity;
+                    let ordinal = member.ordinal;
+                    match page.verify(
                         member,
                         packet,
                         arena,
@@ -209,31 +219,96 @@ fn collect(
                         &layers,
                         &materials,
                         current_image,
+                        image_may_be_pending,
                     ) {
-                        early
-                            .authority
-                            .revoke("a resident writer no longer matches its authored membership");
-                        early.ready = None;
-                        early.draft = None;
-                        return;
+                        Ok(()) => {}
+                        Err(ProofFailure::Pending(reason)) => {
+                            let page_id = page.id;
+                            if early.member_wait != Some(reason) {
+                                info!(
+                                    ?page_id,
+                                    ordinal,
+                                    ?member_entity,
+                                    reason,
+                                    "complete authored C3 writer waiting for current readiness"
+                                );
+                            }
+                            early.member_wait = Some(reason);
+                            return;
+                        }
+                        Err(ProofFailure::Changed(reason)) => {
+                            let page_id = page.id;
+                            warn!(
+                                ?page_id,
+                                ordinal,
+                                ?member_entity,
+                                reason,
+                                "authored C3 writer differs from packed source"
+                            );
+                            early.authority.revoke(reason);
+                            early.ready = None;
+                            early.draft = None;
+                            return;
+                        }
                     }
                     page.offset = Some(offset + 1);
                 } else {
                     page.offset = None;
                 }
-            } else if let Some((main, group)) = page.groups.pop_first() {
+            } else if let Some(entry) = page.groups.first_entry() {
+                let main = *entry.key();
+                let group = entry.get();
                 let material = group.writer.material;
-                // A large page can span frames between the last member and
-                // sealing the group. Recheck before adding it to the watcher.
-                let current = entities.get(main).is_ok_and(|entity| {
-                    group.writer.matches(entity, &layers, |mesh| {
-                        authority::authored_mesh(&geometry, group.writer.slot, mesh)
-                    })
-                }) && materials.get(material).is_some_and(|material| {
-                    authority::authored_material(group.alpha, material, current_image)
-                });
-                if !current
-                    || group.confirmed != group.members
+                let current = (|| {
+                    let entity = entities.get(main).map_err(|_| {
+                        ProofFailure::Changed("live stream-owned writer vanished while sealing")
+                    })?;
+                    let (mesh, _) = stream
+                        .packed_shadow_draw(
+                            arena.source.placements(),
+                            room,
+                            page.id,
+                            page.root,
+                            group.writer.draw,
+                            main,
+                        )
+                        .ok_or(ProofFailure::Pending(
+                            "writer packed draw assignment is pending",
+                        ))?;
+                    group.writer.validate(entity, &layers, mesh, |actual| {
+                        authority::authored_mesh(&geometry, group.writer.slot, actual)
+                    })?;
+                    authority::validate_material(
+                        group.alpha,
+                        materials.get(material),
+                        current_image,
+                        image_may_be_pending,
+                    )
+                })();
+                match current {
+                    Ok(()) => {}
+                    Err(ProofFailure::Pending(reason)) => {
+                        let page_id = page.id;
+                        if early.member_wait != Some(reason) {
+                            info!(
+                                ?page_id,
+                                ?main,
+                                reason,
+                                "complete authored C3 writer waiting while sealing"
+                            );
+                        }
+                        early.member_wait = Some(reason);
+                        return;
+                    }
+                    Err(ProofFailure::Changed(reason)) => {
+                        early.authority.revoke(reason);
+                        early.ready = None;
+                        early.draft = None;
+                        return;
+                    }
+                }
+                let (_, group) = entry.remove_entry();
+                if group.confirmed != group.members
                     || draft
                         .casters
                         .insert(main.into(), group.writer.render)
@@ -298,6 +373,7 @@ fn collect(
                     "complete authored C3 current placement membership"
                 );
                 early.writers = draft.writers;
+                early.member_wait = None;
                 early.ready = Some(Arc::new(casters));
             }
             return;
@@ -316,70 +392,100 @@ impl Page {
         layers: &RenderLayers,
         materials: &Assets<StandardMaterial>,
         current_image: impl FnOnce(usize) -> Option<AssetId<Image>>,
-    ) -> bool {
-        let Some((key, pose)) = packet.caster(member.ordinal) else {
-            return false;
-        };
+        image_may_be_pending: impl FnOnce(usize, AssetId<Image>) -> bool,
+    ) -> Result<(), ProofFailure> {
+        use ProofFailure::{Changed, Pending};
+        let (key, pose) = packet.caster(member.ordinal).ok_or(Changed(
+            "packed page packet lacks the current authored ordinal",
+        ))?;
         let CasterGeometry::Mesh(slot) = key.geometry else {
-            return false;
+            return Err(Changed("packed ordinal has no authored rigid mesh"));
         };
-        let Ok(entity) = entities.get(member.entity) else {
-            return false;
-        };
-        let Some(render) = entity.get::<RenderEntity>() else {
-            return false;
-        };
-        let instances = entity.get::<StaticMeshInstances>();
         let affine = crate::transform(pose).compute_affine();
-        let group = self.groups.entry(member.entity).or_insert_with(|| Group {
-            writer: Writer {
-                page: self.id,
-                parent: self.root,
-                material: member.material,
-                slot,
-                render: render.id(),
-                pose: if instances.is_some() {
-                    bevy::math::Affine3A::IDENTITY
-                } else {
-                    affine
-                },
-                instances: instances.map(StaticMeshInstances::pose_lifetime),
-                bounds: entity.get::<Aabb>().copied(),
-                no_cpu_culling: entity.contains::<NoCpuCulling>(),
-                no_frustum_culling: entity.contains::<NoFrustumCulling>(),
-            },
-            alpha: key.alpha,
-            members: member.num_members,
-            confirmed: 0,
-        });
-        if group.confirmed == 0
-            && !materials
-                .get(group.writer.material)
-                .is_some_and(|material| {
-                    authority::authored_material(group.alpha, material, current_image)
-                })
+        if member.record.marker.is_some()
+            || arena.source.caster_key(&member.record.base) != Some(key)
+            || pose != member.record.pose
+            || affine.matrix3.determinant() <= 0.
         {
-            return false;
+            return Err(Changed(
+                "packed ordinal, base or pose differs from its authored member",
+            ));
         }
-        let valid = group.writer.matches(entity, layers, |id| {
-            authority::authored_mesh(geometry, slot, id)
-        }) && group.writer.slot == slot
-            && group.alpha == key.alpha
-            && group.members == member.num_members
-            && group.writer.material == member.material
-            && member.record.marker.is_none()
-            && arena.source.caster_key(&member.record.base) == Some(key)
-            && pose == member.record.pose
-            && affine.matrix3.determinant() > 0.
-            && match instances {
-                Some(instances) => {
-                    instances.transforms().len() == group.members as usize
-                        && instances.transforms().get(group.confirmed as usize) == Some(&affine)
-                }
-                None => group.members == 1 && group.confirmed == 0,
-            };
-        group.confirmed += u32::from(valid);
-        valid
+        let entity = entities
+            .get(member.entity)
+            .map_err(|_| Changed("live stream-owned writer entity does not exist"))?;
+        let render = entity
+            .get::<RenderEntity>()
+            .ok_or(Pending("writer render identity is pending"))?;
+        let instances = entity.get::<StaticMeshInstances>();
+        if let Some(group) = self.groups.get_mut(&member.entity) {
+            if group.writer.slot != slot
+                || group.alpha != key.alpha
+                || group.members != member.num_members
+                || group.writer.material != member.material
+            {
+                return Err(Changed(
+                    "group mixed different packed geometry, material or member count",
+                ));
+            }
+            group.writer.validate(entity, layers, member.mesh, |id| {
+                authority::authored_mesh(geometry, slot, id)
+            })?;
+            if !instances.is_some_and(|instances| {
+                instances.transforms().len() == group.members as usize
+                    && instances.transforms().get(group.confirmed as usize) == Some(&affine)
+            }) {
+                return Err(Changed(
+                    "group's next ordered instance differs from authored pose",
+                ));
+            }
+            group.confirmed += 1;
+            return Ok(());
+        }
+        authority::validate_material(
+            key.alpha,
+            materials.get(member.material),
+            current_image,
+            image_may_be_pending,
+        )?;
+        let writer = Writer {
+            page: self.id,
+            draw: member.draw,
+            parent: self.root,
+            material: member.material,
+            slot,
+            render: render.id(),
+            pose: if instances.is_some() {
+                bevy::math::Affine3A::IDENTITY
+            } else {
+                affine
+            },
+            instances: instances.map(StaticMeshInstances::pose_lifetime),
+            bounds: entity.get::<Aabb>().copied(),
+            no_cpu_culling: entity.contains::<NoCpuCulling>(),
+            no_frustum_culling: entity.contains::<NoFrustumCulling>(),
+        };
+        writer.validate(entity, layers, member.mesh, |_| true)?;
+        let first_pose = match instances {
+            Some(instances) => {
+                instances.transforms().len() == member.num_members as usize
+                    && instances.transforms().first() == Some(&affine)
+            }
+            None => member.num_members == 1,
+        };
+        if !first_pose {
+            return Err(Changed("first ordered instance differs from authored pose"));
+        }
+        self.groups.insert(
+            member.entity,
+            Group {
+                writer,
+                alpha: key.alpha,
+                members: member.num_members,
+                confirmed: 1,
+            },
+        );
+        Ok(())
     }
 }
 
@@ -490,6 +596,9 @@ fn prepare(
     let (revision, atlas) = producer.identity();
     if early.source != Some((revision, scene.room)) {
         return Err("current authored placement membership does not own the atlas");
+    }
+    if let Some(reason) = early.member_wait {
+        return Err(reason);
     }
     let covered = early
         .ready
