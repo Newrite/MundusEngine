@@ -55,3 +55,24 @@ The portal route produces native screenshots and a `frames.csv` through the actu
 The fade receipt lists light entity, desired state, visibility in [0, 255] and completed physical revision in the app frame. Match the render-world prepared pass for the same entity and frame. On an ordinary handoff, weight on the outgoing entity should decrease while it retains the slot. Its successor must start at zero and increase only after receipt of its own write. When there is no eligible view, the selector must retire the slot immediately. The existing portal route remains the automated room-cut and readmission control. Per-frame receiver readback during a continuous move is separate from these selection receipts.
 
 Save the live viewer log and run `python docs/goals/lighting/validate_local_spot_fixture.py --fade-log <log>` to check a complete same-room west-to-east weight sequence, the reported GPU-write readiness, and a later active view with no selected or prepared spot. The camera turn remains an input to this proof.
+
+## Pinned EV100 2 optical repeat
+
+Use the cooker outputs already pinned in `artifacts/lighting/local-shadow-priority/native-fixture-bc5d1fa`. Build and pin a viewer with `--capture-spawn-fixture` support. The verifier requires Python with Pillow.
+
+```powershell
+$fixtures = 'F:/MundusEngine/artifacts/lighting/local-shadow-priority/native-fixture-bc5d1fa'
+$runner = 'F:/MundusEngine/docs/goals/lighting/run_local_spot_optics.ps1'
+& $runner -BinaryPin $pin -Fixtures $fixtures -Output $freshOutput -PrepareOnly
+# Use a different fresh output directory for the native pass.
+& $runner -BinaryPin $pin -Fixtures $fixtures -Output $freshNativeOutput
+```
+
+The runner verifies the held binary and all five pack indexes through the existing pinned-input checker. It creates new configs at EV100 2 and waits for the ordinary mesh, texture and stream readiness gates to hold for at least two seconds. Each endpoint compares stock, zero, one and two planes with the same pack and camera pose. Keep the prepared-pass and screenshot evidence in the same invocation.
+
+- The PNG gate retains the five projected 7×7 controls and the original eight-code minimum visible difference. It matches the capture frame to the exact selected/prepared light entities and D32 backing.
+- The separate HDR gate uses the existing paired viewport readback after the main pass. It requires the recorded EV100, pre-tonemap exposure, eye pose, reconstructed opaque receiver and exact render-frame prepared maps. It compares each blocked control, the unaffected lit patches and the off-cone center. Stock HDR supplies a reference without admission receipts.
+- In the handoff arm, the normal camera advances continuously from X = −2.8 to +2.8 and back, then rotates 180° in place. Both holds last 1.2 s, the transits take 1.7 s and the turn takes 1 s. The verifier requires a complete handoff in each direction and a prepared-map-free final backwards capture.
+- The fog arm repeats the lateral motion with a volumetric west spot. The actual fog donor must keep its full plane charge and prepared pass through both directions. The final leg moves to X = +11.5 and faces +X, taking the west source outside the fog sphere test. This checks donor withdrawal while the sun continues to supply the native fog pass.
+
+A nonzero reducer exit preserves the native logs and the independent optical, handoff and fog reports. The handoff report certifies requested visibility, completion receipts and charged slots through motion. The paired HDR controls certify before/after surface response at the holds. The fog report certifies the actual applied donor and a native fog timing span. These runs leave continuous per-frame pixel readback and per-light draw census for separate diagnostics.

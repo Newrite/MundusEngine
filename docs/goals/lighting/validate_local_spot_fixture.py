@@ -1,6 +1,7 @@
 """Check same-frame spot admission, D32 backing and receiver pixels for matched native holds."""
 
 import argparse
+import ast
 from itertools import groupby
 import json
 import math
@@ -40,8 +41,11 @@ def integer(line, name):
     return int(field(line, name))
 
 
-def receipts(log, expected):
-    lines = ESCAPES.sub("", log.read_text(encoding="utf-8-sig")).splitlines()
+def log_lines(log):
+    return ESCAPES.sub("", log.read_text(encoding="utf-8-sig")).splitlines()
+
+
+def capture_frame(log, lines):
     requests = [int(re.search(r"mesh_frame=(\d+)", line)[1])
                 for line in lines if "spawn capture request mesh_frame=" in line]
     require(len(requests) == 1, f"{log}: expected one screenshot request")
@@ -49,6 +53,15 @@ def receipts(log, expected):
     require(any(f"spawn capture receipt mesh_frame={frame}" in line for line in lines)
             and any("spawn capture saved:" in line for line in lines),
             f"{log}: screenshot was not confirmed")
+    return frame
+
+
+def receipts(log, expected):
+    lines = log_lines(log)
+    return frame_receipts(log, lines, capture_frame(log, lines), expected)
+
+
+def frame_receipts(log, lines, frame, expected):
     events = [line for line in lines if re.search(rf"\bframe={frame}(?:\s|$)", line)]
     selected = [line for line in events if "authored spot shadow selection" in line]
     backing = [line for line in events if "authored spot stock shadow backing" in line]
@@ -156,6 +169,93 @@ def validate(directory):
     return report
 
 
+HDR_PAIRS = (("west_blocked", "west_lit"), ("east_blocked", "east_lit"),
+             ("off_cone", "west_lit"))
+HDR_VALUE = re.compile(r"scene_linear_rgba=(\[[^\]]+\])")
+HDR_WORLD = re.compile(r"opaque_world=Some\(Vec3\(([^)]+)\)\)")
+
+
+def fixture_capture(log, lines):
+    frame = capture_frame(log, lines)
+    receipt = [line for line in lines if "spawn fixture capture " in line
+               and integer(line, "mesh_frame") == frame]
+    require(len(receipt) == 1, f"{log}: missing actual capture exposure and settling receipt")
+    receipt = receipt[0]
+    require(integer(receipt, "settled_ms") >= 2000 and float(field(receipt, "exposure_ev100")) == 2.0,
+            f"{log}: capture lacks 2 s of readiness at EV100 2")
+    return frame, receipt
+
+
+def hdr_optics(log, expected, eye):
+    lines = log_lines(log)
+    image_frame, receipt = fixture_capture(log, lines)
+    eye_entity = field(receipt, "eye")
+    pairs = [line for line in lines if "spawn fixture HDR pair " in line]
+    require([integer(line, "pair") for line in pairs] == list(range(len(HDR_PAIRS))),
+            f"{log}: missing or re-ordered paired HDR controls")
+    controls = {}
+    for note in pairs:
+        id, frame = integer(note, "id"), integer(note, "frame")
+        require(frame < image_frame, f"{log}: HDR readback belongs after the settled image")
+        matching = [line for line in lines if re.search(rf"viewport_hdr id={id} frame={frame}\s", line)]
+        require(len(matching) == 2, f"{log}: missing exact rendered HDR pair {id}")
+        ownership = frame_receipts(log, lines, frame, expected) if expected is not None else None
+        for role, label in zip(("receiver", "control"), HDR_PAIRS[integer(note, "pair")]):
+            line = next((line for line in matching if field(line, "role") == role), "")
+            require(line and field(line, "status") == "matched_opaque_depth"
+                    and field(line, "eye") == eye_entity,
+                    f"{log}: missing matched opaque depth on eye {eye_entity} for {label}")
+            require(math.isclose(float(field(line, "exposure")), 2**-2 / 1.2, rel_tol=1e-5),
+                    f"{log}: extracted HDR frame used a different exposure for {label}")
+            world = HDR_WORLD.search(line)
+            rgba = HDR_VALUE.search(line)
+            require(world and rgba, f"{log}: missing HDR color or reconstructed position for {label}")
+            world = tuple(map(float, world[1].split(",")))
+            rgba = ast.literal_eval(rgba[1])
+            require(len(rgba) == 4 and all(math.isfinite(v) for v in rgba)
+                    and math.dist(world, (CONTROLS[label], 1.7, -11.9)) < 0.04,
+                    f"{log}: wrong or invalid HDR receiver {label}: {world}, {rgba}")
+            capture_eye = re.search(r"eye_position=Vec3\(([^)]+)\)", line)
+            require(capture_eye and math.dist(tuple(map(float, capture_eye[1].split(","))),
+                                             (eye, 1.7, 0)) < 0.001,
+                    f"{log}: HDR receiver moved from its held eye")
+            luma = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]
+            sample = {"frame": frame, "rgb_linear": rgba[:3], "luma_linear": luma,
+                      "receiver_world": world, "ownership": ownership}
+            if label in controls:
+                require(math.isclose(controls[label]["luma_linear"], luma, rel_tol=0.02, abs_tol=1e-5),
+                        f"{log}: repeated HDR lit control changed before image capture")
+            controls[label] = sample
+    return {"capture_frame": image_frame, "ev100": 2, "settled_ms": integer(receipt, "settled_ms"),
+            "controls": controls}
+
+
+def validate_optical(directory):
+    report = {}
+    for side, eye, winner in (("left", -2.8, "west"), ("right", 2.8, "east")):
+        expected = {"zero": set(), "one": {winner}, "two": {"west", "east"}, "stock": None}
+        linear = {arm: hdr_optics(directory / f"{side}-{arm}.log", owners, eye)
+                  for arm, owners in expected.items()}
+        measured = {arm: {name: sample["luma_linear"] for name, sample in arm_report["controls"].items()}
+                    for arm, arm_report in linear.items()}
+        for label in CONTROLS:
+            reference = measured["two"][label]
+            require(math.isclose(measured["stock"][label], reference, rel_tol=0.06, abs_tol=1e-5),
+                    f"{side}: stock HDR and two-slot HDR differ at {label}")
+            if label.endswith("_lit") or label == "off_cone":
+                require(all(math.isclose(c[label], reference, rel_tol=0.06, abs_tol=1e-5)
+                            for c in measured.values()), f"{side}: HDR control changed at {label}")
+                continue
+            unshadowed = measured["zero"][label]
+            delta = unshadowed - reference
+            require(delta > 1e-5, f"{side}: no linear blocker contrast at {label}")
+            one_reference = "two" if label == f"{winner}_blocked" else "zero"
+            require(abs(measured["one"][label] - measured[one_reference][label]) <= max(1e-5, 0.2 * delta),
+                    f"{side}: wrong linear fallback/visibility at {label}")
+        report[side] = {"pre_tonemap_linear": linear}
+    return report
+
+
 class FadeSample(NamedTuple):
     frame: int
     root: str | None
@@ -167,8 +267,8 @@ class FadeSample(NamedTuple):
     has_view: bool
 
 
-def validate_fade(log):
-    lines = ESCAPES.sub("", log.read_text(encoding="utf-8-sig")).splitlines()
+def validate_fade(log, round_trip=False):
+    lines = log_lines(log)
     states = []
     prepared = {}
     backing_frames = set()
@@ -200,10 +300,12 @@ def validate_fade(log):
                                      int(completed) if completed else None, has_view))
 
     groups = [list(samples) for _, samples in groupby(states, key=lambda state: state.entity)]
+    handoffs = {}
     for former, latter in zip(groups, groups[1:]):
         old, new = former[0], latter[0]
-        if (old.name, new.name, new.root, new.weight, new.completed) != (
-            "west", "east", old.root, 0, None
+        direction = (old.name, new.name)
+        if direction not in {("west", "east"), ("east", "west")} or (new.root, new.weight, new.completed) != (
+            old.root, 0, None
         ):
             continue
         retiring = [state for state in former if not state.desired]
@@ -226,18 +328,87 @@ def validate_fade(log):
                 f"{log}: pending or retiring shadow gained visibility")
         require(all(prepared.get(state.frame) == [state.entity] for state in retiring + incoming),
                 f"{log}: handoff lacks a matching per-frame prepared pass")
-        negative = next((state.frame for state in states if state.frame > incoming[-1].frame
-                         and state.entity is None and state.has_view
-                         and state.frame in backing_frames and state.frame not in prepared), None)
-        require(negative is not None, f"{log}: missing a later rendered view with zero spot maps")
-        return {
+        handoffs.setdefault(direction, {
             "outgoing": {"light": old.entity, "weights": down},
             "incoming": {"light": new.entity, "weights": up},
             "room_root": old.root,
             "handoff_frame": new.frame,
-            "later_empty_view_frame": negative,
-        }
-    raise ValueError(f"{log}: no complete same-room west-to-east fade and empty-view control")
+            "full_frame": incoming[-1].frame,
+        })
+    forward = handoffs.get(("west", "east"))
+    require(forward, f"{log}: no complete same-room west-to-east fade")
+    returned = handoffs.get(("east", "west"))
+    if round_trip:
+        require(returned and forward["full_frame"] < returned["handoff_frame"],
+                f"{log}: no complete reverse handoff after the right hold")
+        legs = motion_legs(log, lines)
+        require(legs[0] <= forward["handoff_frame"] < legs[2]
+                and legs[2] <= returned["handoff_frame"] < legs[4],
+                f"{log}: handoff occurred outside its continuous move or endpoint hold")
+        final, receipt = fixture_capture(log, lines)
+        require("rotation=[0.0, 1.0, 0.0, 0.0]" in receipt
+                or "rotation=[0.0, -1.0, 0.0, 0.0]" in receipt,
+                f"{log}: final camera rotation was not backwards")
+        no_map = next((state for state in states if state.frame == final), None)
+        require(no_map and no_map.has_view and no_map.entity is None,
+                f"{log}: backwards capture still had a spot selection")
+    else:
+        final = next((state.frame for state in states if state.frame > forward["full_frame"]
+                      and state.entity is None and state.has_view
+                      and state.frame in backing_frames and state.frame not in prepared), None)
+    require(final is not None and final in backing_frames and final not in prepared,
+            f"{log}: missing a later rendered view with zero spot maps")
+    if round_trip:
+        return {"left_to_right": forward, "right_to_left": returned, "backwards_frame": final}
+    return {**forward, "later_empty_view_frame": final}
+
+
+def motion_legs(log, lines):
+    events = [line for line in lines if "spawn fixture motion leg " in line]
+    require([integer(line, "leg") for line in events] == list(range(6)),
+            f"{log}: expected all six motion legs")
+    legs = [integer(line, "frame") for line in events]
+    receipts = [line for line in lines if "authored spot shadow selection " in line]
+    for start, end, direction in [(legs[0], legs[1], 1), (legs[2], legs[3], -1)]:
+        positions = []
+        for line in receipts:
+            if start <= integer(line, "frame") < end:
+                eye = re.search(r"view_receipt=\[\(.*?, Vec3\(([^,]+),", line)
+                require(eye, f"{log}: live motion lost its camera")
+                positions.append(float(eye[1]))
+        require(len(set(positions)) >= 8 and (positions[-1] - positions[0]) * direction >= 5.2
+                and all((b - a) * direction >= -1e-5 for a, b in zip(positions, positions[1:])),
+                f"{log}: incomplete continuous camera movement")
+    return legs
+
+
+def validate_fog(log):
+    lines = log_lines(log)
+    legs = motion_legs(log, lines)
+    final, _ = fixture_capture(log, lines)
+    reports = [line for line in lines if "main view sun volumetric fog settings" in line]
+    supplied = next((line for line in reports if "local_light: ShadowedSpot" in line), "")
+    match = re.search(r"spot: Some\((" + ENTITY + r")\)", supplied)
+    require(match and any("spot: None" in line and "local_light: NoEligibleSpot" in line
+                          for line in reports[reports.index(supplied) + 1:]),
+            f"{log}: no actual fog donor or subsequent fog withdrawal")
+    donor = match[1]
+    retained = [line for line in lines if "authored spot shadow selection " in line
+                and legs[0] <= integer(line, "frame") < legs[4]]
+    require(retained and all(field(line, "pinned") == f"Some({donor})"
+                             and [light for _, light, _ in SELECTED_LIGHT.findall(line)] == [donor]
+                             and integer(line, "active_plane_bytes") == PLANE_BYTES
+                             for line in retained),
+            f"{log}: fog donor lost its charged plane during relevant movement")
+    rendered = {integer(line, "frame"): PREPARED_LIGHT.search(line)[1] for line in lines
+                if "authored spot stock shadow prepared pass " in line}
+    require(all(rendered.get(integer(line, "frame")) == donor for line in retained)
+            and final not in rendered and any("spawn capture confirmed native sun volumetric fog GPU span"
+                                               in line for line in lines),
+            f"{log}: missing fog donor preparations, final withdrawal or native fog span")
+    return {"pinned_donor": donor, "pinned_frames": len(retained), "withdrawn_frame": final,
+            "final_gpu_fog_span_observed": True}
+
 
 
 if __name__ == "__main__":
@@ -246,11 +417,21 @@ if __name__ == "__main__":
                         help="same-build captures named {left,right}-{zero,one,two}.{png,log}")
     parser.add_argument("--fade-log", type=Path,
                         help="single-room west-to-east run followed by the backwards control")
+    parser.add_argument("--optical", action="store_true", help="check EV100 2 paired linear HDR independently of the PNG gate")
+    parser.add_argument("--round-trip", action="store_true", help="require both recorded motion legs")
+    parser.add_argument("--fog-log", type=Path, help="check an actual fog donor and its withdrawal")
     args = parser.parse_args()
-    if (args.directory is None) == (args.fade_log is None):
-        parser.error("provide a capture directory or --fade-log")
+    if sum(value is not None for value in (args.directory, args.fade_log, args.fog_log)) != 1:
+        parser.error("provide a capture directory, --fade-log or --fog-log")
     try:
-        result = validate_fade(args.fade_log) if args.fade_log else validate(args.directory)
+        if args.fog_log:
+            result = validate_fog(args.fog_log)
+        elif args.fade_log:
+            result = validate_fade(args.fade_log, args.round_trip)
+        elif args.optical:
+            result = validate_optical(args.directory)
+        else:
+            result = validate(args.directory)
         print(json.dumps(result, indent=2))
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
