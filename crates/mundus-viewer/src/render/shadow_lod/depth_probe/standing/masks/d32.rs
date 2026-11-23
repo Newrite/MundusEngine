@@ -1,4 +1,6 @@
 //! Sparse replay of the exact stock tuple and the cooked tile raster.
+mod stock;
+
 use super::{Inspected, Pending, Receipt};
 use crate::{
     Pilot,
@@ -21,13 +23,15 @@ use bevy::{
     prelude::*,
     render::{
         MainWorld,
-        render_phase::{DrawFunctions, TrackedRenderPass, ViewBinnedRenderPhases},
+        render_phase::{Draw, DrawFunctions, TrackedRenderPass, ViewBinnedRenderPhases},
         render_resource::{
-            Buffer, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId, PipelineCache,
+            Buffer, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId, FragmentState,
+            PipelineCache, RenderPipeline, Texture, TextureView,
         },
         renderer::{RenderDevice, RenderQueue},
         sync_world::MainEntity,
     },
+    shader::Shader,
     tasks::AsyncComputeTaskPool,
 };
 use mundus_world::{PlacementPageId, PlacementPages};
@@ -46,11 +50,32 @@ const GROUP_LIMIT: usize = 16;
 const INSTANCE_LIMIT: usize = 512;
 const OPAQUE_PIPELINE_LIMIT: usize = 24;
 
-#[derive(Resource, Default)]
-pub(super) struct OpaquePipelines(HashMap<CachedRenderPipelineId, CachedRenderPipelineId>);
+#[derive(Resource)]
+pub(super) struct ControlPipelines {
+    stock_only: bool,
+    discard_shader: Option<Handle<Shader>>,
+    variants: HashMap<CachedRenderPipelineId, Controls>,
+}
+
+struct Controls {
+    opaque: CachedRenderPipelineId,
+    all_discard: Option<CachedRenderPipelineId>,
+}
 
 pub(super) fn prepare_opaque_pipelines(world: &mut World) {
-    world.resource_scope(|world, mut state: Mut<OpaquePipelines>| {
+    world.resource_scope(|world, mut state: Mut<ControlPipelines>| {
+        if state.stock_only && state.discard_shader.is_none() {
+            let shader: Handle<Shader> =
+                bevy::asset::uuid_handle!("c27b189d-3805-47d9-89fa-4d03020662c6");
+            world.resource_mut::<PipelineCache>().set_shader(
+                shader.id(),
+                Shader::from_wgsl(
+                    "@fragment fn fragment() { discard; }",
+                    "mundus/shadow/mask_all_discard.wgsl",
+                ),
+            );
+            state.discard_shader = Some(shader);
+        }
         let candidate = world.resource::<crate::render::shadow_lod::Candidates>();
         let Some(view) = world
             .resource::<StaticMeshShadowLods>()
@@ -80,22 +105,31 @@ pub(super) fn prepare_opaque_pipelines(world: &mut World) {
             };
             match family {
                 Family::Spruce => state.schedule(cache, batch.pipeline),
-                Family::Oak => {
+                Family::Oak if !state.stock_only => {
                     if let Some(alternate) =
                         cards.and_then(|cards| cards.cached_variant(batch.pipeline))
                     {
                         state.schedule(cache, alternate);
                     }
                 }
+                Family::Oak => {}
             }
         }
     });
 }
 
-impl OpaquePipelines {
+impl ControlPipelines {
+    pub(super) fn new(stock_only: bool) -> Self {
+        Self {
+            stock_only,
+            discard_shader: None,
+            variants: HashMap::new(),
+        }
+    }
+
     fn schedule(&mut self, cache: &PipelineCache, id: CachedRenderPipelineId) {
-        if self.0.len() >= OPAQUE_PIPELINE_LIMIT
-            || self.0.contains_key(&id)
+        if self.variants.len() >= OPAQUE_PIPELINE_LIMIT
+            || self.variants.contains_key(&id)
             || cache.get_render_pipeline(id).is_none()
         {
             return;
@@ -118,7 +152,20 @@ impl OpaquePipelines {
         let mut opaque = source.clone();
         opaque.fragment = None;
         opaque.label = Some("stock masked caster opaque footprint".into());
-        self.0.insert(id, cache.queue_render_pipeline(opaque));
+        let all_discard = self.discard_shader.as_ref().map(|shader| {
+            let mut control = source.clone();
+            control.label = Some("stock masked caster all-discard control".into());
+            control.fragment = Some(FragmentState {
+                shader: shader.clone(),
+                entry_point: Some("fragment".into()),
+                ..default()
+            });
+            cache.queue_render_pipeline(control)
+        });
+        self.variants.insert(id, Controls {
+            opaque: cache.queue_render_pipeline(opaque),
+            all_discard,
+        });
     }
 }
 
@@ -152,10 +199,14 @@ impl Cohort {
         item: Shadow,
         receipt: Receipt,
         stock_order: u32,
+        stock_only: bool,
     ) {
         let Some(rank) = inputs.rank(family, &receipt) else {
             return;
         };
+        if stock_only && !stock::matches_cohort(inputs, &receipt, rank, family) {
+            return;
+        }
         if self
             .draws
             .first()
@@ -374,6 +425,10 @@ impl CookedGroups {
 }
 
 pub(super) fn run(world: &World, path: PathBuf, pending: &Pending, prepared: Option<&Inspected>) {
+    if pending.stock_only {
+        stock::run(world, path, pending, prepared);
+        return;
+    }
     for family in [Family::Spruce, Family::Oak] {
         let path = path.with_extension(family.suffix());
         let outcome = (|| {
@@ -465,70 +520,18 @@ fn encode(
     let cache = world
         .get_resource::<PipelineCache>()
         .ok_or("stock pipeline cache missing")?;
-    let opaque_id = world
-        .get_resource::<OpaquePipelines>()
-        .and_then(|variants| variants.0.get(&draw.selected_pipeline))
+    let controls = world
+        .get_resource::<ControlPipelines>()
+        .and_then(|state| state.variants.get(&draw.selected_pipeline))
         .ok_or("stock opaque footprint pipeline was not requested")?;
     let opaque = cache
-        .get_render_pipeline(*opaque_id)
+        .get_render_pipeline(controls.opaque)
         .ok_or("stock opaque footprint pipeline pending")?;
     let mesh = packed_mesh(arena, pending, receipt)?;
-    let [width, height] = view.size;
-    let row_bytes = width.checked_mul(4).ok_or("invalid depth width")?;
-    let stride = row_bytes
-        .div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        .checked_mul(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        .ok_or("invalid depth row stride")?;
-    let plane = u64::from(stride) * u64::from(height);
-    const ARMS: u64 = 6;
-    let extent = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    };
-    let total = plane
-        .checked_mul(ARMS)
-        .filter(|bytes| *bytes <= READBACK_LIMIT && *bytes <= device.limits().max_buffer_size)
-        .ok_or("depth comparison exceeds the staging allowance")?;
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("isolated masked caster D32"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let target_view = target.create_view(&default());
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("masked caster D32 readback"),
-        size: total,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let readback = DepthReadback::new(device, view.size, 6)?;
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("sparse masked caster depth comparison"),
     });
-    let copy = |encoder: &mut wgpu::CommandEncoder, arm| {
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: arm * plane,
-                    bytes_per_row: Some(stride),
-                    rows_per_image: Some(height),
-                },
-            },
-            extent,
-        );
-    };
     let commands = world
         .get_resource::<DrawFunctions<Shadow>>()
         .ok_or("stock draw registry missing")?;
@@ -540,37 +543,18 @@ fn encode(
             .ok_or("stock draw command missing")?;
         let mut stock_order = None;
         for arm in [0, 1, 5] {
-            let mut pass = TrackedRenderPass::new(device, depth_pass(&mut encoder, &target_view));
-            pass.start_draw_census();
-            let expected_pipeline = if arm == 5 {
-                pass.override_render_pipeline(draw.pipeline, opaque);
-                opaque.id()
-            } else {
-                draw.pipeline
-            };
-            for candidate in &candidates {
-                if candidate.receipt.draw.command != draw.command
-                    || candidate.receipt.draw.pipeline != draw.pipeline
-                {
-                    return Err("stock cohort varied its command or physical pipeline");
-                }
-                stock
-                    .draw(world, &mut pass, view.view, &candidate.item)
-                    .map_err(|_| "stock draw failed")?;
-                if !pass.is_render_pipeline_set(expected_pipeline) {
-                    return Err("stock replay selected a different physical pipeline");
-                }
-            }
-            let counts = pass.end_draw_census().ok_or("missing stock draw census")?;
-            if counts.direct_draws != candidates.len() as u64
-                || counts.draws != counts.direct_draws
-                || counts.raw_accesses != 0
-                || *stock_order.get_or_insert(counts.direct_order) != counts.direct_order
-            {
+            let order = replay_stock(
+                world,
+                view,
+                stock,
+                &candidates,
+                (arm == 5).then_some(opaque),
+                TrackedRenderPass::new(device, depth_pass(&mut encoder, &readback.view)),
+            )?;
+            if *stock_order.get_or_insert(order) != order {
                 return Err("stock tuples did not issue the same ordered direct geometry");
             }
-            drop(pass);
-            copy(&mut encoder, arm);
+            readback.copy(&mut encoder, arm);
         }
     }
     let pipeline = depth_pipeline_with_primitive(
@@ -619,7 +603,7 @@ fn encode(
                 wgpu::BindingResource::Sampler(&sampler),
             ],
         );
-        let mut pass = depth_pass(&mut encoder, &target_view);
+        let mut pass = depth_pass(&mut encoder, &readback.view);
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &model, &[]);
         pass.set_bind_group(1, &mask, &[]);
@@ -630,7 +614,7 @@ fn encode(
         );
         pass.draw_indexed(0..indices, 0, 0..count);
         drop(pass);
-        copy(&mut encoder, arm);
+        readback.copy(&mut encoder, arm);
     }
     let light = match world.get::<LightEntity>(view.view) {
         Some(LightEntity::Directional { light_entity, .. }) => {
@@ -660,11 +644,12 @@ fn encode(
         "arena_paired_index_digest": mesh.paired_index_digest.map(|digest| digest.to_hex().to_string()),
         "tail_digest": tail.digest.to_hex().as_str(),
     });
-    let buffer = readback.clone();
-    encoder.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |result| {
+    let buffer = readback.buffer.clone();
+    let (plane, stride, row_bytes) = (readback.plane, readback.stride, readback.row_bytes);
+    encoder.map_buffer_on_submit(&readback.buffer, wgpu::MapMode::Read, .., move |result| {
         AsyncComputeTaskPool::get().spawn(async move {
             let result = result.map_err(|error| error.to_string())
-                .and_then(|()| compare_planes(&buffer, plane as usize, stride as usize, row_bytes as usize));
+                .and_then(|()| compare_planes(&buffer, plane, stride, row_bytes));
             match result {
                 Ok(metrics) => {
                     let stock_qualified = metrics.stock_repeat.different == 0
@@ -722,6 +707,122 @@ fn packed_mesh<'a>(
         return Err("arena paired indices differ from the stock draw");
     }
     Ok(mesh)
+}
+
+fn replay_stock<'w>(
+    world: &'w World,
+    view: &ShadowOverlayView,
+    stock: &mut dyn Draw<Shadow>,
+    candidates: &[&CohortDraw],
+    pipeline: Option<&'w RenderPipeline>,
+    mut pass: TrackedRenderPass<'w>,
+) -> Result<u64, &'static str> {
+    let draw = &candidates.first().ok_or("empty stock cohort")?.receipt.draw;
+    pass.start_draw_census();
+    let expected_pipeline = if let Some(pipeline) = pipeline {
+        pass.override_render_pipeline(draw.pipeline, pipeline);
+        pipeline.id()
+    } else {
+        draw.pipeline
+    };
+    for candidate in candidates {
+        if candidate.receipt.draw.command != draw.command
+            || candidate.receipt.draw.pipeline != draw.pipeline
+        {
+            return Err("stock cohort varied its command or physical pipeline");
+        }
+        stock
+            .draw(world, &mut pass, view.view, &candidate.item)
+            .map_err(|_| "stock draw failed")?;
+        if !pass.is_render_pipeline_set(expected_pipeline) {
+            return Err("stock replay selected a different physical pipeline");
+        }
+    }
+    let counts = pass.end_draw_census().ok_or("missing stock draw census")?;
+    if counts.direct_draws != candidates.len() as u64
+        || counts.draws != counts.direct_draws
+        || counts.raw_accesses != 0
+    {
+        return Err("stock replay did not issue the planned direct draws");
+    }
+    Ok(counts.direct_order)
+}
+
+struct DepthReadback {
+    target: Texture,
+    view: TextureView,
+    buffer: Buffer,
+    extent: wgpu::Extent3d,
+    plane: usize,
+    stride: usize,
+    row_bytes: usize,
+}
+
+impl DepthReadback {
+    fn new(device: &RenderDevice, [width, height]: [u32; 2], arms: u64) -> Result<Self, &'static str> {
+        let row_bytes = width.checked_mul(4).ok_or("invalid depth width")?;
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let stride = row_bytes
+            .div_ceil(alignment)
+            .checked_mul(alignment)
+            .ok_or("invalid depth row stride")?;
+        let plane = u64::from(stride) * u64::from(height);
+        let total = plane
+            .checked_mul(arms)
+            .filter(|bytes| *bytes <= READBACK_LIMIT && *bytes <= device.limits().max_buffer_size)
+            .ok_or("depth comparison exceeds the staging allowance")?;
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("isolated masked caster D32"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&default());
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("masked caster D32 readback"),
+            size: total,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(Self {
+            target,
+            view,
+            buffer,
+            extent,
+            plane: plane as usize,
+            stride: stride as usize,
+            row_bytes: row_bytes as usize,
+        })
+    }
+
+    fn copy(&self, encoder: &mut wgpu::CommandEncoder, arm: u64) {
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::DepthOnly,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: arm * self.plane as u64,
+                    bytes_per_row: Some(self.stride as u32),
+                    rows_per_image: Some(self.extent.height),
+                },
+            },
+            self.extent,
+        );
+    }
 }
 
 fn depth_pass<'a>(
