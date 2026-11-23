@@ -296,6 +296,9 @@ pub struct ExteriorWater {
     pub screen_history: Option<WaterHistoryBudget>,
     /// Space-local elevation of the horizontal water to capture, shared by all coplanar patches.
     pub planar_height_meters: Option<f32>,
+    /// Overrides the optional VFS planar mesh policy for this viewer session.
+    #[serde(default, deserialize_with = "optional_object")]
+    pub planar_mesh_lods: Option<PlanarMeshLodSettings>,
     pub planar_surface_shadows: bool,
     /// Incremental copy work and private D32 residency for certified mirror shadow draws.
     pub planar_shadow_retention: Option<MirrorShadowRetention>,
@@ -304,6 +307,28 @@ pub struct ExteriorWater {
     pub planar_donor_bounds_us: Option<std::num::NonZeroU32>,
     /// Admit source-owned bounds of prepared forward streamed terrain.
     pub planar_sealed_terrain_bounds: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanarMeshLodSettings {
+    pub enabled: bool,
+    #[serde(default)]
+    pub receipts: bool,
+}
+
+impl ExteriorWater {
+    pub(crate) fn resolve_planar_mesh_lods(
+        &mut self,
+        world: &mundus_vfs::Vfs,
+    ) -> Result<(), Box<dyn Error>> {
+        const KEY: &str = "settings/planar-mesh-lods.json";
+        if self.planar_height_meters.is_some() && self.planar_mesh_lods.is_none() {
+            self.planar_mesh_lods = quality::optional(world, KEY)?
+                .as_deref().map(|bytes| quality::parse(KEY, bytes)).transpose()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -336,6 +361,7 @@ impl Default for ExteriorWater {
             screen_reflections: false,
             screen_history: None,
             planar_height_meters: None,
+            planar_mesh_lods: None,
             planar_surface_shadows: false,
             planar_shadow_retention: None,
             planar_shadow_census: None,
@@ -805,6 +831,11 @@ impl Overrides {
             return Err("exterior_water.screen_history requires screen_reflections and a positive estimated_ns_per_pixel".into());
         }
         if settings.exterior_view.water.is_some_and(|water| {
+            water.planar_mesh_lods.is_some() && water.planar_height_meters.is_none()
+        }) {
+            return Err("exterior_water.planar_mesh_lods requires planar_height_meters".into());
+        }
+        if settings.exterior_view.water.is_some_and(|water| {
             water.planar_shadow_census.is_some() && water.planar_shadow_retention.is_none()
         }) {
             return Err(
@@ -1083,6 +1114,28 @@ mod tests {
     use super::*;
     use crate::parse_args;
     use std::ffi::OsString;
+
+    #[test]
+    fn planar_lod_policy_uses_world_record_unless_viewer_overrides_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("settings");
+        fs::create_dir(&directory).unwrap();
+        let vfs = mundus_vfs::Vfs::new(vec![mundus_vfs::Mount::loose(temp.path()).unwrap()]);
+        let mut water = ExteriorWater { planar_height_meters: Some(0.), ..Default::default() };
+        water.resolve_planar_mesh_lods(&vfs).unwrap();
+        assert_eq!(water.planar_mesh_lods, None);
+        let record = directory.join("planar-mesh-lods.json");
+        fs::write(&record, br#"{"enabled":true}"#).unwrap();
+        water.resolve_planar_mesh_lods(&vfs).unwrap();
+        assert_eq!(water.planar_mesh_lods, Some(PlanarMeshLodSettings { enabled: true, receipts: false }));
+        fs::write(&record, br#"{"unknown":true}"#).unwrap();
+        let control = PlanarMeshLodSettings { enabled: false, receipts: true };
+        water.planar_mesh_lods = Some(control);
+        water.resolve_planar_mesh_lods(&vfs).unwrap();
+        assert_eq!(water.planar_mesh_lods, Some(control));
+        water.planar_mesh_lods = None;
+        assert!(water.resolve_planar_mesh_lods(&vfs).is_err());
+    }
 
     #[test]
     fn local_spot_shadows_are_opt_in_and_allow_zero_depth_only() {
@@ -1481,7 +1534,7 @@ mod tests {
             "camera_far_meters": 4500.0,
             "exterior_atmosphere": {},
             "exterior_water": {"roughness": 0.3, "screen_reflections": true, "planar_height_meters": 0.0,
-                "screen_history":{"max_bytes":8388608,"max_gpu_us":1500,"estimated_ns_per_pixel":4}},
+                "planar_mesh_lods":{"enabled":true}, "screen_history":{"max_bytes":8388608,"max_gpu_us":1500,"estimated_ns_per_pixel":4}},
             "exterior_shadows": {"cascade_count": 1, "first_cascade_far_meters": 50.0},
             "terrain_colors": {"0": [0.31, 0.43, 0.22], "5": [0.41, 0.42, 0.40]},
             "terrain_grass": {"radius_meters": 108.0, "density_scale": 0.8}
@@ -1504,6 +1557,7 @@ mod tests {
         assert!(water.screen_reflections);
         assert_eq!(water.screen_history.unwrap().estimated_ns_per_pixel, 4);
         assert_eq!(water.planar_height_meters, Some(0.));
+        assert_eq!(water.planar_mesh_lods, Some(PlanarMeshLodSettings { enabled: true, receipts: false }));
         let shadows = scenic.exterior_view.shadows.unwrap();
         assert_eq!(shadows.cascade_count, 1);
         assert_eq!(shadows.first_cascade_far_meters, 50.0);
@@ -1527,6 +1581,8 @@ mod tests {
             r#"{"exterior_atmosphere":{"exposure_ev100":1000.0}}"#,
             r#"{"exterior_water":null}"#,
             r#"{"exterior_water":{"ripple_slope":0.2}}"#,
+            r#"{"exterior_water":{"planar_mesh_lods":{"enabled":true}}}"#,
+            r#"{"exterior_water":{"planar_mesh_lods":null}}"#,
             r#"{"exterior_water":{"roughness":1.1}}"#,
             r#"{"exterior_atmosphere":{},"exterior_water":{"screen_history":{"max_bytes":1024,"max_gpu_us":1,"estimated_ns_per_pixel":4}}}"#,
             r#"{"exterior_atmosphere":{},"exterior_water":{"screen_reflections":true,"screen_history":{"max_bytes":1024,"max_gpu_us":1,"estimated_ns_per_pixel":0}}}"#,

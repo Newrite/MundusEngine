@@ -760,9 +760,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .before(stream::update_placement_demand),
         );
     }
-    if let Some(water) = settings.exterior_view.water
+    if let Some(mut water) = settings.exterior_view.water
         && (water.screen_reflections || water.planar_height_meters.is_some())
     {
+        water.resolve_planar_mesh_lods(&vfs)?;
         render::water::install(&mut app, water);
     }
     #[cfg(feature = "dlaa")]

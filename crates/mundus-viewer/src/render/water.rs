@@ -98,6 +98,8 @@ struct MirrorOwner {
     plane: u32,
 }
 
+mod view_lods;
+
 pub(crate) fn install(app: &mut App, water: ExteriorWater) {
     app.add_plugins(OpaqueSnapshotPlugin);
     if water.screen_reflections {
@@ -120,6 +122,12 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
                 PostUpdate,
                 exclude_water.after(VisibilitySystems::CheckVisibility),
             );
+        if let Some(lods) = water.planar_mesh_lods
+            && (lods.enabled || lods.receipts)
+        {
+            view_lods::install(app);
+            bevy::pbr::install_stock_planar_lods(app, lods.enabled, lods.receipts);
+        }
     }
 }
 
