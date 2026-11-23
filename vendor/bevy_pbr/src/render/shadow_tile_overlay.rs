@@ -1,5 +1,4 @@
-//! Replays the current directional shadow phase into a caller-owned depth array.
-//! An incomplete private pass is never a replacement for the stock attachment.
+//! Records the current directional shadow residual into private or seeded stock depth.
 use crate::{
     CORE_3D_SHADOW_MAP_FORMAT, DrawDepthOnlyPrepass, DrawPrepass, DrawShadowMesh,
     ExtractedDirectionalLight, LightEntity, PairedShadowCards, PreparedMaterial,
@@ -137,10 +136,26 @@ impl ShadowOverlayView {
         Self::current(world, view)
     }
 
-    fn matches_target(&self, target: &Texture) -> bool {
+    /// The single stock depth layer while this prepared view identity is current.
+    /// Retrieving the texture view preserves the attachment's first-clear state.
+    pub fn stock_depth_view(&self, world: &World) -> Option<TextureView> {
+        self.prepared_depth_view(world).cloned()
+    }
+
+    fn prepared_depth_view<'w>(&self, world: &'w World) -> Option<&'w TextureView> {
+        if Self::prepared(world, self.view).as_ref() != Some(self) {
+            return None;
+        }
+        world
+            .get::<ShadowView>(self.view)?
+            .depth_attachment
+            .depth_stencil_views
+            .depth_only_view()
+    }
+
+    fn matches_target_layout(&self, target: &Texture) -> bool {
         let size = target.size();
-        target.id() != self.stock_texture
-            && target.dimension() == TextureDimension::D2
+        target.dimension() == TextureDimension::D2
             && target.format() == CORE_3D_SHADOW_MAP_FORMAT
             && target.sample_count() == 1
             && target.mip_level_count() == 1
@@ -218,7 +233,7 @@ pub struct ShadowOverlaySpan<'a> {
 }
 
 /// The pass finished encoding. Resource lifetime and GPU submission completion
-/// still belong to the caller. No sampler or stock attachment was changed.
+/// still belong to the caller.
 #[derive(Debug)]
 pub struct EncodedShadowOverlay {
     pub view: ShadowOverlayView,
@@ -238,7 +253,7 @@ pub enum ShadowOverlayError {
     StockDraw(DrawError),
 }
 
-/// Physical target and current admission for one private replay.
+/// Physical target and current admission for one residual pass.
 pub struct ShadowOverlayTarget<'a> {
     pub texture: &'a Texture,
     pub atlas_generation: u64,
@@ -252,7 +267,14 @@ struct OverlayInputs<'w> {
     phase: &'w BinnedRenderPhase<Shadow>,
     opaque_draws: OpaqueDraws<'w>,
     layer: TextureView,
+    load: LoadOp<f32>,
     capture: Option<PreparedDirectCapture<'w, Shadow>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayAttachment {
+    Private,
+    SeededStock,
 }
 
 /// Same-frame partition for one exact stock view and atlas generation.
@@ -460,7 +482,7 @@ impl PreparedShadowOverlay {
         observe: impl FnMut(ShadowOverlaySpan<'_>),
     ) -> Result<EncodedShadowOverlay, ShadowOverlayError> {
         let started = Instant::now();
-        let inputs = self.encode_inputs(world, &target, started)?;
+        let inputs = self.encode_inputs(world, &target, OverlayAttachment::Private, started)?;
         // Both timestamps belong to the same pending encoder as this private pass.
         // A clear or partial replay still costs GPU time when selection later fails.
         let recorder = world
@@ -502,8 +524,48 @@ impl PreparedShadowOverlay {
         target: ShadowOverlayTarget<'_>,
         observe: impl FnMut(ShadowOverlaySpan<'_>),
     ) -> (u64, Result<EncodedShadowOverlay, ShadowOverlayError>) {
+        self.stage_to(
+            world,
+            device,
+            encoder,
+            target,
+            OverlayAttachment::Private,
+            observe,
+        )
+    }
+
+    /// Append the complementary draws after seeding this view's entire stock layer
+    /// in the same disposable encoder inside an [`crate::EarlyShadowDepthReplacement`].
+    /// Discard the encoder on any failure. Only the early pass commits the initial store.
+    pub fn stage_stock_residual(
+        &self,
+        world: &World,
+        device: &RenderDevice,
+        encoder: &mut CommandEncoder,
+        target: ShadowOverlayTarget<'_>,
+        observe: impl FnMut(ShadowOverlaySpan<'_>),
+    ) -> (u64, Result<EncodedShadowOverlay, ShadowOverlayError>) {
+        self.stage_to(
+            world,
+            device,
+            encoder,
+            target,
+            OverlayAttachment::SeededStock,
+            observe,
+        )
+    }
+
+    fn stage_to(
+        &self,
+        world: &World,
+        device: &RenderDevice,
+        encoder: &mut CommandEncoder,
+        target: ShadowOverlayTarget<'_>,
+        attachment: OverlayAttachment,
+        observe: impl FnMut(ShadowOverlaySpan<'_>),
+    ) -> (u64, Result<EncodedShadowOverlay, ShadowOverlayError>) {
         let started = Instant::now();
-        let inputs = match self.encode_inputs(world, &target, started) {
+        let inputs = match self.encode_inputs(world, &target, attachment, started) {
             Ok(inputs) => inputs,
             Err(error) => return (0, Err(error)),
         };
@@ -514,16 +576,26 @@ impl PreparedShadowOverlay {
         &self,
         world: &'w World,
         target: &ShadowOverlayTarget<'_>,
+        attachment: OverlayAttachment,
         started: Instant,
     ) -> Result<OverlayInputs<'w>, ShadowOverlayError> {
         const STALE: ShadowOverlayError = ShadowOverlayError::StaleViewOrAtlas;
-        if target.atlas_generation != self.atlas_generation
-            || ShadowOverlayView::prepared(world, self.view.view).as_ref() != Some(&self.view)
-        {
+        if target.atlas_generation != self.atlas_generation {
             return Err(STALE);
         }
-        if !self.view.matches_target(target.texture) {
+        let stock_layer = self.view.prepared_depth_view(world).ok_or(STALE)?;
+        let targets_stock = target.texture.id() == self.view.stock_texture;
+        if targets_stock != (attachment == OverlayAttachment::SeededStock)
+            || !self.view.matches_target_layout(target.texture)
+        {
             return Err(ShadowOverlayError::IncompatibleTarget);
+        }
+        if targets_stock
+            && world
+                .get::<crate::EarlyShadowDepthReplacement>(self.view.view)
+                .is_none()
+        {
+            return Err(STALE);
         }
         let phase = world
             .get_resource::<ViewBinnedRenderPhases<Shadow>>()
@@ -556,18 +628,25 @@ impl PreparedShadowOverlay {
         if started.elapsed() >= target.cpu_budget {
             return Err(ShadowOverlayError::CpuBudgetExhausted);
         }
-        let layer = target.texture.create_view(&TextureViewDescriptor {
-            label: Some("private stock shadow overlay layer"),
-            dimension: Some(TextureViewDimension::D2),
-            aspect: TextureAspect::DepthOnly,
-            base_array_layer: self.view.layer,
-            array_layer_count: Some(1),
-            ..Default::default()
-        });
+        let (layer, load) = match attachment {
+            OverlayAttachment::Private => (
+                target.texture.create_view(&TextureViewDescriptor {
+                    label: Some("private stock shadow overlay layer"),
+                    dimension: Some(TextureViewDimension::D2),
+                    aspect: TextureAspect::DepthOnly,
+                    base_array_layer: self.view.layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                }),
+                LoadOp::Clear(0.),
+            ),
+            OverlayAttachment::SeededStock => (stock_layer.clone(), LoadOp::Load),
+        };
         Ok(OverlayInputs {
             phase,
             opaque_draws,
             layer,
+            load,
             capture,
         })
     }
@@ -593,12 +672,12 @@ impl PreparedShadowOverlay {
         let mut pass = TrackedRenderPass::new(
             device,
             encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("private directional shadow overlay"),
+                label: Some("directional shadow residual"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
                     view: &inputs.layer,
                     depth_ops: Some(Operations {
-                        load: LoadOp::Clear(0.),
+                        load: inputs.load,
                         store: StoreOp::Store,
                     }),
                     stencil_ops: None,

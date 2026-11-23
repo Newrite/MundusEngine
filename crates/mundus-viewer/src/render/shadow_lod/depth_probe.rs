@@ -47,28 +47,32 @@ pub(super) fn arena_mesh_variants() -> &'static [MeshVariantRequest] {
 }
 
 pub(super) fn install(app: &mut App) {
-    let Some(path) = std::env::var_os("MUNDUS_C3_DEPTH_PROBE") else {
+    let stock = std::env::var_os("MUNDUS_C3_DEPTH_PROBE");
+    let stock_only = stock.is_some();
+    let Some(path) = stock.or_else(|| std::env::var_os("MUNDUS_C3_FINAL_DEPTH_PROBE")) else {
         return;
     };
     if let Some(png) = std::env::var_os("MUNDUS_C3_VALLEY_STILL_PNG") {
         standing::install(app, png.into());
     }
-    app.sub_app_mut(RenderApp)
-        .insert_resource(Output(path.into()))
-        .init_resource::<ShadowPassTimeProbe>()
-        .add_systems(
-            Render,
-            prepare_timer
-                .after(super::PrepareShadowLods)
-                .before(RenderSystems::Render),
-        )
-        .add_systems(
-            Core3d,
-            sample
-                .after(per_view_shadow_pass::<LATE_SHADOW_PASS>)
-                .after(shared_shadow_pass::<LATE_SHADOW_PASS>)
-                .before(Core3dSystems::MainPass),
-        );
+    let render_app = app.sub_app_mut(RenderApp);
+    if stock_only {
+        render_app
+            .init_resource::<ShadowPassTimeProbe>()
+            .add_systems(
+                Render,
+                prepare_timer
+                    .after(super::PrepareShadowLods)
+                    .before(RenderSystems::Render),
+            );
+    }
+    render_app.insert_resource(Output(path.into())).add_systems(
+        Core3d,
+        sample
+            .after(per_view_shadow_pass::<LATE_SHADOW_PASS>)
+            .after(shared_shadow_pass::<LATE_SHADOW_PASS>)
+            .before(Core3dSystems::MainPass),
+    );
 }
 
 fn prepare_timer(
@@ -113,7 +117,11 @@ fn sample(
     candidates: Res<Candidates>,
     choices: Res<StaticMeshShadowLods>,
     shadows: Query<(&ShadowView, &ExtractedView)>,
-    (output_path, timer, queue): (Res<Output>, Res<ShadowPassTimeProbe>, Res<RenderQueue>),
+    (output_path, timer, queue): (
+        Res<Output>,
+        Option<Res<ShadowPassTimeProbe>>,
+        Res<RenderQueue>,
+    ),
     mut issued: Local<bool>,
     mut ctx: RenderContext,
 ) {
@@ -197,8 +205,8 @@ fn sample(
         ],
     });
     let timing = timer
-        .0
-        .as_ref()
+        .as_deref()
+        .and_then(|timer| timer.0.as_ref())
         .filter(|(target, _)| *target == entity)
         .map(|(_, queries)| {
             let small = |usage| {

@@ -23,3 +23,40 @@ Stock qualification requires exact stock A/A, written depth, clear holes inside 
 The retained-resolver Coastal A/B/B/A increased median attempted C3 draws from about 1,000–1,128 to 6,586–6,590 with the same 33,551-draw residual. Across all runs the queue confirmed 1,635 discards, with 12 attempts pending and no armed selections. Ordinary C2/C3 remained 18.4–19.0 ms at p95. A resident variant is one input to a smaller residual. It does not certify a tile. [Matched A/B/B/A](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/retained-resolve-ab/cohort-comparison.json)
 
 The current atlas still rasterizes one LOD0/M0 profile. A future C2/C3 profile must select its eligible mesh tier, winding, cutoff and alpha window before dispatch planning so the indirect index count and encoded buffer stay paired. Bind the profile to source and tile generations and invalidate when an intersecting page or required quality profile changes. Include the full up-sun domain and validate every required Hardware2x2 receiver tap. The separate views used by mirrors and the directional array read by volumetric fog still require their own covered inputs. Preserve the complete stock cascade whenever a dependent consumer or a current retained submission lacks proof. Count any required stock materialization and receiver fallback in the GPU budget.
+
+## Stock-only Coastal spruce control
+
+The 5800 m Coastal C3 runs used a resident M2 tail for both crowns. At the terminal levels the spruce alpha bytes are 110–113 and 111, and the oak values are 120–123 and 121. Those levels lie on opposite sides of the authored 0.45 cutoff. A physically resident M2 texture can still sample those levels under minification.
+
+The diagnostic hold clamps the camera and C3 far distance to 1200 m. It keeps the authored sun, the west-facing Valley pose `[10016, 250, 5152]`, and the 2048² stock C3 viewport. The C3 texel is about 1.257 m. The 2.0-texel shadow LOD allowance preserves the expected spruce LOD1. The two cooked spruce groups start at ordinals 46 and 6 in pages `[35, 19]` and `[36, 21]`, shard 0. Their page digests and all 62 ordered ordinals are fixed before replay. This footprint qualifies the selected diagnostic profile. The ordinary 5800 m profile keeps its own evidence.
+
+From the workspace, set `$binaryPin` to the exact combined release's `binary.json` and `$evidence` to a fresh absolute artifact directory. Use an idle native GPU.
+
+```powershell
+$optical = 'artifacts/lighting/shadows/optical-c2c3'
+$binary = Get-Content -Raw -LiteralPath $binaryPin | ConvertFrom-Json
+& "$optical/run.ps1" -Case A1 -BinaryPin $binaryPin -SourceCommit $binary.source -CheckOnly
+$inputs = Get-Content -Raw -LiteralPath "$optical/inputs.json" | ConvertFrom-Json
+$fixed = Get-Content -Raw -LiteralPath $inputs.inherited_inputs.path | ConvertFrom-Json
+$config = Get-Content -Raw -LiteralPath "$optical/stock.json" | ConvertFrom-Json -AsHashtable
+$config.camera_far_meters = 1200.0
+$config.static_shadow_lod.max_error_texels = 2.0
+$config.static_shadow_lod.Remove('cooked_upload')
+$configPath = "$evidence-config.json"
+$config | ConvertTo-Json -Depth 30 | Set-Content -Encoding utf8NoBOM -LiteralPath $configPath
+$env:WGPU_BACKEND = 'vulkan'
+$env:MUNDUS_ROUTE_TRACY = '0'
+$env:MUNDUS_STATIC_SUN_OPTICAL_HOLD_SECONDS = '36'
+$env:MUNDUS_C3_DEPTH_PROBE = "$evidence/c3-depth.f32"
+$env:MUNDUS_C3_VALLEY_STILL_PNG = "$evidence/still.png"
+$env:MUNDUS_C3_MASK_D32 = "$evidence/masked"
+$env:MUNDUS_C3_MASK_D32_STOCK_ONLY = '1'
+& $fixed.harness -Mount $fixed.mounts[0].mount `
+    -AdditionalPackedMount @($fixed.mounts[1].mount, $fixed.mounts[2].mount) `
+    -Backend pack -SourceCommit $binary.source -Config $configPath -Profile valley-still `
+    -Pitch -4 -Altitude 250 -TimeoutSeconds 160 -Viewer $binary.viewer.path -Evidence $evidence
+$report = Get-Content -Raw -LiteralPath "$evidence/masked.spruce-stock.json" | ConvertFrom-Json
+if (!$report.accepted) { throw 'Stock spruce D32 control did not qualify' }
+```
+
+The report identifies the physical bindings, mesh range, placement transforms, mip tail, sampler, projection and per-plane BLAKE3 digests. Each replay emits a tight row-major little-endian D32 plane. Qualification requires byte-identical stock A/A, both writes and holes inside opaque coverage, zero all-discard writes, and removal of written depth when the second group is omitted. The one-group control must preserve every surviving depth word.

@@ -20,6 +20,7 @@ from verify_lighting_gpu_rows import STAGES, summary, union
 LUTS = ("transmittance_lut", "multiscattering_lut", "sky_view_lut", "aerial_view_lut")
 PASSES = {
     "per_view_shadow_pass": "shadows",
+    "shadow_c3_tiled_replacement": "shadows",
     "ssao": "ao", "ssao_depth_preprocess": "ao", "ssao_evaluate": "ao",
     "ssao_spatial_denoise": "ao", "ssao_reconstruct_half": "ao",
     "opaque_snapshot": "reflections", "ssr": "reflections",

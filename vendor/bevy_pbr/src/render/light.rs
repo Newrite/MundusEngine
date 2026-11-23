@@ -3037,6 +3037,12 @@ impl CachedRenderPipelinePhaseItem for Shadow {
 pub const EARLY_SHADOW_PASS: bool = false;
 pub const LATE_SHADOW_PASS: bool = true;
 
+/// Optional writer of a complete stock depth layer for a direct far directional shadow view.
+/// Return true only after queuing the complete write in this view's render context.
+/// On false, leave the depth layer and its first-clear state intact for stock rendering.
+#[derive(Component)]
+pub struct EarlyShadowDepthReplacement(pub fn(&World, Entity, &mut RenderContext) -> bool);
+
 /// Renders the shadow maps that aren't associated with a specific view.
 ///
 /// At present, these consist of the point and spot light shadow maps.
@@ -3221,6 +3227,29 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let footprint = world
         .get_resource::<PlanarShadowFootprints>()
         .map_or(Footprint::Full, |regions| regions.get(view_light_entity));
+
+    if !IS_LATE
+        && let Some(replacement) = world.get::<EarlyShadowDepthReplacement>(view_light_entity)
+        && !occlusion_culling
+        && mirror.is_none()
+        && matches!(footprint, Footprint::Full)
+        && world.get::<NoIndirectDrawing>(view_light_entity).is_some()
+        && ShadowOverlayView::current(world, view_light_entity).is_some()
+        && !world.contains_resource::<ShadowLayerDrawProbe>()
+        // The stock D32 readback can still run when hardware timestamps are unavailable.
+        && !world.contains_resource::<ShadowPassTimeProbe>()
+        // Discard peeks at the pending load without consuming the first clear. A
+        // prior meshlet depth resolve already stored, so its layer must be loaded.
+        && matches!(
+            view_light.depth_attachment.get_attachment(StoreOp::Discard).depth_ops,
+            Some(Operations { load: LoadOp::Clear(0.0), .. })
+        )
+        && (replacement.0)(world, view_light_entity, ctx)
+    {
+        // The replacement supplied the initial contents. Subsequent users load them.
+        let _ = view_light.depth_attachment.get_attachment(StoreOp::Store);
+        return true;
+    }
 
     let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
     let depth_load = depth_stencil_attachment

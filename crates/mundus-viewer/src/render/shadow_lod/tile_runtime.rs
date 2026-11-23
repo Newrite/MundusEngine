@@ -212,6 +212,10 @@ fn prepare_scene(
     let source = wanted.placements.clone();
     let direction = rays.map(f64::from);
     let variants = super::depth_probe::arena_mesh_variants();
+    let opaque_only = settings
+        .raster
+        .and_then(|raster| raster.receiver)
+        .is_some_and(|receiver| receiver.replace_stock_c3);
     let task = IoTaskPool::get().spawn(async move {
         let grid = TileGrid::new(
             direction,
@@ -230,6 +234,7 @@ fn prepare_scene(
                 tile_links: u64::from(settings.tile_links.get()),
             },
             variants,
+            opaque_only,
             &worker_cancel,
         )
     });

@@ -1,4 +1,39 @@
 use super::*;
+use bevy::math::{Quat, Vec3};
+
+#[test]
+fn stock_footprint_requires_matching_texel_centers_and_unclipped_casters() {
+    let grid = TileGrid::new([0., 0., -1.], 1., 8, 64).unwrap();
+    let authored = [-2., 2.];
+    let bounds = |offset, z_scale| {
+        Mat4::from_scale_rotation_translation(
+            Vec3::new(0.125, 0.125, z_scale),
+            Quat::IDENTITY,
+            Vec3::new(offset, 0., 0.5),
+        )
+    };
+    let (footprint, _) = grid
+        .stock_layer_footprint(bounds(0., 0.1), [16, 16], authored)
+        .unwrap();
+    assert_eq!(footprint.depth(), [-2., 2.]);
+    assert_eq!(footprint.tiles().count(), 16);
+    assert!(
+        grid.stock_layer_footprint(bounds(0.125, 0.1), [16, 16], authored)
+            .is_some()
+    );
+    assert!(
+        grid.stock_layer_footprint(bounds(0.0625, 0.1), [16, 16], authored)
+            .is_none()
+    );
+    assert!(
+        grid.stock_layer_footprint(bounds(0., 0.5), [16, 16], authored)
+            .is_none()
+    );
+    assert!(
+        grid.stock_layer_footprint(bounds(0., 0.1), [8, 16], authored)
+            .is_none()
+    );
+}
 
 #[test]
 fn texel_aligned_demand_covers_negative_coordinates_and_filter_seams() {

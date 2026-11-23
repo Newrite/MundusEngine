@@ -6,8 +6,8 @@ use super::{
 };
 use mundus_vfs::{RangeRead, Vfs};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, MeshGeometry, MipTail, PlacementPageId, PlacementPages, Pose,
-    TextureLayout, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    BaseAlpha, BaseGeometry, MeshGeometry, MipTail, PlacementPage, PlacementPageId, PlacementPages,
+    Pose, TextureLayout, WORLD_INDEX_KEY, WorldError, WorldIndex,
 };
 use std::{collections::BTreeMap, io, mem::size_of, ops::Range, sync::Arc};
 
@@ -54,6 +54,7 @@ pub struct ShadowPageSource {
     bases: BTreeMap<String, Option<CasterKey>>,
     identity: Arc<()>,
     packed_digest: [u8; 32],
+    opaque_only: bool,
 }
 
 impl ShadowPageSource {
@@ -134,7 +135,32 @@ impl ShadowPageSource {
             bases,
             identity: Arc::new(()),
             packed_digest,
+            opaque_only: false,
         })
+    }
+
+    pub(super) fn only_opaque_meshes(mut self) -> Self {
+        self.opaque_only = true;
+        self
+    }
+
+    fn includes(&self, key: CasterKey) -> bool {
+        !self.opaque_only
+            || matches!(
+                key,
+                CasterKey {
+                    geometry: CasterGeometry::Mesh(_),
+                    alpha: CasterAlpha::Opaque,
+                }
+            )
+    }
+
+    pub(super) fn includes_page(&self, page: &PlacementPage) -> bool {
+        !self.opaque_only
+            || page
+                .bases
+                .iter()
+                .any(|name| self.caster_key(name).is_some_and(|key| self.includes(key)))
     }
 
     pub fn world(&self) -> &WorldIndex {
@@ -172,20 +198,24 @@ impl ShadowPageSource {
     ) -> Result<ShadowPagePayloads, PayloadError> {
         let mut coverage = TilePages::with_grid(self.pages.pages().len(), link_limit, grid, apron);
         for page in self.pages.pages() {
+            if !self.includes_page(page) {
+                continue;
+            }
             let bounds = WorldBounds::new(
                 page.bounds.min.map(f64::from),
                 page.bounds.max.map(f64::from),
             )
             .ok_or(PayloadError::InvalidDescriptor)?;
-            let needs_alpha = page.bases.iter().any(|name| {
-                matches!(
-                    self.bases.get(name),
-                    Some(Some(CasterKey {
-                        alpha: CasterAlpha::Mask { .. },
-                        ..
-                    }))
-                )
-            });
+            let needs_alpha = !self.opaque_only
+                && page.bases.iter().any(|name| {
+                    matches!(
+                        self.bases.get(name),
+                        Some(Some(CasterKey {
+                            alpha: CasterAlpha::Mask { .. },
+                            ..
+                        }))
+                    )
+                });
             coverage
                 .set_bounded_page(page.id, bounds, needs_alpha)
                 .map_err(PayloadError::Catalog)?;
@@ -238,9 +268,9 @@ impl ShadowPageSource {
                 .bases
                 .get(&record.base)
                 .ok_or(PayloadError::InvalidDescriptor)?;
-            if let Some(key) = key.filter(|_| record.marker.is_none()) {
+            if let Some(key) = key.filter(|&key| self.includes(key) && record.marker.is_none()) {
                 items.push((key, record.pose, ordinal));
-            } else {
+            } else if !self.opaque_only {
                 unresolved += 1;
             }
         }

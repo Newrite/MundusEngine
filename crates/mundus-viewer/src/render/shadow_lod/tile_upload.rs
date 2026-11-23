@@ -44,6 +44,8 @@ pub struct CasterArena {
     pub bounds: Buffer,
     pub meshes: BTreeMap<MeshVariant, ArenaMesh>,
     pub(super) alpha: BTreeMap<usize, ArenaAlpha>,
+    pub(super) pose_count: u32,
+    pub(super) opaque_depth: Option<[f64; 2]>,
     pub body_bytes: u64,
     pub provenance_bytes: u64,
 }
@@ -245,6 +247,8 @@ impl ArenaUploader {
             bounds,
             meshes,
             alpha,
+            pose_count: plan.pose_count,
+            opaque_depth: plan.opaque_depth,
             body_bytes: plan.body_bytes,
             provenance_bytes: plan.provenance_bytes,
         };

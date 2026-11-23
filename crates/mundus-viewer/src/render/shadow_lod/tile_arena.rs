@@ -1,7 +1,7 @@
 //! Prepare one immutable world-space caster arena shared by all sun tiles.
 
 use super::{
-    tile_coverage::TileGrid,
+    tile_coverage::{TileGrid, WorldBounds},
     tile_geometry::{caster_instance, local_caster_bounds},
     tile_payload::{
         CasterAlpha, CasterGeometry, PayloadError, ShadowPagePayloads, ShadowPageSource,
@@ -100,6 +100,7 @@ pub struct CasterArenaUpload {
     pub meshes: BTreeMap<MeshVariant, MeshUpload>,
     pub alpha: BTreeMap<usize, AlphaUpload>,
     pub pose_count: u32,
+    pub opaque_depth: Option<[f64; 2]>,
     pub body_bytes: u64,
     pub provenance_bytes: u64,
 }
@@ -126,10 +127,17 @@ pub fn build_caster_upload(
     apron: u32,
     limits: ArenaLimits,
     variants: &[MeshVariantRequest],
+    opaque_only: bool,
     cancel: &AtomicBool,
 ) -> Result<CasterArenaUpload, ArenaError> {
     let source = ShadowPageSource::from_pages(placements.clone())?;
-    let mut payloads = source.catalog(grid, apron, limits.tile_links, limits.packet_bytes)?;
+    let source = if opaque_only {
+        source.only_opaque_meshes()
+    } else {
+        source
+    };
+    let mut payloads =
+        source.catalog(grid.clone(), apron, limits.tile_links, limits.packet_bytes)?;
     let variants = variants
         .iter()
         .filter_map(|request| {
@@ -150,9 +158,13 @@ pub fn build_caster_upload(
     let mut alpha_receipt_slots = BTreeSet::new();
     let mut body = limits.body_bytes;
     let mut pose_count = 0_u32;
+    let mut opaque_depth: Option<[f64; 2]> = None;
     for descriptor in placements.pages() {
         if cancel.load(Ordering::Acquire) {
             return Err(ArenaError::Cancelled);
+        }
+        if !source.includes_page(descriptor) {
+            continue;
         }
         let id = descriptor.id;
         let request = payloads.request(id).ok_or(ArenaError::UnavailableCaster)?;
@@ -185,6 +197,20 @@ pub fn build_caster_upload(
                 .ok_or(ArenaError::UnavailableCaster)?;
             for &pose in &packet.poses[group.instances.clone()] {
                 let caster = caster_instance(local, pose).ok_or(ArenaError::UnavailableCaster)?;
+                if opaque_only {
+                    let bounds = WorldBounds::new(
+                        caster.bounds.low.map(f64::from),
+                        caster.bounds.high.map(f64::from),
+                    )
+                    .ok_or(ArenaError::UnavailableCaster)?;
+                    let [low, high] = grid
+                        .projected_depth(bounds)
+                        .map_err(|_| ArenaError::UnavailableCaster)?;
+                    opaque_depth = Some(
+                        opaque_depth
+                            .map_or([low, high], |[min, max]| [min.min(low), max.max(high)]),
+                    );
+                }
                 affines.extend(
                     caster
                         .affine
@@ -316,6 +342,7 @@ pub fn build_caster_upload(
         meshes,
         alpha,
         pose_count,
+        opaque_depth,
         body_bytes: limits.body_bytes - body,
         provenance_bytes: packet_available - packet_remaining,
     })

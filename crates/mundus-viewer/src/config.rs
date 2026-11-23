@@ -431,10 +431,13 @@ pub struct CookedShadowRaster {
     pub receiver: Option<CookedShadowReceiver>,
 }
 
-/// Reversible surface comparison with a separately owned live shadow array.
+/// The tiled receiver experiment and its current residual budget.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CookedShadowReceiver {
+    /// Resolve certified opaque tiles and current residual into the physical C3 layer.
+    #[serde(default)]
+    pub replace_stock_c3: bool,
     pub overlay_bytes: NonZeroU32,
     pub table_bytes: NonZeroU32,
     pub membership_budget_us: NonZeroU32,

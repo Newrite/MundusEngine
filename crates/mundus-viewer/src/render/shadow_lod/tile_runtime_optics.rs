@@ -26,7 +26,7 @@ use bevy::{
     },
     prelude::*,
     render::{
-        Extract, ExtractSchedule, Render, RenderSystems,
+        Extract, ExtractSchedule, Render, RenderStartup, RenderSystems,
         camera::{ExtractedCamera, TemporalJitter},
         diagnostic::RawGpuPassSpans,
         render_phase::ViewBinnedRenderPhases,
@@ -47,6 +47,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "tile_runtime_stock.rs"]
+mod stock;
+
 pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
     render_app.insert_resource(Optics {
         policy,
@@ -59,11 +62,16 @@ pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
         claims: CookedGroupProofs::default(),
         capture_views: [None, None],
         capture_atlas: None,
+        stock_resolve: None,
+        stock_view: None,
         resolve_rigid: std::env::var_os("MUNDUS_STATIC_SUN_RESOLVE_RIGID").as_deref()
             == Some(std::ffi::OsStr::new("1")),
         revoke_for_proof: std::env::var_os("MUNDUS_STATIC_SUN_OPTICAL_REVOKE").as_deref()
             == Some(std::ffi::OsStr::new("1")),
     });
+    if policy.replace_stock_c3 {
+        render_app.add_systems(RenderStartup, stock::init);
+    }
     render_app.add_systems(ExtractSchedule, collect_claims.after(super::extract));
     render_app.add_systems(
         Render,
@@ -102,6 +110,8 @@ struct Optics {
     resolve_rigid: bool,
     capture_views: [Option<RetainedViewEntity>; 2],
     capture_atlas: Option<(u64, TextureId)>,
+    stock_resolve: Option<stock::StockResolve>,
+    stock_view: Option<Entity>,
     revoke_for_proof: bool,
 }
 
@@ -179,8 +189,12 @@ fn request_retained_phases(world: &mut World) {
             .collect::<Vec<_>>();
         (!bins.is_empty()).then_some((views, bytes, time, bins))
     })();
+    let c3_only = lane.policy.replace_stock_c3;
     let next = inputs.as_ref().map_or([None, None], |(views, ..)| {
-        views.each_ref().map(|view| Some(view.retained))
+        [
+            (!c3_only).then_some(views[0].retained),
+            Some(views[1].retained),
+        ]
     });
     let mut phases = world.resource_mut::<ViewBinnedRenderPhases<Shadow>>();
     for old in previous.into_iter().flatten() {
@@ -191,7 +205,10 @@ fn request_retained_phases(world: &mut World) {
         }
     }
     if let Some((views, bytes, time, bins)) = inputs {
-        for view in views {
+        for view in views
+            .into_iter()
+            .filter(|view| next.contains(&Some(view.retained)))
+        {
             if let Some(phase) = phases.get_mut(&view.retained) {
                 phase.request_direct_capture(view.frame, bins.clone(), time, bytes);
             }
@@ -224,6 +241,14 @@ struct ReceiverFrame {
 }
 
 fn declare_view_layout(world: &mut World) {
+    let mut lane = world.resource_mut::<Optics>();
+    let c3_only = lane.policy.replace_stock_c3;
+    let old_stock_view = lane.stock_view.take();
+    if let Some(old) = old_stock_view
+        && let Ok(mut old) = world.get_entity_mut(old)
+    {
+        old.remove::<(bevy::pbr::EarlyShadowDepthReplacement, stock::StockFrame)>();
+    }
     let upload = world.resource::<Upload>();
     let eye = upload.wanted.as_ref().and(upload.eye);
     let mut views = world
@@ -233,7 +258,7 @@ fn declare_view_layout(world: &mut World) {
         (Some(view.retained_view_entity.main_entity.id()) == eye
             && view.retained_view_entity.auxiliary_entity.is_none()
             && view.retained_view_entity.subview_index == 0
-            && matches!(filter, ShadowFilteringMethod::Hardware2x2))
+            && (c3_only || matches!(filter, ShadowFilteringMethod::Hardware2x2)))
         .then_some(entity)
     });
     let old = world.resource::<Optics>().eye;
@@ -243,6 +268,9 @@ fn declare_view_layout(world: &mut World) {
         old.remove::<(ReceiverFrame, StaticSunTileBindings)>();
     }
     world.resource_mut::<Optics>().eye = selected;
+    if c3_only {
+        return;
+    }
     let Some(selected) = selected else {
         return;
     };
@@ -294,6 +322,10 @@ fn prepare_comparison(world: &mut World) {
     let Some(eye) = world.resource::<Optics>().eye else {
         return;
     };
+    if world.resource::<Optics>().policy.replace_stock_c3 {
+        stock::prepare(world, eye);
+        return;
+    }
     let outcome = world.resource_scope(|world, mut lane: Mut<Optics>| {
         world.resource_scope(|world, mut upload: Mut<Upload>| {
             prepare_frame(world, &mut lane, &mut upload, eye)

@@ -1,6 +1,7 @@
 //! Conservative receiver demand and caster invalidation for a fixed directional tile grid.
 //! A footprint is a geometric bound. It carries no proof of resident or current depth.
 
+use bevy::math::{DVec3, Mat4};
 use std::{error::Error, fmt};
 
 type Point = [f64; 3];
@@ -175,6 +176,97 @@ impl TileGrid {
             tiles: self.cover(&receiver).ok()?,
             bounds: receiver,
         })
+    }
+
+    /// Cover the physical stock layer, including receivers that sample it directly.
+    /// Require matching texel centers and enclose the full authored depth range.
+    /// Clipping the nearest cached blocker could hide a second, in-range blocker.
+    pub(super) fn stock_layer_footprint(
+        &self,
+        clip_from_world: Mat4,
+        size: [u32; 2],
+        [low, high]: [f64; 2],
+    ) -> Option<(ReceiverFootprint<'_>, Mat4)> {
+        let [width, height] = size.map(f64::from);
+        let w = [
+            clip_from_world.x_axis.w,
+            clip_from_world.y_axis.w,
+            clip_from_world.z_axis.w,
+            clip_from_world.w_axis.w,
+        ];
+        if width == 0. || height == 0. || !clip_from_world.is_finite() || w != [0., 0., 0., 1.] {
+            return None;
+        }
+        let inverse = clip_from_world.as_dmat4().inverse();
+        let world_from_clip = inverse.as_mat4();
+        if !world_from_clip.is_finite() {
+            return None;
+        }
+        let texel = self.texel_meters();
+        let axes = self.axes.map(DVec3::from_array);
+        let grid = |point: DVec3| axes.map(|axis| axis.dot(point) / texel);
+        let x = grid(inverse.x_axis.truncate() * (2. / width));
+        let y = grid(inverse.y_axis.truncate() * (-2. / height));
+        let z = grid(inverse.z_axis.truncate());
+        let first =
+            grid(inverse.transform_point3(DVec3::new(-1. + 1. / width, 1. - 1. / height, 0.5)));
+        let step = |vector: [f64; 3]| [vector[0].round(), vector[1].round()];
+        let x_step = step(x);
+        let y_step = step(y);
+        if x_step[0].abs() + x_step[1].abs() != 1.
+            || y_step[0].abs() + y_step[1].abs() != 1.
+            || x_step[0] * y_step[0] + x_step[1] * y_step[1] != 0.
+            || z[2] <= 0.
+        {
+            return None;
+        }
+        for axis in 0..2 {
+            let offset = first[axis] - 0.5;
+            let error = (offset - offset.round()).abs()
+                + (x[axis] - x_step[axis]).abs() * width
+                + (y[axis] - y_step[axis]).abs() * height
+                + z[axis].abs();
+            if error >= 0.125 {
+                return None;
+            }
+        }
+        if x[2].abs() * width + y[2].abs() * height >= 0.125 {
+            return None;
+        }
+        let corners: [Point; 8] = std::array::from_fn(|i| {
+            let clip = DVec3::new(
+                if i & 1 == 0 { -1. } else { 1. },
+                if i & 2 == 0 { -1. } else { 1. },
+                (i >> 2) as f64,
+            );
+            inverse.transform_point3(clip).to_array()
+        });
+        let mut bounds = self.project(&corners, texel).ok()?;
+        if !low.is_finite() || !high.is_finite() || low > high {
+            return None;
+        }
+        let plane_depths = |offset: usize| {
+            [0, 1, 2, 3].map(|i| axes[2].dot(DVec3::from_array(corners[i + offset])))
+        };
+        if low - 0.125 * texel
+            <= plane_depths(0)
+                .into_iter()
+                .fold(f64::NEG_INFINITY, f64::max)
+            || high + 0.125 * texel >= plane_depths(4).into_iter().fold(f64::INFINITY, f64::min)
+        {
+            return None;
+        }
+        bounds.min[2] = low;
+        bounds.max[2] = high;
+        let tiles = self.cover(&bounds).ok()?;
+        Some((
+            ReceiverFootprint {
+                grid: self,
+                tiles,
+                bounds,
+            },
+            world_from_clip,
+        ))
     }
 
     /// Tiles a caster publication can change. Invalidate both the previous and
