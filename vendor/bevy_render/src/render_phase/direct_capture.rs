@@ -340,6 +340,8 @@ impl<'a, BPI: BinnedPhaseItem> PreparedDirectCapture<'a, BPI> {
 
     /// Draw the complementary prepared spans with the normal registered tuples.
     /// `omitted` is the sorted exact set revalidated by the owning renderer.
+    /// A renderer may resolve an unbatchable draw directly. Returning false
+    /// leaves the pass untouched and dispatches the item's registered tuple.
     pub fn render_retained<'w>(
         &self,
         world: &'w World,
@@ -347,6 +349,7 @@ impl<'a, BPI: BinnedPhaseItem> PreparedDirectCapture<'a, BPI> {
         view: Entity,
         omitted: &[u32],
         mut keep_going: impl FnMut(usize, &BPI, PreparedBinnedItemKind) -> bool,
+        mut draw_prepared: impl FnMut(&BPI, &mut TrackedRenderPass<'w>) -> bool,
     ) -> Result<bool, DrawError>
     where
         'a: 'w,
@@ -359,6 +362,9 @@ impl<'a, BPI: BinnedPhaseItem> PreparedDirectCapture<'a, BPI> {
         let mut draw = |ordinal: usize, item: BPI, kind| -> Result<bool, DrawError> {
             if !keep_going(ordinal, &item, kind) {
                 return Ok(false);
+            }
+            if kind == PreparedBinnedItemKind::Unbatchable && draw_prepared(&item, pass) {
+                return Ok(true);
             }
             if let Some(draw) = functions.get_mut(item.draw_function()) {
                 draw.draw(world, pass, view, &item)?;
