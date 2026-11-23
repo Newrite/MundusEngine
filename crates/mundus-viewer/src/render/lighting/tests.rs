@@ -9,6 +9,80 @@ use bevy_water::water::material::StandardWaterMaterial;
 use mundus_world::Sun;
 
 #[test]
+fn depth_normals_only_remove_the_half_ao_owned_prepass() {
+    let mut settings = LightingSettings::default();
+    settings.ambient_occlusion.enabled = true;
+    settings.ambient_occlusion.resolution = AmbientOcclusionResolution::Half;
+    let mut app = App::new();
+    app.insert_resource(settings)
+        .insert_resource(PreferDepthAoNormals)
+        .insert_resource(LightingSupport::Device {
+            ambient_occlusion: true,
+        })
+        .add_systems(Update, apply);
+    let main = app
+        .world_mut()
+        .spawn((
+            MainEye,
+            Camera3d::default(),
+            Msaa::Off,
+            Projection::Perspective(default()),
+            DepthPrepass,
+        ))
+        .id();
+    app.update();
+    assert!(app
+        .world()
+        .get::<DepthDerivedAmbientOcclusion>(main)
+        .is_some());
+    assert!(app.world().get::<NormalPrepass>(main).is_none());
+
+    app.world_mut()
+        .resource_mut::<LightingSettings>()
+        .ambient_occlusion
+        .resolution = AmbientOcclusionResolution::Full;
+    app.update();
+    assert!(app
+        .world()
+        .get::<ScreenSpaceAmbientOcclusion>(main)
+        .is_some());
+    assert!(app
+        .world()
+        .get::<DepthDerivedAmbientOcclusion>(main)
+        .is_none());
+    assert!(app.world().get::<NormalPrepass>(main).is_some());
+
+    app.world_mut()
+        .resource_mut::<LightingSettings>()
+        .ambient_occlusion
+        .resolution = AmbientOcclusionResolution::Half;
+    app.update();
+    assert!(app
+        .world()
+        .get::<DepthDerivedAmbientOcclusion>(main)
+        .is_some());
+    assert!(app.world().get::<NormalPrepass>(main).is_none());
+
+    app.world_mut().entity_mut(main).insert(NormalPrepass);
+    app.update();
+    assert!(app
+        .world()
+        .get::<ScreenSpaceAmbientOcclusion>(main)
+        .is_some());
+    assert!(app
+        .world()
+        .get::<DepthDerivedAmbientOcclusion>(main)
+        .is_none());
+    app.insert_resource(LightingSettings::default());
+    app.update();
+    assert!(app
+        .world()
+        .get::<ScreenSpaceAmbientOcclusion>(main)
+        .is_none());
+    assert!(app.world().get::<NormalPrepass>(main).is_some());
+}
+
+#[test]
 fn lighting_settings_reach_main_eye_and_authored_sun() {
     let settings = serde_json::from_str::<Overrides>(
         r#"{"lighting":{
@@ -135,11 +209,10 @@ fn lighting_settings_reach_main_eye_and_authored_sun() {
         .entity_mut(main)
         .insert((Msaa::Off, NormalPrepass));
     app.update();
-    assert!(
-        app.world()
-            .get::<ScreenSpaceAmbientOcclusion>(main)
-            .is_some()
-    );
+    assert!(app
+        .world()
+        .get::<ScreenSpaceAmbientOcclusion>(main)
+        .is_some());
 
     // Existing route controls disable all direct shadows, including the contact refinement.
     app.world_mut()

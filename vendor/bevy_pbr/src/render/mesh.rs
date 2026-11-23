@@ -7,7 +7,7 @@ pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
 
 use crate::contact_shadows::ContactShadows;
-use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
+use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world, ExtractedSsaoSettings};
 use alloc::sync::Arc;
 use bevy_asset::uuid::Uuid;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetId, AssetIndex, AssetServer};
@@ -384,7 +384,7 @@ pub fn check_views_need_specialization(
         &Msaa,
         (Option<&Tonemapping>, Option<&DebandDither>),
         Option<&ShadowFilteringMethod>,
-        Has<ScreenSpaceAmbientOcclusion>,
+        Has<ExtractedSsaoSettings>,
         (
             Has<NormalPrepass>,
             Has<DepthPrepass>,

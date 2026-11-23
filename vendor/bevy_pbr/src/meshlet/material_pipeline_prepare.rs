@@ -54,7 +54,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             Option<&Tonemapping>,
             Option<&DebandDither>,
             Option<&ShadowFilteringMethod>,
-            (Has<ScreenSpaceAmbientOcclusion>, Has<DistanceFog>),
+            (Has<ExtractedSsaoSettings>, Has<DistanceFog>),
             (
                 Has<NormalPrepass>,
                 Has<DepthPrepass>,

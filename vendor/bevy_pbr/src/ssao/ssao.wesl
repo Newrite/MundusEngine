@@ -19,8 +19,13 @@ import bevy_render::{
 };
 @if(HALF_RESOLUTION)
 import package::ssao::utils::{half_ao_sample_offset, pack_half_ao_sample};
+@if(AO_DEPTH_NORMALS)
+import package::ssao::geometry_normals::geometric_normal;
 
 @group(0) @binding(0) var preprocessed_depth: texture_2d<f32>;
+@if(AO_DEPTH_NORMALS)
+@group(0) @binding(1) var geometric_depth: texture_depth_2d;
+@else
 @group(0) @binding(1) var normals: texture_2d<f32>;
 @group(0) @binding(2) var hilbert_index_lut: texture_2d<u32>;
 @if(HALF_RESOLUTION)
@@ -187,7 +192,9 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     // Add the existing small offset to avoid depth precision issues.
     let pixel_position = reconstruct_view_space_position(pixel_depth + 0.00001, uv);
-    @if(HALF_RESOLUTION)
+    @if(AO_DEPTH_NORMALS)
+    let encoded_normal = geometric_normal(geometric_depth, point_clamp_sampler, pixel_coordinates, view);
+    @elif(HALF_RESOLUTION)
     let encoded_normal = textureLoad(normals, pixel_coordinates + vec2<i32>(view.viewport.xy), 0).xyz;
     @if(!HALF_RESOLUTION)
     let normals_size = vec2<f32>(textureDimensions(normals));

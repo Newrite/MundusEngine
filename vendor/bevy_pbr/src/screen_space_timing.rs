@@ -249,9 +249,6 @@ pub(crate) fn reads_prepared_ao(fragment: &FragmentState) -> bool {
         && fragment
             .shader_defs
             .contains(&ShaderDefVal::from("DEPTH_PREPASS"))
-        && fragment
-            .shader_defs
-            .contains(&ShaderDefVal::from("NORMAL_PREPASS"))
 }
 
 pub(crate) const MODES: [&str; 3] = ["enabled", "steps_zero", "compiled_off"];

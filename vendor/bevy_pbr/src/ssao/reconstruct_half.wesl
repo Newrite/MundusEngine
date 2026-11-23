@@ -3,9 +3,13 @@
 import bevy_render::view::View;
 import package::ssao::utils::unpack_half_ao_normal;
 @if(AO_GUIDES) import package::ssao::utils::pack_ao_normal;
+@if(AO_DEPTH_NORMALS) import package::ssao::geometry_normals::geometric_normal;
 
 @group(0) @binding(0) var half_ao_samples: texture_2d<u32>;
 @group(0) @binding(1) var preprocessed_depth: texture_2d<f32>;
+@if(AO_DEPTH_NORMALS)
+@group(0) @binding(2) var geometric_depth: texture_depth_2d;
+@else
 @group(0) @binding(2) var normals: texture_2d<f32>;
 @if(USE_R16FLOAT)
 @group(0) @binding(3) var ambient_occlusion: texture_storage_2d<r16float, write>;
@@ -14,6 +18,8 @@ import package::ssao::utils::unpack_half_ao_normal;
 @if(AO_GUIDES)
 @group(0) @binding(4) var center_normals_probe: texture_storage_2d<r32uint, write>;
 @group(1) @binding(2) var<uniform> view: View;
+@if(AO_DEPTH_NORMALS)
+@group(1) @binding(0) var point_clamp_sampler: sampler;
 
 fn reconstruction_weight(center_depth: f32, center_normal: vec3<f32>, guide: vec2<u32>) -> f32 {
     let depth = bitcast<f32>(guide.y & 0xffffff00u);
@@ -38,6 +44,9 @@ fn reconstruct_half(@builtin(global_invocation_id) global_id: vec3<u32>) {
         textureStore(ambient_occlusion, pixel, vec4<f32>(1.0));
         return;
     }
+    @if(AO_DEPTH_NORMALS)
+    let encoded_normal = geometric_normal(geometric_depth, point_clamp_sampler, pixel, view);
+    @else
     let encoded_normal = textureLoad(normals, pixel + vec2<i32>(view.viewport.xy), 0).xyz;
     @if(AO_GUIDES)
     textureStore(center_normals_probe, pixel, vec4<u32>(pack_ao_normal(encoded_normal), 0u, 0u, 0u));
