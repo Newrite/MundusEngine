@@ -273,11 +273,9 @@ impl<'a> TrackedRenderPass<'a> {
         self.bind_pipeline(pipeline);
     }
 
-    pub(super) fn set_item_pipeline(
-        &mut self,
-        id: CachedRenderPipelineId,
-        pipeline: &'a RenderPipeline,
-    ) {
+    /// Bind a phase item's resolved stock pipeline, honoring tracked variants
+    /// and the pass's pipeline deferral policy.
+    pub fn set_item_pipeline(&mut self, id: CachedRenderPipelineId, pipeline: &'a RenderPipeline) {
         let pipeline = self
             .draw_replay
             .as_ref()

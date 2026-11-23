@@ -3,10 +3,12 @@
 use crate::{
     CORE_3D_SHADOW_MAP_FORMAT, DrawDepthOnlyPrepass, DrawPrepass, DrawShadowMesh,
     ExtractedDirectionalLight, LightEntity, PairedShadowCards, PreparedMaterial,
-    RenderMaterialInstances, RenderMeshInstances, Shadow, ShadowDrawGeometry, ShadowView,
-    StandardMaterial, StaticInstanceDraw, StaticMeshInstanceBuffers, StaticMeshShadowLods,
+    PrepassViewBindGroup, RenderMaterialInstances, RenderMeshInstances, Shadow, ShadowDrawGeometry,
+    ShadowView, StandardMaterial, StaticInstanceDraw, StaticMeshInstanceBuffers,
+    StaticMeshShadowLods,
 };
 use bevy_asset::AssetId;
+use bevy_core_pipeline::prepass::MotionVectorPrepass;
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
 use bevy_material::{AlphaMode, descriptor::CachedRenderPipelineId};
@@ -24,11 +26,11 @@ use bevy_render::{
         ViewBinnedRenderPhases,
     },
     render_resource::{
-        BindGroupId, BufferId, CommandEncoder, Face, FrontFace, IndexFormat, LoadOp, Operations,
-        PipelineCache, PrimitiveTopology, RenderPassDepthStencilAttachment, RenderPassDescriptor,
-        RenderPassTimestampWrites, RenderPipelineId, StoreOp, Texture, TextureAspect,
-        TextureDimension, TextureId, TextureUsages, TextureView, TextureViewDescriptor,
-        TextureViewDimension, TextureViewId,
+        BindGroup, BindGroupId, BufferId, CommandEncoder, Face, FrontFace, IndexFormat, LoadOp,
+        Operations, PipelineCache, PrimitiveTopology, RenderPassDepthStencilAttachment,
+        RenderPassDescriptor, RenderPassTimestampWrites, RenderPipelineId, StoreOp, Texture,
+        TextureAspect, TextureDimension, TextureId, TextureUsages, TextureView,
+        TextureViewDescriptor, TextureViewDimension, TextureViewId,
     },
     renderer::{RenderContext, RenderDevice},
     sync_world::{MainEntity, MainEntityHashMap},
@@ -224,6 +226,7 @@ pub struct EncodedShadowOverlay {
     pub overlay_texture: TextureId,
     pub excluded: u32,
     pub commands: DrawCommandCensus,
+    pub resolved_rigid_draws: u64,
     pub encode_time: Duration,
 }
 
@@ -241,6 +244,8 @@ pub struct ShadowOverlayTarget<'a> {
     pub atlas_generation: u64,
     pub cpu_budget: Duration,
     pub timestamps: Option<RenderPassTimestampWrites<'a>>,
+    /// Resolve ready rigid indexed stock tuples using the borrowed view context.
+    pub resolve_rigid: bool,
 }
 
 struct OverlayInputs<'w> {
@@ -583,6 +588,7 @@ impl PreparedShadowOverlay {
             atlas_generation,
             cpu_budget,
             timestamps,
+            resolve_rigid,
         } = target;
         let mut pass = TrackedRenderPass::new(
             device,
@@ -605,10 +611,14 @@ impl PreparedShadowOverlay {
         pass.start_draw_census();
         let mut ordinal = 0;
         let mut excluded = 0;
+        let mut resolved_rigid_draws = 0;
         let completed =
             if let (Some(capture), Some(retained)) = (&inputs.capture, &self.retained) {
                 let omitted = &retained.omitted;
                 excluded = omitted.len() as u32;
+                let rigid = resolve_rigid
+                    .then(|| RigidShadowReplay::new(world, self.view.view))
+                    .flatten();
                 capture.render_retained(
                     world,
                     &mut pass,
@@ -625,6 +635,13 @@ impl PreparedShadowOverlay {
                             excluded: None,
                         });
                         true
+                    },
+                    |item, pass| {
+                        let resolved = rigid.as_ref().is_some_and(|rigid| {
+                            rigid.draw(&inputs.opaque_draws, item, pass).is_some()
+                        });
+                        resolved_rigid_draws += u64::from(resolved);
+                        resolved
                     },
                 )
             } else {
@@ -675,6 +692,7 @@ impl PreparedShadowOverlay {
                 overlay_texture: texture.id(),
                 excluded,
                 commands,
+                resolved_rigid_draws,
                 encode_time,
             })
         });
@@ -694,6 +712,85 @@ impl StockCommands {
             depth_only: draws.get_id::<DrawDepthOnlyPrepass<DrawShadowMesh>>()?,
             material: draws.get_id::<DrawPrepass<DrawShadowMesh>>()?,
         })
+    }
+}
+
+/// The invariant prepass bindings for the registered stock shadow tuples.
+/// Ready rigid indexed draws take their mesh and material bindings from the
+/// same owners as the tuple. All other draws still dispatch through it.
+struct RigidShadowReplay<'w> {
+    view_group: &'w BindGroup,
+    empty_group: &'w BindGroup,
+    view_offsets: [u32; 1],
+    material_allocators: &'w MaterialBindGroupAllocators,
+}
+
+impl<'w> RigidShadowReplay<'w> {
+    fn new(world: &'w World, view: Entity) -> Option<Self> {
+        if world.get::<MotionVectorPrepass>(view).is_some() {
+            return None;
+        }
+        let prepass = world.get_resource::<PrepassViewBindGroup>()?;
+        Some(Self {
+            view_group: prepass.no_motion_vectors.as_ref()?,
+            empty_group: &prepass.empty_bind_group,
+            view_offsets: [world.get::<ViewUniformOffset>(view)?.offset],
+            material_allocators: world.get_resource()?,
+        })
+    }
+
+    fn draw(
+        &self,
+        draws: &OpaqueDraws<'w>,
+        item: &Shadow,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> Option<()> {
+        let key = &item.batch_set_key;
+        let reads_material = key.draw_function == draws.stock.material;
+        if (!reads_material && key.draw_function != draws.stock.depth_only)
+            || !draws.preprocessing_ready
+        {
+            return None;
+        }
+        let pipelines = draws.pipelines?;
+        let pipeline = pipelines.get_render_pipeline(key.pipeline)?;
+        let entity = item.main_entity();
+        let mesh = draws.instances?.mesh_asset_id(entity)?;
+        let StaticInstanceDraw::Ready(model, instances) = draws.models?.draw(item, Some(mesh))
+        else {
+            return None;
+        };
+        let materials = draws.materials?;
+        let prepared = draws.prepared_materials?;
+        let material = if reads_material {
+            materials.bind_group(entity, prepared, self.material_allocators)?
+        } else {
+            self.empty_group
+        };
+        let meshes = draws.meshes?;
+        let allocator = draws.allocator?;
+        let geometry = DrawShadowMesh::geometry_override(
+            item,
+            draws.view,
+            mesh,
+            draws.lods,
+            draws.cards,
+            materials,
+            prepared,
+            meshes,
+            allocator,
+            pipelines,
+        )
+        .or_else(|| ShadowDrawGeometry::get(mesh, meshes, allocator))?;
+        geometry
+            .draw_ready_indexed(pass, instances, |pass| {
+                pass.set_item_pipeline(key.pipeline, pipeline);
+                pass.set_bind_group(0, self.view_group, &self.view_offsets);
+                pass.set_bind_group(1, self.empty_group, &[]);
+                pass.set_bind_group(2, model, &[]);
+                pass.set_bind_group(3, material, &[]);
+            })
+            .then_some(())
     }
 }
 

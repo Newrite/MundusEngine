@@ -23,6 +23,47 @@ pub(crate) struct PreparedShadowGeometry<'a> {
 }
 
 impl<'a> ShadowDrawGeometry<'a> {
+    /// Issue the selected rigid indexed draw. Resolve the complete range before
+    /// the caller's binding callback so an unsupported draw can use its tuple.
+    pub(crate) fn draw_ready_indexed(
+        &self,
+        pass: &mut TrackedRenderPass<'a>,
+        instances: Range<u32>,
+        bind: impl FnOnce(&mut TrackedRenderPass<'a>),
+    ) -> bool {
+        let (offset, vertices) = static_instances::local_vertex_stream(
+            self.vertex.range.clone(),
+            self.mesh.layout.0.layout().array_stride,
+        );
+        if let Some(cards) = &self.paired {
+            bind(pass);
+            pass.set_vertex_buffer(0, self.vertex.buffer.slice(offset..));
+            cards.draw(pass, vertices.start as i32, instances);
+            return true;
+        }
+        let (
+            Some(index),
+            RenderMeshBufferInfo::Indexed {
+                count,
+                index_format,
+            },
+        ) = (&self.index, &self.mesh.buffer_info)
+        else {
+            return false;
+        };
+        let Some(end) = index.range.start.checked_add(*count) else {
+            return false;
+        };
+        if *count == 0 || end > index.range.end {
+            return false;
+        }
+        bind(pass);
+        pass.set_vertex_buffer(0, self.vertex.buffer.slice(offset..));
+        pass.set_index_buffer(index.buffer.slice(..), *index_format);
+        pass.draw_indexed(index.range.start..end, vertices.start as i32, instances);
+        true
+    }
+
     pub(crate) fn get(
         id: AssetId<Mesh>,
         meshes: &'a RenderAssets<RenderMesh>,

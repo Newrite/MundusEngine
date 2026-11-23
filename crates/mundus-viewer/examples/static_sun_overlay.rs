@@ -103,6 +103,7 @@ struct Capture {
     textures: [TextureId; 2],
     spans: [Vec<Span>; 2],
     counts: [u64; 2],
+    resolved_rigid_draws: [u64; 2],
     aborted_first_stage_draws: u64,
     prepared_capture_bytes: usize,
     bytes: u64,
@@ -126,6 +127,7 @@ struct Report {
     nominal_allocated_bytes: u64,
     prepared_spans: [Vec<Span>; 2],
     actual_draws: [u64; 2],
+    resolved_rigid_draws: [u64; 2],
     aborted_first_stage_draws: u64,
     prepared_capture_bytes: usize,
     stock_vs_control_different_words: usize,
@@ -492,11 +494,14 @@ fn probe(
             ty: wgpu::QueryType::Timestamp,
             count: 4,
         });
+    let resolve_rigid = std::env::var_os("MUNDUS_STATIC_SUN_RESOLVE_RIGID").as_deref()
+        == Some(std::ffi::OsStr::new("1"));
     let target = |texture, atlas_generation, timestamps| ShadowOverlayTarget {
         texture,
         atlas_generation,
         cpu_budget: CPU_ALLOWANCE,
         timestamps,
+        resolve_rigid,
     };
     assert!(matches!(
         filtered.encode(
@@ -513,6 +518,7 @@ fn probe(
     ));
     let mut spans = [Vec::new(), Vec::new()];
     let mut counts = [0; 2];
+    let mut resolved_rigid_draws = [0; 2];
     let mut accepted = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("accepted shadow overlay proof pair"),
     });
@@ -544,6 +550,10 @@ fn probe(
             return;
         }
         counts[i] = encoded.commands.draws;
+        resolved_rigid_draws[i] = encoded.resolved_rigid_draws;
+    }
+    if resolved_rigid_draws != [0, if resolve_rigid { 2 } else { 0 }] {
+        return;
     }
     for (i, entity) in source.entities.iter().enumerate() {
         let entity = format!("{entity:?}");
@@ -605,6 +615,7 @@ fn probe(
         textures: private.map(|target| target.id()),
         spans,
         counts,
+        resolved_rigid_draws,
         aborted_first_stage_draws,
         prepared_capture_bytes,
         bytes: 2 * TILE_BYTES * u64::from(stock.size().depth_or_array_layers)
@@ -701,6 +712,7 @@ fn verify(capture: &Capture, snapshot: readback::Snapshot) -> Report {
         nominal_allocated_bytes: capture.bytes,
         prepared_spans: capture.spans.clone(),
         actual_draws: capture.counts,
+        resolved_rigid_draws: capture.resolved_rigid_draws,
         aborted_first_stage_draws: capture.aborted_first_stage_draws,
         prepared_capture_bytes: capture.prepared_capture_bytes,
         stock_vs_control_different_words: stock_difference,

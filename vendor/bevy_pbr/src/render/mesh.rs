@@ -4940,6 +4940,11 @@ impl DrawMesh {
         else {
             return RenderCommandResult::Skip;
         };
+        if let Some(instances) = static_range.as_ref()
+            && geometry.draw_ready_indexed(pass, instances.clone(), |_| {})
+        {
+            return RenderCommandResult::Success;
+        }
         let vertex_buffer_slice = geometry.vertex;
         let (vertex_offset, vertices) = if static_range.is_some() {
             static_instances::local_vertex_stream(
@@ -4951,14 +4956,6 @@ impl DrawMesh {
         };
         pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(vertex_offset..));
         let batch_range = static_range.unwrap_or_else(|| item.batch_range().clone());
-
-        if let Some(cards) = geometry.paired {
-            // DrawShadowMesh is last in the stock material tuple. The tracked pass
-            // records this pipeline, so the next item's SetItemPipeline rebinds
-            // the stock pipeline if necessary.
-            cards.draw(pass, vertices.start as i32, batch_range);
-            return RenderCommandResult::Success;
-        }
 
         // Draw either directly or indirectly, as appropriate. If we're in
         // indirect mode, we can additionally multi-draw. (We can't multi-draw

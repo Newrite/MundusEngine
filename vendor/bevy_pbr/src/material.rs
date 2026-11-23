@@ -624,22 +624,11 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMaterialBindGroup<I> 
         let material_instances = material_instances.into_inner();
         let material_bind_group_allocators = material_bind_group_allocator.into_inner();
 
-        let Some(material_instance) = material_instances.instances.get(&item.main_entity()) else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(material_bind_group_allocator) =
-            material_bind_group_allocators.get(&material_instance.asset_id.type_id())
-        else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(material) = materials.get(material_instance.asset_id) else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(material_bind_group) = material_bind_group_allocator.get(material.binding.group)
-        else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(bind_group) = material_bind_group.bind_group() else {
+        let Some(bind_group) = material_instances.bind_group(
+            item.main_entity(),
+            materials,
+            material_bind_group_allocators,
+        ) else {
             return RenderCommandResult::Skip;
         };
         pass.set_bind_group(I, bind_group, &[]);
@@ -670,6 +659,18 @@ impl RenderMaterialInstances {
         self.instances
             .get(&entity)
             .map(|instance| instance.asset_id)
+    }
+
+    pub(crate) fn bind_group<'w>(
+        &self,
+        entity: MainEntity,
+        materials: &ErasedRenderAssets<PreparedMaterial>,
+        allocators: &'w MaterialBindGroupAllocators,
+    ) -> Option<&'w BindGroup> {
+        let asset = self.mesh_material(entity)?;
+        let allocator = allocators.get(&asset.type_id())?;
+        let material = materials.get(asset)?;
+        allocator.get(material.binding.group)?.bind_group()
     }
 }
 

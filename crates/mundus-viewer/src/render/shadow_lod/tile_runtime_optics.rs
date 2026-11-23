@@ -59,6 +59,8 @@ pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
         claims: CookedGroupProofs::default(),
         capture_views: [None, None],
         capture_atlas: None,
+        resolve_rigid: std::env::var_os("MUNDUS_STATIC_SUN_RESOLVE_RIGID").as_deref()
+            == Some(std::ffi::OsStr::new("1")),
         revoke_for_proof: std::env::var_os("MUNDUS_STATIC_SUN_OPTICAL_REVOKE").as_deref()
             == Some(std::ffi::OsStr::new("1")),
     });
@@ -97,6 +99,7 @@ struct Optics {
     retiring: Option<Retiring>,
     rejected: Option<&'static str>,
     claims: CookedGroupProofs,
+    resolve_rigid: bool,
     capture_views: [Option<RetainedViewEntity>; 2],
     capture_atlas: Option<(u64, TextureId)>,
     revoke_for_proof: bool,
@@ -650,7 +653,8 @@ fn record_comparison(
     }
     let started = Instant::now();
     let models = world.resource::<StaticMeshInstanceBuffers>();
-    let claims = &world.resource::<Optics>().claims;
+    let optics = world.resource::<Optics>();
+    let claims = &optics.claims;
     let claims_current = || {
         receiver
             .passes
@@ -696,6 +700,7 @@ fn record_comparison(
                     atlas_generation: target_generation,
                     cpu_budget: remaining,
                     timestamps: None,
+                    resolve_rigid: optics.resolve_rigid,
                 },
                 |_| {},
             );
@@ -760,6 +765,8 @@ fn record_comparison(
     for receipt in completed.into_iter().flatten() {
         debug!(frame = receiver.frame, layer = receipt.view.layer, texture = ?receipt.overlay_texture,
             excluded = receipt.excluded, draw_commands = receipt.commands.draws,
+            resolve_rigid = optics.resolve_rigid,
+            resolved_rigid_draws = receipt.resolved_rigid_draws,
             encode_us = receipt.encode_time.as_micros() as u64, "cooked sun optical overlay layer recorded");
     }
     info!(frame = receiver.frame, submission = receiver.submission, atlas = ?receiver.atlas,
