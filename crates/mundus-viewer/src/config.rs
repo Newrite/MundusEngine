@@ -438,12 +438,22 @@ pub struct CookedShadowReceiver {
     /// Resolve certified opaque tiles and current residual into the physical C3 layer.
     #[serde(default)]
     pub replace_stock_c3: bool,
+    /// Restrict the replacement caster set to a rectangle of packed placement cells.
+    pub replacement_pages: Option<CookedShadowPageBounds>,
     pub overlay_bytes: NonZeroU32,
     pub table_bytes: NonZeroU32,
     pub membership_budget_us: NonZeroU32,
     pub prepare_budget_us: NonZeroU32,
     pub overlay_budget_us: NonZeroU32,
 }
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookedShadowPageBounds {
+    pub min: [i128; 2],
+    pub max: [i128; 2],
+}
+
 
 /// One packed mesh tier to certify for two-sided depth-only card rendering.
 #[derive(Deserialize)]
@@ -826,6 +836,12 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if let Some(receiver) = lod.cooked_upload.and_then(|upload| upload.raster).and_then(|raster| raster.receiver)
+                && let Some(bounds) = receiver.replacement_pages
+                && (!receiver.replace_stock_c3 || bounds.min.into_iter().zip(bounds.max).any(|(min, max)| min > max))
+            {
+                return Err("replacement_pages requires replace_stock_c3 and ordered bounds".into());
+            }
             if let Some(upload) = lod.cooked_upload
                 && (!upload.texel_meters.is_finite()
                     || upload.texel_meters <= 0.

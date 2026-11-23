@@ -9,7 +9,13 @@ use mundus_world::{
     BaseAlpha, BaseGeometry, MeshGeometry, MipTail, PlacementPage, PlacementPageId, PlacementPages,
     Pose, TextureLayout, WORLD_INDEX_KEY, WorldError, WorldIndex,
 };
-use std::{collections::BTreeMap, io, mem::size_of, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    mem::size_of,
+    ops::Range,
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CasterGeometry {
@@ -54,7 +60,17 @@ pub struct ShadowPageSource {
     bases: BTreeMap<String, Option<CasterKey>>,
     identity: Arc<()>,
     packed_digest: [u8; 32],
-    opaque_only: bool,
+    opaque: Option<OpaqueCasterSlots>,
+}
+
+pub(super) struct OpaqueCasters<'a> {
+    pub mesh_ids: &'a [String],
+    pub pages: Option<[[i128; 2]; 2]>,
+}
+
+struct OpaqueCasterSlots {
+    meshes: BTreeSet<usize>,
+    pages: Option<[[i128; 2]; 2]>,
 }
 
 impl ShadowPageSource {
@@ -135,32 +151,44 @@ impl ShadowPageSource {
             bases,
             identity: Arc::new(()),
             packed_digest,
-            opaque_only: false,
+            opaque: None,
         })
     }
 
-    pub(super) fn only_opaque_meshes(mut self) -> Self {
-        self.opaque_only = true;
+    pub(super) fn only_opaque_meshes(mut self, caster: OpaqueCasters<'_>) -> Self {
+        let meshes = self
+            .world
+            .meshes
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, mesh)| caster.mesh_ids.contains(&mesh.id).then_some(slot))
+            .collect();
+        self.opaque = Some(OpaqueCasterSlots {
+            meshes,
+            pages: caster.pages,
+        });
         self
     }
 
     fn includes(&self, key: CasterKey) -> bool {
-        !self.opaque_only
-            || matches!(
+        self.opaque.as_ref().is_none_or(|caster| {
+            matches!(
                 key,
-                CasterKey {
-                    geometry: CasterGeometry::Mesh(_),
-                    alpha: CasterAlpha::Opaque,
-                }
+                CasterKey { geometry: CasterGeometry::Mesh(slot), alpha: CasterAlpha::Opaque }
+                    if caster.meshes.contains(&slot)
             )
+        })
     }
 
     pub(super) fn includes_page(&self, page: &PlacementPage) -> bool {
-        !self.opaque_only
-            || page
+        self.opaque.as_ref().is_none_or(|caster| {
+            caster.pages.is_none_or(|[min, max]| {
+                (0..2).all(|axis| (min[axis]..=max[axis]).contains(&page.id.cell[axis]))
+            }) && page
                 .bases
                 .iter()
                 .any(|name| self.caster_key(name).is_some_and(|key| self.includes(key)))
+        })
     }
 
     pub fn world(&self) -> &WorldIndex {
@@ -206,7 +234,7 @@ impl ShadowPageSource {
                 page.bounds.max.map(f64::from),
             )
             .ok_or(PayloadError::InvalidDescriptor)?;
-            let needs_alpha = !self.opaque_only
+            let needs_alpha = self.opaque.is_none()
                 && page.bases.iter().any(|name| {
                     matches!(
                         self.bases.get(name),
@@ -270,7 +298,7 @@ impl ShadowPageSource {
                 .ok_or(PayloadError::InvalidDescriptor)?;
             if let Some(key) = key.filter(|&key| self.includes(key) && record.marker.is_none()) {
                 items.push((key, record.pose, ordinal));
-            } else if !self.opaque_only {
+            } else if self.opaque.is_none() {
                 unresolved += 1;
             }
         }

@@ -136,12 +136,6 @@ impl ShadowOverlayView {
         Self::current(world, view)
     }
 
-    /// The single stock depth layer while this prepared view identity is current.
-    /// Retrieving the texture view preserves the attachment's first-clear state.
-    pub fn stock_depth_view(&self, world: &World) -> Option<TextureView> {
-        self.prepared_depth_view(world).cloned()
-    }
-
     fn prepared_depth_view<'w>(&self, world: &'w World) -> Option<&'w TextureView> {
         if Self::prepared(world, self.view).as_ref() != Some(self) {
             return None;
@@ -267,14 +261,13 @@ struct OverlayInputs<'w> {
     phase: &'w BinnedRenderPhase<Shadow>,
     opaque_draws: OpaqueDraws<'w>,
     layer: TextureView,
-    load: LoadOp<f32>,
     capture: Option<PreparedDirectCapture<'w, Shadow>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayAttachment {
     Private,
-    SeededStock,
+    Stock,
 }
 
 /// Same-frame partition for one exact stock view and atlas generation.
@@ -505,6 +498,7 @@ impl PreparedShadowOverlay {
             target,
             inputs,
             started,
+            |_| {},
             observe,
         );
         if let Some(span) = span {
@@ -530,19 +524,22 @@ impl PreparedShadowOverlay {
             encoder,
             target,
             OverlayAttachment::Private,
+            |_| {},
             observe,
         )
     }
 
-    /// Append the complementary draws after seeding this view's entire stock layer
-    /// in the same disposable encoder inside an [`crate::EarlyShadowDepthReplacement`].
-    /// Discard the encoder on any failure. Only the early pass commits the initial store.
-    pub fn stage_stock_residual(
+    /// Clear the stock layer, draw its static seed, then draw the current residual in one pass.
+    /// `seed` must preserve the full viewport and scissor for the residual. The command
+    /// census starts after the seed. Discard the encoder on any failure inside the
+    /// [`crate::EarlyShadowDepthReplacement`] callback.
+    pub fn stage_stock_replacement<'pass>(
         &self,
-        world: &World,
+        world: &'pass World,
         device: &RenderDevice,
-        encoder: &mut CommandEncoder,
+        encoder: &'pass mut CommandEncoder,
         target: ShadowOverlayTarget<'_>,
+        seed: impl FnOnce(&mut TrackedRenderPass<'pass>),
         observe: impl FnMut(ShadowOverlaySpan<'_>),
     ) -> (u64, Result<EncodedShadowOverlay, ShadowOverlayError>) {
         self.stage_to(
@@ -550,18 +547,21 @@ impl PreparedShadowOverlay {
             device,
             encoder,
             target,
-            OverlayAttachment::SeededStock,
+            OverlayAttachment::Stock,
+            seed,
             observe,
         )
     }
 
-    fn stage_to(
+    #[allow(clippy::too_many_arguments)]
+    fn stage_to<'pass>(
         &self,
-        world: &World,
+        world: &'pass World,
         device: &RenderDevice,
-        encoder: &mut CommandEncoder,
+        encoder: &'pass mut CommandEncoder,
         target: ShadowOverlayTarget<'_>,
         attachment: OverlayAttachment,
+        seed: impl FnOnce(&mut TrackedRenderPass<'pass>),
         observe: impl FnMut(ShadowOverlaySpan<'_>),
     ) -> (u64, Result<EncodedShadowOverlay, ShadowOverlayError>) {
         let started = Instant::now();
@@ -569,7 +569,7 @@ impl PreparedShadowOverlay {
             Ok(inputs) => inputs,
             Err(error) => return (0, Err(error)),
         };
-        self.record(world, device, encoder, target, inputs, started, observe)
+        self.record(world, device, encoder, target, inputs, started, seed, observe)
     }
 
     fn encode_inputs<'w>(
@@ -585,7 +585,7 @@ impl PreparedShadowOverlay {
         }
         let stock_layer = self.view.prepared_depth_view(world).ok_or(STALE)?;
         let targets_stock = target.texture.id() == self.view.stock_texture;
-        if targets_stock != (attachment == OverlayAttachment::SeededStock)
+        if targets_stock != (attachment == OverlayAttachment::Stock)
             || !self.view.matches_target_layout(target.texture)
         {
             return Err(ShadowOverlayError::IncompatibleTarget);
@@ -628,38 +628,35 @@ impl PreparedShadowOverlay {
         if started.elapsed() >= target.cpu_budget {
             return Err(ShadowOverlayError::CpuBudgetExhausted);
         }
-        let (layer, load) = match attachment {
-            OverlayAttachment::Private => (
-                target.texture.create_view(&TextureViewDescriptor {
-                    label: Some("private stock shadow overlay layer"),
-                    dimension: Some(TextureViewDimension::D2),
-                    aspect: TextureAspect::DepthOnly,
-                    base_array_layer: self.view.layer,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                }),
-                LoadOp::Clear(0.),
-            ),
-            OverlayAttachment::SeededStock => (stock_layer.clone(), LoadOp::Load),
+        let layer = match attachment {
+            OverlayAttachment::Private => target.texture.create_view(&TextureViewDescriptor {
+                label: Some("private stock shadow overlay layer"),
+                dimension: Some(TextureViewDimension::D2),
+                aspect: TextureAspect::DepthOnly,
+                base_array_layer: self.view.layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            }),
+            OverlayAttachment::Stock => stock_layer.clone(),
         };
         Ok(OverlayInputs {
             phase,
             opaque_draws,
             layer,
-            load,
             capture,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record(
+    fn record<'pass>(
         &self,
-        world: &World,
+        world: &'pass World,
         device: &RenderDevice,
-        encoder: &mut CommandEncoder,
+        encoder: &'pass mut CommandEncoder,
         target: ShadowOverlayTarget<'_>,
-        inputs: OverlayInputs<'_>,
+        inputs: OverlayInputs<'pass>,
         started: Instant,
+        seed: impl FnOnce(&mut TrackedRenderPass<'pass>),
         mut observe: impl FnMut(ShadowOverlaySpan<'_>),
     ) -> (u64, Result<EncodedShadowOverlay, ShadowOverlayError>) {
         let ShadowOverlayTarget {
@@ -677,7 +674,7 @@ impl PreparedShadowOverlay {
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
                     view: &inputs.layer,
                     depth_ops: Some(Operations {
-                        load: inputs.load,
+                        load: LoadOp::Clear(0.),
                         store: StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -687,6 +684,7 @@ impl PreparedShadowOverlay {
                 multiview_mask: None,
             }),
         );
+        seed(&mut pass);
         pass.start_draw_census();
         let mut ordinal = 0;
         let mut excluded = 0;

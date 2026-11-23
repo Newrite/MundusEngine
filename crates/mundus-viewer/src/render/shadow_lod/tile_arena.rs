@@ -4,7 +4,8 @@ use super::{
     tile_coverage::{TileGrid, WorldBounds},
     tile_geometry::{caster_instance, local_caster_bounds},
     tile_payload::{
-        CasterAlpha, CasterGeometry, PayloadError, ShadowPagePayloads, ShadowPageSource,
+        CasterAlpha, CasterGeometry, OpaqueCasters, PayloadError, ShadowPagePayloads,
+        ShadowPageSource,
     },
 };
 use mundus_world::{MeshGeometry, MipTail, PlacementPageId, PlacementPages, TextureLayout};
@@ -127,12 +128,13 @@ pub fn build_caster_upload(
     apron: u32,
     limits: ArenaLimits,
     variants: &[MeshVariantRequest],
-    opaque_only: bool,
+    opaque: Option<OpaqueCasters<'_>>,
     cancel: &AtomicBool,
 ) -> Result<CasterArenaUpload, ArenaError> {
     let source = ShadowPageSource::from_pages(placements.clone())?;
-    let source = if opaque_only {
-        source.only_opaque_meshes()
+    let opaque_only = opaque.is_some();
+    let source = if let Some(casters) = opaque {
+        source.only_opaque_meshes(casters)
     } else {
         source
     };

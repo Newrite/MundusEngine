@@ -12,14 +12,16 @@ use bevy::{
     render::{
         diagnostic::RawGpuPassSpans,
         render_phase::ViewBinnedRenderPhases,
-        render_resource::{CommandEncoderDescriptor, Texture, TextureId, TextureView},
+        render_resource::{
+            BindGroup, CommandEncoderDescriptor, RenderPipeline, Texture, TextureId, TextureView,
+        },
         renderer::{RenderContext, RenderDevice, RenderQueue},
     },
 };
 use std::time::{Duration, Instant};
 
 pub(super) struct StockResolve {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: RenderPipeline,
     table: wgpu::Buffer,
     cascade: wgpu::Buffer,
     uploaded_table: Option<ReceiverTable>,
@@ -79,7 +81,7 @@ impl StockResolve {
             })
         };
         Some(Self {
-            pipeline,
+            pipeline: pipeline.into(),
             table: create(
                 "Mundus tiled C3 receiver table",
                 table_bytes,
@@ -103,7 +105,7 @@ impl StockResolve {
         depth: &TextureView,
         world_from_clip: Mat4,
         size: [u32; 2],
-    ) -> (wgpu::BindGroup, usize) {
+    ) -> (BindGroup, usize) {
         let mut cascade = [0; 80];
         for (word, value) in cascade
             .chunks_exact_mut(4)
@@ -149,7 +151,7 @@ impl StockResolve {
                     },
                 ],
             });
-        (bind_group, upload_bytes)
+        (bind_group.into(), upload_bytes)
     }
 }
 
@@ -159,7 +161,7 @@ pub(super) struct StockFrame {
     submission: u64,
     pass: PreparedShadowOverlay,
     stock: Texture,
-    inputs: wgpu::BindGroup,
+    inputs: BindGroup,
     tile_count: u32,
     deadline: Duration,
 }
@@ -326,9 +328,6 @@ fn record(world: &World, shadow: Entity, ctx: &mut RenderContext) -> bool {
     let Some(resolve) = lane.stock_resolve.as_ref() else {
         return false;
     };
-    let Some(target) = view.stock_depth_view(world) else {
-        return false;
-    };
     let started = Instant::now();
     let models = world.resource::<StaticMeshInstanceBuffers>();
     if !frame.pass.source_claims().all(|(entity, expected)| {
@@ -340,30 +339,10 @@ fn record(world: &World, shadow: Entity, ctx: &mut RenderContext) -> bool {
     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
         label: Some("Mundus tiled C3 replacement"),
     });
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Mundus tiled C3 resolve"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &target,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&resolve.pipeline);
-        pass.set_bind_group(0, &frame.inputs, &[]);
-        pass.draw(0..6, 0..frame.tile_count);
-    }
     let Some(cpu_budget) = frame.deadline.checked_sub(started.elapsed()) else {
         return false;
     };
-    let (attempted, receipt) = frame.pass.stage_stock_residual(
+    let (attempted, receipt) = frame.pass.stage_stock_replacement(
         world,
         &device,
         &mut encoder,
@@ -373,6 +352,11 @@ fn record(world: &World, shadow: Entity, ctx: &mut RenderContext) -> bool {
             cpu_budget,
             timestamps: None,
             resolve_rigid: lane.resolve_rigid,
+        },
+        |pass| {
+            pass.set_render_pipeline(&resolve.pipeline);
+            pass.set_bind_group(0, &frame.inputs, &[]);
+            pass.draw(0..6, 0..frame.tile_count);
         },
         |_| {},
     );

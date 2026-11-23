@@ -5,6 +5,7 @@ use super::{
     tile_arena::{ArenaError, ArenaLimits, CasterArenaUpload, build_caster_upload},
     tile_atlas_gpu::TileCapture,
     tile_coverage::TileGrid,
+    tile_payload::OpaqueCasters,
     tile_producer::PackedTileProducer,
     tile_transfer::WriteBudget,
     tile_upload::{ArenaUploader, CasterArena},
@@ -34,8 +35,8 @@ use std::{
 #[path = "tile_runtime_optics.rs"]
 mod optics;
 
-pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
-    app.insert_resource(Build::new(settings))
+pub(super) fn install(app: &mut App, settings: CookedShadowUpload, mesh_ids: &[String]) {
+    app.insert_resource(Build::new(settings, mesh_ids.into()))
         .add_systems(Update, prepare_scene);
     app.sub_app_mut(RenderApp)
         .insert_resource(Upload {
@@ -87,6 +88,7 @@ impl PartialEq for Scene {
 #[derive(Resource)]
 struct Build {
     settings: CookedShadowUpload,
+    mesh_ids: Arc<[String]>,
     wanted: Option<Scene>,
     attempted: Option<Scene>,
     job: Option<Job>,
@@ -98,9 +100,10 @@ struct Build {
 }
 
 impl Build {
-    fn new(settings: CookedShadowUpload) -> Self {
+    fn new(settings: CookedShadowUpload, mesh_ids: Arc<[String]>) -> Self {
         Self {
             settings,
+            mesh_ids,
             wanted: None,
             attempted: None,
             job: None,
@@ -212,10 +215,11 @@ fn prepare_scene(
     let source = wanted.placements.clone();
     let direction = rays.map(f64::from);
     let variants = super::depth_probe::arena_mesh_variants();
-    let opaque_only = settings
+    let opaque = settings
         .raster
         .and_then(|raster| raster.receiver)
-        .is_some_and(|receiver| receiver.replace_stock_c3);
+        .filter(|receiver| receiver.replace_stock_c3);
+    let mesh_ids = build.mesh_ids.clone();
     let task = IoTaskPool::get().spawn(async move {
         let grid = TileGrid::new(
             direction,
@@ -234,7 +238,12 @@ fn prepare_scene(
                 tile_links: u64::from(settings.tile_links.get()),
             },
             variants,
-            opaque_only,
+            opaque.map(|receiver| OpaqueCasters {
+                mesh_ids: &mesh_ids,
+                pages: receiver
+                    .replacement_pages
+                    .map(|bounds| [bounds.min, bounds.max]),
+            }),
             &worker_cancel,
         )
     });
