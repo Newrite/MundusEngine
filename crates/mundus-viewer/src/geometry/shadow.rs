@@ -691,6 +691,7 @@ mod tests {
                         bytes: stream.range_size(tier).1,
                         origin: Owner::Visible,
                         owner: Owner::Visible,
+                        authored_bytes_current: true,
                     };
                     let mesh = stream.add_decoded_mesh(
                         &mut world.resource_mut::<Assets<Mesh>>(),
