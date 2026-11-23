@@ -116,6 +116,8 @@ pub struct Overrides {
     exterior_water: Option<ExteriorWater>,
     #[serde(deserialize_with = "optional_object")]
     exterior_shadows: Option<ExteriorShadows>,
+    #[serde(deserialize_with = "optional_object")]
+    local_spot_shadows: Option<LocalSpotShadows>,
     #[serde(deserialize_with = "specified")]
     static_shadow_lod: Option<StaticShadowLod>,
     #[serde(deserialize_with = "object")]
@@ -249,6 +251,17 @@ pub struct ExteriorView {
     pub atmosphere: Option<ExteriorAtmosphere>,
     pub water: Option<ExteriorWater>,
     pub shadows: Option<ExteriorShadows>,
+}
+
+#[derive(Resource, Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSpotShadows {
+    pub active_depth_bytes: u64,
+    pub selection_budget_us: NonZeroU64,
+    pub minimum_residency_ms: u64,
+    pub priority_margin: f32,
+    #[serde(default)]
+    pub receipts: bool,
 }
 
 impl ExteriorView {
@@ -467,6 +480,7 @@ pub struct Settings {
     pub resolution: WindowResolution,
     pub present_mode: PresentMode,
     pub exterior_view: ExteriorView,
+    pub local_spot_shadows: Option<LocalSpotShadows>,
     pub terrain_colors: BTreeMap<u16, [f32; 3]>,
     pub terrain_grass: Option<TerrainGrass>,
     pub load_delay: Duration,
@@ -624,6 +638,7 @@ impl Overrides {
                 water: self.exterior_water.or(file.exterior_water),
                 shadows: self.exterior_shadows.or(file.exterior_shadows),
             },
+            local_spot_shadows: self.local_spot_shadows.or(file.local_spot_shadows),
             static_shadow_lod: self.static_shadow_lod.or(file.static_shadow_lod),
             terrain_colors,
             terrain_grass: self.terrain_grass.or(file.terrain_grass),
@@ -874,6 +889,11 @@ impl Overrides {
                 .into());
             }
         }
+        if let Some(policy) = settings.local_spot_shadows
+            && !(0.0..=1.0).contains(&policy.priority_margin)
+        {
+            return Err("local_spot_shadows.priority_margin must be finite and in [0, 1]".into());
+        }
         if let Some(grass) = settings.terrain_grass {
             if grass
                 .radius_meters
@@ -1010,6 +1030,26 @@ mod tests {
     use super::*;
     use crate::parse_args;
     use std::ffi::OsString;
+
+    #[test]
+    fn local_spot_shadows_are_opt_in_and_allow_zero_depth_only() {
+        let resolve = |json: &[u8]| Overrides::from_json(json).unwrap().resolve(None, false, false);
+        assert!(resolve(br#"{}"#).unwrap().local_spot_shadows.is_none());
+        let zero_depth = br#"{"local_spot_shadows":{
+            "active_depth_bytes":0,"selection_budget_us":100,"minimum_residency_ms":0,
+            "priority_margin":0.15}}"#;
+        let policy = resolve(zero_depth).unwrap().local_spot_shadows.unwrap();
+        assert_eq!(policy.active_depth_bytes, 0);
+        assert!(!policy.receipts);
+        let no_work = br#"{"local_spot_shadows":{
+            "active_depth_bytes":0,"selection_budget_us":0,"minimum_residency_ms":0,
+            "priority_margin":0.15}}"#;
+        assert!(Overrides::from_json(no_work).is_err());
+        let invalid_margin = br#"{"local_spot_shadows":{
+            "active_depth_bytes":0,"selection_budget_us":100,"minimum_residency_ms":0,
+            "priority_margin":1.5}}"#;
+        assert!(resolve(invalid_margin).is_err());
+    }
 
     #[test]
     fn stable_aerial_rays_are_an_independent_opt_in() {

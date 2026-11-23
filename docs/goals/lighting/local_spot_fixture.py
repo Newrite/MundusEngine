@@ -1,0 +1,116 @@
+"""Generate matched spotlight shadow controls through the authored world format."""
+
+import argparse
+from copy import deepcopy
+import json
+from pathlib import Path
+
+
+SOURCE = Path(__file__).resolve().parents[3] / "data" / "volumetric-spot-lab"
+INDEX_KEY = "world/portal-lab/index.json"
+SCENE_KEY = "world/volumetric-spot-lab/spaces/witness.json"
+WORLD = "local-shadow-priority"
+PLANE_BYTES = 2048 * 2048 * 4
+
+
+def pose(x, y, z, backwards=False):
+    return {
+        "translation": [x, y, z],
+        "rotation": [0, 1, 0, 0] if backwards else [0, 0, 0, 1],
+    }
+
+
+def write_json(root, key, content):
+    path = root / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(content, indent=2) + "\n", encoding="utf-8")
+
+
+def make_fixture(target, spawn, rooms, fog=False):
+    index = json.loads((SOURCE / INDEX_KEY).read_text(encoding="utf-8"))
+    scene = json.loads((SOURCE / SCENE_KEY).read_text(encoding="utf-8"))
+    index["id"] = WORLD
+    index["spawn"] = {"space": rooms[0], "pose": spawn}
+    index["base_objects"][1]["geometry"]["primitive"]["size"] = [1, 0.2, 2]
+    bounds = index["spaces"][0]["bounds"]
+    index["spaces"] = []
+    for room in rooms:
+        scene_key = f"world/{WORLD}/spaces/{room}.json"
+        index["spaces"].append({"id": room, "scene": scene_key, "bounds": bounds})
+        room_scene = deepcopy(scene)
+        room_scene["space"] = room
+        room_scene["placements"] = [scene["placements"][0]]
+        lights = []
+        for name, x in (("west", -4), ("east", 4)):
+            room_scene["placements"].append(
+                {"id": f"roof-{name}", "base": "roof", "pose": pose(x, 3.4, -6.1)}
+            )
+            lights.append({
+                "id": name,
+                "position": [x, 4.6, -2],
+                "direction": [0, -0.29, -1],
+                "color": [1, 0.64, 0.4] if room == "room-b" else [1, 1, 1],
+                "lumens": 120_000,
+                "range_meters": 13.2,
+                "inner_angle_degrees": 11,
+                "outer_angle_degrees": 15,
+                "shadows": True,
+                "volumetric": fog and name == "west",
+            })
+        write_json(target, scene_key, room_scene)
+        write_json(target, f"local-lights/{room}.json", {
+            "version": 1,
+            "space": room,
+            "spot_lights": lights,
+        })
+    if len(rooms) == 2:
+        # Both local +Z axes point along world -Z into their respective rooms.
+        index["portals"] = [{
+            "id": "spot-priority-portal",
+            "a": {"space": rooms[0], "pose": pose(0, 1.7, 1.5, backwards=True)},
+            "b": {"space": rooms[1], "pose": pose(0, 1.7, 1.5, backwards=True)},
+            "frame_half_size": [1.3, 1.6],
+            "half_size": [1.1, 1.45],
+        }]
+    write_json(target, INDEX_KEY, index)
+
+
+def prepare(directory):
+    directory.mkdir(parents=True, exist_ok=False)
+    make_fixture(directory / "left", pose(-2.8, 1.7, 0), ["room-a"])
+    make_fixture(directory / "right", pose(2.8, 1.7, 0), ["room-a"])
+    make_fixture(directory / "backwards", pose(0, 1.7, 0, backwards=True), ["room-a"])
+    make_fixture(directory / "portal", pose(0, 1.7, -1), ["room-a", "room-b"])
+    make_fixture(directory / "fog", pose(-2.8, 1.7, 0), ["room-a"], fog=True)
+    settings = {
+        "window": {"resolution": [1280, 720], "present_mode": "auto_vsync"},
+        "exterior_atmosphere": {"exposure_ev100": 8.0},
+        "load_delay_ms": 180,
+    }
+    write_json(directory, "stock.json", settings)
+    for name, planes in (("zero-plane", 0), ("one-plane", 1), ("two-planes", 2)):
+        settings["local_spot_shadows"] = {
+            "active_depth_bytes": planes * PLANE_BYTES,
+            "selection_budget_us": 100,
+            "minimum_residency_ms": 150,
+            "priority_margin": 0.15,
+            "receipts": True,
+        }
+        write_json(directory, f"{name}.json", settings)
+    settings["local_spot_shadows"]["active_depth_bytes"] = PLANE_BYTES
+    settings["lighting"] = {"volumetric_fog": {
+        "enabled": True,
+        "steps": 32,
+        "distance_meters": 20,
+        "extinction_per_meter": 0.075,
+        "scattering_albedo": 0.85,
+        "anisotropy": 0.0,
+        "local_light_budget": 1,
+    }}
+    write_json(directory, "one-plane-fog.json", settings)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    prepare(parser.parse_args().directory)

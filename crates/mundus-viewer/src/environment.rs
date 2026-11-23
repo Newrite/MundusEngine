@@ -89,9 +89,12 @@ pub fn sunlight(sun: &Sun, exterior: ExteriorView) -> impl Bundle {
     )
 }
 
-pub(crate) fn spotlight(spot: &AuthoredSpotLight) -> impl Bundle {
+pub(crate) fn spotlight(spot: &AuthoredSpotLight, managed_shadow: bool) -> impl Bundle {
     let [r, g, b] = spot.color;
-    let direction = Vec3::from_array(spot.direction).as_dvec3().normalize().as_vec3();
+    let direction = Vec3::from_array(spot.direction)
+        .as_dvec3()
+        .normalize()
+        .as_vec3();
     (
         Name::new(spot.id.clone()),
         AuthoredShadows(spot.shadows),
@@ -101,8 +104,10 @@ pub(crate) fn spotlight(spot: &AuthoredSpotLight) -> impl Bundle {
             range: spot.range_meters,
             inner_angle: spot.inner_angle_degrees.to_radians(),
             outer_angle: spot.outer_angle_degrees.to_radians(),
-            shadow_maps_enabled: spot.shadows,
-            shadow_map_near_z: SpotLight::default().shadow_map_near_z.min(spot.range_meters * 0.1),
+            shadow_maps_enabled: spot.shadows && !managed_shadow,
+            shadow_map_near_z: SpotLight::default()
+                .shadow_map_near_z
+                .min(spot.range_meters * 0.1),
             ..default()
         },
         Transform::IDENTITY
