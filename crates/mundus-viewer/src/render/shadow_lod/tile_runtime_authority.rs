@@ -1,7 +1,10 @@
 //! Live validity of the entire immutable packed writer domain.
 
-use super::{super::tile_payload::CasterAlpha, Early, Upload};
-use crate::{geometry::MeshStream, stream::Stream, texture::TextureStream};
+use super::{Early, Upload};
+use crate::{
+    geometry::MeshStream, render::shadow_lod::tile_payload::CasterAlpha, stream::Stream,
+    texture::TextureStream,
+};
 use bevy::{
     camera::{
         primitives::Aabb,
