@@ -185,15 +185,29 @@ pub(super) struct Submission {
     main_table: Option<u64>,
     owner_failure: Option<GrassWitnessReason>,
     inactive_cameras: HashSet<Entity>,
+    no_grass_cameras: HashSet<Entity>,
     pub(super) prepared: bool,
     pub(super) all_views_generated: bool,
 }
 
 impl Submission {
-    fn record_camera(&mut self, camera: &Camera, entity: Entity) {
+    fn record_camera(&mut self, camera: &Camera, entity: Entity, no_grass: bool) {
         if !camera.is_active {
             self.inactive_cameras.insert(entity);
         }
+        if no_grass {
+            self.no_grass_cameras.insert(entity);
+        }
+    }
+
+    fn camera_without_grass(
+        &self,
+        entity: Entity,
+        extracted_no_grass: bool,
+        has_buffers: bool,
+        has_groups: bool,
+    ) -> bool {
+        extracted_no_grass && !has_buffers && !has_groups && self.no_grass_cameras.contains(&entity)
     }
 
     fn restart(&mut self, world: WorldId) -> bool {
@@ -202,6 +216,7 @@ impl Submission {
         self.main_table = None;
         self.owner_failure = None;
         self.inactive_cameras.clear();
+        self.no_grass_cameras.clear();
         self.prepared = false;
         self.all_views_generated = false;
         let Some(next) = self.sequence.checked_add(1) else {
@@ -261,7 +276,7 @@ fn begin(
         Res<Assets<Image>>,
         Res<Assets<Mesh>>,
     )>,
-    cameras: Extract<Query<(&Camera, RenderEntity), With<Camera3d>>>,
+    cameras: Extract<Query<(&Camera, RenderEntity, Has<NoGrass>), With<Camera3d>>>,
     owners: Extract<
         Query<(
             Ref<GrassField>,
@@ -392,13 +407,13 @@ fn begin(
             return;
         }
     }
-    for (camera, render_entity) in &cameras {
+    for (camera, render_entity, no_grass) in &cameras {
         if start.elapsed() >= join.budget {
             frame.owner_failure = Some(R::Deadline("camera_join", Some(render_entity)));
             trace!("grass clearance deadline while joining camera activation");
             return;
         }
-        frame.record_camera(camera, render_entity);
+        frame.record_camera(camera, render_entity, no_grass);
     }
     if start.elapsed() < join.budget {
         frame.owners = Some(tables.version);
@@ -615,6 +630,11 @@ impl GrassDisjointness<'_, '_> {
                 groups.is_some(),
                 view.map(|v| v.viewport)
             );
+            // Preparation and queueing exclude NoGrass. A surviving buffer or
+            // bind group still needs inspection, even if the camera just opted out.
+            if frame.camera_without_grass(entity, disabled, buffers.is_some(), groups.is_some()) {
+                continue;
+            }
             let (Some(buffers), Some(groups), Some(view)) = (buffers, groups, view) else {
                 return Err(R::UnpreparedView(entity));
             };
@@ -804,7 +824,7 @@ mod submission_tests {
             .id();
         let mut frame = Submission::default();
         assert!(frame.restart(world.id()));
-        frame.record_camera(world.get::<Camera>(eye).unwrap(), eye);
+        frame.record_camera(world.get::<Camera>(eye).unwrap(), eye, false);
         let inactive = frame.inactive_cameras.contains(&eye);
         assert!(dormant_shell(inactive, false, false, false, false, false));
         for i in 0..5 {
@@ -817,7 +837,7 @@ mod submission_tests {
         }
         assert!(frame.restart(world.id()));
         world.get_mut::<Camera>(eye).unwrap().is_active = true;
-        frame.record_camera(world.get::<Camera>(eye).unwrap(), eye);
+        frame.record_camera(world.get::<Camera>(eye).unwrap(), eye, false);
         // Even the first extraction of a reactivated view with no prepared
         // bindings must hold the proof.
         assert!(!dormant_shell(
@@ -828,6 +848,39 @@ mod submission_tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn disabled_camera_requires_current_opt_out_and_no_grass_producer_state() {
+        let mut world = World::new();
+        let mirror = world.spawn((Camera3d::default(), NoGrass)).id();
+        let eye = world.spawn(Camera3d::default()).id();
+        let mut frame = Submission::default();
+        assert!(frame.restart(world.id()));
+        frame.record_camera(
+            world.get::<Camera>(mirror).unwrap(),
+            mirror,
+            world.get::<NoGrass>(mirror).is_some(),
+        );
+        frame.record_camera(world.get::<Camera>(eye).unwrap(), eye, false);
+        assert!(world.get::<Camera>(mirror).unwrap().is_active);
+        assert!(frame.camera_without_grass(mirror, true, false, false));
+        assert!(!frame.camera_without_grass(mirror, false, false, false));
+        assert!(!frame.camera_without_grass(mirror, true, true, false));
+        assert!(!frame.camera_without_grass(mirror, true, false, true));
+        assert!(!frame.camera_without_grass(mirror, true, true, true));
+        assert!(!frame.camera_without_grass(eye, true, false, false));
+
+        assert!(frame.restart(world.id()));
+        // A stale render marker alone cannot stand in for the current receipt.
+        assert!(!frame.camera_without_grass(mirror, true, false, false));
+        world.entity_mut(mirror).remove::<NoGrass>();
+        frame.record_camera(
+            world.get::<Camera>(mirror).unwrap(),
+            mirror,
+            world.get::<NoGrass>(mirror).is_some(),
+        );
+        assert!(!frame.camera_without_grass(mirror, true, false, false));
     }
 
     #[test]
