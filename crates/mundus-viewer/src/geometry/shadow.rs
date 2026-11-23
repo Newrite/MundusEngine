@@ -11,7 +11,35 @@ use bevy::{
     light::Cascades,
     render::{occlusion_culling::OcclusionCulling, view::NoIndirectDrawing},
 };
-use std::collections::BTreeSet;
+use mundus_world::Bounds;
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// Revocable bounds authority for one rigid tier inserted from validated cooked bytes.
+#[derive(Clone)]
+pub(crate) struct CookedMeshBounds(Arc<CookedMeshBoundsGeneration>);
+
+struct CookedMeshBoundsGeneration {
+    tier: Tier,
+    bounds: Bounds,
+    current: AtomicBool,
+}
+
+impl CookedMeshBounds {
+    pub(crate) fn is_current(&self) -> bool {
+        self.0.current.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bounds(&self) -> Option<Bounds> {
+        self.is_current().then_some(self.0.bounds)
+    }
+
+    pub(crate) fn same_asset(&self, other: &Self) -> bool {
+        self.0.tier.slot == other.0.tier.slot
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Owner {
@@ -61,6 +89,13 @@ pub(super) struct Prefetch {
 
 pub(crate) type PairedIndices = (AssetId<Mesh>, Arc<[u32]>);
 
+pub(crate) fn enable_cooked_bounds(app: &mut App) {
+    app.world_mut()
+        .resource_mut::<MeshStream>()
+        .cooked_bounds
+        .get_or_insert_with(HashMap::new);
+}
+
 pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
     if policy.has_paired_mask() {
         let mut meshes = app.world_mut().resource_mut::<MeshStream>();
@@ -92,9 +127,11 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
         meshes.shadow.paired_c2 = paired_c2;
         meshes.shadow.paired_c3 = paired_c3;
         meshes.shadow.paired_mirror_c3 = paired_mirror_c3;
+    }
+    if policy.has_paired_mask() || app.world().resource::<MeshStream>().cooked_bounds.is_some() {
         app.add_systems(
             PostUpdate,
-            invalidate_modified_card_mesh.after(bevy::asset::AssetEventSystems),
+            invalidate_modified_shadow_mesh.after(bevy::asset::AssetEventSystems),
         );
     }
     if policy.prefetch_gpu_bytes == 0 {
@@ -121,18 +158,70 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
     );
 }
 
-fn invalidate_modified_card_mesh(
+fn invalidate_modified_shadow_mesh(
     mut events: MessageReader<AssetEvent<Mesh>>,
     mut meshes: ResMut<MeshStream>,
 ) {
     for event in events.read() {
         if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
             meshes.shadow.paired_indices.remove(&id);
+            meshes.revoke_cooked_bounds(id);
         }
     }
 }
 
 impl MeshStream {
+    pub(super) fn add_decoded_mesh(
+        &mut self,
+        meshes: &mut Assets<Mesh>,
+        tier: Tier,
+        mesh: Mesh,
+    ) -> Handle<Mesh> {
+        let handle = meshes.add(mesh);
+        let asset = &self.index.meshes[tier.slot];
+        if let Some(receipts) = self.cooked_bounds.as_mut()
+            && asset.skin.is_none()
+        {
+            let old = receipts.insert(
+                handle.id(),
+                CookedMeshBounds(Arc::new(CookedMeshBoundsGeneration {
+                    tier,
+                    bounds: asset.bounds,
+                    current: AtomicBool::new(true),
+                })),
+            );
+            debug_assert!(
+                old.is_none(),
+                "validated decode allocates a new mesh handle"
+            );
+            if let Some(old) = old {
+                old.0.current.store(false, Ordering::Release);
+            }
+        }
+        handle
+    }
+
+    pub(super) fn revoke_cooked_bounds(&mut self, id: AssetId<Mesh>) {
+        if let Some(receipt) = self
+            .cooked_bounds
+            .as_mut()
+            .and_then(|receipts| receipts.remove(&id))
+        {
+            receipt.0.current.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn cooked_shadow_bounds(
+        &self,
+    ) -> impl Iterator<Item = (AssetId<Mesh>, CookedMeshBounds)> + '_ {
+        self.shadow_capture_tiers()
+            .filter_map(|(id, slot, level, _)| {
+                let receipt = self.cooked_bounds.as_ref()?.get(&id)?;
+                (receipt.0.tier == Tier { slot, level } && receipt.is_current())
+                    .then(|| (id, receipt.clone()))
+            })
+    }
+
     pub(crate) fn paired_shadow_indices(&self) -> Option<PairedIndices> {
         self.paired_indices_for(self.shadow.paired_tier?)
     }
@@ -541,7 +630,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(stream)
             .add_message::<AssetEvent<Mesh>>()
-            .add_systems(Update, invalidate_modified_card_mesh);
+            .add_systems(Update, invalidate_modified_shadow_mesh);
         for event in [AssetEvent::Modified { id }, AssetEvent::Removed { id }] {
             app.world_mut()
                 .resource_mut::<MeshStream>()
@@ -557,6 +646,120 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn expanded_vertices_revoke_cooked_bounds_until_a_fresh_decode() {
+        use bevy::asset::{AssetApp, AssetPlugin};
+
+        let fixture = mundus_world::WorldIndex::from_bytes(include_bytes!(
+            "../../../../data/portal-lab/world/portal-lab/index.json"
+        ))
+        .unwrap();
+        let asset = fixture
+            .meshes
+            .into_iter()
+            .find(|mesh| mesh.id == "sculpture")
+            .unwrap();
+        let bytes =
+            include_bytes!("../../../../data/portal-lab/world/portal-lab/meshes/sculpture.mesh");
+        let decode = || {
+            let range = asset.range(0).unwrap();
+            let geometry = asset
+                .decode_lod(0, &bytes[range.start as usize..range.end as usize])
+                .unwrap();
+            render_mesh(geometry).unwrap().mesh
+        };
+        let tier = Tier { slot: 0, level: 0 };
+        let mut stream = super::super::tests::stream();
+        Arc::make_mut(&mut stream.index).meshes[0] = asset.clone();
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .insert_resource(stream)
+            .add_systems(
+                PostUpdate,
+                invalidate_modified_shadow_mesh.after(bevy::asset::AssetEventSystems),
+            );
+        enable_cooked_bounds(&mut app);
+        let publish = |app: &mut App, mesh: Mesh| {
+            app.world_mut()
+                .resource_scope(|world, mut stream: Mut<MeshStream>| {
+                    let allocation = Reservation {
+                        tier,
+                        generation: 0,
+                        bytes: stream.range_size(tier).1,
+                        origin: Owner::Visible,
+                        owner: Owner::Visible,
+                    };
+                    let mesh = stream.add_decoded_mesh(
+                        &mut world.resource_mut::<Assets<Mesh>>(),
+                        tier,
+                        mesh,
+                    );
+                    let id = mesh.id();
+                    stream.live.insert(
+                        tier,
+                        Loaded {
+                            allocation,
+                            mesh,
+                            skin: None,
+                        },
+                    );
+                    id
+                })
+        };
+        let receipt = |app: &App, id| {
+            app.world()
+                .resource::<MeshStream>()
+                .cooked_shadow_bounds()
+                .find_map(|(handle, receipt)| (handle == id).then_some(receipt))
+        };
+
+        let id = publish(&mut app, decode());
+        app.update();
+        let saved = receipt(&app, id).expect("resident decoded bounds");
+        assert_eq!(saved.bounds(), Some(asset.bounds));
+        {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            let mut mesh = meshes.get_mut(id).unwrap();
+            let old_indices = mesh.indices().unwrap().len();
+            let VertexAttributeValues::Float32x3(values) =
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
+            else {
+                panic!("cooked positions")
+            };
+            let mut positions = values.clone();
+            positions[0][2] = asset.bounds.max[2] + 10.;
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+            assert_eq!(mesh.indices().unwrap().len(), old_indices);
+        }
+        app.update();
+        assert!(
+            saved.bounds().is_none(),
+            "in-flight receipt must be revoked"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<MeshStream>()
+                .shadow_capture_tiers()
+                .count(),
+            1
+        );
+        assert!(
+            receipt(&app, id).is_none(),
+            "cold proof must reject modified resident tier"
+        );
+
+        // A later registration event for the same handle cannot mint authority.
+        app.world_mut().write_message(AssetEvent::Added { id });
+        app.update();
+        assert!(receipt(&app, id).is_none());
+        let fresh = publish(&mut app, decode());
+        app.update();
+        assert_ne!(fresh, id);
+        assert_eq!(receipt(&app, fresh).unwrap().bounds(), Some(asset.bounds));
+        assert!(saved.bounds().is_none());
     }
 
     #[test]

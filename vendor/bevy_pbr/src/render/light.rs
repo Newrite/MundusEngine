@@ -3244,6 +3244,40 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 #[derive(Resource, Default)]
 pub struct ShadowPassTimeProbe(pub Option<(Entity, QuerySet)>);
 
+/// Validates a potentially occluded unbatchable draw in the current frame.
+pub trait ShadowDepthSeedProof: Send + Sync {
+    fn omitted_indices(&self, draws: &ShadowDepthSeedDraws<'_>, item: &Shadow) -> Option<u64>;
+}
+
+/// Receives a bounded slice of the actual ordinary stock shadow commands.
+pub trait ShadowDepthSeedObserver: Send + Sync {
+    fn observe(&self, world: &World, draws: &ShadowDepthSeedDraws<'_>, item: &Shadow) -> bool;
+    fn finish(&self, next_ordinal: u64, complete: bool, items: u32, elapsed: core::time::Duration);
+}
+
+pub enum ShadowDepthSeedWork {
+    Omit {
+        proof: Arc<dyn ShadowDepthSeedProof>,
+        revoke: bool,
+    },
+    Observe {
+        from: u64,
+        limit: core::time::Duration,
+        max_items: u32,
+        observer: Arc<dyn ShadowDepthSeedObserver>,
+    },
+}
+
+/// One current direct C3 shadow plan. The original phase must issue the
+/// required terrain prefix before candidate observation or omission.
+#[derive(Resource)]
+pub struct ShadowDepthSeedOmissions {
+    pub view: crate::ShadowOverlayView,
+    pub seed: Vec<u64>,
+    pub work: ShadowDepthSeedWork,
+    pub trace_each_frame: bool,
+}
+
 /// A common helper function to render a shadow map.
 fn view_shadow_pass<const IS_LATE: bool>(
     view_light_entity: Entity,
@@ -3390,7 +3424,99 @@ fn view_shadow_pass<const IS_LATE: bool>(
         Some(items) => {
             shadow_phase.render_observed(&mut render_pass, world, view_light_entity, items)
         }
-        None => shadow_phase.render(&mut render_pass, world, view_light_entity),
+        None => {
+            let plan = world
+                .get_resource::<ShadowDepthSeedOmissions>()
+                .filter(|plan| {
+                    !IS_LATE
+                        && static_depth.is_none()
+                        && clear
+                        && !occlusion_culling
+                        && matches!(footprint, Footprint::Full)
+                        && plan.view.view == view_light_entity
+                        && !plan.seed.is_empty()
+                });
+            if let Some(plan) = plan
+                && let Some(current) = ShadowDepthSeedDraws::new(world, &plan.view)
+            {
+                let start = std::time::Instant::now();
+                let mut revoked = 0_u64;
+                let mut next = 0;
+                let mut items = 0;
+                let mut elapsed = core::time::Duration::ZERO;
+                let mut stopped = false;
+                shadow_phase
+                    .render_with_depth_seed(
+                        &mut render_pass,
+                        world,
+                        view_light_entity,
+                        &plan.seed,
+                        |ordinal, item| match &plan.work {
+                            ShadowDepthSeedWork::Omit { proof, revoke } => {
+                                let indices = proof.omitted_indices(&current, item)?;
+                                if *revoke {
+                                    revoked += 1;
+                                    None
+                                } else {
+                                    Some(indices)
+                                }
+                            }
+                            ShadowDepthSeedWork::Observe {
+                                from,
+                                limit,
+                                max_items,
+                                observer,
+                            } => {
+                                if ordinal >= *from && !stopped {
+                                    stopped = items >= *max_items || elapsed >= *limit;
+                                    if !stopped {
+                                        let item_start = std::time::Instant::now();
+                                        stopped = !observer.observe(world, &current, item);
+                                        elapsed += item_start.elapsed();
+                                        items += 1;
+                                        next = ordinal + 1;
+                                    }
+                                }
+                                None
+                            }
+                        },
+                    )
+                    .map(|((draws, indices), prefix_verified)| {
+                        let encode_us = start.elapsed().as_micros() as u64;
+                        match &plan.work {
+                            ShadowDepthSeedWork::Observe { from, observer, .. }
+                                if prefix_verified =>
+                            {
+                                observer.finish(next.max(*from), !stopped, items, elapsed);
+                            }
+                            ShadowDepthSeedWork::Omit { revoke: true, .. } => {
+                                tracing::info!(
+                                    frame = plan.view.frame,
+                                    draws = revoked,
+                                    encode_us,
+                                    "stock C3 terrain omission revoked"
+                                );
+                            }
+                            ShadowDepthSeedWork::Omit { .. }
+                                if census
+                                    || plan.trace_each_frame
+                                    || plan.view.frame.is_multiple_of(60) =>
+                            {
+                                tracing::info!(
+                                    frame = plan.view.frame,
+                                    draws,
+                                    indices,
+                                    encode_us,
+                                    "stock C3 terrain omissions"
+                                );
+                            }
+                            _ => {}
+                        }
+                    })
+            } else {
+                shadow_phase.render(&mut render_pass, world, view_light_entity)
+            }
+        }
     };
     if defer_pipeline {
         render_pass.end_pipeline_deferral();

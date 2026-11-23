@@ -251,7 +251,7 @@ fn mask_vertex_offsets(
     .then_some((position.offset, uv.offset))
 }
 
-fn supported_raster(descriptor: &RenderPipelineDescriptor) -> bool {
+pub(crate) fn supported_raster(descriptor: &RenderPipelineDescriptor) -> bool {
     descriptor.primitive.topology == PrimitiveTopology::TriangleList
         && descriptor.primitive.front_face == FrontFace::Ccw
         && descriptor.primitive.polygon_mode == PolygonMode::Fill

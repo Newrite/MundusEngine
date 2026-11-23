@@ -14,7 +14,7 @@ use serde::{
 use std::{
     collections::BTreeMap,
     error::Error,
-    fmt, fs,
+    fmt, fs, io,
     marker::PhantomData,
     num::{NonZeroU32, NonZeroU64},
     path::Path,
@@ -415,6 +415,60 @@ impl Default for TerrainGrass {
             .expect("the default upstream grass buffer is nonempty"),
         }
     }
+}
+
+const C3_TERRAIN_OMISSION_POLICY: &str = "settings/c3-terrain-omission.json";
+const C3_TERRAIN_OMISSION_POLICY_BYTES: u64 = 64 << 10;
+
+/// Read the startup optimizer policy from the mounted world inputs.
+pub(crate) fn c3_terrain_omission_enabled(
+    world: &mundus_vfs::Vfs,
+    probe_pack: Option<&Path>,
+) -> Result<bool, Box<dyn Error>> {
+    use mundus_vfs::{Mount, Vfs};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Policy {
+        version: u32,
+        enabled: bool,
+    }
+
+    // The opt-in proof mount is settings-only. The world VFS still owns the
+    // exact input stamps used by cooked terrain and shadow derivatives.
+    let probe = probe_pack
+        .map(|path| Mount::packed(path).map(|mount| Vfs::new(vec![mount])))
+        .transpose()?;
+    let source = probe.as_ref().unwrap_or(world);
+    let len = match source.resource_len(C3_TERRAIN_OMISSION_POLICY) {
+        Ok(len) => len,
+        Err(error) if probe.is_none() && error.kind() == io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if len > C3_TERRAIN_OMISSION_POLICY_BYTES {
+        return Err(format!("{C3_TERRAIN_OMISSION_POLICY} exceeds 64 KiB").into());
+    }
+    let bytes = source
+        .read_range_exact_measured(
+            C3_TERRAIN_OMISSION_POLICY,
+            0..len,
+            C3_TERRAIN_OMISSION_POLICY_BYTES,
+        )?
+        .bytes;
+    let invalid = |error| format!("invalid {C3_TERRAIN_OMISSION_POLICY}: {error}");
+    let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+    let policy: Policy = object(&mut deserializer).map_err(invalid)?;
+    deserializer.end().map_err(invalid)?;
+    if policy.version != 1 {
+        return Err(format!(
+            "{C3_TERRAIN_OMISSION_POLICY} version {} is unsupported, expected 1",
+            policy.version
+        )
+        .into());
+    }
+    Ok(policy.enabled)
 }
 
 #[derive(Deserialize)]
@@ -1489,6 +1543,99 @@ mod tests {
                 options.flight_evidence.is_some(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn c3_terrain_omission_policy_defaults_off_and_follows_vfs_mount_precedence() {
+        use mundus_vfs::{Mount, Vfs, publish};
+
+        assert!(!c3_terrain_omission_enabled(&Vfs::new(vec![]), None).unwrap());
+        let work = tempfile::tempdir().unwrap();
+        let base = work.path().join("base");
+        let overlay = work.path().join("overlay");
+        fs::create_dir_all(base.join("settings")).unwrap();
+        fs::create_dir_all(overlay.join("settings")).unwrap();
+        fs::write(
+            base.join(C3_TERRAIN_OMISSION_POLICY),
+            br#"{"version":1,"enabled":false}"#,
+        )
+        .unwrap();
+        fs::write(
+            overlay.join(C3_TERRAIN_OMISSION_POLICY),
+            br#"{"version":1,"enabled":true}"#,
+        )
+        .unwrap();
+        let base = Mount::loose(&base).unwrap();
+        let overlay = Mount::loose(&overlay).unwrap();
+        assert!(c3_terrain_omission_enabled(&Vfs::new(vec![overlay.clone()]), None).unwrap());
+        let pack = work.path().join("pack");
+        publish(&Vfs::new(vec![overlay]), &pack).unwrap();
+        let packed = Mount::packed(&pack).unwrap();
+        assert!(
+            c3_terrain_omission_enabled(&Vfs::new(vec![base.clone(), packed.clone()]), None)
+                .unwrap()
+        );
+        assert!(!c3_terrain_omission_enabled(&Vfs::new(vec![packed, base]), None).unwrap());
+    }
+
+    #[test]
+    fn c3_terrain_omission_probe_mount_preserves_world_input_stamp() {
+        use mundus_vfs::{Mount, Vfs, publish};
+
+        let work = tempfile::tempdir().unwrap();
+        let world_source = work.path().join("world-source");
+        let settings_source = work.path().join("policy-source");
+        fs::create_dir_all(&world_source).unwrap();
+        fs::create_dir_all(settings_source.join("settings")).unwrap();
+        fs::write(world_source.join("terrain-input"), b"current terrain").unwrap();
+        fs::write(
+            settings_source.join(C3_TERRAIN_OMISSION_POLICY),
+            br#"{"version":1,"enabled":true}"#,
+        )
+        .unwrap();
+        let world_pack = work.path().join("world-pack");
+        let probe_pack = work.path().join("policy-pack");
+        publish(
+            &Vfs::new(vec![Mount::loose(&world_source).unwrap()]),
+            &world_pack,
+        )
+        .unwrap();
+        publish(
+            &Vfs::new(vec![Mount::loose(&settings_source).unwrap()]),
+            &probe_pack,
+        )
+        .unwrap();
+
+        let world = Vfs::new(vec![Mount::packed(&world_pack).unwrap()]);
+        let stamp = world.packed_input_digest("sun-horizon/").unwrap();
+        assert!(!c3_terrain_omission_enabled(&world, None).unwrap());
+        assert!(c3_terrain_omission_enabled(&world, Some(&probe_pack)).unwrap());
+        assert_eq!(world.packed_input_digest("sun-horizon/"), Some(stamp));
+        assert_eq!(world.read("terrain-input").unwrap(), b"current terrain");
+        assert!(c3_terrain_omission_enabled(&world, Some(&world_pack)).is_err());
+    }
+
+    #[test]
+    fn c3_terrain_omission_policy_requires_current_version_and_explicit_enable() {
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("settings")).unwrap();
+        let vfs = mundus_vfs::Vfs::new(vec![mundus_vfs::Mount::loose(source.path()).unwrap()]);
+        for invalid in [
+            r#"{"version":0,"enabled":true}"#,
+            r#"{"version":2,"enabled":true}"#,
+            r#"{"version":1}"#,
+            r#"{"enabled":true}"#,
+            r#"{"version":1,"enabled":"true"}"#,
+            r#"{"version":1,"enabled":true,"observer_us":2000}"#,
+            r#"[1,true]"#,
+            r#"{"version":1,"enabled":true} null"#,
+        ] {
+            fs::write(source.path().join(C3_TERRAIN_OMISSION_POLICY), invalid).unwrap();
+            assert!(
+                c3_terrain_omission_enabled(&vfs, None).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

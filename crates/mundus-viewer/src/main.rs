@@ -585,6 +585,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         user_dir.as_deref(),
         settings.texture_retention,
     )?;
+    let probe_policy_pack =
+        std::env::var_os("MUNDUS_C3_TERRAIN_OMISSION_PROBE_POLICY_PACK").map(PathBuf::from);
+    let terrain_omission = config::c3_terrain_omission_enabled(&vfs, probe_policy_pack.as_deref())?;
+    if terrain_omission && settings.static_shadow_lod.is_none() {
+        return Err("C3 terrain omission requires static_shadow_lod settings".into());
+    }
     let (quality, lighting) = config::quality::QualityProfile::open(
         &vfs,
         user_dir.as_deref(),
@@ -920,7 +926,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         output.is_some() || capture_spawn.is_some(),
     );
     if let Some(policy) = settings.static_shadow_lod {
-        render::shadow_lod::install(&mut app, policy);
+        render::shadow_lod::install(&mut app, policy, terrain_omission);
     }
     let restored_atlas = cooked_restore
         .map(|(config, upload, c2)| {

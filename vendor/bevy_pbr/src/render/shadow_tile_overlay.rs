@@ -1,19 +1,23 @@
 //! Replays the current directional shadow phase into a caller-owned depth array.
 //! An incomplete private pass is never a replacement for the stock attachment.
+use crate::render::mesh::supported_shadow_raster;
 use crate::{
     CORE_3D_SHADOW_MAP_FORMAT, DrawDepthOnlyPrepass, DrawPrepass, DrawShadowMesh,
-    ExtractedDirectionalLight, LightEntity, PairedShadowCards, PreparedMaterial,
-    PrepassViewBindGroup, RenderMaterialInstances, RenderMeshInstances, Shadow, ShadowDrawGeometry,
-    ShadowView, StandardMaterial, StaticInstanceDraw, StaticMeshInstanceBuffers,
-    StaticMeshShadowLods,
+    ExtractedDirectionalLight, LightEntity, PairedShadowCards,
+    PreparedMaterial, PrepassPipeline, PrepassViewBindGroup, RenderMaterialInstances,
+    RenderMeshInstances, Shadow, ShadowDrawGeometry, ShadowView, StandardMaterial,
+    StaticInstanceDraw, StaticMeshInstanceBuffers, StaticMeshShadowLods,
 };
+use alloc::sync::Weak;
 use bevy_asset::AssetId;
 use bevy_core_pipeline::prepass::MotionVectorPrepass;
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
 use bevy_material::{AlphaMode, descriptor::CachedRenderPipelineId};
-use bevy_mesh::Mesh;
+use bevy_math::Affine3A;
+use bevy_mesh::{Mesh, MeshVertexBufferLayout};
 use bevy_render::{
+    camera::TemporalJitter,
     diagnostic::RawGpuPassSpans,
     erased_render_asset::ErasedRenderAssets,
     material_bind_groups::{MaterialBindGroupAllocator, MaterialBindGroupAllocators},
@@ -28,14 +32,16 @@ use bevy_render::{
     render_resource::{
         BindGroup, BindGroupId, BufferId, CommandEncoder, Face, FrontFace, IndexFormat, LoadOp,
         Operations, PipelineCache, PrimitiveTopology, RenderPassDepthStencilAttachment,
-        RenderPassDescriptor, RenderPassTimestampWrites, RenderPipelineId, StoreOp, Texture,
-        TextureAspect, TextureDimension, TextureId, TextureUsages, TextureView,
-        TextureViewDescriptor, TextureViewDimension, TextureViewId,
+        RenderPassDescriptor, RenderPassTimestampWrites, RenderPipelineDescriptor,
+        RenderPipelineId, StoreOp, Texture, TextureAspect, TextureDimension, TextureId,
+        TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, TextureViewId,
+        VertexStepMode,
     },
     renderer::{RenderContext, RenderDevice},
     sync_world::{MainEntity, MainEntityHashMap},
     view::{ExtractedView, NoIndirectDrawing, RetainedViewEntity, ViewUniformOffset},
 };
+use bevy_shader::{Shader, ShaderDefVal};
 use core::{
     any::TypeId,
     ops::{ControlFlow, Range},
@@ -204,6 +210,152 @@ impl OpaqueShadowDraw {
         OpaqueDraws::new(world, view.view)?
             .resolve(item, source, true)
             .ok()
+    }
+
+}
+
+/// Current direct shadow receipts for one view, borrowed once before physical
+/// traversal acquires the draw-function registry write lock.
+pub struct ShadowDepthSeedDraws<'w> {
+    opaque: OpaqueDraws<'w>,
+    prepass: AssetId<Shader>,
+    models: &'w StaticMeshInstanceBuffers,
+}
+
+impl<'w> ShadowDepthSeedDraws<'w> {
+    pub fn new(world: &'w World, view: &ShadowOverlayView) -> Option<Self> {
+        if ShadowOverlayView::prepared(world, view.view).as_ref() != Some(view)
+            || world.get::<TemporalJitter>(view.view).is_some()
+        {
+            return None;
+        }
+        let opaque = OpaqueDraws::new(world, view.view)?;
+        let prepass = world
+            .get_resource::<PrepassPipeline>()?
+            .default_prepass_shader
+            .id();
+        Some(Self {
+            models: opaque.models?,
+            opaque,
+            prepass,
+        })
+    }
+
+    /// The currently prepared source still owns these exact cooked world poses.
+    pub fn source(
+        &self,
+        entity: MainEntity,
+        poses: &Weak<[Affine3A]>,
+    ) -> Option<OpaqueShadowSource> {
+        self.models.depth_source_with_poses(entity, poses)
+    }
+
+    /// Resolve an unbatchable item with the exact rigid depth-only program.
+    pub fn opaque(&self, item: &Shadow, source: OpaqueShadowSource) -> Option<OpaqueShadowDraw> {
+        self.opaque
+            .resolve_with_depth_pipeline(item, source, true, Some(self.prepass))
+            .ok()
+    }
+
+}
+
+fn stock_rigid_depth_pipeline(
+    descriptor: &RenderPipelineDescriptor,
+    prepass: AssetId<Shader>,
+) -> bool {
+    let vertex = &descriptor.vertex;
+    descriptor.fragment.is_none()
+        && vertex.shader.id() == prepass
+        // The embedded prepass has one vertex entry, named `vertex`.
+        && vertex.entry_point.as_deref().is_none_or(|entry| entry == "vertex")
+        && vertex.shader_defs.contains(&"VERTEX_POSITIONS".into())
+        && !vertex.shader_defs.iter().any(|def| {
+            let name = match def {
+                ShaderDefVal::Bool(name, _) | ShaderDefVal::Int(name, _) | ShaderDefVal::UInt(name, _) => name.as_ref(),
+            };
+            matches!(
+                name,
+                "MORPH_TARGETS" | "SKINNED" | "VERTEX_POSITIONS_COMPRESSED"
+                    | "UNCLIPPED_DEPTH_ORTHO_EMULATION"
+            )
+        })
+        && supported_shadow_raster(descriptor)
+}
+
+fn uses_cooked_positions(
+    descriptor: &RenderPipelineDescriptor,
+    mesh: &MeshVertexBufferLayout,
+) -> bool {
+    let [buffer] = descriptor.vertex.buffers.as_slice() else {
+        return false;
+    };
+    buffer.array_stride == mesh.layout().array_stride
+        && buffer.step_mode == VertexStepMode::Vertex
+        && mesh
+            .get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)])
+            .is_ok_and(|layout| {
+                layout.attributes.first().is_some_and(|position| {
+                    position.format == Mesh::ATTRIBUTE_POSITION.format
+                        && buffer.attributes.contains(position)
+                })
+            })
+}
+
+#[cfg(test)]
+mod rigid_depth_tests {
+    use super::*;
+    use bevy_asset::{Handle, uuid_handle};
+    use bevy_render::render_resource::{
+        CompareFunction, DepthBiasState, DepthStencilState, StencilState, TextureFormat,
+        VertexState,
+    };
+
+    #[test]
+    fn opaque_depth_proof_requires_the_exact_stock_program_and_raster() {
+        let shader = Handle::<Shader>::default();
+        let prepass = shader.id();
+        let stock = RenderPipelineDescriptor {
+            vertex: VertexState {
+                shader,
+                shader_defs: vec!["VERTEX_POSITIONS".into()],
+                ..Default::default()
+            },
+            depth_stencil: Some(DepthStencilState {
+                format: CORE_3D_SHADOW_MAP_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::GreaterEqual),
+                stencil: StencilState::default(),
+                bias: DepthBiasState::default(),
+            }),
+            ..Default::default()
+        };
+        assert!(stock_rigid_depth_pipeline(&stock, prepass));
+
+        let mut custom = stock.clone();
+        custom.vertex.shader = uuid_handle!("71401e0f-50fe-46f0-b0db-3d6a3cd1b955");
+        assert!(!stock_rigid_depth_pipeline(&custom, prepass));
+        let mut custom = stock.clone();
+        custom.vertex.entry_point = Some("custom_vertex".into());
+        assert!(!stock_rigid_depth_pipeline(&custom, prepass));
+        let mut custom = stock.clone();
+        custom.fragment = Some(Default::default());
+        assert!(!stock_rigid_depth_pipeline(&custom, prepass));
+        let mut custom = stock.clone();
+        custom
+            .vertex
+            .shader_defs
+            .push("UNCLIPPED_DEPTH_ORTHO_EMULATION".into());
+        assert!(!stock_rigid_depth_pipeline(&custom, prepass));
+
+        let mut custom = stock.clone();
+        custom.depth_stencil.as_mut().unwrap().depth_compare = Some(CompareFunction::LessEqual);
+        assert!(!stock_rigid_depth_pipeline(&custom, prepass));
+        let mut custom = stock.clone();
+        custom.depth_stencil.as_mut().unwrap().depth_write_enabled = Some(false);
+        assert!(!stock_rigid_depth_pipeline(&custom, prepass));
+        let mut custom = stock.clone();
+        custom.depth_stencil.as_mut().unwrap().format = TextureFormat::Depth24Plus;
+        assert!(!stock_rigid_depth_pipeline(&custom, prepass));
     }
 }
 
@@ -851,6 +1003,16 @@ impl<'w> OpaqueDraws<'w> {
         source: OpaqueShadowSource,
         allow_shadow_lod: bool,
     ) -> Result<OpaqueShadowDraw, OpaqueShadowMismatch> {
+        self.resolve_with_depth_pipeline(item, source, allow_shadow_lod, None)
+    }
+
+    fn resolve_with_depth_pipeline(
+        &self,
+        item: &Shadow,
+        source: OpaqueShadowSource,
+        allow_shadow_lod: bool,
+        rigid_depth_prepass: Option<AssetId<Shader>>,
+    ) -> Result<OpaqueShadowDraw, OpaqueShadowMismatch> {
         use OpaqueShadowMismatch::*;
         let entity = item.main_entity();
         let mesh = source.mesh;
@@ -886,6 +1048,11 @@ impl<'w> OpaqueDraws<'w> {
             || !descriptor.depth_stencil.as_ref().is_some_and(|depth| {
                 depth.bias.constant == 0 && depth.bias.slope_scale == 0. && depth.bias.clamp == 0.
             })
+        {
+            return Err(Pipeline);
+        }
+        if rigid_depth_prepass
+            .is_some_and(|prepass| !stock_rigid_depth_pipeline(descriptor, prepass))
         {
             return Err(Pipeline);
         }
@@ -948,6 +1115,11 @@ impl<'w> OpaqueDraws<'w> {
             || render_mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
         {
             return Err(MeshBuffers);
+        }
+        if rigid_depth_prepass.is_some()
+            && !uses_cooked_positions(descriptor, &render_mesh.layout.0)
+        {
+            return Err(Pipeline);
         }
         let RenderMeshBufferInfo::Indexed {
             count,

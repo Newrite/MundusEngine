@@ -232,6 +232,12 @@ impl<'a> TrackedRenderPass<'a> {
         self.draw_census.as_ref().map(|c| (c.draws, c.raw_accesses))
     }
 
+    pub(super) fn direct_command_cursor(&self) -> Option<(u64, u64, u64)> {
+        self.draw_census
+            .as_ref()
+            .map(|c| (c.draws, c.direct_draws, c.raw_accesses))
+    }
+
     /// Finish the census and return the actual issued-command counts.
     pub fn end_draw_census(&mut self) -> Option<DrawCommandCensus> {
         self.draw_census.take().map(|census| *census)

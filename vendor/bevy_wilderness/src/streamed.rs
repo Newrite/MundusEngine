@@ -44,8 +44,11 @@ impl StreamedTerrainPlugin {
     /// Track ownership of immutable pages for the optional planar shadow proof.
     /// Install before the first streamed terrain upload.
     pub fn enable_planar_bounds(app: &mut App) {
-        app.world_mut().resource_mut::<PatchMeshes>().planar = Some(PlanarRevisions::default());
-        app.add_systems(Last, revoke_planar_revisions);
+        let mut meshes = app.world_mut().resource_mut::<PatchMeshes>();
+        if meshes.planar.is_none() {
+            meshes.planar = Some(PlanarRevisions::default());
+            app.add_systems(Last, revoke_planar_revisions);
+        }
     }
 }
 

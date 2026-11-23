@@ -185,6 +185,33 @@ pub enum PreparedBinnedItemKind {
     NonMesh,
 }
 
+/// First mismatch while replaying the current physical depth seed prefix.
+#[derive(Debug)]
+pub enum DepthSeedReplayError {
+    Budget {
+        ordinal: u64,
+    },
+    MissingPrefixOrdinal {
+        ordinal: u64,
+    },
+    MissingDrawFunction {
+        ordinal: u64,
+    },
+    Draw {
+        ordinal: u64,
+        error: DrawError,
+    },
+    DrawStatus {
+        ordinal: u64,
+        outcome: DrawOutcome,
+    },
+    CommandDelta {
+        ordinal: u64,
+        before: Option<(u64, u64, u64)>,
+        after: Option<(u64, u64, u64)>,
+    },
+}
+
 /// All entities that share a mesh and a material and can be batched as part of
 /// a [`BinnedRenderPhase`].
 #[derive(Default)]
@@ -1214,6 +1241,126 @@ where
         })
     }
 
+    /// Replay only the selected batchable prefix from current prepared phase
+    /// ordinals. A tracked draw census must be active on the replay pass.
+    pub fn replay_depth_seed<'w>(
+        &self,
+        pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        seed: &[u64],
+        mut has_time: impl FnMut() -> bool,
+    ) -> Result<(), DepthSeedReplayError> {
+        let mut required = seed.iter().copied().peekable();
+        let mut ordinal = 0;
+        self.with_prepared_draws(world, |functions, item, kind| {
+            let Some(&next) = required.peek() else {
+                return Ok(false);
+            };
+            if kind != PreparedBinnedItemKind::Batchable {
+                return Err(DepthSeedReplayError::MissingPrefixOrdinal { ordinal: next });
+            }
+            if !has_time() {
+                return Err(DepthSeedReplayError::Budget { ordinal });
+            }
+            let current = ordinal;
+            ordinal += 1;
+            if required.next_if_eq(&current).is_none() {
+                return Ok(true);
+            }
+            let draw = functions
+                .get_mut(item.draw_function())
+                .ok_or(DepthSeedReplayError::MissingDrawFunction { ordinal: current })?;
+            let before = pass.direct_command_cursor();
+            let outcome = draw
+                .draw_observed(world, pass, view, item)
+                .map_err(|error| DepthSeedReplayError::Draw {
+                    ordinal: current,
+                    error,
+                })?;
+            if outcome != DrawOutcome::Success {
+                return Err(DepthSeedReplayError::DrawStatus {
+                    ordinal: current,
+                    outcome,
+                });
+            }
+            let after = pass.direct_command_cursor();
+            if !before
+                .zip(after)
+                .is_some_and(|((draws, direct, raw), after)| after == (draws + 1, direct + 1, raw))
+            {
+                return Err(DepthSeedReplayError::CommandDelta {
+                    ordinal: current,
+                    before,
+                    after,
+                });
+            }
+            Ok(required.peek().is_some())
+        })?;
+        if let Some(ordinal) = required.next() {
+            return Err(DepthSeedReplayError::MissingPrefixOrdinal { ordinal });
+        }
+        Ok(())
+    }
+
+    /// Observe the required early direct draws before omitting later items.
+    /// The callback sees only unbatchable items after the complete prefix.
+    /// It runs under the draw-function write lock and must not acquire it.
+    pub fn render_with_depth_seed<'w>(
+        &self,
+        pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        seed: &[u64],
+        mut omit: impl FnMut(u64, &BPI) -> Option<u64>,
+    ) -> Result<((u64, u64), bool), DrawError> {
+        let mut seed = seed.iter().copied().peekable();
+        let mut ordinal = 0;
+        let mut verified = true;
+        let mut removed = (0, 0);
+        let mut local_census = pass.command_cursor().is_none();
+        if local_census {
+            pass.start_draw_census();
+        }
+        let result = self.with_prepared_draws(world, |functions, item, kind| {
+            let current = ordinal;
+            ordinal += 1;
+            if kind != PreparedBinnedItemKind::Batchable && local_census {
+                pass.end_draw_census();
+                local_census = false;
+            }
+            if seed.next_if_eq(&current).is_some() {
+                verified &= kind == PreparedBinnedItemKind::Batchable;
+                if let Some(draw) = functions.get_mut(item.draw_function()) {
+                    let before = pass.direct_command_cursor();
+                    let outcome = draw.draw_observed(world, pass, view, item)?;
+                    verified &= matches!(outcome, DrawOutcome::Success)
+                        && before.zip(pass.direct_command_cursor()).is_some_and(
+                            |((draws, direct, raw), after)| after == (draws + 1, direct + 1, raw),
+                        );
+                } else {
+                    verified = false;
+                }
+                return Ok(true);
+            }
+            if kind == PreparedBinnedItemKind::Unbatchable
+                && verified
+                && seed.peek().is_none()
+                && let Some(indices) = omit(current, item)
+            {
+                removed.0 += 1;
+                removed.1 += indices;
+            } else if let Some(draw) = functions.get_mut(item.draw_function()) {
+                draw.draw(world, pass, view, item)?;
+            }
+            Ok(true)
+        });
+        if local_census {
+            pass.end_draw_census();
+        }
+        result.map(|_| (removed, verified && seed.peek().is_none()))
+    }
+
     /// A complete phase consisting of one individually prepared item. Refuses
     /// mixed, batched and custom phases without walking their contents.
     pub fn sole_unbatchable_item(&self) -> Option<BPI> {
@@ -1260,15 +1407,15 @@ where
         .map(|_| ())
     }
 
-    fn with_prepared_draws(
+    fn with_prepared_draws<E>(
         &self,
         world: &World,
         mut visit: impl FnMut(
             &mut DrawFunctionsInternal<BPI>,
             &BPI,
             PreparedBinnedItemKind,
-        ) -> Result<bool, DrawError>,
-    ) -> Result<bool, DrawError> {
+        ) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         {
             let mut draw_functions = draw_functions.write();

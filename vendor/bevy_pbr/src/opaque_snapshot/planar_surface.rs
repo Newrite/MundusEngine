@@ -54,6 +54,15 @@ impl PlanarSurfaceSource {
         }
     }
 
+    pub(crate) fn samples(
+        &self,
+        mesh: AssetId<Mesh>,
+        material: UntypedAssetId,
+    ) -> Option<(AssetId<Image>, u32, &'static str)> {
+        (self.valid() && self.mesh == mesh && self.material == material)
+            .then_some((self.samples, self.sample_binding, self.shader_def))
+    }
+
     fn valid(&self) -> bool {
         self.revoked
             .iter()

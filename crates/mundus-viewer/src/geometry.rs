@@ -212,6 +212,7 @@ pub struct MeshStream {
     shadow: shadow::Prefetch,
     // Populated only by fresh, validated mesh decodes when the mirror requests authored LODs.
     pub(crate) planar_sources: Option<std::collections::HashSet<AssetId<Mesh>>>,
+    cooked_bounds: Option<HashMap<AssetId<Mesh>, shadow::CookedMeshBounds>>,
     // The asset ID addresses the real render allocation. Dropping strong
     // main-world handles triggers Unused, which Bevy needs to free the slices.
     retired: Vec<(Reservation, AssetId<Mesh>)>,
@@ -270,6 +271,7 @@ impl MeshStream {
             retained_budget: 0,
             shadow: default(),
             planar_sources: None,
+            cooked_bounds: None,
             retired: default(),
             job: None,
             held: default(),
@@ -699,6 +701,7 @@ impl MeshStream {
         self.mark_full_detail_change(r.tier);
         let id = loaded.mesh.id();
         self.shadow.paired_indices.remove(&id);
+        self.revoke_cooked_bounds(id);
         self.retired.push((r, id));
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
@@ -802,7 +805,7 @@ impl MeshStream {
                         }
                         Err(error) => return Err(error),
                     };
-                    let handle = meshes.add(decoded.mesh);
+                    let handle = self.add_decoded_mesh(meshes, tier, decoded.mesh);
                     let id = handle.id();
                     if let Some(sources) = &mut self.planar_sources {
                         sources.insert(id);

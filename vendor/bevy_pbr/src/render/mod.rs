@@ -9,6 +9,8 @@ pub(crate) mod mirror_depth;
 mod morph;
 mod shadow_draw_probe;
 mod shadow_tile_overlay;
+mod shadow_terrain;
+pub use shadow_terrain::TerrainDepthMember;
 mod spot_shadow_fade;
 pub(crate) mod skin;
 

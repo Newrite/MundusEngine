@@ -1,5 +1,6 @@
 //! One-shot native proof of the actual owned cascade layer on the capture frame.
 mod standing;
+mod terrain_omission;
 pub(crate) mod witnesses;
 use super::{
     Candidates, MirrorCamera, ShadowCamera, linked_mirror_camera, scissored_mirror_c3,
@@ -76,6 +77,10 @@ pub(super) fn arena_mesh_variants() -> &'static [MeshVariantRequest] {
     } else {
         &[]
     }
+}
+
+pub(super) fn install_terrain_omission(app: &mut App) {
+    terrain_omission::install(app);
 }
 
 pub(super) fn install(app: &mut App) {

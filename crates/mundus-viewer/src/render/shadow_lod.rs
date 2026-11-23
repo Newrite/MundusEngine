@@ -87,7 +87,10 @@ struct PairedBins {
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
 pub(super) struct PrepareShadowLods;
 
-pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
+pub(crate) fn install(app: &mut App, policy: StaticShadowLod, terrain_omission: bool) {
+    if terrain_omission {
+        depth_probe::install_terrain_omission(app);
+    }
     depth_probe::install(app);
     if let Some(upload) = policy.cooked_upload {
         if policy.cooked_restore.is_some() {

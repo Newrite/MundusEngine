@@ -7,6 +7,7 @@ mod stock_planar_lods;
 pub use planar_lods::PlanarMeshLods;
 pub use stock_planar_lods::{StockPlanarLods, install_stock_planar_lods};
 pub use masked_shadow::PreparedMaskedShadowDraw;
+pub(crate) use masked_shadow::supported_raster as supported_shadow_raster;
 pub use paired_cards::{PairedShadowCards, PairedShadowView};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;

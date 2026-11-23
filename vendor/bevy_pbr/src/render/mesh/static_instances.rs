@@ -345,7 +345,10 @@ impl StaticMeshInstanceBuffers {
     }
 
     pub(crate) fn depth_source(&self, entity: MainEntity) -> Option<crate::OpaqueShadowSource> {
-        let group = self.groups.get(&entity)?;
+        Self::prepared_depth_source(self.groups.get(&entity)?)
+    }
+
+    fn prepared_depth_source(group: &Group) -> Option<crate::OpaqueShadowSource> {
         group.prepared.as_ref().ok()?;
         Some(crate::OpaqueShadowSource {
             mesh: group.source.mesh?,
@@ -354,12 +357,35 @@ impl StaticMeshInstanceBuffers {
         })
     }
 
+    /// Inspect the ready source and ordered world-space rows of a static group.
+    pub fn shadow_group(&self, entity: MainEntity) -> Option<(crate::OpaqueShadowSource, Arc<[Affine3A]>)> {
+        let group = self.groups.get(&entity)?;
+        if group.source.model.transform != Affine3A::IDENTITY {
+            return None;
+        }
+        Some((Self::prepared_depth_source(group)?, group.poses.clone()))
+    }
+
     /// Check the current extracted rows against a cooked world-space group.
     pub fn matches_cooked_poses(&self, entity: MainEntity, poses: &Weak<[Affine3A]>) -> bool {
         self.groups.get(&entity).is_some_and(|group| {
             group.source.model.transform == Affine3A::IDENTITY
                 && std::ptr::eq(Arc::as_ptr(&group.poses), poses.as_ptr())
         })
+    }
+
+    pub(crate) fn depth_source_with_poses(
+        &self,
+        entity: MainEntity,
+        poses: &Weak<[Affine3A]>,
+    ) -> Option<crate::OpaqueShadowSource> {
+        let group = self.groups.get(&entity)?;
+        if group.source.model.transform != Affine3A::IDENTITY
+            || !std::ptr::eq(Arc::as_ptr(&group.poses), poses.as_ptr())
+        {
+            return None;
+        }
+        Self::prepared_depth_source(group)
     }
 
     /// Whether a queued entity belongs to the static model path, including pending groups.
