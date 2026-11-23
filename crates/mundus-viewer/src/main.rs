@@ -10,6 +10,7 @@ mod skin;
 mod spawn_capture;
 mod startup_coverage;
 mod stream;
+mod streamed_skin_proof;
 mod terrain;
 mod texture;
 
@@ -586,6 +587,7 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         None
     };
     let captured = capture_spawn.map(|path| spawn_capture::install(&mut app, path));
+    streamed_skin_proof::install(&mut app)?;
     let exit = app.run();
     if exit == AppExit::Success
         && captured.is_some_and(|complete| !complete.load(std::sync::atomic::Ordering::Relaxed))
