@@ -795,6 +795,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         settings.terrain_detail_radius_meters,
         output.is_some() || capture_spawn.is_some(),
     );
+    if let Some(budget) = settings.lighting_update_budget {
+        render::shared_updates::install(app.sub_app_mut(bevy::render::RenderApp), budget);
+    }
     if let Some(policy) = settings.static_shadow_lod {
         render::shadow_lod::install(&mut app, policy);
     }

@@ -120,7 +120,12 @@ fn page_move_and_alpha_replacement_revoke_old_work() {
         queue.reserve(new_tile, &pages, cost(1, 1), &mut frame_time),
         Err(Pending::StagingMemory)
     ));
+    assert_eq!(
+        queue.check_staging(new_tile, &pages, 1),
+        Err(Pending::StagingMemory)
+    );
     assert!(queue.finish(work, &pages, true).is_none());
+    assert_eq!(queue.check_staging(new_tile, &pages, 1), Ok(()));
     let work = queue
         .reserve(tile, &pages, cost(1, 10), &mut frame_time)
         .unwrap();
@@ -141,6 +146,7 @@ fn time_budget_uses_calibrated_durations_and_completion_cannot_cross_catalogs() 
     let tile = at(1.).iter().next().unwrap();
     let mut time = Duration::from_micros(250);
     let mut queue = TileAdmission::new(2);
+    assert_eq!(queue.check_staging(tile, &pages, 1), Ok(()));
     assert!(matches!(
         queue.reserve(tile, &pages, None, &mut time),
         Err(Pending::Calibration)
@@ -152,6 +158,7 @@ fn time_budget_uses_calibrated_durations_and_completion_cannot_cross_catalogs() 
     let first = queue
         .reserve(tile, &pages, cost(249_999, 1), &mut time)
         .unwrap();
+    assert_eq!(queue.check_staging(tile, &pages, 1), Err(Pending::InFlight));
     assert_eq!(time, Duration::from_nanos(1));
     let mut next = TilePages::<usize>::new(0, 4);
     next.finish_catalog().unwrap();

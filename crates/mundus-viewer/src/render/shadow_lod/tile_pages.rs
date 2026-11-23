@@ -449,6 +449,30 @@ impl TileAdmission {
         }
     }
 
+    fn staged_bytes_with(&self, bytes: u64) -> Option<u64> {
+        self.staging_bytes
+            .checked_add(bytes)
+            .filter(|&total| total <= self.staging_limit)
+    }
+
+    pub(super) fn check_staging<Id: Copy + Ord>(
+        &self,
+        tile: TileCoord,
+        catalog: &TilePages<Id>,
+        bytes: u64,
+    ) -> Result<(), Pending> {
+        catalog.stamp(tile).ok_or(Pending::CasterCoverage)?;
+        if self.in_flight.contains_key(&tile) {
+            return Err(Pending::InFlight);
+        }
+        if bytes == 0 {
+            return Err(Pending::Calibration);
+        }
+        self.staged_bytes_with(bytes)
+            .ok_or(Pending::StagingMemory)?;
+        Ok(())
+    }
+
     pub fn reserve<Id: Copy + Ord>(
         &mut self,
         tile: TileCoord,
@@ -467,9 +491,7 @@ impl TileAdmission {
             .checked_sub(cost.gpu_upper_bound)
             .ok_or(Pending::FrameTime)?;
         let bytes = self
-            .staging_bytes
-            .checked_add(cost.staging_bytes)
-            .filter(|&total| total <= self.staging_limit)
+            .staged_bytes_with(cost.staging_bytes)
             .ok_or(Pending::StagingMemory)?;
         let work = TileWork {
             tile,

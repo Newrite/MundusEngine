@@ -120,6 +120,8 @@ pub struct Overrides {
     local_spot_shadows: Option<LocalSpotShadows>,
     #[serde(deserialize_with = "specified")]
     static_shadow_lod: Option<StaticShadowLod>,
+    #[serde(deserialize_with = "optional_object")]
+    lighting_update_budget: Option<LightingUpdateBudget>,
     #[serde(deserialize_with = "object")]
     terrain_colors: BTreeMap<u16, [f32; 3]>,
     #[serde(deserialize_with = "optional_object")]
@@ -458,6 +460,32 @@ pub struct CookedShadowRaster {
     pub receiver: Option<CookedShadowReceiver>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightingUpdateBudget {
+    pub mode: LightingUpdateMode,
+    #[serde(deserialize_with = "object")]
+    pub steady: LightingUpdateEnvelope,
+    #[serde(deserialize_with = "object")]
+    pub bootstrap: LightingUpdateEnvelope,
+    pub bootstrap_frames: NonZeroU32,
+    pub cold_probe_us: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightingUpdateMode {
+    Split,
+    Pooled,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightingUpdateEnvelope {
+    pub envelope_us: NonZeroU64,
+    pub mandatory_reserve_us: NonZeroU64,
+}
+
 /// The tiled receiver experiment and its current residual budget.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -499,6 +527,7 @@ pub struct Settings {
     pub atmosphere_stable_aerial_rays: bool,
     pub atmosphere_diffuse_filter: AtmosphereDiffuseFilter,
     pub static_shadow_lod: Option<StaticShadowLod>,
+    pub lighting_update_budget: Option<LightingUpdateBudget>,
     pub skin: SkinSettings,
     pub mesh_attachments: MeshAttachments,
     pub static_mesh_batch_gpu_bytes: u64,
@@ -684,6 +713,7 @@ impl Overrides {
             },
             local_spot_shadows: self.local_spot_shadows.or(file.local_spot_shadows),
             static_shadow_lod: self.static_shadow_lod.or(file.static_shadow_lod),
+            lighting_update_budget: self.lighting_update_budget.or(file.lighting_update_budget),
             terrain_colors,
             terrain_grass: self.terrain_grass.or(file.terrain_grass),
             load_delay: Duration::from_millis(
@@ -959,6 +989,31 @@ impl Overrides {
             {
                 return Err(
                     "static_shadow_lod.paired_mask_indices.mesh_id must be in mesh_ids".into(),
+                );
+            }
+        }
+        if let Some(budget) = settings.lighting_update_budget {
+            let ray = settings
+                .ray_irradiance
+                .as_ref()
+                .ok_or("lighting_update_budget requires ray_irradiance")?;
+            if budget.cold_probe_us.get() > ray.gpu_budget_us {
+                return Err(
+                    "lighting_update_budget.cold_probe_us exceeds the local ray_irradiance budget"
+                        .into(),
+                );
+            }
+            if !settings
+                .static_shadow_lod
+                .as_ref()
+                .and_then(|lod| lod.cooked_upload)
+                .and_then(|upload| upload.raster)
+                .and_then(|raster| raster.receiver)
+                .is_some_and(|receiver| receiver.replace_stock_c3)
+            {
+                return Err(
+                    "lighting_update_budget requires cooked shadow raster with replace_stock_c3"
+                        .into(),
                 );
             }
         }
@@ -1271,6 +1326,76 @@ mod tests {
         assert!(resolve(br#"{"ray_irradiance":{"gpu_budget_us":0}}"#).is_err());
         assert!(resolve(br#"{"ray_irradiance":{"geometry_bytes":100}}"#).is_err());
         assert!(Overrides::from_json(br#"{"ray_irradiance":null}"#).is_err());
+    }
+
+    #[test]
+    fn lighting_update_budget_requires_explicit_reserves_and_both_producers() {
+        assert!(
+            Overrides::default()
+                .resolve(None, false, false)
+                .unwrap()
+                .lighting_update_budget
+                .is_none()
+        );
+        let budget = serde_json::json!({
+            "mode": "pooled",
+            "steady": {"envelope_us": 700, "mandatory_reserve_us": 800},
+            "bootstrap": {"envelope_us": 800, "mandatory_reserve_us": 400},
+            "bootstrap_frames": 240,
+            "cold_probe_us": 100
+        });
+        let parse = |value: &serde_json::Value| {
+            Overrides::from_json(value.to_string().as_bytes())?.resolve(None, false, false)
+        };
+        let mut viewer = serde_json::json!({"lighting_update_budget": budget});
+        assert!(
+            parse(&viewer)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("requires ray_irradiance")
+        );
+        viewer["ray_irradiance"] = serde_json::json!({});
+        assert!(
+            parse(&viewer)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("requires cooked shadow raster")
+        );
+        viewer["lighting_update_budget"]["cold_probe_us"] = 301.into();
+        assert!(
+            parse(&viewer)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("exceeds the local")
+        );
+        viewer["lighting_update_budget"]["cold_probe_us"] = 100.into();
+        viewer["static_shadow_lod"] = serde_json::json!({
+            "mesh_ids": ["foliage"], "max_error_texels": 0.5,
+            "cooked_upload": {
+                "texel_meters": 2, "tile_links": 1024, "packet_bytes": 1024,
+                "gpu_bytes": 65536, "upload_write_bytes": 256, "upload_in_flight_bytes": 1024,
+                "upload_write_bound_us": 25, "upload_budget_us": 100,
+                "raster": {
+                    "atlas_bytes": 32768, "staging_bytes": 4096, "update_budget_us": 250,
+                    "fixed_ns": 60000, "ns_per_index": 0.12, "planning_budget_us": 100,
+                    "receiver": {
+                        "replace_stock_c3": true, "overlay_bytes": 4096, "table_bytes": 160,
+                        "membership_budget_us": 100, "prepare_budget_us": 100, "overlay_budget_us": 200
+                    }
+                }
+            }
+        });
+        let configured = parse(&viewer).unwrap().lighting_update_budget.unwrap();
+        assert_eq!(configured.mode, LightingUpdateMode::Pooled);
+        assert!(configured.steady.mandatory_reserve_us > configured.steady.envelope_us);
+        viewer["lighting_update_budget"]["steady"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mandatory_reserve_us");
+        assert!(Overrides::from_json(viewer.to_string().as_bytes()).is_err());
     }
 
     #[test]

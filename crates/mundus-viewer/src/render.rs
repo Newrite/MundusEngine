@@ -4,6 +4,7 @@ pub(crate) mod lighting;
 pub(crate) mod local_spot_shadows;
 pub(crate) mod shadow_lod;
 pub(crate) mod scene_probe;
+pub(crate) mod shared_updates;
 #[cfg(feature = "tracy")]
 pub(crate) mod turn_probe;
 pub(crate) mod viewport_depth;

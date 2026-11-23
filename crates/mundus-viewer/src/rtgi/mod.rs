@@ -49,7 +49,7 @@ pub(crate) struct Settings {
     grid: [u32; 3],
     rays_per_probe: u32,
     build_budget_us: u64,
-    gpu_budget_us: u64,
+    pub(super) gpu_budget_us: u64,
     /// Reuse comparable trace timing and combine the final timing and coverage readbacks.
     adaptive_trace_batches: bool,
     /// Trace the rays of one probe cooperatively and reduce each signed lobe in sample order.
@@ -386,7 +386,12 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
                 .after(crate::stream::ray_draws::prepare)
                 .in_set(RenderSystems::PrepareMeshes),
         )
-        .add_systems(RenderGraph, gpu::update.before(camera_driver))
+        .add_systems(
+            RenderGraph,
+            gpu::update
+                .after(crate::render::shared_updates::UpdateAdmission::PreviewTiles)
+                .before(camera_driver),
+        )
         .add_systems(RenderGraph, view::observe.after(camera_driver));
 }
 
