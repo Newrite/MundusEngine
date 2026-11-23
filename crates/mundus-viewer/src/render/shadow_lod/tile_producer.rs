@@ -9,6 +9,7 @@ use super::{
     tile_payload::{CasterAlpha, CasterGeometry},
     tile_pipeline::{compact_pipeline, depth_pipeline},
     tile_receiver::ReceiverTable,
+    tile_timing::{TileCosts, TileTiming},
     tile_upload::CasterArena,
 };
 use crate::config::CookedShadowRaster;
@@ -28,22 +29,39 @@ pub(super) struct PackedTileProducer {
     depth: wgpu::RenderPipeline,
     compact: wgpu::ComputePipeline,
     materials: BTreeMap<CasterAlpha, wgpu::BindGroup>,
-    remaining: VecDeque<TileCoord>,
+    remaining: VecDeque<QueuedTile>,
     waiting: VecDeque<TimedDraw>,
     partial: VecDeque<PartialDraw>,
+    retry_after_release: VecDeque<RetryAfterRelease>,
     receiver_depth: LightDepthRange,
     policy: CookedShadowRaster,
     timestamp_period: f32,
+    costs: TileCosts,
     reserved_bytes: u64,
     generation: u64,
     denied: usize,
+    timing_misses: usize,
+    retried: usize,
     reported: bool,
 }
 
 type TileTicks = Arc<Mutex<Option<[u64; 4]>>>;
 
+#[derive(Clone, Copy)]
+struct QueuedTile {
+    tile: TileCoord,
+    retry: bool,
+}
+
+struct RetryAfterRelease {
+    tile: TileCoord,
+    stage: TileStage,
+}
+
 struct TimedDraw {
     tile: TileCoord,
+    issued_frame: u64,
+    fixed_ns: u64,
     planned: Duration,
     draw_commands: usize,
     index_work: u64,
@@ -82,7 +100,12 @@ impl PackedTileProducer {
             return None;
         }
         let grid = arena.payloads.coverage().grid()?.clone();
-        let remaining: VecDeque<_> = arena.payloads.coverage().nonempty_columns()?.collect();
+        let remaining: VecDeque<_> = arena
+            .payloads
+            .coverage()
+            .nonempty_columns()?
+            .map(|tile| QueuedTile { tile, retry: false })
+            .collect();
         let layout = AtlasLayout::new(
             128,
             3,
@@ -142,9 +165,13 @@ impl PackedTileProducer {
             policy,
             waiting: VecDeque::new(),
             partial: VecDeque::new(),
+            retry_after_release: VecDeque::new(),
             denied: 0,
+            timing_misses: 0,
+            retried: 0,
             reported: false,
             timestamp_period: queue.get_timestamp_period(),
+            costs: TileCosts::new(policy.fixed_ns.get(), policy.ns_per_index),
             reserved_bytes: layout.bytes() + staging_limit,
             generation,
         })
@@ -179,8 +206,24 @@ impl PackedTileProducer {
         self.atlas.acknowledge_readers_after_submit(submission);
     }
 
-    pub fn raster(&mut self, ctx: &mut RenderContext, arena: &CasterArena) {
-        self.atlas.apply_completions(arena.payloads.coverage());
+    pub fn raster(&mut self, ctx: &mut RenderContext, arena: &CasterArena, frame: u64) {
+        let catalog = arena.payloads.coverage();
+        let frame_budget = Duration::from_micros(u64::from(self.policy.update_budget_us.get()));
+        let denied = &mut self.denied;
+        self.atlas
+            .apply_completions(catalog, |tile, layer, expected_publish, published| {
+                if expected_publish && !published {
+                    *denied += 1;
+                }
+                info!(
+                    tile_x = tile.x,
+                    tile_y = tile.y,
+                    layer,
+                    expected_publish,
+                    published,
+                    "cooked sun private tile GPU lease released"
+                );
+            });
         let mut waiting = VecDeque::new();
         while let Some(sample) = self.waiting.pop_front() {
             let ticks = sample
@@ -192,21 +235,20 @@ impl PackedTileProducer {
                 waiting.push_back(sample);
                 continue;
             };
-            let ns = |i: usize| {
-                ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64
-                    * f64::from(self.timestamp_period)
+            let timing = TileTiming::from_ticks(ticks, self.timestamp_period);
+            let stage = sample.encoded.stage();
+            let current =
+                sample.encoded.recorded() && self.atlas.projection(stage, catalog).is_some();
+            let accepted =
+                current && timing.is_some_and(|timing| timing.inclusive <= sample.planned);
+            let us = |field: fn(TileTiming) -> Duration| {
+                timing.map_or(0., |value| field(value).as_secs_f64() * 1e6)
             };
-            let measured =
-                ticks[3].saturating_sub(ticks[0]) as f64 * f64::from(self.timestamp_period);
-            let accepted = ticks[0] != 0
-                && ns(0) > 0.
-                && ticks[2] >= ticks[1]
-                && ticks[3] >= ticks[2]
-                && measured <= sample.planned.as_nanos() as f64;
-            info!(tile_x = sample.tile.x, tile_y = sample.tile.y, raw_ticks = ?ticks,
-                compute_us = ns(0) / 1000., raster_us = ns(1) / 1000.,
-                staged_us = measured / 1000.,
-                admitted_us = sample.planned.as_secs_f64() * 1e6,
+            info!(tile_x = sample.tile.x, tile_y = sample.tile.y, layer = stage.layer(), issued_frame = sample.issued_frame,
+                raw_ticks = ?ticks, timestamp_period_ns = self.timestamp_period,
+                compute_us = us(|t| t.compute), raster_us = us(|t| t.raster),
+                gap_us = us(|t| t.gap), staged_us = us(|t| t.inclusive),
+                admitted_us = sample.planned.as_secs_f64() * 1e6, fixed_ns = sample.fixed_ns,
                 draw_commands = sample.draw_commands, candidate_index_work = sample.index_work,
                 staging_bytes = sample.stage_bytes, final_chunk = sample.continuation.is_none(),
                 accepted,
@@ -219,11 +261,39 @@ impl PackedTileProducer {
                 });
                 continue;
             }
-            let encoded = if !accepted {
-                self.denied += 1;
-                sample.encoded.reject()
-            } else {
+            let encoded = if accepted {
                 sample.encoded
+            } else {
+                let reason = if !current {
+                    "staged geometry or source revision changed"
+                } else if let Some(timing) = timing {
+                    self.timing_misses += 1;
+                    if let Some(revised_fixed_ns) =
+                        self.costs
+                            .recover(timing, sample.fixed_ns, sample.index_work, frame_budget)
+                    {
+                        info!(
+                            tile_x = sample.tile.x,
+                            tile_y = sample.tile.y,
+                            failed_layer = stage.layer(),
+                            issued_frame = sample.issued_frame,
+                            prior_fixed_ns = sample.fixed_ns,
+                            revised_fixed_ns,
+                            "cooked sun private tile timing miss pending lease release"
+                        );
+                        self.retry_after_release.push_back(RetryAfterRelease {
+                            tile: sample.tile,
+                            stage: stage.clone(),
+                        });
+                        self.atlas.acknowledge_after_submit(sample.encoded.reject());
+                        continue;
+                    }
+                    "inclusive timing margin leaves no work inside a full update"
+                } else {
+                    "invalid tile timestamp receipt"
+                };
+                self.report_rejection(sample.tile, reason);
+                sample.encoded.reject()
             };
             // The map callback proves these commands really reached the queue.
             self.atlas.acknowledge_after_submit(encoded);
@@ -232,6 +302,7 @@ impl PackedTileProducer {
         if self.remaining.is_empty()
             && self.waiting.is_empty()
             && self.partial.is_empty()
+            && self.retry_after_release.is_empty()
             && !self.reported
             && let Some(published) = self.atlas.settled_resident_count()
         {
@@ -239,17 +310,18 @@ impl PackedTileProducer {
             info!(
                 published,
                 unavailable = self.denied,
+                timing_misses = self.timing_misses,
+                retried = self.retried,
                 "cooked sun private atlas warm-up settled"
             );
         }
-        let frame_budget = Duration::from_micros(u64::from(self.policy.update_budget_us.get()));
         let mut remaining = frame_budget;
         let deadline =
             Instant::now() + Duration::from_micros(u64::from(self.policy.planning_budget_us.get()));
         let device = ctx.render_device().clone();
         let limits = device.limits();
         let mut capacity = DispatchCapacity {
-            work: self.index_capacity(frame_budget),
+            work: self.costs.index_capacity(frame_budget),
             scratch: u64::from(self.policy.staging_bytes.get()),
             span_count: limits.max_compute_workgroups_per_dimension as usize,
             storage_buffer: u64::from(limits.max_storage_buffer_binding_size)
@@ -257,7 +329,27 @@ impl PackedTileProducer {
             indirect_buffer: limits.max_buffer_size,
         };
         while Instant::now() < deadline {
-            capacity.work = self.index_capacity(remaining);
+            if self
+                .retry_after_release
+                .front()
+                .is_some_and(|retry| !self.atlas.stage_pending(&retry.stage))
+            {
+                let retry = self
+                    .retry_after_release
+                    .pop_front()
+                    .expect("released stage");
+                info!(
+                    tile_x = retry.tile.x,
+                    tile_y = retry.tile.y,
+                    rejected_layer = retry.stage.layer(),
+                    "cooked sun private tile retry ready after lease release"
+                );
+                self.remaining.push_back(QueuedTile {
+                    tile: retry.tile,
+                    retry: true,
+                });
+            }
+            capacity.work = self.costs.index_capacity(remaining);
             if let Some(mut partial) = self.partial.pop_front() {
                 capacity.scratch = partial.continuation.scratch;
                 let Some((dispatch, cursor)) = partial
@@ -265,7 +357,7 @@ impl PackedTileProducer {
                     .full
                     .chunk(partial.continuation.cursor, &capacity)
                 else {
-                    capacity.work = self.index_capacity(frame_budget);
+                    capacity.work = self.costs.index_capacity(frame_budget);
                     if partial
                         .continuation
                         .full
@@ -279,6 +371,7 @@ impl PackedTileProducer {
                     continue;
                 };
                 let Some(planned) = self
+                    .costs
                     .cost(dispatch.index_work)
                     .filter(|&cost| cost <= remaining)
                 else {
@@ -306,10 +399,11 @@ impl PackedTileProducer {
                     planned,
                     Some(partial.encoded),
                     continuation,
+                    frame,
                 );
                 continue;
             }
-            let Some(&tile) = self.remaining.front() else {
+            let Some(&QueuedTile { tile, retry }) = self.remaining.front() else {
                 break;
             };
             let Some(full) = self.plan(arena, tile) else {
@@ -321,7 +415,7 @@ impl PackedTileProducer {
                 .min(u64::from(self.policy.staging_bytes.get()));
             let start = DispatchCursor::default();
             let Some((dispatch, cursor)) = full.chunk(start, &capacity) else {
-                capacity.work = self.index_capacity(frame_budget);
+                capacity.work = self.costs.index_capacity(frame_budget);
                 if full.chunk(start, &capacity).is_some() {
                     break;
                 }
@@ -332,6 +426,7 @@ impl PackedTileProducer {
                 continue;
             };
             let Some(upper) = self
+                .costs
                 .cost(dispatch.index_work)
                 .filter(|&cost| cost <= remaining)
             else {
@@ -367,7 +462,7 @@ impl PackedTileProducer {
                         cursor,
                         scratch,
                     });
-                    self.encode(
+                    let recorded = self.encode(
                         &device,
                         ctx,
                         arena,
@@ -378,7 +473,19 @@ impl PackedTileProducer {
                         upper,
                         None,
                         continuation,
+                        frame,
                     );
+                    if retry && recorded {
+                        self.retried += 1;
+                        info!(
+                            tile_x = tile.x,
+                            tile_y = tile.y,
+                            issued_frame = frame,
+                            planned_us = upper.as_secs_f64() * 1e6,
+                            fixed_ns = self.costs.fixed_ns(),
+                            "cooked sun private tile retry admitted from clear"
+                        );
+                    }
                     self.remaining.pop_front();
                 }
                 Err(StageUnavailable::Pending(Pending::FrameTime | Pending::StagingMemory)) => {
@@ -386,6 +493,14 @@ impl PackedTileProducer {
                 }
                 Err(_) => self.deny(tile, "atlas or producing coverage is unavailable"),
             }
+        }
+        if remaining < frame_budget {
+            info!(
+                issued_frame = frame,
+                admitted_us = (frame_budget - remaining).as_secs_f64() * 1e6,
+                cap_us = frame_budget.as_secs_f64() * 1e6,
+                "cooked sun private tiles update allowance"
+            );
         }
     }
 
@@ -428,18 +543,6 @@ impl PackedTileProducer {
         )
     }
 
-    fn cost(&self, work: u64) -> Option<Duration> {
-        let ns =
-            (work as f64 * self.policy.ns_per_index + f64::from(self.policy.fixed_ns.get())).ceil();
-        (ns > 0. && ns < u64::MAX as f64).then(|| Duration::from_nanos(ns as u64))
-    }
-
-    fn index_capacity(&self, remaining: Duration) -> u64 {
-        ((remaining.as_nanos() as f64 - f64::from(self.policy.fixed_ns.get()))
-            / self.policy.ns_per_index)
-            .floor() as u64
-    }
-
     fn encode(
         &mut self,
         device: &RenderDevice,
@@ -452,7 +555,8 @@ impl PackedTileProducer {
         planned: Duration,
         previous: Option<EncodedTile>,
         continuation: Option<RemainingDraws>,
-    ) {
+        issued_frame: u64,
+    ) -> bool {
         let raw = device.wgpu_device();
         let matrix = projection.clip_from_world();
         let xy = [0, 1].map(|row| [0, 1, 2, 3].map(|col| matrix[4 * col + row]));
@@ -578,13 +682,15 @@ impl PackedTileProducer {
             else {
                 self.atlas.cancel(stage, catalog);
                 self.report_rejection(tile, "initial depth recording rejected");
-                return;
+                return false;
             };
             encoded
         };
         let raw_ticks = map_timings(raw, ctx.command_encoder(), &timings);
         self.waiting.push_back(TimedDraw {
             tile,
+            issued_frame,
+            fixed_ns: self.costs.fixed_ns(),
             planned,
             draw_commands: dispatch.draws.len(),
             index_work: dispatch.index_work,
@@ -593,6 +699,7 @@ impl PackedTileProducer {
             encoded,
             continuation,
         });
+        true
     }
 }
 

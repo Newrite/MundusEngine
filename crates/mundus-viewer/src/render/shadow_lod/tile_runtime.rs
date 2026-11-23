@@ -434,6 +434,6 @@ fn private_raster(
         );
     }
     if let Some(producer) = &mut lane.producer {
-        producer.raster(&mut ctx, arena);
+        producer.raster(&mut ctx, arena, lane.submission);
     }
 }
