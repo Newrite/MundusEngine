@@ -55,13 +55,13 @@ struct WaterMirror;
 
 #[derive(Default)]
 struct ScreenOwner {
-    room: Option<((Entity, u64, u64), u32)>,
+    room: Option<((Entity, u64, u64), u32, bool)>,
     generation: u64,
 }
 
 #[derive(Resource, Default)]
 pub(crate) struct Mirror {
-    pub demand: Option<TextureView>,
+    request: Option<MirrorRequest>,
     producer: Option<(Entity, Handle<Image>, UVec2)>,
     depth: Option<(
         crate::config::MirrorShadowRetention,
@@ -70,22 +70,49 @@ pub(crate) struct Mirror {
     )>,
     // An Entity includes its generation. The room root changes on readmission,
     // even if the new space occupies exactly the same coordinates.
-    owner: Option<(Entity, u64, u32)>,
+    owner: Option<MirrorOwner>,
     generation: u64,
+}
+
+impl Mirror {
+    pub(crate) fn demand(&self) -> Option<&TextureView> {
+        self.request.as_ref().map(|request| &request.demand)
+    }
+}
+
+struct MirrorRequest {
+    root: Entity,
+    demand: TextureView,
+    pose: Transform,
+    projection: PerspectiveProjection,
+    size: UVec2,
+    height: f32,
+}
+
+#[derive(PartialEq)]
+struct MirrorOwner {
+    room: (Entity, u64, u64),
+    eye: Entity,
+    target: WaterEyeTarget,
+    crossing: u32,
+    plane: u32,
 }
 
 pub(crate) fn install(app: &mut App, water: ExteriorWater) {
     app.add_plugins(OpaqueSnapshotPlugin);
     if water.screen_reflections {
-        app.add_systems(Update, screen.after(super::update_views));
+        app.add_systems(Update, screen.after(crate::terrain::update));
     }
     if water.planar_height_meters.is_some() {
         app.init_resource::<Mirror>()
             .add_systems(
                 Update,
-                update
-                    .after(super::update_views)
-                    .before(crate::stream::update_placement_demand),
+                (
+                    update_demand
+                        .after(super::update_views)
+                        .before(crate::stream::update_placement_demand),
+                    update_capture.after(crate::terrain::update),
+                ),
             )
             .add_systems(
                 PostUpdate,
@@ -107,6 +134,7 @@ fn screen(
         With<MainEye>,
     >,
     stream: Res<Stream>,
+    terrain: Res<crate::terrain::TerrainStream>,
     surfaces: Query<(&WaterBounds, &RenderLayers)>,
     window: Single<&Window, With<PrimaryWindow>>,
     pilot: Res<Pilot>,
@@ -136,7 +164,13 @@ fn screen(
         ownership.room = None;
         return;
     }
-    let owner = room.map(|room| (room, pilot.crossings));
+    let owner = room.map(|room| {
+        (
+            room,
+            pilot.crossings,
+            terrain.reflection_revision_committed(&pilot.space, room.0),
+        )
+    });
     if ownership.room != owner {
         ownership.room = owner;
         ownership.generation = ownership.generation.wrapping_add(1);
@@ -157,78 +191,124 @@ fn screen(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn update(
-    mut commands: Commands,
+fn update_demand(
     mut state: ResMut<Mirror>,
     stream: Res<Stream>,
     pilot: Res<Pilot>,
-    window: Single<(Entity, &Window), With<PrimaryWindow>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    main: Single<(&Transform, &Projection, &Camera), With<MainEye>>,
+    patches: Query<(&WaterBounds, &RenderLayers, &ChildOf)>,
+    exterior: Res<crate::config::ExteriorView>,
+) {
+    let (transform, projection, camera) = *main;
+    let visible = || {
+        let Projection::Perspective(projection) = projection else {
+            return None;
+        };
+        let viewport = camera
+            .viewport
+            .as_ref()
+            .map_or(window.physical_size(), |v| v.physical_size);
+        let size = UVec2::new(viewport.x.div_ceil(2), viewport.y.div_ceil(2));
+        if !camera.is_active || size.min_element() == 0 {
+            return None;
+        }
+        let frustum = projection.compute_frustum(&GlobalTransform::from(*transform));
+        let height = exterior.water?.planar_height_meters?;
+        let (root, _, _) = stream.reflection_room(&pilot.space)?;
+        let layers = stream.layers(&pilot.space);
+        patches.iter().find(|(p, l, child)| {
+            child.parent() == root
+                && p.horizontal_height == Some(height)
+                && l.intersects(&layers)
+                && frustum.intersects_obb_identity(&p.bounds)
+        })?;
+        let (pose, projection) = bevy_water::horizontal_mirror(*transform, projection, height)?;
+        Some(MirrorRequest {
+            root,
+            // Horizontal reflection leaves the page footprint in XZ. Mesh and
+            // texture LOD also need the oriented, clipped reflected view.
+            demand: TextureView::reflected(pose, size, projection.fov, height),
+            pose,
+            projection,
+            size,
+            height,
+        })
+    };
+    state.request = visible();
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn update_capture(
+    mut commands: Commands,
+    mut state: ResMut<Mirror>,
+    stream: Res<Stream>,
+    terrain: Res<crate::terrain::TerrainStream>,
+    pilot: Res<Pilot>,
+    window: Single<Entity, With<PrimaryWindow>>,
     main: Single<
         (
             Entity,
             Ref<Transform>,
             Ref<Projection>,
-            &Camera,
             Ref<Exposure>,
             Option<Ref<EnvironmentMapLight>>,
             Option<&PlanarWaterReceiver>,
         ),
         With<MainEye>,
     >,
-    patches: Query<(&WaterBounds, &RenderLayers, &ChildOf)>,
+    mut cameras: Query<&mut Camera, (With<WaterMirror>, Without<MainEye>)>,
     exterior: Res<crate::config::ExteriorView>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let (eye, transform, projection, camera, exposure, environment, old) = main.into_inner();
-    let (window, surface) = *window;
-    let layers = stream.layers(&pilot.space);
-    let viewport = camera
-        .viewport
-        .as_ref()
-        .map_or(surface.physical_size(), |v| v.physical_size);
-    let size = UVec2::new(viewport.x.div_ceil(2), viewport.y.div_ceil(2));
-    let visible = || {
-        let Projection::Perspective(projection) = &*projection else {
-            return None;
-        };
-        if !camera.is_active || size.min_element() == 0 {
-            return None;
-        }
-        let frustum = projection.compute_frustum(&GlobalTransform::from(*transform));
-        let height = exterior.water?.planar_height_meters?;
-        let (_, _, root) = patches.iter().find(|(p, l, _)| {
-            p.horizontal_height == Some(height)
-                && l.intersects(&layers)
-                && frustum.intersects_obb_identity(&p.bounds)
-        })?;
-        let (pose, clipped) = bevy_water::horizontal_mirror(*transform, projection, height)?;
-        Some((root.parent(), pose, clipped, height))
-    };
-    let Some((root, pose, clipped, height)) = visible() else {
-        state.demand = None;
+    let (eye, transform, projection, exposure, environment, old) = main.into_inner();
+    let request = state.request.as_ref();
+    let room = request.and_then(|request| {
+        stream
+            .planar_source_room(&pilot.space, eye, &terrain, request.pose.translation)
+            .filter(|room| room.0 == request.root)
+    });
+    let (Some(request), Some(room)) = (request, room) else {
+        let visible = request.is_some();
+        state.owner = None;
         if let Some((_, _, depth)) = &state.depth {
             depth.retire();
         }
-        if state.owner.take().is_some() {
+        if old.is_some() {
             commands.entity(eye).remove::<PlanarWaterReceiver>();
-            if let Some((entity, _, _)) = &state.producer {
-                commands.entity(*entity).despawn();
+        }
+        if visible {
+            if let Some((entity, _, _)) = &state.producer
+                && let Ok(mut camera) = cameras.get_mut(*entity)
+                && camera.is_active
+            {
+                camera.is_active = false;
+                commands.entity(*entity).remove::<PlanarWaterCapture>();
             }
-            state.producer = None;
+        } else if let Some((entity, _, _)) = state.producer.take() {
+            commands.entity(entity).despawn();
         }
         return;
     };
-    // Horizontal reflection preserves XZ exactly. Both terrain residency and
-    // placement pages use XZ and the main far range. Oriented mesh/texture
-    // LOD additionally needs the clipped half-resolution reflected view.
-    state.demand = Some(TextureView::reflected(pose, size, clipped.fov, height));
-    let owner = (root, stream.room_revision(&pilot.space), pilot.crossings);
+    let (pose, clipped, size, height) = (
+        request.pose,
+        request.projection.clone(),
+        request.size,
+        request.height,
+    );
+    let eye_target = WaterEyeTarget::Window(*window);
+    let owner = MirrorOwner {
+        room,
+        eye,
+        target: eye_target,
+        crossing: pilot.crossings,
+        plane: height.to_bits(),
+    };
     let resize = state
         .producer
         .as_ref()
         .is_none_or(|(_, _, extent)| *extent != size);
-    let generation_changed = resize || state.owner != Some(owner);
+    let generation_changed = resize || state.owner.as_ref() != Some(&owner);
     if generation_changed {
         state.generation += 1;
         state.owner = Some(owner);
@@ -237,12 +317,8 @@ fn update(
         if let Some((old, _, _)) = state.producer.take() {
             commands.entity(old).despawn();
         }
-        let mut target = Image::new_target_texture(
-            size.x,
-            size.y,
-            TextureFormat::Rgba16Float,
-            None,
-        );
+        let mut target =
+            Image::new_target_texture(size.x, size.y, TextureFormat::Rgba16Float, None);
         target.texture_descriptor.label = Some("mundus.lighting/reflection/planar_camera_target");
         let target = images.add(target);
         let mut camera3d = Camera3d::default();
@@ -269,16 +345,22 @@ fn update(
     }
     let (mirror, target, _) = state.producer.as_ref().expect("installed mirror target");
     let mirror = *mirror;
+    if !resize
+        && let Ok(mut camera) = cameras.get_mut(mirror)
+        && !camera.is_active
+    {
+        camera.is_active = true;
+    }
     let link = PlanarWaterLink {
         eye,
         mirror,
-        eye_target: WaterEyeTarget::Window(window),
+        eye_target,
         mirror_target: target.id(),
         revision: state.generation,
         plane_height: height,
     };
     let mut capture = commands.entity(mirror);
-    if resize || exterior.is_changed() {
+    if generation_changed || exterior.is_changed() {
         if exterior.water.is_some_and(|w| w.planar_surface_shadows) {
             capture.insert(bevy::pbr::PlanarSurfaceShadows);
         } else {
@@ -326,13 +408,17 @@ fn update(
         depth.retire();
     }
     if generation_changed || transform.is_changed() || projection.is_changed() {
-        capture.insert((pose, Projection::Perspective(clipped), layers));
+        capture.insert((
+            pose,
+            Projection::Perspective(clipped),
+            stream.layers(&pilot.space),
+        ));
     }
-    if resize || exposure.is_changed() {
+    if generation_changed || exposure.is_changed() {
         capture.insert(*exposure);
     }
     if let Some(environment) = environment {
-        if resize || environment.is_changed() {
+        if generation_changed || environment.is_changed() {
             capture.insert((*environment).clone());
         }
     } else {
@@ -340,19 +426,12 @@ fn update(
     }
     if generation_changed {
         info!(
-            "water mirror generation={} root={root:?} extent={}x{} plane_m={height}",
-            state.generation, size.x, size.y
+            "water mirror generation={} root={:?} extent={}x{} plane_m={height}",
+            state.generation, room.0, size.x, size.y
         );
         capture.insert(PlanarWaterCapture(link));
     }
-    // Both camera centers have the same horizontal page footprint. Withhold
-    // publication while its source room or placement/terrain pages are unknown.
-    let covered = stream.ready(&pilot.space);
-    if !covered {
-        if old.is_some() {
-            commands.entity(eye).remove::<PlanarWaterReceiver>();
-        }
-    } else if old.is_none_or(|r| r.0 != link) {
+    if old.is_none_or(|r| r.0 != link) {
         commands.entity(eye).insert(PlanarWaterReceiver(link));
     }
 }

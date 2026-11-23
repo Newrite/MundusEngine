@@ -203,13 +203,7 @@ impl TerrainStream {
         root: Entity,
     ) -> Option<TerrainLayout> {
         let (_, room) = self.ray_room(space, root)?;
-        let current = if room.source.local() {
-            room.live.revision_committed()
-        } else {
-            // Edits entirely outside resident draws need no replacement allocation.
-            room.bootstrap.is_none() && !room.edits.pending()
-        };
-        (room.source.is_editor() && current).then_some(room.source.layout)
+        (room.source.is_editor() && room.revision_committed()).then_some(room.source.layout)
     }
 
     /// Resolve one bounded demand in base-page coordinates. A large overview tile may
