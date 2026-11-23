@@ -182,6 +182,7 @@ fn selected_rooms(
             }
             continue;
         };
+        let original_scene = vfs.first_packed_file_mount(&room.scene)?;
         let scene = if vfs.is_packed_snapshot() {
             winner_mount(vfs, &room.scene)?
         } else {
@@ -194,9 +195,7 @@ fn selected_rooms(
         };
         let replaced_scene = if let Some(scene) = scene {
             scene > index_winner.unwrap_or(original_index)
-                || vfs
-                    .first_packed_file_mount(&room.scene)?
-                    .is_some_and(|first| scene > first)
+                || original_scene.is_some_and(|first| scene > first)
         } else {
             false
         };
@@ -206,9 +205,11 @@ fn selected_rooms(
             }
             rooms.entry(room.id.clone()).or_default();
         }
-        // Older acceleration is inherited from the previous scene. A cooked
-        // candidate at or above the new canonical winner must describe it.
-        let first_explicit = (original_index + 1).max(scene.unwrap_or(0));
+        // A later first index is explicit when the original scene was unpaged.
+        // Older acceleration below a replacement scene remains inherited.
+        let original_authority =
+            original_scene.map_or(original_index, |rank| rank.min(original_index));
+        let first_explicit = (original_authority + 1).max(scene.unwrap_or(0));
         let keys = packed_candidates(
             vfs,
             &directory,
@@ -328,6 +329,115 @@ fn native_cache_root(authored: &[&Path]) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use mundus_vfs::Mount;
+    use mundus_world::{CookOptions, SpaceScene};
+
+    #[test]
+    fn first_packed_page_index_above_unpaged_room_requires_canonical_authority() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
+        let world =
+            Arc::new(WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let room = &world.spawn.space;
+        let scene_key = &world.space(room).unwrap().scene;
+        let original = SpaceScene::from_bytes(&source.read(scene_key).unwrap()).unwrap();
+        let mut different = original.clone();
+        different.placements.pop().expect("fixture has placements");
+        let different = serde_json::to_vec(&different).unwrap();
+        let directory = format!("{}/", PlacementPages::directory_key(&world.id, room));
+        let temp = tempfile::tempdir().unwrap();
+        let stage = |name: &str| temp.path().join(format!("{name}-stage"));
+        let write = |root: &Path, key: &str, contents: &[u8]| -> io::Result<()> {
+            let path = root.join(key);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, contents)
+        };
+        let pack = |name: &str| {
+            let path = temp.path().join(name);
+            let loose = Vfs::new(vec![Mount::loose(&stage(name)).unwrap()]);
+            mundus_vfs::publish(&loose, &path).unwrap();
+            path
+        };
+        for name in ["ordinary", "equivalent", "wrong"] {
+            CookOptions {
+                placement_pages: name != "ordinary",
+            }
+            .cook_to(
+                |key| {
+                    if name == "wrong" && key == scene_key.as_str() {
+                        Ok(different.clone())
+                    } else {
+                        source.read(key)
+                    }
+                },
+                |key, bytes| {
+                    if name == "ordinary" || key.starts_with(&directory) {
+                        write(&stage(name), key, bytes)?;
+                    }
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        }
+        write(
+            &stage("policy"),
+            POLICY_KEY,
+            br#"{"version":1,"budget":{"world_bytes":4194304,"source_bytes":4194304,
+                 "metadata_bytes":4194304,"staged_bytes":4194304,"published_bytes":4194304,
+                 "max_placements":1024,"max_override_ids":4,"max_rooms":2}}"#,
+        )
+        .unwrap();
+        let base = pack("ordinary");
+        let policy = pack("policy");
+        let cache = temp.path().join("private");
+        let mounts = |paths: &[&Path]| {
+            Arc::new(Vfs::new(
+                paths
+                    .iter()
+                    .map(|path| Mount::packed(path).unwrap())
+                    .collect(),
+            ))
+        };
+        let ordinary = Startup::prepare(mounts(&[&base]), &base, &[&base], None).unwrap();
+        assert!(ordinary.cut.is_none());
+        assert!(
+            mounts(&[&base])
+                .first_packed_file_mount(&PlacementPages::index_key(&world.id, room))
+                .unwrap()
+                .is_none()
+        );
+        let wrong = pack("wrong");
+        let inputs = mounts(&[&base, &wrong]);
+        let pages = PlacementPages::read(&inputs, ordinary.world, room).unwrap();
+        let count = pages
+            .pages()
+            .iter()
+            .map(|page| pages.read_page(page.id).unwrap().len())
+            .sum::<usize>();
+        assert_eq!(count, original.placements.len() - 1);
+        let error = Startup::prepare(inputs, &base, &[&base, &wrong], None)
+            .err()
+            .expect("later first page index needs an authored grant");
+        assert!(error.to_string().contains(POLICY_KEY));
+        let paths = [&*base, &*wrong, &*policy];
+        let error = Startup::prepare(mounts(&paths), &base, &paths, Some(&cache))
+            .err()
+            .expect("a compatible index and its shards must describe the canonical scene");
+        assert!(
+            error
+                .to_string()
+                .contains("disagrees with the canonical scene")
+        );
+        let equivalent = pack("equivalent");
+        let paths = [&*base, &*equivalent, &*policy];
+        let resolved = Startup::prepare(mounts(&paths), &base, &paths, Some(&cache)).unwrap();
+        let cut = resolved.cut.unwrap();
+        assert!(cut.receipts[room].legacy_index_matches);
+        assert_eq!(
+            cut.room(room).unwrap().0.placement_count(),
+            original.placements.len() as u64
+        );
+    }
 
     #[test]
     fn placement_scope_is_independent_of_water_and_detects_explicit_later_pages() {
