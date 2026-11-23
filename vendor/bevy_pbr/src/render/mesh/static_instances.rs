@@ -10,7 +10,7 @@ use bevy_camera::visibility::NoAutoAabb;
 use bevy_math::Affine3A;
 use bevy_render::erased_render_asset::ErasedRenderAssets;
 use bevy_render::material_bind_groups::MaterialBindGroupSlot;
-use std::sync::Weak;
+use std::sync::{OnceLock, Weak};
 
 /// Immutable transforms in the entity's local coordinates for a direct, storage-backed draw.
 ///
@@ -175,6 +175,8 @@ enum UploadReason {
 }
 
 struct Group {
+    // Allocate a witness only for observers of these exact prepared rows.
+    depth_generation: OnceLock<Arc<()>>,
     poses: Arc<[Affine3A]>,
     source: Source,
     page: PageKey,
@@ -196,6 +198,7 @@ impl Group {
     }
 
     fn invalidate(&mut self, reason: UploadReason) {
+        self.depth_generation.take();
         if matches!(&self.prepared, Err(old) if *old <= reason) {
             return;
         }
@@ -333,6 +336,24 @@ impl Drop for PrepareMeasurement<'_> {
 }
 
 impl StaticMeshInstanceBuffers {
+    /// Token from the owner of the physical model rows. In-place model or range changes
+    /// and loss of draw readiness revoke it, including on a shared page.
+    pub(crate) fn depth_generation(&self, entity: MainEntity) -> Option<Arc<()>> {
+        let group = self.groups.get(&entity)?;
+        group.prepared.as_ref().ok()?;
+        Some(group.depth_generation.get_or_init(|| Arc::new(())).clone())
+    }
+
+    pub(crate) fn depth_source(&self, entity: MainEntity) -> Option<crate::OpaqueShadowSource> {
+        let group = self.groups.get(&entity)?;
+        group.prepared.as_ref().ok()?;
+        Some(crate::OpaqueShadowSource {
+            mesh: group.source.mesh?,
+            material: group.source.material?,
+            members: group.poses.len().try_into().ok()?,
+        })
+    }
+
     /// Check the current extracted rows against a cooked world-space group.
     pub fn matches_cooked_poses(&self, entity: MainEntity, poses: &Weak<[Affine3A]>) -> bool {
         self.groups.get(&entity).is_some_and(|group| {
@@ -458,6 +479,7 @@ pub(super) fn extract(
             Entry::Vacant(entry) => {
                 retain_page(pages, page, instances);
                 entry.insert(Group {
+                    depth_generation: OnceLock::new(),
                     source,
                     poses: instances.poses.clone(),
                     page,
@@ -728,6 +750,7 @@ pub(super) fn prepare(
         if action == PrepareAction::Ready {
             continue;
         }
+        group.depth_generation.take();
         let page = pages
             .get_mut(&group.page)
             .expect("extracted static group owns a page");
@@ -803,6 +826,7 @@ mod tests {
         buffers.groups.insert(
             entity,
             Group {
+                depth_generation: OnceLock::new(),
                 poses: instances.poses.clone(),
                 source,
                 page: PageKey::Standalone(entity),
@@ -900,6 +924,7 @@ mod tests {
             metadata_buffer: BufferId::new(),
         };
         let mut group = Group {
+            depth_generation: OnceLock::new(),
             poses: poses.clone(),
             source,
             page: PageKey::Room(1),
@@ -908,12 +933,22 @@ mod tests {
             resident_rows: Some(key.rows),
             prepared: Err(UploadReason::Unavailable),
         };
+        let generation = Arc::new(());
+        group.depth_generation.set(generation.clone()).unwrap();
+        group.update_source(source, &poses);
+        assert!(Arc::ptr_eq(
+            group.depth_generation.get().unwrap(),
+            &generation
+        ));
         let lod = Source {
             mesh: Some(next),
             ..source
         };
         group.update_source(lod, &poses);
+        assert!(group.depth_generation.get().is_none());
+        group.depth_generation.set(Arc::new(())).unwrap();
         group.invalidate(UploadReason::Unavailable);
+        assert!(group.depth_generation.get().is_none());
         let new_slab = Binding {
             metadata_buffer: BufferId::new(),
             ..key

@@ -56,6 +56,8 @@ pub struct MeshAllocator {
     /// WebGL 2. On this platform, we must give each vertex array its own
     /// buffer, because we can't adjust the first vertex when we perform a draw.
     general_vertex_slabs_supported: bool,
+    // Includes uploads that reuse the same buffer and address.
+    content_generation: u64,
 }
 
 /// Tunable parameters that customize the behavior of the allocator.
@@ -240,6 +242,7 @@ impl FromWorld for MeshAllocator {
         Self {
             slab_allocator,
             general_vertex_slabs_supported,
+            content_generation: 1,
         }
     }
 }
@@ -257,6 +260,13 @@ pub fn allocate_and_free_meshes(
     // Clear the list of meshes displaced by last frame's slab growth.
     mesh_allocator.clear_displaced_keys();
 
+    if !extracted_meshes.extracted.is_empty()
+        || !extracted_meshes.removed.is_empty()
+        || !extracted_meshes.modified.is_empty()
+        || !extracted_meshes.added.is_empty()
+    {
+        mesh_allocator.content_generation = mesh_allocator.content_generation.saturating_add(1);
+    }
     // Process removed or modified meshes.
     mesh_allocator.free_meshes(&extracted_meshes);
 
@@ -271,6 +281,12 @@ pub fn allocate_and_free_meshes(
 }
 
 impl MeshAllocator {
+    /// Generation of geometry uploaded by this allocator. Exhaustion disables certificates.
+    pub fn content_generation(&self) -> Option<u64> {
+        (self.content_generation < u64::MAX && self.slab_allocator.extra_buffer_usages.is_empty())
+            .then_some(self.content_generation)
+    }
+
     /// Returns the buffer and range within that buffer of the metadata for
     /// the mesh with the given ID.
     ///
@@ -792,6 +808,7 @@ mod tests {
         MeshAllocator {
             slab_allocator: SlabAllocator::new(),
             general_vertex_slabs_supported,
+            content_generation: 1,
         }
     }
 

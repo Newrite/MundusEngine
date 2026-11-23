@@ -1214,6 +1214,26 @@ where
         })
     }
 
+    /// A complete phase consisting of one individually prepared item. Refuses
+    /// mixed, batched and custom phases without walking their contents.
+    pub fn sole_unbatchable_item(&self) -> Option<BPI> {
+        if !self.multidrawable_meshes.is_empty()
+            || !self.batchable_meshes.is_empty()
+            || !self.non_mesh_items.is_empty()
+            || self.unbatchable_meshes.len() != 1
+            || self.unbatchable_meshes.first()?.1.entities.len() != 1
+        {
+            return None;
+        }
+        let mut result = None;
+        self.visit_unbatchable(|item, _| {
+            result = Some(item);
+            Ok::<_, core::convert::Infallible>(true)
+        })
+        .ok()?;
+        result
+    }
+
     /// Observes item outcomes while rendering the ordinary prepared phase once.
     /// Start a pass census first to distinguish tracked draws from successful no-ops.
     pub fn render_observed<'w>(

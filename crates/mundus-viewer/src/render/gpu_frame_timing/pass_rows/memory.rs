@@ -52,6 +52,7 @@ fn owner(label: &str) -> Option<&str> {
         | "environment/diffuse"
         | "environment/specular"
         | "environment/filter_scratch"
+        | "reflection/private_shadow_depth"
         | "reflection/planar_export"
         | "reflection/planar_camera_target"
         | "reflection/ssr_radiance"
