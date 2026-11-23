@@ -160,6 +160,11 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         ShaderRef::Default
     }
 
+    /// Optional immutable source for bounded planar shadow sampling.
+    fn planar_surface_source(&self) -> Option<Arc<crate::PlanarSurfaceSource>> {
+        None
+    }
+
     /// Returns this material's [`AlphaMode`]. Defaults to [`AlphaMode::Opaque`].
     #[inline]
     fn alpha_mode(&self) -> AlphaMode {
@@ -1589,6 +1594,7 @@ pub struct PreparedMaterial {
     pub binding: MaterialBindingId,
     pub properties: Arc<MaterialProperties>,
     standard_shadow_mask: Option<PreparedStandardMask>,
+    pub(crate) planar_surface: Option<Arc<crate::PlanarSurfaceSource>>,
 }
 
 /// The subset of StandardMaterial mask inputs the rigid stock shadow shader
@@ -1879,6 +1885,7 @@ where
         Ok(PreparedMaterial {
             binding,
             standard_shadow_mask,
+            planar_surface: material.planar_surface_source(),
             properties: Arc::new(MaterialProperties {
                 alpha_mode,
                 depth_bias: material.depth_bias(),

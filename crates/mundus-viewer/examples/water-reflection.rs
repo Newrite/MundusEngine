@@ -968,7 +968,10 @@ fn capture(
                 commands.entity(scene.blocker).insert(Visibility::Visible);
                 commands
                     .entity(scene.link.mirror)
-                    .insert(bevy::pbr::PlanarDonorBudget { max_cpu_us: 500 });
+                    .insert(bevy::pbr::PlanarDonorBudget {
+                        max_cpu_us: 500,
+                        sealed_surfaces: false,
+                    });
             }
             31 => {
                 commands.entity(scene.blocker).insert(Visibility::Hidden);

@@ -13,6 +13,7 @@ use bevy_render::{
     renderer::RenderDevice,
 };
 use bevy_shader::ShaderRef;
+use std::sync::Arc;
 
 use crate::{Material, MaterialPipeline, MaterialPipelineKey, MeshPipeline, MeshPipelineKey};
 
@@ -39,6 +40,11 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
     /// will be used.
     fn fragment_shader() -> ShaderRef {
         ShaderRef::Default
+    }
+
+    /// Optional immutable source for bounded planar shadow sampling.
+    fn planar_surface_source(&self) -> Option<Arc<crate::PlanarSurfaceSource>> {
+        None
     }
 
     // Returns this material’s AlphaMode. If None is returned, the base material alpha mode will be used.
@@ -225,6 +231,10 @@ impl<B: Material, E: MaterialExtension> AsBindGroup for ExtendedMaterial<B, E> {
 }
 
 impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
+    fn planar_surface_source(&self) -> Option<Arc<crate::PlanarSurfaceSource>> {
+        self.extension.planar_surface_source()
+    }
+
     fn vertex_shader() -> ShaderRef {
         match E::vertex_shader() {
             ShaderRef::Default => B::vertex_shader(),

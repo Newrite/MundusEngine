@@ -85,6 +85,7 @@ pub use opaque_snapshot::{
     WaterEyeTarget,
 };
 pub use opaque_snapshot::PlanarBinding;
+pub use opaque_snapshot::PlanarSurfaceSource;
 pub use transmission::*;
 pub use volumetric_fog::{SunVolumetricFog, SunVolumetricFogResolution, VolumetricFogPlugin};
 

@@ -33,6 +33,7 @@ pub struct PlanarDonorReport {
     pub extracted: usize,
     pub queued: usize,
     pub bounded: usize,
+    pub sealed_surfaces: usize,
     pub depth: Option<(f32, f32)>,
 }
 

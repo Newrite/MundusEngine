@@ -351,7 +351,7 @@ fn setup(
         vec![0, 1, 2, 2, 1, 3],
     )
     .expect("valid planar terrain fixture");
-    let bounds = page.bounds;
+    let bounds = page.bounds();
     let (terrain, _, terrain_material) = page.upload(
         &mut patches,
         &mut meshes,

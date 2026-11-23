@@ -1,11 +1,12 @@
 //! Receiver proof for this frame's ordinary forward and deferred planar export.
-use super::PlanarWaterCapture;
+use super::{PlanarWaterCapture, planar_surface::PreparedSurfaces};
 use crate::{
-    DrawMaterial, DrawPrepass, MeshMaterial3d, PlanarDepthRetention, RenderMaterialInstances,
-    RenderMeshInstances, SpecializedMaterialPipelineCache, SpecializedPrepassMaterialPipelineCache,
-    StandardMaterial, StaticMeshInstances,
+    DrawMaterial, DrawPrepass, MeshInputUniform, MeshMaterial3d, MeshUniform, PlanarDepthRetention,
+    RenderMaterialInstances, RenderMeshInstances, SpecializedMaterialPipelineCache,
+    SpecializedPrepassMaterialPipelineCache, StandardMaterial, StaticMeshInstances,
+    get_mesh_instance_world_from_local,
 };
-use bevy_asset::UntypedAssetId;
+use bevy_asset::{AssetId, UntypedAssetId};
 use bevy_camera::{
     Camera,
     primitives::Aabb,
@@ -21,10 +22,11 @@ use bevy_ecs::{
     system::SystemParam,
 };
 use bevy_math::Mat4;
-use bevy_mesh::{Mesh3d, morph::MeshMorphWeights, skinning::SkinnedMesh};
+use bevy_mesh::{Mesh, Mesh3d, morph::MeshMorphWeights, skinning::SkinnedMesh};
 use bevy_platform::time::Instant;
 use bevy_render::{
     Extract, RenderApp,
+    batching::gpu_preprocessing::BatchedInstanceBuffers,
     extract_component::ExtractComponent,
     render_phase::{
         BinnedPhaseItem, BinnedRenderPhase, DrawFunctionId, DrawFunctions, InputUniformIndex,
@@ -43,6 +45,8 @@ use core::{any::TypeId, time::Duration};
 #[extract_app(RenderApp)]
 pub struct PlanarDonorBudget {
     pub max_cpu_us: u32,
+    /// Include material-owned bounds of sealed, forward displaced surfaces.
+    pub sealed_surfaces: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +84,7 @@ pub(super) struct Donors {
     owner: Option<(Entity, u64, Mat4, Mat4)>,
     remaining: Duration,
     ranges: EntityHashMap<Donor>,
+    sealed_candidates: EntityHashMap<SurfaceCandidate>,
     census_ranges: EntityHashMap<CensusRange>,
     census_elapsed: Duration,
 }
@@ -95,6 +100,11 @@ struct Donor {
 struct CensusRange {
     mesh: UntypedAssetId,
     coverage: Coverage,
+}
+
+struct SurfaceCandidate {
+    mesh: AssetId<Mesh>,
+    model: Mat4,
 }
 
 /// Previous membership only prioritizes extraction. Every bound is recomputed,
@@ -208,6 +218,7 @@ pub(super) fn extract(
     #[cfg(feature = "meshlet")] meshlets: Extract<Query<(), With<crate::meshlet::MeshletMesh3d>>>,
 ) {
     out.ranges.clear();
+    out.sealed_candidates.clear();
     out.census_ranges.clear();
     out.census_elapsed = Duration::ZERO;
     out.owner = None;
@@ -252,6 +263,16 @@ pub(super) fn extract(
                     coverage: depth_range(projection, inverse, pose.to_matrix(), bounds),
                 },
             );
+        } else if budget.sealed_surfaces
+            && let Ok((_, pose, geometry)) = authored_bounds.get(mesh)
+        {
+            out.sealed_candidates.insert(
+                mesh,
+                SurfaceCandidate {
+                    mesh: geometry.id(),
+                    model: pose.to_matrix(),
+                },
+            );
         }
     }
     out.remaining = limit.saturating_sub(started.elapsed());
@@ -290,6 +311,8 @@ pub(super) struct DonorPhases<'w> {
     masked_deferred_draws: Res<'w, DrawFunctions<AlphaMask3dDeferred>>,
     materials: Res<'w, RenderMaterialInstances>,
     meshes: Res<'w, RenderMeshInstances>,
+    batched: Option<Res<'w, BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
+    surfaces: PreparedSurfaces<'w>,
     forward_pipelines: Res<'w, SpecializedMaterialPipelineCache>,
     prepass_pipelines: Option<Res<'w, SpecializedPrepassMaterialPipelineCache>>,
 }
@@ -304,7 +327,7 @@ impl DonorPhases<'_> {
         deferred: bool,
         report: &mut super::planar_shadows::PlanarDonorReport,
     ) -> Coverage {
-        report.extracted = self.donors.ranges.len();
+        report.extracted = self.donors.ranges.len() + self.donors.sealed_candidates.len();
         report.status = "owner_or_lens";
         if self.donors.owner != Some((view.main_entity.id(), revision, pose, projection)) {
             return Coverage::Unknown;
@@ -314,6 +337,7 @@ impl DonorPhases<'_> {
         self.requests.entities.clear();
         let started = Instant::now();
         let mut coverage = Coverage::Empty;
+        let view_from_world = pose.inverse();
         let forward_pipelines = self.forward_pipelines.get(&view);
         let prepass_pipelines = self.prepass_pipelines.as_ref().and_then(|c| c.get(&view));
         let mut add = |entity: MainEntity,
@@ -338,31 +362,74 @@ impl DonorPhases<'_> {
                     .zip(expected)
             };
             let material = self.materials.instances.get(&entity).map(|m| m.asset_id);
-            let matched = self
+            let standard = self.donors.ranges.get(&entity.id()).copied();
+            let candidate = self
                 .donors
-                .ranges
+                .sealed_candidates
                 .get(&entity.id())
-                .copied()
-                .ok_or("missing_bound")
-                .and_then(|donor| {
-                    let live = self
-                        .meshes
-                        .render_mesh_queue_data(entity)
-                        .ok_or("missing_live_mesh")?;
+                .zip(item.surface_group);
+            let matched = (|| {
+                if standard.is_none() && candidate.is_none() {
+                    return Err("missing_bound");
+                }
+                let live = self
+                    .meshes
+                    .render_mesh_queue_data(entity)
+                    .ok_or("missing_live_mesh")?;
+                // Forward draws use the sentinel. Deferred keeps the render-visible pair.
+                let queued_entity =
+                    standard.and_then(|d| prepass.then_some(d.render_entity).flatten());
+                if !instance.stock(live.current_uniform_index, queued_entity) {
+                    return Err("instance");
+                }
+                let donor = if let Some(donor) = standard {
                     if live.mesh_asset_id().untyped() != donor.mesh {
                         return Err("live_mesh");
                     }
-                    // Forward queue_material_meshes always uses the sentinel. Deferred
-                    // keeps the render-visible pair (also a sentinel for unsynced meshes).
-                    let queued_entity = if prepass { donor.render_entity } else { None };
-                    if !instance.stock(live.current_uniform_index, queued_entity) {
-                        return Err("instance");
+                    donor
+                } else {
+                    let (candidate, group) = candidate.unwrap();
+                    if live.mesh_asset_id() != candidate.mesh {
+                        return Err("live_mesh");
                     }
-                    verified(Some(donor), item, expected, pipeline, material)
-                });
+                    let transform = get_mesh_instance_world_from_local(
+                        entity,
+                        live.current_uniform_index,
+                        &self.meshes,
+                        self.batched.as_deref(),
+                    );
+                    let batched = self.batched.as_deref();
+                    if (matches!(&*self.meshes, RenderMeshInstances::GpuBuilding(_))
+                        && batched
+                            .and_then(|b| b.current_input_buffer.get(live.current_uniform_index.0))
+                            .is_none())
+                        || Mat4::from(transform) != candidate.model
+                    {
+                        return Err("surface_transform");
+                    }
+                    let material = material.ok_or("material")?;
+                    let bounds = self
+                        .surfaces
+                        .bounds(candidate.mesh, material, item.pipeline, group)
+                        .ok_or("unsealed_surface")?;
+                    Donor {
+                        render_entity: None,
+                        mesh: candidate.mesh.untyped(),
+                        material,
+                        coverage: depth_range(
+                            projection,
+                            view_from_world,
+                            candidate.model,
+                            &bounds,
+                        ),
+                    }
+                };
+                verified(Some(donor), item, expected, pipeline, material)
+            })();
             match matched {
                 Ok(range) => {
                     report.bounded += 1;
+                    report.sealed_surfaces += usize::from(standard.is_none());
                     coverage = coverage.union(range);
                 }
                 Err(reason) => {
@@ -380,6 +447,7 @@ impl DonorPhases<'_> {
                 draw: b.draw_function,
                 pipeline: b.pipeline,
                 mesh: k.asset_id,
+                surface_group: None,
             };
         let opaque = self.opaque_draws.read().get_id::<DrawMaterial>();
         let mask = self.mask_draws.read().get_id::<DrawMaterial>();
@@ -391,6 +459,7 @@ impl DonorPhases<'_> {
                     draw: b.draw_function,
                     pipeline: b.pipeline,
                     mesh: k.asset_id,
+                    surface_group: b.material_bind_group_index,
                 },
                 opaque,
                 false,
@@ -426,6 +495,7 @@ struct ItemKey {
     draw: DrawFunctionId,
     pipeline: CachedRenderPipelineId,
     mesh: UntypedAssetId,
+    surface_group: Option<u32>,
 }
 
 fn verified(
@@ -608,6 +678,7 @@ mod tests {
             draw,
             pipeline,
             mesh: a,
+            surface_group: None,
         };
         let check = |item, expected, source, material| {
             verified(donor, item, expected, source, material).unwrap_or(Coverage::Unknown)
