@@ -38,7 +38,7 @@ impl Workload {
         let Product::Terrain(terrain) = &geometry.key else {
             return None;
         };
-        if textured || room.instances.len() != 1 {
+        if job.owner.spot.is_some() || textured || room.instances.len() != 1 {
             return None;
         }
         let difference =
@@ -78,6 +78,7 @@ impl Boxes {
         let room = &job.room;
         if !grouped
             || !job.settings.adaptive_trace_batches
+            || job.owner.spot.is_some()
             || job.owner.albedo.is_some()
             || job.owner.uncertain_caster.is_some()
             || !(1..=3).contains(&room.instances.len())
@@ -489,6 +490,7 @@ mod tests {
         Job {
             id: 1,
             owner: Owner {
+                spot: None,
                 draws: None,
                 albedo: None,
                 uncertain_caster: None,

@@ -20,6 +20,7 @@ use std::{
 use wgpu::util::DeviceExt;
 mod batches;
 
+const COUNTER_BYTES: usize = 22 * 4;
 const TIMED_BLAS: u32 = (wgpu::QUERY_SET_MAX_QUERIES - 2) / 2;
 
 struct Build {
@@ -438,9 +439,12 @@ pub(super) fn update(
     params.extend_from_slice(&(room.unknown_count(clear_grass) as u32).to_le_bytes());
     params.extend_from_slice(&((room.horizon.len() / 8) as u32).to_le_bytes());
     params.extend_from_slice(&[0; 8]);
+    for values in job.owner.spot.map_or([[0.; 4]; 3], |s| s.params) {
+        write_floats(&mut params, values);
+    }
     let params = buffer(
         raw,
-        "ray field grid and sun",
+        "ray field grid and light sources",
         &params,
         wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     );
@@ -459,7 +463,7 @@ pub(super) fn update(
     let counts = buffer(
         raw,
         "ray field coverage receipt",
-        &[0; 72],
+        &[0; COUNTER_BYTES],
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
     let colors = buffer(
@@ -619,7 +623,7 @@ fn finish(
         mapped_at_creation: false,
     });
     let has_albedo = trace.albedo.is_some();
-    let timing_offset = times + 72 + if has_albedo { EVIDENCE_BYTES as u64 } else { 0 };
+    let timing_offset = times + COUNTER_BYTES as u64 + if has_albedo { EVIDENCE_BYTES as u64 } else { 0 };
     let read = raw.create_buffer(&wgpu::BufferDescriptor {
         label: Some("room ray receipt readback"),
         size: timing_offset + if merged { 16 } else { 0 },
@@ -629,9 +633,9 @@ fn finish(
     let transfer = recording.begin(encoder, Stage::ReceiptTransfer, job.id);
     encoder.resolve_query_set(&build.timestamp, 0..n * 2 + 2, &resolve, 0);
     encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, times);
-    encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, 72);
+    encoder.copy_buffer_to_buffer(&trace.counts, 0, &read, times, COUNTER_BYTES as u64);
     if let Some(evidence) = &trace.albedo {
-        encoder.copy_buffer_to_buffer(evidence, 0, &read, times + 72, EVIDENCE_BYTES as u64);
+        encoder.copy_buffer_to_buffer(evidence, 0, &read, times + COUNTER_BYTES as u64, EVIDENCE_BYTES as u64);
     }
     if merged {
         trace.copy_final_timestamp(encoder, &read, timing_offset);
@@ -648,6 +652,7 @@ fn finish(
     let receipt = Arc::clone(&job.receipt);
     let owner = job.owner.clone();
     let serial = job.id;
+    let spot = job.owner.spot;
     let rays = job.settings.grid.into_iter().product::<u32>() * job.settings.rays_per_probe;
     let instance_count = job.room.instances.len();
     let unknown_boxes = job.room.unknown_count(clear_grass);
@@ -668,13 +673,13 @@ fn finish(
             let tlas_ms = tick(2 * n + 1).wrapping_sub(tick(2 * n)) as f64 * ms;
             let [hits, known, lit, occluded, covered_lobes, lit_lobes, peak, unknown,
                  terrain_hits,rigid_hits,boundary_unknown,region_unknown,
-                 terrain_known,rigid_known,terrain_lit,rigid_lit,far_terrain_lit,far_rigid_lit] =
+                 terrain_known,rigid_known,terrain_lit,rigid_lit,far_terrain_lit,far_rigid_lit,spot_rays,spot_visible,spot_blocked,spot_unknown] =
                 std::array::from_fn(|i| {
                     let offset = times as usize + i * 4;
                     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
                 });
             let albedo = if has_albedo {
-                let bytes = &data[times as usize + 72..timing_offset as usize];
+                let bytes = &data[times as usize + COUNTER_BYTES..timing_offset as usize];
                 super::albedo::report(bytes, serial, owner.albedo.unwrap(), rigid_hits, rigid_lit)
             } else {
                 Ok(())
@@ -710,7 +715,15 @@ fn finish(
                  trace_result_us={trace_result_us}",
                 owner.space, owner.revision, owner.crossing
             );
-            if known + unknown != rays || terrain_known + rigid_known != known
+            if let Some(source) = spot {
+                info!(
+                    "ray_irradiance spot_gpu generation={serial} light={:?} root={:?} params={:?} \
+                     queries={spot_rays} visible={spot_visible} blocked={spot_blocked} unknown={spot_unknown}",
+                    source.light, source.root, source.params
+                );
+            }
+            if spot_visible + spot_blocked > spot_rays || spot_rays > hits || spot_unknown > hits
+                || known + unknown != rays || terrain_known + rigid_known != known
                 || terrain_lit + rigid_lit != lit || terrain_hits + rigid_hits != hits
                 || far_terrain_lit > terrain_lit || far_rigid_lit > rigid_lit || !max_radiance.is_finite() {
                 return Err("GPU ray count or radiance receipt is invalid".into());

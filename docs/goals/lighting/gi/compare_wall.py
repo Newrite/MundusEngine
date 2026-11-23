@@ -31,11 +31,13 @@ def ulp16(x):
     return y-x
 
 
-def samples(path, gain, expected):
+def samples(path, gain, expected, generation=None, accepted=None):
     jobs, published, ready, hdr, probe = {}, set(), set(), {}, {}
     fields_seen = set()
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         f = fields(line)
+        if generation is not None and "generation" in f and f["generation"] != generation:
+            continue
         if "ray_irradiance receiver_region " in line:
             fields_seen.add((tuple(json.loads(f["field_min"])), tuple(json.loads(f["field_max"]))))
         elif "ray_irradiance gpu " in line and (
@@ -102,6 +104,8 @@ def samples(path, gain, expected):
             predicted = tuple(incident[c]*base[c]*(1-metallic)*ao*weight*float(row["exposure"]) for c in range(3))
             results.append((rgb, tuple(g),tuple(n), tuple(tuple(l) for l in lobes),incident,predicted))
         phase = (signature(inside, VIEW),signature(outside, VIEW))
+        if accepted is not None:
+            accepted[(request,frame)] = phase
         phases[phase].add((jobs[inside["generation"]],*results))
     need(len(phases) == 8 and len({key[0][5] for key in phases}) == 8,
          f"{path}: expected eight registered phases, got {len(phases)}; "

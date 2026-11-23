@@ -69,12 +69,7 @@ def receiver_panel(mesh):
     return bounds
 
 
-def geometry(turned=False):
-    index = json.loads((SOURCE / "index.json").read_text())
-    scene = json.loads((SOURCE / "wall.json").read_text())
-    config = json.loads(CONFIG.read_text())
-    camera = index["spawn"]["pose"]["translation"]
-    assert index["spawn"]["pose"]["rotation"] == [0, 0, 0, 1]
+def scene_boxes(index, scene):
     bases = {b["id"]: b for b in index["base_objects"]}
     mesh, = index["meshes"]
     assert bases["receiver"]["geometry"] == {"kind": "mesh", "mesh": mesh["id"]}
@@ -91,6 +86,36 @@ def geometry(turned=False):
             assert shape["shape"] == "box"
             local = [(-w/2, w/2) for w in shape["size"]]
         boxes[p["id"]] = [(c+lo, c+hi) for c, (lo, hi) in zip(p["pose"]["translation"], local)]
+    return bases, boxes
+
+
+def lobe_samples(point, region, grid, samples, turned=False):
+    coords=[(p-a)/(b-a)*n-0.5 for p,(a,b),n in zip(point,region,grid)]
+    for side in itertools.product(range(2),repeat=3):
+        indices=[max(0,min(n-1,math.floor(c)+s)) for c,s,n in zip(coords,side,grid)]
+        mix=math.prod((c%1 if s else 1-c%1) for c,s in zip(coords,side))
+        origin=[a+(i+0.5)*(b-a)/n for i,(a,b),n in zip(indices,region,grid)]
+        directions=[]
+        for i in range(samples):
+            y=1-2*(i+0.5)/samples
+            r=math.sqrt(1-y*y)
+            d=[math.cos(i*2.39996323)*r,y,math.sin(i*2.39996323)*r]
+            if turned:
+                d=[-d[0],d[1],-d[2]]
+            if d[2]>0:
+                directions.append(d)
+        total=sum(d[2] for d in directions)
+        for d in directions:
+            yield origin,d,mix*d[2]/total
+
+
+def geometry(turned=False):
+    index = json.loads((SOURCE / "index.json").read_text())
+    scene = json.loads((SOURCE / "wall.json").read_text())
+    config = json.loads(CONFIG.read_text())
+    camera = index["spawn"]["pose"]["translation"]
+    assert index["spawn"]["pose"]["rotation"] == [0, 0, 0, 1]
+    bases,boxes=scene_boxes(index,scene)
     sun = normalize([-x for x in scene["sun"]["direction"]])
     width, height = config["window"]["resolution"]
     half_y = math.tan(math.pi / 8)  # Bevy default PerspectiveProjection.
@@ -128,36 +153,21 @@ def geometry(turned=False):
     assert any(p < a or b < p for p,(a,b) in zip(points[1],region))
     grid = config["ray_irradiance"]["grid"]
     samples = config["ray_irradiance"]["rays_per_probe"]
-    coords = [(p-a)/(b-a)*n - 0.5 for p,(a,b),n in zip(points[0],region,grid)]
     value = 0
     donors = 0
-    for side in itertools.product(range(2), repeat=3):
-        indices = [max(0,min(n-1,math.floor(c)+s)) for c,s,n in zip(coords,side,grid)]
-        mix = math.prod((c % 1 if s else 1-c%1) for c,s in zip(coords,side))
-        o = [a+(i+0.5)*(b-a)/n for i,(a,b),n in zip(indices,region,grid)]
-        total = direct = 0
-        for i in range(samples):
-            y = 1-2*(i+0.5)/samples
-            r = math.sqrt(1-y*y)
-            d = [math.cos(i*2.39996323)*r,y,math.sin(i*2.39996323)*r]
-            if turned:  # World-space Fibonacci directions in the half-turned room's original box axes.
-                d = [-d[0], d[1], -d[2]]
-            if d[2] <= 0:
-                continue
-            total += d[2]
-            hit = trace(o,d)
-            if not hit or hit[1] != "offscreen-wall" or hit[2] != (0,-1):
-                continue
-            pos=add(add(o,d,hit[0]),[-1,0,0],0.002)
-            if trace(pos,sun):
-                continue
-            exits=[(hi-pos[k])/s if s>0 else (lo-pos[k])/s for k,((lo,hi),s) in enumerate(zip(region,sun))]
-            world_exits=[(hi-pos[k])/s if s>0 else (lo-pos[k])/s for k,(lo,hi,s) in enumerate(zip(world["min"],world["max"],sun))]
-            if min(exits)+1e-6 < min(world_exits):
-                continue
-            donors += 1
-            direct += d[2] * -sun[0]
-        value += mix * direct/total
+    for o,d,weight in lobe_samples(points[0],region,grid,samples,turned):
+        hit = trace(o,d)
+        if not hit or hit[1] != "offscreen-wall" or hit[2] != (0,-1):
+            continue
+        pos=add(add(o,d,hit[0]),[-1,0,0],0.002)
+        if trace(pos,sun):
+            continue
+        exits=[(hi-pos[k])/s if s>0 else (lo-pos[k])/s for k,((lo,hi),s) in enumerate(zip(region,sun))]
+        world_exits=[(hi-pos[k])/s if s>0 else (lo-pos[k])/s for k,(lo,hi,s) in enumerate(zip(world["min"],world["max"],sun))]
+        if min(exits)+1e-6 < min(world_exits):
+            continue
+        donors += 1
+        value += weight * -sun[0]
     value *= linear(bases["donor"]["color"][0])*scene["sun"]["illuminance"]/math.pi
     assert donors > 0 and value > 30
     if turned:

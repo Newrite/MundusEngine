@@ -8,6 +8,7 @@ struct Params {
     first: u32, end: u32, pad2: u32, pad3: u32,
     domain_min:vec4f, domain_max:vec4f, room_min:vec4f, room_max:vec4f,
     unknown_count:u32, horizon_bins:u32, pad5:u32, pad6:u32,
+    spot_position_range:vec4f, spot_direction_scale:vec4f, spot_candela_offset:vec4f,
 }
 struct Surface {
     albedo: vec3f, kind: u32,
@@ -19,6 +20,7 @@ struct Counters {
     terrain_hits:atomic<u32>, rigid_hits:atomic<u32>, boundary_unknown:atomic<u32>, region_unknown:atomic<u32>,
     terrain_known:atomic<u32>, rigid_known:atomic<u32>, terrain_lit:atomic<u32>, rigid_lit:atomic<u32>,
     far_terrain_lit:atomic<u32>, far_rigid_lit:atomic<u32>,
+    spot_rays:atomic<u32>, spot_visible:atomic<u32>, spot_blocked:atomic<u32>, spot_unknown:atomic<u32>,
 }
 @group(0) @binding(0) var scene: acceleration_structure;
 @group(0) @binding(1) var atlas: texture_storage_3d<rgba16float, write>;
@@ -96,6 +98,42 @@ fn certified(value:vec3f,terrain:bool,lit:bool)->vec4f {
 // Unknown candidates do not occlude a closer proven surface. Traversal order is
 // implementation-defined; remember the nearest ambiguous distance on the segment.
 struct SceneHit { hit: RayIntersection, unknown: bool }
+// Match Bevy's point/range falloff and squared spot cone. Occlusion is a
+// finite surface-to-light segment in the current TLAS, independent of sunlight.
+fn spot_irradiance(point: vec3f, geometric: vec3f, shading: vec3f) -> vec4f {
+    let dark = vec4f(0., 0., 0., 1.);
+    if p.spot_position_range.w == 0. { return dark; }
+    let delta = p.spot_position_range.xyz - point;
+    let distance2 = dot(delta, delta);
+    if distance2 <= 1e-8 { return vec4f(0.); }
+    let l = delta * inverseSqrt(distance2);
+    let ndl = max(dot(shading, l), 0.);
+    let range_factor = distance2 * p.spot_position_range.w;
+    let falloff = clamp(1. - range_factor * range_factor, 0., 1.);
+    let cone = clamp(dot(p.spot_direction_scale.xyz, -l) * p.spot_direction_scale.w + p.spot_candela_offset.w, 0., 1.);
+    if dot(geometric,l) <= 0. || ndl * falloff * cone == 0. { return dark; }
+    let origin = point + geometric * 0.002;
+    let segment = p.spot_position_range.xyz - origin;
+    let distance = length(segment);
+    if distance <= 0.001 || any(origin < p.domain_min.xyz) || any(origin > p.domain_max.xyz) ||
+            any(p.spot_position_range.xyz < p.domain_min.xyz) || any(p.spot_position_range.xyz > p.domain_max.xyz) {
+        atomicAdd(&counts.spot_unknown, 1u); return vec4f(0.);
+    }
+    let direction = segment / distance;
+    atomicAdd(&counts.spot_rays, 1u);
+    let blocker = closest_hit(origin, direction, distance, true);
+    let hit = blocker.hit;
+    if blocker.unknown || unknown_before(origin, direction, select(distance, hit.t, hit.kind != RAY_QUERY_INTERSECTION_NONE)) {
+        atomicAdd(&counts.spot_unknown, 1u); return vec4f(0.);
+    }
+    if hit.kind != RAY_QUERY_INTERSECTION_NONE {
+        if surfaces[hit.instance_custom_data].kind == 2u { atomicAdd(&counts.spot_unknown,1u); return vec4f(0.); }
+        atomicAdd(&counts.spot_blocked, 1u); return dark;
+    }
+    atomicAdd(&counts.spot_visible, 1u);
+    return vec4f(p.spot_candela_offset.xyz * (ndl * falloff * falloff * cone * cone / max(distance2, 0.0001)), 1.);
+}
+
 fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
     let limit=interval(origin,direction,p.domain_min.xyz,p.domain_max.xyz).y;
     if limit<=0.001 {return vec4f(0.);}
@@ -126,7 +164,10 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
     let shading=hit.object_to_world*vec4f(local_shading,0.);
     let ndl=select(0.,max(0.,dot(shading,p.to_sun)),dot(n,p.to_sun)>0.);
     if dot(n, -direction) <= 0.0 { return vec4f(0.0); }
-    if ndl == 0.0 { return certified(vec3f(0.),terrain,false); }
+    let local = spot_irradiance(origin + hit.t * direction, n, shading);
+    if local.a == 0. { return vec4f(0.); }
+    let bounce = albedo * (local.rgb / 3.14159265);
+    if ndl == 0.0 { return certified(bounce,terrain,false); }
     let pos = origin + hit.t * direction + 0.002 * n;
     if any(pos<p.domain_min.xyz) || any(pos>p.domain_max.xyz) {return vec4f(0.);}
     let domain_exit=interval(pos,p.to_sun,p.domain_min.xyz,p.domain_max.xyz).y;
@@ -139,7 +180,7 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
     if shadow.kind != RAY_QUERY_INTERSECTION_NONE {
         if surfaces[shadow.instance_custom_data].kind == 2u { return vec4f(0.0); }
         atomicAdd(&counts.occluded, 1u);
-        return certified(vec3f(0.),terrain,false);
+        return certified(bounce,terrain,false);
     }
     if domain_exit < room_exit {
         if !remote_sun_clear(pos, domain_exit) {
@@ -152,7 +193,7 @@ fn sample_bounce(origin: vec3f, direction: vec3f) -> vec4f {
     atomicAdd(&counts.lit, 1u);
     let incident=albedo * p.sun_irradiance * (ndl / 3.14159265);
     record_rigid_sample(surface,hit.primitive_index,hit.barycentrics,albedo,ndl,incident);
-    return certified(incident,terrain,true);
+    return certified(incident + bounce,terrain,true);
 }
 
 fn probe_position(id: vec3u, grid: vec3u) -> vec3f {
