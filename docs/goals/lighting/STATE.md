@@ -1597,3 +1597,37 @@ Undo в 960×600 после появления секции Authored sun.
   и восточными 8 с, для покрытия 120/97% на hold.
   [Fixed optical](../../../artifacts/lighting/volumetric-diagnostic-495b67e/native-495b67e/optical-report.json) ·
   [Snap log](../../../artifacts/lighting/volumetric-diagnostic-495b67e/native-495b67e/snap-native.log).
+
+Повторный snap B/A завершён на `495b67e`. Все шесть
+наблюдавшихся holds достигли 16/8 с и дали полное
+покрытие. B — 1 984 hold и 5 cut, A — 2 014 hold
+и 5 cut. Fog + atmosphere p95 0,543744 → 0,368640 мс.
+У B только два кадра обновления превысили 6 мс.
+Оба западные cut, 19,656 и 19,653 мс нижней границы
+пакета. В худшем из них fog + atmosphere 0,557 мс,
+aerial LUT update 0,180 мс. Порог 6 мс на cut не пройден.
+Первый редьюсер выбрал одноимённый Python модуль
+другого fixture. Повтор вызвал пинованный модуль
+по пути, проверил исходные хеши и завершился с exit 0.
+[Snap report](../../../artifacts/lighting/volumetric-diagnostic-495b67e/native-495b67e/snap-observed-replay/report.json) ·
+[Reducer receipt](../../../artifacts/lighting/volumetric-diagnostic-495b67e/native-495b67e/snap-observed-replay/reducer-receipt.json).
+
+В следующую общую сборку вошли `80feab0` (v8 и
+clipped controls в editor fixtures), `5191cc8` и
+`9f71697` (независимая проверка atomic submit и
+app frame в самом пакете timing), `a70861c` (захват
+действительных диапазонов во время stock shadow
+preparation), `0c4bf80` (нативный sun edit/save/cook
+round trip), `3148f50` и `5f1ca96` (вклад одного
+авторского spot в traced GI), `8cab478` (частная
+резидентность только подтверждённых отражённых C2/C3).
+Шесть тестов независимого atomic verifier и восемь
+Python GI тестов прошли. Новым путям нужны натурные
+контроли. Рассчитываем отдельно residency и новую
+стоимость mirror copy/refresh, spot source edit и raw
+pair ledger. Известный отказ двух tile rows требует
+восстанавливаемой повторной заявки в исходном GPU
+бюджете и после освобождения прежнего слоя.
+[Retained shadow](../../../artifacts/lighting/shadows/optical-c2c3/retained-phase.md) ·
+[Local spot GI](gi/LOCAL_SPOT.md) ·
+[Mirror depth](MIRROR_SHADOW_RECEIPT.md).
