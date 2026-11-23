@@ -79,6 +79,12 @@ pub enum WorldError {
         found: u32,
         expected: u32,
     },
+    #[error("{key}: read needs {required_bytes} bytes, grant has {available_bytes} remaining")]
+    ReadGrant {
+        key: String,
+        required_bytes: u64,
+        available_bytes: u64,
+    },
     #[error("{0}")]
     Invalid(String),
 }

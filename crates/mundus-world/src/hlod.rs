@@ -1,6 +1,8 @@
 //! Incremental placement and effective asset inputs for spatial HLOD.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map, btree_set};
+use std::io;
+use std::iter::Peekable;
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
 
@@ -78,38 +80,63 @@ fn parent(cell: [i128; 2]) -> [i128; 2] {
 /// Catalog-only packed fingerprints charge zero. Index and manifest metadata are separate.
 #[derive(Debug)]
 pub struct HlodReadBudget {
+    capacity: u64,
     remaining: u64,
-    used: u64,
 }
 
 impl HlodReadBudget {
     pub fn new(bytes: u64) -> Self {
         Self {
+            capacity: bytes,
             remaining: bytes,
-            used: 0,
         }
     }
 
     pub fn used_bytes(&self) -> u64 {
-        self.used
+        self.capacity - self.remaining
     }
 
     pub fn fingerprint(&mut self, vfs: &Vfs, key: &str) -> Result<ResourceFingerprint, WorldError> {
-        let read = vfs
-            .resource_fingerprint(key, self.remaining)
-            .map_err(|error| resource_io(key, error))?;
-        self.charge(read.payload_bytes_read)?;
+        let read = match vfs.resource_fingerprint(key, self.remaining) {
+            Ok(read) => read,
+            Err(error) => {
+                if error.kind() == io::ErrorKind::InvalidInput
+                    && let Ok(bytes) = vfs.resource_len(key)
+                    && bytes > self.remaining
+                {
+                    return Err(self.denied(key, bytes));
+                }
+                return Err(resource_io(key, error));
+            }
+        };
+        self.charge(key, read.payload_bytes_read)?;
         Ok(read.fingerprint)
     }
 
-    fn charge(&mut self, bytes: u64) -> Result<(), WorldError> {
+    fn charge(&mut self, key: &str, bytes: u64) -> Result<(), WorldError> {
         self.remaining = self
             .remaining
             .checked_sub(bytes)
-            .ok_or_else(|| invalid("HLOD input payload read grant exhausted"))?;
-        self.used += bytes;
+            .ok_or_else(|| self.denied(key, bytes))?;
         Ok(())
     }
+
+    fn denied(&self, key: &str, bytes: u64) -> WorldError {
+        WorldError::ReadGrant {
+            key: key.to_owned(),
+            required_bytes: bytes,
+            available_bytes: self.remaining,
+        }
+    }
+}
+
+/// Identity issued by the owner before starting work. A new request sequence is required
+/// for every target, policy, or recipe change, even within the same source generation.
+/// Use a unique monotonically advancing sequence per live owner, including cold requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HlodRequest {
+    pub source_generation: u64,
+    pub sequence: u64,
 }
 
 /// The owning editor supplies resident rows, or a lossless batch of changes since the
@@ -119,7 +146,7 @@ pub enum HlodResidentPlacements<'a> {
     Snapshot(&'a SpaceScene),
     Edited {
         current: &'a SpaceScene,
-        predecessor: u64,
+        predecessor: HlodRequest,
         edits: &'a [HlodPlacementEdit<'a>],
     },
 }
@@ -144,7 +171,7 @@ pub struct HlodPlacementIndex {
     world: String,
     space: String,
     scope: HlodScope,
-    generation: u64,
+    request: HlodRequest,
     pages: Option<BTreeMap<[i128; 2], Vec<PageReceipt>>>,
     cells: BTreeMap<[i128; 2], CellPlacements>,
     bases: BTreeMap<String, [u8; 32]>,
@@ -152,8 +179,8 @@ pub struct HlodPlacementIndex {
 }
 
 impl HlodPlacementIndex {
-    pub fn generation(&self) -> u64 {
-        self.generation
+    pub fn request(&self) -> HlodRequest {
+        self.request
     }
 
     pub fn group_fingerprint(&self, id: &HlodGroupId) -> Option<[u8; 32]> {
@@ -178,38 +205,66 @@ struct CellPlacements {
 }
 
 impl CellPlacements {
-    fn read<'a>(mut placements: Vec<&'a Placement>) -> Result<Option<CellPlacements>, WorldError> {
+    fn read(placements: Vec<&Placement>) -> Result<Option<Self>, WorldError> {
+        let mut cell = CellRows::default();
+        for placement in placements {
+            cell.push(placement);
+        }
+        cell.finish()
+    }
+}
+
+#[derive(Default)]
+struct CellRows {
+    placements: Vec<(String, [u8; 32])>,
+    bases: BTreeSet<String>,
+}
+
+impl CellRows {
+    fn push(&mut self, placement: &Placement) {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"mundus-world:hlod-placement\0");
+        hash_string(&mut hash, &placement.base);
+        for value in placement
+            .pose
+            .translation
+            .into_iter()
+            .chain(placement.pose.rotation)
+        {
+            hash.update(&value.to_bits().to_le_bytes());
+        }
+        hash.update(&[match placement.marker {
+            None => 0,
+            Some(PlacementMarker::Inspectable) => 1,
+        }]);
+        self.placements
+            .push((placement.id.clone(), *hash.finalize().as_bytes()));
+        if !self.bases.contains(&placement.base) {
+            self.bases.insert(placement.base.clone());
+        }
+    }
+
+    fn finish(self) -> Result<Option<CellPlacements>, WorldError> {
+        let Self {
+            mut placements,
+            bases,
+        } = self;
         if placements.is_empty() {
             return Ok(None);
         }
-        placements.sort_unstable_by(|first, second| first.id.cmp(&second.id));
+        placements.sort_unstable_by(|first, second| first.0.cmp(&second.0));
         let mut previous = None;
         let mut hash = blake3::Hasher::new();
         hash.update(b"mundus-world:hlod-placements\0");
-        let mut bases = BTreeSet::new();
-        for placement in placements {
-            if previous == Some(placement.id.as_str()) {
+        for (id, fingerprint) in &placements {
+            if previous == Some(id.as_str()) {
                 return Err(invalid(format!(
-                    "duplicate placement ID in HLOD cell: {}",
-                    placement.id
+                    "duplicate placement ID in HLOD cell: {id}"
                 )));
             }
-            previous = Some(placement.id.as_str());
-            hash_string(&mut hash, &placement.id);
-            hash_string(&mut hash, &placement.base);
-            for value in placement
-                .pose
-                .translation
-                .into_iter()
-                .chain(placement.pose.rotation)
-            {
-                hash.update(&value.to_bits().to_le_bytes());
-            }
-            hash.update(&[match placement.marker {
-                None => 0,
-                Some(PlacementMarker::Inspectable) => 1,
-            }]);
-            bases.insert(placement.base.clone());
+            previous = Some(id.as_str());
+            hash_string(&mut hash, id);
+            hash.update(fingerprint);
         }
         Ok(Some(CellPlacements {
             fingerprint: *hash.finalize().as_bytes(),
@@ -223,11 +278,11 @@ fn hash_string(hash: &mut blake3::Hasher, value: &str) {
     hash.update(value.as_bytes());
 }
 
-/// A computed change set. The owner checks the live source and index generations after
+/// A computed change set. The owner checks the live request and predecessor after
 /// completing any asynchronous work and before advancing the current input index.
 /// A generation covers the effective world records, source mounts and editor edits.
 pub struct HlodPlan {
-    predecessor: Option<(u64, HlodScope)>,
+    predecessor: Option<(HlodRequest, HlodScope)>,
     index: HlodPlacementIndex,
     changes: Vec<HlodGroupChange>,
     decoded_pages: usize,
@@ -242,54 +297,31 @@ impl HlodPlan {
     pub fn for_pages(
         pages: &PlacementPages,
         scope: HlodScope,
-        generation: u64,
+        request: HlodRequest,
         previous: Option<&HlodPlacementIndex>,
         budget: &mut HlodReadBudget,
         base_fingerprint: impl FnMut(&str, &mut HlodReadBudget) -> Result<[u8; 32], WorldError>,
     ) -> Result<Self, WorldError> {
-        let (vfs, world) = pages.source();
-        let mut index = new_index(&world.id, &pages.space().id, scope, generation, previous)?;
-        let catalog = page_receipts(pages, scope)?;
-
-        let mut decoded_pages = 0;
-        for (&cell, receipts) in &catalog {
-            if let Some(old) = previous
-                && old.pages.as_ref().and_then(|pages| pages.get(&cell)) == Some(receipts)
-                && let Some(placements) = old.cells.get(&cell)
-            {
-                for receipt in receipts {
-                    let key = pages.page_key(receipt.id);
-                    if budget.fingerprint(vfs, &key)? != receipt.fingerprint {
-                        return Err(invalid(format!(
-                            "HLOD placement body disagrees with its current index: {key}"
-                        )));
-                    }
-                }
-                index.cells.insert(cell, placements.clone());
-            } else {
-                let mut placements = Vec::new();
-                for receipt in receipts {
-                    budget.charge(receipt.fingerprint.len)?;
-                    placements.extend(pages.read_page(receipt.id)?);
-                    decoded_pages += 1;
-                }
-                if let Some(inputs) = CellPlacements::read(placements.iter().collect())? {
-                    index.cells.insert(cell, inputs);
-                }
-            }
+        match HlodPageIngestion::new(pages, scope, request, previous, u64::MAX, base_fingerprint)?
+            .advance(budget)?
+        {
+            HlodPageProgress::Complete(plan) => Ok(plan),
+            HlodPageProgress::Deferred {
+                key,
+                required_bytes,
+                ..
+            } => Err(budget.denied(&key, required_bytes)),
         }
-        index.pages = Some(catalog);
-        finish(index, previous, decoded_pages, budget, base_fingerprint)
     }
 
     pub fn for_resident(
         world: &WorldIndex,
         source: HlodResidentPlacements<'_>,
         scope: HlodScope,
-        generation: u64,
+        request: HlodRequest,
         previous: Option<&HlodPlacementIndex>,
         budget: &mut HlodReadBudget,
-        base_fingerprint: impl FnMut(&str, &mut HlodReadBudget) -> Result<[u8; 32], WorldError>,
+        mut base_fingerprint: impl FnMut(&str, &mut HlodReadBudget) -> Result<[u8; 32], WorldError>,
     ) -> Result<Self, WorldError> {
         let (current, edited_cells) = match source {
             HlodResidentPlacements::Snapshot(scene) => (scene, None),
@@ -301,15 +333,14 @@ impl HlodPlan {
                 let Some(index) = previous else {
                     return Err(invalid("resident HLOD edits need a predecessor"));
                 };
-                if index.generation != predecessor || index.pages.is_some() || index.scope != scope
-                {
+                if index.request != predecessor || index.pages.is_some() || index.scope != scope {
                     return Err(invalid("resident HLOD edit predecessor changed"));
                 }
                 (current, Some(edited_cells(edits)?))
             }
         };
         let space = world.require_space(&current.space)?;
-        let mut index = new_index(&world.id, &current.space, scope, generation, previous)?;
+        let mut index = new_index(&world.id, &current.space, scope, request, previous)?;
         if let (Some(edited), Some(old)) = (&edited_cells, previous) {
             index.cells = old.cells.clone();
             index.cells.retain(|cell, _| !edited.contains(cell));
@@ -337,15 +368,20 @@ impl HlodPlan {
                 index.cells.insert(cell, inputs);
             }
         }
-        finish(index, previous, 0, budget, base_fingerprint)
+        for base in required_bases(&index) {
+            index
+                .bases
+                .insert(base.clone(), base_fingerprint(&base, budget)?);
+        }
+        Ok(finish(index, previous, 0))
     }
 
-    pub fn predecessor(&self) -> Option<u64> {
-        self.predecessor.map(|(generation, _)| generation)
+    pub fn predecessor(&self) -> Option<HlodRequest> {
+        self.predecessor.map(|(request, _)| request)
     }
 
-    pub fn generation(&self) -> u64 {
-        self.index.generation
+    pub fn request(&self) -> HlodRequest {
+        self.index.request
     }
 
     pub fn changes(&self) -> &[HlodGroupChange] {
@@ -358,16 +394,191 @@ impl HlodPlan {
 
     pub fn accept(
         self,
-        current_generation: u64,
+        current_request: HlodRequest,
         current_index: Option<&HlodPlacementIndex>,
     ) -> Option<HlodPlacementIndex> {
         let matching_index = current_index.is_none_or(|current| {
             current.world == self.index.world && current.space == self.index.space
         });
         (matching_index
-            && current_generation == self.index.generation
-            && current_index.map(|current| (current.generation, current.scope)) == self.predecessor)
+            && current_request == self.index.request
+            && current_index.map(|current| (current.request, current.scope)) == self.predecessor)
             .then_some(self.index)
+    }
+}
+
+/// Resumable ingestion for one source snapshot. A deferred window retains verified
+/// cells and at most one changed cell's row fingerprints. Only completion yields a plan.
+pub struct HlodPageIngestion<'a, F> {
+    pages: &'a PlacementPages,
+    previous: Option<&'a HlodPlacementIndex>,
+    index: HlodPlacementIndex,
+    pending_cells: btree_map::IntoIter<[i128; 2], Vec<PageReceipt>>,
+    active: Option<ActiveCell>,
+    pending_bases: Option<Peekable<btree_set::IntoIter<String>>>,
+    max_cell_input_bytes: u64,
+    base_fingerprint: F,
+    decoded_pages: usize,
+}
+
+pub enum HlodPageProgress<'a, F> {
+    Complete(HlodPlan),
+    Deferred {
+        ingestion: HlodPageIngestion<'a, F>,
+        key: String,
+        required_bytes: u64,
+        /// This read cannot run even at the start of a window of the same size.
+        exceeds_window: bool,
+    },
+}
+
+struct ActiveCell {
+    cell: [i128; 2],
+    receipts: Vec<PageReceipt>,
+    cursor: usize,
+    cached: Option<CellPlacements>,
+    placements: CellRows,
+}
+
+impl<'a, F> HlodPageIngestion<'a, F>
+where
+    F: FnMut(&str, &mut HlodReadBudget) -> Result<[u8; 32], WorldError>,
+{
+    /// Pin the source and dependency resolver for all windows of this request.
+    /// `max_cell_input_bytes` caps combined cold page bytes admitted into the one
+    /// in-progress cell, independently of the read grant for any single window.
+    /// A resolver that uses several charged reads for one base can keep its own
+    /// partial work in the closure until it returns that base's fingerprint.
+    pub fn new(
+        pages: &'a PlacementPages,
+        scope: HlodScope,
+        request: HlodRequest,
+        previous: Option<&'a HlodPlacementIndex>,
+        max_cell_input_bytes: u64,
+        base_fingerprint: F,
+    ) -> Result<Self, WorldError> {
+        let (_, world) = pages.source();
+        let mut index = new_index(&world.id, &pages.space().id, scope, request, previous)?;
+        index.pages = Some(BTreeMap::new());
+        Ok(Self {
+            pages,
+            previous,
+            index,
+            pending_cells: page_receipts(pages, scope)?.into_iter(),
+            active: None,
+            pending_bases: None,
+            max_cell_input_bytes,
+            base_fingerprint,
+            decoded_pages: 0,
+        })
+    }
+
+    pub fn advance(
+        mut self,
+        budget: &mut HlodReadBudget,
+    ) -> Result<HlodPageProgress<'a, F>, WorldError> {
+        match self.ingest(budget) {
+            Ok(()) => Ok(HlodPageProgress::Complete(finish(
+                self.index,
+                self.previous,
+                self.decoded_pages,
+            ))),
+            Err(WorldError::ReadGrant {
+                key,
+                required_bytes,
+                ..
+            }) => Ok(HlodPageProgress::Deferred {
+                ingestion: self,
+                key,
+                required_bytes,
+                exceeds_window: required_bytes > budget.capacity,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn ingest(&mut self, budget: &mut HlodReadBudget) -> Result<(), WorldError> {
+        let (vfs, _) = self.pages.source();
+        loop {
+            if self.active.is_none() {
+                let Some((cell, receipts)) = self.pending_cells.next() else {
+                    break;
+                };
+                let cached = self.previous.and_then(|old| {
+                    if old.pages.as_ref()?.get(&cell) == Some(&receipts) {
+                        old.cells.get(&cell).cloned()
+                    } else {
+                        None
+                    }
+                });
+                if cached.is_none() {
+                    let bytes = receipts
+                        .iter()
+                        .map(|receipt| receipt.fingerprint.len)
+                        .try_fold(0u64, u64::checked_add)
+                        .ok_or_else(|| invalid("HLOD cell input byte count overflow"))?;
+                    if bytes > self.max_cell_input_bytes {
+                        return Err(invalid(format!(
+                            "HLOD cell {cell:?} needs {bytes} input bytes, cell limit is {}",
+                            self.max_cell_input_bytes,
+                        )));
+                    }
+                }
+                self.active = Some(ActiveCell {
+                    cell,
+                    receipts,
+                    cursor: 0,
+                    cached,
+                    placements: CellRows::default(),
+                });
+            }
+            let active = self.active.as_mut().expect("current cell was selected");
+            while let Some(receipt) = active.receipts.get(active.cursor) {
+                let key = self.pages.page_key(receipt.id);
+                if active.cached.is_some() {
+                    if budget.fingerprint(vfs, &key)? != receipt.fingerprint {
+                        return Err(invalid(format!(
+                            "HLOD placement body disagrees with its current index: {key}"
+                        )));
+                    }
+                } else {
+                    budget.charge(&key, receipt.fingerprint.len)?;
+                    for placement in self.pages.read_page(receipt.id)? {
+                        active.placements.push(&placement);
+                    }
+                    self.decoded_pages += 1;
+                }
+                active.cursor += 1;
+            }
+            self.complete_cell()?;
+        }
+
+        let pending = self
+            .pending_bases
+            .get_or_insert_with(|| required_bases(&self.index).into_iter().peekable());
+        while let Some(base) = pending.peek() {
+            let fingerprint = (self.base_fingerprint)(base, budget)?;
+            let base = pending.next().expect("base was available");
+            self.index.bases.insert(base, fingerprint);
+        }
+        Ok(())
+    }
+
+    fn complete_cell(&mut self) -> Result<(), WorldError> {
+        let active = self.active.take().expect("current cell is complete");
+        let placements = match active.cached {
+            Some(cached) => Some(cached),
+            None => active.placements.finish()?,
+        };
+        if let Some(placements) = placements {
+            self.index.cells.insert(active.cell, placements);
+        }
+        self.index
+            .pages
+            .as_mut()
+            .expect("packed index retains verified page receipts")
+            .insert(active.cell, active.receipts);
+        Ok(())
     }
 }
 
@@ -471,7 +682,7 @@ fn new_index(
     world: &str,
     space: &str,
     scope: HlodScope,
-    generation: u64,
+    request: HlodRequest,
     previous: Option<&HlodPlacementIndex>,
 ) -> Result<HlodPlacementIndex, WorldError> {
     if previous.is_some_and(|old| old.world != world || old.space != space) {
@@ -481,7 +692,7 @@ fn new_index(
         world: world.to_owned(),
         space: space.to_owned(),
         scope,
-        generation,
+        request,
         pages: None,
         cells: BTreeMap::new(),
         bases: BTreeMap::new(),
@@ -489,26 +700,26 @@ fn new_index(
     })
 }
 
+fn required_bases(index: &HlodPlacementIndex) -> BTreeSet<String> {
+    index
+        .cells
+        .values()
+        .flat_map(|cell| cell.bases.iter().cloned())
+        .collect()
+}
+
 fn finish(
     mut index: HlodPlacementIndex,
     previous: Option<&HlodPlacementIndex>,
     decoded_pages: usize,
-    budget: &mut HlodReadBudget,
-    mut base_fingerprint: impl FnMut(&str, &mut HlodReadBudget) -> Result<[u8; 32], WorldError>,
-) -> Result<HlodPlan, WorldError> {
+) -> HlodPlan {
     let mut parents = BTreeMap::<_, blake3::Hasher>::new();
     for (&cell, placements) in &index.cells {
         let mut hash = blake3::Hasher::new();
         hash.update(b"mundus-world:hlod-cell\0");
         hash.update(&placements.fingerprint);
         for base in &placements.bases {
-            let fingerprint = match index.bases.entry(base.clone()) {
-                std::collections::btree_map::Entry::Occupied(current) => current.into_mut(),
-                std::collections::btree_map::Entry::Vacant(new) => {
-                    new.insert(base_fingerprint(base, budget)?)
-                }
-            };
-            hash.update(fingerprint);
+            hash.update(&index.bases[base]);
         }
         let fingerprint = *hash.finalize().as_bytes();
         index.groups.insert(HlodGroupCell::Cell(cell), fingerprint);
@@ -530,12 +741,12 @@ fn finish(
             .insert(HlodGroupCell::Parent(cell), *hash.finalize().as_bytes());
     }
     let changes = group_changes(&index, previous);
-    Ok(HlodPlan {
-        predecessor: previous.map(|old| (old.generation, old.scope)),
+    HlodPlan {
+        predecessor: previous.map(|old| (old.request, old.scope)),
         index,
         changes,
         decoded_pages,
-    })
+    }
 }
 
 fn group_changes(

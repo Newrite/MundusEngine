@@ -158,7 +158,7 @@ fn plan(
     HlodPlan::for_pages(
         &pages,
         HlodScope::all(true),
-        generation,
+        request(generation),
         previous,
         budget,
         |base, budget| {
@@ -169,6 +169,13 @@ fn plan(
             }
         },
     )
+}
+
+fn request(generation: u64) -> HlodRequest {
+    HlodRequest {
+        source_generation: generation,
+        sequence: generation,
+    }
 }
 
 fn changed(plan: &HlodPlan) -> Vec<HlodGroupCell> {
@@ -204,7 +211,7 @@ fn effective_packs_reconcile_moves_deletions_and_model_winners() {
     let cold = plan(&world, vec![base.clone()], None, 1, &mut cold_budget).unwrap();
     assert_eq!(cold.decoded_pages(), 2);
     assert!(cold_budget.used_bytes() > 0);
-    let cold = cold.accept(1, None).unwrap();
+    let cold = cold.accept(request(1), None).unwrap();
     let mut zero = HlodReadBudget::new(0);
     let warm = plan(&world, vec![base.clone()], Some(&cold), 2, &mut zero).unwrap();
     assert!(warm.changes().is_empty());
@@ -230,7 +237,7 @@ fn effective_packs_reconcile_moves_deletions_and_model_winners() {
     .unwrap();
     assert_eq!(added.decoded_pages(), 1);
     assert_eq!(changed(&added), [Cell([0, 0]), Parent([0, 0])]);
-    let added = added.accept(2, Some(&cold)).unwrap();
+    let added = added.accept(request(2), Some(&cold)).unwrap();
 
     let moved_records = trees(vec![placement("mod-tree", "tree", 280.0)]);
     let movement = pack(
@@ -253,7 +260,7 @@ fn effective_packs_reconcile_moves_deletions_and_model_winners() {
         changed(&moved),
         [Cell([0, 0]), Cell([1, 0]), Parent([0, 0])]
     );
-    let moved = moved.accept(3, Some(&added)).unwrap();
+    let moved = moved.accept(request(3), Some(&added)).unwrap();
 
     let removed_records = trees(Vec::new());
     let deletion = pack(
@@ -274,7 +281,7 @@ fn effective_packs_reconcile_moves_deletions_and_model_winners() {
     assert_eq!(removed.decoded_pages(), 0);
     assert_eq!(changed(&removed), [Cell([1, 0]), Parent([0, 0])]);
     assert_eq!(removed.changes()[0].fingerprint, None);
-    let removed = removed.accept(4, Some(&moved)).unwrap();
+    let removed = removed.accept(request(4), Some(&moved)).unwrap();
 
     let overlay_model = pack(root, "model", &BTreeMap::from([(MODEL.into(), new_model)]));
     let winner = plan(
@@ -290,7 +297,7 @@ fn effective_packs_reconcile_moves_deletions_and_model_winners() {
     assert!(winner.changes().iter().all(|change| {
         !change.placements_changed && change.changed_bases == BTreeSet::from(["tree".into()])
     }));
-    assert!(winner.accept(6, Some(&removed)).is_none());
+    assert!(winner.accept(request(6), Some(&removed)).is_none());
 
     let irrelevant = pack(
         root,
@@ -317,7 +324,7 @@ fn warm_reuse_requires_current_body_and_bounds_authority() {
     let mut budget = HlodReadBudget::new(1 << 20);
     let index = plan(&world, vec![base.clone()], None, 1, &mut budget)
         .unwrap()
-        .accept(1, None)
+        .accept(request(1), None)
         .unwrap();
     let page_key = PlacementPages::read(&Vfs::new(vec![base.clone()]), world.clone(), SPACE)
         .unwrap()
@@ -369,7 +376,7 @@ fn reshuffling_storage_shards_preserves_authoritative_group_identity() {
     let mut budget = HlodReadBudget::new(1 << 20);
     let baseline = plan(&world, vec![base.clone()], None, 1, &mut budget)
         .unwrap()
-        .accept(1, None)
+        .accept(request(1), None)
         .unwrap();
 
     let vfs = Vfs::new(vec![base.clone()]);
@@ -421,26 +428,26 @@ fn resident_edits_keep_the_old_and_new_signed_owners() {
         &world,
         HlodResidentPlacements::Snapshot(&initial),
         scope,
-        1,
+        request(1),
         None,
         &mut budget,
         read_base,
     )
     .unwrap()
-    .accept(1, None)
+    .accept(request(1), None)
     .unwrap();
     let plan = HlodPlan::for_resident(
         &world,
         HlodResidentPlacements::Edited {
             current: &current,
-            predecessor: 1,
+            predecessor: request(1),
             edits: &[HlodPlacementEdit {
                 before: Some(&original),
                 after: Some(&moved),
             }],
         },
         scope,
-        2,
+        request(2),
         Some(&baseline),
         &mut budget,
         read_base,
@@ -452,6 +459,188 @@ fn resident_edits_keep_the_old_and_new_signed_owners() {
     );
     assert_eq!(plan.changes()[0].fingerprint, None);
     assert_eq!(plan.changes()[2].fingerprint, None);
-    assert_eq!(plan.predecessor(), Some(1));
-    assert!(plan.accept(2, Some(&baseline)).is_some());
+    assert_eq!(plan.predecessor(), Some(request(1)));
+    assert!(plan.accept(request(2), Some(&baseline)).is_some());
+}
+
+#[test]
+fn page_ingestion_resumes_without_rereading_completed_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = world();
+    let mut positions: Vec<_> = (0..1025)
+        .map(|id| placement(&format!("first-{id:04}"), "tree", 24.0))
+        .collect();
+    positions.push(placement("last", "rock", 280.0));
+    let rows = records(&world, scene(positions));
+    let vfs = Vfs::new(vec![pack(tmp.path(), "pages", &rows)]);
+    let pages = PlacementPages::read(&vfs, world, SPACE).unwrap();
+    let source = pages.pages();
+    assert_eq!(source.len(), 3);
+    assert_eq!(source[0].id.cell, source[1].id.cell);
+    assert_ne!(source[1].id.cell, source[2].id.cell);
+    let scope = HlodScope::all(true);
+    let resolve =
+        |base: &str, _: &mut HlodReadBudget| Ok(*blake3::hash(base.as_bytes()).as_bytes());
+    let requested = request(1);
+    let mut all_budget = HlodReadBudget::new(1 << 20);
+    let unbounded =
+        HlodPlan::for_pages(&pages, scope, requested, None, &mut all_budget, resolve).unwrap();
+    let mut ingest =
+        HlodPageIngestion::new(&pages, scope, requested, None, 1 << 20, resolve).unwrap();
+
+    let mut budget = HlodReadBudget::new(source[0].byte_len() - 1);
+    match ingest.advance(&mut budget).unwrap() {
+        HlodPageProgress::Deferred {
+            ingestion,
+            key,
+            required_bytes,
+            exceeds_window: true,
+        } => {
+            assert_eq!(key, pages.page_key(source[0].id));
+            assert_eq!(required_bytes, source[0].byte_len());
+            assert_eq!(budget.used_bytes(), 0);
+            ingest = ingestion;
+        }
+        _ => panic!("oversized next page must report its exact required grant"),
+    }
+
+    let mut charged = 0;
+    for (current, next) in source.iter().zip(&source[1..]) {
+        let mut budget = HlodReadBudget::new(current.byte_len());
+        let HlodPageProgress::Deferred {
+            ingestion,
+            key,
+            required_bytes,
+            exceeds_window,
+        } = ingest.advance(&mut budget).unwrap()
+        else {
+            panic!("this window can read only one page");
+        };
+        assert_eq!(key, pages.page_key(next.id));
+        assert_eq!(required_bytes, next.byte_len());
+        assert_eq!(exceeds_window, next.byte_len() > current.byte_len());
+        assert_eq!(budget.used_bytes(), current.byte_len());
+        charged += budget.used_bytes();
+        ingest = ingestion;
+    }
+    let mut budget = HlodReadBudget::new(source[2].byte_len());
+    let HlodPageProgress::Complete(resumed) = ingest.advance(&mut budget).unwrap() else {
+        panic!("the last window completes the full current request");
+    };
+    assert_eq!(resumed.decoded_pages(), source.len());
+    assert_eq!(charged + budget.used_bytes(), all_budget.used_bytes());
+    let changed_signatures = |plan: &HlodPlan| {
+        plan.changes()
+            .iter()
+            .map(|change| (change.id.clone(), change.fingerprint))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(changed_signatures(&resumed), changed_signatures(&unbounded));
+    assert!(resumed.accept(requested, None).is_some());
+}
+
+#[test]
+fn cold_requests_with_the_same_source_have_separate_publication_identity() {
+    let world = world();
+    let initial = scene(vec![placement("tree", "tree", 16.0)]);
+    let resolve = |_: &str, _: &mut HlodReadBudget| Ok([0; 32]);
+    let first = HlodRequest {
+        source_generation: 1,
+        sequence: 3,
+    };
+    let current = HlodRequest {
+        sequence: 4,
+        ..first
+    };
+    let mut budget = HlodReadBudget::new(0);
+    let old = HlodPlan::for_resident(
+        &world,
+        HlodResidentPlacements::Snapshot(&initial),
+        HlodScope::all(true),
+        first,
+        None,
+        &mut budget,
+        resolve,
+    )
+    .unwrap();
+    let new = HlodPlan::for_resident(
+        &world,
+        HlodResidentPlacements::Snapshot(&initial),
+        HlodScope::all(false),
+        current,
+        None,
+        &mut budget,
+        resolve,
+    )
+    .unwrap();
+    assert!(old.accept(current, None).is_none());
+    assert!(new.accept(current, None).is_some());
+}
+
+#[test]
+fn dependency_windows_keep_completed_dependencies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = world();
+    let rows = records(
+        &world,
+        scene(vec![
+            placement("tree", "tree", 16.0),
+            placement("rock", "rock", 24.0),
+        ]),
+    );
+    let loose = tmp.path().join("overrides");
+    fs::create_dir(&loose).unwrap();
+    fs::write(loose.join("rock.dat"), b"rock").unwrap();
+    fs::write(loose.join("tree.dat"), b"tree").unwrap();
+    let vfs = Vfs::new(vec![
+        pack(tmp.path(), "pages", &rows),
+        Mount::loose(&loose).unwrap(),
+    ]);
+    let pages = PlacementPages::read(&vfs, world, SPACE).unwrap();
+    let mut consumed = Vec::new();
+    let ingest = HlodPageIngestion::new(
+        &pages,
+        HlodScope::all(true),
+        request(1),
+        None,
+        1 << 20,
+        |base, budget| {
+            let fingerprint = budget.fingerprint(&vfs, &format!("{base}.dat"))?;
+            consumed.push(base.to_owned());
+            Ok(fingerprint.digest)
+        },
+    )
+    .unwrap();
+    let mut page_budget = HlodReadBudget::new(pages.pages()[0].byte_len());
+    let HlodPageProgress::Deferred {
+        ingestion,
+        key,
+        required_bytes: 4,
+        ..
+    } = ingest.advance(&mut page_budget).unwrap()
+    else {
+        panic!("all page bytes fit, the first loose dependency must wait");
+    };
+    assert_eq!(key, "rock.dat");
+
+    let mut asset_budget = HlodReadBudget::new(4);
+    let HlodPageProgress::Deferred {
+        ingestion,
+        key,
+        required_bytes: 4,
+        exceeds_window: false,
+    } = ingestion.advance(&mut asset_budget).unwrap()
+    else {
+        panic!("only the first dependency fits this window");
+    };
+    assert_eq!(key, "tree.dat");
+    assert_eq!(asset_budget.used_bytes(), 4);
+
+    let mut asset_budget = HlodReadBudget::new(4);
+    let HlodPageProgress::Complete(plan) = ingestion.advance(&mut asset_budget).unwrap() else {
+        panic!("the last dependency fits, completing the plan");
+    };
+    assert_eq!(plan.decoded_pages(), 1);
+    assert_eq!(asset_budget.used_bytes(), 4);
+    assert_eq!(consumed, ["rock", "tree"]);
 }
