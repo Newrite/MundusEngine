@@ -501,11 +501,11 @@ impl PreparedShadowOverlay {
         target: &ShadowOverlayTarget<'_>,
         started: Instant,
     ) -> Result<OverlayInputs<'w>, ShadowOverlayError> {
-        let stale = ShadowOverlayError::StaleViewOrAtlas;
+        const STALE: ShadowOverlayError = ShadowOverlayError::StaleViewOrAtlas;
         if target.atlas_generation != self.atlas_generation
             || ShadowOverlayView::prepared(world, self.view.view).as_ref() != Some(&self.view)
         {
-            return Err(stale);
+            return Err(STALE);
         }
         if !self.view.matches_target(target.texture) {
             return Err(ShadowOverlayError::IncompatibleTarget);
@@ -513,27 +513,27 @@ impl PreparedShadowOverlay {
         let phase = world
             .get_resource::<ViewBinnedRenderPhases<Shadow>>()
             .and_then(|phases| phases.get(&self.view.retained))
-            .ok_or(stale)?;
-        let commands = StockCommands::get(world).ok_or(ShadowOverlayError::StaleViewOrAtlas)?;
+            .ok_or(STALE)?;
+        let commands = StockCommands::get(world).ok_or(STALE)?;
         let capture = if let Some(retained) = &self.retained {
             let capture = phase
                 .prepared_direct_capture(self.view.frame)
-                .ok_or(stale)?;
+                .ok_or(STALE)?;
             if capture.generation() != retained.capture_generation {
-                return Err(stale);
+                return Err(STALE);
             }
             for &ordinal in &retained.omitted {
                 if started.elapsed() >= target.cpu_budget {
                     return Err(ShadowOverlayError::CpuBudgetExhausted);
                 }
-                let item = capture.item(ordinal).ok_or(stale)?;
-                let (claim, stamp) = self.draws.get(&item.main_entity()).ok_or(stale)?;
+                let item = capture.item(ordinal).ok_or(STALE)?;
+                let (claim, stamp) = self.draws.get(&item.main_entity()).ok_or(STALE)?;
                 if opaque_draw(world, &self.view, &item, *claim, &commands)
                     .ok()
                     .as_ref()
                     != Some(stamp)
                 {
-                    return Err(stale);
+                    return Err(STALE);
                 }
             }
             Some(capture)

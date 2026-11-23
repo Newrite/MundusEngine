@@ -11,7 +11,7 @@ use bevy_platform::{
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
-use core::{mem::size_of, ops::ControlFlow, time::Duration};
+use core::{mem::size_of, time::Duration};
 
 #[derive(Clone, Copy)]
 struct DirectItem {
