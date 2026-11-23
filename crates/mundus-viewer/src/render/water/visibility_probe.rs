@@ -1,4 +1,6 @@
 //! One diagnostic sample of the authored water draw against the primary opaque depth.
+mod taps;
+
 use super::{MainEye, WaterBounds};
 use crate::{geometry::MeshStream, terrain::TerrainStream, texture::TextureStream};
 use bevy::{
@@ -10,9 +12,9 @@ use bevy::{
     },
     diagnostic::FrameCount,
     pbr::{
-        DrawMaterial, MaterialFragmentShader, MaterialVertexShader, PlanarWaterCapture,
-        PlanarWaterLink, PlanarWaterReceiver, RenderMaterialInstances, RenderMeshInstances,
-        Transmissive3d, main_transmissive_pass_3d,
+        DrawMaterial, MaterialFragmentShader, MaterialVertexShader, PlanarBinding,
+        PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver, RenderMaterialInstances,
+        RenderMeshInstances, SnapshotTexture, Transmissive3d, main_transmissive_pass_3d,
     },
     prelude::*,
     render::{
@@ -33,6 +35,7 @@ use bevy::{
     },
 };
 use bevy_water::water::material::StandardWaterMaterial;
+use std::path::PathBuf;
 
 const RESULT_BYTES: u64 = 16;
 
@@ -42,6 +45,7 @@ struct Probe {
     frame: u32,
     link: Option<PlanarWaterLink>,
     surfaces: Vec<Surface>,
+    tap_path: Option<PathBuf>,
 }
 
 struct Surface {
@@ -64,6 +68,7 @@ pub(super) fn install(app: &mut App) {
             frame: 0,
             link: None,
             surfaces: Vec::new(),
+            tap_path: std::env::var_os("MUNDUS_PLANAR_WATER_TAPS").map(PathBuf::from),
         })
         .add_systems(ExtractSchedule, extract)
         .add_systems(
@@ -260,29 +265,33 @@ fn record(
             &ViewTarget,
             &ViewDepthStencilTexture,
             &PlanarWaterReceiver,
+            Option<&PlanarBinding>,
             &RenderVisibleEntities,
             Option<&MainPassResolutionOverride>,
             Option<&TemporalJitter>,
         ),
         Without<OrderIndependentTransparencySettings>,
     >,
-    mirrors: Query<&PlanarWaterCapture>,
+    mirrors: Query<(&PlanarWaterCapture, Option<&SnapshotTexture>)>,
     frame: Res<FrameCount>,
     probe: Res<Probe>,
     mut sampled: Local<bool>,
     mut last_decline: Local<Option<&'static str>>,
+    mut tap_pipeline: Local<taps::Pipeline>,
     mut ctx: RenderContext,
 ) {
     if *sampled {
         return;
     }
     let entity = eye.entity();
-    let (view, camera, target, depth, receiver, visible, resolution, jitter) = eye.into_inner();
+    let (view, camera, target, depth, receiver, binding, visible, resolution, jitter) =
+        eye.into_inner();
     let link = receiver.0;
+    let current_mirror = mirrors.iter().find(|(capture, _)| capture.0 == link);
     if probe.frame != frame.0
         || probe.link != Some(link)
         || view.retained_view_entity.main_entity.id() != link.eye
-        || !mirrors.iter().any(|capture| capture.0 == link)
+        || current_mirror.is_none()
     {
         return;
     }
@@ -341,6 +350,49 @@ fn record(
         decline("primary D32 view missing");
         return;
     };
+    if let Some(path) = &probe.tap_path {
+        let Some(snapshot) = current_mirror.and_then(|(_, snapshot)| snapshot) else {
+            decline("current planar tap export missing");
+            return;
+        };
+        let export = snapshot.texture();
+        if !binding.is_some_and(|binding| binding.references_snapshot(snapshot))
+            || export.format() != TextureFormat::Rgba16Float
+            || roster.len() != 1
+        {
+            decline("tap receipt requires the current HDR export and one stock water draw");
+            return;
+        }
+        let source = taps::Source {
+            frame: current_frame,
+            eye: link.eye.to_bits(),
+            mirror: link.mirror.to_bits(),
+            generation: link.revision,
+            screen: [extent.width, extent.height],
+            export: [export.width(), export.height()],
+            depth_texture: format!("{:?}", primary.id()),
+            export_texture: format!("{:?}", export.id()),
+            world_from_view: view.world_from_view.to_matrix().to_cols_array(),
+            clip_from_view: view.clip_from_view.to_cols_array(),
+            jitter: jitter.map(|jitter| jitter.offset.to_array()),
+        };
+        let viewport = Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution);
+        match taps::record(
+            world,
+            entity,
+            roster[0],
+            depth_view,
+            viewport.as_ref(),
+            source,
+            path,
+            &mut tap_pipeline,
+            &mut ctx,
+        ) {
+            Ok(()) => *sampled = true,
+            Err(reason) => decline(reason),
+        }
+        return;
+    }
     let device = ctx.render_device();
     let make_target = |format, label| {
         device.create_texture(&TextureDescriptor {

@@ -36,6 +36,13 @@ import package::shaders::water_functions as water_fn;
 @if(WATER_SCREEN_REFLECTION && !PREPASS_PIPELINE)
 import package::shaders::water_reflection::reflected_radiance;
 
+@if(PLANAR_TAP_RECEIPT)
+import package::shaders::water_reflection::{
+  PlanarTapOutput, start_planar_tap_receipt, finish_planar_tap_receipt,
+};
+@if(PLANAR_TAP_RECEIPT) alias WaterFragmentOutput = PlanarTapOutput;
+@if(!PLANAR_TAP_RECEIPT) alias WaterFragmentOutput = FragmentOutput;
+
 @if(SUN_FOG_WATER && AUTHORED_WATER_SURFACE && !PREPASS_PIPELINE)
 import bevy_pbr::render::mesh_view_bindings::{sun_fog_water_prefix, view};
 
@@ -47,7 +54,7 @@ fn fragment(
   p_in: VertexOutput,
 @if(!MESHLET_MESH_MATERIAL_PASS)
   @builtin(front_facing) is_front: bool,
-) -> FragmentOutput {
+) -> WaterFragmentOutput {
 @if(MESHLET_MESH_MATERIAL_PASS)
   let p_in = resolve_vertex_output(frag_coord);
 @if(MESHLET_MESH_MATERIAL_PASS)
@@ -125,6 +132,15 @@ fn fragment(
     pbr_input.material.base_color
   );
 
+@if(PLANAR_TAP_RECEIPT) {
+  start_planar_tap_receipt();
+  if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
+    let _radiance = reflected_radiance(pbr_input.world_position.xyz, pbr_input.N,
+      pbr_input.V, pbr_input.material.perceptual_roughness);
+  }
+  return finish_planar_tap_receipt();
+}
+@else {
   // write the gbuffer, lighting pass id, and optionally normal and motion_vector textures
 @if(PREPASS_PIPELINE)
   let out = deferred_output(in, pbr_input);
@@ -177,4 +193,5 @@ fn fragment(
 }
 
   return out;
+}
 }

@@ -90,6 +90,13 @@ pub struct PlanarBinding {
     pub(crate) offset: u32,
 }
 
+impl PlanarBinding {
+    /// Checks the exact texture view selected for the receiving eye.
+    pub fn references_snapshot(&self, snapshot: &SnapshotTexture) -> bool {
+        self.view.id() == snapshot.view.id()
+    }
+}
+
 /// Installs the opt-in half-resolution opaque color/depth pass.
 pub struct OpaqueSnapshotPlugin;
 
