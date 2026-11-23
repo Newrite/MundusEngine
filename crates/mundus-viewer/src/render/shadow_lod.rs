@@ -21,6 +21,7 @@ mod tile_producer;
 #[allow(dead_code, reason = "the complete live overlay owns receiver-table activation")]
 mod tile_receiver;
 mod tile_runtime;
+mod tile_timing;
 mod tile_transfer;
 #[allow(dead_code, reason = "the raster producer consumes the published caster arena")]
 mod tile_upload;

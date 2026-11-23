@@ -212,6 +212,10 @@ impl TileAtlas {
         self.build(stage).is_some()
     }
 
+    pub(super) fn staging_tile(&self, stage: &TileStage) -> Option<TileCoord> {
+        Some(self.build(stage)?.tile)
+    }
+
     pub fn target<Id: Copy + Ord>(
         &self,
         stage: &TileStage,

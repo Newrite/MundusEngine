@@ -1,5 +1,5 @@
-use super::*;
 use super::super::{tile_coverage::WorldBounds, tile_pages::PageRevision};
+use super::*;
 
 const FIT: TileCoord = TileCoord { x: 0, y: 0 };
 
@@ -91,6 +91,33 @@ fn requires_current_caster_and_opaque_or_alpha_acknowledgement() {
 
     catalog.withdraw_page(1).unwrap();
     assert!(atlas.receiver_table(&footprint, 2, &catalog, 2).is_none());
+}
+
+#[test]
+fn rejected_timing_holds_its_gpu_lease_until_release_and_retries_with_a_fresh_stage() {
+    let (grid, mut catalog, mut atlas) = setup(1);
+    ready(&mut catalog, 1);
+    let footprint = grid.receiver_footprint(&[[8., 8., 0.]], 1.).unwrap();
+    let missed = reserve(&mut atlas, &catalog, FIT).unwrap();
+    assert_eq!(atlas.staging_tile(&missed), Some(FIT));
+    assert!(atlas.receiver_table(&footprint, 2, &catalog, 1).is_none());
+    assert!(matches!(
+        reserve(&mut atlas, &catalog, FIT),
+        Err(StageUnavailable::AtlasFull)
+    ));
+
+    // The real producer only does this after the rejected submission is done.
+    assert!(!atlas.acknowledge(missed.clone(), &catalog, false));
+    assert!(!atlas.owns_stage(&missed));
+    assert!(atlas.receiver_table(&footprint, 2, &catalog, 1).is_none());
+    ready(&mut catalog, 2);
+    let retry = reserve(&mut atlas, &catalog, FIT).unwrap();
+    assert_eq!(missed.layer(), retry.layer());
+    assert!(!atlas.acknowledge(missed, &catalog, true));
+    assert!(atlas.target(&retry, &catalog).is_some());
+    assert!(atlas.receiver_table(&footprint, 2, &catalog, 1).is_none());
+    assert!(atlas.acknowledge(retry, &catalog, true));
+    assert!(atlas.receiver_table(&footprint, 2, &catalog, 1).is_some());
 }
 
 #[test]

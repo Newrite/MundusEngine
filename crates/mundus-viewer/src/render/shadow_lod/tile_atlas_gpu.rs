@@ -113,6 +113,14 @@ pub struct EncodedTile {
 }
 
 impl EncodedTile {
+    pub(super) fn stage(&self) -> &TileStage {
+        &self.stage
+    }
+
+    pub(super) fn recorded(&self) -> bool {
+        self.complete
+    }
+
     pub fn reject(mut self) -> Self {
         self.complete = false;
         self
@@ -183,6 +191,10 @@ impl StaticTileAtlas {
 
     pub fn settled_resident_count(&self) -> Option<usize> {
         self.encoded.is_empty().then(|| self.slots.resident_count())
+    }
+
+    pub(super) fn stage_pending(&self, stage: &TileStage) -> bool {
+        self.slots.owns_stage(stage)
     }
 
     pub fn reserve<Id: Copy + Ord>(
@@ -366,16 +378,25 @@ impl StaticTileAtlas {
 
     /// Drain after polling the owning device. Only the current catalog is
     /// consulted for publication, even if the recorded work had an older catalog.
-    pub fn apply_completions<Id: Copy + Ord>(&mut self, catalog: &TilePages<Id>) {
+    pub fn apply_completions<Id: Copy + Ord>(
+        &mut self,
+        catalog: &TilePages<Id>,
+        mut observe: impl FnMut(TileCoord, u32, bool, bool),
+    ) {
         self.slots
             .retire_completed(self.signaled_reader.load(Ordering::Acquire));
         self.submitted.retain(|layer, completion| {
             if !completion.signaled.load(Ordering::Acquire) {
                 return true;
             }
-            self.slots
-                .acknowledge(completion.stage.clone(), catalog, completion.complete);
+            let tile = self.slots.staging_tile(&completion.stage);
+            let published =
+                self.slots
+                    .acknowledge(completion.stage.clone(), catalog, completion.complete);
             self.encoded.remove(layer);
+            if let Some(tile) = tile {
+                observe(tile, *layer, completion.complete, published);
+            }
             false
         });
     }
