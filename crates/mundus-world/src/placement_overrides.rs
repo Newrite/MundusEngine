@@ -184,6 +184,59 @@ impl<'a> ResidentPlacementOverrides<'a> {
         }
     }
 
+    pub(crate) fn scope(&self) -> (&WorldIndex, &Space) {
+        (self.world, self.space)
+    }
+
+    pub(crate) fn matches_base(&self, scene: &SpaceScene) -> bool {
+        scene.space == self.space.id
+            && scene.placements.len() == self.base.len()
+            && scene
+                .placements
+                .iter()
+                .all(|p| self.base.get(p.id.as_str()).copied() == Some(p))
+    }
+
+    pub(crate) fn effective_rows(&self) -> impl Iterator<Item = &Placement> {
+        self.base
+            .iter()
+            .filter(|(id, _)| !self.winners.contains_key(**id))
+            .map(|(_, p)| *p)
+            .chain(self.winners.values().filter_map(|w| w.change.row()))
+    }
+
+    pub(crate) fn revisions(&self) -> (u64, Option<u64>) {
+        (self.base_generation, self.mount_generation)
+    }
+
+    pub(crate) fn winner_stamp(&self, plan: Option<&PlacementOverridePlan>) -> [u8; 32] {
+        let mut entries: BTreeMap<_, _> = self
+            .winners
+            .iter()
+            .map(|(id, w)| (id.as_str(), w.fingerprint))
+            .collect();
+        if let Some(plan) = plan {
+            for (id, winner) in &plan.updates {
+                match winner {
+                    Some(w) => {
+                        entries.insert(id.as_str(), w.fingerprint);
+                    }
+                    None => {
+                        entries.remove(id.as_str());
+                    }
+                }
+            }
+        }
+        let mut hash = blake3::Hasher::new_derive_key("mundus.placement-override-winners/v1");
+        for (id, fp) in entries {
+            hash.update(&(id.len() as u64).to_le_bytes());
+            hash.update(id.as_bytes());
+            hash.update(&fp.len.to_le_bytes());
+            hash.update(&fp.digest);
+        }
+        *hash.finalize().as_bytes()
+    }
+
     /// The winning mod record, including an explicit Remove of an absent base placement.
     pub fn winner_fingerprint(&self, id: &str) -> Option<ResourceFingerprint> {
         self.winners.get(id).map(|winner| winner.fingerprint)
@@ -313,9 +366,25 @@ impl<'a> ResidentPlacementOverrides<'a> {
         plan: PlacementOverridePlan,
         live: PlacementSource,
     ) -> Result<PlacementChanges, WorldError> {
+        self.commit_with(plan, live, |_| Ok(()))
+            .map(|(changes, ())| changes)
+    }
+
+    pub(crate) fn commit_with<T>(
+        &mut self,
+        plan: PlacementOverridePlan,
+        live: PlacementSource,
+        commit: impl FnOnce(&PlacementChanges) -> Result<T, WorldError>,
+    ) -> Result<(PlacementChanges, T), WorldError> {
         if plan.source != live || !Arc::ptr_eq(&self.predecessor, &plan.predecessor) {
             return Err(invalid("stale placement override plan"));
         }
+        let changes = PlacementChanges {
+            world: self.world.id.clone(),
+            space: self.space.id.clone(),
+            changes: plan.changes,
+        };
+        let committed = commit(&changes)?;
         for (id, winner) in plan.updates {
             if let Some(winner) = winner {
                 self.winners.insert(id, winner);
@@ -325,10 +394,6 @@ impl<'a> ResidentPlacementOverrides<'a> {
         }
         self.predecessor = Arc::new(());
         self.mount_generation = Some(live.mounts);
-        Ok(PlacementChanges {
-            world: self.world.id.clone(),
-            space: self.space.id.clone(),
-            changes: plan.changes,
-        })
+        Ok((changes, committed))
     }
 }

@@ -148,14 +148,7 @@ pub fn plan<'a>(
     let mut owners = Vec::new();
     let mut bases = BTreeSet::new();
     for page in pages.overlapping(scope) {
-        let body = budget.fingerprint(vfs, &pages.page_key(page.id))?;
-        if body.len != page.byte_len()
-            || blake3::Hash::from(body.digest).to_hex().as_str() != page.payload_digest()
-        {
-            return Err(invalid(
-                "compact donor source page winner disagrees with its index",
-            ));
-        }
+        let body = budget.page_fingerprint(pages, page.id)?;
         for axis in [0, 2] {
             footprint.min[axis] = footprint.min[axis].min(page.bounds.min[axis]);
             footprint.max[axis] = footprint.max[axis].max(page.bounds.max[axis]);

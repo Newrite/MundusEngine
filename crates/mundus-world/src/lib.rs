@@ -30,7 +30,9 @@ pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};
 pub use local_lights::{AuthoredSpotLight, LOCAL_LIGHTS_PREFIX, LocalLights};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
-pub use placement_pages::{PlacementPage, PlacementPageId, PlacementPages};
+pub use placement_pages::{
+    PlacementPage, PlacementPageId, PlacementPagePublisher, PlacementPages, PlacementPublishBudget,
+};
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{
     BaseAlpha, BaseGeometry, BaseObject, Bounds, Placement, PlacementMarker, Primitive, Space,

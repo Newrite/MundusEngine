@@ -150,6 +150,16 @@ impl HlodReadBudget {
         Ok(read.fingerprint)
     }
 
+    fn page_fingerprint(
+        &mut self,
+        pages: &PlacementPages,
+        id: PlacementPageId,
+    ) -> Result<ResourceFingerprint, WorldError> {
+        let read = pages.page_fingerprint(id, self.remaining)?;
+        self.charge(&pages.page_key(id), read.payload_bytes_read)?;
+        Ok(read.fingerprint)
+    }
+
     fn charge(&mut self, key: &str, bytes: u64) -> Result<(), WorldError> {
         self.remaining = self
             .remaining
@@ -548,7 +558,6 @@ where
     }
 
     fn ingest(&mut self, budget: &mut HlodReadBudget) -> Result<(), WorldError> {
-        let (vfs, _) = self.pages.source();
         loop {
             if self.active.is_none() {
                 let Some((cell, receipts)) = self.pending_cells.next() else {
@@ -586,7 +595,7 @@ where
             while let Some(receipt) = active.receipts.get(active.cursor) {
                 let key = self.pages.page_key(receipt.id);
                 if active.cached.is_some() {
-                    if budget.fingerprint(vfs, &key)? != receipt.fingerprint {
+                    if budget.page_fingerprint(self.pages, receipt.id)? != receipt.fingerprint {
                         return Err(invalid(format!(
                             "HLOD placement body disagrees with its current index: {key}"
                         )));

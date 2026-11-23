@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
-use mundus_vfs::{ResourceFingerprint, Vfs};
+use mundus_vfs::{FingerprintRead, ResourceFingerprint, Vfs};
 use serde::{Deserialize, Serialize};
 
 use crate::records::GeometryLookup;
@@ -11,6 +11,9 @@ use crate::{
     WorldError, WorldIndex, WorldRepresentation, decode, encode, invalid, resource_io,
     resource_validation, validate_id,
 };
+
+mod local_publish;
+pub use local_publish::{PlacementPagePublisher, PlacementPublishBudget};
 
 const PREFIX: &str = "placement-pages/";
 const VERSION: u32 = 1;
@@ -25,7 +28,7 @@ pub struct PlacementPageId {
     pub shard: u64,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementPage {
     pub id: PlacementPageId,
@@ -48,7 +51,7 @@ impl PlacementPage {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Payload {
     byte_len: u64,
@@ -87,15 +90,17 @@ impl Payload {
 
 /// Validated metadata and placement page descriptors for one cooked space.
 pub struct PlacementPages {
-    vfs: Vfs,
+    assets: Vfs,
+    bodies: Vfs,
     world: Arc<WorldIndex>,
-    geometry: GeometryLookup,
+    geometry: Arc<GeometryLookup>,
     space_slot: usize,
     prefix: String,
     index: PageIndex,
+    index_fingerprint: ResourceFingerprint,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PageIndex {
     version: u32,
@@ -159,6 +164,18 @@ impl PlacementPages {
     /// Read the index from a cooked snapshot using its already validated world index.
     /// This reads only one resource and retains the mount snapshot for subsequent page reads.
     pub fn read(vfs: &Vfs, world: Arc<WorldIndex>, space: &str) -> Result<Self, WorldError> {
+        Self::read_from(vfs, vfs, world, space)
+    }
+
+    /// The page owner supplies its index and placement bodies. Meshes, textures, terrain
+    /// and the environment remain in the authoritative world assets. The caller supplies
+    /// the current world and a page index built for that source generation.
+    fn read_from(
+        assets: &Vfs,
+        bodies: &Vfs,
+        world: Arc<WorldIndex>,
+        space: &str,
+    ) -> Result<Self, WorldError> {
         if world.representation != WorldRepresentation::Cooked {
             return Err(invalid("placement pages require a cooked world index"));
         }
@@ -169,19 +186,27 @@ impl PlacementPages {
             .ok_or_else(|| invalid(format!("unknown space {space:?}")))?;
         let prefix = space_prefix(&world.id, space);
         let key = index_key(&prefix);
-        let bytes = vfs.read(&key).map_err(|error| resource_io(&key, error))?;
+        let bytes = bodies
+            .read(&key)
+            .map_err(|error| resource_io(&key, error))?;
+        let index_fingerprint = ResourceFingerprint {
+            len: bytes.len() as u64,
+            digest: *blake3::hash(&bytes).as_bytes(),
+        };
         let geometry = world.geometry_lookup();
         let index: PageIndex = decode(&bytes).map_err(|error| resource_validation(&key, error))?;
         index
             .validate(&world, &world.spaces[space_slot], &geometry)
             .map_err(|error| resource_validation(&key, error))?;
         Ok(Self {
-            vfs: vfs.clone(),
+            assets: assets.clone(),
+            bodies: bodies.clone(),
             world,
-            geometry,
+            geometry: Arc::new(geometry),
             space_slot,
             prefix,
             index,
+            index_fingerprint,
         })
     }
 
@@ -200,7 +225,7 @@ impl PlacementPages {
             return Ok(scene);
         };
         let key = environment_key(&self.prefix);
-        let bytes = payload.read(&self.vfs, &key)?;
+        let bytes = payload.read(&self.assets, &key)?;
         let load = || {
             let environment: EnvironmentRecord = decode(&bytes)?;
             if environment.space != scene.space
@@ -234,7 +259,7 @@ impl PlacementPages {
     /// Check the effective environment against the current packed page index
     /// without reading the grass and water payload.
     pub fn environment_fingerprint(&self) -> Result<Option<ResourceFingerprint>, WorldError> {
-        if !self.vfs.is_packed_snapshot() {
+        if !self.assets.is_packed_snapshot() {
             return Err(invalid(
                 "placement environment fingerprint requires a packed snapshot",
             ));
@@ -244,7 +269,7 @@ impl PlacementPages {
         };
         let key = environment_key(&self.prefix);
         let fingerprint = self
-            .vfs
+            .assets
             .resource_fingerprint(&key, 0)
             .map_err(|error| resource_io(&key, error))?
             .fingerprint;
@@ -295,7 +320,7 @@ impl PlacementPages {
 
     /// The resources used to validate this cooked placement snapshot.
     pub fn source(&self) -> (&Vfs, &Arc<WorldIndex>) {
-        (&self.vfs, &self.world)
+        (&self.assets, &self.world)
     }
 
     pub fn space(&self) -> &Space {
@@ -317,15 +342,58 @@ impl PlacementPages {
         page_key(&self.prefix, id)
     }
 
-    /// Read and validate one page. Each record retains its authored placement ID.
-    pub fn read_page(&self, id: PlacementPageId) -> Result<Vec<Placement>, WorldError> {
-        let key = self.page_key(id);
+    fn descriptor(&self, id: PlacementPageId) -> Result<&PlacementPage, WorldError> {
         let slot = self
             .pages()
             .binary_search_by_key(&id, |page| page.id)
-            .map_err(|_| invalid(format!("unknown placement page {key}")))?;
-        let page = &self.pages()[slot];
-        let bytes = page.payload.read(&self.vfs, &key)?;
+            .map_err(|_| invalid(format!("unknown placement page {id:?}")))?;
+        Ok(&self.pages()[slot])
+    }
+
+    /// Check the body from the same owner as read_page, charging zero payload bytes
+    /// for an immutable packed catalog. The descriptor alone cannot prove a winner.
+    pub fn page_fingerprint(
+        &self,
+        id: PlacementPageId,
+        max_payload_bytes: u64,
+    ) -> Result<FingerprintRead, WorldError> {
+        let key = self.page_key(id);
+        let page = self.descriptor(id)?;
+        let read = self
+            .bodies
+            .resource_fingerprint(&key, max_payload_bytes)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidInput
+                    && let Ok(len) = self.bodies.resource_len(&key)
+                    && len > max_payload_bytes
+                {
+                    WorldError::ReadGrant {
+                        key: key.clone(),
+                        required_bytes: len,
+                        available_bytes: max_payload_bytes,
+                    }
+                } else {
+                    resource_io(&key, error)
+                }
+            })?;
+        if read.fingerprint.len != page.byte_len()
+            || blake3::Hash::from_bytes(read.fingerprint.digest)
+                .to_hex()
+                .as_str()
+                != page.payload_digest()
+        {
+            return Err(invalid(format!(
+                "placement body disagrees with its current index: {key}"
+            )));
+        }
+        Ok(read)
+    }
+
+    /// Read and validate one page. Each record retains its authored placement ID.
+    pub fn read_page(&self, id: PlacementPageId) -> Result<Vec<Placement>, WorldError> {
+        let key = self.page_key(id);
+        let page = self.descriptor(id)?;
+        let bytes = page.payload.read(&self.bodies, &key)?;
         let result = self.decode_page(page, &bytes);
         result.map_err(|error| resource_validation(&key, error))
     }
@@ -528,33 +596,19 @@ pub(crate) fn write_pages(
     let environment = write_environment(&mut scene, &prefix, write)?;
     let mut pages = Vec::new();
     for (cell, mut rows) in cells {
-        rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        for (shard, rows) in rows.chunks(PAGE_ROWS).enumerate() {
-            let id = PlacementPageId {
-                cell,
-                shard: shard as u64,
-            };
-            let record = PageRecord {
-                version: VERSION,
-                id,
-                placements: rows,
-            };
-            let key = page_key(&prefix, id);
-            let (bounds, bases) = summarize(rows.iter().copied(), world, space, geometry)
-                .map_err(|error| resource_validation(&key, error))?;
-            let bytes = serde_json::to_vec(&record).map_err(|source| WorldError::Json {
-                record: PageRecord::<Vec<Placement>>::NAME,
-                source,
-            })?;
-            write(&key, &bytes).map_err(|error| resource_io(&key, error))?;
-            pages.push(PlacementPage {
-                id,
-                bounds,
-                bases: bases.into_iter().map(str::to_owned).collect(),
-                placement_count: rows.len(),
-                payload: Payload::new(&bytes),
-            });
-        }
+        encode_cell(
+            &prefix,
+            cell,
+            &mut rows,
+            world,
+            space,
+            geometry,
+            |page, key, bytes| {
+                write(key, bytes).map_err(|error| resource_io(key, error))?;
+                pages.push(page);
+                Ok(())
+            },
+        )?;
     }
 
     let index = PageIndex {
@@ -568,6 +622,45 @@ pub(crate) fn write_pages(
     let key = index_key(&prefix);
     let bytes = encode(&index).map_err(|error| resource_validation(&key, error))?;
     write(&key, &bytes).map_err(|error| resource_io(&key, error))
+}
+
+fn encode_cell(
+    prefix: &str,
+    cell: [i128; 2],
+    rows: &mut [&Placement],
+    world: &WorldIndex,
+    space: &Space,
+    geometry: &GeometryLookup,
+    mut emit: impl FnMut(PlacementPage, &str, &[u8]) -> Result<(), WorldError>,
+) -> Result<(), WorldError> {
+    rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    for (shard, rows) in rows.chunks(PAGE_ROWS).enumerate() {
+        let id = PlacementPageId {
+            cell,
+            shard: shard as u64,
+        };
+        let record = PageRecord {
+            version: VERSION,
+            id,
+            placements: rows,
+        };
+        let key = page_key(prefix, id);
+        let (bounds, bases) = summarize(rows.iter().copied(), world, space, geometry)
+            .map_err(|error| resource_validation(&key, error))?;
+        let bytes = serde_json::to_vec(&record).map_err(|source| WorldError::Json {
+            record: PageRecord::<Vec<Placement>>::NAME,
+            source,
+        })?;
+        let page = PlacementPage {
+            id,
+            bounds,
+            bases: bases.into_iter().map(str::to_owned).collect(),
+            placement_count: rows.len(),
+            payload: Payload::new(&bytes),
+        };
+        emit(page, &key, &bytes)?;
+    }
+    Ok(())
 }
 
 fn write_environment(
