@@ -1,7 +1,7 @@
 //! One-shot native proof of the actual owned cascade layer on the capture frame.
 mod standing;
 pub(crate) mod witnesses;
-use super::Candidates;
+use super::{Candidates, tile_arena::MeshVariantRequest};
 use bevy::{
     core_pipeline::{Core3d, Core3dSystems},
     pbr::{
@@ -19,6 +19,32 @@ use std::{fs::OpenOptions, io::Write, path::PathBuf};
 
 #[derive(Resource)]
 struct Output(PathBuf);
+
+const SPRUCE_CASTER: &str = "coast-spruce-crown";
+const OAK_CASTER: &str = "valley-oak-crown";
+const MASK_VARIANTS: [MeshVariantRequest; 2] = [
+    MeshVariantRequest {
+        mesh_id: SPRUCE_CASTER,
+        level: 1,
+        paired_indices: false,
+    },
+    MeshVariantRequest {
+        mesh_id: OAK_CASTER,
+        level: 1,
+        paired_indices: true,
+    },
+];
+
+pub(super) fn arena_mesh_variants() -> &'static [MeshVariantRequest] {
+    if std::env::var_os("MUNDUS_C3_DEPTH_PROBE").is_some()
+        && std::env::var_os("MUNDUS_C3_VALLEY_STILL_PNG").is_some()
+        && std::env::var_os("MUNDUS_C3_MASK_D32").is_some()
+    {
+        &MASK_VARIANTS
+    } else {
+        &[]
+    }
+}
 
 pub(super) fn install(app: &mut App) {
     let Some(path) = std::env::var_os("MUNDUS_C3_DEPTH_PROBE") else {

@@ -1,7 +1,7 @@
 //! Stage the fixed cooked caster buffers and complete alpha chains on the render queue.
 
 use super::{
-    tile_arena::{AlphaUpload, CasterArenaUpload},
+    tile_arena::{AlphaMipDigests, AlphaUpload, CasterArenaUpload, MeshVariant},
     tile_payload::{ShadowPagePayloads, ShadowPageSource},
     tile_transfer::{UploadQueue, WriteBudget, alpha_copy},
 };
@@ -13,10 +13,13 @@ use bevy::render::{
     },
     renderer::{RenderDevice, RenderQueue},
 };
-use mundus_world::PlacementPageId;
+use mundus_world::{MipTail, PlacementPageId};
 use std::{
     collections::{BTreeMap, VecDeque},
-    ops::Range,
+    ops::{
+        Bound::{Excluded, Unbounded},
+        Range,
+    },
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -25,6 +28,12 @@ pub struct ArenaMesh {
     pub vertex: Buffer,
     pub index: Buffer,
     pub index_count: u32,
+    pub paired_index_digest: Option<blake3::Hash>,
+}
+
+pub(super) struct ArenaAlpha {
+    texture: Texture,
+    receipts: Option<Box<AlphaMipDigests>>,
 }
 
 pub struct CasterArena {
@@ -33,9 +42,55 @@ pub struct CasterArena {
     pub pages: BTreeMap<PlacementPageId, Range<u32>>,
     pub affines: Buffer,
     pub bounds: Buffer,
-    pub meshes: BTreeMap<usize, ArenaMesh>,
-    pub alpha: BTreeMap<usize, Texture>,
+    pub meshes: BTreeMap<MeshVariant, ArenaMesh>,
+    pub(super) alpha: BTreeMap<usize, ArenaAlpha>,
     pub body_bytes: u64,
+    pub provenance_bytes: u64,
+}
+
+impl CasterArena {
+    pub(super) fn packet_bytes(&self) -> u64 {
+        self.payloads.bytes().saturating_add(self.provenance_bytes)
+    }
+
+    pub(super) fn mesh(&self, variant: MeshVariant) -> Option<&ArenaMesh> {
+        self.meshes.get(&variant)
+    }
+
+    pub(super) fn next_mesh_slot(&self, after: Option<usize>) -> Option<usize> {
+        let start = after.map_or(Unbounded, |slot| {
+            Excluded(MeshVariant {
+                slot,
+                level: usize::MAX,
+                paired_indices: true,
+            })
+        });
+        self.meshes
+            .range((start, Unbounded))
+            .next()
+            .map(|(key, _)| key.slot)
+    }
+
+    pub(super) fn alpha_texture(&self, slot: usize) -> Option<&Texture> {
+        Some(&self.alpha.get(&slot)?.texture)
+    }
+
+    /// Match a verified streamed tail to the existing complete alpha texture.
+    /// The caller still owns the prepared material, view and sampler proof.
+    pub(super) fn alpha_tail(
+        &self,
+        slot: usize,
+        first_mip: u32,
+        tail: &MipTail,
+        digest: blake3::Hash,
+    ) -> Option<&Texture> {
+        let alpha = self.alpha.get(&slot)?;
+        alpha
+            .receipts
+            .as_ref()?
+            .matches(first_mip, tail, digest)
+            .then_some(&alpha.texture)
+    }
 }
 
 pub struct ArenaUploader {
@@ -60,7 +115,8 @@ enum Upload {
     },
     Alpha {
         texture: Texture,
-        image: AlphaUpload,
+        layout: MipTail,
+        data: Box<[u8]>,
         mip: u32,
         byte: usize,
         in_mip: u32,
@@ -144,18 +200,27 @@ impl ArenaUploader {
                     vertex,
                     index,
                     index_count: mesh.index_count,
+                    paired_index_digest: mesh.paired_index_digest,
                 },
             );
         }
-        for (slot, image) in plan.alpha {
+        for (
+            slot,
+            AlphaUpload {
+                layout,
+                data,
+                receipts,
+            },
+        ) in plan.alpha
+        {
             let texture = device.create_texture(&TextureDescriptor {
                 label: Some("mundus.lighting/shadow/arena_alpha"),
                 size: Extent3d {
-                    width: image.layout.width,
-                    height: image.layout.height,
+                    width: layout.width,
+                    height: layout.height,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: image.layout.mip_count,
+                mip_level_count: layout.mip_count,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: TextureFormat::Rgba8UnormSrgb,
@@ -164,12 +229,13 @@ impl ArenaUploader {
             });
             pending.push_back(Upload::Alpha {
                 texture: texture.clone(),
-                image,
+                layout,
+                data,
                 mip: 0,
                 byte: 0,
                 in_mip: 0,
             });
-            alpha.insert(slot, texture);
+            alpha.insert(slot, ArenaAlpha { texture, receipts });
         }
         let arena = CasterArena {
             source: plan.source,
@@ -180,6 +246,7 @@ impl ArenaUploader {
             meshes,
             alpha,
             body_bytes: plan.body_bytes,
+            provenance_bytes: plan.provenance_bytes,
         };
         Some(Self {
             arena,
@@ -263,13 +330,14 @@ impl Upload {
             }
             Self::Alpha {
                 texture,
-                image,
+                layout,
+                data,
                 mip,
                 byte,
                 in_mip,
             } => {
-                let width = (image.layout.width >> *mip).max(1);
-                let height = (image.layout.height >> *mip).max(1);
+                let width = (layout.width >> *mip).max(1);
+                let height = (layout.height >> *mip).max(1);
                 let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
                 let Some(copy) = alpha_copy(width, height, *in_mip, max, alignment) else {
                     return (0, 0, false);
@@ -285,7 +353,7 @@ impl Upload {
                         },
                         aspect: TextureAspect::All,
                     },
-                    &image.data[*byte..*byte + copy.bytes],
+                    &data[*byte..*byte + copy.bytes],
                     TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(copy.width * 4),
@@ -303,7 +371,7 @@ impl Upload {
                     *mip += 1;
                     *in_mip = 0;
                 }
-                (copy.bytes, copy.charge, *mip == image.layout.mip_count)
+                (copy.bytes, copy.charge, *mip == layout.mip_count)
             }
         }
     }

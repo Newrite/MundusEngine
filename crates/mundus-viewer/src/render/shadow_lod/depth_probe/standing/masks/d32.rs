@@ -3,7 +3,8 @@ use super::{Inspected, Pending, Receipt};
 use crate::{
     Pilot,
     render::shadow_lod::{
-        tile_arena::pack_mesh,
+        depth_probe::{MASK_VARIANTS, OAK_CASTER, SPRUCE_CASTER},
+        tile_arena::MeshVariant,
         tile_payload::{CasterAlpha, CasterGeometry, CasterKey},
         tile_pipeline::depth_pipeline_with_primitive,
         tile_runtime::mask_fixture_arena,
@@ -40,7 +41,6 @@ use std::{
     sync::{Arc, Weak},
 };
 
-const SOURCE_READ_LIMIT: u64 = 8 << 20;
 const READBACK_LIMIT: u64 = 112 << 20;
 const GROUP_LIMIT: usize = 16;
 const INSTANCE_LIMIT: usize = 512;
@@ -216,8 +216,8 @@ pub(super) enum Family {
 impl Family {
     pub(super) fn from_mesh(mesh: &str) -> Option<Self> {
         match mesh {
-            "coast-spruce-crown" => Some(Self::Spruce),
-            "valley-oak-crown" => Some(Self::Oak),
+            SPRUCE_CASTER => Some(Self::Spruce),
+            OAK_CASTER => Some(Self::Oak),
             _ => None,
         }
     }
@@ -311,7 +311,9 @@ impl CookedGroups {
         let draw = &receipt.draw;
         let group = self.groups.get(&draw.entity)?;
         let (page, lease) = group.page.as_ref()?;
-        (receipt.paired == matches!(family, Family::Oak)
+        let variant = MASK_VARIANTS[family as usize];
+        (receipt.paired == variant.paired_indices
+            && receipt.mesh.level == variant.level
             && receipt.tail.tail.mip_count > 1
             && group.valid
             && group.material == Some(draw.material)
@@ -438,25 +440,17 @@ fn encode(
         }));
         indices.extend(poses);
     }
-    let texture = arena
-        .alpha
-        .get(&receipt.tail.slot)
-        .ok_or("arena alpha missing")?;
     let tail = &receipt.tail;
     let mip = tail.base_mip;
+    let texture = arena
+        .alpha_tail(tail.slot, mip, &tail.tail, tail.digest)
+        .ok_or("published arena mip window does not match the streamed bytes")?;
     if texture.mip_level_count() != mip + tail.tail.mip_count
         || (texture.width() >> mip).max(1) != tail.tail.width
         || (texture.height() >> mip).max(1) != tail.tail.height
         || texture.format() != wgpu::TextureFormat::Rgba8UnormSrgb
     {
         return Err("arena alpha allocation differs from stock tail");
-    }
-    let bytes = arena
-        .source
-        .read_alpha_tail(tail.slot, mip, SOURCE_READ_LIMIT)
-        .map_err(|_| "could not verify the exact cooked mip tail")?;
-    if blake3::hash(&bytes.bytes) != tail.digest {
-        return Err("packed and streamed alpha byte digests differ");
     }
     let device = world
         .get_resource::<RenderDevice>()
@@ -478,7 +472,7 @@ fn encode(
     let opaque = cache
         .get_render_pipeline(*opaque_id)
         .ok_or("stock opaque footprint pipeline pending")?;
-    let mesh = packed_mesh(device, arena, pending, receipt)?;
+    let mesh = packed_mesh(arena, pending, receipt)?;
     let [width, height] = view.size;
     let row_bytes = width.checked_mul(4).ok_or("invalid depth width")?;
     let stride = row_bytes
@@ -661,6 +655,9 @@ fn encode(
         "mesh": receipt.mesh.asset, "lod": receipt.mesh.level, "mesh_bytes": [receipt.mesh.bytes.start, receipt.mesh.bytes.end],
         "replay": format!("{draw:?}"), "base_mip": mip, "wrong_mip": wrong_mip,
         "wrong_range_indices": [0, 3], "effective_index_count": mesh.index_count,
+        "arena_mesh": [format!("{:?}", mesh.vertex.id()), format!("{:?}", mesh.index.id())],
+        "arena_alpha": format!("{:?}", texture.id()),
+        "arena_paired_index_digest": mesh.paired_index_digest.map(|digest| digest.to_hex().to_string()),
         "tail_digest": tail.digest.to_hex().as_str(),
     });
     let buffer = readback.clone();
@@ -689,48 +686,42 @@ fn encode(
     Ok(())
 }
 
-fn packed_mesh(
-    device: &RenderDevice,
-    arena: &CasterArena,
+fn packed_mesh<'a>(
+    arena: &'a CasterArena,
     pending: &Pending,
     receipt: &Receipt,
-) -> Result<ArenaMesh, &'static str> {
+) -> Result<&'a ArenaMesh, &'static str> {
     let slot = receipt.mesh.slot;
     let level = receipt.mesh.level;
-    if level == 0 && !receipt.paired {
-        let mesh = arena
-            .meshes
-            .get(&slot)
-            .ok_or("full-detail arena mesh missing")?;
-        return Ok(ArenaMesh {
-            vertex: mesh.vertex.clone(),
-            index: mesh.index.clone(),
-            index_count: mesh.index_count,
-        });
-    }
-    let mut geometry = arena
-        .source
-        .read_mesh_level(slot, level, SOURCE_READ_LIMIT)
-        .map_err(|_| "resolved mesh tier is unavailable in the packed source")?;
-    if receipt.paired {
-        let (_, indices) = pending
-            .paired
-            .as_ref()
-            .ok_or("paired index source missing")?;
-        geometry.indices = indices.to_vec();
-    }
-    if geometry.vertices.len() != receipt.draw.vertex_count as usize
-        || geometry.indices.len() != receipt.draw.indices.len()
-        || geometry.indices.len() <= 3
+    let mesh = arena
+        .mesh(MeshVariant {
+            slot,
+            level,
+            paired_indices: receipt.paired,
+        })
+        .ok_or("resolved mesh tier and winding are not resident in the caster arena")?;
+    if mesh.vertex.size() != u64::from(receipt.draw.vertex_count) * 20
+        || mesh.index_count as usize != receipt.draw.indices.len()
+        || mesh.index_count <= 3
     {
         return Err("packed mesh and resolved index range differ");
     }
-    let packet = pack_mesh(geometry);
-    Ok(ArenaMesh {
-        vertex: upload(device, &packet.vertex, BufferUsages::VERTEX),
-        index: upload(device, &packet.index, BufferUsages::INDEX),
-        index_count: packet.index_count,
-    })
+    let expected_pair = if receipt.paired {
+        let (id, indices) = pending
+            .paired
+            .as_ref()
+            .ok_or("paired index source missing")?;
+        if *id != receipt.draw.effective_mesh {
+            return Err("paired indices no longer belong to the stock draw");
+        }
+        Some(crate::geometry::paired_cards::index_digest(indices))
+    } else {
+        None
+    };
+    if mesh.paired_index_digest != expected_pair {
+        return Err("arena paired indices differ from the stock draw");
+    }
+    Ok(mesh)
 }
 
 fn depth_pass<'a>(

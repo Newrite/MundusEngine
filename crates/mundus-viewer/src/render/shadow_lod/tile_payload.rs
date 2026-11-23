@@ -285,22 +285,13 @@ impl ShadowPageSource {
     }
 
     pub fn read_alpha(&self, texture: usize, read_limit: u64) -> Result<RangeRead, PayloadError> {
-        self.read_alpha_tail(texture, 0, read_limit)
-    }
-
-    pub(super) fn read_alpha_tail(
-        &self,
-        texture: usize,
-        first_mip: u32,
-        read_limit: u64,
-    ) -> Result<RangeRead, PayloadError> {
         let asset = self
             .world
             .textures
             .get(texture)
             .ok_or(PayloadError::InvalidDescriptor)?;
-        let tail = TextureLayout::new(asset.width, asset.height)
-            .and_then(|layout| layout.tail(first_mip))
+        let tail = self
+            .alpha_tail(texture)
             .ok_or(PayloadError::InvalidDescriptor)?;
         let resource_len = tail.range.end;
         if Vfs::range_read_bound(tail.range.clone(), resource_len)
