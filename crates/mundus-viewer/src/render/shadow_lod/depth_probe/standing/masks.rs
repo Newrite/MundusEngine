@@ -1,13 +1,20 @@
 //! A one-shot prepared-state receipt at the existing native C3 hold.
+mod d32;
+
 use crate::{
+    Pilot,
     geometry::MeshStream,
+    stream::Stream,
     texture::{ResidentShadowTail, TextureStream},
 };
 use bevy::{
-    pbr::{PreparedMaskedShadowDraw, Shadow, ShadowOverlayView, StaticMeshShadowLods},
+    pbr::{
+        PreparedMaskedShadowDraw, Shadow, ShadowOverlayView, StaticMeshInstances,
+        StaticMeshShadowLods,
+    },
     prelude::*,
     render::{
-        Render, RenderSystems,
+        MainWorld, Render, RenderSystems,
         render_asset::RenderAssets,
         render_phase::ViewBinnedRenderPhases,
         render_resource::{DefaultImageSampler, DefaultImageSamplerDescriptor},
@@ -27,7 +34,8 @@ use std::{
 
 #[derive(Resource)]
 pub(super) struct Capture {
-    path: PathBuf,
+    receipt: Option<PathBuf>,
+    depth: Option<PathBuf>,
     pending: Option<Pending>,
 }
 
@@ -38,6 +46,7 @@ struct Pending {
     tails: HashMap<AssetId<Image>, (String, ResidentShadowTail)>,
     meshes: HashMap<AssetId<Mesh>, MeshSource>,
     paired: Option<(AssetId<Mesh>, Arc<[u32]>)>,
+    cooked: Option<d32::CookedGroups>,
 }
 
 #[derive(Clone)]
@@ -52,49 +61,64 @@ struct MeshSource {
 }
 
 impl Capture {
-    pub(super) fn extract(
+    pub(super) fn extract<'a>(
         &mut self,
         row: u64,
         mesh_frame: u64,
         owner: (Entity, Entity),
-        textures: &TextureStream,
-        meshes: &MeshStream,
+        main: &MainWorld,
         paired: Option<(AssetId<Mesh>, Arc<[u32]>)>,
+        groups: impl Iterator<Item = (Entity, &'a StaticMeshInstances, AssetId<Mesh>)>,
     ) {
+        let meshes = main
+            .resource::<MeshStream>()
+            .shadow_capture_tiers()
+            .filter_map(|(id, slot, level, asset)| {
+                let lod = asset.lods.get(level)?;
+                Some((
+                    id,
+                    MeshSource {
+                        asset: asset.id.clone(),
+                        key: asset.key.clone(),
+                        slot,
+                        level,
+                        bytes: asset.range(level)?,
+                        vertices: lod.vertices,
+                        indices: lod.indices,
+                    },
+                ))
+            })
+            .collect::<HashMap<_, _>>();
+        let cooked = self.depth.as_ref().and_then(|_| {
+            d32::CookedGroups::extract(
+                main,
+                owner.0,
+                groups.filter_map(|(entity, group, mesh)| {
+                    d32::Family::from_mesh(&meshes.get(&mesh)?.asset)?;
+                    Some((entity, group))
+                }),
+            )
+        });
         self.pending = Some(Pending {
             row,
             mesh_frame,
             owner,
-            tails: textures
+            tails: main
+                .resource::<TextureStream>()
                 .shadow_tails()
                 .map(|(asset, tail)| (tail.image, (asset.to_owned(), tail)))
                 .collect(),
-            meshes: meshes
-                .shadow_capture_tiers()
-                .filter_map(|(id, slot, level, asset)| {
-                    let lod = asset.lods.get(level)?;
-                    Some((
-                        id,
-                        MeshSource {
-                            asset: asset.id.clone(),
-                            key: asset.key.clone(),
-                            slot,
-                            level,
-                            bytes: asset.range(level)?,
-                            vertices: lod.vertices,
-                            indices: lod.indices,
-                        },
-                    ))
-                })
-                .collect(),
+            meshes,
             paired,
+            cooked,
         });
     }
 }
 
-pub(super) fn install(app: &mut SubApp, path: PathBuf) {
+pub(super) fn install(app: &mut SubApp, receipt: Option<PathBuf>, depth: Option<PathBuf>) {
     app.insert_resource(Capture {
-        path,
+        receipt,
+        depth,
         pending: None,
     })
     .add_systems(
@@ -106,14 +130,52 @@ pub(super) fn install(app: &mut SubApp, path: PathBuf) {
     );
 }
 
+pub(super) fn five_degrees(
+    pilot: Res<Pilot>,
+    stream: Res<Stream>,
+    mut suns: Query<&mut Transform, With<DirectionalLight>>,
+) {
+    let Some(entity) = stream.exterior_sun(&pilot.space) else {
+        return;
+    };
+    let Ok(mut sun) = suns.get_mut(entity) else {
+        return;
+    };
+    let rays = sun.rotation * Vec3::NEG_Z;
+    let angle = 5_f32.to_radians();
+    let Some(horizontal) = Vec3::new(rays.x, 0., rays.z).try_normalize() else {
+        return;
+    };
+    if (rays.y + angle.sin()).abs() > 1e-6 {
+        sun.look_to(horizontal * angle.cos() - Vec3::Y * angle.sin(), Vec3::Y);
+    }
+}
+
 fn capture(world: &mut World) {
-    let Some((path, pending)) = world.resource_scope(|_, mut capture: Mut<Capture>| {
-        Some((capture.path.clone(), capture.pending.take()?))
+    let Some((path, depth, pending)) = world.resource_scope(|_, mut capture: Mut<Capture>| {
+        Some((
+            capture.receipt.clone(),
+            capture.depth.clone(),
+            capture.pending.take()?,
+        ))
     }) else {
         return;
     };
-    let Some((view, total, receipts)) = inspect(world, &pending) else {
+    let candidates = inspect(world, &pending);
+    if let Some(path) = depth {
+        d32::run(world, path, &pending, candidates.as_ref());
+    }
+    let Some(Inspected {
+        view,
+        total,
+        receipts,
+        ..
+    }) = candidates
+    else {
         warn!("c3_mask_receipts unavailable flight_row={}", pending.row);
+        return;
+    };
+    let Some(path) = path else {
         return;
     };
     let Pending {
@@ -126,7 +188,13 @@ fn capture(world: &mut World) {
         let written = || -> std::io::Result<()> {
             let mut out = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&path)?);
             writeln!(out, "flight_row={row} mesh_frame={mesh_frame} producer={view:?} bound_draws={total} variants={}", receipts.len())?;
-            let paired_digest = paired.map(|(_, indices)| blake3::hash(bytemuck::cast_slice(indices.as_ref())));
+            let paired_digest = paired.map(|(_, indices)| {
+                let mut digest = blake3::Hasher::new();
+                for index in indices.iter() {
+                    digest.update(&index.to_le_bytes());
+                }
+                digest.finalize()
+            });
             for receipt in receipts {
                 let tail = &receipt.tail;
                 let mesh = &receipt.mesh;
@@ -147,6 +215,7 @@ fn capture(world: &mut World) {
     }).detach();
 }
 
+#[derive(Clone)]
 struct Receipt {
     asset: String,
     tail: ResidentShadowTail,
@@ -156,7 +225,14 @@ struct Receipt {
     paired: bool,
 }
 
-fn inspect(world: &World, pending: &Pending) -> Option<(ShadowOverlayView, u32, Vec<Receipt>)> {
+struct Inspected {
+    view: ShadowOverlayView,
+    total: u32,
+    receipts: Vec<Receipt>,
+    cases: [Option<(Shadow, Receipt)>; 2],
+}
+
+fn inspect(world: &World, pending: &Pending) -> Option<Inspected> {
     let entity = world
         .get_resource::<StaticMeshShadowLods>()?
         .prepared_view()?;
@@ -172,6 +248,7 @@ fn inspect(world: &World, pending: &Pending) -> Option<(ShadowOverlayView, u32, 
     let mut total = 0;
     let mut variants = HashSet::new();
     let mut receipts = Vec::new();
+    let mut cases = [None, None];
     phase
         .visit_prepared::<Infallible>(world, |item, kind| {
             let receipt = (|| {
@@ -199,25 +276,46 @@ fn inspect(world: &World, pending: &Pending) -> Option<(ShadowOverlayView, u32, 
                     descriptor,
                 )?;
                 total += 1;
-                variants
-                    .insert((
-                        draw.effective_mesh,
-                        draw.selected_pipeline,
-                        draw.material,
-                        tail.slot,
-                    ))
-                    .then(|| Receipt {
-                        asset: asset.clone(),
-                        tail: tail.clone(),
-                        sampler,
-                        draw,
-                        mesh: mesh.clone(),
-                        paired,
-                    })
+                Some(Receipt {
+                    asset: asset.clone(),
+                    tail: tail.clone(),
+                    sampler,
+                    draw,
+                    mesh: mesh.clone(),
+                    paired,
+                })
             })();
-            receipts.extend(receipt);
+            if let Some(receipt) = receipt {
+                let draw = &receipt.draw;
+                if variants.insert((
+                    draw.effective_mesh,
+                    draw.selected_pipeline,
+                    draw.material,
+                    receipt.tail.slot,
+                )) {
+                    receipts.push(receipt.clone());
+                }
+                if let Some(family) = d32::Family::from_mesh(&receipt.mesh.asset)
+                    && pending
+                        .cooked
+                        .as_ref()
+                        .is_some_and(|inputs| inputs.contains(family, &receipt))
+                {
+                    let best = &mut cases[family as usize];
+                    if best.as_ref().is_none_or(|(_, before): &(Shadow, Receipt)| {
+                        before.draw.instances.len() < receipt.draw.instances.len()
+                    }) {
+                        *best = Some((item, receipt));
+                    }
+                }
+            }
             Ok(true)
         })
         .ok()?;
-    Some((view, total, receipts))
+    Some(Inspected {
+        view,
+        total,
+        receipts,
+        cases,
+    })
 }

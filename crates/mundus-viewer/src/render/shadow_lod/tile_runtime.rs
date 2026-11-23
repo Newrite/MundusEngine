@@ -256,6 +256,11 @@ struct Upload {
     attempted_raster: bool,
 }
 
+/// Opt-in sparse depth replay can borrow the same complete, published arena.
+pub(super) fn mask_fixture_arena(world: &World) -> Option<&CasterArena> {
+    world.get_resource::<Upload>()?.resident.as_ref()
+}
+
 struct Retired {
     _pending: Option<ArenaUploader>,
     _resident: Option<CasterArena>,

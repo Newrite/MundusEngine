@@ -15,7 +15,7 @@ use core::ops::Range;
 /// Physical preparation of a rigid direct draw using the stock mask shader.
 /// This records the prepared inputs. Atlas coverage and GPU completion are
 /// independent of the receipt.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PreparedMaskedShadowDraw {
     pub entity: MainEntity,
     pub render_entity: Entity,

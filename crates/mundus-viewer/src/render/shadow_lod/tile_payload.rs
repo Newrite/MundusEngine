@@ -285,13 +285,22 @@ impl ShadowPageSource {
     }
 
     pub fn read_alpha(&self, texture: usize, read_limit: u64) -> Result<RangeRead, PayloadError> {
+        self.read_alpha_tail(texture, 0, read_limit)
+    }
+
+    pub(super) fn read_alpha_tail(
+        &self,
+        texture: usize,
+        first_mip: u32,
+        read_limit: u64,
+    ) -> Result<RangeRead, PayloadError> {
         let asset = self
             .world
             .textures
             .get(texture)
             .ok_or(PayloadError::InvalidDescriptor)?;
-        let tail = self
-            .alpha_tail(texture)
+        let tail = TextureLayout::new(asset.width, asset.height)
+            .and_then(|layout| layout.tail(first_mip))
             .ok_or(PayloadError::InvalidDescriptor)?;
         let resource_len = tail.range.end;
         if Vfs::range_read_bound(tail.range.clone(), resource_len)
@@ -385,12 +394,16 @@ pub struct PreparedShadowPage {
 
 impl PreparedShadowPage {
     pub fn caster(&self, ordinal: usize) -> Option<(CasterKey, Pose)> {
+        self.caster_slot(ordinal).map(|(_, key, pose)| (key, pose))
+    }
+
+    pub(super) fn caster_slot(&self, ordinal: usize) -> Option<(u32, CasterKey, Pose)> {
         let slot = *self.slots.get(ordinal)? as usize;
         let pose = *self.poses.get(slot)?;
         let group = self
             .groups
             .partition_point(|group| group.instances.end <= slot);
-        Some((self.groups.get(group)?.key, pose))
+        Some((slot as u32, self.groups.get(group)?.key, pose))
     }
 }
 

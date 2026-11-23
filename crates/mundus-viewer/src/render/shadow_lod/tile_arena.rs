@@ -7,7 +7,7 @@ use super::{
         CasterAlpha, CasterGeometry, PayloadError, ShadowPagePayloads, ShadowPageSource,
     },
 };
-use mundus_world::{MipTail, PlacementPageId, PlacementPages};
+use mundus_world::{MeshGeometry, MipTail, PlacementPageId, PlacementPages};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -148,25 +148,7 @@ pub fn build_caster_upload(
         charge(&mut body, vertex_bytes + index_bytes)?;
         let read_limit = asset.byte_len().ok_or(ArenaError::UnavailableCaster)?;
         let cooked = source.read_mesh(slot, read_limit)?;
-        let vertex: Box<_> = cooked
-            .vertices
-            .into_iter()
-            .flat_map(|vertex| vertex.position.into_iter().chain(vertex.uv))
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        let index: Box<_> = cooked
-            .indices
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        meshes.insert(
-            slot,
-            MeshUpload {
-                vertex,
-                index,
-                index_count: level.indices,
-            },
-        );
+        meshes.insert(slot, pack_mesh(cooked));
     }
     let mut alpha = BTreeMap::new();
     for slot in alpha_slots {
@@ -192,6 +174,26 @@ pub fn build_caster_upload(
         pose_count,
         body_bytes: limits.body_bytes - body,
     })
+}
+
+pub(super) fn pack_mesh(cooked: MeshGeometry) -> MeshUpload {
+    let index_count = cooked.indices.len() as u32;
+    let vertex = cooked
+        .vertices
+        .into_iter()
+        .flat_map(|vertex| vertex.position.into_iter().chain(vertex.uv))
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let index = cooked
+        .indices
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    MeshUpload {
+        vertex,
+        index,
+        index_count,
+    }
 }
 
 fn charge(remaining: &mut u64, bytes: u64) -> Result<(), ArenaError> {
