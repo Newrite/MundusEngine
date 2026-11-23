@@ -153,6 +153,12 @@ fn run_prepass_system(
     ctx: &mut RenderContext,
     label: &'static str,
 ) {
+    if world
+        .get::<crate::core_3d::RecordedOpaqueReplacement>(view_entity)
+        .is_some_and(crate::core_3d::RecordedOpaqueReplacement::is_committed)
+    {
+        return;
+    }
     let (Some(opaque_prepass_phase), Some(alpha_mask_prepass_phase)) = (
         opaque_prepass_phases.get(&extracted_view.retained_view_entity),
         alpha_mask_prepass_phases.get(&extracted_view.retained_view_entity),

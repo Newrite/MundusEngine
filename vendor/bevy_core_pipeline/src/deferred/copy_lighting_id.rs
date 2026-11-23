@@ -42,13 +42,17 @@ pub fn copy_deferred_lighting_id(
         &ViewTarget,
         &ViewPrepassTextures,
         &DeferredLightingIdDepthTexture,
+        Option<&crate::core_3d::RecordedOpaqueReplacement>,
     )>,
     copy_pipeline: Res<CopyDeferredLightingIdPipeline>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
-    let (_view_target, view_prepass_textures, deferred_lighting_id_depth_texture) =
+    let (_view_target, view_prepass_textures, deferred_lighting_id_depth_texture, replacement) =
         view.into_inner();
+    if replacement.is_some_and(crate::core_3d::RecordedOpaqueReplacement::is_committed) {
+        return;
+    }
 
     let Some(pipeline) = pipeline_cache.get_render_pipeline(copy_pipeline.pipeline_id) else {
         return;

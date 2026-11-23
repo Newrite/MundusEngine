@@ -1260,6 +1260,35 @@ where
         .map(|_| ())
     }
 
+    /// Record an isolated candidate that must issue one exact indexed draw per
+    /// prepared item. On failure the caller must discard the entire recording.
+    pub fn render_verified_indexed<'w>(
+        &self,
+        pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        expected: impl IntoIterator<Item = [u32; 6]>,
+    ) -> Result<Option<DrawCommandCensus>, DrawError> {
+        let mut expected = expected.into_iter();
+        pass.start_draw_census();
+        let result = self.with_prepared_draws(world, |functions, item, _| {
+            let Some(words) = expected.next() else {
+                return Ok(false);
+            };
+            let Some(draw) = functions.get_mut(item.draw_function()) else {
+                return Ok(false);
+            };
+            let (draws, raw) = pass.command_cursor().expect("active census");
+            let (direct, _) = pass.direct_cursor().expect("active census");
+            let status = draw.draw_observed(world, pass, view, item)?;
+            Ok(status == DrawOutcome::Success
+                && pass.command_cursor() == Some((draws + 1, raw))
+                && pass.direct_cursor() == Some((direct + 1, Some(words))))
+        });
+        let census = pass.end_draw_census().expect("active census");
+        Ok((result? && expected.next().is_none()).then_some(census))
+    }
+
     fn with_prepared_draws(
         &self,
         world: &World,

@@ -39,8 +39,20 @@ impl ColorAttachment {
     ///
     /// The returned attachment will always have writing enabled (`store: StoreOp::Load`).
     pub fn get_attachment(&self) -> RenderPassColorAttachment<'_> {
+        self.attachment(true)
+    }
+
+    pub(crate) fn preview_attachment(&self) -> RenderPassColorAttachment<'_> {
+        self.attachment(false)
+    }
+
+    fn attachment(&self, consume: bool) -> RenderPassColorAttachment<'_> {
+        let first_call = if consume {
+            self.is_first_call.swap(false, Ordering::SeqCst)
+        } else {
+            self.is_first_call.load(Ordering::SeqCst)
+        };
         if let Some(resolve_target) = self.resolve_target.as_ref() {
-            let first_call = self.is_first_call.fetch_and(false, Ordering::SeqCst);
 
             RenderPassColorAttachment {
                 view: &resolve_target.default_view,
@@ -55,7 +67,7 @@ impl ColorAttachment {
                 },
             }
         } else {
-            self.get_unsampled_attachment()
+            self.unsampled_attachment(first_call)
         }
     }
 
@@ -64,8 +76,11 @@ impl ColorAttachment {
     ///
     /// The returned attachment will always have writing enabled (`store: StoreOp::Load`).
     pub fn get_unsampled_attachment(&self) -> RenderPassColorAttachment<'_> {
-        let first_call = self.is_first_call.fetch_and(false, Ordering::SeqCst);
+        let first_call = self.is_first_call.swap(false, Ordering::SeqCst);
+        self.unsampled_attachment(first_call)
+    }
 
+    fn unsampled_attachment(&self, first_call: bool) -> RenderPassColorAttachment<'_> {
         RenderPassColorAttachment {
             view: &self.texture.default_view,
             depth_slice: None,
@@ -238,6 +253,10 @@ impl DepthStencilAttachment {
         self.depth_stencil_view_attachment.get_attachment(store)
     }
 
+    pub(crate) fn preview_attachment(&self, store: StoreOp) -> RenderPassDepthStencilAttachment<'_> {
+        self.depth_stencil_view_attachment.attachment(store, false)
+    }
+
     /// Marks this depth attachment as unused this frame so that it'll be
     /// cleared at first use.
     pub fn prepare_for_new_frame(&self) {
@@ -284,6 +303,17 @@ impl DepthStencilViewAttachment {
     /// `clear_value` if this is the first time calling this function with `store` == [`StoreOp::Store`],
     /// and a clear value was provided, otherwise it will be loaded.
     pub fn get_attachment(&self, store: StoreOp) -> RenderPassDepthStencilAttachment<'_> {
+        self.attachment(store, true)
+    }
+
+    fn attachment(&self, store: StoreOp, consume: bool) -> RenderPassDepthStencilAttachment<'_> {
+        let is_first = |first: &AtomicBool| {
+            if consume {
+                first.fetch_and(store != StoreOp::Store, Ordering::Relaxed)
+            } else {
+                first.load(Ordering::Relaxed)
+            }
+        };
         match (&self.depth_stencil_data, &self.depth_stencil_views) {
             (
                 DepthStencilData::DepthStencil {
@@ -295,9 +325,9 @@ impl DepthStencilViewAttachment {
                 DepthStencilViews::DepthStencil { combined_view, .. },
             ) => {
                 let depth_is_first_call =
-                    depth_is_first_call.fetch_and(store != StoreOp::Store, Ordering::Relaxed);
+                    is_first(depth_is_first_call);
                 let stencil_is_first_call =
-                    stencil_is_first_call.fetch_and(store != StoreOp::Store, Ordering::Relaxed);
+                    is_first(stencil_is_first_call);
                 RenderPassDepthStencilAttachment {
                     view: combined_view,
                     depth_ops: Some(Operations {
@@ -328,7 +358,7 @@ impl DepthStencilViewAttachment {
                 DepthStencilViews::DepthOnly { depth_view },
             ) => {
                 let depth_is_first_call =
-                    depth_is_first_call.fetch_and(store != StoreOp::Store, Ordering::Relaxed);
+                    is_first(depth_is_first_call);
                 RenderPassDepthStencilAttachment {
                     view: depth_view,
                     depth_ops: Some(Operations {
@@ -351,7 +381,7 @@ impl DepthStencilViewAttachment {
                 DepthStencilViews::StencilOnly { stencil_view },
             ) => {
                 let stencil_is_first_call =
-                    stencil_is_first_call.fetch_and(store != StoreOp::Store, Ordering::Relaxed);
+                    is_first(stencil_is_first_call);
                 RenderPassDepthStencilAttachment {
                     view: stencil_view,
                     depth_ops: None,

@@ -1,74 +1,114 @@
-//! Select a complete forward producer for one current linked planar capture.
+//! Transactional planar forward color: record the full candidate, then choose
+//! between that exact command buffer and the complete prepared stock producer.
 use super::{PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver, WaterEyeTarget, eye_target};
 use crate::{
-    MainPassAlphaMaskDrawFunction, MainPassOpaqueDrawFunction, Material, MeshPipelineKey,
-    PreparedMaterial, RenderLightmaps, RenderMaterialInstances, RenderMeshInstances,
-    StandardMaterial, StaticMeshInstanceBuffers, ViewKeyCache, material::material_mesh_key,
+    DrawMaterial, MainPassAlphaMaskDrawFunction, MainPassOpaqueDrawFunction, Material,
+    MeshInputUniform, MeshPipelineKey, MeshUniform, PreparedMaterial, RenderLightmaps,
+    RenderMaterialInstances, RenderMeshInstances, SpecializedMaterialPipelineCache,
+    StandardMaterial, StaticMeshDraw, StaticMeshInstanceBuffers, ViewKeyCache,
 };
-use alloc::sync::Arc;
 use bevy_app::App;
 use bevy_asset::{AssetId, UntypedAssetId};
-use bevy_camera::{Camera3d, Camera3dDepthLoadOp};
+use bevy_camera::{Camera3d, Camera3dDepthLoadOp, MainPassResolutionOverride, Viewport};
 use bevy_core_pipeline::{
-    deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
-    prepass::{
-        AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
-        DepthPrepassDoubleBuffer, Opaque3dPrepass, ViewPrepassTextures,
+    Core3d, Core3dSystems,
+    core_3d::{
+        AlphaMask3d, CORE_3D_DEPTH_FORMAT, Opaque3d, ProvisionalOpaqueDraws,
+        RecordedOpaqueReplacement, main_opaque_pass_3d,
     },
+    prepass::{DeferredPrepass, ViewPrepassTextures},
+    skybox::SkyboxPipelineId,
 };
 use bevy_diagnostic::FrameCount;
-use bevy_ecs::{
-    prelude::*,
-    system::{SystemParam, SystemState},
-};
-use bevy_material::{
-    AlphaMode, MaterialProperties, OpaqueRendererMethod,
-    key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
-};
-use bevy_mesh::{Mesh, Mesh3d, MeshVertexBufferLayoutRef};
-use bevy_platform::collections::HashMap;
+use bevy_ecs::{prelude::*, system::SystemParam};
+use bevy_material::{AlphaMode, OpaqueRendererMethod};
+use bevy_mesh::{Mesh, Mesh3d};
 use bevy_render::{
     Render, RenderApp, RenderSystems,
-    camera::{DirtySpecializations, ExtractedCamera},
+    batching::gpu_preprocessing::BatchedInstanceBuffers,
+    camera::ExtractedCamera,
+    diagnostic::RecordDiagnostics,
     erased_render_asset::ErasedRenderAssets,
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     material_bind_groups::MaterialBindGroupAllocators,
-    mesh::{RenderMesh, allocator::MeshAllocator},
+    mesh::{
+        RenderMesh, RenderMeshBufferInfo,
+        allocator::{MeshAllocator, MeshSlabs},
+    },
+    occlusion_culling::OcclusionCulling,
     render_asset::RenderAssets,
-    render_phase::ViewBinnedRenderPhases,
-    render_resource::{CachedRenderPipelineId, PipelineCache, TextureId},
-    sync_world::{MainEntity, MainEntityHashMap},
+    render_phase::{
+        AddRenderCommand, BinnedPhaseItem, BinnedRenderPhase, CachedRenderPipelinePhaseItem,
+        DrawCommandCensus, DrawFunctionId, DrawFunctions, PhaseItemExtraIndex,
+        PreparedBinnedItemKind, TrackedRenderPass, ViewBinnedRenderPhases,
+    },
+    render_resource::{
+        BindGroupId, CachedRenderPipelineId, CommandEncoderDescriptor, IndexFormat, LoadOp,
+        PipelineCache, RenderPassDescriptor, StoreOp, TextureId,
+    },
+    renderer::{PendingCommandBuffers, RenderContext, RenderDevice, ViewQuery},
+    sync_world::MainEntityHashMap,
     view::{
         ExtractedView, NoIndirectDrawing, RenderVisibilityRanges, RenderVisibleEntities,
-        RetainedViewEntity,
+        RetainedViewEntity, ViewDepthStencilTexture, ViewTarget,
     },
 };
 use core::any::TypeId;
+use std::sync::Mutex;
 
-/// Requests an independently prepared opaque color route. Stock remains available.
+/// Request the experimental opaque producer for an otherwise stock planar camera.
 #[derive(Component, Clone, Copy, ExtractComponent)]
 #[extract_app(RenderApp)]
 pub struct RequestPlanarForwardCapture;
 
+// Same exact draw tuple, separate draw-function IDs to keep stock bins intact.
+pub(super) type DrawConvertedMaterial = (DrawMaterial,);
+
 #[derive(Resource)]
 struct TerrainMaterial(TypeId);
 
-/// This frame's closed forward program for the ordinary mirror color queue.
-#[derive(Default, Resource)]
-pub struct ForwardCaptures {
-    active: Option<(RetainedViewEntity, PlanarWaterLink)>,
-    pipelines: MainEntityHashMap<CachedRenderPipelineId>,
+#[derive(Resource, Default)]
+pub(super) struct ForwardCaptures(Mutex<CaptureState>);
+
+#[derive(Default)]
+struct CaptureState {
+    pending: PendingCommandBuffers,
+    recorded: Option<Receipt>,
+    submitted: Option<Receipt>,
     last_status: Option<(u64, &'static str)>,
 }
 
-impl ForwardCaptures {
-    pub(crate) fn for_view(
-        &self,
-        view: RetainedViewEntity,
-    ) -> Option<&MainEntityHashMap<CachedRenderPipelineId>> {
-        (self.active?.0 == view).then_some(&self.pipelines)
-    }
+#[derive(Clone, Copy)]
+struct Work {
+    draws: u64,
+    instances: u64,
+    index_references: u64,
+    ordered_commands: u64,
+}
 
+impl From<DrawCommandCensus> for Work {
+    fn from(count: DrawCommandCensus) -> Self {
+        Self {
+            draws: count.draws,
+            instances: count.indexed_instances,
+            index_references: count.index_references,
+            ordered_commands: count.direct_order,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Receipt {
+    view: RetainedViewEntity,
+    link: PlanarWaterLink,
+    frame: u32,
+    hdr: TextureId,
+    depth: TextureId,
+    opaque: Work,
+    alpha_mask: Work,
+}
+
+impl ForwardCaptures {
     pub(super) fn exported(
         &self,
         view: RetainedViewEntity,
@@ -76,53 +116,100 @@ impl ForwardCaptures {
         frame: u32,
         [hdr, depth, export]: [TextureId; 3],
     ) -> Option<impl FnOnce() + Send + 'static + use<>> {
-        let count = self.for_view(view)?.len();
-        (self.active?.1 == link).then_some(move || {
-            tracing::info!(
-                app_frame = frame,
-                camera = link.mirror.to_bits(),
-                eye = link.eye.to_bits(),
-                generation = link.revision,
-                visible_material_draws = count,
-                ?hdr,
-                ?depth,
-                ?export,
-                "planar forward HDR and depth export submitted"
-            );
-        })
+        let receipt = self.0.lock().expect("forward capture state").submitted?;
+        (receipt.view == view
+            && receipt.link == link
+            && receipt.frame == frame
+            && receipt.hdr == hdr
+            && receipt.depth == depth)
+            .then_some(move || {
+                let Receipt {
+                    opaque, alpha_mask, ..
+                } = receipt;
+                tracing::info!(
+                    app_frame = frame,
+                    camera = link.mirror.to_bits(),
+                    eye = link.eye.to_bits(),
+                    generation = link.revision,
+                    opaque_draws = opaque.draws,
+                    opaque_instances = opaque.instances,
+                    opaque_index_references = opaque.index_references,
+                    opaque_ordered_commands = opaque.ordered_commands,
+                    alpha_mask_draws = alpha_mask.draws,
+                    alpha_mask_instances = alpha_mask.instances,
+                    alpha_mask_index_references = alpha_mask.index_references,
+                    alpha_mask_ordered_commands = alpha_mask.ordered_commands,
+                    ?hdr,
+                    ?depth,
+                    ?export,
+                    "planar forward HDR and depth export submitted"
+                );
+            })
     }
 }
 
-/// Enable the exact forward experiment for captures explicitly carrying the request.
+/// Enable the optional physically verified producer for explicitly linked captures.
 pub fn install_planar_forward_capture<M: Material>(app: &mut App) {
     app.add_plugins(ExtractComponentPlugin::<RequestPlanarForwardCapture>::default());
-    app.sub_app_mut(RenderApp)
+    let render_app = app.sub_app_mut(RenderApp);
+    render_app
+        .add_render_command::<Opaque3d, DrawConvertedMaterial>()
+        .add_render_command::<AlphaMask3d, DrawConvertedMaterial>();
+    let world = render_app.world();
+    let ids = ProvisionalOpaqueDraws {
+        opaque: world
+            .resource::<DrawFunctions<Opaque3d>>()
+            .read()
+            .id::<DrawConvertedMaterial>(),
+        alpha_mask: world
+            .resource::<DrawFunctions<AlphaMask3d>>()
+            .read()
+            .id::<DrawConvertedMaterial>(),
+    };
+    render_app
+        .insert_resource(ids)
         .insert_resource(TerrainMaterial(TypeId::of::<M>()))
         .init_resource::<ForwardCaptures>()
+        .add_systems(Render, reset.in_set(RenderSystems::PrepareBindGroups))
         .add_systems(
-            Render,
-            select
-                .after(RenderSystems::Specialize)
-                .before(RenderSystems::Queue),
+            Core3d,
+            (
+                record.before(Core3dSystems::Prepass),
+                submit
+                    .before(main_opaque_pass_3d)
+                    .in_set(Core3dSystems::MainPass),
+            ),
         );
 }
 
-#[derive(SystemParam)]
-struct Admissions<'w, 's> {
-    views: Query<
-        'w,
-        's,
+fn reset(
+    mut commands: Commands,
+    captures: Res<ForwardCaptures>,
+    existing: Query<&RecordedOpaqueReplacement>,
+    new: Query<
+        Entity,
         (
-            Entity,
-            &'static ExtractedCamera,
-            &'static Camera3d,
-            &'static ExtractedView,
-            &'static RenderVisibleEntities,
-            &'static PlanarWaterCapture,
-            Has<NoIndirectDrawing>,
+            With<RequestPlanarForwardCapture>,
+            Without<RecordedOpaqueReplacement>,
         ),
-        With<RequestPlanarForwardCapture>,
     >,
+) {
+    for view in &existing {
+        view.reset();
+    }
+    for view in &new {
+        commands
+            .entity(view)
+            .insert(RecordedOpaqueReplacement::default());
+    }
+    let mut state = captures.0.lock().expect("forward capture state");
+    state.pending = PendingCommandBuffers::default();
+    state.recorded = None;
+    state.submitted = None;
+}
+
+#[derive(SystemParam)]
+struct Inputs<'w, 's> {
     receivers: Query<
         'w,
         's,
@@ -137,261 +224,557 @@ struct Admissions<'w, 's> {
     meshes: Res<'w, RenderAssets<RenderMesh>>,
     instances: Res<'w, RenderMeshInstances>,
     models: Res<'w, StaticMeshInstanceBuffers>,
+    ordinary_rows: Option<Res<'w, BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
     material_instances: Res<'w, RenderMaterialInstances>,
     materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
     bindings: Res<'w, MaterialBindGroupAllocators>,
     allocator: Res<'w, MeshAllocator>,
     lightmaps: Res<'w, RenderLightmaps>,
     ranges: Res<'w, RenderVisibilityRanges>,
+    pipelines: Res<'w, SpecializedMaterialPipelineCache>,
+    cache: Res<'w, PipelineCache>,
+    converted: Res<'w, ProvisionalOpaqueDraws>,
 }
 
-#[derive(Default)]
-struct Programs {
-    keys: HashMap<(UntypedAssetId, AssetId<Mesh>), usize>,
-    draws: Vec<(MainEntity, usize)>,
-    choices: Vec<Program>,
-}
-
-struct Program {
+#[derive(Clone, Copy)]
+struct Owner {
+    mesh: AssetId<Mesh>,
     material: UntypedAssetId,
-    mesh_key: MeshPipelineKey,
-    layout: MeshVertexBufferLayoutRef,
-    properties: Arc<MaterialProperties>,
-    ready: Option<CachedRenderPipelineId>,
+    group: u32,
+    binding: BindGroupId,
+    draw: DrawFunctionId,
+    pipeline: CachedRenderPipelineId,
+    mask: bool,
+    static_model: bool,
+    input: bevy_render::render_phase::InputUniformIndex,
 }
 
-impl Admissions<'_, '_> {
-    fn collect(
+impl Inputs<'_, '_> {
+    fn roster(
         &self,
-        programs: &mut Programs,
-    ) -> Option<(
-        Entity,
-        RetainedViewEntity,
-        PlanarWaterLink,
-        Result<(), &'static str>,
-    )> {
-        let (entity, camera, camera_3d, view, visible, capture, direct) =
-            self.views.single().ok()?;
+        camera: &ExtractedCamera,
+        camera_3d: &Camera3d,
+        view: &ExtractedView,
+        link: PlanarWaterLink,
+        visible: &RenderVisibleEntities,
+    ) -> Result<MainEntityHashMap<Owner>, &'static str> {
+        let (receiver, eye, requested) = self.receivers.single().map_err(|_| "receiver")?;
         let retained = view.retained_view_entity;
-        let link = capture.0;
-        let admitted = (|| {
-            let (receiver, eye, requested) = self.receivers.single().map_err(|_| "receiver")?;
-            if requested.0 != link
-                || retained.main_entity.id() != link.mirror
-                || eye.retained_view_entity.main_entity.id() != link.eye
-                || eye_target(camera) != Some(WaterEyeTarget::Image(link.mirror_target))
-                || eye_target(receiver) != Some(link.eye_target)
-                || camera.order >= receiver.order
-                || !camera.hdr
-                || !direct
-                || !matches!(camera_3d.depth_load_op, Camera3dDepthLoadOp::Clear(0.0))
-                || !super::matches_mirror(eye, view, link.plane_height)
+        if requested.0 != link
+            || retained.main_entity.id() != link.mirror
+            || eye.retained_view_entity.main_entity.id() != link.eye
+            || eye_target(camera) != Some(WaterEyeTarget::Image(link.mirror_target))
+            || eye_target(receiver) != Some(link.eye_target)
+            || camera.order >= receiver.order
+            || !camera.hdr
+            || !matches!(camera_3d.depth_load_op, Camera3dDepthLoadOp::Clear(0.0))
+            || !super::matches_mirror(eye, view, link.plane_height)
+        {
+            return Err("link or view");
+        }
+        let key = *self.view_keys.get(&retained).ok_or("view pipeline key")?;
+        let unsupported = MeshPipelineKey::NORMAL_PREPASS
+            | MeshPipelineKey::MOTION_VECTOR_PREPASS
+            | MeshPipelineKey::SCREEN_SPACE_REFLECTIONS
+            | MeshPipelineKey::CONTACT_SHADOWS
+            | MeshPipelineKey::OIT_ENABLED
+            | MeshPipelineKey::SCREEN_SPACE_AMBIENT_OCCLUSION
+            | MeshPipelineKey::TEMPORAL_JITTER;
+        if key.msaa_samples() != 1 || key.intersects(unsupported) {
+            return Err("view effect needs stock prepass");
+        }
+
+        let mut owners = MainEntityHashMap::default();
+        let visible = visible.get::<Mesh3d>().ok_or("visible mesh set")?;
+        let pipelines = self
+            .pipelines
+            .get(&retained)
+            .ok_or("view ordinary pipeline cache")?;
+        for (_, &entity) in visible.iter_visible() {
+            let instance = self
+                .instances
+                .render_mesh_queue_data(entity)
+                .ok_or("mesh instance")?;
+            let mesh = instance.mesh_asset_id();
+            let material = self
+                .material_instances
+                .mesh_material(entity)
+                .ok_or("material instance")?;
+            if self.lightmaps.render_lightmaps.contains_key(&entity)
+                || self.ranges.entity_has_crossfading_visibility_ranges(entity)
             {
-                return Err("link or view");
+                return Err("lightmap or visibility transition");
             }
-            let mut key = *self.view_keys.get(&retained).ok_or("view pipeline key")?;
-            let unsupported = MeshPipelineKey::NORMAL_PREPASS
-                | MeshPipelineKey::MOTION_VECTOR_PREPASS
-                | MeshPipelineKey::SCREEN_SPACE_REFLECTIONS
-                | MeshPipelineKey::CONTACT_SHADOWS
-                | MeshPipelineKey::OIT_ENABLED
-                | MeshPipelineKey::SCREEN_SPACE_AMBIENT_OCCLUSION
-                | MeshPipelineKey::TEMPORAL_JITTER;
-            if key.msaa_samples() != 1 || key.intersects(unsupported) {
-                return Err("view effect needs stock prepass");
+            let prepared = self.materials.get(material).ok_or("material")?;
+            let props = &prepared.properties;
+            let standard = material.type_id() == TypeId::of::<StandardMaterial>();
+            if !(standard
+                || (material.type_id() == self.terrain.0
+                    && props.render_method == OpaqueRendererMethod::Forward))
+                || props.reads_view_transmission_texture
+            {
+                return Err("unsupported material family");
             }
-            key.remove(MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::DEFERRED_PREPASS);
-            let visible = visible.get::<Mesh3d>().ok_or("visible mesh set")?;
-            for (_, &entity) in visible.iter_visible() {
-                let mesh = self
-                    .instances
-                    .mesh_asset_id(entity)
-                    .ok_or("mesh instance pending")?;
-                let material = self
-                    .material_instances
-                    .mesh_material(entity)
-                    .ok_or("material instance pending")?;
-                if self.lightmaps.render_lightmaps.contains_key(&entity)
-                    || self.ranges.entity_has_crossfading_visibility_ranges(entity)
+            let (mask, stock, converted) = match props.alpha_mode {
+                AlphaMode::Opaque | AlphaMode::AlphaToCoverage => (
+                    false,
+                    props.get_draw_function(MainPassOpaqueDrawFunction),
+                    self.converted.opaque,
+                ),
+                AlphaMode::Mask(_) => (
+                    true,
+                    props.get_draw_function(MainPassAlphaMaskDrawFunction),
+                    self.converted.alpha_mask,
+                ),
+                _ => return Err("non-opaque material"),
+            };
+            let stock = stock.ok_or("material draw tuple")?;
+            let deferred = props.render_method == OpaqueRendererMethod::Deferred;
+            let binding = self
+                .material_instances
+                .bind_group(entity, &self.materials, &self.bindings)
+                .ok_or("current material binding")?;
+            let static_model = self.models.contains_group(entity);
+            if static_model {
+                let model = self
+                    .models
+                    .depth_source(entity)
+                    .ok_or("current static group")?;
+                if model.mesh != mesh
+                    || model.material.untyped() != material
+                    || self.models.bound_material_slot(entity) != Some(prepared.binding.slot)
                 {
-                    return Err("lightmap or visibility transition");
+                    return Err("static group binding changed");
                 }
-                let prepared = self.materials.get(material).ok_or("material pending")?;
-                if self.models.contains_group(entity) {
-                    let model = self
-                        .models
-                        .depth_source(entity)
-                        .ok_or("static group pending")?;
-                    if model.mesh != mesh
-                        || model.material.untyped() != material
-                        || self.models.bound_material_slot(entity) != Some(prepared.binding.slot)
+            } else {
+                let instance_binding = instance.shared.material_bindings_index();
+                if instance_binding.group != prepared.binding.group
+                    || instance_binding.slot != prepared.binding.slot
+                {
+                    return Err("ordinary instance binding changed");
+                }
+                if matches!(&*self.instances, RenderMeshInstances::GpuBuilding(_)) {
+                    let rows = self.ordinary_rows.as_ref().ok_or("ordinary input rows")?;
+                    let row = rows
+                        .current_input_buffer
+                        .get(instance.current_uniform_index.0)
+                        .ok_or("current ordinary input row")?;
+                    if row.material_and_lightmap_bind_group_slot & 0xffff
+                        != u32::from(prepared.binding.slot)
                     {
-                        return Err("static group source changed");
+                        return Err("ordinary input material changed");
                     }
                 }
-                let program = (material, mesh);
-                let id = if let Some(id) = programs.keys.get(&program) {
-                    *id
-                } else {
-                    let kind = material.type_id();
-                    let props = &prepared.properties;
-                    if !(kind == TypeId::of::<StandardMaterial>()
-                        || (kind == self.terrain.0
-                            && props.render_method == OpaqueRendererMethod::Forward))
-                        || props.reads_view_transmission_texture
-                    {
-                        return Err("unsupported material family");
-                    }
-                    let draw_ready = match props.alpha_mode {
-                        AlphaMode::Opaque | AlphaMode::AlphaToCoverage => props
-                            .get_draw_function(MainPassOpaqueDrawFunction)
-                            .is_some(),
-                        AlphaMode::Mask(_) => props
-                            .get_draw_function(MainPassAlphaMaskDrawFunction)
-                            .is_some(),
-                        _ => false,
-                    };
-                    if !draw_ready
-                        || self
-                            .bindings
-                            .get(&kind)
-                            .and_then(|alloc| alloc.get(prepared.binding.group))
-                            .and_then(|slab| slab.bind_group())
-                            .is_none()
-                    {
-                        return Err("opaque or mask binding pending or unsupported");
-                    }
-                    let render_mesh = self.meshes.get(mesh).ok_or("mesh pending")?;
-                    self.allocator
-                        .mesh_slabs(&mesh)
-                        .ok_or("mesh slabs pending")?;
-                    let id = programs.choices.len();
-                    programs.choices.push(Program {
+            }
+            let pipeline = *pipelines.get(&entity).ok_or("ordinary pipeline")?;
+            if self.cache.get_render_pipeline(pipeline).is_none() {
+                return Err("ordinary pipeline pending");
+            }
+            if owners
+                .insert(
+                    entity,
+                    Owner {
+                        mesh,
                         material,
-                        mesh_key: material_mesh_key(key, render_mesh, props),
-                        layout: render_mesh.layout.clone(),
-                        properties: props.clone(),
-                        ready: None,
-                    });
-                    programs.keys.insert(program, id);
-                    id
-                };
-                programs.draws.push((entity, id));
+                        group: prepared.binding.group.0,
+                        binding: binding.id(),
+                        draw: if deferred { converted } else { stock },
+                        pipeline,
+                        mask,
+                        static_model,
+                        input: instance.current_uniform_index,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate visible source");
             }
-            if programs.draws.is_empty() {
-                return Err("empty color roster");
+        }
+        if owners.is_empty() {
+            return Err("empty color roster");
+        }
+        Ok(owners)
+    }
+
+    fn check_phase<P: PlanarItem>(
+        &self,
+        world: &World,
+        phase: &BinnedRenderPhase<P>,
+        owners: &mut MainEntityHashMap<Owner>,
+    ) -> Result<Vec<[u32; 6]>, &'static str> {
+        let stock = world
+            .resource::<DrawFunctions<P>>()
+            .read()
+            .id::<DrawMaterial>();
+        let converted = world
+            .resource::<DrawFunctions<P>>()
+            .read()
+            .id::<DrawConvertedMaterial>();
+        let mut commands = Vec::new();
+        phase.visit_prepared(world, |item, kind| {
+            let draw = item.draw_function();
+            if (draw != stock && draw != converted)
+                || matches!(
+                    item.extra_index(),
+                    PhaseItemExtraIndex::IndirectParametersIndex { .. }
+                )
+            {
+                return Err("unsupported prepared draw");
             }
-            Ok(())
-        })();
-        Some((entity, retained, link, admitted))
+            let (batch, bin, mesh, group, slabs) = item.keys();
+            let entity = item.main_entity();
+            let owner = *owners.get(&entity).ok_or("unexpected prepared source")?;
+            if self.allocator.mesh_slabs(&owner.mesh) != Some(slabs) {
+                return Err("mesh slabs changed");
+            }
+            let matches = |candidate: Owner| {
+                candidate.mesh.untyped() == mesh
+                    && candidate.mesh == owner.mesh
+                    && Some(candidate.group) == group
+                    && candidate.binding == owner.binding
+                    && candidate.draw == item.draw_function()
+                    && candidate.mask == P::MASK
+                    && candidate.pipeline == item.cached_pipeline()
+            };
+            let (instances, static_model) = match kind {
+                PreparedBinnedItemKind::Batchable => {
+                    let bin = phase
+                        .batchable_meshes
+                        .get(&(batch.clone(), bin.clone()))
+                        .ok_or("prepared batch bin")?;
+                    if item.batch_range().len() != bin.entities().len() || owner.static_model {
+                        return Err("prepared batch membership");
+                    }
+                    for (&member, &input) in bin.entities() {
+                        let candidate = owners.remove(&member).ok_or("duplicate batch member")?;
+                        if !matches(candidate) || candidate.static_model || candidate.input != input
+                        {
+                            return Err("batch member binding");
+                        }
+                    }
+                    (item.batch_range().clone(), false)
+                }
+                PreparedBinnedItemKind::Unbatchable => {
+                    let candidate = owners.remove(&entity).ok_or("duplicate prepared source")?;
+                    if !matches(candidate) {
+                        return Err("prepared source binding");
+                    }
+                    let instances = match self.models.draw(&item, Some(owner.mesh)) {
+                        StaticMeshDraw::Ready(_, range) if owner.static_model => {
+                            let model = self
+                                .models
+                                .depth_source(entity)
+                                .ok_or("static draw source")?;
+                            if model.members as usize != range.len()
+                                || model.material.untyped() != owner.material
+                            {
+                                return Err("static draw range");
+                            }
+                            range
+                        }
+                        StaticMeshDraw::Ordinary
+                            if !owner.static_model && item.batch_range().len() == 1 =>
+                        {
+                            item.batch_range().clone()
+                        }
+                        _ => return Err("model binding pending"),
+                    };
+                    (instances, owner.static_model)
+                }
+                PreparedBinnedItemKind::NonMesh => return Err("custom color command"),
+            };
+            if instances.is_empty() {
+                return Err("empty instance range");
+            }
+            let prepared = self.meshes.get(owner.mesh).ok_or("render mesh")?;
+            let RenderMeshBufferInfo::Indexed {
+                count,
+                index_format,
+            } = prepared.buffer_info
+            else {
+                return Err("nonindexed color mesh");
+            };
+            let vertex = self
+                .allocator
+                .mesh_vertex_slice(&owner.mesh)
+                .ok_or("current vertex slice")?;
+            let index = self
+                .allocator
+                .mesh_index_slice(&owner.mesh)
+                .ok_or("current index slice")?;
+            let stride = prepared.layout.0.layout().array_stride;
+            let index_width = match index_format {
+                IndexFormat::Uint16 => 2,
+                IndexFormat::Uint32 => 4,
+            };
+            let vertex_end = vertex
+                .range
+                .start
+                .checked_add(prepared.vertex_count)
+                .ok_or("vertex count")?;
+            let index_end = index.range.start.checked_add(count).ok_or("index count")?;
+            if count == 0
+                || prepared.vertex_count == 0
+                || stride == 0
+                || vertex_end > vertex.range.end
+                || index_end > index.range.end
+                || u64::from(vertex_end)
+                    .checked_mul(stride)
+                    .is_none_or(|end| end > vertex.buffer.size())
+                || u64::from(index_end) * index_width > index.buffer.size()
+            {
+                return Err("current mesh slice bounds");
+            }
+            let base = if static_model {
+                0
+            } else {
+                i32::try_from(vertex.range.start).map_err(|_| "base vertex")? as u32
+            };
+            commands.push([
+                1,
+                index.range.start,
+                index_end,
+                base,
+                instances.start,
+                instances.end,
+            ]);
+            Ok(true)
+        })?;
+        Ok(commands)
     }
 }
 
-fn select(world: &mut World, inputs: &mut SystemState<Admissions>, mut programs: Local<Programs>) {
-    programs.keys.clear();
-    programs.draws.clear();
-    programs.choices.clear();
-    let candidate = inputs
-        .get(world)
-        .ok()
-        .and_then(|inputs| inputs.collect(&mut programs));
-    let mut selected = None;
-    let mut status = "unlinked";
-    if let Some((entity, retained, link, support)) = candidate {
-        status = match support {
-            Ok(()) => {
-                // Warm every needed program and leave the full stock route live
-                // until this frame's entire prepared material roster can issue.
-                for program in &mut programs.choices {
-                    let key = ErasedMaterialPipelineKey {
-                        type_id: program.material.type_id(),
-                        mesh_key: ErasedMeshPipelineKey::new(program.mesh_key),
-                        material_key: program.properties.material_key.clone(),
-                    };
-                    program.ready = program
-                        .properties
-                        .base_specialize
-                        .and_then(|specialize| {
-                            specialize(world, key, &program.layout, &program.properties).ok()
-                        })
-                        .filter(|&id| {
-                            world
-                                .resource::<PipelineCache>()
-                                .get_render_pipeline(id)
-                                .is_some()
-                        });
-                }
-                if programs
-                    .choices
-                    .iter()
-                    .all(|program| program.ready.is_some())
-                {
-                    selected = Some((entity, retained, link));
-                    "forward"
-                } else {
-                    "forward pipeline pending"
-                }
-            }
-            Err(reason) => reason,
-        };
+trait PlanarItem: BinnedPhaseItem + CachedRenderPipelinePhaseItem {
+    const MASK: bool;
+
+    fn keys(
+        &self,
+    ) -> (
+        &Self::BatchSetKey,
+        &Self::BinKey,
+        UntypedAssetId,
+        Option<u32>,
+        MeshSlabs,
+    );
+}
+
+impl PlanarItem for Opaque3d {
+    const MASK: bool = false;
+
+    fn keys(
+        &self,
+    ) -> (
+        &Self::BatchSetKey,
+        &Self::BinKey,
+        UntypedAssetId,
+        Option<u32>,
+        MeshSlabs,
+    ) {
+        (
+            &self.batch_set_key,
+            &self.bin_key,
+            self.bin_key.asset_id,
+            self.batch_set_key.material_bind_group_index,
+            self.batch_set_key.slabs,
+        )
     }
-    let active = selected.map(|(_, retained, link)| (retained, link));
-    let frame = world.resource::<FrameCount>().0;
-    let last = {
-        let mut plans = world.resource_mut::<ForwardCaptures>();
-        let last = core::mem::replace(&mut plans.active, active);
-        plans.pipelines.clear();
-        if selected.is_some() {
-            plans
-                .pipelines
-                .extend(programs.draws.iter().map(|&(entity, index)| {
-                    (
-                        entity,
-                        programs.choices[index]
-                            .ready
-                            .expect("closed forward program"),
-                    )
-                }));
+}
+
+impl PlanarItem for AlphaMask3d {
+    const MASK: bool = true;
+
+    fn keys(
+        &self,
+    ) -> (
+        &Self::BatchSetKey,
+        &Self::BinKey,
+        UntypedAssetId,
+        Option<u32>,
+        MeshSlabs,
+    ) {
+        (
+            &self.batch_set_key,
+            &self.bin_key,
+            self.bin_key.asset_id,
+            self.batch_set_key.material_bind_group_index,
+            self.batch_set_key.slabs,
+        )
+    }
+}
+
+fn record(
+    world: &World,
+    view: ViewQuery<
+        (
+            &ExtractedCamera,
+            &Camera3d,
+            &ExtractedView,
+            &RenderVisibleEntities,
+            &PlanarWaterCapture,
+            &RecordedOpaqueReplacement,
+            &ViewTarget,
+            &ViewDepthStencilTexture,
+            Has<NoIndirectDrawing>,
+            Has<SkyboxPipelineId>,
+            Option<&MainPassResolutionOverride>,
+            &ViewPrepassTextures,
+        ),
+        (
+            With<RequestPlanarForwardCapture>,
+            With<DeferredPrepass>,
+            Without<OcclusionCulling>,
+            Without<crate::ScreenSpaceTransmission>,
+        ),
+    >,
+    inputs: Inputs,
+    opaque_phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
+    alpha_mask_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
+    captures: Res<ForwardCaptures>,
+    frame: Res<FrameCount>,
+    device: Res<RenderDevice>,
+) {
+    let view_entity = view.entity();
+    let (
+        camera,
+        camera_3d,
+        view,
+        visible,
+        link,
+        decision,
+        target,
+        depth,
+        direct,
+        skybox,
+        resolution,
+        _,
+    ) = view.into_inner();
+    let link = link.0;
+    let retained = view.retained_view_entity;
+    let mut state = captures.0.lock().expect("forward capture state");
+    let result = (|| {
+        if !direct
+            || skybox
+            || target.sampled_main_texture().is_some()
+            || depth.texture().format() != CORE_3D_DEPTH_FORMAT
+            || state.recorded.is_some()
+            || !state.pending.is_empty()
+        {
+            return Err("unsupported physical target");
         }
-        let stamp = (candidate.map_or(0, |(_, _, link, _)| link.revision), status);
-        if plans.last_status != Some(stamp) {
-            tracing::info!(
-                app_frame = frame,
-                generation = stamp.0,
-                status,
-                visible_material_draws = programs.draws.len(),
-                programs = programs.choices.len(),
-                "planar forward capture selection"
-            );
-            plans.last_status = Some(stamp);
+        let color = target.preview_color_attachment();
+        let depth_attachment = depth.preview_attachment(StoreOp::Store);
+        if !matches!(color.ops.load, LoadOp::Clear(_))
+            || !depth_attachment
+                .depth_ops
+                .is_some_and(|ops| matches!(ops.load, LoadOp::Clear(0.0)))
+        {
+            return Err("physical target has another writer");
         }
-        last
-    };
-    if last.map(|(view, _)| view) != active.map(|(view, _)| view) {
-        let mut dirty = world.resource_mut::<DirtySpecializations>();
-        dirty
-            .views
-            .extend(last.into_iter().chain(active).map(|(view, _)| view));
+
+        let mut owners = inputs.roster(camera, camera_3d, view, link, visible)?;
+        let opaque = opaque_phases
+            .get(&retained)
+            .ok_or("ordinary opaque phase")?;
+        let alpha_mask = alpha_mask_phases
+            .get(&retained)
+            .ok_or("ordinary alpha phase")?;
+        let opaque_commands = inputs.check_phase(world, opaque, &mut owners)?;
+        let mask_commands = inputs.check_phase(world, alpha_mask, &mut owners)?;
+        if !owners.is_empty() {
+            return Err("visible sources missing from prepared phases");
+        }
+
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("verified planar forward color"),
+        });
+        let colors = [Some(color)];
+        let mut pass = TrackedRenderPass::new(
+            &device,
+            encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("verified planar forward color"),
+                color_attachments: &colors,
+                depth_stencil_attachment: Some(depth_attachment),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }),
+        );
+        if let Some(viewport) =
+            Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution)
+        {
+            pass.set_camera_viewport(&viewport);
+        }
+        let opaque = opaque
+            .render_verified_indexed(&mut pass, world, view_entity, opaque_commands)
+            .ok()
+            .flatten()
+            .ok_or("physical opaque command declined")?;
+        let alpha_mask = alpha_mask
+            .render_verified_indexed(&mut pass, world, view_entity, mask_commands)
+            .ok()
+            .flatten()
+            .ok_or("physical alpha command declined")?;
+        drop(pass);
+        state
+            .pending
+            .push_encoder(encoder, "verified planar forward color");
+        state.recorded = Some(Receipt {
+            view: retained,
+            link,
+            frame: frame.0,
+            hdr: target.main_texture().id(),
+            depth: depth.texture().id(),
+            opaque: opaque.into(),
+            alpha_mask: alpha_mask.into(),
+        });
+        decision.commit();
+        Ok(())
+    })();
+    let status = result.err().unwrap_or("forward recorded");
+    if state.last_status != Some((link.revision, status)) {
+        tracing::info!(
+            app_frame = frame.0,
+            generation = link.revision,
+            status,
+            "planar forward capture readiness"
+        );
+        state.last_status = Some((link.revision, status));
     }
-    if let Some((entity, retained, _)) = selected {
-        world.entity_mut(entity).remove::<(
-            DepthPrepass,
-            DeferredPrepass,
-            DepthPrepassDoubleBuffer,
-            DeferredPrepassDoubleBuffer,
-            ViewPrepassTextures,
-        )>();
-        world
-            .resource_mut::<ViewBinnedRenderPhases<Opaque3dPrepass>>()
-            .remove(&retained);
-        world
-            .resource_mut::<ViewBinnedRenderPhases<AlphaMask3dPrepass>>()
-            .remove(&retained);
-        world
-            .resource_mut::<ViewBinnedRenderPhases<Opaque3dDeferred>>()
-            .remove(&retained);
-        world
-            .resource_mut::<ViewBinnedRenderPhases<AlphaMask3dDeferred>>()
-            .remove(&retained);
+}
+
+fn submit(
+    view: ViewQuery<
+        (
+            &ExtractedView,
+            &RecordedOpaqueReplacement,
+            &ViewTarget,
+            &ViewDepthStencilTexture,
+        ),
+        With<RequestPlanarForwardCapture>,
+    >,
+    captures: Res<ForwardCaptures>,
+    mut ctx: RenderContext,
+) {
+    let (view, decision, target, depth) = view.into_inner();
+    if !decision.is_committed() {
+        return;
     }
+    let mut state = captures.0.lock().expect("forward capture state");
+    let receipt = state
+        .recorded
+        .take()
+        .expect("record before replacing stock");
+    assert_eq!(receipt.view, view.retained_view_entity);
+    assert_eq!(receipt.hdr, target.main_texture().id());
+    assert_eq!(receipt.depth, depth.texture().id());
+    let _ = target.get_color_attachment();
+    let _ = depth.get_attachment(StoreOp::Store);
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(ctx.command_encoder(), "verified_planar_forward_color");
+    for buffer in state.pending.finish() {
+        ctx.add_command_buffer(buffer);
+    }
+    span.end(ctx.command_encoder());
+    state.submitted = Some(receipt);
 }

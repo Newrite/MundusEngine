@@ -935,6 +935,15 @@ impl ViewTarget {
         }
     }
 
+    /// Describe the next color attachment without consuming its first-use clear.
+    pub fn preview_color_attachment(&self) -> RenderPassColorAttachment<'_> {
+        if self.main_texture.load(Ordering::SeqCst) == 0 {
+            self.main_textures.a.preview_attachment()
+        } else {
+            self.main_textures.b.preview_attachment()
+        }
+    }
+
     /// Retrieve this target's "unsampled" main texture's color attachment.
     pub fn get_unsampled_color_attachment(&self) -> RenderPassColorAttachment<'_> {
         if self.main_texture.load(Ordering::SeqCst) == 0 {
@@ -1192,6 +1201,11 @@ impl ViewDepthStencilTexture {
 
     pub fn get_attachment(&self, store: StoreOp) -> RenderPassDepthStencilAttachment<'_> {
         self.attachment.get_attachment(store)
+    }
+
+    /// Describe the next depth attachment without consuming its first-use clear.
+    pub fn preview_attachment(&self, store: StoreOp) -> RenderPassDepthStencilAttachment<'_> {
+        self.attachment.preview_attachment(store)
     }
 }
 

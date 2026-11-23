@@ -131,6 +131,7 @@ pub fn deferred_lighting(
         &DeferredLightingPipeline,
         Option<&InactiveContactOffsets>,
         Option<&ShadingOffViewBinding>,
+        Option<&bevy_core_pipeline::core_3d::RecordedOpaqueReplacement>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     deferred_lighting_layout: Res<DeferredLightingLayout>,
@@ -154,7 +155,11 @@ pub fn deferred_lighting(
         deferred_lighting_pipeline,
         inactive_contact,
         off_binding,
+        replacement,
     ) = view.into_inner();
+    if replacement.is_some_and(bevy_core_pipeline::core_3d::RecordedOpaqueReplacement::is_committed) {
+        return;
+    }
 
     let Some(pipeline) = pipeline_cache.get_render_pipeline(deferred_lighting_pipeline.pipeline_id)
     else {

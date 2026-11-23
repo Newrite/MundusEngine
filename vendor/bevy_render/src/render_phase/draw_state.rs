@@ -137,6 +137,10 @@ pub struct DrawCommandCensus {
     pub raw_accesses: u64,
     pub direct_draws: u64,
     pub direct_order: u64,
+    /// Instances and index references recorded by tracked direct indexed draws.
+    pub indexed_instances: u64,
+    pub index_references: u64,
+    last_direct: Option<[u32; 6]>,
     pub indexed_indirect_draws: u64,
     pub replay_order: u64,
     pub replay_pipeline_sets: u64,
@@ -154,6 +158,9 @@ impl Default for DrawCommandCensus {
             raw_accesses: 0,
             direct_draws: 0,
             direct_order: 0xcbf29ce484222325,
+            indexed_instances: 0,
+            index_references: 0,
+            last_direct: None,
             indexed_indirect_draws: 0,
             replay_order: 0xcbf29ce484222325,
             replay_pipeline_sets: 0,
@@ -161,6 +168,21 @@ impl Default for DrawCommandCensus {
             replay_draws: 0,
             replay_draw_tags: 0,
             replay_item: None,
+        }
+    }
+}
+
+impl DrawCommandCensus {
+    fn account_direct(&mut self, words: [u32; 6]) {
+        self.direct_draws += 1;
+        self.last_direct = Some(words);
+        if let [1, first, end, _, first_instance, end_instance] = words {
+            let instances = u64::from(end_instance - first_instance);
+            self.indexed_instances += instances;
+            self.index_references += u64::from(end - first) * instances;
+        }
+        for word in words {
+            self.direct_order = (self.direct_order ^ u64::from(word)).wrapping_mul(0x100000001b3);
         }
     }
 }
@@ -232,6 +254,10 @@ impl<'a> TrackedRenderPass<'a> {
         self.draw_census.as_ref().map(|c| (c.draws, c.raw_accesses))
     }
 
+    pub(super) fn direct_cursor(&self) -> Option<(u64, Option<[u32; 6]>)> {
+        self.draw_census.as_ref().map(|c| (c.direct_draws, c.last_direct))
+    }
+
     /// Finish the census and return the actual issued-command counts.
     pub fn end_draw_census(&mut self) -> Option<DrawCommandCensus> {
         self.draw_census.take().map(|census| *census)
@@ -251,10 +277,8 @@ impl<'a> TrackedRenderPass<'a> {
                     (census.replay_order ^ id.id() as u64).wrapping_mul(0x100000001b3);
             }
             if let Some(words) = direct {
-                census.direct_draws += 1;
+                census.account_direct(words);
                 for word in words {
-                    census.direct_order =
-                        (census.direct_order ^ u64::from(word)).wrapping_mul(0x100000001b3);
                     census.replay_order =
                         (census.replay_order ^ u64::from(word)).wrapping_mul(0x100000001b3);
                 }

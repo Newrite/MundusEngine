@@ -7,6 +7,7 @@ pub use paired_cards::{PairedShadowCards, PairedShadowView};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshUploadStats};
+pub(crate) use static_instances::Draw as StaticMeshDraw;
 
 use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world, ExtractedSsaoSettings};

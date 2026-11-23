@@ -4,7 +4,7 @@ use bevy_asset::prelude::AssetChanged;
 use bevy_asset::{Asset, AssetEventSystems, AssetId, AssetServer, UntypedAssetId};
 use bevy_camera::visibility::ViewVisibility;
 use bevy_color::Alpha;
-use bevy_core_pipeline::core_3d::TransparentSortingInfo3d;
+use bevy_core_pipeline::core_3d::{ProvisionalOpaqueDraws, TransparentSortingInfo3d};
 use bevy_core_pipeline::deferred::{AlphaMask3dDeferred, Opaque3dDeferred};
 use bevy_core_pipeline::prepass::{AlphaMask3dPrepass, Opaque3dPrepass};
 use bevy_core_pipeline::{
@@ -1261,13 +1261,15 @@ pub fn queue_material_meshes(
         &ExtractedView,
         &RenderVisibleEntities,
         Has<ScreenSpaceTransmission>,
+        Has<RequestPlanarForwardCapture>,
     )>,
     specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
-    (dirty_specializations, planar_forward): (Res<DirtySpecializations>, Option<Res<ForwardCaptures>>),
-    mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
+    (dirty_specializations, provisional): (Res<DirtySpecializations>, Option<Res<ProvisionalOpaqueDraws>>),
+    (mut mesh_instances_queued_this_iteration_scratch_space, mut provisional_views):
+        (Local<MainEntityHashSet>, Local<HashSet<RetainedViewEntity>>),
 ) {
-    for (view, visible_entities, has_transmission) in &views {
-        let forward = planar_forward.as_deref().and_then(|plans| plans.for_view(view.retained_view_entity));
+    for (view, visible_entities, has_transmission, request_forward) in &views {
+        let provisional_draws = provisional.as_deref().filter(|_| request_forward);
         let (
             Some(opaque_phase),
             Some(alpha_mask_phase),
@@ -1311,6 +1313,27 @@ pub fn queue_material_meshes(
                  `specialize_material_meshes`",
             );
 
+        // A route request only adds or removes converted deferred items. Leave
+        // ordinary forward bins and the shadow dirty/specialization state alone.
+        let request_changed = if provisional_draws.is_some() {
+            provisional_views.insert(view.retained_view_entity)
+        } else {
+            provisional_views.remove(&view.retained_view_entity)
+        };
+        if request_changed {
+            for (&render_entity, &entity) in render_visible_mesh_entities.iter_visible() {
+                if render_material_instances
+                    .mesh_material(entity)
+                    .and_then(|id| render_materials.get(id))
+                    .is_some_and(|material| material.properties.render_method == OpaqueRendererMethod::Deferred)
+                {
+                    opaque_phase.remove(entity);
+                    alpha_mask_phase.remove(entity);
+                    view_pending_mesh_material_queues.prev_frame.insert((render_entity, entity));
+                }
+            }
+        }
+
         // Now iterate through all newly-visible entities and those needing respecialization.
         for (render_entity, visible_entity) in dirty_specializations.iter_to_queue(
             view.retained_view_entity,
@@ -1318,8 +1341,7 @@ pub fn queue_material_meshes(
             &view_pending_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {
-            let pipelines = forward.unwrap_or(&**view_specialized_material_pipeline_cache);
-            let Some(pipeline_id) = pipelines
+            let Some(pipeline_id) = view_specialized_material_pipeline_cache
                 .get(visible_entity)
                 .copied()
             else {
@@ -1405,7 +1427,8 @@ pub fn queue_material_meshes(
                     });
                 }
                 RenderPhaseType::Opaque => {
-                    if forward.is_none() && material.properties.render_method == OpaqueRendererMethod::Deferred {
+                    let converted = material.properties.render_method == OpaqueRendererMethod::Deferred;
+                    if provisional_draws.is_none() && converted {
                         // Even though we aren't going to insert the entity into
                         // a bin, we still want to update its cache entry. That
                         // way, we know we don't need to re-examine it in future
@@ -1418,6 +1441,11 @@ pub fn queue_material_meshes(
                         .get_draw_function(MainPassOpaqueDrawFunction)
                     else {
                         continue;
+                    };
+                    let draw_function = if converted {
+                        provisional_draws.expect("converted draw is provisional").opaque
+                    } else {
+                        draw_function
                     };
                     let batch_set_key = Opaque3dBatchSetKey {
                         pipeline: pipeline_id,
@@ -1445,7 +1473,8 @@ pub fn queue_material_meshes(
                 }
                 // Alpha mask
                 RenderPhaseType::AlphaMask => {
-                    if forward.is_none() && material.properties.render_method == OpaqueRendererMethod::Deferred {
+                    let converted = material.properties.render_method == OpaqueRendererMethod::Deferred;
+                    if provisional_draws.is_none() && converted {
                         // Even though we aren't going to insert the entity into
                         // a bin, we still want to update its cache entry. That
                         // way, we know we don't need to re-examine it in future
@@ -1458,6 +1487,11 @@ pub fn queue_material_meshes(
                         .get_draw_function(MainPassAlphaMaskDrawFunction)
                     else {
                         continue;
+                    };
+                    let draw_function = if converted {
+                        provisional_draws.expect("converted draw is provisional").alpha_mask
+                    } else {
+                        draw_function
                     };
                     let batch_set_key = OpaqueNoLightmap3dBatchSetKey {
                         draw_function,
@@ -1515,6 +1549,7 @@ pub fn queue_material_meshes(
             }
         }
     }
+    provisional_views.retain(|view| opaque_render_phases.contains_key(view));
 }
 
 /// Default render method used for opaque materials.

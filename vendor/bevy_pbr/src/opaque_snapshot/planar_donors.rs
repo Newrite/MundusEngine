@@ -13,7 +13,7 @@ use bevy_camera::{
     visibility::{NoAutoAabb, NoCpuCulling, NoFrustumCulling, VisibleEntities},
 };
 use bevy_core_pipeline::{
-    core_3d::{AlphaMask3d, Opaque3d},
+    core_3d::{AlphaMask3d, Opaque3d, ProvisionalOpaqueDraws},
     deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
 };
 use bevy_ecs::{
@@ -33,7 +33,7 @@ use bevy_render::{
         ViewBinnedRenderPhases,
     },
     render_resource::CachedRenderPipelineId,
-    sync_world::{MainEntity, RenderEntity},
+    sync_world::{MainEntity, MainEntityHashSet, RenderEntity},
     view::{ExtractedView, RetainedViewEntity},
 };
 use bevy_transform::components::GlobalTransform;
@@ -307,6 +307,7 @@ pub(super) struct DonorPhases<'w> {
     masked_deferred: Res<'w, ViewBinnedRenderPhases<AlphaMask3dDeferred>>,
     opaque_draws: Res<'w, DrawFunctions<Opaque3d>>,
     mask_draws: Res<'w, DrawFunctions<AlphaMask3d>>,
+    provisional: Option<Res<'w, ProvisionalOpaqueDraws>>,
     deferred_draws: Res<'w, DrawFunctions<Opaque3dDeferred>>,
     masked_deferred_draws: Res<'w, DrawFunctions<AlphaMask3dDeferred>>,
     materials: Res<'w, RenderMaterialInstances>,
@@ -451,7 +452,14 @@ impl DonorPhases<'_> {
             };
         let opaque = self.opaque_draws.read().get_id::<DrawMaterial>();
         let mask = self.mask_draws.read().get_id::<DrawMaterial>();
+        // Converted forward commands are another encoding of the same stock
+        // deferred donors. Missing original donors invalidate the footprint.
+        let mut converted_opaque = MainEntityHashSet::default();
+        let mut converted_mask = MainEntityHashSet::default();
         if !complete(self.opaque.get(&view), |b, k, e, instance| {
+            if self.provisional.as_ref().is_some_and(|ids| b.draw_function == ids.opaque) {
+                return converted_opaque.insert(e);
+            }
             add(
                 e,
                 instance,
@@ -465,16 +473,21 @@ impl DonorPhases<'_> {
                 false,
             )
         }) || !complete(self.mask.get(&view), |b, k, e, instance| {
+            if self.provisional.as_ref().is_some_and(|ids| b.draw_function == ids.alpha_mask) {
+                return converted_mask.insert(e);
+            }
             add(e, instance, key(b, k), mask, false)
         }) || (deferred && {
             let opaque = self.deferred_draws.read().get_id::<DrawPrepass>();
             let mask = self.masked_deferred_draws.read().get_id::<DrawPrepass>();
             !complete(self.deferred.get(&view), |b, k, e, instance| {
+                converted_opaque.remove(&e);
                 add(e, instance, key(b, k), opaque, true)
             }) || !complete(self.masked_deferred.get(&view), |b, k, e, instance| {
+                converted_mask.remove(&e);
                 add(e, instance, key(b, k), mask, true)
             })
-        }) {
+        }) || !converted_opaque.is_empty() || !converted_mask.is_empty() {
             return Coverage::Unknown;
         }
         if coverage != Coverage::Unknown {
@@ -632,22 +645,25 @@ pub(crate) fn observe_receiver_queue(
     fn count<I: BinnedPhaseItem>(
         world: &World,
         view: RetainedViewEntity,
-        visit: &mut impl FnMut(MainEntity) -> bool,
+        visit: &mut impl FnMut(&I::BatchSetKey, MainEntity) -> bool,
     ) -> bool {
         let phase = world
             .get_resource::<ViewBinnedRenderPhases<I>>()
             .and_then(|phases| phases.get(&view));
-        complete(phase, |_, _, entity, _| visit(entity))
+        complete(phase, |batch, _, entity, _| visit(batch, entity))
     }
     let deferred = world
         .get::<bevy_core_pipeline::prepass::DeferredPrepass>(camera)
         .is_some();
     let view = view.retained_view_entity;
-    let complete = count::<Opaque3d>(world, view, &mut visit)
-        && count::<AlphaMask3d>(world, view, &mut visit)
-        && (!deferred
-            || (count::<Opaque3dDeferred>(world, view, &mut visit)
-                && count::<AlphaMask3dDeferred>(world, view, &mut visit)));
+    let provisional = world.get_resource::<ProvisionalOpaqueDraws>();
+    let complete = count::<Opaque3d>(world, view, &mut |batch, entity| {
+        provisional.is_some_and(|ids| batch.draw_function == ids.opaque) || visit(entity)
+    }) && count::<AlphaMask3d>(world, view, &mut |batch, entity| {
+        provisional.is_some_and(|ids| batch.draw_function == ids.alpha_mask) || visit(entity)
+    }) && (!deferred
+        || (count::<Opaque3dDeferred>(world, view, &mut |_, entity| visit(entity))
+            && count::<AlphaMask3dDeferred>(world, view, &mut |_, entity| visit(entity))));
     result.complete = complete;
     if !complete || result.selected == 0 {
         result.advisory_authored_bounds = Coverage::Unknown;

@@ -10,13 +10,47 @@ use bevy_log::info_span;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_phase::ViewBinnedRenderPhases,
+    render_phase::{
+        BinnedPhaseItem, BinnedRenderPhase, DrawError, DrawFunctionId, TrackedRenderPass,
+        ViewBinnedRenderPhases,
+    },
     render_resource::{PipelineCache, RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset},
 };
 
 use super::AlphaMask3d;
+use core::{
+    ops::ControlFlow,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// Converted color draws have separate batch keys and can be excluded together
+/// without changing how the stock forward items are issued.
+#[derive(Resource)]
+pub struct ProvisionalOpaqueDraws {
+    pub opaque: DrawFunctionId,
+    pub alpha_mask: DrawFunctionId,
+}
+
+/// This view's stock depth and color passes remain live until a complete
+/// replacement is recorded before the first stock prepass.
+#[derive(Component, Default)]
+pub struct RecordedOpaqueReplacement(AtomicBool);
+
+impl RecordedOpaqueReplacement {
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    pub fn commit(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_committed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 pub fn main_opaque_pass_3d(
     world: &World,
@@ -29,10 +63,12 @@ pub fn main_opaque_pass_3d(
         Option<&SkyboxBindGroup>,
         &ViewUniformOffset,
         Option<&MainPassResolutionOverride>,
+        Option<&RecordedOpaqueReplacement>,
     )>,
     opaque_phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
     alpha_mask_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
     pipeline_cache: Res<PipelineCache>,
+    provisional: Option<Res<ProvisionalOpaqueDraws>>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
@@ -46,7 +82,11 @@ pub fn main_opaque_pass_3d(
         skybox_bind_group,
         view_uniform_offset,
         resolution_override,
+        replacement,
     ) = view.into_inner();
+    if replacement.is_some_and(RecordedOpaqueReplacement::is_committed) {
+        return;
+    }
 
     let (Some(opaque_phase), Some(alpha_mask_phase)) = (
         opaque_phases.get(&extracted_view.retained_view_entity),
@@ -83,7 +123,13 @@ pub fn main_opaque_pass_3d(
     if !opaque_phase.is_empty() {
         #[cfg(feature = "trace")]
         let _opaque_main_pass_3d_span = info_span!("opaque_main_pass_3d").entered();
-        if let Err(err) = opaque_phase.render(&mut render_pass, world, view_entity) {
+        if let Err(err) = render_stock(
+            opaque_phase,
+            &mut render_pass,
+            world,
+            view_entity,
+            provisional.as_ref().map(|ids| ids.opaque),
+        ) {
             error!("Error encountered while rendering the opaque phase {err:?}");
         }
     }
@@ -91,7 +137,13 @@ pub fn main_opaque_pass_3d(
     if !alpha_mask_phase.is_empty() {
         #[cfg(feature = "trace")]
         let _alpha_mask_main_pass_3d_span = info_span!("alpha_mask_main_pass_3d").entered();
-        if let Err(err) = alpha_mask_phase.render(&mut render_pass, world, view_entity) {
+        if let Err(err) = render_stock(
+            alpha_mask_phase,
+            &mut render_pass,
+            world,
+            view_entity,
+            provisional.as_ref().map(|ids| ids.alpha_mask),
+        ) {
             error!("Error encountered while rendering the alpha mask phase {err:?}");
         }
     }
@@ -110,4 +162,22 @@ pub fn main_opaque_pass_3d(
     }
 
     pass_span.end(&mut render_pass);
+}
+
+fn render_stock<'w, P: BinnedPhaseItem>(
+    phase: &BinnedRenderPhase<P>,
+    pass: &mut TrackedRenderPass<'w>,
+    world: &'w World,
+    view: Entity,
+    converted: Option<DrawFunctionId>,
+) -> Result<(), DrawError> {
+    if let Some(converted) = converted {
+        phase
+            .render_filtered(pass, world, view, |item, _| {
+                ControlFlow::Continue(item.draw_function() != converted)
+            })
+            .map(|_| ())
+    } else {
+        phase.render(pass, world, view)
+    }
 }
