@@ -1,5 +1,5 @@
 use bevy::{
-    camera::{Hdr, MainPassResolutionOverride, primitives::Sphere, visibility::RenderLayers},
+    camera::{Hdr, MainPassResolutionOverride, primitives::{Frustum, Sphere}, visibility::RenderLayers},
     core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT,
     light::{VolumetricFog, VolumetricLight},
     pbr::{
@@ -360,38 +360,49 @@ fn select_spot<'a>(
     let frustum = projection.compute_frustum(&GlobalTransform::from(*eye));
     spots
         .filter_map(|(entity, name, light, transform, light_layers)| {
-            if !light_layers.intersects(layers)
-                || !light.shadow_maps_enabled
-                || light.intensity <= 0.0
-            {
+            if !light_layers.intersects(layers) || !light.shadow_maps_enabled {
                 return None;
             }
-            let distance = eye
-                .translation
-                .as_dvec3()
-                .distance(transform.translation.as_dvec3());
-            if distance > f64::from(fog_distance) + f64::from(light.range)
-                || !frustum.intersects_sphere(
-                    &Sphere {
-                        center: transform.translation.into(),
-                        radius: light.range,
-                    },
-                    true,
-                )
-            {
-                return None;
-            }
-            let color = light.color.to_linear();
-            let luminance = 0.2126 * color.red + 0.7152 * color.green + 0.0722 * color.blue;
-            let score =
-                f64::from(light.intensity) * f64::from(luminance) / distance.max(1.0).powi(2);
-            (score.is_finite() && score > 0.0).then_some((entity, name.as_str(), score))
+            let score = spot_score(
+                eye.translation,
+                &frustum,
+                fog_distance,
+                light,
+                transform.translation,
+            )?;
+            Some((entity, name.as_str(), score))
         })
         .max_by(|(_, left_name, left), (_, right_name, right)| {
             left.total_cmp(right)
                 .then_with(|| right_name.cmp(left_name))
         })
         .map(|(entity, _, _)| entity)
+}
+
+pub(in crate::render) fn spot_score(
+    eye: Vec3,
+    frustum: &Frustum,
+    fog_distance: f32,
+    light: &SpotLight,
+    position: Vec3,
+) -> Option<f64> {
+    let distance = eye.as_dvec3().distance(position.as_dvec3());
+    if light.intensity <= 0.0
+        || distance > f64::from(fog_distance) + f64::from(light.range)
+        || !frustum.intersects_sphere(
+            &Sphere {
+                center: position.into(),
+                radius: light.range,
+            },
+            true,
+        )
+    {
+        return None;
+    }
+    let color = light.color.to_linear();
+    let luminance = 0.2126 * color.red + 0.7152 * color.green + 0.0722 * color.blue;
+    let score = f64::from(light.intensity) * f64::from(luminance) / distance.max(1.0).powi(2);
+    (score.is_finite() && score > 0.0).then_some(score)
 }
 
 fn water_prefix(

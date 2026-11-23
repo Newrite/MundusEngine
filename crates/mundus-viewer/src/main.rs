@@ -729,7 +729,6 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             render::lighting::apply,
             environment::update,
             render::update_views,
-            render::lighting::volumetric_fog::apply,
             stream::update_placement_demand,
             texture::update,
             geometry::update,
@@ -739,6 +738,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .chain(),
     );
     render::scene_probe::install(&mut app, &vfs)?;
+    if let Some(policy) = settings.local_spot_shadows {
+        render::local_spot_shadows::install(&mut app, policy);
+    } else {
+        app.add_systems(
+            Update,
+            render::lighting::volumetric_fog::apply
+                .after(render::update_views)
+                .before(stream::update_placement_demand),
+        );
+    }
     if let Some(water) = settings.exterior_view.water
         && (water.screen_reflections || water.planar_height_meters.is_some())
     {

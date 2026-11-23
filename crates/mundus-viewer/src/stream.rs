@@ -247,6 +247,7 @@ struct Resident {
     sun: Option<Entity>,
     pending_sun: Option<Sun>,
     sun_revision: u64,
+    managed_spots: Option<Arc<[Entity]>>,
     root: Entity,
     layer: usize,
     revision: u64,
@@ -523,6 +524,16 @@ impl Stream {
     pub(crate) fn room_ray_spot(&self, space: &str) -> Option<(Entity, Entity)> {
         let room = self.resident.get(space)?;
         Some((room.root, room.ray_spot?))
+    }
+
+    pub(crate) fn managed_spot_rooms(
+        &self,
+    ) -> impl Iterator<Item = (&str, Entity, &Arc<[Entity]>)> {
+        self.resident.iter().filter_map(|(space, room)| {
+            room.managed_spots
+                .as_ref()
+                .map(|spots| (space.as_str(), room.root, spots))
+        })
     }
 
     pub(crate) fn room_sun(&self, space: &str) -> Option<Entity> {
@@ -1237,6 +1248,7 @@ impl Stream {
                 requested_revision: self.revision,
                 pending_sun: None,
                 sun_revision: 0,
+                managed_spots: None,
                 preparation: Preparation::default(),
                 placements: PlacementDraws::empty(root),
                 pages: None,
@@ -1751,6 +1763,7 @@ pub fn stream_spaces(
     mut stream: ResMut<Stream>,
     mut water_materials: ResMut<Assets<StandardWaterMaterial>>,
     exterior: Option<Res<ExteriorView>>,
+    local_spot_shadows: Option<Res<crate::config::LocalSpotShadows>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut grass: Option<crate::grass::GrassAssets>,
@@ -1959,6 +1972,7 @@ pub fn stream_spaces(
                         let mut water_draws = Vec::with_capacity(room.water.len());
                         let mut sun_entity = None;
                         let mut ray_spot = None;
+                        let mut managed_spots = Vec::new();
                         let root = commands
                             .spawn((Transform::default(), Visibility::default()))
                             .with_children(|parent| {
@@ -1973,10 +1987,16 @@ pub fn stream_spaces(
                                     );
                                 }
                                 for spot in &room.local_lights {
+                                    let managed = local_spot_shadows.is_some() && spot.shadows;
                                     let mut light = parent.spawn((
-                                        environment::spotlight(spot),
+                                        environment::spotlight(spot, managed),
                                         layers.clone(),
                                     ));
+                                    if managed {
+                                        light
+                                            .insert(crate::render::local_spot_shadows::ManagedSpot);
+                                        managed_spots.push(light.id());
+                                    }
                                     if stream.ray_spot_id.as_deref() == Some(spot.id.as_str()) {
                                         ray_spot = Some(light.id());
                                     }
@@ -2055,6 +2075,8 @@ pub fn stream_spaces(
                             requested_revision: load.revision,
                             pending_sun: None,
                             sun_revision: 0,
+                            managed_spots: (!managed_spots.is_empty())
+                                .then(|| managed_spots.into()),
                             preparation: Preparation::default(),
                             placements,
                             pages: room.page_source.map(PageRoom::new),
@@ -2852,6 +2874,7 @@ mod tests {
                     requested_revision: 0,
                     pending_sun: None,
                     sun_revision: 0,
+                    managed_spots: None,
                     preparation: Preparation::default(),
                     placements: PlacementDraws::empty(Entity::PLACEHOLDER),
                     pages: None,
