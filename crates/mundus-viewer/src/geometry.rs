@@ -624,6 +624,7 @@ impl MeshStream {
         let r = loaded.allocation;
         self.mark_full_detail_change(r.tier);
         let id = loaded.mesh.id();
+        self.shadow.paired_indices.remove(&id);
         self.retired.push((r, id));
         self.note(event, r.tier, Some(r), Some(id), 0, None);
     }
@@ -729,12 +730,8 @@ impl MeshStream {
                     };
                     let handle = meshes.add(decoded.mesh);
                     let id = handle.id();
-                    if self.shadow.certifies_pair(tier) {
-                        if let Some(indices) = decoded.paired_indices {
-                            self.shadow.paired_indices.insert(tier, (id, indices));
-                        } else {
-                            self.shadow.paired_indices.remove(&tier);
-                        }
+                    if let Some(indices) = decoded.paired_indices {
+                        self.shadow.paired_indices.insert(id, indices);
                     }
                     job.stage = Stage::Uploading {
                         mesh: handle,

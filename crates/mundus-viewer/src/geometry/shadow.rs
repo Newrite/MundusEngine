@@ -11,6 +11,7 @@ use bevy::{
     light::Cascades,
     render::{occlusion_culling::OcclusionCulling, view::NoIndirectDrawing},
 };
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Owner {
@@ -42,8 +43,8 @@ pub(super) struct ShadowAllocation {
 #[derive(Default)]
 pub(super) struct Prefetch {
     pub(super) paired_tier: Option<Tier>,
-    paired_c2: [Option<Tier>; 2],
-    pub(super) paired_indices: BTreeMap<Tier, PairedIndices>,
+    paired_c2: BTreeSet<Tier>,
+    pub(super) paired_indices: HashMap<AssetId<Mesh>, Arc<[u32]>>,
     pub(super) budget: u64,
     error_texels: f32,
     slots: Vec<usize>,
@@ -70,7 +71,11 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
             .paired_mask_indices
             .as_ref()
             .and_then(|card| tier(&card.mesh_id, card.level));
-        let paired_c2 = core::array::from_fn(|i| tier(policy.paired_mask_c2_mesh_ids.get(i)?, 0));
+        let paired_c2 = policy
+            .paired_mask_c2_mesh_ids
+            .iter()
+            .filter_map(|id| tier(id, 0))
+            .collect();
         meshes.shadow.paired_tier = paired_tier;
         meshes.shadow.paired_c2 = paired_c2;
         app.add_systems(
@@ -108,10 +113,7 @@ fn invalidate_modified_card_mesh(
 ) {
     for event in events.read() {
         if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
-            meshes
-                .shadow
-                .paired_indices
-                .retain(|_, (source, _)| *source != id);
+            meshes.shadow.paired_indices.remove(&id);
         }
     }
 }
@@ -121,19 +123,32 @@ impl MeshStream {
         self.paired_indices_for(self.shadow.paired_tier?)
     }
 
-    pub(crate) fn paired_c2_shadow_indices(&self) -> [Option<PairedIndices>; 2] {
+    pub(crate) fn paired_c2_shadow_indices(&self) -> impl Iterator<Item = PairedIndices> + '_ {
         self.shadow
             .paired_c2
-            .map(|tier| self.paired_indices_for(tier?))
+            .iter()
+            .filter_map(|&tier| self.paired_indices_for(tier))
+    }
+
+    /// C2 payloads have their own ceiling. Each needs half the distinct source
+    /// index allocation, which is already part of the stock geometry budget.
+    pub(crate) fn paired_c2_gpu_bytes(&self) -> u64 {
+        self.budgets.gpu_bytes / 2
     }
 
     fn paired_indices_for(&self, tier: Tier) -> Option<PairedIndices> {
-        let (id, indices) = self.shadow.paired_indices.get(&tier)?;
-        let live = self.rigid_shadow_levels(&self.index.meshes[tier.slot].id)?;
-        live.iter()
+        let loaded = self.confirmed(tier).or_else(|| {
+            self.shadow
+                .confirmed(tier.slot)
+                .filter(|loaded| loaded.allocation.tier == tier)
+        })?;
+        let id = loaded.mesh.id();
+        let indices = self.shadow.paired_indices.get(&id)?;
+        self.rigid_shadow_levels(&self.index.meshes[tier.slot].id)?
+            .into_iter()
             .flatten()
             .any(|(handle, _)| handle == id)
-            .then(|| (*id, indices.clone()))
+            .then(|| (id, indices.clone()))
     }
 }
 
@@ -217,7 +232,7 @@ fn update_view(
 
 impl Prefetch {
     pub(super) fn certifies_pair(&self, tier: Tier) -> bool {
-        self.paired_tier == Some(tier) || self.paired_c2.contains(&Some(tier))
+        self.paired_tier == Some(tier) || self.paired_c2.contains(&tier)
     }
 
     fn set_target(&mut self, slot: usize, target: Option<usize>, main_draw: bool) {
@@ -464,24 +479,18 @@ mod tests {
     fn paired_shadow_source_rejects_retired_modified_or_removed_mesh_ids() {
         let (mut stream, _assets) = warm(1);
         let tier = Tier { slot: 0, level: 3 };
-        let id = stream
-            .rigid_shadow_levels(&stream.index.meshes[0].id)
-            .unwrap()
-            .iter()
-            .flatten()
-            .last()
-            .unwrap()
-            .0;
+        let id = stream.confirmed_handle(tier).id();
         stream.shadow.paired_tier = Some(tier);
         stream
             .shadow
             .paired_indices
-            .insert(tier, (id, Arc::from([0, 1, 2])));
+            .insert(id, Arc::from([0, 1, 2]));
         assert_eq!(stream.paired_shadow_indices().unwrap().0, id);
+        stream.shadow.paired_indices.remove(&id);
         stream
             .shadow
             .paired_indices
-            .insert(tier, (AssetId::default(), Arc::from([0, 1, 2])));
+            .insert(AssetId::default(), Arc::from([0, 1, 2]));
         assert!(stream.paired_shadow_indices().is_none());
         let mut app = App::new();
         app.insert_resource(stream)
@@ -492,7 +501,7 @@ mod tests {
                 .resource_mut::<MeshStream>()
                 .shadow
                 .paired_indices
-                .insert(tier, (id, Arc::from([0, 1, 2])));
+                .insert(id, Arc::from([0, 1, 2]));
             app.world_mut().write_message(event);
             app.update();
             assert!(
@@ -502,6 +511,38 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn paired_c2_publishes_three_resident_families_and_revokes_a_retired_source() {
+        let (mut stream, _assets) = warm(3);
+        let mut expected = BTreeSet::new();
+        for slot in 0..3 {
+            let name = format!("crown-{slot}");
+            Arc::make_mut(&mut stream.index).meshes[slot].id = name.clone();
+            stream.slots.insert(name, slot);
+            let tier = Tier { slot, level: 0 };
+            let id = stream.confirmed_handle(tier).id();
+            expected.insert(id);
+            stream.shadow.paired_c2.insert(tier);
+            stream
+                .shadow
+                .paired_indices
+                .insert(id, Arc::from([0, 1, 2]));
+        }
+        let resident = |stream: &MeshStream| {
+            stream
+                .paired_c2_shadow_indices()
+                .map(|(id, _)| id)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(resident(&stream), expected);
+        let old = stream.live.remove(&Tier { slot: 1, level: 0 }).unwrap();
+        let id = old.mesh.id();
+        expected.remove(&id);
+        stream.retire(old, "evict");
+        assert_eq!(resident(&stream), expected);
+        assert!(!stream.shadow.paired_indices.contains_key(&id));
     }
 
     fn warm(slots: usize) -> (MeshStream, Assets<Mesh>) {
