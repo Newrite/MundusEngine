@@ -348,12 +348,47 @@ fn ordinary_texture_pressure_releases_coldest_and_waits_for_the_physical_grant()
     assert!(textures.confirmed_tail(0).is_none());
     assert_eq!(textures.confirmed_tail(1), Some(recent));
     assert_eq!(textures.reserved(), 40);
-    textures.schedule();
-    assert!(textures.read.is_none());
+    for _ in 0..ORDINARY_PRESSURE_ACK_FRAMES {
+        textures.frame += 1;
+        textures.schedule();
+        assert!(textures.read.is_none());
+    }
     textures.retired.clear(); // The renderer acknowledged the release.
+    textures.frame += 1;
     textures.schedule();
     assert_eq!(textures.read.as_ref().unwrap().tier.mip, 0);
     assert_eq!(textures.reserved(), 104);
+}
+
+#[test]
+fn ordinary_texture_pressure_advances_camera_reads_if_an_external_handle_keeps_the_image() {
+    let (_dir, mut textures) = scheduler(false, 88, &[1, 0, 2]);
+    let mut images = Assets::default();
+    let mut materials = Assets::default();
+    let material = materials.add(StandardMaterial::default());
+    let room = World::new().spawn_empty().id();
+    select_texture_room(&mut textures, (room, 0, 0), [(0, material.id())]);
+    confirm_next_texture(&mut textures, &mut images);
+    textures.mark_current_textures(Duration::ZERO);
+    let external = textures.resident[&0].image.clone();
+    textures.demands.remove(&0);
+    textures.evict_unrequested(None, retain_at(1, &materials, 20));
+
+    textures.schedule();
+    assert!(textures.read.is_none());
+    assert_eq!(textures.retired[0].image, external.id());
+    assert_eq!(textures.reserved(), 20);
+    textures.frame += ORDINARY_PRESSURE_ACK_FRAMES + 1;
+
+    textures.schedule();
+    let first = &textures.read.as_ref().unwrap().tier;
+    assert_eq!((first.slot, first.mip), (1, 1));
+    confirm_next_texture(&mut textures, &mut images);
+    textures.schedule();
+    let next = &textures.read.as_ref().unwrap().tier;
+    assert_eq!((next.slot, next.mip), (2, 2));
+    assert_eq!(textures.retired[0].image, external.id());
+    assert_eq!(textures.reserved(), 44);
 }
 
 #[test]
