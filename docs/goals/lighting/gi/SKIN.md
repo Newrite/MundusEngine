@@ -14,43 +14,17 @@ The test uses the mounted VFS and runtime room preparation, checks a translated 
 
 ## Native receiver check
 
-Use the production cooker, a release viewer with DLAA, and the exclusive native GPU slot. From the checkout root, point `$Branch` at the verified `converted-branch` product under `local-data/streamed-skin-corpus-82dde34`. Set `$Out` to a fresh directory and supply the matching viewer and cooker as `$Viewer` and `$Cook`.
+Use the release viewer with DLAA and the exclusive native GPU slot. Point `$Inputs` to the nine cooked arms under `artifacts/lighting/gi-skin/bc5d1fa-inputs` and `$Out` to a fresh directory. The runner requires Python with Pillow for reading the whole-room screenshots.
 
 ```powershell
-python -B docs/goals/lighting/gi/prepare_skin.py $Branch $Out
-$paged = Get-Content -Raw docs/goals/lighting/gi/wall-hdr.json | ConvertFrom-Json -AsHashtable
-$whole = Get-Content -Raw docs/goals/lighting/gi/wall-hdr.json | ConvertFrom-Json -AsHashtable
-$whole.ray_irradiance.receiver.Remove('hdr_capture_phase_count')
-foreach ($stage in @('normal', 'muted')) {
-    foreach ($pair in @(@('paged', $paged), @('whole', $whole))) {
-        $pair[1].ray_irradiance.receiver.hdr_mute_probe_rgb = $stage -eq 'muted'
-        $pair[1] | ConvertTo-Json -Depth 24 | Set-Content -Encoding utf8NoBOM "$Out/$($pair[0])-$stage.json"
-    }
-}
-$env:WGPU_BACKEND = 'vulkan'
-$env:RUST_LOG = 'info,mundus_viewer::rtgi::receiver=debug,wgpu_core=warn,wgpu_hal=error'
-$env:NO_COLOR = '1'
-foreach ($variant in @('original', 'clear', 'crossing')) {
-    $arm = Join-Path $Out $variant
-    & $Cook --loose "$arm/source" "$arm/loose"
-    & $Cook "$arm/source" "$arm/pack"
-    & $Cook --placement-pages "$arm/source" "$arm/paged"
-    foreach ($mode in @('loose','pack','paged')) {
-        $mount = if ($mode -eq 'loose') { '--loose' } else { '--pack' }
-        $config = if ($mode -eq 'paged') { 'paged' } else { 'whole' }
-        foreach ($run in @('muted-1','normal-1','normal-2','muted-2')) {
-            $stage = $run.Split('-')[0]
-            & $Viewer $mount "$arm/$mode" --config "$Out/$config-$stage.json" --capture-spawn "$arm/$mode-$run.png" --capture-spawn-wait-ray-volume *> "$arm/$mode-$run.log"
-            if ($LASTEXITCODE -ne 0) { throw "Viewer failed in $variant/$mode/$run" }
-        }
-    }
-}
+pwsh -File docs/goals/lighting/gi/capture_skin.ps1 -Viewer $Viewer -Inputs $Inputs -OutputDirectory $Out
+python -B docs/goals/lighting/gi/compare_skin.py $Inputs $Out
 ```
 
-The clear branch is outside the useful centre receiver segments. The crossing branch intersects ten of those segments in both field layouts, while other rays continue to receive the donor. `geometry.json` reports the independent +Z prediction for the centre pixel. The clear value is about 126 incident units for the whole-room field and 147 for the paged field. The crossing value remains positive at about 30 and 35 units respectively. These are nominal-camera predictions derived from the donor geometry. The raster frame verifies the actual pixel.
+The runner pins the executable, DLSS library, scripts, all four configs, authored records, geometry, loose products and the pack indexes and shards. Before each comparison, the reducer independently reconstructs the translation-dependent pad and outward f32 rounding from the frozen actor descriptor and pose. It confirms the recomputed finite-segment prediction against the cooked input receipt. To regenerate the source records and geometry receipt, use `python -B docs/goals/lighting/gi/prepare_skin.py $Branch $Fresh`, where `$Branch` is the verified `converted-branch` directory under `local-data/streamed-skin-corpus-82dde34`. For each of the three source worlds the original input bundle used `mundus-cook --loose`, `mundus-cook` and `mundus-cook --placement-pages`.
 
-- In all branches require the current `ray_irradiance` source, completed trace, publication and raster-ready receipt. In the skinned arms require `skin_gpu_ready`, the expected box count and no actor BLAS product. In the crossing arm require both `region_unknown > 0` and remaining lit rays. Within each field layout compare normal and muted runs with identical camera, source, triangles and matching pose-independent ray counters.
-- For whole-room loose and pack, inspect the centre receiver region of the ordinary paired images. Require a repeated positive normal-minus-muted change in the original and clear arms and a smaller positive change in the crossing arm. The same two cooked whole-room mounts should reproduce the paired result. The output is display RGB. The whole-room path has no out-of-field opaque witness for the deferred HDR phase gate.
-- For the paged pack, use the eight matched deferred `viewport_hdr` phases and exact bound generation, G-buffer and atlas lobe records. Require a positive centre HDR response within the independent +Z prediction tolerance used by the wall gate, with invariant outside-control HDR within each arm. Paged and whole-room probe lattices differ, so compare each against its own prediction.
+- Every arm requires the same current traced, published and raster-bound generation at capture and a stable ABBA geometry and ray receipt. The scoped branch box changes the unknown inventory. Three rigid BLAS products and their certified triangles survive. Crossing additionally requires nonzero region uncertainty and lit rigid rays. Whole-room skin arms require the raster skin reservation receipt.
+- Whole-room loose and pack use the median RGB display codes of the centre receiver's 7×7 crop. Normal-minus-muted must add at least two codes per channel in each repeat. Clear and original must agree within two codes. Crossing must retain less than 75% of the clear change. Pack and loose must agree within one code and have the same geometry and ray receipts. These results quantify display RGB for the whole-room path.
+- Paged pack uses all eight matched pre-DLAA HDR phases, the exact active probe, deferred G-buffer, outside control and the interpolated atlas lobes from the wall reducer. Its centre radiance must agree with the independent aperture prediction within 25%. Every phase also has to produce a positive HDR change of at least 0.002, one percent of baseline and eight baseline half-float steps.
 
-The fixture generator and all nine cook commands run without the viewer. The native viewer receipts and optical comparisons require a candidate executable.
+The frozen preflight predicts the same centre +Z incident light for original and clear. It predicts 125.99 units for the whole-room field and 146.99 for the paged field. Crossing loses ten useful donor rays in each layout and retains 29.98 and 34.97 units respectively. The archived skin-free [wall check](WALL.md) observed 146.875–148.375 incident units and an HDR increase of 0.022217–0.022888 per channel in the paged layout. Its 7×7 display RGB increase was (11, 10, 9) codes in both repeats. `comparison.json` reports the candidate's observations separately from these predictions and archived measurements.
