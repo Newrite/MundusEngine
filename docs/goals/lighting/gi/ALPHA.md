@@ -26,4 +26,24 @@ Preserve the actual camera, sun, pack indexes, mesh LOD, pose, mask, generation,
 | Same-image overwrite, fallback texture, rebind and new generation | Withdrawal precedes use of stale alpha; only a fresh validated source/view can restore coverage |
 | Dense overlapping crowns and fast page churn | Trace/AS costs, peak resource use, first valid receiver latency and dropped samples reported independently |
 
-Naga parsing, validation, SPIR-V generation and geometry packing tests are source-level controls. Native alpha silhouettes, performance, edit churn, and coverage on authored batched canopies remain open.
+## Paged Wall fixture and native runner
+
+The fixture preserves Wall's camera, receiver and control pixels, sunlight, and probe lattice, with all space and placement coordinates moved +248 m in Z. The two deferred receiver panels and their sun blocker remain in page `[0, 0]`. Page `[0, 1]` contains the selected single-sided direct LOD0 card and a green opaque wall behind it. The card's rightmost screen-edge strip supplies ordinary mip demand while the centre and control pixels remain on their original panels. Both pages keep their normal draw readiness lease. The streamer checks the full base inventory against the page payload. Only pages containing the selected base participate in its mask-material proof, so unrelated receiver batching preserves the optical control.
+
+The authored 8×8 RGBA8 chain includes 8×8, 4×4, 2×2 and 1×1 levels. All variants use the same RGB and per-vertex UV0. Opaque and covered controls share uniform alpha 255. The `holes` texture samples below cutoff 0.5 throughout its UV range, including its final alpha of 64. The `ambiguous` pair has the same transparent fine-level UV range, with a final alpha of 191. Its conflicting mip classifications withhold light at the card. The opaque donor behind a hole contributes green. The independent CPU oracle classifies the finite primary and sunlight segments and interpolates the centre probe lobe. It predicts `[126.96, 3.86, 1.40]` incident RGB in the opaque and covered arms, `[7.03, 150.92, 10.81]` in holes, and zero RGB with 0.497 coverage in ambiguity.
+
+```powershell
+python -B docs/goals/lighting/gi/prepare_alpha.py $Inputs
+foreach ($case in @('opaque','covered','holes','ambiguous','batched')) {
+    & $Cook --placement-pages "$Inputs/$case/source" "$Inputs/$case/pack"
+    if ($LASTEXITCODE -ne 0) { throw "Cook failed in $case" }
+}
+pwsh -File docs/goals/lighting/gi/capture_alpha.ps1 -Viewer $Viewer -Inputs $Inputs -OutputDirectory $OutputDirectory
+python -B docs/goals/lighting/gi/compare_alpha.py $Inputs $OutputDirectory
+```
+
+The runner uses Vulkan, the pinned release viewer and DLAA library, and the coordinator's exclusive native slot. It records fixture, pack, executable and script hashes, then captures muted, normal, normal, muted in each case. It also runs a negative control with the covered pack and a 100-byte texture GPU budget, which admits a physical coarse tail but cannot fit the 340-byte mip-zero chain. The `batched` pack adds a second instance of the selected card to exercise rejection on an actual batched page containing the mask.
+
+The reducer joins the current completed raster-ready GI generation to its physical prepared texture, view and sampler, four-level source, candidate counters, and eight registered pre-DLAA HDR phases. Opaque and covered must match on the receiver and produce red transfer. Holes must produce green transfer, and ambiguity must leave the centre incident term zero while reducing directional coverage. On a lit selected hit the reducer reconstructs the UV from the independent triangle and hardware barycentrics and checks texture sRGB decoding, base RGB multiplication and cosine-weighted incident irradiance. Both negative controls must retain a bound conservative volume with unknown boxes and no alpha sampling of that generation. Record the coarse texture allocation and actual source mip even though the RT binding is rejected.
+
+Naga parsing, validation, SPIR-V generation and geometry packing tests are source-level controls. This native gate covers the selected direct card, followed by a known blocker or donor within the certified field. Same-handle overwrite and repeated in-process fresh rebind require separate native edit evidence. Coverage and performance on authored batched canopies remain open.

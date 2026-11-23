@@ -117,9 +117,9 @@ def samples(path, gain, expected, generation=None, accepted=None, unknown_boxes=
     return {k: next(iter(s)) for k,s in phases.items()}
 
 
-def series(directory, physical, unknown_boxes=0):
-    a,b,bb,aa = [samples(directory/f"{arm}.log",gain,physical,unknown_boxes=unknown_boxes)
-                 for arm,gain in zip(ARMS,(0,1,1,0))]
+def series(directory, physical, unknown_boxes=0, generations=None):
+    a,b,bb,aa = [samples(directory/f"{arm}.log", gain, physical, generation=generation, unknown_boxes=unknown_boxes)
+                 for arm, gain, generation in zip(ARMS, (0,1,1,0), generations or (None,)*4)]
     need(a == aa and b == bb and a.keys()==b.keys(), f"{directory}: repeats or registered phases differ")
     result = {}
     for key,(job,r,o) in a.items():
