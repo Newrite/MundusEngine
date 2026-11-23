@@ -5,9 +5,13 @@ use std::mem::size_of;
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
 
+pub mod codec;
+
+use serde::{Deserialize, Serialize};
+
 use super::{
     DonorCoverage, DonorRead, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
-    HlodReadBudget, UncoveredReason,
+    HlodReadBudget, ResolvedDonor, UncoveredReason,
 };
 use crate::{
     BaseObject, Bounds, GrassPatch, Placement, PlacementPageId, PlacementPages, Pose,
@@ -22,12 +26,14 @@ pub enum TerrainDetail {
 }
 
 /// The effective colors and grass evaluation policy belong to the source owner.
+#[derive(Clone, Copy)]
 pub struct TerrainAppearance<'a> {
     pub colors_linear: &'a BTreeMap<u16, [f32; 3]>,
     pub grass_halo_meters: f32,
     pub source_fingerprint: [u8; 32],
 }
 
+#[derive(Clone, Copy)]
 pub struct TerrainPolicy<'a> {
     pub detail: TerrainDetail,
     pub appearance: TerrainAppearance<'a>,
@@ -60,6 +66,7 @@ pub struct GeometryProduct {
     terrain_appearance: Option<TerrainAppearanceInputs>,
     reads: GeometryReads,
     gaps: Vec<CoverageGap>,
+    reference_inputs: Option<[u8; 32]>,
 }
 
 impl GeometryProduct {
@@ -92,6 +99,8 @@ impl GeometryProduct {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstancePage {
     pub id: PlacementPageId,
     pub payload_digest: String,
@@ -99,11 +108,15 @@ pub struct InstancePage {
     pub batches: Vec<DonorInstances>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DonorInstances {
     pub donor: usize,
     pub placements: Vec<DonorInstance>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DonorInstance {
     pub id: String,
     pub pose: Pose,
@@ -130,6 +143,8 @@ pub struct TerrainGeometry {
     pub page: TerrainPage,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TerrainAppearanceInputs {
     pub colors_linear: BTreeMap<u16, [f32; 3]>,
     pub grass_patches: Vec<GrassPatch>,
@@ -253,36 +268,8 @@ pub fn build(
             return Err(invalid("compact donor roster changed while resolving"));
         };
         for input in resolved.inputs() {
-            let logical = input
-                .mesh()
-                .payload
-                .selected_len()
-                .checked_add(
-                    input
-                        .texture()
-                        .map_or(0, |texture| texture.payload.selected_len()),
-                )
-                .and_then(|n| n.checked_mul(2))
-                .ok_or_else(|| invalid("compact donor geometry buffer size overflow"))?;
-            let data = input.read(DonorReadGrant {
-                max_payload_bytes: budget.remaining,
-                max_buffer_bytes: budget.buffers,
-            })?;
-            budget.admit(
-                data.mesh_payload_bytes_read + data.texture_payload_bytes_read,
-                logical,
-            )?;
-            budget.reads.mesh_bytes += data.mesh_payload_bytes_read;
-            budget.reads.texture_bytes += data.texture_payload_bytes_read;
             donor_by_base.insert(input.base().id.clone(), donors.len());
-            donors.push(DonorGeometry {
-                base: input.base().clone(),
-                mesh_lod: input.mesh().level,
-                texture: input
-                    .texture()
-                    .map(|texture| (texture.asset.clone(), texture.first_mip)),
-                data,
-            });
+            donors.push(read_donor(input, &mut budget)?);
         }
     }
 
@@ -338,6 +325,7 @@ pub fn build(
                 &mut terrain,
                 &mut gaps,
                 &mut budget,
+                None,
             )?;
             Some(appearance)
         } else {
@@ -354,7 +342,40 @@ pub fn build(
         terrain_appearance,
         reads: budget.reads,
         gaps,
+        reference_inputs: None,
     }))
+}
+
+fn read_donor(input: &ResolvedDonor<'_>, budget: &mut Budget) -> Result<DonorGeometry, WorldError> {
+    let logical = input
+        .mesh()
+        .payload
+        .selected_len()
+        .checked_add(
+            input
+                .texture()
+                .map_or(0, |texture| texture.payload.selected_len()),
+        )
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| invalid("compact donor geometry buffer size overflow"))?;
+    let data = input.read(DonorReadGrant {
+        max_payload_bytes: budget.remaining,
+        max_buffer_bytes: budget.buffers,
+    })?;
+    budget.admit(
+        data.mesh_payload_bytes_read + data.texture_payload_bytes_read,
+        logical,
+    )?;
+    budget.reads.mesh_bytes += data.mesh_payload_bytes_read;
+    budget.reads.texture_bytes += data.texture_payload_bytes_read;
+    Ok(DonorGeometry {
+        base: input.base().clone(),
+        mesh_lod: input.mesh().level,
+        texture: input
+            .texture()
+            .map(|texture| (texture.asset.clone(), texture.first_mip)),
+        data,
+    })
 }
 
 fn terrain_inputs(
@@ -365,8 +386,122 @@ fn terrain_inputs(
     output: &mut Vec<TerrainGeometry>,
     gaps: &mut Vec<CoverageGap>,
     budget: &mut Budget,
+    cached_grass: Option<Vec<GrassPatch>>,
 ) -> Result<TerrainAppearanceInputs, WorldError> {
     let (vfs, _) = pages.source();
+    if !policy.appearance.grass_halo_meters.is_finite() || policy.appearance.grass_halo_meters < 0.0
+    {
+        return Err(invalid("invalid compact donor terrain grass halo"));
+    }
+    let mut materials = BTreeSet::new();
+    let mut appearance_bounds = [[f32::INFINITY; 2], [f32::NEG_INFINITY; 2]];
+    for address in terrain_addresses(layout, scope, policy.detail)? {
+        let (resource, bytes) = address.resource(layout, &pages.space().id)?;
+        let fingerprint = vfs
+            .resource_fingerprint(&resource, 0)
+            .map_err(|error| resource_io(&resource, error))?
+            .fingerprint;
+        let decoded_bound =
+            bytes / 18 * (size_of::<TerrainVertex>() as u64 + 6 * size_of::<u32>() as u64);
+        budget.admit(bytes, bytes + decoded_bound)?;
+        let read = vfs
+            .read_range_exact_measured(&resource, 0..bytes, bytes)
+            .map_err(|error| resource_io(&resource, error))?;
+        if fingerprint.len != bytes || read.payload_bytes_read != bytes {
+            return Err(invalid("compact donor terrain byte count mismatch"));
+        }
+        let page = match address {
+            TerrainAddress::Page(coord, lod) => layout.decode_page(coord, lod, &read.bytes)?,
+            TerrainAddress::Tile(tile) => layout.decode_tile(tile, 0, &read.bytes)?,
+        };
+        for vertex in &page.vertices {
+            if !pages.space().bounds.contains(vertex.position) {
+                return Err(invalid("compact donor terrain vertex outside its space"));
+            }
+            materials.insert(vertex.material);
+            for axis in 0..2 {
+                let value = vertex.position[axis * 2];
+                appearance_bounds[0][axis] = appearance_bounds[0][axis].min(value);
+                appearance_bounds[1][axis] = appearance_bounds[1][axis].max(value);
+            }
+        }
+        budget.reads.terrain_bytes += read.payload_bytes_read;
+        output.push(TerrainGeometry {
+            address,
+            resource,
+            fingerprint,
+            page,
+        });
+    }
+    let mut colors_linear = BTreeMap::new();
+    for id in materials {
+        if let Some(&color) = policy.appearance.colors_linear.get(&id)
+            && color.into_iter().all(|value| (0.0..=1.0).contains(&value))
+        {
+            colors_linear.insert(id, color);
+        } else {
+            gaps.push(CoverageGap::TerrainMaterialMissing(id));
+        }
+    }
+    let grass = if let Some(grass) = cached_grass {
+        grass
+    } else if !output.is_empty() {
+        let bytes = pages.environment_byte_len();
+        budget.admit(
+            bytes,
+            bytes
+                .checked_mul(4)
+                .ok_or_else(|| invalid("terrain appearance buffer size overflow"))?,
+        )?;
+        let halo = policy.appearance.grass_halo_meters;
+        let grass = pages
+            .read_metadata()?
+            .grass_patches
+            .into_iter()
+            .filter(|patch| {
+                (0..2).all(|axis| {
+                    patch.min[axis] < appearance_bounds[1][axis] + halo
+                        && patch.max[axis] > appearance_bounds[0][axis] - halo
+                })
+            })
+            .collect();
+        budget.reads.environment_bytes += bytes;
+        grass
+    } else {
+        Vec::new()
+    };
+    Ok(TerrainAppearanceInputs {
+        colors_linear,
+        grass_patches: grass,
+        grass_halo_meters: policy.appearance.grass_halo_meters,
+        source_fingerprint: policy.appearance.source_fingerprint,
+    })
+}
+
+impl TerrainAddress {
+    fn resource(self, layout: &TerrainLayout, space: &str) -> Result<(String, u64), WorldError> {
+        let (key, len) = match self {
+            Self::Page(coord, lod) => (
+                TerrainLayout::key(space, coord, lod),
+                layout.byte_len(coord, lod),
+            ),
+            Self::Tile(tile) => (
+                TerrainLayout::tile_key(space, tile),
+                layout.tile_byte_len(tile),
+            ),
+        };
+        Ok((
+            key,
+            len.ok_or_else(|| invalid("invalid compact donor terrain address"))?,
+        ))
+    }
+}
+
+fn terrain_addresses(
+    layout: &TerrainLayout,
+    scope: Bounds,
+    detail: TerrainDetail,
+) -> Result<impl Iterator<Item = TerrainAddress>, WorldError> {
     let count = layout.page_counts();
     let page_range = |axis: usize| {
         let world_axis = axis * 2;
@@ -380,11 +515,7 @@ fn terrain_inputs(
             ..first_page(count[axis], |n| bounds(n).0 >= scope.max[world_axis])
     };
     let ranges = [page_range(0), page_range(1)];
-    if !policy.appearance.grass_halo_meters.is_finite() || policy.appearance.grass_halo_meters < 0.0
-    {
-        return Err(invalid("invalid compact donor terrain grass halo"));
-    }
-    let range = match policy.detail {
+    let range = match detail {
         TerrainDetail::Pages(_) => ranges.clone(),
         TerrainDetail::Overview(level)
             if layout
@@ -400,108 +531,20 @@ fn terrain_inputs(
             return Err(invalid("invalid compact donor terrain overview level"));
         }
     };
-    let mut materials = BTreeSet::new();
-    let mut appearance_bounds = [[f32::INFINITY; 2], [f32::NEG_INFINITY; 2]];
-    if !ranges.iter().any(|range| range.is_empty()) {
-        for z in range[1].clone() {
-            for x in range[0].clone() {
-                let coord = [x, z];
-                let (address, resource, bytes) = match policy.detail {
-                    TerrainDetail::Pages(lod) => (
-                        TerrainAddress::Page(coord, lod),
-                        TerrainLayout::key(&pages.space().id, coord, lod),
-                        layout.byte_len(coord, lod),
-                    ),
-                    TerrainDetail::Overview(level) => {
-                        let tile = TerrainTile { level, coord };
-                        (
-                            TerrainAddress::Tile(tile),
-                            TerrainLayout::tile_key(&pages.space().id, tile),
-                            layout.tile_byte_len(tile),
-                        )
-                    }
-                };
-                let bytes =
-                    bytes.ok_or_else(|| invalid("invalid compact donor terrain address"))?;
-                let fingerprint = vfs
-                    .resource_fingerprint(&resource, 0)
-                    .map_err(|error| resource_io(&resource, error))?
-                    .fingerprint;
-                let decoded_bound =
-                    bytes / 18 * (size_of::<TerrainVertex>() as u64 + 6 * size_of::<u32>() as u64);
-                budget.admit(bytes, bytes + decoded_bound)?;
-                let read = vfs
-                    .read_range_exact_measured(&resource, 0..bytes, bytes)
-                    .map_err(|error| resource_io(&resource, error))?;
-                if fingerprint.len != bytes || read.payload_bytes_read != bytes {
-                    return Err(invalid("compact donor terrain byte count mismatch"));
-                }
-                let page = match address {
-                    TerrainAddress::Page(coord, lod) => {
-                        layout.decode_page(coord, lod, &read.bytes)?
-                    }
-                    TerrainAddress::Tile(tile) => layout.decode_tile(tile, 0, &read.bytes)?,
-                };
-                for vertex in &page.vertices {
-                    if !pages.space().bounds.contains(vertex.position) {
-                        return Err(invalid("compact donor terrain vertex outside its space"));
-                    }
-                    materials.insert(vertex.material);
-                    for axis in 0..2 {
-                        let value = vertex.position[axis * 2];
-                        appearance_bounds[0][axis] = appearance_bounds[0][axis].min(value);
-                        appearance_bounds[1][axis] = appearance_bounds[1][axis].max(value);
-                    }
-                }
-                budget.reads.terrain_bytes += read.payload_bytes_read;
-                output.push(TerrainGeometry {
-                    address,
-                    resource,
-                    fingerprint,
-                    page,
-                });
-            }
-        }
-    }
-    let mut colors_linear = BTreeMap::new();
-    for id in materials {
-        if let Some(&color) = policy.appearance.colors_linear.get(&id)
-            && color.into_iter().all(|value| (0.0..=1.0).contains(&value))
-        {
-            colors_linear.insert(id, color);
-        } else {
-            gaps.push(CoverageGap::TerrainMaterialMissing(id));
-        }
-    }
-    let mut grass = Vec::new();
-    if !output.is_empty() {
-        let bytes = pages.environment_byte_len();
-        budget.admit(
-            bytes,
-            bytes
-                .checked_mul(4)
-                .ok_or_else(|| invalid("terrain appearance buffer size overflow"))?,
-        )?;
-        let halo = policy.appearance.grass_halo_meters;
-        grass = pages
-            .read_metadata()?
-            .grass_patches
-            .into_iter()
-            .filter(|patch| {
-                (0..2).all(|axis| {
-                    patch.min[axis] < appearance_bounds[1][axis] + halo
-                        && patch.max[axis] > appearance_bounds[0][axis] - halo
-                })
-            })
-            .collect();
-        budget.reads.environment_bytes += bytes;
-    }
-    Ok(TerrainAppearanceInputs {
-        colors_linear,
-        grass_patches: grass,
-        grass_halo_meters: policy.appearance.grass_halo_meters,
-        source_fingerprint: policy.appearance.source_fingerprint,
-    })
+    let [x, z] = if ranges.iter().any(|range| range.is_empty()) {
+        [0..0, 0..0]
+    } else {
+        range
+    };
+    Ok(z.flat_map(move |z| {
+        x.clone().map(move |x| match detail {
+            TerrainDetail::Pages(lod) => TerrainAddress::Page([x, z], lod),
+            TerrainDetail::Overview(level) => TerrainAddress::Tile(TerrainTile {
+                level,
+                coord: [x, z],
+            }),
+        })
+    }))
 }
 
 fn first_page(mut end: u32, predicate: impl Fn(u32) -> bool) -> u32 {

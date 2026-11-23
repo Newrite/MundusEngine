@@ -9,17 +9,17 @@ use crate::{SpaceScene, Terrain, TerrainSample, WORLD_FORMAT_VERSION};
 use super::*;
 use crate::hlod::donors::tests::{files, world};
 
-const SCOPE: Bounds = Bounds {
+pub(super) const SCOPE: Bounds = Bounds {
     min: [0.0, -3.0, 0.0],
     max: [256.0, 3.0, 256.0],
 };
-const RECIPE: DonorRecipe<'_> = DonorRecipe {
+pub(super) const RECIPE: DonorRecipe<'_> = DonorRecipe {
     name: "planar-donor",
     version: 1,
     profile: "test",
     tier: 1,
 };
-const GRANT: DonorReadGrant = DonorReadGrant {
+pub(super) const GRANT: DonorReadGrant = DonorReadGrant {
     max_payload_bytes: 1_000_000,
     max_buffer_bytes: 2_000_000,
 };
@@ -37,7 +37,11 @@ fn place(id: &str, x: f32) -> Placement {
     }
 }
 
-fn fixture() -> (tempfile::TempDir, PlacementPages) {
+pub(super) fn fixture() -> (tempfile::TempDir, PlacementPages) {
+    fixture_with_neighbor_pose(-0.5)
+}
+
+pub(super) fn fixture_with_neighbor_pose(x: f32) -> (tempfile::TempDir, PlacementPages) {
     let temp = tempfile::tempdir().unwrap();
     let loose = temp.path().join("loose");
     let pack = temp.path().join("pack");
@@ -70,7 +74,7 @@ fn fixture() -> (tempfile::TempDir, PlacementPages) {
         version: WORLD_FORMAT_VERSION,
         space: "coast".into(),
         placements: vec![
-            place("crosses", -0.5),
+            place("crosses", x),
             place("owner-mate", -20.0),
             place("inside", 10.0),
         ],
@@ -78,7 +82,17 @@ fn fixture() -> (tempfile::TempDir, PlacementPages) {
         terrain_pages: Some(layout),
         sun: None,
         water_surfaces: Vec::new(),
-        grass_patches: Vec::new(),
+        grass_patches: vec![GrassPatch {
+            id: "meadow".into(),
+            min: [0.0, 0.0],
+            max: [2.0, 2.0],
+            density: 24.0,
+            seed: 42,
+            blade_height: [0.12, 0.28],
+            blade_width: 0.055,
+            color: [0.2, 0.55, 0.1],
+            terrain_materials: vec![7],
+        }],
     };
     write_pages(
         scene,
@@ -112,7 +126,10 @@ fn fixture() -> (tempfile::TempDir, PlacementPages) {
     (temp, pages)
 }
 
-fn terrain(detail: TerrainDetail, colors: &BTreeMap<u16, [f32; 3]>) -> TerrainPolicy<'_> {
+pub(super) fn terrain(
+    detail: TerrainDetail,
+    colors: &BTreeMap<u16, [f32; 3]>,
+) -> TerrainPolicy<'_> {
     TerrainPolicy {
         detail,
         appearance: TerrainAppearance {
@@ -270,7 +287,8 @@ fn cooked_coastal_shore_scope() {
             )
         })
         .collect();
-    let product = build(
+    let mut metadata_budget = HlodReadBudget::new(0);
+    let plan = codec::plan(
         &pages,
         scope,
         DonorRecipe {
@@ -299,17 +317,35 @@ fn cooked_coastal_shore_scope() {
                 source_fingerprint: *blake3::hash(&config).as_bytes(),
             },
         }),
-        PartialCoverage::Reject,
-        DonorReadGrant {
-            max_payload_bytes: 32 * 1024 * 1024,
-            max_buffer_bytes: 96 * 1024 * 1024,
-        },
+        &mut metadata_budget,
     )
-    .unwrap();
-    let result = match product {
-        GeometryBuild::Product(result) => result,
-        GeometryBuild::Uncovered(gaps) => panic!("uncovered Coastal source: {gaps:?}"),
+    .unwrap()
+    .expect("closed Coastal metadata");
+    assert_eq!(metadata_budget.used_bytes(), 0);
+    let grant = DonorReadGrant {
+        max_payload_bytes: 32 * 1024 * 1024,
+        max_buffer_bytes: 96 * 1024 * 1024,
     };
+    let result = plan.build(grant).unwrap();
+    let mut reference = Vec::new();
+    plan.write_reference(&result, &mut reference, 4 * 1024 * 1024)
+        .unwrap();
+    let receipt = ResourceFingerprint {
+        len: reference.len() as u64,
+        digest: *blake3::hash(&reference).as_bytes(),
+    };
+    let reopened = plan
+        .reopen(&reference, receipt, receipt.len, grant)
+        .unwrap();
+    assert_eq!(result.pages(), reopened.pages());
+    assert_eq!(result.terrain_appearance(), reopened.terrain_appearance());
+    assert_eq!(reopened.reads().placement_bytes, 0);
+    assert_eq!(reopened.reads().environment_bytes, 0);
+    println!(
+        "Coastal reference bytes {} / warm {:?}",
+        receipt.len,
+        reopened.reads()
+    );
     assert!(result.coverage_gaps().is_empty());
     assert!(result.pages().iter().any(|page| page.id.cell == [37, 19]));
     assert!(result.pages().iter().any(|page| page.id.cell != [37, 19]));
