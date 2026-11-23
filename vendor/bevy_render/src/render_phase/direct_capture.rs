@@ -2,22 +2,23 @@
 
 use super::{
     BinnedPhaseItem, BinnedRenderPhase, BinnedRenderPhaseBatchSets, DrawError, DrawFunctions,
-    PhaseItemExtraIndex, PreparedBinnedItemKind, TrackedRenderPass,
+    PhaseItemExtraIndex, PreparedBinnedItemKind, TrackedRenderPass, UnbatchableBinnedEntities,
+    UnbatchableBinnedEntityIndexSet,
 };
-use crate::sync_world::MainEntity;
+use crate::sync_world::{MainEntity, MainEntityHashMap};
 use bevy_ecs::prelude::*;
 use bevy_log::debug;
 use bevy_platform::{
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
-use core::{mem::size_of, time::Duration};
+use core::{mem::size_of, ops::Range, time::Duration};
+use indexmap::IndexMap;
 
-#[derive(Clone, Copy)]
-struct DirectItem {
-    entity: (Entity, MainEntity),
-    bin: u32,
-    output: u32,
+struct DirectBin {
+    ordinal_end: u32,
+    output_start: u32,
+    candidate: bool,
 }
 
 static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(1);
@@ -27,97 +28,81 @@ pub(crate) struct DirectCapture<K> {
     request: Option<(u32, Duration, usize)>,
     ready: Option<(u32, Duration)>,
     meshes: Vec<K>,
-    items: Vec<DirectItem>,
-    candidates: Vec<u32>,
+    bins: Vec<DirectBin>,
 }
 
 impl<K: Ord> DirectCapture<K> {
-    pub(crate) fn begin(&mut self, total: usize) -> Option<Instant> {
-        let (frame, _, limit) = self.request?;
+    pub(crate) fn seal<BK>(&mut self, bins: &IndexMap<(BK, K), UnbatchableBinnedEntities>) {
+        self.ready = None;
+        let Some((frame, allowance, limit)) = self.request.take() else {
+            return;
+        };
         let started = Instant::now();
-        let item_bytes = size_of::<DirectItem>() + size_of::<u32>();
-        if total > limit / item_bytes
-            || u32::try_from(total).is_err()
-            || self.items.try_reserve_exact(total).is_err()
-            || self.candidates.try_reserve_exact(total).is_err()
+        let mesh_bytes = self.meshes.capacity() * size_of::<K>();
+        if bins.len() > limit.saturating_sub(mesh_bytes) / size_of::<DirectBin>()
+            || self.bins.try_reserve_exact(bins.len()).is_err()
             || self.bytes() > limit
         {
             debug!(
                 frame,
-                total,
+                bins = bins.len(),
                 byte_limit = limit,
                 "direct phase capture exceeded its memory allowance"
             );
-            self.invalidate();
-            self.items = Vec::new();
-            self.candidates = Vec::new();
-            return None;
-        }
-        Some(started)
-    }
-
-    pub(crate) fn matches(&self, key: &K) -> bool {
-        self.meshes.binary_search(key).is_ok()
-    }
-
-    pub(crate) fn assign(
-        &mut self,
-        started: Instant,
-        bin: usize,
-        entity: (Entity, MainEntity),
-        output: u32,
-        candidate: bool,
-    ) {
-        let Some((frame, allowance, _)) = self.request else {
+            self.bins = Vec::new();
+            self.meshes = Vec::new();
             return;
-        };
-        if started.elapsed() >= allowance {
+        }
+
+        let mut ordinal_end = 0u32;
+        for (index, ((_, key), bin)) in bins.iter().enumerate() {
+            if index % 64 == 0 && started.elapsed() >= allowance {
+                break;
+            }
+            // Stock appends an output index only after emitting the work item.
+            // A skipped input makes the prepared range shorter than the bin.
+            let size = bin.entities.len();
+            let output_start = match &bin.buffer_indices {
+                UnbatchableBinnedEntityIndexSet::NoEntities if size == 0 => 0,
+                UnbatchableBinnedEntityIndexSet::Sparse {
+                    instance_range,
+                    first_indirect_parameters_index: None,
+                } if instance_range.len() == size => instance_range.start,
+                _ => {
+                    debug!(
+                        frame,
+                        bin = index,
+                        "direct phase capture rejected a missing input index or non-direct range"
+                    );
+                    return;
+                }
+            };
+            let Some(end) = u32::try_from(size)
+                .ok()
+                .and_then(|size| ordinal_end.checked_add(size))
+            else {
+                return;
+            };
+            ordinal_end = end;
+            self.bins.push(DirectBin {
+                ordinal_end,
+                output_start,
+                candidate: self.meshes.binary_search(key).is_ok(),
+            });
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= allowance || self.bins.len() != bins.len() {
             debug!(
                 frame,
-                captured = self.items.len(),
+                captured_bins = self.bins.len(),
+                bins = bins.len(),
                 allowance_us = allowance.as_micros() as u64,
-                elapsed_us = started.elapsed().as_micros() as u64,
+                elapsed_us = elapsed.as_micros() as u64,
                 "direct phase capture exceeded its time allowance"
             );
-            self.invalidate();
             return;
         }
-        if candidate {
-            self.candidates.push(self.items.len() as u32);
-        }
-        self.items.push(DirectItem {
-            entity,
-            bin: bin as u32,
-            output,
-        });
-    }
-
-    pub(crate) fn finish(&mut self, started: Instant, total: usize) {
-        let elapsed = started.elapsed();
-        self.ready = self.request.take().and_then(|(frame, allowance, _)| {
-            let ready = elapsed < allowance && self.items.len() == total;
-            if !ready {
-                debug!(
-                    frame,
-                    assigned = self.items.len(),
-                    total,
-                    elapsed_us = elapsed.as_micros() as u64,
-                    "direct phase capture did not seal"
-                );
-            }
-            ready.then_some((frame, elapsed))
-        });
-    }
-
-    pub(crate) fn missing_output(&mut self) {
-        if let Some((frame, _, _)) = self.request {
-            debug!(
-                frame,
-                assigned = self.items.len(),
-                "direct phase capture rejected a missing input index"
-            );
-            self.invalidate();
-        }
+        self.ready = Some((frame, elapsed));
     }
 
     pub(crate) fn invalidate(&mut self) {
@@ -126,9 +111,11 @@ impl<K: Ord> DirectCapture<K> {
     }
 
     fn bytes(&self) -> usize {
-        self.items.capacity() * size_of::<DirectItem>()
-            + self.candidates.capacity() * size_of::<u32>()
-            + self.meshes.capacity() * size_of::<K>()
+        self.bins.capacity() * size_of::<DirectBin>() + self.meshes.capacity() * size_of::<K>()
+    }
+
+    fn unbatchable_count(&self) -> u32 {
+        self.bins.last().map_or(0, |bin| bin.ordinal_end)
     }
 }
 
@@ -140,6 +127,57 @@ pub struct PreparedDirectCapture<'a, BPI: BinnedPhaseItem> {
     batchables: usize,
     total: usize,
     elapsed: Duration,
+}
+
+/// An item in a prepared direct bin, with its exact entity and output slot.
+pub struct PreparedDirectItem<'a, BPI: BinnedPhaseItem> {
+    keys: &'a (BPI::BatchSetKey, BPI::BinKey),
+    entity: (Entity, MainEntity),
+    output: u32,
+}
+
+impl<BPI: BinnedPhaseItem> PreparedDirectItem<'_, BPI> {
+    /// The source entity for membership validation.
+    pub fn main_entity(&self) -> MainEntity {
+        self.entity.1
+    }
+
+    /// Materialize the stock phase item only when a source claim exists.
+    pub fn into_phase_item(self) -> BPI {
+        BPI::new(
+            self.keys.0.clone(),
+            self.keys.1.clone(),
+            self.entity,
+            self.output..self.output + 1,
+            PhaseItemExtraIndex::None,
+        )
+    }
+}
+
+struct PreparedDirectBin<'a, BPI: BinnedPhaseItem> {
+    keys: &'a (BPI::BatchSetKey, BPI::BinKey),
+    entities: &'a MainEntityHashMap<Entity>,
+    ordinals: Range<u32>,
+    output_start: u32,
+    candidate: bool,
+}
+
+impl<'a, BPI: BinnedPhaseItem> PreparedDirectBin<'a, BPI> {
+    fn items(self) -> impl Iterator<Item = (u32, PreparedDirectItem<'a, BPI>)> {
+        let (keys, start, output_start) = (self.keys, self.ordinals.start, self.output_start);
+        self.ordinals
+            .zip(self.entities)
+            .map(move |(ordinal, (&main, &render))| {
+                (
+                    ordinal,
+                    PreparedDirectItem {
+                        keys,
+                        entity: (render, main),
+                        output: output_start + (ordinal - start),
+                    },
+                )
+            })
+    }
 }
 
 impl<BPI: BinnedPhaseItem> BinnedRenderPhase<BPI> {
@@ -166,12 +204,10 @@ impl<BPI: BinnedPhaseItem> BinnedRenderPhase<BPI> {
                 request: None,
                 ready: None,
                 meshes: Vec::new(),
-                items: Vec::new(),
-                candidates: Vec::new(),
+                bins: Vec::new(),
             })
         });
-        capture.items.clear();
-        capture.candidates.clear();
+        capture.bins.clear();
         capture.ready = None;
         capture.generation = NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed);
         capture.request = Some((frame, time, bytes));
@@ -191,7 +227,10 @@ impl<BPI: BinnedPhaseItem> BinnedRenderPhase<BPI> {
     pub fn prepared_direct_capture(&self, frame: u32) -> Option<PreparedDirectCapture<'_, BPI>> {
         let capture = self.direct_capture.as_deref()?;
         let (prepared_frame, elapsed) = capture.ready?;
-        if frame != prepared_frame || !self.multidrawable_meshes.is_empty() {
+        if frame != prepared_frame
+            || !self.multidrawable_meshes.is_empty()
+            || self.unbatchable_meshes.len() != capture.bins.len()
+        {
             return None;
         }
         let BinnedRenderPhaseBatchSets::Direct(batches) = &self.batch_sets else {
@@ -202,7 +241,7 @@ impl<BPI: BinnedPhaseItem> BinnedRenderPhase<BPI> {
         }
         let batchables = batches.len();
         let total = batchables
-            + capture.items.len()
+            + capture.unbatchable_count() as usize
             + self
                 .non_mesh_items
                 .values()
@@ -215,46 +254,6 @@ impl<BPI: BinnedPhaseItem> BinnedRenderPhase<BPI> {
             total,
             elapsed,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pending() -> DirectCapture<u8> {
-        DirectCapture {
-            generation: 7,
-            request: Some((12, Duration::from_secs(1), 4096)),
-            ready: None,
-            meshes: vec![2],
-            items: Vec::new(),
-            candidates: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn direct_capture_keeps_producer_order_and_requires_all_output_slots() {
-        let mut world = World::new();
-        let a = world.spawn_empty().id();
-        let b = world.spawn_empty().id();
-        let mut capture = pending();
-        let time = capture.begin(2).unwrap();
-        capture.assign(time, 0, (a, a.into()), 27, false);
-        capture.assign(time, 1, (b, b.into()), 28, true);
-        capture.finish(time, 2);
-        assert_eq!(capture.ready.unwrap().0, 12);
-        assert_eq!(capture.candidates, [1]);
-        assert_eq!(capture.items[0].output, 27);
-        assert_eq!(capture.items[1].output, 28);
-        capture.invalidate();
-        assert!(capture.ready.is_none());
-
-        let mut missing = pending();
-        let time = missing.begin(2).unwrap();
-        missing.assign(time, 0, (a, a.into()), 27, false);
-        missing.finish(time, 2);
-        assert!(missing.ready.is_none());
     }
 }
 
@@ -274,24 +273,69 @@ impl<'a, BPI: BinnedPhaseItem> PreparedDirectCapture<'a, BPI> {
 
     /// Provisional matches from the selected bins in current prepared order.
     /// The caller still owns material, membership and physical bind validation.
-    pub fn candidates(&self) -> impl Iterator<Item = u32> + '_ {
-        self.capture.candidates.iter().copied()
+    pub fn candidates(&self) -> impl Iterator<Item = (u32, PreparedDirectItem<'_, BPI>)> + '_ {
+        self.bins()
+            .filter(|bin| bin.candidate)
+            .flat_map(PreparedDirectBin::items)
     }
 
-    pub fn entity(&self, index: u32) -> Option<MainEntity> {
-        Some(self.capture.items.get(index as usize)?.entity.1)
+    fn bins(&self) -> impl Iterator<Item = PreparedDirectBin<'_, BPI>> + '_ {
+        self.phase
+            .unbatchable_meshes
+            .iter()
+            .zip(&self.capture.bins)
+            .scan(0, |start, ((keys, stock), capture)| {
+                let ordinals = *start..capture.ordinal_end;
+                *start = capture.ordinal_end;
+                Some(PreparedDirectBin {
+                    keys,
+                    entities: &stock.entities,
+                    ordinals,
+                    output_start: capture.output_start,
+                    candidate: capture.candidate,
+                })
+            })
     }
 
-    pub fn item(&self, index: u32) -> Option<BPI> {
-        let item = self.capture.items.get(index as usize)?;
-        let ((batch, bin), _) = self.phase.unbatchable_meshes.get_index(item.bin as usize)?;
-        Some(BPI::new(
-            batch.clone(),
-            bin.clone(),
-            item.entity,
-            item.output..item.output + 1,
-            PhaseItemExtraIndex::None,
-        ))
+    fn valid_selection(&self, selected: &[u32]) -> bool {
+        selected
+            .last()
+            .is_none_or(|&last| last < self.capture.unbatchable_count())
+            && selected.windows(2).all(|pair| pair[0] < pair[1])
+    }
+
+    /// Visit the selected ordinals in stock order, skipping whole unrelated
+    /// bins. Returns false for an invalid selection or an interrupted visit.
+    pub fn visit_selected<E>(
+        &self,
+        selected: &[u32],
+        mut visit: impl FnMut(BPI) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        if !self.valid_selection(selected) {
+            return Ok(false);
+        }
+        let mut selected = selected.iter().copied().peekable();
+        for bin in self.bins() {
+            let Some(&first) = selected.peek() else {
+                return Ok(true);
+            };
+            let end = bin.ordinals.end;
+            if first >= end {
+                continue;
+            }
+            let mut next = bin.ordinals.start;
+            let mut items = bin.items();
+            while let Some(ordinal) = selected.next_if(|&ordinal| ordinal < end) {
+                let Some((_, item)) = items.nth((ordinal - next) as usize) else {
+                    return Ok(false);
+                };
+                if !visit(item.into_phase_item())? {
+                    return Ok(false);
+                }
+                next = ordinal + 1;
+            }
+        }
+        Ok(selected.peek().is_none())
     }
 
     /// Draw the complementary prepared spans with the normal registered tuples.
@@ -307,10 +351,7 @@ impl<'a, BPI: BinnedPhaseItem> PreparedDirectCapture<'a, BPI> {
     where
         'a: 'w,
     {
-        let count = self.capture.items.len() as u32;
-        if omitted.last().is_some_and(|&last| last >= count)
-            || omitted.windows(2).any(|pair| pair[0] >= pair[1])
-        {
+        if !self.valid_selection(omitted) {
             return Ok(false);
         }
         let mut functions = world.resource::<DrawFunctions<BPI>>().write();
@@ -332,27 +373,213 @@ impl<'a, BPI: BinnedPhaseItem> PreparedDirectCapture<'a, BPI> {
         })? {
             return Ok(false);
         }
-        let mut start = 0;
-        for end in omitted.iter().copied().chain(core::iter::once(count)) {
-            for index in start..end {
-                let Some(item) = self.item(index) else {
-                    return Ok(false);
-                };
-                if !draw(
-                    self.batchables + index as usize,
-                    item,
-                    PreparedBinnedItemKind::Unbatchable,
-                )? {
-                    return Ok(false);
-                }
+        let mut omitted = omitted.iter().copied().peekable();
+        let mut unbatchables = 0;
+        for (ordinal, item) in self.bins().flat_map(PreparedDirectBin::items) {
+            unbatchables += 1;
+            if omitted.next_if_eq(&ordinal).is_some() {
+                continue;
             }
-            start = end + 1;
+            if !draw(
+                self.batchables + ordinal as usize,
+                item.into_phase_item(),
+                PreparedBinnedItemKind::Unbatchable,
+            )? {
+                return Ok(false);
+            }
         }
-        let mut suffix = self.batchables + count as usize;
+        if unbatchables != self.capture.unbatchable_count() || omitted.peek().is_some() {
+            return Ok(false);
+        }
+        let mut suffix = self.batchables + unbatchables as usize;
         self.phase.visit_non_mesh(&mut |item, kind| {
             let result = draw(suffix, item, kind);
             suffix += 1;
             result
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        batching::gpu_preprocessing::GpuPreprocessingMode,
+        render_phase::{BinnedRenderPhaseType, InputUniformIndex, PhaseItem, PhaseItemBatchSetKey},
+    };
+    use bevy_material::labels::DrawFunctionId;
+
+    #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    struct BatchKey;
+
+    impl PhaseItemBatchSetKey for BatchKey {
+        fn indexed(&self) -> bool {
+            false
+        }
+    }
+
+    struct Item {
+        entity: (Entity, MainEntity),
+        range: Range<u32>,
+        extra_index: PhaseItemExtraIndex,
+    }
+
+    impl PhaseItem for Item {
+        fn entity(&self) -> Entity {
+            self.entity.0
+        }
+
+        fn main_entity(&self) -> MainEntity {
+            self.entity.1
+        }
+
+        fn draw_function(&self) -> DrawFunctionId {
+            unreachable!("test visits prepared items without drawing")
+        }
+
+        fn batch_range(&self) -> &Range<u32> {
+            &self.range
+        }
+
+        fn batch_range_mut(&mut self) -> &mut Range<u32> {
+            &mut self.range
+        }
+
+        fn extra_index(&self) -> PhaseItemExtraIndex {
+            self.extra_index.clone()
+        }
+
+        fn batch_range_and_extra_index_mut(
+            &mut self,
+        ) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
+            (&mut self.range, &mut self.extra_index)
+        }
+    }
+
+    impl BinnedPhaseItem for Item {
+        type BatchSetKey = BatchKey;
+        type BinKey = u8;
+
+        fn new(
+            _: BatchKey,
+            _: u8,
+            entity: (Entity, MainEntity),
+            range: Range<u32>,
+            extra_index: PhaseItemExtraIndex,
+        ) -> Self {
+            Self {
+                entity,
+                range,
+                extra_index,
+            }
+        }
+    }
+
+    fn bin(world: &mut World, count: u32, instance_range: Range<u32>) -> UnbatchableBinnedEntities {
+        UnbatchableBinnedEntities {
+            entities: (0..count)
+                .map(|_| (world.spawn_empty().id().into(), world.spawn_empty().id()))
+                .collect(),
+            buffer_indices: UnbatchableBinnedEntityIndexSet::Sparse {
+                instance_range,
+                first_indirect_parameters_index: None,
+            },
+        }
+    }
+
+    fn seal(phase: &mut BinnedRenderPhase<Item>, time: Duration, bytes: usize) {
+        phase.request_direct_capture(12, vec![2, 3], time, bytes);
+        phase
+            .direct_capture
+            .as_deref_mut()
+            .unwrap()
+            .seal(&phase.unbatchable_meshes);
+    }
+
+    #[test]
+    fn direct_capture_keeps_producer_order_and_requires_all_output_slots() {
+        let mut phase = BinnedRenderPhase::<Item>::new(GpuPreprocessingMode::PreprocessingOnly);
+        let mut world = World::new();
+        phase
+            .unbatchable_meshes
+            .insert((BatchKey, 1), bin(&mut world, 2, 14..16));
+        phase
+            .unbatchable_meshes
+            .insert((BatchKey, 2), bin(&mut world, 4, 16..20));
+        phase
+            .unbatchable_meshes
+            .insert((BatchKey, 3), bin(&mut world, 3, 20..23));
+        seal(&mut phase, Duration::from_secs(1), 4096);
+
+        let capture = phase.prepared_direct_capture(12).unwrap();
+        let mut stock = Vec::new();
+        phase
+            .visit_prepared::<()>(&world, |item, _| {
+                stock.push((item.entity, item.range));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(capture.phase_items(), stock.len());
+        let candidates = capture
+            .candidates()
+            .map(|(ordinal, candidate)| {
+                let main = candidate.main_entity();
+                let item = candidate.into_phase_item();
+                assert_eq!(main, item.main_entity());
+                assert_eq!((item.entity, item.range), stock[ordinal as usize]);
+                ordinal
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(candidates, [2, 3, 4, 5, 6, 7, 8]);
+        let mut selected = Vec::new();
+        assert!(
+            capture
+                .visit_selected::<()>(&[1, 3, 5, 8], |item| {
+                    selected.push((item.entity, item.range));
+                    Ok(true)
+                })
+                .unwrap()
+        );
+        assert_eq!(selected, [1, 3, 5, 8].map(|index| stock[index].clone()));
+        for invalid in [&[3, 2][..], &[2, 2], &[9]] {
+            assert!(
+                !capture
+                    .visit_selected::<()>(invalid, |_| unreachable!())
+                    .unwrap()
+            );
+        }
+        assert!(phase.prepared_direct_capture(11).is_none());
+
+        phase.add(
+            BatchKey,
+            1,
+            (world.spawn_empty().id(), stock[0].0.1),
+            InputUniformIndex(0),
+            BinnedRenderPhaseType::UnbatchableMesh,
+        );
+        assert!(phase.prepared_direct_capture(12).is_none());
+        phase
+            .unbatchable_meshes
+            .insert((BatchKey, 2), bin(&mut world, 4, 16..19));
+        seal(&mut phase, Duration::from_secs(1), 4096);
+        assert!(phase.prepared_direct_capture(12).is_none());
+    }
+
+    #[test]
+    fn direct_capture_charges_per_bin_storage_and_enforces_its_deadline() {
+        let mut phase = BinnedRenderPhase::<Item>::new(GpuPreprocessingMode::PreprocessingOnly);
+        let mut world = World::new();
+        phase
+            .unbatchable_meshes
+            .insert((BatchKey, 2), bin(&mut world, 32964, 1..32965));
+        seal(&mut phase, Duration::from_secs(1), 64);
+        let capture = phase.prepared_direct_capture(12).unwrap();
+        assert_eq!(capture.phase_items(), 32964);
+        assert!(capture.allocation_bytes() <= 64);
+
+        seal(&mut phase, Duration::ZERO, 64);
+        assert!(phase.prepared_direct_capture(12).is_none());
+        seal(&mut phase, Duration::from_secs(1), 1);
+        assert!(phase.prepared_direct_capture(12).is_none());
     }
 }

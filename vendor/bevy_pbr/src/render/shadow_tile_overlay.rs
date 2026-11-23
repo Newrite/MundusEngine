@@ -406,16 +406,16 @@ impl PreparedShadowOverlay {
             capture_us: capture.elapsed().as_micros() as u64,
             ..Default::default()
         };
-        for ordinal in capture.candidates() {
-            if start.elapsed() >= cpu_budget {
+        for (ordinal, candidate) in capture.candidates() {
+            // Sample the elapsed deadline periodically and check again before sealing.
+            if census.bin_candidates % 64 == 0 && start.elapsed() >= cpu_budget {
                 return None;
             }
             census.bin_candidates += 1;
-            let entity = capture.entity(ordinal)?;
-            let Some(claim) = source(entity) else {
+            let Some(claim) = source(candidate.main_entity()) else {
                 continue;
             };
-            let item = capture.item(ordinal)?;
+            let item = candidate.into_phase_item();
             census.matched_claims += 1;
             match opaque_draw(world, &view, &item, claim, &commands) {
                 Ok(draw) => {
@@ -530,19 +530,18 @@ impl PreparedShadowOverlay {
             if capture.generation() != retained.capture_generation {
                 return Err(STALE);
             }
-            for &ordinal in &retained.omitted {
+            let current = capture.visit_selected(&retained.omitted, |item| {
                 if started.elapsed() >= target.cpu_budget {
                     return Err(ShadowOverlayError::CpuBudgetExhausted);
                 }
-                let item = capture.item(ordinal).ok_or(STALE)?;
                 let (claim, stamp) = self.draws.get(&item.main_entity()).ok_or(STALE)?;
-                if opaque_draw(world, &self.view, &item, *claim, &commands)
+                Ok(opaque_draw(world, &self.view, &item, *claim, &commands)
                     .ok()
                     .as_ref()
-                    != Some(stamp)
-                {
-                    return Err(STALE);
-                }
+                    == Some(stamp))
+            })?;
+            if !current {
+                return Err(STALE);
             }
             Some(capture)
         } else {
