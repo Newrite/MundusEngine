@@ -28,7 +28,7 @@ const GRANT: DonorReadGrant = DonorReadGrant {
     max_buffer_bytes: 4096,
 };
 
-fn world() -> WorldIndex {
+pub(super) fn world() -> WorldIndex {
     let bounds = Bounds {
         min: [-2.0; 3],
         max: [2.0; 3],
@@ -84,7 +84,7 @@ fn world() -> WorldIndex {
     }
 }
 
-fn files(root: &Path) {
+pub(super) fn files(root: &Path) {
     let mut model = Vec::new();
     for (z, indices) in [
         (0.0f32, &[0u32, 1, 2, 0, 2, 1][..]),

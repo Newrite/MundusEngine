@@ -1,5 +1,7 @@
 //! Effective authored inputs for a compact planar donor build.
 
+pub mod geometry;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
