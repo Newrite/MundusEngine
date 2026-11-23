@@ -126,7 +126,13 @@ fn capture(world: &mut World) {
         let written = || -> std::io::Result<()> {
             let mut out = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&path)?);
             writeln!(out, "flight_row={row} mesh_frame={mesh_frame} producer={view:?} bound_draws={total} variants={}", receipts.len())?;
-            let paired_digest = paired.map(|(_, indices)| blake3::hash(bytemuck::cast_slice(indices.as_ref())));
+            let paired_digest = paired.map(|(_, indices)| {
+                let mut digest = blake3::Hasher::new();
+                for index in indices.iter() {
+                    digest.update(&index.to_le_bytes());
+                }
+                digest.finalize()
+            });
             for receipt in receipts {
                 let tail = &receipt.tail;
                 let mesh = &receipt.mesh;

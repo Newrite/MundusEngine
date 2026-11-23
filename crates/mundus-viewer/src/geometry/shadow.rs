@@ -36,7 +36,7 @@ struct ShadowView {
 pub(super) struct ShadowAllocation {
     pub(super) loaded: Loaded,
     view: Option<ShadowView>,
-    idle: bool,
+    pub(super) idle: bool,
 }
 
 #[derive(Default)]

@@ -10,7 +10,7 @@ use crate::environment;
 use crate::texture::SubjectBounds;
 mod demand;
 use crate::{
-    Pilot, SceneIndex,
+    ModelSlots, Pilot, SceneIndex,
     config::{
         DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US, DEFAULT_STATIC_MESH_BATCH_CELL_METERS, ExteriorView,
     },
