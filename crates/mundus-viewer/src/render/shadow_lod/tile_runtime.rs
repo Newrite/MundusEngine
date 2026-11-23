@@ -94,6 +94,10 @@ pub(super) fn install_restored_receiver(app: &mut App, settings: CookedShadowUpl
     }
 }
 
+pub(super) fn install_shadow_tail_requests(render: &mut SubApp) {
+    early::install_shadow_tail_requests(render);
+}
+
 fn install_early_receiver(
     app: &mut App,
     settings: CookedShadowUpload,
