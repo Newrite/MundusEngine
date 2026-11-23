@@ -2146,7 +2146,19 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
 
         // Prepare unbatchables.
 
-        for (key, unbatchables) in &mut phase.unbatchable_meshes {
+        let (bins, requested) = (&mut phase.unbatchable_meshes, &mut phase.direct_capture);
+        let mut capture = requested.as_deref_mut().and_then(|capture| {
+            if !no_indirect_drawing || gpu_occlusion_culling {
+                return None;
+            }
+            let total = bins.values().map(|bin| bin.entities.len()).sum();
+            let started = capture.begin(total)?;
+            Some((capture, started, total))
+        });
+        for (bin, (key, unbatchables)) in bins.iter_mut().enumerate() {
+            let candidate = capture
+                .as_ref()
+                .is_some_and(|(capture, _, _)| capture.matches(&key.1));
             // Allocate the indirect parameters if necessary.
             let mut indirect_parameters_offset = if no_indirect_drawing {
                 None
@@ -2166,9 +2178,12 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
                 )
             };
 
-            for main_entity in unbatchables.entities.keys() {
-                let Some(input_index) = GFBD::get_binned_index(&system_param_item, *main_entity)
+            for (&main_entity, &render_entity) in &unbatchables.entities {
+                let Some(input_index) = GFBD::get_binned_index(&system_param_item, main_entity)
                 else {
+                    if let Some((capture, _, _)) = &mut capture {
+                        capture.missing_output();
+                    }
                     continue;
                 };
                 let output_index = data_buffer.add() as u32;
@@ -2206,6 +2221,11 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
                     );
                     *indirect_parameters_index += 1;
                 } else {
+                    if let Some((capture, started, _)) = &mut capture {
+                        capture.assign(
+                            *started, bin, (render_entity, main_entity), output_index, candidate,
+                        );
+                    }
                     work_item_buffer.push(
                         key.0.indexed(),
                         PreprocessWorkItem {
@@ -2221,6 +2241,9 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
                         });
                 }
             }
+        }
+        if let Some((capture, started, total)) = capture {
+            capture.finish(started, total);
         }
 
         // Prepare batchables.

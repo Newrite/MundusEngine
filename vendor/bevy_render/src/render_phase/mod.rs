@@ -24,6 +24,7 @@
 //! The [`Draw`] function trait can either be implemented directly or such a function can be
 //! created by composing multiple [`RenderCommand`]s.
 
+mod direct_capture;
 mod draw;
 mod draw_outcomes;
 mod draw_state;
@@ -36,6 +37,7 @@ use bevy_platform::collections::{HashMap, hash_map::Entry};
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
 pub use draw::*;
+pub use direct_capture::PreparedDirectCapture;
 pub use draw_outcomes::PreparedDrawOutcomes;
 pub use draw_state::*;
 use encase::ShaderType;
@@ -168,6 +170,8 @@ where
     /// The gpu preprocessing mode configured for the view this phase is associated
     /// with.
     gpu_preprocessing_mode: GpuPreprocessingMode,
+
+    pub(crate) direct_capture: Option<Box<direct_capture::DirectCapture<BPI::BinKey>>>,
 }
 
 /// Position of a prepared item in the stock binned traversal.
@@ -1080,6 +1084,7 @@ where
         input_uniform_index: InputUniformIndex,
         mut phase_type: BinnedRenderPhaseType,
     ) {
+        self.invalidate_direct_capture();
         // If the user has overridden indirect drawing for this view, we need to
         // force the phase type to be batchable instead.
         if self.gpu_preprocessing_mode == GpuPreprocessingMode::PreprocessingOnly
@@ -1482,6 +1487,7 @@ where
     }
 
     pub fn prepare_for_new_frame(&mut self) {
+        self.invalidate_direct_capture();
         self.batch_sets.clear();
 
         for unbatchable_bin in self.unbatchable_meshes.values_mut() {
@@ -1505,6 +1511,7 @@ where
     ///
     /// If doing so makes the bin empty, this method removes the bin as well.
     pub fn remove(&mut self, main_entity: MainEntity) {
+        self.invalidate_direct_capture();
         let Some(cached_binned_entity) = self.cached_entity_bin_keys.remove(&main_entity) else {
             return;
         };
@@ -1620,6 +1627,7 @@ where
                 GpuPreprocessingMode::None => BinnedRenderPhaseBatchSets::DynamicUniforms(vec![]),
             },
             cached_entity_bin_keys: MainEntityHashMap::default(),
+            direct_capture: None,
             gpu_preprocessing_mode: gpu_preprocessing,
         }
     }

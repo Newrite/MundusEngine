@@ -19,9 +19,9 @@ use bevy::{
     light::ShadowFilteringMethod,
     pbr::{
         ExtractedDirectionalLight, LightEntity, PrepareStaticMeshInstances, PreparedShadowOverlay,
-        ShadowOverlayError, ShadowOverlayTarget, ShadowOverlayView, StaticMeshInstanceBuffers,
-        StaticMeshInstances, StaticSunTileBindings, ViewLightEntities, ViewShadowBindings,
-        check_views_need_specialization, prepare_mesh_view_bind_groups,
+        Shadow, ShadowBinKey, ShadowOverlayError, ShadowOverlayTarget, ShadowOverlayView,
+        StaticMeshInstanceBuffers, StaticMeshInstances, StaticSunTileBindings, ViewLightEntities,
+        ViewShadowBindings, check_views_need_specialization, prepare_mesh_view_bind_groups,
         prepare_preprocess_bind_groups,
     },
     prelude::*,
@@ -29,13 +29,14 @@ use bevy::{
         Extract, ExtractSchedule, Render, RenderSystems,
         camera::{ExtractedCamera, TemporalJitter},
         diagnostic::RawGpuPassSpans,
+        render_phase::ViewBinnedRenderPhases,
         render_resource::{
             BufferInitDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, Texture,
             TextureDescriptor, TextureDimension, TextureFormat, TextureId, TextureUsages,
             TextureView, TextureViewDescriptor, TextureViewDimension,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
-        view::ExtractedView,
+        view::{ExtractedView, RetainedViewEntity},
     },
 };
 use std::{
@@ -56,6 +57,8 @@ pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
         retiring: None,
         rejected: None,
         claims: CookedGroupProofs::default(),
+        capture_views: [None, None],
+        capture_atlas: None,
         revoke_for_proof: std::env::var_os("MUNDUS_STATIC_SUN_OPTICAL_REVOKE").as_deref()
             == Some(std::ffi::OsStr::new("1")),
     });
@@ -66,6 +69,9 @@ pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
             declare_view_layout
                 .after(RenderSystems::ExtractCommands)
                 .before(check_views_need_specialization),
+            request_retained_phases
+                .after(RenderSystems::PhaseSort)
+                .before(RenderSystems::PrepareResourcesBatchPhases),
             prepare_comparison
                 .in_set(RenderSystems::PrepareBindGroups)
                 .after(PrepareStaticMeshInstances)
@@ -91,6 +97,8 @@ struct Optics {
     retiring: Option<Retiring>,
     rejected: Option<&'static str>,
     claims: CookedGroupProofs,
+    capture_views: [Option<RetainedViewEntity>; 2],
+    capture_atlas: Option<(u64, TextureId)>,
     revoke_for_proof: bool,
 }
 
@@ -117,8 +125,9 @@ fn collect_claims(
     let Some(pages) = stream.cooked_shadow_pages(space, scene.room, &scene.placements, eye) else {
         return;
     };
-    let memory_budget =
+    let spare =
         u64::from(upload.settings.packet_bytes.get()).saturating_sub(arena.payloads.bytes());
+    let memory_budget = spare - 2 * capture_bytes(spare) as u64;
     let time_budget = Duration::from_micros(u64::from(lane.policy.membership_budget_us.get()));
     let start = Instant::now();
     lane.claims.publish(
@@ -135,6 +144,58 @@ fn collect_claims(
         elapsed_us = start.elapsed().as_micros() as u64,
         "current cooked sun opaque group proofs"
     );
+}
+
+fn capture_bytes(spare_packet_bytes: u64) -> usize {
+    // Charge both request views inside the existing spare packet capacity.
+    (spare_packet_bytes / 4).min(2 << 20) as usize
+}
+
+fn request_retained_phases(world: &mut World) {
+    let lane = world.resource::<Optics>();
+    let previous = lane.capture_views;
+    let inputs = (|| {
+        let upload = world.resource::<Upload>();
+        if lane.capture_atlas != Some(upload.producer.as_ref()?.identity())
+            || upload.current_rays.is_none()
+            || upload.current_rays != upload.projected_rays
+            || lane.claims.count() == 0
+        {
+            return None;
+        }
+        let (views, _) = directional_pair(world, lane.eye?, upload.eye?, upload.sun?).ok()?;
+        let spare = u64::from(upload.settings.packet_bytes.get())
+            .saturating_sub(upload.resident.as_ref()?.payloads.bytes());
+        let bytes = capture_bytes(spare);
+        let time = Duration::from_micros(u64::from(lane.policy.prepare_budget_us.get())) / 2;
+        let bins = lane
+            .claims
+            .confirmed_meshes()
+            .map(|mesh| ShadowBinKey {
+                asset_id: mesh.untyped(),
+            })
+            .collect::<Vec<_>>();
+        (!bins.is_empty()).then_some((views, bytes, time, bins))
+    })();
+    let next = inputs.as_ref().map_or([None, None], |(views, ..)| {
+        views.each_ref().map(|view| Some(view.retained))
+    });
+    let mut phases = world.resource_mut::<ViewBinnedRenderPhases<Shadow>>();
+    for old in previous.into_iter().flatten() {
+        if !next.contains(&Some(old))
+            && let Some(phase) = phases.get_mut(&old)
+        {
+            phase.release_direct_capture();
+        }
+    }
+    if let Some((views, bytes, time, bins)) = inputs {
+        for view in views {
+            if let Some(phase) = phases.get_mut(&view.retained) {
+                phase.request_direct_capture(view.frame, bins.clone(), time, bytes);
+            }
+        }
+    }
+    world.resource_mut::<Optics>().capture_views = next;
 }
 
 struct Overlay {
@@ -261,6 +322,7 @@ fn prepare_frame(
     eye: Entity,
 ) -> Result<(StaticSunTileBindings, ReceiverFrame), &'static str> {
     let started = Instant::now();
+    lane.capture_atlas = None;
     let budget = Duration::from_micros(u64::from(lane.policy.prepare_budget_us.get()));
     let queue = world.resource::<RenderQueue>();
     let device = world.resource::<RenderDevice>();
@@ -337,6 +399,23 @@ fn prepare_frame(
     let (depth, table) = producer
         .receiver(&footprint, arena, upload.submission, table_bytes as usize)
         .ok_or("guarded receiver footprint contains pending rows")?;
+    lane.capture_atlas = Some(atlas);
+    let phases = world.resource::<ViewBinnedRenderPhases<Shadow>>();
+    let capture_elapsed = views
+        .iter()
+        .try_fold(Duration::ZERO, |total, view| {
+            Some(
+                total
+                    + phases
+                        .get(&view.retained)?
+                        .prepared_direct_capture(view.frame)?
+                        .elapsed(),
+            )
+        })
+        .ok_or("current direct C2/C3 preparation receipt is unavailable")?;
+    let budget = budget
+        .checked_sub(capture_elapsed)
+        .ok_or("paired direct ranges consumed the CPU preparation allowance")?;
     if started.elapsed() >= budget {
         return Err("receiver table CPU preparation exceeded its time budget");
     }
@@ -346,7 +425,7 @@ fn prepare_frame(
     }
     let models = world.resource::<StaticMeshInstanceBuffers>();
     let make_pass = |view: &ShadowOverlayView| {
-        PreparedShadowOverlay::prepare(
+        PreparedShadowOverlay::prepare_retained(
             world,
             view.view,
             atlas.0,

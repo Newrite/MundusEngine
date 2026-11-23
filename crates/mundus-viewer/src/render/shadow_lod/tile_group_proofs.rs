@@ -108,6 +108,15 @@ impl CookedGroupProofs {
         if self.active { self.proofs.len() } else { 0 }
     }
 
+    pub fn confirmed_meshes(&self) -> impl Iterator<Item = AssetId<Mesh>> + '_ {
+        self.meshes
+            .entries
+            .values()
+            .filter_map(|&(mesh, revision)| {
+                (self.active && revision == self.meshes.current_revision).then_some(mesh)
+            })
+    }
+
     /// Lookup follows the prepared phase item's current physical group. A saved
     /// page recipe does not by itself admit a different model or streamed LOD.
     pub fn claim(
