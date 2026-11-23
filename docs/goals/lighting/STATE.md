@@ -2056,3 +2056,28 @@ mixed stock alpha D32, `ce47f7c`–`c471e44` для
 `4d1b55b` для paged alpha admission и native HDR.
 Alpha input preflight прошёл для сохранённых пяти
 packs. Native проверка этих исходников в очереди.
+
+В повторной focused tiled AO серии A2–B–A3 все
+три запуска дали 45/50 foreground samples и
+полный баланс replay. Reconstruct p95
+0,14029/0,14131 → 0,13210/0,13210 →
+0,14029/0,14029 мс. Dedicated p95 у B
+0,27238/0,28365 мс, в пределах разброса A.
+Inclusive у B 0,46336/0,52787 мс, статус
+`unresolved_repeat_spread`. Опция остаётся
+экспериментальной.
+[Focused comparison](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/ao-tiled-aba/focused-comparison.json).
+
+В `6be9c08` retirement held atlas сохраняет
+фактический eye/probe/atlas/texture/view от последнего
+активного pre-camera frame. Тот же render frame
+после revoke проверяется на ноль active aliases,
+включая случаи, когда albedo уже убрал биндинг.
+`1eca1d3` удаляет orphaned spot shadow view при
+исчезновении extracted light и привязывает receipt
+к существующей live phase. `d9ac447` завершает fog
+движение у видимой кромки стены вне обоих световых
+конусов. Три положительных spot отчёта и отрицательная
+fog проверка сохранены. Нужно повторить motion и
+fog на следующем release.
+[Local spot audit](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/local-spot-optical/audit).
