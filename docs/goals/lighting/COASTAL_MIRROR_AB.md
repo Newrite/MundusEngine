@@ -8,8 +8,9 @@ The lowest reusable cohort is the currently executing, individually prepared dir
 
 The older Coastal main-eye optical checkpoint at row 704 found 17,078 opaque rigid descriptors, 15,803 masked rigid descriptors, 6,991 opaque batchable descriptors, and 5,170 masked batchable descriptors. These describe the main eye's prepared workload. The sea-facing mirror has a separate phase, light frustum, and effective stock geometry. The current sea-still timing did not record its phase cardinality or material classes. [Main-eye checkpoint](../../../artifacts/lighting/shadows/optical-c2c3/B-261123-103345-245/still.casters.json).
 
-The opt-in census pairs two records for one actual pass per far cascade:
+The opt-in census associates these records with the current mirror frame:
 
+- `mirror_receiver_census` runs once at C2 and classifies the mirror's forward opaque and masked bins and any enabled deferred bins. `selected` identifies the viewer's exact streamed terrain material type. `missing`, `other` and an incomplete scan leave the receiver cohort unresolved. The census shares the C2 CPU allowance and only counts queue membership.
 - `mirror_depth_census` classifies the prepared phase before drawing. It includes the receiver-bound result, alpha mode and standard-material subsets, prepared batchable and unbatchable item counts, and exact effective index work for the individually qualified direct groups. A timed-out scan describes the inspected prefix. The queue may still skip a classified item, and an issued draw can cover zero fragments.
 - `mirror_stock_shadow_receipt` records the physical depth load, scissor, issued commands and draw outcomes after the stock encoder's submitted work completes. Match both records by numeric `frame`, `shadow_view`, `camera`, `cascade`, and `revision`. Find the same `app_frame` and camera generation in the raw frame and per-view CSVs. Check the queue ID, submission ID, render serial, and pass within the camera interval. Only the retention issuer's content keys and completed private copy can authorize cross-frame reuse.
 

@@ -24,6 +24,7 @@ use bevy_render::{
     texture::GpuImage,
     view::ExtractedView,
 };
+use std::any::TypeId;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -49,8 +50,15 @@ pub struct PlanarDepthRetention {
     limit: u64,
     max_copy_ns: u64,
     estimated_ns_per_kib: u32,
-    census: Option<(Instant, Duration)>,
+    census: Option<Census>,
     bank: Arc<Mutex<Bank>>,
+}
+
+#[derive(Clone, Copy)]
+struct Census {
+    after: Instant,
+    budget: Duration,
+    receiver_material: (TypeId, &'static str),
 }
 
 impl PlanarDepthRetention {
@@ -90,11 +98,13 @@ impl PlanarDepthRetention {
         }
     }
 
-    /// Record one bounded prepared-phase census per cascade once the delay has elapsed.
-    pub fn with_census(mut self, delay: Duration, budget: Duration) -> Self {
-        self.census = Instant::now()
-            .checked_add(delay)
-            .map(|start| (start, budget));
+    /// Record one bounded census per far cascade and classify its current mirror queue.
+    pub fn with_census<M: crate::Material>(mut self, delay: Duration, budget: Duration) -> Self {
+        self.census = Instant::now().checked_add(delay).map(|after| Census {
+            after,
+            budget,
+            receiver_material: (TypeId::of::<M>(), core::any::type_name::<M>()),
+        });
         self
     }
 
