@@ -752,7 +752,7 @@ fn start_page(
         Some(placements.map(|placements| {
             let batch_started = Instant::now();
             let batches = batches::BatchPlan::build(
-                &placements,
+                &placements.records,
                 &world,
                 &slots,
                 settings.origin,

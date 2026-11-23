@@ -558,7 +558,7 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
     let slot = slots.meshes["sculpture"];
     let mut prepared = prepare(scene, space.bounds, false, &index, slots).unwrap();
     prepared.static_batches = batches::BatchPlan::build(
-        &prepared.placements,
+        &prepared.placements.records,
         &index,
         slots,
         [0.; 3],

@@ -10,10 +10,15 @@ use super::{
     tile_transfer::WriteBudget,
     tile_upload::{ArenaUploader, CasterArena},
 };
-use crate::{Pilot, config::CookedShadowUpload, stream::Stream};
+use crate::{
+    Pilot, SceneIndex,
+    config::CookedShadowUpload,
+    stream::{BatchPlan, Stream},
+};
 use bevy::{
     core_pipeline::{Core3d, Core3dSystems},
     diagnostic::FrameCount,
+    pbr::StaticMeshInstances,
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
@@ -23,7 +28,7 @@ use bevy::{
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
-use mundus_world::PlacementPages;
+use mundus_world::{Placement, PlacementPages};
 use std::{
     sync::{
         Arc, Mutex,
@@ -127,6 +132,8 @@ fn prepare_scene(
     surface: Option<Res<Surface>>,
     pilot: Res<Pilot>,
     stream: Res<Stream>,
+    index: Res<SceneIndex>,
+    device: Option<Res<RenderDevice>>,
     transforms: Query<&GlobalTransform>,
     mut build: ResMut<Build>,
 ) {
@@ -209,18 +216,40 @@ fn prepare_scene(
         return;
     };
     let settings = build.settings;
+    let opaque = settings
+        .raster
+        .and_then(|raster| raster.receiver)
+        .filter(|receiver| receiver.replace_stock_c3);
+    if opaque.is_some() && device.is_none() {
+        return;
+    }
     build.attempted = Some(wanted.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let source = wanted.placements.clone();
     let direction = rays.map(f64::from);
     let variants = super::depth_probe::arena_mesh_variants();
-    let opaque = settings
-        .raster
-        .and_then(|raster| raster.receiver)
-        .filter(|receiver| receiver.replace_stock_c3);
     let mesh_ids = build.mesh_ids.clone();
+    let slots = index.2.clone();
+    let capacity = device.as_deref().map_or(0, StaticMeshInstances::capacity);
+    let cell = stream.static_mesh_batch_cell_meters;
+    let bytes = stream.static_mesh_batch_gpu_bytes;
     let task = IoTaskPool::get().spawn(async move {
+        // Warm against the configured ceiling. Live page reservations can be
+        // smaller, so the current stock proof still has to cover every writer.
+        let batch_ordinals = |records: &[Placement]| {
+            let (_, world) = source.source();
+            BatchPlan::build(
+                records,
+                world,
+                &slots,
+                source.space().bounds.min,
+                cell,
+                capacity,
+                bytes,
+            )
+            .into_ordinals()
+        };
         let grid = TileGrid::new(
             direction,
             settings.texel_meters,
@@ -229,7 +258,7 @@ fn prepare_scene(
         )
         .map_err(|_| ArenaError::Capacity)?;
         build_caster_upload(
-            source,
+            source.clone(),
             Arc::new(grid),
             3,
             ArenaLimits {
@@ -243,6 +272,7 @@ fn prepare_scene(
                 pages: receiver
                     .replacement_pages
                     .map(|bounds| [bounds.min, bounds.max]),
+                batch_ordinals: &batch_ordinals,
             }),
             &worker_cancel,
         )
