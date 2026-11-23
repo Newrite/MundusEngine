@@ -133,6 +133,40 @@ fn request(world: &mut World) {
     else {
         return;
     };
+    // A different real layer of the same stock texture cannot satisfy this producer identity.
+    let other = views
+        .iter(world)
+        .find_map(|entity| {
+            let sibling = ShadowOverlayView::current(world, entity)?;
+            (sibling.retained.auxiliary_entity == target.retained.auxiliary_entity
+                && sibling.retained.main_entity == target.retained.main_entity
+                && sibling.stock_texture == target.stock_texture
+                && sibling.layer != target.layer)
+                .then(|| {
+                    world
+                        .get::<ShadowView>(entity)
+                        .unwrap()
+                        .depth_attachment
+                        .clone()
+                })
+        })
+        .expect("a second physical far cascade");
+    let original = std::mem::replace(
+        &mut world
+            .get_mut::<ShadowView>(target.view)
+            .unwrap()
+            .depth_attachment,
+        other,
+    );
+    assert!(ShadowOverlayView::current(world, target.view).is_none());
+    world
+        .get_mut::<ShadowView>(target.view)
+        .unwrap()
+        .depth_attachment = original;
+    assert_eq!(
+        ShadowOverlayView::current(world, target.view).as_ref(),
+        Some(&target)
+    );
     let (skip, noop) = {
         let commands = world.resource::<DrawFunctions<Shadow>>().read();
         (commands.id::<SkipControl>(), commands.id::<()>())

@@ -27,7 +27,7 @@ use bevy_render::{
         PipelineCache, PrimitiveTopology, RenderPassDepthStencilAttachment, RenderPassDescriptor,
         RenderPassTimestampWrites, RenderPipelineId, StoreOp, Texture, TextureAspect,
         TextureDimension, TextureId, TextureUsages, TextureView, TextureViewDescriptor,
-        TextureViewDimension,
+        TextureViewDimension, TextureViewId,
     },
     renderer::{RenderContext, RenderDevice},
     sync_world::{MainEntity, MainEntityHashMap},
@@ -44,6 +44,8 @@ use std::time::Instant;
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DirectionalShadowLayer {
     pub stock_texture: TextureId,
+    /// The exact one-layer view constructed from the stock array for this frame.
+    pub attachment: TextureViewId,
     pub layer: u32,
     pub light_index: u32,
     pub frame: u32,
@@ -72,7 +74,12 @@ impl ShadowOverlayView {
     /// Snapshot the stock layout after `prepare_lights` in `CreateViews`.
     /// A snapshot alone does not establish that the phase can be replayed.
     pub fn current(world: &World, view: Entity) -> Option<Self> {
-        world.get::<ShadowView>(view)?;
+        let shadow = world.get::<ShadowView>(view)?;
+        let bevy_render::texture::DepthStencilViews::DepthOnly { depth_view } =
+            &shadow.depth_attachment.depth_stencil_views
+        else {
+            return None;
+        };
         let LightEntity::Directional {
             light_entity,
             cascade_index,
@@ -86,7 +93,8 @@ impl ShadowOverlayView {
         let [x, y, width, height] = view_data.viewport.to_array();
         let clip = view_data.clip_from_world?;
         let retained = view_data.retained_view_entity;
-        if layer.frame != world.get_resource::<FrameCount>()?.0
+        if depth_view.id() != layer.attachment
+            || layer.frame != world.get_resource::<FrameCount>()?.0
             || !layer.direct
             || layer.occlusion_culling
             || !matches!(*cascade_index, 2 | 3)
