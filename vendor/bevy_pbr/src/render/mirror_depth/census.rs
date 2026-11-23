@@ -1,5 +1,8 @@
 use super::*;
-use crate::{PreparedMaterial, RenderMaterialInstances, StandardMaterial};
+use crate::{
+    PreparedMaterial, RenderMaterialInstances, StandardMaterial,
+    opaque_snapshot::planar_donors::observe_receiver_queue,
+};
 use bevy_material::AlphaMode;
 use bevy_render::erased_render_asset::ErasedRenderAssets;
 use std::any::TypeId;
@@ -13,8 +16,12 @@ pub(in crate::render) fn observe_stock(
     subview: u32,
     phase: &BinnedRenderPhase<Shadow>,
 ) -> Option<(ShadowOverlayView, u64)> {
-    let (_, capture, owner, bindings, camera, ..) = mirror;
-    let (after, budget) = owner.census?;
+    let (render_camera, capture, owner, bindings, camera, ..) = mirror;
+    let Census {
+        after,
+        budget,
+        receiver_material: (material_type, material_name),
+    } = owner.census?;
     let start = Instant::now();
     if start < after || !matches!(subview, 2 | 3) {
         return None;
@@ -34,6 +41,28 @@ pub(in crate::render) fn observe_stock(
     }
     bank.census_done[slot] = true;
     drop(bank);
+    if slot == 0 {
+        let result = observe_receiver_queue(
+            world,
+            render_camera,
+            camera.retained_view_entity,
+            material_type,
+            || start.elapsed() < budget,
+        );
+        tracing::info!(
+            frame = view.frame,
+            camera = capture.0.mirror.to_bits(),
+            revision = capture.0.revision,
+            complete = result.complete,
+            material_name,
+            selected = result.selected,
+            standard = result.standard,
+            other = result.other,
+            missing = result.missing,
+            elapsed_us = start.elapsed().as_micros() as u64,
+            "mirror_receiver_census"
+        );
+    }
     let materials = world.get_resource::<RenderMaterialInstances>();
     let prepared = world.get_resource::<ErasedRenderAssets<PreparedMaterial>>();
     let (mut opaque, mut mask, mut other, mut non_mesh, mut missing) =

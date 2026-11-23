@@ -383,7 +383,7 @@ fn update_capture(
                     None => bevy::pbr::PlanarDepthRetention::new(limit, us, ns),
                 };
                 if let Some(census) = census {
-                    depth = depth.with_census(
+                    depth = depth.with_census::<bevy_wilderness::streamed::SurfaceMaterial>(
                         std::time::Duration::from_millis(census.delay_ms),
                         std::time::Duration::from_micros(u64::from(census.max_cpu_us.get())),
                     );

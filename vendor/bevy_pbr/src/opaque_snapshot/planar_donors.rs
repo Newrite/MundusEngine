@@ -452,6 +452,65 @@ fn complete<I: BinnedPhaseItem>(
     })
 }
 
+/// Material classes of the current mirror queue. These counts are diagnostics,
+/// never evidence that a material's draw can use a receiver bound.
+pub(crate) struct ReceiverCensus {
+    pub complete: bool,
+    pub standard: usize,
+    pub selected: usize,
+    pub other: usize,
+    pub missing: usize,
+}
+
+pub(crate) fn observe_receiver_queue(
+    world: &World,
+    camera: Entity,
+    view: RetainedViewEntity,
+    selected: TypeId,
+    before_deadline: impl Fn() -> bool,
+) -> ReceiverCensus {
+    let materials = world.resource::<RenderMaterialInstances>();
+    let mut result = ReceiverCensus {
+        complete: false,
+        standard: 0,
+        selected: 0,
+        other: 0,
+        missing: 0,
+    };
+    let mut visit = |entity| {
+        if !before_deadline() {
+            return false;
+        }
+        match materials.mesh_material(entity).map(|asset| asset.type_id()) {
+            Some(material) if material == TypeId::of::<StandardMaterial>() => result.standard += 1,
+            Some(material) if material == selected => result.selected += 1,
+            Some(_) => result.other += 1,
+            None => result.missing += 1,
+        }
+        true
+    };
+    fn count<I: BinnedPhaseItem>(
+        world: &World,
+        view: RetainedViewEntity,
+        visit: &mut impl FnMut(MainEntity) -> bool,
+    ) -> bool {
+        let phase = world
+            .get_resource::<ViewBinnedRenderPhases<I>>()
+            .and_then(|phases| phases.get(&view));
+        complete(phase, |_, _, entity, _| visit(entity))
+    }
+    let deferred = world
+        .get::<bevy_core_pipeline::prepass::DeferredPrepass>(camera)
+        .is_some();
+    let complete = count::<Opaque3d>(world, view, &mut visit)
+        && count::<AlphaMask3d>(world, view, &mut visit)
+        && (!deferred
+            || (count::<Opaque3dDeferred>(world, view, &mut visit)
+                && count::<AlphaMask3dDeferred>(world, view, &mut visit)));
+    result.complete = complete;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,6 @@
 //! A current-view opaque color/depth input for forward transparent materials.
 pub(crate) mod planar_shadow_bounds;
-mod planar_donors;
+pub(crate) mod planar_donors;
 pub use planar_donors::PlanarDonorBudget;
 pub(crate) mod planar_shadows;
 pub use planar_shadows::{PlanarDonorReport, PlanarShadowFootprints, PlanarSurfaceShadows};
