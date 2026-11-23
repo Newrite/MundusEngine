@@ -1,0 +1,378 @@
+[
+  {
+    "branch": "work/coastal-highlands-assets",
+    "original": "4e8a665058cdfd5411d1d3f7f4dd6e1797fa059c",
+    "integrated": "2a6e50b429c2545abbe0209e8938c8257aa6cd64",
+    "subject": "Build original Coastal Highlands foliage and escarpment assets in Blender",
+    "original_patch_id": "53c5fd81109aa2bc2dc2398c9b525301740a49ec",
+    "integrated_patch_id": "53c5fd81109aa2bc2dc2398c9b525301740a49ec",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/coastal-highlands-assets",
+    "original": "fbf12b906e07500f8c169f9290c9c623e128cc10",
+    "integrated": "3a36237e93b5dc2bab913feb9db141516917324c",
+    "subject": "Author continental biome vegetation and native-resolution mountain assets",
+    "original_patch_id": "0f8e925da3beeca9c58bed4fc66e9aa081b0fd29",
+    "integrated_patch_id": "0f8e925da3beeca9c58bed4fc66e9aa081b0fd29",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/coastal-highlands-continental",
+    "original": "4259fc8f1f9635406c173bb684ce77d511027b18",
+    "integrated": "974b5f23622a7b5839b6ed459e143c2d112588db",
+    "subject": "Generate the Coastal Highlands V7 scene",
+    "original_patch_id": "1ee7bd382c834d125d9413a016d116b522bb76a5",
+    "integrated_patch_id": "1ee7bd382c834d125d9413a016d116b522bb76a5",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/coastal-highlands-continental",
+    "original": "7eee95053c92330948b505abaf86e6d8730217fc",
+    "integrated": "b8d063607a31c1e7f3e515094eeb1d8c181c00f9",
+    "subject": "Frame Coastal Highlands from a downhill meadow",
+    "original_patch_id": "18117881c1975d0527d47a5340ea0943d73392c3",
+    "integrated_patch_id": "18117881c1975d0527d47a5340ea0943d73392c3",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/coastal-highlands-continental",
+    "original": "d372210fa3407537258356881d147f5c338cc075",
+    "integrated": "7597d5b1302f08fba54c4f8c5c72922e0dbff7ac",
+    "subject": "Carry the Coastal Highlands sea across the horizon",
+    "original_patch_id": "71352b6c5e1c16b271abf38f24443b9f94ee9e87",
+    "integrated_patch_id": "71352b6c5e1c16b271abf38f24443b9f94ee9e87",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/coastal-highlands-continental",
+    "original": "d0a0d1f6ebdbe231407237a0b96e91ef2883c51b",
+    "integrated": "769c66d36a1adbec674429589fafaae17f1c4f24",
+    "subject": "Author continental-scale Coastal Highlands",
+    "original_patch_id": "762f5785bb58f99fba5d83f7492b7d35d14ae14b",
+    "integrated_patch_id": "762f5785bb58f99fba5d83f7492b7d35d14ae14b",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/coastal-highlands-continental",
+    "original": "39e947248cc71069f6b8e4604b40a1c359002ed0",
+    "integrated": "5a40a0fe64150fb4d9ab3f5e2c71f59fb0d880ba",
+    "subject": "Seat Coastal Highlands ridge outcrops on terrain",
+    "original_patch_id": "3defc7d82955525a8dc2e840d5ef2ea38d98a07b",
+    "integrated_patch_id": "3defc7d82955525a8dc2e840d5ef2ea38d98a07b",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/exterior-stress-corpus",
+    "original": "53844787bff7280e937cdbb8f1ada9f0be74ea1d",
+    "integrated": "88d7b9ef099400763a0ff855f34795118c44789a",
+    "subject": "Add deterministic exterior streaming stress corpus",
+    "original_patch_id": "eaa34e67a8fc0a632365a18dcabcfc497076f1f9",
+    "integrated_patch_id": "eaa34e67a8fc0a632365a18dcabcfc497076f1f9",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/grass-patch-index",
+    "original": "c9c42524619dfbab971f4a46ae7f30c5d20a1a96",
+    "integrated": "5e9d395ffa4be4b3d103b2677a6406335caf4130",
+    "subject": "Index terrain page grass overlaps in authored order",
+    "original_patch_id": "1a6e1515ac8a78e9876eefdf6d13c763219bc14f",
+    "integrated_patch_id": "1a6e1515ac8a78e9876eefdf6d13c763219bc14f",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/pack",
+    "original": "5ab74cd9947cd310efd8edf4c3179315bc164d1f",
+    "integrated": "8e1b339e1127a293c4f154ae3359319aee6b8bf9",
+    "subject": "Build layered VFS with immutable indexed pack publication",
+    "original_patch_id": "833268d1afd840ba074b1e25c8861afb97ca8bfb",
+    "integrated_patch_id": "833268d1afd840ba074b1e25c8861afb97ca8bfb",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/pack",
+    "original": "42a975801de7a3eb7b8b919b7885a96d6034706f",
+    "integrated": "c45798edff13f9b97522bf481ba56bfb4a60706d",
+    "subject": "Align overlay namespace shape and validate pack destinations before creation",
+    "original_patch_id": "8f626c777454fd3ebd30115a882f3c78b162a02b",
+    "integrated_patch_id": "8f626c777454fd3ebd30115a882f3c78b162a02b",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/portal-endpoints-records",
+    "original": "bc3dab655f8eeab16818d74abca397f20a731fd2",
+    "integrated": "feb73db93220cb40eb5824170613a20e20ea2d1c",
+    "subject": "Author both portal endpoints atomically in a sparse V7 user layer",
+    "original_patch_id": "00a045bfa9f3c1336d7545cdc844ebdd64bfe073",
+    "integrated_patch_id": "00a045bfa9f3c1336d7545cdc844ebdd64bfe073",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-cook",
+    "original": "6bb26b55e336121950d598d20c02e25930348f56",
+    "integrated": "af79bc06e01267c5312552027dcfb74cc6d32349",
+    "subject": "Build independently decodable terrain LOD pages",
+    "original_patch_id": "f34260914605ff11a778d4fa17948161b216927d",
+    "integrated_patch_id": "f34260914605ff11a778d4fa17948161b216927d",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-cook",
+    "original": "3765e108140ce07db477c4b00736a16c8806e0c9",
+    "integrated": "21588990ab4ca2fbd63bc5103b418a7a9ada31c2",
+    "subject": "Cook World V5 terrain pages into packed and loose snapshots",
+    "original_patch_id": "58d521ce46d5eaf6916dc305cfa40a034a7c713a",
+    "integrated_patch_id": "58d521ce46d5eaf6916dc305cfa40a034a7c713a",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-coverage",
+    "original": "fb3d4f54f1bac4dc27c73305a2fea27d92019c20",
+    "integrated": "5e657f9ba5b02926c5ced2cd9107b0f92339efa0",
+    "subject": "Stream a bounded terrain window around each runtime view",
+    "original_patch_id": "1bd331907dab92839821c54377849ed1e0725861",
+    "integrated_patch_id": "1bd331907dab92839821c54377849ed1e0725861",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-coverage",
+    "original": "93f8095673c2eab4fd81c2fa258a3045296059b2",
+    "integrated": "3a47e7906fef43c985908f80c936c5e868185a27",
+    "subject": "Protect proposed terrain cores and portal exits under memory pressure",
+    "original_patch_id": "d2186b4fb7f4152808260408c164afeec24167c8",
+    "integrated_patch_id": "d2186b4fb7f4152808260408c164afeec24167c8",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-coverage-review",
+    "original": "fb3d4f54f1bac4dc27c73305a2fea27d92019c20",
+    "integrated": "5e657f9ba5b02926c5ced2cd9107b0f92339efa0",
+    "subject": "Stream a bounded terrain window around each runtime view",
+    "original_patch_id": "1bd331907dab92839821c54377849ed1e0725861",
+    "integrated_patch_id": "1bd331907dab92839821c54377849ed1e0725861",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-overview-cook",
+    "original": "abe3b9f7fe2870849e8b4537b285b8fa8f153cde",
+    "integrated": "8e1f174a94d1e088e6a5b3cd00559daab549a8ec",
+    "subject": "Build canonical overview tiles and stitch terrain boundary strips",
+    "original_patch_id": "0ad2d58346e5b32d94cf4e3dfe0dcf0cdd40113d",
+    "integrated_patch_id": "0ad2d58346e5b32d94cf4e3dfe0dcf0cdd40113d",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-overview-cook",
+    "original": "df8fdac24903652c6df21f479d8d93d90061b630",
+    "integrated": "fc6fb9164df976133efbe8e50c4ef254505b12c9",
+    "subject": "Enumerate required terrain overview tiles",
+    "original_patch_id": "bd127207033ac9d527ddd1a0f4456bbac1b4dcaa",
+    "integrated_patch_id": "bd127207033ac9d527ddd1a0f4456bbac1b4dcaa",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-overview-cook",
+    "original": "ed3e165e8925ac284be7164e689fd9408d0b95df",
+    "integrated": "65f71886f7cdb12afd1356f39bcc05deb0331d1b",
+    "subject": "Cook addressed overview tiles in World V6",
+    "original_patch_id": "f98bb571abf897b1cdc97d1d52e159610114a271",
+    "integrated_patch_id": "f98bb571abf897b1cdc97d1d52e159610114a271",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-pages",
+    "original": "bb092657951a11cce4afb66e9d950df6c8971287",
+    "integrated": "af79bc06e01267c5312552027dcfb74cc6d32349",
+    "subject": "Build independently decodable terrain LOD pages",
+    "original_patch_id": "f34260914605ff11a778d4fa17948161b216927d",
+    "integrated_patch_id": "f34260914605ff11a778d4fa17948161b216927d",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-pages",
+    "original": "1f411910605888b4a128ee4840012e37992f4ecb",
+    "integrated": "862e9ed1c3cb01ddbe686432d38a49254d974e06",
+    "subject": "Cover terrain page coordinate rounding and halo gradients",
+    "original_patch_id": "cc0422f3b1d952bc5dd5ef1426ecd11082eb5998",
+    "integrated_patch_id": "cc0422f3b1d952bc5dd5ef1426ecd11082eb5998",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-proof",
+    "original": "517d80bf34dc227b1112a4c3d03ba687c9b035d7",
+    "integrated": "f75b8f620a956bfeacae5fa4549e162909b8f6da",
+    "subject": "Prove shared courtyard terrain edits and rendered LOD transitions",
+    "original_patch_id": "066d8489c0113e438b596b857cba2a55e94c432b",
+    "integrated_patch_id": "066d8489c0113e438b596b857cba2a55e94c432b",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-runtime",
+    "original": "519153437f36aa10b705c46adc162a91c2fc5318",
+    "integrated": "725fac15ed56989c0ccff47b2375918382157517",
+    "subject": "Stream GPU-confirmed terrain pages and fine grass across resident views",
+    "original_patch_id": "7512032c6d39851f96117c627912c0b22357833f",
+    "integrated_patch_id": "7512032c6d39851f96117c627912c0b22357833f",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/terrain-runtime",
+    "original": "c149f3f05f2c088f71cfc2dd8e5dd16764d7d10e",
+    "integrated": "9343f61f7532ebfe14da6ab1fbb1c88e81257835",
+    "subject": "Exercise terrain budget fallback and sticky upload cancellation",
+    "original_patch_id": "60870fbf969fa70cb899d7a3c4ddc6f70e0180c2",
+    "integrated_patch_id": "60870fbf969fa70cb899d7a3c4ddc6f70e0180c2",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/texture-data",
+    "original": "c4571faae4c2b48c12508dded44ac55c5c6b2b3a",
+    "integrated": "70b408bcac8c805ef3749e65fed2dd98a7adcb58",
+    "subject": "Cook Portal Lab texture mip chains in world format V2",
+    "original_patch_id": "dc45abdc5c8fb7f28bd1bb239e9292c27e3346c7",
+    "integrated_patch_id": "dc45abdc5c8fb7f28bd1bb239e9292c27e3346c7",
+    "match": true,
+    "unavailable_original_patches": [
+      "data/portal-lab-texture-sources/mosaic.png",
+      "data/portal-lab-texture-sources/solar.png",
+      "data/portal-lab/world/portal-lab/textures/mosaic.rgba8"
+    ],
+    "unavailable_integrated_patches": [
+      "data/portal-lab-texture-sources/mosaic.png",
+      "data/portal-lab-texture-sources/solar.png",
+      "data/portal-lab/world/portal-lab/textures/mosaic.rgba8"
+    ],
+    "unavailable_patch_blob_equality": {
+      "data/portal-lab-texture-sources/mosaic.png": true,
+      "data/portal-lab-texture-sources/solar.png": true,
+      "data/portal-lab/world/portal-lab/textures/mosaic.rgba8": true
+    }
+  },
+  {
+    "branch": "work/view-index",
+    "original": "441310c3d84094121005ffbc9e1ec1f43e3f1c09",
+    "integrated": "ca7c299d260b6a5e1bf615f68c01e0512ea5f5d6",
+    "subject": "Index viewer spaces and portal adjacency",
+    "original_patch_id": "bbce3191a95f4e9c2777bbebf1ea97a1ed5977c3",
+    "integrated_patch_id": "bbce3191a95f4e9c2777bbebf1ea97a1ed5977c3",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/viewer",
+    "original": "4d41d2173b17139c31f273072a46d0e783a23e70",
+    "integrated": "09a89ace5c69c5e0fe21faee47690f5958bd3c36",
+    "subject": "Render and edit streamed portal spaces through a shared viewport",
+    "original_patch_id": "4828954f7114c4af74ce5d766161dd48ae4877c0",
+    "integrated_patch_id": "4828954f7114c4af74ce5d766161dd48ae4877c0",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/viewer",
+    "original": "1c354edf957da7d27e515306d00be9f5120f0d39",
+    "integrated": "c596e38735017e99b6601c18959eca614d689110",
+    "subject": "Gate portal crossings on the resident view draw pipelines",
+    "original_patch_id": "669c23c3f3a4ed6193f0094e8d509a469d621a52",
+    "integrated_patch_id": "669c23c3f3a4ed6193f0094e8d509a469d621a52",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/world",
+    "original": "00f37729addc12912567261890e3839c443ad151",
+    "integrated": "e30b65aaa41998eb962139b9ed099d639c308ef9",
+    "subject": "Add versioned world records and Portal Lab authoring",
+    "original_patch_id": "a432337b659459429b0646fef64634fbd979651f",
+    "integrated_patch_id": "a432337b659459429b0646fef64634fbd979651f",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/world",
+    "original": "566a4ee31b1946dce605ea39a5df08a99f94362e",
+    "integrated": "7f5d0ea8c08b495f9089ee56eb9d6ff7db1c56d8",
+    "subject": "Validate structural portal frames and rendered sample coordinates",
+    "original_patch_id": "a343561f20f17087d3c84589ed9a860a88aacb7b",
+    "integrated_patch_id": "a343561f20f17087d3c84589ed9a860a88aacb7b",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/world",
+    "original": "aa167eb91d7064790087c11afde9fe375317a6f8",
+    "integrated": "37ce8aa82512365c4222210b478c5c05fcfa580c",
+    "subject": "Cache cooked scenes by validated input digest",
+    "original_patch_id": "55d61215f9bb7552d61699551b166cfc3f4aa076",
+    "integrated_patch_id": "55d61215f9bb7552d61699551b166cfc3f4aa076",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  },
+  {
+    "branch": "work/world",
+    "original": "60be75ec65d4c128f4fceb9823926e01b528cf18",
+    "integrated": "0415b794a0fa9545ac1904af2dd26b8cee0a274a",
+    "subject": "Reject cooked snapshots as authoring baselines",
+    "original_patch_id": "857ac17977aaad7198ddd9b28e92f99813e82e55",
+    "integrated_patch_id": "857ac17977aaad7198ddd9b28e92f99813e82e55",
+    "match": true,
+    "unavailable_original_patches": [],
+    "unavailable_integrated_patches": []
+  }
+]

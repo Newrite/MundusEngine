@@ -1,0 +1,131 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Бюджеты подсистем освещения</title><style>body{margin:0;background:#f5f7fa;color:#1a293a;font:17px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}main{max-width:1100px;margin:auto;padding:42px 28px 90px}a{color:#166da5}h1,h2,h3{line-height:1.2;letter-spacing:-.02em}h1{font-size:2.25rem;max-width:950px}h2{margin-top:2.4rem;border-top:1px solid #d4dce5;padding-top:1.1rem}table{display:block;overflow-x:auto;border-collapse:collapse;width:100%;font-size:.91rem}th,td{border:1px solid #cad3df;padding:10px 12px;vertical-align:top}th{background:#e9f0f8;text-align:left}tr:nth-child(even){background:#f0f4f8}pre{padding:20px;background:#152237;color:#e9edf6;border-radius:10px;overflow:auto}code{font-size:.9em;overflow-wrap:anywhere}p code,li code,td code{background:#e7edf5;padding:1px 4px;border-radius:4px}blockquote{border-left:4px solid #3d8bbd;padding:1px 20px;margin:20px 0;background:#e9f2fa}.nav{font-size:14px;display:flex;gap:14px;flex-wrap:wrap;margin-bottom:30px}.tag{color:#657489;font-size:13px;text-transform:uppercase;letter-spacing:.12em}img{max-width:100%;height:auto}@media(prefers-color-scheme:dark){body{background:#101824;color:#dce7f3}a{color:#75c4fa}h2{border-color:#3a485a}th{background:#1d3048}th,td{border-color:#40516a}tr:nth-child(even){background:#18263a}p code,li code,td code{background:#23354c}blockquote{background:#182c40}.tag{color:#a4b3c8}}</style><main><div class="tag">Mundus · Lighting review · 23.11.2026</div><nav class="nav"><a href="../../../index.html">О пакете</a><a href="GOAL.html">Goal</a><a href="BUDGETS_RU.html">Бюджеты</a><a href="BUDGETS_RU.md">Markdown</a></nav><h1 id="бюджеты-подсистем-освещения">Бюджеты подсистем освещения</h1>
+<p>Это <strong>предложенные стартовые инженерные ограничения</strong>, а не измеренная производительность новой реализации и не значения из стороннего движка. Сейчас основные тени существенно дороже. Задача включает изменения, необходимые для достижения этих бюджетов с проверенным качеством.</p>
+<h2 id="профиль-отсчёта">Профиль отсчёта</h2>
+<p>Основной измеримый профиль: RTX 4070 из предоставленных отчётов, Vulkan, native render/output 3440×1440, зафиксированные CPU/драйвер/питание, один главный вид. DLAA можно сохранить, если он используется в обеих сравниваемых сборках: это не spatial upscaling. AA фиксируется отдельно и не подменяет качество теней. Для RT quality явно укажи доступную целевую машину и её отдельные результаты. Проверка на более мощной машине образует отдельный профиль; отсутствие измерений означает статус непроверенного режима.</p>
+<p>Внутреннее уменьшение разрешения AO, reflections или fog допускается как часть алгоритма с реконструкцией и quality gate. Render/output главного вида остаётся 3440×1440; все внутренние размеры, rates, samples и fallback публикуются. Автоматическое качество не должно скрытно менять нагрузку между arms.</p>
+<p><strong>Никакого требования получить определённый FPS всей Coastal Continental в этой таблице нет.</strong> Другие участки кадра измеряются как контекст и для выявления регрессий.</p>
+<h2 id="gpu-полный-пакет-при-balanced">GPU: полный пакет при Balanced</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Подсистема</th>
+<th style="text-align: right;">Стартовая доля p95, мс</th>
+<th>Что включается</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Основные и локальные тени</td>
+<td style="text-align: right;">1,60</td>
+<td>Кастер-рендер/RT visibility, каскады или альтернативы, cache copy/refresh/dynamic overlay, собственный denoise; стоимость новых способов sampling учитывается здесь или в lighting resolve</td>
+</tr>
+<tr class="even">
+<td>Короткие contact shadows</td>
+<td style="text-align: right;">0,15</td>
+<td>Screen-space trace и его интеграция; если слиты с lighting shader, нужен измеримый attribution</td>
+</tr>
+<tr class="odd">
+<td>AO</td>
+<td style="text-align: right;">0,45</td>
+<td>Depth processing, AO, фильтрация/temporal/reconstruction и применение; общая подготовка depth оплачивается один раз</td>
+</tr>
+<tr class="even">
+<td>GI</td>
+<td style="text-align: right;">0,65</td>
+<td>Update probes/field, filtering/publication и применение indirect; общий AS вынесен в shared строку</td>
+</tr>
+<tr class="odd">
+<td>Гибридные отражения</td>
+<td style="text-align: right;">0,70</td>
+<td>SSR, активные planar/cubemap captures, их дополнительная геометрия/свет, prefilter, denoise/composite; включая кадры обновления</td>
+</tr>
+<tr class="even">
+<td>Volumetrics и атмосферное освещение</td>
+<td style="text-align: right;">0,40</td>
+<td>Полная стоимость принятого fog/atmosphere пути: LUT/field preparation, visibility/integration/reconstruction, применение к изображению, environment-map capture/filter/refresh. Граница с sky/background renderer фиксируется; общие jobs — один раз</td>
+</tr>
+<tr class="odd">
+<td>Общие RT/lighting ресурсы и resolve</td>
+<td style="text-align: right;">0,55</td>
+<td>BLAS/TLAS build/update/compaction, общие копии и подготовка, нераспределённый lighting resolve; без повторного учёта строк выше</td>
+</tr>
+<tr class="even">
+<td><strong>Весь пакет, p95 от его стоимости на каждом кадре</strong></td>
+<td style="text-align: right;"><strong>≤4,50</strong></td>
+<td>Полная работа пакета, включённая в ledger</td>
+</tr>
+<tr class="odd">
+<td><strong>Весь пакет, p99</strong></td>
+<td style="text-align: right;"><strong>≤6,00</strong></td>
+<td>В тех же игровых сценариях; отдельный отчёт по maximum и всем кадрам &gt;6,00 мс</td>
+</tr>
+</tbody>
+</table>
+<p>Доли — исходное распределение. Допустимо перераспределить их между эффектами по измерениям, сохранив общий предел и качество; записать новое распределение в конфиг и решение. Нельзя объявить прохождение по сумме отдельных p95: сначала формируется стоимость пакета <strong>для каждого кадра</strong>, затем её распределение. Вложенный <code>per_view_shadow_pass</code> и отдельные каскады одновременно не суммируются. Основная метрика для 4,50/6,00 мс — сумма неперекрывающихся интервалов работ пакета внутри каждой GPU queue, затем сумма по queues. Общая работа и вложенные зоны учитываются один раз. Дополнительно публикуются union интервалов разных очередей и задержка критического пути; суммарная работа очередей не называется длительностью кадра. Это предотвращает формальное прохождение лимита одним переносом работы в async compute.</p>
+<p>Непосредственная стоимость refresh/rebuild/capture должна быть видна, даже если операция редкая. <strong>Любой кадр принятого runtime-сценария с update/refresh/rebuild/capture/publication пакета — не более 6,00 мс GPU</strong> при принятом Balanced workload. Это включает event-driven invalidation и streaming churn. Асинхронные части учитываются в кадрах фактического исполнения, а не только публикации; интервалы через границу frame распределяются по заранее зафиксированному правилу с сохранением полной суммы. Публиковать ещё распределение кадров с update отдельно, абсолютный максимум и максимальную возрастающую очередь. Нельзя пройти проверку, обновляя эффект реже 5% кадров и пряча его стоимость выше p95. Если неизбежная атомарная операция превышает предел, её нужно уменьшить/сменить подход либо явно считать этот сценарий непрошедшим.</p>
+<p>Для резкого поворота, streaming churn и смены времени суток бюджет не исчезает. Допускается ограниченное по времени более грубое валидное представление при зафиксированной политике качества; отсутствие горных теней, неверная освещённость или бесконечно старые данные не являются допустимым fallback. Телепорт/resize и первый cold start отчётно отделяются от steady traversal; их стоимость и длительность восстановления обязательны, без утверждения, что они уже прошли steady-state gate.</p>
+<p>RT quality — отдельный именованный профиль. Начальная цель — тот же суммарный бюджет на его явно указанной целевой машине. Если выбран художественно более дорогой preset, его бюджет и label должны быть отдельными и согласованными до приёмки; это не меняет Balanced и не даёт права назвать его быстрым по чужой видеокарте. Нет подходящего железа — нет заявления о проверке режима на нём.</p>
+<h2 id="cpu-и-доставка-обновлений">CPU и доставка обновлений</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Метрика</th>
+<th>Стартовая цель</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Суммарное attributable CPU busy пакета на frame-critical threads</td>
+<td>p95 ≤0,60 мс; p99 ≤1,00 мс на кадр; critical-path wall latency/ожидания публикуются отдельно. Это не численный предел всего CPU work на workers</td>
+</tr>
+<tr class="even">
+<td>Одна новая синхронная операция без возможности продолжения</td>
+<td>≤0,50 мс в типовом тёплом сценарии; превышения измерить и устранить/сделать bounded</td>
+</tr>
+<tr class="odd">
+<td>Стоящая камера, неподвижный свет, готовые данные</td>
+<td>Нет полного сканирования мира, повторной сборки неизменившегося AS или полного перепланирования; maintenance входит в те же бюджеты</td>
+</tr>
+<tr class="even">
+<td>Worker jobs</td>
+<td>Ограниченные параллелизм, очереди и in-flight bytes; публикуются CPU work/job, latency и влияние на другие workers. Перенос работы в worker не делает её бесплатной</td>
+</tr>
+<tr class="odd">
+<td>Публикация новых результатов</td>
+<td>Без блокирующего ожидания readback/compile/fence на критическом потоке; старые поколения не применяются после смены space/view/source revision</td>
+</tr>
+</tbody>
+</table>
+<p>Стоимость общих renderer stages нельзя точно получить вычитанием любых двух шумных p95. Сохранять собственные зоны, matched A/B, A/A dispersion и limits attribution. <code>Specialize</code> wall interval с ожиданиями не равен CPU busy одного алгоритма.</p>
+<h2 id="память-и-частота-обновлений">Память и частота обновлений</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Ресурс</th>
+<th>Начальный ограничитель Balanced</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>GPU-ресурсы, которыми владеет пакет</td>
+<td>До 768 MiB resident; до 1 024 MiB high-water с transient/scratch/in-flight. Включить shadow atlases/cache, AS, GI/history, reflections, fog и AO</td>
+</tr>
+<tr class="even">
+<td>CPU-данные пакета</td>
+<td>До 256 MiB resident; до 512 MiB high-water. Учитывать retained generations, очереди и подготовку</td>
+</tr>
+<tr class="odd">
+<td>Общие geometry/material buffers</td>
+<td>Не переписывать в несколько невидимых бюджетов; одно владение/резервация, отчёт о ссылках/дополнительных копиях. Дополнительное удержание off-camera geometry/material assets ради пакета входит в его ledger/лимиты даже при allocation в общем пуле. Уже необходимые другим потребителям allocations учитываются один раз. Полный фактический RAM/VRAM машины публикуется отдельно</td>
+</tr>
+<tr class="even">
+<td>Повторные обходы/переключения/редактор</td>
+<td>Выход на плато после прогрева, освобождение неиспользуемых поколений и отсутствие роста на каждом цикле</td>
+</tr>
+</tbody>
+</table>
+<p>Эти ограничения относятся к runtime working set, а не к размеру authored-мира или числу записей в cooker. На фактической машине проверить headroom вместе с остальными пулами; при нехватке памяти снижать согласованное качество/working set, не уходить скрытно в shared GPU memory.</p>
+<p>Age/staleness — часть приёмки. Начальная политика для видимой области: direct shadows динамического близкого blocker — актуальны в кадре; AO/contact history — валидна в текущем view; заметное изменение GI начинает отображаться ≤250 мс и достигает принятого стабильного результата ≤1 с; изменившаяся видимая planar/cubemap область обслуживается ≤100/500 мс соответственно. Это целевые пределы, проверяемые в заранее определённых сценах, не утверждение о текущем коде. Возраст capture не разрешает пользоваться несовместимой производящей матрицей/поколением: отдельно проверяется валидность sampling/reprojection. У дальних статических данных допускается более редкое обновление только пока ошибка остаётся в quality gate. Принудительное уменьшение частоты ради хорошего GPU p95 без проверки возраста — провал.</p>
+<h2 id="правило-честной-атрибуции">Правило честной атрибуции</h2>
+<p>Хранить две величины: полную стоимость подсистемы в новом состоянии и marginal A/B delta к зафиксированной базе. AS, shadow maps для reflection camera, общие depth pyramids и history нельзя считать дважды. Нельзя также полностью исключить их на основании «они нужны ещё GI/воде». Для оценки полной стоимости встроенного lighting component нужен matched attribution control с исключением именно этого component при прочих одинаковых условиях. Разница старого и нового коммита остаётся marginal delta. Если часть стоимости сидит внутри общего surface shader, помечать её как оценку A/B со статистической неопределённостью или учитывать весь соответствующий lighting pass — с явной границей. Пока есть значимые непокрытые проходы, итоговый бюджет не считается подтверждённым.</p>
+</main></html>

@@ -2081,3 +2081,28 @@ Inclusive у B 0,46336/0,52787 мс, статус
 fog проверка сохранены. Нужно повторить motion и
 fog на следующем release.
 [Local spot audit](../../../artifacts/lighting/integration-base/release-9dbeb4a1ca30d6ea7caba163b45537b560763a61/local-spot-optical/audit).
+
+### Состояние на паузе
+
+Точный release `5c0e63e` собран. Все 16 нативных
+захватов deformed skin прошли, включая четыре motion
+проверки. Старое поколение атласа 2 исключалось
+в кадре отзыва позы, затем применялось консервативное
+поколение 3. Доказательство ограничено этим fixture.
+[Нативное сравнение](../../../artifacts/lighting/integration-base/release-5c0e63e1a83c877276749dfe107221f2441a5952/deformed-skin-native/comparison.json).
+
+На том же release четыре D32-сравнения ели и дуба
+при авторском угле и 5° не прошли проверку смешанного
+alpha-покрытия stock. Положительный вывод о замене
+кастеров по этой серии делать нельзя.
+[D32 отчёты](../../../artifacts/lighting/integration-base/release-5c0e63e1a83c877276749dfe107221f2441a5952/masked-d32/comparison.json).
+
+Новый CPU-тест alpha admission на `5c0e63e` не
+скомпилировался из-за сравнения вариантов enum.
+В `be2a341` проверка исправлена, повтор ещё не запущен.
+Fog withdrawal, Coastal receiver census и paged alpha
+на `5c0e63e` остаются в очереди. В отдельных ветках
+сохранены кандидаты `f4577f2` (resident alpha/LOD),
+`05ff4ad` (границы terrain в отражениях) и `894ce64`
+(фильтр теней в редакторе). Нативной приёмки этих
+коммитов пока нет. Цель остаётся на паузе.

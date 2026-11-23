@@ -1,0 +1,132 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Что установлено по текущему Mundus</title><style>body{margin:0;background:#f5f7fa;color:#1a293a;font:17px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}main{max-width:1100px;margin:auto;padding:42px 28px 90px}a{color:#166da5}h1,h2,h3{line-height:1.2;letter-spacing:-.02em}h1{font-size:2.25rem;max-width:950px}h2{margin-top:2.4rem;border-top:1px solid #d4dce5;padding-top:1.1rem}table{display:block;overflow-x:auto;border-collapse:collapse;width:100%;font-size:.91rem}th,td{border:1px solid #cad3df;padding:10px 12px;vertical-align:top}th{background:#e9f0f8;text-align:left}tr:nth-child(even){background:#f0f4f8}pre{padding:20px;background:#152237;color:#e9edf6;border-radius:10px;overflow:auto}code{font-size:.9em;overflow-wrap:anywhere}p code,li code,td code{background:#e7edf5;padding:1px 4px;border-radius:4px}blockquote{border-left:4px solid #3d8bbd;padding:1px 20px;margin:20px 0;background:#e9f2fa}.nav{font-size:14px;display:flex;gap:14px;flex-wrap:wrap;margin-bottom:30px}.tag{color:#657489;font-size:13px;text-transform:uppercase;letter-spacing:.12em}img{max-width:100%;height:auto}@media(prefers-color-scheme:dark){body{background:#101824;color:#dce7f3}a{color:#75c4fa}h2{border-color:#3a485a}th{background:#1d3048}th,td{border-color:#40516a}tr:nth-child(even){background:#18263a}p code,li code,td code{background:#23354c}blockquote{background:#182c40}.tag{color:#a4b3c8}}</style><main><div class="tag">Mundus · Lighting review · 23.11.2026</div><nav class="nav"><a href="../../../index.html">О пакете</a><a href="GOAL.html">Goal</a><a href="BUDGETS_RU.html">Бюджеты</a><a href="AUDIT_RU.md">Markdown</a></nav><h1 id="что-установлено-по-текущему-mundus">Что установлено по текущему Mundus</h1>
+<p>Аудит от 23 ноября 2026 года. Проверены приватный GitHub <code>Newrite/MundusEngine</code>, <code>main</code> <strong>ce24733baeac026934d1059a3d538e6c616e4ed1</strong>, опубликованные ветки и два предоставленных архива. Это чтение исходников/истории и независимый пересчёт сохранённых данных. Новых Windows/RTX native запусков здесь не выполнялось; текущая сборка движка не компилировалась. Рекомендации по интеграции не означают, что какие-либо merge уже сделаны.</p>
+<h2 id="главный-вывод">Главный вывод</h2>
+<p>Работа с тенями нуждается в изменении стоимости дальнего представления и подготовки/отправки, а GI и отражения — ещё и в доказательстве полезного результата. Одновременно часть инфраструктуры уже пригодна для переиспользования: Bevy CSM/contact/VBAO, локальные форки, аппаратные ray queries, VFS/terrain ownership, подготовленные эксперименты. Переписывать всё с нуля на основании этих данных не требуется.</p>
+<p>Новый goal ограничивает <strong>стоимость пакета теней/света/GI/reflections/fog/AO</strong>, а не требует исправить FPS всей сцены. Числа бюджетов — предлагаемый контракт для реализации; они не являются уже достигнутыми значениями.</p>
+<h2 id="1-что-действительно-показала-последняя-c3-оптимизация">1. Что действительно показала последняя C3-оптимизация</h2>
+<p>Фиксированный кадр A/B на <code>1a8ffc6</code> независимо проверен по бинарному D32 и caster dump:</p>
+<ul>
+<li>Все <strong>4 194 304 слова D32 совпали</strong>, SHA-256 обоих файлов <code>15e39f0c9033ae06dd9c728ad05fc195dfe7d50cdbab6ae6179fe2f2a4f1e140</code>.</li>
+<li>Совпадает мультимножество <strong>45 042 caster entries</strong>, в том числе фактические source/effective mesh и multiplicities.</li>
+<li>Количество draws одинаковое: <strong>32 964</strong>, из них paired — <strong>3 820</strong>.</li>
+<li>Физические pipeline bindings в этом кадре: <strong>7 645 → 7</strong>.</li>
+</ul>
+<p>Это хорошее доказательство binding-only преобразования на таком входе. Но <strong>оба режима уже используют paired L1 геометрию дубовой кроны</strong>. Здесь нет прямого доказательства, что paired geometry вместе с новой привязкой быстрее исходного пути без paired indices. Движение, смена LOD и другие виды тоже требуют отдельной проверки.</p>
+<table>
+<thead>
+<tr class="header">
+<th>Метрика p95</th>
+<th style="text-align: right;">Контроль</th>
+<th style="text-align: right;">Оптимизация</th>
+<th>Что это означает</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>CPU graph submit, ordinary A→B</td>
+<td style="text-align: right;">18,6171 мс</td>
+<td style="text-align: right;">14,4502 мс</td>
+<td>Измеренный wall interval; не exclusive CPU busy</td>
+</tr>
+<tr class="even">
+<td>CPU graph submit, обратный порядок B→A</td>
+<td style="text-align: right;">17,6680 мс</td>
+<td style="text-align: right;">15,0629 мс</td>
+<td>Положительный знак сохранился в обратном порядке</td>
+</tr>
+<tr class="odd">
+<td>C3 GPU, отдельная tagged серия</td>
+<td style="text-align: right;">12,315648 мс</td>
+<td style="text-align: right;">11,894784 мс</td>
+<td>Прямой выигрыш прохода ≈0,421 мс, около 3,4%</td>
+</tr>
+<tr class="even">
+<td>C0–C3, p95 покадрового объединения</td>
+<td style="text-align: right;">18,169856 мс</td>
+<td style="text-align: right;">17,511424 мс</td>
+<td>Все основные directional каскады всё ещё дороги</td>
+</tr>
+</tbody>
+</table>
+<p>CPU/GPU/display интервалы из разных серий не складываются в одну «сэкономленную миллисекунду кадра». В fixed доказательстве нет снижения draw count; само по себе уменьшение pipeline bindings не решает весь GPU workload.</p>
+<p>Источники: <code>evidence/performance/c3_proof_recomputed.json</code>, <code>c3_engine_metrics_recomputed.csv</code>, <code>c3_tagged_subsystem_summaries.json</code>; <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/docs/goals/tamriel/STATE.md#L11165-L11218">исходный актуальный отчёт C3</a>.</p>
+<h2 id="2-главный-пробел-измерений">2. Главный пробел измерений</h2>
+<p>Во всех проверенных кадрах tagged B пять <code>lightprobe_*</code> проходов находятся <strong>вне begin/end текущего GPU Graph</strong>. Их union p95 — <strong>0,650240 мс</strong>. Поэтому «весь GPU-граф» из этих CSV не равен всей GPU работе кадра или освещения.</p>
+<p>Код объясняет это: environment-map downsampling/filtering ставятся в Render schedule до graph render, тогда как aggregate timer начинает запись позже. RTGI имеет собственные AS и trace timestamps, но <code>trace_us</code> охватывает только compute tracing; явного доказанного общего покрытия всех его submissions aggregate timer тоже нет.</p>
+<p>Практический вывод: прежде чем принимать бюджет, нужен frame/submission-linked ledger всех эффектов. Иначе можно получить «GI занимает 300 мкс», не посчитав AS, uploads, ожидание, фильтрацию и применение результата.</p>
+<p>Источники: <code>evidence/performance/c3_tagged_subsystem_summaries.json</code>; <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/light_probe/generate.rs#L145-L155">ordering environment-map jobs</a>; <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/render/gpu_frame_timing.rs#L243-L252">aggregate timing</a>; <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/gpu.rs#L461-L549">RTGI timers</a>.</p>
+<h2 id="3-насколько-сцена-тяжёлая-ствол-и-крона">3. Насколько сцена тяжёлая; ствол и крона</h2>
+<p>Scene receipt описывает heightfield <strong>10,24 × 10,24 км</strong>, сушу около <strong>80,3 км²</strong>, 235 000 деревьев, 4 011 кустов, 10 087 камней и 10 крупных выступов. 249 108 логических объектов превращаются в 484 108 mesh placements из-за отдельных trunk/crown; 12 270 grass patches учитываются отдельно. Это количество <strong>во всём записанном мире</strong>, а не столько видимых entities/draws в каждом кадре. Packed payload в приложении отсутствует, поэтому полный scene count подтверждается receipt и приложенным выводом probe, а не новым чтением всего pack в этом аудите.</p>
+<p>Фактический C3 proof показывает более полезную нагрузку: 32 881 direct rigid записи, представляющие 374 181 instance references; <strong>88 596 784 effective indexed triangles против 253 866 206 source</strong>. Это счётчики входной геометрии до clipping, только измеренного direct-static пути; их нельзя называть количеством реально закрашенных треугольников или полной суммой всех custom/batchable draws. Есть ещё 83 batchable bins. Дальний bound — 5 800 м, texel size около 6,076 м.</p>
+<p><strong>Само разделение ствола и кроны нормально.</strong> Оно позволяет держать opaque и alpha-tested материалы раздельно, использовать разные LOD/shadow policies и не отправлять непрозрачный ствол через весь leaf-alpha путь. Один mesh asset с двумя submeshes часто всё равно требует двух material draws. Логическую сущность дерева удобно хранить одной записью с частями; физические draw instances группировать независимо.</p>
+<p>Оптимизировать нужно видимые/теневые группы, bounds, spatial partition, LOD/proxies, передачу и реальную геометрию на проход. Слияние всех деревьев в один огромный mesh ухудшит отсечение и обновления; два placements сами по себе не объясняют десятки миллисекунд. Плотный вид лесной долины — полезный stress case, но для качества ещё нужны наземные, городские, интерьерные, водные и thin-geometry сцены. Не делаем вывод «такой мир слишком большой» из общего числа объектов.</p>
+<p>Источники: <code>evidence/scene-counts.json</code>, <code>evidence/placement-pages-verify.txt</code>, <code>evidence/performance/c3_proof_recomputed.json</code>; <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/stream/batches.rs">partition static groups</a>; <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/render/shadow_lod.rs">C3 error-bounded mesh selection</a>.</p>
+<h2 id="4-gi-аппаратный-но-ещё-ограниченный">4. GI: аппаратный, но ещё ограниченный</h2>
+<p>В main используется настоящий GPU ray query: <code>enable wgpu_ray_query</code>, BLAS/TLAS и compute WGSL. Это не CPU tracer, замаскированный названием RTGI. Однако возможности существенно уже, чем может звучать «готовый RTGI»:</p>
+<table>
+<thead>
+<tr class="header">
+<th>Область</th>
+<th>Фактическая база</th>
+<th>Что проверить/довести</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Освещение</td>
+<td>Один diffuse bounce от authored солнца; первичный miss — unknown</td>
+<td>Явная матрица поддержанных sky/local/emissive вкладов; IBL fallback не считать traced sky GI</td>
+</tr>
+<tr class="even">
+<td>Alpha foliage</td>
+<td>В paged assembly geometry с unknown tag в OPAQUE BLAS; другие admissions могут её отклонять</td>
+<td>Реальные alpha holes, cutoff/mips/two-sided semantics для RT visibility</td>
+</tr>
+<tr class="odd">
+<td>Текстурированные donors</td>
+<td>Общий материал может затенять солнце, но давать unknown bounce; один opted-in opaque material использует raster texture</td>
+<td>Убрать одноконтентное ограничение для целевых материалов, сохраняя bounded residency</td>
+</tr>
+<tr class="even">
+<td>Terrain</td>
+<td>Восстановление подтверждённой raster page/tile со stitching</td>
+<td>Сохранить ownership при edits и смене LOD</td>
+</tr>
+<tr class="odd">
+<td>Skin/grass/water</td>
+<td>Не полная транспортная геометрия; используются отказы/unknown regions</td>
+<td>Явные supported cases и корректные fallback/coverage</td>
+</tr>
+<tr class="even">
+<td>Поле</td>
+<td>Six-lobe RGBA+coverage, trilinear и N² weights</td>
+<td>Leakage, visibility-aware interpolation или иной доказанный способ защиты</td>
+</tr>
+<tr class="odd">
+<td>Польза кадру</td>
+<td>Completed/published/bound — разные состояния</td>
+<td>Receiver внутри текущего поля и ожидаемый linear HDR вклад в движении</td>
+</tr>
+</tbody>
+</table>
+<p>В экспериментальном combined отчёте есть 41 black-inside и 20 lit-outside binding. Это не означает, что «аппаратный RT не работает»; это означает, что выполнение трассировки и доставка пригодного света видимому получателю пока не совпали в достаточной степени.</p>
+<p><code>gpu_budget_us=300</code> — оценка для выбора размера следующей probe compute партии, не ограничение всего GI. <code>build_budget_us=600</code> — CPU slice с проверками после отдельных операций, не гарантированный GPU build предел. Несколько рабочих наборов имеют независимые ограничения по 16 MiB; это тоже не измеренный полный лимит VRAM GI.</p>
+<p>Источники: <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/trace.wgsl">integrator</a>, <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/scene.rs">scene assembly</a>, <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/gpu/batches.rs">compute batches</a>; подробный разбор — <code>appendices/GI_REFLECTIONS_SOURCE_AUDIT_EN.md</code> с точными source refs.</p>
+<h2 id="5-отражения-и-волюметрики">5. Отражения и волюметрики</h2>
+<p>В main вода использует wave normals, depth-dependent color/opacity и PBR/environment lighting. Sky cubemap от Atmosphere не является capture соседнего леса или здания. Ветку planar comparison надо довести до реального runtime view, publication и fallback; в последнем состоянии 18 native image comparisons ещё не закрыты. Проверка shader parsing сама по себе не доказывает правильное отражение на воде.</p>
+<p>Предлагаемая база соответствует запросу: <strong>SSR + planar для подходящих поверхностей + local/dynamic cubemap fallback</strong>. SSR требует подходящих receiving/material/depth данных; добавление camera component не гарантирует его работу на текущей transparent forward-water. Planar — дополнительный render view со своим demand и стоимостью; разрешение вполовину не делает бесплатной подготовку десятков тысяч draws. Cubemap требует coherent capture/filter/generation; можно переиспользовать Bevy filtering/probe machinery.</p>
+<p>В main подключаются atmosphere/aerial perspective, но активации настоящих <code>VolumetricFog</code>/<code>FogVolume</code>/<code>VolumetricLight</code> в проверенном viewer нет. Vendored fog shader поддерживает directional и point/spot, хотя часть prose устарела. Он берёт видимость из raster shadow maps. RTGI sun rays и terrain horizon certificate — отдельные механизмы, не универсальная уже готовая служба visibility для fog.</p>
+<p>Следовательно, задача — согласовать эти пути по данным, областям coverage, качеству и бюджету. Поле irradiance нельзя напрямую использовать как shadow visibility от конкретного источника для поверхности или точки в воздухе.</p>
+<p>Источники: <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/environment.rs">water construction</a>, <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_water/src/shaders/water_fragment.wesl">water fragment</a>, <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/render.rs">main view</a>, <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl">fog shader</a>.</p>
+<h2 id="6-ao-стартовать-с-vbao">6. AO: стартовать с VBAO</h2>
+<p>Проверенный shader прямо называется Visibility Bitmask Ambient Occlusion, основан на исследованиях visibility bitmask и XeGTAO. В компоненте есть quality, radius, thickness и custom sample counts. Поэтому первый кандидат — интеграция/замер <strong>имеющейся VBAO</strong>, без предварительного порта стороннего AO. Это ещё не доказательство, что конкретный preset уже укладывается в предлагаемые 0,45 мс.</p>
+<p>Если VBAO не удовлетворяет quality/budget, в пакете есть XeGTAO и CACAO для осмысленного сравнения. XeGTAO upstream архивирован; форк допустим, но HLSL/D3D пример не является готовым Rust/Bevy plug-in. CACAO тоже требует интеграции. HBAO не нужно выбирать по одному знакомому названию.</p>
+<p>AO — короткая local occlusion непрямого света; contact shadows — visibility конкретного источника. Проверять их вместе с GI, отдельно от художественного усиления контраста. Увеличенный radius/strength не исправляет отсутствующее мировое shadow coverage.</p>
+<p>Источники: <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/ssao/ssao.wesl">vendored SSAO shader</a>, <a href="https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/ssao/mod.rs">настройки</a>, <a href="https://cdrinmatane.github.io/posts/ssaovb-code/">primary VBAO research</a>, <a href="https://github.com/GameTechDev/XeGTAO">XeGTAO</a>.</p>
+<h2 id="7-как-оценивать-действия-прежнего-агента">7. Как оценивать действия прежнего агента</h2>
+<p>Нельзя честно заключить «все оптимизации бесполезны» или «агент зря держит все ветки». Исходные CPU/GPU квантили C3 и CPU-candidate matrices воспроизвелись; отрицательное решение по alpha-mask и осторожность по общему pregraph эффекту разумны. При этом есть конкретные завершённые opt-in части, которые стоит интегрировать без требования исправить весь кадр. Для этого нужен конечный список проверок, а не бесконечное возвращение к общему performance target.</p>
+<p>См. <code>BRANCH_REVIEW_RU.md</code>: 19 retained refs уже интегрированы эквивалентными патчами; 10 реальных экспериментальных refs разделяют общие stacks. Старое замечание о сломанной регистрации draw type в промежуточном C3 prototype не относится к последнему <code>1a8ffc6</code>. GI useful-receiver и native planar correctness, напротив, остаются реальными незакрытыми требованиями.</p>
+<h2 id="ограничения-доказательств">Ограничения доказательств</h2>
+<p>Проверены SHA-256 всех <strong>257 записей</strong> двух манифестов; совпадение полное. В архивах 260 файлов: performance README/MANIFEST и coastal MANIFEST не перечислены в manifest entries. Raw C3 A/B, engine CSV, tagged passes и CPU cuts перепроверены. Для точного воспроизведения некоторых PresentMon окон и полного traversal spatial join отсутствуют anchors/reducers/raw route данные; эти выводы помечены в полном performance appendix. Часть старых визуальных количественных заявлений представлена receipts без исходных пар изображений.</p>
+<p>Полный русский performance разбор: <code>appendices/PERFORMANCE_AUDIT_RU.md</code>. Полные источниковые приложения: <code>appendices/GI_REFLECTIONS_SOURCE_AUDIT_EN.md</code>, <code>appendices/BRANCH_SOURCE_AUDIT_EN.md</code>. Новые бюджеты и выбор будущего алгоритма — инженерное предложение поверх этих фактов, не результат ещё не выполненного эксперимента.</p>
+</main></html>

@@ -1,0 +1,287 @@
+{
+  "audited_at": "2026-11-23",
+  "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+  "scope": "Read-only source/history/capture audit; no new native run.",
+  "files": [
+    {
+      "topic": "stack",
+      "path": "AGENTS.md",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "e6f256422c1ab9e9c2e1141a450375db30a5e8a3",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/AGENTS.md"
+    },
+    {
+      "topic": "stack",
+      "path": "Cargo.toml",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "22f26610083f8c599afbe30bb45e7e02db190215",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/Cargo.toml"
+    },
+    {
+      "topic": "stack",
+      "path": "crates/mundus-viewer/Cargo.toml",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "ce79fd1604dd0aa52dc51a1f29ae1b5ee782917f",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/Cargo.toml"
+    },
+    {
+      "topic": "stack",
+      "path": "vendor/README.md",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "c1458eaeefdf22df68e01a4bc4e964ee54ab4786",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/README.md"
+    },
+    {
+      "topic": "shadows",
+      "path": "crates/mundus-viewer/src/environment.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "d07c43b85db8f2e2868eb051b3a932dc5085649a",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/environment.rs"
+    },
+    {
+      "topic": "shadows",
+      "path": "crates/mundus-viewer/src/geometry/shadow.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "b7ef0a8460969cb7701750dfe6d5829e86ebcb9f",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/geometry/shadow.rs"
+    },
+    {
+      "topic": "shadows",
+      "path": "crates/mundus-viewer/src/render/shadow_lod.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "5773792c7a408b22cbb0fb637e934c28c5086a95",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/render/shadow_lod.rs"
+    },
+    {
+      "topic": "shadows",
+      "path": "crates/mundus-viewer/src/render/gpu_frame_timing/c3_reuse.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "e58cc8b866322c8762a0a825cfbf28ac39027058",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/render/gpu_frame_timing/c3_reuse.rs"
+    },
+    {
+      "topic": "shadows",
+      "path": "crates/mundus-viewer/src/render/gpu_frame_timing/c3_reuse/footprint.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "e0a06eb3093d6b8b85326c04257cce744b009447",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/render/gpu_frame_timing/c3_reuse/footprint.rs"
+    },
+    {
+      "topic": "shadows",
+      "path": "vendor/bevy_pbr/src/render/light.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "ac6bc2f1b604a1df613bc8b19535835b37cdde7a",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/render/light.rs"
+    },
+    {
+      "topic": "shadows",
+      "path": "vendor/bevy_pbr/src/render/mesh/shadow_lods.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "cf2f9c6c7afb58e366f7ae1029149e6fd6c0d4b7",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/render/mesh/shadow_lods.rs"
+    },
+    {
+      "topic": "shadows",
+      "path": "vendor/bevy_grass/src/render/shadows.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "a30f5cf6e0aefeecde1cc321636d99cff8be55a5",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_grass/src/render/shadows.rs"
+    },
+    {
+      "topic": "ao_contact",
+      "path": "vendor/bevy_pbr/src/ssao/mod.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "a219f555cbe31162918791b129881473d1f84284",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/ssao/mod.rs"
+    },
+    {
+      "topic": "ao_contact",
+      "path": "vendor/bevy_pbr/src/ssao/ssao.wesl",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "d9ee7672d546b944edbfe7c60f03cd314cc7e964",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/ssao/ssao.wesl"
+    },
+    {
+      "topic": "ao_contact",
+      "path": "vendor/bevy_pbr/src/ssao/spatial_denoise.wesl",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "678045e1aaeed93988933cbc821dcbdd9a2dfcc7",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/ssao/spatial_denoise.wesl"
+    },
+    {
+      "topic": "ao_contact",
+      "path": "vendor/bevy_pbr/src/contact_shadows.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "c55016c1f35978896034aebe412b3fc98d65aa7a",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/contact_shadows.rs"
+    },
+    {
+      "topic": "gi",
+      "path": "crates/mundus-viewer/src/rtgi/mod.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "9e98b726634276e82dbdef1d95e8af94b8ecc876",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/mod.rs"
+    },
+    {
+      "topic": "gi",
+      "path": "crates/mundus-viewer/src/rtgi/gpu.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "dbeca8f2819ea04c78827c35341fedfdfde14ddb",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/gpu.rs"
+    },
+    {
+      "topic": "gi",
+      "path": "crates/mundus-viewer/src/rtgi/gpu/batches.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "23eab7c2a5fb36cde6d871c49437c1fb20895cd0",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/gpu/batches.rs"
+    },
+    {
+      "topic": "gi",
+      "path": "crates/mundus-viewer/src/rtgi/trace.wgsl",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "954ca9e772c2d4fc0a00d80c4df0df1e99c4e9ad",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/trace.wgsl"
+    },
+    {
+      "topic": "gi",
+      "path": "crates/mundus-viewer/src/rtgi/scene.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "9bc63a0a9d5c0f9067613b5de16e70944492c9e5",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/scene.rs"
+    },
+    {
+      "topic": "gi",
+      "path": "crates/mundus-viewer/src/rtgi/albedo.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "b4a92873a3caec2bfbb18af6ba70bbfd2d432f44",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/albedo.rs"
+    },
+    {
+      "topic": "gi",
+      "path": "crates/mundus-viewer/src/rtgi/view.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "bd118790ee66324089f38a255e3767f29bf32ffd",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/view.rs"
+    },
+    {
+      "topic": "gi",
+      "path": "crates/mundus-viewer/src/rtgi/horizon.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "beb110f64fc8b433e7c9b0bf1b87ac93cbc1286e",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/rtgi/horizon.rs"
+    },
+    {
+      "topic": "gi",
+      "path": "crates/mundus-viewer/src/stream/ray_draws.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "73119696d18dbb000a826b5b1f6117a298c0da6d",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/stream/ray_draws.rs"
+    },
+    {
+      "topic": "gi",
+      "path": "vendor/bevy_pbr/src/light_probe/irradiance_volume.wesl",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "44f53f5ff29852a382f3c5a0467063d20d244267",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/light_probe/irradiance_volume.wesl"
+    },
+    {
+      "topic": "reflections_volumetrics",
+      "path": "vendor/bevy_water/src/water/material.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "c0377701fa5153c2c3ee8039433be24923857ba5",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_water/src/water/material.rs"
+    },
+    {
+      "topic": "reflections_volumetrics",
+      "path": "vendor/bevy_water/src/shaders/water_fragment.wesl",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "dd24fd0347f0985f35a58df5fb6e8a7a361c1a83",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_water/src/shaders/water_fragment.wesl"
+    },
+    {
+      "topic": "reflections_volumetrics",
+      "path": "vendor/bevy_pbr/src/ssr/mod.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "61215f6a208b99f1958561c49f653c5ded19f2ae",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/ssr/mod.rs"
+    },
+    {
+      "topic": "reflections_volumetrics",
+      "path": "vendor/bevy_pbr/src/light_probe/generate.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "00bdb13924cdb7e3cdaff35972a48f4cab2c7052",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/light_probe/generate.rs"
+    },
+    {
+      "topic": "reflections_volumetrics",
+      "path": "vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "00c8b0f7e17b8d5d508c7879da5b7b1566ce8a1f",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl"
+    },
+    {
+      "topic": "reflections_volumetrics",
+      "path": "vendor/bevy_wilderness/src/terrain.wesl",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "c00bc5072836f045a55937a811c2f31632de462e",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_wilderness/src/terrain.wesl"
+    },
+    {
+      "topic": "reflections_volumetrics",
+      "path": "vendor/bevy_wilderness/src/sun_shadow.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "6793e8d72b38bba8f3bce42be448f6c6dee945c2",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/vendor/bevy_wilderness/src/sun_shadow.rs"
+    },
+    {
+      "topic": "integration_editor",
+      "path": "crates/mundus-viewer/src/main.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "2754c4a6027c6ad8073eaf849db942fb310525db",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/main.rs"
+    },
+    {
+      "topic": "integration_editor",
+      "path": "crates/mundus-viewer/src/render.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "32d89bfe13ba0f5ed6af7574ec36c18b0463ea22",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/render.rs"
+    },
+    {
+      "topic": "integration_editor",
+      "path": "crates/mundus-viewer/src/config.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "87f1646332213923cf3ee098fb2fd81b88fc2910",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/config.rs"
+    },
+    {
+      "topic": "integration_editor",
+      "path": "crates/mundus-viewer/src/stream/authoring.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "c482013c2305c88f3a2b4eb4f76807773e0f9777",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/stream/authoring.rs"
+    },
+    {
+      "topic": "integration_editor",
+      "path": "crates/mundus-world/src/environment.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "c48ba0eebd93b680a9bb2693f7ad9abf0e8a4b52",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-world/src/environment.rs"
+    },
+    {
+      "topic": "instrumentation",
+      "path": "crates/mundus-viewer/src/render/gpu_frame_timing.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "9ce9273fbcfcee6a0151057198f90d84f11ebfbf",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/render/gpu_frame_timing.rs"
+    },
+    {
+      "topic": "instrumentation",
+      "path": "crates/mundus-viewer/src/render/gpu_frame_timing/shadows.rs",
+      "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+      "git_blob_sha": "025e02c70818ccb762489590aeeaae33f8e8af09",
+      "url": "https://github.com/Newrite/MundusEngine/blob/ce24733baeac026934d1059a3d538e6c616e4ed1/crates/mundus-viewer/src/render/gpu_frame_timing/shadows.rs"
+    }
+  ]
+}

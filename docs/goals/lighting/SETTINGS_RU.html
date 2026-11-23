@@ -1,0 +1,153 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Настройки, уровни качества и редактор</title><style>body{margin:0;background:#f5f7fa;color:#1a293a;font:17px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}main{max-width:1100px;margin:auto;padding:42px 28px 90px}a{color:#166da5}h1,h2,h3{line-height:1.2;letter-spacing:-.02em}h1{font-size:2.25rem;max-width:950px}h2{margin-top:2.4rem;border-top:1px solid #d4dce5;padding-top:1.1rem}table{display:block;overflow-x:auto;border-collapse:collapse;width:100%;font-size:.91rem}th,td{border:1px solid #cad3df;padding:10px 12px;vertical-align:top}th{background:#e9f0f8;text-align:left}tr:nth-child(even){background:#f0f4f8}pre{padding:20px;background:#152237;color:#e9edf6;border-radius:10px;overflow:auto}code{font-size:.9em;overflow-wrap:anywhere}p code,li code,td code{background:#e7edf5;padding:1px 4px;border-radius:4px}blockquote{border-left:4px solid #3d8bbd;padding:1px 20px;margin:20px 0;background:#e9f2fa}.nav{font-size:14px;display:flex;gap:14px;flex-wrap:wrap;margin-bottom:30px}.tag{color:#657489;font-size:13px;text-transform:uppercase;letter-spacing:.12em}img{max-width:100%;height:auto}@media(prefers-color-scheme:dark){body{background:#101824;color:#dce7f3}a{color:#75c4fa}h2{border-color:#3a485a}th{background:#1d3048}th,td{border-color:#40516a}tr:nth-child(even){background:#18263a}p code,li code,td code{background:#23354c}blockquote{background:#182c40}.tag{color:#a4b3c8}}</style><main><div class="tag">Mundus · Lighting review · 23.11.2026</div><nav class="nav"><a href="../../../index.html">О пакете</a><a href="GOAL.html">Goal</a><a href="BUDGETS_RU.html">Бюджеты</a><a href="SETTINGS_RU.md">Markdown</a></nav><h1 id="настройки-уровни-качества-и-редактор">Настройки, уровни качества и редактор</h1>
+<p>Это перечень требуемых возможностей, а не утверждение, что перечисленные поля уже существуют. Имена будущих ключей выбирает реализация. Используй текущий формат конфигурации/records, если он подходит; смена формата ради этого goal не требуется.</p>
+<h2 id="как-устроить-управление">Как устроить управление</h2>
+<p>Нужны именованные пресеты <code>Low</code>, <code>Balanced</code>, <code>High</code>, опциональный проверенный <code>RT Quality</code> и <code>Custom</code>. Названия не требуют одинакового алгоритма на любом устройстве. Сохраняй requested и effective настройки, причину fallback и фактические разрешения/samples/update rates. Если пользователь изменил поле пресета, показывай Custom и diff от исходного пресета; поддержи сброс отдельного поля и всего пресета.</p>
+<p>Два разных владельца данных:</p>
+<ul>
+<li>Свет/мир/материал: направление и размер солнца, интенсивность, цвет, свойства среды, вода, alpha cutoff и two-sided, авторские shadow representations. Эти свойства определяют изображаемую сцену.</li>
+<li>Качество/производительность: разрешение, число семплов, дистанции детализации, частота обновлений, ограничения ресурсов и выбранный поддержанный алгоритм. Они определяют точность и стоимость представления.</li>
+</ul>
+<p>Оба владельца используют records/VFS, сериализацию и editor UI. Это не повод создать два несовместимых способа задания одного и того же солнца. World/editor changes должны попадать в существующие invalidation/revision механизмы.</p>
+<h2 id="что-обычно-выводить">Что обычно выводить</h2>
+<p>В простой панели показывай preset, основной метод, качество теней/AO/GI/reflections/fog, дальность теней и переключатели эффектов. Остальные параметры — в раскрываемой расширенной панели с единицами и объяснением влияния. Не требуется делать все низкоуровневые constants публичным API.</p>
+<table>
+<thead>
+<tr class="header">
+<th>Область</th>
+<th>Доступные параметры</th>
+<th>Зачем и что учитывать</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Основные тени</td>
+<td>Метод Raster/Hybrid/RT для поддержанных режимов; дальность, число/границы каскадов, first split, overlap/fade; разрешения/atlas budget; filter quality</td>
+<td>Большее покрытие на той же карте уменьшает плотность texels. Каскады должны иметь допустимые возрастающие границы</td>
+</tr>
+<tr class="even">
+<td>Геометрия дальних теней</td>
+<td>Максимальная ошибка в texels/world units; shadow LOD/proxy policy; дальности детальной/упрощённой растительности и terrain; retention/hysteresis; рабочий набор</td>
+<td>Управляет footprint и нагрузкой, не меняет число authored-объектов. Не привязывать UI к конкретным <code>valley-oak</code> ID</td>
+</tr>
+<tr class="odd">
+<td>Мягкость солнца</td>
+<td>Угловой размер источника; качество PCF/PCSS либо RT samples/denoiser</td>
+<td>«Жёсткость» лучше представлять как размер источника и метод фильтрации. Размер солнца согласован с GI/reflections; произвольный blur не является физическим размером</td>
+</tr>
+<tr class="even">
+<td>Bias</td>
+<td>Depth bias, normal offset, slope-dependent bias, где поддержано; безопасные диапазоны и единицы</td>
+<td>Технические параметры для acne/peter-panning. Не скрывать утраченные мелкие тени огромным bias; фиксировать их в визуальных сравнениях</td>
+</tr>
+<tr class="odd">
+<td>Shadow cache</td>
+<td>Enable/policy, memory budget, guard/refresh policy, допустимая ошибка изменения солнца, max age для пригодных статических данных</td>
+<td>Max age не разрешает держать неверную тень движущегося blocker. Динамика/изменения освещения могут немедленно инвалидировать cache</td>
+</tr>
+<tr class="even">
+<td>Локальные источники</td>
+<td>Active shadowed-light budget, разрешения по importance, дальность/priority, обновления за кадр, fade/hysteresis</td>
+<td>Лимит обслуживаемого runtime набора, а не число lights в данных мира. Point map обычно состоит из нескольких views</td>
+</tr>
+<tr class="odd">
+<td>RT-тени</td>
+<td>Rays/samples per pixel или tile, maximum trace distance, RT LOD/instance budget, alpha policy, denoise quality, history limits</td>
+<td>Пропущенный дальний blocker не становится достоверно освещённой точкой. Нужны fallback/coverage и согласование с raster на границе</td>
+</tr>
+<tr class="even">
+<td>Contact shadows</td>
+<td>Enable для вида/света, максимальная длина луча в метрах, шаги, thickness, distance/edge fade, допустимый contribution</td>
+<td>Только короткая детализация конкретного света. Не задавать километровый screen-space ray ради дальних теней</td>
+</tr>
+<tr class="odd">
+<td>AO</td>
+<td>Выбранный поддержанный метод, Low/Medium/High/Custom, radius в метрах, object thickness, slices/steps или samples, falloff, intensity, max distance/fade, внутреннее разрешение, spatial/temporal quality</td>
+<td>Radius и thickness особенно важны для thin geometry/haloing. Дополнительная intensity/power — осознанный художественный контроль, не компенсация неверного GI</td>
+</tr>
+<tr class="even">
+<td>GI</td>
+<td>Enable/mode, размеры/каскады/spacing поля, лучи на probe, число обновляемых probes/jobs, GPU update budget, trace distance, hysteresis/age, visibility/bias/relocation settings при поддержке</td>
+<td>Любая частота ограничена latency/coverage gate. Поля relocation или distance moments показываются только если такой алгоритм действительно реализован</td>
+</tr>
+<tr class="odd">
+<td>GI ray scene</td>
+<td>Геометрический/AS working-set budget, детализация и дальность, alpha fidelity, animation update policy</td>
+<td>Отдельные raw buffer caps могут остаться в developer config; в UI нужны текущий working set, bottleneck и причина missing/unknown</td>
+</tr>
+<tr class="even">
+<td>SSR</td>
+<td>Enable/quality, внутреннее разрешение, roughness cutoff/fade, depth thickness, traversal steps/distance, samples, temporal/denoise quality</td>
+<td>При offscreen/miss переключать на валидный fallback. Roughness влияет и на выбор метода, и на фильтрацию</td>
+</tr>
+<tr class="odd">
+<td>Planar</td>
+<td>Enable/priority по поверхности, capture scale/resolution, max active planes, update rate/error/age, reflected-view distance/LOD, shadow policy, clipping tolerance</td>
+<td>Обновлять одну совместимую плоскость для нескольких патчей. Стоимость вспомогательного view входит в бюджет; уменьшение resolution не гарантирует уменьшения draw cost</td>
+</tr>
+<tr class="even">
+<td>Cubemaps/probes</td>
+<td>Разрешение, placement/influence volumes, priority, faces/updates per frame, refresh policy/max age, prefilter quality, parallax correction при наличии</td>
+<td>Нельзя публиковать несовместимый набор граней разных поколений без явно проверенного blending. Небесная environment map и scene capture имеют разный смысл</td>
+</tr>
+<tr class="odd">
+<td>Волюметрики</td>
+<td>Enable/quality, internal resolution/froxel dimensions или ray steps, near/far integration range, local volume quality, shadowed-light budget, temporal/reprojection quality</td>
+<td>UI должен соответствовать выбранной реализации: froxel dimensions не обязательны для ray-march пути. Дальность и samples должны давать предсказуемую стоимость</td>
+</tr>
+<tr class="even">
+<td>Среда и свет</td>
+<td>Extinction/density, height falloff, scattering albedo, anisotropy, локальные volume bounds, sun color/intensity/angular size, exposure</td>
+<td>Художественные/физические свойства данных. Качество не должно самовольно менять освещённость или цвет сцены</td>
+</tr>
+<tr class="odd">
+<td>Общие пределы</td>
+<td>Целевые времена подсистем, RAM/VRAM/in-flight caps, адаптивное качество on/off и его границы</td>
+<td>Не называть budget полным, если он регулирует только один dispatch. Для воспроизводимых замеров adaptive policy отключена либо фиксирована и полностью записывается</td>
+</tr>
+</tbody>
+</table>
+<h3 id="что-уже-есть-в-выбранной-bevy">Что уже есть в выбранной Bevy</h3>
+<p>В vendored <code>ScreenSpaceAmbientOcclusion</code> есть <code>quality_level</code>, <code>radius</code>, <code>constant_object_thickness</code>. В текущем коде quality presets задают <code>(slice_count, samples_per_slice_side)</code>: Low <code>(1,2)</code>, Medium <code>(2,2)</code>, High <code>(3,3)</code>, Ultra <code>(9,3)</code>; есть Custom. Это проверено по <code>vendor/bevy_pbr/src/ssao/mod.rs</code> на <code>ce24733</code>. Не выдавай остальные желаемые ручки за уже готовые поля API.</p>
+<p><code>ContactShadows</code> уже предоставляет <code>linear_steps</code>, <code>thickness</code>, <code>length</code>; компонент требует depth prepass. Подключение к камере, флаги конкретного света, качество данных depth и корректность в используемом material/terrain пути всё равно нужно проверить.</p>
+<h2 id="применение-изменений">Применение изменений</h2>
+<p>Каждое поле имеет тип, единицы, default, validation, capability requirement и способ применения. Типичные классы:</p>
+<table>
+<thead>
+<tr class="header">
+<th>Изменение</th>
+<th>Ожидаемое действие</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Exposure/цвет или отображаемая debug overlay</td>
+<td>Изменить соответствующий uniform; history сбрасывать только там, где действительно нарушена его интерпретация</td>
+</tr>
+<tr class="even">
+<td>AO radius/thickness, contact длина, свет/окклюдер</td>
+<td>Обновить параметры и инвалидировать затронутые temporal/history или shadow data</td>
+</tr>
+<tr class="odd">
+<td>Resolution/число каскадов/размер поля/capture</td>
+<td>Зарезервировать новые ресурсы, заменить согласованное поколение, безопасно освободить старое; не заблокировать frame-critical thread</td>
+</tr>
+<tr class="even">
+<td>Смена алгоритма/шейдерной permutation</td>
+<td>Подготовить pipeline; показывать текущий effective режим до готовности нового; не выдавать компиляционный hitch за steady-state GPU cost</td>
+</tr>
+<tr class="odd">
+<td>Правка terrain/material alpha/геометрии</td>
+<td>Отметить соответствующие influence bounds/revisions; обновить raster shadows, AS/GI/reflection dependencies и редакторские previews</td>
+</tr>
+<tr class="even">
+<td>Camera cut/portal/world transition</td>
+<td>Переоценить view demand и допустимость истории; не наследовать history из чужого space даже при одинаковых координатах</td>
+</tr>
+</tbody>
+</table>
+<p>Слайдеры не должны инициировать дорогой recook или полный rebuild мира на каждый ввод без coalescing/cancellation. Авторская правка сохраняется; производные задания могут объединяться по последнему поколению. Bounds и reserved bytes должны включать старые данные до завершения их GPU использования.</p>
+<h2 id="пресеты-и-диагностика">Пресеты и диагностика</h2>
+<p>Balanced — проверенный профиль из <code>BUDGETS_RU.md</code>. Low снижает детализацию/обновления с документированными fallback; High повышает выбранные параметры; RT Quality доступен только при нужных capabilities и реальной реализации. Custom допускает намеренно дорогие настройки: интерфейс показывает ожидаемую нагрузку/превышение бюджета, а telemetry сохраняет effective значения.</p>
+<p>Нужны debug views: каскады/texel density/caster LOD; shadow cache age/miss reason; direct visibility; AO отдельно; contact отдельно; GI coverage/unknown/age и его linear HDR вклад; SSR hit/miss и источник reflection; planar/probe age; volumetric light visibility; GPU/CPU ledger и память. Эти views нужны для проверки, но их стоимость не смешивается со shipping замером.</p>
+<p>Приёмка настроек: editor → сохранить → перезапустить → тот же effective preset; переключить пресеты в движении; изменить radius/resolution/sun/terrain; сделать undo; повторить с pack + loose override. Нет stale generations, утечки памяти, зависания или скрытого изменения authored-света. Unsupported значения отвергаются с понятной диагностикой или отображаемым документированным fallback.</p>
+</main></html>

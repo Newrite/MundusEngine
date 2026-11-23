@@ -1,0 +1,103 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Проверка качества и стоимости</title><style>body{margin:0;background:#f5f7fa;color:#1a293a;font:17px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}main{max-width:1100px;margin:auto;padding:42px 28px 90px}a{color:#166da5}h1,h2,h3{line-height:1.2;letter-spacing:-.02em}h1{font-size:2.25rem;max-width:950px}h2{margin-top:2.4rem;border-top:1px solid #d4dce5;padding-top:1.1rem}table{display:block;overflow-x:auto;border-collapse:collapse;width:100%;font-size:.91rem}th,td{border:1px solid #cad3df;padding:10px 12px;vertical-align:top}th{background:#e9f0f8;text-align:left}tr:nth-child(even){background:#f0f4f8}pre{padding:20px;background:#152237;color:#e9edf6;border-radius:10px;overflow:auto}code{font-size:.9em;overflow-wrap:anywhere}p code,li code,td code{background:#e7edf5;padding:1px 4px;border-radius:4px}blockquote{border-left:4px solid #3d8bbd;padding:1px 20px;margin:20px 0;background:#e9f2fa}.nav{font-size:14px;display:flex;gap:14px;flex-wrap:wrap;margin-bottom:30px}.tag{color:#657489;font-size:13px;text-transform:uppercase;letter-spacing:.12em}img{max-width:100%;height:auto}@media(prefers-color-scheme:dark){body{background:#101824;color:#dce7f3}a{color:#75c4fa}h2{border-color:#3a485a}th{background:#1d3048}th,td{border-color:#40516a}tr:nth-child(even){background:#18263a}p code,li code,td code{background:#23354c}blockquote{background:#182c40}.tag{color:#a4b3c8}}</style><main><div class="tag">Mundus · Lighting review · 23.11.2026</div><nav class="nav"><a href="../../../index.html">О пакете</a><a href="GOAL.html">Goal</a><a href="BUDGETS_RU.html">Бюджеты</a><a href="VALIDATION_RU.md">Markdown</a></nav><h1 id="проверка-качества-и-стоимости">Проверка качества и стоимости</h1>
+<h2 id="воспроизводимость">Воспроизводимость</h2>
+<p>Для каждой серии сохранять commit SHA, dirty diff/hash, lockfile/build flags, executable hash, pack/loose mount order и content hashes, полный effective config, GPU/CPU/driver/API, render/output resolution, display/present mode, AA, exposure, солнце, wind phase, shader/OS-cache state. Native без Tracy используется для основного времени; отдельная Tracy/RenderDoc capture объясняет конкретный механизм. Снимок от другой ревизии не подтверждает текущую реализацию.</p>
+<p>Проверки запускаются в чистом measurement slot, без конкурирующих GPU jobs. Замер окна в фокусе; accepted/excluded/dropped/invalid frames и причины сохраняются. Не удалять медленные кадры только потому, что они медленные. Cold startup, runtime warm-up, steady traversal, cuts и refresh cohorts помечаются отдельно.</p>
+<p>Начальная схема сравнения: повторяемый A/A для dispersion; затем A/B/B/A на одной сборке с одним фактором в matched конфигурации. Для combined stack отдельно указывать состав и не приписывать общий выигрыш одному изменению. Сравнивать фиксированные виды и одинаково взвешенные пространственные bins с направлением движения. Turns/cuts не растворять в distance bins. Для надёжного p99 накопить достаточное количество независимых прогонов и кадров; желательно не менее 2 000 валидных тёплых кадров на основной режим, а малую выборку явно помечать.</p>
+<p>Сохранять raw timings, frame/job/generation IDs, QPC anchors, reducer и точную его команду/версию. Определить quantile rule. Обычные интервалы PresentMon при синхронизации дисплея квантованы по refresh slots; они не являются ценой GPU прохода. Perf conclusions отделять от image correctness.</p>
+<h2 id="сценарии">Сценарии</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Сценарий</th>
+<th>Что обязан доказать</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Стоящая долина после загрузки</td>
+<td>Maintenance и стабильный working set; нет полной неизменившейся пересборки; GPU costs включают всё освещение</td>
+</tr>
+<tr class="even">
+<td>Тот же spawn, взгляд в море</td>
+<td>Workload действительно меняется; reflection/sky затраты не скрываются в другом submit; оба ракурса валидны</td>
+</tr>
+<tr class="odd">
+<td>Полный существующий sweep туда/обратно</td>
+<td>Bounded updates, shadow asset retention, distant coverage и отсутствие нарастающих очередей</td>
+</tr>
+<tr class="even">
+<td>Резкий поворот 180° / camera cut</td>
+<td>Обоснованный history reset, ограниченная стоимость, полезное восстановление GI/reflections без stale результата</td>
+</tr>
+<tr class="odd">
+<td>Солнце 5°, хребет → видимая долина</td>
+<td>Offscreen/up-sun mountain shadow, согласованное освещение terrain, статики и тумана</td>
+</tr>
+<tr class="even">
+<td>Лес и тонкая листва</td>
+<td>Alpha отверстия, стволы, двухсторонность, mip coverage, wind; без solid billboard подмены</td>
+</tr>
+<tr class="odd">
+<td>Камень/ступень/ствол у земли</td>
+<td>AO и contact отдельно/вместе/с GI; без black halos, peter-panning и повторного затемнения</td>
+</tr>
+<tr class="even">
+<td>Offscreen blocker входит/выходит из луча</td>
+<td>Тень не зависит только от camera visibility; корректные invalidation и streaming demand</td>
+</tr>
+<tr class="odd">
+<td>Движущийся skinned caster</td>
+<td>Корректные depth/motion/RT updates для заявленных режимов; измеренная стоимость</td>
+</tr>
+<tr class="even">
+<td>Тонкая стена, проём, тёмное помещение</td>
+<td>GI не пропускает свет через стену и не объявляет unknown освещённым небом; atlas внутри receiver действительно даёт ожидаемый вклад</td>
+</tr>
+<tr class="odd">
+<td>Ocean/берег, объект вне основного кадра</td>
+<td>Planar и cubemap отражают внеэкранные объекты, SSR fallback стабилен на краях и при повороте</td>
+</tr>
+<tr class="even">
+<td>Несколько плоскостей/локальных lights</td>
+<td>Importance scheduling, разумное качество и возраст; bounded captures/updates без исчезновения теней</td>
+</tr>
+<tr class="odd">
+<td>Fog в тени горы/леса и у локального света</td>
+<td>Тени существуют внутри среды; поверхность и воздух не расходятся по visibility</td>
+</tr>
+<tr class="even">
+<td>Terrain brush/alpha material edit/undo</td>
+<td>Изменяются shadow caster данные, RT scene, GI, reflections и fog где требуется; данные сохраняются через authoring</td>
+</tr>
+<tr class="odd">
+<td>Два space с одинаковыми координатами, portal view</td>
+<td>Нет чужой history/AS/cache; самостоятельный receiver demand; корректная общая atlas lifetime</td>
+</tr>
+<tr class="even">
+<td>Resize/смена preset/device-resource recreation</td>
+<td>Без stale binds, утечки VRAM и блокирующей неограниченной пересборки</td>
+</tr>
+</tbody>
+</table>
+<p>Не нужно запускать одинаковые дорогие sweeps после каждого микропатча. Для локального изменения — проверки его риска; полный набор на интегрируемом milestone и в конце.</p>
+<h2 id="визуальные-доказательства">Визуальные доказательства</h2>
+<p>Использовать фиксированные exposure, pose, wind phase, time of day и сопоставимую resident геометрию. Сохранять final color и нужные linear HDR/depth/normal/motion/visibility буферы. Сравнивать конкретные receiver regions с положительными и отрицательными контролями: полностью тёмная картинка сама по себе не доказывает правильную тень или GI.</p>
+<p>Для преобразования, заявленного как точное (например binding-only), требовать совпадение depth/кастеров на фиксированном входе и отдельно функциональность при движении. Для приблизительных методов заранее зафиксировать допустимые boundary displacement, leakage, luminance/temporal error и perceptual проверки. Не требовать bit-identical изображение от нового AO/RT soft-shadow алгоритма; не разрешать оправдывать крупную потерю теней любым средним image metric.</p>
+<p>AO выбирать на thin geometry, contact, terrain склонах, alpha crowns и движении. Сравнивать один уровень качества/стоимости, учитывать normal/depth processing и denoise. Проверять raw AO отдельно и его сочетание с GI; отдельный режим AO-off нужен для диагностики. Сравнение скриншотов с разными AO strength/exposure не является честным качественным сравнением.</p>
+<p>Маленькая path-traced/offline сцена может быть эталоном для GI/soft shadows/AO; её perf не переносится на открытый мир. Проверка открытого мира остаётся обязательной по рабочему набору, streaming, coverage и стоимости подсистем.</p>
+<h2 id="gi-цепочка-полезного-результата">GI: цепочка полезного результата</h2>
+<p>Для выбранного visible receiver подтвердить последовательно:</p>
+<ol type="1">
+<li>Job завершён без ошибки; trace действительно исполнен на GPU.</li>
+<li>Его geometry/material/light/space/view generation всё ещё актуальны.</li>
+<li>Atlas/field опубликован и реально привязан к нужному shader/material.</li>
+<li>Receiver расположен внутри валидного поля и получает ненулевой поддержанный вес нужных направлений.</li>
+<li>Световой контроль даёт ожидаемую разницу в <strong>linear HDR</strong>, а отрицательный контроль её не даёт.</li>
+<li>При движении/редактировании восстановление укладывается в declared latency и не читает ещё записываемый atlas.</li>
+</ol>
+<p><code>completed &gt; 0</code>, <code>bound=true</code> и размер atlas по отдельности не заменяют шаги 4–6. Измерять также black-inside, lit-outside, unknown coverage и время до useful-lit-inside результата.</p>
+<h2 id="приёмка-и-результаты">Приёмка и результаты</h2>
+<p>Каждый stage получает: quality status, CPU/GPU cost со scope, RAM/VRAM peak, useful update latency, артефакт/команду воспроизведения, verdict. Общий ledger сравнивается с <code>BUDGETS_RU.md</code>. Проходы вне ledger — незавершённость измерения, а не нулевая стоимость.</p>
+<p>В итоговой таблице отдельно стоят: интеграция корректной функции; состояние по умолчанию; достижение бюджета; ограничения устройств. Успешную узкую правку можно интегрировать до достижения бюджета всего lighting пакета. Не требовать общего FPS всей сцены для такого merge. Незавершённую визуально функцию нельзя объявить готовой из-за хорошего времени или множества unit tests.</p>
+<p>Текущие tests/build logs из архивов — исторические свидетельства. В этой исследовательской поставке движок не собирался и не запускался; исполнитель goal должен сделать необходимые новые native проверки на своей машине.</p>
+</main></html>

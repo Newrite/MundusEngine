@@ -1,0 +1,322 @@
+[
+  {
+    "branch": "codex/c3-paired-pipeline-at-draw",
+    "head": "1a8ffc6b27d76a9a6ec455bcd4f0691fd5cd1c87",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 33,
+    "behind": 16,
+    "merge_base": "616924e6e558f13c13badca7173a83781fc65eec",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "codex/combined-pregraph-candidates",
+    "head": "6d1dabce4b80009f7e962861475c2f6a5e9b74c8",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 31,
+    "behind": 16,
+    "merge_base": "616924e6e558f13c13badca7173a83781fc65eec",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "codex/deferred-paired-oak-fixture",
+    "head": "5b0672c80c10c44ed829af16045c028ee8813038",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 28,
+    "behind": 16,
+    "merge_base": "616924e6e558f13c13badca7173a83781fc65eec",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "codex/identical-previous-mesh-transform",
+    "head": "62a0ad32f1be5731eb615734986c6772c3f4de1b",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 30,
+    "behind": 16,
+    "merge_base": "616924e6e558f13c13badca7173a83781fc65eec",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "codex/irradiance-owner-snapshot",
+    "head": "c19004855fb01369e5b3a918530c4c624cca1334",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 17,
+    "behind": 16,
+    "merge_base": "616924e6e558f13c13badca7173a83781fc65eec",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "codex/receiver-first-irradiance",
+    "head": "d975eb050beaf1436bcab4622b79d13983abe5a8",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 30,
+    "behind": 16,
+    "merge_base": "616924e6e558f13c13badca7173a83781fc65eec",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "codex/retained-receiver-linear-hdr",
+    "head": "5fe61268f0bd8392b025cb7ad65b3a39465f05f7",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 4,
+    "behind": 16,
+    "merge_base": "616924e6e558f13c13badca7173a83781fc65eec",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "codex/reuse-changed-visible",
+    "head": "c45844c5f9d213aceaed123f8aff1113b2db96ca",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 30,
+    "behind": 16,
+    "merge_base": "616924e6e558f13c13badca7173a83781fc65eec",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "codex/rtgi-combined-optimizations",
+    "head": "f425b6e8220fd94b3db5e2405903062149a0c12e",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 23,
+    "behind": 16,
+    "merge_base": "616924e6e558f13c13badca7173a83781fc65eec",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "codex/sun-horizon-batch",
+    "head": "e05b526d5bcb1ee2ca9d9624bee66dab75577a0f",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 38,
+    "merge_base": "6f3f663a92a4f33a25621bf2e4d4daa673814ccf",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "codex/viewer-global-allocator",
+    "head": "ed6ea4da6dfdb4fcbcc6af3c9b4cc24068f45cc1",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 107,
+    "merge_base": "8f725a1faccf8f385d14117a2030fa4987ee131c",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "codex/water-planar-comparison",
+    "head": "fbede274e4efba361e9dab60387a568640fabdef",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 3,
+    "behind": 51,
+    "merge_base": "6155c720dbfca6e8bf05d3b2069a5d8b9b87fe93",
+    "disposition_class": "active_experiment"
+  },
+  {
+    "branch": "goal/engine-foundation",
+    "head": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "identical",
+    "ahead": 0,
+    "behind": 0,
+    "merge_base": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "disposition_class": "identical"
+  },
+  {
+    "branch": "main",
+    "head": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "identical",
+    "ahead": 0,
+    "behind": 0,
+    "merge_base": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "disposition_class": "identical"
+  },
+  {
+    "branch": "work/coastal-highlands-assets",
+    "head": "fbf12b906e07500f8c169f9290c9c623e128cc10",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 2,
+    "behind": 207,
+    "merge_base": "db9312d74feeea4b9d21d611243af2a0152f4dac",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/coastal-highlands-continental",
+    "head": "39e947248cc71069f6b8e4604b40a1c359002ed0",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 5,
+    "behind": 207,
+    "merge_base": "db9312d74feeea4b9d21d611243af2a0152f4dac",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/exterior-stress-corpus",
+    "head": "53844787bff7280e937cdbb8f1ada9f0be74ea1d",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 364,
+    "merge_base": "99e0aaa1ef5d86173cb20a7eed76d621a8d107cf",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/grass-patch-index",
+    "head": "c9c42524619dfbab971f4a46ae7f30c5d20a1a96",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 384,
+    "merge_base": "a7d42fef9fb160103b2bd5306b1b8af7486ed726",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/pack",
+    "head": "42a975801de7a3eb7b8b919b7885a96d6034706f",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 2,
+    "behind": 470,
+    "merge_base": "46bd3abb422bb008538b4cc9c45fba847a93d757",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/portal-endpoints-records",
+    "head": "bc3dab655f8eeab16818d74abca397f20a731fd2",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 336,
+    "merge_base": "50e69769bc4ab0857fddf2e48a4359c5abeb3713",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/streamed-skin-native-proof-224adc8",
+    "head": "224adc8d751794eb36c8d9b16a90edd3facc0138",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 214,
+    "merge_base": "a9abae6a22fa3a1cfa9321ec70edf13beb8c9c98",
+    "disposition_class": "rejected_experiment"
+  },
+  {
+    "branch": "work/terrain-cook",
+    "head": "3765e108140ce07db477c4b00736a16c8806e0c9",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 2,
+    "behind": 424,
+    "merge_base": "daf75bf235dcdf10bf16c74686f76ddc21682403",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/terrain-coverage",
+    "head": "93f8095673c2eab4fd81c2fa258a3045296059b2",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 2,
+    "behind": 406,
+    "merge_base": "dab7c5f1c206bb9aa25f4806810da886ff47f3df",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/terrain-coverage-review",
+    "head": "fb3d4f54f1bac4dc27c73305a2fea27d92019c20",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 406,
+    "merge_base": "dab7c5f1c206bb9aa25f4806810da886ff47f3df",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/terrain-overview-cook",
+    "head": "ed3e165e8925ac284be7164e689fd9408d0b95df",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 3,
+    "behind": 400,
+    "merge_base": "278b1addb8465a5f0feb2746174a56d6a50cc56e",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/terrain-pages",
+    "head": "1f411910605888b4a128ee4840012e37992f4ecb",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 2,
+    "behind": 424,
+    "merge_base": "daf75bf235dcdf10bf16c74686f76ddc21682403",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/terrain-proof",
+    "head": "517d80bf34dc227b1112a4c3d03ba687c9b035d7",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 424,
+    "merge_base": "daf75bf235dcdf10bf16c74686f76ddc21682403",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/terrain-runtime",
+    "head": "c149f3f05f2c088f71cfc2dd8e5dd16764d7d10e",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 2,
+    "behind": 424,
+    "merge_base": "daf75bf235dcdf10bf16c74686f76ddc21682403",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/texture-data",
+    "head": "c4571faae4c2b48c12508dded44ac55c5c6b2b3a",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 457,
+    "merge_base": "6d00e1f0d9f72d557d9de6f77a122de917ab7df5",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/view-index",
+    "head": "441310c3d84094121005ffbc9e1ec1f43e3f1c09",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 1,
+    "behind": 457,
+    "merge_base": "6d00e1f0d9f72d557d9de6f77a122de917ab7df5",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/viewer",
+    "head": "1c354edf957da7d27e515306d00be9f5120f0d39",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 2,
+    "behind": 470,
+    "merge_base": "46bd3abb422bb008538b4cc9c45fba847a93d757",
+    "disposition_class": "patch_equivalent_integrated"
+  },
+  {
+    "branch": "work/world",
+    "head": "60be75ec65d4c128f4fceb9823926e01b528cf18",
+    "main": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+    "graph_status": "diverged",
+    "ahead": 4,
+    "behind": 470,
+    "merge_base": "46bd3abb422bb008538b4cc9c45fba847a93d757",
+    "disposition_class": "patch_equivalent_integrated"
+  }
+]

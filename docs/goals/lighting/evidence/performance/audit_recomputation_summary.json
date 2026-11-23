@@ -1,0 +1,20 @@
+{
+  "method": "Read-only recomputation from archived files. No engine execution.",
+  "quantiles": "nearest rank: ceil(n*p)-1",
+  "manifests": {
+    "performance": {
+      "entries": 240,
+      "errors": []
+    },
+    "coastal": {
+      "entries": 17,
+      "errors": []
+    }
+  },
+  "C3_engine_report_matches": true,
+  "C3_pass_report_matches": true,
+  "CPU_cut_phase_report_matches": true,
+  "CPU_cut_transform_counts_match_reported": true,
+  "TA1_M1_bin_delta_report_matches": true,
+  "traversal_whole_capture_display_report_matches": true
+}

@@ -1,0 +1,475 @@
+{
+  "repository": "Newrite/MundusEngine",
+  "ref": "ce24733baeac026934d1059a3d538e6c616e4ed1",
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "git_blob_sha": "e6f256422c1ab9e9c2e1141a450375db30a5e8a3",
+      "local_git_blob_sha": "e6f256422c1ab9e9c2e1141a450375db30a5e8a3",
+      "matches": true,
+      "bytes": 1709
+    },
+    {
+      "path": "Cargo.toml",
+      "git_blob_sha": "22f26610083f8c599afbe30bb45e7e02db190215",
+      "local_git_blob_sha": "22f26610083f8c599afbe30bb45e7e02db190215",
+      "matches": true,
+      "bytes": 372
+    },
+    {
+      "path": "crates/mundus-viewer/Cargo.toml",
+      "git_blob_sha": "ce79fd1604dd0aa52dc51a1f29ae1b5ee782917f",
+      "local_git_blob_sha": "ce79fd1604dd0aa52dc51a1f29ae1b5ee782917f",
+      "matches": true,
+      "bytes": 1401
+    },
+    {
+      "path": "crates/mundus-viewer/src/config.rs",
+      "git_blob_sha": "87f1646332213923cf3ee098fb2fd81b88fc2910",
+      "local_git_blob_sha": "87f1646332213923cf3ee098fb2fd81b88fc2910",
+      "matches": true,
+      "bytes": 54918
+    },
+    {
+      "path": "crates/mundus-viewer/src/environment.rs",
+      "git_blob_sha": "d07c43b85db8f2e2868eb051b3a932dc5085649a",
+      "local_git_blob_sha": "d07c43b85db8f2e2868eb051b3a932dc5085649a",
+      "matches": true,
+      "bytes": 6699
+    },
+    {
+      "path": "crates/mundus-viewer/src/frame_budget.rs",
+      "git_blob_sha": "c21a3c409800df3b92b5cd4400d6789d36ecc389",
+      "local_git_blob_sha": "c21a3c409800df3b92b5cd4400d6789d36ecc389",
+      "matches": true,
+      "bytes": 2868
+    },
+    {
+      "path": "crates/mundus-viewer/src/geometry.rs",
+      "git_blob_sha": "2e0e65684795a4085fdf6d7d5125053b8a5eae2f",
+      "local_git_blob_sha": "2e0e65684795a4085fdf6d7d5125053b8a5eae2f",
+      "matches": true,
+      "bytes": 44151
+    },
+    {
+      "path": "crates/mundus-viewer/src/main.rs",
+      "git_blob_sha": "2754c4a6027c6ad8073eaf849db942fb310525db",
+      "local_git_blob_sha": "2754c4a6027c6ad8073eaf849db942fb310525db",
+      "matches": true,
+      "bytes": 35968
+    },
+    {
+      "path": "crates/mundus-viewer/src/render/gpu_frame_timing.rs",
+      "git_blob_sha": "9ce9273fbcfcee6a0151057198f90d84f11ebfbf",
+      "local_git_blob_sha": "9ce9273fbcfcee6a0151057198f90d84f11ebfbf",
+      "matches": true,
+      "bytes": 17325
+    },
+    {
+      "path": "crates/mundus-viewer/src/render.rs",
+      "git_blob_sha": "32d89bfe13ba0f5ed6af7574ec36c18b0463ea22",
+      "local_git_blob_sha": "32d89bfe13ba0f5ed6af7574ec36c18b0463ea22",
+      "matches": true,
+      "bytes": 21217
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/albedo.rs",
+      "git_blob_sha": "b4a92873a3caec2bfbb18af6ba70bbfd2d432f44",
+      "local_git_blob_sha": "b4a92873a3caec2bfbb18af6ba70bbfd2d432f44",
+      "matches": true,
+      "bytes": 14820
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/environment.rs",
+      "git_blob_sha": "2ca56c3b48bcde3015567ad0c9e575cdfed0fd70",
+      "local_git_blob_sha": "2ca56c3b48bcde3015567ad0c9e575cdfed0fd70",
+      "matches": true,
+      "bytes": 6583
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/exterior.rs",
+      "git_blob_sha": "08a2cbae2b00510488436485186c38341ece2e21",
+      "local_git_blob_sha": "08a2cbae2b00510488436485186c38341ece2e21",
+      "matches": true,
+      "bytes": 23252
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/gpu/batches.rs",
+      "git_blob_sha": "23eab7c2a5fb36cde6d871c49437c1fb20895cd0",
+      "local_git_blob_sha": "23eab7c2a5fb36cde6d871c49437c1fb20895cd0",
+      "matches": true,
+      "bytes": 5737
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/gpu.rs",
+      "git_blob_sha": "dbeca8f2819ea04c78827c35341fedfdfde14ddb",
+      "local_git_blob_sha": "dbeca8f2819ea04c78827c35341fedfdfde14ddb",
+      "matches": true,
+      "bytes": 19663
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/grass.rs",
+      "git_blob_sha": "5c81e2f53718deb9eede4ce2fc1de5e291001fb0",
+      "local_git_blob_sha": "5c81e2f53718deb9eede4ce2fc1de5e291001fb0",
+      "matches": true,
+      "bytes": 9225
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/horizon.rs",
+      "git_blob_sha": "beb110f64fc8b433e7c9b0bf1b87ac93cbc1286e",
+      "local_git_blob_sha": "beb110f64fc8b433e7c9b0bf1b87ac93cbc1286e",
+      "matches": true,
+      "bytes": 2805
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/mod.rs",
+      "git_blob_sha": "9e98b726634276e82dbdef1d95e8af94b8ecc876",
+      "local_git_blob_sha": "9e98b726634276e82dbdef1d95e8af94b8ecc876",
+      "matches": true,
+      "bytes": 18298
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/raster_binding.rs",
+      "git_blob_sha": "2f59770881bc3b93cbe01f0f95ca208df4dd2bef",
+      "local_git_blob_sha": "2f59770881bc3b93cbe01f0f95ca208df4dd2bef",
+      "matches": true,
+      "bytes": 923
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/receiver.rs",
+      "git_blob_sha": "f3a771218800a0e75bc791af75580a1384a5a8de",
+      "local_git_blob_sha": "f3a771218800a0e75bc791af75580a1384a5a8de",
+      "matches": true,
+      "bytes": 6474
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/retire.rs",
+      "git_blob_sha": "c80b78fc0841264094d4bf96d210d59abd17372c",
+      "local_git_blob_sha": "c80b78fc0841264094d4bf96d210d59abd17372c",
+      "matches": true,
+      "bytes": 2062
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/rigid_constant.wgsl",
+      "git_blob_sha": "bbf685b3ca112c9f36d46bdabf125ac63b1236bd",
+      "local_git_blob_sha": "bbf685b3ca112c9f36d46bdabf125ac63b1236bd",
+      "matches": true,
+      "bytes": 283
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/rigid_texture.wgsl",
+      "git_blob_sha": "0f3766aaf91e97f09c041a6830911fd5d912ce4e",
+      "local_git_blob_sha": "0f3766aaf91e97f09c041a6830911fd5d912ce4e",
+      "matches": true,
+      "bytes": 1788
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/scene.rs",
+      "git_blob_sha": "9bc63a0a9d5c0f9067613b5de16e70944492c9e5",
+      "local_git_blob_sha": "9bc63a0a9d5c0f9067613b5de16e70944492c9e5",
+      "matches": true,
+      "bytes": 23615
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/trace.wgsl",
+      "git_blob_sha": "954ca9e772c2d4fc0a00d80c4df0df1e99c4e9ad",
+      "local_git_blob_sha": "954ca9e772c2d4fc0a00d80c4df0df1e99c4e9ad",
+      "matches": true,
+      "bytes": 8849
+    },
+    {
+      "path": "crates/mundus-viewer/src/rtgi/view.rs",
+      "git_blob_sha": "bd118790ee66324089f38a255e3767f29bf32ffd",
+      "local_git_blob_sha": "bd118790ee66324089f38a255e3767f29bf32ffd",
+      "matches": true,
+      "bytes": 9042
+    },
+    {
+      "path": "crates/mundus-viewer/src/stream/batches.rs",
+      "git_blob_sha": "40cae9db381128cd89b55d0d28034469a0794620",
+      "local_git_blob_sha": "40cae9db381128cd89b55d0d28034469a0794620",
+      "matches": true,
+      "bytes": 18830
+    },
+    {
+      "path": "crates/mundus-viewer/src/stream/placement_pages.rs",
+      "git_blob_sha": "91836144d4e1bf27aaeaa75a11560813d92bc9e6",
+      "local_git_blob_sha": "91836144d4e1bf27aaeaa75a11560813d92bc9e6",
+      "matches": true,
+      "bytes": 29696
+    },
+    {
+      "path": "crates/mundus-viewer/src/stream/ray_draws.rs",
+      "git_blob_sha": "73119696d18dbb000a826b5b1f6117a298c0da6d",
+      "local_git_blob_sha": "73119696d18dbb000a826b5b1f6117a298c0da6d",
+      "matches": true,
+      "bytes": 27706
+    },
+    {
+      "path": "crates/mundus-viewer/src/stream.rs",
+      "git_blob_sha": "41bbabe5a394b80577143279b74cf1264d24dcfe",
+      "local_git_blob_sha": "41bbabe5a394b80577143279b74cf1264d24dcfe",
+      "matches": true,
+      "bytes": 98161
+    },
+    {
+      "path": "crates/mundus-viewer/src/terrain/ray.rs",
+      "git_blob_sha": "c3af1680350dc53f822462be9eae565a78d7c283",
+      "local_git_blob_sha": "c3af1680350dc53f822462be9eae565a78d7c283",
+      "matches": true,
+      "bytes": 7753
+    },
+    {
+      "path": "docs/goals/tamriel/BOUNDED_GI_AND_REFLECTIONS.md",
+      "git_blob_sha": "49f0c80983292fbb331db214996580f198413167",
+      "local_git_blob_sha": "49f0c80983292fbb331db214996580f198413167",
+      "matches": true,
+      "bytes": 46082
+    },
+    {
+      "path": "docs/goals/tamriel/STATE.md",
+      "git_blob_sha": "9875cc3efa6c621e56b6e25c3c7974e239f36cb7",
+      "local_git_blob_sha": "9875cc3efa6c621e56b6e25c3c7974e239f36cb7",
+      "matches": true,
+      "bytes": 973607
+    },
+    {
+      "path": "vendor/bevy_pbr/src/atmosphere/aerial_view_lut.wesl",
+      "git_blob_sha": "e5032b67da86714fe2ede96f5d22a1572f76fb58",
+      "local_git_blob_sha": "e5032b67da86714fe2ede96f5d22a1572f76fb58",
+      "matches": true,
+      "bytes": 2620
+    },
+    {
+      "path": "vendor/bevy_pbr/src/atmosphere/environment.rs",
+      "git_blob_sha": "92cc0a0e590958e885de2627098a476d576cf0b5",
+      "local_git_blob_sha": "92cc0a0e590958e885de2627098a476d576cf0b5",
+      "matches": true,
+      "bytes": 12076
+    },
+    {
+      "path": "vendor/bevy_pbr/src/atmosphere/functions.wesl",
+      "git_blob_sha": "f187142514c6ae3d08a4f60a34a527133f5f922f",
+      "local_git_blob_sha": "f187142514c6ae3d08a4f60a34a527133f5f922f",
+      "matches": true,
+      "bytes": 20337
+    },
+    {
+      "path": "vendor/bevy_pbr/src/atmosphere/render_sky.wesl",
+      "git_blob_sha": "13c25160cf71ab8cb1a10cdd3c1a7752557156a9",
+      "local_git_blob_sha": "13c25160cf71ab8cb1a10cdd3c1a7752557156a9",
+      "matches": true,
+      "bytes": 2946
+    },
+    {
+      "path": "vendor/bevy_pbr/src/light_probe/environment_map.rs",
+      "git_blob_sha": "1f66f1f103e35238788af5eb2bc6334afbcfd17b",
+      "local_git_blob_sha": "1f66f1f103e35238788af5eb2bc6334afbcfd17b",
+      "matches": true,
+      "bytes": 14195
+    },
+    {
+      "path": "vendor/bevy_pbr/src/light_probe/environment_map.wesl",
+      "git_blob_sha": "d28b0726bb34e24ea2e2548b1d9fc4aa26caf476",
+      "local_git_blob_sha": "d28b0726bb34e24ea2e2548b1d9fc4aa26caf476",
+      "matches": true,
+      "bytes": 16332
+    },
+    {
+      "path": "vendor/bevy_pbr/src/light_probe/generate.rs",
+      "git_blob_sha": "00bdb13924cdb7e3cdaff35972a48f4cab2c7052",
+      "local_git_blob_sha": "00bdb13924cdb7e3cdaff35972a48f4cab2c7052",
+      "matches": true,
+      "bytes": 39221
+    },
+    {
+      "path": "vendor/bevy_pbr/src/light_probe/irradiance_volume.rs",
+      "git_blob_sha": "9f432f2b58da7a1eff5d6133a661cff2a496664a",
+      "local_git_blob_sha": "9f432f2b58da7a1eff5d6133a661cff2a496664a",
+      "matches": true,
+      "bytes": 15156
+    },
+    {
+      "path": "vendor/bevy_pbr/src/light_probe/irradiance_volume.wesl",
+      "git_blob_sha": "44f53f5ff29852a382f3c5a0467063d20d244267",
+      "local_git_blob_sha": "44f53f5ff29852a382f3c5a0467063d20d244267",
+      "matches": true,
+      "bytes": 4873
+    },
+    {
+      "path": "vendor/bevy_pbr/src/light_probe/mod.rs",
+      "git_blob_sha": "72686d289f810147b35c7e7efb5a829d202e81f3",
+      "local_git_blob_sha": "72686d289f810147b35c7e7efb5a829d202e81f3",
+      "matches": true,
+      "bytes": 37009
+    },
+    {
+      "path": "vendor/bevy_pbr/src/render/pbr_functions.wesl",
+      "git_blob_sha": "d157c1965e463298e608f4e9bc56895742413f39",
+      "local_git_blob_sha": "d157c1965e463298e608f4e9bc56895742413f39",
+      "matches": true,
+      "bytes": 45284
+    },
+    {
+      "path": "vendor/bevy_pbr/src/ssr/mod.rs",
+      "git_blob_sha": "61215f6a208b99f1958561c49f653c5ded19f2ae",
+      "local_git_blob_sha": "61215f6a208b99f1958561c49f653c5ded19f2ae",
+      "matches": true,
+      "bytes": 20895
+    },
+    {
+      "path": "vendor/bevy_pbr/src/volumetric_fog/mod.rs",
+      "git_blob_sha": "9fd04dd84abbef79e88ec749bcf4554b8942da03",
+      "local_git_blob_sha": "9fd04dd84abbef79e88ec749bcf4554b8942da03",
+      "matches": true,
+      "bytes": 4682
+    },
+    {
+      "path": "vendor/bevy_pbr/src/volumetric_fog/render.rs",
+      "git_blob_sha": "e086f477b4bc301f7d94ee11878dc2c8dabf41c3",
+      "local_git_blob_sha": "e086f477b4bc301f7d94ee11878dc2c8dabf41c3",
+      "matches": true,
+      "bytes": 30333
+    },
+    {
+      "path": "vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl",
+      "git_blob_sha": "00c8b0f7e17b8d5d508c7879da5b7b1566ce8a1f",
+      "local_git_blob_sha": "00c8b0f7e17b8d5d508c7879da5b7b1566ce8a1f",
+      "matches": true,
+      "bytes": 23436
+    },
+    {
+      "path": "vendor/bevy_render/src/lib.rs",
+      "git_blob_sha": "04608acec1a2792ac176eca02879b72fddf17734",
+      "local_git_blob_sha": "04608acec1a2792ac176eca02879b72fddf17734",
+      "matches": true,
+      "bytes": 24059
+    },
+    {
+      "path": "vendor/bevy_render/src/renderer/mod.rs",
+      "git_blob_sha": "1173986ad94052e7141f0d341b7877bde59a57ed",
+      "local_git_blob_sha": "1173986ad94052e7141f0d341b7877bde59a57ed",
+      "matches": true,
+      "bytes": 14013
+    },
+    {
+      "path": "vendor/bevy_render/src/renderer/render_context.rs",
+      "git_blob_sha": "0603ac84adce5c42595003aca27d8e95ccef870e",
+      "local_git_blob_sha": "0603ac84adce5c42595003aca27d8e95ccef870e",
+      "matches": true,
+      "bytes": 13778
+    },
+    {
+      "path": "vendor/bevy_water/Cargo.toml",
+      "git_blob_sha": "0bad47611e7fd897f0a7b18ac570c67e4ddc729b",
+      "local_git_blob_sha": "0bad47611e7fd897f0a7b18ac570c67e4ddc729b",
+      "matches": true,
+      "bytes": 1927
+    },
+    {
+      "path": "vendor/bevy_water/src/lib.rs",
+      "git_blob_sha": "3654162bdba0fd2cc2dcb975d5bbeb0e2fc9aa2e",
+      "local_git_blob_sha": "3654162bdba0fd2cc2dcb975d5bbeb0e2fc9aa2e",
+      "matches": true,
+      "bytes": 343
+    },
+    {
+      "path": "vendor/bevy_water/src/param.rs",
+      "git_blob_sha": "25dda0212d88116f872f140746d6914e0e3fe063",
+      "local_git_blob_sha": "25dda0212d88116f872f140746d6914e0e3fe063",
+      "matches": true,
+      "bytes": 2903
+    },
+    {
+      "path": "vendor/bevy_water/src/shaders/water_bindings.wesl",
+      "git_blob_sha": "485c66b3fcf23002e029a942930441206fdec397",
+      "local_git_blob_sha": "485c66b3fcf23002e029a942930441206fdec397",
+      "matches": true,
+      "bytes": 417
+    },
+    {
+      "path": "vendor/bevy_water/src/shaders/water_fragment.wesl",
+      "git_blob_sha": "dd24fd0347f0985f35a58df5fb6e8a7a361c1a83",
+      "local_git_blob_sha": "dd24fd0347f0985f35a58df5fb6e8a7a361c1a83",
+      "matches": true,
+      "bytes": 6087
+    },
+    {
+      "path": "vendor/bevy_water/src/shaders/water_functions.wesl",
+      "git_blob_sha": "b2aa9bc836700aad41d68bd49bddfd55837cda09",
+      "local_git_blob_sha": "b2aa9bc836700aad41d68bd49bddfd55837cda09",
+      "matches": true,
+      "bytes": 2870
+    },
+    {
+      "path": "vendor/bevy_water/src/water/material.rs",
+      "git_blob_sha": "c0377701fa5153c2c3ee8039433be24923857ba5",
+      "local_git_blob_sha": "c0377701fa5153c2c3ee8039433be24923857ba5",
+      "matches": true,
+      "bytes": 6003
+    },
+    {
+      "path": "vendor/bevy_water/src/water.rs",
+      "git_blob_sha": "4758cd99a2ddf56c431dc1aebb6fe412a989f937",
+      "local_git_blob_sha": "4758cd99a2ddf56c431dc1aebb6fe412a989f937",
+      "matches": true,
+      "bytes": 16162
+    },
+    {
+      "path": "vendor/bevy_wilderness/src/fog_functions.wesl",
+      "git_blob_sha": "3829df817bd396c4fb492cf3460b98b306e7877e",
+      "local_git_blob_sha": "3829df817bd396c4fb492cf3460b98b306e7877e",
+      "matches": true,
+      "bytes": 5233
+    },
+    {
+      "path": "vendor/bevy_wilderness/src/height_fog.rs",
+      "git_blob_sha": "33d7c51dd01c4bf574ce92c92ae44f7bf5b46d7a",
+      "local_git_blob_sha": "33d7c51dd01c4bf574ce92c92ae44f7bf5b46d7a",
+      "matches": true,
+      "bytes": 5406
+    },
+    {
+      "path": "vendor/bevy_wilderness/src/lib.rs",
+      "git_blob_sha": "bbcbcc04e0698afbbe5ba611ee2d17a93ac53790",
+      "local_git_blob_sha": "bbcbcc04e0698afbbe5ba611ee2d17a93ac53790",
+      "matches": true,
+      "bytes": 4925
+    },
+    {
+      "path": "vendor/bevy_wilderness/src/material.rs",
+      "git_blob_sha": "0539bcd86d1d97d7c00a81e1c072d314365e98f3",
+      "local_git_blob_sha": "0539bcd86d1d97d7c00a81e1c072d314365e98f3",
+      "matches": true,
+      "bytes": 14443
+    },
+    {
+      "path": "vendor/bevy_wilderness/src/streamed.rs",
+      "git_blob_sha": "902526a8cfed37ec3c1c550cb4a5c6f967fbaf46",
+      "local_git_blob_sha": "902526a8cfed37ec3c1c550cb4a5c6f967fbaf46",
+      "matches": true,
+      "bytes": 12916
+    },
+    {
+      "path": "vendor/bevy_wilderness/src/sun_shadow.rs",
+      "git_blob_sha": "6793e8d72b38bba8f3bce42be448f6c6dee945c2",
+      "local_git_blob_sha": "6793e8d72b38bba8f3bce42be448f6c6dee945c2",
+      "matches": true,
+      "bytes": 3930
+    },
+    {
+      "path": "vendor/bevy_wilderness/src/sun_shadow.wesl",
+      "git_blob_sha": "c38e24492edc4c5225dffdcfdf7ccf09503c8eb6",
+      "local_git_blob_sha": "c38e24492edc4c5225dffdcfdf7ccf09503c8eb6",
+      "matches": true,
+      "bytes": 3841
+    },
+    {
+      "path": "vendor/bevy_wilderness/src/terrain.wesl",
+      "git_blob_sha": "c00bc5072836f045a55937a811c2f31632de462e",
+      "local_git_blob_sha": "c00bc5072836f045a55937a811c2f31632de462e",
+      "matches": true,
+      "bytes": 53919
+    }
+  ]
+}

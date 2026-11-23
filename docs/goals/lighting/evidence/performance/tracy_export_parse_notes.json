@@ -1,0 +1,16 @@
+[
+  {
+    "arm": "TA1",
+    "rows": 1059,
+    "rows_with_unquoted_commas": 186,
+    "parse_method": "rsplit comma at most9 from right, then validate7 numeric fields",
+    "scope": "aggregate inclusive elapsed zones; overlap/nesting not removed; no CPU busy attribution"
+  },
+  {
+    "arm": "M1",
+    "rows": 1057,
+    "rows_with_unquoted_commas": 186,
+    "parse_method": "rsplit comma at most9 from right, then validate7 numeric fields",
+    "scope": "aggregate inclusive elapsed zones; overlap/nesting not removed; no CPU busy attribution"
+  }
+]

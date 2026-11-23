@@ -1,0 +1,350 @@
+[
+  {
+    "series": "native-ordinary-ab.json",
+    "arm": "A",
+    "run": "ordinary-A-261123-010627-875",
+    "reported": {
+      "n": 134,
+      "p50": 50.0016,
+      "p95": 58.3444,
+      "p99": 66.6711
+    },
+    "approximate_origin": "qpc_before_launch; exact original reducer anchor not included",
+    "offset_sensitivity_ms": {
+      "-50": {
+        "n": 135,
+        "p50": 50.0016,
+        "p95": 58.3472,
+        "p99": 66.6872,
+        "max": 75.0168
+      },
+      "-10": {
+        "n": 135,
+        "p50": 50.0017,
+        "p95": 58.3472,
+        "p99": 66.6872,
+        "max": 75.0168
+      },
+      "0": {
+        "n": 135,
+        "p50": 50.0017,
+        "p95": 58.3472,
+        "p99": 66.6872,
+        "max": 75.0168
+      },
+      "10": {
+        "n": 135,
+        "p50": 50.0017,
+        "p95": 58.3472,
+        "p99": 66.6872,
+        "max": 75.0168
+      },
+      "50": {
+        "n": 134,
+        "p50": 50.0016,
+        "p95": 58.3444,
+        "p99": 66.67110000000001,
+        "max": 66.6872
+      }
+    },
+    "focus_positive": 20,
+    "focus_total": 25,
+    "swapchains": {
+      "0x2D8B532EA90": 404
+    },
+    "present_modes": {
+      "Composed: Flip": 404
+    },
+    "non_viewer_rows": 0
+  },
+  {
+    "series": "native-ordinary-ab.json",
+    "arm": "B",
+    "run": "ordinary-B-261123-010652-525",
+    "reported": {
+      "n": 144,
+      "p50": 49.9951,
+      "p95": 50.0295,
+      "p99": 66.6614
+    },
+    "approximate_origin": "qpc_before_launch; exact original reducer anchor not included",
+    "offset_sensitivity_ms": {
+      "-50": {
+        "n": 144,
+        "p50": 49.9951,
+        "p95": 50.02950000000001,
+        "p99": 66.6614,
+        "max": 83.3305
+      },
+      "-10": {
+        "n": 145,
+        "p50": 49.9951,
+        "p95": 50.02950000000001,
+        "p99": 66.6614,
+        "max": 83.3305
+      },
+      "0": {
+        "n": 144,
+        "p50": 49.9951,
+        "p95": 50.02950000000001,
+        "p99": 66.6614,
+        "max": 83.3305
+      },
+      "10": {
+        "n": 144,
+        "p50": 49.9951,
+        "p95": 50.02950000000001,
+        "p99": 66.6614,
+        "max": 83.3305
+      },
+      "50": {
+        "n": 143,
+        "p50": 49.9951,
+        "p95": 50.02950000000001,
+        "p99": 66.6614,
+        "max": 83.3305
+      }
+    },
+    "focus_positive": 20,
+    "focus_total": 25,
+    "swapchains": {
+      "0x2D36250B220": 416
+    },
+    "present_modes": {
+      "Composed: Flip": 416
+    },
+    "non_viewer_rows": 0
+  },
+  {
+    "series": "native-ordinary-ba.json",
+    "arm": "A",
+    "run": "ordinary-A-261123-010741-529",
+    "reported": {
+      "n": 136,
+      "p50": 50.0004,
+      "p95": 58.344,
+      "p99": 66.6636
+    },
+    "approximate_origin": "qpc_before_launch; exact original reducer anchor not included",
+    "offset_sensitivity_ms": {
+      "-50": {
+        "n": 138,
+        "p50": 50.0004,
+        "p95": 58.344,
+        "p99": 66.6636,
+        "max": 74.9897
+      },
+      "-10": {
+        "n": 138,
+        "p50": 50.0004,
+        "p95": 58.344,
+        "p99": 66.6636,
+        "max": 74.9897
+      },
+      "0": {
+        "n": 138,
+        "p50": 50.0004,
+        "p95": 58.344,
+        "p99": 66.6636,
+        "max": 74.9897
+      },
+      "10": {
+        "n": 137,
+        "p50": 50.0004,
+        "p95": 58.344,
+        "p99": 66.6636,
+        "max": 74.9897
+      },
+      "50": {
+        "n": 137,
+        "p50": 50.0004,
+        "p95": 58.344,
+        "p99": 66.6636,
+        "max": 74.9897
+      }
+    },
+    "focus_positive": 20,
+    "focus_total": 25,
+    "swapchains": {
+      "0x261E5BB5A90": 405
+    },
+    "present_modes": {
+      "Composed: Flip": 405
+    },
+    "non_viewer_rows": 0
+  },
+  {
+    "series": "native-ordinary-ba.json",
+    "arm": "B",
+    "run": "ordinary-B-261123-010717-195",
+    "reported": {
+      "n": 144,
+      "p50": 49.994,
+      "p95": 50.0169,
+      "p99": 58.344
+    },
+    "approximate_origin": "qpc_before_launch; exact original reducer anchor not included",
+    "offset_sensitivity_ms": {
+      "-50": {
+        "n": 145,
+        "p50": 49.9942,
+        "p95": 50.0169,
+        "p99": 58.344,
+        "max": 58.3477
+      },
+      "-10": {
+        "n": 145,
+        "p50": 49.994,
+        "p95": 50.0169,
+        "p99": 58.344,
+        "max": 58.3477
+      },
+      "0": {
+        "n": 145,
+        "p50": 49.994,
+        "p95": 50.0169,
+        "p99": 58.344,
+        "max": 58.3477
+      },
+      "10": {
+        "n": 145,
+        "p50": 49.994,
+        "p95": 50.0169,
+        "p99": 58.344,
+        "max": 58.3477
+      },
+      "50": {
+        "n": 144,
+        "p50": 49.9939,
+        "p95": 50.0169,
+        "p99": 58.344,
+        "max": 58.3477
+      }
+    },
+    "focus_positive": 18,
+    "focus_total": 25,
+    "swapchains": {
+      "0x1873402ACA0": 416
+    },
+    "present_modes": {
+      "Composed: Flip": 416
+    },
+    "non_viewer_rows": 0
+  },
+  {
+    "series": "native-passes-ba.json",
+    "arm": "A",
+    "run": "passes-A-261123-010602-911",
+    "reported": {
+      "n": 136,
+      "p50": 50.001,
+      "p95": 58.3422,
+      "p99": 66.6639
+    },
+    "approximate_origin": "qpc_before_launch; exact original reducer anchor not included",
+    "offset_sensitivity_ms": {
+      "-50": {
+        "n": 137,
+        "p50": 50.001,
+        "p95": 58.34220000000001,
+        "p99": 66.6639,
+        "max": 66.6896
+      },
+      "-10": {
+        "n": 137,
+        "p50": 50.001,
+        "p95": 58.34220000000001,
+        "p99": 66.6639,
+        "max": 66.6896
+      },
+      "0": {
+        "n": 137,
+        "p50": 50.001,
+        "p95": 58.34220000000001,
+        "p99": 66.6639,
+        "max": 66.6896
+      },
+      "10": {
+        "n": 136,
+        "p50": 50.001,
+        "p95": 58.34220000000001,
+        "p99": 66.6639,
+        "max": 66.6896
+      },
+      "50": {
+        "n": 136,
+        "p50": 50.001,
+        "p95": 58.34220000000001,
+        "p99": 66.6639,
+        "max": 66.6896
+      }
+    },
+    "focus_positive": 19,
+    "focus_total": 24,
+    "swapchains": {
+      "0x250BEAF7230": 389
+    },
+    "present_modes": {
+      "Composed: Flip": 389
+    },
+    "non_viewer_rows": 0
+  },
+  {
+    "series": "native-passes-ba.json",
+    "arm": "B",
+    "run": "passes-B-261123-010539-074",
+    "reported": {
+      "n": 140,
+      "p50": 49.9981,
+      "p95": 58.3269,
+      "p99": 66.6539
+    },
+    "approximate_origin": "qpc_before_launch; exact original reducer anchor not included",
+    "offset_sensitivity_ms": {
+      "-50": {
+        "n": 142,
+        "p50": 49.9981,
+        "p95": 58.3269,
+        "p99": 66.65390000000001,
+        "max": 83.3435
+      },
+      "-10": {
+        "n": 142,
+        "p50": 49.9981,
+        "p95": 58.3269,
+        "p99": 66.65390000000001,
+        "max": 83.3435
+      },
+      "0": {
+        "n": 142,
+        "p50": 49.9981,
+        "p95": 58.3269,
+        "p99": 66.65390000000001,
+        "max": 83.3435
+      },
+      "10": {
+        "n": 142,
+        "p50": 49.9981,
+        "p95": 58.3269,
+        "p99": 66.65390000000001,
+        "max": 83.3435
+      },
+      "50": {
+        "n": 141,
+        "p50": 49.9985,
+        "p95": 58.3269,
+        "p99": 66.65390000000001,
+        "max": 83.3435
+      }
+    },
+    "focus_positive": 19,
+    "focus_total": 24,
+    "swapchains": {
+      "0x1CCB5FE4BB0": 395
+    },
+    "present_modes": {
+      "Composed: Flip": 395
+    },
+    "non_viewer_rows": 0
+  }
+]
