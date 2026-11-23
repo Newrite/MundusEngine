@@ -1,3 +1,6 @@
+mod fixture;
+pub(crate) use fixture::Fixture;
+
 use std::{
     error::Error,
     fs::File,
@@ -12,6 +15,7 @@ use std::{
 
 use bevy::{
     app::AppExit,
+    camera::{Camera, Exposure},
     diagnostic::DiagnosticsStore,
     ecs::system::SystemParam,
     pbr::{ScreenSpaceAmbientOcclusionImage, ScreenSpaceAmbientOcclusionReadback},
@@ -72,6 +76,7 @@ pub(crate) fn install(
     wait_for_terrain: bool,
     wait_for_ray: Option<RayWait>,
     wait_for_sun_fog: bool,
+    fixture: Option<Fixture>,
 ) -> Arc<AtomicBool> {
     if matches!(wait_for_ray, Some(RayWait::BoundVolume))
         && let Some(count) = crate::rtgi::capture_phase_count(app)
@@ -83,6 +88,15 @@ pub(crate) fn install(
     }
     if wait_for_sun_fog && !app.is_plugin_added::<RenderDiagnosticsPlugin>() {
         app.add_plugins(RenderDiagnosticsPlugin);
+    }
+    if let Some(spec) = fixture {
+        if spec.needs_hdr() {
+            crate::render::viewport_depth::install(app);
+        }
+        app.insert_resource(fixture::Run::new(spec)).add_systems(
+            Update,
+            fixture::drive_motion.before(crate::portal::advance),
+        );
     }
     let complete = Arc::new(AtomicBool::new(false));
     let ambient_occlusion = capture_ao.then(|| {
@@ -117,13 +131,15 @@ struct CaptureStreams<'w> {
     ray: Option<Res<'w, crate::rtgi::Published>>,
     phases: Option<Res<'w, crate::render::viewport_depth::HdrPhases>>,
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
+    fixture: Option<ResMut<'w, fixture::Run>>,
+    viewport: Option<ResMut<'w, crate::render::viewport_depth::ViewportDepth>>,
 }
 
 fn request_capture(
     mut commands: Commands,
     mut capture: ResMut<SpawnCapture>,
     pilot: Res<Pilot>,
-    camera: Single<Entity, With<MainEye>>,
+    camera: Single<(Entity, &Camera, &GlobalTransform, &Exposure), With<MainEye>>,
     streams: CaptureStreams,
     #[cfg(feature = "dlaa")] dlaa: Query<(), With<bevy::anti_alias::dlss::Dlss>>,
     mut exit: MessageWriter<AppExit>,
@@ -162,6 +178,8 @@ fn request_capture(
         ray,
         phases,
         diagnostics,
+        mut fixture,
+        mut viewport,
     } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
     let ray_ready = capture.ray_ready(ray.as_deref())
@@ -189,6 +207,9 @@ fn request_capture(
         && (!wait_for_terrain
             || terrain.spawn_capture_ready(&pilot.space, Vec3::from_array(pilot.pose.translation)));
     if !settled_for_capture(frames, ready) {
+        if let Some(fixture) = &mut fixture {
+            fixture.reset_settling();
+        }
         return;
     }
     #[cfg(feature = "dlaa")]
@@ -222,6 +243,27 @@ fn request_capture(
         );
     }
     let frame = meshes.frame();
+    let (eye, camera, pose, exposure) = *camera;
+    if let Some(fixture) = &mut fixture {
+        let Some(settled) = fixture.settled(&pilot) else {
+            return;
+        };
+        match fixture.hdr_ready(eye, camera, pose, viewport.as_deref_mut()) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                error!("spawn fixture: {error}");
+                exit.write(AppExit::error());
+                return;
+            }
+        }
+        info!(
+            mesh_frame = frame, settled_ms = settled.as_millis() as u64,
+            exposure_ev100 = exposure.ev100, eye = ?eye,
+            position = ?pose.translation(), rotation = ?pilot.pose.rotation,
+            "spawn fixture capture"
+        );
+    }
     capture.progress = Progress::Capturing(frame);
     if let Some(scripted_water_seconds) = environment.scripted_seconds {
         info!(
@@ -232,7 +274,7 @@ fn request_capture(
     }
     info!("spawn capture request mesh_frame={frame}");
     if let Some(readback) = &capture.ambient_occlusion {
-        if !readback.request(*camera, frame) {
+        if !readback.request(eye, frame) {
             error!("AO visibility capture was already requested");
             exit.write(AppExit::error());
         }
