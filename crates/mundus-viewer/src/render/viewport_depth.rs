@@ -6,6 +6,7 @@ use super::MainEye;
 use bevy::{
     camera::MainPassResolutionOverride,
     core_pipeline::{Core3d, Core3dSystems, prepass::ViewPrepassTextures},
+    diagnostic::FrameCount,
     prelude::*,
     render::{
         ExtractSchedule, MainWorld, RenderApp,
@@ -38,6 +39,8 @@ enum Location {
 #[derive(Clone, Copy)]
 pub(crate) struct DepthResult {
     pub id: u64,
+    /// Frame encoded by this readback. Set only by the on-submit callback.
+    pub submitted_render_frame: Option<u32>,
     pub depth: Option<f32>,
     /// Reconstructed from the projection, jitter and pose of the sampled frame.
     pub world: Option<Vec3>,
@@ -155,6 +158,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
         }
         main.resource_mut::<ViewportDepth>().finish(DepthResult {
             id: missed.id,
+            submitted_render_frame: None,
             depth: None,
             world: None,
         });
@@ -172,6 +176,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
         } else {
             main.resource_mut::<ViewportDepth>().finish(DepthResult {
                 id: request.id,
+                submitted_render_frame: None,
                 depth: None,
                 world: None,
             });
@@ -277,6 +282,7 @@ fn sample(
     mut requests: ResMut<RenderRequests>,
     mut samplers: Local<[Option<DepthSampler>; 4]>,
     queue: Res<RenderQueue>,
+    frame: Res<FrameCount>,
     mut context: RenderContext,
 ) {
     let Some(request) = requests.pending else {
@@ -485,6 +491,7 @@ fn sample(
         request.id, pixel.x, pixel.y
     );
     let readback = sampler.readback.clone();
+    let render_frame = frame.0;
     encoder.map_buffer_on_submit(&sampler.readback, wgpu::MapMode::Read, .., move |mapped| {
         let depths = mapped.ok().and_then(|()| {
             let value = readback
@@ -520,6 +527,7 @@ fn sample(
         };
         let _ = slot.set(DepthResult {
             id: request.id,
+            submitted_render_frame: depth.map(|_| render_frame),
             depth,
             world: accepted.and_then(|z| opaque_world(world_from_clip, viewport_min, size, pixel, z)),
         });
@@ -561,6 +569,7 @@ mod tests {
         let second = submit(&mut depth);
         depth.finish(DepthResult {
             id: first,
+            submitted_render_frame: Some(10),
             depth: Some(0.5),
             world: None,
         });
@@ -568,6 +577,7 @@ mod tests {
         depth.clear();
         depth.finish(DepthResult {
             id: second,
+            submitted_render_frame: Some(11),
             depth: Some(0.25),
             world: None,
         });
@@ -575,6 +585,7 @@ mod tests {
         let last = submit(&mut depth);
         depth.finish(DepthResult {
             id: last,
+            submitted_render_frame: None,
             depth: None,
             world: None,
         });

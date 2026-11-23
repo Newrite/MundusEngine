@@ -134,7 +134,7 @@ fn pose(transform: Transform) -> Pose {
     }
 }
 
-const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR | --ray-editor-route OUTPUT_DIR]\nUse --ray-sun-cost-route OUTPUT_DIR to measure held packed RT sun and reference arms.\nUse --ray-sun-route OUTPUT_DIR with the packed RT sun segment fixture to verify hardware blocker, clear and live source withdrawal.\nUse --lighting-profile-route OUTPUT_DIR to verify the applied Portal Lab lighting profile. Add --lighting-profile-edit with a fresh --editor USER_DIR to save a custom profile.\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Add --capture-spawn-wait-terrain to require settled, visible fine terrain and the confirmed overview. Add --capture-spawn-wait-ray to require GPU evidence for the current ray irradiance generation. Use --capture-spawn-wait-ray-volume to require a bound coverage volume. Use --capture-spawn-wait-sun-fog to require a completed sun volumetric fog GPU span. Add --capture-spawn-fixed-environment to hold authored water waves at time zero.\nUse --capture-spawn-ao FILE to save pre-lighting ambient visibility. This capture requires enabled ambient occlusion.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep|valley-still|sea-still|snap-turn with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path. Standing profiles hold at the eastern endpoint for eight seconds per view. Valley looks west, sea looks east, and snap-turn alternates six views starting west. Standing profiles take no speed or lap count. Use --flight-west-hold-seconds N to extend only the west-facing snap-turn holds.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12, standing -4).\nUse --flight-altitude METERS to set the route's baseline world height inside the room. With sweep, --flight-sweep-rise METERS overrides the peak rise, which must fit under the room ceiling (default up to 40 m).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
+const USAGE: &str = "mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]\nmundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR | --ray-editor-route OUTPUT_DIR]\nUse --ray-sun-cost-route OUTPUT_DIR to measure held packed RT sun and reference arms.\nUse --ray-sun-route OUTPUT_DIR with the packed RT sun segment fixture to verify hardware blocker, clear and live source withdrawal.\nUse --lighting-profile-route OUTPUT_DIR to verify the applied Portal Lab lighting profile. Add --lighting-profile-edit with a fresh --editor USER_DIR to save a custom profile. Add --authored-sun-edit with --editor to verify the authored sun edit, undo, redo and save.\nUse --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Add --capture-spawn-wait-terrain to require settled, visible fine terrain and the confirmed overview. Add --capture-spawn-wait-ray to require GPU evidence for the current ray irradiance generation. Use --capture-spawn-wait-ray-volume to require a bound coverage volume. Use --capture-spawn-wait-sun-fog to require a completed sun volumetric fog GPU span. Add --capture-spawn-fixed-environment to hold authored water waves at time zero.\nUse --capture-spawn-ao FILE to save pre-lighting ambient visibility. This capture requires enabled ambient occlusion.\nUse --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).\nUse --flight-profile straight|sweep|valley-still|sea-still|snap-turn with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path. Standing profiles hold at the eastern endpoint for eight seconds per view. Valley looks west, sea looks east, and snap-turn alternates six views starting west. Standing profiles take no speed or lap count. Use --flight-west-hold-seconds N to extend only the west-facing snap-turn holds.\nUse --flight-pitch DEGREES to set the pitch center (-90 < DEGREES < 90, positive looks up, defaults: straight about -58, sweep -12, standing -4).\nUse --flight-altitude METERS to set the route's baseline world height inside the room. With sweep, --flight-sweep-rise METERS overrides the peak rise, which must fit under the room ceiling (default up to 40 m).\nUse --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.\nUse --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.\nUse --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.\nAll modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-gpu-bytes N, --texture-read-bytes N, --mesh-gpu-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.\nCLI settings override individual fields in the JSON config.\nWASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal.";
 
 enum Source {
     Loose(PathBuf),
@@ -213,6 +213,7 @@ struct LaunchOptions {
     ray_sun_cost: bool,
     lighting_profile_evidence: Option<PathBuf>,
     lighting_profile_edit: bool,
+    authored_sun_edit: bool,
     authoring_reopen: bool,
     large_edit_mode: Option<route::LargeTerrainEditMode>,
     flight_laps: Option<NonZeroU16>,
@@ -263,6 +264,10 @@ fn parse_args(
             }
             "--lighting-profile-edit" => {
                 options.lighting_profile_edit = true;
+                continue;
+            }
+            "--authored-sun-edit" => {
+                options.authored_sun_edit = true;
                 continue;
             }
             "--expect-terrain-edit-hold" => {
@@ -394,10 +399,13 @@ fn parse_args(
     if options.capture_spawn_wait_sun_fog && options.capture_spawn.is_none() {
         return Err("--capture-spawn-wait-sun-fog requires --capture-spawn".into());
     }
-    if options.lighting_profile_edit
+    if options.lighting_profile_edit && options.authored_sun_edit {
+        return Err("choose one lighting proof edit".into());
+    }
+    if (options.lighting_profile_edit || options.authored_sun_edit)
         && (options.lighting_profile_evidence.is_none() || options.user_dir.is_none())
     {
-        return Err("--lighting-profile-edit requires --lighting-profile-route and --editor".into());
+        return Err("lighting proof edit flags require --lighting-profile-route and --editor".into());
     }
     let routes = [
         &options.evidence,
@@ -446,6 +454,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         ray_sun_cost,
         lighting_profile_evidence,
         lighting_profile_edit,
+        authored_sun_edit,
         authoring_reopen,
         large_edit_mode,
         flight_laps,
@@ -814,7 +823,15 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         rtgi::editor_route::install(&mut app, dir, user_dir.as_deref(), vfs.clone())?;
     }
     if let Some(dir) = lighting_profile_evidence {
-        editor::lighting::proof::install(&mut app, dir, lighting_profile_edit)?;
+        use editor::lighting::proof::Mode;
+        let mode = if authored_sun_edit {
+            Mode::SunEdit
+        } else if lighting_profile_edit {
+            Mode::QualityEdit
+        } else {
+            Mode::Observe
+        };
+        editor::lighting::proof::install(&mut app, dir, mode)?;
     }
     if let Some(route) = edit_route {
         app.insert_resource(route)

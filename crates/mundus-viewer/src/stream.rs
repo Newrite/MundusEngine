@@ -229,6 +229,15 @@ impl Preparation {
 type DrawAsset = (Entity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>);
 type RenderDrawAsset = (Entity, Option<AssetId<Mesh>>, UntypedAssetId);
 
+/// Light and placement ownership recorded by the native authoring proof.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResidentSun {
+    pub root: Entity,
+    pub light: Entity,
+    pub placement_revision: u64,
+    pub sun_revision: u64,
+}
+
 struct Resident {
     terrain: Option<Arc<crate::terrain::PageSource>>,
     terrain_draws: BTreeMap<Entity, RenderDrawAsset>,
@@ -511,6 +520,19 @@ impl Stream {
 
     pub(crate) fn room_sun(&self, space: &str) -> Option<Entity> {
         self.resident.get(space)?.sun
+    }
+
+    pub(crate) fn resident_sun(&self, space: &str) -> Option<ResidentSun> {
+        let room = self.resident.get(space)?;
+        let light = room.sun?;
+        (room.pending_sun.is_none() && room.revision == room.requested_revision).then_some(
+            ResidentSun {
+                root: room.root,
+                light,
+                placement_revision: room.revision,
+                sun_revision: room.sun_revision,
+            },
+        )
     }
 
     pub(crate) fn exterior_sun(&self, space: &str) -> Option<Entity> {
