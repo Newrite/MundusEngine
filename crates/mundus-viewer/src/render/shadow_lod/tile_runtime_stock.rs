@@ -22,6 +22,8 @@ pub(super) struct StockResolve {
     pipeline: wgpu::RenderPipeline,
     table: wgpu::Buffer,
     cascade: wgpu::Buffer,
+    uploaded_table: Option<ReceiverTable>,
+    uploaded_cascade: [u8; 80],
 }
 
 pub(super) fn init(device: Res<RenderDevice>, mut lane: ResMut<Optics>) {
@@ -88,18 +90,20 @@ impl StockResolve {
                 80,
                 wgpu::BufferUsages::UNIFORM,
             ),
+            uploaded_table: None,
+            uploaded_cascade: [0; 80],
         })
     }
 
     fn bind(
-        &self,
+        &mut self,
         device: &RenderDevice,
         queue: &RenderQueue,
         table: ReceiverTable,
         depth: &TextureView,
         world_from_clip: Mat4,
         size: [u32; 2],
-    ) -> wgpu::BindGroup {
+    ) -> (wgpu::BindGroup, usize) {
         let mut cascade = [0; 80];
         for (word, value) in cascade
             .chunks_exact_mut(4)
@@ -109,10 +113,23 @@ impl StockResolve {
         }
         cascade[64..68].copy_from_slice(&size[0].to_le_bytes());
         cascade[68..72].copy_from_slice(&size[1].to_le_bytes());
-        queue.write_buffer(&self.cascade, 0, &cascade);
-        queue.write_buffer(&self.table, 0, table.bytes());
+        let mut upload_bytes = 0;
+        if self.uploaded_cascade != cascade {
+            queue.write_buffer(&self.cascade, 0, &cascade);
+            self.uploaded_cascade = cascade;
+            upload_bytes += cascade.len();
+        }
+        if self
+            .uploaded_table
+            .as_ref()
+            .is_none_or(|previous| previous.bytes() != table.bytes())
+        {
+            queue.write_buffer(&self.table, 0, table.bytes());
+            upload_bytes += table.bytes().len();
+            self.uploaded_table = Some(table);
+        }
         let layout = self.pipeline.get_bind_group_layout(0);
-        device
+        let bind_group = device
             .wgpu_device()
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Mundus tiled C3 inputs"),
@@ -131,7 +148,8 @@ impl StockResolve {
                         resource: wgpu::BindingResource::TextureView(depth),
                     },
                 ],
-            })
+            });
+        (bind_group, upload_bytes)
     }
 }
 
@@ -142,6 +160,7 @@ pub(super) struct StockFrame {
     pass: PreparedShadowOverlay,
     stock: Texture,
     inputs: wgpu::BindGroup,
+    tile_count: u32,
     deadline: Duration,
 }
 
@@ -215,6 +234,8 @@ fn prepare_frame(
         .stock_layer_footprint(clip_from_world, view.size, caster_depth)
         .ok_or("stock C3 texels or depth range do not match the opaque grid")?;
     let atlas = producer.identity();
+    let tile_count =
+        u32::try_from(footprint.tiles().count()).map_err(|_| "C3 footprint too large")?;
     let table_bytes = u64::from(lane.policy.table_bytes.get());
     let (depth, table) = producer
         .receiver(&footprint, arena, upload.submission, table_bytes as usize)
@@ -260,9 +281,10 @@ fn prepare_frame(
         .ok_or("C3 resolve exceeds the arena limit")?;
     let resolve = lane
         .stock_resolve
-        .as_ref()
+        .as_mut()
         .ok_or("C3 resolve is unsupported")?;
-    let inputs = resolve.bind(device, queue, table, &depth, world_from_clip, view.size);
+    let (inputs, upload_bytes) =
+        resolve.bind(device, queue, table, &depth, world_from_clip, view.size);
     if remaining().is_none() {
         return Err("C3 binding reached its preparation deadline");
     }
@@ -270,6 +292,7 @@ fn prepare_frame(
         frame = view.frame,
         ?atlas,
         table_bytes,
+        upload_bytes,
         ?census,
         prepare_us = started.elapsed().as_micros() as u64,
         "prepared tiled C3 replacement"
@@ -280,6 +303,7 @@ fn prepare_frame(
         pass,
         stock: stock.clone(),
         inputs,
+        tile_count,
         deadline: Duration::from_micros(u64::from(lane.policy.overlay_budget_us.get())),
     })
 }
@@ -334,7 +358,7 @@ fn record(world: &World, shadow: Entity, ctx: &mut RenderContext) -> bool {
         });
         pass.set_pipeline(&resolve.pipeline);
         pass.set_bind_group(0, &frame.inputs, &[]);
-        pass.draw(0..3, 0..1);
+        pass.draw(0..6, 0..frame.tile_count);
     }
     let Some(cpu_budget) = frame.deadline.checked_sub(started.elapsed()) else {
         return false;
@@ -396,4 +420,18 @@ fn record(world: &World, shadow: Entity, ctx: &mut RenderContext) -> bool {
         residual_draws = receipt.commands.draws, encode_us = started.elapsed().as_micros() as u64,
         "recorded tiled C3 stock replacement");
     true
+}
+
+#[cfg(test)]
+#[test]
+fn tiled_stock_seed_shader_validates() {
+    use wgpu::naga::{
+        front::wgsl,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+
+    let module = wgsl::parse_str(include_str!("tile_stock_resolve.wgsl")).unwrap();
+    Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .unwrap();
 }

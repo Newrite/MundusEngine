@@ -208,6 +208,16 @@ impl TileGrid {
         let x = grid(inverse.x_axis.truncate() * (2. / width));
         let y = grid(inverse.y_axis.truncate() * (-2. / height));
         let z = grid(inverse.z_axis.truncate());
+        let world_scale = [
+            inverse.x_axis,
+            inverse.y_axis,
+            inverse.z_axis,
+            inverse.w_axis,
+        ]
+        .into_iter()
+        .map(|column| column.truncate().abs().max_element())
+        .sum::<f64>();
+        let shader_roundoff = world_scale * (16. * f64::from(f32::EPSILON)) / texel;
         let first =
             grid(inverse.transform_point3(DVec3::new(-1. + 1. / width, 1. - 1. / height, 0.5)));
         let step = |vector: [f64; 3]| [vector[0].round(), vector[1].round()];
@@ -225,7 +235,8 @@ impl TileGrid {
             let error = (offset - offset.round()).abs()
                 + (x[axis] - x_step[axis]).abs() * width
                 + (y[axis] - y_step[axis]).abs() * height
-                + z[axis].abs();
+                + z[axis].abs()
+                + shader_roundoff;
             if error >= 0.125 {
                 return None;
             }
