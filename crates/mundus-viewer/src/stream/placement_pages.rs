@@ -10,6 +10,84 @@ use std::{
 use crate::frame_budget::FrameBudget;
 use mundus_world::{Bounds, PlacementPage};
 
+/// Host allocation held only for the opt-in packed C3 source.
+#[derive(Resource)]
+pub(crate) struct PackedShadowProofBudget {
+    limit: u64,
+    used: Arc<AtomicU64>,
+}
+
+impl PackedShadowProofBudget {
+    pub(crate) fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+
+    fn reserve(&self, draws: usize) -> Option<PackedShadowProofs> {
+        let bytes =
+            u64::try_from(draws.checked_mul(std::mem::size_of::<PackedShadowWriter>())?).ok()?;
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|&next| next <= self.limit)
+            })
+            .ok()?;
+        let mut proofs = PackedShadowProofs {
+            writers: Vec::new(),
+            admitted: draws,
+            bytes,
+            used: self.used.clone(),
+        };
+        proofs.writers.try_reserve_exact(draws).ok()?;
+        Some(proofs)
+    }
+}
+
+pub(super) struct PackedShadowProofs {
+    writers: Vec<PackedShadowWriter>,
+    admitted: usize,
+    bytes: u64,
+    used: Arc<AtomicU64>,
+}
+
+impl PackedShadowProofs {
+    pub(super) fn push(&mut self, writer: PackedShadowWriter) -> bool {
+        if self.writers.len() == self.admitted {
+            return false;
+        }
+        self.writers.push(writer);
+        true
+    }
+}
+
+impl Drop for PackedShadowProofs {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Release);
+    }
+}
+
+pub(crate) struct PackedShadowWriter {
+    pub(crate) slot: usize,
+    pub(crate) alpha: BaseAlpha,
+    pub(crate) texture: Option<usize>,
+    pub(crate) pose: bevy::math::Affine3A,
+    pub(crate) instances: Option<Weak<[bevy::math::Affine3A]>>,
+    pub(crate) members: u32,
+    pub(crate) bounds: bevy::camera::primitives::Aabb,
+}
+
+pub(crate) struct CertifiedPackedShadowDraw<'a> {
+    pub(crate) entity: Entity,
+    pub(crate) mesh: Option<AssetId<Mesh>>,
+    pub(crate) material: AssetId<StandardMaterial>,
+    pub(crate) writer: &'a PackedShadowWriter,
+}
+
 impl Stream {
     pub(crate) fn cooked_shadow_pages<'a>(
         &'a self,
@@ -187,6 +265,24 @@ impl Drop for CookedShadowLease {
 impl CookedShadowPage<'_> {
     pub(crate) fn root(&self) -> Entity {
         self.0.draws.root
+    }
+
+    pub(crate) fn certified_draw_count(&self) -> Option<usize> {
+        let draws = &self.0.draws;
+        let proofs = draws.packed_shadow_proofs.as_ref()?;
+        (proofs.writers.len() == draws.assets.len()).then_some(draws.assets.len())
+    }
+
+    pub(crate) fn certified_draw(&self, draw: usize) -> Option<CertifiedPackedShadowDraw<'_>> {
+        let draws = &self.0.draws;
+        let writer = draws.packed_shadow_proofs.as_ref()?.writers.get(draw)?;
+        let &(entity, mesh, material) = draws.assets.get(draw)?;
+        Some(CertifiedPackedShadowDraw {
+            entity,
+            mesh,
+            material,
+            writer,
+        })
     }
 
     pub fn lease(&self) -> Weak<CookedShadowLease> {
@@ -393,6 +489,7 @@ impl PageDraws {
 }
 
 pub(super) struct PreparedPage {
+    source: Weak<PlacementPages>,
     pub placements: PreparedPlacements,
     pub batches: batches::BatchPlan,
 }
@@ -807,7 +904,7 @@ fn start_page(
             debug!(?id, ?generation, read_validate_us = %read.as_micros(),
                 prepare_us = %prepare.as_micros(), batch_plan_us = %batch_started.elapsed().as_micros(),
                 "placement page prepared");
-            PreparedPage { placements, batches }
+            PreparedPage { source: Arc::downgrade(&source), placements, batches }
         }))
     });
     debug!(space = %request.space, ?id, ?generation, bytes = reserved.read_bytes, "placement page requested");
@@ -937,6 +1034,7 @@ fn publish_page(
     mut stream: ResMut<Stream>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    proof_budget: Option<Res<PackedShadowProofBudget>>,
     mut commands: Commands,
 ) -> bool {
     let PublishPage {
@@ -950,7 +1048,13 @@ fn publish_page(
     let Some(room) = stream.resident.get(&space) else {
         return false;
     };
-    if room.root != generation || room.pages.is_none() || stream.failed.contains_key(&space) {
+    if room.root != generation
+        || room
+            .pages
+            .as_ref()
+            .is_none_or(|pages| Arc::as_ptr(&pages.source) != prepared.source.as_ptr())
+        || stream.failed.contains_key(&space)
+    {
         return false;
     }
     let available = stream.available_pose_bytes();
@@ -980,10 +1084,22 @@ fn publish_page(
             ChildOf(room.root),
         ))
         .id();
+    let proof = proof_budget.as_ref().and_then(|budget| {
+        // The batch reservation is exactly the admitted poses times stride.
+        let grouped = prepared.batches.reserved_bytes / StaticMeshInstances::instance_stride();
+        let draw_count = prepared
+            .placements
+            .records
+            .len()
+            .checked_sub(usize::try_from(grouped).ok()?)?
+            .checked_add(prepared.batches.groups.len())?;
+        budget.reserve(draw_count)
+    });
     let draws = spawn_placements(
         &space,
         layer_root,
         &layers,
+        proof,
         prepared.placements,
         prepared.batches,
         &index,
@@ -1037,6 +1153,36 @@ fn publish_page(
 mod tests {
     use super::*;
     use bevy::tasks::TaskPool;
+
+    #[test]
+    fn packed_shadow_certificate_reservation_survives_view_reassignment() {
+        let stride = std::mem::size_of::<PackedShadowWriter>() as u64;
+        let budget = PackedShadowProofBudget::new(stride);
+        let proof = budget.reserve(1).unwrap();
+        assert_eq!(budget.used_bytes(), stride);
+        assert!(budget.reserve(1).is_none());
+        let mut page = PageDraws {
+            draws: PlacementDraws::empty(Entity::PLACEHOLDER),
+            preparation: Preparation::default(),
+            shadow_lease: OnceLock::new(),
+        };
+        page.draws.packed_shadow_proofs = Some(proof);
+        page.assign(
+            RoomView {
+                camera: Entity::PLACEHOLDER,
+                shadows: true,
+            },
+            false,
+        );
+        assert_eq!(
+            page.draws.packed_shadow_proofs.as_ref().unwrap().admitted,
+            1
+        );
+        assert_eq!(budget.used_bytes(), stride);
+        drop(page);
+        assert_eq!(budget.used_bytes(), 0);
+        assert!(budget.reserve(1).is_some());
+    }
 
     #[test]
     fn cooked_shadow_lease_is_replaced_with_the_raster_owner() {
@@ -1096,6 +1242,7 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(false)),
             task: pool.spawn(async {
                 Some(Ok(PreparedPage {
+                    source: Weak::new(),
                     placements: PreparedPlacements {
                         ray: None,
                         records: Vec::new(),

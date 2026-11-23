@@ -1,30 +1,22 @@
 //! Complete fixed-sun authored depth, selected before stock C3 queueing.
 
 use super::{
-    super::{
-        tile_coverage::WorldBounds,
-        tile_payload::{CasterAlpha, CasterGeometry, PreparedShadowPage},
-        tile_receiver::ReceiverTable,
-        tile_upload::CasterArena,
-    },
+    super::{tile_coverage::WorldBounds, tile_payload::CasterAlpha, tile_receiver::ReceiverTable},
     Upload,
 };
 use crate::{
     config::CookedShadowReceiver,
     geometry::MeshStream,
-    stream::{CookedShadowLease, CookedShadowMember, Stream},
+    stream::{CertifiedPackedShadowDraw, PackedShadowProofBudget, Stream},
     texture::TextureStream,
 };
 use bevy::{
     app::SubApp,
-    camera::{
-        primitives::Aabb,
-        visibility::{NoCpuCulling, NoFrustumCulling, RenderLayers},
-    },
+    camera::visibility::{NoFrustumCulling, RenderLayers},
     ecs::world::EntityRef,
     pbr::{
         CoveredShadowCasters, PlanarWaterCapture, PlanarWaterReceiver, ShadowOverlayView,
-        StaticMeshInstances, StaticShadowDepthGeneration, StaticShadowSeed, ViewLightEntities,
+        StaticShadowDepthGeneration, StaticShadowSeed, ViewLightEntities,
         offer_static_shadow_depth, withdraw_static_shadow_depth,
     },
     prelude::*,
@@ -39,12 +31,11 @@ use bevy::{
         view::ExtractedView,
     },
 };
-use mundus_world::PlacementPageId;
+use mundus_world::{BaseAlpha, PlacementPageId};
 use std::{
-    collections::BTreeMap,
     mem::size_of,
     num::{NonZeroU32, NonZeroU64},
-    sync::{Arc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -105,16 +96,8 @@ struct Draft {
 struct Page {
     id: PlacementPageId,
     root: Entity,
-    owner: Weak<CookedShadowLease>,
-    offset: Option<usize>,
-    groups: BTreeMap<Entity, Group>,
-}
-
-struct Group {
-    writer: Writer,
-    alpha: CasterAlpha,
-    members: u32,
-    confirmed: u32,
+    next: usize,
+    count: usize,
 }
 
 fn collect(
@@ -123,12 +106,16 @@ fn collect(
     entities: Extract<Query<EntityRef>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
     textures: Extract<Option<Res<TextureStream>>>,
+    certificate_budget: Extract<Res<PackedShadowProofBudget>>,
     upload: Res<Upload>,
     mut early: ResMut<Early>,
 ) {
     let inputs = (|| {
         let arena = upload.resident.as_ref()?;
         let scene = upload.wanted.as_ref()?;
+        if !Arc::ptr_eq(arena.source.placements(), &scene.placements) {
+            return None;
+        }
         if !early.authority.current(&scene.placements, scene.room) {
             return None;
         }
@@ -160,11 +147,16 @@ fn collect(
         });
     }
     let budget = Duration::from_micros(u64::from(early.policy.membership_budget_us.get()));
-    // Bound both the pending ordered groups and the final shared hash map.
-    // Retain both the submitted registry and pending replacement during a revision.
-    let per_group = 6 * (size_of::<Group>() + size_of::<MainEntity>() + 2 * size_of::<Entity>());
-    let limit = u64::from(upload.settings.packet_bytes.get()).saturating_sub(arena.packet_bytes())
-        / per_group as u64;
+    // Account for the published lookup and its replacement independently.
+    // Only the current physical draw registry is rebuilt after a view revision.
+    let per_group =
+        (3 * (size_of::<Writer>() + size_of::<MainEntity>() + 2 * size_of::<Entity>())) as u64;
+    let old_registry = per_group.saturating_mul(early.writers.draws.len() as u64);
+    let limit = u64::from(upload.settings.packet_bytes.get())
+        .saturating_sub(arena.packet_bytes())
+        .saturating_sub(certificate_budget.used_bytes())
+        .saturating_sub(old_registry)
+        / per_group;
     let start = Instant::now();
     let layers = early.room_layers.clone();
     if !entities
@@ -190,152 +182,100 @@ fn collect(
     };
     while start.elapsed() < budget {
         if let Some(page) = &mut draft.page {
-            let Some((owner, packet)) = pages
+            let Some(owner) = pages
                 .ready_page(page.id)
-                .zip(arena.payloads.current_payload(page.id))
-                .filter(|(owner, _)| page.owner.ptr_eq(&owner.lease()))
+                .filter(|owner| owner.root() == page.root)
             else {
                 early.draft = None;
-                return; // The whole resident writer domain did not close.
+                early.member_wait = Some("published page no longer owns its current prepared draw");
+                return;
             };
-            if let Some(offset) = page.offset {
-                if let Some(member) = owner.member(offset) {
-                    let remaining = limit.saturating_sub(draft.casters.len() as u64);
-                    if !page.groups.contains_key(&member.entity)
-                        && page.groups.len() as u64 >= remaining
-                    {
-                        early.draft = None;
-                        warn!("complete authored C3 writer proof exceeded its packet allowance");
-                        return;
+            if page.next == page.count {
+                draft.page = None;
+                continue;
+            }
+            let Some(draw) = owner.certified_draw(page.next) else {
+                early.draft = None;
+                early.member_wait =
+                    Some("published page lacks a complete authored draw certificate");
+                return;
+            };
+            if draft.casters.len() as u64 >= limit {
+                early.draft = None;
+                early.member_wait =
+                    Some("current authored writer proof exceeds its packet allowance");
+                return;
+            }
+            let main = draw.entity;
+            let (writer, alpha, members) = match page.verify(
+                draw,
+                &geometry,
+                &entities,
+                &layers,
+                &materials,
+                current_image,
+                image_may_be_pending,
+            ) {
+                Ok(accepted) => accepted,
+                Err(ProofFailure::Pending(reason)) => {
+                    let page_id = page.id;
+                    let draw = page.next;
+                    if early.member_wait != Some(reason) {
+                        info!(
+                            ?page_id,
+                            draw,
+                            ?main,
+                            reason,
+                            "published authored C3 writer awaiting current ownership"
+                        );
                     }
-                    let member_entity = member.entity;
-                    let ordinal = member.ordinal;
-                    match page.verify(
-                        member,
-                        packet,
-                        arena,
-                        &geometry,
-                        &entities,
-                        &layers,
-                        &materials,
-                        current_image,
-                        image_may_be_pending,
-                    ) {
-                        Ok(()) => {}
-                        Err(ProofFailure::Pending(reason)) => {
-                            let page_id = page.id;
-                            if early.member_wait != Some(reason) {
-                                info!(
-                                    ?page_id,
-                                    ordinal,
-                                    ?member_entity,
-                                    reason,
-                                    "complete authored C3 writer waiting for current readiness"
-                                );
-                            }
-                            early.member_wait = Some(reason);
-                            return;
-                        }
-                        Err(ProofFailure::Changed(reason)) => {
-                            let page_id = page.id;
-                            warn!(
-                                ?page_id,
-                                ordinal,
-                                ?member_entity,
-                                reason,
-                                "authored C3 writer differs from packed source"
-                            );
-                            early.authority.revoke(reason);
-                            early.ready = None;
-                            early.draft = None;
-                            return;
-                        }
-                    }
-                    page.offset = Some(offset + 1);
-                } else {
-                    page.offset = None;
+                    early.member_wait = Some(reason);
+                    return;
                 }
-            } else if let Some(entry) = page.groups.first_entry() {
-                let main = *entry.key();
-                let group = entry.get();
-                let material = group.writer.material;
-                let current = (|| {
-                    let entity = entities.get(main).map_err(|_| {
-                        ProofFailure::Changed("live stream-owned writer vanished while sealing")
-                    })?;
-                    let (mesh, _) = stream
-                        .packed_shadow_draw(
-                            arena.source.placements(),
-                            room,
-                            page.id,
-                            page.root,
-                            group.writer.draw,
-                            main,
-                        )
-                        .ok_or(ProofFailure::Pending(
-                            "writer packed draw assignment is pending",
-                        ))?;
-                    group.writer.validate(entity, &layers, mesh, |actual| {
-                        authority::authored_mesh(&geometry, group.writer.slot, actual)
-                    })?;
-                    authority::validate_material(
-                        group.alpha,
-                        materials.get(material),
-                        current_image,
-                        image_may_be_pending,
-                    )
-                })();
-                match current {
-                    Ok(()) => {}
-                    Err(ProofFailure::Pending(reason)) => {
-                        let page_id = page.id;
-                        if early.member_wait != Some(reason) {
-                            info!(
-                                ?page_id,
-                                ?main,
-                                reason,
-                                "complete authored C3 writer waiting while sealing"
-                            );
-                        }
-                        early.member_wait = Some(reason);
-                        return;
-                    }
-                    Err(ProofFailure::Changed(reason)) => {
-                        early.authority.revoke(reason);
-                        early.ready = None;
-                        early.draft = None;
-                        return;
-                    }
-                }
-                let (_, group) = entry.remove_entry();
-                if group.confirmed != group.members
-                    || draft
-                        .casters
-                        .insert(main.into(), group.writer.render)
-                        .is_some()
-                    || draft
-                        .writers
-                        .materials
-                        .insert(material, group.alpha)
-                        .is_some_and(|old| old != group.alpha)
-                {
-                    early
-                        .authority
-                        .revoke("a resident writer has incomplete or ambiguous membership");
+                Err(ProofFailure::Changed(reason)) => {
+                    let page_id = page.id;
+                    let draw = page.next;
+                    warn!(
+                        ?page_id,
+                        draw,
+                        ?main,
+                        reason,
+                        "published authored C3 writer changed"
+                    );
+                    early.authority.revoke(reason);
                     early.ready = None;
                     early.draft = None;
                     return;
                 }
-                draft.poses += u64::from(group.members);
-                draft.writers.draws.insert(main, group.writer);
-            } else {
-                draft.page = None;
+            };
+            if draft.casters.insert(main.into(), writer.render).is_some()
+                || draft
+                    .writers
+                    .materials
+                    .insert(writer.material, alpha)
+                    .is_some_and(|old| old != alpha)
+            {
+                early
+                    .authority
+                    .revoke("a certified writer belongs to multiple packed groups");
+                early.ready = None;
+                early.draft = None;
+                return;
             }
+            draft.poses += u64::from(members);
+            draft.writers.draws.insert(main, writer);
+            page.next += 1;
         } else if let Some(id) = pages.next_page(draft.after) {
-            draft.after = Some(id);
             let Some(page) = pages.ready_page(id) else {
                 early.draft = None;
-                return; // A live page has not joined the current renderer owner yet.
+                early.member_wait =
+                    Some("published packed page is waiting for current draw readiness");
+                return;
+            };
+            let Some(count) = page.certified_draw_count() else {
+                early.draft = None;
+                early.member_wait = Some("packed page's authored draw certificate is unavailable");
+                return;
             };
             let root = page.root();
             if !entities
@@ -349,32 +289,33 @@ fn collect(
                 early.draft = None;
                 return;
             }
+            draft.after = Some(id);
             draft.writers.pages.insert(root, id);
             draft.page = Some(Page {
                 id,
                 root,
-                owner: page.lease(),
-                offset: Some(0),
-                groups: BTreeMap::new(),
+                next: 0,
+                count,
             });
         } else {
-            let mut draft = early
+            let draft = early
                 .draft
                 .take()
-                .expect("complete authored C3 member scan");
+                .expect("complete authored C3 writer scan");
             if pages.revision() == revision && !draft.casters.is_empty() {
-                let casters = std::mem::take(&mut draft.casters);
                 info!(
                     generation,
                     revision,
-                    groups = casters.len(),
+                    groups = draft.casters.len(),
                     poses = draft.poses,
+                    pages = draft.writers.pages.len(),
+                    certificate_bytes = certificate_budget.used_bytes(),
                     membership_wall_us = draft.started.elapsed().as_micros() as u64,
                     "complete authored C3 current placement membership"
                 );
                 early.writers = draft.writers;
                 early.member_wait = None;
-                early.ready = Some(Arc::new(casters));
+                early.ready = Some(Arc::new(draft.casters));
             }
             return;
         }
@@ -383,109 +324,60 @@ fn collect(
 
 impl Page {
     fn verify(
-        &mut self,
-        member: CookedShadowMember<'_>,
-        packet: &PreparedShadowPage,
-        arena: &CasterArena,
+        &self,
+        draw: CertifiedPackedShadowDraw<'_>,
         geometry: &MeshStream,
         entities: &Query<EntityRef>,
         layers: &RenderLayers,
         materials: &Assets<StandardMaterial>,
         current_image: impl FnOnce(usize) -> Option<AssetId<Image>>,
         image_may_be_pending: impl FnOnce(usize, AssetId<Image>) -> bool,
-    ) -> Result<(), ProofFailure> {
+    ) -> Result<(Writer, CasterAlpha, u32), ProofFailure> {
         use ProofFailure::{Changed, Pending};
-        let (key, pose) = packet.caster(member.ordinal).ok_or(Changed(
-            "packed page packet lacks the current authored ordinal",
-        ))?;
-        let CasterGeometry::Mesh(slot) = key.geometry else {
-            return Err(Changed("packed ordinal has no authored rigid mesh"));
+        let recipe = draw.writer;
+        let alpha = match recipe.alpha {
+            BaseAlpha::Opaque {} => CasterAlpha::Opaque,
+            BaseAlpha::Mask { cutoff } => CasterAlpha::Mask {
+                cutoff: cutoff.to_bits(),
+                texture: recipe.texture,
+            },
+            BaseAlpha::Blend { .. } => {
+                return Err(Changed("published writer is a blended material"));
+            }
         };
-        let affine = crate::transform(pose).compute_affine();
-        if member.record.marker.is_some()
-            || arena.source.caster_key(&member.record.base) != Some(key)
-            || pose != member.record.pose
-            || affine.matrix3.determinant() <= 0.
-        {
-            return Err(Changed(
-                "packed ordinal, base or pose differs from its authored member",
-            ));
-        }
         let entity = entities
-            .get(member.entity)
-            .map_err(|_| Changed("live stream-owned writer entity does not exist"))?;
+            .get(draw.entity)
+            .map_err(|_| Changed("live published writer entity does not exist"))?;
         let render = entity
             .get::<RenderEntity>()
             .ok_or(Pending("writer render identity is pending"))?;
-        let instances = entity.get::<StaticMeshInstances>();
-        if let Some(group) = self.groups.get_mut(&member.entity) {
-            if group.writer.slot != slot
-                || group.alpha != key.alpha
-                || group.members != member.num_members
-                || group.writer.material != member.material
-            {
-                return Err(Changed(
-                    "group mixed different packed geometry, material or member count",
-                ));
-            }
-            group.writer.validate(entity, layers, member.mesh, |id| {
-                authority::authored_mesh(geometry, slot, id)
-            })?;
-            if !instances.is_some_and(|instances| {
-                instances.transforms().len() == group.members as usize
-                    && instances.transforms().get(group.confirmed as usize) == Some(&affine)
-            }) {
-                return Err(Changed(
-                    "group's next ordered instance differs from authored pose",
-                ));
-            }
-            group.confirmed += 1;
-            return Ok(());
-        }
         authority::validate_material(
-            key.alpha,
-            materials.get(member.material),
+            alpha,
+            materials.get(draw.material),
             current_image,
             image_may_be_pending,
         )?;
+        // Stock removes this temporary flag when it publishes the ready page.
+        if entity.contains::<NoFrustumCulling>() {
+            return Err(Pending("writer is still leaving placement preparation"));
+        }
         let writer = Writer {
             page: self.id,
-            draw: member.draw,
+            draw: self.next,
             parent: self.root,
-            material: member.material,
-            slot,
+            material: draw.material,
+            slot: recipe.slot,
             render: render.id(),
-            pose: if instances.is_some() {
-                bevy::math::Affine3A::IDENTITY
-            } else {
-                affine
-            },
-            instances: instances.map(StaticMeshInstances::pose_lifetime),
-            bounds: entity.get::<Aabb>().copied(),
-            no_cpu_culling: entity.contains::<NoCpuCulling>(),
-            no_frustum_culling: entity.contains::<NoFrustumCulling>(),
+            pose: recipe.pose,
+            instances: recipe.instances.clone(),
+            bounds: Some(recipe.bounds),
+            no_cpu_culling: false,
+            no_frustum_culling: false,
         };
-        writer.validate(entity, layers, member.mesh, |_| true)?;
-        let first_pose = match instances {
-            Some(instances) => {
-                instances.transforms().len() == member.num_members as usize
-                    && instances.transforms().first() == Some(&affine)
-            }
-            None => member.num_members == 1,
-        };
-        if !first_pose {
-            return Err(Changed("first ordered instance differs from authored pose"));
-        }
-        self.groups.insert(
-            member.entity,
-            Group {
-                writer,
-                alpha: key.alpha,
-                members: member.num_members,
-                confirmed: 1,
-            },
-        );
-        Ok(())
+        writer.validate(entity, layers, draw.mesh, |mesh| {
+            authority::authored_mesh(geometry, recipe.slot, mesh)
+        })?;
+        Ok((writer, alpha, recipe.members))
     }
 }
 

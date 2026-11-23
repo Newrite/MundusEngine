@@ -71,6 +71,9 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
     }
     if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver) {
         if receiver.early_complete_c3 {
+            app.insert_resource(crate::stream::PackedShadowProofBudget::new(u64::from(
+                settings.packet_bytes.get(),
+            )));
             early::install(app.sub_app_mut(RenderApp), receiver);
         } else {
             optics::install(app.sub_app_mut(RenderApp), receiver);

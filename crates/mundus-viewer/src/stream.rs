@@ -71,7 +71,8 @@ pub(crate) mod ray_draws;
 mod spatial;
 use draw_lod::{DrawLodTrace, SpatialDraw};
 pub(crate) use placement_pages::{
-    CookedShadowLease, CookedShadowMember, CookedShadowPages, RayPageSet,
+    CertifiedPackedShadowDraw, CookedShadowLease, CookedShadowMember, CookedShadowPages,
+    PackedShadowProofBudget, RayPageSet,
 };
 use placement_pages::{PageRoom, PageWork};
 
@@ -293,6 +294,7 @@ struct PlacementDraws {
     skinned_root: Option<Entity>,
     assets: Vec<DrawAsset>,
     mesh_placements: Vec<MeshPlacement>,
+    packed_shadow_proofs: Option<placement_pages::PackedShadowProofs>,
 }
 
 #[derive(Default)]
@@ -334,6 +336,7 @@ impl PlacementDraws {
             skinned_root: None,
             assets: Vec::new(),
             mesh_placements: Vec::new(),
+            packed_shadow_proofs: None,
         }
     }
 
@@ -2119,6 +2122,7 @@ pub fn stream_spaces(
                             &load.space,
                             root,
                             &layers,
+                            None,
                             room.placements,
                             room.static_batches,
                             &index,
@@ -2357,6 +2361,7 @@ fn spawn_placements(
     name: &str,
     root: Entity,
     layers: &RenderLayers,
+    mut packed_shadow_proofs: Option<placement_pages::PackedShadowProofs>,
     prepared: PreparedPlacements,
     batches: batches::BatchPlan,
     index: &SceneIndex,
@@ -2370,6 +2375,7 @@ fn spawn_placements(
     if prepared.records.is_empty() {
         return PlacementDraws {
             authored_ray: prepared.ray,
+            packed_shadow_proofs,
             ..PlacementDraws::empty(root)
         };
     }
@@ -2397,6 +2403,27 @@ fn spawn_placements(
         let subject = prepared.index.subject(batch.first);
         let mat = shared.material(base.color, base.alpha, subject.texture, deferred, materials);
         let material = mat.id();
+        if let Some(proofs) = &mut packed_shadow_proofs {
+            if let batches::BatchGeometry::Mesh(slot) = batch.geometry {
+                if p.marker.is_none() {
+                    if !proofs.push(placement_pages::PackedShadowWriter {
+                        slot,
+                        alpha: base.alpha,
+                        texture: subject.texture,
+                        pose: bevy::math::Affine3A::IDENTITY,
+                        instances: Some(batch.instances.pose_lifetime()),
+                        members: batch.count,
+                        bounds: batch.bounds,
+                    }) {
+                        packed_shadow_proofs = None;
+                    }
+                } else {
+                    packed_shadow_proofs = None;
+                }
+            } else {
+                packed_shadow_proofs = None;
+            }
+        }
         let mut entity = commands.spawn((
             ChildOf(root),
             Transform::IDENTITY,
@@ -2449,6 +2476,9 @@ fn spawn_placements(
     for (ordinal, p) in prepared.records.into_iter().enumerate() {
         let subject = prepared.index.subject(ordinal);
         let p = Arc::new(p);
+        if p.marker.is_some() {
+            packed_shadow_proofs = None;
+        }
         let draw = if let Some(&Some(batch)) = batches.by_ordinal.get(ordinal) {
             static_draws.start + batch
         } else {
@@ -2467,6 +2497,32 @@ fn spawn_placements(
             } else {
                 (transform(p.pose), root)
             };
+            if let Some(proofs) = &mut packed_shadow_proofs {
+                let logical_mesh = subject.mesh.filter(|&slot| {
+                    index.0.meshes[slot].skin.is_none()
+                        && p.marker.is_none()
+                        && !matches!(base.alpha, BaseAlpha::Blend { .. })
+                });
+                if let Some(slot) = logical_mesh {
+                    let bounds = index.0.meshes[slot].bounds;
+                    if !proofs.push(placement_pages::PackedShadowWriter {
+                        slot,
+                        alpha: base.alpha,
+                        texture: subject.texture,
+                        pose: placement_transform.compute_affine(),
+                        instances: None,
+                        members: 1,
+                        bounds: bevy::camera::primitives::Aabb::from_min_max(
+                            bounds.min.into(),
+                            bounds.max.into(),
+                        ),
+                    }) {
+                        packed_shadow_proofs = None;
+                    }
+                } else {
+                    packed_shadow_proofs = None;
+                }
+            }
             let mut entity = commands.spawn((
                 ChildOf(placement_root),
                 MeshMaterial3d(mat),
@@ -2555,6 +2611,7 @@ fn spawn_placements(
         mesh_groups,
         assets,
         mesh_placements: placements,
+        packed_shadow_proofs,
     }
 }
 
