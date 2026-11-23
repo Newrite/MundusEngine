@@ -269,6 +269,7 @@ struct Resident {
     pending_sun: Option<Sun>,
     sun_revision: u64,
     managed_spots: Option<Arc<[Entity]>>,
+    terrain_revision: u64,
     root: Entity,
     layer: usize,
     revision: u64,
@@ -722,15 +723,32 @@ impl Stream {
 
     pub(crate) fn reflection_room(&self, space: &str) -> Option<(Entity, u64, u64)> {
         let room = self.resident.get(space)?;
-        let terrain_epoch = self
-            .terrain_changes
-            .get(space)
-            .map_or(0, |changes| changes.0);
         Some((
             room.root,
             room.requested_revision.max(room.sun_revision),
-            terrain_epoch,
+            room.terrain_revision,
         ))
+    }
+
+    /// The streamed raster, authored light and terrain must belong to the
+    /// current main eye before publishing a reflected image.
+    pub(crate) fn planar_source_room(
+        &self,
+        space: &str,
+        eye: Entity,
+        terrain: &crate::terrain::TerrainStream,
+        position: Vec3,
+    ) -> Option<(Entity, u64, u64)> {
+        let room = self.resident.get(space)?;
+        if !self.aperture_ready
+            || self.terrain_changes.contains_key(space)
+            || room.pending_sun.is_some()
+            || room.ready_view()?.camera != eye
+            || (room.terrain.is_some() && !terrain.reflection_ready(space, room.root, position))
+        {
+            return None;
+        }
+        self.reflection_room(space)
     }
 
     pub fn terrain_changed(
@@ -740,6 +758,11 @@ impl Stream {
         samples: Vec<mundus_world::TerrainSampleChange>,
     ) {
         self.edit_epoch += 1;
+        if let Some(room) = self.resident.get_mut(&space) {
+            // The work queue is drained by the terrain system. Keep this
+            // resident's source epoch after the handoff.
+            room.terrain_revision = self.edit_epoch;
+        }
         let (epoch, dirty, changes) = self.terrain_changes.entry(space).or_default();
         *epoch = self.edit_epoch;
         dirty.extend(pages);
@@ -1290,6 +1313,7 @@ impl Stream {
                 pending_sun: None,
                 sun_revision: 0,
                 managed_spots: None,
+                terrain_revision: 0,
                 preparation: Preparation::default(),
                 placements: PlacementDraws::empty(root),
                 pages: None,
@@ -2119,6 +2143,7 @@ pub fn stream_spaces(
                             sun_revision: 0,
                             managed_spots: (!managed_spots.is_empty())
                                 .then(|| managed_spots.into()),
+                            terrain_revision: 0,
                             preparation: Preparation::default(),
                             placements,
                             pages: room.page_source.map(PageRoom::new),
@@ -2948,34 +2973,181 @@ mod tests {
     }
 
     #[test]
+    fn cold_water_keeps_demand_and_restarts_with_a_fresh_link() {
+        use crate::render::{MainEye, water};
+        use bevy::{
+            asset::AssetPlugin,
+            camera::Exposure,
+            pbr::{OpaqueSnapshot, PlanarWaterCapture, PlanarWaterReceiver},
+            window::PrimaryWindow,
+        };
+
+        let mut app = App::new();
+        let vfs = Arc::new(Vfs::new(vec![]));
+        let terrain = crate::terrain::TerrainStream::new(
+            vfs.clone(),
+            default(),
+            default(),
+            crate::config::DEFAULT_TERRAIN_DETAIL_RADIUS_METERS,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
+        let space = "shore";
+        let pose = Transform::from_xyz(0., 4., 6.).looking_at(Vec3::new(0., 0., -4.), Vec3::Y);
+        let settings = crate::config::ExteriorWater {
+            planar_height_meters: Some(0.),
+            screen_reflections: true,
+            ..default()
+        };
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(terrain)
+            .init_resource::<Assets<Image>>()
+            .insert_resource(Pilot {
+                space: space.into(),
+                pose: crate::pose(pose),
+                open: false,
+                crossings: 0,
+                blocked: 0,
+            })
+            .insert_resource(crate::config::ExteriorView {
+                water: Some(settings),
+                ..default()
+            });
+        water::install(&mut app, settings);
+        let world = app.world_mut();
+        world.spawn((Window::default(), PrimaryWindow));
+        let eye = world
+            .spawn((
+                MainEye,
+                Camera::default(),
+                Projection::Perspective(default()),
+                pose,
+                Exposure::default(),
+            ))
+            .id();
+        let portal = world.spawn_empty().id();
+        let root = world.spawn_empty().id();
+        world.spawn((
+            ChildOf(root),
+            RenderLayers::layer(1),
+            water::WaterBounds::from_vertices(&[[-2., 0., -2.], [2., 0., -2.], [0., 0., -8.]])
+                .unwrap(),
+        ));
+        let mut stream = Stream::new(vfs, Duration::ZERO);
+        stream.aperture_ready = true;
+        stream
+            .resident
+            .insert(space.into(), empty_test_room(root, 1));
+        world.insert_resource(stream);
+
+        let assert_cold = |world: &mut World| {
+            assert!(world.resource::<water::Mirror>().demand().is_some());
+            assert!(world.get::<PlanarWaterReceiver>(eye).is_none());
+            assert!(world.get::<OpaqueSnapshot>(eye).is_some());
+            assert!(
+                world
+                    .query_filtered::<&Camera, Without<MainEye>>()
+                    .iter(world)
+                    .all(|camera| !camera.is_active)
+            );
+        };
+        app.update();
+        assert_cold(app.world_mut());
+
+        let ready = |camera| {
+            Preparation::Ready(RoomView {
+                camera,
+                shadows: false,
+            })
+        };
+        app.world_mut()
+            .resource_mut::<Stream>()
+            .resident
+            .get_mut(space)
+            .unwrap()
+            .preparation = ready(portal);
+        app.update();
+        assert_cold(app.world_mut());
+
+        app.world_mut()
+            .resource_mut::<Stream>()
+            .resident
+            .get_mut(space)
+            .unwrap()
+            .preparation = ready(eye);
+        app.update();
+        let first = app.world().get::<PlanarWaterReceiver>(eye).unwrap().0;
+        assert_eq!(
+            app.world()
+                .get::<PlanarWaterCapture>(first.mirror)
+                .unwrap()
+                .0,
+            first
+        );
+        assert!(app.world().get::<Camera>(first.mirror).unwrap().is_active);
+
+        app.world_mut()
+            .resource_mut::<Stream>()
+            .placement_changed(space);
+        app.update();
+        assert_cold(app.world_mut());
+        assert!(
+            app.world()
+                .get::<PlanarWaterCapture>(first.mirror)
+                .is_none()
+        );
+
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        let room = stream.resident.get_mut(space).unwrap();
+        room.revision = room.requested_revision;
+        app.update();
+        let current = app.world().get::<PlanarWaterReceiver>(eye).unwrap().0;
+        assert_eq!(current.mirror, first.mirror);
+        assert_eq!(current.mirror_target, first.mirror_target);
+        assert!(current.revision > first.revision);
+        assert_eq!(
+            app.world()
+                .get::<PlanarWaterCapture>(current.mirror)
+                .unwrap()
+                .0,
+            current
+        );
+    }
+
+    fn empty_test_room(root: Entity, layer: usize) -> Resident {
+        Resident {
+            mounted_skin: None,
+            ray_spot: None,
+            sun: None,
+            terrain: None,
+            terrain_draws: default(),
+            water_draws: default(),
+            coverage_ready: false,
+            root,
+            layer,
+            revision: 0,
+            requested_revision: 0,
+            pending_sun: None,
+            sun_revision: 0,
+            managed_spots: None,
+            terrain_revision: 0,
+            preparation: Preparation::default(),
+            placements: PlacementDraws::empty(root),
+            pages: None,
+        }
+    }
+
+    #[test]
     fn render_layers_follow_residency_past_sixty_four_world_spaces() {
         let mut stream = Stream::new(Arc::new(Vfs::new(vec![])), Duration::ZERO);
         let mut current = String::from("space-0");
         for number in 1..=257 {
             let next = format!("space-{number}");
             let layer = stream.layer_for_publish(&next).unwrap();
-            stream.resident.insert(
-                next.clone(),
-                Resident {
-                    mounted_skin: None,
-                    ray_spot: None,
-                    sun: None,
-                    terrain: None,
-                    terrain_draws: default(),
-                    water_draws: default(),
-                    coverage_ready: false,
-                    root: Entity::PLACEHOLDER,
-                    layer,
-                    revision: 0,
-                    requested_revision: 0,
-                    pending_sun: None,
-                    sun_revision: 0,
-                    managed_spots: None,
-                    preparation: Preparation::default(),
-                    placements: PlacementDraws::empty(Entity::PLACEHOLDER),
-                    pages: None,
-                },
-            );
+            stream
+                .resident
+                .insert(next.clone(), empty_test_room(Entity::PLACEHOLDER, layer));
             assert!(!stream.layers(&current).intersects(&stream.layers(&next)));
             assert_eq!(stream.layer_for_publish(&next), Some(layer));
             stream.resident.remove(&current);

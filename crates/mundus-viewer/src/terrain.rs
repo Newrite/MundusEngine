@@ -349,6 +349,14 @@ impl Room {
                 .all(|coord| self.page(coord).is_some())
         })
     }
+
+    fn revision_committed(&self) -> bool {
+        if self.source.local() && self.source.is_editor() {
+            self.live.revision_committed()
+        } else {
+            self.bootstrap.is_none() && !self.edits.pending()
+        }
+    }
     fn withdraws_terrain_as_room(&self) -> bool {
         !self.allowed && !self.main && self.source.is_editor() && !self.source.local()
     }
@@ -709,6 +717,22 @@ impl TerrainStream {
             && self
                 .flight_coverage(space, position)
                 .is_some_and(|(need, have)| need == have)
+    }
+
+    pub(crate) fn reflection_ready(&self, space: &str, root: Entity, position: Vec3) -> bool {
+        self.rooms.get(space).is_some_and(|room| {
+            if room.root != root || !room.allowed || room.failed || !room.revision_committed() {
+                return false;
+            }
+            let (required, confirmed) = room.coverage(position.xz());
+            required != 0 && required == confirmed
+        })
+    }
+
+    pub(crate) fn reflection_revision_committed(&self, space: &str, root: Entity) -> bool {
+        self.rooms
+            .get(space)
+            .is_some_and(|room| room.root == root && room.revision_committed())
     }
 
     pub(crate) fn request_steps(

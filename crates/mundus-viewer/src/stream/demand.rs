@@ -228,7 +228,9 @@ pub(crate) fn update_placement_demand(
         &main,
         portal,
         surface.active,
-        mirror.as_deref().and_then(|m| m.demand.as_ref()),
+        mirror
+            .as_deref()
+            .and_then(crate::render::water::Mirror::demand),
     );
 }
 
