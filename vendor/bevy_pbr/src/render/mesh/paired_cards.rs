@@ -64,6 +64,9 @@ fn qualifies(desc: &RenderPipelineDescriptor) -> bool {
 }
 
 impl PairedShadowCards {
+    pub(crate) fn stock_mask_pipeline(descriptor: &RenderPipelineDescriptor) -> bool {
+        qualifies(descriptor)
+    }
     /// Enable pipeline deferral in the certified paired shadow view.
     pub fn new(bind_at_draw: bool) -> Self {
         Self {
@@ -126,10 +129,17 @@ impl PairedShadowCards {
                 let desc = cache.get_render_pipeline_descriptor(id);
                 tracing::info!(
                     "c3_card_pipeline frame={frame} stock={id:?} compiled={} qualifies={} alternate_ready={} vertex={:?} fragment={:?} cull={:?} vertex_defs={:?} fragment_defs={:?} target_count={:?}",
-                    cache.get_render_pipeline(id).is_some(), qualifies(desc),
-                    self.variants.get(&id).is_some_and(|&v| cache.get_render_pipeline(v).is_some()),
-                    desc.vertex.shader.path(), desc.fragment.as_ref().and_then(|f| f.shader.path()),
-                    desc.primitive.cull_mode, desc.vertex.shader_defs, desc.fragment.as_ref().map(|f| &f.shader_defs), desc.fragment.as_ref().map(|f| f.targets.len())
+                    cache.get_render_pipeline(id).is_some(),
+                    qualifies(desc),
+                    self.variants
+                        .get(&id)
+                        .is_some_and(|&v| cache.get_render_pipeline(v).is_some()),
+                    desc.vertex.shader.path(),
+                    desc.fragment.as_ref().and_then(|f| f.shader.path()),
+                    desc.primitive.cull_mode,
+                    desc.vertex.shader_defs,
+                    desc.fragment.as_ref().map(|f| &f.shader_defs),
+                    desc.fragment.as_ref().map(|f| f.targets.len())
                 );
             }
             if self.variants.contains_key(&id) || cache.get_render_pipeline(id).is_none() {
@@ -188,12 +198,13 @@ impl PairedShadowCards {
         if *id != effective {
             return None;
         }
+        let cached = *self.variants.get(&item.batch_set_key.pipeline)?;
         Some(CardDraw {
             indices,
             count: *count,
             stock: item.batch_set_key.pipeline,
-            pipeline: cache
-                .get_render_pipeline(*self.variants.get(&item.batch_set_key.pipeline)?)?,
+            cached,
+            pipeline: cache.get_render_pipeline(cached)?,
             measure: self.measure.map(|_| &self.counts),
         })
     }
@@ -203,11 +214,15 @@ pub(super) struct CardDraw<'a> {
     indices: &'a Buffer,
     count: u32,
     stock: CachedRenderPipelineId,
+    pub(super) cached: CachedRenderPipelineId,
     pipeline: &'a RenderPipeline,
     measure: Option<&'a Measurement>,
 }
 
 impl<'a> CardDraw<'a> {
+    pub(super) fn indexed(&self) -> (BufferId, Range<u32>, RenderPipelineId) {
+        (self.indices.id(), 0..self.count, self.pipeline.id())
+    }
     pub(super) fn draw(&self, pass: &mut TrackedRenderPass<'a>, base: i32, instances: Range<u32>) {
         let start = self.measure.map(|_| Instant::now());
         let count = instances.len() as u64;

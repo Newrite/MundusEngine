@@ -3,6 +3,7 @@ use alloc::sync::Arc;
 use bevy_asset::prelude::AssetChanged;
 use bevy_asset::{Asset, AssetEventSystems, AssetId, AssetServer, UntypedAssetId};
 use bevy_camera::visibility::ViewVisibility;
+use bevy_color::Alpha;
 use bevy_core_pipeline::core_3d::TransparentSortingInfo3d;
 use bevy_core_pipeline::deferred::{AlphaMask3dDeferred, Opaque3dDeferred};
 use bevy_core_pipeline::prepass::{AlphaMask3dPrepass, Opaque3dPrepass};
@@ -21,15 +22,16 @@ use bevy_ecs::{
         SystemParamItem, SystemState,
     },
 };
+use bevy_image::Image;
 use bevy_material::{
     key::{ErasedMaterialKey, ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     labels::{DrawFunctionLabel, InternedShaderLabel, ShaderLabel},
     specialize::{BaseSpecializeFn, UserSpecializeFn},
     MaterialProperties, OpaqueRendererMethod, RenderPhaseType,
 };
-use bevy_math::{Affine3, Affine3Ext as _};
+use bevy_math::{Affine2, Affine3, Affine3Ext as _};
 use bevy_mesh::{
-    mark_3d_meshes_as_changed_if_their_assets_changed, Mesh3d, MeshVertexBufferLayoutRef,
+    mark_3d_meshes_as_changed_if_their_assets_changed, Mesh3d, MeshVertexBufferLayoutRef, UvChannel,
 };
 use bevy_platform::collections::hash_map::Entry;
 use bevy_platform::collections::{HashMap, HashSet};
@@ -1585,6 +1587,55 @@ pub struct ShadowsDepthOnlyDrawFunction;
 pub struct PreparedMaterial {
     pub binding: MaterialBindingId,
     pub properties: Arc<MaterialProperties>,
+    standard_shadow_mask: Option<PreparedStandardMask>,
+}
+
+/// The subset of StandardMaterial mask inputs the rigid stock shadow shader
+/// can share with a second raster producer. Captured alongside its GPU upload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreparedStandardMask {
+    pub image: AssetId<Image>,
+    pub cutoff_bits: u32,
+}
+
+impl PreparedStandardMask {
+    fn from_source(source: &StandardMaterial) -> Option<Self> {
+        let AlphaMode::Mask(cutoff) = source.alpha_mode else {
+            return None;
+        };
+        if !(0. ..=1.).contains(&cutoff)
+            || source.base_color.alpha() != 1.
+            || source.base_color_channel != UvChannel::Uv0
+            || source.uv_transform != Affine2::IDENTITY
+            || source.cull_mode != Some(Face::Back)
+            || source.double_sided
+            || source.depth_map.is_some()
+            || source.diffuse_transmission != 0.
+            || source.specular_transmission != 0.
+        {
+            return None;
+        }
+        Some(Self {
+            image: source.base_color_texture.as_ref()?.id(),
+            cutoff_bits: cutoff.to_bits(),
+        })
+    }
+}
+
+impl PreparedMaterial {
+    pub fn standard_shadow_mask(&self) -> Option<PreparedStandardMask> {
+        self.standard_shadow_mask
+    }
+
+    /// Resolve the prepared bindless or ordinary StandardMaterial color pair.
+    pub fn standard_base_color_binding(
+        &self,
+        allocators: &MaterialBindGroupAllocators,
+    ) -> Option<(TextureViewId, SamplerId)> {
+        allocators
+            .get(&TypeId::of::<StandardMaterial>())?
+            .sampled_texture_2d(self.binding, 1, 2)
+    }
 }
 
 pub fn base_specialize(
@@ -1816,9 +1867,17 @@ where
         let bindless = material_uses_bindless_resources::<M>(render_device);
         let bind_group_data = material.bind_group_data();
         let material_key = ErasedMaterialKey::new(bind_group_data);
+        let standard_shadow_mask = if matches!(alpha_mode, AlphaMode::Mask(_)) {
+            (&material as &dyn Any)
+                .downcast_ref::<StandardMaterial>()
+                .and_then(PreparedStandardMask::from_source)
+        } else {
+            None
+        };
 
         Ok(PreparedMaterial {
             binding,
+            standard_shadow_mask,
             properties: Arc::new(MaterialProperties {
                 alpha_mode,
                 depth_bias: material.depth_bias(),

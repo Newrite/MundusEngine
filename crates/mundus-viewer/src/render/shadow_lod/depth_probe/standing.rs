@@ -1,4 +1,6 @@
 //! Observe the verified native valley hold. This observer never drives the pilot.
+mod masks;
+
 use crate::{
     geometry::MeshStream,
     render::{MainEye, shadow_lod::Candidates},
@@ -38,6 +40,9 @@ pub(super) fn install(app: &mut App, path: PathBuf) {
             ExtractSchedule,
             extract_standing.after(super::super::extract),
         );
+    if let Some(path) = std::env::var_os("MUNDUS_C3_MASK_RECEIPTS") {
+        masks::install(app.sub_app_mut(RenderApp), path.into());
+    }
 }
 
 fn take_row(consumed: &mut Option<u64>, current: u64, target: Option<u64>) -> bool {
@@ -139,6 +144,7 @@ fn extract_standing(
     groups: Extract<Query<RigidInputs, Undeformed>>,
     globals: Extract<Query<&GlobalTransform>>,
     mut snapshot: ResMut<super::witnesses::Snapshot>,
+    mut masks: Option<ResMut<masks::Capture>>,
     mut consumed: Local<Option<u64>>,
 ) {
     let Some(route) = main.get_resource::<TerrainFlightRoute>() else {
@@ -149,7 +155,8 @@ fn extract_standing(
     if !take_requested(&mut consumed, row, route.valley_depth_row(), requested) {
         return;
     }
-    let mesh_frame = main.resource::<MeshStream>().frame();
+    let meshes = main.resource::<MeshStream>();
+    let mesh_frame = meshes.frame();
     c.capture_frame = Some(mesh_frame);
     snapshot.capture(
         row,
@@ -161,6 +168,18 @@ fn extract_standing(
         groups.iter(),
         |entity| globals.get(entity).ok().copied(),
     );
+    if let Some(masks) = masks.as_deref_mut()
+        && let Some(owner) = c.camera_sun
+    {
+        masks.extract(
+            row,
+            mesh_frame,
+            owner,
+            main.resource::<crate::texture::TextureStream>(),
+            meshes,
+            c.paired.clone(),
+        );
+    }
     info!(
         "c3_still_extract flight_row={row} mesh_frame={mesh_frame} app_frame={}",
         main.resource::<FrameCount>().0

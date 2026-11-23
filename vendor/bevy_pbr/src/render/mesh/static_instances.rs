@@ -374,6 +374,10 @@ impl StaticMeshInstanceBuffers {
             .then_some(group.poses.len() as u32)
     }
 
+    pub(crate) fn bound_material_slot(&self, entity: MainEntity) -> Option<MaterialBindGroupSlot> {
+        Some(self.groups.get(&entity)?.prepared.as_ref().ok()?.key.rows.material_slot)
+    }
+
     /// Bytes of live model storage, including any pending ranges on allocated pages.
     pub fn resident_bytes(&self) -> u64 {
         self.bytes

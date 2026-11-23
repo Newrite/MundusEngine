@@ -1,6 +1,8 @@
 mod static_instances;
 mod shadow_lods;
 mod paired_cards;
+mod masked_shadow;
+pub use masked_shadow::PreparedMaskedShadowDraw;
 pub use paired_cards::PairedShadowCards;
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;

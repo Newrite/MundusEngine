@@ -391,6 +391,30 @@ impl MeshStream {
             .map(|loaded| loaded.mesh.id())
     }
 
+    /// Confirmed logical tiers for a one-shot join against the actual shadow draw.
+    pub(crate) fn shadow_capture_tiers(
+        &self,
+    ) -> impl Iterator<Item = (AssetId<Mesh>, usize, usize, &MeshAsset)> {
+        self.live
+            .values()
+            .chain(self.retained.values().map(|detail| &detail.loaded))
+            .chain(
+                self.shadow
+                    .loaded
+                    .values()
+                    .filter(|allocation| !allocation.idle)
+                    .map(|allocation| &allocation.loaded),
+            )
+            .filter_map(|loaded| {
+                let Tier { slot, level } = loaded.allocation.tier;
+                let asset = &self.index.meshes[slot];
+                asset
+                    .skin
+                    .is_none()
+                    .then_some((loaded.mesh.id(), slot, level, asset))
+            })
+    }
+
     pub(crate) fn full_detail_revision(&self) -> u64 {
         self.full_detail_revision
     }

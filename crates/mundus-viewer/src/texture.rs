@@ -1,3 +1,4 @@
+mod tail;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "tracy")]
@@ -17,13 +18,9 @@ use std::{
 
 use bevy::{
     app::AppExit,
-    asset::RenderAssetUsages,
     prelude::*,
     render::{
-        MainWorld,
-        render_asset::RenderAssets,
-        render_resource::{Extent3d, TextureDimension, TextureFormat, TextureId},
-        renderer::RenderDevice,
+        MainWorld, render_asset::RenderAssets, render_resource::TextureId, renderer::RenderDevice,
         texture::GpuImage,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -36,6 +33,7 @@ use crate::{
     Pilot,
     stream::{PlacementDemand, Stream},
 };
+pub(crate) use tail::ResidentShadowTail;
 #[cfg(feature = "tracy")]
 use trace_file::TraceFile;
 pub(crate) use view::CullingVolume;
@@ -152,6 +150,12 @@ struct Tier {
 struct Upload {
     image: Handle<Image>,
     confirmed: Option<TextureId>,
+    digest: blake3::Hash,
+}
+
+struct TailRead {
+    read: RangeRead,
+    digest: blake3::Hash,
 }
 
 struct Job<T> {
@@ -172,6 +176,7 @@ struct Allocation {
     tier: Tier,
     image: Handle<Image>,
     gpu: TextureId,
+    digest: blake3::Hash,
 }
 
 struct Retired {
@@ -187,7 +192,7 @@ pub struct TextureStream {
     demands: BTreeMap<usize, Demand>,
     resident: BTreeMap<usize, Allocation>,
     retired: Vec<Retired>,
-    read: Option<Job<Task<io::Result<RangeRead>>>>,
+    read: Option<Job<Task<io::Result<TailRead>>>>,
     upload: Option<Job<Upload>>,
     read_ahead: bool,
     budgets: Budgets,
@@ -263,6 +268,25 @@ impl TextureStream {
     pub(crate) fn confirmed_tail(&self, slot: usize) -> Option<(AssetId<Image>, TextureId, u32)> {
         let resident = self.resident.get(&slot)?;
         Some((resident.image.id(), resident.gpu, resident.tier.mip))
+    }
+
+    /// Capture-only provenance from the same publication used by material binding.
+    pub(crate) fn shadow_tails(&self) -> impl Iterator<Item = (&str, ResidentShadowTail)> {
+        self.resident.keys().filter_map(|&slot| {
+            let (image, texture, base_mip) = self.confirmed_tail(slot)?;
+            let source = &self.metadata[slot];
+            Some((
+                source.asset.id.as_str(),
+                ResidentShadowTail {
+                    slot,
+                    image,
+                    texture,
+                    base_mip,
+                    tail: source.layout.tail(base_mip)?,
+                    digest: self.resident.get(&slot)?.digest,
+                },
+            ))
+        })
     }
 
     pub fn released(&self, slot: usize) -> bool {
@@ -393,7 +417,9 @@ impl TextureStream {
     }
 
     fn retire(&mut self, old: Allocation, event: &str) {
-        let Allocation { tier, image, gpu } = old;
+        let Allocation {
+            tier, image, gpu, ..
+        } = old;
         let (slot, mip) = (tier.slot, tier.mip);
         self.retired.push(Retired {
             tier,
@@ -419,6 +445,7 @@ impl TextureStream {
                 tier: job.tier,
                 image: job.stage.image,
                 gpu,
+                digest: job.stage.digest,
             };
             if job.stale {
                 self.retire(next, "discard_gpu");
@@ -451,7 +478,7 @@ impl TextureStream {
         let Tier { slot, mip, .. } = job.tier;
         if job.stale {
             match result {
-                Ok(read) => self.note(
+                Ok(TailRead { read, .. }) => self.note(
                     "discard_read",
                     slot,
                     Some(mip),
@@ -468,9 +495,9 @@ impl TextureStream {
             }
             return Ok(());
         }
-        let read = result?;
+        let TailRead { read, digest } = result?;
         let tail = self.metadata[slot].layout.tail(mip).expect("scheduled mip");
-        let image = images.add(image_from_tail(tail, read.bytes));
+        let image = images.add(tail::image_from_tail(&tail, read.bytes));
         self.upload = Some(Job {
             tier: job.tier,
             requested: job.requested,
@@ -478,6 +505,7 @@ impl TextureStream {
             stage: Upload {
                 image,
                 confirmed: None,
+                digest,
             },
         });
         self.note("read", slot, Some(mip), read.payload_bytes_read, None);
@@ -574,7 +602,9 @@ impl TextureStream {
                 }
                 #[cfg(feature = "tracy")]
                 let _zone = info_span!("streaming.worker.texture.read").entered();
-                crate::residency::read_range(&vfs, &key, tail.range, len, read_bound)
+                let read = crate::residency::read_range(&vfs, &key, tail.range, len, read_bound)?;
+                let digest = blake3::hash(&read.bytes);
+                Ok(TailRead { read, digest })
             });
             self.blocked.remove(&slot);
             self.read = Some(Job {
@@ -629,22 +659,6 @@ impl TextureStream {
             }
         }
     }
-}
-
-fn image_from_tail(tail: MipTail, data: Vec<u8>) -> Image {
-    let mut image = Image::new_uninit(
-        Extent3d {
-            width: tail.width,
-            height: tail.height,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.texture_descriptor.mip_level_count = tail.mip_count;
-    image.data = Some(data);
-    image
 }
 
 pub fn update(
@@ -703,11 +717,7 @@ pub fn observe_gpu(
             job.tier.slot,
             job.tier.mip,
             texture.id(),
-            gpu.had_data
-                && texture.width() == tail.width
-                && texture.height() == tail.height
-                && texture.mip_level_count() == tail.mip_count
-                && texture.format() == TextureFormat::Rgba8UnormSrgb,
+            tail::matches_tail(gpu, &tail),
         ))
     });
     if let Some((slot, mip, id, valid)) = uploaded {
