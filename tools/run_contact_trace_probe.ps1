@@ -8,6 +8,7 @@ param(
     [switch] $NormalPrepass,
     [switch] $InclusiveAo,
     [switch] $DepthNormals,
+    [switch] $AoReplayControl,
     [switch] $CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,7 @@ if ($binary.source -cnotmatch '^[0-9a-f]{40}$' -or $binary.tree -cnotmatch '^[0-
     $binary.dll.sha256 -ine $fixed.dll_sha256) { throw 'Wrong release or DLAA pin' }
 if ($InclusiveAo) { $NormalPrepass = $true }
 if ($DepthNormals -and $NormalPrepass) { throw 'Depth normals do not own a normal pass to replay' }
+if ($AoReplayControl -and -not $DepthNormals) { throw 'AO replay control requires native depth normals' }
 if ($DepthNormals) { $AmbientOcclusion = $true }
 if ($NormalPrepass) { $AmbientOcclusion = $true }
 if ($Forward -and $AmbientOcclusion) { throw 'Select one replay effect' }
@@ -54,7 +56,7 @@ $display = Get-CimInstance Win32_VideoController | Where-Object Name -like '*RTX
 if ($display.CurrentHorizontalResolution -ne 3440 -or $display.CurrentVerticalResolution -ne 1440 -or $display.CurrentRefreshRate -ne 120) {
     throw 'Expected RTX 4070 display mode 3440x1440 120 Hz'
 }
-$probes = @('MUNDUS_CONTACT_TIMING_PROBE','MUNDUS_CONTACT_FORWARD_TIMING_PROBE','MUNDUS_AO_SHADING_TIMING_PROBE','MUNDUS_CAPTURE_AO_GUIDES','MUNDUS_AO_NORMAL_PREPASS_TIMING_PROBE','MUNDUS_AO_INCLUSIVE_TIMING_PROBE','MUNDUS_AO_DEPTH_NORMALS','MUNDUS_STATIC_SUN_OPTICAL_HOLD_SECONDS')
+$probes = @('MUNDUS_CONTACT_TIMING_PROBE','MUNDUS_CONTACT_FORWARD_TIMING_PROBE','MUNDUS_AO_SHADING_TIMING_PROBE','MUNDUS_CAPTURE_AO_GUIDES','MUNDUS_AO_NORMAL_PREPASS_TIMING_PROBE','MUNDUS_AO_INCLUSIVE_TIMING_PROBE','MUNDUS_AO_DEPTH_NORMALS','MUNDUS_AO_REPLAY_CONTROL','MUNDUS_STATIC_SUN_OPTICAL_HOLD_SECONDS')
 $names = $probes + @('WGPU_BACKEND','MUNDUS_ROUTE_TRACY','RUST_LOG','MUNDUS_C3_DEPTH_PROBE','MUNDUS_C3_VALLEY_STILL_PNG')
 $saved = @{}
 foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -65,6 +67,7 @@ try {
     elseif ($Forward) { $env:MUNDUS_CONTACT_FORWARD_TIMING_PROBE = '1' }
     else { $env:MUNDUS_CONTACT_TIMING_PROBE = '1' }
     if ($DepthNormals) { $env:MUNDUS_AO_DEPTH_NORMALS = '1' }
+    if ($AoReplayControl) { $env:MUNDUS_AO_REPLAY_CONTROL = '1' }
     if ($NormalPrepass) {
         $env:MUNDUS_AO_NORMAL_PREPASS_TIMING_PROBE = '1'
     }
@@ -89,5 +92,6 @@ elseif ($DepthNormals) { $reducerArgs += '--depth-normals' }
 elseif ($NormalPrepass) { $reducerArgs += '--normal-prepass' }
 elseif ($AmbientOcclusion) { $reducerArgs += '--ao' }
 elseif ($Forward) { $reducerArgs += '--forward' }
+if ($AoReplayControl) { $reducerArgs += '--ao-replay-control' }
 python @reducerArgs
 if ($LASTEXITCODE -ne 0) { throw "Lighting replay reduction failed at $Evidence" }

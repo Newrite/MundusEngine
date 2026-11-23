@@ -15,7 +15,7 @@ use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
 use bevy_light::VolumetricFog;
 use bevy_render::{
-    camera::ExtractedCamera,
+    camera::{ExtractedCamera, TemporalJitter},
     diagnostic::RecordDiagnostics,
     render_phase::{
         BinnedRenderPhase, CachedRenderPipelinePhaseItem, DrawCommandCensus, DrawError, DrawReplay,
@@ -49,6 +49,10 @@ pub enum ScreenSpaceTimingProbe {
     /// AO plus the shading work enabled by the now-available normal buffer.
     AmbientOcclusionAndNormalConsumers,
 }
+
+/// Interleave both AO replay orders and both same-shader placebo controls at native DLAA.
+#[derive(Resource)]
+pub struct AoReplayControl;
 
 impl ScreenSpaceTimingProbe {
     pub(crate) fn paired(self) -> bool {
@@ -121,6 +125,7 @@ type ReplayView = (
     Has<NoIndirectDrawing>,
     Has<OrderIndependentTransparencySettings>,
     Has<VolumetricFog>,
+    Option<&'static TemporalJitter>,
 );
 
 enum Phase<'a> {
@@ -255,11 +260,46 @@ pub(crate) const MODES: [&str; 3] = ["enabled", "steps_zero", "compiled_off"];
 const TERRAIN_RECEIVER: u8 = 1;
 const WATER_RECEIVER: u8 = 2;
 
-pub(crate) fn order(
+pub(crate) struct ReplaySequence {
+    pub(crate) label: &'static str,
+    pub(crate) arms: &'static [usize],
+    placebo_shader: Option<usize>,
+}
+
+impl ReplaySequence {
+    pub(crate) fn shader_mode(&self, arm: usize) -> usize {
+        self.placebo_shader.unwrap_or(arm)
+    }
+}
+
+pub(crate) fn sequence(
     probe: ScreenSpaceTimingProbe,
     compiled_off: bool,
-    even: bool,
-) -> &'static [usize] {
+    frame: u32,
+    control: bool,
+) -> ReplaySequence {
+    let mut even = frame.is_multiple_of(2);
+    let (label, placebo_shader) = if control && probe == ScreenSpaceTimingProbe::AmbientOcclusion {
+        // Native DLAA has eight jitter phases. Each phase gets all six
+        // combinations, staggered so the same treatment needn't run eight times in a row.
+        let slot = (frame / 8 + frame % 8) % 6;
+        even = slot.is_multiple_of(2);
+        match slot / 2 {
+            0 => ("ao_paired", None),
+            1 => ("ao_enabled_placebo", Some(0)),
+            _ => ("ao_compiled_off_placebo", Some(2)),
+        }
+    } else {
+        (probe.label(), None)
+    };
+    ReplaySequence {
+        label,
+        arms: order(probe, compiled_off, even),
+        placebo_shader,
+    }
+}
+
+fn order(probe: ScreenSpaceTimingProbe, compiled_off: bool, even: bool) -> &'static [usize] {
     if probe.ao() {
         return if even { &[0, 2, 2, 0] } else { &[2, 0, 0, 2] };
     }
@@ -291,6 +331,7 @@ fn replay<const TRANSPARENT: bool>(
     mut preparation: Local<Preparation>,
     frame: Res<FrameCount>,
     probe: Option<Res<ScreenSpaceTimingProbe>>,
+    control: Option<Res<AoReplayControl>>,
     mut ctx: RenderContext,
 ) {
     let Some(probe) = probe.as_deref().copied().filter(|probe| probe.paired()) else {
@@ -299,8 +340,33 @@ fn replay<const TRANSPARENT: bool>(
     let ao = probe.ao();
     let label = probe.label();
     let view_entity = view.entity();
-    let (camera, view, target, depth, override_resolution, active, inactive, off, direct, oit, fog) =
-        view.into_inner();
+    let (
+        camera,
+        view,
+        target,
+        depth,
+        override_resolution,
+        active,
+        inactive,
+        off,
+        direct,
+        oit,
+        fog,
+        jitter,
+    ) = view.into_inner();
+    let control = control.is_some() && probe == ScreenSpaceTimingProbe::AmbientOcclusion;
+    let jitter_receipt = if control {
+        let Some(jitter) = jitter else {
+            return;
+        };
+        format!(
+            "_j{:08x}{:08x}",
+            jitter.offset.x.to_bits(),
+            jitter.offset.y.to_bits()
+        )
+    } else {
+        String::new()
+    };
     let kind = if TRANSPARENT { "transparent" } else { "opaque" };
     let Some(diagnostics) = ctx.diagnostic_recorder() else {
         return;
@@ -418,7 +484,8 @@ fn replay<const TRANSPARENT: bool>(
         "lighting replay depth",
     );
     let compiled_off = off.filter(|_| off_compatible);
-    let order = order(probe, compiled_off.is_some(), frame.0.is_multiple_of(2));
+    let sequence = sequence(probe, compiled_off.is_some(), frame.0, control);
+    let timing_label = sequence.label;
     let mut numbers = [0; 3];
     let expected_receiver = if TRANSPARENT {
         WATER_RECEIVER
@@ -426,18 +493,22 @@ fn replay<const TRANSPARENT: bool>(
         TERRAIN_RECEIVER
     };
     let mut receipt: Option<DrawCommandCensus> = None;
-    for (arm, &mode) in order.iter().enumerate() {
+    for (arm, &mode) in sequence.arms.iter().enumerate() {
+        let shader_mode = sequence.shader_mode(mode);
         let encoder = ctx.command_encoder();
         // Anchor the coverage receipt in work already needed by the final arm.
         // Adjacent empty timestamp queries can report the same GPU tick.
-        let seed_receipt = (arm == order.len() - 1).then(|| {
+        let seed_receipt = (arm == sequence.arms.len() - 1).then(|| {
             let previous = receipt.as_ref().expect("earlier arm completed");
             let coverage = if previous.replay_draw_tags & expected_receiver != 0 {
                 "receiver"
             } else {
                 "no_receiver"
             };
-            diagnostics.time_span(encoder, format!("{label}_replay_{kind}_seed_{coverage}"))
+            diagnostics.time_span(
+                encoder,
+                format!("{timing_label}_replay_{kind}_seed_{coverage}{jitter_receipt}"),
+            )
         });
         encoder.copy_texture_to_texture(
             color.as_image_copy(),
@@ -477,7 +548,10 @@ fn replay<const TRANSPARENT: bool>(
         });
         let span = diagnostics.pass_span(
             &mut pass,
-            format!("{label}_replay_{kind}_{}_{}", MODES[mode], numbers[mode]),
+            format!(
+                "{timing_label}_replay_{kind}_{}_{}",
+                MODES[mode], numbers[mode]
+            ),
         );
         numbers[mode] += 1;
         if let Some(viewport) =
@@ -485,7 +559,7 @@ fn replay<const TRANSPARENT: bool>(
         {
             pass.set_camera_viewport(&viewport);
         }
-        let (view_group, view_offsets, pipelines) = match mode {
+        let (view_group, view_offsets, pipelines) = match shader_mode {
             0 => (&active.main, active.main_offsets.as_slice(), &[][..]),
             1 => {
                 let inactive = inactive.expect("zero-step arm requires contact uniforms");
@@ -519,8 +593,8 @@ fn replay<const TRANSPARENT: bool>(
             || census.replay_draws != census.draws
             || census.draws != census.direct_draws + census.indexed_indirect_draws
             || census.raw_accesses != 0
-            || (mode != 0 && census.replay_view_binds == 0)
-            || (mode == 2 && census.replay_pipeline_sets != census.pipeline_sets)
+            || (shader_mode != 0 && census.replay_view_binds == 0)
+            || (shader_mode == 2 && census.replay_pipeline_sets != census.pipeline_sets)
             || receipt
                 .as_ref()
                 .is_some_and(|previous| !same_draws(previous, &census))

@@ -83,6 +83,10 @@ impl Plugin for PortalRenderer {
         } else if std::env::var("MUNDUS_AO_SHADING_TIMING_PROBE").as_deref() == Ok("1") {
             render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::AmbientOcclusion);
             info!("frozen ambient occlusion shading timing probe enabled");
+            if std::env::var("MUNDUS_AO_REPLAY_CONTROL").as_deref() == Ok("1") {
+                render_app.insert_resource(bevy::pbr::AoReplayControl);
+                info!("frozen ambient occlusion replay control enabled");
+            }
         } else if std::env::var("MUNDUS_CONTACT_FORWARD_TIMING_PROBE").as_deref() == Ok("1") {
             render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::ContactShadows);
             info!("frozen forward and transparent contact timing probe enabled");
