@@ -3,6 +3,7 @@ mod hdr;
 pub(crate) use hdr::DeferredProbeReadback;
 mod phases;
 use super::MainEye;
+use crate::config::lighting::RasterShadowFilter;
 use bevy::{
     camera::MainPassResolutionOverride,
     core_pipeline::{Core3d, Core3dSystems, prepass::ViewPrepassTextures},
@@ -41,6 +42,8 @@ pub(crate) struct DepthResult {
     pub id: u64,
     /// Frame encoded by this readback. Set only by the on-submit callback.
     pub submitted_render_frame: Option<u32>,
+    /// Receiver pipeline key captured with the submitted depth sample.
+    pub raster_shadow_filter: Option<RasterShadowFilter>,
     pub depth: Option<f32>,
     /// Reconstructed from the projection, jitter and pose of the sampled frame.
     pub world: Option<Vec3>,
@@ -159,6 +162,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
         main.resource_mut::<ViewportDepth>().finish(DepthResult {
             id: missed.id,
             submitted_render_frame: None,
+            raster_shadow_filter: None,
             depth: None,
             world: None,
         });
@@ -177,6 +181,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
             main.resource_mut::<ViewportDepth>().finish(DepthResult {
                 id: request.id,
                 submitted_render_frame: None,
+                raster_shadow_filter: None,
                 depth: None,
                 world: None,
             });
@@ -492,6 +497,7 @@ fn sample(
     );
     let readback = sampler.readback.clone();
     let render_frame = frame.0;
+    let raster_shadow_filter = hdr_inputs.raster_shadow_filter(view.retained_view_entity);
     encoder.map_buffer_on_submit(&sampler.readback, wgpu::MapMode::Read, .., move |mapped| {
         let depths = mapped.ok().and_then(|()| {
             let value = readback
@@ -528,6 +534,7 @@ fn sample(
         let _ = slot.set(DepthResult {
             id: request.id,
             submitted_render_frame: depth.map(|_| render_frame),
+            raster_shadow_filter: depth.and(raster_shadow_filter),
             depth,
             world: accepted.and_then(|z| opaque_world(world_from_clip, viewport_min, size, pixel, z)),
         });
@@ -570,6 +577,7 @@ mod tests {
         depth.finish(DepthResult {
             id: first,
             submitted_render_frame: Some(10),
+            raster_shadow_filter: None,
             depth: Some(0.5),
             world: None,
         });
@@ -578,6 +586,7 @@ mod tests {
         depth.finish(DepthResult {
             id: second,
             submitted_render_frame: Some(11),
+            raster_shadow_filter: None,
             depth: Some(0.25),
             world: None,
         });
@@ -586,6 +595,7 @@ mod tests {
         depth.finish(DepthResult {
             id: last,
             submitted_render_frame: None,
+            raster_shadow_filter: None,
             depth: None,
             world: None,
         });

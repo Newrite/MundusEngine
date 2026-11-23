@@ -1,6 +1,6 @@
 //! Optional paired pre-DLAA readings, taken from the same primary view as the receiver.
 use super::{HdrPhases, receiver_depth};
-use crate::rtgi::Published;
+use crate::{config::lighting::RasterShadowFilter, rtgi::Published};
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::pbr::{LightProbesBuffer, LightProbesUniform, ViewLightProbesUniformOffset};
 use bevy::render::render_resource::ShaderType;
@@ -16,7 +16,7 @@ use bevy::{
         camera::{ExtractedCamera, TemporalJitter},
         render_asset::RenderAssets,
         texture::GpuImage,
-        view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
+        view::{ExtractedView, RetainedViewEntity, ViewDepthStencilTexture, ViewTarget},
     },
 };
 
@@ -115,6 +115,21 @@ pub(super) struct HdrCapture {
 }
 
 impl HdrInputs<'_, '_> {
+    pub(super) fn raster_shadow_filter(
+        &self,
+        view: RetainedViewEntity,
+    ) -> Option<RasterShadowFilter> {
+        let key = self.keys.as_deref()?.get(&view)?;
+        let filter = key.intersection(MeshPipelineKey::SHADOW_FILTER_METHOD_RESERVED_BITS);
+        if filter == MeshPipelineKey::SHADOW_FILTER_METHOD_GAUSSIAN {
+            Some(RasterShadowFilter::Gaussian)
+        } else if filter == MeshPipelineKey::SHADOW_FILTER_METHOD_HARDWARE_2X2 {
+            Some(RasterShadowFilter::Hardware2x2)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn capture(
         &self,
         eye: Entity,

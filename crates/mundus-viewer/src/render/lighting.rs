@@ -1,5 +1,6 @@
 use bevy::{
     core_pipeline::prepass::{DepthPrepass, NormalPrepass},
+    light::ShadowFilteringMethod,
     pbr::{
         ContactShadows, DepthDerivedAmbientOcclusion, ScreenSpaceAmbientOcclusion,
         ScreenSpaceAmbientOcclusionPlugin, ScreenSpaceAmbientOcclusionQualityLevel,
@@ -10,10 +11,11 @@ use bevy::{
 };
 
 use super::MainEye;
+use crate::config::ExteriorView;
 use crate::config::lighting::{
     AmbientOcclusionQuality, AmbientOcclusionResolution,
     AppliedAmbientOcclusion as AmbientOcclusion, AppliedContactShadows, AppliedLighting,
-    LightingSettings,
+    LightingSettings, RasterShadowFilter,
 };
 
 pub(crate) mod volumetric_fog;
@@ -50,9 +52,19 @@ pub(crate) struct EffectiveLighting {
     depth_normals: bool,
 }
 
+impl From<RasterShadowFilter> for ShadowFilteringMethod {
+    fn from(filter: RasterShadowFilter) -> Self {
+        match filter {
+            RasterShadowFilter::Gaussian => Self::Gaussian,
+            RasterShadowFilter::Hardware2x2 => Self::Hardware2x2,
+        }
+    }
+}
+
 pub(crate) fn apply(
     mut commands: Commands,
     settings: Res<LightingSettings>,
+    exterior: Option<Res<ExteriorView>>,
     support: Res<LightingSupport>,
     depth_candidate: Option<Res<PreferDepthAoNormals>>,
     camera: Single<
@@ -62,11 +74,24 @@ pub(crate) fn apply(
             Option<&Projection>,
             Has<NormalPrepass>,
             Option<&EffectiveLighting>,
+            Option<&ShadowFilteringMethod>,
         ),
         (With<MainEye>, With<DepthPrepass>),
     >,
 ) {
-    let (entity, msaa, projection, has_normal_prepass, previous) = *camera;
+    let (entity, msaa, projection, has_normal_prepass, previous, camera_filter) = *camera;
+    let raster_shadow_filter = settings.raster_shadow_filter.unwrap_or_else(|| {
+        if exterior
+            .as_deref()
+            .and_then(|view| view.shadows)
+            .is_some_and(|shadows| shadows.hardware_2x2_main_eye)
+        {
+            RasterShadowFilter::Hardware2x2
+        } else {
+            RasterShadowFilter::Gaussian
+        }
+    });
+    let method: ShadowFilteringMethod = raster_shadow_filter.into();
     let ao_supported = matches!(
         *support,
         LightingSupport::Device {
@@ -94,6 +119,7 @@ pub(crate) fn apply(
         && (!has_normal_prepass || old.added_normal_prepass);
     let effective = EffectiveLighting {
         applied: AppliedLighting {
+            raster_shadow_filter: Some(raster_shadow_filter),
             ambient_occlusion,
             contact_shadows,
         },
@@ -102,11 +128,17 @@ pub(crate) fn apply(
             && (old.added_normal_prepass || !has_normal_prepass),
         depth_normals,
     };
-    if previous == Some(&effective) {
+    let write_filter = camera_filter != Some(&method);
+    if previous == Some(&effective) && !write_filter {
         return;
     }
 
     let mut camera = commands.entity(entity);
+    if write_filter {
+        // Extraction copies present filters, so reverting to Gaussian must
+        // overwrite the old render-world value.
+        camera.insert(method);
+    }
     if effective.applied.ambient_occlusion != old.applied.ambient_occlusion
         || effective.depth_normals != old.depth_normals
     {

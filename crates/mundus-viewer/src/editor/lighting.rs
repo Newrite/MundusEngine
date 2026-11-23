@@ -7,8 +7,8 @@ use crate::{
         lighting::{
             AmbientOcclusionQuality, AmbientOcclusionResolution, AppliedAmbientOcclusion,
             AppliedContactShadows, AppliedVolumetricFog, FogViewRequirement, LightingSettings,
-            VolumetricFogObservation, VolumetricFogResolution, VolumetricFogSettings,
-            VolumetricLocalLight, VolumetricSunLight, VolumetricWaterPrefix,
+            RasterShadowFilter, VolumetricFogObservation, VolumetricFogResolution,
+            VolumetricFogSettings, VolumetricLocalLight, VolumetricSunLight, VolumetricWaterPrefix,
         },
         quality::{Observation, PROFILE_KEY, Preset, QualityProfile},
     },
@@ -166,6 +166,32 @@ fn toggle(ui: &mut egui::Ui, label: &str, value: &mut bool, base: bool) {
 }
 
 fn advanced(ui: &mut egui::Ui, draft: &mut LightingSettings, base: LightingSettings) {
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_label("Main-view raster shadow filter")
+            .selected_text(
+                draft
+                    .raster_shadow_filter
+                    .map_or("Viewer default", RasterShadowFilter::label),
+            )
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut draft.raster_shadow_filter, None, "Viewer default");
+                for filter in [
+                    RasterShadowFilter::Gaussian,
+                    RasterShadowFilter::Hardware2x2,
+                ] {
+                    ui.selectable_value(
+                        &mut draft.raster_shadow_filter,
+                        Some(filter),
+                        filter.label(),
+                    );
+                }
+            });
+        if draft.raster_shadow_filter != base.raster_shadow_filter
+            && ui.small_button("Reset filter").clicked()
+        {
+            draft.raster_shadow_filter = base.raster_shadow_filter;
+        }
+    });
     let ao = &mut draft.ambient_occlusion;
     let contact = &mut draft.contact_shadows;
     field(
@@ -329,6 +355,9 @@ fn show_observation(ui: &mut egui::Ui, observed: Observation) {
         ui.label(format!("Viewport {w} × {h} px"));
     }
     ui.label(format!("MSAA samples {}", observed.msaa_samples));
+    if let Some(filter) = observed.camera.raster_shadow_filter {
+        ui.label(format!("Raster shadow filter · {}", filter.label()));
+    }
     if let Some((slices, samples)) = observed.vbao_slice_samples {
         ui.label(format!(
             "VBAO · {slices} slices · {samples} samples per side"
@@ -528,6 +557,7 @@ mod tests {
         assert_eq!(original, LightingSettings::default());
         profile.base = Preset::Balanced;
         let mut requested = profile.baseline();
+        requested.raster_shadow_filter = Some(RasterShadowFilter::Hardware2x2);
         requested.ambient_occlusion.resolution = AmbientOcclusionResolution::Half;
         requested.contact_shadows.linear_steps = 21;
         requested.volumetric_fog = VolumetricFogSettings {
@@ -541,6 +571,7 @@ mod tests {
         };
         let observed = Observation {
             camera: AppliedLighting {
+                raster_shadow_filter: requested.raster_shadow_filter,
                 ambient_occlusion: AppliedAmbientOcclusion::UnsupportedDevice,
                 contact_shadows: AppliedContactShadows::Enabled(requested.contact_shadows),
             },
@@ -572,6 +603,18 @@ mod tests {
         let saved = fs::read(edit.join(PROFILE_KEY)).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
         assert_eq!(json["base"], "balanced");
+        assert_eq!(json["custom"]["raster_shadow_filter"], "hardware_2x2");
+        assert_eq!(
+            json["last_applied"]["camera"]["raster_shadow_filter"],
+            "hardware_2x2"
+        );
+        let mut old_camera = json["last_applied"]["camera"].clone();
+        old_camera
+            .as_object_mut()
+            .unwrap()
+            .remove("raster_shadow_filter");
+        let old_camera: AppliedLighting = serde_json::from_value(old_camera).unwrap();
+        assert_eq!(old_camera.raster_shadow_filter, None);
         assert_eq!(json["custom"]["ambient_occlusion"]["resolution"], "half");
         assert_eq!(json["custom"]["contact_shadows"]["linear_steps"], 21);
         assert_eq!(json["custom"]["volumetric_fog"]["transparent_water"], true);
@@ -660,18 +703,24 @@ mod tests {
         let dir = temp.path();
         fs::create_dir(dir.join("settings")).unwrap();
         fs::write(dir.join("settings/lighting-presets.json"), r#"{
-            "version":1, "low":{}, "balanced":{"contact_shadows":{"enabled":true,"linear_steps":37}}, "high":{}
+            "version":1, "low":{}, "balanced":{
+                "contact_shadows":{"enabled":true,"linear_steps":37},
+                "raster_shadow_filter":"hardware_2x2"
+            }, "high":{}
         }"#).unwrap();
         fs::write(dir.join(PROFILE_KEY), r#"{"version":1,"base":"balanced"}"#).unwrap();
         let loose = Vfs::new(vec![Mount::loose(dir).unwrap()]);
         let (_, requested) = QualityProfile::open(&loose, None, None).unwrap();
         assert_eq!(requested.contact_shadows.linear_steps, 37);
+        assert_eq!(requested.raster_shadow_filter, Some(RasterShadowFilter::Hardware2x2));
         for bad in [
             r#"{"version":0,"base":"balanced"}"#,
             r#"{"version":2,"base":"balanced"}"#,
             r#"{"version":1,"base":"ultra"}"#,
             r#"{"version":1,"base":"high","custom":{"contact_shadows":{"length_meters":3.0}}}"#,
             r#"{"version":1,"base":"high","custom":[]}"#,
+            r#"{"version":1,"base":"high","custom":{"raster_shadow_filter":"temporal"}}"#,
+            r#"{"version":1,"base":"high","custom":{"raster_shadow_filter":null}}"#,
         ] {
             fs::write(dir.join(PROFILE_KEY), bad).unwrap();
             assert!(QualityProfile::open(&loose, None, None).is_err(), "{bad}");

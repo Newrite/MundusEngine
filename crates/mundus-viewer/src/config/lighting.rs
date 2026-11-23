@@ -6,12 +6,36 @@ use super::object;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Resource)]
 #[serde(default, deny_unknown_fields)]
 pub struct LightingSettings {
+    #[serde(
+        default,
+        deserialize_with = "super::specified",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub raster_shadow_filter: Option<RasterShadowFilter>,
     #[serde(deserialize_with = "object")]
     pub ambient_occlusion: AmbientOcclusionSettings,
     #[serde(deserialize_with = "object")]
     pub contact_shadows: ContactShadowSettings,
     #[serde(deserialize_with = "object")]
     pub volumetric_fog: VolumetricFogSettings,
+}
+
+/// Raster shadow receiver filter for the main view.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum RasterShadowFilter {
+    Gaussian,
+    #[serde(rename = "hardware_2x2")]
+    Hardware2x2,
+}
+
+impl RasterShadowFilter {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Gaussian => "Gaussian",
+            Self::Hardware2x2 => "Hardware 2×2",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -182,6 +206,8 @@ fn finite_positive(value: f32) -> bool {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppliedLighting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raster_shadow_filter: Option<RasterShadowFilter>,
     pub ambient_occlusion: AppliedAmbientOcclusion,
     pub contact_shadows: AppliedContactShadows,
 }

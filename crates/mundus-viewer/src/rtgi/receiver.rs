@@ -329,6 +329,7 @@ mod tests {
         let sample = |id| DepthResult {
             id,
             submitted_render_frame: Some(10),
+            raster_shadow_filter: None,
             depth: Some(0.5),
             world: Some(Vec3::Z),
         };
@@ -344,6 +345,7 @@ mod tests {
         receiver.collect(DepthResult {
             id: 3,
             submitted_render_frame: Some(11),
+            raster_shadow_filter: None,
             depth: Some(0.),
             world: None,
         });

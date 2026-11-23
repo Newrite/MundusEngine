@@ -1,10 +1,14 @@
 use super::*;
 use crate::{
-    config::{ExteriorView, Overrides},
+    config::{ExteriorShadows, ExteriorView, Overrides, quality::QualityProfile},
     environment,
     render::PortalEye,
 };
-use bevy::{camera::visibility::RenderLayers, core_pipeline::prepass::DepthPrepass};
+use bevy::{
+    camera::visibility::RenderLayers,
+    core_pipeline::prepass::DepthPrepass,
+    light::CascadeShadowConfig,
+};
 use bevy_water::water::material::StandardWaterMaterial;
 use mundus_world::Sun;
 
@@ -235,4 +239,116 @@ fn lighting_settings_reach_main_eye_and_authored_sun() {
     let light = world.get::<DirectionalLight>(sun).unwrap();
     assert!(light.shadow_maps_enabled);
     assert!(!light.contact_shadows_enabled);
+}
+
+#[test]
+fn raster_filter_changes_only_the_main_camera_and_resets_to_the_profile_default() {
+    let (profile, baseline) =
+        QualityProfile::open(&mundus_vfs::Vfs::new(vec![]), None, None).unwrap();
+    let authored = Sun {
+        direction: [0.2, -1.0, 0.1],
+        color: [0.7, 0.8, 0.9],
+        illuminance: 123.0,
+        shadows: true,
+        shadow_distance: 40.0,
+    };
+    for (legacy, inherited, custom) in [
+        (
+            None,
+            RasterShadowFilter::Gaussian,
+            RasterShadowFilter::Hardware2x2,
+        ),
+        (
+            Some(ExteriorView {
+                shadows: Some(ExteriorShadows {
+                    hardware_2x2_main_eye: true,
+                    ..default()
+                }),
+                ..default()
+            }),
+            RasterShadowFilter::Hardware2x2,
+            RasterShadowFilter::Gaussian,
+        ),
+    ] {
+        let mut app = App::new();
+        app.insert_resource(baseline)
+            .insert_resource(LightingSupport::Device {
+                ambient_occlusion: false,
+            })
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_systems(Update, apply);
+        if let Some(exterior) = legacy {
+            app.insert_resource(exterior);
+        }
+        let world = app.world_mut();
+        let main = world
+            .spawn((MainEye, Camera3d::default(), Msaa::Off, DepthPrepass))
+            .id();
+        let portal = world
+            .spawn((PortalEye, Camera3d::default(), Msaa::Off, DepthPrepass))
+            .id();
+        let root = world.spawn_empty().id();
+        let sun = world
+            .spawn((ChildOf(root), environment::sunlight(&authored, default())))
+            .id();
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let draw = world
+            .spawn((ChildOf(root), MeshMaterial3d(material.clone())))
+            .id();
+        let bounds = world
+            .get::<CascadeShadowConfig>(sun)
+            .unwrap()
+            .bounds
+            .clone();
+        let transform = *world.get::<Transform>(sun).unwrap();
+
+        for (settings, filter) in [
+            (baseline, inherited),
+            (
+                LightingSettings {
+                    raster_shadow_filter: Some(custom),
+                    ..baseline
+                },
+                custom,
+            ),
+            (profile.baseline(), inherited),
+        ] {
+            app.insert_resource(settings);
+            app.update();
+            let world = app.world();
+            assert_eq!(
+                world.get::<ShadowFilteringMethod>(main),
+                Some(&filter.into())
+            );
+            assert_eq!(
+                world
+                    .get::<EffectiveLighting>(main)
+                    .unwrap()
+                    .applied
+                    .raster_shadow_filter,
+                Some(filter)
+            );
+            assert!(world.get::<ShadowFilteringMethod>(portal).is_none());
+            let light = world.get::<DirectionalLight>(sun).unwrap();
+            assert!(light.shadow_maps_enabled);
+            assert_eq!(light.illuminance, authored.illuminance);
+            assert_eq!(light.color, Color::srgb(0.7, 0.8, 0.9));
+            assert_eq!(world.get::<Transform>(sun), Some(&transform));
+            assert_eq!(
+                world.get::<CascadeShadowConfig>(sun).unwrap().bounds,
+                bounds
+            );
+            assert_eq!(world.get::<ChildOf>(sun).unwrap().parent(), root);
+            assert_eq!(world.get::<ChildOf>(draw).unwrap().parent(), root);
+            assert_eq!(
+                world
+                    .get::<MeshMaterial3d<StandardMaterial>>(draw)
+                    .unwrap()
+                    .0,
+                material
+            );
+        }
+    }
 }

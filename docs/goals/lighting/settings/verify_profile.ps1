@@ -62,7 +62,7 @@ $sourceBefore = @(Get-SourceHashes)
 
 function Invoke-AuthoredSunProof {
     $seed = Invoke-Proof 'prepare-quality-profile' @('--loose', $sourcePath, '--editor', $user, '--lighting-profile-edit')
-    if ($seed.frames.Count -ne 2 -or !$seed.frames[1].state.custom) {
+    if ($seed.frames.Count -ne 3 -or !$seed.frames[1].state.custom) {
         throw 'The real editor quality save did not produce the independent custom profile.'
     }
     $savedQuality = (Get-FileHash -LiteralPath $profile).Hash
@@ -184,7 +184,7 @@ $reopened = Invoke-Proof 'restart-editor' @('--loose', $sourcePath, '--editor', 
 $baseline = Invoke-Proof 'pack-baseline' @('--pack', $pack)
 $override = Invoke-Proof 'pack-with-saved-override' @('--pack', $pack, '--loose', $user)
 
-if ($edited.frames.Count -ne 2 -or !$edited.stale_observation_omitted -or
+if ($edited.frames.Count -ne 3 -or !$edited.stale_observation_omitted -or
     $reopened.frames.Count -ne 1 -or $baseline.frames.Count -ne 1 -or $override.frames.Count -ne 1) {
     throw 'Incomplete edit, stale observation control, or restart receipts.'
 }
@@ -196,6 +196,7 @@ foreach ($arm in @($reopened, $baseline, $override)) {
 
 $low = $edited.frames[0].state
 $custom = $edited.frames[1].state
+$reset = $edited.frames[2].state
 if ($low.base -cne 'low' -or $low.custom -or $low.requested.ambient_occlusion.enabled -or
     $low.requested.contact_shadows.enabled -or $low.contact_shadow_light) {
     throw 'Unexpected initial Low preset.'
@@ -211,7 +212,22 @@ if ($edited.ambient_occlusion_supported) {
 } else {
     Assert-Same 'unsupported_device' $custom.applied.camera.ambient_occlusion 'AO fallback reason'
 }
+Assert-Same 'gaussian' $low.applied.camera.raster_shadow_filter 'initial raster filter'
+Assert-Same 'hardware_2x2' $custom.requested.raster_shadow_filter 'requested custom raster filter'
+Assert-Same 'hardware_2x2' $custom.applied.camera.raster_shadow_filter 'applied custom raster filter'
+if ($reset.custom -or $reset.base -cne 'balanced' -or $null -ne $reset.requested.raster_shadow_filter) {
+    throw 'Reset did not restore the inherited preset filter.'
+}
+Assert-Same 'gaussian' $reset.applied.camera.raster_shadow_filter 'reset raster filter'
+foreach ($frame in @($edited.frames) + @($reopened.frames) + @($baseline.frames) + @($override.frames)) {
+    Assert-Same $frame.state.applied.camera.raster_shadow_filter $frame.rendered_raster_shadow_filter 'submitted main-eye raster filter'
+}
+foreach ($field in @('camera_entity', 'sun_entity', 'room_root', 'placement_revision', 'sun_revision', 'opaque_depth', 'floor_world')) {
+    Assert-Same $edited.frames[0][$field] $edited.frames[1][$field] "quality edit preserved $field"
+    Assert-Same $edited.frames[0][$field] $edited.frames[2][$field] "quality reset preserved $field"
+}
 Assert-Same $low.sun $custom.sun 'authored sun after quality change'
+Assert-Same $low.sun $reset.sun 'authored sun after quality reset'
 Assert-Same $low $baseline.frames[0].state 'packed baseline'
 Assert-Same $custom $reopened.frames[0].state 'editor restart observed settings'
 Assert-Same $custom $override.frames[0].state 'packed runtime with saved loose override'
