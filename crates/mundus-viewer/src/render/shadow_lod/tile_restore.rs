@@ -737,6 +737,8 @@ struct Plan {
     layer_bytes: u64,
     staging_bytes: u64,
     remaining_read: u64,
+    c2_in_flight: usize,
+    c2_read_window: Option<c2::ReadWindow>,
     mode: CookedShadowRestoreMode,
 }
 
@@ -762,16 +764,16 @@ impl Plan {
             .raster
             .ok_or("restore needs the cooked raster layout")?;
         let layer_bytes = identity.grid.body_bytes()?;
-        let staging_bytes = staging_bytes(config.mode, layer_bytes)
+        let per_lease = staging_bytes(config.mode, layer_bytes)
             .filter(|bytes| *bytes <= config.staging_bytes.get())
             .ok_or("restore staging grant must hold the layer buffers and tile dimensions")?;
-        let max_atlas = u64::from(upload.gpu_bytes.get())
-            .checked_sub(staging_bytes)
-            .and_then(|available| {
-                available.checked_sub(raster.receiver.map_or(0, |receiver| {
-                    early_receiver_buffer_bytes(receiver.table_bytes.get())
-                }))
-            })
+        let gpu_bytes = u64::from(upload.gpu_bytes.get())
+            .checked_sub(raster.receiver.map_or(0, |receiver| {
+                early_receiver_buffer_bytes(receiver.table_bytes.get())
+            }))
+            .ok_or("resolve buffers exceed the cooked GPU byte grant")?;
+        let max_atlas = gpu_bytes
+            .checked_sub(per_lease)
             .ok_or("restore staging and receiver buffers exceed the cooked GPU byte grant")?
             .min(u64::from(raster.atlas_bytes.get()));
         let manifest_bytes = derived.resource_len(&identity.catalog_key()?)?;
@@ -794,7 +796,7 @@ impl Plan {
             u64::from(upload.tile_links.get()),
             grid.clone(),
             3,
-            staging_bytes,
+            per_lease,
         );
         for page in placements.pages() {
             let mut needs_alpha = false;
@@ -847,6 +849,27 @@ impl Plan {
         }
         let layout = AtlasLayout::new(128, 3, resident_layers, max_atlas)
             .ok_or("restore layers exceed the atlas byte grant")?;
+        // Keep the previously admitted layer count. Extra C2 writes share
+        // only the staging allowance left after the atlas and resolves.
+        let c2_in_flight = if working_limit.is_some() {
+            c2_write_capacity(
+                config.c2_in_flight_layers.map_or(1, NonZeroU32::get),
+                layout.layers(),
+                config.staging_bytes.get().min(gpu_bytes - layout.bytes()),
+                per_lease,
+            )
+            .ok_or("the C2 atlas cannot reserve one upload lease")?
+        } else {
+            1
+        };
+        let c2_read_window = config.c2_read_window_ms.map(|period| c2::ReadWindow {
+            burst_bytes: config.read_bytes.get(),
+            duration: Duration::from_millis(u64::from(period.get())),
+        });
+        if c2_read_window.is_some_and(|window| window.burst_bytes < layer_bytes) {
+            return Err("the C2 I/O burst must be large enough for one packed layer".into());
+        }
+        let staging_bytes = per_lease * c2_in_flight as u64;
         let tiles = columns.collect::<Vec<_>>();
         if tiles
             .iter()
@@ -874,6 +897,8 @@ impl Plan {
             layer_bytes,
             staging_bytes,
             remaining_read,
+            c2_in_flight,
+            c2_read_window,
             mode: config.mode,
         };
         if working_limit.is_some() {
@@ -953,6 +978,11 @@ fn staging_bytes(mode: CookedShadowRestoreMode, layer: u64) -> Option<u64> {
         CookedShadowRestoreMode::Fenced => 1,
     };
     layer.checked_mul(buffers)?.checked_add(4)
+}
+
+fn c2_write_capacity(requested: u32, physical: u32, budget: u64, per_lease: u64) -> Option<usize> {
+    let slots = u64::from(requested.min(physical)).min(budget.checked_div(per_lease)?);
+    Some(usize::try_from(NonZeroU64::new(slots)?.get()).ok()?)
 }
 
 fn world_bounds(bounds: mundus_world::Bounds) -> Status<WorldBounds> {
@@ -1254,7 +1284,7 @@ fn encode_native(
 mod tests {
     use super::{
         CookedShadowC2Restore, CookedShadowRestore, CookedShadowRestoreMode, CookedShadowUpload,
-        staging_bytes,
+        c2_write_capacity, staging_bytes,
     };
 
     #[test]
@@ -1313,6 +1343,20 @@ mod tests {
         assert_eq!(config.mode, CookedShadowRestoreMode::Fenced);
         assert_eq!(staging_bytes(config.mode, 71_824), Some(71_828));
         assert_eq!(staging_bytes(config.mode, u64::MAX), None);
+    }
+
+    #[test]
+    fn c2_overlap_is_bounded_by_the_actual_staging_and_layer_grants() {
+        let per_lease = staging_bytes(CookedShadowRestoreMode::Fenced, 71_824).unwrap();
+        assert_eq!(c2_write_capacity(1, 256, 262_144, per_lease), Some(1));
+        assert_eq!(c2_write_capacity(3, 256, 262_144, per_lease), Some(3));
+        assert_eq!(c2_write_capacity(9, 256, 262_144, per_lease), Some(3));
+        assert_eq!(c2_write_capacity(3, 2, 262_144, per_lease), Some(2));
+        assert_eq!(
+            c2_write_capacity(3, 256, 2 * per_lease - 1, per_lease),
+            Some(1)
+        );
+        assert_eq!(c2_write_capacity(3, 256, per_lease - 1, per_lease), None);
     }
 
     #[test]
