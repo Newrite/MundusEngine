@@ -261,6 +261,8 @@ pub struct LocalSpotShadows {
     pub minimum_residency_ms: u64,
     pub priority_margin: f32,
     #[serde(default)]
+    pub fade_ms: u64,
+    #[serde(default)]
     pub receipts: bool,
 }
 
@@ -1040,6 +1042,7 @@ mod tests {
             "priority_margin":0.15}}"#;
         let policy = resolve(zero_depth).unwrap().local_spot_shadows.unwrap();
         assert_eq!(policy.active_depth_bytes, 0);
+        assert_eq!(policy.fade_ms, 0);
         assert!(!policy.receipts);
         let no_work = br#"{"local_spot_shadows":{
             "active_depth_bytes":0,"selection_budget_us":0,"minimum_residency_ms":0,

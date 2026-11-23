@@ -313,6 +313,10 @@ impl GpuClusteredLights {
         }
     }
 
+    pub(crate) fn light_mut(&mut self, index: usize) -> Option<&mut GpuClusteredLight> {
+        self.data.values_mut().get_mut(index)
+    }
+
     pub(crate) fn write_buffer(
         &mut self,
         render_device: &RenderDevice,

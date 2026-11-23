@@ -334,6 +334,9 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
 
         // Let the shader code know that it's running in a deferred pipeline.
         shader_defs.push("DEFERRED_LIGHTING_PIPELINE".into());
+        if self.mesh_pipeline.spot_shadow_fades {
+            shader_defs.push("SPOT_SHADOW_FADES".into());
+        }
 
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         shader_defs.push("WEBGL2".into());

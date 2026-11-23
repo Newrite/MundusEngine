@@ -78,6 +78,13 @@ fn fetch_spot_shadow(
 ) -> f32 {
     let light = &view_bindings::clustered_lights.data[light_id];
 
+    @if(SPOT_SHADOW_FADES) {
+        let omitted_visibility = (*light).flags >> 24u;
+        if (omitted_visibility == 255u) {
+            return 1.0;
+        }
+    }
+
     let surface_to_light = (*light).position_radius.xyz - frag_position.xyz;
 
     // construct the light view matrix
@@ -115,7 +122,7 @@ fn fetch_spot_shadow(
     // If soft shadows are enabled, use the PCSS path.
     let array_index = i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset;
     if ((*light).soft_shadow_size > 0.0) {
-        return sample_shadow_map_pcss(
+        let visibility = sample_shadow_map_pcss(
             shadow_uv,
             depth,
             array_index,
@@ -123,15 +130,32 @@ fn fetch_spot_shadow(
             SPOT_SHADOW_TEXEL_SIZE,
             (*light).soft_shadow_size,
         );
+        @if(SPOT_SHADOW_FADES)
+        return blend_spot_shadow(visibility, (*light).flags);
+        @else
+        return visibility;
     }
 
-    return sample_shadow_map(
+    let visibility = sample_shadow_map(
         shadow_uv,
         depth,
         array_index,
         frag_coord_xy,
         SPOT_SHADOW_TEXEL_SIZE,
     );
+    @if(SPOT_SHADOW_FADES)
+    return blend_spot_shadow(visibility, (*light).flags);
+    @else
+    return visibility;
+}
+
+@if(SPOT_SHADOW_FADES)
+fn blend_spot_shadow(visibility: f32, flags: u32) -> f32 {
+    let omitted_visibility = flags >> 24u;
+    if (omitted_visibility == 0u) {
+        return visibility;
+    }
+    return mix(visibility, 1.0, f32(omitted_visibility) / 255.0);
 }
 
 fn get_cascade_index(light_id: u32, view_z: f32) -> u32 {
