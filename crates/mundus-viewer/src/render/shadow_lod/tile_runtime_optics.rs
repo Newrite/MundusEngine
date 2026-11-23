@@ -2,7 +2,7 @@
 
 use super::{
     super::{
-        tile_atlas_gpu::TileReceiverArm,
+        tile_atlas_gpu::{TileCapture, TileReceiverArm},
         tile_coverage::WorldBounds,
         tile_group_proofs::CookedGroupProofs,
         tile_optics::{far_receiver_corners, receiver_guard},
@@ -467,14 +467,32 @@ fn prepare_frame(
         .as_ref()
         .ok_or("receiver table allocation is unsupported")?
         .clone();
-    let binding = arm
-        .prepare(queue, depth, overlay, table, views[0].light_index, 0b1100)
+    let capture = world
+        .contains_resource::<RawGpuPassSpans>()
+        .then(|| TileCapture {
+            app_frame: views[0].frame,
+            camera: original.to_bits(),
+        });
+    let (binding, upload_receipt) = arm
+        .prepare(
+            queue,
+            depth,
+            overlay,
+            table,
+            views[0].light_index,
+            0b1100,
+            capture,
+        )
         .ok_or("could not bind the bounded receiver table")?;
-    if started.elapsed() >= budget {
+    let prepare_time = started.elapsed();
+    if let Some(receipt) = upload_receipt {
+        receipt.report();
+    }
+    if prepare_time >= budget {
         return Err("receiver binding reached its CPU deadline");
     }
     debug!(frame = views[0].frame, atlas = ?atlas, tiles = footprint.tiles().count(),
-        overlay = ?target.id(), overlay_bytes, prepare_us = started.elapsed().as_micros() as u64,
+        overlay = ?target.id(), overlay_bytes, prepare_us = prepare_time.as_micros() as u64,
         proven_opaque_c2 = c2.eligible_draw_count(), proven_opaque_c3 = c3.eligible_draw_count(),
         c2 = ?c2.census(), c3 = ?c3.census(),
         "prepared dormant cooked sun optical table");

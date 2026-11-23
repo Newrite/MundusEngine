@@ -9,6 +9,7 @@ use super::{
     tile_receiver::{ReceiverTable, SELECTION_OFFSET},
 };
 use bevy::{
+    log::info,
     pbr::StaticSunTileBindings,
     render::{
         render_phase::TrackedRenderPass,
@@ -18,9 +19,40 @@ use bevy::{
             StoreOp, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureId,
             TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
         },
-        renderer::{RenderContext, RenderDevice, RenderQueue},
+        renderer::{QueueSubmitSnapshot, RenderContext, RenderDevice, RenderQueue},
     },
 };
+
+#[derive(Clone, Copy)]
+pub(super) struct TileCapture {
+    pub app_frame: u32,
+    pub camera: u64,
+}
+
+pub(super) struct ReceiverTableUpload {
+    capture: TileCapture,
+    before: Option<QueueSubmitSnapshot>,
+    after: Option<QueueSubmitSnapshot>,
+    table_bytes: usize,
+    selection_bytes: usize,
+}
+
+impl ReceiverTableUpload {
+    pub fn report(self) {
+        info!(
+            app_frame = self.capture.app_frame,
+            camera = self.capture.camera,
+            table_bytes = self.table_bytes,
+            reset_bytes = self.selection_bytes,
+            selection_bytes = self.selection_bytes,
+            before_queue = self.before.map_or(0, |s| s.queue_id),
+            before_submit = self.before.map_or(0, |s| s.submitted),
+            after_queue = self.after.map_or(0, |s| s.queue_id),
+            after_submit = self.after.map_or(0, |s| s.submitted),
+            "cooked sun receiver table writes queued"
+        );
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct TileReceiverArm {
@@ -70,19 +102,31 @@ impl TileReceiverArm {
         table: ReceiverTable,
         light_index: u32,
         cascades: u32,
-    ) -> Option<StaticSunTileBindings> {
+        capture: Option<TileCapture>,
+    ) -> Option<(StaticSunTileBindings, Option<ReceiverTableUpload>)> {
         let mut table = table.select_sun(light_index, cascades)?;
         if table.bytes().len() as u64 > self.table.size() {
             return None;
         }
         let selection = table.dormant_selection();
+        let before = capture.and_then(|_| queue.submission_snapshot());
         queue.write_buffer(&self.table, 0, table.bytes());
         queue.write_buffer(&self.enable_selection, 0, &selection);
-        Some(StaticSunTileBindings {
-            table: self.table.clone(),
-            atlas: depth,
-            overlay,
-        })
+        let upload = capture.map(|capture| ReceiverTableUpload {
+            capture,
+            before,
+            after: queue.submission_snapshot(),
+            table_bytes: table.bytes().len(),
+            selection_bytes: selection.len(),
+        });
+        Some((
+            StaticSunTileBindings {
+                table: self.table.clone(),
+                atlas: depth,
+                overlay,
+            },
+            upload,
+        ))
     }
 
     /// Record after encoding both current overlay layers, in the same command

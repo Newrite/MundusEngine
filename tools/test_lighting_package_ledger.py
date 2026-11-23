@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from lighting_package_ledger import analyze, category, distribute, merged, packet, split_graph, union
+from lighting_package_ledger import SHADOW_ATLAS, analyze, category, distribute, merged, packet, split_graph, union
 
 
 def header():
@@ -87,6 +87,24 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(m.updates, [(30, 49)])
         self.assertEqual(m.components[owner], [(30, 49)])
         self.assertEqual(m.overlays[0]["cascades"], [2, 3])
+
+    def test_atlas_chunk_uses_one_owned_encoder_interval_per_job(self):
+        f = header() | {"span_count": "3", "app_frame": "88"}
+        spans = [raw("camera_schedule", "camera_schedule", 0, 20, 64),
+                 raw(SHADOW_ATLAS, SHADOW_ATLAS, 1, 28, 54, "12"),
+                 raw("", "per_view_shadow_pass", 2, 28, 34)]
+        views = {s["ordinal"]: witness(s, "reflection_receiver") | {"camera": "25"} for s in spans}
+        m = packet(f, spans, views, GRAPH)
+        self.assertEqual(m.atlas_chunks, [{"job": 12, "camera": 25, "ordinal": 1,
+                                           "begin_tick": 28, "end_tick": 54}])
+        self.assertEqual(m.updates, [(28, 54)])
+        self.assertEqual(m.intervals, [(28, 54)])
+        with self.assertRaisesRegex(ValueError, "unconfirmed_atlas_chunk_camera"):
+            packet(f, spans, {k: v | {"role": "portal_eye"} for k, v in views.items()}, GRAPH)
+        other = raw(SHADOW_ATLAS, SHADOW_ATLAS, 2, 53, 60, "13")
+        with self.assertRaisesRegex(ValueError, "overlapping_atlas_chunks"):
+            packet(f, [*spans[:2], other], views | {"2": witness(other, "reflection_receiver") |
+                   {"camera": "25"}}, GRAPH)
 
     def test_job_submit_join_and_uncovered_stages(self):
         f = header()

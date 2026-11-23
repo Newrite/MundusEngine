@@ -2,7 +2,7 @@
 
 use super::{
     tile_atlas::{AtlasLayout, LightDepthRange, StageUnavailable, TileStage},
-    tile_atlas_gpu::{EncodedTile, StaticTileAtlas},
+    tile_atlas_gpu::{EncodedTile, StaticTileAtlas, TileCapture},
     tile_coverage::{ReceiverFootprint, TileCoord, WorldBounds},
     tile_draws::{DispatchCapacity, DispatchCursor, TileCasterBatches, TileDispatch},
     tile_pages::{CalibratedTileCost, PageRevision, Pending},
@@ -19,7 +19,10 @@ use bevy::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use wgpu::util::DeviceExt;
@@ -61,6 +64,7 @@ struct RetryAfterRelease {
 struct TimedDraw {
     tile: TileCoord,
     issued_frame: u64,
+    job_id: Option<u64>,
     fixed_ns: u64,
     planned: Duration,
     draw_commands: usize,
@@ -206,7 +210,13 @@ impl PackedTileProducer {
         self.atlas.acknowledge_readers_after_submit(submission);
     }
 
-    pub fn raster(&mut self, ctx: &mut RenderContext, arena: &CasterArena, frame: u64) {
+    pub fn raster(
+        &mut self,
+        ctx: &mut RenderContext,
+        arena: &CasterArena,
+        frame: u64,
+        capture: Option<TileCapture>,
+    ) {
         let catalog = arena.payloads.coverage();
         let frame_budget = Duration::from_micros(u64::from(self.policy.update_budget_us.get()));
         let denied = &mut self.denied;
@@ -251,7 +261,7 @@ impl PackedTileProducer {
                 admitted_us = sample.planned.as_secs_f64() * 1e6, fixed_ns = sample.fixed_ns,
                 draw_commands = sample.draw_commands, candidate_index_work = sample.index_work,
                 staging_bytes = sample.stage_bytes, final_chunk = sample.continuation.is_none(),
-                accepted,
+                accepted, job_id = sample.job_id.unwrap_or(0),
                 "cooked sun private raster timing");
             if accepted && let Some(continuation) = sample.continuation {
                 self.partial.push_back(PartialDraw {
@@ -400,6 +410,7 @@ impl PackedTileProducer {
                     Some(partial.encoded),
                     continuation,
                     frame,
+                    capture,
                 );
                 continue;
             }
@@ -474,6 +485,7 @@ impl PackedTileProducer {
                         None,
                         continuation,
                         frame,
+                        capture,
                     );
                     if retry && recorded {
                         self.retried += 1;
@@ -556,6 +568,7 @@ impl PackedTileProducer {
         previous: Option<EncodedTile>,
         continuation: Option<RemainingDraws>,
         issued_frame: u64,
+        capture: Option<TileCapture>,
     ) -> bool {
         let raw = device.wgpu_device();
         let matrix = projection.clip_from_world();
@@ -624,7 +637,34 @@ impl PackedTileProducer {
             ty: wgpu::QueryType::Timestamp,
             count: 4,
         });
+        // The batch can execute even if depth recording or publication fails.
+        // Keep the marker on the same pending encoder as the actual commands.
+        static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+        let job_id = capture.map(|_| NEXT_JOB.fetch_add(1, Ordering::Relaxed));
+        let recorder = capture.and_then(|_| ctx.diagnostic_recorder());
+        let atlas_generation = self.generation;
+        let layer = stage.layer();
+        let report_encoded = |depth_recorded, readback| {
+            if let Some((capture, job_id)) = capture.zip(job_id) {
+                info!(
+                    job_id,
+                    app_frame = capture.app_frame,
+                    camera = capture.camera,
+                    atlas_generation,
+                    tile_x = tile.x,
+                    tile_y = tile.y,
+                    layer,
+                    issued_frame,
+                    depth_recorded,
+                    readback,
+                    "cooked sun private tile commands encoded"
+                );
+            }
+        };
         let encoder = ctx.command_encoder();
+        let span = recorder.as_ref().zip(job_id).map(|(recorder, job_id)| {
+            recorder.job_time_span(encoder, "shadow_atlas_chunk", job_id)
+        });
         encoder.clear_buffer(&counts, 0, None);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -680,6 +720,10 @@ impl PackedTileProducer {
                 .atlas
                 .begin_tile(ctx, &stage, catalog, last_chunk, timing, draws)
             else {
+                if let Some(span) = span {
+                    span.end(ctx.command_encoder());
+                }
+                report_encoded(false, false);
                 self.atlas.cancel(stage, catalog);
                 self.report_rejection(tile, "initial depth recording rejected");
                 return false;
@@ -687,9 +731,14 @@ impl PackedTileProducer {
             encoded
         };
         let raw_ticks = map_timings(raw, ctx.command_encoder(), &timings);
+        if let Some(span) = span {
+            span.end(ctx.command_encoder());
+        }
+        report_encoded(encoded.recorded(), true);
         self.waiting.push_back(TimedDraw {
             tile,
             issued_frame,
+            job_id,
             fixed_ns: self.costs.fixed_ns(),
             planned,
             draw_commands: dispatch.draws.len(),
