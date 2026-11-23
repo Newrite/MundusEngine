@@ -1,4 +1,6 @@
 //! Lease one unchanged pose from the palette being uploaded to raster this frame.
+mod raster;
+
 use super::{Runtime, view::Published};
 use crate::{Pilot, SceneIndex, geometry::MeshStream, render::MainEye, stream::Stream};
 use bevy::{
@@ -216,6 +218,7 @@ pub(super) fn install(app: &mut App, settings: Settings) {
         .insert_resource(current)
         .insert_resource(settings)
         .add_systems(ExtractSchedule, extract_pose.after(extract_skins));
+    raster::install(app);
 }
 
 fn proof_update(mut probe: ResMut<Probe>, mut commands: Commands, published: Res<Published>) {
@@ -277,6 +280,7 @@ fn extract_pose(
     materials: Extract<Res<Assets<StandardMaterial>>>,
     mut mesh_events: Extract<MessageReader<AssetEvent<Mesh>>>,
     mut material_events: Extract<MessageReader<AssetEvent<StandardMaterial>>>,
+    frame: Extract<Res<bevy::diagnostic::FrameCount>>,
 ) {
     revisions(&mut tracking.modified_meshes, &mut mesh_events);
     revisions(&mut tracking.modified_materials, &mut material_events);
@@ -374,8 +378,8 @@ fn extract_pose(
         && published.reject(rt.serial)
     {
         info!(
-            "ray_irradiance skin_pose_withdraw generation={} epoch={epoch}",
-            rt.serial
+            "ray_irradiance skin_pose_withdraw generation={} epoch={epoch} app_frame={}",
+            rt.serial, frame.0
         );
     }
 }
