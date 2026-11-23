@@ -20,6 +20,10 @@ struct TextureOwners {
 }
 
 impl RoomTextures {
+    pub(super) fn has_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+
     pub(super) fn select(
         &mut self,
         source: Option<(Entity, u64, u64)>,

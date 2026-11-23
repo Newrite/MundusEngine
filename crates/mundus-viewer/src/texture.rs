@@ -198,8 +198,12 @@ struct Retired {
     tier: Tier,
     image: AssetId<Image>,
     gpu: TextureId,
-    camera_reclaim: bool,
+    ordinary_pressure_frame: Option<u64>,
 }
+
+// An Update unbind reaches AssetTracking in the next PreUpdate. RenderAssets
+// removes the image after extraction, so the following Extract can observe it.
+const ORDINARY_PRESSURE_ACK_FRAMES: u64 = 2;
 
 #[derive(Clone, Copy)]
 enum Retire {
@@ -507,7 +511,8 @@ impl TextureStream {
             tier,
             image: image.id(),
             gpu,
-            camera_reclaim: matches!(reason, Retire::OrdinaryPressure | Retire::ShadowPressure),
+            ordinary_pressure_frame: matches!(reason, Retire::OrdinaryPressure)
+                .then_some(self.frame),
         });
         self.note(reason.event(), slot, Some(mip), 0, Some(gpu));
     }
@@ -746,12 +751,19 @@ impl TextureStream {
             return;
         }
         let transient_free = self.budgets.gpu_bytes - self.reserved();
-        let reclaiming: u64 = self
-            .retired
-            .iter()
-            .filter(|tail| tail.camera_reclaim)
-            .map(|tail| tail.tier.bytes)
-            .sum();
+        let reclaiming: u64 = if self.room_textures.has_owner() {
+            self.retired
+                .iter()
+                .filter(|tail| {
+                    tail.ordinary_pressure_frame.is_some_and(|frame| {
+                        self.frame.saturating_sub(frame) <= ORDINARY_PRESSURE_ACK_FRAMES
+                    })
+                })
+                .map(|tail| tail.tier.bytes)
+                .sum()
+        } else {
+            0
+        };
         let resident_bytes: u64 = self.resident.values().map(|a| a.tier.bytes).sum();
         // Either the current image or its pending replacement may survive (the
         // latter can still go stale). Preserve terminal headroom in both cases.
