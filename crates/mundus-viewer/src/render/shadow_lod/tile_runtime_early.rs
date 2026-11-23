@@ -10,8 +10,8 @@ use crate::{
         tile_producer::PackedTileProducer,
         tile_receiver::ReceiverTable,
         tile_restore::{
-            Restore, RestoreOwnerExtract, RestoredAtlasKey, RestoredCasterSource,
-            early_receiver_buffer_bytes,
+            C2AtlasDemand, C2Restore, Restore, RestoreOwnerExtract, RestoredAtlasKey,
+            RestoredCasterSource, early_receiver_buffer_bytes,
         },
         tile_upload::CasterArena,
     },
@@ -51,6 +51,8 @@ use std::{
 
 #[path = "tile_runtime_authority.rs"]
 mod authority;
+#[path = "tile_runtime_early_c2.rs"]
+mod c2;
 
 use authority::{Authority, ProofFailure, Writer, Writers};
 
@@ -66,6 +68,7 @@ pub(super) fn install(
             policy,
             pipeline: None,
             resolve: [None, None],
+            c2_resolve: None,
             source: None,
             room_layers: RenderLayers::none(),
             membership: Membership::default(),
@@ -81,9 +84,16 @@ pub(super) fn install(
             last_result: None,
             restored_submission: 0,
             restored_reader: None,
+            c2_reader: None,
+            c2_last_result: None,
         })
         .add_systems(RenderStartup, prepare_pipeline)
-        .add_systems(Render, choose.in_set(RenderSystems::PrepareViews));
+        .add_systems(
+            Render,
+            choose
+                .in_set(RenderSystems::PrepareViews)
+                .after(C2AtlasDemand),
+        );
     let certificate = (authority::check, collect).chain();
     if restored {
         render.add_systems(ExtractSchedule, certificate.after(RestoreOwnerExtract));
@@ -104,6 +114,7 @@ struct Early {
     policy: CookedShadowReceiver,
     pipeline: Option<RenderPipeline>,
     resolve: [Option<Resolve>; 2],
+    c2_resolve: Option<Resolve>,
     source: Option<(SourceGeneration, Entity)>,
     room_layers: RenderLayers,
     membership: Membership,
@@ -119,6 +130,8 @@ struct Early {
     last_result: Option<Result<bool, &'static str>>,
     restored_submission: u64,
     restored_reader: Option<(RestoredAtlasKey, u64)>,
+    c2_reader: Option<(RestoredAtlasKey, u64)>,
+    c2_last_result: Option<Result<(), &'static str>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -610,16 +623,20 @@ fn choose(world: &mut World) {
             })
         }
     });
-    let result = match outcome {
-        Ok((generation, camera, seed, mirror)) => {
-            let linked = mirror.is_some();
-            if offer_static_shadow_depth(world, generation, camera, seed, mirror) {
-                Ok(linked)
-            } else {
-                Err("current physical shadow owner refused the atlas")
+    let result = if world.contains_resource::<C2Restore>() {
+        c2::offer(world, outcome)
+    } else {
+        match outcome {
+            Ok((generation, camera, seed, mirror)) => {
+                let linked = mirror.is_some();
+                if offer_static_shadow_depth(world, generation, camera, seed, mirror) {
+                    Ok(linked)
+                } else {
+                    Err("current physical shadow owner refused the atlas")
+                }
             }
+            Err(reason) => Err(reason),
         }
-        Err(reason) => Err(reason),
     };
     let mut early = world.resource_mut::<Early>();
     if early.last_result != Some(result) {
@@ -634,9 +651,18 @@ fn choose(world: &mut World) {
     }
 }
 
-fn acknowledge_restored(mut early: ResMut<Early>, mut restore: ResMut<Restore>) {
+fn acknowledge_restored(
+    mut early: ResMut<Early>,
+    mut restore: ResMut<Restore>,
+    mut c2: Option<ResMut<C2Restore>>,
+) {
     if let Some((key, submission)) = early.restored_reader.take() {
         restore.acknowledge_reader(key, submission);
+    }
+    if let Some((key, submission)) = early.c2_reader.take()
+        && let Some(c2) = c2.as_mut()
+    {
+        c2.0.acknowledge_reader(key, submission);
     }
 }
 
@@ -659,11 +685,21 @@ fn c3(
     sun: Entity,
     layers: &RenderLayers,
 ) -> Option<ShadowOverlayView> {
+    cascade(world, camera, sun, layers, 3)
+}
+
+fn cascade(
+    world: &World,
+    camera: Entity,
+    sun: Entity,
+    layers: &RenderLayers,
+    index: u32,
+) -> Option<ShadowOverlayView> {
     let lights = world.get::<ViewLightEntities>(camera)?;
     let mut matching = lights.lights.iter().filter_map(|&entity| {
         let view = ShadowOverlayView::current(world, entity)?;
         (view.retained.main_entity.id() == sun
-            && view.retained.subview_index == 3
+            && view.retained.subview_index == index
             && world
                 .get::<RenderLayers>(entity)
                 .is_some_and(|live| live.intersects(layers)))
@@ -939,10 +975,11 @@ struct Resolve {
     previous_table: Option<ReceiverTable>,
     previous_cascade: [u8; 80],
     bind_group: Option<(bevy::render::render_resource::TextureId, BindGroup)>,
+    issued_upload_bytes: Option<u64>,
 }
 
 impl Resolve {
-    fn new(device: &RenderDevice, bytes: u64) -> Self {
+    fn new(device: &RenderDevice, bytes: u64, measure: bool) -> Self {
         let create = |size, usage| {
             device.create_buffer(&BufferDescriptor {
                 label: Some("complete authored C3 resolve"),
@@ -957,7 +994,12 @@ impl Resolve {
             previous_table: None,
             previous_cascade: [0; 80],
             bind_group: None,
+            issued_upload_bytes: measure.then_some(0),
         }
+    }
+
+    fn take_upload_bytes(&mut self) -> u64 {
+        self.issued_upload_bytes.as_mut().map_or(0, std::mem::take)
     }
 
     fn bind(
@@ -977,8 +1019,10 @@ impl Resolve {
         uniform[64..68].copy_from_slice(&size[0].to_le_bytes());
         uniform[68..72].copy_from_slice(&size[1].to_le_bytes());
         let queue = world.resource::<RenderQueue>();
+        let mut uploaded = 0;
         if self.previous_cascade != uniform {
             queue.write_buffer(&self.cascade, 0, &uniform);
+            uploaded += uniform.len() as u64;
             self.previous_cascade = uniform;
         }
         if self
@@ -987,7 +1031,11 @@ impl Resolve {
             .is_none_or(|last| last.bytes() != table.bytes())
         {
             queue.write_buffer(&self.table, 0, table.bytes());
+            uploaded += table.bytes().len() as u64;
             self.previous_table = Some(table);
+        }
+        if let Some(bytes) = &mut self.issued_upload_bytes {
+            *bytes = bytes.saturating_add(uploaded);
         }
         if let Some((current, group)) = &self.bind_group
             && *current == atlas
@@ -1022,7 +1070,11 @@ impl Resolve {
     }
 }
 
-fn prepare_pipeline(device: Res<RenderDevice>, mut early: ResMut<Early>) {
+fn prepare_pipeline(
+    device: Res<RenderDevice>,
+    mut early: ResMut<Early>,
+    companion: Option<Res<C2Restore>>,
+) {
     let bytes = u64::from(early.policy.table_bytes.get());
     let limits = device.limits();
     if bytes < ReceiverTable::disabled_storage().len() as u64
@@ -1065,5 +1117,9 @@ fn prepare_pipeline(device: Res<RenderDevice>, mut early: ResMut<Early>) {
         cache: None,
     });
     early.pipeline = Some(pipeline.into());
-    early.resolve = std::array::from_fn(|_| Some(Resolve::new(&device, bytes)));
+    let measure = companion.is_some();
+    early.resolve = std::array::from_fn(|_| Some(Resolve::new(&device, bytes, measure)));
+    if companion.is_some() {
+        early.c2_resolve = Some(Resolve::new(&device, bytes, measure));
+    }
 }

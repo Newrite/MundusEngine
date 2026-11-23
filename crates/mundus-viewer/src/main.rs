@@ -601,7 +601,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         ),
     };
     let cooked_restore = settings.static_shadow_lod.as_ref().and_then(|policy| {
-        policy.cooked_restore.clone().zip(policy.cooked_upload)
+        let (c3, upload) = policy.cooked_restore.clone().zip(policy.cooked_upload)?;
+        Some((c3, upload, policy.cooked_c2_restore.clone()))
     });
     if cooked_restore.is_some()
         && (flight_evidence.is_none() || author.is_some() || shadow_atlas_export.is_some())
@@ -852,9 +853,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         render::shadow_lod::install(&mut app, policy);
     }
     let restored_atlas = cooked_restore
-        .map(|(config, upload)| {
+        .map(|(config, upload, c2)| {
             let index = app.world().resource::<SceneIndex>().0.clone();
-            render::shadow_lod::tile_restore::install(&mut app, config, upload, &vfs, &index)
+            render::shadow_lod::tile_restore::install(&mut app, config, upload, c2, &vfs, &index)
         })
         .transpose()?;
     let shadow_atlas_export = shadow_atlas_export
@@ -1060,8 +1061,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some(export) = shadow_atlas_export {
         export.finish("viewer exited before publishing the shadow atlas export")?;
     }
-    if let Some(restore) = restored_atlas {
-        restore.finish("viewer exited before publishing the restored shadow atlas")?;
+    if let Some((primary, c2)) = restored_atlas {
+        primary.finish("viewer exited before publishing the restored shadow atlas")?;
+        if let Some(c2) = c2 {
+            c2.finish("viewer exited before publishing the restored primary C2 atlas")?;
+        }
     }
     Ok(exit)
 }

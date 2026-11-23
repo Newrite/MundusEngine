@@ -1,8 +1,8 @@
 //! Physical C2 working set from the exact current primary stock footprint.
 
 use super::{
-    DepthWrite, EncodedTile, IoResult, Owner, Plan, ReceiverFootprint, Restore, StaticTileAtlas,
-    Status, TileCoord, TilePages, encode_native, next_restore_job, packed,
+    C2Restore, DepthWrite, EncodedTile, IoResult, Owner, Plan, ReceiverFootprint, Restore,
+    StaticTileAtlas, Status, TileCoord, TilePages, encode_native, next_restore_job, packed,
 };
 use bevy::{
     pbr::{ShadowOverlayView, ViewLightEntities, ViewShadowBindings},
@@ -33,13 +33,19 @@ struct Projection {
 }
 
 pub(super) fn collect_primary_view(world: &mut World) {
-    let view = world
-        .resource::<Restore>()
+    let source = world
+        .get_resource::<C2Restore>()
+        .map_or_else(|| world.resource::<Restore>(), |c2| &c2.0);
+    let view = source
         .owner
         .as_ref()
         .cloned()
         .and_then(|owner| primary_view(world, &owner));
-    world.resource_mut::<Restore>().c2_view = view;
+    if let Some(mut c2) = world.get_resource_mut::<C2Restore>() {
+        c2.0.c2_view = view;
+    } else {
+        world.resource_mut::<Restore>().c2_view = view;
+    }
 }
 
 fn primary_view(world: &mut World, owner: &Owner) -> Option<View> {

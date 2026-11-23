@@ -11,7 +11,9 @@ use super::{
 };
 use crate::{
     Pilot,
-    config::{CookedShadowRestore, CookedShadowRestoreMode, CookedShadowUpload},
+    config::{
+        CookedShadowC2Restore, CookedShadowRestore, CookedShadowRestoreMode, CookedShadowUpload,
+    },
     stream::Stream,
 };
 use bevy::{
@@ -118,37 +120,39 @@ pub(crate) fn install(
     app: &mut App,
     config: CookedShadowRestore,
     upload: CookedShadowUpload,
+    c2: Option<CookedShadowC2Restore>,
     original: &Vfs,
     index: &WorldIndex,
-) -> Status<Outcome> {
+) -> Status<(Outcome, Option<Outcome>)> {
     if index.representation != WorldRepresentation::Cooked {
         return Err("shadow atlas restore requires a cooked immutable world".into());
     }
     let input = packed_input_stamp(original)?;
-    let derived = Vfs::new(vec![Mount::packed(&config.pack)?]);
-    if derived.packed_input_digest(PREFIX) != Vfs::new(Vec::new()).packed_input_digest(PREFIX) {
-        return Err("shadow atlas restore pack mixes authored and derived keys".into());
-    }
-    let outcome = Outcome::default();
     let mode = config.mode;
-    let working_set = config.c2_resident_layers.is_some();
+    let (primary_upload, c2_restore) = if let Some(c2) = c2 {
+        let (c3_upload, c2_upload) = c2
+            .partition(&config, upload)
+            .ok_or("invalid budget partition for simultaneous C2 and C3 restores")?;
+        (
+            c3_upload,
+            Some(Restore::new(c2.source, c2_upload, input, index)?),
+        )
+    } else {
+        (upload, None)
+    };
+    let working_set = config.c2_resident_layers.is_some() || c2_restore.is_some();
+    let primary = Restore::new(config, primary_upload, input, index)?;
+    let primary_outcome = primary.outcome.clone();
     let render = app.sub_app_mut(RenderApp);
     render
-        .insert_resource(Restore {
-            config,
-            upload,
-            derived,
-            input,
-            world: index.id.clone(),
-            space: index.spawn.space.clone(),
-            owner: None,
-            c2_view: None,
-            pin: None,
-            phase: Phase::Waiting,
-            outcome: outcome.clone(),
-        })
+        .insert_resource(primary)
         .add_systems(ExtractSchedule, extract_owner.in_set(RestoreOwnerExtract))
         .add_systems(Core3d, restore.before(Core3dSystems::MainPass));
+    let c2_outcome = c2_restore.map(|restore| {
+        let outcome = restore.outcome.clone();
+        render.insert_resource(C2Restore(restore));
+        outcome
+    });
     if mode == CookedShadowRestoreMode::Fenced {
         render.add_systems(
             RenderGraph,
@@ -165,7 +169,7 @@ pub(crate) fn install(
                 .in_set(C2AtlasDemand),
         );
     }
-    Ok(outcome)
+    Ok((primary_outcome, c2_outcome))
 }
 
 #[derive(Clone)]
@@ -221,6 +225,9 @@ pub(super) struct Restore {
     phase: Phase,
     outcome: Outcome,
 }
+
+#[derive(Resource)]
+pub(super) struct C2Restore(pub(super) Restore);
 
 enum Phase {
     Waiting,
@@ -460,6 +467,7 @@ fn extract_owner(
     stream: Extract<Res<Stream>>,
     transforms: Extract<Query<&GlobalTransform>>,
     mut state: ResMut<Restore>,
+    mut c2: Option<ResMut<C2Restore>>,
 ) {
     let owner = (|| {
         if pilot.space != state.space {
@@ -476,10 +484,10 @@ fn extract_owner(
             placements: Arc::clone(placements),
         })
     })();
-    if state.owner != owner && !matches!(state.phase, Phase::Waiting | Phase::Failed) {
-        state.fail("restore source ownership changed".to_owned());
+    if let Some(c2) = c2.as_mut() {
+        c2.0.set_owner(owner.clone());
     }
-    state.owner = owner;
+    state.set_owner(owner);
 }
 
 fn restore(
@@ -489,6 +497,7 @@ fn restore(
     frame: Res<FrameCount>,
     diagnostics: Option<Res<RawGpuPassSpans>>,
     mut state: ResMut<Restore>,
+    mut c2: Option<ResMut<C2Restore>>,
     mut ctx: RenderContext,
 ) {
     let view = view.into_inner().retained_view_entity;
@@ -508,29 +517,94 @@ fn restore(
         if state.pin.is_some() {
             state.fail("restore no longer has a current extracted sun".to_owned());
         }
+        if let Some(c2) = c2.as_mut()
+            && c2.0.pin.is_some()
+            && !matches!(c2.0.phase, Phase::Failed)
+        {
+            c2.0.fail("C2 restore no longer has a current extracted sun".to_owned());
+        }
         return;
     };
-    if let Err(error) = state.step(
-        &mut ctx,
-        &queue,
-        owner,
-        light,
-        frame.0,
-        diagnostics.is_some(),
-    ) {
+    let capture = diagnostics.is_some();
+    if let Err(error) = state.step(&mut ctx, &queue, owner.clone(), light, frame.0, capture) {
         state.fail(error.to_string());
+    }
+    // Start C2 after the C3 staging and body read have settled. The lanes
+    // share one in-flight body while retaining independent atlas textures.
+    if let Some(c2) = c2.as_mut() {
+        let c2 = &mut c2.0;
+        if let Phase::Ready { atlas_bytes, .. } = &state.phase
+            && !matches!(c2.phase, Phase::Failed)
+        {
+            let allocating = matches!(c2.phase, Phase::Planning(_));
+            if let Err(error) = c2.step(&mut ctx, &queue, owner, light, frame.0, capture) {
+                c2.fail(error.to_string());
+            } else if allocating && let Phase::C2(working) = &c2.phase {
+                let c2_atlas_bytes = working.plan.layout.bytes();
+                info!(
+                    frame = frame.0,
+                    c3_atlas_bytes = *atlas_bytes,
+                    c2_atlas_bytes,
+                    total_atlas_bytes = *atlas_bytes + c2_atlas_bytes,
+                    gpu_staging_bound = working.plan.staging_bytes,
+                    host_body_bound = working.plan.layer_bytes,
+                    "composed packed shadow physical ownership"
+                );
+            }
+        } else if c2.pin.is_some() && !matches!(c2.phase, Phase::Failed) {
+            c2.fail("the shared authored shadow source was withdrawn".to_owned());
+        }
     }
 }
 
-fn acknowledge_restore(mut state: ResMut<Restore>) {
-    match &mut state.phase {
-        Phase::Filling(fill) => fill.acknowledge_after_submit(),
-        Phase::C2(working) => working.acknowledge_after_submit(),
-        _ => {}
+fn acknowledge_restore(mut state: ResMut<Restore>, mut c2: Option<ResMut<C2Restore>>) {
+    state.acknowledge_atlas_writes();
+    if let Some(c2) = c2.as_mut() {
+        c2.0.acknowledge_atlas_writes();
     }
 }
 
 impl Restore {
+    fn new(
+        config: CookedShadowRestore,
+        upload: CookedShadowUpload,
+        input: [u8; 32],
+        index: &WorldIndex,
+    ) -> Status<Self> {
+        let derived = Vfs::new(vec![Mount::packed(&config.pack)?]);
+        if derived.packed_input_digest(PREFIX) != Vfs::new(Vec::new()).packed_input_digest(PREFIX) {
+            return Err("shadow atlas restore pack mixes authored and derived keys".into());
+        }
+        Ok(Self {
+            config,
+            upload,
+            derived,
+            input,
+            world: index.id.clone(),
+            space: index.spawn.space.clone(),
+            owner: None,
+            c2_view: None,
+            pin: None,
+            phase: Phase::Waiting,
+            outcome: Outcome::default(),
+        })
+    }
+
+    fn set_owner(&mut self, owner: Option<Owner>) {
+        if self.owner != owner && !matches!(self.phase, Phase::Waiting | Phase::Failed) {
+            self.fail("restore source ownership changed".to_owned());
+        }
+        self.owner = owner;
+    }
+
+    fn acknowledge_atlas_writes(&mut self) {
+        match &mut self.phase {
+            Phase::Filling(fill) => fill.acknowledge_after_submit(),
+            Phase::C2(working) => working.acknowledge_after_submit(),
+            _ => {}
+        }
+    }
+
     fn fail(&mut self, error: String) {
         warn!(%error, "offline shadow atlas restore failed");
         self.phase = Phase::Failed;
@@ -1171,7 +1245,48 @@ fn encode_native(
 
 #[cfg(test)]
 mod tests {
-    use super::{CookedShadowRestore, CookedShadowRestoreMode, staging_bytes};
+    use super::{
+        CookedShadowC2Restore, CookedShadowRestore, CookedShadowRestoreMode, CookedShadowUpload,
+        staging_bytes,
+    };
+
+    #[test]
+    fn simultaneous_atlases_charge_both_sources_and_three_resolves() {
+        let mut c3: CookedShadowRestore = serde_json::from_value(serde_json::json!({
+            "pack": "c3", "catalog_bytes": 512, "read_bytes": 8192, "staging_bytes": 1000,
+            "mode": "fenced"
+        }))
+        .unwrap();
+        let c2: CookedShadowC2Restore = serde_json::from_value(serde_json::json!({
+            "source": {
+                "pack": "c2", "catalog_bytes": 512, "read_bytes": 8192, "staging_bytes": 1000,
+                "mode": "fenced", "c2_resident_layers": 3
+            },
+            "texel_meters": 1.0,
+            "atlas_bytes": 6000
+        }))
+        .unwrap();
+        let upload: CookedShadowUpload = serde_json::from_value(serde_json::json!({
+            "texel_meters": 4.0, "tile_links": 64, "packet_bytes": 1000, "gpu_bytes": 12912,
+            "upload_write_bytes": 256, "upload_write_bound_us": 10, "upload_in_flight_bytes": 1024,
+            "upload_budget_us": 10,
+            "raster": {
+                "atlas_bytes": 4000, "staging_bytes": 1000, "update_budget_us": 100,
+                "fixed_ns": 100, "ns_per_index": 1.0, "planning_budget_us": 100,
+                "receiver": {
+                    "early_complete_c3": true, "overlay_bytes": 1, "table_bytes": 224,
+                    "membership_budget_us": 1, "prepare_budget_us": 1, "overlay_budget_us": 1
+                }
+            }
+        }))
+        .unwrap();
+        let (first, second) = c2.partition(&c3, upload).unwrap();
+        assert_eq!(first.gpu_bytes.get(), 5608);
+        assert_eq!(second.gpu_bytes.get(), 7000);
+        assert!(second.raster.unwrap().receiver.is_none());
+        c3.staging_bytes = std::num::NonZeroU64::new(1001).unwrap();
+        assert!(c2.partition(&c3, upload).is_none());
+    }
 
     #[test]
     fn restore_mode_only_reserves_the_buffers_it_uses() {
