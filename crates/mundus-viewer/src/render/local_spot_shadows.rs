@@ -14,7 +14,7 @@ use bevy::{
     light::{DirectionalLightShadowMap, SimulationLightSystems},
     pbr::{
         CORE_3D_SHADOW_MAP_FORMAT, LightEntity, MAX_CASCADES_PER_LIGHT, MAX_DIRECTIONAL_LIGHTS,
-        ShadowView, SunVolumetricFog, ViewLightEntities, ViewShadowBindings,
+        PointAndSpotLightViewEntities, ShadowView, SunVolumetricFog, ViewShadowBindings,
     },
     prelude::*,
     render::{
@@ -662,13 +662,12 @@ fn choose(
 
 fn observe_prepared(
     frame: Res<FrameCount>,
-    views: Query<(&MainEntity, &ViewShadowBindings, &ViewLightEntities)>,
+    views: Query<&ViewShadowBindings>,
     shadows: Query<(&LightEntity, &ShadowView)>,
-    lights: Query<&MainEntity>,
+    lights: Query<(Entity, &MainEntity, &PointAndSpotLightViewEntities)>,
 ) {
     let mut backing = BTreeSet::new();
-    let mut passes = BTreeSet::new();
-    for (view, bindings, children) in &views {
+    for bindings in &views {
         let texture = &bindings.directional_light_depth_texture;
         let cube = &bindings.point_light_depth_texture;
         if backing.insert(texture.id()) {
@@ -680,11 +679,14 @@ fn observe_prepared(
                 "authored spot stock shadow backing"
             );
         }
-        for &shadow in &children.lights {
-            if let Ok((LightEntity::Spot { light_entity }, pass)) = shadows.get(shadow) {
+    }
+    for (owner, light, children) in &lights {
+        for &shadow in children.iter() {
+            if let Ok((LightEntity::Spot { light_entity }, pass)) = shadows.get(shadow)
+                && *light_entity == owner
+            {
                 info!(
-                    frame = frame.0, ?view, light = ?lights.get(*light_entity).ok(),
-                    pass = %pass.pass_name, shared_prepared_view = !passes.insert(shadow),
+                    frame = frame.0, light = ?Some(light), ?shadow, pass = %pass.pass_name,
                     "authored spot stock shadow prepared pass"
                 );
             }
