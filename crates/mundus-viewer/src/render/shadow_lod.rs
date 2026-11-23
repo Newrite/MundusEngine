@@ -1,4 +1,4 @@
-//! Optional rigid geometry selection for the main exterior sun's fourth cascade.
+//! Optional rigid geometry selection for camera-owned far exterior sun cascades.
 pub(crate) mod depth_probe;
 mod tile_arena;
 #[allow(dead_code, reason = "static receiver publication requires a certified overlay")]
@@ -33,17 +33,21 @@ use crate::{
     stream::Stream,
 };
 use bevy::{
+    ecs::query::QueryState,
     pbr::{
-        ExtractedDirectionalLight, LightEntity, ShadowView, StaticMeshShadowLods, ViewLightEntities,
+        ExtractedDirectionalLight, LightEntity, PlanarBinding, PlanarWaterCapture,
+        PlanarWaterReceiver, ShadowOverlayView, ShadowView, StaticMeshShadowLods,
+        ViewLightEntities, ViewShadowBindings,
     },
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        camera::ExtractedCamera,
         mesh::{RenderMesh, allocator::MeshAllocator},
         occlusion_culling::OcclusionCulling,
         render_asset::RenderAssets,
         sync_world::MainEntity,
-        view::{ExtractedView, NoIndirectDrawing},
+        view::{ExtractedView, NoIndirectDrawing, RetainedViewEntity},
     },
 };
 use bevy::{
@@ -73,6 +77,15 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
         tile_runtime::install(app, upload);
     }
     crate::geometry::shadow::install(app, &policy);
+    if policy.far_cascade_lods {
+        app.sub_app_mut(RenderApp).add_systems(
+            Render,
+            prepare_far
+                .in_set(PrepareShadowLods)
+                .after(prepare)
+                .before(RenderSystems::Render),
+        );
+    }
     if policy.paired_mask_indices.is_some() {
         app.sub_app_mut(RenderApp)
             .insert_resource(PairedShadowCards::new(policy.paired_mask_pipeline_at_draw))
@@ -275,47 +288,161 @@ fn prepare(
             continue;
         };
         choices.begin(Some(entity));
-        for (i, levels) in &c.assets {
-            select(
-                levels,
-                texel,
-                c.policy.max_error_texels,
-                |source, target| {
-                    let accepted = choices.try_insert(source, target, &meshes, &allocator);
-                    if accepted && let Some(frame) = c.capture_frame {
-                        let error = |id| {
-                            levels
-                                .iter()
-                                .flatten()
-                                .find(|(mesh, _)| *mesh == id)
-                                .unwrap()
-                                .1
-                        };
-                        info!(
-                            "spawn capture shadow mesh_frame={frame} mesh={} cascade=3 source={} effective={} source_error_m={} target_error_m={} texel_m={texel}",
-                            c.policy.mesh_ids[*i],
-                            crate::geometry::handle_text(source),
-                            crate::geometry::handle_text(target),
-                            error(source),
-                            error(target)
-                        );
-                    }
-                    accepted
-                },
-            );
-        }
+        select_view(&c, &mut choices, entity, texel, &meshes, &allocator);
         break;
     }
 }
 
-fn owned_fourth_cascade(
-    id: bevy::render::view::RetainedViewEntity,
-    main: Entity,
+type ShadowCamera<'w> = (
+    Entity,
+    &'w ExtractedView,
+    &'w ViewLightEntities,
+    &'w ViewShadowBindings,
+);
+
+fn prepare_far(
+    world: &mut World,
+    cameras: &mut QueryState<ShadowCamera<'static>, With<ExtractedCamera>>,
+    mirrors: &mut QueryState<
+        (ShadowCamera<'static>, &'static PlanarWaterCapture),
+        With<ExtractedCamera>,
+    >,
+) {
+    world.resource_scope(|world, mut choices: Mut<StaticMeshShadowLods>| {
+        let c = world.resource::<Candidates>();
+        let Some((main, sun)) = c.camera_sun else {
+            return;
+        };
+        if c.assets.is_empty() {
+            return;
+        }
+        let Some(main_view) = cameras
+            .iter(world)
+            .find(|(_, view, _, _)| owns_camera(view.retained_view_entity, main))
+        else {
+            return;
+        };
+        let mirror = (|| {
+            let receiver = world.get::<PlanarWaterReceiver>(main_view.0)?;
+            // The renderer validates the current target, pose, and link revision
+            // before granting this binding in PrepareResources.
+            world.get::<PlanarBinding>(main_view.0)?;
+            let (view, capture) = mirrors.single(world).ok()?;
+            linked_mirror(main, receiver, capture, view.1.retained_view_entity).then_some(view)
+        })();
+        let meshes = world.resource::<RenderAssets<RenderMesh>>();
+        let allocator = world.resource::<MeshAllocator>();
+        for (camera, indices) in [(Some(main_view), 2..=2), (mirror, 2..=3)] {
+            let Some(camera) = camera else {
+                continue;
+            };
+            for (view, texel) in far_cascades(world, camera, sun, indices) {
+                if choices.add_view(view) {
+                    select_view(c, &mut choices, view, texel, meshes, allocator);
+                }
+            }
+        }
+    });
+}
+
+fn far_cascades<'w>(
+    world: &'w World,
+    (owner, camera, assigned, bindings): ShadowCamera<'w>,
     sun: Entity,
+    indices: std::ops::RangeInclusive<u32>,
+) -> impl Iterator<Item = (Entity, f32)> + 'w {
+    let camera_id = camera.retained_view_entity.main_entity.id();
+    assigned.lights.iter().copied().filter_map(move |entity| {
+        let LightEntity::Directional {
+            light_entity,
+            cascade_index,
+        } = world.get::<LightEntity>(entity)?
+        else {
+            return None;
+        };
+        let retained = world.get::<ExtractedView>(entity)?.retained_view_entity;
+        if !indices.contains(&retained.subview_index)
+            || !owns_cascade(retained, camera_id, sun)
+            || world.get::<MainEntity>(*light_entity)?.id() != sun
+        {
+            return None;
+        }
+        world.get::<NoIndirectDrawing>(entity)?;
+        let view = ShadowOverlayView::current(world, entity)?;
+        let light = world.get::<ExtractedDirectionalLight>(*light_entity)?;
+        let cascade = light.cascades.get(&owner)?.get(*cascade_index)?;
+        (view.stock_texture == bindings.directional_light_depth_texture.id()
+            && view.clip_from_world == cascade.clip_from_world.to_cols_array().map(f32::to_bits)
+            && cascade.texel_size.is_finite()
+            && cascade.texel_size > 0.)
+            .then_some((entity, cascade.texel_size))
+    })
+}
+
+fn select_view(
+    c: &Candidates,
+    choices: &mut StaticMeshShadowLods,
+    view: Entity,
+    texel: f32,
+    meshes: &RenderAssets<RenderMesh>,
+    allocator: &MeshAllocator,
+) {
+    let capture_frame = c
+        .capture_frame
+        .filter(|_| choices.prepared_view() == Some(view));
+    for (i, levels) in &c.assets {
+        select(
+            levels,
+            texel,
+            c.policy.max_error_texels,
+            |source, target| {
+                let accepted = choices.try_insert(view, source, target, meshes, allocator);
+                if accepted && let Some(frame) = capture_frame {
+                    let error = |id| {
+                        levels
+                            .iter()
+                            .flatten()
+                            .find(|(mesh, _)| *mesh == id)
+                            .unwrap()
+                            .1
+                    };
+                    info!(
+                        "spawn capture shadow mesh_frame={frame} mesh={} cascade=3 source={} effective={} source_error_m={} target_error_m={} texel_m={texel}",
+                        c.policy.mesh_ids[*i],
+                        crate::geometry::handle_text(source),
+                        crate::geometry::handle_text(target),
+                        error(source),
+                        error(target)
+                    );
+                }
+                accepted
+            },
+        );
+    }
+}
+
+fn owns_camera(id: RetainedViewEntity, owner: Entity) -> bool {
+    id.main_entity.id() == owner && id.auxiliary_entity.is_none() && id.subview_index == 0
+}
+
+fn linked_mirror(
+    main: Entity,
+    receiver: &PlanarWaterReceiver,
+    mirror: &PlanarWaterCapture,
+    view: RetainedViewEntity,
 ) -> bool {
-    id.main_entity.id() == sun
-        && id.auxiliary_entity.map(|c| c.id()) == Some(main)
-        && id.subview_index == 3
+    receiver.0 == mirror.0
+        && receiver.0.eye == main
+        && receiver.0.mirror != main
+        && owns_camera(view, receiver.0.mirror)
+}
+
+fn owned_fourth_cascade(id: RetainedViewEntity, main: Entity, sun: Entity) -> bool {
+    owns_cascade(id, main, sun) && id.subview_index == 3
+}
+
+fn owns_cascade(id: RetainedViewEntity, camera: Entity, sun: Entity) -> bool {
+    id.main_entity.id() == sun && id.auxiliary_entity.map(|c| c.id()) == Some(camera)
 }
 
 #[cfg(test)]
@@ -340,6 +467,65 @@ mod tests {
             assert!(!owned_fourth_cascade(unsupported, main, sun));
         }
     }
+
+    #[test]
+    fn far_selection_requires_the_main_eyes_current_planar_link() {
+        use bevy::pbr::{PlanarWaterLink, WaterEyeTarget};
+
+        let mut world = World::new();
+        let main = world.spawn_empty().id();
+        let mirror = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let link = PlanarWaterLink {
+            eye: main,
+            mirror,
+            eye_target: WaterEyeTarget::Window(other),
+            mirror_target: AssetId::Uuid {
+                uuid: bevy::asset::uuid::Uuid::from_u128(1),
+            },
+            plane_height: 0.,
+            revision: 4,
+        };
+        let receiver = PlanarWaterReceiver(link);
+        let view = RetainedViewEntity::new(mirror.into(), None, 0);
+        assert!(linked_mirror(
+            main,
+            &receiver,
+            &PlanarWaterCapture(link),
+            view
+        ));
+        assert!(!linked_mirror(
+            other,
+            &receiver,
+            &PlanarWaterCapture(link),
+            view
+        ));
+        for capture in [
+            PlanarWaterLink {
+                revision: 3,
+                ..link
+            },
+            PlanarWaterLink {
+                mirror: other,
+                ..link
+            },
+        ] {
+            assert!(!linked_mirror(
+                main,
+                &receiver,
+                &PlanarWaterCapture(capture),
+                view
+            ));
+        }
+        let auxiliary = RetainedViewEntity::new(mirror.into(), Some(main.into()), 0);
+        assert!(!linked_mirror(
+            main,
+            &receiver,
+            &PlanarWaterCapture(link),
+            auxiliary
+        ));
+    }
+
     #[test]
     fn selects_only_confirmed_coarser_prepared_levels_within_budget() {
         let [coarse, mid, fine] = [1, 2, 3].map(|i| AssetId::Uuid {

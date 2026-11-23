@@ -393,6 +393,9 @@ impl Default for TerrainGrass {
 pub struct StaticShadowLod {
     pub mesh_ids: Vec<String>,
     pub max_error_texels: f32,
+    /// Also select resident LODs for main-eye C2 and linked planar C2/C3.
+    #[serde(default)]
+    pub far_cascade_lods: bool,
     #[serde(default)]
     pub prefetch_gpu_bytes: u64,
     #[serde(default)]
@@ -1252,6 +1255,13 @@ mod tests {
                 .unwrap();
         assert_eq!(policy.mesh_ids, ["foliage"]);
         assert_eq!(policy.max_error_texels, 0.5);
+        assert!(!policy.far_cascade_lods);
+        assert!(
+            parse(r#"{"static_shadow_lod":{"mesh_ids":["foliage"],"max_error_texels":0.5,"far_cascade_lods":true}}"#)
+                .unwrap()
+                .unwrap()
+                .far_cascade_lods
+        );
         assert_eq!(policy.prefetch_gpu_bytes, 0);
         assert!(!policy.retain_ready_tiers);
         assert!(policy.paired_mask_indices.is_none());
