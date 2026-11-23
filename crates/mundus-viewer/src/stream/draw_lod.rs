@@ -6,6 +6,28 @@ use std::{
     path::Path,
 };
 
+pub(super) struct PlanarPoses {
+    pub identity: std::sync::Weak<[bevy::math::Affine3A]>,
+    pub max_scale: f64,
+}
+
+impl PlanarPoses {
+    pub fn new(instances: &bevy::pbr::StaticMeshInstances) -> Self {
+        // The largest absolute row sum of MᵀM bounds its largest eigenvalue.
+        // This includes nonuniform scale and shear in the actual model rows.
+        let max_squared = instances.transforms().iter().fold(0.0_f64, |largest, m| {
+            let axes = [m.matrix3.x_axis, m.matrix3.y_axis, m.matrix3.z_axis].map(|a| a.as_dvec3());
+            axes.iter().fold(largest, |largest, a| {
+                largest.max(axes.iter().map(|b| a.dot(*b).abs()).sum::<f64>())
+            })
+        });
+        Self {
+            identity: instances.pose_lifetime(),
+            max_scale: max_squared.sqrt() * (1.0 + 8.0 * f64::EPSILON),
+        }
+    }
+}
+
 pub(super) struct SpatialDraw {
     pub bounds: [Vec3; 2],
     pub widths: Vec3,

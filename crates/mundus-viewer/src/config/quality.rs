@@ -135,7 +135,7 @@ impl QualityRecord {
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T> {
+pub(super) fn parse<T: serde::de::DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let record = object(&mut deserializer).map_err(|e| format!("invalid {key}: {e}"))?;
     deserializer
@@ -144,7 +144,7 @@ fn parse<T: serde::de::DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T> {
     Ok(record)
 }
 
-fn optional(vfs: &Vfs, key: &str) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn optional(vfs: &Vfs, key: &str) -> io::Result<Option<Vec<u8>>> {
     match vfs.read(key) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
