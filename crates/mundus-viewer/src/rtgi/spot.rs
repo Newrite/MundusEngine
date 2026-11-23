@@ -42,6 +42,7 @@ pub(super) struct Sources<'w, 's> {
             &'static GlobalTransform,
             &'static Visibility,
         ),
+        Without<ChildOf>,
     >,
     spots: Query<
         'w,
@@ -74,10 +75,7 @@ impl Sources<'_, '_> {
                 {
                     return None;
                 }
-                if *root_visibility == Visibility::Hidden
-                    || *visibility == Visibility::Hidden
-                    || light.intensity == 0.
-                {
+                if !source_visible(*root_visibility, *visibility) || light.intensity == 0. {
                     return Some(State::Absent);
                 }
                 parameters(light, pose, world, texture).map(|params| {
@@ -116,6 +114,14 @@ pub(super) fn track(mut rt: ResMut<Runtime>, pilot: Res<Pilot>, sources: Sources
             pilot.space, rt.settings.local_spot_id
         );
         rt.spot = next;
+    }
+}
+
+fn source_visible(root: Visibility, child: Visibility) -> bool {
+    match child {
+        Visibility::Inherited => root != Visibility::Hidden,
+        Visibility::Hidden => false,
+        Visibility::Visible => true,
     }
 }
 
@@ -258,6 +264,14 @@ fn source_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicitly_visible_source_overrides_the_room_parent() {
+        assert!(source_visible(Visibility::Hidden, Visibility::Visible));
+        assert!(!source_visible(Visibility::Hidden, Visibility::Inherited));
+        assert!(!source_visible(Visibility::Visible, Visibility::Hidden));
+        assert!(source_visible(Visibility::Inherited, Visibility::Inherited));
+    }
+
     #[test]
     fn raster_spot_edits_change_the_certified_uniform_and_reject_unsupported_sources() {
         let mut light = SpotLight {
