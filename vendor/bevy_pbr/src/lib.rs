@@ -84,6 +84,7 @@ pub use opaque_snapshot::{
     PlanarDonorBudget, PlanarDonorReport, PlanarShadowFootprints, PlanarSurfaceShadows, SnapshotTexture, SsrHistoryBudget, SsrHistoryPass,
     WaterEyeTarget,
 };
+pub use opaque_snapshot::PlanarBinding;
 pub use transmission::*;
 pub use volumetric_fog::{SunVolumetricFog, SunVolumetricFogResolution, VolumetricFogPlugin};
 
