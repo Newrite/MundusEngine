@@ -1,0 +1,4 @@
+[workspace]
+members = ["crates/mundus-viewer"]
+exclude = ["crates/mundus-vfs", "crates/mundus-world"]
+resolver = "3"

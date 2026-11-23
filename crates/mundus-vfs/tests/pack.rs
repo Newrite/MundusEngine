@@ -1,0 +1,410 @@
+use mundus_vfs::{Mount, Vfs, publish};
+use std::{fs, io, path::Path, process::Command};
+use tempfile::tempdir;
+
+fn loose(root: &Path) -> io::Result<Vfs> {
+    Ok(Vfs::new(vec![Mount::loose(root)?]))
+}
+
+fn packed(root: &Path) -> io::Result<Vfs> {
+    Ok(Vfs::new(vec![Mount::packed(root)?]))
+}
+
+fn shards(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for item in fs::read_dir(root)? {
+        let path = item?.path();
+        if path.extension().is_some_and(|s| s == "raw") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+#[test]
+fn cli_publishes_independent_snapshots_and_reuses_unchanged_bytes() -> io::Result<()> {
+    let temp = tempdir()?;
+    let src = temp.path().join("src");
+    let out = temp.path().join("out");
+    fs::create_dir_all(src.join("lod"))?;
+    fs::write(src.join("lod/0"), b"original")?;
+    fs::write(src.join("lod/1"), b"coarse")?;
+    let run = |cmd| {
+        Command::new(env!("CARGO_BIN_EXE_mundus-pack"))
+            .arg(cmd)
+            .arg(&src)
+            .arg(&out)
+            .status()
+    };
+    assert!(run("pack")?.success());
+    let old = packed(&out)?;
+    let catalog = fs::read(out.join("active.idx"))?;
+    assert!(run("repack")?.success());
+    assert_eq!(catalog, fs::read(out.join("active.idx"))?);
+    fs::write(src.join("lod/0"), b"edited")?;
+    let stats = publish(&loose(&src)?, &out)?;
+    assert_eq!((stats.reused_entries, stats.written_bytes), (1, 6));
+    let new = packed(&out)?;
+    assert_eq!(old.read("lod/0")?, b"original");
+    assert_eq!(new.read("lod/0")?, b"edited");
+    assert_eq!(new.read_range("lod/1", 2..5)?, b"ars");
+    Ok(())
+}
+
+#[test]
+fn independent_namespace_is_batch_size_invariant_and_mount_order_is_explicit() -> io::Result<()> {
+    let temp = tempdir()?;
+    let src = temp.path().join("source");
+    fs::create_dir_all(src.join("tex/mip"))?;
+    let out = temp.path().join("pack");
+    let overlay = temp.path().join("overlay");
+    fs::create_dir_all(overlay.join("tex/mip"))?;
+    fs::write(overlay.join("tex/mip/4"), b"override")?;
+    let source = loose(&src)?;
+    let mut prev_count = 0;
+    for count in [64u32, 65, 257] {
+        for n in prev_count..count {
+            fs::write(src.join(format!("tex/mip/{n}")), n.to_le_bytes())?;
+        }
+        let stats = publish(&source, &out)?;
+        assert_eq!(stats.reused_entries, prev_count as usize);
+        let base = packed(&out)?;
+        assert_eq!(base.keys()?, source.keys()?);
+        for key in base.keys()? {
+            assert_eq!(base.read(&key)?, source.read(&key)?);
+        }
+        let mounted = Vfs::new(vec![Mount::packed(&out)?, Mount::loose(&overlay)?]);
+        assert_eq!(mounted.keys()?.len(), count as usize);
+        assert_eq!(mounted.read("tex/mip/4")?, b"override");
+        let reverse = Vfs::new(vec![Mount::loose(&overlay)?, Mount::packed(&out)?]);
+        assert_eq!(reverse.read("tex/mip/4")?, 4u32.to_le_bytes());
+        prev_count = count;
+    }
+    fs::remove_file(src.join("tex/mip/4"))?;
+    let independent = packed(&out)?;
+    let stats = publish(&source, &out)?;
+    assert_eq!(stats.written_bytes, 0);
+    assert_eq!(
+        packed(&out)?.read("tex/mip/4").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(independent.read("tex/mip/4")?, 4u32.to_le_bytes());
+    Ok(())
+}
+
+#[test]
+fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let temp = tempdir()?;
+    let src = temp.path().join("source");
+    fs::create_dir(&src)?;
+    let bytes: Vec<u8> = (0..140_000).map(|i| (i % 251) as u8).collect();
+    fs::write(src.join("a"), &bytes)?;
+    fs::write(src.join("z"), b"independent")?;
+    fs::write(src.join("empty"), [])?;
+    let out = temp.path().join("pack");
+    publish(&loose(&src)?, &out)?;
+    let vfs = Vfs::new(vec![Mount::loose(&src)?, Mount::packed(&out)?]);
+    assert_eq!(vfs.read("empty")?, b"");
+    assert_eq!(vfs.read_range("a", 65534..65539)?, bytes[65534..65539]);
+    assert_eq!(vfs.read_range("a", 140000..140000)?, b"");
+    for range in [
+        139999..140001,
+        std::ops::Range { start: 3, end: 2 },
+        u64::MAX..u64::MAX,
+    ] {
+        assert_eq!(
+            vfs.read_range("a", range).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    let shard = &shards(&out)?[0];
+    let mut file = fs::OpenOptions::new().write(true).open(shard)?;
+    file.seek(SeekFrom::Start(65_537))?;
+    file.write_all(&[42])?;
+    assert_eq!(vfs.read_range("a", 123..124)?, bytes[123..124]);
+    assert!(vfs.read_range("a", 65539..65540).is_err());
+    assert!(vfs.read("a").is_err());
+    assert_eq!(vfs.read("z")?, b"independent");
+    file.set_len(0)?;
+    assert!(vfs.read("a").is_err());
+    drop(file);
+    fs::remove_file(shard)?;
+    assert_eq!(
+        vfs.read("a").unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_repack_keeps_published_snapshot() -> io::Result<()> {
+    let temp = tempdir()?;
+    let src = temp.path().join("source");
+    fs::create_dir(&src)?;
+    fs::write(src.join("a"), b"one")?;
+    let out = temp.path().join("out");
+    publish(&loose(&src)?, &out)?;
+    let old = packed(&out)?;
+    let index = fs::read(out.join("active.idx"))?;
+    // A missing referenced shard makes this source unusable *after* key enumeration.
+    let bad_src = temp.path().join("bad-source");
+    fs::create_dir(&bad_src)?;
+    fs::write(bad_src.join("z"), b"missing")?;
+    let bad_out = temp.path().join("bad-pack");
+    publish(&loose(&bad_src)?, &bad_out)?;
+    let mounts = Vfs::new(vec![Mount::loose(&src)?, Mount::packed(&bad_out)?]);
+    fs::remove_file(&shards(&bad_out)?[0])?;
+    fs::write(src.join("a"), b"edited")?;
+    assert!(publish(&mounts, &out).is_err());
+    assert_eq!(index, fs::read(out.join("active.idx"))?);
+    assert_eq!(packed(&out)?.read("a")?, b"one");
+    assert_eq!(old.read("a")?, b"one");
+    Ok(())
+}
+
+#[test]
+fn rejects_alias_keys_and_invalid_catalogs() -> io::Result<()> {
+    let temp = tempdir()?;
+    let src = temp.path().join("source");
+    fs::create_dir(&src)?;
+    fs::write(src.join("a"), b"synthetic")?;
+    let source = loose(&src)?;
+    for key in [
+        "", ".", "..", "/a", "a/", "a//b", "x/../a", r"x\a", "c:a", "CON", "nul.b", "com1.txt",
+        "x.", "x ", "a:stream", "ALIAS~1", "a\0b",
+    ] {
+        assert_eq!(
+            source.read(key).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "{key}"
+        );
+    }
+    let out = temp.path().join("pack");
+    publish(&source, &out)?;
+    let path = out.join("active.idx");
+    let good = fs::read(&path)?;
+    for mode in 0..6 {
+        let mut bytes = good.clone();
+        match mode {
+            0 => {
+                bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+                resign(&mut bytes);
+            }
+            1 => {
+                bytes[22] = b'/';
+                resign(&mut bytes);
+            }
+            2 => {
+                bytes[24] ^= 1;
+            }
+            3 => {
+                bytes.pop();
+            }
+            4 => {
+                bytes.push(0);
+            }
+            5 => {
+                bytes[55..63].fill(255);
+                resign(&mut bytes);
+            }
+            _ => unreachable!(),
+        }
+        fs::write(&path, bytes)?;
+        assert!(Mount::packed(&out).is_err(), "accepted corruption {mode}");
+    }
+    Ok(())
+}
+
+fn resign(bytes: &mut [u8]) {
+    let n = bytes.len() - 32;
+    let digest = blake3::hash(&bytes[..n]);
+    bytes[n..].copy_from_slice(digest.as_bytes());
+}
+
+#[test]
+fn addresses_beyond_four_gibibytes() -> io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let temp = tempdir()?;
+    let src = temp.path().join("source");
+    fs::create_dir(&src)?;
+    fs::write(src.join("a"), b"payload")?;
+    let out = temp.path().join("pack");
+    publish(&loose(&src)?, &out)?;
+    let address = (1u64 << 32) + 19;
+    let path = out.join("active.idx");
+    let mut bytes = fs::read(&path)?;
+    // Move the indexed extent within a handcrafted sparse shard.
+    bytes[55..63].copy_from_slice(&address.to_le_bytes());
+    resign(&mut bytes);
+    fs::write(path, bytes)?;
+    let path = &shards(&out)?[0];
+    #[cfg(windows)]
+    assert!(
+        Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(path)
+            .status()?
+            .success()
+    );
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(address))?;
+    file.write_all(b"payload")?;
+    assert_eq!(packed(&out)?.read_range("a", 2..5)?, b"ylo");
+    Ok(())
+}
+
+#[test]
+fn conflicting_override_shape_is_an_error_on_both_backends() -> io::Result<()> {
+    let temp = tempdir()?;
+    let tree = temp.path().join("tree");
+    let file = temp.path().join("file");
+    let out = temp.path().join("pack");
+    fs::create_dir_all(tree.join("mesh"))?;
+    fs::create_dir(&file)?;
+    fs::write(tree.join("mesh/0"), b"nested")?;
+    fs::write(file.join("mesh"), b"file")?;
+    for (low, high, key) in [(&tree, &file, "mesh/0"), (&file, &tree, "mesh")] {
+        publish(&loose(high)?, &out)?;
+        for top in [Mount::packed(&out)?, Mount::loose(high)?] {
+            let vfs = Vfs::new(vec![Mount::loose(low)?, top]);
+            assert_eq!(vfs.keys().unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                vfs.read(key).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                vfs.read("absent").unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        fs::write(file.join("UPPER"), b"unrepresentable")?;
+        assert!(loose(&file)?.keys().is_err());
+        assert!(loose(&file)?.read("upper").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_subtrees_are_absent_for_loose_and_packed_overlays() -> io::Result<()> {
+    let temp = tempdir()?;
+    let low = temp.path().join("low");
+    let high = temp.path().join("high");
+    let out = temp.path().join("pack");
+    fs::create_dir(&low)?;
+    fs::write(low.join("mesh"), b"lower file")?;
+    fs::create_dir_all(high.join("mesh/nested/empty"))?;
+    fs::create_dir_all(high.join("invisible/also-empty"))?;
+    publish(&loose(&high)?, &out)?;
+    for top in [Mount::loose(&high)?, Mount::packed(&out)?] {
+        let vfs = Vfs::new(vec![Mount::loose(&low)?, top]);
+        assert_eq!(vfs.read("mesh")?, b"lower file");
+        assert_eq!(vfs.keys()?, ["mesh"]);
+        assert_eq!(
+            vfs.read("invisible").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn simultaneous_publishers_replace_complete_catalogs() -> io::Result<()> {
+    let temp = tempdir()?;
+    let out = temp.path().join("pack");
+    let mut generations = Vec::new();
+    for name in ["first", "second", "third"] {
+        let dir = temp.path().join(name);
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("a"), name)?;
+        fs::write(dir.join("b"), name)?;
+        generations.push(loose(&dir)?);
+    }
+    publish(&generations[0], &out)?;
+    let old = packed(&out)?;
+    let gate = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| -> io::Result<()> {
+        let mut writers = Vec::new();
+        for src in &generations[1..] {
+            let gate = &gate;
+            let out = &out;
+            writers.push(scope.spawn(move || {
+                gate.wait();
+                publish(src, out)
+            }));
+        }
+        gate.wait();
+        while writers.iter().any(|w| !w.is_finished()) {
+            let view = packed(&out)
+                .map_err(|e| io::Error::other(format!("open concurrent reader: {e}")))?;
+            assert_eq!(view.read("a")?, view.read("b")?);
+        }
+        for writer in writers {
+            writer
+                .join()
+                .unwrap()
+                .map_err(|e| io::Error::other(format!("publish concurrent writer: {e}")))?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(old.read("a")?, b"first");
+    let new = packed(&out)?;
+    assert!([b"second".as_slice(), b"third"].contains(&new.read("a")?.as_slice()));
+    assert_eq!(new.read("a")?, new.read("b")?);
+    Ok(())
+}
+
+#[test]
+fn rejects_symlink_or_junction_and_loose_output_overlap() -> io::Result<()> {
+    let temp = tempdir()?;
+    let src = temp.path().join("source");
+    let foreign = temp.path().join("foreign");
+    fs::create_dir(&src)?;
+    fs::create_dir(&foreign)?;
+    fs::write(foreign.join("secret"), b"foreign")?;
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j"])
+            .arg(src.join("escape"))
+            .arg(&foreign)
+            .status()?
+            .success()
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&foreign, src.join("escape"))?;
+    let source = loose(&src)?;
+    assert!(source.read("escape/secret").is_err());
+    assert!(source.keys().is_err());
+    assert_eq!(
+        publish(&source, &src.join("output/deep"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!src.join("output").exists());
+    let indirect = temp
+        .path()
+        .join("new")
+        .join("..")
+        .join("source")
+        .join("output");
+    assert_eq!(
+        publish(&source, &indirect).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!src.join("output").exists());
+    assert!(!temp.path().join("new").exists());
+    assert_eq!(
+        publish(&loose(&foreign)?, &src.join("escape/new/output"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!foreign.join("new").exists());
+    Ok(())
+}
