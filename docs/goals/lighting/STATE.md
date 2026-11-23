@@ -1863,3 +1863,65 @@ Bevy и wgpu `BufferSlice`. Sparse pass теперь использует
 валидации. Preflight для AO, pinned mirror arms и двух
 углов D32 проверил исходные конфиги и пакеты.
 [Первая сборка](../../../artifacts/lighting/integration-base/release-52f64c0d9f6eaa1ae141d88a8e2f596cd0fee5b1/build.log).
+
+### Нативные проверки 864d3be
+
+Release Vulkan/DLAA собрался за 2:25. Прошли 350
+viewer tests (три ignored), 22 world, 29 portal lab
+и 8 cook editor. Нативные retained D32 C2/C3,
+четыре mixed LOD и headless mirror retention прошли.
+Mirror закончил с 11 captures и 106 restores на слой
+в fixture. Это отдельная сцена с одним пригодным
+статическим участком на слой.
+[Release pin](../../../artifacts/lighting/integration-base/release-864d3be09d924a7022fe1cf86291e7d299fdf485/binary.json) ·
+[Native exits](../../../artifacts/lighting/integration-base/release-864d3be09d924a7022fe1cf86291e7d299fdf485/retention-quality-261123-112949-903/exits.json).
+
+Обе sparse Coastal D32 сцены отработали при исходном
+21,768° и при 5°. Для spruce и paired oak все
+четыре stock repeats и packed raster совпали побитно.
+Проверка не принята. Spruce при 21,768°/5° дал ноль
+записанных слов глубины и 47/75 отверстий относительно
+opaque. Oak дал 200/100 записанных слов и ноль
+отверстий, wrong range изменил 200/98. Terminal
+mip не изменил ни одну из четырёх карт. Следующая
+версия сначала проверит mixed coverage на выбранных
+по cooked keys stock casters независимо от packed.
+[Sparse D32](../../../artifacts/lighting/integration-base/release-864d3be09d924a7022fe1cf86291e7d299fdf485/masked-d32/comparison.json).
+
+AO без normal attachment прошёл контроль баланса
+из восьми физических DLAA фаз, 8–9 rows на ячейку.
+142 paired rows и 142/142 same-shader placebo.
+Inclusive p95 0,51814/0,57139 мс, dedicated p95
+0,27341/0,30618. Оба одинаковых шейдера дали
+абсолютный placebo p95 0,23706–0,37734 мс по
+порядкам. Два incomplete recorder отмечены в сыром
+отчёте. Статус `unresolved_repeat_spread`, бюджет
+0,45 мс не подтверждён. Отдельный opt-in shared
+staging guide уменьшает логические чтения, его
+GPU длительность и качество ещё не измерены.
+[AO](../../../artifacts/lighting/integration-base/release-864d3be09d924a7022fe1cf86291e7d299fdf485/ao-replay-control/ao-depth-normals-control-report.json) ·
+[Shared guide](AO_TILED_GUIDES.md).
+
+Coastal mirror ABBA дал 271/282/284/275
+подтверждённых steady foreground кадров. Mirror p95
+6,288384/6,363136/6,285312/6,392832 мс.
+В каждом кадре оба дальних scissor raster оставались
+в работе, mirror shadow p95 5,955584–6,067200 мс.
+Отдельный census frame 505 внутри hold связан с
+graphics queue 1, submission 1009. C2 записал
+3 019 stock draws, 1 572 группы qualified opaque и
+1 353 mask. C3 записал 21 882, 11 232 qualified
+opaque и 10 528 mask. У донора не хватило bounds.
+Это steady sea control без PresentMon. Нужны
+правильное покрытие донора и оптическое доказательство
+восстановления в кадре.
+[Coastal A/B](../../../artifacts/lighting/reflections/mirror-ab-864d3be/view-cost.json) ·
+[Live census](../../../artifacts/lighting/reflections/mirror-ab-864d3be/coastal-census-261123-112709-203/viewer.stderr.log).
+
+На следующую сборку интегрированы `3d4f249` и `6585ca7`
+для подготовки и записи retained rigid draws, `d5f90d0`
+и `5429436` для выдержки, HDR и двусторонней смены
+spot, `47cf37a` для измерения текущего planar fallback
+и `2c07943` для shared AO guides. В live оптике
+точная фаза и качество этих вариантов остаются
+непроверенными.

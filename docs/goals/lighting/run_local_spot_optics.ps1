@@ -67,6 +67,9 @@ $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
 $env:MUNDUS_ROUTE_TRACY = '0'
 $env:NO_COLOR = '1'
 function Capture([string]$Pack, [string]$Policy, [string]$Cue, [string]$Label, [switch]$Fog) {
+    $busy = @(Get-Process -Name 'Wow*','WorldOfWarcraft*','mundus-viewer*','PresentMon*',
+        'tracy-capture*','cargo','rustc','link','lld-link','mundus-cook' -ErrorAction SilentlyContinue)
+    if ($busy.Count) { throw "Native host occupied: $($busy.ProcessName -join ', ')" }
     $flags = @('--capture-spawn', "$out/$Label.png",
                '--capture-spawn-fixture', "$out/$Cue.json")
     if ($Fog) { $flags += '--capture-spawn-wait-sun-fog' }
