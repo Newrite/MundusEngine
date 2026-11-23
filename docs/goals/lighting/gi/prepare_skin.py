@@ -38,32 +38,19 @@ def padded_actor(mesh, pose):
             for o, lo, hi in zip(position, mesh["bounds"]["min"], mesh["bounds"]["max"])]
 
 
-def predict(index, scene, config, world, field, actor):
+def donor_paths(index, scene, config, world, field):
     bases, boxes = scene_boxes(index, scene)
     sun = normalize([-x for x in scene["sun"]["direction"]])
+    irradiance = -sun[0] * linear(bases["donor"]["color"][0]) * scene["sun"]["illuminance"] / math.pi
 
     def first(origin, ray):
         hits = ((hit[0], name, hit[1]) for name, box in boxes.items()
                 if (hit := intersect(origin, ray, box)))
         return min(hits, default=None)
 
-    def intersects_segment(origin, ray, distance):
-        if actor is None:
-            return False
-        near, far = 0, distance
-        for o, d, (lo, hi) in zip(origin, ray, actor):
-            if d == 0:
-                if not lo <= o <= hi:
-                    return False
-            else:
-                a, b = sorted(((lo - o) / d, (hi - o) / d))
-                near, far = max(near, a), min(far, b)
-        return near <= far
-
     def exit_at(origin, ray, region):
         return min((bounds[d > 0] - p) / d for p, d, bounds in zip(origin, ray, region) if d != 0)
 
-    known = unknown = term = 0
     for origin, ray, weight in lobe_samples([18.5, 3, 4], field, config["grid"], config["rays_per_probe"]):
         hit = first(origin, ray)
         if hit is None or hit[1:] != ("offscreen-wall", (0, -1)):
@@ -74,12 +61,31 @@ def predict(index, scene, config, world, field, actor):
         limit = exit_at(point, sun, field)
         if limit + 1e-6 < exit_at(point, sun, world):
             continue
-        if intersects_segment(origin, ray, hit[0]) or intersects_segment(point, sun, limit):
+        yield ((origin, ray, hit[0]), (point, sun, limit)), weight * irradiance
+
+
+def box_segment(actor, origin, ray, distance):
+    if actor is None:
+        return False
+    near, far = 0, distance
+    for o, d, (lo, hi) in zip(origin, ray, actor):
+        if d == 0:
+            if not lo <= o <= hi:
+                return False
+        else:
+            a, b = sorted(((lo - o) / d, (hi - o) / d))
+            near, far = max(near, a), min(far, b)
+    return near <= far
+
+
+def predict(index, scene, config, world, field, actor):
+    known = unknown = incident = 0
+    for segments, energy in donor_paths(index, scene, config, world, field):
+        if any(box_segment(actor, *segment) for segment in segments):
             unknown += 1
         else:
             known += 1
-            term += weight * -sun[0]
-    incident = term * linear(bases["donor"]["color"][0]) * scene["sun"]["illuminance"] / math.pi
+            incident += energy
     return {"known_donor_rays": known, "unknown_donor_rays": unknown, "donor_plus_z": incident}
 
 

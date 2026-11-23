@@ -17,7 +17,7 @@ Flax's `AnimatedModel.cpp` and `SkinnedMesh.cpp` at `533d9332f34a98f1e858203cfca
 Start with the cooked inputs described in [the conservative fixture](SKIN.md). The generator reuses the verified five-joint `wind-bent-branch` payload, moves `animated-branch` to `(20.25, 4, 8.5)` and sets its base color to black to isolate opaque blocking. The fixed camera and centre receiver stay at the original coordinates. The optional `proof` uses the existing `SkinClock` and waits for the requested physical generation before the ordinary screenshot.
 
 ```powershell
-python -B docs/goals/lighting/gi/prepare_deformed_skin.py $Inputs $Out
+python -B docs/goals/lighting/gi/prepare_deformed_skin.py $Inputs $Out --oracle-dir "$DataRoot/artifacts/streamed-skin-native"
 & $Cook "$Out/source" "$Out/pack"
 $env:WGPU_BACKEND = 'vulkan'
 $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
@@ -28,6 +28,7 @@ foreach ($variant in @('pose-0', 'pose-05', 'box-05', 'motion')) {
         if ($LASTEXITCODE -ne 0) { throw "Capture failed in $variant/$arm" }
     }
 }
+python -B docs/goals/lighting/gi/compare_deformed_skin.py $Out | Tee-Object -FilePath "$Out/comparison.json"
 ```
 
 The original wall donor predicts about 125.99 centre +Z incident units for the whole-room lattice. Independent skinning from the original rig, inverse binds and weighted payload predicts an opaque triangle loss of approximately 19.63 incident units for rest and held 0.0 s, and zero loss at 0.5 s. The conservative box intersects more paths and supplies a separate darker control. Validate these analytic rays using their original Fibonacci ordinals, actual intersections and clear subsequent sunlight segment. Require the held 0.5 s run to recover light above both its rest and conservative controls in a matched raster receiver read. Also require one additional posed BLAS with 160 faces, four existing rigid instances retained and zero remaining unknown boxes for this sole actor. A raster-only shadow or screenshot change cannot establish a deformed RT hit. Match muted and normal probe arms or record the actual active atlas lobe alongside the sampled HDR interaction.

@@ -95,7 +95,7 @@ def pin(root):
     return {"cooker": manifest["cooker"], "input_sha256": hashes, "prediction": oracle}
 
 
-def receipt(path, variant, mode, rays):
+def receipt(path, variant, mode, rays, posed=False, gate="spawn capture receipt "):
     sources, jobs, published, bound, skin = [], [], set(), set(), []
     captured = False
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -120,26 +120,29 @@ def receipt(path, variant, mode, rays):
                 bound.discard(data["generation"])
         elif "skin_gpu_ready " in line and data["space"] == "wall":
             skin.append(int(data["pose_reserved_bytes"]))
-        elif "spawn capture receipt " in line:
+        elif gate in line:
             captured = True
             break
     matches = [(job, source) for job, source in jobs if job["generation"] in published & bound]
     need(captured and len(matches) == 1, f"{path}: expected one captured, current traced and raster-bound generation")
     job, source = matches[0]
-    boxes = int(variant != "original")
-    instances = 3 if mode == "paged" else 4
+    has_actor = variant != "original"
+    boxes = int(has_actor and not posed)
+    instances = (3 if mode == "paged" else 4) + int(posed)
+    products = 3 + int(posed)
+    triangles = 36 + 160 * int(posed)
     need(source["space"] == job["space"] == "wall" and
-         tuple(map(int, signature(source, SCENE))) == (instances + boxes, 3, 0, 36, 0, boxes) and
-         int(job["tlas_instances"]) == instances and int(job["blas_new"]) + int(job["blas_reused"]) == 3 and
+         tuple(map(int, signature(source, SCENE))) == (instances + boxes, products, 0, triangles, 0, boxes) and
+         int(job["tlas_instances"]) == instances and int(job["blas_new"]) + int(job["blas_reused"]) == products and
          int(job["unknown_boxes"]) == boxes and int(job["primary_rays"]) == rays and
          int(job["terrain_hits"]) == int(job["grass_boxes"]) == 0 and float(job["trace_us"]) > 0 and
          all(int(job[k]) > 0 for k in ("rigid_known", "rigid_lit", "lit_lobes", "covered_lobes")),
          f"{path}: incorrect actor box, opaque triangle inventory, or GPU coverage")
     uncertain = int(job["region_unknown"])
-    need((boxes or uncertain == 0) and (variant != "crossing" or uncertain > 0),
+    need((boxes or uncertain == 0) and (variant != "crossing" or posed or uncertain > 0),
          f"{path}: wrong region uncertainty")
     if mode != "paged":
-        need(bool(skin) == bool(boxes) and all(n > 0 for n in skin), f"{path}: wrong raster skin residency")
+        need(bool(skin) == has_actor and all(n > 0 for n in skin), f"{path}: wrong raster skin residency")
     return job, source, skin
 
 
