@@ -77,7 +77,7 @@ fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
             .install_effective_placements(&world, resolve())
             .is_err()
     );
-    app.insert_resource(SceneIndex::new(world))
+    app.insert_resource(SceneIndex::new(Arc::clone(&world)))
         .insert_resource(stream);
     until(&mut app, |w| {
         w.resource::<Stream>()
