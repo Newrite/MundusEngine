@@ -328,6 +328,7 @@ mod tests {
         let now = Instant::now();
         let sample = |id| DepthResult {
             id,
+            submitted_render_frame: Some(10),
             depth: Some(0.5),
             world: Some(Vec3::Z),
         };
@@ -342,6 +343,7 @@ mod tests {
         receiver.pending = Some((3, now));
         receiver.collect(DepthResult {
             id: 3,
+            submitted_render_frame: Some(11),
             depth: Some(0.),
             world: None,
         });
