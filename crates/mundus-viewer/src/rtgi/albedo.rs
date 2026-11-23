@@ -38,6 +38,14 @@ impl Raster {
         materials: &Assets<StandardMaterial>,
     ) {
         let wanted = material.and_then(|id| selection.binding(id, textures, materials));
+        if self.requested != wanted
+            && let Some(candidate) = wanted.filter(|b| b.mask_cutoff.is_some() && b.mip != 0)
+        {
+            info!(
+                "ray_irradiance albedo_tail_fallback material={:?} image={:?} texture={:?} source_mip={}",
+                candidate.material, candidate.image, candidate.gpu, candidate.mip
+            );
+        }
         let unavailable = material
             .filter(|_| wanted.is_none())
             .map(|id| (id, textures.confirmed_tail(selection.texture).is_some()));
