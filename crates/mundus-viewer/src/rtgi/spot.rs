@@ -1,6 +1,6 @@
 //! One selected authored spot. The stream stores the exact spawned entity on its room.
 use super::Runtime;
-use crate::{Pilot, stream::Stream};
+use crate::{Pilot, environment::AuthoredShadows, stream::Stream};
 use bevy::{
     app::AppExit, camera::visibility::RenderLayers, ecs::system::SystemParam,
     light::SpotLightTexture, prelude::*, render::Extract,
@@ -48,6 +48,7 @@ pub(super) struct Sources<'w, 's> {
         's,
         (
             &'static SpotLight,
+            &'static AuthoredShadows,
             &'static Transform,
             &'static GlobalTransform,
             &'static ChildOf,
@@ -64,7 +65,7 @@ impl Sources<'_, '_> {
             None => State::Absent,
             Some((root, entity)) => (|| {
                 let (root_pose, root_world, root_visibility) = self.roots.get(root).ok()?;
-                let (light, pose, world, parent, layers, visibility, texture) =
+                let (light, shadows, pose, world, parent, layers, visibility, texture) =
                     self.spots.get(entity).ok()?;
                 if parent.parent() != root
                     || layers != &self.stream.layers(space)
@@ -80,7 +81,7 @@ impl Sources<'_, '_> {
                 {
                     return Some(State::Absent);
                 }
-                parameters(light, pose, world, texture).map(|params| {
+                parameters(light, shadows.0, pose, world, texture).map(|params| {
                     State::Ready(Sample {
                         root,
                         light: entity,
@@ -121,13 +122,14 @@ pub(super) fn track(mut rt: ResMut<Runtime>, pilot: Res<Pilot>, sources: Sources
 
 fn parameters(
     light: &SpotLight,
+    authored_shadows: bool,
     pose: &Transform,
     world: &GlobalTransform,
     texture: bool,
 ) -> Option<[[f32; 4]; 3]> {
     if !light.intensity.is_finite()
         || texture
-        || !light.shadow_maps_enabled
+        || !authored_shadows
         || light.radius != 0.
         || pose.scale != Vec3::ONE
         || !(light.range * light.range).is_finite()
@@ -271,7 +273,7 @@ mod tests {
         };
         let pose = Transform::from_xyz(1., 2., 3.).looking_to(Vec3::X, Vec3::Y);
         let world = GlobalTransform::from(pose);
-        let initial = parameters(&light, &pose, &world, false).unwrap();
+        let initial = parameters(&light, true, &pose, &world, false).unwrap();
         assert_eq!(initial[0], [1., 2., 3., 0.25]);
         assert!(
             (initial[1][0] - 1.).abs() < 1e-5 && initial[1][1..3].iter().all(|x| x.abs() < 1e-5)
@@ -280,12 +282,24 @@ mod tests {
             (initial[2][1] - 0.21404114).abs() < 1e-5 && initial[2][0] == 1. && initial[2][2] == 0.
         );
         light.intensity *= 2.;
-        assert_ne!(initial, parameters(&light, &pose, &world, false).unwrap());
+        assert_ne!(
+            initial,
+            parameters(&light, true, &pose, &world, false).unwrap()
+        );
         light.intensity *= 0.5;
-        assert_eq!(Some(initial), parameters(&light, &pose, &world, false));
-        assert_eq!(None, parameters(&light, &pose, &world, true));
+        assert_eq!(
+            Some(initial),
+            parameters(&light, true, &pose, &world, false)
+        );
+        assert_eq!(None, parameters(&light, true, &pose, &world, true));
+        light.shadow_maps_enabled = false;
+        assert_eq!(
+            Some(initial),
+            parameters(&light, true, &pose, &world, false)
+        );
+        assert_eq!(None, parameters(&light, false, &pose, &world, false));
         light.radius = 0.1;
-        assert_eq!(None, parameters(&light, &pose, &world, false));
+        assert_eq!(None, parameters(&light, true, &pose, &world, false));
         assert_ne!(State::Absent.selection(), State::Unavailable.selection());
     }
 }

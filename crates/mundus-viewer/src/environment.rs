@@ -94,6 +94,7 @@ pub(crate) fn spotlight(spot: &AuthoredSpotLight) -> impl Bundle {
     let direction = Vec3::from_array(spot.direction).as_dvec3().normalize().as_vec3();
     (
         Name::new(spot.id.clone()),
+        AuthoredShadows(spot.shadows),
         SpotLight {
             color: Color::srgb(r, g, b),
             intensity: spot.lumens,
