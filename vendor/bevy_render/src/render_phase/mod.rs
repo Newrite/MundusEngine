@@ -1226,7 +1226,7 @@ where
             return None;
         }
         let mut result = None;
-        self.visit_unbatchable(|item, _| {
+        self.visit_unbatchable(&mut |item, _| {
             result = Some(item);
             Ok::<_, core::convert::Infallible>(true)
         })
