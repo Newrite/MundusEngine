@@ -175,6 +175,7 @@ pub struct TrackedRenderPass<'a> {
     draw_census: Option<Box<DrawCommandCensus>>,
     pipeline_binding: PipelineBinding<CachedRenderPipelineId, &'a RenderPipeline>,
     draw_replay: Option<DrawReplay<'a>>,
+    pipeline_override: Option<(RenderPipelineId, &'a RenderPipeline)>,
 }
 
 /// Substitutions on a diagnostic replay of an already prepared draw phase.
@@ -202,12 +203,24 @@ impl<'a> TrackedRenderPass<'a> {
             draw_census: None,
             pipeline_binding: PipelineBinding::Immediate,
             draw_replay: None,
+            pipeline_override: None,
         }
     }
 
     /// Apply the substitutions to subsequent draws in this diagnostic pass.
     pub fn set_draw_replay(&mut self, replay: DrawReplay<'a>) {
         self.draw_replay = Some(replay);
+    }
+
+    /// Replace one physical pipeline for an isolated diagnostic replay.
+    /// The caller supplies a layout-compatible pipeline for the same attachment.
+    pub fn override_render_pipeline(&mut self, original: RenderPipelineId, replacement: &'a RenderPipeline) {
+        self.pipeline_override = Some((original, replacement));
+    }
+
+    /// Whether the exact physical pipeline is bound.
+    pub fn is_render_pipeline_set(&self, pipeline: RenderPipelineId) -> bool {
+        self.state.is_pipeline_set(pipeline)
     }
 
     /// Begin a temporary command census on this render pass.
@@ -336,6 +349,9 @@ impl<'a> TrackedRenderPass<'a> {
 
     #[inline]
     fn bind_pipeline(&mut self, pipeline: &'a RenderPipeline) {
+        let pipeline = self.pipeline_override
+            .filter(|(id, _)| *id == pipeline.id())
+            .map_or(pipeline, |(_, replacement)| replacement);
         #[cfg(feature = "detailed_trace")]
         trace!("set pipeline: {:?}", pipeline);
         if self.state.is_pipeline_set(pipeline.id()) {

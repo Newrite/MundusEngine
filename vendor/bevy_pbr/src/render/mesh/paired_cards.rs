@@ -64,6 +64,11 @@ fn qualifies(desc: &RenderPipelineDescriptor) -> bool {
 }
 
 impl PairedShadowCards {
+    /// Cached alternate used by the paired card draw when it is ready.
+    pub fn cached_variant(&self, stock: CachedRenderPipelineId) -> Option<CachedRenderPipelineId> {
+        self.variants.get(&stock).copied()
+    }
+
     pub(crate) fn stock_mask_pipeline(descriptor: &RenderPipelineDescriptor) -> bool {
         qualifies(descriptor)
     }
@@ -198,7 +203,7 @@ impl PairedShadowCards {
         if *id != effective {
             return None;
         }
-        let cached = *self.variants.get(&item.batch_set_key.pipeline)?;
+        let cached = self.cached_variant(item.batch_set_key.pipeline)?;
         Some(CardDraw {
             indices,
             count: *count,
