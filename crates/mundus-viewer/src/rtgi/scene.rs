@@ -830,7 +830,8 @@ mod tests {
         let budget = EnvironmentBudget::new(1 << 20);
         let loose_source = read(&loose, &budget).unwrap();
         let packed_source = read(&packed, &budget).unwrap();
-        assert!(read(&loose, &EnvironmentBudget::new(1)).is_none());
+        let insufficient = EnvironmentBudget::new(1);
+        assert!(read(&loose, &insufficient).is_none());
         // A replacement on disk must not change a previously admitted room.
         raster.placements.last_mut().unwrap().pose.translation[0] -= 4.;
         fs::write(&room_path, serde_json::to_vec(&raster).unwrap()).unwrap();

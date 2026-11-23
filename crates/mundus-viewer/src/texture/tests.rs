@@ -255,9 +255,13 @@ fn both_jobs_remain_stale_after_request_returns_until_real_release() {
     let (unblock, wait) = std::sync::mpsc::channel();
     stream.read.as_mut().unwrap().stage = IoTaskPool::get().spawn(async move {
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
-        Ok(RangeRead {
+        let read = RangeRead {
             bytes: vec![0; 84],
             payload_bytes_read: 84,
+        };
+        Ok(TailRead {
+            digest: blake3::hash(&read.bytes),
+            read,
         })
     });
     let demands = std::mem::take(&mut stream.demands);
