@@ -111,7 +111,9 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
                     update_demand
                         .after(super::update_views)
                         .before(crate::stream::update_placement_demand),
-                    update_capture.after(crate::terrain::update),
+                    update_capture
+                        .after(update_demand)
+                        .after(crate::terrain::update),
                 ),
             )
             .add_systems(
