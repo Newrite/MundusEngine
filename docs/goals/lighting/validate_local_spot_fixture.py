@@ -385,7 +385,22 @@ def motion_legs(log, lines):
 def validate_fog(log):
     lines = log_lines(log)
     legs = motion_legs(log, lines)
-    final, _ = fixture_capture(log, lines)
+    final, receipt = fixture_capture(log, lines)
+    position = re.search(r"position=Vec3\(([^)]+)\)", receipt)
+    require(position and math.dist(tuple(map(float, position[1].split(","))),
+                                   (11.5, 1.7, -10.8)) <= .001
+            and "rotation=[0.0, 0.0, 0.0, 1.0]" in receipt,
+            f"{log}: final fog capture missed the backdrop-edge pose")
+    selections = [line for line in lines if "authored spot shadow selection " in line]
+    final_selection = next((line for line in selections if integer(line, "frame") == final), "")
+    backing = [line for line in lines if "authored spot stock shadow backing " in line
+               and integer(line, "frame") == final]
+    require(final_selection and field(final_selection, "pinned") == "None"
+            and integer(final_selection, "active_plane_bytes") == 0
+            and "selected=[]" in final_selection and len(backing) == 1
+            and integer(backing[0], "layers") == 2
+            and field(backing[0], "format") == "Depth32Float",
+            f"{log}: final fog frame retained a spot slot or lost its directional backing")
     reports = [line for line in lines if "main view sun volumetric fog settings" in line]
     supplied = next((line for line in reports if "local_light: ShadowedSpot" in line), "")
     match = re.search(r"spot: Some\((" + ENTITY + r")\)", supplied)
@@ -400,9 +415,13 @@ def validate_fog(log):
                              and integer(line, "active_plane_bytes") == PLANE_BYTES
                              for line in retained),
             f"{log}: fog donor lost its charged plane during relevant movement")
-    rendered = {integer(line, "frame"): PREPARED_LIGHT.search(line)[1] for line in lines
-                if "authored spot stock shadow prepared pass " in line}
-    require(all(rendered.get(integer(line, "frame")) == donor for line in retained)
+    rendered = {}
+    for line in lines:
+        if "authored spot stock shadow prepared pass " in line:
+            spot = PREPARED_LIGHT.search(line)
+            require(spot, f"{log}: missing prepared fog light identity")
+            rendered.setdefault(integer(line, "frame"), []).append(spot[1])
+    require(all(rendered.get(integer(line, "frame")) == [donor] for line in retained)
             and final not in rendered and any("spawn capture confirmed native sun volumetric fog GPU span"
                                                in line for line in lines),
             f"{log}: missing fog donor preparations, final withdrawal or native fog span")

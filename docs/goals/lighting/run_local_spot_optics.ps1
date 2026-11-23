@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string]$BinaryPin,
     [Parameter(Mandatory)][string]$Fixtures,
     [Parameter(Mandatory)][string]$Output,
-    [switch]$PrepareOnly
+    [switch]$PrepareOnly,
+    [switch]$FogOnly
 )
 $ErrorActionPreference = 'Stop'
 $pin = (Resolve-Path -LiteralPath $BinaryPin).Path
@@ -35,8 +36,8 @@ Save-Json @{
     )
 } 'optical-fixture'
 
-function Step([int]$Duration, [double]$X, [double]$YRotation, [double]$WRotation) {
-    @{duration_ms=$Duration; translation=@($X,1.7,0); rotation=@(0,$YRotation,0,$WRotation)}
+function Step([int]$Duration, [double]$X, [double]$YRotation, [double]$WRotation, [double]$Z = 0) {
+    @{duration_ms=$Duration; translation=@($X,1.7,$Z); rotation=@(0,$YRotation,0,$WRotation)}
 }
 $handoff = @(
     (Step 1700 2.8 0 1), (Step 1200 2.8 0 1),
@@ -47,7 +48,7 @@ Save-Json @{version=1; settle_ms=2000; motion=$handoff} 'handoff-fixture'
 $leaveFog = @(
     (Step 1700 2.8 0 1), (Step 1200 2.8 0 1),
     (Step 1700 -2.8 0 1), (Step 1200 -2.8 0 1),
-    (Step 1600 11.5 -0.7071067812 0.7071067812), (Step 1200 11.5 -0.7071067812 0.7071067812)
+    (Step 1600 11.5 0 1 -10.8), (Step 1200 11.5 0 1 -10.8)
 )
 Save-Json @{version=1; settle_ms=2000; motion=$leaveFog} 'fog-fixture'
 Save-Json ([ordered]@{
@@ -76,22 +77,26 @@ function Capture([string]$Pack, [string]$Policy, [string]$Cue, [string]$Label, [
     & $binary.viewer.path --pack "$fixtures/$Pack-pack" --config "$out/$Policy.json" @flags *> "$out/$Label.log"
     if ($LASTEXITCODE) { throw "$Label exited $LASTEXITCODE" }
 }
-foreach ($side in 'left','right') {
-    Capture $side 'stock' 'optical-fixture' "$side-stock"
-    Capture $side 'zero-plane' 'optical-fixture' "$side-zero"
-    Capture $side 'one-plane' 'optical-fixture' "$side-one"
-    Capture $side 'two-planes' 'optical-fixture' "$side-two"
+if (!$FogOnly) {
+    foreach ($side in 'left','right') {
+        Capture $side 'stock' 'optical-fixture' "$side-stock"
+        Capture $side 'zero-plane' 'optical-fixture' "$side-zero"
+        Capture $side 'one-plane' 'optical-fixture' "$side-one"
+        Capture $side 'two-planes' 'optical-fixture' "$side-two"
+    }
+    Capture 'left' 'one-plane-fade' 'handoff-fixture' 'handoff'
 }
-Capture 'left' 'one-plane-fade' 'handoff-fixture' 'handoff'
 Capture 'fog' 'one-plane-fog-fade' 'fog-fixture' 'fog' -Fog
 $verify = Join-Path $PSScriptRoot 'validate_local_spot_fixture.py'
 $checks = [ordered]@{}
-python $verify $out *> "$out/visible-report.json"
-$checks.visible = $LASTEXITCODE
-python $verify $out --optical *> "$out/optical-report.json"
-$checks.optical = $LASTEXITCODE
-python $verify --fade-log "$out/handoff.log" --round-trip *> "$out/handoff-report.json"
-$checks.handoff = $LASTEXITCODE
+if (!$FogOnly) {
+    python $verify $out *> "$out/visible-report.json"
+    $checks.visible = $LASTEXITCODE
+    python $verify $out --optical *> "$out/optical-report.json"
+    $checks.optical = $LASTEXITCODE
+    python $verify --fade-log "$out/handoff.log" --round-trip *> "$out/handoff-report.json"
+    $checks.handoff = $LASTEXITCODE
+}
 python $verify --fog-log "$out/fog.log" *> "$out/fog-report.json"
 $checks.fog = $LASTEXITCODE
 Save-Json $checks 'validation-exits'
