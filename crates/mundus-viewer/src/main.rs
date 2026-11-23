@@ -621,22 +621,18 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         }
         (placements.world.clone(), Some(placements))
     };
-    if let Some(cut) = placements.as_ref().and_then(|startup| startup.cut.as_ref())
-        && cut.receipts.values().any(|room| !room.legacy_index_matches)
+    if placements
+        .as_ref()
+        .and_then(|startup| startup.cut.as_ref())
+        .and_then(|cut| cut.receipts.get(&index.spawn.space))
+        .is_some_and(|room| !room.legacy_index_matches)
     {
         if shadow_atlas_export.is_some() {
             return Err(
                 "legacy shadow atlas export cannot use changed effective placement pages".into(),
             );
         }
-        if let Some(ray) = &mut settings.ray_irradiance {
-            ray.disable_baked_far_sun();
-        }
         if let Some(lod) = &mut settings.static_shadow_lod
-            && cut
-                .receipts
-                .get(&index.spawn.space)
-                .is_some_and(|room| !room.legacy_index_matches)
             && lod.cooked_restore.take().is_some()
         {
             lod.cooked_c2_restore = None;

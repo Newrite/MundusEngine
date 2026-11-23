@@ -102,6 +102,7 @@ pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
 
 pub(super) struct Input {
     pub exact_shadow_pages: bool,
+    pub legacy_index_matches: bool,
     pub material: Option<AssetId<StandardMaterial>>,
     pub source: Arc<PlacementPages>,
     pub environment: Arc<super::environment::Environment>,
@@ -512,7 +513,8 @@ pub(super) fn update(
     let mut shared_slice = settings
         .prewarm_successor_pages
         .then(|| Slice::new(limit, Instant::now));
-    if settings.far_sun && source.terrain_layout().is_some() {
+    let legacy_index_matches = stream.accepts_legacy_placement_index(&pilot.space, &source);
+    if settings.far_sun && legacy_index_matches && source.terrain_layout().is_some() {
         let current = sun_owner.current(
             root,
             source.sun(),
@@ -747,6 +749,7 @@ pub(super) fn update(
     );
     state.ready = Some(Arc::new(Input {
         exact_shadow_pages: !plan.admission.coarse_page && captured.is_none(),
+        legacy_index_matches,
         material: plan.admission.material.unique(),
         draws: plan.admission.set.clone(),
         source: source.clone(),

@@ -487,7 +487,7 @@ pub struct Stream {
     vfs: Arc<Vfs>,
     delay: Duration,
     /// Installed once before streaming when startup opts particular rooms into resolved placements.
-    effective_placements: Option<BTreeMap<String, (Arc<PlacementPages>, [u8; 32])>>,
+    effective_placements: Option<BTreeMap<String, EffectivePlacementSource>>,
     inflight: Option<Load>,
     page_work: PageWork,
     pub(crate) placement_page_apply_budget: Duration,
@@ -523,11 +523,23 @@ pub struct Stream {
 pub(crate) struct StartupPlacementCut {
     vfs: Arc<Vfs>,
     world: Arc<mundus_world::WorldIndex>,
-    rooms: BTreeMap<String, (Arc<PlacementPages>, [u8; 32])>,
+    rooms: BTreeMap<String, EffectivePlacementSource>,
     pub(crate) receipts: BTreeMap<String, StartupPlacementReceipt>,
 }
 
 pub(crate) type StartupPlacementRooms = BTreeMap<String, BTreeSet<String>>;
+
+struct EffectivePlacementSource {
+    pages: Arc<PlacementPages>,
+    authority: [u8; 32],
+    legacy_index_matches: bool,
+}
+
+impl EffectivePlacementSource {
+    fn source(&self) -> (&Arc<PlacementPages>, [u8; 32]) {
+        (&self.pages, self.authority)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct StartupPlacementReceipt {
@@ -585,7 +597,14 @@ impl StartupPlacementCut {
                     legacy_index_matches,
                 },
             );
-            rooms.insert(id, (resolved.pages, resolved.authority));
+            rooms.insert(
+                id,
+                EffectivePlacementSource {
+                    pages: resolved.pages,
+                    authority: resolved.authority,
+                    legacy_index_matches,
+                },
+            );
         }
         Ok(Self {
             vfs,
@@ -600,7 +619,7 @@ impl StartupPlacementCut {
     }
 
     pub(crate) fn room(&self, space: &str) -> Option<(&Arc<PlacementPages>, [u8; 32])> {
-        self.rooms.get(space).map(|(pages, stamp)| (pages, *stamp))
+        self.rooms.get(space).map(EffectivePlacementSource::source)
     }
 }
 
@@ -1119,7 +1138,22 @@ impl Stream {
         self.effective_placements
             .as_ref()?
             .get(space)
-            .map(|(pages, stamp)| (pages, *stamp))
+            .map(EffectivePlacementSource::source)
+    }
+
+    /// A selected room may use legacy products only for its exact sealed
+    /// source with an equivalent index. Unselected rooms use ordinary VFS checks.
+    pub(crate) fn accepts_legacy_placement_index(
+        &self,
+        space: &str,
+        mounted: &Arc<PlacementPages>,
+    ) -> bool {
+        self.effective_placements
+            .as_ref()
+            .and_then(|rooms| rooms.get(space))
+            .is_none_or(|selected| {
+                Arc::ptr_eq(mounted, &selected.pages) && selected.legacy_index_matches
+            })
     }
 
     /// Only the exact currently published room snapshot can issue this authority.

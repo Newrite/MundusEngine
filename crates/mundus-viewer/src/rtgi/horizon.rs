@@ -13,7 +13,7 @@ pub(super) fn read(
     settings: &Settings,
     placement_read: u64,
 ) -> Vec<u8> {
-    if !settings.far_sun {
+    if !settings.far_sun || !input.legacy_index_matches {
         return Vec::new();
     }
     let (Some(coord), Some(layout), Some(sun), Some((terrain, _))) = (

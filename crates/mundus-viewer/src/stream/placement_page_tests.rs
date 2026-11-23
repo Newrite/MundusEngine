@@ -90,6 +90,9 @@ fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
         &pages
     ));
     assert_eq!(stream.mounted_placement_authority(&space), Some(authority));
+    assert!(!stream.accepts_legacy_placement_index(&space, &pages));
+    let ordinary = Arc::new(PlacementPages::read(&vfs, world, "observatory").unwrap());
+    assert!(stream.accepts_legacy_placement_index("observatory", &ordinary));
 }
 
 pub(super) fn cooked_viewer_material(
