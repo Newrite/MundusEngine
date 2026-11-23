@@ -16,6 +16,7 @@ use mundus_world::{
 };
 
 pub(crate) mod lighting;
+pub(crate) mod texture_retention;
 pub(crate) mod viewport_pick;
 
 struct PlacementSelection {

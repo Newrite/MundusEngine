@@ -199,7 +199,7 @@ fn restored_mask_hold_preserves_only_a_granted_current_tail_and_yields_to_the_ca
     let cap = |bytes| NonZeroU64::new(bytes).unwrap();
 
     textures.demands.clear();
-    textures.evict_unrequested(Some((&slots, cap(20))));
+    textures.evict_unrequested(Some((&slots, cap(20))), None);
     textures.schedule();
     assert_eq!(textures.confirmed_tail(0), Some(current));
     assert_eq!(textures.reserved(), 20);
@@ -241,9 +241,150 @@ fn restored_mask_hold_rejects_a_missing_role_small_grant_revoked_source_or_taint
             roles
                 .as_ref()
                 .map(|slots| (slots, NonZeroU64::new(grant).unwrap())),
+            None,
         );
         assert!(textures.confirmed_tail(0).is_none());
         assert_eq!(textures.retired[0].image, image);
+    }
+}
+
+fn confirm_next_texture(textures: &mut TextureStream, images: &mut Assets<Image>) {
+    textures.schedule();
+    await_read(textures);
+    textures.poll_jobs(images).unwrap();
+    textures.upload.as_mut().unwrap().stage.confirmed = Some(TextureId::new());
+    textures.poll_jobs(images).unwrap();
+}
+
+fn select_texture_room(
+    textures: &mut TextureStream,
+    source: (Entity, u64, u64),
+    bindings: impl IntoIterator<Item = (usize, AssetId<StandardMaterial>)>,
+) {
+    textures.room_textures.select(
+        Some(source),
+        bindings
+            .into_iter()
+            .map(|(slot, material)| (slot, true, material)),
+        &mut textures.resident,
+    );
+}
+
+fn retain_at<'a>(
+    seconds: u64,
+    materials: &'a Assets<StandardMaterial>,
+    retained_bytes: u64,
+) -> Option<RetentionFrame<'a>> {
+    Some(RetentionFrame {
+        settings: TextureRetention {
+            recent_ms: 10_000,
+            retained_bytes,
+            color_baseline_max_edge: 2,
+        },
+        now: Duration::from_secs(seconds),
+        materials,
+    })
+}
+
+#[test]
+fn ordinary_texture_cut_preserves_exact_ids_without_synthetic_demand_or_reads() {
+    let (_dir, mut textures) = scheduler(true, 200, &[0]);
+    let mut images = Assets::default();
+    let mut materials = Assets::default();
+    let material = materials.add(StandardMaterial::default());
+    let room = World::new().spawn_empty().id();
+    select_texture_room(&mut textures, (room, 0, 0), [(0, material.id())]);
+    confirm_next_texture(&mut textures, &mut images);
+    textures.mark_current_textures(Duration::ZERO);
+    let original = textures.confirmed_tail(0).unwrap();
+    textures.demands.clear();
+
+    textures.evict_unrequested(None, retain_at(8, &materials, 84));
+    textures.schedule();
+    assert!(textures.demands.is_empty());
+    assert!(textures.read.is_none() && textures.upload.is_none());
+    assert_eq!(textures.confirmed_tail(0), Some(original));
+    assert_eq!(textures.reserved(), 84);
+
+    textures.demands.entry(0).or_default().add(true, 4, 0);
+    textures.evict_unrequested(None, retain_at(8, &materials, 84));
+    textures.schedule();
+    assert_eq!(textures.confirmed_tail(0), Some(original));
+    assert!(textures.read.is_none() && textures.upload.is_none());
+
+    textures.demands.clear();
+    textures.evict_unrequested(None, retain_at(10, &materials, 84));
+    assert!(textures.confirmed_tail(0).is_none());
+    assert_eq!(textures.retired[0].image, original.0);
+    textures.schedule();
+    assert!(textures.read.is_none());
+}
+
+#[test]
+fn ordinary_texture_pressure_releases_coldest_and_waits_for_the_physical_grant() {
+    let (_dir, mut textures) = scheduler(false, 112, &[1, 1, 0]);
+    let mut images = Assets::default();
+    let mut materials = Assets::default();
+    let material = materials.add(StandardMaterial::default());
+    let room = World::new().spawn_empty().id();
+    select_texture_room(
+        &mut textures,
+        (room, 0, 0),
+        [(0, material.id()), (1, material.id())],
+    );
+    confirm_next_texture(&mut textures, &mut images);
+    textures.mark_current_textures(Duration::ZERO);
+    confirm_next_texture(&mut textures, &mut images);
+    textures.demands.remove(&0);
+    textures.mark_current_textures(Duration::from_secs(9));
+    let recent = textures.confirmed_tail(1).unwrap();
+    textures.demands.remove(&1);
+    textures.evict_unrequested(None, retain_at(10, &materials, 40));
+
+    textures.schedule();
+    assert!(textures.confirmed_tail(0).is_none());
+    assert_eq!(textures.confirmed_tail(1), Some(recent));
+    assert_eq!(textures.reserved(), 40);
+    textures.schedule();
+    assert!(textures.read.is_none());
+    textures.retired.clear(); // The renderer acknowledged the release.
+    textures.schedule();
+    assert_eq!(textures.read.as_ref().unwrap().tier.mip, 0);
+    assert_eq!(textures.reserved(), 104);
+}
+
+#[test]
+fn ordinary_texture_baseline_requires_current_opaque_role_and_source_bytes() {
+    for (changed_alpha, changed_room, changed_bytes) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (_dir, mut textures) = scheduler(false, 112, &[1]);
+        let mut images = Assets::default();
+        let mut materials = Assets::default();
+        let material = materials.add(StandardMaterial::default());
+        let room = World::new().spawn_empty().id();
+        select_texture_room(&mut textures, (room, 0, 0), [(0, material.id())]);
+        confirm_next_texture(&mut textures, &mut images);
+        textures.mark_current_textures(Duration::ZERO);
+        let original = textures.confirmed_tail(0).unwrap();
+        textures.demands.clear();
+        if changed_alpha {
+            materials.get_mut(&material).unwrap().alpha_mode = AlphaMode::Mask(0.45);
+        }
+        if changed_room {
+            select_texture_room(&mut textures, (room, 1, 1), [(0, material.id())]);
+        }
+        if changed_bytes {
+            textures.taint_authored_image(original.0);
+        }
+        textures.evict_unrequested(None, retain_at(10, &materials, 20));
+        textures.schedule();
+        let expected = !(changed_alpha || changed_room || changed_bytes);
+        assert_eq!(textures.confirmed_tail(0), expected.then_some(original));
+        assert!(textures.read.is_none() && textures.upload.is_none());
     }
 }
 

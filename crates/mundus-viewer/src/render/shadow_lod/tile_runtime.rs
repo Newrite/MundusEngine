@@ -109,11 +109,7 @@ fn install_early_receiver(
     )))
     .add_systems(
         PostUpdate,
-        (
-            crate::geometry::track_authored_mesh_changes,
-            crate::texture::track_authored_image_changes,
-        )
-            .after(bevy::asset::AssetEventSystems),
+        crate::geometry::track_authored_mesh_changes.after(bevy::asset::AssetEventSystems),
     );
     early::install(app.sub_app_mut(RenderApp), settings, receiver, restored);
 }

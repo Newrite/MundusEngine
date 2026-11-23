@@ -1,5 +1,6 @@
 pub(crate) mod lighting;
 pub(crate) mod quality;
+pub(crate) mod texture_retention;
 
 use bevy::{
     camera::{Exposure, PerspectiveProjection},
@@ -69,6 +70,8 @@ pub struct Overrides {
     pub texture: BudgetOverrides,
     #[serde(deserialize_with = "specified")]
     pub texture_read_ahead: Option<bool>,
+    #[serde(deserialize_with = "optional_object")]
+    texture_retention: Option<texture_retention::TextureRetention>,
     #[serde(deserialize_with = "specified")]
     pub static_mesh_batch_gpu_bytes: Option<u64>,
     #[serde(deserialize_with = "specified")]
@@ -610,6 +613,7 @@ pub struct Settings {
     pub placement_page_jobs: usize,
     pub texture: Budgets,
     pub texture_read_ahead: bool,
+    pub texture_retention: Option<texture_retention::TextureRetention>,
     pub mesh: Budgets,
     pub terrain: Budgets,
     pub terrain_coarse_jobs: usize,
@@ -709,6 +713,7 @@ impl Overrides {
                 .texture_read_ahead
                 .or(file.texture_read_ahead)
                 .unwrap_or(true),
+            texture_retention: self.texture_retention.or(file.texture_retention),
             mesh: self.mesh.resolve(file.mesh),
             mesh_schedule_budget_us: self
                 .mesh_schedule_budget_us
