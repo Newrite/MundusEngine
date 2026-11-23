@@ -217,7 +217,7 @@ pub(super) fn install(app: &mut App) {
 fn view(world: &World, (main, sun): (Entity, Entity)) -> Option<ShadowOverlayView> {
     let entity = world.resource::<StaticMeshShadowLods>().prepared_view()?;
     let view = ShadowOverlayView::current(world, entity)?;
-    (super::owned_fourth_cascade(view.retained, main, sun)
+    (super::super::owned_fourth_cascade(view.retained, main, sun)
         && !static_shadow_depth_queued(world, &view))
     .then_some(view)
 }
