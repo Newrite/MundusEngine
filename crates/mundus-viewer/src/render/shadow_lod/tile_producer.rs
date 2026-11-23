@@ -1,13 +1,12 @@
 //! Render warmed cooked caster ranges into an independently owned depth array.
 
 use super::{
-    tile_arena::MeshVariant,
     tile_atlas::{AtlasLayout, LightDepthRange, StageUnavailable, TileStage},
     tile_atlas_gpu::{EncodedTile, StaticTileAtlas, TileCapture},
     tile_coverage::{ReceiverFootprint, TileCoord, WorldBounds},
     tile_draws::{DispatchCapacity, DispatchCursor, TileCasterBatches, TileDispatch},
     tile_pages::{CalibratedTileCost, PageRevision, Pending},
-    tile_payload::{CasterAlpha, CasterGeometry},
+    tile_payload::CasterAlpha,
     tile_pipeline::{compact_pipeline, depth_pipeline},
     tile_receiver::ReceiverTable,
     tile_timing::{TileCosts, TileTiming},
@@ -137,9 +136,9 @@ impl PackedTileProducer {
         let materials = prepare_material_bindings(raw, queue, &depth, arena)?;
         for &id in arena.pages.keys() {
             let (request, packet) = arena.payloads.request_draws(id)?;
-            if packet.groups.iter().any(|group| !materials.contains_key(&group.key.alpha)
-                || !matches!(group.key.geometry, CasterGeometry::Mesh(slot) if arena.mesh(MeshVariant::full_detail(slot)).is_some()))
-            {
+            if packet.groups.iter().any(|group| {
+                !materials.contains_key(&group.key.alpha) || arena.caster_mesh(group.key).is_none()
+            }) {
                 return None;
             }
             let masked = packet
@@ -152,8 +151,8 @@ impl PackedTileProducer {
                 .confirm_draws(
                     request,
                     PageRevision {
-                        draw_generation: 1,
-                        alpha_generation: masked.then_some(1),
+                        draw_generation: generation,
+                        alpha_generation: masked.then_some(generation),
                     },
                 )
                 .ok()?;
@@ -547,12 +546,7 @@ impl PackedTileProducer {
         )?
         .dispatch(
             |id| arena.pages.get(&id).cloned(),
-            |key| {
-                let CasterGeometry::Mesh(slot) = key.geometry else {
-                    return None;
-                };
-                Some(arena.mesh(MeshVariant::full_detail(slot))?.index_count)
-            },
+            |key| Some(arena.caster_mesh(key)?.index_count),
         )
     }
 
@@ -697,10 +691,10 @@ impl PackedTileProducer {
             pass.set_pipeline(&self.depth);
             pass.set_bind_group(0, &raster_group, &[]);
             for (i, draw) in dispatch.draws.iter().enumerate() {
-                let CasterGeometry::Mesh(slot) = draw.key.geometry else {
-                    return false;
-                };
-                let Some(mesh) = arena.mesh(MeshVariant::full_detail(slot)) else {
+                let Some(mesh) = arena
+                    .caster_mesh(draw.key)
+                    .filter(|mesh| mesh.index_count == draw.index_count)
+                else {
                     return false;
                 };
                 pass.set_bind_group(1, &self.materials[&draw.key.alpha], &[]);
@@ -793,17 +787,34 @@ fn prepare_material_bindings(
     });
     let mut materials = BTreeMap::new();
     for key in keys {
-        let (texture, cutoff) = match key {
-            CasterAlpha::Opaque => (&solid, -1.),
+        let (texture, cutoff, base_mip_level, mip_level_count) = match key {
+            CasterAlpha::Opaque => (&solid, -1., 0, None),
+            CasterAlpha::Mask { cutoff, .. } if arena.masked.is_some() => {
+                let mask = arena.masked.as_ref().filter(|mask| mask.key.alpha == key)?;
+                let texture =
+                    arena.alpha_tail(mask.texture, mask.base_mip, &mask.tail, mask.digest)?;
+                (
+                    &**texture,
+                    f32::from_bits(cutoff),
+                    mask.base_mip,
+                    Some(mask.tail.mip_count),
+                )
+            }
             CasterAlpha::Mask { texture, cutoff } => (
                 match texture {
                     Some(slot) => &**arena.alpha_texture(slot)?,
                     None => &solid,
                 },
                 f32::from_bits(cutoff),
+                0,
+                None,
             ),
         };
-        let view = texture.create_view(&Default::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level,
+            mip_level_count,
+            ..Default::default()
+        });
         let params = init(
             device,
             "mundus.lighting/shadow/material_cutoff",

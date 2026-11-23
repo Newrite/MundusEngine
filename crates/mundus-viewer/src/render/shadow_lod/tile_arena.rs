@@ -4,10 +4,11 @@ use super::{
     tile_coverage::{TileGrid, WorldBounds},
     tile_geometry::{caster_instance, local_caster_bounds},
     tile_payload::{
-        CasterAlpha, CasterGeometry, OpaqueCasters, PayloadError, ShadowPagePayloads,
-        ShadowPageSource,
+        CasterAlpha, CasterGeometry, CasterKey, MaskedCasterPage, OpaqueCasters, PayloadError,
+        ShadowPagePayloads, ShadowPageSource,
     },
 };
+use crate::config::MaskedShadowReplacement;
 use mundus_world::{MeshGeometry, MipTail, PlacementPageId, PlacementPages, TextureLayout};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -101,9 +102,49 @@ pub struct CasterArenaUpload {
     pub meshes: BTreeMap<MeshVariant, MeshUpload>,
     pub alpha: BTreeMap<usize, AlphaUpload>,
     pub pose_count: u32,
-    pub opaque_depth: Option<[f64; 2]>,
+    pub caster_depth: Option<[f64; 2]>,
+    pub(super) masked: Option<MaskedTileProfile>,
     pub body_bytes: u64,
     pub provenance_bytes: u64,
+}
+
+/// The immutable raster inputs used to publish every tile of the masked cohort.
+pub(super) struct MaskedTileProfile {
+    pub key: CasterKey,
+    pub mesh: MeshVariant,
+    pub texture: usize,
+    pub base_mip: u32,
+    pub tail: MipTail,
+    pub digest: blake3::Hash,
+}
+
+impl MaskedTileProfile {
+    fn resolve(source: &ShadowPageSource, profile: &MaskedShadowReplacement) -> Option<Self> {
+        let key = source.masked_key()?;
+        let CasterGeometry::Mesh(slot) = key.geometry else {
+            return None;
+        };
+        let CasterAlpha::Mask {
+            texture: Some(texture),
+            ..
+        } = key.alpha
+        else {
+            return None;
+        };
+        let asset = source.world().textures.get(texture)?;
+        Some(Self {
+            key,
+            mesh: MeshVariant {
+                slot,
+                level: profile.mesh_level,
+                paired_indices: false,
+            },
+            texture,
+            base_mip: profile.base_mip,
+            tail: TextureLayout::new(asset.width, asset.height)?.tail(profile.base_mip)?,
+            digest: blake3::Hash::from_hex(&profile.mip_digest).ok()?,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -129,17 +170,45 @@ pub fn build_caster_upload(
     limits: ArenaLimits,
     variants: &[MeshVariantRequest],
     opaque: Option<OpaqueCasters<'_>>,
+    masked: Option<&MaskedShadowReplacement>,
     cancel: &AtomicBool,
 ) -> Result<CasterArenaUpload, ArenaError> {
     let source = ShadowPageSource::from_pages(placements.clone())?;
-    let opaque_only = opaque.is_some();
-    let source = if let Some(casters) = opaque {
-        source.only_opaque_meshes(casters)
+    let closed_cohort = masked.is_some() || opaque.is_some();
+    let (source, masked) = if let Some(profile) = masked {
+        let pages = profile
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.page,
+                    MaskedCasterPage {
+                        digest: group.page_digest.clone(),
+                        ordinals: group.ordinals.clone(),
+                    },
+                )
+            })
+            .collect();
+        let source = source.only_masked_mesh(
+            &profile.mesh_id,
+            &profile.texture_id,
+            profile.cutoff,
+            pages,
+        )?;
+        let selected =
+            MaskedTileProfile::resolve(&source, profile).ok_or(ArenaError::UnavailableCaster)?;
+        (source, Some(selected))
+    } else if let Some(casters) = opaque {
+        (source.only_opaque_meshes(casters), None)
     } else {
-        source
+        (source, None)
     };
-    let mut payloads =
-        source.catalog(grid.clone(), apron, limits.tile_links, limits.packet_bytes)?;
+    let selection_bytes = source.masked_selection_bytes();
+    let packet_limit = limits
+        .packet_bytes
+        .checked_sub(selection_bytes)
+        .ok_or(ArenaError::Capacity)?;
+    let mut payloads = source.catalog(grid.clone(), apron, limits.tile_links, packet_limit)?;
     let variants = variants
         .iter()
         .filter_map(|request| {
@@ -160,7 +229,7 @@ pub fn build_caster_upload(
     let mut alpha_receipt_slots = BTreeSet::new();
     let mut body = limits.body_bytes;
     let mut pose_count = 0_u32;
-    let mut opaque_depth: Option<[f64; 2]> = None;
+    let mut caster_depth: Option<[f64; 2]> = None;
     for descriptor in placements.pages() {
         if cancel.load(Ordering::Acquire) {
             return Err(ArenaError::Cancelled);
@@ -170,7 +239,7 @@ pub fn build_caster_upload(
         }
         let id = descriptor.id;
         let request = payloads.request(id).ok_or(ArenaError::UnavailableCaster)?;
-        let packet = source.prepare(request, limits.body_bytes, limits.packet_bytes)?;
+        let packet = source.prepare(request, limits.body_bytes, packet_limit)?;
         if packet.unresolved != 0 {
             return Err(ArenaError::UnavailableCaster);
         }
@@ -191,7 +260,7 @@ pub fn build_caster_upload(
             } = group.key.alpha
             {
                 alpha_slots.insert(texture);
-                if variants.iter().any(|variant| variant.slot == mesh) {
+                if masked.is_some() || variants.iter().any(|variant| variant.slot == mesh) {
                     alpha_receipt_slots.insert(texture);
                 }
             }
@@ -199,7 +268,7 @@ pub fn build_caster_upload(
                 .ok_or(ArenaError::UnavailableCaster)?;
             for &pose in &packet.poses[group.instances.clone()] {
                 let caster = caster_instance(local, pose).ok_or(ArenaError::UnavailableCaster)?;
-                if opaque_only {
+                if closed_cohort {
                     let bounds = WorldBounds::new(
                         caster.bounds.low.map(f64::from),
                         caster.bounds.high.map(f64::from),
@@ -208,8 +277,8 @@ pub fn build_caster_upload(
                     let [low, high] = grid
                         .projected_depth(bounds)
                         .map_err(|_| ArenaError::UnavailableCaster)?;
-                    opaque_depth = Some(
-                        opaque_depth
+                    caster_depth = Some(
+                        caster_depth
                             .map_or([low, high], |[min, max]| [min.min(low), max.max(high)]),
                     );
                 }
@@ -243,15 +312,21 @@ pub fn build_caster_upload(
             return Err(ArenaError::Cancelled);
         }
         let asset = &source.world().meshes[slot];
-        let level = asset.lods.first().ok_or(ArenaError::UnavailableCaster)?;
+        let variant = masked
+            .as_ref()
+            .map_or(MeshVariant::full_detail(slot), |profile| profile.mesh);
+        let level = asset
+            .lods
+            .get(variant.level)
+            .ok_or(ArenaError::UnavailableCaster)?;
         let vertex_bytes = u64::from(level.vertices) * 20;
         let index_bytes = u64::from(level.indices) * 4;
         charge(&mut body, vertex_bytes + index_bytes)?;
         let read_limit = asset.byte_len().ok_or(ArenaError::UnavailableCaster)?;
-        let cooked = source.read_mesh(slot, read_limit)?;
-        meshes.insert(MeshVariant::full_detail(slot), pack_mesh(cooked));
+        let cooked = source.read_mesh_level(slot, variant.level, read_limit)?;
+        meshes.insert(variant, pack_mesh(cooked));
     }
-    let packet_available = limits.packet_bytes.saturating_sub(payloads.bytes());
+    let packet_available = packet_limit.saturating_sub(payloads.bytes());
     let mut packet_remaining = packet_available;
     let mut alpha = BTreeMap::new();
     for slot in alpha_slots {
@@ -281,6 +356,14 @@ pub fn build_caster_upload(
         } else {
             None
         };
+        if let Some(mask) = &masked
+            && mask.texture == slot
+            && receipts
+                .as_ref()
+                .is_none_or(|digests| !digests.matches(mask.base_mip, &mask.tail, mask.digest))
+        {
+            return Err(ArenaError::UnavailableCaster);
+        }
         alpha.insert(
             slot,
             AlphaUpload {
@@ -344,9 +427,10 @@ pub fn build_caster_upload(
         meshes,
         alpha,
         pose_count,
-        opaque_depth,
+        caster_depth,
+        masked,
         body_bytes: limits.body_bytes - body,
-        provenance_bytes: packet_available - packet_remaining,
+        provenance_bytes: selection_bytes + packet_available - packet_remaining,
     })
 }
 

@@ -391,6 +391,18 @@ impl MeshStream {
             .map(|loaded| loaded.mesh.id())
     }
 
+    pub(crate) fn confirmed_shadow_level(&self, id: &str, level: usize) -> Option<AssetId<Mesh>> {
+        let slot = *self.slots.get(id)?;
+        let tier = Tier { slot, level };
+        self.confirmed(tier)
+            .or_else(|| {
+                self.shadow
+                    .confirmed(slot)
+                    .filter(|loaded| loaded.allocation.tier == tier)
+            })
+            .map(|loaded| loaded.mesh.id())
+    }
+
     /// Confirmed logical tiers for a one-shot join against the actual shadow draw.
     pub(crate) fn shadow_capture_tiers(
         &self,

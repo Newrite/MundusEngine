@@ -10,7 +10,13 @@ use super::{
     tile_transfer::WriteBudget,
     tile_upload::{ArenaUploader, CasterArena},
 };
-use crate::{Pilot, config::CookedShadowUpload, stream::Stream};
+use crate::{
+    Pilot,
+    config::{CookedShadowUpload, MaskedShadowReplacement},
+    geometry::MeshStream,
+    stream::Stream,
+    texture::TextureStream,
+};
 use bevy::{
     core_pipeline::{Core3d, Core3dSystems},
     diagnostic::FrameCount,
@@ -32,11 +38,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "tile_runtime_masked.rs"]
+mod masked;
 #[path = "tile_runtime_optics.rs"]
 mod optics;
 
-pub(super) fn install(app: &mut App, settings: CookedShadowUpload, mesh_ids: &[String]) {
-    app.insert_resource(Build::new(settings, mesh_ids.into()))
+pub(super) fn install(
+    app: &mut App,
+    settings: CookedShadowUpload,
+    mesh_ids: &[String],
+    masked: Option<MaskedShadowReplacement>,
+) {
+    let masked = masked.map(Arc::new);
+    app.insert_resource(Build::new(settings, mesh_ids.into(), masked.clone()))
         .add_systems(Update, prepare_scene);
     app.sub_app_mut(RenderApp)
         .insert_resource(Upload {
@@ -69,7 +83,7 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload, mesh_ids: &[S
             .add_systems(Core3d, private_raster.before(Core3dSystems::MainPass));
     }
     if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver) {
-        optics::install(app.sub_app_mut(RenderApp), receiver);
+        optics::install(app.sub_app_mut(RenderApp), receiver, masked);
     }
 }
 
@@ -77,11 +91,14 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload, mesh_ids: &[S
 struct Scene {
     room: Entity,
     placements: Arc<PlacementPages>,
+    masked: Option<masked::Owners>,
 }
 
 impl PartialEq for Scene {
     fn eq(&self, other: &Self) -> bool {
-        self.room == other.room && Arc::ptr_eq(&self.placements, &other.placements)
+        self.room == other.room
+            && Arc::ptr_eq(&self.placements, &other.placements)
+            && self.masked == other.masked
     }
 }
 
@@ -89,6 +106,7 @@ impl PartialEq for Scene {
 struct Build {
     settings: CookedShadowUpload,
     mesh_ids: Arc<[String]>,
+    masked: Option<Arc<MaskedShadowReplacement>>,
     wanted: Option<Scene>,
     attempted: Option<Scene>,
     job: Option<Job>,
@@ -100,10 +118,15 @@ struct Build {
 }
 
 impl Build {
-    fn new(settings: CookedShadowUpload, mesh_ids: Arc<[String]>) -> Self {
+    fn new(
+        settings: CookedShadowUpload,
+        mesh_ids: Arc<[String]>,
+        masked: Option<Arc<MaskedShadowReplacement>>,
+    ) -> Self {
         Self {
             settings,
             mesh_ids,
+            masked,
             wanted: None,
             attempted: None,
             job: None,
@@ -127,6 +150,8 @@ fn prepare_scene(
     surface: Option<Res<Surface>>,
     pilot: Res<Pilot>,
     stream: Res<Stream>,
+    geometry: Res<MeshStream>,
+    textures: Res<TextureStream>,
     transforms: Query<&GlobalTransform>,
     mut build: ResMut<Build>,
 ) {
@@ -146,9 +171,36 @@ fn prepare_scene(
         {
             return Err("room transform is outside the fixed world atlas");
         }
+        let masked = if let Some(profile) = &build.masked {
+            let eye = build.eye.ok_or("masked C3 camera missing")?;
+            let pages = stream
+                .cooked_shadow_pages(&pilot.space, room, placements, eye)
+                .ok_or("masked C3 source pages are not prepared")?;
+            let allowance = build
+                .settings
+                .raster
+                .and_then(|raster| raster.receiver)
+                .ok_or("masked C3 receiver missing")?
+                .membership_budget_us
+                .get();
+            Some(
+                masked::Owners::capture(
+                    profile,
+                    placements,
+                    &pages,
+                    &geometry,
+                    &textures,
+                    Instant::now() + Duration::from_micros(u64::from(allowance)),
+                )
+                .ok_or("masked C3 mesh, mip tail or page owner is not current")?,
+            )
+        } else {
+            None
+        };
         let scene = Scene {
             room,
             placements: placements.clone(),
+            masked,
         };
         if sun.is_none() && build.wanted.as_ref() != Some(&scene) {
             return Err("no exterior sun");
@@ -220,6 +272,7 @@ fn prepare_scene(
         .and_then(|raster| raster.receiver)
         .filter(|receiver| receiver.replace_stock_c3);
     let mesh_ids = build.mesh_ids.clone();
+    let masked = build.masked.clone();
     let task = IoTaskPool::get().spawn(async move {
         let grid = TileGrid::new(
             direction,
@@ -244,6 +297,7 @@ fn prepare_scene(
                     .replacement_pages
                     .map(|bounds| [bounds.min, bounds.max]),
             }),
+            masked.as_deref(),
             &worker_cancel,
         )
     });

@@ -8,9 +8,14 @@ use super::{
         tile_optics::{far_receiver_corners, receiver_guard},
         tile_receiver::ReceiverTable,
     },
-    Upload,
+    Upload, masked,
 };
-use crate::{config::CookedShadowReceiver, geometry::MeshStream, stream::Stream};
+use crate::{
+    config::{CookedShadowReceiver, MaskedShadowReplacement},
+    geometry::MeshStream,
+    stream::Stream,
+    texture::TextureStream,
+};
 use bevy::{
     app::SubApp,
     camera::MainPassResolutionOverride,
@@ -50,7 +55,12 @@ use std::{
 #[path = "tile_runtime_stock.rs"]
 mod stock;
 
-pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
+pub(super) fn install(
+    render_app: &mut SubApp,
+    policy: CookedShadowReceiver,
+    masked_profile: Option<Arc<MaskedShadowReplacement>>,
+) {
+    let masked = masked_profile.is_some();
     render_app.insert_resource(Optics {
         policy,
         dummy: None,
@@ -60,6 +70,8 @@ pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
         retiring: None,
         rejected: None,
         claims: CookedGroupProofs::default(),
+        masked_profile,
+        masked_claims: None,
         capture_views: [None, None],
         capture_atlas: None,
         stock_resolve: None,
@@ -72,6 +84,24 @@ pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
     if policy.replace_stock_c3 {
         render_app.add_systems(RenderStartup, stock::init);
     }
+    if masked {
+        render_app.add_systems(
+            Render,
+            prepare_stock
+                .after(super::super::PrepareShadowLods)
+                .after(super::super::prepare_paired)
+                .before(RenderSystems::Render),
+        );
+    } else {
+        render_app.add_systems(
+            Render,
+            prepare_comparison
+                .in_set(RenderSystems::PrepareBindGroups)
+                .after(PrepareStaticMeshInstances)
+                .after(prepare_preprocess_bind_groups)
+                .before(prepare_mesh_view_bind_groups),
+        );
+    }
     render_app.add_systems(ExtractSchedule, collect_claims.after(super::extract));
     render_app.add_systems(
         Render,
@@ -82,11 +112,6 @@ pub(super) fn install(render_app: &mut SubApp, policy: CookedShadowReceiver) {
             request_retained_phases
                 .after(RenderSystems::PhaseSort)
                 .before(RenderSystems::PrepareResourcesBatchPhases),
-            prepare_comparison
-                .in_set(RenderSystems::PrepareBindGroups)
-                .after(PrepareStaticMeshInstances)
-                .after(prepare_preprocess_bind_groups)
-                .before(prepare_mesh_view_bind_groups),
         ),
     );
     render_app.add_systems(
@@ -107,6 +132,8 @@ struct Optics {
     retiring: Option<Retiring>,
     rejected: Option<&'static str>,
     claims: CookedGroupProofs,
+    masked_profile: Option<Arc<MaskedShadowReplacement>>,
+    masked_claims: Option<masked::Claims>,
     resolve_rigid: bool,
     capture_views: [Option<RetainedViewEntity>; 2],
     capture_atlas: Option<(u64, TextureId)>,
@@ -118,11 +145,14 @@ struct Optics {
 fn collect_claims(
     stream: Extract<Res<Stream>>,
     geometry: Extract<Res<MeshStream>>,
+    textures: Extract<Res<TextureStream>>,
     instances: Extract<Query<&StaticMeshInstances>>,
+    masked_instances: Extract<Query<(&StaticMeshInstances, &Mesh3d)>>,
     upload: Res<Upload>,
     mut lane: ResMut<Optics>,
 ) {
     lane.claims.suspend();
+    lane.masked_claims = None;
     let (Some(arena), Some(scene), Some(eye), Some(producer)) = (
         &upload.resident,
         &upload.wanted,
@@ -142,6 +172,21 @@ fn collect_claims(
     let memory_budget = spare - 2 * capture_bytes(spare) as u64;
     let time_budget = Duration::from_micros(u64::from(lane.policy.membership_budget_us.get()));
     let start = Instant::now();
+    if let Some(profile) = &lane.masked_profile {
+        lane.masked_claims = scene.masked.as_ref().and_then(|owners| {
+            masked::Claims::collect(
+                profile,
+                owners,
+                &pages,
+                &geometry,
+                &textures,
+                &masked_instances,
+                arena,
+                start + time_budget,
+            )
+        });
+        return;
+    }
     lane.claims.publish(
         (producer.identity().0, eye),
         &pages,
@@ -171,7 +216,7 @@ fn request_retained_phases(world: &mut World) {
         if lane.capture_atlas != Some(upload.producer.as_ref()?.identity())
             || upload.current_rays.is_none()
             || upload.current_rays != upload.projected_rays
-            || lane.claims.count() == 0
+            || (lane.claims.count() == 0 && lane.masked_claims.is_none())
         {
             return None;
         }
@@ -183,6 +228,7 @@ fn request_retained_phases(world: &mut World) {
         let bins = lane
             .claims
             .confirmed_meshes()
+            .chain(lane.masked_claims.iter().flat_map(|claims| claims.meshes()))
             .map(|mesh| ShadowBinKey {
                 asset_id: mesh.untyped(),
             })
@@ -346,6 +392,12 @@ fn prepare_comparison(world: &mut World) {
                 );
             }
         }
+    }
+}
+
+fn prepare_stock(world: &mut World) {
+    if let Some(eye) = world.resource::<Optics>().eye {
+        stock::prepare(world, eye);
     }
 }
 

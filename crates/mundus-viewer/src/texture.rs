@@ -273,19 +273,22 @@ impl TextureStream {
     /// Capture-only provenance from the same publication used by material binding.
     pub(crate) fn shadow_tails(&self) -> impl Iterator<Item = (&str, ResidentShadowTail)> {
         self.resident.keys().filter_map(|&slot| {
-            let (image, texture, base_mip) = self.confirmed_tail(slot)?;
-            let source = &self.metadata[slot];
             Some((
-                source.asset.id.as_str(),
-                ResidentShadowTail {
-                    slot,
-                    image,
-                    texture,
-                    base_mip,
-                    tail: source.layout.tail(base_mip)?,
-                    digest: self.resident.get(&slot)?.digest,
-                },
+                self.metadata.get(slot)?.asset.id.as_str(),
+                self.shadow_tail(slot)?,
             ))
+        })
+    }
+
+    pub(crate) fn shadow_tail(&self, slot: usize) -> Option<ResidentShadowTail> {
+        let (image, texture, base_mip) = self.confirmed_tail(slot)?;
+        Some(ResidentShadowTail {
+            slot,
+            image,
+            texture,
+            base_mip,
+            tail: self.metadata.get(slot)?.layout.tail(base_mip)?,
+            digest: self.resident.get(&slot)?.digest,
         })
     }
 

@@ -61,6 +61,7 @@ pub struct ShadowPageSource {
     identity: Arc<()>,
     packed_digest: [u8; 32],
     opaque: Option<OpaqueCasterSlots>,
+    masked: Option<MaskedCasterSlots>,
 }
 
 pub(super) struct OpaqueCasters<'a> {
@@ -71,6 +72,16 @@ pub(super) struct OpaqueCasters<'a> {
 struct OpaqueCasterSlots {
     meshes: BTreeSet<usize>,
     pages: Option<[[i128; 2]; 2]>,
+}
+
+pub(super) struct MaskedCasterPage {
+    pub digest: String,
+    pub ordinals: Vec<usize>,
+}
+
+struct MaskedCasterSlots {
+    key: CasterKey,
+    pages: BTreeMap<PlacementPageId, MaskedCasterPage>,
 }
 
 impl ShadowPageSource {
@@ -152,6 +163,7 @@ impl ShadowPageSource {
             identity: Arc::new(()),
             packed_digest,
             opaque: None,
+            masked: None,
         })
     }
 
@@ -170,6 +182,70 @@ impl ShadowPageSource {
         self
     }
 
+    pub(super) fn only_masked_mesh(
+        mut self,
+        mesh: &str,
+        texture: &str,
+        cutoff: f32,
+        pages: BTreeMap<PlacementPageId, MaskedCasterPage>,
+    ) -> Result<Self, PayloadError> {
+        let descriptors = self.placements().pages();
+        if pages.iter().any(|(id, selected)| {
+            descriptors
+                .binary_search_by_key(id, |page| page.id)
+                .ok()
+                .is_none_or(|index| {
+                    let descriptor = &descriptors[index];
+                    descriptor.payload_digest() != selected.digest
+                        || selected
+                            .ordinals
+                            .last()
+                            .is_none_or(|&last| last >= descriptor.placement_count)
+                })
+        }) {
+            return Err(PayloadError::InvalidDescriptor);
+        }
+        let mesh = self
+            .world
+            .meshes
+            .iter()
+            .position(|asset| asset.id == mesh && asset.skin.is_none())
+            .ok_or(PayloadError::InvalidDescriptor)?;
+        let texture = self
+            .world
+            .textures
+            .iter()
+            .position(|asset| asset.id == texture)
+            .ok_or(PayloadError::InvalidDescriptor)?;
+        self.masked = Some(MaskedCasterSlots {
+            key: CasterKey {
+                geometry: CasterGeometry::Mesh(mesh),
+                alpha: CasterAlpha::Mask {
+                    cutoff: cutoff.to_bits(),
+                    texture: Some(texture),
+                },
+            },
+            pages,
+        });
+        Ok(self)
+    }
+
+    pub(super) fn masked_key(&self) -> Option<CasterKey> {
+        self.masked.as_ref().map(|mask| mask.key)
+    }
+
+    pub(super) fn masked_selection_bytes(&self) -> u64 {
+        self.masked.as_ref().map_or(0, |mask| {
+            mask.pages.values().fold(0_u64, |bytes, group| {
+                let descriptor = (size_of::<PlacementPageId>() + size_of::<MaskedCasterPage>()) * 3;
+                bytes
+                    .saturating_add(descriptor as u64)
+                    .saturating_add(group.digest.len() as u64)
+                    .saturating_add(size_of_val(group.ordinals.as_slice()) as u64)
+            })
+        })
+    }
+
     fn includes(&self, key: CasterKey) -> bool {
         self.opaque.as_ref().is_none_or(|caster| {
             matches!(
@@ -181,6 +257,9 @@ impl ShadowPageSource {
     }
 
     pub(super) fn includes_page(&self, page: &PlacementPage) -> bool {
+        if let Some(mask) = &self.masked {
+            return mask.pages.contains_key(&page.id);
+        }
         self.opaque.as_ref().is_none_or(|caster| {
             caster.pages.is_none_or(|[min, max]| {
                 (0..2).all(|axis| (min[axis]..=max[axis]).contains(&page.id.cell[axis]))
@@ -229,10 +308,14 @@ impl ShadowPageSource {
             .pages()
             .iter()
             .filter(|page| self.includes_page(page));
-        let expected = self
-            .opaque
-            .as_ref()
-            .map_or(self.pages.pages().len(), |_| pages.clone().count());
+        let expected = self.masked.as_ref().map_or_else(
+            || {
+                self.opaque
+                    .as_ref()
+                    .map_or(self.pages.pages().len(), |_| pages.clone().count())
+            },
+            |mask| mask.pages.len(),
+        );
         let mut coverage = TilePages::with_grid(expected, link_limit, grid, apron);
         for page in pages {
             let bounds = WorldBounds::new(
@@ -294,10 +377,31 @@ impl ShadowPageSource {
             return Err(PayloadError::ResidentLimit);
         }
         let records = self.pages.read_page(id).map_err(PayloadError::World)?;
+        let selected = if let Some(mask) = &self.masked {
+            Some((
+                mask.key,
+                &mask
+                    .pages
+                    .get(&id)
+                    .ok_or(PayloadError::InvalidDescriptor)?
+                    .ordinals,
+            ))
+        } else {
+            None
+        };
         let mut items = Vec::with_capacity(records.len());
         let mut slots = vec![u32::MAX; records.len()].into_boxed_slice();
         let mut unresolved = 0;
         for (ordinal, record) in records.into_iter().enumerate() {
+            if let Some((key, ordinals)) = selected {
+                if ordinals.binary_search(&ordinal).is_ok() {
+                    if self.caster_key(&record.base) != Some(key) || record.marker.is_some() {
+                        return Err(PayloadError::InvalidDescriptor);
+                    }
+                    items.push((key, record.pose, ordinal));
+                }
+                continue;
+            }
             let key = self
                 .bases
                 .get(&record.base)

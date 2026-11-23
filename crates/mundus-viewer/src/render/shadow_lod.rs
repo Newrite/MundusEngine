@@ -94,7 +94,12 @@ pub(super) struct PrepareShadowLods;
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
     depth_probe::install(app);
     if let Some(upload) = policy.cooked_upload {
-        tile_runtime::install(app, upload, &policy.mesh_ids);
+        tile_runtime::install(
+            app,
+            upload,
+            &policy.mesh_ids,
+            policy.masked_replacement.clone(),
+        );
     }
     crate::geometry::shadow::install(app, &policy);
     if policy.paired_mask_indices.is_some() {

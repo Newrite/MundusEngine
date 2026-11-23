@@ -1,4 +1,4 @@
-//! Replace one complete physical C3 layer using the shared opaque tile producer.
+//! Replace one complete physical C3 layer using a closed cooked tile cohort.
 
 use super::{Optics, Upload, directional_pair};
 use crate::render::shadow_lod::tile_receiver::ReceiverTable;
@@ -213,12 +213,29 @@ fn prepare_frame(
         return Err("physical caster arena or private atlas is pending");
     };
     let caster_depth = arena
-        .opaque_depth
-        .ok_or("opaque caster depth is unavailable")?;
-    if lane.claims.count() == 0 {
-        return Err("opaque caster membership is pending");
-    }
+        .caster_depth
+        .ok_or("cooked caster depth is unavailable")?;
+    let mask = if let Some(profile) = &lane.masked_profile {
+        let claims = lane
+            .masked_claims
+            .as_ref()
+            .ok_or("current masked caster membership is pending")?;
+        Some((profile, claims))
+    } else {
+        if lane.claims.count() == 0 {
+            return Err("opaque caster membership is pending");
+        }
+        None
+    };
     let ([_, view], _) = directional_pair(world, eye, original, sun)?;
+    if let Some((profile, _)) = mask
+        && (view.size != profile.stock_size
+            || view.clip_from_world != profile.stock_projection_bits
+            || view.depth_bias != profile.stock_depth_bias_bits
+            || view.normal_bias != profile.stock_normal_bias_bits)
+    {
+        return Err("current C3 differs from the qualified masked raster view");
+    }
     let stock = &world
         .get::<ViewShadowBindings>(eye)
         .ok_or("stock shadow array is unavailable")?
@@ -234,7 +251,7 @@ fn prepare_frame(
     let clip_from_world = Mat4::from_cols_array(&view.clip_from_world.map(f32::from_bits));
     let (footprint, world_from_clip) = grid
         .stock_layer_footprint(clip_from_world, view.size, caster_depth)
-        .ok_or("stock C3 texels or depth range do not match the opaque grid")?;
+        .ok_or("stock C3 texels or depth range do not match the cooked grid")?;
     let atlas = producer.identity();
     let tile_count =
         u32::try_from(footprint.tiles().count()).map_err(|_| "C3 footprint too large")?;
@@ -251,16 +268,24 @@ fn prepare_frame(
         .ok_or("current direct C3 preparation receipt is unavailable")?;
     let remaining = || allowance.checked_sub(started.elapsed() + capture.elapsed());
     let models = world.resource::<StaticMeshInstanceBuffers>();
-    let pass = PreparedShadowOverlay::prepare_retained(
-        world,
-        view.view,
-        atlas.0,
-        remaining().ok_or("C3 preparation over budget")?,
-        |entity| lane.claims.claim(models, entity),
-    )
+    let budget = remaining().ok_or("C3 preparation over budget")?;
+    let pass = if let Some((_, claims)) = mask {
+        PreparedShadowOverlay::prepare_masked_retained(
+            world,
+            view.view,
+            atlas.0,
+            budget,
+            |entity| claims.contains(entity),
+            |draw| claims.matches_draw(world, draw),
+        )
+    } else {
+        PreparedShadowOverlay::prepare_retained(world, view.view, atlas.0, budget, |entity| {
+            lane.claims.claim(models, entity)
+        })
+    }
     .ok_or("current C3 residual preparation failed")?;
     let census = pass.census();
-    // This first pilot uses a closed opaque cohort. All packed writers must
+    // All packed writers in the closed cohort must
     // correspond one-to-one to current stock instances certified for omission.
     if *pass.view() != view
         || pass.eligible_draw_count() == 0
@@ -270,9 +295,9 @@ fn prepare_frame(
             frame = view.frame,
             packed_instances = arena.pose_count,
             ?census,
-            "cooked sun C3 opaque cohort did not close"
+            "cooked sun C3 caster cohort did not close"
         );
-        return Err("opaque tile writers do not equal the current stock exclusions");
+        return Err("tile writers do not equal the current stock exclusions");
     }
     let device = world.resource::<RenderDevice>();
     let queue = world.resource::<RenderQueue>();
@@ -332,6 +357,15 @@ fn record(world: &World, shadow: Entity, ctx: &mut RenderContext) -> bool {
     let models = world.resource::<StaticMeshInstanceBuffers>();
     if !frame.pass.source_claims().all(|(entity, expected)| {
         started.elapsed() < frame.deadline && lane.claims.claim(models, entity) == Some(expected)
+    }) {
+        return false;
+    }
+    if !frame.pass.masked_draws().all(|draw| {
+        started.elapsed() < frame.deadline
+            && lane
+                .masked_claims
+                .as_ref()
+                .is_some_and(|claims| claims.matches_draw(world, draw))
     }) {
         return false;
     }
@@ -396,6 +430,7 @@ fn record(world: &World, shadow: Entity, ctx: &mut RenderContext) -> bool {
     }
     let census = frame.pass.census();
     debug!(frame = view.frame, submission = frame.submission, ?frame.atlas,
+        masked = lane.masked_profile.is_some(),
         stock = ?view.stock_texture, layer = view.layer, excluded_draws = receipt.excluded,
         excluded_instances = census.excluded_instances, excluded_indices = census.excluded_index_work,
         residual_draws = receipt.commands.draws, encode_us = started.elapsed().as_micros() as u64,

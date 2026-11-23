@@ -60,3 +60,38 @@ if (!$report.accepted) { throw 'Stock spruce D32 control did not qualify' }
 ```
 
 The report identifies the physical bindings, mesh range, placement transforms, mip tail, sampler, projection and per-plane BLAKE3 digests. Each replay emits a tight row-major little-endian D32 plane. Qualification requires byte-identical stock A/A, both writes and holes inside opaque coverage, zero all-discard writes, and removal of written depth when the second group is omitted. The one-group control must preserve every surviving depth word.
+
+## Masked stock C3 replacement pilot
+
+`static_shadow_lod.masked_replacement` selects one closed masked cohort for the physical C3 replacement path. The profile specifies a proven regular indexed mesh tier, cooked page digests and exact ordered draw groups, alpha texture, mip-tail digest, cutoff and stock projection. The producer rasterizes the selected tier and mip view into the existing tiles. The stock pass seeds those completed tiles and draws the current residual. The admission checks the same prepared mesh, material, sampler, UV0 and mip-tail binding before skipping any draw. A missing or changed page, mesh, image, pose or stock profile falls back to the ordinary C3 pass.
+
+Generate the pilot B configuration from the accepted stock control and the existing opaque replacement budgets. The stock control's viewer config is the A configuration. Use the qualified profile's unchanged standing route and packs. Replace `$replacementPath` with a fresh output file.
+
+```powershell
+$runs = 'F:/MundusEngine/artifacts/lighting/recovery'
+$control = Join-Path $runs 'coastal-spruce-stock-a530712'
+$receipt = Get-Content -Raw -LiteralPath "$control/masked.spruce-stock.json" | ConvertFrom-Json -AsHashtable
+if (!$receipt.accepted) { throw 'A qualified stock receipt is required' }
+$proof = $receipt.inputs
+if ($proof.stock_cascade -notmatch 'depth_bias: (\d+), normal_bias: (\d+)') { throw 'Bias receipt missing' }
+$depthBias = [uint32] $Matches[1]
+$normalBias = [uint32] $Matches[2]
+$config = Get-Content -Raw -LiteralPath "$control/viewer-config.json" | ConvertFrom-Json -AsHashtable
+$opaque = Get-Content -Raw -LiteralPath "$runs/coastal-opaque-page-35-19-9b23167-replacement/viewer-config.json" | ConvertFrom-Json -AsHashtable
+$upload = $opaque.static_shadow_lod.cooked_upload
+$upload.texel_meters = 1.25732421875
+$upload.raster.receiver.Remove('replacement_pages')
+$config.static_shadow_lod.cooked_upload = $upload
+$config.static_shadow_lod.masked_replacement = @{
+    mesh_id = $proof.mesh_asset; mesh_level = $proof.mesh_level
+    texture_id = $proof.texture_asset; base_mip = $proof.base_mip; mip_digest = $proof.mip_digest
+    cutoff = [BitConverter]::UInt32BitsToSingle([uint32] $proof.cutoff_bits)
+    stock_size = $proof.size; stock_projection_bits = $proof.clip_from_world_columns_bits
+    stock_depth_bias_bits = $depthBias; stock_normal_bias_bits = $normalBias
+    groups = @($proof.groups | Sort-Object { $_.page.cell[0] }, { $_.page.cell[1] }, { $_.page.shard } |
+        ForEach-Object { @{ page = $_.page; page_digest = $_.page_digest; ordinals = $_.placement_ordinals } })
+}
+$config | ConvertTo-Json -Depth 30 | Set-Content -Encoding utf8NoBOM -LiteralPath $replacementPath
+```
+
+Capture A and B with the same combined release and stock depth probe. Log `mundus_viewer::render::shadow_lod::tile_runtime::optics::stock=debug`. A successful B receipt reports the actual stock layer with two excluded draws, 62 instances and 56,544 indices on the seeded stock pass. Compare the physical C3 D32 output and visible shadow edges to A. Report coverage changes and depth discrepancies within the qualified footprint, along with GPU tile, resolve and residual costs. Run the revocation control and confirm ordinary C3 covers both groups. The 1200 m profile provides evidence only for this cohort and projection.

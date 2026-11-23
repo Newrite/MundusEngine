@@ -174,6 +174,16 @@ impl CookedShadowPage<'_> {
             num_members,
         })
     }
+
+    pub fn member_by_ordinal(&self, ordinal: usize) -> Option<CookedShadowMember<'_>> {
+        let offset = self
+            .0
+            .draws
+            .mesh_placements
+            .binary_search_by_key(&ordinal, |member| member.ordinal)
+            .ok()?;
+        self.member(offset)
+    }
 }
 
 pub(crate) struct CookedShadowMember<'a> {

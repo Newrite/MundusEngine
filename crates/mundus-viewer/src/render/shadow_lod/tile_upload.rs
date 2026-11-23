@@ -1,8 +1,8 @@
 //! Stage the fixed cooked caster buffers and complete alpha chains on the render queue.
 
 use super::{
-    tile_arena::{AlphaMipDigests, AlphaUpload, CasterArenaUpload, MeshVariant},
-    tile_payload::{ShadowPagePayloads, ShadowPageSource},
+    tile_arena::{AlphaMipDigests, AlphaUpload, CasterArenaUpload, MaskedTileProfile, MeshVariant},
+    tile_payload::{CasterGeometry, CasterKey, ShadowPagePayloads, ShadowPageSource},
     tile_transfer::{UploadQueue, WriteBudget, alpha_copy},
 };
 use bevy::render::{
@@ -45,7 +45,8 @@ pub struct CasterArena {
     pub meshes: BTreeMap<MeshVariant, ArenaMesh>,
     pub(super) alpha: BTreeMap<usize, ArenaAlpha>,
     pub(super) pose_count: u32,
-    pub(super) opaque_depth: Option<[f64; 2]>,
+    pub(super) caster_depth: Option<[f64; 2]>,
+    pub(super) masked: Option<MaskedTileProfile>,
     pub body_bytes: u64,
     pub provenance_bytes: u64,
 }
@@ -57,6 +58,18 @@ impl CasterArena {
 
     pub(super) fn mesh(&self, variant: MeshVariant) -> Option<&ArenaMesh> {
         self.meshes.get(&variant)
+    }
+
+    pub(super) fn caster_mesh(&self, key: CasterKey) -> Option<&ArenaMesh> {
+        let variant = if let Some(mask) = &self.masked {
+            (mask.key == key).then_some(mask.mesh)?
+        } else {
+            let CasterGeometry::Mesh(slot) = key.geometry else {
+                return None;
+            };
+            MeshVariant::full_detail(slot)
+        };
+        self.mesh(variant)
     }
 
     pub(super) fn next_mesh_slot(&self, after: Option<usize>) -> Option<usize> {
@@ -248,7 +261,8 @@ impl ArenaUploader {
             meshes,
             alpha,
             pose_count: plan.pose_count,
-            opaque_depth: plan.opaque_depth,
+            caster_depth: plan.caster_depth,
+            masked: plan.masked,
             body_bytes: plan.body_bytes,
             provenance_bytes: plan.provenance_bytes,
         };

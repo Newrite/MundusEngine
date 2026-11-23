@@ -13,7 +13,7 @@ use bevy::{
 use mundus_world::MipTail;
 
 /// The stream's acknowledged allocation and the exact bytes used to create it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResidentShadowTail {
     pub slot: usize,
     pub image: AssetId<Image>,

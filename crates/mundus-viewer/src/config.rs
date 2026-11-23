@@ -401,6 +401,32 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub paired_mask_pipeline_at_draw: bool,
     pub cooked_upload: Option<CookedShadowUpload>,
+    pub masked_replacement: Option<MaskedShadowReplacement>,
+}
+
+/// One qualified stock raster profile and its closed cooked caster cohort.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaskedShadowReplacement {
+    pub mesh_id: String,
+    pub mesh_level: usize,
+    pub texture_id: String,
+    pub base_mip: u32,
+    pub mip_digest: String,
+    pub cutoff: f32,
+    pub stock_size: [u32; 2],
+    pub stock_projection_bits: [u32; 16],
+    pub stock_depth_bias_bits: u32,
+    pub stock_normal_bias_bits: u32,
+    pub groups: Vec<MaskedShadowGroup>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaskedShadowGroup {
+    pub page: mundus_world::PlacementPageId,
+    pub page_digest: String,
+    pub ordinals: Vec<usize>,
 }
 
 /// Opt-in warm-up of the immutable cooked rigid caster arena.
@@ -428,6 +454,7 @@ pub struct CookedShadowRaster {
     pub fixed_ns: NonZeroU32,
     pub ns_per_index: f64,
     pub planning_budget_us: NonZeroU32,
+
     pub receiver: Option<CookedShadowReceiver>,
 }
 
@@ -453,7 +480,6 @@ pub struct CookedShadowPageBounds {
     pub min: [i128; 2],
     pub max: [i128; 2],
 }
-
 
 /// One packed mesh tier to certify for two-sided depth-only card rendering.
 #[derive(Deserialize)]
@@ -836,11 +862,56 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
-            if let Some(receiver) = lod.cooked_upload.and_then(|upload| upload.raster).and_then(|raster| raster.receiver)
+            if let Some(mask) = &lod.masked_replacement {
+                let exclusive_replacement = lod
+                    .cooked_upload
+                    .and_then(|upload| upload.raster)
+                    .and_then(|raster| raster.receiver)
+                    .is_some_and(|receiver| {
+                        receiver.replace_stock_c3 && receiver.replacement_pages.is_none()
+                    });
+                if !exclusive_replacement
+                    || !lod.mesh_ids.contains(&mask.mesh_id)
+                    || mask.texture_id.trim().is_empty()
+                    || blake3::Hash::from_hex(&mask.mip_digest).is_err()
+                    || !(0.0..=1.0).contains(&mask.cutoff)
+                    || mask.stock_size.contains(&0)
+                    || !mask
+                        .stock_projection_bits
+                        .into_iter()
+                        .map(f32::from_bits)
+                        .all(f32::is_finite)
+                    || !f32::from_bits(mask.stock_depth_bias_bits).is_finite()
+                    || !f32::from_bits(mask.stock_normal_bias_bits).is_finite()
+                    || mask.groups.is_empty()
+                    || !mask
+                        .groups
+                        .windows(2)
+                        .all(|pair| pair[0].page < pair[1].page)
+                    || mask.groups.iter().any(|group| {
+                        blake3::Hash::from_hex(&group.page_digest).is_err()
+                            || group.ordinals.is_empty()
+                            || !group.ordinals.windows(2).all(|pair| pair[0] < pair[1])
+                    })
+                {
+                    return Err("masked_replacement requires a valid qualified raster profile, ordered cooked groups and exclusive stock C3 replacement".into());
+                }
+            }
+            if let Some(receiver) = lod
+                .cooked_upload
+                .and_then(|upload| upload.raster)
+                .and_then(|raster| raster.receiver)
                 && let Some(bounds) = receiver.replacement_pages
-                && (!receiver.replace_stock_c3 || bounds.min.into_iter().zip(bounds.max).any(|(min, max)| min > max))
+                && (!receiver.replace_stock_c3
+                    || bounds
+                        .min
+                        .into_iter()
+                        .zip(bounds.max)
+                        .any(|(min, max)| min > max))
             {
-                return Err("replacement_pages requires replace_stock_c3 and ordered bounds".into());
+                return Err(
+                    "replacement_pages requires replace_stock_c3 and ordered bounds".into(),
+                );
             }
             if let Some(upload) = lod.cooked_upload
                 && (!upload.texel_meters.is_finite()
@@ -1643,11 +1714,7 @@ mod tests {
 
     #[test]
     fn raw_gpu_pass_rows_require_a_timed_flight_and_default_off() {
-        let resolve = |json: &[u8], route| {
-            Overrides::from_json(json)
-                .unwrap()
-                .resolve(None, false, route)
-        };
+        let resolve = |json: &[u8], route| Overrides::from_json(json).unwrap().resolve(None, false, route);
         let on = br#"{"profiling":{"gpu_frame_timing":true,"gpu_pass_rows":true}}"#;
         assert!(resolve(on, true).unwrap().gpu_pass_rows);
         assert!(resolve(on, false).is_err());
@@ -1679,7 +1746,11 @@ mod tests {
 
     #[test]
     fn lighting_allocator_is_an_explicit_timed_route_mode() {
-        let resolve = |json: &[u8], route| Overrides::from_json(json).unwrap().resolve(None, false, route);
+        let resolve = |json: &[u8], route| {
+            Overrides::from_json(json)
+                .unwrap()
+                .resolve(None, false, route)
+        };
         assert!(!resolve(br#"{}"#, true).unwrap().lighting_allocator);
         assert!(resolve(br#"{"profiling":{"lighting_allocator":true}}"#, true).is_err());
         let enabled = br#"{"profiling":{"lighting_allocator":true,"gpu_pass_rows":true,"gpu_frame_timing":true}}"#;
