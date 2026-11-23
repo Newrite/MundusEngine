@@ -1,4 +1,5 @@
 //! One-shot native proof of the actual owned cascade layer on the capture frame.
+mod snap;
 mod standing;
 pub(crate) mod witnesses;
 use super::{
@@ -79,6 +80,9 @@ pub(super) fn arena_mesh_variants() -> &'static [MeshVariantRequest] {
 }
 
 pub(super) fn install(app: &mut App) {
+    if snap::install(app) {
+        return;
+    }
     let (scope, path, still) =
         if let Some(path) = std::env::var_os("MUNDUS_MIRROR_C3_FINAL_DEPTH_PROBE") {
             let path = PathBuf::from(path);
@@ -318,42 +322,6 @@ fn sample(
         return;
     }
     *issued = true;
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("C3 depth readback"),
-        source: wgpu::ShaderSource::Wgsl(STORE.into()),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("C3 depth readback"),
-        layout: None,
-        module: &shader,
-        entry_point: Some("main"),
-        compilation_options: default(),
-        cache: None,
-    });
-    let buffer = |usage| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("C3 depth readback"),
-            size,
-            usage,
-            mapped_at_creation: false,
-        })
-    };
-    let out = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-    let staging = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("C3 depth readback"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(depth),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: out.as_entire_binding(),
-            },
-        ],
-    });
     let timing = timer
         .0
         .as_ref()
@@ -391,6 +359,87 @@ fn sample(
             } else { error!("{tag}_gpu_ns invalid ticks {start} {end}"); }
         });
     }
+    let matrix = light_view
+        .clip_from_world
+        .unwrap_or_else(|| {
+            light_view.clip_from_view * light_view.world_from_view.to_matrix().inverse()
+        })
+        .to_cols_array();
+    info!(
+        "{tag}_depth_probe_issue frame={frame} owner={owner:?} sun={sun:?} view={entity:?} pass={} size={width}x{height} clip_from_world={matrix:?}",
+        shadow.pass_name
+    );
+    read_depth(
+        &mut ctx,
+        depth,
+        [width, height],
+        DepthOutput {
+            path: output_path.path.clone(),
+            tag,
+            frame,
+            manifest,
+        },
+    );
+}
+
+struct DepthOutput {
+    path: PathBuf,
+    tag: &'static str,
+    frame: u64,
+    manifest: Option<serde_json::Value>,
+}
+
+fn read_depth(
+    ctx: &mut RenderContext,
+    depth: &wgpu::TextureView,
+    [width, height]: [u32; 2],
+    output: DepthOutput,
+) {
+    let DepthOutput {
+        path,
+        tag,
+        frame,
+        manifest,
+    } = output;
+    let size = u64::from(width) * u64::from(height) * 4;
+    let device = ctx.render_device().wgpu_device();
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("C3 depth readback"),
+        source: wgpu::ShaderSource::Wgsl(STORE.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("C3 depth readback"),
+        layout: None,
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: default(),
+        cache: None,
+    });
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("C3 depth readback"),
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let out = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let staging = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("C3 depth readback"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(depth),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: out.as_entire_binding(),
+            },
+        ],
+    });
+    let encoder = ctx.command_encoder();
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("C3 depth readback"),
@@ -402,17 +451,6 @@ fn sample(
     }
     encoder.copy_buffer_to_buffer(&out, 0, &staging, 0, size);
     let mapped = staging.clone();
-    let path = output_path.path.clone();
-    let matrix = light_view
-        .clip_from_world
-        .unwrap_or_else(|| {
-            light_view.clip_from_view * light_view.world_from_view.to_matrix().inverse()
-        })
-        .to_cols_array();
-    info!(
-        "{tag}_depth_probe_issue frame={frame} owner={owner:?} sun={sun:?} view={entity:?} pass={} size={width}x{height} clip_from_world={matrix:?}",
-        shadow.pass_name
-    );
     encoder.map_buffer_on_submit(&staging, wgpu::MapMode::Read, .., move |result| {
         if let Err(error) = result {
             error!("{tag}_depth_probe map failed {error}");

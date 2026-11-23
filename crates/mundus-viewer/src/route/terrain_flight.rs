@@ -600,6 +600,28 @@ impl TerrainFlightRoute {
         .then_some(self.recorded_rows)
     }
 
+    /// Probe one settled west interval without changing the snap route or its cuts.
+    pub(crate) fn snap_west_depth_row(
+        &self,
+        number: u32,
+        after: Duration,
+    ) -> Option<(u64, Duration)> {
+        let Phase::Standing(hold) = self.phase else {
+            return None;
+        };
+        let elapsed = self.last_frame?.checked_duration_since(hold.start?)?;
+        (self.camera.profile == FlightProfile::SnapTurn
+            && hold.number == number
+            && !hold.direction.east()
+            && (after
+                ..self
+                    .camera
+                    .hold_duration(hold.direction, self.standing_hold))
+                .contains(&elapsed)
+            && self.recorded_rows.is_multiple_of(8))
+        .then_some((self.recorded_rows, elapsed))
+    }
+
     pub(crate) fn recorded_rows(&self) -> u64 {
         self.recorded_rows
     }
