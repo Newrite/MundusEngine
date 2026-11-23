@@ -17,6 +17,33 @@ fn cost(ns: u64, bytes: u64) -> Option<CalibratedTileCost> {
 }
 
 #[test]
+fn packed_depth_charges_staging_without_fabricating_draws_and_revokes_with_its_catalog() {
+    let grid = Arc::new(TileGrid::new([0., 0., -1.], 1., 8, 64).unwrap());
+    let mut pages = TilePages::for_packed_depth(1, 64, grid, 1, 96);
+    let bounds = WorldBounds::new([1., 1., 1.], [2., 2., 2.]).unwrap();
+    pages.set_bounded_page(1, bounds, true).unwrap();
+    pages.finish_catalog().unwrap();
+    let tile = pages.nonempty_columns().unwrap().next().unwrap();
+    assert!(pages.request_page(1).is_none());
+    let mut budget = Duration::ZERO;
+    let mut too_small = TileAdmission::new(95);
+    assert!(matches!(
+        too_small.reserve(tile, &pages, None, &mut budget),
+        Err(Pending::StagingMemory)
+    ));
+    let mut fits = TileAdmission::new(96);
+    assert!(matches!(
+        fits.reserve(tile, &pages, cost(1, 96), &mut budget),
+        Err(Pending::Calibration)
+    ));
+    let work = fits.reserve(tile, &pages, None, &mut budget).unwrap();
+    assert_eq!(budget, Duration::ZERO);
+    assert!(work.current(&pages));
+    pages.invalidate_source();
+    assert!(fits.finish(work, &pages, true).is_none());
+}
+
+#[test]
 fn complete_catalog_scale_and_alpha_gate_fail_closed() {
     let mut pages = TilePages::new(2, 2);
     let rect = at(1.);

@@ -13,6 +13,7 @@ mod mesh;
 mod placement_pages;
 mod portal;
 mod records;
+pub mod shadow_atlas;
 mod skin;
 pub mod sun_horizon;
 mod terrain;

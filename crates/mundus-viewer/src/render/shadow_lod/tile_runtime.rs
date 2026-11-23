@@ -5,19 +5,27 @@ use super::{
     tile_arena::{ArenaError, ArenaLimits, CasterArenaUpload, build_caster_upload},
     tile_atlas_gpu::TileCapture,
     tile_coverage::TileGrid,
+    tile_export::{Export, OfflineExport},
     tile_producer::PackedTileProducer,
     tile_transfer::WriteBudget,
     tile_upload::{ArenaUploader, CasterArena},
 };
-use crate::{Pilot, config::CookedShadowUpload, stream::Stream};
+use crate::{
+    Pilot,
+    config::{CookedShadowReceiver, CookedShadowUpload},
+    stream::Stream,
+};
 use bevy::{
+    app::SubApp,
     core_pipeline::{Core3d, Core3dSystems},
     diagnostic::FrameCount,
+    pbr::ExtractedDirectionalLight,
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         diagnostic::RawGpuPassSpans,
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+        sync_world::MainEntity,
         view::ExtractedView,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -31,6 +39,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "tile_runtime_early.rs"]
+mod early;
 #[path = "tile_runtime_optics.rs"]
 mod optics;
 
@@ -68,8 +78,40 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
             .add_systems(Core3d, private_raster.before(Core3dSystems::MainPass));
     }
     if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver) {
-        optics::install(app.sub_app_mut(RenderApp), receiver);
+        if receiver.early_complete_c3 {
+            install_early_receiver(app, settings, receiver, false);
+        } else {
+            optics::install(app.sub_app_mut(RenderApp), receiver);
+        }
     }
+}
+
+pub(super) fn install_restored_receiver(app: &mut App, settings: CookedShadowUpload) {
+    if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver)
+        && receiver.early_complete_c3
+    {
+        install_early_receiver(app, settings, receiver, true);
+    }
+}
+
+fn install_early_receiver(
+    app: &mut App,
+    settings: CookedShadowUpload,
+    receiver: CookedShadowReceiver,
+    restored: bool,
+) {
+    app.insert_resource(crate::stream::PackedShadowProofBudget::new(u64::from(
+        settings.packet_bytes.get(),
+    )))
+    .add_systems(
+        PostUpdate,
+        (
+            crate::geometry::track_authored_mesh_changes,
+            crate::texture::track_authored_image_changes,
+        )
+            .after(bevy::asset::AssetEventSystems),
+    );
+    early::install(app.sub_app_mut(RenderApp), settings, receiver, restored);
 }
 
 #[derive(Clone)]
@@ -122,15 +164,26 @@ struct Job {
 
 fn prepare_scene(
     surface: Option<Res<Surface>>,
+    editor: Option<Res<crate::editor::Editor>>,
     pilot: Res<Pilot>,
     stream: Res<Stream>,
     transforms: Query<&GlobalTransform>,
+    offline: Option<Res<OfflineExport>>,
     mut build: ResMut<Build>,
 ) {
     build.eye = surface.map(|surface| surface.main_camera);
     let sun = stream.exterior_sun(&pilot.space);
     build.sun = sun;
     let selected = (|| -> Result<Scene, &'static str> {
+        if editor.is_some()
+            && build
+                .settings
+                .raster
+                .and_then(|raster| raster.receiver)
+                .is_some_and(|receiver| receiver.early_complete_c3)
+        {
+            return Err("the complete authored C3 atlas is unavailable in an editing session");
+        }
         let (room, placements) = stream
             .placement_page_source(&pilot.space)
             .ok_or("no cooked placement snapshot")?;
@@ -189,10 +242,14 @@ fn prepare_scene(
                     *build.ready.get_mut().expect("cooked sun warm result") =
                         Some((job.scene, job.projected_rays, plan));
                 }
-                Err(ArenaError::Source(error)) => {
-                    warn!(reason = ?error, "cooked sun arena source rejected")
+                Err(error) => {
+                    warn!(reason = ?error, "cooked sun arena preparation rejected");
+                    if let Some(offline) = &offline {
+                        offline.fail(format!(
+                            "offline caster arena preparation rejected: {error:?}"
+                        ));
+                    }
                 }
-                Err(error) => warn!(reason = ?error, "cooked sun arena preparation rejected"),
             }
         }
     }
@@ -272,6 +329,7 @@ struct Retired {
 
 fn extract(
     build: Extract<Res<Build>>,
+    offline: Extract<Option<Res<OfflineExport>>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut upload: ResMut<Upload>,
@@ -322,6 +380,11 @@ fn extract(
     }
     let started = Instant::now();
     upload.pending = ArenaUploader::new(&device, result);
+    if upload.pending.is_none()
+        && let Some(offline) = offline.as_ref()
+    {
+        offline.fail("offline caster arena GPU allocations were rejected".to_owned());
+    }
     upload.projected_rays = Some(projected_rays);
     info!(
         accepted = upload.pending.is_some(),
@@ -415,6 +478,7 @@ fn private_raster(
     queue: Res<RenderQueue>,
     device: Res<RenderDevice>,
     mut upload: ResMut<Upload>,
+    mut export: Option<ResMut<Export>>,
     mut ctx: RenderContext,
 ) {
     let view = eye.into_inner();
@@ -432,14 +496,26 @@ fn private_raster(
     if !lane.attempted_raster {
         lane.attempted_raster = true;
         let started = Instant::now();
-        lane.producer = PackedTileProducer::new(
-            &device,
-            &queue,
-            arena,
-            policy,
-            u64::from(lane.settings.gpu_bytes.get()),
-            lane.submission,
-        );
+        let layers = export.as_ref().and_then(|export| export.resident_layers());
+        let readback = export.as_ref().map_or(0, |export| export.readback_bytes());
+        lane.producer = u64::from(lane.settings.gpu_bytes.get())
+            .checked_sub(readback)
+            .and_then(|available| {
+                PackedTileProducer::new(
+                    &device,
+                    &queue,
+                    arena,
+                    policy,
+                    available,
+                    lane.submission,
+                    layers,
+                )
+            });
+        if lane.producer.is_none()
+            && let Some(export) = &mut export
+        {
+            export.raster_admission_failed();
+        }
         info!(
             prepared = lane.producer.is_some(),
             prepare_us = started.elapsed().as_micros() as u64,
@@ -452,5 +528,46 @@ fn private_raster(
             camera: view.retained_view_entity.main_entity.id().to_bits(),
         });
         producer.raster(&mut ctx, arena, lane.submission, capture);
+    }
+}
+
+pub(super) fn install_export(render: &mut SubApp) {
+    render.add_systems(
+        Core3d,
+        export_completed
+            .after(private_raster)
+            .before(Core3dSystems::MainPass),
+    );
+}
+
+fn export_completed(
+    eye: ViewQuery<&ExtractedView>,
+    mut upload: ResMut<Upload>,
+    mut export: ResMut<Export>,
+    lights: Query<(&MainEntity, &ExtractedDirectionalLight)>,
+    mut ctx: RenderContext,
+) {
+    let view = eye.into_inner();
+    if upload.eye != Some(view.retained_view_entity.main_entity.id())
+        || view.retained_view_entity.auxiliary_entity.is_some()
+    {
+        return;
+    }
+    let light = lights.iter().find_map(|(entity, light)| {
+        let rays = (light.transform.rotation() * Vec3::NEG_Z)
+            .to_array()
+            .map(f32::to_bits);
+        (upload.sun == Some(entity.id())
+            && light.shadow_maps_enabled
+            && upload.projected_rays == Some(rays))
+        .then_some(light)
+    });
+    let upload = &mut *upload;
+    if let (Some(producer), Some(arena), Some(light)) =
+        (&mut upload.producer, &upload.resident, light)
+    {
+        export.step(&mut ctx, producer, arena, light);
+    } else {
+        export.stale();
     }
 }

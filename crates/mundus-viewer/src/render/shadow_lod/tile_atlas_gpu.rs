@@ -2,7 +2,8 @@
 
 use super::{
     tile_atlas::{
-        AtlasLayout, LightDepthRange, StageUnavailable, TileAtlas, TileProjection, TileStage,
+        AtlasLayout, LightDepthRange, ResidentTile, StageUnavailable, TileAtlas, TileProjection,
+        TileStage,
     },
     tile_coverage::{ReceiverFootprint, TileCoord, TileGrid},
     tile_pages::{CalibratedTileCost, TilePages},
@@ -235,6 +236,33 @@ impl StaticTileAtlas {
 
     pub fn settled_resident_count(&self) -> Option<usize> {
         self.encoded.is_empty().then(|| self.slots.resident_count())
+    }
+
+    pub(super) fn has_free_layer(&self) -> bool {
+        self.slots.has_free_layer()
+    }
+
+    pub(super) fn export_grid(&self) -> Option<mundus_world::shadow_atlas::AtlasGrid> {
+        self.slots.export_grid()
+    }
+
+    pub(super) fn published_tile<Id: Copy + Ord>(
+        &self,
+        tile: TileCoord,
+        catalog: &TilePages<Id>,
+    ) -> Option<ResidentTile> {
+        self.slots.published_tile(tile, catalog)
+    }
+
+    pub(super) fn sampled_layer(&self, layer: u32) -> TextureView {
+        self.texture.create_view(&TextureViewDescriptor {
+            label: Some("offline shadow tile D32 export layer"),
+            dimension: Some(TextureViewDimension::D2),
+            usage: Some(TextureUsages::TEXTURE_BINDING),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
     }
 
     pub(super) fn stage_pending(&self, stage: &TileStage) -> bool {

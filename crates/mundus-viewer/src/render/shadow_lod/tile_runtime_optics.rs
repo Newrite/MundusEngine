@@ -22,7 +22,7 @@ use bevy::{
         Shadow, ShadowBinKey, ShadowOverlayError, ShadowOverlayTarget, ShadowOverlayView,
         StaticMeshInstanceBuffers, StaticMeshInstances, StaticSunTileBindings, ViewLightEntities,
         ViewShadowBindings, check_views_need_specialization, prepare_mesh_view_bind_groups,
-        prepare_preprocess_bind_groups,
+        prepare_preprocess_bind_groups, static_shadow_depth_queued,
     },
     prelude::*,
     render::{
@@ -166,6 +166,12 @@ fn request_retained_phases(world: &mut World) {
             return None;
         }
         let (views, _) = directional_pair(world, lane.eye?, upload.eye?, upload.sun?).ok()?;
+        if views
+            .iter()
+            .any(|view| static_shadow_depth_queued(world, view))
+        {
+            return None;
+        }
         let spare = u64::from(upload.settings.packet_bytes.get())
             .saturating_sub(upload.resident.as_ref()?.packet_bytes());
         let bytes = capture_bytes(spare);
@@ -340,6 +346,12 @@ fn prepare_frame(
         return Err("physical caster arena or private atlas is pending");
     };
     let (views, light) = directional_pair(world, eye, original, sun)?;
+    if views
+        .iter()
+        .any(|view| static_shadow_depth_queued(world, view))
+    {
+        return Err("current C3 already owns a pre-queue static depth source");
+    }
     let stock = &world
         .get::<ViewShadowBindings>(eye)
         .ok_or("stock shadow array is unavailable")?

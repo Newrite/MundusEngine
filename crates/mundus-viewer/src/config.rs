@@ -439,6 +439,8 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub paired_mask_pipeline_at_draw: bool,
     pub cooked_upload: Option<CookedShadowUpload>,
+    pub cooked_restore: Option<CookedShadowRestore>,
+    pub cooked_c2_restore: Option<CookedShadowC2Restore>,
 }
 
 impl StaticShadowLod {
@@ -465,6 +467,89 @@ pub struct CookedShadowUpload {
     pub raster: Option<CookedShadowRaster>,
 }
 
+/// Offline native restoration of the immutable static atlas.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookedShadowRestore {
+    pub pack: std::path::PathBuf,
+    pub catalog_bytes: NonZeroU64,
+    pub read_bytes: NonZeroU64,
+    pub staging_bytes: NonZeroU64,
+    /// Limit for already-confirmed mask tails without current camera demand.
+    pub shadow_tail_retention_bytes: Option<NonZeroU64>,
+    #[serde(default)]
+    pub mode: CookedShadowRestoreMode,
+    /// Restore the exact current C2 footprint within this physical layer cap.
+    pub c2_resident_layers: Option<NonZeroU32>,
+}
+
+/// A simultaneously owned primary C2 atlas with its own packed grid and cap.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookedShadowC2Restore {
+    pub source: CookedShadowRestore,
+    pub texel_meters: f64,
+    pub atlas_bytes: NonZeroU32,
+}
+
+impl CookedShadowC2Restore {
+    pub(crate) fn partition(
+        &self,
+        c3: &CookedShadowRestore,
+        upload: CookedShadowUpload,
+    ) -> Option<(CookedShadowUpload, CookedShadowUpload)> {
+        let raster = upload.raster?;
+        let early = raster.receiver.filter(|receiver| receiver.early_complete_c3)?;
+        if c3.c2_resident_layers.is_some()
+            || c3.mode != CookedShadowRestoreMode::Fenced
+            || self.source.c2_resident_layers.is_none()
+            || self.source.mode != CookedShadowRestoreMode::Fenced
+            || self.source.pack.as_os_str().is_empty()
+            || !self.texel_meters.is_finite()
+            || self.texel_meters <= 0.
+            || self.texel_meters == upload.texel_meters
+        {
+            return None;
+        }
+        let resolve_bytes = u64::from(early.table_bytes.get()) + 80;
+        let c2_bytes = u64::from(self.atlas_bytes.get())
+            .checked_add(self.source.staging_bytes.get())?;
+        let c3_bytes = u64::from(upload.gpu_bytes.get())
+            .checked_sub(c2_bytes)?
+            .checked_sub(resolve_bytes)?;
+        let c3_required = u64::from(raster.atlas_bytes.get())
+            .checked_add(c3.staging_bytes.get())?
+            .checked_add(2 * resolve_bytes)?;
+        if c3_bytes < c3_required {
+            return None;
+        }
+        let c3_upload = CookedShadowUpload {
+            gpu_bytes: NonZeroU32::new(u32::try_from(c3_bytes).ok()?)?,
+            ..upload
+        };
+        let c2_upload = CookedShadowUpload {
+            gpu_bytes: NonZeroU32::new(u32::try_from(c2_bytes).ok()?)?,
+            texel_meters: self.texel_meters,
+            raster: Some(CookedShadowRaster {
+                atlas_bytes: self.atlas_bytes,
+                receiver: None,
+                ..raster
+            }),
+            ..upload
+        };
+        Some((c3_upload, c2_upload))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum CookedShadowRestoreMode {
+    // Retain the default of the original offline verification fixture.
+    #[default]
+    VerifyBitwise,
+    Fenced,
+}
+
 /// Measured upper bounds for private directional tile raster work.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -482,6 +567,10 @@ pub struct CookedShadowRaster {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CookedShadowReceiver {
+    /// Use the completed whole authored exterior C3 atlas before shadow queue.
+    /// Authored LOD0 and alpha sampling are an approximate reference profile.
+    #[serde(default)]
+    pub early_complete_c3: bool,
     pub overlay_bytes: NonZeroU32,
     pub table_bytes: NonZeroU32,
     pub membership_budget_us: NonZeroU32,
@@ -875,6 +964,49 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if let Some(c2) = &lod.cooked_c2_restore
+                && lod
+                    .cooked_restore
+                    .as_ref()
+                    .zip(lod.cooked_upload)
+                    .and_then(|(c3, upload)| c2.partition(c3, upload))
+                    .is_none()
+            {
+                return Err("a simultaneous C2 restore requires fenced C2 and C3 sources, an exact distinct pitch and a shared GPU byte grant for both atlases, staging and three resolves".into());
+            }
+            if lod.cooked_restore.as_ref().is_some_and(|restore| {
+                restore.c2_resident_layers.is_some()
+                    && restore.mode != CookedShadowRestoreMode::Fenced
+            }) {
+                return Err("current C2 atlas residency requires fenced restore mode".into());
+            }
+            if let Some(restore) = &lod.cooked_restore
+                && (restore.pack.as_os_str().is_empty()
+                    || !lod
+                        .cooked_upload
+                        .and_then(|upload| upload.raster)
+                        .is_some_and(|raster| {
+                            raster
+                                .receiver
+                                .is_none_or(|receiver| receiver.early_complete_c3)
+                        }))
+            {
+                return Err("cooked shadow restore requires an isolated pack and the cooked raster layout; only the complete C3 receiver is supported".into());
+            }
+            if lod
+                .cooked_restore
+                .as_ref()
+                .is_some_and(|restore| restore.shadow_tail_retention_bytes.is_some())
+                && !lod
+                    .cooked_upload
+                    .and_then(|upload| upload.raster)
+                    .and_then(|raster| raster.receiver)
+                    .is_some_and(|receiver| receiver.early_complete_c3)
+            {
+                return Err(
+                    "shadow_tail_retention_bytes requires the complete restored C3 receiver".into(),
+                );
+            }
             if let Some(upload) = lod.cooked_upload
                 && (!upload.texel_meters.is_finite()
                     || upload.texel_meters <= 0.

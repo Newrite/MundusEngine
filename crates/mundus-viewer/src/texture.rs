@@ -8,9 +8,10 @@ mod view;
 #[cfg(not(feature = "tracy"))]
 use std::fs::File as TraceFile;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufWriter, Write},
+    num::NonZeroU64,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -18,6 +19,7 @@ use std::{
 
 use bevy::{
     app::AppExit,
+    asset::AssetEvent,
     prelude::*,
     render::{
         MainWorld, render_asset::RenderAssets, render_resource::TextureId, renderer::RenderDevice,
@@ -26,7 +28,7 @@ use bevy::{
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use mundus_vfs::{RangeRead, Vfs};
-use mundus_world::{MipTail, TextureAsset, TextureLayout};
+use mundus_world::{MipTail, PlacementPages, TextureAsset, TextureLayout};
 
 pub use crate::residency::Budgets;
 use crate::{
@@ -151,6 +153,7 @@ struct Upload {
     image: Handle<Image>,
     confirmed: Option<TextureId>,
     digest: blake3::Hash,
+    authored_bytes_current: bool,
 }
 
 struct TailRead {
@@ -177,6 +180,7 @@ struct Allocation {
     image: Handle<Image>,
     gpu: TextureId,
     digest: blake3::Hash,
+    authored_bytes_current: bool,
 }
 
 struct Retired {
@@ -185,12 +189,30 @@ struct Retired {
     gpu: TextureId,
 }
 
+/// The current restored C3 source's request for existing authored mask tails.
+pub(crate) struct ShadowTailRetention {
+    pub(crate) bytes: NonZeroU64,
+    pub(crate) slots: Arc<BTreeSet<usize>>,
+    pub(crate) placements: Arc<PlacementPages>,
+    pub(crate) room: Entity,
+    pub(crate) sun: Entity,
+}
+
+#[derive(Default)]
+struct IdleShadowTails {
+    slots: Vec<usize>,
+    bytes: u64,
+    nonterminal: usize,
+}
+
 #[derive(Resource)]
 pub struct TextureStream {
     vfs: Arc<Vfs>,
     metadata: Vec<Metadata>,
     demands: BTreeMap<usize, Demand>,
     resident: BTreeMap<usize, Allocation>,
+    pub(crate) shadow_tail_retention: Option<ShadowTailRetention>,
+    idle_shadow_tails: IdleShadowTails,
     retired: Vec<Retired>,
     read: Option<Job<Task<io::Result<TailRead>>>>,
     upload: Option<Job<Upload>>,
@@ -236,6 +258,8 @@ impl TextureStream {
             metadata,
             demands: default(),
             resident: default(),
+            shadow_tail_retention: None,
+            idle_shadow_tails: default(),
             retired: default(),
             read: None,
             upload: None,
@@ -268,6 +292,27 @@ impl TextureStream {
     pub(crate) fn confirmed_tail(&self, slot: usize) -> Option<(AssetId<Image>, TextureId, u32)> {
         let resident = self.resident.get(&slot)?;
         Some((resident.image.id(), resident.gpu, resident.tier.mip))
+    }
+
+    pub(crate) fn shadow_tail_bytes_tainted(&self, slot: usize) -> bool {
+        self.resident
+            .get(&slot)
+            .is_some_and(|resident| !resident.authored_bytes_current)
+    }
+
+    fn taint_authored_image(&mut self, id: AssetId<Image>) {
+        if let Some(upload) = &mut self.upload
+            && upload.stage.image.id() == id
+        {
+            upload.stage.authored_bytes_current = false;
+        }
+        if let Some(resident) = self
+            .resident
+            .values_mut()
+            .find(|tail| tail.image.id() == id)
+        {
+            resident.authored_bytes_current = false;
+        }
     }
 
     /// Capture-only provenance from the same publication used by material binding.
@@ -429,6 +474,55 @@ impl TextureStream {
         self.note(event, slot, Some(mip), 0, Some(gpu));
     }
 
+    fn evict_unrequested(&mut self, mask_slots: Option<(&BTreeSet<usize>, NonZeroU64)>) {
+        let mut idle = IdleShadowTails::default();
+        let mut gone = Vec::new();
+        for (&slot, tail) in &self.resident {
+            if self.demands.contains_key(&slot) {
+                continue;
+            }
+            let bytes = tail.tier.bytes;
+            if tail.authored_bytes_current
+                && mask_slots.is_some_and(|(slots, cap)| {
+                    slots.contains(&slot) && bytes <= cap.get() - idle.bytes
+                })
+            {
+                idle.slots.push(slot);
+                idle.bytes += bytes;
+                idle.nonterminal += usize::from(bytes > TERMINAL_BYTES);
+            } else {
+                gone.push(slot);
+            }
+        }
+        for slot in idle.slots.iter().copied() {
+            if !self.idle_shadow_tails.slots.contains(&slot) {
+                let tail = &self.resident[&slot];
+                self.note(
+                    "shadow_tail_hold",
+                    slot,
+                    Some(tail.tier.mip),
+                    0,
+                    Some(tail.gpu),
+                );
+            }
+        }
+        self.idle_shadow_tails = idle;
+        for slot in gone {
+            let old = self.resident.remove(&slot).expect("resident slot");
+            self.retire(old, "evict");
+        }
+    }
+
+    fn release_idle_shadow_tails(&mut self) {
+        for slot in std::mem::take(&mut self.idle_shadow_tails).slots {
+            let old = self
+                .resident
+                .remove(&slot)
+                .expect("resident idle mask tail");
+            self.retire(old, "shadow_tail_release_pressure");
+        }
+    }
+
     fn poll_jobs(&mut self, images: &mut Assets<Image>) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.poll").entered();
@@ -446,6 +540,7 @@ impl TextureStream {
                 image: job.stage.image,
                 gpu,
                 digest: job.stage.digest,
+                authored_bytes_current: job.stage.authored_bytes_current,
             };
             if job.stale {
                 self.retire(next, "discard_gpu");
@@ -506,6 +601,7 @@ impl TextureStream {
                 image,
                 confirmed: None,
                 digest,
+                authored_bytes_current: true,
             },
         });
         self.note("read", slot, Some(mip), read.payload_bytes_read, None);
@@ -557,14 +653,15 @@ impl TextureStream {
             // The old image and pending retirements occupy the transient budget.
             // After the swap, this slot owns only the new allocation.
             let old_bytes = previous.map_or(0, |a| a.tier.bytes);
+            let pending_can_downgrade = self
+                .upload
+                .as_ref()
+                .is_some_and(|j| j.tier.bytes > TERMINAL_BYTES);
+            let active_can_downgrade = can_downgrade - usize::from(old_bytes > TERMINAL_BYTES);
             let capacity = GpuCapacity {
                 transient_free,
                 steady_free: self.budgets.gpu_bytes - (resident_bytes - old_bytes + pending_growth),
-                other_can_downgrade: can_downgrade > usize::from(old_bytes > TERMINAL_BYTES)
-                    || self
-                        .upload
-                        .as_ref()
-                        .is_some_and(|j| j.tier.bytes > TERMINAL_BYTES),
+                other_can_downgrade: active_can_downgrade > 0 || pending_can_downgrade,
             };
             let selected = admit(
                 meta.layout,
@@ -573,6 +670,32 @@ impl TextureStream {
                 self.budgets.read_bytes,
                 self.device_dimension,
             );
+            let idle = &self.idle_shadow_tails;
+            if idle.bytes > 0 && selected.as_ref().is_none_or(|a| a.mip != desired) {
+                let without_idle = GpuCapacity {
+                    transient_free: transient_free + idle.bytes,
+                    steady_free: capacity.steady_free + idle.bytes,
+                    other_can_downgrade: active_can_downgrade > idle.nonterminal
+                        || pending_can_downgrade,
+                };
+                if admit(
+                    meta.layout,
+                    desired,
+                    without_idle,
+                    self.budgets.read_bytes,
+                    self.device_dimension,
+                )
+                .is_some_and(|a| {
+                    (a.mip == desired || !speculative)
+                        && selected.as_ref().is_none_or(|held| held.mip > a.mip)
+                        && current.is_none_or(|old| old < desired || old > a.mip)
+                }) {
+                    // The existing retirement fence still owns their physical
+                    // bytes. Retry the camera admission when that space clears.
+                    self.release_idle_shadow_tails();
+                    return;
+                }
+            }
             if speculative && selected.as_ref().is_none_or(|a| a.mip != desired) {
                 return;
             }
@@ -666,6 +789,7 @@ pub fn update(
     pilot: Res<Pilot>,
     projected: Res<PlacementDemand>,
     mut textures: ResMut<TextureStream>,
+    room_transforms: Query<&GlobalTransform>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut exit: MessageWriter<AppExit>,
@@ -674,26 +798,50 @@ pub fn update(
     let _zone = info_span!("streaming.update.texture").entered();
     textures.frame += 1;
     textures.update_demand(&projected);
-    let gone: Vec<_> = textures
-        .resident
-        .keys()
-        .filter(|s| !textures.demands.contains_key(s))
-        .copied()
-        .collect();
-    for slot in gone {
-        let old = textures.resident.remove(&slot).expect("resident slot");
-        textures.retire(old, "evict");
-    }
+    let mask_slots = textures.shadow_tail_retention.as_ref().and_then(|request| {
+        let (room, placements) = stream.placement_page_source(&pilot.space)?;
+        (room == request.room
+            && Arc::ptr_eq(placements, &request.placements)
+            && stream.exterior_sun(&pilot.space) == Some(request.sun)
+            && room_transforms
+                .get(room)
+                .is_ok_and(|root| root.to_matrix() == Mat4::IDENTITY))
+        .then(|| (request.slots.clone(), request.bytes))
+    });
+    textures.evict_unrequested(
+        mask_slots
+            .as_ref()
+            .map(|(slots, cap)| (slots.as_ref(), *cap)),
+    );
     if let Err(error) = textures.poll_jobs(&mut images) {
         error!("texture streaming: {error}");
         exit.write(AppExit::error());
         return;
     }
-    textures.bind(&stream, &pilot.space, &mut materials);
-    textures.schedule();
+    if textures.idle_shadow_tails.bytes != 0 {
+        // Under pressure the camera may release held tails. Clear their
+        // material handles in this update so the normal GPU fences can drain.
+        textures.schedule();
+        textures.bind(&stream, &pilot.space, &mut materials);
+    } else {
+        textures.bind(&stream, &pilot.space, &mut materials);
+        textures.schedule();
+    }
     if let Some(error) = textures.trace_error.take() {
         error!("texture trace: {error}");
         exit.write(AppExit::error());
+    }
+}
+
+/// Record edits against the current cooked mip allocation, even with no active atlas.
+pub(crate) fn track_authored_image_changes(
+    mut events: MessageReader<AssetEvent<Image>>,
+    mut textures: ResMut<TextureStream>,
+) {
+    for event in events.read() {
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
+            textures.taint_authored_image(id);
+        }
     }
 }
 

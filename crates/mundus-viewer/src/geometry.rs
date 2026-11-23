@@ -22,7 +22,7 @@ use crate::{
 };
 use bevy::{
     app::AppExit,
-    asset::RenderAssetUsages,
+    asset::{AssetEvent, RenderAssetUsages},
     mesh::{Indices, VertexAttributeValues, skinning::SkinnedMeshInverseBindposes},
     pbr::MAX_JOINTS,
     prelude::*,
@@ -76,6 +76,7 @@ struct Reservation {
     bytes: u64,
     origin: shadow::Owner,
     owner: shadow::Owner,
+    authored_bytes_current: bool,
 }
 
 struct Loaded {
@@ -438,6 +439,43 @@ impl MeshStream {
                     .is_none()
                     .then_some((loaded.mesh.id(), slot, level, asset))
             })
+    }
+
+    pub(crate) fn shadow_mesh_bytes_tainted(&self, slot: usize) -> bool {
+        self.live
+            .range(
+                Tier { slot, level: 0 }..=Tier {
+                    slot,
+                    level: usize::MAX,
+                },
+            )
+            .map(|(_, loaded)| loaded)
+            .chain(self.retained.get(&slot).map(|detail| &detail.loaded))
+            .chain(self.shadow.loaded.get(&slot).map(|shadow| &shadow.loaded))
+            .any(|loaded| !loaded.allocation.authored_bytes_current)
+    }
+
+    fn taint_authored_mesh(&mut self, id: AssetId<Mesh>) {
+        if let Some(job) = &mut self.job
+            && matches!(&job.stage, Stage::Uploading { mesh, .. } if mesh.id() == id)
+        {
+            job.allocation.authored_bytes_current = false;
+        }
+        for loaded in self
+            .live
+            .values_mut()
+            .chain(self.retained.values_mut().map(|detail| &mut detail.loaded))
+            .chain(
+                self.shadow
+                    .loaded
+                    .values_mut()
+                    .map(|shadow| &mut shadow.loaded),
+            )
+        {
+            if loaded.mesh.id() == id {
+                loaded.allocation.authored_bytes_current = false;
+            }
+        }
     }
 
     pub(crate) fn full_detail_revision(&self) -> u64 {
@@ -1058,6 +1096,7 @@ impl MeshStream {
             bytes,
             origin: owner,
             owner,
+            authored_bytes_current: true,
         };
         self.job = Some(Job {
             allocation,
@@ -1239,6 +1278,18 @@ pub fn update(
     if let Some(err) = geometry.trace_error.take() {
         error!("mesh trace: {err}");
         exit.write(AppExit::error());
+    }
+}
+
+/// Keep the packed allocation proof current even outside an active shadow scene.
+pub(crate) fn track_authored_mesh_changes(
+    mut events: MessageReader<AssetEvent<Mesh>>,
+    mut meshes: ResMut<MeshStream>,
+) {
+    for event in events.read() {
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
+            meshes.taint_authored_mesh(id);
+        }
     }
 }
 

@@ -201,7 +201,7 @@ fn time_probe(
     ))
 }
 
-const STORE: &str = "
+pub(super) const STORE: &str = "
 @group(0) @binding(0) var source: texture_depth_2d;
 @group(0) @binding(1) var<storage,read_write> words: array<u32>;
 @compute @workgroup_size(8,8)
