@@ -33,7 +33,6 @@ use bevy::{
     },
 };
 use bevy_water::water::material::StandardWaterMaterial;
-use std::any::TypeId;
 
 const RESULT_BYTES: u64 = 16;
 
@@ -170,7 +169,9 @@ fn water_draws<'a>(
             return Err("unsupported displaced or mixed water batch");
         }
         let material = materials
-            .mesh_material(surface.entity)
+            .instances
+            .get(&surface.entity)
+            .map(|instance| instance.asset_id)
             .ok_or("water material pending")?;
         if item.batch_range().len() != 1
             || item.draw_function() != stock
