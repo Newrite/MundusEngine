@@ -503,6 +503,7 @@ impl CookedShadowC2Restore {
         if c3.c2_resident_layers.is_some()
             || c3.mode != CookedShadowRestoreMode::Fenced
             || self.source.c2_resident_layers.is_none()
+            || self.source.shadow_tail_retention_bytes.is_some()
             || self.source.mode != CookedShadowRestoreMode::Fenced
             || self.source.pack.as_os_str().is_empty()
             || !self.texel_meters.is_finite()
@@ -964,6 +965,13 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if lod.cooked_c2_restore.as_ref().is_some_and(|c2| {
+                c2.source.shadow_tail_retention_bytes.is_some()
+            }) || lod.cooked_restore.as_ref().is_some_and(|restore| {
+                restore.c2_resident_layers.is_some() && restore.shadow_tail_retention_bytes.is_some()
+            }) {
+                return Err("shadow_tail_retention_bytes applies only to a restored C3 source".into());
+            }
             if let Some(c2) = &lod.cooked_c2_restore
                 && lod
                     .cooked_restore
