@@ -39,13 +39,59 @@ struct DirectCards {
     counts: HashMap<AssetId<Mesh>, Measurement>,
 }
 
+struct IndexAllocation {
+    source: Arc<[u32]>,
+    buffer: Buffer,
+    count: u32,
+}
+
+#[derive(Default)]
+struct IndexBudget {
+    required: HashMap<AssetId<Mesh>, (Arc<[u32]>, u32)>,
+    free: u64,
+}
+
+impl IndexBudget {
+    fn require(&mut self, id: AssetId<Mesh>, source: &Arc<[u32]>, limit: u64) -> bool {
+        if let Some((required, _)) = self.required.get(&id) {
+            return Arc::ptr_eq(required, source);
+        }
+        let Ok(count) = u32::try_from(source.len()) else {
+            return false;
+        };
+        let bytes = u64::from(count) * 4;
+        if bytes == 0 || bytes > limit || !self.reserve(bytes) {
+            return false;
+        }
+        self.required.insert(id, (Arc::clone(source), count));
+        true
+    }
+
+    fn keep_cached(&mut self, id: AssetId<Mesh>, source: &Arc<[u32]>) -> bool {
+        if let Some((required, _)) = self.required.get(&id) {
+            Arc::ptr_eq(required, source)
+        } else {
+            self.reserve(core::mem::size_of_val(source.as_ref()) as u64)
+        }
+    }
+
+    fn reserve(&mut self, bytes: u64) -> bool {
+        let Some(free) = self.free.checked_sub(bytes) else {
+            return false;
+        };
+        self.free = free;
+        true
+    }
+}
+
 /// Frame-local selections backed by immutable, source-identified GPU index buffers.
 #[derive(Resource, Default)]
 pub struct PairedShadowCards {
     primary_bind_at_draw: bool,
     primary: Option<(Entity, AssetId<Mesh>)>,
     direct: [DirectCards; 2],
-    indices: HashMap<AssetId<Mesh>, (Buffer, u32)>,
+    indices: HashMap<AssetId<Mesh>, IndexAllocation>,
+    index_budget: IndexBudget,
     variants: HashMap<CachedRenderPipelineId, Variant>,
     measure: Option<u64>,
     counts: Measurement,
@@ -109,11 +155,10 @@ impl PairedShadowCards {
             || (self.primary_bind_at_draw && self.primary.is_some_and(|(owner, _)| owner == view))
     }
 
-    /// Revoke the old selection on every frame. An absent source retires its allocation.
+    /// Reset draw eligibility and retire allocations without a current resident certificate.
     pub fn begin(
         &mut self,
-        source: Option<AssetId<Mesh>>,
-        resident: impl Fn(AssetId<Mesh>) -> bool,
+        resident: impl Fn(AssetId<Mesh>, &Arc<[u32]>) -> bool,
         frame: Option<u64>,
     ) {
         self.primary = None;
@@ -121,69 +166,74 @@ impl PairedShadowCards {
             cards.view = None;
             cards.counts.clear();
         }
-        self.indices
-            .retain(|id, _| source == Some(*id) || resident(*id));
+        self.indices.retain(|id, old| resident(*id, &old.source));
         self.measure = frame;
         if frame.is_some() {
             self.counts = Measurement::default();
         }
     }
 
-    /// Install one certified index set and compile variants of the stock commands
-    /// present for this candidate. Queueing never replaces the original phase item.
-    pub fn prepare(
+    /// Stage the legacy C3 candidate and compile variants of its stock commands.
+    pub fn prepare_primary(
         &mut self,
         view: Entity,
         source: AssetId<Mesh>,
-        indices: &[u32],
         pipelines: impl Iterator<Item = CachedRenderPipelineId>,
         cache: &PipelineCache,
-        device: &RenderDevice,
     ) {
-        if self.prepare_indices(source, indices, device) {
-            self.primary = Some((view, source));
-            self.prepare_variants(pipelines, cache, self.measure);
-        }
+        self.primary = Some((view, source));
+        self.prepare_variants(pipelines, cache, self.measure);
     }
 
-    /// Admit exact certificates for the current main C2 and C3 views, in that order.
-    /// A resident source used in both views needs only one immutable GPU buffer.
+    /// Reserve the single-source C3, C2, and additional C3 requirements in that
+    /// order. Keep idle resident buffers in the space left by current draws.
     pub fn prepare_cascades(
         &mut self,
-        primary: Option<AssetId<Mesh>>,
+        primary: Option<&(AssetId<Mesh>, Arc<[u32]>)>,
         views: [Option<PairedShadowView<'_>>; 2],
         (cache, device): (&PipelineCache, &RenderDevice),
-        mut remaining_bytes: u64,
+        max_bytes: u64,
     ) {
-        self.indices.retain(|id, _| {
-            Some(*id) == primary
-                || views
-                    .iter()
-                    .flatten()
-                    .any(|view| view.sources.contains_key(id))
-        });
-        for (scope, view) in views.into_iter().enumerate() {
+        let budget = &mut self.index_budget;
+        budget.free = max_bytes;
+        let limit = device.limits().max_buffer_size;
+        if let Some((_, staged)) = self.primary
+            && !primary
+                .is_some_and(|(id, indices)| *id == staged && budget.require(*id, indices, limit))
+        {
+            self.primary = None;
+        }
+        for (scope, view) in views.iter().enumerate() {
             let Some(view) = view else { continue };
             for (&id, indices) in view.sources {
-                let shared = self.direct[..scope]
-                    .iter()
-                    .any(|cards| cards.counts.contains_key(&id));
-                let bytes = if shared {
-                    0
-                } else {
-                    core::mem::size_of_val(indices.as_ref()) as u64
-                };
-                if let Some(left) = remaining_bytes.checked_sub(bytes)
-                    && self.prepare_indices(id, indices, device)
-                {
+                if budget.require(id, indices, limit) {
                     self.direct[scope].counts.insert(id, Measurement::default());
-                    remaining_bytes = left;
-                } else if !shared && Some(id) != primary {
-                    self.indices.remove(&id);
                 }
             }
             if !self.direct[scope].counts.is_empty() {
                 self.direct[scope].view = Some(view.entity);
+            }
+        }
+        self.indices
+            .retain(|id, old| budget.keep_cached(*id, &old.source));
+        for (id, (source, count)) in budget.required.drain() {
+            self.indices.entry(id).or_insert_with(|| {
+                let buffer = device.create_buffer_with_data(&BufferInitDescriptor {
+                    label: Some("paired rigid shadow card indices"),
+                    contents: bytemuck::cast_slice(source.as_ref()),
+                    usage: BufferUsages::INDEX,
+                });
+                IndexAllocation {
+                    source,
+                    buffer,
+                    count,
+                }
+            });
+        }
+        for (scope, view) in views.into_iter().enumerate() {
+            if let Some(view) = view
+                && self.direct[scope].view.is_some()
+            {
                 self.prepare_variants(view.pipelines.iter().copied(), cache, None);
             }
         }
@@ -194,29 +244,6 @@ impl PairedShadowCards {
         self.primary
             .filter(|&(owner, _)| owner == view)
             .map(|(_, source)| source)
-    }
-
-    fn prepare_indices(
-        &mut self,
-        source: AssetId<Mesh>,
-        indices: &[u32],
-        device: &RenderDevice,
-    ) -> bool {
-        let Ok(count) = u32::try_from(indices.len()) else {
-            return false;
-        };
-        if count == 0 || u64::from(count) * 4 > device.limits().max_buffer_size {
-            return false;
-        }
-        let (_, stored_count) = self.indices.entry(source).or_insert_with(|| {
-            let buffer = device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("paired rigid shadow card indices"),
-                contents: bytemuck::cast_slice(indices),
-                usage: BufferUsages::INDEX,
-            });
-            (buffer, count)
-        });
-        *stored_count == count
     }
 
     fn prepare_variants(
@@ -301,7 +328,7 @@ impl PairedShadowCards {
             .into_iter()
             .flat_map(move |(frame, cards)| {
                 cards.counts.iter().filter_map(move |(source, counts)| {
-                    let (_, count) = self.indices.get(source)?;
+                    let allocation = self.indices.get(source)?;
                     Some((
                         frame,
                         cards.view?,
@@ -309,7 +336,7 @@ impl PairedShadowCards {
                         counts.draws.load(Ordering::Relaxed),
                         counts.triangles.load(Ordering::Relaxed),
                         counts.ns.load(Ordering::Relaxed),
-                        u64::from(*count) * 4,
+                        u64::from(allocation.count) * 4,
                     ))
                 })
             })
@@ -352,11 +379,11 @@ impl PairedShadowCards {
         {
             return None;
         }
-        let (indices, count) = self.indices.get(&effective)?;
+        let allocation = self.indices.get(&effective)?;
         let cached = variant.cached;
         Some(CardDraw {
-            indices,
-            count: *count,
+            indices: &allocation.buffer,
+            count: allocation.count,
             stock: item.batch_set_key.pipeline,
             cached,
             pipeline: cache.get_render_pipeline(cached)?,
@@ -425,7 +452,7 @@ mod tests {
                 .insert(source, Measurement::default());
             assert!(cards.defers_pipeline(primary));
             assert!(!cards.defers_pipeline(unrelated));
-            cards.begin(Some(source), |id| id == source, Some(1));
+            cards.begin(|id, _| id == source, Some(1));
             assert!(!cards.defers_pipeline(primary));
             assert!(!cards.defers_pipeline(c2));
             assert!(cards.direct[0].counts.is_empty());
@@ -433,5 +460,26 @@ mod tests {
             assert_eq!(cards.cascade_measurements(2).count(), 0);
             assert_eq!(cards.cascade_measurements(3).count(), 0);
         }
+    }
+
+    #[test]
+    fn current_sources_take_priority_over_idle_buffers_with_exact_identity() {
+        let id = |n| AssetId::Uuid {
+            uuid: bevy_asset::uuid::Uuid::from_u128(n),
+        };
+        let current = Arc::<[u32]>::from([0, 1, 2]);
+        let stale = Arc::<[u32]>::from([0, 2, 1]);
+        let mut budget = IndexBudget {
+            required: HashMap::default(),
+            free: 24,
+        };
+        assert!(budget.require(id(1), &current, 24));
+        assert!(budget.require(id(1), &current, 24));
+        assert!(!budget.require(id(1), &stale, 24));
+        assert!(!budget.keep_cached(id(1), &stale));
+        assert!(budget.keep_cached(id(2), &current));
+        assert!(budget.keep_cached(id(1), &current));
+        assert!(!budget.keep_cached(id(3), &current));
+        assert_eq!(budget.free, 0);
     }
 }

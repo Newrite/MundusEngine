@@ -147,6 +147,15 @@ impl MeshStream {
             .filter_map(|(id, _)| Some((id, self.shadow.paired_indices.get(&id)?.clone())))
     }
 
+    /// Current certificates also cover idle allocations. Draw eligibility is
+    /// determined separately from the lifetime of any cached index buffer.
+    pub(crate) fn paired_index_certificates(&self) -> impl Iterator<Item = PairedIndices> + '_ {
+        self.shadow
+            .paired_indices
+            .iter()
+            .map(|(&id, indices)| (id, Arc::clone(indices)))
+    }
+
     /// Shared alternate-index ceiling for the direct view scopes. Each payload
     /// is half its distinct source index allocation in the stock geometry budget.
     pub(crate) fn paired_gpu_bytes(&self) -> u64 {
