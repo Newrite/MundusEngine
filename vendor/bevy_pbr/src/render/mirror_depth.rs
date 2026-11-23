@@ -111,6 +111,12 @@ impl PlanarDepthRetention {
     pub fn counts(&self) -> MirrorDepthCounts {
         self.bank.lock().unwrap().counts
     }
+
+    pub(crate) fn receiver_census_budget(&self) -> Option<Duration> {
+        let census = self.census?;
+        (Instant::now() >= census.after && !self.bank.try_lock().ok()?.census_done[0])
+            .then_some(census.budget)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

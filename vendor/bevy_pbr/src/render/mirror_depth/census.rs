@@ -19,7 +19,7 @@ pub(in crate::render) fn observe_stock(
     let (render_camera, capture, owner, bindings, camera, ..) = mirror;
     let Census {
         after,
-        budget,
+        mut budget,
         receiver_material: (material_type, material_name),
     } = owner.census?;
     let start = Instant::now();
@@ -45,10 +45,12 @@ pub(in crate::render) fn observe_stock(
         let result = observe_receiver_queue(
             world,
             render_camera,
-            camera.retained_view_entity,
+            camera,
+            capture.0.revision,
             material_type,
-            || start.elapsed() < budget,
+            |extraction_elapsed| start.elapsed() < budget.saturating_sub(extraction_elapsed),
         );
+        budget = budget.saturating_sub(result.extraction_elapsed);
         tracing::info!(
             frame = view.frame,
             camera = capture.0.mirror.to_bits(),
@@ -59,6 +61,9 @@ pub(in crate::render) fn observe_stock(
             standard = result.standard,
             other = result.other,
             missing = result.missing,
+            advisory_bounded = result.advisory_bounded,
+            advisory_authored_bounds = ?result.advisory_authored_bounds,
+            extraction_us = result.extraction_elapsed.as_micros() as u64,
             elapsed_us = start.elapsed().as_micros() as u64,
             "mirror_receiver_census"
         );

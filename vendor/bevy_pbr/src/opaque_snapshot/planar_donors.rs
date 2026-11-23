@@ -1,9 +1,9 @@
 //! Receiver proof for this frame's ordinary forward and deferred planar export.
 use super::PlanarWaterCapture;
 use crate::{
-    DrawMaterial, DrawPrepass, MeshMaterial3d, RenderMaterialInstances, RenderMeshInstances,
-    SpecializedMaterialPipelineCache, SpecializedPrepassMaterialPipelineCache, StandardMaterial,
-    StaticMeshInstances,
+    DrawMaterial, DrawPrepass, MeshMaterial3d, PlanarDepthRetention, RenderMaterialInstances,
+    RenderMeshInstances, SpecializedMaterialPipelineCache, SpecializedPrepassMaterialPipelineCache,
+    StandardMaterial, StaticMeshInstances,
 };
 use bevy_asset::UntypedAssetId;
 use bevy_camera::{
@@ -32,7 +32,7 @@ use bevy_render::{
     },
     render_resource::CachedRenderPipelineId,
     sync_world::{MainEntity, RenderEntity},
-    view::RetainedViewEntity,
+    view::{ExtractedView, RetainedViewEntity},
 };
 use bevy_transform::components::GlobalTransform;
 use core::{any::TypeId, time::Duration};
@@ -46,7 +46,7 @@ pub struct PlanarDonorBudget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Coverage {
+pub(crate) enum Coverage {
     Empty,
     Depth { near: f32, far: f32 },
     Unknown,
@@ -80,6 +80,8 @@ pub(super) struct Donors {
     owner: Option<(Entity, u64, Mat4, Mat4)>,
     remaining: Duration,
     ranges: EntityHashMap<Donor>,
+    census_ranges: EntityHashMap<CensusRange>,
+    census_elapsed: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +89,11 @@ struct Donor {
     render_entity: Option<Entity>,
     mesh: UntypedAssetId,
     material: UntypedAssetId,
+    coverage: Coverage,
+}
+
+struct CensusRange {
+    mesh: UntypedAssetId,
     coverage: Coverage,
 }
 
@@ -164,7 +171,20 @@ pub(super) fn extract(
             &VisibleEntities,
             &PlanarWaterCapture,
             &PlanarDonorBudget,
+            Option<&PlanarDepthRetention>,
         )>,
+    >,
+    authored_bounds: Extract<
+        Query<
+            (&Aabb, &GlobalTransform, &Mesh3d),
+            (
+                With<NoAutoAabb>,
+                Without<SkinnedMesh>,
+                Without<MeshMorphWeights>,
+                Without<NoCpuCulling>,
+                Without<StaticMeshInstances>,
+            ),
+        >,
     >,
     meshes: Extract<
         Query<
@@ -188,8 +208,10 @@ pub(super) fn extract(
     #[cfg(feature = "meshlet")] meshlets: Extract<Query<(), With<crate::meshlet::MeshletMesh3d>>>,
 ) {
     out.ranges.clear();
+    out.census_ranges.clear();
+    out.census_elapsed = Duration::ZERO;
     out.owner = None;
-    let Ok((entity, camera, pose, visible, capture, budget)) = cameras.single() else {
+    let Ok((entity, camera, pose, visible, capture, budget, retention)) = cameras.single() else {
         return;
     };
     // Meshlet shading writes outside the four ordinary mesh queues.
@@ -233,6 +255,25 @@ pub(super) fn extract(
         }
     }
     out.remaining = limit.saturating_sub(started.elapsed());
+    if let Some(budget) = retention.and_then(PlanarDepthRetention::receiver_census_budget) {
+        let started = Instant::now();
+        // Leave time for the queue and caster scans in the same observation.
+        for &entity in candidates {
+            if started.elapsed() >= budget / 4 {
+                break;
+            }
+            if let Ok((bounds, pose, geometry)) = authored_bounds.get(entity) {
+                out.census_ranges.insert(
+                    entity,
+                    CensusRange {
+                        mesh: geometry.id().untyped(),
+                        coverage: depth_range(projection, inverse, pose.to_matrix(), bounds),
+                    },
+                );
+            }
+        }
+        out.census_elapsed = started.elapsed();
+    }
 }
 
 #[derive(SystemParam)]
@@ -452,38 +493,67 @@ fn complete<I: BinnedPhaseItem>(
     })
 }
 
-/// Material classes of the current mirror queue. These counts are diagnostics,
-/// never evidence that a material's draw can use a receiver bound.
+/// Material classes and provisional authored bounds for the current mirror queue.
+/// None of this observation participates in the shadow decision.
 pub(crate) struct ReceiverCensus {
     pub complete: bool,
     pub standard: usize,
     pub selected: usize,
     pub other: usize,
     pub missing: usize,
+    pub advisory_authored_bounds: Coverage,
+    pub advisory_bounded: usize,
+    pub extraction_elapsed: Duration,
 }
 
 pub(crate) fn observe_receiver_queue(
     world: &World,
     camera: Entity,
-    view: RetainedViewEntity,
+    view: &ExtractedView,
+    revision: u64,
     selected: TypeId,
-    before_deadline: impl Fn() -> bool,
+    before_deadline: impl Fn(Duration) -> bool,
 ) -> ReceiverCensus {
     let materials = world.resource::<RenderMaterialInstances>();
+    let meshes = world.resource::<RenderMeshInstances>();
+    let donors = world.resource::<Donors>();
+    let ranges = (donors.owner
+        == Some((
+            view.retained_view_entity.main_entity.id(),
+            revision,
+            view.world_from_view.to_matrix(),
+            view.clip_from_view,
+        )))
+    .then_some(&donors.census_ranges);
     let mut result = ReceiverCensus {
         complete: false,
         standard: 0,
         selected: 0,
         other: 0,
         missing: 0,
+        advisory_authored_bounds: Coverage::Empty,
+        advisory_bounded: 0,
+        extraction_elapsed: donors.census_elapsed,
     };
     let mut visit = |entity| {
-        if !before_deadline() {
+        if !before_deadline(donors.census_elapsed) {
             return false;
         }
         match materials.mesh_material(entity).map(|asset| asset.type_id()) {
             Some(material) if material == TypeId::of::<StandardMaterial>() => result.standard += 1,
-            Some(material) if material == selected => result.selected += 1,
+            Some(material) if material == selected => {
+                result.selected += 1;
+                let coverage = ranges
+                    .and_then(|ranges| ranges.get(&entity.id()))
+                    .filter(|bounds| {
+                        meshes
+                            .render_mesh_queue_data(entity)
+                            .is_some_and(|mesh| bounds.mesh == mesh.mesh_asset_id().untyped())
+                    })
+                    .map_or(Coverage::Unknown, |bounds| bounds.coverage);
+                result.advisory_bounded += usize::from(coverage != Coverage::Unknown);
+                result.advisory_authored_bounds = result.advisory_authored_bounds.union(coverage);
+            }
             Some(_) => result.other += 1,
             None => result.missing += 1,
         }
@@ -502,12 +572,16 @@ pub(crate) fn observe_receiver_queue(
     let deferred = world
         .get::<bevy_core_pipeline::prepass::DeferredPrepass>(camera)
         .is_some();
+    let view = view.retained_view_entity;
     let complete = count::<Opaque3d>(world, view, &mut visit)
         && count::<AlphaMask3d>(world, view, &mut visit)
         && (!deferred
             || (count::<Opaque3dDeferred>(world, view, &mut visit)
                 && count::<AlphaMask3dDeferred>(world, view, &mut visit)));
     result.complete = complete;
+    if !complete || result.selected == 0 {
+        result.advisory_authored_bounds = Coverage::Unknown;
+    }
     result
 }
 
