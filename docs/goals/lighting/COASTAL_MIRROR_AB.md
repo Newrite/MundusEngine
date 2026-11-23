@@ -43,6 +43,12 @@ The census uses a 1 µs copy allowance that denies a full 2048-square D32 transf
 
 Use the current headless fixture to verify same-frame export and the lit/blocked, alpha, owner, mesh, camera and sun controls. In Coastal, compare same-pose fixed-wave A/A and B/B readbacks at the scheduled startup marker. Treat those as independent cold and open-sea image controls. For warm quality, also take a readback after a proved later restore and compare to a same-pose stock frame using a preselected visible water ROI. The capture must cite its main and mirror generation. Match exposure, waves, terrain/LOD coverage and AA phase. Keep the expensive sea hold for timing and use a separate light-reactive reflected feature for the positive control.
 
+For receiver-domain exclusion, first obtain a complete queue census and a conservative range for every receiver. Intersect that range with the current cascade depths, including the transition overlap. A material type or a tentative terrain range only establishes whether the source proof merits implementation. The scene then needs these independent checks.
+
+1. Establish A/A color variation on the fixed visible water ROI with the same exposure, wave phase and AA state. Compare linearized mapped pixels on A/B. The B frame must produce the same current mirror export. Require a same-submission zero-draw clear and normalized reverse-Z D32 clear in each excluded layer. Confirm occupied stock D32 for the corresponding A layers so the check can detect a missing raster.
+2. Move the known light-reactive donor through the C1/C2 and C2/C3 overlap bands. Require current raster in each sampled layer, including the two overlapping layers. Compare normalized D32 over the receiver footprint including the filter margin. Repeat the lit and occluded water readback so omitting a necessary layer fails visibly.
+3. Invalidate or replace the terrain source during a cut. An unsupported or pending source must keep stock raster when a current mirror view can render. A mismatched mirror link must select the known fallback, followed by current-source water when the new link and draw are ready. Use the headless queue-completed optical timing for this sequence and an independent physical present trace for the 100 ms display budget.
+
 ### Headless optical transition
 
 ```powershell
