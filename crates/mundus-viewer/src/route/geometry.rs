@@ -139,6 +139,7 @@ impl Geometry<'_, '_> {
             material,
             member,
             lod_pixels,
+            ..
         } = placement;
         let (render_mesh, render_material, local, global, identity, group) =
             self.placements.get(entity).map_err(|error| {

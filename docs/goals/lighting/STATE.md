@@ -1925,3 +1925,17 @@ spot, `47cf37a` для измерения текущего planar fallback
 и `2c07943` для shared AO guides. В live оптике
 точная фаза и качество этих вариантов остаются
 непроверенными.
+
+В `8572b21` добавлена фактическая held skin pose
+из Bevy palette для одного opaque actor в packed
+комнате. Смена pose отзывает старую привязку в
+extract и возвращает conservative bounds. Заморожены
+18 входных файлов packed fixture. План нативной
+проверки отделяет rest, 0,5 с, envelope и движение.
+Сборка `8572b21` прошла Bevy и обнаружила один
+неполный паттерн `BoundPlacement` в geometry route
+после добавления ordinal. Route теперь берёт только
+используемые поля. Повторная сборка нужна до GPU.
+[Build log](../../../artifacts/lighting/integration-base/release-8572b2181c2b077aad7db9a5e596fa3f39b200ad/build.log) ·
+[Pinned skin input](../../../artifacts/lighting/gi-skin/deformed-input-8572b21/pinned-inputs.json) ·
+[Held skin](gi/DEFORMED_SKIN.md).
