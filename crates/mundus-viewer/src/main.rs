@@ -775,6 +775,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         }
     }
     app.add_plugins(bevy_wilderness::streamed::StreamedTerrainPlugin);
+    if settings
+        .exterior_view
+        .water
+        .is_some_and(|water| water.planar_sealed_terrain_bounds)
+    {
+        bevy_wilderness::streamed::StreamedTerrainPlugin::enable_planar_bounds(&mut app);
+    }
     let cull_receivers = settings
         .exterior_view
         .shadows

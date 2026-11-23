@@ -556,6 +556,34 @@ impl GetBindingResourceId for Handle<ShaderBuffer> {
 }
 
 impl MaterialBindGroupAllocator {
+    /// Physical texture in a prepared ordinary material bind group.
+    pub fn prepared_texture_view_2d(
+        &self,
+        id: MaterialBindingId,
+        binding: u32,
+    ) -> Option<TextureViewId> {
+        let Self::NonBindless(allocator) = self else {
+            return None;
+        };
+        let MaterialNonBindlessSlab::Prepared(group) = allocator.get(id.group)? else {
+            return None;
+        };
+        if id.slot.0 != 0 {
+            return None;
+        }
+        group
+            .bindings
+            .iter()
+            .find_map(|(index, resource)| match resource {
+                OwnedBindingResource::TextureView(TextureViewDimension::D2, view)
+                    if *index == binding =>
+                {
+                    Some(view.id())
+                }
+                _ => None,
+            })
+    }
+
     /// Resolves a prepared material's filtering 2D texture/sampler pair. The
     /// indices are the material's own binding numbers in both allocation modes.
     pub fn sampled_texture_2d(

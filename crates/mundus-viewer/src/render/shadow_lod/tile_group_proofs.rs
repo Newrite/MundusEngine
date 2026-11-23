@@ -364,12 +364,7 @@ impl MeshReceipts {
         }
         self.scan_revision.get_or_insert(self.current_revision);
         while started.elapsed() < allowance {
-            let start = self.after.map_or(Unbounded, Excluded);
-            let next = arena
-                .meshes
-                .range((start, Unbounded))
-                .next()
-                .map(|(&slot, _)| slot);
+            let next = arena.next_mesh_slot(self.after);
             if !self.advance(next, |slot| geometry.confirmed_full_detail_mesh(slot)) {
                 break;
             }

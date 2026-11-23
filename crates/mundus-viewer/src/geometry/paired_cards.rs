@@ -10,7 +10,7 @@ fn cyclic(a: Corner, b: Corner, c: Corner) -> [Corner; 3] {
 // The stock rigid masked shadow shader uses position for depth and UV0 for
 // texture coverage. Normals still belong to the unchanged original vertex
 // stream, but this depth-only shader does not use them for either quantity.
-pub(super) fn indices(geometry: &MeshGeometry) -> Option<Arc<[u32]>> {
+pub(crate) fn indices(geometry: &MeshGeometry) -> Option<Arc<[u32]>> {
     if geometry.skin.is_some()
         || geometry.indices.is_empty()
         || !geometry.indices.len().is_multiple_of(6)
@@ -44,6 +44,14 @@ pub(super) fn indices(geometry: &MeshGeometry) -> Option<Arc<[u32]>> {
         *entry |= side;
     }
     (orientation.values().all(|&s| s == 3)).then(|| keep.into())
+}
+
+pub(crate) fn index_digest(indices: &[u32]) -> blake3::Hash {
+    let mut digest = blake3::Hasher::new();
+    for index in indices {
+        digest.update(&index.to_le_bytes());
+    }
+    digest.finalize()
 }
 
 #[cfg(test)]

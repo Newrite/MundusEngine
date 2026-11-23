@@ -394,9 +394,12 @@ fn update_capture(
         } else {
             capture.remove::<bevy::pbr::PlanarDepthRetention>();
         }
-        if let Some(limit) = exterior.water.and_then(|w| w.planar_donor_bounds_us) {
+        if let Some(water) = exterior.water
+            && let Some(limit) = water.planar_donor_bounds_us
+        {
             capture.insert(bevy::pbr::PlanarDonorBudget {
                 max_cpu_us: limit.get(),
+                sealed_surfaces: water.planar_sealed_terrain_bounds,
             });
         } else {
             capture.remove::<bevy::pbr::PlanarDonorBudget>();

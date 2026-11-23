@@ -211,6 +211,7 @@ fn prepare_scene(
     let worker_cancel = cancel.clone();
     let source = wanted.placements.clone();
     let direction = rays.map(f64::from);
+    let variants = super::depth_probe::arena_mesh_variants();
     let task = IoTaskPool::get().spawn(async move {
         let grid = TileGrid::new(
             direction,
@@ -228,6 +229,7 @@ fn prepare_scene(
                 packet_bytes: u64::from(settings.packet_bytes.get()),
                 tile_links: u64::from(settings.tile_links.get()),
             },
+            variants,
             &worker_cancel,
         )
     });
@@ -353,6 +355,7 @@ fn issue(queue: Res<RenderQueue>, mut upload: ResMut<Upload>) {
                 pages = arena.pages.len(),
                 meshes = arena.meshes.len(),
                 alpha_textures = arena.alpha.len(),
+                provenance_bytes = arena.provenance_bytes,
                 "cooked sun caster GPU arena current"
             );
         }

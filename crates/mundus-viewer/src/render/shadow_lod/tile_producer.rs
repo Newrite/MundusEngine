@@ -1,6 +1,7 @@
 //! Render warmed cooked caster ranges into an independently owned depth array.
 
 use super::{
+    tile_arena::MeshVariant,
     tile_atlas::{AtlasLayout, LightDepthRange, StageUnavailable, TileStage},
     tile_atlas_gpu::{EncodedTile, StaticTileAtlas, TileCapture},
     tile_coverage::{ReceiverFootprint, TileCoord, WorldBounds},
@@ -137,7 +138,7 @@ impl PackedTileProducer {
         for &id in arena.pages.keys() {
             let (request, packet) = arena.payloads.request_draws(id)?;
             if packet.groups.iter().any(|group| !materials.contains_key(&group.key.alpha)
-                || !matches!(group.key.geometry, CasterGeometry::Mesh(slot) if arena.meshes.contains_key(&slot)))
+                || !matches!(group.key.geometry, CasterGeometry::Mesh(slot) if arena.mesh(MeshVariant::full_detail(slot)).is_some()))
             {
                 return None;
             }
@@ -550,7 +551,7 @@ impl PackedTileProducer {
                 let CasterGeometry::Mesh(slot) = key.geometry else {
                     return None;
                 };
-                Some(arena.meshes.get(&slot)?.index_count)
+                Some(arena.mesh(MeshVariant::full_detail(slot))?.index_count)
             },
         )
     }
@@ -699,7 +700,9 @@ impl PackedTileProducer {
                 let CasterGeometry::Mesh(slot) = draw.key.geometry else {
                     return false;
                 };
-                let mesh = &arena.meshes[&slot];
+                let Some(mesh) = arena.mesh(MeshVariant::full_detail(slot)) else {
+                    return false;
+                };
                 pass.set_bind_group(1, &self.materials[&draw.key.alpha], &[]);
                 pass.set_vertex_buffer(0, wgpu::Buffer::slice(&mesh.vertex, ..));
                 pass.set_index_buffer(
@@ -794,7 +797,7 @@ fn prepare_material_bindings(
             CasterAlpha::Opaque => (&solid, -1.),
             CasterAlpha::Mask { texture, cutoff } => (
                 match texture {
-                    Some(slot) => &**arena.alpha.get(&slot)?,
+                    Some(slot) => &**arena.alpha_texture(slot)?,
                     None => &solid,
                 },
                 f32::from_bits(cutoff),

@@ -128,8 +128,7 @@ fn collect_claims(
     let Some(pages) = stream.cooked_shadow_pages(space, scene.room, &scene.placements, eye) else {
         return;
     };
-    let spare =
-        u64::from(upload.settings.packet_bytes.get()).saturating_sub(arena.payloads.bytes());
+    let spare = u64::from(upload.settings.packet_bytes.get()).saturating_sub(arena.packet_bytes());
     let memory_budget = spare - 2 * capture_bytes(spare) as u64;
     let time_budget = Duration::from_micros(u64::from(lane.policy.membership_budget_us.get()));
     let start = Instant::now();
@@ -168,7 +167,7 @@ fn request_retained_phases(world: &mut World) {
         }
         let (views, _) = directional_pair(world, lane.eye?, upload.eye?, upload.sun?).ok()?;
         let spare = u64::from(upload.settings.packet_bytes.get())
-            .saturating_sub(upload.resident.as_ref()?.payloads.bytes());
+            .saturating_sub(upload.resident.as_ref()?.packet_bytes());
         let bytes = capture_bytes(spare);
         let time = Duration::from_micros(u64::from(lane.policy.prepare_budget_us.get())) / 2;
         let bins = lane

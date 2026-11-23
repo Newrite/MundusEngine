@@ -3,22 +3,28 @@
 //! image owns the source samples for one revision of one patch.
 use crate::mesh::build_streamed_patch;
 use bevy::{
-    asset::{AssetPath, RenderAssetUsages, embedded_asset, embedded_path},
+    asset::{AssetEvent, AssetId, AssetPath, RenderAssetUsages, embedded_asset, embedded_path},
     camera::primitives::Aabb,
     image::ImageSampler,
     material::OpaqueRendererMethod,
     mesh::MeshVertexBufferLayoutRef,
-    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
+    pbr::{
+        ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
+        PlanarSurfaceSource,
+    },
     prelude::*,
     render::render_resource::{
         AsBindGroup, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError,
         TextureDimension, TextureFormat,
     },
-    shader::{ShaderRef, load_shader_library},
+    shader::{Shader, ShaderRef, load_shader_library},
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[cfg(feature = "grass")]
@@ -33,6 +39,15 @@ use bevy_grass::{FarGrass, GrassSettings, GrassStyle, GrassWindFrame, GrassWindS
 const FAR_GRASS_BUFFER: Handle<ShaderBuffer> = uuid_handle!("b1dbacb9-29c8-4687-8639-4fc556a8599b");
 
 pub struct StreamedTerrainPlugin;
+
+impl StreamedTerrainPlugin {
+    /// Track ownership of immutable pages for the optional planar shadow proof.
+    /// Install before the first streamed terrain upload.
+    pub fn enable_planar_bounds(app: &mut App) {
+        app.world_mut().resource_mut::<PatchMeshes>().planar = Some(PlanarRevisions::default());
+        app.add_systems(Last, revoke_planar_revisions);
+    }
+}
 
 impl Plugin for StreamedTerrainPlugin {
     fn build(&self, app: &mut App) {
@@ -52,6 +67,8 @@ pub type SurfaceMaterial = ExtendedMaterial<StandardMaterial, StreamedSurface>;
 pub struct StreamedSurface {
     #[texture(104, sample_type = "u_int", visibility(vertex))]
     pub samples: Handle<Image>,
+    #[reflect(ignore)]
+    planar: Option<Arc<PlanarSurfaceSource>>,
     #[cfg(feature = "grass")]
     #[storage(105, read_only, visibility(fragment))]
     far: Handle<ShaderBuffer>,
@@ -95,6 +112,10 @@ fn shader() -> ShaderRef {
 }
 
 impl MaterialExtension for StreamedSurface {
+    fn planar_surface_source(&self) -> Option<Arc<PlanarSurfaceSource>> {
+        self.planar.clone()
+    }
+
     fn vertex_shader() -> ShaderRef {
         shader()
     }
@@ -155,7 +176,121 @@ struct PatchShape {
 }
 
 #[derive(Default, Resource)]
-pub struct PatchMeshes(HashMap<PatchShape, Weak<PatchMesh>>);
+pub struct PatchMeshes {
+    shapes: HashMap<PatchShape, Weak<PatchMesh>>,
+    planar: Option<PlanarRevisions>,
+}
+
+#[derive(Default)]
+struct PlanarRevisions {
+    meshes: HashMap<AssetId<Mesh>, Arc<AtomicBool>>,
+    samples: HashMap<AssetId<Image>, Arc<AtomicBool>>,
+    materials: HashMap<AssetId<SurfaceMaterial>, Arc<AtomicBool>>,
+    shader_changed: Arc<AtomicBool>,
+}
+
+fn revoke_revisions<A: Asset>(
+    revisions: &mut HashMap<AssetId<A>, Arc<AtomicBool>>,
+    changes: impl IntoIterator<Item = AssetEvent<A>>,
+) {
+    for event in changes {
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } | AssetEvent::Unused { id } =
+            event
+            && let Some(revision) = revisions.remove(&id)
+        {
+            revision.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn revoke_planar_revisions(
+    mut cache: ResMut<PatchMeshes>,
+    mut meshes: MessageReader<AssetEvent<Mesh>>,
+    mut samples: MessageReader<AssetEvent<Image>>,
+    mut materials: MessageReader<AssetEvent<SurfaceMaterial>>,
+    mut shaders: MessageReader<AssetEvent<Shader>>,
+) {
+    let Some(planar) = cache.planar.as_mut() else {
+        return;
+    };
+    revoke_revisions(&mut planar.meshes, meshes.read().copied());
+    revoke_revisions(&mut planar.samples, samples.read().copied());
+    revoke_revisions(&mut planar.materials, materials.read().copied());
+    for event in shaders.read() {
+        if matches!(event, AssetEvent::Modified { .. }) {
+            planar.shader_changed.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_revisions_follow_their_samples_and_shared_topology() {
+        let mut cache = PatchMeshes {
+            planar: Some(PlanarRevisions::default()),
+            ..default()
+        };
+        let mut meshes = Assets::default();
+        let mut images = Assets::default();
+        let mut materials = Assets::default();
+        let mut upload = |height| {
+            let samples =
+                [[0., height, 0.], [1., height + 1., 0.], [0., height, 1.]].map(|position| {
+                    Sample {
+                        position,
+                        normal: [0., 1., 0.],
+                        albedo: [1.; 3],
+                        far_cover: [0.; 4],
+                    }
+                });
+            let page = Page::new(samples, vec![0, 2, 1]).unwrap();
+            assert_eq!(page.bounds().min().y, height);
+            page.upload(&mut cache, &mut meshes, &mut images, &mut materials)
+        };
+        let (mesh, samples_a, material_a) = upload(2.);
+        let (same_mesh, samples_b, material_b) = upload(-2.);
+        assert_eq!(mesh.handle.id(), same_mesh.handle.id());
+        assert!(
+            materials
+                .get(material_a.id())
+                .unwrap()
+                .extension
+                .planar
+                .is_some()
+        );
+        assert!(
+            materials
+                .get(material_b.id())
+                .unwrap()
+                .extension
+                .planar
+                .is_some()
+        );
+        let planar = cache.planar.as_mut().unwrap();
+        let first = planar.materials[&material_a.id()].clone();
+        let second = planar.materials[&material_b.id()].clone();
+        let topology = planar.meshes[&mesh.handle.id()].clone();
+        assert!(Arc::ptr_eq(&second, &planar.samples[&samples_b.id()]));
+        revoke_revisions(
+            &mut planar.samples,
+            [AssetEvent::Modified { id: samples_a.id() }],
+        );
+        assert!(first.load(Ordering::Acquire));
+        assert!(!second.load(Ordering::Acquire));
+        assert!(!topology.load(Ordering::Acquire));
+        revoke_revisions(
+            &mut planar.meshes,
+            [AssetEvent::Modified {
+                id: mesh.handle.id(),
+            }],
+        );
+        assert!(topology.load(Ordering::Acquire));
+        assert!(planar.meshes.is_empty());
+    }
+}
 
 pub struct PatchMesh {
     pub handle: Handle<Mesh>,
@@ -198,7 +333,7 @@ impl SurfaceSamples {
 pub struct Page {
     shape: PatchShape,
     samples: Image,
-    pub bounds: Aabb,
+    bounds: Aabb,
 }
 
 impl Page {
@@ -342,6 +477,10 @@ impl Page {
         self.shape.points.len() as u64 * Self::VERTEX_BYTES + self.shape.indices.len() as u64 * 4
     }
 
+    pub fn bounds(&self) -> Aabb {
+        self.bounds
+    }
+
     pub fn upload(
         self,
         cache: &mut PatchMeshes,
@@ -349,9 +488,9 @@ impl Page {
         images: &mut Assets<Image>,
         materials: &mut Assets<SurfaceMaterial>,
     ) -> (Arc<PatchMesh>, Handle<Image>, Handle<SurfaceMaterial>) {
-        cache.0.retain(|_, shape| shape.strong_count() != 0);
+        cache.shapes.retain(|_, shape| shape.strong_count() != 0);
         let geometry = cache
-            .0
+            .shapes
             .get(&self.shape)
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| {
@@ -363,24 +502,56 @@ impl Page {
                     vertices: self.shape.points.len() as u32,
                     indices: self.shape.indices.len() as u32,
                 });
-                cache.0.insert(self.shape, Arc::downgrade(&geometry));
+                cache.shapes.insert(self.shape, Arc::downgrade(&geometry));
+                if let Some(planar) = &mut cache.planar {
+                    planar.meshes.insert(geometry.handle.id(), Arc::default());
+                }
                 geometry
             });
         let samples = images.add(self.samples);
-        let material = materials.add(ExtendedMaterial {
-            base: StandardMaterial {
-                perceptual_roughness: 0.85,
-                opaque_render_method: OpaqueRendererMethod::Forward,
-                ..default()
-            },
-            extension: StreamedSurface {
-                samples: samples.clone(),
-                #[cfg(feature = "grass")]
-                far: FAR_GRASS_BUFFER,
-                #[cfg(feature = "grass")]
-                gusts: FarGrass::GUSTS,
-            },
+        let material = materials.reserve_handle();
+        let revision = cache.planar.as_mut().and_then(|planar| {
+            let mesh_revision = planar.meshes.get(&geometry.handle.id())?.clone();
+            let page_revision = Arc::new(AtomicBool::new(false));
+            let source = Arc::new(PlanarSurfaceSource::new(
+                self.bounds,
+                geometry.handle.id(),
+                material.id().untyped(),
+                samples.id(),
+                104,
+                "WILDERNESS_STREAMED",
+                [
+                    mesh_revision,
+                    page_revision.clone(),
+                    planar.shader_changed.clone(),
+                ],
+            ));
+            Some((source, page_revision, planar))
         });
+        materials
+            .insert(
+                material.id(),
+                ExtendedMaterial {
+                    base: StandardMaterial {
+                        perceptual_roughness: 0.85,
+                        opaque_render_method: OpaqueRendererMethod::Forward,
+                        ..default()
+                    },
+                    extension: StreamedSurface {
+                        samples: samples.clone(),
+                        planar: revision.as_ref().map(|(source, _, _)| source.clone()),
+                        #[cfg(feature = "grass")]
+                        far: FAR_GRASS_BUFFER,
+                        #[cfg(feature = "grass")]
+                        gusts: FarGrass::GUSTS,
+                    },
+                },
+            )
+            .expect("fresh streamed material handle");
+        if let Some((_, page_revision, planar)) = revision {
+            planar.samples.insert(samples.id(), page_revision.clone());
+            planar.materials.insert(material.id(), page_revision);
+        }
         (geometry, samples, material)
     }
 }

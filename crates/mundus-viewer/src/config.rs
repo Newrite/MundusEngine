@@ -302,6 +302,8 @@ pub struct ExteriorWater {
     pub planar_shadow_census: Option<MirrorShadowCensus>,
     /// Time for conservative bounds of this plane's current opaque donors.
     pub planar_donor_bounds_us: Option<std::num::NonZeroU32>,
+    /// Admit source-owned bounds of prepared forward streamed terrain.
+    pub planar_sealed_terrain_bounds: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -338,6 +340,7 @@ impl Default for ExteriorWater {
             planar_shadow_retention: None,
             planar_shadow_census: None,
             planar_donor_bounds_us: None,
+            planar_sealed_terrain_bounds: false,
         }
     }
 }
@@ -799,6 +802,13 @@ impl Overrides {
         }) {
             return Err(
                 "exterior_water.planar_donor_bounds_us requires planar_surface_shadows".into(),
+            );
+        }
+        if settings.exterior_view.water.is_some_and(|water| {
+            water.planar_sealed_terrain_bounds && water.planar_donor_bounds_us.is_none()
+        }) {
+            return Err(
+                "exterior_water.planar_sealed_terrain_bounds requires planar_donor_bounds_us".into(),
             );
         }
         if settings.exterior_view.water.is_some_and(|water| {

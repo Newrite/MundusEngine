@@ -93,7 +93,7 @@ struct PageAssets<'a> {
 
 impl PageAssets<'_> {
     fn surface(&mut self, page: streamed::Page, ray: Option<ray::RasterSamples>) -> Buffer {
-        let bounds = page.bounds;
+        let bounds = page.bounds();
         let (geometry, samples, material) =
             page.upload(self.cache, self.meshes, self.images, self.materials);
         Buffer {

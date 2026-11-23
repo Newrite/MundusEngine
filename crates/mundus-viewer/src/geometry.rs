@@ -1,4 +1,4 @@
-mod paired_cards;
+pub(crate) mod paired_cards;
 mod retention;
 pub(crate) mod shadow;
 #[cfg(test)]

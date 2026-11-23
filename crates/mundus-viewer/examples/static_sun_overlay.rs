@@ -329,7 +329,7 @@ fn setup(
         vec![0, 1, 2, 2, 1, 3],
     )
     .expect("valid test terrain");
-    let aabb = page.bounds;
+    let aabb = page.bounds();
     let (geometry, _, terrain_material) = page.upload(
         &mut patch_meshes,
         &mut meshes,

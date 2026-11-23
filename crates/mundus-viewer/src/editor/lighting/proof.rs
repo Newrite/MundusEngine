@@ -3,7 +3,9 @@ use super::{Action, apply_action, observe};
 use crate::{
     Pilot, SceneIndex,
     config::{
-        lighting::{AppliedContactShadows, LightingSettings, VolumetricFogObservation},
+        lighting::{
+            AppliedContactShadows, LightingSettings, RasterShadowFilter, VolumetricFogObservation,
+        },
         quality::{Observation, PROFILE_KEY, Preset, QualityProfile},
     },
     editor::{Editor, publish_record},
@@ -122,6 +124,7 @@ struct SubmittedFrame {
     requested_main_frame: u32,
     completed_main_frame: u32,
     submitted_render_frame: u32,
+    rendered_raster_shadow_filter: RasterShadowFilter,
     camera_entity: u64,
     room_root: u64,
     sun_entity: u64,
@@ -255,7 +258,12 @@ impl Route {
         } else {
             AppliedContactShadows::Disabled
         };
-        if effective.applied.contact_shadows != expected_contact {
+        if effective.applied.contact_shadows != expected_contact
+            || inputs
+                .requested
+                .raster_shadow_filter
+                .is_some_and(|filter| effective.applied.raster_shadow_filter != Some(filter))
+        {
             return None;
         }
         let srgb = light.color.to_srgba();
@@ -296,8 +304,12 @@ impl Route {
         let pending = self.pending.take().expect("current depth request");
         let opaque_depth = result.depth.filter(|&depth| depth > 0.0)?;
         let submitted_render_frame = result.submitted_render_frame?;
+        let rendered_raster_shadow_filter = result.raster_shadow_filter?;
         let floor_world = result.world?;
-        if result.id != pending.request {
+        if result.id != pending.request
+            || pending.state.applied.camera.raster_shadow_filter
+                != Some(rendered_raster_shadow_filter)
+        {
             return None;
         }
         Some(SubmittedFrame {
@@ -306,6 +318,7 @@ impl Route {
             requested_main_frame: pending.main_frame,
             completed_main_frame: inputs.frame.0,
             submitted_render_frame,
+            rendered_raster_shadow_filter,
             camera_entity: camera.to_bits(),
             room_root: room.root.to_bits(),
             sun_entity: room.light.to_bits(),
@@ -322,11 +335,21 @@ impl Route {
             .as_ref()
             .ok_or("missing lighting profile editor")?;
         let current = self.frames.last().expect("submitted proof frame");
+        if self.frames[0].state.sun != current.state.sun {
+            return Err("changing quality modified the applied authored sun".into());
+        }
+        if self.frames.len() == 3 {
+            if current.state.custom || current.state.requested != inputs.profile.baseline() {
+                return Err("live preset reset did not restore the baseline".into());
+            }
+            return Ok(true);
+        }
         let directory = editor.directory.as_path();
         let observation = Some(current.state.applied);
         let mut draft = inputs.profile.settings_for(Preset::Balanced);
         let base = Preset::Balanced;
         draft.contact_shadows.linear_steps = CONTACT_STEPS;
+        draft.raster_shadow_filter = Some(RasterShadowFilter::Hardware2x2);
         let action = apply_action(
             &mut inputs.profile,
             &mut inputs.requested,
@@ -346,10 +369,18 @@ impl Route {
             }
             return Ok(false);
         }
-        if self.frames[0].state.sun != current.state.sun {
-            return Err("changing quality modified the applied authored sun".into());
+        let reset = inputs.profile.baseline();
+        if apply_action(
+            &mut inputs.profile,
+            &mut inputs.requested,
+            base,
+            reset,
+            None,
+        )? != Some(Action::Edited)
+        {
+            return Err("lighting profile editor action did not reset".into());
         }
-        Ok(true)
+        Ok(false)
     }
 
     fn edit_sun(&self, inputs: &mut Inputs<'_, '_>) -> Result<(), Box<dyn Error>> {

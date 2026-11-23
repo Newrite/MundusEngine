@@ -68,6 +68,11 @@ $census = New-Arm
 Add-Retention $census 1
 $census.exterior_water.planar_shadow_census = @{ delay_ms = 8000; max_cpu_us = 10000 }
 Save-Arm 'coastal-census' 'sea-still' $census
+$census.exterior_water.planar_sealed_terrain_bounds = $true
+Save-Arm 'coastal-sealed-census' 'sea-still' $census
+$sealed = New-Arm
+$sealed.exterior_water.planar_sealed_terrain_bounds = $true
+Save-Arm 'coastal-sealed' 'sea-still' $sealed
 
 $cutStock = New-Arm
 $cutStock.exterior_water.screen_reflections = $true

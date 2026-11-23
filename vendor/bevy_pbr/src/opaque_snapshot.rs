@@ -3,7 +3,9 @@ pub(crate) mod planar_shadow_bounds;
 pub(crate) mod planar_donors;
 pub use planar_donors::PlanarDonorBudget;
 pub(crate) mod planar_shadows;
+pub(crate) mod planar_surface;
 pub use planar_shadows::{PlanarDonorReport, PlanarShadowFootprints, PlanarSurfaceShadows};
+pub use planar_surface::PlanarSurfaceSource;
 use bevy_app::{App, Plugin};
 use bevy_asset::{AssetId, AssetServer, embedded_asset};
 use bevy_camera::{Camera3d, Camera3dDepthLoadOp, NormalizedRenderTarget};
@@ -111,7 +113,9 @@ impl Plugin for OpaqueSnapshotPlugin {
                 .init_resource::<planar_donors::DonorRequests>()
                 .add_systems(bevy_render::ExtractSchedule, planar_donors::extract)
                 .add_systems(bevy_render::ExtractSchedule, planar_shadows::extract_transmission)
-                .add_systems(Render, planar_shadows::prepare.after(prepare_planar).in_set(RenderSystems::PrepareResources))
+                .add_systems(Render, planar_shadows::prepare
+                    .after(bevy_render::material_bind_groups::prepare_material_bind_groups)
+                    .in_set(RenderSystems::PrepareBindGroups))
                 .add_systems(RenderStartup, init)
                 .add_systems(
                     Render,
