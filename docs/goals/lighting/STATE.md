@@ -1854,3 +1854,12 @@ envelope. В paged все восемь DLAA фаз сохранили
 консервативного покрытия и остаточного вклада.
 Трассировка деформированных треугольников ещё открыта.
 [Native skin](../../../artifacts/lighting/integration-base/release-ceb6740280da1d4278f1a8f2031eb50cbc17b039/skin-native/comparison.json).
+
+Общая сборка `52f64c0` прошла изменённый Bevy PBR
+и остановилась в sparse D32 viewer на двух несовпадениях
+Bevy и wgpu `BufferSlice`. Sparse pass теперь использует
+срезы через тот же wgpu API, что и основной tile producer.
+Новый build отделён от следующего изменения hot path
+валидации. Preflight для AO, pinned mirror arms и двух
+углов D32 проверил исходные конфиги и пакеты.
+[Первая сборка](../../../artifacts/lighting/integration-base/release-52f64c0d9f6eaa1ae141d88a8e2f596cd0fee5b1/build.log).

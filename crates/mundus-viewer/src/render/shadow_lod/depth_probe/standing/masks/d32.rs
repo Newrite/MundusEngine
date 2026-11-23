@@ -401,8 +401,8 @@ fn encode(
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &model, &[]);
         pass.set_bind_group(1, &mask, &[]);
-        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_vertex_buffer(0, wgpu::Buffer::slice(&mesh.vertex, ..));
+        pass.set_index_buffer(wgpu::Buffer::slice(&mesh.index, ..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..indices, 0, 0..count);
         drop(pass);
         copy(&mut encoder, arm);
