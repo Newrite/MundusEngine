@@ -251,6 +251,7 @@ pub enum ShadowOverlayError {
 pub struct ShadowOverlayTarget<'a> {
     pub texture: &'a Texture,
     pub atlas_generation: u64,
+    /// Private replay allowance, or admission and seed allowance for stock replacement.
     pub cpu_budget: Duration,
     pub timestamps: Option<RenderPassTimestampWrites<'a>>,
     /// Resolve ready rigid indexed stock tuples using the borrowed view context.
@@ -262,6 +263,7 @@ struct OverlayInputs<'w> {
     opaque_draws: OpaqueDraws<'w>,
     layer: TextureView,
     capture: Option<PreparedDirectCapture<'w, Shadow>>,
+    attachment: OverlayAttachment,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -644,6 +646,7 @@ impl PreparedShadowOverlay {
             opaque_draws,
             layer,
             capture,
+            attachment,
         })
     }
 
@@ -685,6 +688,13 @@ impl PreparedShadowOverlay {
             }),
         );
         seed(&mut pass);
+        if started.elapsed() >= cpu_budget {
+            return (0, Err(ShadowOverlayError::CpuBudgetExhausted));
+        }
+        // Stock residual draws replace the mandatory phase this view would
+        // issue anyway. Only a private speculative replay may time out here.
+        let private_replay = inputs.attachment == OverlayAttachment::Private;
+        let replay_expired = || private_replay && started.elapsed() >= cpu_budget;
         pass.start_draw_census();
         let mut ordinal = 0;
         let mut excluded = 0;
@@ -702,7 +712,7 @@ impl PreparedShadowOverlay {
                     self.view.view,
                     omitted,
                     |ordinal, item, kind| {
-                        if started.elapsed() >= cpu_budget {
+                        if replay_expired() {
                             return false;
                         }
                         observe(ShadowOverlaySpan {
@@ -725,7 +735,7 @@ impl PreparedShadowOverlay {
                 inputs
                     .phase
                     .render_filtered(&mut pass, world, self.view.view, |item, kind| {
-                        if started.elapsed() >= cpu_budget {
+                        if replay_expired() {
                             return ControlFlow::Break(());
                         }
                         let omitted = (kind == PreparedBinnedItemKind::Unbatchable)
@@ -757,10 +767,10 @@ impl PreparedShadowOverlay {
         drop(pass);
         let encode_time = started.elapsed();
         let receipt = completed.and_then(|completed| {
-            if !completed || encode_time >= cpu_budget {
+            if replay_expired() {
                 return Err(ShadowOverlayError::CpuBudgetExhausted);
             }
-            if excluded as usize != self.draws.len() {
+            if !completed || excluded as usize != self.draws.len() {
                 return Err(ShadowOverlayError::StaleViewOrAtlas);
             }
             Ok(EncodedShadowOverlay {

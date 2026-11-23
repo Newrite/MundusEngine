@@ -379,9 +379,6 @@ fn record(world: &World, shadow: Entity, ctx: &mut RenderContext) -> bool {
         );
         return false;
     }
-    if started.elapsed() >= frame.deadline {
-        return false;
-    }
     let recorder = world
         .contains_resource::<RawGpuPassSpans>()
         .then(|| ctx.diagnostic_recorder())
