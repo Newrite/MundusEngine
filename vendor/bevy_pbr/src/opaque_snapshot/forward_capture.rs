@@ -3,9 +3,11 @@
 use super::{PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver, WaterEyeTarget, eye_target};
 use crate::{
     DrawMaterial, MainPassAlphaMaskDrawFunction, MainPassOpaqueDrawFunction, Material,
-    MeshInputUniform, MeshPipelineKey, MeshUniform, PreparedMaterial, RenderLightmaps,
-    RenderMaterialInstances, RenderMeshInstances, SpecializedMaterialPipelineCache,
-    StandardMaterial, StaticMeshDraw, StaticMeshInstanceBuffers, ViewKeyCache,
+    MeshInputUniform, MeshPipelineKey, MeshUniform, MeshViewBindGroup, PhasePreprocessBindGroups,
+    PreparedMaterial, PreprocessBindGroups, PreprocessPipelines, RenderLightmaps,
+    RenderMaterialInstances, RenderMeshInstances, SkipGpuPreprocess,
+    SpecializedMaterialPipelineCache, StandardMaterial, StaticMeshDraw, StaticMeshInstanceBuffers,
+    ViewKeyCache,
 };
 use bevy_app::App;
 use bevy_asset::{AssetId, UntypedAssetId};
@@ -25,7 +27,9 @@ use bevy_material::{AlphaMode, OpaqueRendererMethod};
 use bevy_mesh::{Mesh, Mesh3d};
 use bevy_render::{
     Render, RenderApp, RenderSystems,
-    batching::gpu_preprocessing::BatchedInstanceBuffers,
+    batching::gpu_preprocessing::{
+        BatchedInstanceBuffers, PreprocessWorkItem, PreprocessWorkItemBuffers,
+    },
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     erased_render_asset::ErasedRenderAssets,
@@ -40,7 +44,7 @@ use bevy_render::{
     render_phase::{
         AddRenderCommand, BinnedPhaseItem, BinnedRenderPhase, CachedRenderPipelinePhaseItem,
         DrawCommandCensus, DrawFunctionId, DrawFunctions, PhaseItemExtraIndex,
-        PreparedBinnedItemKind, TrackedRenderPass, ViewBinnedRenderPhases,
+        PreparedBinnedItemKind, TrackedRenderPass, VerifiedIndexedDraw, ViewBinnedRenderPhases,
     },
     render_resource::{
         BindGroupId, CachedRenderPipelineId, CommandEncoderDescriptor, IndexFormat, LoadOp,
@@ -50,7 +54,7 @@ use bevy_render::{
     sync_world::MainEntityHashMap,
     view::{
         ExtractedView, NoIndirectDrawing, RenderVisibilityRanges, RenderVisibleEntities,
-        RetainedViewEntity, ViewDepthStencilTexture, ViewTarget,
+        RetainedViewEntity, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset,
     },
 };
 use core::any::TypeId;
@@ -249,7 +253,69 @@ struct Owner {
     input: bevy_render::render_phase::InputUniformIndex,
 }
 
+/// Current view-local work items that actually write the ordinary output rows.
+struct DirectModelRows<'a> {
+    work: &'a [PreprocessWorkItem],
+    output_len: usize,
+}
+
+impl DirectModelRows<'_> {
+    fn contains(&self, output: u32, input: u32) -> bool {
+        (output as usize) < self.output_len
+            && self
+                .work
+                .binary_search_by_key(&output, |row| row.output_or_indirect_parameters_index)
+                .is_ok_and(|index| self.work[index].input_index == input)
+    }
+}
+
 impl Inputs<'_, '_> {
+    fn direct_model_rows<P: PlanarItem>(
+        &self,
+        world: &World,
+        view_entity: Entity,
+        retained: RetainedViewEntity,
+    ) -> Result<DirectModelRows<'_>, &'static str> {
+        let phase_id = TypeId::of::<P>();
+        if world.get::<SkipGpuPreprocess>(view_entity).is_some()
+            || world.get::<ViewUniformOffset>(view_entity).is_none()
+            || !world
+                .get::<PreprocessBindGroups>(view_entity)
+                .and_then(|groups| groups.get(&phase_id))
+                .is_some_and(|group| matches!(group, PhasePreprocessBindGroups::Direct(_)))
+            || world
+                .get_resource::<PreprocessPipelines>()
+                .and_then(|pipelines| pipelines.direct_preprocess.pipeline_id)
+                .and_then(|id| self.cache.get_compute_pipeline(id))
+                .is_none()
+        {
+            return Err("current direct preprocessing binding");
+        }
+        let phase = self
+            .ordinary_rows
+            .as_ref()
+            .and_then(|buffers| buffers.phase_instance_buffers.get(&phase_id))
+            .ok_or("current model phase output")?;
+        let Some(PreprocessWorkItemBuffers::Direct(work)) = phase.work_item_buffers.get(&retained)
+        else {
+            return Err("current direct model work");
+        };
+        if phase.data_buffer.buffer().is_none()
+            || work.buffer().is_none()
+            || work.is_empty()
+            || !work.values().windows(2).all(|pair| {
+                pair[0].output_or_indirect_parameters_index
+                    < pair[1].output_or_indirect_parameters_index
+            })
+        {
+            return Err("current direct model work buffer");
+        }
+        Ok(DirectModelRows {
+            work: work.values(),
+            output_len: phase.data_buffer.len(),
+        })
+    }
+
     fn roster(
         &self,
         camera: &ExtractedCamera,
@@ -399,9 +465,18 @@ impl Inputs<'_, '_> {
     fn check_phase<P: PlanarItem>(
         &self,
         world: &World,
+        view: (Entity, RetainedViewEntity, &MeshViewBindGroup),
         phase: &BinnedRenderPhase<P>,
         owners: &mut MainEntityHashMap<Owner>,
-    ) -> Result<Vec<[u32; 6]>, &'static str> {
+    ) -> Result<Vec<VerifiedIndexedDraw>, &'static str> {
+        let (view_entity, retained, view_groups) = view;
+        let view_groups = [view_groups.main.id(), view_groups.binding_array.id()];
+        let rows = (matches!(&*self.instances, RenderMeshInstances::GpuBuilding(_))
+            && owners
+                .values()
+                .any(|owner| owner.mask == P::MASK && !owner.static_model))
+        .then(|| self.direct_model_rows::<P>(world, view_entity, retained))
+        .transpose()?;
         let stock = world
             .resource::<DrawFunctions<P>>()
             .read()
@@ -436,7 +511,7 @@ impl Inputs<'_, '_> {
                     && candidate.mask == P::MASK
                     && candidate.pipeline == item.cached_pipeline()
             };
-            let (instances, static_model) = match kind {
+            let (instances, model_group) = match kind {
                 PreparedBinnedItemKind::Batchable => {
                     let bin = phase
                         .batchable_meshes
@@ -445,22 +520,29 @@ impl Inputs<'_, '_> {
                     if item.batch_range().len() != bin.entities().len() || owner.static_model {
                         return Err("prepared batch membership");
                     }
-                    for (&member, &input) in bin.entities() {
+                    for (output, (&member, &input)) in
+                        item.batch_range().clone().zip(bin.entities())
+                    {
                         let candidate = owners.remove(&member).ok_or("duplicate batch member")?;
-                        if !matches(candidate) || candidate.static_model || candidate.input != input
+                        if !matches(candidate)
+                            || candidate.static_model
+                            || candidate.input != input
+                            || rows
+                                .as_ref()
+                                .is_some_and(|rows| !rows.contains(output, input.0))
                         {
                             return Err("batch member binding");
                         }
                     }
-                    (item.batch_range().clone(), false)
+                    (item.batch_range().clone(), None)
                 }
                 PreparedBinnedItemKind::Unbatchable => {
                     let candidate = owners.remove(&entity).ok_or("duplicate prepared source")?;
                     if !matches(candidate) {
                         return Err("prepared source binding");
                     }
-                    let instances = match self.models.draw(&item, Some(owner.mesh)) {
-                        StaticMeshDraw::Ready(_, range) if owner.static_model => {
+                    match self.models.draw(&item, Some(owner.mesh)) {
+                        StaticMeshDraw::Ready(group, range) if owner.static_model => {
                             let model = self
                                 .models
                                 .depth_source(entity)
@@ -470,16 +552,19 @@ impl Inputs<'_, '_> {
                             {
                                 return Err("static draw range");
                             }
-                            range
+                            (range, Some(group.id()))
                         }
                         StaticMeshDraw::Ordinary
-                            if !owner.static_model && item.batch_range().len() == 1 =>
+                            if !owner.static_model
+                                && item.batch_range().len() == 1
+                                && rows.as_ref().is_none_or(|rows| {
+                                    rows.contains(item.batch_range().start, owner.input.0)
+                                }) =>
                         {
-                            item.batch_range().clone()
+                            (item.batch_range().clone(), None)
                         }
-                        _ => return Err("model binding pending"),
-                    };
-                    (instances, owner.static_model)
+                        _ => return Err("model binding or direct input pending"),
+                    }
                 }
                 PreparedBinnedItemKind::NonMesh => return Err("custom color command"),
             };
@@ -525,19 +610,34 @@ impl Inputs<'_, '_> {
             {
                 return Err("current mesh slice bounds");
             }
-            let base = if static_model {
-                0
+            let (base, vertex_offset) = if model_group.is_some() {
+                (0, u64::from(vertex.range.start) * stride)
             } else {
-                i32::try_from(vertex.range.start).map_err(|_| "base vertex")? as u32
+                (
+                    i32::try_from(vertex.range.start).map_err(|_| "base vertex")? as u32,
+                    0,
+                )
             };
-            commands.push([
-                1,
-                index.range.start,
-                index_end,
-                base,
-                instances.start,
-                instances.end,
-            ]);
+            let pipeline = self
+                .cache
+                .get_render_pipeline(owner.pipeline)
+                .ok_or("current physical pipeline")?;
+            commands.push(VerifiedIndexedDraw {
+                arguments: [
+                    1,
+                    index.range.start,
+                    index_end,
+                    base,
+                    instances.start,
+                    instances.end,
+                ],
+                pipeline: pipeline.id(),
+                view_groups,
+                model_group,
+                material_group: owner.binding,
+                vertex: (vertex.buffer.id(), vertex_offset),
+                index: (index.buffer.id(), index_format),
+            });
             Ok(true)
         })?;
         Ok(commands)
@@ -614,6 +714,7 @@ fn record(
             &RecordedOpaqueReplacement,
             &ViewTarget,
             &ViewDepthStencilTexture,
+            &MeshViewBindGroup,
             Has<NoIndirectDrawing>,
             Has<SkyboxPipelineId>,
             Option<&MainPassResolutionOverride>,
@@ -643,6 +744,7 @@ fn record(
         decision,
         target,
         depth,
+        view_groups,
         direct,
         skybox,
         resolution,
@@ -678,8 +780,9 @@ fn record(
         let alpha_mask = alpha_mask_phases
             .get(&retained)
             .ok_or("ordinary alpha phase")?;
-        let opaque_commands = inputs.check_phase(world, opaque, &mut owners)?;
-        let mask_commands = inputs.check_phase(world, alpha_mask, &mut owners)?;
+        let bindings = (view_entity, retained, view_groups);
+        let opaque_commands = inputs.check_phase(world, bindings, opaque, &mut owners)?;
+        let mask_commands = inputs.check_phase(world, bindings, alpha_mask, &mut owners)?;
         if !owners.is_empty() {
             return Err("visible sources missing from prepared phases");
         }

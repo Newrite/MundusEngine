@@ -140,7 +140,7 @@ pub struct DrawCommandCensus {
     /// Instances and index references recorded by tracked direct indexed draws.
     pub indexed_instances: u64,
     pub index_references: u64,
-    last_direct: Option<[u32; 6]>,
+    verified_indexed: Option<IndexedDrawCheck>,
     pub indexed_indirect_draws: u64,
     pub replay_order: u64,
     pub replay_pipeline_sets: u64,
@@ -160,7 +160,7 @@ impl Default for DrawCommandCensus {
             direct_order: 0xcbf29ce484222325,
             indexed_instances: 0,
             index_references: 0,
-            last_direct: None,
+            verified_indexed: None,
             indexed_indirect_draws: 0,
             replay_order: 0xcbf29ce484222325,
             replay_pipeline_sets: 0,
@@ -175,7 +175,6 @@ impl Default for DrawCommandCensus {
 impl DrawCommandCensus {
     fn account_direct(&mut self, words: [u32; 6]) {
         self.direct_draws += 1;
-        self.last_direct = Some(words);
         if let [1, first, end, _, first_instance, end_instance] = words {
             let instances = u64::from(end_instance - first_instance);
             self.indexed_instances += instances;
@@ -184,6 +183,58 @@ impl DrawCommandCensus {
         for word in words {
             self.direct_order = (self.direct_order ^ u64::from(word)).wrapping_mul(0x100000001b3);
         }
+    }
+}
+
+/// Physical draw operands expected for one isolated, stock-style indexed draw.
+#[derive(Debug)]
+pub struct VerifiedIndexedDraw {
+    /// Indexed flag, index start/end, signed base vertex as u32, instance start/end.
+    pub arguments: [u32; 6],
+    pub pipeline: RenderPipelineId,
+    pub view_groups: [BindGroupId; 2],
+    /// Ordinary models delegate the current group to the authenticated draw tuple.
+    /// All draws must still request slot 2 before issuing the command.
+    pub model_group: Option<BindGroupId>,
+    pub material_group: BindGroupId,
+    /// Vertex buffer zero and the offset used to bind it.
+    pub vertex: (BufferId, u64),
+    pub index: (BufferId, IndexFormat),
+}
+
+#[derive(Debug)]
+struct IndexedDrawCheck {
+    expected: VerifiedIndexedDraw,
+    requested_groups: u8,
+    matched: bool,
+}
+
+impl IndexedDrawCheck {
+    fn matches(&self, state: &DrawState, actual: Option<[u32; 6]>) -> bool {
+        if actual != Some(self.expected.arguments)
+            || self.requested_groups != 0b1111
+            || state.pipeline != Some(self.expected.pipeline)
+        {
+            return false;
+        }
+        let bound = |slot: usize| state.bind_groups.get(slot).and_then(|(group, _)| *group);
+        bound(0) == Some(self.expected.view_groups[0])
+            && bound(1) == Some(self.expected.view_groups[1])
+            && bound(2).is_some_and(|id| {
+                self.expected
+                    .model_group
+                    .is_none_or(|expected| expected == id)
+            })
+            && bound(3) == Some(self.expected.material_group)
+            && state
+                .vertex_buffers
+                .first()
+                .copied()
+                .flatten()
+                .is_some_and(|(id, offset, _)| (id, offset) == self.expected.vertex)
+            && state
+                .index_buffer
+                .is_some_and(|((id, _, _), format)| (id, format) == self.expected.index)
     }
 }
 
@@ -254,8 +305,22 @@ impl<'a> TrackedRenderPass<'a> {
         self.draw_census.as_ref().map(|c| (c.draws, c.raw_accesses))
     }
 
-    pub(super) fn direct_cursor(&self) -> Option<(u64, Option<[u32; 6]>)> {
-        self.draw_census.as_ref().map(|c| (c.direct_draws, c.last_direct))
+    pub(super) fn expect_indexed_draw(&mut self, expected: VerifiedIndexedDraw) {
+        self.draw_census
+            .as_mut()
+            .expect("active census")
+            .verified_indexed = Some(IndexedDrawCheck {
+            expected,
+            requested_groups: 0,
+            matched: false,
+        });
+    }
+
+    pub(super) fn take_verified_draw(&mut self) -> bool {
+        self.draw_census
+            .as_mut()
+            .and_then(|census| census.verified_indexed.take())
+            .is_some_and(|check| check.matched)
     }
 
     /// Finish the census and return the actual issued-command counts.
@@ -268,6 +333,9 @@ impl<'a> TrackedRenderPass<'a> {
         self.flush_pending_pipeline();
         if let Some(census) = self.draw_census.as_mut() {
             census.draws += 1;
+            if let Some(check) = &mut census.verified_indexed {
+                check.matched = check.matches(&self.state, direct);
+            }
             if let Some((id, physical, tag)) = census.replay_item
                 && self.state.is_pipeline_set(physical)
             {
@@ -416,6 +484,16 @@ impl<'a> TrackedRenderPass<'a> {
             }
             _ => (bind_group, dynamic_uniform_indices),
         };
+        // Observe the current command's explicit request even when the
+        // state tracker can reuse an identical physical bind.
+        if index < 4
+            && let Some(check) = self
+                .draw_census
+                .as_mut()
+                .and_then(|census| census.verified_indexed.as_mut())
+        {
+            check.requested_groups |= 1 << index;
+        }
         if self
             .state
             .is_bind_group_set(index, bind_group.id(), dynamic_uniform_indices)
@@ -1050,4 +1128,49 @@ impl WritePipelineStatistics for TrackedRenderPass<'_> {
 
 impl Pass for TrackedRenderPass<'_> {
     const KIND: PassKind = PassKind::Render;
+}
+
+#[cfg(test)]
+mod verified_indexed_tests {
+    use super::*;
+
+    #[test]
+    fn inherited_model_group_cannot_satisfy_current_draw() {
+        let [view, array, model, material] = core::array::from_fn(|_| BindGroupId::new());
+        let vertex = BufferId::new();
+        let index = BufferId::new();
+        let pipeline = RenderPipelineId::new();
+        let arguments = [1, 20, 26, 0, 3, 5];
+        let mut state = DrawState {
+            pipeline: Some(pipeline),
+            bind_groups: [view, array, model, material]
+                .into_iter()
+                .map(|id| (Some(id), Vec::new()))
+                .collect(),
+            vertex_buffers: vec![Some((vertex, 4, 128))],
+            index_buffer: Some(((index, 0, 64), IndexFormat::Uint16)),
+            ..Default::default()
+        };
+        let mut check = IndexedDrawCheck {
+            expected: VerifiedIndexedDraw {
+                arguments,
+                pipeline,
+                view_groups: [view, array],
+                model_group: None,
+                material_group: material,
+                vertex: (vertex, 4),
+                index: (index, IndexFormat::Uint16),
+            },
+            requested_groups: 0b1011,
+            matched: false,
+        };
+        assert!(!check.matches(&state, Some(arguments)));
+        check.requested_groups = 0b1111;
+        assert!(check.matches(&state, Some(arguments)));
+        check.expected.model_group = Some(BindGroupId::new());
+        assert!(!check.matches(&state, Some(arguments)));
+        check.expected.model_group = Some(model);
+        state.index_buffer = Some(((BufferId::new(), 0, 64), IndexFormat::Uint16));
+        assert!(!check.matches(&state, Some(arguments)));
+    }
 }

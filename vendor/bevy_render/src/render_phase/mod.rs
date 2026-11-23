@@ -1267,23 +1267,24 @@ where
         pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
-        expected: impl IntoIterator<Item = [u32; 6]>,
+        expected: impl IntoIterator<Item = VerifiedIndexedDraw>,
     ) -> Result<Option<DrawCommandCensus>, DrawError> {
         let mut expected = expected.into_iter();
         pass.start_draw_census();
         let result = self.with_prepared_draws(world, |functions, item, _| {
-            let Some(words) = expected.next() else {
+            let Some(expected) = expected.next() else {
                 return Ok(false);
             };
             let Some(draw) = functions.get_mut(item.draw_function()) else {
                 return Ok(false);
             };
             let (draws, raw) = pass.command_cursor().expect("active census");
-            let (direct, _) = pass.direct_cursor().expect("active census");
+            pass.expect_indexed_draw(expected);
             let status = draw.draw_observed(world, pass, view, item)?;
-            Ok(status == DrawOutcome::Success
-                && pass.command_cursor() == Some((draws + 1, raw))
-                && pass.direct_cursor() == Some((direct + 1, Some(words))))
+            let verified = pass.take_verified_draw();
+            Ok(verified
+                && status == DrawOutcome::Success
+                && pass.command_cursor() == Some((draws + 1, raw)))
         });
         let census = pass.end_draw_census().expect("active census");
         Ok((result? && expected.next().is_none()).then_some(census))
