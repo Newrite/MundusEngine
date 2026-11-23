@@ -92,12 +92,13 @@ def measure(path, eye):
     with Image.open(path) as image:
         rgb = image.convert("RGB")
     width, height = rgb.size
-    require((width, height) == (1280, 720), f"{path}: expected 1280x720")
     scale = 11.9 * math.tan(math.pi / 8) * width / height
     result = {}
     for label, world_x in CONTROLS.items():
         pixel_x = round(width * (1 + (world_x - eye) / scale) / 2 - .5)
         pixel_y = height // 2 - 1
+        require(3 <= pixel_x < width - 3 and 3 <= pixel_y < height - 3,
+                f"{path}: projected control {label} falls outside the screenshot")
         samples = [
             rgb.getpixel((x, y)) for y in range(pixel_y - 3, pixel_y + 4)
             for x in range(pixel_x - 3, pixel_x + 4)
@@ -105,7 +106,7 @@ def measure(path, eye):
         level = median(0.2126 * red + 0.7152 * green + 0.0722 * blue
                        for red, green, blue in samples)
         result[label] = {"center": [pixel_x, pixel_y], "median_display_luma": round(level, 3)}
-    return result
+    return (width, height), result
 
 
 def check_pixels(measured, eye):
@@ -140,9 +141,13 @@ def validate(directory):
         require(all(observed[arm]["backing_layers"] == baseline + count
                     for arm, count in ARMS.items()),
                 f"{side}: backing did not add exactly one layer per admitted spot")
-        measured = {arm: measure(directory / f"{side}-{arm}.png", eye) for arm in ARMS}
+        captures = {arm: measure(directory / f"{side}-{arm}.png", eye) for arm in ARMS}
+        sizes = {size for size, _ in captures.values()}
+        require(len(sizes) == 1, f"{side}: mismatched physical screenshot sizes: {sorted(sizes)}")
+        measured = {arm: points for arm, (_, points) in captures.items()}
         check_pixels(measured, side)
-        report[side] = {arm: dict(observed[arm], receiver_controls=measured[arm]) for arm in ARMS}
+        report[side] = {arm: dict(observed[arm], image_extent=captures[arm][0],
+                                 receiver_controls=measured[arm]) for arm in ARMS}
     return report
 
 
