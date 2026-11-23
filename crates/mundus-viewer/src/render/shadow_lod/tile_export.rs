@@ -23,7 +23,7 @@ use mundus_world::{
 };
 use std::{
     error::Error,
-    fs,
+    fs, io,
     num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -73,9 +73,10 @@ pub(crate) fn install(
     vfs: &Vfs,
     index: &WorldIndex,
 ) -> Status<Outcome> {
-    if index.representation != WorldRepresentation::Cooked || request.output.try_exists()? {
-        return Err("shadow atlas export requires a cooked world and a fresh output path".into());
+    if index.representation != WorldRepresentation::Cooked {
+        return Err("shadow atlas export requires a cooked world".into());
     }
+    require_fresh_output(&request.output)?;
     if !arena_mesh_variants().is_empty() {
         return Err(
             "offline shadow atlas export requires the ordinary full-detail caster arena".into(),
@@ -155,8 +156,15 @@ impl Export {
             .map(f32::to_bits);
         let source = producer.identity();
         if self.capture.is_none() {
+            let (source_vfs, source_world) = arena.source.placements().source();
+            let packed_input = packed_input_stamp(source_vfs)?;
+            if packed_input != self.packed_input || source_world.id != self.world {
+                return Err(
+                    "shadow atlas arena does not belong to the original packed world inputs".into(),
+                );
+            }
             let identity = AtlasIdentity {
-                packed_input: self.packed_input,
+                packed_input,
                 world: self.world.clone(),
                 space: self.space.clone(),
                 raster_sun_bits: rays,
@@ -530,11 +538,28 @@ fn put(root: &Path, key: &str, data: &[u8]) -> Status<()> {
 }
 
 fn publish_new_pack(input: &Path, output: &Path) -> Status<mundus_vfs::PublishStats> {
+    require_fresh_output(output)?;
     let loose = Vfs::new(vec![Mount::loose(input)?]);
-    // A fresh target prevents overwriting another pack. VFS publishes
-    // active.idx atomically after the verified shards are complete.
-    fs::create_dir(output)?;
-    Ok(publish(&loose, output)?)
+    let stage = tempfile::tempdir_in(output_parent(output))?;
+    let packed = stage.path().join("packed");
+    let stats = publish(&loose, &packed)?;
+    require_fresh_output(output)?;
+    fs::rename(packed, output)?;
+    Ok(stats)
+}
+
+fn require_fresh_output(output: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(output) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "shadow atlas export output already exists: {}",
+                output.display()
+            ),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn light_bias(light: &ExtractedDirectionalLight) -> [u32; 2] {
@@ -559,14 +584,24 @@ pub(super) fn raster_policy(light: &ExtractedDirectionalLight) -> RasterPolicy {
             &[
                 policy_source(include_str!("tile_payload.rs")).as_bytes(),
                 policy_source(include_str!("tile_arena.rs")).as_bytes(),
+                policy_source(include_str!("tile_geometry.rs")).as_bytes(),
+                policy_source(include_str!("tile_draws.rs")).as_bytes(),
+                policy_source(include_str!("tile_pages.rs")).as_bytes(),
+                policy_source(include_str!("../../../../mundus-world/src/mesh.rs")).as_bytes(),
+                policy_source(include_str!(
+                    "../../../../mundus-world/src/placement_pages.rs"
+                ))
+                .as_bytes(),
             ],
         ),
         alpha_sampling: hash(
             "mundus.shadow-atlas/full-alpha-chain-linear-sampler/v1",
             &[
                 policy_source(include_str!("tile_upload.rs")).as_bytes(),
+                policy_source(include_str!("tile_transfer.rs")).as_bytes(),
                 policy_source(include_str!("tile_producer.rs")).as_bytes(),
                 policy_source(include_str!("tile_raster.wgsl")).as_bytes(),
+                policy_source(include_str!("../../../../mundus-world/src/texture.rs")).as_bytes(),
             ],
         ),
         raster_and_receiver: hash(
@@ -575,7 +610,9 @@ pub(super) fn raster_policy(light: &ExtractedDirectionalLight) -> RasterPolicy {
                 policy_source(include_str!("tile_pipeline.rs")).as_bytes(),
                 policy_source(include_str!("tile_raster.wgsl")).as_bytes(),
                 policy_source(include_str!("tile_compact.wgsl")).as_bytes(),
+                policy_source(include_str!("tile_atlas.rs")).as_bytes(),
                 policy_source(include_str!("tile_atlas_gpu.rs")).as_bytes(),
+                policy_source(include_str!("tile_coverage.rs")).as_bytes(),
                 policy_source(include_str!("tile_receiver.rs")).as_bytes(),
                 policy_source(include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -629,6 +666,24 @@ mod tests {
         publish_new_pack(&source, &output).unwrap();
         put(&source, key, &[9; 4]).unwrap();
         assert!(publish_new_pack(&source, &output).is_err());
+        let vfs = Vfs::new(vec![Mount::packed(&output).unwrap()]);
+        assert_eq!(vfs.read(key).unwrap(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn failed_pack_publish_leaves_the_requested_path_free_for_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let output = temp.path().join("derived");
+        let key = "shadow-atlas/native/tile.d32";
+        let invalid = source.join("not a vfs key");
+        put(&source, key, &[1, 2, 3, 4]).unwrap();
+        fs::write(&invalid, b"invalid").unwrap();
+
+        assert!(publish_new_pack(&source, &output).is_err());
+        assert!(!output.try_exists().unwrap());
+        fs::remove_file(invalid).unwrap();
+        publish_new_pack(&source, &output).unwrap();
         let vfs = Vfs::new(vec![Mount::packed(&output).unwrap()]);
         assert_eq!(vfs.read(key).unwrap(), [1, 2, 3, 4]);
     }
