@@ -137,6 +137,7 @@ pub fn deferred_lighting(
     deferred_lighting_pass_id: Res<ComponentUniforms<PbrDeferredLightingDepthId>>,
     frame: Option<Res<FrameCount>>,
     probe: Option<Res<ScreenSpaceTimingProbe>>,
+    control: Option<Res<replay::AoReplayControl>>,
     mut cached_off: Local<
         Option<(
             ScreenSpaceTimingProbe,
@@ -244,8 +245,9 @@ pub fn deferred_lighting(
             phase_replay.filter(|probe| !warming_off && (!probe.ao() || off_draw.is_some()))
         {
             let mut numbers = [0; 3];
-            for &mode in replay::order(probe, off_draw.is_some(), frame.0.is_multiple_of(2)) {
-                let (draw_pipeline, group, offsets) = match mode {
+            let sequence = replay::sequence(probe, off_draw.is_some(), frame.0, control.is_some());
+            for &mode in sequence.arms {
+                let (draw_pipeline, group, offsets) = match sequence.shader_mode(mode) {
                     0 => (pipeline, &mesh_view_bind_group.main, on),
                     1 => (
                         pipeline,
@@ -264,7 +266,7 @@ pub fn deferred_lighting(
                     &mut render_pass,
                     format!(
                         "{}_replay_deferred_{}_{}",
-                        probe.label(),
+                        sequence.label,
                         replay::MODES[mode],
                         numbers[mode]
                     ),

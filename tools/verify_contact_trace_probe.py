@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import re
 import runpy
+import struct
 import sys
 
 
@@ -15,8 +16,14 @@ ORDERED = {(OFF[0], ON[0], ON[1], OFF[1]): "abba", (ON[0], OFF[0], OFF[1], ON[1]
 MIN_PER_ORDER = 24
 PHASES = ("deferred", "opaque", "transparent")
 MODES = ("enabled", "steps_zero", "compiled_off")
-PHASE_SPAN = re.compile(r"(?:render/deferred_lighting/|render/)(contact|ao|ao_inclusive)_replay_(deferred|opaque|transparent)_(enabled|steps_zero|compiled_off)_([01])")
-PHASE_SEED = re.compile(r"render/(contact|ao|ao_inclusive)_replay_(opaque|transparent)_seed_(receiver|no_receiver)")
+AO_CONTROL_EFFECTS = ("ao_paired", "ao_enabled_placebo", "ao_compiled_off_placebo")
+AO_ORDERS = ("enabled_first", "enabled_last")
+JITTER_PHASES = 8
+MIN_PER_CONTROL_CELL = 4
+MAX_CONTROL_CELL_SPREAD = 2
+EFFECTS = "|".join(("contact", "ao", "ao_inclusive", *AO_CONTROL_EFFECTS))
+PHASE_SPAN = re.compile(rf"(?:render/deferred_lighting/|render/)({EFFECTS})_replay_(deferred|opaque|transparent)_(enabled|steps_zero|compiled_off)_([01])")
+PHASE_SEED = re.compile(rf"render/({EFFECTS})_replay_(opaque|transparent)_seed_(receiver|no_receiver)(?:_j([0-9a-f]{{16}}))?")
 AO_SPANS = {"render/ssao": "dedicated_ms",
             "render/ssao/ssao_depth_preprocess": "ao_depth_ms",
             "render/ssao/ssao_evaluate": "ao_evaluate_ms",
@@ -72,11 +79,12 @@ def compare_spans(spans, frame, graph, period, join):
             "off_repeat_ms": abs(off_a - off_b), "on_repeat_ms": abs(on_a - on_b)}, "ok"
 
 
-def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False):
+def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False, control_effect=None):
     phases = defaultdict(dict)
     validated = {}
     dedicated = {}
-    effect = "ao_inclusive" if inclusive else "ao" if ao else "contact"
+    effect = control_effect or ("ao_inclusive" if inclusive else "ao" if ao else "contact")
+    jitter_receipts = {}
     for span in spans:
         path = span["path"]
         same_submit = span["submission_status"] != "confirmed" or all(span[k] == frame[k] for k in ("queue_id", "submission_id"))
@@ -90,8 +98,10 @@ def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False)
         if ao and path == "render/main_transmissive_pass_3d":
             return None, "unreplayed_transmissive_draws"
         seed = PHASE_SEED.fullmatch(path)
+        if control_effect is not None and seed is not None and seed[1] != effect:
+            return None, "unexpected_control_effect"
         if seed is not None and seed[1] == effect:
-            _, phase, coverage = seed.groups()
+            _, phase, coverage, jitter = seed.groups()
             if (phase in validated or span["kind"] != "encoder"
                     or join["classify"](span, frame, graph, period) != "ok"
                     or not same_submit):
@@ -99,8 +109,12 @@ def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False)
             if coverage == "no_receiver":
                 return None, f"missing_{phase}_receiver_draw"
             validated[phase] = join["interval"](span)
+            if jitter is not None:
+                jitter_receipts[phase] = jitter
             continue
         matched = PHASE_SPAN.fullmatch(path)
+        if control_effect is not None and matched is not None and matched[1] != effect:
+            return None, "unexpected_control_effect"
         if matched is None or matched[1] != effect:
             continue
         _, phase, mode, index = matched.groups()
@@ -118,6 +132,11 @@ def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False)
         return None, "incomplete_phases"
     if set(validated) != {"opaque", "transparent"}:
         return None, "missing_draw_receipt"
+    control_receipt = {}
+    if control_effect is not None:
+        if set(jitter_receipts) != set(validated) or len(set(jitter_receipts.values())) != 1:
+            return None, "inconsistent_control_jitter_receipts"
+        control_receipt = {"jitter_bits": jitter_receipts["opaque"]}
     totals = {}
     orders = set()
     previous_end = 0
@@ -166,7 +185,7 @@ def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False)
         application = sum(values["application_ms"] for values in totals.values())
         partial = clocks["dedicated_ms"] + application
         repeat_spread = sum(values["enabled_repeat_ms"] + values["compiled_off_repeat_ms"] for values in totals.values())
-        return {"order": orders.pop(), "phases": totals, **clocks, "application_ms": application,
+        return {"order": orders.pop(), "phases": totals, **clocks, **control_receipt, "application_ms": application,
                 "dedicated_plus_application_ms": partial,
                 "dedicated_plus_application_with_repeat_spread_ms": partial + repeat_spread}, "ok"
     trace = sum(values["trace_ms"] for values in totals.values())
@@ -219,8 +238,53 @@ def compare_normal_prepasses(spans, frame, graph, period, join, order):
     return phases, "ok"
 
 
+def control_assignment(frame):
+    phase = frame % JITTER_PHASES
+    slot = (frame // JITTER_PHASES + phase) % (2 * len(AO_CONTROL_EFFECTS))
+    return phase, AO_CONTROL_EFFECTS[slot // 2], AO_ORDERS[slot % 2]
+
+
+def halton(index, base):
+    scale = 1.0
+    position = 0.0
+    while index:
+        scale /= base
+        position += (index % base) * scale
+        index //= base
+    return position - 0.5
+
+
+def control_balance(pairs):
+    counts = Counter((row["jitter_phase"], row["control_effect"], row["order"]) for row in pairs)
+    balance = {}
+    for phase in range(JITTER_PHASES):
+        row = {effect: {order: counts[phase, effect, order] for order in AO_ORDERS}
+               for effect in AO_CONTROL_EFFECTS}
+        sizes = [size for orders in row.values() for size in orders.values()]
+        if min(sizes) < MIN_PER_CONTROL_CELL or max(sizes) - min(sizes) > MAX_CONTROL_CELL_SPREAD:
+            raise ValueError(f"Unbalanced AO replay control on jitter phase {phase}: {row}")
+        balance[phase] = row
+    return balance
+
+
+def summarize_placebo(pairs, quant):
+    summary = {}
+    for order in AO_ORDERS:
+        cohort = [row for row in pairs if row["order"] == order]
+        summary[order] = {
+            "n": len(cohort),
+            "placebo_delta_ms": quant([row["application_ms"] for row in cohort]),
+            "abs_placebo_delta_ms": quant([abs(row["application_ms"]) for row in cohort]),
+            "phases": {
+                phase: {name: quant([row["phases"][phase][name] for row in cohort])
+                        for name in ("application_ms", "enabled_repeat_ms", "compiled_off_repeat_ms")}
+                for phase in PHASES},
+        }
+    return summary
+
+
 def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_prepass=False, inclusive=False,
-           depth_normals=False):
+           depth_normals=False, ao_replay_control=False):
     normal_prepass = normal_prepass or inclusive
     ao = ao or normal_prepass or depth_normals
     root = fixed_path.resolve().parents[2]
@@ -251,6 +315,11 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                 and "contact_shadows: Disabled" in settings[0] and normal_owner in settings[0]
                 and marker in log
                 and "mode=DLAA render=3440x1440 output=3440x1440" in log, "Required low half AO view unavailable")
+        require(("frozen ambient occlusion replay control enabled" in log) == ao_replay_control,
+                "AO replay control does not match the selected reducer")
+        if ao_replay_control:
+            require("frozen ao replay draw sequence diverged" not in log,
+                    "Prepared draws diverged during the AO replay control")
         if depth_normals:
             geometry = [line for line in log.splitlines() if "VBAO geometry bound from native depth" in line]
             require(geometry and all("normal_attachment=false" in line for line in geometry),
@@ -311,13 +380,24 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                 or len({span["ordinal"] for span in spans[index]}) != len(spans[index])):
             rejected["incomplete_recorder"] += 1
             continue
+        control_effect = None
+        if ao_replay_control:
+            app_frame = int(frame["app_frame"])
+            jitter_phase, control_effect, expected_order = control_assignment(app_frame)
         if ao or forward:
-            pair, reason = compare_phases(spans[index], frame, bounds, period, join, ao, inclusive)
+            pair, reason = compare_phases(spans[index], frame, bounds, period, join, ao, inclusive, control_effect)
         else:
             pair, reason = compare_spans(spans[index], frame, bounds, period, join)
         if pair is None:
+            require(not ao_replay_control, f"Invalid AO control on complete frame {index}: {reason}")
             rejected[reason] += 1
             continue
+        if ao_replay_control:
+            jitter = struct.unpack(">ff", bytes.fromhex(pair["jitter_bits"]))
+            expected = (halton(jitter_phase, 2), halton(jitter_phase, 3))
+            require(pair["order"] == expected_order and jitter[0] == expected[0] and abs(jitter[1] - expected[1]) <= 1e-7,
+                    f"Wrong replay order or physical jitter on frame {index}: {pair['order']}, {jitter}")
+            pair.update(control_effect=control_effect, jitter_phase=jitter_phase, app_frame=app_frame)
         if normal_prepass:
             prep, reason = compare_normal_prepasses(spans[index], frame, bounds, period, join, pair["order"])
             if prep is None:
@@ -333,15 +413,25 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                 upper = pair.pop("partial_with_repeat_spread_ms")
                 pair.update(inclusive_ao_ms=total, inclusive_ao_with_repeat_spread_ms=upper,
                             inclusive_ao_minus_repeat_spread_ms=2 * total - upper)
-        if depth_normals:
+        if depth_normals and control_effect in (None, "ao_paired"):
             total = pair["dedicated_plus_application_ms"]
             upper = pair["dedicated_plus_application_with_repeat_spread_ms"]
             pair.update(inclusive_ao_ms=total, inclusive_ao_with_repeat_spread_ms=upper,
                         inclusive_ao_minus_repeat_spread_ms=2 * total - upper)
         selected.append({"flight_row": index, "queue_id": frame["queue_id"], "submission_id": frame["submission_id"], **pair})
 
+    placebos = {}
+    if ao_replay_control:
+        balance = control_balance(selected)
+        for effect in AO_CONTROL_EFFECTS[1:]:
+            cohort = [row for row in selected if row["control_effect"] == effect]
+            for row in cohort:
+                row.pop("dedicated_plus_application_ms")
+                row.pop("dedicated_plus_application_with_repeat_spread_ms")
+            placebos[effect] = {"summary": summarize_placebo(cohort, standing["QUANT"]), "pairs": cohort}
+        selected = [row for row in selected if row["control_effect"] == "ao_paired"]
     summary = {}
-    for order in (("enabled_first", "enabled_last") if forward or ao else ORDERED.values()):
+    for order in (AO_ORDERS if forward or ao else ORDERED.values()):
         pairs = [row for row in selected if row["order"] == order]
         require(len(pairs) >= MIN_PER_ORDER, f"Insufficient {order} draw pairs: {len(pairs)} valid, rejected={rejected}")
         if ao:
@@ -397,6 +487,8 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
             "fixed_inputs_sha256": sha(fixed_path), "standing_helper_sha256": sha(standing_path),
             "submission_helper_sha256": sha(join_path), "reducer_sha256": sha(Path(__file__)),
             "focus": focus, "draw_receipts": receipts, "invalid_joins": rejected, "summary": summary, "pairs": selected}
+    if ao_replay_control:
+        result.update(jitter_balance=balance, placebos=placebos)
     if inclusive:
         for row in (*summary.values(), *selected):
             row["combined_ao_and_normal_shading_ms"] = row.pop("application_ms")
@@ -432,10 +524,14 @@ def main():
     modes.add_argument("--normal-prepass", action="store_true", help="also require the paired normal prepasses")
     modes.add_argument("--inclusive-ao", action="store_true", help="include normal consumers in the shading contrast")
     modes.add_argument("--depth-normals", action="store_true", help="require native depth geometry and no normal attachment")
+    parser.add_argument("--ao-replay-control", action="store_true", help="require jitter-balanced paired and placebo draws")
     args = parser.parse_args()
+    if args.ao_replay_control and not args.depth_normals:
+        parser.error("--ao-replay-control requires --depth-normals")
     result = reduce(args.run.resolve(), args.binary_pin.resolve(), args.config.resolve(), args.fixed_inputs.resolve(),
-                    args.forward, args.ao, args.normal_prepass, args.inclusive_ao, args.depth_normals)
-    report = ("ao-depth-normals-report.json" if args.depth_normals else
+                    args.forward, args.ao, args.normal_prepass, args.inclusive_ao, args.depth_normals, args.ao_replay_control)
+    report = ("ao-depth-normals-control-report.json" if args.ao_replay_control else
+              "ao-depth-normals-report.json" if args.depth_normals else
               "ao-inclusive-report.json" if args.inclusive_ao else
               "ao-normal-prepass-report.json" if args.normal_prepass else
               "ao-application-report.json" if args.ao else "contact-trace-report.json")

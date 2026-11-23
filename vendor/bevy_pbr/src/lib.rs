@@ -36,7 +36,7 @@ pub use contact_shadows::{
     ViewContactShadowsUniformOffset,
 };
 mod screen_space_timing;
-pub use screen_space_timing::ScreenSpaceTimingProbe;
+pub use screen_space_timing::{AoReplayControl, ScreenSpaceTimingProbe};
 pub mod decal;
 pub mod deferred;
 pub mod diagnostic;
