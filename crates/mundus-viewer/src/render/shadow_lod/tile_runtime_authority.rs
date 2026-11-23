@@ -146,10 +146,7 @@ impl Writer {
         if material.id() != self.material {
             return Err(Changed("writer material handle differs from packed owner"));
         }
-        let render = entity
-            .get::<RenderEntity>()
-            .ok_or(Pending("writer render identity is pending"))?;
-        if render.id() != self.render {
+        if phase_render_entity(entity) != self.render {
             return Err(Pending("writer render identity was replaced"));
         }
         if !visible(entity)
@@ -175,6 +172,14 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// Match directional Mesh3d visibility extraction, which keys unsynchronized
+/// rigid meshes by MainEntity with a placeholder render entity.
+pub(super) fn phase_render_entity(entity: EntityRef) -> Entity {
+    entity
+        .get::<RenderEntity>()
+        .map_or(Entity::PLACEHOLDER, RenderEntity::id)
 }
 
 pub(super) fn visible(entity: EntityRef) -> bool {
@@ -486,6 +491,16 @@ pub(super) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_mesh_without_subentity_uses_the_stock_phase_placeholder() {
+        let mut world = World::new();
+        let render = world.spawn_empty().id();
+        let main = world.spawn(Mesh3d(Handle::default())).id();
+        assert_eq!(phase_render_entity(world.entity(main)), Entity::PLACEHOLDER);
+        world.entity_mut(main).insert(RenderEntity::from(render));
+        assert_eq!(phase_render_entity(world.entity(main)), render);
+    }
 
     #[test]
     fn same_registered_writer_cannot_contribute_after_moving_or_hiding() {

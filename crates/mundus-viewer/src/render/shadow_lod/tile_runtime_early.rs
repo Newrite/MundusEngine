@@ -27,7 +27,7 @@ use bevy::{
             BindGroup, Buffer, BufferDescriptor, BufferUsages, RenderPipeline, TextureView,
         },
         renderer::{RenderDevice, RenderQueue},
-        sync_world::{MainEntity, RenderEntity},
+        sync_world::MainEntity,
         view::ExtractedView,
     },
 };
@@ -348,9 +348,7 @@ impl Page {
         let entity = entities
             .get(draw.entity)
             .map_err(|_| Changed("live published writer entity does not exist"))?;
-        let render = entity
-            .get::<RenderEntity>()
-            .ok_or(Pending("writer render identity is pending"))?;
+
         authority::validate_material(
             alpha,
             materials.get(draw.material),
@@ -367,7 +365,7 @@ impl Page {
             parent: self.root,
             material: draw.material,
             slot: recipe.slot,
-            render: render.id(),
+            render: authority::phase_render_entity(entity),
             pose: recipe.pose,
             instances: recipe.instances.clone(),
             bounds: Some(recipe.bounds),
