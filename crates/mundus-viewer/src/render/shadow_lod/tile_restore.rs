@@ -1,12 +1,13 @@
-//! Offline physical atlas restore from an isolated derived pack.
+//! Restore an authenticated physical atlas and lend its fenced receiver binding.
 use super::{
     Surface,
     tile_atlas::{AtlasLayout, LightDepthRange},
     tile_atlas_gpu::{EncodedTile, StaticTileAtlas},
-    tile_coverage::{TileCoord, TileGrid, WorldBounds},
+    tile_coverage::{ReceiverFootprint, TileCoord, TileGrid, WorldBounds},
     tile_export::{Outcome, Readback, raster_policy},
     tile_pages::TilePages,
     tile_payload::{CasterAlpha, CasterGeometry, ShadowPageSource},
+    tile_receiver::ReceiverTable,
 };
 use crate::{
     Pilot,
@@ -19,6 +20,7 @@ use bevy::{
     prelude::*,
     render::{
         Extract, ExtractSchedule, RenderApp,
+        render_resource::{TextureId, TextureView},
         renderer::{RenderContext, RenderQueue, ViewQuery},
         sync_world::MainEntity,
         view::ExtractedView,
@@ -33,11 +35,67 @@ use mundus_world::{
         ShadowAtlas, TileCoord as PackedCoord, packed_input_stamp,
     },
 };
-use std::{error::Error, num::NonZeroU64, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, error::Error, num::NonZeroU64, sync::Arc, time::Duration};
 use wgpu::util::DeviceExt;
 
 type Status<T> = Result<T, Box<dyn Error>>;
 type IoResult<T> = Result<T, String>;
+
+/// Two prepared C3 views, with one bounded table and resolve parameters each.
+pub(super) fn early_receiver_buffer_bytes(table_bytes: u32) -> u64 {
+    2 * (u64::from(table_bytes) + 80)
+}
+
+#[cfg(test)]
+#[test]
+fn restored_receiver_requires_fenced_exact_coverage() {
+    use super::tile_atlas::{ReceiverTile, TileAtlas};
+
+    let grid = Arc::new(TileGrid::new([0., 0., -1.], 1., 16, 64).unwrap());
+    let mut coverage = TilePages::for_packed_depth(1, 64, grid.clone(), 3, 512);
+    coverage
+        .set_bounded_page(
+            1_u32,
+            WorldBounds::new([8., 8., -1.], [9., 9., 1.]).unwrap(),
+            true,
+        )
+        .unwrap();
+    coverage.finish_catalog().unwrap();
+
+    let layout = AtlasLayout::new(16, 3, 1, 4000).unwrap();
+    let mut atlas = TileAtlas::new(grid.clone(), layout, 512).unwrap();
+    let tile = TileCoord { x: 0, y: 0 };
+    let mut remaining = Duration::ZERO;
+    let stage = atlas
+        .reserve(
+            tile,
+            LightDepthRange::new(-10., 10.).unwrap(),
+            &coverage,
+            None,
+            &mut remaining,
+        )
+        .unwrap();
+    let corners = [[8., 8., 0.], [24., 8., 0.]];
+    let footprint = grid.receiver_footprint(&corners, 1.).unwrap();
+    assert!(atlas.receiver_table(&footprint, 3, &coverage, 1).is_none());
+    assert!(atlas.acknowledge(stage, &coverage, true));
+
+    let table = atlas.receiver_table(&footprint, 3, &coverage, 1).unwrap();
+    let empty = TileCoord { x: 1, y: 0 };
+    assert!(
+        matches!(&table[..], [ReceiverTile::Resident(row), ReceiverTile::Empty(pos)]
+        if row.tile == tile && *pos == empty)
+    );
+    let bytes = ReceiverTable::byte_len(&footprint).unwrap();
+    assert!(ReceiverTable::encode(&footprint, &table, bytes).is_some());
+    assert!(ReceiverTable::encode(&footprint, &table, bytes - 1).is_none());
+
+    let other = TileGrid::new([0., 0., -1.], 1., 16, 64).unwrap();
+    let foreign = other.receiver_footprint(&corners, 1.).unwrap();
+    assert!(atlas.receiver_table(&foreign, 3, &coverage, 2).is_none());
+    coverage.invalidate_source();
+    assert!(atlas.receiver_table(&footprint, 3, &coverage, 2).is_none());
+}
 
 pub(crate) fn install(
     app: &mut App,
@@ -68,7 +126,7 @@ pub(crate) fn install(
             phase: Phase::Waiting,
             outcome: outcome.clone(),
         })
-        .add_systems(ExtractSchedule, extract_owner)
+        .add_systems(ExtractSchedule, extract_owner.in_set(RestoreOwnerExtract))
         .add_systems(Core3d, restore.before(Core3dSystems::MainPass));
     Ok(outcome)
 }
@@ -80,6 +138,9 @@ struct Owner {
     sun: Entity,
     placements: Arc<PlacementPages>,
 }
+
+#[derive(SystemSet, Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct RestoreOwnerExtract;
 
 impl PartialEq for Owner {
     fn eq(&self, other: &Self) -> bool {
@@ -110,7 +171,7 @@ impl SunPin {
 }
 
 #[derive(Resource)]
-struct Restore {
+pub(super) struct Restore {
     config: CookedShadowRestore,
     upload: CookedShadowUpload,
     derived: Vfs,
@@ -127,35 +188,142 @@ enum Phase {
     Waiting,
     Planning(Task<IoResult<Plan>>),
     Filling(Fill),
-    // The physical texture and catalog remain owned here. No consumer is
-    // connected to this standalone native proof.
     Ready {
         atlas: StaticTileAtlas,
-        _coverage: TilePages<PlacementPageId>,
+        coverage: TilePages<PlacementPageId>,
+        caster: RestoredCasterSource,
+        identity: AtlasIdentity,
+        atlas_bytes: u64,
     },
     Failed,
 }
 
-#[allow(
-    dead_code,
-    reason = "early consumer integration follows native restore verification"
-)]
-pub(super) fn ready_receipt(
-    world: &World,
+/// The physical texture identifies the one successful restore generation.
+#[allow(dead_code, reason = "the early consumer integrates separately")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct RestoredAtlasKey {
+    eye: Entity,
     sun: Entity,
-    light: &ExtractedDirectionalLight,
-) -> Option<(bevy::render::render_resource::TextureId, usize)> {
-    let state = world.get_resource::<Restore>()?;
-    if state.owner.as_ref()?.sun != sun
-        || !light.shadow_maps_enabled
-        || state.pin != Some(SunPin::current(light))
-    {
-        return None;
+    pub(super) texture: TextureId,
+}
+
+#[allow(dead_code, reason = "the early consumer integrates separately")]
+pub(super) struct RestoredAtlas<'a> {
+    pub(super) key: RestoredAtlasKey,
+    pub(super) source: &'a ShadowPageSource,
+    pub(super) identity: &'a AtlasIdentity,
+    pub(super) grid: &'a Arc<TileGrid>,
+    pub(super) layers: usize,
+    pub(super) atlas_bytes: u64,
+}
+
+#[allow(dead_code, reason = "the early consumer integrates separately")]
+pub(super) struct RestoredCasterSource {
+    pub(super) source: ShadowPageSource,
+    pub(super) mesh_slots: BTreeSet<usize>,
+    pub(super) alpha_slots: BTreeSet<usize>,
+}
+
+#[allow(dead_code, reason = "the early consumer integrates separately")]
+pub(super) struct RestoredProof<'a> {
+    pub(super) eye: Entity,
+    pub(super) room: Entity,
+    pub(super) sun: Entity,
+    pub(super) texture: TextureId,
+    pub(super) caster: &'a RestoredCasterSource,
+}
+
+#[allow(dead_code, reason = "the early consumer integrates separately")]
+impl Restore {
+    /// Main-world extraction can use the authenticated source to collect
+    /// candidate writer receipts before deferred render lights are applied.
+    pub(super) fn proof_source(&self) -> Option<RestoredProof<'_>> {
+        let owner = self.owner.as_ref()?;
+        let Phase::Ready { atlas, caster, .. } = &self.phase else {
+            return None;
+        };
+        Arc::ptr_eq(caster.source.placements(), &owner.placements).then_some(RestoredProof {
+            eye: owner.eye,
+            room: owner.root,
+            sun: owner.sun,
+            texture: atlas.texture_id(),
+            caster,
+        })
     }
-    let Phase::Ready { atlas, .. } = &state.phase else {
-        return None;
-    };
-    Some((atlas.texture_id(), atlas.settled_resident_count()?))
+
+    /// This is packed-source and physical coverage authority. A consumer
+    /// independently owns the current stock phase and dynamic-writer proof.
+    pub(super) fn ready(
+        &self,
+        eye: Entity,
+        sun: Entity,
+        light: &ExtractedDirectionalLight,
+    ) -> Option<RestoredAtlas<'_>> {
+        let owner = self.owner.as_ref()?;
+        if owner.eye != eye
+            || owner.sun != sun
+            || !light.shadow_maps_enabled
+            || self.pin != Some(SunPin::current(light))
+        {
+            return None;
+        }
+        let Phase::Ready {
+            atlas,
+            coverage,
+            identity,
+            atlas_bytes,
+            ..
+        } = &self.phase
+        else {
+            return None;
+        };
+        let proof = self.proof_source()?;
+        Some(RestoredAtlas {
+            key: RestoredAtlasKey {
+                eye,
+                sun,
+                texture: proof.texture,
+            },
+            source: &proof.caster.source,
+            identity,
+            grid: coverage.grid()?,
+            layers: atlas.settled_resident_count()?,
+            atlas_bytes: *atlas_bytes,
+        })
+    }
+
+    pub(super) fn receiver(
+        &mut self,
+        key: RestoredAtlasKey,
+        light: &ExtractedDirectionalLight,
+        footprint: &ReceiverFootprint<'_>,
+        submission: u64,
+        table_byte_limit: usize,
+    ) -> Option<(TextureView, ReceiverTable)> {
+        let current = self.ready(key.eye, key.sun, light)?;
+        if current.key != key {
+            return None;
+        }
+        let apron = current.identity.grid.apron_texels;
+        let Phase::Ready {
+            atlas, coverage, ..
+        } = &mut self.phase
+        else {
+            return None;
+        };
+        let (depth, table) =
+            atlas.receiver(footprint, apron, coverage, submission, table_byte_limit)?;
+        Some((depth.clone(), table))
+    }
+
+    /// Acknowledge only after the matching queue submission has occurred.
+    pub(super) fn acknowledge_reader(&mut self, key: RestoredAtlasKey, submission: u64) {
+        if let Phase::Ready { atlas, .. } = &mut self.phase
+            && atlas.texture_id() == key.texture
+        {
+            atlas.acknowledge_readers_after_submit(submission);
+        }
+    }
 }
 
 fn extract_owner(
@@ -281,7 +449,10 @@ impl Restore {
                     self.outcome.complete(Ok(()));
                     Phase::Ready {
                         atlas: fill.atlas,
-                        _coverage: fill.plan.coverage,
+                        coverage: fill.plan.coverage,
+                        caster: fill.plan.caster,
+                        identity: fill.plan.identity,
+                        atlas_bytes: fill.plan.layout.bytes(),
                     }
                 } else {
                     Phase::Filling(fill)
@@ -295,9 +466,11 @@ impl Restore {
 
 struct Plan {
     atlas_record: Arc<ShadowAtlas>,
+    identity: AtlasIdentity,
     layout: AtlasLayout,
     grid: Arc<TileGrid>,
     coverage: TilePages<PlacementPageId>,
+    caster: RestoredCasterSource,
     receiver_depth: LightDepthRange,
     tiles: Vec<TileCoord>,
     layer_bytes: u64,
@@ -335,7 +508,12 @@ impl Plan {
             )?;
         let max_atlas = u64::from(upload.gpu_bytes.get())
             .checked_sub(staging_bytes)
-            .ok_or("restore staging exceeds the cooked GPU byte grant")?
+            .and_then(|available| {
+                available.checked_sub(raster.receiver.map_or(0, |receiver| {
+                    early_receiver_buffer_bytes(receiver.table_bytes.get())
+                }))
+            })
+            .ok_or("restore staging and receiver buffers exceed the cooked GPU byte grant")?
             .min(u64::from(raster.atlas_bytes.get()));
         let manifest_bytes = derived.resource_len(&identity.catalog_key()?)?;
         let remaining_read = config
@@ -362,8 +540,11 @@ impl Plan {
         let [low, high] = grid.projected_depth(bounds)?;
         let receiver_depth = LightDepthRange::new(low - 1., high + 1.)
             .ok_or("restore has an invalid receiver range")?;
-        let source = ShadowPageSource::from_pages(placements.clone())
+        let source = ShadowPageSource::from_pages(placements)
             .map_err(|error| format!("restore caster source: {error:?}"))?;
+        let placements = source.placements();
+        let mut mesh_slots = BTreeSet::new();
+        let mut alpha_slots = BTreeSet::new();
         let mut coverage = TilePages::for_packed_depth(
             placements.pages().len(),
             u64::from(upload.tile_links.get()),
@@ -377,12 +558,16 @@ impl Plan {
                 let group = source
                     .caster_key(base)
                     .ok_or("restore found an unsupported caster base")?;
-                if !matches!(group.geometry, CasterGeometry::Mesh(_)) {
+                let CasterGeometry::Mesh(slot) = group.geometry else {
                     return Err(
                         "restore found a non-mesh caster in the current packet catalog".into(),
                     );
+                };
+                mesh_slots.insert(slot);
+                if let CasterAlpha::Mask { texture, .. } = group.alpha {
+                    needs_alpha = true;
+                    alpha_slots.extend(texture);
                 }
-                needs_alpha |= matches!(group.alpha, CasterAlpha::Mask { .. });
             }
             coverage
                 .set_bounded_page(page.id, world_bounds(page.bounds)?, needs_alpha)
@@ -412,9 +597,15 @@ impl Plan {
         }
         Ok(Self {
             atlas_record,
+            identity,
             layout,
             grid,
             coverage,
+            caster: RestoredCasterSource {
+                source,
+                mesh_slots,
+                alpha_slots,
+            },
             receiver_depth,
             tiles,
             layer_bytes,
