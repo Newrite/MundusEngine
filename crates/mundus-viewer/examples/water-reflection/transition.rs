@@ -282,7 +282,7 @@ impl Transition {
             let readback = self.observations.clone();
             commands
                 .spawn(Screenshot::image(target.clone()))
-                .observe(move |_: On<Add, Capturing>, frame: Res<FrameCount>| {
+                .observe(move |_: On<Add<Capturing>>, frame: Res<FrameCount>| {
                     stamp.0.lock().unwrap().get_mut(&expected).unwrap().captured[eye] =
                         Some(frame.0);
                 })

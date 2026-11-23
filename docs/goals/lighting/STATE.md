@@ -1939,3 +1939,16 @@ extract и возвращает conservative bounds. Заморожены
 [Build log](../../../artifacts/lighting/integration-base/release-8572b2181c2b077aad7db9a5e596fa3f39b200ad/build.log) ·
 [Pinned skin input](../../../artifacts/lighting/gi-skin/deformed-input-8572b21/pinned-inputs.json) ·
 [Held skin](gi/DEFORMED_SKIN.md).
+
+`f6382fa` прошёл viewer compile и остановился на
+новом headless observer в примере water-reflection.
+Исправлена сигнатура Bevy 0.20 `On<Add<Capturing>>`.
+Проверка старых 36 skin captures выявила последнюю
+цифру расхождения после переноса масштабирования
+внутрь суммы oracle. Восстановлен старый порядок
+арифметики без послабления сравнения pinned inputs.
+Старый native bundle повторно принят. Новый
+независимый расчёт даёт 106,36 для rest и 0 с, 125,99
+для 0,5 с и 0 для envelope контроля.
+[Headless build log](../../../artifacts/lighting/integration-base/release-f6382faf1bab11bcb2a7f099b43a9c7a88fffed2/build.log) ·
+[New oracle](../../../artifacts/lighting/gi-skin/deformed-oracle-proof/control.json).

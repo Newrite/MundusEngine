@@ -9,7 +9,7 @@ import sys
 
 import numpy as np
 
-from prepare_skin import BRANCH_DIGEST, box_segment, donor_paths, padded_actor
+from prepare_skin import BRANCH_DIGEST, box_segment, donor_incident, donor_paths, padded_actor
 
 
 def read(path):
@@ -57,12 +57,13 @@ def independently_trace(source, index, scene, actor, mesh, envelope, config):
         t = np.sum(e2*q, axis=1) / divisor
         return np.any(valid & (u >= 0) & (v >= 0) & (u+v <= 1) & (t >= .001) & (t <= limit))
 
-    result = {"box-05": sum(energy for segments, energy in paths
+    result = {"box-05": sum(weight for segments, weight in paths
                             if not any(box_segment(envelope, *segment) for segment in segments))}
     for label, time in (("rest", None), ("pose-0", 0.), ("pose-05", .5)):
         triangles = geometry(time)
-        result[label] = sum(energy for segments, energy in paths
+        result[label] = sum(weight for segments, weight in paths
                             if not any(triangle_segment(triangles, *segment) for segment in segments))
+    result = {label: donor_incident(index, scene, term) for label, term in result.items()}
     if not result["pose-05"] > max(result["rest"], result["pose-0"], result["box-05"]) + 10:
         raise ValueError("the held pose fails to separate rest and the conservative box")
     return result

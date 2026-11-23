@@ -39,9 +39,8 @@ def padded_actor(mesh, pose):
 
 
 def donor_paths(index, scene, config, world, field):
-    bases, boxes = scene_boxes(index, scene)
+    _, boxes = scene_boxes(index, scene)
     sun = normalize([-x for x in scene["sun"]["direction"]])
-    irradiance = -sun[0] * linear(bases["donor"]["color"][0]) * scene["sun"]["illuminance"] / math.pi
 
     def first(origin, ray):
         hits = ((hit[0], name, hit[1]) for name, box in boxes.items()
@@ -61,7 +60,12 @@ def donor_paths(index, scene, config, world, field):
         limit = exit_at(point, sun, field)
         if limit + 1e-6 < exit_at(point, sun, world):
             continue
-        yield ((origin, ray, hit[0]), (point, sun, limit)), weight * irradiance
+        yield ((origin, ray, hit[0]), (point, sun, limit)), weight * -sun[0]
+
+
+def donor_incident(index, scene, term):
+    donor, = (base for base in index["base_objects"] if base["id"] == "donor")
+    return term * linear(donor["color"][0]) * scene["sun"]["illuminance"] / math.pi
 
 
 def box_segment(actor, origin, ray, distance):
@@ -79,13 +83,14 @@ def box_segment(actor, origin, ray, distance):
 
 
 def predict(index, scene, config, world, field, actor):
-    known = unknown = incident = 0
-    for segments, energy in donor_paths(index, scene, config, world, field):
+    known = unknown = term = 0
+    for segments, weight in donor_paths(index, scene, config, world, field):
         if any(box_segment(actor, *segment) for segment in segments):
             unknown += 1
         else:
             known += 1
-            incident += energy
+            term += weight
+    incident = donor_incident(index, scene, term)
     return {"known_donor_rays": known, "unknown_donor_rays": unknown, "donor_plus_z": incident}
 
 
