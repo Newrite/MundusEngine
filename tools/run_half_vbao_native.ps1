@@ -79,6 +79,9 @@ try {
                 if ($effective -notmatch $depthState) {
                     throw "Wrong effective normal source at $($pose.Name)/$arm, see $stderr"
                 }
+                if ($arm -eq 'half-low' -and $log -notmatch 'VBAO geometry bound from native depth .*normal_attachment=false') {
+                    throw "Native depth geometry was unavailable at $($pose.Name)/$arm, see $stderr"
+                }
             }
             [ordered]@{
                 source = $binary.source

@@ -219,9 +219,10 @@ def compare_normal_prepasses(spans, frame, graph, period, join, order):
     return phases, "ok"
 
 
-def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_prepass=False, inclusive=False):
+def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_prepass=False, inclusive=False,
+           depth_normals=False):
     normal_prepass = normal_prepass or inclusive
-    ao = ao or normal_prepass
+    ao = ao or normal_prepass or depth_normals
     root = fixed_path.resolve().parents[2]
     scripts = root / "lighting/integration-base/c3"
     sys.path.insert(0, str(scripts))
@@ -244,10 +245,16 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
     if ao:
         marker = ("frozen ambient occlusion and normal consumer timing probe enabled" if inclusive
                   else "frozen ambient occlusion shading timing probe enabled")
+        normal_owner = ("added_normal_prepass: false, depth_normals: true" if depth_normals
+                        else "added_normal_prepass: true")
         require(len(settings) == 1 and re.search(r"ambient_occlusion: Vbao\(.*quality: Low, resolution: Half,", settings[0])
-                and "contact_shadows: Disabled" in settings[0] and "added_normal_prepass: true" in settings[0]
+                and "contact_shadows: Disabled" in settings[0] and normal_owner in settings[0]
                 and marker in log
                 and "mode=DLAA render=3440x1440 output=3440x1440" in log, "Required low half AO view unavailable")
+        if depth_normals:
+            geometry = [line for line in log.splitlines() if "VBAO geometry bound from native depth" in line]
+            require(geometry and all("normal_attachment=false" in line for line in geometry),
+                    "Raw depth geometry or absence of the normal attachment unavailable")
         if normal_prepass:
             require("frozen normal prepass timing probe enabled" in log, "Normal prepass witness unavailable")
     else:
@@ -271,9 +278,9 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
     flight = rows(route / "flight.csv")
     position, (hold,) = standing["hold_windows"](route, flight, "valley-still")
     require(position == (10016., 250., 5152.), "Wrong standing pose")
-    if normal_prepass:
+    if normal_prepass or depth_normals:
         require(read(route / "flight_setup.json")["hold_seconds"] == 32
-                and hold["end_ms"] - hold["start_ms"] >= 31999.0, "Wrong normal-prepass hold duration")
+                and hold["end_ms"] - hold["start_ms"] >= 31999.0, "Wrong matched AO hold duration")
     focused, focus = sampled_focus(run, metadata, log, rows)
     task = rows(route / "gpu_pass_rows.csv")
     frames = by_row(row for row in task if row["record"] == "frame")
@@ -326,6 +333,11 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                 upper = pair.pop("partial_with_repeat_spread_ms")
                 pair.update(inclusive_ao_ms=total, inclusive_ao_with_repeat_spread_ms=upper,
                             inclusive_ao_minus_repeat_spread_ms=2 * total - upper)
+        if depth_normals:
+            total = pair["dedicated_plus_application_ms"]
+            upper = pair["dedicated_plus_application_with_repeat_spread_ms"]
+            pair.update(inclusive_ao_ms=total, inclusive_ao_with_repeat_spread_ms=upper,
+                        inclusive_ao_minus_repeat_spread_ms=2 * total - upper)
         selected.append({"flight_row": index, "queue_id": frame["queue_id"], "submission_id": frame["submission_id"], **pair})
 
     summary = {}
@@ -341,11 +353,14 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                 phase: {name: standing["QUANT"]([row["phases"][phase][name] for row in pairs])
                         for name in ("application_ms", "enabled_repeat_ms", "compiled_off_repeat_ms")}
                 for phase in PHASES}
-            if normal_prepass:
-                totals = ("inclusive_ao_ms", "inclusive_ao_with_repeat_spread_ms", "inclusive_ao_minus_repeat_spread_ms") if inclusive else (
-                    "dedicated_application_and_prepass_ms", "partial_with_repeat_spread_ms")
-                for name in ("normal_prepass_ms", *totals):
+            if inclusive or depth_normals:
+                for name in ("inclusive_ao_ms", "inclusive_ao_with_repeat_spread_ms", "inclusive_ao_minus_repeat_spread_ms"):
                     summary[order][name] = standing["QUANT"]([row[name] for row in pairs])
+            if normal_prepass:
+                summary[order]["normal_prepass_ms"] = standing["QUANT"]([row["normal_prepass_ms"] for row in pairs])
+                if not inclusive:
+                    for name in ("dedicated_application_and_prepass_ms", "partial_with_repeat_spread_ms"):
+                        summary[order][name] = standing["QUANT"]([row[name] for row in pairs])
                 summary[order]["normal_prepasses"] = {
                     stage: {name: standing["QUANT"]([row["normal_prepasses"][stage][name] for row in pairs])
                             for name in ("delta_ms", "repeat_spread_ms")}
@@ -364,7 +379,9 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
         else:
             summary[order] = {key: standing["QUANT"]([row[key] for row in pairs])
                               for key in ("off_ms", "on_ms", "delta_ms", "off_repeat_ms", "on_repeat_ms")}
-    if inclusive:
+    if depth_normals:
+        scope = "Dedicated half VBAO using the real native depth geometry and exact paired AO shading. The view has no normal attachment and each combined duration comes from one confirmed submission."
+    elif inclusive:
         scope = "Dedicated half VBAO, matched normal attachment prepasses and combined AO application and normal-dependent shading. Every addition is formed inside one confirmed submission. Scope is the pinned Coastal route."
     elif normal_prepass:
         scope = "Dedicated half VBAO, AO application replay on the original prepass and separately paired forward and deferred prepasses with and without the normal attachment. The normal-dependent changes elsewhere in shading remain unresolved."
@@ -388,6 +405,7 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                 "dedicated_plus_application_with_repeat_spread_ms")
             for phase in row["phases"].values():
                 phase["combined_ao_and_normal_shading_ms"] = phase.pop("application_ms")
+    if inclusive or depth_normals:
         result["inclusive_ao_budget_ms"] = 0.45
         upper_p95 = max(stats["inclusive_ao_with_repeat_spread_ms"]["p95"] for stats in summary.values())
         lower_p95 = min(stats["inclusive_ao_minus_repeat_spread_ms"]["p95"] for stats in summary.values())
@@ -413,10 +431,12 @@ def main():
     modes.add_argument("--ao", action="store_true", help="reduce dedicated AO and frozen AO application")
     modes.add_argument("--normal-prepass", action="store_true", help="also require the paired normal prepasses")
     modes.add_argument("--inclusive-ao", action="store_true", help="include normal consumers in the shading contrast")
+    modes.add_argument("--depth-normals", action="store_true", help="require native depth geometry and no normal attachment")
     args = parser.parse_args()
     result = reduce(args.run.resolve(), args.binary_pin.resolve(), args.config.resolve(), args.fixed_inputs.resolve(),
-                    args.forward, args.ao, args.normal_prepass, args.inclusive_ao)
-    report = ("ao-inclusive-report.json" if args.inclusive_ao else
+                    args.forward, args.ao, args.normal_prepass, args.inclusive_ao, args.depth_normals)
+    report = ("ao-depth-normals-report.json" if args.depth_normals else
+              "ao-inclusive-report.json" if args.inclusive_ao else
               "ao-normal-prepass-report.json" if args.normal_prepass else
               "ao-application-report.json" if args.ao else "contact-trace-report.json")
     (args.run / report).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
