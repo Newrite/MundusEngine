@@ -11,6 +11,7 @@ mod grass_patch_index;
 pub mod hlod;
 mod local_lights;
 mod mesh;
+pub mod placement_overrides;
 mod placement_pages;
 mod portal;
 mod records;
