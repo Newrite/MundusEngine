@@ -951,3 +951,324 @@ fn persisted_cache_rejects_outdated_versions_corruption_and_stale_page_winners()
         if message.contains("placement body disagrees with its current index"))
     );
 }
+
+fn compile_instance_product(
+    pages: &PlacementPages,
+    job: &service::HlodProductJob,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), WorldError> {
+    let mut instances = BTreeMap::<String, Vec<Placement>>::new();
+    for page in pages.pages().iter().filter(|receipt| {
+        let cell = receipt.id.cell;
+        match job.id.cell {
+            HlodGroupCell::Cell(owner) => cell == owner,
+            HlodGroupCell::Parent(owner) => cell.map(|axis| axis.div_euclid(2)) == owner,
+        }
+    }) {
+        for placement in pages.read_page(page.id)? {
+            instances
+                .entry(placement.base.clone())
+                .or_default()
+                .push(placement);
+        }
+    }
+    for rows in instances.values_mut() {
+        rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    }
+    serde_json::to_writer(writer, &instances).map_err(|source| WorldError::Json {
+        record: "HLOD native instance product fixture",
+        source,
+    })
+}
+
+fn product_target(world: &WorldIndex) -> service::HlodProductTarget {
+    service::HlodProductTarget {
+        world: world.id.clone(),
+        space: SPACE.to_owned(),
+        profile: "instance-fixture".into(),
+        recipe: *blake3::hash(b"native-instance-test-v1").as_bytes(),
+    }
+}
+
+fn publication_grant() -> service::HlodPublicationGrant {
+    service::HlodPublicationGrant {
+        metadata_bytes: 1 << 20,
+        product_bytes: 1 << 20,
+        staged_product_bytes: 1 << 20,
+        write_bytes: 4 << 20,
+    }
+}
+
+fn reconcile_products(
+    service: &service::HlodProductService,
+    pages: &PlacementPages,
+    request: HlodRequest,
+    budget: &mut HlodReadBudget,
+) -> HlodPlan {
+    // This actual fixture representation consumes placements grouped by base. It
+    // has no terrain, mesh-payload or material inputs beyond named bases.
+    let HlodPageProgress::Complete(plan) = service
+        .ingest(
+            pages,
+            HlodScope::all(true),
+            request,
+            None,
+            1 << 20,
+            |_, _| Ok([0; 32]),
+        )
+        .unwrap()
+        .advance(budget)
+        .unwrap()
+    else {
+        panic!("fixture source fits its byte grant");
+    };
+    plan
+}
+
+fn placement_only_product_inputs(
+    _: &HlodGroupId,
+    _: [u8; 32],
+) -> Result<Option<[u8; 32]>, WorldError> {
+    Ok(Some(*blake3::hash(b"placement-only-fixture").as_bytes()))
+}
+
+fn prepare_instance_build<'a>(
+    service: &'a service::HlodProductService,
+    pages: &PlacementPages,
+    request: HlodRequest,
+    budget: &mut HlodReadBudget,
+) -> service::HlodBuild<'a> {
+    let plan = reconcile_products(service, pages, request, budget);
+    service
+        .prepare(plan, placement_only_product_inputs)
+        .unwrap()
+}
+
+#[test]
+fn native_product_service_reopens_warm_and_publishes_move_tombstones() {
+    use HlodGroupCell::{Cell, Parent};
+    use service::HlodProductService;
+
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("derived");
+    let world = world();
+    let keeper = placement("unchanged", "rock", 550.0);
+    let original_rows = records(
+        &world,
+        scene(vec![placement("mover", "rock", -20.0), keeper.clone()]),
+    );
+    let source = pack(root.path(), "source", &original_rows);
+    let pages =
+        PlacementPages::read(&Vfs::new(vec![source.clone()]), world.clone(), SPACE).unwrap();
+    let target = product_target(&world);
+    let grant = publication_grant();
+    let cold_service = HlodProductService::open(&output, target.clone(), grant).unwrap();
+    let mut budget = HlodReadBudget::new(1 << 20);
+    let cold_request = request(1);
+    let plan = reconcile_products(&cold_service, &pages, cold_request, &mut budget);
+    assert_eq!(plan.decoded_pages(), 2);
+    let mut cold = cold_service
+        .prepare(plan, placement_only_product_inputs)
+        .unwrap();
+    assert_eq!(cold.pending(), 4);
+    let mut order = Vec::new();
+    while cold.pending() > 0 {
+        assert_eq!(
+            cold.advance(1, |job, writer| {
+                order.push(job.id.cell);
+                compile_instance_product(&pages, job, writer)
+            })
+            .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        order,
+        [Cell([-1, 0]), Cell([2, 0]), Parent([-1, 0]), Parent([1, 0])]
+    );
+    let cold = cold.publish(cold_request, None).unwrap();
+    assert_eq!(cold.built, 4);
+    assert_eq!(cold.reused, 0);
+    assert_ne!(cold.stats.entries.written_bytes, 0);
+    let old = Vfs::new(vec![Mount::packed(&output).unwrap()]);
+    let old_key = cold_service.product_key(Cell([-1, 0]));
+    let before = old.read(&old_key).unwrap();
+    let product: BTreeMap<String, Vec<Placement>> = serde_json::from_slice(&before).unwrap();
+    assert_eq!(product["rock"][0].id, "mover");
+    assert_eq!(product["rock"][0].pose.translation[0], -20.0);
+    assert_eq!(
+        cold.products[0].fingerprint(),
+        old.resource_fingerprint(&old_key, 0).unwrap().fingerprint
+    );
+
+    let warm_service = HlodProductService::open(&output, target.clone(), grant).unwrap();
+    let warm_request = HlodRequest {
+        source_generation: 1,
+        sequence: 2,
+    };
+    let mut zero = HlodReadBudget::new(0);
+    let plan = reconcile_products(&warm_service, &pages, warm_request, &mut zero);
+    assert_eq!(plan.decoded_pages(), 0);
+    assert_eq!(zero.used_bytes(), 0);
+    let mut warm = warm_service
+        .prepare(plan, placement_only_product_inputs)
+        .unwrap();
+    assert_eq!(warm.pending(), 0);
+    assert_eq!(
+        warm.advance(4, |_, _| panic!("unchanged case must schedule no builder"))
+            .unwrap(),
+        0
+    );
+    let warm = warm.publish(warm_request, None).unwrap();
+    assert_eq!((warm.built, warm.reused), (0, 4));
+    assert_eq!(
+        (warm.stats.entries.written_bytes, warm.stats.catalog_bytes),
+        (0, 0)
+    );
+    assert_eq!(warm.products, cold.products);
+
+    let moved_rows = records(
+        &world,
+        scene(vec![placement("mover", "rock", 24.0), keeper]),
+    );
+    let delta = pack(
+        root.path(),
+        "move",
+        moved_rows
+            .iter()
+            .filter(|(key, value)| original_rows.get(*key) != Some(*value)),
+    );
+    let next_pages =
+        PlacementPages::read(&Vfs::new(vec![source, delta]), world.clone(), SPACE).unwrap();
+    let move_service = HlodProductService::open(&output, target, grant).unwrap();
+    let current_request = request(3);
+    let plan = reconcile_products(&move_service, &next_pages, current_request, &mut budget);
+    assert_eq!(plan.decoded_pages(), 1);
+    let mut moved = move_service
+        .prepare(plan, placement_only_product_inputs)
+        .unwrap();
+    assert_eq!(moved.pending(), 2);
+    assert_eq!(
+        moved
+            .advance(5, |job, writer| compile_instance_product(
+                &next_pages,
+                job,
+                writer
+            ))
+            .unwrap(),
+        2
+    );
+    let moved = moved.publish(current_request, None).unwrap();
+    assert_eq!(
+        (moved.built, moved.reused, moved.stats.removed_entries),
+        (2, 2, 2)
+    );
+    let current = Vfs::new(vec![Mount::packed(&output).unwrap()]);
+    assert_eq!(
+        current.resource_len(&old_key).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(old.read(&old_key).unwrap(), before);
+    let new_key = move_service.product_key(Cell([0, 0]));
+    let new: BTreeMap<String, Vec<Placement>> =
+        serde_json::from_slice(&current.read(&new_key).unwrap()).unwrap();
+    assert_eq!(new["rock"][0].id, "mover");
+    assert_eq!(new["rock"][0].pose.translation[0], 24.0);
+    let keeper_key = move_service.product_key(Cell([2, 0]));
+    assert_eq!(
+        old.resource_fingerprint(&keeper_key, 0)
+            .unwrap()
+            .fingerprint,
+        current
+            .resource_fingerprint(&keeper_key, 0)
+            .unwrap()
+            .fingerprint
+    );
+}
+
+#[test]
+fn native_product_service_blocks_partial_stale_and_losing_publications() {
+    use service::HlodProductService;
+
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("derived");
+    let world = world();
+    let rows = records(&world, scene(vec![placement("tree", "tree", 16.0)]));
+    let pages = PlacementPages::read(
+        &Vfs::new(vec![pack(root.path(), "source", &rows)]),
+        world.clone(),
+        SPACE,
+    )
+    .unwrap();
+    let target = product_target(&world);
+    let grant = publication_grant();
+    let mut read = HlodReadBudget::new(1 << 20);
+    let current = request(1);
+
+    let small = HlodProductService::open(
+        &output,
+        target.clone(),
+        service::HlodPublicationGrant {
+            product_bytes: 1,
+            ..grant
+        },
+    )
+    .unwrap();
+    let plan = reconcile_products(&small, &pages, current, &mut read);
+    let mut partial = small.prepare(plan, placement_only_product_inputs).unwrap();
+    assert!(
+        partial
+            .advance(1, |job, writer| compile_instance_product(
+                &pages, job, writer
+            ))
+            .is_err()
+    );
+    assert_eq!(partial.pending(), 2);
+    assert!(partial.publish(current, None).is_err());
+    assert!(!output.exists());
+
+    let first = HlodProductService::open(&output, target.clone(), grant).unwrap();
+    let second = HlodProductService::open(&output, target.clone(), grant).unwrap();
+    let stale_request = HlodRequest {
+        sequence: current.sequence + 1,
+        ..current
+    };
+    let mut stale = prepare_instance_build(&first, &pages, stale_request, &mut read);
+    stale
+        .advance(2, |job, writer| {
+            compile_instance_product(&pages, job, writer)
+        })
+        .unwrap();
+    assert!(stale.publish(current, None).is_err());
+    assert!(!output.exists());
+
+    let mut loser = prepare_instance_build(&second, &pages, current, &mut read);
+    let mut winner = prepare_instance_build(&first, &pages, current, &mut read);
+    winner
+        .advance(2, |job, writer| {
+            compile_instance_product(&pages, job, writer)
+        })
+        .unwrap();
+    loser
+        .advance(2, |job, writer| {
+            compile_instance_product(&pages, job, writer)
+        })
+        .unwrap();
+    let winner = winner.publish(current, None).unwrap();
+    assert!(matches!(loser.publish(current, None),
+        Err(WorldError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock));
+    let reopened = HlodProductService::open(&output, target, grant).unwrap();
+    let request = HlodRequest {
+        sequence: current.sequence + 1,
+        ..current
+    };
+    let plan = reconcile_products(&reopened, &pages, request, &mut HlodReadBudget::new(0));
+    let check = reopened
+        .prepare(plan, placement_only_product_inputs)
+        .unwrap();
+    assert_eq!(check.pending(), 0);
+    assert_eq!(
+        check.publish(request, None).unwrap().products,
+        winner.products
+    );
+}

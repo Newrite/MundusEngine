@@ -17,9 +17,13 @@ use crate::{
 
 pub mod cache;
 pub mod donors;
+pub mod service;
 
 /// A 256 m placement cell or its 512 m parent. Both use signed world X/Z coordinates.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum HlodGroupCell {
     Cell([i128; 2]),
     Parent([i128; 2]),
