@@ -3251,7 +3251,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
             })
         && candidate.restore(ctx)
     {
-        return;
+        return false;
     }
 
     let observation = world
