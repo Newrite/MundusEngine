@@ -405,15 +405,16 @@ impl WorkingSet {
     }
 
     fn issue(&mut self, ctx: &mut RenderContext, app_frame: u32, capture: bool) -> Status<()> {
-        if self.pending.len() >= self.plan.c2_in_flight || self.last_issue == Some(app_frame) {
-            return Ok(());
-        }
         let Some(Body::Buffered(tile, _)) = self.body.as_ref() else {
             return Ok(());
         };
+        // The GPU limit must not hold the only CPU buffer across a cut.
         if !self.needs_tile(*tile) {
             self.body = None;
             self.discarded_bodies += 1;
+            return Ok(());
+        }
+        if self.pending.len() >= self.plan.c2_in_flight || self.last_issue == Some(app_frame) {
             return Ok(());
         }
         let tile = *tile;
