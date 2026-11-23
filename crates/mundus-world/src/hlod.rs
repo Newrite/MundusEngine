@@ -1,8 +1,10 @@
 //! Incremental placement and effective asset inputs for spatial HLOD.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map, btree_set};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, btree_map, btree_set};
 use std::io;
 use std::iter::Peekable;
+use std::sync::Arc;
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
 
@@ -202,6 +204,7 @@ struct PageReceipt {
 struct CellPlacements {
     fingerprint: [u8; 32],
     bases: BTreeSet<String>,
+    ids: Arc<[Box<str>]>,
 }
 
 impl CellPlacements {
@@ -253,22 +256,26 @@ impl CellRows {
             return Ok(None);
         }
         placements.sort_unstable_by(|first, second| first.0.cmp(&second.0));
-        let mut previous = None;
+        let mut ids = Vec::<Box<str>>::with_capacity(placements.len());
         let mut hash = blake3::Hasher::new();
         hash.update(b"mundus-world:hlod-placements\0");
-        for (id, fingerprint) in &placements {
-            if previous == Some(id.as_str()) {
+        for (id, fingerprint) in placements {
+            if ids
+                .last()
+                .is_some_and(|previous| previous.as_ref() == id.as_str())
+            {
                 return Err(invalid(format!(
                     "duplicate placement ID in HLOD cell: {id}"
                 )));
             }
-            previous = Some(id.as_str());
-            hash_string(&mut hash, id);
-            hash.update(fingerprint);
+            hash_string(&mut hash, &id);
+            hash.update(&fingerprint);
+            ids.push(id.into_boxed_str());
         }
         Ok(Some(CellPlacements {
             fingerprint: *hash.finalize().as_bytes(),
             bases,
+            ids: ids.into(),
         }))
     }
 }
@@ -368,6 +375,7 @@ impl HlodPlan {
                 index.cells.insert(cell, inputs);
             }
         }
+        validate_placement_ids(&index, previous)?;
         for base in required_bases(&index) {
             index
                 .bases
@@ -447,6 +455,8 @@ where
     /// Pin the source and dependency resolver for all windows of this request.
     /// `max_cell_input_bytes` caps combined cold page bytes admitted into the one
     /// in-progress cell, independently of the read grant for any single window.
+    /// This is the caller's staging policy, measured in source bytes. A larger cell
+    /// requires a larger grant or fallback. The record format has no such limit.
     /// A resolver that uses several charged reads for one base can keep its own
     /// partial work in the closure until it returns that base's fingerprint.
     pub fn new(
@@ -553,6 +563,9 @@ where
             self.complete_cell()?;
         }
 
+        if self.pending_bases.is_none() {
+            validate_placement_ids(&self.index, self.previous)?;
+        }
         let pending = self
             .pending_bases
             .get_or_insert_with(|| required_bases(&self.index).into_iter().peekable());
@@ -706,6 +719,53 @@ fn required_bases(index: &HlodPlacementIndex) -> BTreeSet<String> {
         .values()
         .flat_map(|cell| cell.bases.iter().cloned())
         .collect()
+}
+
+fn validate_placement_ids(
+    index: &HlodPlacementIndex,
+    previous: Option<&HlodPlacementIndex>,
+) -> Result<(), WorldError> {
+    // Reusing a subset of a verified set cannot introduce an ID collision.
+    if index.cells.len() < 2
+        || previous.is_some_and(|old| {
+            index.cells.iter().all(|(cell, summary)| {
+                old.cells
+                    .get(cell)
+                    .is_some_and(|previous| Arc::ptr_eq(&summary.ids, &previous.ids))
+            })
+        })
+    {
+        return Ok(());
+    }
+
+    // Validate exactly the current selected owners. The merge holds one entry per
+    // populated cell and compares the full authored IDs without rereading page bodies.
+    let mut cells: Vec<_> = index
+        .cells
+        .iter()
+        .map(|(cell, summary)| (cell, summary.ids.iter()))
+        .collect();
+    let mut pending: BinaryHeap<_> = cells
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(slot, (_, ids))| Some(Reverse((ids.next()?.as_ref(), slot))))
+        .collect();
+    let mut previous: Option<(&str, usize)> = None;
+    while let Some(Reverse((id, slot))) = pending.pop() {
+        if let Some((old_id, old_slot)) = previous
+            && old_id == id
+        {
+            return Err(invalid(format!(
+                "duplicate placement ID {id} in selected HLOD cells {:?} and {:?}",
+                cells[old_slot].0, cells[slot].0,
+            )));
+        }
+        previous = Some((id, slot));
+        if let Some(next) = cells[slot].1.next() {
+            pending.push(Reverse((next.as_ref(), slot)));
+        }
+    }
+    Ok(())
 }
 
 fn finish(

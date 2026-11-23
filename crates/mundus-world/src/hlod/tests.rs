@@ -591,6 +591,7 @@ fn dependency_windows_keep_completed_dependencies() {
     let loose = tmp.path().join("overrides");
     fs::create_dir(&loose).unwrap();
     fs::write(loose.join("rock.dat"), b"rock").unwrap();
+    fs::write(loose.join("rock-extra.dat"), b"more").unwrap();
     fs::write(loose.join("tree.dat"), b"tree").unwrap();
     let vfs = Vfs::new(vec![
         pack(tmp.path(), "pages", &rows),
@@ -598,6 +599,7 @@ fn dependency_windows_keep_completed_dependencies() {
     ]);
     let pages = PlacementPages::read(&vfs, world, SPACE).unwrap();
     let mut consumed = Vec::new();
+    let mut rock = None;
     let ingest = HlodPageIngestion::new(
         &pages,
         HlodScope::all(true),
@@ -605,9 +607,26 @@ fn dependency_windows_keep_completed_dependencies() {
         None,
         1 << 20,
         |base, budget| {
-            let fingerprint = budget.fingerprint(&vfs, &format!("{base}.dat"))?;
+            let fingerprint = if base == "rock" {
+                let first = match rock {
+                    Some(first) => first,
+                    None => {
+                        let first = budget.fingerprint(&vfs, "rock.dat")?.digest;
+                        rock = Some(first);
+                        first
+                    }
+                };
+                let second = budget.fingerprint(&vfs, "rock-extra.dat")?.digest;
+                *blake3::Hasher::new()
+                    .update(&first)
+                    .update(&second)
+                    .finalize()
+                    .as_bytes()
+            } else {
+                budget.fingerprint(&vfs, "tree.dat")?.digest
+            };
             consumed.push(base.to_owned());
-            Ok(fingerprint.digest)
+            Ok(fingerprint)
         },
     )
     .unwrap();
@@ -631,6 +650,19 @@ fn dependency_windows_keep_completed_dependencies() {
         exceeds_window: false,
     } = ingestion.advance(&mut asset_budget).unwrap()
     else {
+        panic!("only the first resource of this dependency fits this window");
+    };
+    assert_eq!(key, "rock-extra.dat");
+    assert_eq!(asset_budget.used_bytes(), 4);
+
+    let mut asset_budget = HlodReadBudget::new(4);
+    let HlodPageProgress::Deferred {
+        ingestion,
+        key,
+        required_bytes: 4,
+        exceeds_window: false,
+    } = ingestion.advance(&mut asset_budget).unwrap()
+    else {
         panic!("only the first dependency fits this window");
     };
     assert_eq!(key, "tree.dat");
@@ -643,4 +675,104 @@ fn dependency_windows_keep_completed_dependencies() {
     assert_eq!(plan.decoded_pages(), 1);
     assert_eq!(asset_budget.used_bytes(), 4);
     assert_eq!(consumed, ["rock", "tree"]);
+}
+
+#[test]
+fn duplicate_ids_fail_across_changed_and_cached_packed_cells() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = world();
+    let first = placement("duplicate", "rock", 24.0);
+    let second = placement("duplicate", "rock", 280.0);
+    let original = records(&world, scene(vec![first.clone()]));
+    let baseline = pack(tmp.path(), "original", &original);
+    let mut budget = HlodReadBudget::new(1 << 20);
+    let accepted = plan(&world, vec![baseline.clone()], None, 1, &mut budget)
+        .unwrap()
+        .accept(request(1), None)
+        .unwrap();
+
+    // A stale mod can introduce a formerly used ID in a new owner without changing
+    // the original page body. Each page independently still passes its validator.
+    let bad = records(&world, scene(vec![first, second]));
+    let overlay = pack(
+        tmp.path(),
+        "duplicate",
+        bad.iter()
+            .filter(|(key, value)| original.get(*key) != Some(*value)),
+    );
+    let vfs = Vfs::new(vec![baseline.clone(), overlay.clone()]);
+    let pages = PlacementPages::read(&vfs, world.clone(), SPACE).unwrap();
+    let changed_page = &pages.pages()[1];
+    assert_eq!(changed_page.id.cell, [1, 0]);
+    let mut warm_budget = HlodReadBudget::new(changed_page.byte_len());
+    let warm = plan(
+        &world,
+        vec![baseline.clone(), overlay.clone()],
+        Some(&accepted),
+        2,
+        &mut warm_budget,
+    );
+    let cold = plan(&world, vec![baseline, overlay], None, 2, &mut budget);
+    for result in [cold, warm] {
+        assert!(matches!(result, Err(WorldError::Invalid(message))
+            if message.contains("duplicate placement ID duplicate") && message.contains("[0, 0] and [1, 0]")));
+    }
+    assert_eq!(warm_budget.used_bytes(), changed_page.byte_len());
+
+    let selected = HlodPlan::for_pages(
+        &pages,
+        HlodScope::rectangle([0, 0], [0, 0], false).unwrap(),
+        request(3),
+        Some(&accepted),
+        &mut HlodReadBudget::new(0),
+        |_, _| Ok([0; 32]),
+    )
+    .unwrap();
+    assert_eq!(selected.decoded_pages(), 0);
+    assert!(selected.accept(request(3), Some(&accepted)).is_some());
+}
+
+#[test]
+fn resident_placement_ids_are_checked_across_all_selected_cells() {
+    let world = world();
+    let original = placement("resident", "rock", 24.0);
+    let duplicate = placement("resident", "rock", 280.0);
+    let initial = scene(vec![original.clone()]);
+    let current = scene(vec![original, duplicate.clone()]);
+    let scope = HlodScope::all(true);
+    let mut budget = HlodReadBudget::new(0);
+    let resolve = |_: &str, _: &mut HlodReadBudget| Ok([0; 32]);
+    let accepted = HlodPlan::for_resident(
+        &world,
+        HlodResidentPlacements::Snapshot(&initial),
+        scope,
+        request(1),
+        None,
+        &mut budget,
+        resolve,
+    )
+    .unwrap()
+    .accept(request(1), None)
+    .unwrap();
+
+    let edits = [HlodPlacementEdit {
+        before: None,
+        after: Some(&duplicate),
+    }];
+    for (source, previous) in [
+        (HlodResidentPlacements::Snapshot(&current), None),
+        (
+            HlodResidentPlacements::Edited {
+                current: &current,
+                predecessor: request(1),
+                edits: &edits,
+            },
+            Some(&accepted),
+        ),
+    ] {
+        assert!(matches!(
+            HlodPlan::for_resident(&world, source, scope, request(2), previous, &mut budget, resolve),
+            Err(WorldError::Invalid(message)) if message.contains("duplicate placement ID resident")
+        ));
+    }
 }
