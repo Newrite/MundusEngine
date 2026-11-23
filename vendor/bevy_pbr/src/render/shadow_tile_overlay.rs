@@ -20,7 +20,8 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
         BinnedRenderPhase, DrawCommandCensus, DrawError, DrawFunctionId, DrawFunctions, PhaseItem,
-        PhaseItemExtraIndex, PreparedBinnedItemKind, TrackedRenderPass, ViewBinnedRenderPhases,
+        PhaseItemExtraIndex, PreparedBinnedItemKind, PreparedDirectCapture, TrackedRenderPass,
+        ViewBinnedRenderPhases,
     },
     render_resource::{
         BindGroupId, BufferId, CommandEncoder, Face, FrontFace, IndexFormat, LoadOp, Operations,
@@ -236,6 +237,7 @@ struct OverlayInputs<'w> {
     phase: &'w BinnedRenderPhase<Shadow>,
     commands: StockCommands,
     layer: TextureView,
+    capture: Option<PreparedDirectCapture<'w, Shadow>>,
 }
 
 /// Same-frame partition for one exact stock view and atlas generation.
@@ -244,6 +246,12 @@ pub struct PreparedShadowOverlay {
     atlas_generation: u64,
     draws: MainEntityHashMap<(OpaqueShadowSource, OpaqueShadowDraw)>,
     census: ShadowOverlayCensus,
+    retained: Option<RetainedShadowItems>,
+}
+
+struct RetainedShadowItems {
+    capture_generation: u64,
+    omitted: Vec<u32>,
 }
 
 /// Counts from the same prepared phase traversal used to certify exclusions.
@@ -261,6 +269,9 @@ pub struct ShadowOverlayCensus {
     pub pipeline: usize,
     pub excluded_instances: u64,
     pub excluded_index_work: u128,
+    pub bin_candidates: usize,
+    pub capture_bytes: usize,
+    pub capture_us: u64,
 }
 
 enum OpaqueShadowMismatch {
@@ -358,6 +369,68 @@ impl PreparedShadowOverlay {
             atlas_generation,
             draws,
             census,
+            retained: None,
+        })
+    }
+
+    /// Certify only provisional candidates captured during ordinary direct
+    /// preprocessing. This produces a same-frame retained traversal. The
+    /// caller must keep stock coverage for any consumer outside its atlas proof.
+    pub fn prepare_retained(
+        world: &World,
+        view: Entity,
+        atlas_generation: u64,
+        cpu_budget: Duration,
+        mut source: impl FnMut(MainEntity) -> Option<OpaqueShadowSource>,
+    ) -> Option<Self> {
+        let start = Instant::now();
+        let view = ShadowOverlayView::prepared(world, view)?;
+        let phases = world.get_resource::<ViewBinnedRenderPhases<Shadow>>()?;
+        let capture = phases
+            .get(&view.retained)?
+            .prepared_direct_capture(view.frame)?;
+        let commands = StockCommands::get(world)?;
+        let mut draws = MainEntityHashMap::default();
+        let mut omitted = Vec::new();
+        let mut census = ShadowOverlayCensus {
+            phase_items: capture.phase_items(),
+            capture_bytes: capture.allocation_bytes(),
+            capture_us: capture.elapsed().as_micros() as u64,
+            ..Default::default()
+        };
+        for ordinal in capture.candidates() {
+            if start.elapsed() >= cpu_budget {
+                return None;
+            }
+            census.bin_candidates += 1;
+            let entity = capture.entity(ordinal)?;
+            let Some(claim) = source(entity) else {
+                continue;
+            };
+            let item = capture.item(ordinal)?;
+            census.matched_claims += 1;
+            match opaque_draw(world, &view, &item, claim, &commands) {
+                Ok(draw) => {
+                    census.excluded_instances += draw.instances.len() as u64;
+                    census.excluded_index_work +=
+                        draw.instances.len() as u128 * draw.indices.len() as u128;
+                    if draws.insert(item.main_entity(), (claim, draw)).is_some() {
+                        return None;
+                    }
+                    omitted.push(ordinal);
+                }
+                Err(reason) => census.reject(reason),
+            }
+        }
+        (start.elapsed() < cpu_budget).then_some(Self {
+            view,
+            atlas_generation,
+            draws,
+            census,
+            retained: Some(RetainedShadowItems {
+                capture_generation: capture.generation(),
+                omitted,
+            }),
         })
     }
 
@@ -442,6 +515,31 @@ impl PreparedShadowOverlay {
             .and_then(|phases| phases.get(&self.view.retained))
             .ok_or(stale)?;
         let commands = StockCommands::get(world).ok_or(ShadowOverlayError::StaleViewOrAtlas)?;
+        let capture = if let Some(retained) = &self.retained {
+            let capture = phase
+                .prepared_direct_capture(self.view.frame)
+                .ok_or(stale)?;
+            if capture.generation() != retained.capture_generation {
+                return Err(stale);
+            }
+            for &ordinal in &retained.omitted {
+                if started.elapsed() >= target.cpu_budget {
+                    return Err(ShadowOverlayError::CpuBudgetExhausted);
+                }
+                let item = capture.item(ordinal).ok_or(stale)?;
+                let (claim, stamp) = self.draws.get(&item.main_entity()).ok_or(stale)?;
+                if opaque_draw(world, &self.view, &item, *claim, &commands)
+                    .ok()
+                    .as_ref()
+                    != Some(stamp)
+                {
+                    return Err(stale);
+                }
+            }
+            Some(capture)
+        } else {
+            None
+        };
         if started.elapsed() >= target.cpu_budget {
             return Err(ShadowOverlayError::CpuBudgetExhausted);
         }
@@ -457,6 +555,7 @@ impl PreparedShadowOverlay {
             phase,
             commands,
             layer,
+            capture,
         })
     }
 
@@ -498,32 +597,56 @@ impl PreparedShadowOverlay {
         pass.start_draw_census();
         let mut ordinal = 0;
         let mut excluded = 0;
-        let completed = inputs
-            .phase
-            .render_filtered(&mut pass, world, self.view.view, |item, kind| {
-                if started.elapsed() >= cpu_budget {
-                    return ControlFlow::Break(());
-                }
-                let omitted = (kind == PreparedBinnedItemKind::Unbatchable)
-                    .then(|| self.draws.get(&item.main_entity()))
-                    .flatten()
-                    .filter(|(claim, stamp)| {
-                        opaque_draw(world, &self.view, item, *claim, &inputs.commands)
-                            .ok()
-                            .as_ref()
-                            == Some(stamp)
+        let completed =
+            if let (Some(capture), Some(retained)) = (&inputs.capture, &self.retained) {
+                let omitted = &retained.omitted;
+                excluded = omitted.len() as u32;
+                capture.render_retained(
+                    world,
+                    &mut pass,
+                    self.view.view,
+                    omitted,
+                    |ordinal, item, kind| {
+                        if started.elapsed() >= cpu_budget {
+                            return false;
+                        }
+                        observe(ShadowOverlaySpan {
+                            ordinal: ordinal as u32,
+                            item,
+                            kind,
+                            excluded: None,
+                        });
+                        true
+                    },
+                )
+            } else {
+                inputs
+                    .phase
+                    .render_filtered(&mut pass, world, self.view.view, |item, kind| {
+                        if started.elapsed() >= cpu_budget {
+                            return ControlFlow::Break(());
+                        }
+                        let omitted = (kind == PreparedBinnedItemKind::Unbatchable)
+                            .then(|| self.draws.get(&item.main_entity()))
+                            .flatten()
+                            .filter(|(claim, stamp)| {
+                                opaque_draw(world, &self.view, item, *claim, &inputs.commands)
+                                    .ok()
+                                    .as_ref()
+                                    == Some(stamp)
+                            })
+                            .map(|(_, stamp)| stamp);
+                        observe(ShadowOverlaySpan {
+                            ordinal,
+                            item,
+                            kind,
+                            excluded: omitted,
+                        });
+                        ordinal += 1;
+                        excluded += u32::from(omitted.is_some());
+                        ControlFlow::Continue(omitted.is_none())
                     })
-                    .map(|(_, stamp)| stamp);
-                observe(ShadowOverlaySpan {
-                    ordinal,
-                    item,
-                    kind,
-                    excluded: omitted,
-                });
-                ordinal += 1;
-                excluded += u32::from(omitted.is_some());
-                ControlFlow::Continue(omitted.is_none())
-            })
+            }
             .map_err(ShadowOverlayError::StockDraw);
         let commands = pass.end_draw_census().unwrap_or_default();
         let attempted_draws = commands.draws;

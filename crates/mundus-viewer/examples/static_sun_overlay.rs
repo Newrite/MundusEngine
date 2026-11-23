@@ -8,15 +8,15 @@ use bevy::{
     light::CascadeShadowConfigBuilder,
     math::Affine3A,
     pbr::{
-        LATE_SHADOW_PASS, OpaqueShadowSource, PreparedShadowOverlay, ShadowOverlayError,
-        ShadowOverlaySpan, ShadowOverlayTarget, ShadowOverlayView, StaticMeshInstances,
-        ViewLightEntities, ViewShadowBindings, per_view_shadow_pass,
+        LATE_SHADOW_PASS, OpaqueShadowSource, PreparedShadowOverlay, Shadow, ShadowBinKey,
+        ShadowOverlayError, ShadowOverlaySpan, ShadowOverlayTarget, ShadowOverlayView, ShadowView,
+        StaticMeshInstances, ViewLightEntities, ViewShadowBindings, per_view_shadow_pass,
     },
     prelude::*,
     render::{
-        RenderApp, RenderPlugin,
+        Render, RenderApp, RenderPlugin, RenderSystems,
         extract_resource::{ExtractResource, ExtractResourcePlugin},
-        render_phase::PhaseItem,
+        render_phase::{PhaseItem, ViewBinnedRenderPhases},
         render_resource::{RenderPassTimestampWrites, TextureId},
         renderer::{RenderContext, RenderQueue, ViewQuery},
         settings::{Backends, WgpuSettings},
@@ -104,6 +104,7 @@ struct Capture {
     spans: [Vec<Span>; 2],
     counts: [u64; 2],
     aborted_first_stage_draws: u64,
+    prepared_capture_bytes: usize,
     bytes: u64,
     period_ns: f32,
     map: readback::PendingMap,
@@ -126,6 +127,7 @@ struct Report {
     prepared_spans: [Vec<Span>; 2],
     actual_draws: [u64; 2],
     aborted_first_stage_draws: u64,
+    prepared_capture_bytes: usize,
     stock_vs_control_different_words: usize,
     stock_vs_overlay_different_words: usize,
     outside_certified_region: usize,
@@ -193,12 +195,57 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         .insert_resource(slot)
         .init_resource::<Pending>()
         .add_systems(
+            Render,
+            request_retained_capture
+                .after(RenderSystems::PhaseSort)
+                .before(RenderSystems::PrepareResourcesBatchPhases),
+        )
+        .add_systems(
             Core3d,
             probe
                 .after(per_view_shadow_pass::<LATE_SHADOW_PASS>)
                 .before(Core3dSystems::MainPass),
         );
     Ok(app.run())
+}
+
+fn request_retained_capture(world: &mut World) {
+    let Some(source) = world.get_resource::<Sources>() else {
+        return;
+    };
+    if world
+        .resource::<Pending>()
+        .0
+        .lock()
+        .expect("proof state")
+        .is_some()
+    {
+        return;
+    }
+    let bins = source
+        .claims
+        .iter()
+        .map(|claim| ShadowBinKey {
+            asset_id: claim.mesh.untyped(),
+        })
+        .collect();
+    let (sun, camera, cascade) = (source.sun, source.camera, source.cascade);
+    let mut views = world.query_filtered::<Entity, With<ShadowView>>();
+    let Some(view) = views.iter(world).find_map(|id| {
+        let view = ShadowOverlayView::current(world, id)?;
+        (view.retained.main_entity.id() == sun
+            && view.retained.subview_index == cascade
+            && view.retained.auxiliary_entity.map(|eye| eye.id()) == Some(camera))
+        .then_some(view)
+    }) else {
+        return;
+    };
+    if let Some(phase) = world
+        .resource_mut::<ViewBinnedRenderPhases<Shadow>>()
+        .get_mut(&view.retained)
+    {
+        phase.request_direct_capture(view.frame, bins, CPU_ALLOWANCE, 1 << 20);
+    }
 }
 
 fn setup(
@@ -405,7 +452,7 @@ fn probe(
         return;
     };
     let Some(filtered) =
-        PreparedShadowOverlay::prepare(world, view.view, EPOCH, CPU_ALLOWANCE, |entity| {
+        PreparedShadowOverlay::prepare_retained(world, view.view, EPOCH, CPU_ALLOWANCE, |entity| {
             source.entities[..3]
                 .iter()
                 .position(|&e| entity.id() == e)
@@ -417,6 +464,14 @@ fn probe(
     if filtered.eligible_draw_count() != 1 {
         return;
     }
+    let phase = &world.resource::<ViewBinnedRenderPhases<Shadow>>()[&view.retained];
+    if phase
+        .prepared_direct_capture(view.frame.wrapping_sub(1))
+        .is_some()
+    {
+        return;
+    }
+    let prepared_capture_bytes = filtered.census().capture_bytes;
     let device = ctx.render_device().clone();
     let private = [0, 1].map(|_| {
         device.create_texture(&wgpu::TextureDescriptor {
@@ -492,21 +547,16 @@ fn probe(
     }
     for (i, entity) in source.entities.iter().enumerate() {
         let entity = format!("{entity:?}");
-        let has_span = |lane: usize| {
-            spans[lane].iter().any(|span| {
-                span.entity == entity && span.excluded_instances.is_some() == (lane == 1 && i == 0)
-            })
-        };
-        if !has_span(0) || !has_span(1) {
+        let present = |lane: usize| spans[lane].iter().any(|span| span.entity == entity);
+        if !present(0) || present(1) != (i != 0) {
             return;
         }
     }
+    let certified = format!("{:?}", source.entities[0]);
     if spans[0]
         .iter()
-        .map(|s| (&s.entity, &s.kind, &s.phase_instances))
-        .ne(spans[1]
-            .iter()
-            .map(|s| (&s.entity, &s.kind, &s.phase_instances)))
+        .filter(|span| span.entity != certified)
+        .ne(&spans[1])
     {
         return;
     }
@@ -556,6 +606,7 @@ fn probe(
         spans,
         counts,
         aborted_first_stage_draws,
+        prepared_capture_bytes,
         bytes: 2 * TILE_BYTES * u64::from(stock.size().depth_or_array_layers)
             + readback::STAGING_BYTES
             - 2 * TILE_BYTES,
@@ -651,6 +702,7 @@ fn verify(capture: &Capture, snapshot: readback::Snapshot) -> Report {
         prepared_spans: capture.spans.clone(),
         actual_draws: capture.counts,
         aborted_first_stage_draws: capture.aborted_first_stage_draws,
+        prepared_capture_bytes: capture.prepared_capture_bytes,
         stock_vs_control_different_words: stock_difference,
         stock_vs_overlay_different_words: overlay_difference,
         outside_certified_region: outside,
