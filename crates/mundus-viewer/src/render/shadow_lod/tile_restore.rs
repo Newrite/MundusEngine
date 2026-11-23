@@ -144,7 +144,7 @@ pub(crate) fn install(
     let primary = Restore::new(config, primary_upload, input, index)?;
     let primary_outcome = primary.outcome.clone();
     let render = app.sub_app_mut(RenderApp);
-    if config.shadow_tail_retention_bytes.is_some() {
+    if primary.shadow_tail_retention_bytes().is_some() {
         super::tile_runtime::install_shadow_tail_requests(render);
     }
     render

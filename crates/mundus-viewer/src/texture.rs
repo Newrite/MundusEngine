@@ -661,9 +661,10 @@ impl TextureStream {
                 .as_ref()
                 .is_some_and(|j| j.tier.bytes > TERMINAL_BYTES);
             let active_can_downgrade = can_downgrade - usize::from(old_bytes > TERMINAL_BYTES);
+            let steady_free = self.budgets.gpu_bytes - (resident_bytes - old_bytes + pending_growth);
             let capacity = GpuCapacity {
                 transient_free,
-                steady_free: self.budgets.gpu_bytes - (resident_bytes - old_bytes + pending_growth),
+                steady_free,
                 other_can_downgrade: active_can_downgrade > 0 || pending_can_downgrade,
             };
             let selected = admit(
@@ -677,7 +678,7 @@ impl TextureStream {
             if idle.bytes > 0 && selected.as_ref().is_none_or(|a| a.mip != desired) {
                 let without_idle = GpuCapacity {
                     transient_free: transient_free + idle.bytes,
-                    steady_free: capacity.steady_free + idle.bytes,
+                    steady_free: steady_free + idle.bytes,
                     other_can_downgrade: active_can_downgrade > idle.nonterminal
                         || pending_can_downgrade,
                 };
