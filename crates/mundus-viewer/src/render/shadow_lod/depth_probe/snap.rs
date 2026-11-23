@@ -1,5 +1,5 @@
-//! One-shot physical main and linked-mirror C3 readback on a snap-turn west hold.
-use super::{Candidates, DepthOutput, MirrorCamera, ShadowCamera, read_depth};
+//! One-shot physical main and linked-mirror C3 readback on a snap-turn hold.
+use super::{Candidates, DepthOutput, MirrorCamera, ShadowCamera, SnapStockC3, read_depth};
 use crate::{
     render::viewport_depth::hdr_roi::{self, HdrRoi, SnapFrame},
     route::TerrainFlightRoute,
@@ -38,6 +38,8 @@ struct Pair {
     eye: Entity,
     mirror: Entity,
     sun: Entity,
+    stock_control: bool,
+    c2_baked: Option<bool>,
     views: [Target; 2],
 }
 
@@ -62,9 +64,9 @@ pub(super) fn install(app: &mut App) -> bool {
         Ok("baked") => Some(true),
         _ => None,
     };
-    let (Some(hold @ (1 | 3 | 5)), Some(after @ 0..=58), Some(baked)) = (hold, after, baked) else {
+    let (Some(hold @ 1..=6), Some(after @ 0..=58), Some(baked)) = (hold, after, baked) else {
         error!(
-            "snap C3 probe requires west hold 1, 3 or 5, an offset of 0РІР‚вЂњ58 seconds, and stock or baked source"
+            "snap C3 probe requires a hold number from 1 to 6, an offset of 0 to 58 seconds, and stock or baked source"
         );
         return true;
     };
@@ -73,8 +75,17 @@ pub(super) fn install(app: &mut App) -> bool {
         error!("MUNDUS_C3_SNAP_DEPTH_PAIR requires an existing output directory");
         return true;
     }
+    let stock_control = env::var("MUNDUS_C3_SNAP_RESTORED_STOCK").as_deref() == Ok("1");
+    if stock_control && baked {
+        error!("restored stock control requires the stock C3 capture source");
+        return true;
+    }
     hdr_roi::install(app);
-    app.sub_app_mut(RenderApp)
+    let render = app.sub_app_mut(RenderApp);
+    if stock_control {
+        render.init_resource::<SnapStockC3>();
+    }
+    render
         .insert_resource(Probe {
             directory,
             hold,
@@ -103,7 +114,7 @@ pub(super) fn install(app: &mut App) -> bool {
 fn extract(route: Extract<Option<Res<TerrainFlightRoute>>>, mut probe: ResMut<Probe>) {
     probe.current_row = route
         .as_ref()
-        .and_then(|route| route.snap_west_depth_row(probe.hold, probe.after));
+        .and_then(|route| route.snap_depth_row(probe.hold, probe.after));
 }
 
 fn prepare(
@@ -142,14 +153,28 @@ fn prepare(
     let Some((mirror, scissor)) = super::super::scissored_mirror_c3(world, linked, sun) else {
         return;
     };
+    let stock_control = world.get_resource::<SnapStockC3>();
     if main.frame != mirror.frame
         || main.view == mirror.view
         || static_shadow_depth_queued(world, &main) != probe.baked
         || static_shadow_depth_queued(world, &mirror) != probe.baked
+        || stock_control.is_some_and(|control| control.eligible_frame != Some(main.frame))
         || (world.contains_resource::<HdrRoi>() && !main.frame.is_multiple_of(8))
     {
         return;
     }
+    let stock_control = stock_control.is_some();
+    let mut c2 = lights.lights.iter().filter_map(|&entity| {
+        let view = ShadowOverlayView::current(world, entity)?;
+        (view.retained.subview_index == 2
+            && view.retained.main_entity.id() == sun
+            && view.retained.auxiliary_entity == main.retained.auxiliary_entity)
+            .then_some(view)
+    });
+    let c2_baked = c2
+        .next()
+        .filter(|_| c2.next().is_none())
+        .map(|view| static_shadow_depth_queued(world, &view));
     let hdr_frame = SnapFrame {
         eye,
         camera,
@@ -168,6 +193,8 @@ fn prepare(
         eye,
         mirror: mirror_owner,
         sun,
+        stock_control,
+        c2_baked,
         views: [
             Target {
                 camera,
@@ -261,6 +288,8 @@ fn sample(
         "hold": probe.hold,
         "hold_elapsed_ms": pair.elapsed.as_millis(),
         "baked": probe.baked,
+        "restored_stock_control": pair.stock_control,
+        "primary_c2_baked": pair.c2_baked,
         "eye": pair.eye.to_bits(),
         "mirror": pair.mirror.to_bits(),
         "camera": camera.to_bits(),

@@ -26,6 +26,11 @@ use bevy::{
 };
 use std::{fs::OpenOptions, io::Write, path::PathBuf};
 
+#[derive(Default, Resource)]
+pub(super) struct SnapStockC3 {
+    pub(super) eligible_frame: Option<u32>,
+}
+
 #[derive(Resource)]
 struct Output {
     path: PathBuf,

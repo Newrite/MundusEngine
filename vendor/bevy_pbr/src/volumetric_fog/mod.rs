@@ -80,7 +80,7 @@ pub struct SunVolumetricFog {
     pub extinction_per_meter: f32,
     /// Fraction of extinction due to scattering, in the range 0 to 1.
     pub scattering_albedo: f32,
-    /// HenyeyвЂ“Greenstein asymmetry parameter, strictly between -1 and 1.
+    /// Henyey–Greenstein asymmetry parameter, strictly between -1 and 1.
     pub anisotropy: f32,
 }
 

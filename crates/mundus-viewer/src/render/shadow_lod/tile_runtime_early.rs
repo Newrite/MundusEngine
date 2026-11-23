@@ -5,6 +5,7 @@ use crate::{
     config::{CookedShadowReceiver, CookedShadowUpload},
     geometry::MeshStream,
     render::shadow_lod::{
+        depth_probe::SnapStockC3,
         tile_coverage::{ReceiverFootprint, WorldBounds},
         tile_payload::CasterAlpha,
         tile_producer::PackedTileProducer,
@@ -25,7 +26,8 @@ use bevy::{
     pbr::{
         CoveredShadowCasters, ExtractedDirectionalLight, LightEntity, PlanarWaterCapture,
         PlanarWaterReceiver, ShadowOverlayView, StaticShadowDepthGeneration, StaticShadowSeed,
-        ViewLightEntities, offer_static_shadow_depth, withdraw_static_shadow_depth,
+        ViewLightEntities, offer_static_shadow_depth, validate_static_shadow_c3_pair,
+        withdraw_static_shadow_depth,
     },
     prelude::*,
     render::{
@@ -647,6 +649,26 @@ fn choose(world: &mut World) {
             })
         }
     });
+    let outcome = if world.contains_resource::<SnapStockC3>() {
+        let eligible_frame = match &outcome {
+            Ok((generation, camera, seed, Some(mirror)))
+                if validate_static_shadow_c3_pair(
+                    world,
+                    *generation,
+                    *camera,
+                    seed,
+                    Some(mirror),
+                ) =>
+            {
+                Some(seed.view.frame)
+            }
+            _ => None,
+        };
+        world.resource_mut::<SnapStockC3>().eligible_frame = eligible_frame;
+        Err("restored optics control forced both C3 views to stock")
+    } else {
+        outcome
+    };
     let result = if world.contains_resource::<C2Restore>() {
         c2::offer(world, outcome)
     } else {
