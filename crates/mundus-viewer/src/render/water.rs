@@ -72,6 +72,7 @@ pub(crate) struct Mirror {
     // even if the new space occupies exactly the same coordinates.
     owner: Option<MirrorOwner>,
     generation: u64,
+    forward_capture: bool,
 }
 
 impl Mirror {
@@ -121,6 +122,35 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
                 exclude_water.after(VisibilitySystems::CheckVisibility),
             );
     }
+}
+
+pub(crate) fn enable_forward_capture(app: &mut App) {
+    app.world_mut().resource_mut::<Mirror>().forward_capture = true;
+    bevy::pbr::install_planar_forward_capture::<bevy_wilderness::streamed::SurfaceMaterial>(app);
+}
+
+pub(crate) fn forward_capture_enabled(world: &mundus_vfs::Vfs) -> Result<bool, Box<dyn std::error::Error>> {
+    use std::{io, path::PathBuf};
+    use mundus_vfs::{Mount, Vfs};
+
+    const KEY: &str = "settings/planar-forward-capture.json";
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Policy { version: u32, enabled: bool }
+
+    // A proof settings pack does not change the mounted world input stamp.
+    let probe = std::env::var_os("MUNDUS_PLANAR_FORWARD_POLICY_PACK").map(PathBuf::from)
+        .map(|path| Mount::packed(&path).map(|mount| Vfs::new(vec![mount]))).transpose()?;
+    let bytes = match probe.as_ref().unwrap_or(world).read(KEY) {
+        Ok(bytes) => bytes,
+        Err(error) if probe.is_none() && error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let policy: Policy = serde_json::from_slice(&bytes)?;
+    if policy.version != 1 {
+        return Err(format!("unsupported {KEY} version {}", policy.version).into());
+    }
+    Ok(policy.enabled)
 }
 
 fn screen(
@@ -342,6 +372,9 @@ fn update_capture(
         ));
         if stream.static_mesh_batch_deferred {
             camera.insert(DeferredPrepass);
+        }
+        if state.forward_capture {
+            camera.insert(bevy::pbr::RequestPlanarForwardCapture);
         }
         state.producer = Some((camera.id(), target, size));
     }

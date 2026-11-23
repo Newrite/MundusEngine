@@ -1,5 +1,7 @@
 //! A current-view opaque color/depth input for forward transparent materials.
 pub(crate) mod planar_shadow_bounds;
+pub(crate) mod forward_capture;
+pub use forward_capture::{ForwardCaptures, RequestPlanarForwardCapture, install_planar_forward_capture};
 pub(crate) mod planar_donors;
 pub use planar_donors::PlanarDonorBudget;
 pub(crate) mod planar_shadows;
@@ -15,6 +17,7 @@ use bevy_core_pipeline::{
         AlphaMask3d, Opaque3d, main_opaque_pass_3d, main_transparent_pass_3d,
         prepare_core_3d_depth_textures,
     },
+    prepass::ViewPrepassTextures,
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_diagnostic::FrameCount;
@@ -483,15 +486,18 @@ fn capture(
         Option<&PlanarWaterCapture>,
         &ExtractedView,
         &Camera3d,
+        Option<&ViewPrepassTextures>,
     )>,
     cache: Res<PipelineCache>,
     pipeline: Res<SnapshotPipeline>,
     uniforms: Res<ViewUniforms>,
     opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
     mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
+    forward: Option<Res<ForwardCaptures>>,
+    frame: Res<FrameCount>,
     mut ctx: RenderContext,
 ) {
-    let (target, depth, snapshot, offset, settings, mirror, view, camera) = view.into_inner();
+    let (target, depth, snapshot, offset, settings, mirror, view, camera, prepass) = view.into_inner();
     let temporal = snapshot
         .history
         .as_ref()
@@ -573,6 +579,14 @@ fn capture(
     }
     span.end(&mut pass);
     drop(pass);
+    if ready.is_some() && prepass.is_none()
+        && let Some(report) = mirror.and_then(|mirror| forward.as_ref()?.exported(
+            view.retained_view_entity, mirror.0, frame.0,
+            [target.main_texture().id(), depth.texture().id(), snapshot.texture.id()],
+        ))
+    {
+        ctx.command_encoder().on_submitted_work_done(report);
+    }
     // Both draw and uniform copy stay on the graphics queue. The next draw
     // sees the exact viewport, jitter and exposure which produced its texture.
     if settings.is_some()

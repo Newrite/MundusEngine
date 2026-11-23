@@ -86,6 +86,7 @@ pub use opaque_snapshot::{
 };
 pub use opaque_snapshot::PlanarBinding;
 pub use opaque_snapshot::PlanarSurfaceSource;
+pub use opaque_snapshot::{ForwardCaptures, RequestPlanarForwardCapture, install_planar_forward_capture};
 pub use transmission::*;
 pub use volumetric_fog::{SunVolumetricFog, SunVolumetricFogResolution, VolumetricFogPlugin};
 

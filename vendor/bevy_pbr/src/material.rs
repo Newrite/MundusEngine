@@ -1122,15 +1122,7 @@ pub(crate) fn specialize_material_meshes(
                     continue;
                 };
 
-                let mut mesh_pipeline_key_bits: MeshPipelineKey =
-                    material.properties.mesh_pipeline_key_bits.downcast();
-                mesh_pipeline_key_bits.insert(alpha_mode_pipeline_key(
-                    material.properties.alpha_mode,
-                    &Msaa::from_samples(view_key.msaa_samples()),
-                ));
-                let mut mesh_key = *view_key
-                    | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits())
-                    | mesh_pipeline_key_bits;
+                let mut mesh_key = material_mesh_key(*view_key, mesh, &material.properties);
 
                 if let Some(lightmap) = render_lightmaps.render_lightmaps.get(visible_entity) {
                     mesh_key |= MeshPipelineKey::LIGHTMAPPED;
@@ -1237,6 +1229,17 @@ pub(crate) fn specialize_material_meshes(
         .retain(|view, _| all_views.contains(view));
 }
 
+pub(crate) fn material_mesh_key(
+    view: MeshPipelineKey,
+    mesh: &RenderMesh,
+    material: &MaterialProperties,
+) -> MeshPipelineKey {
+    let material_bits: MeshPipelineKey = material.mesh_pipeline_key_bits.downcast();
+    view | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits())
+        | material_bits
+        | alpha_mode_pipeline_key(material.alpha_mode, &Msaa::from_samples(view.msaa_samples()))
+}
+
 /// For each view, iterates over all the meshes visible from that view and adds
 /// them to [`BinnedRenderPhase`]s or [`SortedRenderPhase`]s as appropriate.
 pub fn queue_material_meshes(
@@ -1260,10 +1263,11 @@ pub fn queue_material_meshes(
         Has<ScreenSpaceTransmission>,
     )>,
     specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
-    dirty_specializations: Res<DirtySpecializations>,
+    (dirty_specializations, planar_forward): (Res<DirtySpecializations>, Option<Res<ForwardCaptures>>),
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
     for (view, visible_entities, has_transmission) in &views {
+        let forward = planar_forward.as_deref().and_then(|plans| plans.for_view(view.retained_view_entity));
         let (
             Some(opaque_phase),
             Some(alpha_mask_phase),
@@ -1314,7 +1318,8 @@ pub fn queue_material_meshes(
             &view_pending_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {
-            let Some(pipeline_id) = view_specialized_material_pipeline_cache
+            let pipelines = forward.unwrap_or(&**view_specialized_material_pipeline_cache);
+            let Some(pipeline_id) = pipelines
                 .get(visible_entity)
                 .copied()
             else {
@@ -1400,7 +1405,7 @@ pub fn queue_material_meshes(
                     });
                 }
                 RenderPhaseType::Opaque => {
-                    if material.properties.render_method == OpaqueRendererMethod::Deferred {
+                    if forward.is_none() && material.properties.render_method == OpaqueRendererMethod::Deferred {
                         // Even though we aren't going to insert the entity into
                         // a bin, we still want to update its cache entry. That
                         // way, we know we don't need to re-examine it in future
@@ -1440,7 +1445,7 @@ pub fn queue_material_meshes(
                 }
                 // Alpha mask
                 RenderPhaseType::AlphaMask => {
-                    if material.properties.render_method == OpaqueRendererMethod::Deferred {
+                    if forward.is_none() && material.properties.render_method == OpaqueRendererMethod::Deferred {
                         // Even though we aren't going to insert the entity into
                         // a bin, we still want to update its cache entry. That
                         // way, we know we don't need to re-examine it in future
