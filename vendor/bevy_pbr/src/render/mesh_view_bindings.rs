@@ -2,6 +2,7 @@ use crate::{
     AreaLightLuts, DfgLut, ScreenSpaceTransmission, ViewFogUniformOffset,
     ViewLightProbesUniformOffset, ViewLightsUniformOffset, ViewScreenSpaceReflectionsUniformOffset,
 };
+use crate::opaque_snapshot::compact_planar::CompactPlanarTarget;
 use arrayvec::ArrayVec;
 use bevy_core_pipeline::{
     oit::{
@@ -20,6 +21,7 @@ use bevy_ecs::{
     resource::Resource,
     system::{Commands, Query, Res},
 };
+use bevy_diagnostic::FrameCount;
 use bevy_light::{EnvironmentMapLight, IrradianceVolume};
 use bevy_math::Vec4;
 use bevy_platform::sync::Arc;
@@ -710,6 +712,23 @@ pub struct StaticSunTileBindings {
 #[derive(Component)]
 pub struct DirectSunSegments(pub Buffer);
 
+fn select_planar_binding<T>(
+    compact_requested: bool,
+    compact: Option<T>,
+    stock: Option<T>,
+) -> Option<T> {
+    if compact_requested { compact } else { stock }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_planar_never_falls_back_to_stock() {
+    assert_eq!(select_planar_binding(true, Some(1), Some(2)), Some(1));
+    assert_eq!(select_planar_binding(true, None, Some(2)), None);
+    assert_eq!(select_planar_binding(false, Some(1), Some(2)), Some(2));
+    assert_eq!(select_planar_binding(false, Some(1), None), None);
+}
+
 pub fn prepare_mesh_view_bind_groups(
     mut commands: Commands,
     (render_device, pipeline_cache, render_adapter): (
@@ -756,8 +775,12 @@ pub fn prepare_mesh_view_bind_groups(
             Has<ScreenSpaceTransmission>,
             Has<crate::OpaqueSnapshot>,
             Option<&crate::opaque_snapshot::SnapshotTexture>,
-            Has<crate::PlanarWaterReceiver>,
-            Option<&crate::opaque_snapshot::PlanarBinding>,
+            (
+                Has<crate::PlanarWaterReceiver>,
+                Option<&crate::CompactPlanarReceiver>,
+                Option<&crate::opaque_snapshot::PlanarBinding>,
+                Option<&CompactPlanarTarget>,
+            ),
             Option<&crate::SunVolumetricFog>,
             Option<&crate::volumetric_fog::SunFogTargets>,
             (Option<&StaticSunTileBindings>, Option<&DirectSunSegments>),
@@ -769,6 +792,7 @@ pub fn prepare_mesh_view_bind_groups(
         Res<FallbackImageZero>,
     ),
     globals_buffer: Res<GlobalsBuffer>,
+    frame: Res<FrameCount>,
     tonemapping_luts: Res<TonemappingLuts>,
     light_probes_buffer: Res<LightProbesBuffer>,
     visibility_ranges: Res<RenderVisibilityRanges>,
@@ -834,8 +858,7 @@ pub fn prepare_mesh_view_bind_groups(
                 has_transmission,
                 has_snapshot,
                 snapshot_texture,
-                has_planar,
-                planar,
+                (has_stock_planar, compact_receiver, planar, compact_planar),
                 sun_fog,
                 sun_fog_targets,
                 (static_sun_tiles, direct_sun_segments),
@@ -979,18 +1002,28 @@ pub fn prepare_mesh_view_bind_groups(
                 entries = entries
                     .extend_with_indices(((24, transmission_view), (25, transmission_sampler)));
             }
-            if has_planar {
+            if has_stock_planar || compact_receiver.is_some() {
                 layout_key |= MeshPipelineViewLayoutKey::PLANAR_WATER;
-                let texture = planar
-                    .map(|p| &p.view)
-                    .unwrap_or(&fallback_image_zero.texture_view);
-                let BindingResource::Buffer(mut producer) = view_binding.clone() else {
+                let BindingResource::Buffer(mut stock_uniform) = view_binding.clone() else {
                     unreachable!()
                 };
-                producer.offset =
-                    u64::from(planar.map_or(view_uniform_offset.offset, |p| p.offset));
-                entries = entries
-                    .extend_with_indices(((40, BindingResource::Buffer(producer)), (41, texture)));
+                let stock = planar.map(|p| {
+                    stock_uniform.offset = u64::from(p.offset);
+                    (&p.view, BindingResource::Buffer(stock_uniform.clone()))
+                });
+                let compact = compact_receiver
+                    .zip(compact_planar)
+                    .and_then(|(receiver, target)| target.binding(frame.0, receiver));
+                let (texture, producer) =
+                    select_planar_binding(compact_receiver.is_some(), compact, stock)
+                        .unwrap_or_else(|| {
+                            stock_uniform.offset = u64::from(view_uniform_offset.offset);
+                            (
+                                &fallback_image_zero.texture_view,
+                                BindingResource::Buffer(stock_uniform),
+                            )
+                        });
+                entries = entries.extend_with_indices(((40, producer), (41, texture)));
             }
             if has_snapshot {
                 layout_key |= MeshPipelineViewLayoutKey::OPAQUE_SNAPSHOT;

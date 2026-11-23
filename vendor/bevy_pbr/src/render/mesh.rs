@@ -382,6 +382,63 @@ fn mark_all_meshes_for_reextraction(
 #[derive(Resource, Deref, DerefMut, Default, Debug, Clone)]
 pub struct ViewKeyCache(HashMap<RetainedViewEntity, MeshPipelineKey>);
 
+#[cfg(test)]
+#[test]
+fn compact_planar_marker_changes_the_specialized_key_without_stock() {
+    let mut world = World::new();
+    world.init_resource::<ViewKeyCache>();
+    world.init_resource::<DirtySpecializations>();
+    let eye = world.spawn_empty().id();
+    let retained = RetainedViewEntity::new(eye.into(), None, 0);
+    world.entity_mut(eye).insert((
+        Msaa::Off,
+        ExtractedView {
+            retained_view_entity: retained,
+            clip_from_view: bevy_math::Mat4::IDENTITY,
+            world_from_view: GlobalTransform::IDENTITY,
+            clip_from_world: None,
+            target_format: TextureFormat::Rgba16Float,
+            viewport: bevy_math::UVec4::new(0, 0, 16, 16),
+            color_grading: Default::default(),
+            invert_culling: false,
+        },
+    ));
+    let mut schedule = Schedule::default();
+    schedule.add_systems(check_views_need_specialization);
+    schedule.run(&mut world);
+    assert!(!world.resource::<ViewKeyCache>()[&retained].contains(MeshPipelineKey::PLANAR_WATER));
+    world.resource_mut::<DirtySpecializations>().views.clear();
+    world.entity_mut(eye).insert(CompactPlanarReceiver {
+        eye,
+        eye_target: WaterEyeTarget::Window(eye),
+        room: eye,
+        space_revision: 1,
+        source_generation: core::num::NonZeroU64::MIN,
+        shade_generation: core::num::NonZeroU64::MIN,
+        plane_height: 0.0,
+        size: UVec2::splat(8),
+        target_bytes: core::num::NonZeroU64::new(8 * 8 * 12).unwrap(),
+    });
+    schedule.run(&mut world);
+    assert!(world.resource::<ViewKeyCache>()[&retained].contains(MeshPipelineKey::PLANAR_WATER));
+    assert!(
+        world
+            .resource::<DirtySpecializations>()
+            .views
+            .contains(&retained)
+    );
+    world.resource_mut::<DirtySpecializations>().views.clear();
+    world.entity_mut(eye).remove::<CompactPlanarReceiver>();
+    schedule.run(&mut world);
+    assert!(!world.resource::<ViewKeyCache>()[&retained].contains(MeshPipelineKey::PLANAR_WATER));
+    assert!(
+        world
+            .resource::<DirtySpecializations>()
+            .views
+            .contains(&retained)
+    );
+}
+
 pub fn check_views_need_specialization(
     mut view_key_cache: ResMut<ViewKeyCache>,
     mut dirty_specializations: ResMut<DirtySpecializations>,
@@ -412,7 +469,7 @@ pub fn check_views_need_specialization(
             Has<ScreenSpaceReflectionsUniform>,
             Has<ContactShadows>,
             Has<OpaqueSnapshot>,
-            Has<PlanarWaterReceiver>,
+            (Has<PlanarWaterReceiver>, Has<CompactPlanarReceiver>),
             Option<&crate::SunVolumetricFog>,
             Has<StaticSunTileBindings>,
             Has<DirectSunSegments>,
@@ -441,7 +498,7 @@ pub fn check_views_need_specialization(
             has_ssr,
             has_contact_shadows,
             has_opaque_snapshot,
-            has_planar,
+            (has_stock_planar, has_compact_planar),
             sun_fog,
             has_static_sun_tiles,
             has_direct_sun_segments,
@@ -496,7 +553,7 @@ pub fn check_views_need_specialization(
         if has_contact_shadows {
             view_key |= MeshPipelineKey::CONTACT_SHADOWS;
         }
-        if has_planar {
+        if has_stock_planar || has_compact_planar {
             view_key |= MeshPipelineKey::PLANAR_WATER;
         }
         if has_opaque_snapshot {

@@ -1,4 +1,5 @@
 //! A current-view opaque color/depth input for forward transparent materials.
+pub(crate) mod compact_planar;
 pub(crate) mod planar_shadow_bounds;
 pub(crate) mod planar_donors;
 pub use planar_donors::PlanarDonorBudget;
@@ -385,12 +386,15 @@ pub(crate) fn prepare_planar(
     mut commands: Commands,
     opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
     mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
-    receivers: Query<(
-        Entity,
-        &PlanarWaterReceiver,
-        &ExtractedCamera,
-        &ExtractedView,
-    )>,
+    receivers: Query<
+        (
+            Entity,
+            &PlanarWaterReceiver,
+            &ExtractedCamera,
+            &ExtractedView,
+        ),
+        Without<compact_planar::CompactPlanarReceiver>,
+    >,
     mirrors: Query<
         (
             &PlanarWaterCapture,

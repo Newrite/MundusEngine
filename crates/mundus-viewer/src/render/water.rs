@@ -80,6 +80,12 @@ impl Mirror {
     }
 }
 
+struct ReflectedView {
+    root: Entity,
+    pose: Transform,
+    projection: PerspectiveProjection,
+}
+
 struct MirrorRequest {
     root: Entity,
     demand: TextureView,
@@ -99,6 +105,7 @@ struct MirrorOwner {
 }
 
 pub(crate) mod cache;
+mod compact;
 mod view_lods;
 
 pub(crate) fn install(app: &mut App, water: ExteriorWater) {
@@ -107,22 +114,26 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
         app.add_systems(Update, screen.after(crate::terrain::update));
     }
     if water.planar_height_meters.is_some() {
-        app.init_resource::<Mirror>()
-            .add_systems(
-                Update,
-                (
-                    update_demand
-                        .after(super::update_views)
-                        .before(crate::stream::update_placement_demand),
-                    update_capture
-                        .after(update_demand)
-                        .after(crate::terrain::update),
-                ),
-            )
-            .add_systems(
-                PostUpdate,
-                exclude_water.after(VisibilitySystems::CheckVisibility),
-            );
+        app.init_resource::<Mirror>().add_systems(
+            Update,
+            update_demand
+                .after(super::update_views)
+                .before(crate::stream::update_placement_demand),
+        );
+        if let Some(policy) = water.compact_planar {
+            compact::install(app, policy);
+            return;
+        }
+        app.add_systems(
+            Update,
+            update_capture
+                .after(update_demand)
+                .after(crate::terrain::update),
+        )
+        .add_systems(
+            PostUpdate,
+            exclude_water.after(VisibilitySystems::CheckVisibility),
+        );
         if let Some(lods) = water.planar_mesh_lods
             && (lods.enabled || lods.receipts)
         {
@@ -202,6 +213,31 @@ fn screen(
     }
 }
 
+fn visible_reflection(
+    stream: &Stream,
+    space: &str,
+    eye: Transform,
+    projection: &PerspectiveProjection,
+    height: f32,
+    patches: &Query<(&WaterBounds, &RenderLayers, &ChildOf)>,
+) -> Option<ReflectedView> {
+    let frustum = projection.compute_frustum(&GlobalTransform::from(eye));
+    let (root, _, _) = stream.reflection_room(space)?;
+    let layers = stream.layers(space);
+    patches.iter().find(|(patch, layer, parent)| {
+        parent.parent() == root
+            && patch.horizontal_height == Some(height)
+            && layer.intersects(&layers)
+            && frustum.intersects_obb_identity(&patch.bounds)
+    })?;
+    let (pose, projection) = bevy_water::horizontal_mirror(eye, projection, height)?;
+    Some(ReflectedView {
+        root,
+        pose,
+        projection,
+    })
+}
+
 fn update_demand(
     mut state: ResMut<Mirror>,
     stream: Res<Stream>,
@@ -224,17 +260,19 @@ fn update_demand(
         if !camera.is_active || size.min_element() == 0 {
             return None;
         }
-        let frustum = projection.compute_frustum(&GlobalTransform::from(*transform));
         let height = exterior.water?.planar_height_meters?;
-        let (root, _, _) = stream.reflection_room(&pilot.space)?;
-        let layers = stream.layers(&pilot.space);
-        patches.iter().find(|(p, l, child)| {
-            child.parent() == root
-                && p.horizontal_height == Some(height)
-                && l.intersects(&layers)
-                && frustum.intersects_obb_identity(&p.bounds)
-        })?;
-        let (pose, projection) = bevy_water::horizontal_mirror(*transform, projection, height)?;
+        let ReflectedView {
+            root,
+            pose,
+            projection,
+        } = visible_reflection(
+            &stream,
+            &pilot.space,
+            *transform,
+            projection,
+            height,
+            &patches,
+        )?;
         Some(MirrorRequest {
             root,
             // Horizontal reflection leaves the page footprint in XZ. Mesh and

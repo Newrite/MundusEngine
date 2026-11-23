@@ -85,6 +85,11 @@ pub use opaque_snapshot::{
     WaterEyeTarget,
 };
 pub use opaque_snapshot::PlanarBinding;
+pub use opaque_snapshot::compact_planar::{
+    CompactPlanarDonorPass, CompactPlanarDraw, CompactPlanarGeometry, CompactPlanarMaterial,
+    CompactPlanarOptics, CompactPlanarReceiver, CompactPlanarTarget, PreparedCompactPlanarDonor,
+    PublishCompactPlanarDonor, install_compact_planar,
+};
 pub use opaque_snapshot::PlanarSurfaceSource;
 pub use transmission::*;
 pub use volumetric_fog::{SunVolumetricFog, SunVolumetricFogResolution, VolumetricFogPlugin};

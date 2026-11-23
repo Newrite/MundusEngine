@@ -279,8 +279,14 @@ impl Cores {
 type TerrainColors = BTreeMap<u16, [f32; 4]>;
 
 #[derive(Default)]
-struct TerrainAppearance {
+pub(crate) struct TerrainAppearance {
     colors: TerrainColors,
+}
+
+impl TerrainAppearance {
+    pub(crate) fn linear_palette(&self) -> &BTreeMap<u16, [f32; 4]> {
+        &self.colors
+    }
 }
 
 struct PrefetchHeading {
@@ -727,6 +733,17 @@ impl TerrainStream {
             let (required, confirmed) = room.coverage(position.xz());
             required != 0 && required == confirmed
         })
+    }
+
+    pub(crate) fn compact_appearance(
+        &self,
+        space: &str,
+        root: Entity,
+    ) -> Option<&Arc<TerrainAppearance>> {
+        let room = self.rooms.get(space)?;
+        (room.root == root && room.revision_committed())
+            .then(|| room.appearance.as_ref())
+            .flatten()
     }
 
     pub(crate) fn reflection_revision_committed(&self, space: &str, root: Entity) -> bool {
