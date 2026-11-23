@@ -224,11 +224,17 @@ impl ShadowPageSource {
         link_limit: u64,
         payload_limit: u64,
     ) -> Result<ShadowPagePayloads, PayloadError> {
-        let mut coverage = TilePages::with_grid(self.pages.pages().len(), link_limit, grid, apron);
-        for page in self.pages.pages() {
-            if !self.includes_page(page) {
-                continue;
-            }
+        let pages = self
+            .pages
+            .pages()
+            .iter()
+            .filter(|page| self.includes_page(page));
+        let expected = self
+            .opaque
+            .as_ref()
+            .map_or(self.pages.pages().len(), |_| pages.clone().count());
+        let mut coverage = TilePages::with_grid(expected, link_limit, grid, apron);
+        for page in pages {
             let bounds = WorldBounds::new(
                 page.bounds.min.map(f64::from),
                 page.bounds.max.map(f64::from),
