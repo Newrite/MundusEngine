@@ -8,6 +8,90 @@ fn cooked_viewer(template_id: &str) -> (tempfile::TempDir, App, String) {
     cooked_viewer_material(template_id, None)
 }
 
+#[test]
+fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
+    use mundus_world::{
+        PlacementResolveBudget,
+        placement_overrides::{self, PlacementOverride},
+    };
+    let (fixture, mut app, space) = cooked_viewer("basin-orb");
+    let loose = Vfs::new(vec![Mount::loose(fixture.path()).unwrap()]);
+    let world = app.world().resource::<SceneIndex>().0.clone();
+    let base = PlacementPages::read(&loose, world.clone(), &space).unwrap();
+    let mut canonical = base.read_metadata().unwrap();
+    for page in base.pages() {
+        canonical
+            .placements
+            .extend(base.read_page(page.id).unwrap());
+    }
+    let scene = fixture.path().join(&world.space(&space).unwrap().scene);
+    fs::create_dir_all(scene.parent().unwrap()).unwrap();
+    fs::write(scene, serde_json::to_vec(&canonical).unwrap()).unwrap();
+    let key = placement_overrides::key(&world.id, &space, "near-west-orb").unwrap();
+    let file = fixture.path().join(key);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        file,
+        PlacementOverride::Remove {}
+            .into_bytes(&world.id, &space, "near-west-orb")
+            .unwrap(),
+    )
+    .unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let pack = private.path().join("world");
+    mundus_vfs::publish(&loose, &pack).unwrap();
+    let vfs = Arc::new(Vfs::new(vec![Mount::packed(&pack).unwrap()]));
+    let budget = PlacementResolveBudget {
+        source_bytes: 1 << 22,
+        metadata_bytes: 1 << 22,
+        staged_bytes: 1 << 22,
+        published_bytes: 1 << 22,
+        max_placements: 64,
+        max_override_ids: 4,
+    };
+    let resolve = || {
+        StartupPlacementCut::resolve(
+            vfs.clone(),
+            &BTreeSet::from([space.clone()]),
+            &private.path().join("derived"),
+            1 << 22,
+            budget,
+        )
+        .unwrap()
+    };
+    let cut = resolve();
+    let world = cut.world().clone();
+    let (pages, authority) = cut.room(&space).unwrap();
+    let pages = pages.clone();
+    assert_eq!(pages.placement_count(), 3);
+    assert!(cut.room("observatory").is_none());
+    let mut stream = Stream::new(vfs.clone(), Duration::ZERO);
+    assert!(
+        stream
+            .install_effective_placements(&world, resolve())
+            .is_err()
+    );
+    stream.install_effective_placements(&world, cut).unwrap();
+    assert!(
+        stream
+            .install_effective_placements(&world, resolve())
+            .is_err()
+    );
+    app.insert_resource(SceneIndex::new(world))
+        .insert_resource(stream);
+    until(&mut app, |w| {
+        w.resource::<Stream>()
+            .placement_page_source(&space)
+            .is_some()
+    });
+    let stream = app.world().resource::<Stream>();
+    assert!(Arc::ptr_eq(
+        stream.placement_page_source(&space).unwrap().1,
+        &pages
+    ));
+    assert_eq!(stream.mounted_placement_authority(&space), Some(authority));
+}
+
 pub(super) fn cooked_viewer_material(
     template_id: &str,
     texture: Option<&str>,

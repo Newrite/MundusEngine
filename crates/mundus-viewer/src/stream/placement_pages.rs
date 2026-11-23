@@ -741,7 +741,17 @@ pub(super) fn read_room(
     world: &Arc<mundus_world::WorldIndex>,
     slots: &crate::ModelSlots,
     ray: Option<&crate::rtgi::environment::EnvironmentBudget>,
+    selected: Option<Arc<PlacementPages>>,
 ) -> Result<Option<PreparedRoom>, String> {
+    if let Some(pages) = selected {
+        if pages.space().id != space.id || !Arc::ptr_eq(pages.source().1, world) {
+            return Err(format!(
+                "selected placement source no longer owns {}",
+                space.id
+            ));
+        }
+        return prepare_page_room(pages, space, world, slots, ray).map(Some);
+    }
     if world.representation != mundus_world::WorldRepresentation::Cooked {
         return Ok(None);
     }
@@ -754,6 +764,16 @@ pub(super) fn read_room(
         }
         Err(error) => return Err(error.to_string()),
     };
+    prepare_page_room(pages, space, world, slots, ray).map(Some)
+}
+
+fn prepare_page_room(
+    pages: Arc<PlacementPages>,
+    space: &mundus_world::Space,
+    world: &Arc<mundus_world::WorldIndex>,
+    slots: &crate::ModelSlots,
+    ray: Option<&crate::rtgi::environment::EnvironmentBudget>,
+) -> Result<PreparedRoom, String> {
     let metadata = pages.read_metadata().map_err(|e| e.to_string())?;
     let environment = ray.and_then(|budget| budget.capture(&metadata, space.bounds));
     if ray.is_some() {
@@ -769,7 +789,7 @@ pub(super) fn read_room(
         source: pages,
         environment,
     });
-    Ok(Some(room))
+    Ok(room)
 }
 
 /// Fill the I/O pool queue in view priority order. Completed payloads still

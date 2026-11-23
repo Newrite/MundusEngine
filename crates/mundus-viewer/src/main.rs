@@ -4,6 +4,7 @@ mod dlaa;
 mod editor;
 mod environment;
 mod frame_budget;
+mod placement_startup;
 mod geometry;
 mod grass;
 mod portal;
@@ -21,7 +22,7 @@ mod texture;
 use bevy::{app::AppExit, camera::CameraUpdateSystems, prelude::*, transform::TransformSystems};
 use bevy_egui::{EguiPlugin, EguiPostUpdateSet, EguiPrimaryContextPass};
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{Portal, Pose, Space, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex};
+use mundus_world::{Portal, Pose, Space, USER_LAYER_KEY, WorldEditor, WorldIndex};
 use std::{
     collections::HashMap,
     error::Error,
@@ -142,6 +143,12 @@ enum Source {
 }
 
 impl Source {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Loose(path) | Self::Packed(path) => path,
+        }
+    }
+
     fn mount(&self) -> io::Result<Mount> {
         match self {
             Self::Loose(path) => Mount::loose(path),
@@ -230,6 +237,7 @@ struct LaunchOptions {
     flight_west_hold: Option<route::FlightWestHold>,
     expect_terrain_edit_hold: bool,
     config_path: Option<PathBuf>,
+    hlod_cache: Option<PathBuf>,
     overrides: config::Overrides,
 }
 
@@ -349,6 +357,7 @@ fn parse_args(
             "--flight-sweep-rise" => options.flight_sweep_rise = Some(text()?.parse()?),
             "--flight-west-hold-seconds" => options.flight_west_hold = Some(text()?.parse()?),
             "--config" => options.config_path = Some(PathBuf::from(value)),
+            "--hlod-cache" => options.hlod_cache = Some(PathBuf::from(value)),
             "--resolution" => {
                 options.overrides.window.resolution = Some(config::parse_resolution(text()?)?)
             }
@@ -500,10 +509,14 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         flight_west_hold,
         expect_terrain_edit_hold,
         config_path,
+        hlod_cache,
         overrides,
     }) = parse_args(args)?
     else {
         println!("{USAGE}");
+        println!(
+            "The packed game reads placement startup policy from settings/packed-placements.json. --hlod-cache DIR overrides its private placement cache location."
+        );
         println!(
             "Use --export-shadow-atlas DIR --shadow-atlas-export-staging-bytes N --shadow-atlas-export-storage-bytes N with a packed world and stock shadow consumers. Add --shadow-atlas-export-resident-layers N for a standalone bounded bake, or --terrain-flight-route to export the whole resident atlas."
         );
@@ -554,7 +567,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .or(large_edit_evidence.as_deref())
         .or(authoring_evidence.as_deref())
         .or(ray_editor_evidence.as_deref());
-    let settings = overrides.resolve(
+    let mut settings = overrides.resolve(
         config_path.as_deref(),
         edit_evidence.is_some(),
         flight_evidence.is_some(),
@@ -585,10 +598,51 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     {
         return Err("--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into());
     }
-    let index = Arc::new(match &author {
-        Some(editor) => editor.world.index().clone(),
-        None => WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?,
-    });
+    let (index, placements) = if let Some(editor) = &author {
+        if hlod_cache.is_some() {
+            return Err("--hlod-cache is available for packed game placement startup".into());
+        }
+        (Arc::new(editor.world.index().clone()), None)
+    } else {
+        let base = sources
+            .first()
+            .map_or(Path::new("local-data/portal-lab"), Source::path);
+        let authored: Vec<_> = sources
+            .iter()
+            .map(Source::path)
+            .chain(sources.is_empty().then_some(base))
+            .collect();
+        let placements =
+            placement_startup::Startup::prepare(vfs.clone(), base, &authored, hlod_cache.as_deref())?;
+        if hlod_cache.is_some() && placements.cut.is_none() {
+            return Err(
+                "--hlod-cache requires settings/packed-placements.json in the packed game".into(),
+            );
+        }
+        (placements.world.clone(), Some(placements))
+    };
+    if let Some(cut) = placements.as_ref().and_then(|startup| startup.cut.as_ref())
+        && cut.receipts.values().any(|room| !room.legacy_index_matches)
+    {
+        if shadow_atlas_export.is_some() {
+            return Err(
+                "legacy shadow atlas export cannot use changed effective placement pages".into(),
+            );
+        }
+        if let Some(ray) = &mut settings.ray_irradiance {
+            ray.disable_baked_far_sun();
+        }
+        if let Some(lod) = &mut settings.static_shadow_lod
+            && cut
+                .receipts
+                .get(&index.spawn.space)
+                .is_some_and(|room| !room.legacy_index_matches)
+            && lod.cooked_restore.take().is_some()
+        {
+            lod.cooked_c2_restore = None;
+            lod.cooked_upload = None;
+        }
+    }
     let shadow_atlas_export = match (
         shadow_atlas_export,
         shadow_atlas_export_staging_bytes,
@@ -820,6 +874,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .chain(),
     );
     render::scene_probe::install(&mut app, &vfs)?;
+    if let Some(placements) = placements {
+        placements.install(&mut app)?;
+    }
     if let Some(policy) = settings.local_spot_shadows {
         render::local_spot_shadows::install(&mut app, policy);
     } else {

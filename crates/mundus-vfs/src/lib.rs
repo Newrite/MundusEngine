@@ -332,15 +332,36 @@ impl Vfs {
         directory: &str,
         max_keys: usize,
     ) -> io::Result<Vec<String>> {
-        validate_key(directory)?;
         if !self.is_packed_snapshot() {
             return Err(argument("directory lookup requires packed mounts"));
         }
+        self.packed_directory_keys_from(directory, 0, max_keys)
+    }
+
+    /// Find the first packed catalog that explicitly records this logical file.
+    /// This reports original ownership, independently of the effective winner.
+    pub fn first_packed_file_mount(&self, key: &str) -> io::Result<Option<usize>> {
+        validate_key(key)?;
+        Ok(self.mounts.iter().position(|mount| {
+            matches!(mount.backend.as_ref(), Backend::Packed(catalog) if catalog.contains_key(key))
+        }))
+    }
+
+    /// Inspect a suffix of the existing packed catalogs without opening payloads.
+    /// Loose mounts are skipped. Returned keys are candidates; callers still
+    /// resolve each effective winner through the full VFS.
+    pub fn packed_directory_keys_from(
+        &self,
+        directory: &str,
+        first_mount: usize,
+        max_keys: usize,
+    ) -> io::Result<Vec<String>> {
+        validate_key(directory)?;
         let prefix = format!("{directory}/");
         let mut keys = BTreeSet::new();
-        for mount in &self.mounts {
+        for mount in self.mounts.iter().skip(first_mount) {
             let Backend::Packed(catalog) = mount.backend.as_ref() else {
-                unreachable!()
+                continue;
             };
             if catalog.contains_key(directory)
                 || directory

@@ -165,6 +165,16 @@ impl PlacementPages {
         index_key(&space_prefix(world, space))
     }
 
+    /// Catalog directory owned by one world's placement pages.
+    pub fn directory_key(world: &str, space: &str) -> String {
+        space_prefix(world, space)
+    }
+
+    /// Exact authenticated page index, including its environment payload identity.
+    pub fn index_fingerprint(&self) -> ResourceFingerprint {
+        self.index_fingerprint
+    }
+
     /// Read the index from a cooked snapshot using its already validated world index.
     /// This reads only one resource and retains the mount snapshot for subsequent page reads.
     pub fn read(vfs: &Vfs, world: Arc<WorldIndex>, space: &str) -> Result<Self, WorldError> {

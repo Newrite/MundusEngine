@@ -486,6 +486,8 @@ pub struct Stream {
     author_trace: Option<authoring::Trace>,
     vfs: Arc<Vfs>,
     delay: Duration,
+    /// Installed once before streaming when startup opts particular rooms into resolved placements.
+    effective_placements: Option<BTreeMap<String, (Arc<PlacementPages>, [u8; 32])>>,
     inflight: Option<Load>,
     page_work: PageWork,
     pub(crate) placement_page_apply_budget: Duration,
@@ -515,6 +517,91 @@ pub struct Stream {
     pub aperture_ready: bool,
     pub discarded: u32,
     pub requested: u32,
+}
+
+/// One immutable prelaunch cut; unselected spaces retain their ordinary catalog path.
+pub(crate) struct StartupPlacementCut {
+    vfs: Arc<Vfs>,
+    world: Arc<mundus_world::WorldIndex>,
+    rooms: BTreeMap<String, (Arc<PlacementPages>, [u8; 32])>,
+    pub(crate) receipts: BTreeMap<String, StartupPlacementReceipt>,
+}
+
+pub(crate) type StartupPlacementRooms = BTreeMap<String, BTreeSet<String>>;
+
+#[derive(Debug)]
+pub(crate) struct StartupPlacementReceipt {
+    pub(crate) placements: u64,
+    pub(crate) reads: mundus_world::PlacementResolveReads,
+    pub(crate) publication: Option<mundus_vfs::DeltaPublishStats>,
+    pub(crate) legacy_index_matches: bool,
+}
+
+impl StartupPlacementCut {
+    /// The caller chooses every selected room before startup. Both ordinary world inputs
+    /// and the effective override directory resolve against the same immutable mount stack.
+    #[cfg(test)]
+    pub(crate) fn resolve(
+        vfs: Arc<Vfs>,
+        scope: &BTreeSet<String>,
+        cache_root: &std::path::Path,
+        max_world_bytes: u64,
+        budget: mundus_world::PlacementResolveBudget,
+    ) -> Result<Self, String> {
+        Self::resolve_scoped(vfs, cache_root, max_world_bytes, budget, |_, _| {
+            Ok(scope.iter().map(|id| (id.clone(), BTreeSet::new())).collect())
+        })
+    }
+
+    /// Select affected rooms using the exact authenticated world before resolving them.
+    pub(crate) fn resolve_scoped(
+        vfs: Arc<Vfs>,
+        cache_root: &std::path::Path,
+        max_world_bytes: u64,
+        budget: mundus_world::PlacementResolveBudget,
+        select_rooms: impl FnOnce(&mundus_world::WorldIndex, &Vfs) -> Result<StartupPlacementRooms, String>,
+    ) -> Result<Self, String> {
+        let source = mundus_world::PackedPlacementSource::load(&vfs, max_world_bytes)
+            .map_err(|e| e.to_string())?;
+        let scope = select_rooms(source.world(), &vfs)?;
+        let mut rooms = BTreeMap::new();
+        let mut receipts = BTreeMap::new();
+        for (id, cooked) in scope {
+            let resolved = source
+                .resolve_with_cooked_candidates(&id, &vfs, cache_root, budget, &cooked, || true)
+                .map_err(|e| e.to_string())?;
+            let key = PlacementPages::index_key(&source.world().id, &id);
+            let legacy_index_matches = match vfs.resource_fingerprint(&key, 0) {
+                Ok(original) => original.fingerprint == resolved.pages.index_fingerprint(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.to_string()),
+            };
+            receipts.insert(
+                id.clone(),
+                StartupPlacementReceipt {
+                    placements: resolved.pages.placement_count(),
+                    reads: resolved.reads,
+                    publication: resolved.publication,
+                    legacy_index_matches,
+                },
+            );
+            rooms.insert(id, (resolved.pages, resolved.authority));
+        }
+        Ok(Self {
+            vfs,
+            world: source.world().clone(),
+            rooms,
+            receipts,
+        })
+    }
+
+    pub(crate) fn world(&self) -> &Arc<mundus_world::WorldIndex> {
+        &self.world
+    }
+
+    pub(crate) fn room(&self, space: &str) -> Option<(&Arc<PlacementPages>, [u8; 32])> {
+        self.rooms.get(space).map(|(pages, stamp)| (pages, *stamp))
+    }
 }
 
 /// The published room and camera ownership used to interpret a pick ray.
@@ -620,6 +707,7 @@ impl Stream {
             author_trace: None,
             vfs,
             delay,
+            effective_placements: None,
             inflight: None,
             page_work: default(),
             placement_page_apply_budget: Duration::from_micros(
@@ -1002,6 +1090,43 @@ impl Stream {
     ) -> Option<(Entity, &Arc<PlacementPages>)> {
         let room = self.resident.get(space)?;
         Some((room.root, &room.pages.as_ref()?.source))
+    }
+
+    /// Consume the verified room set once, before a room worker can observe it.
+    pub(crate) fn install_effective_placements(
+        &mut self,
+        world: &Arc<mundus_world::WorldIndex>,
+        cut: StartupPlacementCut,
+    ) -> Result<(), String> {
+        if self.effective_placements.is_some()
+            || self.requested != 0
+            || self.inflight.is_some()
+            || !self.resident.is_empty()
+        {
+            return Err("effective placements must be installed once before streaming".into());
+        }
+        if !Arc::ptr_eq(&self.vfs, &cut.vfs) || !Arc::ptr_eq(world, &cut.world) {
+            return Err("effective placements belong to another startup mount cut or world".into());
+        }
+        self.effective_placements = Some(cut.rooms);
+        Ok(())
+    }
+
+    pub(crate) fn selected_placement_source(
+        &self,
+        space: &str,
+    ) -> Option<(&Arc<PlacementPages>, [u8; 32])> {
+        self.effective_placements
+            .as_ref()?
+            .get(space)
+            .map(|(pages, stamp)| (pages, *stamp))
+    }
+
+    /// Only the exact currently published room snapshot can issue this authority.
+    pub(crate) fn mounted_placement_authority(&self, space: &str) -> Option<[u8; 32]> {
+        let (_, mounted) = self.placement_page_source(space)?;
+        let (selected, authority) = self.selected_placement_source(space)?;
+        Arc::ptr_eq(mounted, selected).then_some(authority)
     }
 
     pub(crate) fn has_skinned_rooms(&self) -> bool {
@@ -2222,6 +2347,16 @@ pub fn stream_spaces(
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             stream.release_room(&load.space, previous, &mut commands);
                         }
+                        if let Some(placement_epoch) = stream.mounted_placement_authority(&load.space)
+                            && let Some((_, pages)) = stream.placement_page_source(&load.space)
+                        {
+                            info!(
+                                space = %load.space,
+                                source_epoch = %blake3::Hash::from_bytes(placement_epoch),
+                                placements = pages.placement_count(),
+                                "mounted effective packed placements"
+                            );
+                        }
                         let stream = &mut *stream;
                         let room = &stream.resident[&load.space].placements;
                         if room.pose_bytes != 0 {
@@ -2350,6 +2485,14 @@ pub fn stream_spaces(
     };
     let cell_meters = stream.static_mesh_batch_cell_meters;
     let ray_environment = stream.ray_environment.clone();
+    let selected_pages = stream
+        .selected_placement_source(name)
+        .map(|(pages, _)| pages.clone());
+    if selected_pages.is_some() && input.is_some() {
+        error!("selected cooked placement room {name} also has an editor source");
+        exit.write(AppExit::error());
+        return;
+    }
     let delay = stream.delay;
     info!("request {name}");
     stream.requested += 1;
@@ -2375,25 +2518,30 @@ pub fn stream_spaces(
                     ray_environment.as_ref(),
                 )
             } else {
-                placement_pages::read_room(&vfs, &space, &index, &slots, ray_environment.as_ref())
-                    .and_then(|paged| match paged {
-                        Some(room) => Ok(room),
-                        None => {
-                            read_runtime(&vfs, &space, &index, &slots, ray_environment.as_ref())
-                        }
-                    })
-                    .map(|mut room| {
-                        room.static_batches = batches::BatchPlan::build(
-                            &room.placements,
-                            &index,
-                            &slots,
-                            space.bounds.min,
-                            cell_meters,
-                            capacity,
-                            bytes,
-                        );
-                        LoadedRoom::Admission(room, None)
-                    })
+                placement_pages::read_room(
+                    &vfs,
+                    &space,
+                    &index,
+                    &slots,
+                    ray_environment.as_ref(),
+                    selected_pages,
+                )
+                .and_then(|paged| match paged {
+                    Some(room) => Ok(room),
+                    None => read_runtime(&vfs, &space, &index, &slots, ray_environment.as_ref()),
+                })
+                .map(|mut room| {
+                    room.static_batches = batches::BatchPlan::build(
+                        &room.placements,
+                        &index,
+                        &slots,
+                        space.bounds.min,
+                        cell_meters,
+                        capacity,
+                        bytes,
+                    );
+                    LoadedRoom::Admission(room, None)
+                })
             };
             let result = result.and_then(|mut loaded| {
                 if let LoadedRoom::Admission(room, _) = &mut loaded {

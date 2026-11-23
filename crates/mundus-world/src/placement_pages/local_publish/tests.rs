@@ -443,6 +443,74 @@ fn limits(bytes: u64) -> PlacementResolveBudget {
 }
 
 #[test]
+fn explicit_cooked_index_and_page_require_canonical_parent_before_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let (world, mut scene) = records();
+    scene.placements.truncate(2);
+    let base_path = temp.path().join("ordinary");
+    let base = ordinary(&base_path, &world, &scene);
+    let source = PackedPlacementSource::load(&base, 1 << 20).unwrap();
+    let cache = temp.path().join("cache");
+    let original = source
+        .resolve("coast", &base, &cache, limits(1 << 20), || true)
+        .unwrap();
+    let id = original.pages.pages()[0].id;
+    let prefix = space_prefix(&world.id, "coast");
+    let index = index_key(&prefix);
+    let body = page_key(&prefix, id);
+    let index_bytes = original.pages.bodies.read(&index).unwrap();
+    let body_bytes = original.pages.bodies.read(&body).unwrap();
+    let physical_base = Mount::packed(&base_path.join("pack")).unwrap();
+    let good = Vfs::new(vec![
+        physical_base.clone(),
+        layer(
+            &temp.path().join("equivalent"),
+            &[(&index, index_bytes.clone()), (&body, body_bytes)],
+        ),
+    ]);
+    let scope = BTreeSet::from([index.clone(), body.clone()]);
+    let good_source = PackedPlacementSource::load(&good, 1 << 20).unwrap();
+    assert!(
+        good_source
+            .resolve_with_cooked_candidates("coast", &good, &cache, limits(0), &scope, || true)
+            .is_ok()
+    );
+    let mut alternative: serde_json::Value = serde_json::from_slice(&index_bytes).unwrap();
+    alternative["placement_count"] = serde_json::json!(1);
+    let stale_index = layer(
+        &temp.path().join("stale-index"),
+        &[(&index, serde_json::to_vec_pretty(&alternative).unwrap())],
+    );
+    let stale_body = layer(
+        &temp.path().join("stale-body"),
+        &[(&body, b"wrong body".to_vec())],
+    );
+    for (key, mount) in [(index, stale_index), (body, stale_body)] {
+        let inputs = Vfs::new(vec![physical_base.clone(), mount]);
+        let source = PackedPlacementSource::load(&inputs, 1 << 20).unwrap();
+        let scope = BTreeSet::from([key]);
+        for directory in [&cache, &temp.path().join("cold-rejected")] {
+            assert!(
+                source
+                    .resolve_with_cooked_candidates(
+                        "coast",
+                        &inputs,
+                        directory,
+                        limits(1 << 20),
+                        &scope,
+                        || true
+                    )
+                    .is_err()
+            );
+        }
+    }
+    let again = good_source
+        .resolve_with_cooked_candidates("coast", &good, &cache, limits(0), &scope, || true)
+        .unwrap();
+    assert!(again.publication.is_none());
+}
+
+#[test]
 fn persistent_pages_cold_from_ordinary_source_and_warm_local_mod_restoration() {
     let temp = tempfile::tempdir().unwrap();
     let (world, mut scene) = records();

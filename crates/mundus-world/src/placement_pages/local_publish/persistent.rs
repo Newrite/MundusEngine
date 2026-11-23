@@ -74,7 +74,7 @@ pub struct PackedPlacementSource {
     assets: Vfs,
     world: Arc<WorldIndex>,
     stamp: Stamp,
-    asset_inputs: [u8; 32],
+    asset_inputs: std::sync::OnceLock<[u8; 32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -205,14 +205,11 @@ impl PackedPlacementSource {
                 "persistent placement source requires a cooked world",
             ));
         }
-        let asset_inputs = assets
-            .packed_input_digest(PREFIX)
-            .expect("packed source was checked");
         Ok(Self {
             world: Arc::new(world),
             assets: assets.clone(),
             stamp: fp.into(),
-            asset_inputs,
+            asset_inputs: Default::default(),
         })
     }
     pub fn world(&self) -> &Arc<WorldIndex> {
@@ -228,6 +225,28 @@ impl PackedPlacementSource {
         mounts: &Vfs,
         cache_root: &Path,
         budget: PlacementResolveBudget,
+        current: impl Fn() -> bool,
+    ) -> Result<ResolvedPlacements, WorldError> {
+        self.resolve_with_cooked_candidates(
+            space,
+            mounts,
+            cache_root,
+            budget,
+            &BTreeSet::new(),
+            current,
+        )
+    }
+
+    /// Verify explicitly mounted cooked placement candidates against canonical
+    /// output before publishing or handing off the effective room. Per-ID mods
+    /// remain a separate authority and never validate against their own output.
+    pub fn resolve_with_cooked_candidates(
+        &self,
+        space: &str,
+        mounts: &Vfs,
+        cache_root: &Path,
+        budget: PlacementResolveBudget,
+        cooked: &BTreeSet<String>,
         current: impl Fn() -> bool,
     ) -> Result<ResolvedPlacements, WorldError> {
         if !current() {
@@ -270,6 +289,7 @@ impl PackedPlacementSource {
             directory,
             mounts,
             inputs,
+            cooked,
             budget,
             metadata: budget.metadata_bytes,
             data: budget.source_bytes,
@@ -298,6 +318,7 @@ struct Resolution<'a> {
     directory: PathBuf,
     mounts: &'a Vfs,
     inputs: BTreeMap<String, Stamp>,
+    cooked: &'a BTreeSet<String>,
     budget: PlacementResolveBudget,
     metadata: u64,
     data: u64,
@@ -305,6 +326,72 @@ struct Resolution<'a> {
 }
 
 impl Resolution<'_> {
+    fn has_cooked_bodies(&self) -> bool {
+        if self.cooked.is_empty() {
+            return false;
+        }
+        let index = index_key(&self.prefix);
+        let environment = environment_key(&self.prefix);
+        self.cooked
+            .iter()
+            .any(|key| key != &index && key != &environment)
+    }
+
+    fn check_cooked_candidates(
+        &self,
+        base_index: Stamp,
+        environment: Option<ResourceFingerprint>,
+        canonical: Option<&PageIndex>,
+    ) -> Result<(), WorldError> {
+        if self.cooked.is_empty() {
+            return Ok(());
+        }
+        let mut verified = 0;
+        let mut check = |key: String, expected: Option<ResourceFingerprint>| {
+            if self.cooked.contains(&key) {
+                let winner = self
+                    .owner
+                    .assets
+                    .resource_fingerprint(&key, 0)
+                    .map_err(|error| resource_io(&key, error))?;
+                if Some(winner.fingerprint) != expected {
+                    return Err(resource_validation(
+                        &key,
+                        invalid(
+                            "explicit cooked placement candidate disagrees with the canonical scene; publish the matching scene and pages or use per-ID overrides",
+                        ),
+                    ));
+                }
+                verified += 1;
+            }
+            Ok(())
+        };
+        check(index_key(&self.prefix), Some(base_index.into()))?;
+        check(environment_key(&self.prefix), environment)?;
+        if let Some(index) = canonical {
+            for page in &index.pages {
+                let key = page_key(&self.prefix, page.id);
+                if self.cooked.contains(&key) {
+                    let digest = blake3::Hash::from_hex(&page.payload.digest)
+                        .map_err(|error| resource_validation(&key, invalid(error.to_string())))?;
+                    check(
+                        key,
+                        Some(ResourceFingerprint {
+                            len: page.payload.byte_len,
+                            digest: *digest.as_bytes(),
+                        }),
+                    )?;
+                }
+            }
+        }
+        if verified != self.cooked.len() {
+            return Err(invalid(
+                "explicit cooked placement candidate is outside the canonical page index; publish the matching scene and pages or use per-ID overrides",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_environment(
         &mut self,
         canonical: Option<ResourceFingerprint>,
@@ -396,7 +483,12 @@ impl Resolution<'_> {
     ) -> ResolvedPlacements {
         self.reads.metadata_bytes = self.budget.metadata_bytes - self.metadata;
         let mut authority = blake3::Hasher::new_derive_key("mundus.effective-placement-input/v1");
-        authority.update(&self.owner.asset_inputs);
+        authority.update(self.owner.asset_inputs.get_or_init(|| {
+            self.owner
+                .assets
+                .packed_input_digest(PREFIX)
+                .expect("packed source was checked")
+        }));
         authority.update(&state.digest);
         ResolvedPlacements {
             pages,
@@ -492,6 +584,8 @@ impl Resolution<'_> {
         let mut base_index = None;
         let mut index = None;
         let mut environment = None;
+        let mut canonical_index = None;
+        let has_cooked_bodies = self.has_cooked_bodies();
         let index_resource = index_key(&self.prefix);
         let environment_resource = environment_key(&self.prefix);
         write_located_pages(
@@ -512,6 +606,10 @@ impl Resolution<'_> {
                 }
                 if key == index_resource {
                     base_index = Some(fingerprint(bytes).into());
+                    if has_cooked_bodies {
+                        canonical_index =
+                            Some(decode::<PageIndex>(bytes).map_err(io::Error::other)?);
+                    }
                 }
                 put(&canonical_key(&self.prefix, key), bytes)
             },
@@ -558,6 +656,7 @@ impl Resolution<'_> {
             winners,
         };
         self.check_environment(environment, state.base_index)?;
+        self.check_cooked_candidates(state.base_index, environment, canonical_index.as_ref())?;
         let key = state_key(&self.prefix);
         let bytes = encode(&state)?;
         if (bytes.len() as u64)
@@ -676,10 +775,17 @@ impl Resolution<'_> {
             placement_overrides::key(&state.world, &state.space, id).map_err(private)?;
         }
         let pages = self.pages(pack, state.index)?;
-        self.check_environment(
-            pages.environment_fingerprint().map_err(private)?,
-            state.base_index,
-        )?;
+        let environment = pages.environment_fingerprint().map_err(private)?;
+        self.check_environment(environment, state.base_index)?;
+        let canonical = if self.has_cooked_bodies() {
+            let key = canonical_key(&self.prefix, &index_key(&self.prefix));
+            let bytes =
+                read_checked(pack, &key, state.base_index, &mut self.metadata).map_err(private)?;
+            Some(decode::<PageIndex>(&bytes).map_err(private)?)
+        } else {
+            None
+        };
+        self.check_cooked_candidates(state.base_index, environment, canonical.as_ref())?;
         let ids: BTreeSet<String> = self
             .inputs
             .keys()

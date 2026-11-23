@@ -101,6 +101,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn disable_baked_far_sun(&mut self) {
+        self.far_sun = false;
+    }
+
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         if self.deformed_skin.as_ref().is_some_and(|s| {
             s.space.is_empty()
