@@ -29,6 +29,13 @@ class AtomicOverlay(unittest.TestCase):
         with self.assertRaises(ValueError):
             register(self.headers, self.tl, [(2,90)])
 
+    def test_direct_app_frame_survives_partial_extraction_history(self):
+        for row, app_frame in enumerate([807, 810, 823], 1):
+            self.headers[row]["app_frame"] = str(app_frame)
+        mapping, method = register(self.headers, self.tl | {"extract_repeated":4}, [])
+        self.assertEqual(mapping, {807:1, 810:2, 823:3})
+        self.assertEqual(method, "direct extracted MainWorld FrameCount")
+
     def test_discard_needs_clean_packet(self):
         ev = [self.prep, self.discard]
         self.assertEqual(check_attempt(ev, []), "discard")

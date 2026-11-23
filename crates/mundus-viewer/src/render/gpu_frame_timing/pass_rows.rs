@@ -2,10 +2,11 @@
 use super::{Timing, extract_row};
 use crate::{route::TerrainFlightRoute, rtgi::timing::Frame as RtgiFrame};
 use bevy::{
+    diagnostic::FrameCount,
     pbr::AtmosphereLutCounts,
     prelude::*,
     render::{
-        ExtractSchedule, RenderApp,
+        Extract, ExtractSchedule, RenderApp,
         diagnostic::{DiagnosticsRecorder, RawGpuPassSpans, RawGpuSpans, RenderDiagnosticsPlugin},
         renderer::{
             PendingCommandBuffers, PendingSubmitBoundary, QueueSubmitSnapshot, RenderGraph,
@@ -47,6 +48,7 @@ struct Expected(Arc<Counts>);
 #[derive(Clone, Copy)]
 struct Tag {
     row: u64,
+    app_frame: u32,
     serial: u64,
     environment_actions: [&'static str; 2],
     rtgi: RtgiFrame,
@@ -193,6 +195,7 @@ fn count_rows(route: Res<TerrainFlightRoute>, expected: Res<Expected>) {
 }
 
 fn latch(
+    app_frame: Extract<Res<FrameCount>>,
     timing: Res<Timing>,
     mut capture: ResMut<Capture>,
     mut rtgi: ResMut<RtgiFrame>,
@@ -213,6 +216,7 @@ fn latch(
         .filter(|frame| frame.extracted())
         .map(|f| Tag {
             row: f.row(),
+            app_frame: app_frame.0,
             serial: capture.serial,
             rtgi: RtgiFrame::default(),
             luts: AtmosphereLutCounts::default(),
@@ -275,7 +279,7 @@ fn write_stream(
     views::header(&mut view_csv)?;
     writeln!(
         csv,
-        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action,job_id,rtgi_status,rtgi_command_union_ticks,rtgi_environment_status,rtgi_environment_union_ticks,rtgi_expected_spans,rtgi_range_upload_bytes,atmosphere_lut_status,atmosphere_lut_union_ticks,atmosphere_lut_views,atmosphere_lut_ready,transmittance_lut_dispatches,multiscattering_lut_dispatches,sky_view_lut_dispatches,aerial_view_lut_dispatches,rtgi_atlas_count,rtgi_atlas_resident_bytes,rtgi_atlas_prepared_job,rtgi_atlas_texture,rtgi_atlas_view,rtgi_atlas_prepared_bytes,rtgi_atlas_clear_method,rtgi_atlas_clear_bytes,rtgi_atlas_clear_job,rtgi_atlas_clear_texture,rtgi_atlas_clear_view"
+        "flight_row,render_serial,record,status,ordinal,kind,path,begin_tick,end_tick,delta_tick,period_ns,elapsed_ns,span_count,omitted_spans,queue_id,submission_id,submission_status,pending_owner,environment_filter_status,environment_filter_union_ticks,environment_capture_action,environment_filter_action,job_id,rtgi_status,rtgi_command_union_ticks,rtgi_environment_status,rtgi_environment_union_ticks,rtgi_expected_spans,rtgi_range_upload_bytes,atmosphere_lut_status,atmosphere_lut_union_ticks,atmosphere_lut_views,atmosphere_lut_ready,transmittance_lut_dispatches,multiscattering_lut_dispatches,sky_view_lut_dispatches,aerial_view_lut_dispatches,rtgi_atlas_count,rtgi_atlas_resident_bytes,rtgi_atlas_prepared_job,rtgi_atlas_texture,rtgi_atlas_view,rtgi_atlas_prepared_bytes,rtgi_atlas_clear_method,rtgi_atlas_clear_bytes,rtgi_atlas_clear_job,rtgi_atlas_clear_texture,rtgi_atlas_clear_view,app_frame"
     )?;
     let (mut frames, mut spans, mut max_row) = (0u64, 0u64, 0u64);
     let mut frame_status_counts = BTreeMap::<&'static str, u64>::new();
@@ -386,14 +390,14 @@ fn write_stream(
             if let Some((p, method)) = tag.rtgi.atlas_clear {
                 writeln!(
                     csv,
-                    ",{method},{},{},{},{}",
-                    p.bytes, p.job, p.texture, p.view
+                    ",{method},{},{},{},{},{}",
+                    p.bytes, p.job, p.texture, p.view, tag.app_frame
                 )?;
             } else {
-                writeln!(csv, ",,0,,,")?;
+                writeln!(csv, ",,0,,,,{}", tag.app_frame)?;
             }
         } else {
-            writeln!(csv, ",,,,,,,,,,,")?;
+            writeln!(csv, ",,,,,,,,,,,,{}", tag.app_frame)?;
         }
         for span in result.spans {
             spans += 1;
@@ -439,7 +443,7 @@ fn write_stream(
             }
             writeln!(
                 csv,
-                ",,,{},,,,,,,,,,,,,,,,,,,,,,,,,",
+                ",,,{},,,,,,,,,,,,,,,,,,,,,,,,,,",
                 span.job_id.map(|v| v.to_string()).unwrap_or_default()
             )?;
         }
@@ -453,7 +457,7 @@ fn write_stream(
         if ledger.read(&mut flag)? == 0 || flag[0] == 0 {
             writeln!(
                 csv,
-                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,,unobserved,unobserved,,unobserved,,unobserved,,,,unobserved,,,,,,,,,,,,,,,,,,"
+                "{row},,frame,observation_gap,,,,,,,,,,,,,missing_submit_boundary,,unobserved,,unobserved,unobserved,,unobserved,,unobserved,,,,unobserved,,,,,,,,,,,,,,,,,,,"
             )?;
             gaps += 1;
         }
@@ -522,6 +526,7 @@ mod tests {
             tx.send(Packet(
                 Tag {
                     row,
+                    app_frame: 500 + row as u32,
                     serial,
                     rtgi: RtgiFrame::default(),
                     luts: AtmosphereLutCounts::default(),
@@ -557,7 +562,9 @@ mod tests {
             .skip(1)
             .map(|l| l.split(',').collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        assert!(rows.iter().all(|r| r.len() == 48));
+        assert!(rows.iter().all(|r| r.len() == 49));
+        assert_eq!([rows[0][48], rows[3][48]], ["503", "501"]);
+        assert!([1, 2, 4, 5, 6, 7].iter().all(|&i| rows[i][48].is_empty()));
         assert_eq!(&rows[0][..4], &["3", "41", "frame", "mapped"]);
         assert_eq!(&rows[3][..4], &["1", "39", "frame", "mapped"]);
         assert_eq!(
@@ -636,6 +643,7 @@ mod tests {
         tx.send(Packet(
             Tag {
                 row: 1,
+                app_frame: 76,
                 serial: 5,
                 environment_actions: ["encoded", "encoded"],
                 rtgi: frame,
@@ -669,7 +677,8 @@ mod tests {
             .lines()
             .map(|l| l.split(',').collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        assert!(rows.iter().all(|r| r.len() == 48));
+        assert!(rows.iter().all(|r| r.len() == 49));
+        assert_eq!(rows[1][48], "76");
         assert_eq!(&rows[1][22..29], &["", "ok", "30", "ok", "40", "1", "8"]);
         assert_eq!(
             &rows[2][14..18],
@@ -695,6 +704,7 @@ mod tests {
         drop(Ticket {
             tag: Some(Tag {
                 row: 2,
+                app_frame: 105,
                 serial: 5,
                 rtgi: RtgiFrame::default(),
                 luts: AtmosphereLutCounts::default(),
@@ -706,6 +716,7 @@ mod tests {
         sink.send(
             Tag {
                 row: 3,
+                app_frame: 106,
                 serial: 6,
                 rtgi: RtgiFrame::default(),
                 luts: AtmosphereLutCounts::default(),

@@ -72,6 +72,8 @@ def register(headers, timeline, anchors):
                 all(f == frame or v != row for f, v in pairs.items()), "conflicting standing anchor")
         pairs[frame] = row
     n = len(headers)
+    if n and all(r.get("app_frame") for r in headers.values()):
+        return pairs, "direct extracted MainWorld FrameCount"
     if (not pairs or set(headers) != set(range(1, n+1)) or
             any(int(timeline[k]) != n for k in ("game_rows", "extract_observed")) or
             any(int(timeline[k]) for k in ("extract_zero", "extract_repeated", "extract_mismatch",
