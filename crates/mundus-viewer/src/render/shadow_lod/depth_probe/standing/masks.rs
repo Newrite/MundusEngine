@@ -116,6 +116,15 @@ impl Capture {
 }
 
 pub(super) fn install(app: &mut SubApp, receipt: Option<PathBuf>, depth: Option<PathBuf>) {
+    if depth.is_some() {
+        app.init_resource::<d32::OpaquePipelines>().add_systems(
+            Render,
+            d32::prepare_opaque_pipelines
+                .after(super::super::super::PrepareShadowLods)
+                .after(super::super::super::prepare_paired)
+                .before(capture),
+        );
+    }
     app.insert_resource(Capture {
         receipt,
         depth,
@@ -229,7 +238,7 @@ struct Inspected {
     view: ShadowOverlayView,
     total: u32,
     receipts: Vec<Receipt>,
-    cases: [Option<(Shadow, Receipt)>; 2],
+    cases: [d32::Cohort; 2],
 }
 
 fn inspect(world: &World, pending: &Pending) -> Option<Inspected> {
@@ -248,7 +257,7 @@ fn inspect(world: &World, pending: &Pending) -> Option<Inspected> {
     let mut total = 0;
     let mut variants = HashSet::new();
     let mut receipts = Vec::new();
-    let mut cases = [None, None];
+    let mut cases = [d32::Cohort::default(), d32::Cohort::default()];
     phase
         .visit_prepared::<Infallible>(world, |item, kind| {
             let receipt = (|| {
@@ -296,17 +305,9 @@ fn inspect(world: &World, pending: &Pending) -> Option<Inspected> {
                     receipts.push(receipt.clone());
                 }
                 if let Some(family) = d32::Family::from_mesh(&receipt.mesh.asset)
-                    && pending
-                        .cooked
-                        .as_ref()
-                        .is_some_and(|inputs| inputs.contains(family, &receipt))
+                    && let Some(inputs) = &pending.cooked
                 {
-                    let best = &mut cases[family as usize];
-                    if best.as_ref().is_none_or(|(_, before): &(Shadow, Receipt)| {
-                        before.draw.instances.len() < receipt.draw.instances.len()
-                    }) {
-                        *best = Some((item, receipt));
-                    }
+                    cases[family as usize].consider(inputs, family, item, receipt, total);
                 }
             }
             Ok(true)

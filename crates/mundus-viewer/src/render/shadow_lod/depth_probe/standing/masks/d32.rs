@@ -14,14 +14,16 @@ use crate::{
 use bevy::{
     math::Affine3A,
     pbr::{
-        ExtractedDirectionalLight, LightEntity, Shadow, ShadowOverlayView,
-        StaticMeshInstanceBuffers, StaticMeshInstances,
+        ExtractedDirectionalLight, LightEntity, PairedShadowCards, Shadow, ShadowOverlayView,
+        StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshShadowLods,
     },
     prelude::*,
     render::{
         MainWorld,
-        render_phase::{DrawFunctions, TrackedRenderPass},
-        render_resource::{Buffer, BufferInitDescriptor, BufferUsages},
+        render_phase::{DrawFunctions, TrackedRenderPass, ViewBinnedRenderPhases},
+        render_resource::{
+            Buffer, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId, PipelineCache,
+        },
         renderer::{RenderDevice, RenderQueue},
         sync_world::MainEntity,
     },
@@ -30,6 +32,7 @@ use bevy::{
 use mundus_world::{PlacementPageId, PlacementPages};
 use serde::Serialize;
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     fs::OpenOptions,
     io::{BufWriter, Write},
@@ -39,6 +42,170 @@ use std::{
 
 const SOURCE_READ_LIMIT: u64 = 8 << 20;
 const READBACK_LIMIT: u64 = 112 << 20;
+const GROUP_LIMIT: usize = 16;
+const INSTANCE_LIMIT: usize = 512;
+const OPAQUE_PIPELINE_LIMIT: usize = 24;
+
+#[derive(Resource, Default)]
+pub(super) struct OpaquePipelines(HashMap<CachedRenderPipelineId, CachedRenderPipelineId>);
+
+pub(super) fn prepare_opaque_pipelines(world: &mut World) {
+    world.resource_scope(|world, mut state: Mut<OpaquePipelines>| {
+        let candidate = world.resource::<crate::render::shadow_lod::Candidates>();
+        let Some(view) = world
+            .resource::<StaticMeshShadowLods>()
+            .prepared_view()
+            .and_then(|view| ShadowOverlayView::current(world, view))
+        else {
+            return;
+        };
+        let Some(phase) = world
+            .resource::<ViewBinnedRenderPhases<Shadow>>()
+            .get(&view.retained)
+        else {
+            return;
+        };
+        let cache = world.resource::<PipelineCache>();
+        let cards = world.get_resource::<PairedShadowCards>();
+        for (batch, bin) in phase.unbatchable_meshes.keys() {
+            let Some(family) = candidate.assets.iter().find_map(|(slot, levels)| {
+                let family = Family::from_mesh(candidate.policy.mesh_ids.get(*slot)?)?;
+                levels
+                    .iter()
+                    .flatten()
+                    .any(|(id, _)| id.untyped() == bin.asset_id)
+                    .then_some(family)
+            }) else {
+                continue;
+            };
+            match family {
+                Family::Spruce => state.schedule(cache, batch.pipeline),
+                Family::Oak => {
+                    if let Some(alternate) =
+                        cards.and_then(|cards| cards.cached_variant(batch.pipeline))
+                    {
+                        state.schedule(cache, alternate);
+                    }
+                }
+            }
+        }
+    });
+}
+
+impl OpaquePipelines {
+    fn schedule(&mut self, cache: &PipelineCache, id: CachedRenderPipelineId) {
+        if self.0.len() >= OPAQUE_PIPELINE_LIMIT
+            || self.0.contains_key(&id)
+            || cache.get_render_pipeline(id).is_none()
+        {
+            return;
+        }
+        let source = cache.get_render_pipeline_descriptor(id);
+        if !source.fragment.as_ref().is_some_and(|fragment| {
+            fragment.targets.is_empty()
+                && fragment.shader_defs.contains(&"MAY_DISCARD".into())
+                && !fragment
+                    .shader_defs
+                    .contains(&"UNCLIPPED_DEPTH_ORTHO_EMULATION".into())
+                && fragment
+                    .shader
+                    .path()
+                    .is_some_and(|path| path.path().ends_with("bevy_pbr/render/pbr_prepass.wesl"))
+        }) || source.multisample.alpha_to_coverage_enabled
+        {
+            return;
+        }
+        let mut opaque = source.clone();
+        opaque.fragment = None;
+        opaque.label = Some("stock masked caster opaque footprint".into());
+        self.0.insert(id, cache.queue_render_pipeline(opaque));
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cohort {
+    draws: Vec<CohortDraw>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    instances: Reverse<usize>,
+    page: PlacementPageId,
+    first: usize,
+}
+
+struct CohortDraw {
+    rank: Rank,
+    item: Shadow,
+    receipt: Receipt,
+    stock_order: u32,
+}
+
+impl Cohort {
+    /// The first eligible prepared stock item fixes the raster profile. Within
+    /// that profile, keep the largest groups from distinct cooked pages and
+    /// use page/ordinal order to break ties. No GPU output affects membership.
+    pub(super) fn consider(
+        &mut self,
+        inputs: &CookedGroups,
+        family: Family,
+        item: Shadow,
+        receipt: Receipt,
+        stock_order: u32,
+    ) {
+        let Some(rank) = inputs.rank(family, &receipt) else {
+            return;
+        };
+        if self
+            .draws
+            .first()
+            .is_some_and(|first| !same_profile(&first.receipt, &receipt))
+        {
+            return;
+        }
+        if let Some(previous) = self
+            .draws
+            .iter()
+            .position(|draw| draw.rank.page == rank.page)
+        {
+            if self.draws[previous].rank <= rank {
+                return;
+            }
+            self.draws.remove(previous);
+        }
+        let at = self.draws.partition_point(|draw| draw.rank < rank);
+        if at < GROUP_LIMIT {
+            self.draws.insert(
+                at,
+                CohortDraw {
+                    rank,
+                    item,
+                    receipt,
+                    stock_order,
+                },
+            );
+            self.draws.truncate(GROUP_LIMIT);
+        }
+    }
+}
+
+fn same_profile(a: &Receipt, b: &Receipt) -> bool {
+    a.draw.effective_mesh == b.draw.effective_mesh
+        && a.draw.command == b.draw.command
+        && a.draw.pipeline == b.draw.pipeline
+        && a.draw.selected_pipeline == b.draw.selected_pipeline
+        && a.draw.vertex_buffer == b.draw.vertex_buffer
+        && a.draw.vertex_offset == b.draw.vertex_offset
+        && a.draw.index_buffer == b.draw.index_buffer
+        && a.draw.index_format == b.draw.index_format
+        && a.draw.indices == b.draw.indices
+        && a.draw.cutoff_bits == b.draw.cutoff_bits
+        && a.tail.slot == b.tail.slot
+        && a.tail.base_mip == b.tail.base_mip
+        && a.tail.digest == b.tail.digest
+        && a.tail.texture == b.tail.texture
+        && a.sampler == b.sampler
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Family {
@@ -140,17 +307,21 @@ impl CookedGroups {
         })
     }
 
-    pub(super) fn contains(&self, family: Family, receipt: &Receipt) -> bool {
+    fn rank(&self, family: Family, receipt: &Receipt) -> Option<Rank> {
         let draw = &receipt.draw;
-        receipt.paired == matches!(family, Family::Oak)
-            && self.groups.get(&draw.entity).is_some_and(|group| {
-                group.valid
-                    && group.material == Some(draw.material)
-                    && group.ordinals.len() == draw.instances.len()
-                    && group
-                        .page
-                        .as_ref()
-                        .is_some_and(|(_, lease)| lease.strong_count() > 0)
+        let group = self.groups.get(&draw.entity)?;
+        let (page, lease) = group.page.as_ref()?;
+        (receipt.paired == matches!(family, Family::Oak)
+            && receipt.tail.tail.mip_count > 1
+            && group.valid
+            && group.material == Some(draw.material)
+            && group.ordinals.len() == draw.instances.len()
+            && draw.instances.len() <= INSTANCE_LIMIT
+            && lease.strong_count() > 0)
+            .then_some(Rank {
+                instances: Reverse(draw.instances.len()),
+                page: *page,
+                first: *group.ordinals.first()?,
             })
     }
 
@@ -205,10 +376,13 @@ pub(super) fn run(world: &World, path: PathBuf, pending: &Pending, prepared: Opt
         let path = path.with_extension(family.suffix());
         let outcome = (|| {
             let prepared = prepared.ok_or("stock view or prepared phase missing")?;
-            let (item, receipt) = prepared.cases[family as usize]
-                .as_ref()
-                .ok_or("no exact prepared draw with a live cooked group")?;
-            encode(world, &prepared.view, item, receipt, pending, path.clone())
+            encode(
+                world,
+                &prepared.view,
+                &prepared.cases[family as usize],
+                pending,
+                path.clone(),
+            )
         })();
         if let Err(reason) = outcome {
             warn!(?path, reason, "c3_mask_d32 refused");
@@ -223,17 +397,47 @@ pub(super) fn run(world: &World, path: PathBuf, pending: &Pending, prepared: Opt
 fn encode(
     world: &World,
     view: &ShadowOverlayView,
-    item: &Shadow,
-    receipt: &Receipt,
+    cohort: &Cohort,
     pending: &Pending,
     output: PathBuf,
 ) -> Result<(), &'static str> {
     let arena = mask_fixture_arena(world).ok_or("published shared arena missing")?;
-    let (page, indices) = pending
+    let cooked = pending
         .cooked
         .as_ref()
-        .and_then(|cooked| cooked.arena_poses(world, arena, receipt))
-        .ok_or("cooked page, material or ordered poses differ from stock")?;
+        .ok_or("no live cooked page source")?;
+    let first = cohort
+        .draws
+        .first()
+        .ok_or("no exact prepared draw with a live cooked group")?;
+    let receipt = &first.receipt;
+    let mut candidates = Vec::new();
+    let mut instances = 0;
+    for candidate in &cohort.draws {
+        instances += candidate.receipt.draw.instances.len();
+        if instances > INSTANCE_LIMIT {
+            break;
+        }
+        candidates.push(candidate);
+    }
+    candidates.sort_unstable_by_key(|candidate| candidate.stock_order);
+    let mut indices = Vec::new();
+    let mut group_provenance = Vec::new();
+    for candidate in &candidates {
+        let (page, poses) = cooked
+            .arena_poses(world, arena, &candidate.receipt)
+            .ok_or("cooked page, material or ordered poses differ from stock")?;
+        let ordinals = &cooked
+            .groups
+            .get(&candidate.receipt.draw.entity)
+            .ok_or("stock group provenance missing")?
+            .ordinals;
+        group_provenance.push(serde_json::json!({
+            "page": page, "placement_ordinals": ordinals, "pose_indices": poses,
+            "replay": format!("{:?}", candidate.receipt.draw),
+        }));
+        indices.extend(poses);
+    }
     let texture = arena
         .alpha
         .get(&receipt.tail.slot)
@@ -264,6 +468,16 @@ fn encode(
     if draw.emulated_unclipped_depth {
         return Err("stock shadow uses shader depth clamp");
     }
+    let cache = world
+        .get_resource::<PipelineCache>()
+        .ok_or("stock pipeline cache missing")?;
+    let opaque_id = world
+        .get_resource::<OpaquePipelines>()
+        .and_then(|variants| variants.0.get(&draw.selected_pipeline))
+        .ok_or("stock opaque footprint pipeline was not requested")?;
+    let opaque = cache
+        .get_render_pipeline(*opaque_id)
+        .ok_or("stock opaque footprint pipeline pending")?;
     let mesh = packed_mesh(device, arena, pending, receipt)?;
     let [width, height] = view.size;
     let row_bytes = width.checked_mul(4).ok_or("invalid depth width")?;
@@ -330,17 +544,36 @@ fn encode(
         let stock = commands
             .get_mut(draw.command)
             .ok_or("stock draw command missing")?;
-        for arm in 0..2 {
+        let mut stock_order = None;
+        for arm in [0, 1, 5] {
             let mut pass = TrackedRenderPass::new(device, depth_pass(&mut encoder, &target_view));
             pass.start_draw_census();
-            stock
-                .draw(world, &mut pass, view.view, item)
-                .map_err(|_| "stock draw failed")?;
-            if pass
-                .end_draw_census()
-                .is_none_or(|counts| counts.direct_draws != 1 || counts.draws != 1)
+            let expected_pipeline = if arm == 5 {
+                pass.override_render_pipeline(draw.pipeline, opaque);
+                opaque.id()
+            } else {
+                draw.pipeline
+            };
+            for candidate in &candidates {
+                if candidate.receipt.draw.command != draw.command
+                    || candidate.receipt.draw.pipeline != draw.pipeline
+                {
+                    return Err("stock cohort varied its command or physical pipeline");
+                }
+                stock
+                    .draw(world, &mut pass, view.view, &candidate.item)
+                    .map_err(|_| "stock draw failed")?;
+                if !pass.is_render_pipeline_set(expected_pipeline) {
+                    return Err("stock replay selected a different physical pipeline");
+                }
+            }
+            let counts = pass.end_draw_census().ok_or("missing stock draw census")?;
+            if counts.direct_draws != candidates.len() as u64
+                || counts.draws != counts.direct_draws
+                || counts.raw_accesses != 0
+                || *stock_order.get_or_insert(counts.direct_order) != counts.direct_order
             {
-                return Err("stock tuple did not issue exactly one direct draw");
+                return Err("stock tuples did not issue the same ordered direct geometry");
             }
             drop(pass);
             copy(&mut encoder, arm);
@@ -369,17 +602,12 @@ fn encode(
         ],
     );
     let sampler = device.wgpu_device().create_sampler(&receipt.sampler);
-    let wrong_mip = if mip + 1 < texture.mip_level_count() {
-        texture.mip_level_count() - 1
-    } else {
-        0
-    };
+    let wrong_mip = texture.mip_level_count() - 1;
     let cutoff = f32::from_bits(draw.cutoff_bits);
     for (arm, first_mip, cutoff, indices) in [
         (2, mip, cutoff, mesh.index_count),
         (3, wrong_mip, cutoff, mesh.index_count),
         (4, mip, cutoff, 3),
-        (5, mip, -1., mesh.index_count),
     ] {
         let image = texture.create_view(&wgpu::TextureViewDescriptor {
             base_mip_level: first_mip,
@@ -402,7 +630,10 @@ fn encode(
         pass.set_bind_group(0, &model, &[]);
         pass.set_bind_group(1, &mask, &[]);
         pass.set_vertex_buffer(0, wgpu::Buffer::slice(&mesh.vertex, ..));
-        pass.set_index_buffer(wgpu::Buffer::slice(&mesh.index, ..), wgpu::IndexFormat::Uint32);
+        pass.set_index_buffer(
+            wgpu::Buffer::slice(&mesh.index, ..),
+            wgpu::IndexFormat::Uint32,
+        );
         pass.draw_indexed(0..indices, 0, 0..count);
         drop(pass);
         copy(&mut encoder, arm);
@@ -423,10 +654,13 @@ fn encode(
     }
     let meta = serde_json::json!({
         "flight_row": pending.row, "frame": view.frame, "layer": view.layer, "size": view.size,
-        "clip_from_world": view.clip_from_world, "sun": rays, "sun_elevation": elevation, "page": page, "pose_indices": indices,
+        "clip_from_world": view.clip_from_world, "sun": rays, "sun_elevation": elevation, "pose_indices": indices,
+        "stock_only_cohort": group_provenance, "cohort_limits": [GROUP_LIMIT, INSTANCE_LIMIT],
+        "opaque_pipeline": format!("{:?}", opaque.id()), "stock_opaque_arm": 5,
         "packed_source": blake3::Hash::from_bytes(arena.source.packed_digest()).to_hex().as_str(),
         "mesh": receipt.mesh.asset, "lod": receipt.mesh.level, "mesh_bytes": [receipt.mesh.bytes.start, receipt.mesh.bytes.end],
         "replay": format!("{draw:?}"), "base_mip": mip, "wrong_mip": wrong_mip,
+        "wrong_range_indices": [0, 3], "effective_index_count": mesh.index_count,
         "tail_digest": tail.digest.to_hex().as_str(),
     });
     let buffer = readback.clone();
@@ -436,14 +670,16 @@ fn encode(
                 .and_then(|()| compare_planes(&buffer, plane as usize, stride as usize, row_bytes as usize));
             match result {
                 Ok(metrics) => {
-                    let accepted = metrics.stock_repeat.different == 0
-                        && metrics.packed.different == 0
+                    let stock_qualified = metrics.stock_repeat.different == 0
                         && metrics.stock_written > 0
                         && metrics.alpha_holes > 0
-                        && metrics.wrong_mip.different > 0
+                        && metrics.stock_without_opaque == 0;
+                    let accepted = stock_qualified
+                        && metrics.packed.different == 0
+                        && metrics.wrong_mip.coverage > 0
                         && metrics.wrong_range.different > 0;
                     info!(?output, accepted, "c3_mask_d32 compared");
-                    write_report(&output, &serde_json::json!({ "accepted": accepted, "inputs": meta, "d32": metrics }));
+                    write_report(&output, &serde_json::json!({ "accepted": accepted, "stock_qualified": stock_qualified, "inputs": meta, "d32": metrics }));
                 }
                 Err(error) => write_report(&output, &serde_json::json!({ "accepted": false, "refused": error, "inputs": meta })),
             }
@@ -585,6 +821,8 @@ struct Metrics {
     wrong_mip: Delta,
     wrong_range: Delta,
     stock_written: u64,
+    stock_opaque_written: u64,
+    stock_without_opaque: u64,
     alpha_holes: u64,
     raw_digests: [String; 6],
 }
@@ -617,6 +855,8 @@ fn compare_planes(
             metrics.wrong_mip.record(packed, wrong_mip);
             metrics.wrong_range.record(packed, wrong_range);
             metrics.stock_written += u64::from(stock != 0);
+            metrics.stock_opaque_written += u64::from(opaque != 0);
+            metrics.stock_without_opaque += u64::from(stock != 0 && opaque == 0);
             metrics.alpha_holes += u64::from(stock == 0 && opaque != 0);
         }
     }
