@@ -142,29 +142,74 @@ impl<'a> ShadowDrawGeometry<'a> {
     }
 }
 
-/// Optional direct static geometry choices for one prepared shadow view.
+#[derive(Default)]
+struct ShadowLodView {
+    entity: Option<Entity>,
+    targets: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
+}
+
+impl ShadowLodView {
+    fn reset(&mut self, entity: Option<Entity>) {
+        self.entity = entity;
+        self.targets.clear();
+    }
+}
+
+/// Optional direct static geometry choices for the current prepared shadow views.
 /// Contains weak IDs only. Rebuild after asset preparation each render frame,
 /// before shadow diagnostics and draws read the same immutable resources.
 #[derive(Resource, Default)]
 pub struct StaticMeshShadowLods {
-    view: Option<Entity>,
-    targets: HashMap<AssetId<Mesh>, AssetId<Mesh>>,
+    primary: ShadowLodView,
+    additional: Option<[ShadowLodView; 3]>,
 }
 
 impl StaticMeshShadowLods {
-    /// This frame's eligible direct camera-owned cascade.
+    /// This frame's primary cascade, also used by the paired-card diagnostics.
     pub fn prepared_view(&self) -> Option<Entity> {
-        self.view
+        self.primary.entity
     }
 
-    /// Geometry selected for the source before per-draw material validation.
+    /// Primary view geometry before per-draw material validation.
     pub fn effective_candidate(&self, source: AssetId<Mesh>) -> AssetId<Mesh> {
-        self.targets.get(&source).copied().unwrap_or(source)
+        self.primary.targets.get(&source).copied().unwrap_or(source)
     }
+
     /// Discard last frame's eligibility, including when a camera or demand disappears.
     pub fn begin(&mut self, view: Option<Entity>) {
-        self.view = view;
-        self.targets.clear();
+        self.primary.reset(view);
+        if let Some(slots) = &mut self.additional {
+            for slot in slots {
+                slot.reset(None);
+            }
+        }
+    }
+
+    /// Register one of the three optional additional views for this frame.
+    pub fn add_view(&mut self, view: Entity) -> bool {
+        if self.view(view).is_some() {
+            return false;
+        }
+        let Some(slot) = self
+            .additional
+            .get_or_insert_default()
+            .iter_mut()
+            .find(|slot| slot.entity.is_none())
+        else {
+            return false;
+        };
+        slot.entity = Some(view);
+        true
+    }
+
+    fn view(&self, entity: Entity) -> Option<&ShadowLodView> {
+        if self.primary.entity == Some(entity) {
+            return Some(&self.primary);
+        }
+        self.additional
+            .as_ref()?
+            .iter()
+            .find(|slot| slot.entity == Some(entity))
     }
 
     /// Prepared source and replacement mesh IDs for this shadow view. The draw
@@ -173,10 +218,9 @@ impl StaticMeshShadowLods {
         &self,
         view: Entity,
     ) -> impl Iterator<Item = (AssetId<Mesh>, AssetId<Mesh>)> + '_ {
-        (self.view == Some(view))
-            .then_some(&self.targets)
+        self.view(view)
             .into_iter()
-            .flatten()
+            .flat_map(|slot| &slot.targets)
             .map(|(&source, &target)| (source, target))
     }
 
@@ -184,11 +228,21 @@ impl StaticMeshShadowLods {
     /// candidates in preference order and certifies their geometric error.
     pub fn try_insert(
         &mut self,
+        view: Entity,
         source: AssetId<Mesh>,
         target: AssetId<Mesh>,
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> bool {
+        let Some(slot) = (if self.primary.entity == Some(view) {
+            Some(&mut self.primary)
+        } else {
+            self.additional
+                .as_mut()
+                .and_then(|slots| slots.iter_mut().find(|slot| slot.entity == Some(view)))
+        }) else {
+            return false;
+        };
         let Some(original) = meshes.get(source) else {
             return false;
         };
@@ -205,8 +259,7 @@ impl StaticMeshShadowLods {
         else {
             return false;
         };
-        if self.view.is_none()
-            || *count == 0
+        if *count == 0
             || count >= source_count
             || original.primitive_topology() != PrimitiveTopology::TriangleList
             || original.layout != alternate.layout
@@ -223,7 +276,7 @@ impl StaticMeshShadowLods {
         {
             return false;
         }
-        self.targets.insert(source, target);
+        slot.targets.insert(source, target);
         true
     }
 
@@ -238,13 +291,47 @@ impl StaticMeshShadowLods {
         meshes: &'a RenderAssets<RenderMesh>,
         allocator: &'a MeshAllocator,
     ) -> Option<ShadowDrawGeometry<'a>> {
-        if self.view != Some(view) {
-            return None;
-        }
-        let choice = self.targets.get(&source)?;
+        let choice = self.view(view)?.targets.get(&source)?;
         if materials.mesh_material(entity)?.type_id() != TypeId::of::<StandardMaterial>() {
             return None;
         }
         ShadowDrawGeometry::get(*choice, meshes, allocator)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn additional_choices_are_bounded_view_local_and_cleared_each_frame() {
+        let mut world = World::new();
+        let [primary, main_c2, mirror_c2, mirror_c3, unsupported] =
+            core::array::from_fn(|_| world.spawn_empty().id());
+        let [source, near, far] = [1, 2, 3].map(|id| AssetId::Uuid {
+            uuid: bevy_asset::uuid::Uuid::from_u128(id),
+        });
+        let mut lods = StaticMeshShadowLods::default();
+        lods.begin(Some(primary));
+        for view in [main_c2, mirror_c2, mirror_c3] {
+            assert!(lods.add_view(view));
+        }
+        assert!(!lods.add_view(primary));
+        assert!(!lods.add_view(unsupported));
+        lods.primary.targets.insert(source, far);
+        lods.additional.as_mut().unwrap()[0]
+            .targets
+            .insert(source, near);
+        assert_eq!(lods.prepared_view(), Some(primary));
+        assert_eq!(lods.effective_candidate(source), far);
+        assert_eq!(lods.candidates(main_c2).next(), Some((source, near)));
+        assert_eq!(lods.candidates(unsupported).next(), None);
+        lods.begin(None);
+        assert!(lods.add_view(mirror_c2));
+        assert_eq!(lods.prepared_view(), None);
+        assert_eq!(lods.effective_candidate(source), source);
+        for view in [primary, main_c2, mirror_c2, mirror_c3] {
+            assert_eq!(lods.candidates(view).next(), None);
+        }
     }
 }
