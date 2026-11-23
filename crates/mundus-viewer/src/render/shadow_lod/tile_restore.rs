@@ -269,7 +269,7 @@ pub(super) struct RestoredAtlas<'a> {
 pub(super) struct RestoredCasterSource {
     pub(super) source: ShadowPageSource,
     pub(super) mesh_slots: BTreeSet<usize>,
-    pub(super) alpha_slots: BTreeSet<usize>,
+    pub(super) alpha_slots: Arc<BTreeSet<usize>>,
 }
 
 #[allow(dead_code, reason = "the early consumer integrates separately")]
@@ -283,6 +283,10 @@ pub(super) struct RestoredProof<'a> {
 
 #[allow(dead_code, reason = "the early consumer integrates separately")]
 impl Restore {
+    pub(super) fn shadow_tail_retention_bytes(&self) -> Option<NonZeroU64> {
+        self.config.shadow_tail_retention_bytes
+    }
+
     /// Main-world extraction can use the authenticated source to collect
     /// candidate writer receipts before deferred render lights are applied.
     pub(super) fn proof_source(&self) -> Option<RestoredProof<'_>> {
@@ -859,7 +863,7 @@ impl Plan {
             caster: RestoredCasterSource {
                 source,
                 mesh_slots,
-                alpha_slots,
+                alpha_slots: Arc::new(alpha_slots),
             },
             receiver_depth,
             bounds,

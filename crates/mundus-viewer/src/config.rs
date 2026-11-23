@@ -449,6 +449,8 @@ pub struct CookedShadowRestore {
     pub catalog_bytes: NonZeroU64,
     pub read_bytes: NonZeroU64,
     pub staging_bytes: NonZeroU64,
+    /// Limit for already-confirmed mask tails without current camera demand.
+    pub shadow_tail_retention_bytes: Option<NonZeroU64>,
     #[serde(default)]
     pub mode: CookedShadowRestoreMode,
     /// Restore the exact current C2 footprint within this physical layer cap.
@@ -959,6 +961,20 @@ impl Overrides {
                         }))
             {
                 return Err("cooked shadow restore requires an isolated pack and the cooked raster layout; only the complete C3 receiver is supported".into());
+            }
+            if lod
+                .cooked_restore
+                .as_ref()
+                .is_some_and(|restore| restore.shadow_tail_retention_bytes.is_some())
+                && !lod
+                    .cooked_upload
+                    .and_then(|upload| upload.raster)
+                    .and_then(|raster| raster.receiver)
+                    .is_some_and(|receiver| receiver.early_complete_c3)
+            {
+                return Err(
+                    "shadow_tail_retention_bytes requires the complete restored C3 receiver".into(),
+                );
             }
             if let Some(upload) = lod.cooked_upload
                 && (!upload.texel_meters.is_finite()

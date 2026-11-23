@@ -16,7 +16,7 @@ use crate::{
         tile_upload::CasterArena,
     },
     stream::{CertifiedPackedShadowDraw, PackedShadowProofBudget, Stream},
-    texture::TextureStream,
+    texture::{ShadowTailRetention, TextureStream},
 };
 use bevy::{
     app::SubApp,
@@ -29,7 +29,7 @@ use bevy::{
     },
     prelude::*,
     render::{
-        Extract, ExtractSchedule, Render, RenderStartup, RenderSystems,
+        Extract, ExtractSchedule, MainWorld, Render, RenderStartup, RenderSystems,
         camera::ExtractedCamera,
         render_resource::{
             BindGroup, Buffer, BufferDescriptor, BufferUsages, RenderPipeline, TextureId,
@@ -96,7 +96,12 @@ pub(super) fn install(
         );
     let certificate = (authority::check, collect).chain();
     if restored {
-        render.add_systems(ExtractSchedule, certificate.after(RestoreOwnerExtract));
+        render.add_systems(
+            ExtractSchedule,
+            (certificate, request_shadow_tails)
+                .chain()
+                .after(RestoreOwnerExtract),
+        );
         render.add_systems(
             Render,
             acknowledge_restored
@@ -106,6 +111,25 @@ pub(super) fn install(
     } else {
         render.add_systems(ExtractSchedule, certificate.after(super::extract));
     }
+}
+
+fn request_shadow_tails(restore: Res<Restore>, early: Res<Early>, mut main: ResMut<MainWorld>) {
+    let Some(bytes) = restore.shadow_tail_retention_bytes() else {
+        return;
+    };
+    let request = restore.proof_source().and_then(|proof| {
+        let placements = proof.caster.source.placements();
+        (early.authority.current(placements, proof.room) && early.asset_wait.is_none()).then(|| {
+            ShadowTailRetention {
+                bytes,
+                slots: proof.caster.alpha_slots.clone(),
+                placements: placements.clone(),
+                room: proof.room,
+                sun: proof.sun,
+            }
+        })
+    });
+    main.resource_mut::<TextureStream>().shadow_tail_retention = request;
 }
 
 #[derive(Resource)]
