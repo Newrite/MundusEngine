@@ -8,6 +8,7 @@ use thiserror::Error;
 mod authoring;
 mod environment;
 mod grass_patch_index;
+pub mod hlod;
 mod local_lights;
 mod mesh;
 mod placement_pages;

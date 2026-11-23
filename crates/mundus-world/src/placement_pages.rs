@@ -431,7 +431,7 @@ fn inside(outer: Bounds, inner: Bounds) -> bool {
         && (0..3).all(|axis| inner.min[axis] <= inner.max[axis])
 }
 
-fn placement_cell(placement: &Placement) -> [i128; 2] {
+pub(crate) fn placement_cell(placement: &Placement) -> [i128; 2] {
     let [x, _, z] = placement.pose.translation;
     // Dividing by 256 leaves enough headroom even at either finite f32 extreme.
     [x, z].map(|position| (f64::from(position) / CELL_METERS).floor() as i128)
