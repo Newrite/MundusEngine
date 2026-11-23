@@ -451,11 +451,7 @@ pub(crate) fn c3_terrain_omission_enabled(
         return Err(format!("{C3_TERRAIN_OMISSION_POLICY} exceeds 64 KiB").into());
     }
     let bytes = source
-        .read_range_exact_measured(
-            C3_TERRAIN_OMISSION_POLICY,
-            0..len,
-            C3_TERRAIN_OMISSION_POLICY_BYTES,
-        )?
+        .read_range_exact_measured(C3_TERRAIN_OMISSION_POLICY, 0..len, len)?
         .bytes;
     let invalid = |error| format!("invalid {C3_TERRAIN_OMISSION_POLICY}: {error}");
     let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
