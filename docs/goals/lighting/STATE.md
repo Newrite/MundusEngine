@@ -1782,3 +1782,75 @@ stream demand даже при холодном или отозванном
 [Masked receipt](MASKED_SHADOW_RECEIPT.md) ·
 [Local slots](LOCAL_SPOT_SHADOWS.md) ·
 [Skinned](gi/SKIN.md).
+
+### Release ceb6740 и следующая интеграция
+
+Первая сборка `bc5d1fa` выявила пропущенный импорт
+`ModelSlots`, приватное поле `ShadowAllocation` и
+новое прямое обращение к `bytemuck` без зависимости.
+`ceb6740` исправил их и собрал release с Vulkan/DLAA.
+В `7ca4869` тестовые входы приведены к контрактам
+асинхронного digest и параметров skin. Release CPU
+прошёл 348 тестов viewer, 22 world, 29 portal lab и
+8 editor round trip. Три теста viewer остаются ignored.
+[Пин release](../../../artifacts/lighting/integration-base/release-ceb6740280da1d4278f1a8f2031eb50cbc17b039/binary.json) ·
+[CPU](../../../artifacts/lighting/integration-base/cpu-7ca4869aec23408c7ed6563d7995fc15f5f528bb/tests.log) ·
+[Portals](../../../artifacts/lighting/integration-base/cpu-7ca4869aec23408c7ed6563d7995fc15f5f528bb/world-portal-lab.log) ·
+[Editor](../../../artifacts/lighting/integration-base/cpu-7ca4869aec23408c7ed6563d7995fc15f5f528bb/cook-editor.log).
+
+На `ceb6740` снова прошли два D32 overlay и четыре
+mixed-tier C3, включая неправильные диапазоны при 5°.
+Coastal B достиг 79/79 строк private atlas без timing miss.
+В горячем seal C3 p95 1 мкс и 964 Б на кадр. Общее
+подготовление пары p95 2,944 мс, включая проверку
+покрытия и retained диапазонов. 368 кадров начали запись
+пары. Все исчерпали 3,5 мс на запись тысяч оставшихся
+stock calls. Наблюдались 367 подтверждённых отказов
+до отправки и один pending при завершении. Передача
+пары на GPU и её бюджет пока не подтверждены.
+Наблюдатель atlas физически связал 262 из 263 GPU jobs
+с timestamp receipts, union 128,750592 мс за весь
+прогон. Загрузка receiver table и selection составила
+3 850 752 и 2 944 Б. Время самих queue writes неизвестно.
+[Native cases](../../../artifacts/lighting/integration-base/release-ceb6740280da1d4278f1a8f2031eb50cbc17b039/retention-quality-261123-110233-985/exits.json) ·
+[Atomic pass](../../../artifacts/lighting/integration-base/release-ceb6740280da1d4278f1a8f2031eb50cbc17b039/retention-quality-261123-110233-985/atomic-overlay/atomic-overlay.json) ·
+[Atlas](../../../artifacts/lighting/integration-base/release-ceb6740280da1d4278f1a8f2031eb50cbc17b039/retention-quality-261123-110233-985/atlas-attribution/atlas-attribution.json).
+
+Одиннадцать spot запусков `ceb6740` завершились штатно.
+Левый и правый one-plane выбрали западный и восточный
+свет соответственно. D32 backing содержал 2/3/4
+слоя у zero/one/two. Portal сменил room root и создал
+новый экземпляр источника после readmission. Fog
+удержал выбранного донора. Проверка подготовленного
+shared pass выявила обход `ViewLightEntities`,
+который содержит только directional views. `8f585c8`
+связывает фактического владельца shared spot view.
+Контроль изображения при EV100 8 опустил медиану зон
+до двух кодов luma. Нужен повтор с независимой
+литой областью и сохранением порога контраста.
+[Native spot](../../../artifacts/lighting/integration-base/release-ceb6740280da1d4278f1a8f2031eb50cbc17b039/local-spot-native/exits.json).
+
+В рабочую ветку перенесены `a12f820` (проверка loose,
+pack и paged skin), `6118df5` (баланс AO на восьми
+физически подтверждённых DLAA фазах), `1030129`
+(те же stock mesh и mip в sparse D32 для spruce и oak),
+`95ab137`–`238d66d` (физическая отправка stock mirror
+и pinned A/B) и `4585429` (opt-in spot fade после
+подтверждённой записи конкретной карты). Все варианты
+требуют native проверки. Для плотной пары C2/C3
+следующий участок — сократить обработку retained draw
+без изменения её текущего покрытия и временного лимита.
+
+Skinned GI на `ceb6740` прошёл все 36 запусков ABBA.
+Loose и pack дали одинаковый RGB вклад (9, 9, 7)
+при свободном пути и (2, 3, 3) при пересечении
+envelope. В paged все восемь DLAA фаз сохранили
+0,022217–0,022888 linear HDR при свободном пути и
+0,005249–0,005493 при пересечении. Измеренный вклад
+донора 34,97–35,34 при независимом прогнозе 34,97.
+Во всех layouts три жёстких продукта и 36
+треугольников остаются в AS, skinned размещение
+даёт одну область unknown. Это доказательство
+консервативного покрытия и остаточного вклада.
+Трассировка деформированных треугольников ещё открыта.
+[Native skin](../../../artifacts/lighting/integration-base/release-ceb6740280da1d4278f1a8f2031eb50cbc17b039/skin-native/comparison.json).
