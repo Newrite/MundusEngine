@@ -3,7 +3,7 @@
 use super::{
     super::{
         tile_coverage::WorldBounds,
-        tile_payload::{CasterGeometry, PreparedShadowPage},
+        tile_payload::{CasterAlpha, CasterGeometry, PreparedShadowPage},
         tile_receiver::ReceiverTable,
         tile_upload::CasterArena,
     },
@@ -13,11 +13,12 @@ use crate::{
     config::CookedShadowReceiver,
     geometry::MeshStream,
     stream::{CookedShadowLease, CookedShadowMember, Stream},
+    texture::TextureStream,
 };
 use bevy::{
     app::SubApp,
     camera::visibility::RenderLayers,
-    light::NotShadowCaster,
+    ecs::world::EntityRef,
     pbr::{
         CoveredShadowCasters, PlanarWaterCapture, PlanarWaterReceiver, ShadowOverlayView,
         StaticMeshInstances, StaticShadowDepthGeneration, StaticShadowSeed, ViewLightEntities,
@@ -44,6 +45,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "tile_runtime_authority.rs"]
+mod authority;
+
+use authority::{Authority, Writer, Writers};
+
 pub(super) fn install(render: &mut SubApp, policy: CookedShadowReceiver) {
     render
         .insert_resource(Early {
@@ -55,10 +61,15 @@ pub(super) fn install(render: &mut SubApp, policy: CookedShadowReceiver) {
             room_layers: RenderLayers::none(),
             draft: None,
             ready: None,
+            authority: Authority::default(),
+            writers: Writers::default(),
             last_result: None,
         })
         .add_systems(RenderStartup, prepare_pipeline)
-        .add_systems(ExtractSchedule, collect.after(super::extract))
+        .add_systems(
+            ExtractSchedule,
+            (authority::check, collect).chain().after(super::extract),
+        )
         .add_systems(Render, choose.in_set(RenderSystems::PrepareViews));
 }
 
@@ -72,6 +83,8 @@ struct Early {
     room_layers: RenderLayers,
     draft: Option<Draft>,
     ready: Option<Arc<CoveredShadowCasters>>,
+    authority: Authority,
+    writers: Writers,
     last_result: Option<Result<bool, &'static str>>,
 }
 
@@ -79,46 +92,41 @@ struct Draft {
     after: Option<PlacementPageId>,
     page: Option<Page>,
     casters: CoveredShadowCasters,
+    writers: Writers,
     poses: u64,
     started: Instant,
 }
 
 struct Page {
     id: PlacementPageId,
+    root: Entity,
     owner: Weak<CookedShadowLease>,
     offset: Option<usize>,
     groups: BTreeMap<Entity, Group>,
 }
 
 struct Group {
-    render: Entity,
-    slot: usize,
+    writer: Writer,
+    alpha: CasterAlpha,
     members: u32,
     confirmed: u32,
-    material: AssetId<StandardMaterial>,
-    valid: bool,
 }
-
-type Placements = (
-    &'static RenderEntity,
-    &'static Mesh3d,
-    &'static MeshMaterial3d<StandardMaterial>,
-    &'static GlobalTransform,
-    &'static ChildOf,
-    &'static RenderLayers,
-    Option<&'static StaticMeshInstances>,
-);
 
 fn collect(
     stream: Extract<Res<Stream>>,
     geometry: Extract<Res<MeshStream>>,
-    meshes: Extract<Query<Placements, Without<NotShadowCaster>>>,
+    entities: Extract<Query<EntityRef>>,
+    materials: Extract<Res<Assets<StandardMaterial>>>,
+    textures: Extract<Option<Res<TextureStream>>>,
     upload: Res<Upload>,
     mut early: ResMut<Early>,
 ) {
     let inputs = (|| {
         let arena = upload.resident.as_ref()?;
         let scene = upload.wanted.as_ref()?;
+        if !early.authority.current(&scene.placements, scene.room) {
+            return None;
+        }
         let eye = upload.eye?;
         let generation = upload.producer.as_ref()?.identity().0;
         let space = &scene.placements.space().id;
@@ -141,17 +149,31 @@ fn collect(
             after: None,
             page: None,
             casters: CoveredShadowCasters::default(),
+            writers: Writers::default(),
             poses: 0,
             started: Instant::now(),
         });
     }
     let budget = Duration::from_micros(u64::from(early.policy.membership_budget_us.get()));
     // Bound both the pending ordered groups and the final shared hash map.
-    let per_group = 3 * (size_of::<Group>() + size_of::<MainEntity>() + 2 * size_of::<Entity>());
+    // Retain both the submitted registry and pending replacement during a revision.
+    let per_group = 6 * (size_of::<Group>() + size_of::<MainEntity>() + 2 * size_of::<Entity>());
     let limit = u64::from(upload.settings.packet_bytes.get()).saturating_sub(arena.packet_bytes())
         / per_group as u64;
     let start = Instant::now();
     let layers = early.room_layers.clone();
+    if !entities
+        .get(room)
+        .is_ok_and(|root| authority::root_current(root, None))
+    {
+        early
+            .authority
+            .revoke("authored room root moved or was hidden");
+        early.ready = None;
+        early.draft = None;
+        return;
+    }
+    let current_image = |slot| textures.as_ref()?.confirmed_tail(slot).map(|(id, _, _)| id);
     let Some(draft) = &mut early.draft else {
         return;
     };
@@ -168,29 +190,91 @@ fn collect(
             if let Some(offset) = page.offset {
                 if let Some(member) = owner.member(offset) {
                     let remaining = limit.saturating_sub(draft.casters.len() as u64);
-                    page.verify(
-                        member, packet, arena, &geometry, &meshes, room, &layers, remaining,
-                    );
+                    if !page.groups.contains_key(&member.entity)
+                        && page.groups.len() as u64 >= remaining
+                    {
+                        early.draft = None;
+                        warn!("complete authored C3 writer proof exceeded its packet allowance");
+                        return;
+                    }
+                    if !page.verify(
+                        member,
+                        packet,
+                        arena,
+                        &geometry,
+                        &entities,
+                        &layers,
+                        &materials,
+                        current_image,
+                    ) {
+                        early
+                            .authority
+                            .revoke("a resident writer no longer matches its authored membership");
+                        early.ready = None;
+                        early.draft = None;
+                        return;
+                    }
                     page.offset = Some(offset + 1);
                 } else {
                     page.offset = None;
                 }
             } else if let Some((main, group)) = page.groups.pop_first() {
-                if group.valid && group.confirmed == group.members {
-                    if draft.casters.insert(main.into(), group.render).is_some() {
-                        early.draft = None;
-                        warn!("authored C3 group appears in multiple current placement pages");
-                        return;
-                    }
-                    draft.poses += u64::from(group.members);
+                let material = group.writer.material;
+                // A large page can span frames between the last member and
+                // sealing the group. Recheck before adding it to the watcher.
+                let current = entities.get(main).is_ok_and(|entity| {
+                    group.writer.matches(entity, &layers, |mesh| {
+                        authority::authored_mesh(&geometry, group.writer.slot, mesh)
+                    })
+                }) && materials.get(material).is_some_and(|material| {
+                    authority::authored_material(group.alpha, material, current_image)
+                });
+                if !current
+                    || group.confirmed != group.members
+                    || draft
+                        .casters
+                        .insert(main.into(), group.writer.render)
+                        .is_some()
+                    || draft
+                        .writers
+                        .materials
+                        .insert(material, group.alpha)
+                        .is_some_and(|old| old != group.alpha)
+                {
+                    early
+                        .authority
+                        .revoke("a resident writer has incomplete or ambiguous membership");
+                    early.ready = None;
+                    early.draft = None;
+                    return;
                 }
+                draft.poses += u64::from(group.members);
+                draft.writers.draws.insert(main, group.writer);
             } else {
                 draft.page = None;
             }
         } else if let Some(id) = pages.next_page(draft.after) {
             draft.after = Some(id);
-            draft.page = pages.ready_page(id).map(|page| Page {
+            let Some(page) = pages.ready_page(id) else {
+                early.draft = None;
+                return; // A live page has not joined the current renderer owner yet.
+            };
+            let root = page.root();
+            if !entities
+                .get(root)
+                .is_ok_and(|root| authority::root_current(root, Some(room)))
+            {
+                early
+                    .authority
+                    .revoke("authored page root moved or was hidden");
+                early.ready = None;
+                early.draft = None;
+                return;
+            }
+            draft.writers.pages.insert(root, id);
+            draft.page = Some(Page {
                 id,
+                root,
                 owner: page.lease(),
                 offset: Some(0),
                 groups: BTreeMap::new(),
@@ -210,6 +294,7 @@ fn collect(
                     membership_wall_us = draft.started.elapsed().as_micros() as u64,
                     "complete authored C3 current placement membership"
                 );
+                early.writers = draft.writers;
                 early.ready = Some(Arc::new(casters));
             }
             return;
@@ -224,60 +309,71 @@ impl Page {
         packet: &PreparedShadowPage,
         arena: &CasterArena,
         geometry: &MeshStream,
-        meshes: &Query<Placements, Without<NotShadowCaster>>,
-        room: Entity,
+        entities: &Query<EntityRef>,
         layers: &RenderLayers,
-        remaining: u64,
-    ) {
+        materials: &Assets<StandardMaterial>,
+        current_image: impl FnOnce(usize) -> Option<AssetId<Image>>,
+    ) -> bool {
         let Some((key, pose)) = packet.caster(member.ordinal) else {
-            return;
+            return false;
         };
         let CasterGeometry::Mesh(slot) = key.geometry else {
-            return;
+            return false;
         };
-        let Ok((render, mesh, material, transform, parent, render_layers, instances)) =
-            meshes.get(member.entity)
-        else {
-            return;
+        let Ok(entity) = entities.get(member.entity) else {
+            return false;
         };
-        if !self.groups.contains_key(&member.entity) && self.groups.len() as u64 >= remaining {
-            return;
-        }
+        let Some(render) = entity.get::<RenderEntity>() else {
+            return false;
+        };
+        let instances = entity.get::<StaticMeshInstances>();
+        let affine = crate::transform(pose).compute_affine();
         let group = self.groups.entry(member.entity).or_insert_with(|| Group {
-            render: render.id(),
-            slot,
+            writer: Writer {
+                page: self.id,
+                parent: self.root,
+                material: member.material,
+                slot,
+                render: render.id(),
+                pose: if instances.is_some() {
+                    bevy::math::Affine3A::IDENTITY
+                } else {
+                    affine
+                },
+                instances: instances.map(StaticMeshInstances::pose_lifetime),
+            },
+            alpha: key.alpha,
             members: member.num_members,
             confirmed: 0,
-            material: member.material,
-            valid: geometry
-                .spatial_lods(slot)
-                .handles()
-                .into_iter()
-                .flatten()
-                .any(|id| id == mesh.id()),
         });
-        let affine = crate::transform(pose).compute_affine();
-        group.valid &= group.render == render.id()
-            && group.slot == slot
+        if group.confirmed == 0
+            && !materials
+                .get(group.writer.material)
+                .is_some_and(|material| {
+                    authority::authored_material(group.alpha, material, current_image)
+                })
+        {
+            return false;
+        }
+        let valid = group.writer.matches(entity, layers, |id| {
+            authority::authored_mesh(geometry, slot, id)
+        }) && group.writer.slot == slot
+            && group.alpha == key.alpha
             && group.members == member.num_members
-            && group.material == material.id()
-            && group.material == member.material
-            && parent.parent() == room
-            && render_layers == layers
+            && group.writer.material == member.material
             && member.record.marker.is_none()
             && arena.source.caster_key(&member.record.base) == Some(key)
             && pose == member.record.pose
             && affine.matrix3.determinant() > 0.
-            && if let Some(instances) = instances {
-                transform.affine() == bevy::math::Affine3A::IDENTITY
-                    && instances.transforms().len() == group.members as usize
-                    && instances.transforms().get(group.confirmed as usize) == Some(&affine)
-            } else {
-                group.members == 1 && group.confirmed == 0 && transform.affine() == affine
+            && match instances {
+                Some(instances) => {
+                    instances.transforms().len() == group.members as usize
+                        && instances.transforms().get(group.confirmed as usize) == Some(&affine)
+                }
+                None => group.members == 1 && group.confirmed == 0,
             };
-        if group.valid {
-            group.confirmed += 1;
-        }
+        group.confirmed += u32::from(valid);
+        valid
     }
 }
 
@@ -369,6 +465,16 @@ fn prepare(
     ) else {
         return Err("whole authored atlas producer or scene is pending");
     };
+    if !early.authority.current(&scene.placements, scene.room) {
+        return Err("whole authored writer source is no longer current");
+    }
+    if !world
+        .resource::<RenderDevice>()
+        .features()
+        .contains(wgpu::Features::DEPTH_CLIP_CONTROL)
+    {
+        return Err("complete source requires hardware directional unclipped depth");
+    }
     if upload.current_rays != Some(rays) {
         return Err("authored sun differs from the rasterized atlas");
     }

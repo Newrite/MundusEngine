@@ -72,6 +72,21 @@ impl Stream {
     }
 
     /// Register this exact ready draw lifetime before exposing its raster bindings.
+    /// Page identity is independent of the current view's ready phase.
+    pub(crate) fn packed_shadow_page_root(
+        &self,
+        source: &Arc<PlacementPages>,
+        room: Entity,
+        page: PlacementPageId,
+    ) -> Option<Entity> {
+        let owner = self.resident.get(&source.space().id)?;
+        let pages = owner.pages.as_ref()?;
+        if owner.root != room || !Arc::ptr_eq(&pages.source, source) {
+            return None;
+        }
+        Some(pages.resident.get(&page)?.draws.root)
+    }
+
     pub(crate) fn watch_ray_page(
         &mut self,
         space: &str,
@@ -93,9 +108,12 @@ impl Stream {
             return None;
         }
         Some(RayDraw {
-            exact_lod0: page.draws.ray_watch.proof.as_ref().is_some_and(|ticket| {
-                ticket.ready() && ticket.exact_lod0.get() == Some(&true)
-            }),
+            exact_lod0: page
+                .draws
+                .ray_watch
+                .proof
+                .as_ref()
+                .is_some_and(|ticket| ticket.ready() && ticket.exact_lod0.get() == Some(&true)),
             textures: &page.draws.texture_bindings,
             mask_material: page
                 .draws
@@ -149,6 +167,10 @@ impl Drop for CookedShadowLease {
 }
 
 impl CookedShadowPage<'_> {
+    pub(crate) fn root(&self) -> Entity {
+        self.0.draws.root
+    }
+
     pub fn lease(&self) -> Weak<CookedShadowLease> {
         Arc::downgrade(
             self.0
@@ -972,6 +994,9 @@ fn publish_page(
     else {
         return false;
     };
+    // A new live page must invalidate whole-atlas writer authority even
+    // while its stock commands are still reaching Ready.
+    pages.note_shadow_ready();
     let previous = pages.resident.insert(
         id,
         PageDraws {
