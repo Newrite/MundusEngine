@@ -198,7 +198,7 @@ pub fn build_caster_upload(
         let selected =
             MaskedTileProfile::resolve(&source, profile).ok_or(ArenaError::UnavailableCaster)?;
         (source, Some(selected))
-    } else if let Some(casters) = opaque {
+    } else if let Some(casters) = &opaque {
         (source.only_opaque_meshes(casters), None)
     } else {
         (source, None)
@@ -239,7 +239,13 @@ pub fn build_caster_upload(
         }
         let id = descriptor.id;
         let request = payloads.request(id).ok_or(ArenaError::UnavailableCaster)?;
-        let packet = source.prepare(request, limits.body_bytes, packet_limit)?;
+        let packet = if let (Some(casters), None) = (&opaque, &masked) {
+            source.prepare_with(request, limits.body_bytes, packet_limit, |records| {
+                Some((casters.batch_ordinals)(records))
+            })?
+        } else {
+            source.prepare(request, limits.body_bytes, packet_limit)?
+        };
         if packet.unresolved != 0 {
             return Err(ArenaError::UnavailableCaster);
         }
@@ -471,6 +477,114 @@ fn vec_with_capacity(bytes: u64) -> Result<Vec<u8>, ArenaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_arena_writers_match_the_packed_page_batch_plan() {
+        use crate::{SceneIndex, stream::BatchPlan};
+        use mundus_vfs::{Mount, Vfs, publish};
+        use mundus_world::{CookOptions, Placement, Pose, SpaceScene, WORLD_INDEX_KEY, WorldIndex};
+        use std::{fs, num::NonZeroU32, path::Path};
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
+        let world = WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let space = "courtyard";
+        let scene_key = &world.space(space).unwrap().scene;
+        let mut scene = SpaceScene::from_bytes(&source.read(scene_key).unwrap()).unwrap();
+        let poses = [0., 1., 9.].map(|x| Pose {
+            translation: [x, 1., 3.],
+            ..Pose::IDENTITY
+        });
+        scene.placements = poses
+            .into_iter()
+            .enumerate()
+            .map(|(n, pose)| Placement {
+                id: format!("sculpture-{n}"),
+                base: "sculpture".into(),
+                pose,
+                marker: None,
+                origin: None,
+            })
+            .collect();
+        let scratch = tempfile::tempdir().unwrap();
+        let loose = scratch.path().join("loose");
+        CookOptions {
+            placement_pages: true,
+        }
+        .cook_to(
+            |key| {
+                if key == scene_key.as_str() {
+                    Ok(serde_json::to_vec(&scene).unwrap())
+                } else {
+                    source.read(key)
+                }
+            },
+            |key, bytes| {
+                let path = loose.join(key);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, bytes)
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let pack = scratch.path().join("pack");
+        let cooked = Vfs::new(vec![
+            Mount::loose(&fixture).unwrap(),
+            Mount::loose(&loose).unwrap(),
+        ]);
+        publish(&cooked, &pack).unwrap();
+        let source =
+            ShadowPageSource::open(Vfs::new(vec![Mount::packed(&pack).unwrap()]), space).unwrap();
+        let placements = source.placements();
+        let index = SceneIndex::new(placements.source().1.clone());
+        let id = placements.pages()[0].id;
+        let grid = Arc::new(TileGrid::new([0., -1., 0.], 1., 128, 1024).unwrap());
+        let limit = 2 << 20;
+        let mut unfiltered = source.catalog(grid.clone(), 3, 1024, limit).unwrap();
+        let packet = source
+            .prepare(unfiltered.request(id).unwrap(), limit, limit)
+            .unwrap();
+        assert_eq!(&*packet.poses, &poses);
+        unfiltered.publish(packet).unwrap();
+
+        let batch_ordinals = |records: &[Placement]| {
+            BatchPlan::build(
+                records,
+                &index.0,
+                &index.2,
+                placements.space().bounds.min,
+                NonZeroU32::new(8).unwrap(),
+                256,
+                limit,
+            )
+            .into_ordinals()
+        };
+        let arena = build_caster_upload(
+            placements.clone(),
+            grid,
+            3,
+            ArenaLimits {
+                body_bytes: limit,
+                packet_bytes: limit,
+                tile_links: 1024,
+            },
+            &[],
+            Some(OpaqueCasters {
+                mesh_ids: &["sculpture".into()],
+                pages: Some([id.cell, id.cell]),
+                batch_ordinals: &batch_ordinals,
+            }),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let packet = arena.payloads.current_payload(id).unwrap();
+        assert_eq!(arena.pose_count, 2);
+        assert_eq!(arena.pages[&id].pose_count, 2);
+        assert_eq!(packet.caster(0).unwrap().1, poses[0]);
+        assert_eq!(packet.caster(1).unwrap().1, poses[1]);
+        assert!(packet.caster(2).is_none());
+    }
 
     #[test]
     fn alpha_receipts_bind_exact_non_square_window_and_bytes() {

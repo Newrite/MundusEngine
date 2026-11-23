@@ -6,8 +6,8 @@ use super::{
 };
 use mundus_vfs::{RangeRead, Vfs};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, MeshGeometry, MipTail, PlacementPage, PlacementPageId, PlacementPages,
-    Pose, TextureLayout, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    BaseAlpha, BaseGeometry, MeshGeometry, MipTail, Placement, PlacementPage, PlacementPageId,
+    PlacementPages, Pose, TextureLayout, WORLD_INDEX_KEY, WorldError, WorldIndex,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -67,6 +67,7 @@ pub struct ShadowPageSource {
 pub(super) struct OpaqueCasters<'a> {
     pub mesh_ids: &'a [String],
     pub pages: Option<[[i128; 2]; 2]>,
+    pub batch_ordinals: &'a dyn Fn(&[Placement]) -> Vec<Option<usize>>,
 }
 
 struct OpaqueCasterSlots {
@@ -167,7 +168,7 @@ impl ShadowPageSource {
         })
     }
 
-    pub(super) fn only_opaque_meshes(mut self, caster: OpaqueCasters<'_>) -> Self {
+    pub(super) fn only_opaque_meshes(mut self, caster: &OpaqueCasters<'_>) -> Self {
         let meshes = self
             .world
             .meshes
@@ -355,6 +356,16 @@ impl ShadowPageSource {
         read_limit: u64,
         packet_limit: u64,
     ) -> Result<PreparedShadowPage, PayloadError> {
+        self.prepare_with(request, read_limit, packet_limit, |_| None)
+    }
+
+    pub(super) fn prepare_with(
+        &self,
+        request: PayloadRequest,
+        read_limit: u64,
+        packet_limit: u64,
+        batch_ordinals: impl FnOnce(&[Placement]) -> Option<Vec<Option<usize>>>,
+    ) -> Result<PreparedShadowPage, PayloadError> {
         if !Arc::ptr_eq(&request.source, &self.identity) {
             return Err(PayloadError::StalePage);
         }
@@ -389,6 +400,7 @@ impl ShadowPageSource {
         } else {
             None
         };
+        let batch_ordinals = batch_ordinals(&records);
         let mut items = Vec::with_capacity(records.len());
         let mut slots = vec![u32::MAX; records.len()].into_boxed_slice();
         let mut unresolved = 0;
@@ -406,7 +418,12 @@ impl ShadowPageSource {
                 .bases
                 .get(&record.base)
                 .ok_or(PayloadError::InvalidDescriptor)?;
-            if let Some(key) = key.filter(|&key| self.includes(key) && record.marker.is_none()) {
+            let batched = batch_ordinals
+                .as_ref()
+                .is_none_or(|ordinals| ordinals.get(ordinal).is_some_and(Option::is_some));
+            if let Some(key) =
+                key.filter(|&key| self.includes(key) && record.marker.is_none() && batched)
+            {
                 items.push((key, record.pose, ordinal));
             } else if self.opaque.is_none() {
                 unresolved += 1;

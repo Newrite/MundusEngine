@@ -62,6 +62,7 @@ mod authoring;
 #[cfg(test)]
 pub(crate) use authoring::tests::{test_app as test_editor_app, until as wait_for_editor_stream};
 mod batches;
+pub(crate) use batches::BatchPlan;
 mod deferred;
 mod draw_lod;
 #[cfg(test)]
@@ -2315,7 +2316,7 @@ pub fn stream_spaces(
                     })
                     .map(|mut room| {
                         room.static_batches = batches::BatchPlan::build(
-                            &room.placements,
+                            &room.placements.records,
                             &index,
                             &slots,
                             space.bounds.min,

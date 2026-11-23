@@ -1,6 +1,6 @@
 use std::num::NonZeroU32;
 
-use super::{AlphaKey, PreparedPlacements};
+use super::AlphaKey;
 use crate::{ModelSlots, texture::SubjectBounds, transform};
 use bevy::{
     camera::primitives::Aabb,
@@ -8,13 +8,13 @@ use bevy::{
     pbr::StaticMeshInstances,
     prelude::*,
 };
-use mundus_world::{BaseAlpha, BaseGeometry, Bounds, WorldIndex};
+use mundus_world::{BaseAlpha, BaseGeometry, Bounds, Placement, WorldIndex};
 
 #[derive(Default)]
-pub(super) struct BatchPlan {
-    pub groups: Vec<Batch>,
-    pub by_ordinal: Vec<Option<usize>>,
-    pub reserved_bytes: u64,
+pub(crate) struct BatchPlan {
+    pub(super) groups: Vec<Batch>,
+    pub(super) by_ordinal: Vec<Option<usize>>,
+    pub(super) reserved_bytes: u64,
 }
 
 pub(super) struct Batch {
@@ -62,8 +62,8 @@ struct Key {
 }
 
 impl BatchPlan {
-    pub fn build(
-        placements: &PreparedPlacements,
+    pub(crate) fn build(
+        records: &[Placement],
         world: &WorldIndex,
         slots: &ModelSlots,
         origin: [f32; 3],
@@ -81,8 +81,7 @@ impl BatchPlan {
         let _zone = info_span!("streaming.worker.static_mesh_batches").entered();
         let cell_meters = f64::from(cell_meters.get());
         let mut candidates = Vec::new();
-        for (ordinal, p) in placements.records.iter().enumerate() {
-            let subject = placements.index.subject(ordinal);
+        for (ordinal, p) in records.iter().enumerate() {
             let base_slot = slots.bases[&p.base];
             let base = &world.base_objects[base_slot];
             let alpha = match base.alpha {
@@ -90,9 +89,17 @@ impl BatchPlan {
                 BaseAlpha::Mask { cutoff } => AlphaKey::Mask(cutoff.to_bits()),
                 BaseAlpha::Blend { .. } => continue,
             };
-            let geometry = match subject.mesh {
-                Some(mesh) if world.meshes[mesh].skin.is_none() => BatchGeometry::Mesh(mesh),
-                None if matches!(alpha, AlphaKey::Mask(_)) => BatchGeometry::Primitive(base_slot),
+            let geometry = match &base.geometry {
+                BaseGeometry::Mesh { mesh } => {
+                    let slot = slots.meshes[mesh];
+                    if world.meshes[slot].skin.is_some() {
+                        continue;
+                    }
+                    BatchGeometry::Mesh(slot)
+                }
+                BaseGeometry::Primitive { .. } if matches!(alpha, AlphaKey::Mask(_)) => {
+                    BatchGeometry::Primitive(base_slot)
+                }
                 _ => continue,
             };
             let cell = std::array::from_fn(|i| {
@@ -110,7 +117,10 @@ impl BatchPlan {
                     alpha,
                     geometry,
                     color: base.color.map(f32::to_bits),
-                    texture: subject.texture,
+                    texture: base
+                        .base_color_texture
+                        .as_ref()
+                        .map(|id| slots.textures[id]),
                     cell: cell.map(|x| x as i64),
                 },
                 ordinal,
@@ -131,7 +141,7 @@ impl BatchPlan {
                 let chunk = &chunk[..count];
                 let poses: Vec<_> = chunk
                     .iter()
-                    .map(|(_, i)| transform(placements.records[*i].pose).compute_affine())
+                    .map(|(_, i)| transform(records[*i].pose).compute_affine())
                     .collect();
                 let geometry = chunk[0].0.geometry;
                 let Some((bounds, max_member_widths)) =
@@ -143,7 +153,7 @@ impl BatchPlan {
                     continue;
                 };
                 if plan.by_ordinal.is_empty() {
-                    plan.by_ordinal.resize(placements.records.len(), None);
+                    plan.by_ordinal.resize(records.len(), None);
                 }
                 for (_, ordinal) in chunk {
                     plan.by_ordinal[*ordinal] = Some(plan.groups.len());
@@ -164,6 +174,10 @@ impl BatchPlan {
             device_capacity,
         );
         plan
+    }
+
+    pub(crate) fn into_ordinals(self) -> Vec<Option<usize>> {
+        self.by_ordinal
     }
 }
 
@@ -223,8 +237,10 @@ fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<(Aabb, Vec3)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SceneIndex, config::DEFAULT_STATIC_MESH_BATCH_CELL_METERS};
-    use mundus_world::{Placement, Pose, Primitive};
+    use crate::{
+        SceneIndex, config::DEFAULT_STATIC_MESH_BATCH_CELL_METERS, stream::PreparedPlacements,
+    };
+    use mundus_world::{Pose, Primitive};
     use std::{collections::BTreeMap, sync::Arc};
 
     #[test]
@@ -366,7 +382,7 @@ mod tests {
         let stride = StaticMeshInstances::instance_stride();
         let build = |cap, bytes| {
             BatchPlan::build(
-                &placements,
+                &placements.records,
                 &index.0,
                 &index.2,
                 origin,
