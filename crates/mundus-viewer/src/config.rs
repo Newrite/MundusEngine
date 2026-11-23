@@ -413,6 +413,7 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub paired_mask_pipeline_at_draw: bool,
     pub cooked_upload: Option<CookedShadowUpload>,
+    pub cooked_restore: Option<CookedShadowRestore>,
 }
 
 impl StaticShadowLod {
@@ -437,6 +438,16 @@ pub struct CookedShadowUpload {
     pub upload_in_flight_bytes: NonZeroU32,
     pub upload_budget_us: NonZeroU32,
     pub raster: Option<CookedShadowRaster>,
+}
+
+/// Offline native restoration of the static atlas before consumer integration.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookedShadowRestore {
+    pub pack: std::path::PathBuf,
+    pub catalog_bytes: NonZeroU64,
+    pub read_bytes: NonZeroU64,
+    pub staging_bytes: NonZeroU64,
 }
 
 /// Measured upper bounds for private directional tile raster work.
@@ -848,6 +859,13 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if let Some(restore) = &lod.cooked_restore
+                && (restore.pack.as_os_str().is_empty()
+                    || !lod.cooked_upload.and_then(|upload| upload.raster)
+                        .is_some_and(|raster| raster.receiver.is_none()))
+            {
+                return Err("cooked shadow restore requires an isolated pack and the cooked raster layout without a receiver override".into());
+            }
             if let Some(upload) = lod.cooked_upload
                 && (!upload.texel_meters.is_finite()
                     || upload.texel_meters <= 0.

@@ -190,6 +190,16 @@ impl PackedTileProducer {
         (self.generation, self.atlas.texture_id())
     }
 
+    pub(super) fn atlas_for_export(&self) -> Option<Result<&StaticTileAtlas, &'static str>> {
+        self.reported.then(|| {
+            if self.denied != 0 {
+                Err("the native producer did not publish every requested tile")
+            } else {
+                Ok(&self.atlas)
+            }
+        })
+    }
+
     pub fn receiver(
         &mut self,
         footprint: &ReceiverFootprint<'_>,

@@ -5,19 +5,23 @@ use super::{
     tile_arena::{ArenaError, ArenaLimits, CasterArenaUpload, build_caster_upload},
     tile_atlas_gpu::TileCapture,
     tile_coverage::TileGrid,
+    tile_export::Export,
     tile_producer::PackedTileProducer,
     tile_transfer::WriteBudget,
     tile_upload::{ArenaUploader, CasterArena},
 };
 use crate::{Pilot, config::CookedShadowUpload, stream::Stream};
 use bevy::{
+    app::SubApp,
     core_pipeline::{Core3d, Core3dSystems},
     diagnostic::FrameCount,
+    pbr::ExtractedDirectionalLight,
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         diagnostic::RawGpuPassSpans,
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+        sync_world::MainEntity,
         view::ExtractedView,
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -479,5 +483,44 @@ fn private_raster(
             camera: view.retained_view_entity.main_entity.id().to_bits(),
         });
         producer.raster(&mut ctx, arena, lane.submission, capture);
+    }
+}
+
+pub(super) fn install_export(render: &mut SubApp) {
+    render.add_systems(
+        Core3d,
+        export_completed
+            .after(private_raster)
+            .before(Core3dSystems::MainPass),
+    );
+}
+
+fn export_completed(
+    eye: ViewQuery<&ExtractedView>,
+    upload: Res<Upload>,
+    mut export: ResMut<Export>,
+    lights: Query<(&MainEntity, &ExtractedDirectionalLight)>,
+    mut ctx: RenderContext,
+) {
+    let view = eye.into_inner();
+    if upload.eye != Some(view.retained_view_entity.main_entity.id())
+        || view.retained_view_entity.auxiliary_entity.is_some()
+    {
+        return;
+    }
+    let light = lights.iter().find_map(|(entity, light)| {
+        let rays = (light.transform.rotation() * Vec3::NEG_Z)
+            .to_array()
+            .map(f32::to_bits);
+        (upload.sun == Some(entity.id())
+            && light.shadow_maps_enabled
+            && upload.projected_rays == Some(rays))
+        .then_some(light)
+    });
+    if let (Some(producer), Some(arena), Some(light)) = (&upload.producer, &upload.resident, light)
+    {
+        export.step(&mut ctx, producer, arena, light);
+    } else {
+        export.stale();
     }
 }
