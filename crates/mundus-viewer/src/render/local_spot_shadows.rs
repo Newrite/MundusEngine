@@ -14,7 +14,8 @@ use bevy::{
     light::{DirectionalLightShadowMap, SimulationLightSystems},
     pbr::{
         CORE_3D_SHADOW_MAP_FORMAT, LightEntity, MAX_CASCADES_PER_LIGHT, MAX_DIRECTIONAL_LIGHTS,
-        ShadowView, SunVolumetricFog, ViewLightEntities, ViewShadowBindings,
+        ShadowView, SpotShadowFade, SpotShadowFades, SunVolumetricFog, ViewLightEntities,
+        ViewShadowBindings,
     },
     prelude::*,
     render::{
@@ -38,17 +39,72 @@ use crate::{
 pub(crate) struct ManagedSpot;
 
 #[derive(Resource)]
-struct Policy {
+pub(crate) struct Policy {
     active: BTreeMap<Entity, Lease>,
+    requested: BTreeMap<Entity, Entity>,
     scan: Option<Scan>,
     debt: Duration,
     reported: Option<(Availability, u64, usize)>,
 }
 
-#[derive(Clone, Copy)]
 struct Lease {
     owner: Entity,
     since: Instant,
+    fade: Option<Fade>,
+}
+
+struct Fade {
+    gpu: SpotShadowFade,
+    motion: FadeMotion,
+}
+
+struct FadeMotion {
+    desired: bool,
+    opacity: f64,
+    write: Option<u64>,
+    sampled_at: Instant,
+}
+
+impl FadeMotion {
+    fn entering(now: Instant) -> Self {
+        Self {
+            desired: true,
+            opacity: 0.0,
+            write: None,
+            sampled_at: now,
+        }
+    }
+
+    fn advance(&mut self, desired: bool, write: Option<u64>, now: Instant, duration: Duration) {
+        let dt = now.saturating_duration_since(self.sampled_at);
+        self.sampled_at = now;
+        if desired && write != self.write {
+            self.opacity = 0.0;
+        } else if desired == self.desired {
+            let step = dt.as_secs_f64() / duration.as_secs_f64();
+            if !desired {
+                self.opacity = (self.opacity - step).max(0.0);
+            } else if write.is_some() {
+                self.opacity = (self.opacity + step).min(1.0);
+            }
+        }
+        self.desired = desired;
+        self.write = write;
+    }
+
+    fn visibility(&self) -> u8 {
+        (self.opacity * f64::from(u8::MAX)).round() as u8
+    }
+}
+
+impl Policy {
+    // Unmanaged spots and stock admissions still use normal fog eligibility.
+    pub(super) fn spot_can_supply_fog(&self, entity: Entity) -> bool {
+        self.active
+            .get(&entity)
+            .and_then(|lease| lease.fade.as_ref())
+            .is_none_or(|fade| fade.motion.desired && fade.gpu.completed_revision().is_some())
+    }
 }
 
 #[derive(Clone)]
@@ -97,6 +153,7 @@ pub(crate) fn install(app: &mut App, config: LocalSpotShadows) {
     app.insert_resource(config)
         .insert_resource(Policy {
             active: BTreeMap::new(),
+            requested: BTreeMap::new(),
             scan: None,
             debt: Duration::ZERO,
             reported: None,
@@ -109,15 +166,18 @@ pub(crate) fn install(app: &mut App, config: LocalSpotShadows) {
                 .after(VisibilitySystems::VisibilityPropagate)
                 .before(SimulationLightSystems::AssignLightsToClusters),
         );
-    if config.receipts
-        && let Some(render) = app.get_sub_app_mut(RenderApp)
-    {
-        render.add_systems(
-            Render,
-            observe_prepared
-                .after(RenderSystems::Prepare)
-                .before(RenderSystems::Render),
-        );
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        if config.fade_ms != 0 {
+            render.insert_resource(SpotShadowFades);
+        }
+        if config.receipts {
+            render.add_systems(
+                Render,
+                observe_prepared
+                    .after(RenderSystems::Prepare)
+                    .before(RenderSystems::Render),
+            );
+        }
     }
 }
 
@@ -156,6 +216,7 @@ type CameraDemand<'w, 's> = Query<
     reason = "disjoint lights, view inputs and native capabilities"
 )]
 fn select(
+    mut commands: Commands,
     mut policy: ResMut<Policy>,
     config: Res<LocalSpotShadows>,
     stream: Res<Stream>,
@@ -174,9 +235,10 @@ fn select(
         .iter()
         .filter_map(
             |(entity, camera, projection, pose, frustum, layers, resolution)| {
-                let viewport = camera
-                    .physical_viewport_size()
-                    .filter(|size| camera.is_active && size.min_element() > 0)?;
+                if !camera.is_active || camera.physical_target_size()?.min_element() == 0 {
+                    return None;
+                }
+                let viewport = camera.physical_viewport_size()?;
                 let size = resolution.map_or(viewport, |size| size.0);
                 if size.min_element() == 0 {
                     return None;
@@ -258,7 +320,20 @@ fn select(
     let order = |a: &Candidate, b: &Candidate| ordered(a, b, &lights, &owners);
     live.sort_unstable_by(order);
     let pin = pinned.and_then(|id| live.iter().find(|entry| entry.entity == id).copied());
-    let mut target = choose(slots, pin, [], live.iter().copied());
+    let safe = choose(slots, pin, [], live.iter().copied());
+    let fade_time = (config.fade_ms != 0).then(|| Duration::from_millis(config.fade_ms));
+    let mut target = if fade_time.is_some() {
+        let mut requested = policy.requested.clone();
+        requested.retain(|&entity, &mut owner| {
+            owners.contains_key(&owner) && candidate(entity, owner, &views, &lights).is_some()
+        });
+        if let Some(pin) = pin {
+            requested.insert(pin.entity, pin.owner);
+        }
+        requested
+    } else {
+        safe.clone()
+    };
     let safety_time = start.elapsed();
     let mut optional_time = Duration::ZERO;
     let mut optional_limit = Duration::ZERO;
@@ -266,6 +341,7 @@ fn select(
     let mut inspected = 0;
     let mut completed = false;
     if slots == 0 || owners.is_empty() {
+        target.clear();
         policy.scan = None;
         policy.debt = Duration::ZERO;
     } else if let Some(allowance) = repay_frame_debt(
@@ -338,8 +414,10 @@ fn select(
                     }));
                     best.sort_unstable_by(order);
                     let held = live.iter().copied().filter(|entry| {
-                        start.saturating_duration_since(policy.active[&entry.entity].since)
-                            < Duration::from_millis(config.minimum_residency_ms)
+                        let lease = &policy.active[&entry.entity];
+                        lease.fade.as_ref().is_none_or(|fade| fade.motion.desired)
+                            && start.saturating_duration_since(lease.since)
+                                < Duration::from_millis(config.minimum_residency_ms)
                     });
                     target = choose(slots, pin, held, best.into_iter());
                     Some(())
@@ -354,7 +432,20 @@ fn select(
     }
 
     let publish_start = Instant::now();
-    let (added, removed) = publish(&mut policy.active, target, &mut lights, start);
+    let (added, removed) = if let Some(duration) = fade_time {
+        policy.requested = target;
+        publish_fades(
+            &mut policy,
+            safe,
+            slots,
+            &mut lights,
+            &mut commands,
+            start,
+            duration,
+        )
+    } else {
+        publish(&mut policy.active, target, &mut lights, start)
+    };
     let publish_time = publish_start.elapsed();
     if completed {
         optional_time += publish_time;
@@ -386,6 +477,19 @@ fn select(
             .iter()
             .map(|view| (view.entity, &view.layers, view.eye))
             .collect();
+        let fades: Vec<_> = policy
+            .active
+            .iter()
+            .filter_map(|(&entity, lease)| {
+                let fade = lease.fade.as_ref()?;
+                Some((
+                    entity,
+                    fade.motion.desired,
+                    fade.motion.visibility(),
+                    fade.gpu.completed_revision(),
+                ))
+            })
+            .collect();
         info!(
             // Last advances FrameCount before the render app extracts it.
             frame = frame.0.wrapping_add(1),
@@ -400,6 +504,7 @@ fn select(
             ?view_receipt,
             ?pinned,
             ?selected,
+            ?fades,
             active_plane_bytes = plane_bytes * policy.active.len() as u64,
             safety_us = safety_time.as_micros() as u64,
             optional_us = optional_time.as_micros() as u64,
@@ -437,7 +542,72 @@ fn publish(
             && authored.0
         {
             spot.shadow_maps_enabled = true;
-            entry.insert(Lease { owner, since });
+            entry.insert(Lease {
+                owner,
+                since,
+                fade: None,
+            });
+            added += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// A fade-out keeps its lease until it reaches zero. Invalid or over-capacity
+/// owners lose their lease in this frame before a successor can reserve it.
+fn publish_fades(
+    policy: &mut Policy,
+    safe: BTreeMap<Entity, Entity>,
+    slots: usize,
+    lights: &mut ManagedLights,
+    commands: &mut Commands,
+    now: Instant,
+    duration: Duration,
+) -> (usize, usize) {
+    let mut removed = 0;
+    policy.active.retain(|&entity, lease| {
+        let desired = policy.requested.get(&entity) == Some(&lease.owner);
+        if safe.get(&entity) == Some(&lease.owner)
+            && let Some(fade) = &mut lease.fade
+        {
+            let revision = fade.gpu.completed_revision();
+            fade.motion.advance(desired, revision, now, duration);
+            if desired || fade.motion.opacity > 0.0 {
+                if fade.gpu.set_visibility(fade.motion.visibility()) {
+                    commands.entity(entity).insert(fade.gpu.clone());
+                }
+                return true;
+            }
+        }
+        if let Ok((_, _, _, _, _, _, mut spot)) = lights.get_mut(entity) {
+            spot.shadow_maps_enabled = false;
+            commands.entity(entity).remove::<SpotShadowFade>();
+        }
+        removed += 1;
+        false
+    });
+
+    let mut added = 0;
+    for (&entity, &owner) in &policy.requested {
+        if policy.active.len() >= slots {
+            break;
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) = policy.active.entry(entity)
+            && let Ok((parent, _, _, _, authored, _, mut spot)) = lights.get_mut(entity)
+            && parent.parent() == owner
+            && authored.0
+        {
+            let gpu = SpotShadowFade::default();
+            spot.shadow_maps_enabled = true;
+            commands.entity(entity).insert(gpu.clone());
+            entry.insert(Lease {
+                owner,
+                since: now,
+                fade: Some(Fade {
+                    gpu,
+                    motion: FadeMotion::entering(now),
+                }),
+            });
             added += 1;
         }
     }
@@ -621,7 +791,9 @@ fn prioritize(
     margin: f32,
 ) -> Option<Candidate> {
     let mut candidate = candidate?;
-    if incumbents.contains_key(&candidate.entity) {
+    if incumbents.get(&candidate.entity).is_some_and(|lease| {
+        lease.owner == candidate.owner && lease.fade.as_ref().is_none_or(|fade| fade.motion.desired)
+    }) {
         candidate.interest *= 1.0 + f64::from(margin);
     }
     Some(candidate)
@@ -745,6 +917,7 @@ mod tests {
             Lease {
                 owner: incumbent.owner,
                 since: Instant::now(),
+                fade: None,
             },
         )]);
         let biased = prioritize(Some(incumbent), &leases, 0.15).unwrap();
@@ -902,6 +1075,122 @@ mod tests {
             world.get::<Name>(a).unwrap().as_str(),
             world.get::<Name>(b).unwrap().as_str()
         );
+    }
+
+    #[test]
+    fn fade_uses_elapsed_time_after_the_current_write_and_reverses_without_a_jump() {
+        let start = Instant::now();
+        let now = |ms| start + Duration::from_millis(ms);
+        let duration = Duration::from_millis(80);
+        let mut fade = FadeMotion::entering(start);
+        fade.advance(true, None, now(500), duration);
+        assert_eq!(fade.visibility(), 0);
+        fade.advance(true, Some(4), now(600), duration);
+        assert_eq!(fade.visibility(), 0);
+        fade.advance(true, Some(4), now(640), duration);
+        assert_eq!(fade.visibility(), 128);
+        fade.advance(false, Some(4), now(660), duration);
+        assert_eq!(fade.visibility(), 128);
+        fade.advance(false, Some(4), now(680), duration);
+        assert_eq!(fade.visibility(), 64);
+        fade.advance(true, Some(4), now(700), duration);
+        assert_eq!(fade.visibility(), 64);
+        fade.advance(true, Some(4), now(760), duration);
+        assert_eq!(fade.visibility(), 255);
+        fade.advance(true, Some(8), now(780), duration);
+        assert_eq!(fade.visibility(), 0);
+        fade.advance(true, Some(8), now(860), duration);
+        assert_eq!(fade.visibility(), 255);
+    }
+
+    #[test]
+    fn a_retiring_map_keeps_the_only_slot_until_its_weight_reaches_zero() {
+        let start = Instant::now();
+        let duration = Duration::from_millis(100);
+        let mut world = World::new();
+        let owner = world.spawn_empty().id();
+        let add = |world: &mut World, name, mapped| {
+            world
+                .spawn((
+                    ChildOf(owner),
+                    Name::new(name),
+                    ManagedSpot,
+                    AuthoredShadows(true),
+                    InheritedVisibility::VISIBLE,
+                    GlobalTransform::default(),
+                    RenderLayers::layer(1),
+                    SpotLight {
+                        shadow_maps_enabled: mapped,
+                        ..default()
+                    },
+                ))
+                .id()
+        };
+        let outgoing = add(&mut world, "west", true);
+        let incoming = add(&mut world, "east", false);
+        let gpu = SpotShadowFade::default();
+        let mut motion = FadeMotion::entering(start);
+        motion.opacity = 1.0;
+        world.insert_resource(Policy {
+            active: BTreeMap::from([(
+                outgoing,
+                Lease {
+                    owner,
+                    since: start,
+                    fade: Some(Fade { gpu, motion }),
+                },
+            )]),
+            requested: BTreeMap::from([(incoming, owner)]),
+            scan: None,
+            debt: Duration::ZERO,
+            reported: None,
+        });
+
+        for (ms, expected) in [(1, (0, 0)), (50, (0, 0)), (150, (1, 1))] {
+            world
+                .run_system_once(
+                    move |mut commands: Commands,
+                          mut policy: ResMut<Policy>,
+                          mut lights: ManagedLights| {
+                        assert_eq!(
+                            publish_fades(
+                                &mut policy,
+                                BTreeMap::from([(outgoing, owner)]),
+                                1,
+                                &mut lights,
+                                &mut commands,
+                                start + Duration::from_millis(ms),
+                                duration,
+                            ),
+                            expected
+                        );
+                        assert_eq!(policy.active.len(), 1);
+                        assert!(
+                            !policy.spot_can_supply_fog(outgoing)
+                                || !policy.active.contains_key(&outgoing)
+                        );
+                        assert!(
+                            !policy.active.contains_key(&incoming)
+                                || !policy.spot_can_supply_fog(incoming)
+                        );
+                    },
+                )
+                .unwrap();
+        }
+        assert!(
+            !world
+                .get::<SpotLight>(outgoing)
+                .unwrap()
+                .shadow_maps_enabled
+        );
+        assert!(
+            world
+                .get::<SpotLight>(incoming)
+                .unwrap()
+                .shadow_maps_enabled
+        );
+        assert!(world.get::<SpotShadowFade>(outgoing).is_none());
+        assert!(world.get::<SpotShadowFade>(incoming).is_some());
     }
 
     #[test]

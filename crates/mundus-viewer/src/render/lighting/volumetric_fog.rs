@@ -106,6 +106,7 @@ pub(crate) fn apply(
     mut commands: Commands,
     settings: Res<LightingSettings>,
     support: Res<VolumetricFogCapabilities>,
+    shadow_policy: Option<Res<crate::render::local_spot_shadows::Policy>>,
     camera: Option<
         Single<
             (
@@ -186,7 +187,11 @@ pub(crate) fn apply(
                     transform,
                     layers,
                     requested.distance_meters,
-                    spots.iter(),
+                    spots.iter().filter(|(entity, ..)| {
+                        shadow_policy
+                            .as_ref()
+                            .is_none_or(|policy| policy.spot_can_supply_fog(*entity))
+                    }),
                 )
             })
             .flatten();

@@ -1,3 +1,4 @@
+use super::spot_shadow_fade::{SpotShadowTarget, VISIBILITY_SHIFT};
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
@@ -92,6 +93,7 @@ pub struct ExtractedPointLight {
     pub shadow_normal_bias: f32,
     pub shadow_map_near_z: f32,
     pub spot_light_angles: Option<(f32, f32)>,
+    spot_shadow_fade: Option<SpotShadowFade>,
     pub volumetric: bool,
     pub soft_shadows_enabled: bool,
     /// whether this point light contributes diffuse light to lightmapped meshes
@@ -371,6 +373,7 @@ pub fn extract_lights(
                 &Frustum,
                 Option<&RenderLayers>,
                 Option<&VolumetricLight>,
+                Option<&SpotShadowFade>,
             ),
             Or<(
                 Changed<SpotLight>,
@@ -380,6 +383,7 @@ pub fn extract_lights(
                 Changed<RenderLayers>,
                 Changed<Frustum>,
                 Changed<VolumetricLight>,
+                Changed<SpotShadowFade>,
             )>,
         >,
     >,
@@ -602,6 +606,7 @@ pub fn extract_lights(
                 * core::f32::consts::SQRT_2,
             shadow_map_near_z: point_light.shadow_map_near_z,
             spot_light_angles: None,
+            spot_shadow_fade: None,
             volumetric: volumetric_light.is_some(),
             affects_lightmapped_mesh_diffuse: point_light.affects_lightmapped_mesh_diffuse,
             #[cfg(feature = "experimental_pbr_pcss")]
@@ -627,6 +632,7 @@ pub fn extract_lights(
         frustum,
         maybe_render_layers,
         volumetric_light,
+        spot_shadow_fade,
     ) in spot_lights.iter()
     {
         if !view_visibility.get() {
@@ -741,6 +747,7 @@ pub fn extract_lights(
                 * core::f32::consts::SQRT_2,
             shadow_map_near_z: spot_light.shadow_map_near_z,
             spot_light_angles: Some((inner_angle, outer_angle)),
+            spot_shadow_fade: spot_shadow_fade.cloned(),
             volumetric: volumetric_light.is_some(),
             affects_lightmapped_mesh_diffuse: spot_light.affects_lightmapped_mesh_diffuse,
             #[cfg(feature = "experimental_pbr_pcss")]
@@ -1140,8 +1147,14 @@ pub fn prepare_lights(
         Option<Res<crate::AtmosphereLutReuse>>,
         Option<Res<RenderClusteredDecals>>,
     ),
-    (existing_shadow_views, mut light_key_cache, mut specialized_shadow_material_pipeline_cache): (
+    (
+        existing_shadow_views,
+        existing_spot_targets,
+        mut light_key_cache,
+        mut specialized_shadow_material_pipeline_cache,
+    ): (
         Query<&ShadowView>,
+        Query<&SpotShadowTarget>,
         ResMut<LightKeyCache>,
         ResMut<SpecializedShadowMaterialPipelineCache>,
     ),
@@ -1478,10 +1491,6 @@ pub fn prepare_lights(
             .min(max_texture_array_layers);
     }
 
-    global_clusterable_object_meta
-        .gpu_clustered_lights
-        .write_buffer(&render_device, &render_queue);
-
     live_shadow_mapping_lights.clear();
 
     let mut point_light_depth_attachments = HashMap::<u32, DepthStencilViewAttachment>::default();
@@ -1684,9 +1693,42 @@ pub fn prepare_lights(
         // so the retained view entity must not include the camera.
         let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
 
-        if point_and_spot_light_view_entities.0.is_empty() {
-            let view_light_entity = commands.spawn_empty().id();
+        let previous_view = point_and_spot_light_view_entities.0.first().copied();
+        let mut new_target = None;
+        if let Some(fade) = &light.spot_shadow_fade {
+            let texture = directional_light_depth_texture.texture.id();
+            let layer = (num_directional_cascades_enabled + light_index) as u32;
+            let light = light_main_entity.id();
+            let previous_target = previous_view
+                .and_then(|view| existing_spot_targets.get(view).ok())
+                .filter(|target| target.matches(texture, layer, light, fade));
+            let target = previous_target.unwrap_or_else(|| {
+                new_target.insert(SpotShadowTarget::new(texture, layer, light, fade))
+            });
+            if let Some(gpu_light) = global_clusterable_object_meta
+                .gpu_clustered_lights
+                .light_mut(point_light_count + light_index)
+            {
+                if let Some(flags) = target.visibility_flags(fade) {
+                    gpu_light.flags |= flags;
+                } else {
+                    gpu_light.flags |= u32::from(u8::MAX) << VISIBILITY_SHIFT;
+                    // Both fog paths retain their normal saturated shadow term
+                    // once a current slice is available to them.
+                    gpu_light.flags &= !PointLightFlags::VOLUMETRIC.bits();
+                }
+            }
+        }
 
+        if previous_view.is_none()
+            || new_target.is_some()
+            || changed_point_lights.get(*light_entity).is_ok()
+        {
+            let view_light_entity = previous_view.unwrap_or_else(|| {
+                let view = commands.spawn_empty().id();
+                point_and_spot_light_view_entities.0.push(view);
+                view
+            });
             create_spot_shadow_map(
                 &mut commands,
                 &mut directional_light_depth_attachments,
@@ -1698,21 +1740,9 @@ pub fn prepare_lights(
                 directional_light_shadow_map.size as u32,
                 gpu_preprocessing_support.max_supported_mode,
             );
-
-            point_and_spot_light_view_entities.0 = vec![view_light_entity];
-        } else if changed_point_lights.get(*light_entity).is_ok() {
-            create_spot_shadow_map(
-                &mut commands,
-                &mut directional_light_depth_attachments,
-                (num_directional_cascades_enabled, light_index),
-                &directional_light_depth_texture,
-                // There should only be one view light entity for spotlights
-                point_and_spot_light_view_entities.0[0],
-                (light_entity, light_main_entity, light, light_render_layers),
-                spot_light_frustum,
-                directional_light_shadow_map.size as u32,
-                gpu_preprocessing_support.max_supported_mode,
-            );
+            if let Some(target) = new_target {
+                commands.entity(view_light_entity).insert(target);
+            }
         }
 
         shadow_render_phases.prepare_for_new_frame(
@@ -1721,6 +1751,10 @@ pub fn prepare_lights(
         );
         live_shadow_mapping_lights.insert(retained_view_entity);
     }
+
+    global_clusterable_object_meta
+        .gpu_clustered_lights
+        .write_buffer(&render_device, &render_queue);
 
     // set up light data for each view
     for (
@@ -3004,7 +3038,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
     } else {
         None
     };
-    view_shadow_pass::<IS_LATE>(
+    let recorded = view_shadow_pass::<IS_LATE>(
         view_light_entity,
         view_light,
         extracted_light_view,
@@ -3014,6 +3048,13 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         diagnostics.as_deref(),
         &mut ctx,
     );
+    if recorded
+        && !IS_LATE
+        && let Some(target) = world.get::<SpotShadowTarget>(view_light_entity)
+        && let Some(complete) = target.claim()
+    {
+        ctx.command_encoder().on_submitted_work_done(complete);
+    }
 }
 
 /// Renders the shadow maps that are associated with a specific view.
@@ -3134,14 +3175,14 @@ fn view_shadow_pass<const IS_LATE: bool>(
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
     diagnostics: Option<&DiagnosticsRecorder>,
     ctx: &mut RenderContext,
-) {
+) -> bool {
     if IS_LATE && !occlusion_culling {
-        return;
+        return false;
     }
 
     let Some(shadow_phase) = shadow_render_phases.get(&extracted_light_view.retained_view_entity)
     else {
-        return;
+        return false;
     };
 
     #[cfg(feature = "trace")]
@@ -3187,7 +3228,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         Footprint::ClearOnly if observation.is_some() => {}
         Footprint::ClearOnly => {
             if let Some(span) = pass_span { span.end(&mut render_pass); }
-            return;
+            return false;
         }
         Footprint::Scissor(rect) => render_pass.set_scissor_rect(rect.x, rect.y, rect.z, rect.w),
     }
@@ -3248,6 +3289,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
             let _ = ticket.set(receipt);
         });
     }
+    result.is_ok() && !matches!(footprint, Footprint::ClearOnly)
 }
 
 /// Creates the [`ClusterableObjectType`] data for a point or spot light.
