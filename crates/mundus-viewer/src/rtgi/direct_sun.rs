@@ -498,6 +498,7 @@ mod tests {
         };
         let pages = RayPageSet::default();
         let owner = Owner {
+            mounted_skin_root: None,
             spot: None,
             draws: Some(pages.clone()),
             albedo: None,

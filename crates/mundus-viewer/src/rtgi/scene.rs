@@ -10,6 +10,15 @@ use mundus_world::{
 use std::sync::Arc;
 use std::{collections::HashMap, io, time::Instant};
 
+/// Placements from the admitted whole-room raster scene. Skin and unverified
+/// mesh LODs are represented by their conservative draw bounds.
+pub(crate) struct MountedSkinScene {
+    pub(crate) placements: Box<[Placed]>,
+    pub(crate) sun: Option<Sun>,
+    pub(crate) scene_bytes: u64,
+    pub(crate) _charge: super::environment::Charge,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Product {
     Box([u32; 3]),
@@ -337,6 +346,7 @@ pub(super) fn load(
         space,
         settings,
         Read {
+            meshes: MeshCoverage::Cooked,
             material: None,
             placements: &mounted(scene.placements, slots),
             sun: scene.sun,
@@ -420,6 +430,7 @@ pub(super) fn paged(
         space,
         settings,
         Read {
+            meshes: MeshCoverage::Cooked,
             material: sources.material,
             placements: &placements,
             sun: input.source.sun(),
@@ -430,7 +441,6 @@ pub(super) fn paged(
             region: input.region,
             terrain: input.terrain.as_ref(),
             environment: &input.environment,
-            authored: false,
         }),
     )?;
     // Portal markers, unresolved opacity and alpha-tested candidates need an
@@ -446,6 +456,35 @@ pub(super) fn paged(
     Ok(room)
 }
 
+pub(super) fn mounted_skin(
+    vfs: &Vfs,
+    world: &WorldIndex,
+    slots: &ModelSlots,
+    space: &Space,
+    settings: Settings,
+    source: &MountedSkinScene,
+) -> Result<Room, String> {
+    if source.scene_bytes > settings.scene_read_bytes {
+        return Err("room record exceeds scene_read_bytes".into());
+    }
+    assemble(
+        vfs,
+        world,
+        slots,
+        space,
+        settings,
+        Read {
+            meshes: MeshCoverage::SingleLod,
+            material: None,
+            placements: &source.placements,
+            sun: source.sun,
+            bytes: 0,
+            start: Instant::now(),
+        },
+        None,
+    )
+}
+
 pub(super) fn authored(
     vfs: &Vfs,
     world: &WorldIndex,
@@ -455,6 +494,7 @@ pub(super) fn authored(
     source: &super::authored::Input,
 ) -> Result<Room, String> {
     let read = Read {
+        meshes: MeshCoverage::BoundsOnly,
         material: None,
         placements: &source.manifest.placements,
         sun: source.sun,
@@ -472,7 +512,6 @@ pub(super) fn authored(
             region: source.region,
             terrain: source.terrain.as_ref(),
             environment: &source.manifest.context.environment,
-            authored: true,
         }),
     )
 }
@@ -481,10 +520,16 @@ struct Local<'a> {
     region: Region,
     terrain: Option<&'a (TerrainRayKey, Arc<TerrainRayGeometry>)>,
     environment: &'a Environment,
-    authored: bool,
+}
+
+enum MeshCoverage {
+    Cooked,
+    SingleLod,
+    BoundsOnly,
 }
 
 struct Read<'a> {
+    meshes: MeshCoverage,
     material: Option<HitMaterial>,
     placements: &'a [Placed],
     sun: Option<Sun>,
@@ -502,6 +547,7 @@ fn assemble(
     local: Option<Local<'_>>,
 ) -> Result<Room, String> {
     let Read {
+        meshes,
         material,
         placements,
         sun,
@@ -577,11 +623,7 @@ fn assemble(
         }
         let selected = material.is_some_and(|s| s.base == base_slot);
         let masked = selected && matches!(base.alpha, mundus_world::BaseAlpha::Mask { .. });
-        // Direct authoring meshes have no exact raster LOD or pose receipt. The current
-        // draw's conservative bounds also cover masked or blended geometry.
-        let editor_mesh = local.as_ref().is_some_and(|input| input.authored)
-            && matches!(base.geometry, BaseGeometry::Mesh { .. });
-        if editor_mesh || (!base.alpha.is_opaque() && !masked) {
+        if !base.alpha.is_opaque() && !masked {
             b.unknown_box(p.bounds.ok_or("surface lacks validated ray visibility")?)?;
             continue;
         }
@@ -589,12 +631,15 @@ fn assemble(
             BaseGeometry::Primitive { primitive } => (*primitive).into(),
             BaseGeometry::Mesh { mesh } => {
                 let i = slots.meshes[mesh];
-                if world.meshes[i].skin.is_some() {
-                    if let Some(bounds) = p.bounds {
-                        b.unknown_box(bounds)?;
-                        continue;
-                    }
-                    return Err("skinned surface lacks ray pose".into());
+                let asset = &world.meshes[i];
+                // Skin has an animation envelope. Direct editor draws and selectable
+                // mounted LODs likewise have no exact triangle receipt for this field.
+                if asset.skin.is_some()
+                    || matches!(meshes, MeshCoverage::BoundsOnly)
+                    || matches!(meshes, MeshCoverage::SingleLod) && asset.lods.len() != 1
+                {
+                    b.unknown_box(p.bounds.ok_or("mesh lacks conservative ray bounds")?)?;
+                    continue;
                 }
                 if masked {
                     Product::MaskedMesh(i)
@@ -686,8 +731,141 @@ mod tests {
     use super::*;
     use crate::SceneIndex;
     use mundus_vfs::Mount;
-    use mundus_world::WORLD_INDEX_KEY;
-    use std::{path::Path, sync::Arc};
+    use mundus_world::{MeshAsset, Placement, SkinLayout, WORLD_INDEX_KEY};
+    use std::{fs, path::Path, sync::Arc};
+
+    #[test]
+    fn mounted_skin_bounds_keep_unrelated_triangles_in_loose_and_packed_rooms() {
+        use crate::rtgi::environment::EnvironmentBudget;
+        use crate::stream::read_mounted_skin_test_scene;
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/rtgi-wall");
+        let original = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
+        let mut world = WorldIndex::from_bytes(&original.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let actor = MeshAsset {
+            id: "actor".into(),
+            key: "world/portal-lab/meshes/actor.mesh".into(),
+            bounds: Bounds {
+                min: [-0.25, -0.5, -0.75],
+                max: [1., 0.5, 0.25],
+            },
+            skin: Some(SkinLayout {
+                joint_count: 5,
+                rig_bytes: 1,
+                palette_translation_bound: 2.,
+            }),
+            ..world.meshes[0].clone()
+        };
+        // The actor payload is deliberately absent. Any attempt to trace its
+        // rest triangles, even as a fallback, must fail this test.
+        actor.validate().unwrap();
+        let mut base = world.base_objects[0].clone();
+        base.id = actor.id.clone();
+        base.geometry = BaseGeometry::Mesh {
+            mesh: actor.id.clone(),
+        };
+        world.base_objects.push(base);
+        world.meshes.push(actor.clone());
+        let index = SceneIndex::new(Arc::new(world));
+        let space = index.space("wall").unwrap();
+        let mut raster = SpaceScene::from_bytes(&original.read(&space.scene).unwrap()).unwrap();
+        let baseline = load(&original, &index.0, &index.2, space, Settings::default()).unwrap();
+        let pose = Pose {
+            translation: [24., 4., 8.5],
+            rotation: Quat::from_rotation_y(0.6).to_array(),
+        };
+        raster.placements.push(Placement {
+            id: actor.id.clone(),
+            base: actor.id.clone(),
+            pose,
+            marker: None,
+            origin: None,
+        });
+        let overlay = tempfile::tempdir().unwrap();
+        let room_path = overlay.path().join(&space.scene);
+        fs::create_dir_all(room_path.parent().unwrap()).unwrap();
+        fs::write(&room_path, serde_json::to_vec(&raster).unwrap()).unwrap();
+        fs::write(
+            overlay.path().join(WORLD_INDEX_KEY),
+            serde_json::to_vec(index.0.as_ref()).unwrap(),
+        )
+        .unwrap();
+        let loose = Vfs::new(vec![
+            Mount::loose(&fixture).unwrap(),
+            Mount::loose(overlay.path()).unwrap(),
+        ]);
+        let pack = tempfile::tempdir().unwrap();
+        mundus_vfs::publish(&loose, pack.path()).unwrap();
+        let packed = Vfs::new(vec![Mount::packed(pack.path()).unwrap()]);
+        for vfs in [&loose, &packed] {
+            assert_eq!(
+                WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap())
+                    .unwrap()
+                    .meshes,
+                index.0.meshes
+            );
+        }
+
+        let local = actor.local_bounds_at(pose).unwrap();
+        assert!(local.min[0] < actor.bounds.min[0] && local.max[0] > actor.bounds.max[0]);
+        let rotation = Quat::from_array(pose.rotation).normalize();
+        let translation = Vec3::from_array(pose.translation);
+        let corners = [local.min[0], local.max[0]].into_iter().flat_map(|x| {
+            [local.min[1], local.max[1]].into_iter().flat_map(move |y| {
+                [local.min[2], local.max[2]]
+                    .into_iter()
+                    .map(move |z| translation + rotation * Vec3::new(x, y, z))
+            })
+        });
+        let mut expected = Vec::new();
+        let (min, max) = corners.fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(min, max), corner| (min.min(corner), max.max(corner)),
+        );
+        write_floats(&mut expected, min.extend(0.).to_array());
+        write_floats(&mut expected, max.extend(0.).to_array());
+
+        let read =
+            |vfs, budget| read_mounted_skin_test_scene(vfs, space, &index.0, &index.2, budget);
+        let budget = EnvironmentBudget::new(1 << 20);
+        let loose_source = read(&loose, &budget).unwrap();
+        let packed_source = read(&packed, &budget).unwrap();
+        assert!(read(&loose, &EnvironmentBudget::new(1)).is_none());
+        // A replacement on disk must not change a previously admitted room.
+        raster.placements.last_mut().unwrap().pose.translation[0] -= 4.;
+        fs::write(&room_path, serde_json::to_vec(&raster).unwrap()).unwrap();
+        assert_ne!(
+            read(&loose, &budget)
+                .unwrap()
+                .placements
+                .last()
+                .unwrap()
+                .pose,
+            pose
+        );
+        for (vfs, source) in [(&loose, loose_source), (&packed, packed_source)] {
+            let run = |settings| mounted_skin(vfs, &index.0, &index.2, space, settings, &source);
+            assert!(
+                run(Settings {
+                    scene_read_bytes: source.scene_bytes - 1,
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            let room = run(Settings::default()).unwrap();
+            assert_eq!(room.unknown, expected);
+            assert_eq!(room.materials, baseline.materials);
+            assert_eq!(room.normals, baseline.normals);
+            assert_eq!(room.instances.len(), baseline.instances.len());
+            for (actual, before) in room.instances.iter().zip(&baseline.instances) {
+                assert_eq!(actual.transform, before.transform);
+                assert_eq!(
+                    room.products[actual.product].vertices,
+                    baseline.products[before.product].vertices
+                );
+            }
+        }
+    }
 
     #[test]
     fn mask_and_opaque_instances_sharing_a_mesh_keep_distinct_blas_flags_and_one_uv_table() {
@@ -729,6 +907,7 @@ mod tests {
                 space,
                 Settings::default(),
                 Read {
+                    meshes: MeshCoverage::Cooked,
                     material,
                     placements: &mounted(raster.placements.clone(), &index.2),
                     sun: raster.sun,

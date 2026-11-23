@@ -1013,6 +1013,7 @@ mod tests {
         // A ready generation survives future (expired) slices without rescanning.
         assert_eq!(step(&mut plan, &mut stream), Ok(true));
         let owner = Owner {
+            mounted_skin_root: None,
             spot: None,
             draws: Some(current),
             albedo: None,

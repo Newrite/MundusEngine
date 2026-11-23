@@ -93,6 +93,25 @@ struct PreparedPlacements {
 }
 
 impl PreparedPlacements {
+    fn ray_placements(&self, slots: &ModelSlots) -> Box<[crate::rtgi::authored::Placed]> {
+        use crate::rtgi::authored::Placed;
+        self.records
+            .iter()
+            .enumerate()
+            .map(|(ordinal, p)| {
+                let [lo, hi] = self.index.subject(ordinal).bounds.world_bounds();
+                Placed {
+                    base: slots.bases[&p.base],
+                    pose: p.pose,
+                    bounds: Some(mundus_world::Bounds {
+                        min: lo.to_array(),
+                        max: hi.to_array(),
+                    }),
+                }
+            })
+            .collect()
+    }
+
     fn new(
         records: Vec<Placement>,
         world: &mundus_world::WorldIndex,
@@ -159,6 +178,7 @@ impl PreparedPlacements {
 }
 
 struct PreparedRoom {
+    mounted_skin: Option<Arc<crate::rtgi::MountedSkinScene>>,
     static_batches: batches::BatchPlan,
     placements: PreparedPlacements,
     water: Vec<(
@@ -239,6 +259,7 @@ pub(crate) struct ResidentSun {
 }
 
 struct Resident {
+    mounted_skin: Option<Arc<crate::rtgi::MountedSkinScene>>,
     ray_spot: Option<Entity>,
     terrain: Option<Arc<crate::terrain::PageSource>>,
     terrain_draws: BTreeMap<Entity, RenderDrawAsset>,
@@ -519,6 +540,25 @@ impl Stream {
                     .is_some_and(|draw| batch.contains(draw))
             })
         })
+    }
+
+    pub(crate) fn mounted_has_skin(&self, space: &str) -> bool {
+        self.resident
+            .get(space)
+            .is_some_and(|r| r.pages.is_none() && r.placements.pose_bytes != 0)
+    }
+
+    pub(crate) fn mounted_skin_scene(
+        &self,
+        space: &str,
+        eye: Entity,
+    ) -> Option<(Entity, &Arc<crate::rtgi::MountedSkinScene>)> {
+        let room = self.resident.get(space)?;
+        (self.aperture_ready
+            && room.ready_view()?.camera == eye
+            && room.pending_sun.is_none()
+            && !self.terrain_changes.contains_key(space))
+        .then_some((room.root, room.mounted_skin.as_ref()?))
     }
 
     pub(crate) fn room_ray_spot(&self, space: &str) -> Option<(Entity, Entity)> {
@@ -1236,6 +1276,7 @@ impl Stream {
         self.resident.insert(
             name.to_owned(),
             Resident {
+                mounted_skin: None,
                 terrain: Some(source),
                 terrain_draws: default(),
                 water_draws: default(),
@@ -2063,6 +2104,7 @@ pub fn stream_spaces(
                             &mut materials,
                         );
                         let room = Resident {
+                            mounted_skin: room.mounted_skin,
                             terrain: room.terrain,
                             terrain_draws: default(),
                             water_draws,
@@ -2240,7 +2282,9 @@ pub fn stream_spaces(
                 placement_pages::read_room(&vfs, &space, &index, &slots, ray_environment.as_ref())
                     .and_then(|paged| match paged {
                         Some(room) => Ok(room),
-                        None => read_runtime(&vfs, &space, &index, &slots),
+                        None => {
+                            read_runtime(&vfs, &space, &index, &slots, ray_environment.as_ref())
+                        }
                     })
                     .map(|mut room| {
                         room.static_batches = batches::BatchPlan::build(
@@ -2257,9 +2301,10 @@ pub fn stream_spaces(
             };
             let result = result.and_then(|mut loaded| {
                 if let LoadedRoom::Admission(room, _) = &mut loaded {
-                    room.local_lights = mundus_world::LocalLights::read(&space, |key| vfs.read(key))
-                        .map_err(|error| error.to_string())?
-                        .map_or_else(Vec::new, |lights| lights.spot_lights);
+                    room.local_lights =
+                        mundus_world::LocalLights::read(&space, |key| vfs.read(key))
+                            .map_err(|error| error.to_string())?
+                            .map_or_else(Vec::new, |lights| lights.spot_lights);
                 }
                 Ok(loaded)
             });
@@ -2491,9 +2536,10 @@ fn read_runtime(
     space: &mundus_world::Space,
     index: &mundus_world::WorldIndex,
     slots: &crate::ModelSlots,
+    budget: Option<&crate::rtgi::environment::EnvironmentBudget>,
 ) -> Result<PreparedRoom, String> {
     let key = &space.scene;
-    let scene = {
+    let (scene, scene_bytes) = {
         let bytes = {
             #[cfg(feature = "tracy")]
             let _zone = info_span!("streaming.worker.room.read").entered();
@@ -2501,7 +2547,10 @@ fn read_runtime(
         };
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.worker.room.decode").entered();
-        SpaceScene::from_bytes(&bytes).map_err(|e| format!("{key}: {e}"))?
+        (
+            SpaceScene::from_bytes(&bytes).map_err(|e| format!("{key}: {e}"))?,
+            bytes.len() as u64,
+        )
     };
     scene
         .check_in_space(
@@ -2511,7 +2560,52 @@ fn read_runtime(
             |id| slots.meshes.get(id).map(|&i| &index.meshes[i]),
         )
         .map_err(|e| format!("{key}: {e}"))?;
-    prepare(scene, space.bounds, false, index, slots)
+    let mut room = prepare(scene, space.bounds, false, index, slots)?;
+    if let Some(budget) = budget
+        && room.placements.pose_bytes != 0
+    {
+        if room.terrain.is_some() || room.grass_patch_count != 0 || !room.water.is_empty() {
+            info!(
+                "ray_irradiance mounted_skin_fallback space={} reason=incomplete_environment",
+                space.id
+            );
+        } else {
+            room.mounted_skin = room
+                .placements
+                .records
+                .len()
+                .checked_mul(size_of::<crate::rtgi::authored::Placed>())
+                .and_then(|bytes| budget.reserve(bytes as u64))
+                .map(|charge| {
+                    Arc::new(crate::rtgi::MountedSkinScene {
+                        placements: room.placements.ray_placements(slots),
+                        sun: room.sun,
+                        scene_bytes,
+                        _charge: charge,
+                    })
+                });
+            if room.mounted_skin.is_none() {
+                info!(
+                    "ray_irradiance mounted_skin_fallback space={} reason=metadata_budget",
+                    space.id
+                );
+            }
+        }
+    }
+    Ok(room)
+}
+
+#[cfg(test)]
+pub(crate) fn read_mounted_skin_test_scene(
+    vfs: &Vfs,
+    space: &mundus_world::Space,
+    index: &mundus_world::WorldIndex,
+    slots: &ModelSlots,
+    budget: &crate::rtgi::environment::EnvironmentBudget,
+) -> Option<Arc<crate::rtgi::MountedSkinScene>> {
+    read_runtime(vfs, space, index, slots, Some(budget))
+        .unwrap()
+        .mounted_skin
 }
 
 fn prepare(
@@ -2565,6 +2659,7 @@ fn prepare(
         ),
     };
     Ok(PreparedRoom {
+        mounted_skin: None,
         static_batches: batches::BatchPlan::default(),
         placements: PreparedPlacements::new(scene.placements, index, slots, editor)?,
         water,
@@ -2862,6 +2957,7 @@ mod tests {
             stream.resident.insert(
                 next.clone(),
                 Resident {
+                    mounted_skin: None,
                     ray_spot: None,
                     sun: None,
                     terrain: None,
