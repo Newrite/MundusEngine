@@ -407,6 +407,9 @@ pub struct StaticShadowLod {
     /// Certify exact paired index ranges at the resident tiers used by main C3.
     #[serde(default)]
     pub paired_mask_c3_mesh_ids: Vec<String>,
+    /// Certify exact paired ranges for the current linked mirror C3.
+    #[serde(default)]
+    pub paired_mask_mirror_c3_mesh_ids: Vec<String>,
     #[serde(default)]
     pub paired_mask_pipeline_at_draw: bool,
     pub cooked_upload: Option<CookedShadowUpload>,
@@ -417,6 +420,7 @@ impl StaticShadowLod {
         self.paired_mask_indices.is_some()
             || !self.paired_mask_c2_mesh_ids.is_empty()
             || !self.paired_mask_c3_mesh_ids.is_empty()
+            || !self.paired_mask_mirror_c3_mesh_ids.is_empty()
     }
 }
 
@@ -892,6 +896,10 @@ impl Overrides {
             for (field, mesh_ids) in [
                 ("paired_mask_c2_mesh_ids", &lod.paired_mask_c2_mesh_ids),
                 ("paired_mask_c3_mesh_ids", &lod.paired_mask_c3_mesh_ids),
+                (
+                    "paired_mask_mirror_c3_mesh_ids",
+                    &lod.paired_mask_mirror_c3_mesh_ids,
+                ),
             ] {
                 paired_ids.clear();
                 if mesh_ids
@@ -1297,6 +1305,7 @@ mod tests {
         assert!(policy.paired_mask_indices.is_none());
         assert!(policy.paired_mask_c2_mesh_ids.is_empty());
         assert!(policy.paired_mask_c3_mesh_ids.is_empty());
+        assert!(policy.paired_mask_mirror_c3_mesh_ids.is_empty());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak","spruce"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak","spruce"]}}"#).is_ok());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak","spruce","birch","alder","fir","snag"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak","spruce","birch","alder","fir","snag"]}}"#).is_ok());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak","oak"]}}"#).is_err());
@@ -1304,6 +1313,9 @@ mod tests {
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak","spruce","fir"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak"],"paired_mask_c3_mesh_ids":["oak","spruce","fir"]}}"#).is_ok());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_c3_mesh_ids":["oak","oak"]}}"#).is_err());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_c3_mesh_ids":["spruce"]}}"#).is_err());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak","spruce"],"max_error_texels":0.5,"paired_mask_mirror_c3_mesh_ids":["oak","spruce"]}}"#).is_ok());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_mirror_c3_mesh_ids":["oak","oak"]}}"#).is_err());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_mirror_c3_mesh_ids":["spruce"]}}"#).is_err());
         assert!(!policy.paired_mask_pipeline_at_draw);
         assert!(policy.cooked_upload.is_none());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_pipeline_at_draw":true}}"#).is_err());

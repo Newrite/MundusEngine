@@ -5,12 +5,13 @@ use super::{
 };
 use crate::{ExtractedDirectionalLight, LightEntity, ViewLightEntities, ViewShadowBindings};
 use bevy_camera::MainPassResolutionOverride;
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{
     entity::{ContainsEntity, EntityHashMap},
     prelude::*,
 };
 use bevy_light::{ShadowFilteringMethod, TransmittedShadowReceiver, VolumetricFog};
-use bevy_math::{UVec2, Vec4Swizzles};
+use bevy_math::{UVec2, UVec4, Vec4Swizzles};
 use bevy_render::{
     Extract, RenderApp,
     camera::TemporalJitter,
@@ -40,6 +41,7 @@ pub struct PlanarDonorReport {
 #[derive(Resource, Default)]
 pub struct PlanarShadowFootprints {
     maps: EntityHashMap<Footprint>,
+    frame: Option<u32>,
     no_donors: usize,
     pub donor_report: PlanarDonorReport,
 }
@@ -56,6 +58,35 @@ impl PlanarShadowFootprints {
     pub(crate) fn get(&self, shadow: Entity) -> Footprint {
         self.maps.get(&shadow).copied().unwrap_or(Footprint::Full)
     }
+
+    /// The current nonempty reduced raster rectangle for this exact mirror view.
+    pub fn scissor(&self, shadow: Entity, frame: u32) -> Option<UVec4> {
+        if self.frame != Some(frame) {
+            return None;
+        }
+        match self.get(shadow) {
+            Footprint::Scissor(rect) => Some(rect),
+            Footprint::Full | Footprint::ClearOnly => None,
+        }
+    }
+}
+
+#[test]
+fn current_scissor_rejects_a_stale_frame_full_map_and_clear_only() {
+    let mut world = World::new();
+    let shadow = world.spawn_empty().id();
+    let unrelated = world.spawn_empty().id();
+    let area = UVec4::new(4, 8, 12, 16);
+    let mut footprints = PlanarShadowFootprints {
+        frame: Some(2),
+        ..Default::default()
+    };
+    footprints.maps.insert(shadow, Footprint::Scissor(area));
+    assert_eq!(footprints.scissor(shadow, 2), Some(area));
+    assert_eq!(footprints.scissor(shadow, 1), None);
+    assert_eq!(footprints.scissor(unrelated, 2), None);
+    footprints.maps.insert(shadow, Footprint::ClearOnly);
+    assert_eq!(footprints.scissor(shadow, 2), None);
 }
 
 #[derive(Resource, Default)]
@@ -70,6 +101,7 @@ pub(super) fn extract_transmission(
 
 pub(super) fn prepare(
     mut result: ResMut<PlanarShadowFootprints>,
+    frame: Res<FrameCount>,
     transmission: Res<TransmittedReaders>,
     eyes: Query<&PlanarWaterReceiver, With<PlanarBinding>>,
     mirrors: Query<
@@ -97,6 +129,7 @@ pub(super) fn prepare(
     mut donors: DonorPhases,
 ) {
     result.maps.clear();
+    result.frame = Some(frame.0);
     result.no_donors = 0;
     result.donor_report = PlanarDonorReport {
         status: "inactive",
