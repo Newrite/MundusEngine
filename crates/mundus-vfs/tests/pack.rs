@@ -48,6 +48,73 @@ fn derivative_stamp_binds_content_and_order_but_ignores_only_the_derivative_name
     Ok(())
 }
 
+#[test]
+fn resource_fingerprint_tracks_the_effective_content_and_measures_loose_reads() -> io::Result<()> {
+    let temp = tempdir()?;
+    let src = temp.path().join("source");
+    let base = temp.path().join("base");
+    let overlay = temp.path().join("overlay");
+    let key = "geometry/source";
+    let body = src.join(key);
+    fs::create_dir_all(body.parent().unwrap())?;
+    let mut bytes = vec![7u8; 140_000];
+    let len = bytes.len() as u64;
+    fs::write(&body, &bytes)?;
+    let input = loose(&src)?;
+    publish(&input, &base)?;
+    fs::write(src.join("geometry/unrelated"), b"added companion entry")?;
+    publish(&input, &overlay)?;
+    let base = Mount::packed(&base)?;
+    let overlay = Mount::packed(&overlay)?;
+    let loose_layer = Mount::loose(&src)?;
+
+    let expected = input.resource_fingerprint(key, len)?;
+    assert_eq!(expected.fingerprint.len, len);
+    assert_eq!(
+        expected.fingerprint.digest,
+        *blake3::hash(&bytes).as_bytes()
+    );
+    assert_eq!(expected.payload_bytes_read, len);
+    assert_eq!(
+        input.resource_fingerprint(key, len - 1).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    for mounts in [
+        vec![base.clone(), overlay.clone()],
+        vec![overlay, base.clone()],
+    ] {
+        let current = Vfs::new(mounts).resource_fingerprint(key, 0)?;
+        assert_eq!(current.fingerprint, expected.fingerprint);
+        assert_eq!(current.payload_bytes_read, 0);
+    }
+    let loose_winner = Vfs::new(vec![base.clone(), loose_layer.clone()]);
+    let same_content = loose_winner.resource_fingerprint(key, len)?;
+    assert_eq!(same_content.fingerprint, expected.fingerprint);
+    assert_eq!(same_content.payload_bytes_read, len);
+
+    *bytes.last_mut().unwrap() = 8;
+    fs::write(body, &bytes)?;
+    let winner_changed = loose_winner.resource_fingerprint(key, len)?;
+    assert_eq!(winner_changed.fingerprint.len, len);
+    assert_ne!(winner_changed.fingerprint, expected.fingerprint);
+    assert_eq!(
+        winner_changed.fingerprint.digest,
+        *blake3::hash(&bytes).as_bytes()
+    );
+    assert_eq!(
+        loose_winner
+            .resource_fingerprint(key, 0)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let packed_winner = Vfs::new(vec![loose_layer, base]).resource_fingerprint(key, 0)?;
+    assert_eq!(packed_winner.fingerprint, expected.fingerprint);
+    assert_eq!(packed_winner.payload_bytes_read, 0);
+    Ok(())
+}
+
 fn shards(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
     let mut paths = Vec::new();
     for item in fs::read_dir(root)? {
@@ -196,6 +263,7 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
         );
     }
     let shard = &shards(&out)?[0];
+    let fingerprint = vfs.resource_fingerprint("a", 0)?.fingerprint;
     let mut file = fs::OpenOptions::new().write(true).open(shard)?;
     file.seek(SeekFrom::Start(65_537))?;
     file.write_all(&[42])?;
@@ -213,6 +281,10 @@ fn range_checks_only_intersecting_integrity_blocks_and_no_corrupt_fallback() -> 
     assert!(vfs.read("a").is_err());
     drop(file);
     fs::remove_file(shard)?;
+    // The immutable catalog remains available without accessing the shard.
+    let damaged = vfs.resource_fingerprint("a", 0)?;
+    assert_eq!(damaged.fingerprint, fingerprint);
+    assert_eq!(damaged.payload_bytes_read, 0);
     assert_eq!(
         vfs.read("a").unwrap_err().kind(),
         io::ErrorKind::InvalidData
@@ -521,7 +593,15 @@ fn conflicting_override_shape_is_an_error_on_both_backends() -> io::Result<()> {
                 io::ErrorKind::InvalidData
             );
             assert_eq!(
+                vfs.resource_fingerprint(key, u64::MAX).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
                 vfs.read("absent").unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                vfs.resource_fingerprint("absent", 0).unwrap_err().kind(),
                 io::ErrorKind::NotFound
             );
         }
@@ -531,6 +611,11 @@ fn conflicting_override_shape_is_an_error_on_both_backends() -> io::Result<()> {
         fs::write(file.join("UPPER"), b"unrepresentable")?;
         assert!(loose(&file)?.keys().is_err());
         assert!(loose(&file)?.read("upper").is_err());
+        assert!(
+            loose(&file)?
+                .resource_fingerprint("upper", u64::MAX)
+                .is_err()
+        );
     }
     Ok(())
 }
@@ -549,6 +634,7 @@ fn empty_subtrees_are_absent_for_loose_and_packed_overlays() -> io::Result<()> {
     for top in [Mount::loose(&high)?, Mount::packed(&out)?] {
         let vfs = Vfs::new(vec![Mount::loose(&low)?, top]);
         assert_eq!(vfs.read("mesh")?, b"lower file");
+        assert_eq!(vfs.resource_fingerprint("mesh", 10)?.fingerprint.len, 10);
         assert_eq!(vfs.keys()?, ["mesh"]);
         assert_eq!(
             vfs.read("invisible").unwrap_err().kind(),

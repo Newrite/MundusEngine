@@ -108,7 +108,7 @@ impl Mount {
         })
     }
 
-    fn locate(&self, key: &str) -> io::Result<Option<Resource<'_>>> {
+    fn resolve(&self, key: &str) -> io::Result<Option<ResourceLocation<'_>>> {
         match self.backend.as_ref() {
             Backend::Packed(catalog) => {
                 let Some(entry) = catalog.get(key) else {
@@ -125,7 +125,10 @@ impl Mount {
                     }
                     return Ok(None);
                 };
-                Resource::packed(&self.root, key, entry).map(Some)
+                Ok(Some(ResourceLocation::Packed {
+                    root: &self.root,
+                    entry,
+                }))
             }
             Backend::Loose => {
                 let mut path = self.root.clone();
@@ -158,12 +161,12 @@ impl Mount {
                 }
                 let file = File::open(path)?;
                 let len = file.metadata()?.len();
-                Ok(Some(Resource {
+                Ok(Some(ResourceLocation::Loose(Resource {
                     file,
                     offset: 0,
                     len,
                     entry: None,
-                }))
+                })))
             }
         }
     }
@@ -225,6 +228,22 @@ pub struct RangeRead {
     pub payload_bytes_read: u64,
 }
 
+/// Content identity of an effective logical resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceFingerprint {
+    pub len: u64,
+    /// BLAKE3 of the resource payload.
+    pub digest: [u8; 32],
+}
+
+/// A content fingerprint and the payload I/O needed to obtain it.
+#[derive(Debug)]
+pub struct FingerprintRead {
+    pub fingerprint: ResourceFingerprint,
+    /// Payload bytes read by the fingerprint operation. A packed winner uses its catalog entry.
+    pub payload_bytes_read: u64,
+}
+
 impl Vfs {
     /// All visible resources come from immutable catalogs held by this VFS.
     pub fn is_packed_snapshot(&self) -> bool {
@@ -266,14 +285,21 @@ impl Vfs {
         Self { mounts }
     }
 
-    fn locate(&self, key: &str) -> io::Result<Resource<'_>> {
+    fn resolve(&self, key: &str) -> io::Result<ResourceLocation<'_>> {
         validate_key(key)?;
         for mount in self.mounts.iter().rev() {
-            if let Some(resource) = mount.locate(key)? {
+            if let Some(resource) = mount.resolve(key)? {
                 return Ok(resource);
             }
         }
         Err(io::Error::new(io::ErrorKind::NotFound, key.to_owned()))
+    }
+
+    fn locate(&self, key: &str) -> io::Result<Resource<'_>> {
+        match self.resolve(key)? {
+            ResourceLocation::Packed { root, entry } => Resource::packed(root, key, entry),
+            ResourceLocation::Loose(resource) => Ok(resource),
+        }
     }
 
     /// Sorted, deduplicated logical keys visible across all mounts.
@@ -326,6 +352,51 @@ impl Vfs {
         Ok(self.locate(key)?.len)
     }
 
+    /// Get the byte length and BLAKE3 digest of the same logical winner as [`Self::read`].
+    ///
+    /// For a packed winner this reads the mounted catalog entry. Shard damage or
+    /// absence is checked by normal resource reads, which open and validate payloads.
+    /// For a loose winner the opened file must fit `max_payload_bytes`. Its bytes are
+    /// hashed with a bounded buffer. A caller publishing derived output must fence
+    /// loose mutations or verify that the bytes used match the recorded fingerprint.
+    pub fn resource_fingerprint(
+        &self,
+        key: &str,
+        max_payload_bytes: u64,
+    ) -> io::Result<FingerprintRead> {
+        let (fingerprint, payload_bytes_read) = match self.resolve(key)? {
+            ResourceLocation::Packed { entry, .. } => (
+                ResourceFingerprint {
+                    len: entry.len,
+                    digest: entry.digest,
+                },
+                0,
+            ),
+            ResourceLocation::Loose(mut resource) => {
+                let len = resource.len;
+                if len > max_payload_bytes {
+                    return Err(argument("loose resource exceeds fingerprint read budget"));
+                }
+                let mut hash = blake3::Hasher::new();
+                let payload_bytes_read = resource.visit(0..len, |bytes| {
+                    hash.update(bytes);
+                    Ok(())
+                })?;
+                (
+                    ResourceFingerprint {
+                        len,
+                        digest: *hash.finalize().as_bytes(),
+                    },
+                    payload_bytes_read,
+                )
+            }
+        };
+        Ok(FingerprintRead {
+            fingerprint,
+            payload_bytes_read,
+        })
+    }
+
     /// Maximum payload bytes read from either mount type, without performing I/O.
     pub fn range_read_bound(range: Range<u64>, resource_len: u64) -> Option<u64> {
         if range.start > range.end || range.end > resource_len {
@@ -373,6 +444,11 @@ fn packed_read_span(range: Range<u64>, resource_len: u64) -> Range<u64> {
     let first = range.start / block * block;
     let last = (range.end - 1) / block * block;
     first..last.saturating_add(block).min(resource_len)
+}
+
+enum ResourceLocation<'a> {
+    Packed { root: &'a Path, entry: &'a Entry },
+    Loose(Resource<'a>),
 }
 
 struct Resource<'a> {
