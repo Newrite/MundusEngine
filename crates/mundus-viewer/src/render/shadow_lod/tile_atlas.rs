@@ -32,6 +32,10 @@ impl TileProjection {
     pub fn clip_from_world(self) -> [f32; 16] {
         self.clip_from_world
     }
+
+    pub(super) fn light_depth(self) -> [f64; 2] {
+        [self.depth.min, self.depth.max]
+    }
 }
 
 /// Resident D32 allocations are charged separately from transient job scratch.
@@ -150,6 +154,31 @@ impl TileAtlas {
 
     pub(super) fn resident_count(&self) -> usize {
         self.resident.len()
+    }
+
+    pub(super) fn export_grid(&self) -> Option<mundus_world::shadow_atlas::AtlasGrid> {
+        self.grid.export_grid(self.layout.apron)
+    }
+
+    /// Offline observation. The slot's accepted caster completion must still
+    /// be current. This does not claim a receiver footprint or modify ownership.
+    pub(super) fn published_tile<Id: Copy + Ord>(
+        &self,
+        tile: TileCoord,
+        catalog: &TilePages<Id>,
+    ) -> Option<ResidentTile> {
+        let &layer = self.resident.get(&tile)?;
+        let Layer::Resident(resident) = self.layers.get(layer as usize)? else {
+            return None;
+        };
+        resident
+            .completion
+            .current(catalog)
+            .then_some(ResidentTile {
+                tile,
+                layer,
+                projection: resident.projection,
+            })
     }
 
     pub fn reserve<Id: Copy + Ord>(

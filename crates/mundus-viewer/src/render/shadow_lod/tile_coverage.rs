@@ -204,6 +204,22 @@ impl TileGrid {
         self.tile_texels
     }
 
+    pub(super) fn export_grid(
+        &self,
+        apron_texels: u32,
+    ) -> Option<mundus_world::shadow_atlas::AtlasGrid> {
+        // The native packed producer uses a power-of-two core, so the effective
+        // pitch reconstructs the original light-space width without rounding.
+        self.tile_texels
+            .is_power_of_two()
+            .then(|| mundus_world::shadow_atlas::AtlasGrid {
+                basis_bits: self.axes.map(|axis| axis.map(f64::to_bits)),
+                texel_meters_bits: self.texel_meters().to_bits(),
+                core_texels: self.tile_texels,
+                apron_texels,
+            })
+    }
+
     pub(crate) fn lookup_rows(&self) -> Option<[[f32; 4]; 2]> {
         let rows = std::array::from_fn(|axis| {
             let [x, y, z] = self.axes[axis].map(|component| (component / self.tile_meters) as f32);

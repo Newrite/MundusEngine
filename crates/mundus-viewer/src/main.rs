@@ -207,6 +207,9 @@ struct LaunchOptions {
     capture_spawn_fixed_environment: bool,
     edit_evidence: Option<PathBuf>,
     flight_evidence: Option<PathBuf>,
+    shadow_atlas_export: Option<PathBuf>,
+    shadow_atlas_export_staging_bytes: Option<std::num::NonZeroU64>,
+    shadow_atlas_export_storage_bytes: Option<std::num::NonZeroU64>,
     large_edit_evidence: Option<PathBuf>,
     authoring_evidence: Option<PathBuf>,
     ray_editor_evidence: Option<PathBuf>,
@@ -315,6 +318,21 @@ fn parse_args(
             "--ray-editor-route" => options.ray_editor_evidence = Some(PathBuf::from(value)),
             "--terrain-edit-route" => options.edit_evidence = Some(PathBuf::from(value)),
             "--terrain-flight-route" => options.flight_evidence = Some(PathBuf::from(value)),
+            "--export-shadow-atlas" => {
+                if options
+                    .shadow_atlas_export
+                    .replace(PathBuf::from(value))
+                    .is_some()
+                {
+                    return Err("choose one offline shadow atlas export path".into());
+                }
+            }
+            "--shadow-atlas-export-staging-bytes" => {
+                options.shadow_atlas_export_staging_bytes = Some(text()?.parse()?);
+            }
+            "--shadow-atlas-export-storage-bytes" => {
+                options.shadow_atlas_export_storage_bytes = Some(text()?.parse()?);
+            }
             "--large-terrain-edit-route" => {
                 options.large_edit_evidence = Some(PathBuf::from(value))
             }
@@ -455,6 +473,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         capture_spawn_fixed_environment,
         edit_evidence,
         flight_evidence,
+        shadow_atlas_export,
+        shadow_atlas_export_staging_bytes,
+        shadow_atlas_export_storage_bytes,
         large_edit_evidence,
         authoring_evidence,
         ray_editor_evidence,
@@ -478,6 +499,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }) = parse_args(args)?
     else {
         println!("{USAGE}");
+        println!(
+            "Use --export-shadow-atlas DIR --shadow-atlas-export-staging-bytes N --shadow-atlas-export-storage-bytes N with a packed, stock-consumer --terrain-flight-route to export completed fixed-sun D32 layers."
+        );
         return Ok(AppExit::Success);
     };
     if authoring_evidence.is_some() && user_dir.is_none() {
@@ -555,6 +579,27 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         Some(editor) => editor.world.index().clone(),
         None => WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?,
     });
+    let shadow_atlas_export = match (
+        shadow_atlas_export,
+        shadow_atlas_export_staging_bytes,
+        shadow_atlas_export_storage_bytes,
+    ) {
+        (None, None, None) => None,
+        (Some(output), Some(staging_bytes), Some(storage_bytes))
+            if flight_evidence.is_some() && author.is_none()
+                && settings.static_shadow_lod.as_ref()
+                    .and_then(|policy| policy.cooked_upload)
+                    .and_then(|upload| upload.raster)
+                    .is_some_and(|raster| raster.receiver.is_none()) =>
+        {
+            Some(render::shadow_lod::tile_export::Request {
+                output, staging_bytes, storage_bytes,
+            })
+        }
+        _ => return Err(
+            "offline shadow atlas export requires a flight route, both byte grants and cooked raster with no receiver override".into()
+        ),
+    };
     let edit_route = edit_evidence
         .as_deref()
         .map(|dir| route::TerrainEditRoute::new(dir, &index, expect_terrain_edit_hold))
@@ -798,6 +843,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some(policy) = settings.static_shadow_lod {
         render::shadow_lod::install(&mut app, policy);
     }
+    let shadow_atlas_export = shadow_atlas_export
+        .map(|request| {
+            let index = app.world().resource::<SceneIndex>().0.clone();
+            render::shadow_lod::tile_export::install(&mut app, request, &vfs, &index)
+        })
+        .transpose()?;
     #[cfg(feature = "tracy")]
     if settings.tracy {
         render::turn_probe::install(&mut app);
@@ -991,6 +1042,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }
     if let Some(proof) = atmosphere_proof {
         proof.save()?;
+    }
+    if let Some(export) = shadow_atlas_export {
+        export.finish()?;
     }
     Ok(exit)
 }

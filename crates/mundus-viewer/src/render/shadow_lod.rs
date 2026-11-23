@@ -8,6 +8,7 @@ mod tile_atlas_gpu;
 #[allow(dead_code, reason = "the tile producer consumes the live atlas after uploader warm-up")]
 mod tile_coverage;
 mod tile_draws;
+pub(crate) mod tile_export;
 mod tile_geometry;
 mod tile_group_proofs;
 mod tile_optics;
