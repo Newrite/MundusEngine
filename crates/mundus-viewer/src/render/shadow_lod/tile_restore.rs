@@ -1,7 +1,7 @@
 //! Restore an authenticated physical atlas and lend its fenced receiver binding.
 use super::{
     Surface,
-    tile_atlas::{AtlasLayout, LightDepthRange},
+    tile_atlas::{AtlasLayout, LightDepthRange, StageUnavailable, TileAtlas},
     tile_atlas_gpu::{EncodedTile, StaticTileAtlas},
     tile_coverage::{ReceiverFootprint, TileCoord, TileGrid, WorldBounds},
     tile_export::{Outcome, Readback, raster_policy},
@@ -20,7 +20,7 @@ use bevy::{
     pbr::ExtractedDirectionalLight,
     prelude::*,
     render::{
-        Extract, ExtractSchedule, RenderApp,
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         diagnostic::RawGpuPassSpans,
         render_resource::{TextureId, TextureView},
         renderer::{RenderContext, RenderGraph, RenderGraphSystems, RenderQueue, ViewQuery},
@@ -40,7 +40,7 @@ use mundus_world::{
 use std::{
     collections::BTreeSet,
     error::Error,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -48,6 +48,11 @@ use std::{
     time::Duration,
 };
 use wgpu::util::DeviceExt;
+
+#[path = "tile_restore_c2.rs"]
+mod c2;
+#[allow(unused_imports, reason = "early C2 consumer integrates separately")]
+pub(super) use c2::C2AtlasDemand;
 
 type Status<T> = Result<T, Box<dyn Error>>;
 type IoResult<T> = Result<T, String>;
@@ -126,6 +131,7 @@ pub(crate) fn install(
     }
     let outcome = Outcome::default();
     let mode = config.mode;
+    let working_set = config.c2_resident_layers.is_some();
     let render = app.sub_app_mut(RenderApp);
     render
         .insert_resource(Restore {
@@ -136,6 +142,7 @@ pub(crate) fn install(
             world: index.id.clone(),
             space: index.spawn.space.clone(),
             owner: None,
+            c2_view: None,
             pin: None,
             phase: Phase::Waiting,
             outcome: outcome.clone(),
@@ -148,6 +155,14 @@ pub(crate) fn install(
             acknowledge_restore
                 .after(RenderGraphSystems::Submit)
                 .before(RenderGraphSystems::Finish),
+        );
+    }
+    if working_set {
+        render.add_systems(
+            Render,
+            c2::collect_primary_view
+                .in_set(RenderSystems::PrepareViews)
+                .in_set(C2AtlasDemand),
         );
     }
     Ok(outcome)
@@ -201,6 +216,7 @@ pub(super) struct Restore {
     world: String,
     space: String,
     owner: Option<Owner>,
+    c2_view: Option<c2::View>,
     pin: Option<SunPin>,
     phase: Phase,
     outcome: Outcome,
@@ -210,6 +226,7 @@ enum Phase {
     Waiting,
     Planning(Task<IoResult<Plan>>),
     Filling(Fill),
+    C2(c2::WorkingSet),
     Ready {
         atlas: StaticTileAtlas,
         coverage: TilePages<PlacementPageId>,
@@ -227,6 +244,8 @@ pub(super) struct RestoredAtlasKey {
     eye: Entity,
     sun: Entity,
     pub(super) texture: TextureId,
+    // Whole-atlas C3 uses the sole texture generation. C2 can reuse its slots.
+    pub(super) revision: Option<NonZeroU64>,
 }
 
 #[allow(dead_code, reason = "the early consumer integrates separately")]
@@ -260,15 +279,31 @@ impl Restore {
     /// Main-world extraction can use the authenticated source to collect
     /// candidate writer receipts before deferred render lights are applied.
     pub(super) fn proof_source(&self) -> Option<RestoredProof<'_>> {
-        let owner = self.owner.as_ref()?;
         let Phase::Ready { atlas, caster, .. } = &self.phase else {
             return None;
         };
+        self.proof(caster, atlas.texture_id())
+    }
+
+    #[allow(dead_code, reason = "early C2 consumer integrates separately")]
+    pub(super) fn c2_proof_source(&self) -> Option<RestoredProof<'_>> {
+        let Phase::C2(working) = &self.phase else {
+            return None;
+        };
+        self.proof(&working.plan.caster, working.atlas.texture_id())
+    }
+
+    fn proof(
+        &self,
+        caster: &RestoredCasterSource,
+        texture: TextureId,
+    ) -> Option<RestoredProof<'_>> {
+        let owner = self.owner.as_ref()?;
         Arc::ptr_eq(caster.source.placements(), &owner.placements).then_some(RestoredProof {
             eye: owner.eye,
             room: owner.root,
             sun: owner.sun,
-            texture: atlas.texture_id(),
+            texture,
             caster,
         })
     }
@@ -281,12 +316,7 @@ impl Restore {
         sun: Entity,
         light: &ExtractedDirectionalLight,
     ) -> Option<RestoredAtlas<'_>> {
-        let owner = self.owner.as_ref()?;
-        if owner.eye != eye
-            || owner.sun != sun
-            || !light.shadow_maps_enabled
-            || self.pin != Some(SunPin::current(light))
-        {
+        if !self.matches_current_sun(eye, sun, light) {
             return None;
         }
         let Phase::Ready {
@@ -305,6 +335,7 @@ impl Restore {
                 eye,
                 sun,
                 texture: proof.texture,
+                revision: None,
             },
             source: &proof.caster.source,
             identity,
@@ -312,6 +343,50 @@ impl Restore {
             layers: atlas.settled_resident_count()?,
             atlas_bytes: *atlas_bytes,
         })
+    }
+
+    #[allow(dead_code, reason = "early C2 consumer integrates separately")]
+    pub(super) fn ready_c2(
+        &self,
+        eye: Entity,
+        sun: Entity,
+        light: &ExtractedDirectionalLight,
+        frame: u32,
+    ) -> Option<RestoredAtlas<'_>> {
+        if !self.matches_current_sun(eye, sun, light) {
+            return None;
+        }
+        let view = self.c2_view.filter(|view| view.frame == frame)?;
+        let Phase::C2(working) = &self.phase else {
+            return None;
+        };
+        let proof = self.c2_proof_source()?;
+        Some(RestoredAtlas {
+            key: RestoredAtlasKey {
+                eye,
+                sun,
+                texture: proof.texture,
+                revision: Some(working.current_revision(view)?),
+            },
+            source: &proof.caster.source,
+            identity: &working.plan.identity,
+            grid: &working.plan.grid,
+            layers: working.atlas.settled_resident_count()?,
+            atlas_bytes: working.plan.layout.bytes(),
+        })
+    }
+
+    fn matches_current_sun(
+        &self,
+        eye: Entity,
+        sun: Entity,
+        light: &ExtractedDirectionalLight,
+    ) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.eye == eye && owner.sun == sun)
+            && light.shadow_maps_enabled
+            && self.pin == Some(SunPin::current(light))
     }
 
     pub(super) fn receiver(
@@ -338,11 +413,42 @@ impl Restore {
         Some((depth.clone(), table))
     }
 
+    #[allow(dead_code, reason = "early C2 consumer integrates separately")]
+    pub(super) fn receiver_c2(
+        &mut self,
+        key: RestoredAtlasKey,
+        light: &ExtractedDirectionalLight,
+        footprint: &ReceiverFootprint<'_>,
+        frame: u32,
+        submission: u64,
+        table_byte_limit: usize,
+    ) -> Option<(TextureView, ReceiverTable)> {
+        let current = self.ready_c2(key.eye, key.sun, light, frame)?;
+        if current.key != key {
+            return None;
+        }
+        let apron = current.identity.grid.apron_texels;
+        let Phase::C2(working) = &mut self.phase else {
+            return None;
+        };
+        let (depth, table) = working.atlas.receiver(
+            footprint,
+            apron,
+            &working.plan.coverage,
+            submission,
+            table_byte_limit,
+        )?;
+        Some((depth.clone(), table))
+    }
+
     /// Acknowledge only after the matching queue submission has occurred.
     pub(super) fn acknowledge_reader(&mut self, key: RestoredAtlasKey, submission: u64) {
-        if let Phase::Ready { atlas, .. } = &mut self.phase
-            && atlas.texture_id() == key.texture
-        {
+        let atlas = match &mut self.phase {
+            Phase::Ready { atlas, .. } => atlas,
+            Phase::C2(working) => &mut working.atlas,
+            _ => return,
+        };
+        if atlas.texture_id() == key.texture {
             atlas.acknowledge_readers_after_submit(submission);
         }
     }
@@ -417,8 +523,10 @@ fn restore(
 }
 
 fn acknowledge_restore(mut state: ResMut<Restore>) {
-    if let Phase::Filling(fill) = &mut state.phase {
-        fill.acknowledge_after_submit();
+    match &mut state.phase {
+        Phase::Filling(fill) => fill.acknowledge_after_submit(),
+        Phase::C2(working) => working.acknowledge_after_submit(),
+        _ => {}
     }
 }
 
@@ -465,18 +573,38 @@ impl Restore {
                 let config = self.config.clone();
                 let upload = self.upload;
                 let derived = self.derived.clone();
+                let layer_limit = ctx.render_device().limits().max_texture_array_layers;
                 self.pin = Some(current);
                 Phase::Planning(IoTaskPool::get().spawn(async move {
-                    Plan::read(identity, grid, &derived, &config, upload, owner.placements)
-                        .map_err(|error| error.to_string())
+                    Plan::read(
+                        identity,
+                        grid,
+                        &derived,
+                        &config,
+                        upload,
+                        owner.placements,
+                        layer_limit,
+                    )
+                    .map_err(|error| error.to_string())
                 }))
             }
             Phase::Planning(mut task) => {
                 if let Some(plan) = block_on(poll_once(&mut task)) {
-                    Phase::Filling(Fill::new(ctx, queue, plan?, self.config.staging_bytes)?)
+                    let plan = plan?;
+                    if self.config.c2_resident_layers.is_some() {
+                        Phase::C2(c2::WorkingSet::new(ctx, queue, plan)?)
+                    } else {
+                        Phase::Filling(Fill::new(ctx, queue, plan)?)
+                    }
                 } else {
                     Phase::Planning(task)
                 }
+            }
+            Phase::C2(mut working) => {
+                if working.step(ctx, &self.derived, self.c2_view, app_frame, capture)? {
+                    self.outcome.complete(Ok(()));
+                }
+                Phase::C2(working)
             }
             Phase::Filling(mut fill) => {
                 if fill.step(ctx, &self.derived, app_frame, capture)? {
@@ -523,6 +651,7 @@ struct Plan {
     coverage: TilePages<PlacementPageId>,
     caster: RestoredCasterSource,
     receiver_depth: LightDepthRange,
+    bounds: WorldBounds,
     tiles: Vec<TileCoord>,
     layer_bytes: u64,
     staging_bytes: u64,
@@ -538,6 +667,7 @@ impl Plan {
         config: &CookedShadowRestore,
         upload: CookedShadowUpload,
         placements: Arc<PlacementPages>,
+        device_layers: u32,
     ) -> Status<Self> {
         let (source_vfs, source_world) = placements.source();
         if source_world.id != identity.world
@@ -569,21 +699,6 @@ impl Plan {
             .get()
             .checked_sub(manifest_bytes)
             .ok_or("restore catalog exceeds the total read grant")?;
-        let atlas_record = Arc::new(ShadowAtlas::read(
-            derived,
-            &identity,
-            CatalogGrant {
-                bytes: config.catalog_bytes.get(),
-                tiles: usize::try_from(max_atlas / layer_bytes)?,
-            },
-        )?);
-        let count = atlas_record.tile_count();
-        u64::try_from(count)?
-            .checked_mul(layer_bytes)
-            .filter(|bytes| *bytes <= remaining_read)
-            .ok_or("restore layers exceed the remaining read grant")?;
-        let layout = AtlasLayout::new(128, 3, u32::try_from(count)?, max_atlas)
-            .ok_or("restore layers exceed the atlas byte grant")?;
         let bounds = world_bounds(placements.space().bounds)?;
         let [low, high] = grid.projected_depth(bounds)?;
         let receiver_depth = LightDepthRange::new(low - 1., high + 1.)
@@ -627,12 +742,30 @@ impl Plan {
         let columns = coverage
             .nonempty_columns()
             .ok_or("restore needs a closed caster catalog")?;
-        if columns.len() != count {
+        let occupied = columns.len();
+        let physical_limit = (max_atlas / layer_bytes).min(u64::from(device_layers));
+        let working_limit = config.c2_resident_layers.map(|limit| limit.get());
+        let resident_layers = resident_capacity(occupied, physical_limit, working_limit)
+            .ok_or("restore layers exceed the atlas byte or device layer grant")?;
+        let atlas_record = Arc::new(ShadowAtlas::read(
+            derived,
+            &identity,
+            CatalogGrant {
+                bytes: config.catalog_bytes.get(),
+                tiles: occupied,
+            },
+        )?);
+        if atlas_record.tile_count() != occupied {
             return Err(
                 "restore occupied tile set differs from the current packed placement descriptors"
                     .into(),
             );
         }
+        if working_limit.is_none() && u64::from(resident_layers) * layer_bytes > remaining_read {
+            return Err("restore layers exceed the remaining read grant".into());
+        }
+        let layout = AtlasLayout::new(128, 3, resident_layers, max_atlas)
+            .ok_or("restore layers exceed the atlas byte grant")?;
         let tiles = columns.collect::<Vec<_>>();
         if tiles
             .iter()
@@ -643,7 +776,7 @@ impl Plan {
                     .into(),
             );
         }
-        Ok(Self {
+        let mut result = Self {
             atlas_record,
             identity,
             layout,
@@ -655,13 +788,82 @@ impl Plan {
                 alpha_slots,
             },
             receiver_depth,
+            bounds,
             tiles,
             layer_bytes,
             staging_bytes,
             remaining_read,
             mode: config.mode,
-        })
+        };
+        if working_limit.is_some() {
+            result.validate_projections()?;
+            result.tiles = Vec::new();
+        }
+        Ok(result)
     }
+
+    fn validate_projections(&self) -> Status<()> {
+        // The CPU slot recomputes the native reservation. Reuse it without
+        // allocation of any GPU layer or reading any packed D32 bodies.
+        let layout = AtlasLayout::new(128, 3, 1, self.layer_bytes)
+            .ok_or("invalid packed projection layout")?;
+        let mut slots = TileAtlas::new(self.grid.clone(), layout, self.staging_bytes)
+            .ok_or("invalid packed projection slots")?;
+        for &tile in &self.tiles {
+            let mut remaining = Duration::ZERO;
+            let stage = slots
+                .reserve(
+                    tile,
+                    self.receiver_depth,
+                    &self.coverage,
+                    None,
+                    &mut remaining,
+                )
+                .map_err(|error| format!("invalid packed projection reservation: {error:?}"))?;
+            let (_, projection) = slots
+                .target(&stage, &self.coverage)
+                .ok_or("missing packed projection reservation")?;
+            self.check_projection(tile, projection)?;
+            slots.acknowledge(stage, &self.coverage, false);
+        }
+        Ok(())
+    }
+
+    fn check_projection(
+        &self,
+        tile: TileCoord,
+        projection: super::tile_atlas::TileProjection,
+    ) -> Status<()> {
+        let entry = self
+            .atlas_record
+            .tile(packed(tile))
+            .ok_or("missing restore projection record")?;
+        if !entry.matches_projection(projection.light_depth(), projection.clip_from_world()) {
+            return Err("restore projection differs from the current native reservation".into());
+        }
+        Ok(())
+    }
+
+    fn allocate(&self, ctx: &RenderContext, queue: &RenderQueue) -> Status<StaticTileAtlas> {
+        StaticTileAtlas::new(
+            ctx.render_device(),
+            queue,
+            self.grid.clone(),
+            self.layout,
+            self.staging_bytes,
+        )
+        .ok_or_else(|| "native restore atlas exceeds the device's texture limits".into())
+    }
+}
+
+fn resident_capacity(occupied: usize, physical: u64, working: Option<u32>) -> Option<u32> {
+    let occupied = u64::try_from(occupied).ok()?;
+    let layers = match working {
+        Some(limit) => occupied.min(physical).min(u64::from(limit)),
+        None if occupied <= physical => occupied,
+        None => return None,
+    };
+    Some(NonZeroU32::new(u32::try_from(layers).ok()?)?.get())
 }
 
 fn staging_bytes(mode: CookedShadowRestoreMode, layer: u64) -> Option<u64> {
@@ -715,20 +917,8 @@ struct RestoreWork {
 }
 
 impl Fill {
-    fn new(
-        ctx: &RenderContext,
-        queue: &RenderQueue,
-        plan: Plan,
-        staging_grant: NonZeroU64,
-    ) -> Status<Self> {
-        let atlas = StaticTileAtlas::new(
-            ctx.render_device(),
-            queue,
-            plan.grid.clone(),
-            plan.layout,
-            staging_grant.get(),
-        )
-        .ok_or("native restore atlas exceeds the device's texture limits")?;
+    fn new(ctx: &RenderContext, queue: &RenderQueue, plan: Plan) -> Status<Self> {
+        let atlas = plan.allocate(ctx, queue)?;
         let readback = if plan.mode == CookedShadowRestoreMode::VerifyBitwise {
             let map_grant =
                 NonZeroU64::new(plan.layer_bytes * 2).ok_or("invalid restore readback size")?;
@@ -882,10 +1072,17 @@ impl Fill {
         let (body, grant) = data?;
         self.plan.remaining_read = grant;
         let tile = self.plan.tiles[self.next];
-        static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
-        let job_id =
-            (capture && self.readback.is_none()).then(|| NEXT_JOB.fetch_add(1, Ordering::Relaxed));
-        let encoded = self.encode(ctx, tile, &body, job_id)?;
+        let job_id = next_restore_job(capture && self.readback.is_none());
+        let encoded = encode_native(
+            &self.plan,
+            &mut self.atlas,
+            &self.write,
+            ctx,
+            tile,
+            &body,
+            job_id,
+        )?
+        .ok_or("whole-atlas restore unexpectedly exhausted its physical slots")?;
         self.last_issue = Some(app_frame);
         self.layer = if let Some(readback) = &mut self.readback {
             readback.copy(ctx, &self.atlas.sampled_layer(encoded.stage().layer()));
@@ -922,56 +1119,54 @@ impl Fill {
         }
         Ok(true)
     }
+}
 
-    fn encode(
-        &mut self,
-        ctx: &mut RenderContext,
-        tile: TileCoord,
-        expected: &[u8],
-        job_id: Option<u64>,
-    ) -> Status<EncodedTile> {
-        let catalog = &self.plan.coverage;
-        let mut gpu_charge = Duration::ZERO;
-        let stage = self
-            .atlas
-            .reserve(
-                tile,
-                self.plan.receiver_depth,
-                catalog,
-                None,
-                &mut gpu_charge,
-            )
-            .map_err(|error| format!("restore layer reservation: {error:?}"))?;
-        let projection = self
-            .atlas
-            .projection(&stage, catalog)
-            .ok_or("restore stage lost its projection")?;
-        let entry = self
-            .plan
-            .atlas_record
-            .tile(packed(tile))
-            .ok_or("missing restore projection record")?;
-        if !entry.matches_projection(projection.light_depth(), projection.clip_from_world()) {
-            self.atlas.cancel(stage, catalog);
-            return Err("restore projection differs from the current native reservation".into());
-        }
-        let group = self.write.bind(ctx.render_device().wgpu_device(), expected);
-        let recorder = job_id.and_then(|_| ctx.diagnostic_recorder());
-        let span = recorder.as_ref().zip(job_id).map(|(recorder, job_id)| {
-            recorder.job_time_span(ctx.command_encoder(), "shadow_atlas_restore", job_id)
-        });
-        let encoded = self.atlas.encode(ctx, &stage, catalog, None, |pass, _| {
-            let pass = pass.wgpu_pass();
-            pass.set_pipeline(&self.write.pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..3, 0..1);
-            true
-        });
-        if let Some(span) = span {
-            span.end(ctx.command_encoder());
-        }
-        encoded.ok_or_else(|| "restore native depth encoding was rejected".into())
+fn next_restore_job(capture: bool) -> Option<u64> {
+    static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+    capture.then(|| NEXT_JOB.fetch_add(1, Ordering::Relaxed))
+}
+
+fn encode_native(
+    plan: &Plan,
+    atlas: &mut StaticTileAtlas,
+    write: &DepthWrite,
+    ctx: &mut RenderContext,
+    tile: TileCoord,
+    body: &[u8],
+    job_id: Option<u64>,
+) -> Status<Option<EncodedTile>> {
+    let catalog = &plan.coverage;
+    let mut remaining = Duration::ZERO;
+    let stage = match atlas.reserve(tile, plan.receiver_depth, catalog, None, &mut remaining) {
+        Ok(stage) => stage,
+        Err(StageUnavailable::AtlasFull) => return Ok(None),
+        Err(error) => return Err(format!("restore layer reservation: {error:?}").into()),
+    };
+    let projection = atlas
+        .projection(&stage, catalog)
+        .ok_or("restore stage lost its projection")?;
+    if let Err(error) = plan.check_projection(tile, projection) {
+        atlas.cancel(stage, catalog);
+        return Err(error);
     }
+    let group = write.bind(ctx.render_device().wgpu_device(), body);
+    let recorder = job_id.and_then(|_| ctx.diagnostic_recorder());
+    let span = recorder.as_ref().zip(job_id).map(|(recorder, job_id)| {
+        recorder.job_time_span(ctx.command_encoder(), "shadow_atlas_restore", job_id)
+    });
+    let encoded = atlas.encode(ctx, &stage, catalog, None, |pass, _| {
+        let pass = pass.wgpu_pass();
+        pass.set_pipeline(&write.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+        true
+    });
+    if let Some(span) = span {
+        span.end(ctx.command_encoder());
+    }
+    encoded
+        .map(Some)
+        .ok_or_else(|| "restore native depth encoding was rejected".into())
 }
 
 #[cfg(test)]
@@ -996,6 +1191,17 @@ mod tests {
         assert_eq!(config.mode, CookedShadowRestoreMode::Fenced);
         assert_eq!(staging_bytes(config.mode, 71_824), Some(71_828));
         assert_eq!(staging_bytes(config.mode, u64::MAX), None);
+    }
+
+    #[test]
+    fn catalog_count_and_gpu_resident_working_set_have_independent_limits() {
+        use super::resident_capacity;
+
+        assert_eq!(resident_capacity(1667, 256, None), None);
+        assert_eq!(resident_capacity(1667, 256, Some(256)), Some(256));
+        assert_eq!(resident_capacity(1667, 216, Some(256)), Some(216));
+        assert_eq!(resident_capacity(17, 256, Some(256)), Some(17));
+        assert_eq!(resident_capacity(1667, 0, Some(256)), None);
     }
 
     #[test]

@@ -450,6 +450,8 @@ pub struct CookedShadowRestore {
     pub staging_bytes: NonZeroU64,
     #[serde(default)]
     pub mode: CookedShadowRestoreMode,
+    /// Restore the exact current C2 footprint within this physical layer cap.
+    pub c2_resident_layers: Option<NonZeroU32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -870,6 +872,12 @@ impl Overrides {
             return Err("exterior water reflections require the HDR camera and environment map from exterior_atmosphere".into());
         }
         if let Some(lod) = &settings.static_shadow_lod {
+            if lod.cooked_restore.as_ref().is_some_and(|restore| {
+                restore.c2_resident_layers.is_some()
+                    && restore.mode != CookedShadowRestoreMode::Fenced
+            }) {
+                return Err("current C2 atlas residency requires fenced restore mode".into());
+            }
             if let Some(restore) = &lod.cooked_restore
                 && (restore.pack.as_os_str().is_empty()
                     || !lod
