@@ -1,6 +1,8 @@
 //! Headless one-plane IBL, SSR and planar comparison. Write image pairs to a new directory.
 #[path = "water-reflection/shadow_draw_receipt.rs"]
 mod shadow_draw_receipt;
+#[path = "water-reflection/transition.rs"]
+mod transition;
 
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
@@ -9,6 +11,7 @@ use bevy::{
         prepass::DepthPrepass,
         schedule::{Core3d, Core3dSystems},
     },
+    diagnostic::FrameCount,
     ecs::schedule::ScheduleLabel,
     light::{EnvironmentMapLight, GlobalAmbientLight},
     pbr::{
@@ -42,6 +45,7 @@ use std::{
 
 #[derive(Resource)]
 struct Proof {
+    transition: Option<transition::Transition>,
     history: Option<HistoryWitness>,
     shadow_draws: Option<shadow_draw_receipt::Witness>,
     retained: Option<bevy::pbr::PlanarDepthRetention>,
@@ -184,6 +188,18 @@ fn marker_pixel(eye: Transform) -> UVec2 {
         .as_uvec2()
 }
 
+fn marker_mean(img: &image::RgbImage, pixel: UVec2) -> [f32; 3] {
+    let mut rgb = [0.; 3];
+    for y in pixel.y - 2..pixel.y + 2 {
+        for x in pixel.x - 3..pixel.x + 3 {
+            for (out, sample) in rgb.iter_mut().zip(img.get_pixel(x, y).0) {
+                *out += f32::from(sample) / 24.;
+            }
+        }
+    }
+    rgb
+}
+
 fn main() -> AppExit {
     let dir = PathBuf::from(
         std::env::args_os()
@@ -225,8 +241,20 @@ fn main() -> AppExit {
         WaterMaterialPlugin,
         OpaqueSnapshotPlugin,
         ExtractComponentPlugin::<HistoryWitness>::default(),
-    ))
-    .insert_resource(Proof {
+    ));
+    let transition = std::env::args()
+        .skip(2)
+        .any(|arg| arg == "--planar-transition")
+        .then(|| transition::install(&mut app));
+    let shadow_footprint = transition.is_some()
+        || donor_bounds
+        || shadow_draws.is_some()
+        || retained.is_some()
+        || std::env::args()
+            .skip(2)
+            .any(|arg| arg == "--shadow-footprint");
+    app.insert_resource(Proof {
+        transition,
         history: std::env::args()
             .skip(2)
             .any(|flag| flag == "--history")
@@ -236,12 +264,7 @@ fn main() -> AppExit {
         prior_depth: default(),
         depth_mesh: None,
         shadow_draws: shadow_draws.clone(),
-        shadow_footprint: donor_bounds
-            || shadow_draws.is_some()
-            || retained.is_some()
-            || std::env::args()
-                .skip(2)
-                .any(|arg| arg == "--shadow-footprint"),
+        shadow_footprint,
         lit: [0.; 3],
         shadowed: [0.; 3],
         dir,
@@ -499,6 +522,7 @@ fn capture(
     mut commands: Commands,
     scene: Res<Scene>,
     mut proof: ResMut<Proof>,
+    frame: Res<FrameCount>,
     mut waters: ResMut<Assets<StandardWaterMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -522,10 +546,16 @@ fn capture(
         }
     }
     if let [Some(main), Some(other)] = proof.means {
-        println!(
-            "{} main {main:?} other {other:?} (water ROI mean sRGB8)",
-            STAGES[proof.stage]
-        );
+        let transition_active = proof
+            .transition
+            .as_ref()
+            .is_some_and(transition::Transition::active);
+        if !transition_active {
+            println!(
+                "{} main {main:?} other {other:?} (water ROI mean sRGB8)",
+                STAGES[proof.stage]
+            );
+        }
         let (reduced, no_donors, report) = *coverage.0.lock().unwrap();
         if proof.stage >= 30 {
             println!("mirror donor receipt reduced={reduced} no_donors={no_donors} {report:?}");
@@ -573,6 +603,9 @@ fn capture(
                 reduced == 0 && main[0] + 12. < proof.lit[0] && other[2] > 12.
             }
             28 => reduced > 0 && close(main, proof.shadowed) && other[2] > 12.,
+            // A running transition has already passed stage 29. Its invalid-link
+            // frame intentionally has no donor footprint or planar binding.
+            29 if transition_active => true,
             29 => reduced > 0 && close(main, proof.lit) && other[2] > 12.,
             30 => no_donors > 0 && close(main, proof.shadowed) && other[2] > 12.,
             31 => no_donors > 0 && close(main, proof.lit) && other[2] > 12.,
@@ -619,6 +652,21 @@ fn capture(
             error!("failed {} control", STAGES[proof.stage]);
             exit.write(AppExit::error());
             return;
+        }
+        if proof.stage == 29 {
+            let references = [proof.lit, proof.shadowed, other];
+            let output = proof.dir.clone();
+            if let Some(transition) = &mut proof.transition {
+                match transition.step(frame.0, &scene, references, &output, &mut commands) {
+                    Ok(false) => return,
+                    Ok(true) => {}
+                    Err(err) => {
+                        error!("planar transition failed: {err}");
+                        exit.write(AppExit::error());
+                        return;
+                    }
+                }
+            }
         }
         proof.stage += 1;
         if proof.retained.is_some() && proof.stage == 30 && !proof.donor_bounds {
@@ -1054,19 +1102,8 @@ fn capture(
                     .expect("save capture");
                 if proof.stage >= 8 && proof.stage != 21 {
                     let p = marker_pixel(moving_eye(proof.stage));
-                    let mean = |x| {
-                        let mut rgb = [0.; 3];
-                        for yy in p.y - 2..p.y + 2 {
-                            for xx in x - 3..x + 3 {
-                                for (out, sample) in rgb.iter_mut().zip(img.get_pixel(xx, yy).0) {
-                                    *out += f32::from(sample) / 24.;
-                                }
-                            }
-                        }
-                        rgb
-                    };
-                    proof.means[eye] = Some(mean(p.x));
-                    proof.opposite[eye] = mean(SIZE.0 - 1 - p.x);
+                    proof.means[eye] = Some(marker_mean(&img, p));
+                    proof.opposite[eye] = marker_mean(&img, UVec2::new(SIZE.0 - 1 - p.x, p.y));
                     return;
                 }
                 // The water below (0,2,-5) reflects the center of the wall. The

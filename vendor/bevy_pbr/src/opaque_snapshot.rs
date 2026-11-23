@@ -553,8 +553,15 @@ fn capture(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    let span = diagnostics.pass_span(&mut pass, label);
     let ready = cache.get_render_pipeline(id).zip(bindings.as_ref());
+    let span = diagnostics.pass_span(
+        &mut pass,
+        if mirror.is_some() && ready.is_none() {
+            "planar_water_export_clear_only"
+        } else {
+            label
+        },
+    );
     if let Some((gpu, bindings)) = ready {
         pass.set_render_pipeline(gpu);
         pass.set_bind_group(0, bindings, &[offset.offset]);
