@@ -248,6 +248,17 @@ impl<'a> CookedShadowPages<'a> {
         matches!(page.preparation, Preparation::Ready(view) if view == self.owner)
             .then_some(CookedShadowPage(page, &self.pages.shadow_revision))
     }
+
+    pub(crate) fn resident_root(&self, id: PlacementPageId) -> Option<Entity> {
+        Some(self.pages.resident.get(&id)?.draws.root)
+    }
+
+    pub(crate) fn resident_roots(&self) -> impl Iterator<Item = (PlacementPageId, Entity)> + '_ {
+        self.pages
+            .resident
+            .iter()
+            .map(|(&id, page)| (id, page.draws.root))
+    }
 }
 
 pub(crate) struct CookedShadowPage<'a>(&'a PageDraws, &'a Arc<AtomicU64>);
@@ -454,6 +465,9 @@ pub(super) struct PageDraws {
     pub draws: PlacementDraws,
     pub preparation: Preparation,
     shadow_lease: OnceLock<Arc<CookedShadowLease>>,
+    // The complete source follows authored page ownership, independently of
+    // the view-specific lease used by the optical sample path.
+    _shadow_owner: Option<CookedShadowLease>,
 }
 
 impl PageDraws {
@@ -1128,15 +1142,18 @@ fn publish_page(
     else {
         return false;
     };
-    // A new live page must invalidate whole-atlas writer authority even
-    // while its stock commands are still reaching Ready.
+    // The current source must see a new owner before its stock draws are ready.
     pages.note_shadow_ready();
+    let shadow_owner = proof_budget
+        .is_some()
+        .then(|| CookedShadowLease(pages.shadow_revision.clone()));
     let previous = pages.resident.insert(
         id,
         PageDraws {
             draws,
             preparation: Preparation::default(),
             shadow_lease: OnceLock::new(),
+            _shadow_owner: shadow_owner,
         },
     );
     assert!(previous.is_none(), "one reader and publisher per page");
@@ -1161,6 +1178,7 @@ mod tests {
             draws: PlacementDraws::empty(Entity::PLACEHOLDER),
             preparation: Preparation::default(),
             shadow_lease: OnceLock::new(),
+            _shadow_owner: None,
         };
         page.draws.packed_shadow_proofs = Some(proof);
         page.assign(
@@ -1190,6 +1208,7 @@ mod tests {
             draws: PlacementDraws::empty(Entity::PLACEHOLDER),
             preparation: Preparation::Ready(view),
             shadow_lease: OnceLock::new(),
+            _shadow_owner: None,
         };
         let revision = Arc::new(AtomicU64::new(0));
         let first = CookedShadowPage(&page, &revision).lease();

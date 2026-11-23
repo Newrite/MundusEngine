@@ -20,7 +20,7 @@ use bevy::{
 };
 use mundus_world::{BaseAlpha, PlacementPageId, PlacementPages};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::{Arc, Weak},
 };
 
@@ -69,8 +69,47 @@ impl Authority {
 #[derive(Default)]
 pub(super) struct Writers {
     pub(super) draws: BTreeMap<Entity, Writer>,
-    pub(super) materials: BTreeMap<AssetId<StandardMaterial>, CasterAlpha>,
+    materials: BTreeMap<AssetId<StandardMaterial>, MaterialWriters>,
     pub(super) pages: BTreeMap<Entity, PlacementPageId>,
+}
+
+struct MaterialWriters {
+    alpha: CasterAlpha,
+    draws: BTreeSet<Entity>,
+}
+
+impl Writers {
+    pub(super) fn admit(&mut self, id: Entity, writer: Writer, alpha: CasterAlpha) -> bool {
+        let Entry::Vacant(draw) = self.draws.entry(id) else {
+            return false;
+        };
+        let material = self
+            .materials
+            .entry(writer.material)
+            .or_insert_with(|| MaterialWriters {
+                alpha,
+                draws: BTreeSet::new(),
+            });
+        if material.alpha != alpha {
+            return false;
+        }
+        material.draws.insert(id);
+        draw.insert(writer);
+        true
+    }
+
+    pub(super) fn remove(&mut self, id: Entity) {
+        let Some(writer) = self.draws.remove(&id) else {
+            return;
+        };
+        let Entry::Occupied(mut material) = self.materials.entry(writer.material) else {
+            return;
+        };
+        material.get_mut().draws.remove(&id);
+        if material.get().draws.is_empty() {
+            material.remove();
+        }
+    }
 }
 
 pub(super) struct Writer {
@@ -147,9 +186,6 @@ impl Writer {
             .ok_or(Pending("writer material component is pending"))?;
         if material.id() != self.material {
             return Err(Changed("writer material handle differs from packed owner"));
-        }
-        if phase_render_entity(entity) != self.render {
-            return Err(Pending("writer render identity was replaced"));
         }
         if !visible(entity)
             || entity
@@ -326,10 +362,12 @@ pub(super) fn check(
         return;
     };
     if early.authority.select(scene.placements, scene.room) {
+        early.source = None;
+        early.membership = Default::default();
         early.writers = Writers::default();
-        early.draft = None;
-        early.ready = None;
-        early.revision = None;
+        early.casters = Arc::default();
+        early.waiting_draws.clear();
+        early.waiting_materials.clear();
     }
     if !early.authority.current(scene.placements, scene.room) {
         return;
@@ -338,10 +376,9 @@ pub(super) fn check(
     early.asset_wait = scene
         .assets
         .and_then(|assets| asset_wait(assets, &geometry, textures.as_deref()));
+    early.stock_wait = None;
     let retained_page =
         |page, root| stream.packed_shadow_page_root(source, scene.room, page) == Some(root);
-    let registries =
-        std::iter::once(&early.writers).chain(early.draft.iter().map(|draft| &draft.writers));
     let current_image = |slot| {
         textures
             .as_ref()?
@@ -349,110 +386,125 @@ pub(super) fn check(
             .map(|(image, _, _)| image)
     };
     let transitioning_image = |slot, id| {
-        textures
-            .as_ref()
-            .is_some_and(|textures| textures.active_images(slot).contains(&Some(id)))
+        textures.as_ref().is_some_and(|textures| {
+            textures.confirmed_tail(slot).is_none()
+                || textures.active_images(slot).contains(&Some(id))
+        })
     };
-    let mut pending = None;
-    let material_modified = material_events.read().find_map(|event| {
-        let (AssetEvent::Modified { id } | AssetEvent::Removed { id }) = *event else {
+    let mut touched_materials = std::mem::take(&mut early.waiting_materials);
+    touched_materials.extend(material_events.read().filter_map(|event| match *event {
+        AssetEvent::Modified { id } | AssetEvent::Removed { id } => Some(id),
+        _ => None,
+    }));
+    let mut pending_materials = BTreeSet::new();
+    let mut pending_draws = BTreeSet::new();
+    let mut render_changes = Vec::new();
+    let waiting_draws = std::mem::take(&mut early.waiting_draws);
+    let mut stock_wait = None;
+    let check_entity = |id| {
+        use ProofFailure::{Changed, Pending};
+        if let Some(&page) = early.writers.pages.get(&id)
+            && retained_page(page, id)
+        {
+            return Some(
+                entities
+                    .get(id)
+                    .is_ok_and(|root| root_current(root, Some(scene.room)))
+                    .then_some(None)
+                    .ok_or(Changed("authored page root moved or was hidden")),
+            );
+        }
+        let writer = early.writers.draws.get(&id)?;
+        if !retained_page(writer.page, writer.parent) {
             return None;
-        };
-        registries.clone().find_map(|writers| {
-            let &recipe = writers.materials.get(&id)?;
-            let result = validate_material(
-                recipe,
+        }
+        Some((|| {
+            let entity = entities
+                .get(id)
+                .map_err(|_| Changed("live stream-owned writer was removed"))?;
+            let (mesh, material) = stream
+                .packed_shadow_draw(
+                    source,
+                    scene.room,
+                    writer.page,
+                    writer.parent,
+                    writer.draw,
+                    id,
+                )
+                .ok_or(Pending("writer is waiting for its packed draw owner"))?;
+            if material != writer.material {
+                return Err(Changed("stream changed authored writer material identity"));
+            }
+            writer.validate(entity, &early.room_layers, mesh, |actual| {
+                authored_mesh(&geometry, writer.slot, actual)
+            })?;
+            let render = phase_render_entity(entity);
+            Ok((writer.render != render).then_some(render))
+        })())
+    };
+    let reason = (|| {
+        if !entities
+            .get(scene.room)
+            .is_ok_and(|root| root_current(root, None))
+        {
+            return Some("authored room root moved or was hidden");
+        }
+        for id in touched_materials {
+            let Some(material) = early.writers.materials.get(&id) else {
+                continue;
+            };
+            if !material.draws.iter().any(|entity| {
+                let writer = &early.writers.draws[entity];
+                retained_page(writer.page, writer.parent)
+            }) {
+                continue;
+            }
+            match validate_material(
+                material.alpha,
                 materials.get(id),
                 current_image,
                 transitioning_image,
-            );
-            let Err(failure) = result else { return None };
-            let live = writers
-                .draws
-                .values()
-                .any(|writer| writer.material == id && retained_page(writer.page, writer.parent));
-            if !live {
-                return None;
-            }
-            match failure {
-                ProofFailure::Pending(reason) => {
-                    pending = Some(reason);
-                    None
+            ) {
+                Ok(()) => {}
+                Err(ProofFailure::Pending(reason)) => {
+                    pending_materials.insert(id);
+                    stock_wait.get_or_insert(reason);
                 }
-                ProofFailure::Changed(reason) => Some(reason),
+                Err(ProofFailure::Changed(reason)) => return Some(reason),
             }
-        })
-    });
-    let check_entity = |id| {
-        use ProofFailure::{Changed, Pending};
-        let mut by_registry =
-            std::iter::once(&early.writers).chain(early.draft.iter().map(|draft| &draft.writers));
-        by_registry.find_map(|writers| {
-            if let Some(&page) = writers.pages.get(&id)
-                && retained_page(page, id)
-            {
-                return (!entities
-                    .get(id)
-                    .is_ok_and(|root| root_current(root, Some(scene.room))))
-                .then_some(Changed("authored page root moved or was hidden"));
-            }
-            let writer = writers.draws.get(&id)?;
-            if !retained_page(writer.page, writer.parent) {
-                return None;
-            }
-            let Ok(entity) = entities.get(id) else {
-                return Some(Changed("live stream-owned writer was removed"));
-            };
-            let Some((mesh, material)) = stream.packed_shadow_draw(
-                source,
-                scene.room,
-                writer.page,
-                writer.parent,
-                writer.draw,
-                id,
-            ) else {
-                return Some(Pending("writer is waiting for its packed draw owner"));
-            };
-            if material != writer.material {
-                return Some(Changed("stream changed authored writer material identity"));
-            }
-            writer
-                .validate(entity, &early.room_layers, mesh, |actual| {
-                    authored_mesh(&geometry, writer.slot, actual)
-                })
-                .err()
-        })
-    };
-    let root_current_now = entities
-        .get(scene.room)
-        .is_ok_and(|root| root_current(root, None));
-    let reason = if !root_current_now {
-        Some("authored room root moved or was hidden")
-    } else if material_modified.is_some() {
-        material_modified
-    } else if !early.writers.draws.is_empty() || early.draft.is_some() {
-        changed
-            .iter()
+        }
+        for id in waiting_draws
+            .into_iter()
+            .chain(changed.iter())
             .chain(removed.entities())
-            .find_map(|id| match check_entity(id)? {
-                ProofFailure::Pending(reason) => {
-                    pending = Some(reason);
-                    None
+        {
+            match check_entity(id) {
+                Some(Ok(Some(render))) => render_changes.push((id, render)),
+                Some(Err(ProofFailure::Pending(reason))) => {
+                    pending_draws.insert(id);
+                    stock_wait.get_or_insert(reason);
                 }
-                ProofFailure::Changed(reason) => Some(reason),
-            })
-    } else {
+                Some(Err(ProofFailure::Changed(reason))) => return Some(reason),
+                Some(Ok(None)) | None => {}
+            }
+        }
         None
-    };
+    })();
     if let Some(reason) = reason {
         early.authority.revoke(reason);
-        early.ready = None;
-        early.draft = None;
-    } else if let Some(reason) = early.asset_wait.or(pending) {
-        early.ready = None;
-        early.revision = None;
-        early.draft = None;
-        early.member_wait = Some(reason);
+        return;
+    }
+    early.waiting_materials = pending_materials;
+    early.waiting_draws = pending_draws;
+    early.stock_wait = stock_wait;
+    for (id, render) in render_changes {
+        early
+            .writers
+            .draws
+            .get_mut(&id)
+            .expect("current packed writer")
+            .render = render;
+        Arc::make_mut(&mut early.casters).insert(id.into(), render);
     }
 }
 
