@@ -328,6 +328,16 @@ impl<'a> TrackedRenderPass<'a> {
         self.draw_census.take().map(|census| *census)
     }
 
+    /// Begin a query in a pass created with an occlusion query set.
+    pub fn begin_occlusion_query(&mut self, index: u32) {
+        self.pass.begin_occlusion_query(index);
+    }
+
+    /// End the active occlusion query.
+    pub fn end_occlusion_query(&mut self) {
+        self.pass.end_occlusion_query();
+    }
+
     #[inline]
     fn observe_draw(&mut self, direct: Option<[u32; 6]>) {
         self.flush_pending_pipeline();
