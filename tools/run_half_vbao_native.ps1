@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)] [string] $Fixture,
     [Parameter(Mandatory)] [string] $BinaryPin,
+    [switch] $DepthNormals,
     [switch] $CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -36,13 +37,15 @@ Copy-Item -LiteralPath $BinaryPin -Destination (Join-Path $captures 'binary.json
 $manifestHash = Read-Hash $BinaryPin
 $fixtureHash = Read-Hash $inputsPath
 $saved = @{}
-$envNames = @('WGPU_BACKEND','RUST_LOG','MUNDUS_ROUTE_TRACY','MUNDUS_C3_DEPTH_PROBE','MUNDUS_C3_VALLEY_STILL_PNG')
+$envNames = @('WGPU_BACKEND','RUST_LOG','MUNDUS_ROUTE_TRACY','MUNDUS_C3_DEPTH_PROBE','MUNDUS_C3_VALLEY_STILL_PNG','MUNDUS_AO_DEPTH_NORMALS')
 foreach ($name in $envNames) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
     $env:WGPU_BACKEND = 'vulkan'
     $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
     $env:MUNDUS_ROUTE_TRACY = '0'
     Remove-Item Env:MUNDUS_C3_DEPTH_PROBE,Env:MUNDUS_C3_VALLEY_STILL_PNG -ErrorAction SilentlyContinue
+    [Environment]::SetEnvironmentVariable('MUNDUS_AO_DEPTH_NORMALS', $null, 'Process')
+    if ($DepthNormals) { $env:MUNDUS_AO_DEPTH_NORMALS = '1' }
     foreach ($pose in $inputs.arms.PSObject.Properties) {
         $poseDir = Join-Path $captures $pose.Name
         $null = New-Item -ItemType Directory -Path $poseDir
@@ -68,6 +71,14 @@ try {
                 $effective -notmatch "ambient_occlusion: Vbao\(.*quality: $quality, resolution: $resolution," -or
                 $effective -notmatch 'contact_shadows: (None|Disabled)') {
                 throw "Invalid native AO witness at $($pose.Name)/$arm, see $stderr"
+            }
+            if ($DepthNormals) {
+                $depthState = if ($arm -eq 'half-low') {
+                    'added_normal_prepass: false, depth_normals: true'
+                } else { 'added_normal_prepass: true, depth_normals: false' }
+                if ($effective -notmatch $depthState) {
+                    throw "Wrong effective normal source at $($pose.Name)/$arm, see $stderr"
+                }
             }
             [ordered]@{
                 source = $binary.source

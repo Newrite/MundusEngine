@@ -1,8 +1,9 @@
 use bevy::{
     core_pipeline::prepass::{DepthPrepass, NormalPrepass},
     pbr::{
-        ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionPlugin,
-        ScreenSpaceAmbientOcclusionQualityLevel, ScreenSpaceAmbientOcclusionResolution,
+        ContactShadows, DepthDerivedAmbientOcclusion, ScreenSpaceAmbientOcclusion,
+        ScreenSpaceAmbientOcclusionPlugin, ScreenSpaceAmbientOcclusionQualityLevel,
+        ScreenSpaceAmbientOcclusionResolution,
     },
     prelude::*,
     render::renderer::RenderDevice,
@@ -10,8 +11,9 @@ use bevy::{
 
 use super::MainEye;
 use crate::config::lighting::{
-    AmbientOcclusionQuality, AmbientOcclusionResolution, AppliedAmbientOcclusion as AmbientOcclusion,
-    AppliedContactShadows, AppliedLighting, LightingSettings,
+    AmbientOcclusionQuality, AmbientOcclusionResolution,
+    AppliedAmbientOcclusion as AmbientOcclusion, AppliedContactShadows, AppliedLighting,
+    LightingSettings,
 };
 
 pub(crate) mod volumetric_fog;
@@ -21,6 +23,9 @@ pub(crate) enum LightingSupport {
     Unavailable,
     Device { ambient_occlusion: bool },
 }
+
+#[derive(Resource)]
+pub(crate) struct PreferDepthAoNormals;
 
 pub(super) fn initialize_support(app: &mut App) {
     let support =
@@ -32,6 +37,9 @@ pub(super) fn initialize_support(app: &mut App) {
                 }
             });
     app.insert_resource(support);
+    if std::env::var("MUNDUS_AO_DEPTH_NORMALS").as_deref() == Ok("1") {
+        app.insert_resource(PreferDepthAoNormals);
+    }
 }
 
 /// Effective settings for the main view after applying the renderer's requirements.
@@ -39,23 +47,26 @@ pub(super) fn initialize_support(app: &mut App) {
 pub(crate) struct EffectiveLighting {
     pub(crate) applied: AppliedLighting,
     added_normal_prepass: bool,
+    depth_normals: bool,
 }
 
 pub(crate) fn apply(
     mut commands: Commands,
     settings: Res<LightingSettings>,
     support: Res<LightingSupport>,
+    depth_candidate: Option<Res<PreferDepthAoNormals>>,
     camera: Single<
         (
             Entity,
             &Msaa,
+            Option<&Projection>,
             Has<NormalPrepass>,
             Option<&EffectiveLighting>,
         ),
         (With<MainEye>, With<DepthPrepass>),
     >,
 ) {
-    let (entity, msaa, has_normal_prepass, previous) = *camera;
+    let (entity, msaa, projection, has_normal_prepass, previous) = *camera;
     let ao_supported = matches!(
         *support,
         LightingSupport::Device {
@@ -77,20 +88,28 @@ pub(crate) fn apply(
     };
 
     let old = previous.copied().unwrap_or_default();
+    let depth_normals = depth_candidate.is_some()
+        && matches!(projection, Some(Projection::Perspective(_)))
+        && matches!(ambient_occlusion, AmbientOcclusion::Vbao(ao) if ao.resolution == AmbientOcclusionResolution::Half)
+        && (!has_normal_prepass || old.added_normal_prepass);
     let effective = EffectiveLighting {
         applied: AppliedLighting {
             ambient_occlusion,
             contact_shadows,
         },
         added_normal_prepass: matches!(ambient_occlusion, AmbientOcclusion::Vbao(_))
+            && !depth_normals
             && (old.added_normal_prepass || !has_normal_prepass),
+        depth_normals,
     };
     if previous == Some(&effective) {
         return;
     }
 
     let mut camera = commands.entity(entity);
-    if effective.applied.ambient_occlusion != old.applied.ambient_occlusion {
+    if effective.applied.ambient_occlusion != old.applied.ambient_occlusion
+        || effective.depth_normals != old.depth_normals
+    {
         if let AmbientOcclusion::Vbao(ao) = ambient_occlusion {
             let quality_level = match ao.quality {
                 AmbientOcclusionQuality::Low => ScreenSpaceAmbientOcclusionQualityLevel::Low,
@@ -98,7 +117,7 @@ pub(crate) fn apply(
                 AmbientOcclusionQuality::High => ScreenSpaceAmbientOcclusionQualityLevel::High,
                 AmbientOcclusionQuality::Ultra => ScreenSpaceAmbientOcclusionQualityLevel::Ultra,
             };
-            camera.insert(ScreenSpaceAmbientOcclusion {
+            let settings = ScreenSpaceAmbientOcclusion {
                 quality_level,
                 resolution: match ao.resolution {
                     AmbientOcclusionResolution::Full => ScreenSpaceAmbientOcclusionResolution::Full,
@@ -106,9 +125,19 @@ pub(crate) fn apply(
                 },
                 radius: ao.radius_meters,
                 constant_object_thickness: ao.thickness_meters,
-            });
+            };
+            if depth_normals {
+                camera.remove::<ScreenSpaceAmbientOcclusion>();
+                if old.added_normal_prepass {
+                    camera.remove::<NormalPrepass>();
+                }
+                camera.insert(DepthDerivedAmbientOcclusion::half(settings));
+            } else {
+                camera.remove::<DepthDerivedAmbientOcclusion>();
+                camera.insert(settings);
+            }
         } else if matches!(old.applied.ambient_occlusion, AmbientOcclusion::Vbao(_)) {
-            camera.remove::<ScreenSpaceAmbientOcclusion>();
+            camera.remove::<(ScreenSpaceAmbientOcclusion, DepthDerivedAmbientOcclusion)>();
             if old.added_normal_prepass {
                 camera.remove::<NormalPrepass>();
             }

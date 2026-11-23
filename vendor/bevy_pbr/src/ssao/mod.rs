@@ -4,15 +4,16 @@ pub use readback::{ScreenSpaceAmbientOcclusionImage, ScreenSpaceAmbientOcclusion
 
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, Handle};
-use bevy_camera::{Camera, Camera3d};
+use bevy_camera::{Camera, Camera3d, Projection};
 use bevy_core_pipeline::{
     prepass::{DepthPrepass, NormalPrepass, ViewPrepassTextures},
     schedule::{Core3d, Core3dSystems},
 };
+use bevy_derive::Deref;
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::{
     prelude::{Component, Entity},
-    query::{Has, With},
+    query::{Has, Or, With},
     reflect::ReflectComponent,
     resource::Resource,
     schedule::IntoScheduleConfigs,
@@ -59,13 +60,17 @@ impl ScreenSpaceAmbientOcclusionPlugin {
 impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "utils.wesl");
+        load_shader_library!(app, "geometry_normals.wesl");
 
         embedded_asset!(app, "preprocess_depth.wesl");
         embedded_asset!(app, "ssao.wesl");
         embedded_asset!(app, "spatial_denoise.wesl");
         embedded_asset!(app, "reconstruct_half.wesl");
 
-        app.add_plugins(SyncComponentPlugin::<ScreenSpaceAmbientOcclusion>::default());
+        app.add_plugins((
+            SyncComponentPlugin::<ScreenSpaceAmbientOcclusion>::default(),
+            SyncComponentPlugin::<DepthDerivedAmbientOcclusion>::default(),
+        ));
     }
 
     fn finish(&self, app: &mut App) {
@@ -122,7 +127,7 @@ impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
 #[derive(Component, ExtractComponent, Reflect, PartialEq, Clone, Debug)]
 #[reflect(Component, Debug, Default, PartialEq, Clone)]
 #[require(DepthPrepass, NormalPrepass)]
-#[extract_component_sync_target((Self, ScreenSpaceAmbientOcclusionResources, SsaoPipelineId, SsaoBindGroups))]
+#[extract_component_sync_target((Self, ExtractedSsaoSettings, ScreenSpaceAmbientOcclusionResources, SsaoPipelineId, SsaoBindGroups))]
 #[doc(alias = "Ssao")]
 #[extract_app(RenderApp)]
 pub struct ScreenSpaceAmbientOcclusion {
@@ -156,6 +161,31 @@ impl Default for ScreenSpaceAmbientOcclusion {
             constant_object_thickness: 0.25,
         }
     }
+}
+
+/// Half-resolution VBAO using geometric normals from perspective depth.
+#[derive(Component, ExtractComponent, Clone)]
+#[require(DepthPrepass)]
+#[extract_component_sync_target((Self, ExtractedSsaoSettings, ScreenSpaceAmbientOcclusionResources, SsaoPipelineId, SsaoBindGroups))]
+#[extract_app(RenderApp)]
+pub struct DepthDerivedAmbientOcclusion(ScreenSpaceAmbientOcclusion);
+
+impl DepthDerivedAmbientOcclusion {
+    pub fn half(settings: ScreenSpaceAmbientOcclusion) -> Self {
+        Self(ScreenSpaceAmbientOcclusion {
+            resolution: ScreenSpaceAmbientOcclusionResolution::Half,
+            ..settings
+        })
+    }
+}
+
+/// Render settings shared by both half-resolution normal sources.
+#[doc(hidden)]
+#[derive(Component, Deref)]
+pub struct ExtractedSsaoSettings {
+    #[deref]
+    settings: ScreenSpaceAmbientOcclusion,
+    depth_normals: bool,
 }
 
 /// Evaluation resolution for the VBAO pass. The receiver texture stays full size.
@@ -236,9 +266,10 @@ fn ssao(
 
     let resolve_id = match bind_groups.resolution {
         ScreenSpaceAmbientOcclusionResolution::Full => Some(pipelines.spatial_denoise_pipeline),
-        ScreenSpaceAmbientOcclusionResolution::Half => {
-            pipelines.reconstruct_half_pipeline.get().copied()
-        }
+        ScreenSpaceAmbientOcclusionResolution::Half => pipelines.reconstruct_half_pipeline
+            [usize::from(bind_groups.depth_normals)]
+        .get()
+        .copied(),
     };
     let (
         Some(camera_size),
@@ -355,14 +386,14 @@ fn ssao(
 struct SsaoPipelines {
     preprocess_depth_pipeline: CachedComputePipelineId,
     spatial_denoise_pipeline: CachedComputePipelineId,
-    reconstruct_half_pipeline: OnceLock<CachedComputePipelineId>,
+    reconstruct_half_pipeline: [OnceLock<CachedComputePipelineId>; 2],
 
     common_bind_group_layout: BindGroupLayoutDescriptor,
     preprocess_depth_bind_group_layout: BindGroupLayoutDescriptor,
     ssao_bind_group_layout: BindGroupLayoutDescriptor,
-    half_ssao_bind_group_layout: BindGroupLayoutDescriptor,
+    half_ssao_bind_group_layout: [BindGroupLayoutDescriptor; 2],
     spatial_denoise_bind_group_layout: BindGroupLayoutDescriptor,
-    reconstruct_half_bind_group_layout: BindGroupLayoutDescriptor,
+    reconstruct_half_bind_group_layout: [BindGroupLayoutDescriptor; 2],
 
     hilbert_index_lut: TextureView,
     point_clamp_sampler: Sampler,
@@ -532,6 +563,26 @@ impl FromWorld for SsaoPipelines {
             "ssao_reconstruct_half_bind_group_layout",
             &resolve_entries,
         );
+        let depth_variant = |layout: &BindGroupLayoutDescriptor, binding, label| {
+            let mut entries = layout.entries.clone();
+            *entries
+                .iter_mut()
+                .find(|entry| entry.binding == binding)
+                .unwrap() = texture_depth_2d()
+                .into_bind_group_layout_entry_builder()
+                .build(binding, ShaderStages::COMPUTE);
+            BindGroupLayoutDescriptor::new(label, &entries)
+        };
+        let half_depth_normals_layout = depth_variant(
+            &half_ssao_bind_group_layout,
+            1,
+            "ssao_half_depth_normals_layout",
+        );
+        let resolve_depth_normals_layout = depth_variant(
+            &reconstruct_half_bind_group_layout,
+            2,
+            "ssao_resolve_depth_normals_layout",
+        );
 
         let mut shader_defs = Vec::new();
         if depth_format == TextureFormat::R16Float {
@@ -565,14 +616,17 @@ impl FromWorld for SsaoPipelines {
         Self {
             preprocess_depth_pipeline,
             spatial_denoise_pipeline,
-            reconstruct_half_pipeline: OnceLock::new(),
+            reconstruct_half_pipeline: Default::default(),
 
             common_bind_group_layout,
             preprocess_depth_bind_group_layout,
             ssao_bind_group_layout,
-            half_ssao_bind_group_layout,
+            half_ssao_bind_group_layout: [half_ssao_bind_group_layout, half_depth_normals_layout],
             spatial_denoise_bind_group_layout,
-            reconstruct_half_bind_group_layout,
+            reconstruct_half_bind_group_layout: [
+                reconstruct_half_bind_group_layout,
+                resolve_depth_normals_layout,
+            ],
 
             hilbert_index_lut,
             point_clamp_sampler,
@@ -591,6 +645,7 @@ struct SsaoPipelineKey {
     quality_level: ScreenSpaceAmbientOcclusionQualityLevel,
     resolution: ScreenSpaceAmbientOcclusionResolution,
     temporal_jitter: bool,
+    depth_normals: bool,
 }
 
 impl SpecializedComputePipeline for SsaoPipelines {
@@ -619,7 +674,10 @@ impl SpecializedComputePipeline for SsaoPipelines {
             ScreenSpaceAmbientOcclusionResolution::Full => &self.ssao_bind_group_layout,
             ScreenSpaceAmbientOcclusionResolution::Half => {
                 shader_defs.push("HALF_RESOLUTION".into());
-                &self.half_ssao_bind_group_layout
+                if key.depth_normals {
+                    shader_defs.push("AO_DEPTH_NORMALS".into());
+                }
+                &self.half_ssao_bind_group_layout[usize::from(key.depth_normals)]
             }
         };
         ComputePipelineDescriptor {
@@ -639,12 +697,27 @@ fn extract_ssao_settings(
     mut commands: Commands,
     cameras: Extract<
         Query<
-            (RenderEntity, &Camera, &ScreenSpaceAmbientOcclusion, &Msaa),
-            (With<Camera3d>, With<DepthPrepass>, With<NormalPrepass>),
+            (
+                RenderEntity,
+                &Camera,
+                &Msaa,
+                Option<&ScreenSpaceAmbientOcclusion>,
+                Option<&DepthDerivedAmbientOcclusion>,
+                Option<&Projection>,
+                Has<NormalPrepass>,
+            ),
+            (
+                With<Camera3d>,
+                With<DepthPrepass>,
+                Or<(
+                    With<ScreenSpaceAmbientOcclusion>,
+                    With<DepthDerivedAmbientOcclusion>,
+                )>,
+            ),
         >,
     >,
 ) {
-    for (entity, camera, ssao_settings, msaa) in &cameras {
+    for (entity, camera, msaa, prepass_ao, depth_ao, projection, has_normals) in &cameras {
         if *msaa != Msaa::Off {
             error!(
                 "SSAO is being used which requires Msaa::Off, but Msaa is currently set to Msaa::{:?}",
@@ -655,10 +728,34 @@ fn extract_ssao_settings(
         let mut entity_commands = commands
             .get_entity(entity)
             .expect("SSAO entity wasn't synced.");
-        if camera.is_active {
-            entity_commands.insert(ssao_settings.clone());
+        let selected = if has_normals {
+            prepass_ao.map(|settings| (settings, false))
         } else {
-            entity_commands.remove::<ScreenSpaceAmbientOcclusion>();
+            None
+        }
+        .or_else(|| {
+            depth_ao
+                .filter(|_| matches!(projection, Some(Projection::Perspective(_))))
+                .map(|ao| (&ao.0, true))
+        });
+        if let Some((settings, depth_normals)) = selected.filter(|_| camera.is_active) {
+            if depth_normals {
+                entity_commands.remove::<ScreenSpaceAmbientOcclusion>();
+            } else {
+                entity_commands.insert(settings.clone());
+            }
+            entity_commands.insert(ExtractedSsaoSettings {
+                settings: settings.clone(),
+                depth_normals,
+            });
+        } else {
+            entity_commands.remove::<(
+                ScreenSpaceAmbientOcclusion,
+                ExtractedSsaoSettings,
+                ScreenSpaceAmbientOcclusionResources,
+                SsaoPipelineId,
+                SsaoBindGroups,
+            )>();
         }
     }
 }
@@ -688,7 +785,7 @@ fn prepare_ssao_textures(
     render_device: Res<RenderDevice>,
     pipelines: Res<SsaoPipelines>,
     readback: Option<Res<ScreenSpaceAmbientOcclusionReadback>>,
-    views: Query<(Entity, &ExtractedCamera, &ScreenSpaceAmbientOcclusion)>,
+    views: Query<(Entity, &ExtractedCamera, &ExtractedSsaoSettings)>,
 ) {
     for (entity, camera, ssao_settings) in &views {
         let Some(physical_viewport_size) = camera.physical_viewport_size else {
@@ -777,7 +874,12 @@ fn prepare_ssao_textures(
         } else {
             TextureUsages::empty()
         };
-        let ssao_texture = texture("mundus.lighting/ao/visibility", size, pipelines.depth_format, copy_usage);
+        let ssao_texture = texture(
+            "mundus.lighting/ao/visibility",
+            size,
+            pipelines.depth_format,
+            copy_usage,
+        );
 
         let mut settings_uniform_buffer = encase::UniformBuffer::new(Vec::new());
         settings_uniform_buffer
@@ -813,11 +915,12 @@ fn prepare_ssao_pipelines(
     pipeline_cache: Res<PipelineCache>,
     mut pipelines: ResMut<SpecializedComputePipelines<SsaoPipelines>>,
     pipeline: Res<SsaoPipelines>,
-    views: Query<(Entity, &ScreenSpaceAmbientOcclusion, Has<TemporalJitter>)>,
+    views: Query<(Entity, &ExtractedSsaoSettings, Has<TemporalJitter>)>,
 ) {
     for (entity, ssao_settings, temporal_jitter) in &views {
+        let geometry = usize::from(ssao_settings.depth_normals);
         if ssao_settings.resolution == ScreenSpaceAmbientOcclusionResolution::Half {
-            pipeline.reconstruct_half_pipeline.get_or_init(|| {
+            pipeline.reconstruct_half_pipeline[geometry].get_or_init(|| {
                 let mut shader_defs = Vec::new();
                 if pipeline.depth_format == TextureFormat::R16Float {
                     shader_defs.push("USE_R16FLOAT".into());
@@ -825,10 +928,13 @@ fn prepare_ssao_pipelines(
                 if pipeline.capture_guides {
                     shader_defs.push("AO_GUIDES".into());
                 }
+                if ssao_settings.depth_normals {
+                    shader_defs.push("AO_DEPTH_NORMALS".into());
+                }
                 pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
                     label: Some("ssao_reconstruct_half_pipeline".into()),
                     layout: vec![
-                        pipeline.reconstruct_half_bind_group_layout.clone(),
+                        pipeline.reconstruct_half_bind_group_layout[geometry].clone(),
                         pipeline.common_bind_group_layout.clone(),
                     ],
                     shader: pipeline.reconstruct_half_shader.clone(),
@@ -844,6 +950,7 @@ fn prepare_ssao_pipelines(
                 quality_level: ssao_settings.quality_level,
                 resolution: ssao_settings.resolution,
                 temporal_jitter,
+                depth_normals: ssao_settings.depth_normals,
             },
         );
 
@@ -862,6 +969,7 @@ pub struct SsaoBindGroups {
     pub ssao_bind_group: BindGroup,
     pub resolve_bind_group: BindGroup,
     resolution: ScreenSpaceAmbientOcclusionResolution,
+    depth_normals: bool,
 }
 
 fn prepare_ssao_bind_groups(
@@ -875,6 +983,7 @@ fn prepare_ssao_bind_groups(
         Entity,
         &ScreenSpaceAmbientOcclusionResources,
         &ViewPrepassTextures,
+        &ExtractedSsaoSettings,
     )>,
 ) {
     let (Some(view_uniforms), Some(globals_uniforms)) = (
@@ -884,12 +993,18 @@ fn prepare_ssao_bind_groups(
         return;
     };
 
-    for (entity, ssao_resources, prepass_textures) in &views {
-        let (Some(depth_view), Some(normal_view)) = (
-            prepass_textures.depth_only_view(),
-            prepass_textures.normal_view(),
-        ) else {
+    for (entity, ssao_resources, prepass_textures, settings) in &views {
+        let Some(depth_view) = prepass_textures.depth_only_view() else {
             continue;
+        };
+        let geometry = usize::from(settings.depth_normals);
+        let geometry_view = if settings.depth_normals {
+            depth_view
+        } else {
+            let Some(normals) = prepass_textures.normal_view() else {
+                continue;
+            };
+            normals
         };
         let common_bind_group = render_device.create_bind_group(
             "ssao_common_bind_group",
@@ -943,7 +1058,7 @@ fn prepare_ssao_bind_groups(
                     &pipeline_cache.get_bind_group_layout(&pipelines.ssao_bind_group_layout),
                     &BindGroupEntries::sequential((
                         preprocessed_depth,
-                        normal_view,
+                        geometry_view,
                         &pipelines.hilbert_index_lut,
                         &ssao_noisy.default_view,
                         &depth_differences.default_view,
@@ -969,10 +1084,11 @@ fn prepare_ssao_bind_groups(
                 ScreenSpaceAmbientOcclusionResolution::Half,
                 render_device.create_bind_group(
                     "ssao_half_evaluation_bind_group",
-                    &pipeline_cache.get_bind_group_layout(&pipelines.half_ssao_bind_group_layout),
+                    &pipeline_cache
+                        .get_bind_group_layout(&pipelines.half_ssao_bind_group_layout[geometry]),
                     &BindGroupEntries::with_indices((
                         (0, preprocessed_depth),
-                        (1, normal_view),
+                        (1, geometry_view),
                         (2, &pipelines.hilbert_index_lut),
                         (3, &samples.default_view),
                         (5, globals_uniforms.clone()),
@@ -983,7 +1099,7 @@ fn prepare_ssao_bind_groups(
                     let entries = BindGroupEntries::sequential((
                         &samples.default_view,
                         preprocessed_depth,
-                        normal_view,
+                        geometry_view,
                         output,
                     ));
                     let diagnostic_entries = normal_probe.as_ref().map(|normals| {
@@ -996,8 +1112,9 @@ fn prepare_ssao_bind_groups(
                     });
                     render_device.create_bind_group(
                         "ssao_reconstruct_half_bind_group",
-                        &pipeline_cache
-                            .get_bind_group_layout(&pipelines.reconstruct_half_bind_group_layout),
+                        &pipeline_cache.get_bind_group_layout(
+                            &pipelines.reconstruct_half_bind_group_layout[geometry],
+                        ),
                         diagnostic_entries.as_deref().unwrap_or(&entries),
                     )
                 },
@@ -1010,6 +1127,7 @@ fn prepare_ssao_bind_groups(
             ssao_bind_group,
             resolve_bind_group,
             resolution,
+            depth_normals: settings.depth_normals,
         });
     }
 }
