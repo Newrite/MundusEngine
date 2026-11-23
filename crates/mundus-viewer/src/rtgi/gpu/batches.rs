@@ -491,6 +491,7 @@ mod tests {
             id: 1,
             owner: Owner {
                 mounted_skin_root: None,
+                skin_pose: None,
                 spot: None,
                 draws: None,
                 albedo: None,

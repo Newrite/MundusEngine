@@ -508,6 +508,7 @@ mod tests {
             let eye = world.spawn_empty().id();
             let owner = Owner {
                 mounted_skin_root: None,
+                skin_pose: None,
                 spot: None,
                 draws: None,
                 albedo: Some(expected),

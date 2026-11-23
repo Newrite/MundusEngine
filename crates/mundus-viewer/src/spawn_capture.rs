@@ -115,6 +115,7 @@ struct CaptureStreams<'w> {
     meshes: Res<'w, MeshStream>,
     terrain: Res<'w, terrain::TerrainStream>,
     ray: Option<Res<'w, crate::rtgi::Published>>,
+    skin_pose: Option<Res<'w, crate::rtgi::SkinPoseProbe>>,
     phases: Option<Res<'w, crate::render::viewport_depth::HdrPhases>>,
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
 }
@@ -160,6 +161,7 @@ fn request_capture(
         meshes,
         terrain,
         ray,
+        skin_pose,
         phases,
         diagnostics,
     } = streams;
@@ -183,6 +185,7 @@ fn request_capture(
     };
     let ready = stream.ready(&pilot.space)
         && ray_ready
+        && skin_pose.is_none_or(|probe| probe.ready)
         && (!wait_for_sun_fog || sun_fog_ms.is_some())
         && textures.settled()
         && meshes.settled()

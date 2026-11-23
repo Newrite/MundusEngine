@@ -133,8 +133,26 @@ pub(super) fn suppress_replaced(
         return;
     }
     published.reject(v.generation);
+    let mut suppressed = 0;
     for mut probes in &mut views {
+        let was_active = v.owner.skin_pose.is_some()
+            && probes
+                .active_coverage_probe(v.probe.into(), v.atlas)
+                .is_some();
         probes.suppress_coverage_volume(v.probe.into(), v.atlas);
+        if was_active
+            && probes
+                .active_coverage_probe(v.probe.into(), v.atlas)
+                .is_none()
+        {
+            suppressed += 1;
+        }
+    }
+    if suppressed != 0 {
+        info!(
+            "ray_irradiance skin_pose_raster_drop generation={} views={suppressed}",
+            v.generation
+        );
     }
 }
 

@@ -1,5 +1,8 @@
 use super::exterior::{Input, overlaps};
-use super::{Settings, authored::Placed, environment::Environment, exterior::Region};
+use super::{
+    Settings, authored::Placed, deformed_skin::PoseLease, environment::Environment,
+    exterior::Region,
+};
 use crate::ModelSlots;
 use crate::terrain::ray::{TerrainRayGeometry, TerrainRayKey};
 use bevy::{mesh::VertexAttributeValues, prelude::*};
@@ -27,6 +30,7 @@ pub(super) enum Product {
     Mesh(usize),
     /// Traversal exposes these triangles even when opaque and masked instances share source vertices.
     MaskedMesh(usize),
+    SkinnedPose(u64),
     Terrain(TerrainRayKey),
 }
 
@@ -152,7 +156,10 @@ impl Builder<'_> {
                             f32::from_bits(radius),
                             f32::from_bits(height),
                         )),
-                        Product::Mesh(_) | Product::MaskedMesh(_) | Product::Terrain(_) => {
+                        Product::Mesh(_)
+                        | Product::MaskedMesh(_)
+                        | Product::SkinnedPose(_)
+                        | Product::Terrain(_) => {
                             unreachable!()
                         }
                     };
@@ -217,6 +224,53 @@ impl Builder<'_> {
             first_face,
         });
         Ok(slot)
+    }
+
+    fn skin(&mut self, lease: &PoseLease, bounds: Bounds, color: [f32; 3]) -> Result<(), String> {
+        let asset = &self.world.meshes[lease.source().1];
+        let range = asset.range(0).ok_or("invalid skinned LOD0 layout")?;
+        let full = asset.byte_len().ok_or("invalid skinned payload length")?;
+        let read_bound =
+            Vfs::range_read_bound(range.clone(), full).ok_or("invalid skinned range")?;
+        let lod = asset.lods[0];
+        // Range scratch, decoded skin/layout, positioned vertices, and the
+        // expanded corner and normal tables can coexist on the worker.
+        let needed = read_bound
+            .saturating_mul(3)
+            .saturating_add(u64::from(lod.vertices) * 12)
+            .saturating_add(u64::from(lod.indices) * 24);
+        if needed > self.remaining {
+            return Err("skin exceeds remaining geometry working-set budget".into());
+        }
+        let read = self
+            .vfs
+            .read_range_exact_measured(&asset.key, range, full)
+            .map_err(|e| e.to_string())?;
+        self.payload_read += read.payload_bytes_read;
+        let geometry = asset
+            .decode_lod(0, &read.bytes)
+            .map_err(|e| e.to_string())?;
+        let skin = geometry.skin.ok_or("missing skinned influences")?;
+        let positions = lease
+            .positions(
+                geometry
+                    .vertices
+                    .into_iter()
+                    .map(|v| v.position)
+                    .zip(skin.influences),
+                bounds,
+            )
+            .ok_or("posed vertices exceed validated animation bounds")?;
+        let epoch = lease.generation;
+        let product = self.geometry(Product::SkinnedPose(epoch), &positions, &geometry.indices)?;
+        self.instance(product, Pose::IDENTITY, linear(color), 0);
+        info!(
+            "ray_irradiance skin_pose_geometry epoch={epoch} faces={} read_bytes={} vertex_bytes={}",
+            geometry.indices.len() / 3,
+            read.payload_bytes_read,
+            self.room.products[product].vertices.len()
+        );
+        Ok(())
     }
 
     fn instance(&mut self, product: usize, pose: Pose, albedo: [f32; 3], kind: u32) {
@@ -347,6 +401,7 @@ pub(super) fn load(
         settings,
         Read {
             meshes: MeshCoverage::Cooked,
+            skin_pose: None,
             material: None,
             placements: &mounted(scene.placements, slots),
             sun: scene.sun,
@@ -431,6 +486,7 @@ pub(super) fn paged(
         settings,
         Read {
             meshes: MeshCoverage::Cooked,
+            skin_pose: None,
             material: sources.material,
             placements: &placements,
             sun: input.source.sun(),
@@ -463,6 +519,7 @@ pub(super) fn mounted_skin(
     space: &Space,
     settings: Settings,
     source: &MountedSkinScene,
+    skin_pose: Option<&PoseLease>,
 ) -> Result<Room, String> {
     if source.scene_bytes > settings.scene_read_bytes {
         return Err("room record exceeds scene_read_bytes".into());
@@ -475,6 +532,7 @@ pub(super) fn mounted_skin(
         settings,
         Read {
             meshes: MeshCoverage::SingleLod,
+            skin_pose,
             material: None,
             placements: &source.placements,
             sun: source.sun,
@@ -495,6 +553,7 @@ pub(super) fn authored(
 ) -> Result<Room, String> {
     let read = Read {
         meshes: MeshCoverage::BoundsOnly,
+        skin_pose: None,
         material: None,
         placements: &source.manifest.placements,
         sun: source.sun,
@@ -530,6 +589,7 @@ enum MeshCoverage {
 
 struct Read<'a> {
     meshes: MeshCoverage,
+    skin_pose: Option<&'a PoseLease>,
     material: Option<HitMaterial>,
     placements: &'a [Placed],
     sun: Option<Sun>,
@@ -548,6 +608,7 @@ fn assemble(
 ) -> Result<Room, String> {
     let Read {
         meshes,
+        skin_pose,
         material,
         placements,
         sun,
@@ -608,7 +669,7 @@ fn assemble(
             corners: Vec::new(),
         },
     };
-    for p in placements {
+    for (ordinal, p) in placements.iter().enumerate() {
         let base_slot = p.base;
         let base = &world.base_objects[base_slot];
         if p.bounds.is_some_and(|bounds| {
@@ -632,6 +693,19 @@ fn assemble(
             BaseGeometry::Mesh { mesh } => {
                 let i = slots.meshes[mesh];
                 let asset = &world.meshes[i];
+                if let Some(pose) = skin_pose.filter(|lease| lease.source() == (ordinal, i))
+                    && let Some(bounds) = p.bounds
+                    && base.alpha.is_opaque()
+                    && base.base_color_texture.is_none()
+                {
+                    match b.skin(pose, bounds, base.color) {
+                        Ok(()) => continue,
+                        Err(reason) => info!(
+                            "ray_irradiance skin_pose_fallback epoch={} reason={reason}",
+                            pose.generation
+                        ),
+                    }
+                }
                 // Skin has an animation envelope. Direct editor draws and selectable
                 // mounted LODs likewise have no exact triangle receipt for this field.
                 if asset.skin.is_some()
@@ -845,7 +919,8 @@ mod tests {
             pose
         );
         for (vfs, source) in [(&loose, loose_source), (&packed, packed_source)] {
-            let run = |settings| mounted_skin(vfs, &index.0, &index.2, space, settings, &source);
+            let run =
+                |settings| mounted_skin(vfs, &index.0, &index.2, space, settings, &source, None);
             assert!(
                 run(Settings {
                     scene_read_bytes: source.scene_bytes - 1,
@@ -909,6 +984,7 @@ mod tests {
                 Settings::default(),
                 Read {
                     meshes: MeshCoverage::Cooked,
+                    skin_pose: None,
                     material,
                     placements: &mounted(raster.placements.clone(), &index.2),
                     sun: raster.sun,

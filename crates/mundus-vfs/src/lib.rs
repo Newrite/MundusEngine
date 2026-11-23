@@ -226,6 +226,15 @@ pub struct RangeRead {
 }
 
 impl Vfs {
+    /// All visible resources come from immutable catalogs held by this VFS.
+    pub fn is_packed_snapshot(&self) -> bool {
+        !self.mounts.is_empty()
+            && self
+                .mounts
+                .iter()
+                .all(|mount| matches!(mount.backend.as_ref(), Backend::Packed(_)))
+    }
+
     /// Binds derived data to the verified packed catalogs in mount order. A
     /// derivative-only mount adds no source. Mutable loose mounts have no stamp.
     pub fn packed_input_digest(&self, derived_prefix: &str) -> Option<[u8; 32]> {

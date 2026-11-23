@@ -428,6 +428,7 @@ struct HeldSkins {
 
 pub(crate) struct BoundPlacement<'a> {
     pub record: &'a Placement,
+    pub ordinal: usize,
     pub entity: Entity,
     pub mesh: AssetId<Mesh>,
     pub material: AssetId<StandardMaterial>,
@@ -1059,6 +1060,7 @@ impl Stream {
             });
         Some(BoundPlacement {
             record: &p.record,
+            ordinal: p.ordinal,
             entity,
             mesh: mesh?,
             material,
