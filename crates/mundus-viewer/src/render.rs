@@ -76,7 +76,10 @@ impl Plugin for PortalRenderer {
         let render_app = app.sub_app_mut(RenderApp);
         render_app.insert_resource(bevy::pbr::ReuseStandardMaterialSpecializations);
         render_app.insert_resource(SkipUnusedSkinnedMeshBindGroups);
-        if std::env::var("MUNDUS_AO_SHADING_TIMING_PROBE").as_deref() == Ok("1") {
+        if std::env::var("MUNDUS_AO_INCLUSIVE_TIMING_PROBE").as_deref() == Ok("1") {
+            render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::AmbientOcclusionAndNormalConsumers);
+            info!("frozen ambient occlusion and normal consumer timing probe enabled");
+        } else if std::env::var("MUNDUS_AO_SHADING_TIMING_PROBE").as_deref() == Ok("1") {
             render_app.insert_resource(bevy::pbr::ScreenSpaceTimingProbe::AmbientOcclusion);
             info!("frozen ambient occlusion shading timing probe enabled");
         } else if std::env::var("MUNDUS_CONTACT_FORWARD_TIMING_PROBE").as_deref() == Ok("1") {

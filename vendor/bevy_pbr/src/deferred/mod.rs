@@ -174,10 +174,8 @@ pub fn deferred_lighting(
                     | WgpuFeatures::TIMESTAMP_QUERY_INSIDE_PASSES,
             )
     });
-    let phase_replay = probe.filter(|probe| {
-        probe.paired()
-            && (*probe == ScreenSpaceTimingProbe::AmbientOcclusion || inactive_contact.is_some())
-    });
+    let phase_replay =
+        probe.filter(|probe| probe.paired() && (probe.ao() || inactive_contact.is_some()));
     let mut warming_off = false;
     let off_draw = phase_replay.and_then(|probe| {
         off_binding
@@ -188,7 +186,7 @@ pub fn deferred_lighting(
                     Some((effect, source, id)) if effect == probe && source == stock => id,
                     _ => {
                         let source = pipeline_cache.get_render_pipeline_descriptor(stock);
-                        if probe == ScreenSpaceTimingProbe::AmbientOcclusion
+                        if probe.ao()
                             && !source
                                 .fragment
                                 .as_ref()
@@ -242,10 +240,9 @@ pub fn deferred_lighting(
     render_pass.set_bind_group(2, &bind_group_2, &[]);
     let on = &mesh_view_bind_group.main_offsets;
     if let Some(frame) = frame {
-        if let Some(probe) = phase_replay.filter(|probe| {
-            !warming_off
-                && (*probe != ScreenSpaceTimingProbe::AmbientOcclusion || off_draw.is_some())
-        }) {
+        if let Some(probe) =
+            phase_replay.filter(|probe| !warming_off && (!probe.ao() || off_draw.is_some()))
+        {
             let mut numbers = [0; 3];
             for &mode in replay::order(probe, off_draw.is_some(), frame.0.is_multiple_of(2)) {
                 let (draw_pipeline, group, offsets) = match mode {

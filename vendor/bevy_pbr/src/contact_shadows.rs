@@ -130,9 +130,7 @@ fn prepare_contact_shadows_settings(
     render_queue: Res<RenderQueue>,
     probe: Option<Res<ScreenSpaceTimingProbe>>,
 ) {
-    let measure_contact = probe
-        .as_deref()
-        .is_some_and(|mode| *mode != ScreenSpaceTimingProbe::AmbientOcclusion);
+    let measure_contact = probe.as_deref().is_some_and(|mode| !mode.ao());
     let per_view = 1 + usize::from(measure_contact);
     let Some(mut writer) = contact_shadows_buffer.0.get_writer(
         views.iter().len() * per_view,

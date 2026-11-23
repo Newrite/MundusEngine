@@ -46,6 +46,8 @@ pub enum ScreenSpaceTimingProbe {
     ContactShadows,
     /// Actual AO shading with and without the AO lookup, using the same prepass.
     AmbientOcclusion,
+    /// AO plus the shading work enabled by the now-available normal buffer.
+    AmbientOcclusionAndNormalConsumers,
 }
 
 impl ScreenSpaceTimingProbe {
@@ -53,19 +55,32 @@ impl ScreenSpaceTimingProbe {
         self != Self::DeferredContactTrace
     }
 
-    pub(crate) fn disabled_binding(self) -> (MeshPipelineViewLayoutKey, u32) {
+    pub(crate) fn ao(self) -> bool {
+        matches!(
+            self,
+            Self::AmbientOcclusion | Self::AmbientOcclusionAndNormalConsumers
+        )
+    }
+
+    pub(crate) fn disabled_bindings(self) -> (MeshPipelineViewLayoutKey, &'static [u32]) {
         match self {
             Self::AmbientOcclusion => (
                 MeshPipelineViewLayoutKey::SCREEN_SPACE_AMBIENT_OCCLUSION,
-                17,
+                &[17],
             ),
-            _ => (MeshPipelineViewLayoutKey::CONTACT_SHADOWS, 16),
+            Self::AmbientOcclusionAndNormalConsumers => (
+                MeshPipelineViewLayoutKey::SCREEN_SPACE_AMBIENT_OCCLUSION
+                    | MeshPipelineViewLayoutKey::NORMAL_PREPASS,
+                &[17, 21],
+            ),
+            _ => (MeshPipelineViewLayoutKey::CONTACT_SHADOWS, &[16]),
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::AmbientOcclusion => "ao",
+            Self::AmbientOcclusionAndNormalConsumers => "ao_inclusive",
             _ => "contact",
         }
     }
@@ -209,16 +224,17 @@ pub(crate) fn off_variant(
     }
     let mut disabled = source.clone();
     disabled.layout[0] = binding.off_layout.clone();
+    let removed: &[_] = match binding.probe {
+        ScreenSpaceTimingProbe::AmbientOcclusion => &["SCREEN_SPACE_AMBIENT_OCCLUSION"],
+        ScreenSpaceTimingProbe::AmbientOcclusionAndNormalConsumers => &[
+            "SCREEN_SPACE_AMBIENT_OCCLUSION",
+            "NORMAL_PREPASS",
+            "LOAD_PREPASS_NORMALS",
+        ],
+        _ => &["CONTACT_SHADOWS", "MATERIAL_CONTACT_RECEIVER_PLANE"],
+    };
     let strip = |defs: &mut Vec<ShaderDefVal>| {
-        defs.retain(|def| match binding.probe {
-            ScreenSpaceTimingProbe::AmbientOcclusion => {
-                *def != ShaderDefVal::from("SCREEN_SPACE_AMBIENT_OCCLUSION")
-            }
-            _ => {
-                *def != ShaderDefVal::from("CONTACT_SHADOWS")
-                    && *def != ShaderDefVal::from("MATERIAL_CONTACT_RECEIVER_PLANE")
-            }
-        });
+        defs.retain(|def| !removed.iter().any(|name| *def == ShaderDefVal::from(*name)));
     };
     strip(&mut disabled.vertex.shader_defs);
     strip(&mut disabled.fragment.as_mut()?.shader_defs);
@@ -247,7 +263,7 @@ pub(crate) fn order(
     compiled_off: bool,
     even: bool,
 ) -> &'static [usize] {
-    if probe == ScreenSpaceTimingProbe::AmbientOcclusion {
+    if probe.ao() {
         return if even { &[0, 2, 2, 0] } else { &[2, 0, 0, 2] };
     }
     match (compiled_off, even) {
@@ -283,7 +299,7 @@ fn replay<const TRANSPARENT: bool>(
     let Some(probe) = probe.as_deref().copied().filter(|probe| probe.paired()) else {
         return;
     };
-    let ao = probe == ScreenSpaceTimingProbe::AmbientOcclusion;
+    let ao = probe.ao();
     let label = probe.label();
     let view_entity = view.entity();
     let (camera, view, target, depth, override_resolution, active, inactive, off, direct, oit, fog) =

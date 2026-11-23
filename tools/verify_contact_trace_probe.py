@@ -15,8 +15,8 @@ ORDERED = {(OFF[0], ON[0], ON[1], OFF[1]): "abba", (ON[0], OFF[0], OFF[1], ON[1]
 MIN_PER_ORDER = 24
 PHASES = ("deferred", "opaque", "transparent")
 MODES = ("enabled", "steps_zero", "compiled_off")
-PHASE_SPAN = re.compile(r"(?:render/deferred_lighting/|render/)(contact|ao)_replay_(deferred|opaque|transparent)_(enabled|steps_zero|compiled_off)_([01])")
-PHASE_SEED = re.compile(r"render/(contact|ao)_replay_(opaque|transparent)_seed_(receiver|no_receiver)")
+PHASE_SPAN = re.compile(r"(?:render/deferred_lighting/|render/)(contact|ao|ao_inclusive)_replay_(deferred|opaque|transparent)_(enabled|steps_zero|compiled_off)_([01])")
+PHASE_SEED = re.compile(r"render/(contact|ao|ao_inclusive)_replay_(opaque|transparent)_seed_(receiver|no_receiver)")
 AO_SPANS = {"render/ssao": "dedicated_ms",
             "render/ssao/ssao_depth_preprocess": "ao_depth_ms",
             "render/ssao/ssao_evaluate": "ao_evaluate_ms",
@@ -72,11 +72,11 @@ def compare_spans(spans, frame, graph, period, join):
             "off_repeat_ms": abs(off_a - off_b), "on_repeat_ms": abs(on_a - on_b)}, "ok"
 
 
-def compare_phases(spans, frame, graph, period, join, ao=False):
+def compare_phases(spans, frame, graph, period, join, ao=False, inclusive=False):
     phases = defaultdict(dict)
     validated = {}
     dedicated = {}
-    effect = "ao" if ao else "contact"
+    effect = "ao_inclusive" if inclusive else "ao" if ao else "contact"
     for span in spans:
         path = span["path"]
         same_submit = span["submission_status"] != "confirmed" or all(span[k] == frame[k] for k in ("queue_id", "submission_id"))
@@ -219,7 +219,8 @@ def compare_normal_prepasses(spans, frame, graph, period, join, order):
     return phases, "ok"
 
 
-def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_prepass=False):
+def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_prepass=False, inclusive=False):
+    normal_prepass = normal_prepass or inclusive
     ao = ao or normal_prepass
     root = fixed_path.resolve().parents[2]
     scripts = root / "lighting/integration-base/c3"
@@ -241,9 +242,11 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
             and not (run / "presentation.csv").exists(), "Expected engine-only timing")
     settings = [line for line in log.splitlines() if "main view lighting settings" in line]
     if ao:
+        marker = ("frozen ambient occlusion and normal consumer timing probe enabled" if inclusive
+                  else "frozen ambient occlusion shading timing probe enabled")
         require(len(settings) == 1 and re.search(r"ambient_occlusion: Vbao\(.*quality: Low, resolution: Half,", settings[0])
                 and "contact_shadows: Disabled" in settings[0] and "added_normal_prepass: true" in settings[0]
-                and "frozen ambient occlusion shading timing probe enabled" in log
+                and marker in log
                 and "mode=DLAA render=3440x1440 output=3440x1440" in log, "Required low half AO view unavailable")
         if normal_prepass:
             require("frozen normal prepass timing probe enabled" in log, "Normal prepass witness unavailable")
@@ -253,7 +256,8 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                 and marker in log, "Probe or contact settings unavailable")
     receipts = []
     if forward or ao:
-        marker = "frozen ao replay draw receipt" if ao else "frozen contact replay draw receipt"
+        effect = "ao_inclusive" if inclusive else "ao" if ao else "contact"
+        marker = f"frozen {effect} replay draw receipt"
         receipts = [line for line in log.splitlines() if marker in line]
         require(any("kind=\"opaque\"" in line and re.search(r"replay_draw_tags: [13]\b", line) for line in receipts)
                 and any("kind=\"transparent\"" in line and re.search(r"replay_draw_tags: [23]\b", line) for line in receipts),
@@ -301,7 +305,7 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
             rejected["incomplete_recorder"] += 1
             continue
         if ao or forward:
-            pair, reason = compare_phases(spans[index], frame, bounds, period, join, ao)
+            pair, reason = compare_phases(spans[index], frame, bounds, period, join, ao, inclusive)
         else:
             pair, reason = compare_spans(spans[index], frame, bounds, period, join)
         if pair is None:
@@ -317,6 +321,11 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
             pair.update(normal_prepasses=prep, normal_prepass_ms=delta,
                         dedicated_application_and_prepass_ms=pair["dedicated_plus_application_ms"] + delta,
                         partial_with_repeat_spread_ms=pair["dedicated_plus_application_with_repeat_spread_ms"] + delta + spread)
+            if inclusive:
+                total = pair.pop("dedicated_application_and_prepass_ms")
+                upper = pair.pop("partial_with_repeat_spread_ms")
+                pair.update(inclusive_ao_ms=total, inclusive_ao_with_repeat_spread_ms=upper,
+                            inclusive_ao_minus_repeat_spread_ms=2 * total - upper)
         selected.append({"flight_row": index, "queue_id": frame["queue_id"], "submission_id": frame["submission_id"], **pair})
 
     summary = {}
@@ -333,7 +342,9 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
                         for name in ("application_ms", "enabled_repeat_ms", "compiled_off_repeat_ms")}
                 for phase in PHASES}
             if normal_prepass:
-                for name in ("normal_prepass_ms", "dedicated_application_and_prepass_ms", "partial_with_repeat_spread_ms"):
+                totals = ("inclusive_ao_ms", "inclusive_ao_with_repeat_spread_ms", "inclusive_ao_minus_repeat_spread_ms") if inclusive else (
+                    "dedicated_application_and_prepass_ms", "partial_with_repeat_spread_ms")
+                for name in ("normal_prepass_ms", *totals):
                     summary[order][name] = standing["QUANT"]([row[name] for row in pairs])
                 summary[order]["normal_prepasses"] = {
                     stage: {name: standing["QUANT"]([row["normal_prepasses"][stage][name] for row in pairs])
@@ -353,7 +364,9 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
         else:
             summary[order] = {key: standing["QUANT"]([row[key] for row in pairs])
                               for key in ("off_ms", "on_ms", "delta_ms", "off_repeat_ms", "on_repeat_ms")}
-    if normal_prepass:
+    if inclusive:
+        scope = "Dedicated half VBAO, matched normal attachment prepasses and combined AO application and normal-dependent shading. Every addition is formed inside one confirmed submission. Scope is the pinned Coastal route."
+    elif normal_prepass:
         scope = "Dedicated half VBAO, AO application replay on the original prepass and separately paired forward and deferred prepasses with and without the normal attachment. The normal-dependent changes elsewhere in shading remain unresolved."
     elif ao:
         scope = "Dedicated half VBAO and paired application in deferred, opaque and transparent shading. The original depth, normal and deferred prepasses are shared by both draw arms. The cost attributable to enabling that normal prepass and its other consumers remains unresolved."
@@ -367,7 +380,21 @@ def reduce(run, pin_path, config, fixed_path, forward=False, ao=False, normal_pr
             "fixed_inputs_sha256": sha(fixed_path), "standing_helper_sha256": sha(standing_path),
             "submission_helper_sha256": sha(join_path), "reducer_sha256": sha(Path(__file__)),
             "focus": focus, "draw_receipts": receipts, "invalid_joins": rejected, "summary": summary, "pairs": selected}
-    if ao:
+    if inclusive:
+        for row in (*summary.values(), *selected):
+            row["combined_ao_and_normal_shading_ms"] = row.pop("application_ms")
+            row["dedicated_plus_combined_shading_ms"] = row.pop("dedicated_plus_application_ms")
+            row["dedicated_plus_combined_shading_with_repeat_spread_ms"] = row.pop(
+                "dedicated_plus_application_with_repeat_spread_ms")
+            for phase in row["phases"].values():
+                phase["combined_ao_and_normal_shading_ms"] = phase.pop("application_ms")
+        result["inclusive_ao_budget_ms"] = 0.45
+        upper_p95 = max(stats["inclusive_ao_with_repeat_spread_ms"]["p95"] for stats in summary.values())
+        lower_p95 = min(stats["inclusive_ao_minus_repeat_spread_ms"]["p95"] for stats in summary.values())
+        result["observed_p95_range_ms"] = [lower_p95, upper_p95]
+        result["inclusive_ao_budget_status"] = ("within" if upper_p95 <= 0.45 else
+                                                "over" if lower_p95 > 0.45 else "unresolved_repeat_spread")
+    elif ao:
         result["inclusive_ao_budget_status"] = (
             "unresolved_normal_consumers" if normal_prepass else "unresolved_normal_prepass_and_other_consumers")
     return result
@@ -385,10 +412,12 @@ def main():
     modes.add_argument("--forward", action="store_true", help="reduce all three frozen contact shading phases")
     modes.add_argument("--ao", action="store_true", help="reduce dedicated AO and frozen AO application")
     modes.add_argument("--normal-prepass", action="store_true", help="also require the paired normal prepasses")
+    modes.add_argument("--inclusive-ao", action="store_true", help="include normal consumers in the shading contrast")
     args = parser.parse_args()
     result = reduce(args.run.resolve(), args.binary_pin.resolve(), args.config.resolve(), args.fixed_inputs.resolve(),
-                    args.forward, args.ao, args.normal_prepass)
-    report = ("ao-normal-prepass-report.json" if args.normal_prepass else
+                    args.forward, args.ao, args.normal_prepass, args.inclusive_ao)
+    report = ("ao-inclusive-report.json" if args.inclusive_ao else
+              "ao-normal-prepass-report.json" if args.normal_prepass else
               "ao-application-report.json" if args.ao else "contact-trace-report.json")
     (args.run / report).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result["summary"], indent=2))
