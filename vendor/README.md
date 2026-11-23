@@ -14,6 +14,19 @@ git diff 50090c3101580e6b644b57e98f4ec006faa45a90 HEAD:vendor/bevy_pbr/src
 
 When upgrading Bevy, verify the new published archive against its registry checksum, import the upstream files as a separate commit, and check whether upstream already performs this lookup. If the local change is still needed, reapply it to the verified source and record the new upstream revision, checksum and pristine tree here. Validate the locked ordinary and Tracy builds, then repeat the horizon flight and portal readbacks.
 
+# Bevy Core Pipeline
+
+The workspace patches Bevy Core Pipeline 0.20.1 from the same
+upstream revision as Bevy PBR. The pristine archive checksum,
+VCS metadata and licenses are in [the vendored crate](bevy_core_pipeline/UPSTREAM.md).
+
+The early forward and deferred prepasses expose an opt-in timing
+hook at their actual attachment boundaries. Mundus uses the hook to
+compare normal-on and normal-off variants on scratch attachments
+before the stock prepass records. The ordinary path keeps its own
+queues and attachments. When updating the fork, verify the paired
+attachment, draw and submission receipts with `-InclusiveAo`.
+
 # Exterior renderers
 
 - `bevy_wilderness` is based on revision `324ef095dd759e49ad4f0c3431a6892584760d4d`. Its streamed terrain plug-in uses the upstream grid builder and terrain shader on indexed, independently resident pages. [Upstream source](https://github.com/stevesloan/bevy_wilderness/tree/324ef095dd759e49ad4f0c3431a6892584760d4d)

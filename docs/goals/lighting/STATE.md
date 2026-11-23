@@ -1497,3 +1497,103 @@ Cook дал 7 из 8. Новый тест authored sun сравнил корот
 [World](../../../artifacts/lighting/authored-sun-edit/cpu-2b2a49fdfac0b41a53289334a030409432f77ace/world.log) ·
 [Первый cook](../../../artifacts/lighting/authored-sun-edit/cpu-2b2a49fdfac0b41a53289334a030409432f77ace/cook.log) ·
 [Повтор cook](../../../artifacts/lighting/authored-sun-edit/cpu-4a8dda6fc76e6e105a83a9d28d8d8921bd8dcc3f/cook.log).
+
+### Общая сборка после 4a8dda6
+
+`cbd4764` записывает обе optical C2/C3 карты и
+разрешающий receiver copy в один отдельный encoder.
+Если один слой или финальная проверка не проходят,
+encoder отбрасывается перед submit. CPU запись при
+этом оплачивается. При принятии пара имеет один
+raw GPU интервал. `2e9e293` наблюдает обычный проход
+отражённой камеры и разделяет физические команды,
+draw skip и успешный no-op. Повторного использования
+старого слоя эта проверка не включает.
+[Atomic overlay](../../../artifacts/lighting/shadows/optical-c2c3/atomic-overlay.md) ·
+[Mirror draw receipt](MIRROR_SHADOW_RECEIPT.md).
+
+`42f307c` добавляет исходники Bevy Core Pipeline 0.20.1.
+50 файлов сверены побитово с архивом Cargo и его SHA-256.
+Это сохраняет исходные пробелы upstream. Отдельные
+функциональные diff checks прошли. `488a844` добавляет
+контроль forward/deferred prepass с действительными
+attachment и normal-off pipeline. Первый build
+остановился на выводе типов closure, сравнении enum и
+времени жизни guard у callback submit. `68379d4`
+исправляет эти три ошибки. `2a09981` добавляет контроль
+AO/normal shader application на тех же кадрах,
+`495b67e` фиксирует время волн у optical witness и
+позволяет задать более длинные западные snap holds.
+Прошли 6 reducer tests графа и 4 RT cost reducer tests.
+[Первый build](../../../artifacts/lighting/integration-base/release-488a844c2045e651569f3143918467ed37d6611d/build.log) ·
+[Следующий build](../../../artifacts/lighting/integration-base/release-495b67e1ba9be2152a36c01e346319ac1f9bf719/build.log) ·
+[AO](../../../artifacts/lighting/ao-contact/NORMAL_PREPASS.md) ·
+[Оптическая серия и snap](../../../artifacts/lighting/volumetric-diagnostic-495b67e/README.md).
+
+### Нативная серия 495b67e
+
+Release собрался за 6:54. Из 338 viewer tests прошли
+333, два editor widget failures, три ignored.
+Один тест ожидал версию 7, второй попадал в обрезанный
+Undo в 960×600 после появления секции Authored sun.
+Исправление fixtures `b1c955c` ждёт повторного теста.
+Нативный контур запускался с фиксированными бинарями
+`495b67e`, отдельно от этих CPU failures.
+[Build](../../../artifacts/lighting/integration-base/release-495b67e1ba9be2152a36c01e346319ac1f9bf719/build.log) ·
+[CPU](../../../artifacts/lighting/integration-base/release-495b67e1ba9be2152a36c01e346319ac1f9bf719/tests.log) ·
+[Native exits](../../../artifacts/lighting/integration-base/release-495b67e1ba9be2152a36c01e346319ac1f9bf719/quality-261123-071305-516/exits.json).
+
+- Два прямых D32 overlay fixture прошли с нулём
+  отличий полного контрольного слоя, четырьмя
+  отброшенными командами и нулём изменений вне
+  разрешённой области. Четыре смешанных C3 arms
+  проверили действительные диапазоны L0/L2 исходным
+  углом и при 5°. Положительные D32 совпали, неверные
+  tier/range изменили 188–250 слов только в области
+  затронутого кастера.
+  [C2](../../../artifacts/lighting/integration-base/release-495b67e1ba9be2152a36c01e346319ac1f9bf719/quality-261123-071305-516/overlay-c2.json) ·
+  [C3 при 5°](../../../artifacts/lighting/integration-base/release-495b67e1ba9be2152a36c01e346319ac1f9bf719/quality-261123-071305-516/mixed-c3-five-degrees-wrong-tier.json).
+- Отражённый stock C2 наблюдался после фактического
+  submit. У него две прямые команды, один skipped
+  tuple, один successful no-op. Lit/occluded,
+  scissor и второй eye прошли. Экономию повторного
+  растера этот тест ещё не измеряет.
+  [Receipt](../../../artifacts/lighting/integration-base/release-495b67e1ba9be2152a36c01e346319ac1f9bf719/quality-261123-071305-516/mirror-shadow-receipt.log).
+- Парный RT тест прошёл на одинаковом активном GI.
+  Линейный HDR заблокированного пикселя 0,52295
+  → 0,07092. Контроль в held и оба withdrawn HDR
+  совпали. Held ray p95 0,008192 мс на 178 rows,
+  reset 0,00512 мс. Маргинальный camera p95
+  +0,01024 мс. Объём покрытия 96×16 в packed room,
+  производственная RT Quality шире.
+  [RT cost](../../../artifacts/lighting/integration-base/release-495b67e1ba9be2152a36c01e346319ac1f9bf719/quality-261123-071305-516/rt-sun-cost/cost.json).
+- Замер полного AO из одних и тех же submissions:
+  67/66 строк, 0,54374/0,51610 мс p95, с spread
+  0,64512/0,71014 мс. Стоимость normal attachment
+  0,26522/0,24371 мс, dedicated 0,22118, combined
+  shading 0,05990/0,05069. Доля 0,45 мс не пройдена.
+  Проверяем, может ли существующий depth дать
+  геометрические normals с сохранением тонких
+  препятствий, травы, склонов и устойчивости.
+  [Inclusive AO](../../../artifacts/lighting/integration-base/release-495b67e1ba9be2152a36c01e346319ac1f9bf719/quality-261123-071305-516/ao-inclusive/ao-inclusive-report.json).
+- Новый Coastal B подготовил 77/79 строк private
+  atlas. Две GPU стадии с просветом между compute
+  и raster заняли 268,416 и 276,768 мкс при расчёте
+  127,581 и 267,245. Строки отозваны до использования
+  и больше не запланированы. Current guarded footprint
+  остался неполон весь hold. Нет ни одной попытки
+  atomic replay, так что live absence verifier
+  корректно отклонил контроль. Для повторного ввода
+  нужна восстанавливаемая публикация плиток в том
+  же времени кадра, с сохранением pending fallback.
+  [Live B](../../../artifacts/lighting/shadows/optical-c2c3/B-261123-071331-139/viewer.stderr.log) ·
+  [Пустой контроль](../../../artifacts/lighting/shadows/atomic-encoder-ledger/native-495b67e/atomic-overlay.json) ·
+  [Отрицательный 4f6cd0b](../../../artifacts/lighting/shadows/atomic-encoder-ledger/negative-4f6cd0b/atomic-overlay.json).
+- Fixed spawn A1/B1/B2/A2 с нулевым wave time
+  закрыл строгий RGB gate. Во всех шести сравнениях
+  ноль изменившихся кодов на 3440×1440. Scope —
+  final display этого ракурса, linear HDR не измерен.
+  В работе native snap B/A с западными hold 16 с
+  и восточными 8 с, для покрытия 120/97% на hold.
+  [Fixed optical](../../../artifacts/lighting/volumetric-diagnostic-495b67e/native-495b67e/optical-report.json) ·
+  [Snap log](../../../artifacts/lighting/volumetric-diagnostic-495b67e/native-495b67e/snap-native.log).
