@@ -26,7 +26,7 @@ struct Variant {
 /// Frame-local selections backed by immutable, source-identified GPU index buffers.
 #[derive(Resource, Default)]
 pub struct PairedShadowCards {
-    bind_at_draw: bool,
+    primary_bind_at_draw: bool,
     primary: Option<(Entity, AssetId<Mesh>)>,
     c2_view: Option<Entity>,
     c2_sources: [Option<AssetId<Mesh>>; 2],
@@ -80,16 +80,19 @@ impl PairedShadowCards {
     pub(crate) fn stock_mask_pipeline(descriptor: &RenderPipelineDescriptor) -> bool {
         qualifies(descriptor)
     }
-    /// Enable pipeline deferral in the certified paired shadow view.
-    pub fn new(bind_at_draw: bool) -> Self {
+    /// Choose whether to defer pipeline binding in the primary C3 view.
+    pub fn new(primary_bind_at_draw: bool) -> Self {
         Self {
-            bind_at_draw,
+            primary_bind_at_draw,
             ..Default::default()
         }
     }
 
     pub(crate) fn defers_pipeline(&self, view: Entity) -> bool {
-        self.bind_at_draw && self.primary.is_some_and(|(owner, _)| owner == view)
+        // Paired C2 already admits an exact direct view. A rejected alternate
+        // leaves the stock pipeline pending for that item's draw.
+        self.c2_view == Some(view)
+            || (self.primary_bind_at_draw && self.primary.is_some_and(|(owner, _)| owner == view))
     }
 
     /// Revoke the old selection on every frame. An absent source retires its allocation.
@@ -348,19 +351,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn c2_selections_keep_stock_pipeline_binding_and_reset_each_frame() {
+    fn c2_deferral_is_view_owned_and_independent_of_c3_policy() {
         let mut world = World::new();
         let primary = world.spawn_empty().id();
         let c2 = world.spawn_empty().id();
+        let unrelated = world.spawn_empty().id();
         let source = AssetId::default();
-        let mut cards = PairedShadowCards::new(true);
-        cards.primary = Some((primary, source));
-        cards.c2_view = Some(c2);
-        cards.c2_sources = [Some(source), None];
-        assert!(cards.defers_pipeline(primary));
-        assert!(!cards.defers_pipeline(c2));
-        cards.begin(Some(source), [Some(source), None], Some(1));
-        assert!(!cards.defers_pipeline(primary));
-        assert_eq!(cards.c2_measurements().count(), 0);
+        for primary_bind_at_draw in [false, true] {
+            let mut cards = PairedShadowCards::new(primary_bind_at_draw);
+            cards.primary = Some((primary, source));
+            cards.c2_view = Some(c2);
+            cards.c2_sources = [Some(source), None];
+            assert_eq!(cards.defers_pipeline(primary), primary_bind_at_draw);
+            assert!(cards.defers_pipeline(c2));
+            assert!(!cards.defers_pipeline(unrelated));
+            cards.begin(Some(source), [Some(source), None], Some(1));
+            assert!(!cards.defers_pipeline(primary));
+            assert!(!cards.defers_pipeline(c2));
+            assert_eq!(cards.c2_measurements().count(), 0);
+        }
     }
 }
