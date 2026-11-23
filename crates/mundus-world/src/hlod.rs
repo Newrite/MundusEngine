@@ -15,6 +15,8 @@ use crate::{
     WorldError, WorldIndex, invalid, resource_io, validate_id,
 };
 
+pub mod cache;
+
 /// A 256 m placement cell or its 512 m parent. Both use signed world X/Z coordinates.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum HlodGroupCell {
@@ -196,6 +198,7 @@ impl HlodPlacementIndex {
 #[derive(PartialEq, Eq)]
 struct PageReceipt {
     id: PlacementPageId,
+    rows: usize,
     fingerprint: ResourceFingerprint,
     validation: [u8; 32],
 }
@@ -420,6 +423,7 @@ impl HlodPlan {
 pub struct HlodPageIngestion<'a, F> {
     pages: &'a PlacementPages,
     previous: Option<&'a HlodPlacementIndex>,
+    previous_is_live: bool,
     index: HlodPlacementIndex,
     pending_cells: btree_map::IntoIter<[i128; 2], Vec<PageReceipt>>,
     active: Option<ActiveCell>,
@@ -473,6 +477,7 @@ where
         Ok(Self {
             pages,
             previous,
+            previous_is_live: true,
             index,
             pending_cells: page_receipts(pages, scope)?.into_iter(),
             active: None,
@@ -488,11 +493,13 @@ where
         budget: &mut HlodReadBudget,
     ) -> Result<HlodPageProgress<'a, F>, WorldError> {
         match self.ingest(budget) {
-            Ok(()) => Ok(HlodPageProgress::Complete(finish(
-                self.index,
-                self.previous,
-                self.decoded_pages,
-            ))),
+            Ok(()) => {
+                let mut plan = finish(self.index, self.previous, self.decoded_pages);
+                if !self.previous_is_live {
+                    plan.predecessor = None;
+                }
+                Ok(HlodPageProgress::Complete(plan))
+            }
             Err(WorldError::ReadGrant {
                 key,
                 required_bytes,
@@ -628,6 +635,7 @@ fn page_receipts(
         }
         catalog.entry(page.id.cell).or_default().push(PageReceipt {
             id: page.id,
+            rows: page.placement_count,
             fingerprint: ResourceFingerprint {
                 len: page.byte_len(),
                 digest: *digest.as_bytes(),
@@ -773,6 +781,18 @@ fn finish(
     previous: Option<&HlodPlacementIndex>,
     decoded_pages: usize,
 ) -> HlodPlan {
+    index.groups = group_fingerprints(&index);
+    let changes = group_changes(&index, previous);
+    HlodPlan {
+        predecessor: previous.map(|old| (old.request, old.scope)),
+        index,
+        changes,
+        decoded_pages,
+    }
+}
+
+fn group_fingerprints(index: &HlodPlacementIndex) -> BTreeMap<HlodGroupCell, [u8; 32]> {
+    let mut groups = BTreeMap::new();
     let mut parents = BTreeMap::<_, blake3::Hasher>::new();
     for (&cell, placements) in &index.cells {
         let mut hash = blake3::Hasher::new();
@@ -782,7 +802,7 @@ fn finish(
             hash.update(&index.bases[base]);
         }
         let fingerprint = *hash.finalize().as_bytes();
-        index.groups.insert(HlodGroupCell::Cell(cell), fingerprint);
+        groups.insert(HlodGroupCell::Cell(cell), fingerprint);
         if index.scope.parents {
             let hash = parents.entry(parent(cell)).or_insert_with(|| {
                 let mut hash = blake3::Hasher::new();
@@ -796,17 +816,9 @@ fn finish(
         }
     }
     for (cell, hash) in parents {
-        index
-            .groups
-            .insert(HlodGroupCell::Parent(cell), *hash.finalize().as_bytes());
+        groups.insert(HlodGroupCell::Parent(cell), *hash.finalize().as_bytes());
     }
-    let changes = group_changes(&index, previous);
-    HlodPlan {
-        predecessor: previous.map(|old| (old.request, old.scope)),
-        index,
-        changes,
-        decoded_pages,
-    }
+    groups
 }
 
 fn group_changes(

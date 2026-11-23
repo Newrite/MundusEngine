@@ -776,3 +776,178 @@ fn resident_placement_ids_are_checked_across_all_selected_cells() {
         ));
     }
 }
+
+#[test]
+fn persisted_cache_reopens_for_a_new_owner_and_reconciles_packed_moves() {
+    use HlodGroupCell::{Cell, Parent};
+    use cache::HlodPlacementCache;
+
+    const KEY: &str = "hlod/coast/placement-cache.bin";
+    const METADATA_BYTES: u64 = 1 << 20;
+    let temp = tempfile::tempdir().unwrap();
+    let world = world();
+    let keeper = placement("keeper", "rock", 288.0);
+    let initial = records(
+        &world,
+        scene(vec![placement("moved", "rock", -20.0), keeper.clone()]),
+    );
+    let original = pack(temp.path(), "original", &initial);
+    let scope = HlodScope::rectangle([-1, 0], [1, 0], true).unwrap();
+    let fingerprint = |_: &str, _: &mut HlodReadBudget| Ok([5; 32]);
+
+    let bytes = {
+        let pages =
+            PlacementPages::read(&Vfs::new(vec![original.clone()]), world.clone(), SPACE).unwrap();
+        let owner = request(93);
+        let mut budget = HlodReadBudget::new(1 << 20);
+        let cold =
+            HlodPlan::for_pages(&pages, scope, owner, None, &mut budget, fingerprint).unwrap();
+        assert_eq!(cold.decoded_pages(), 2);
+        HlodPlacementCache::encode(&cold.accept(owner, None).unwrap(), METADATA_BYTES).unwrap()
+    };
+    let cache_pack = pack(
+        temp.path(),
+        "derived",
+        &BTreeMap::from([(KEY.to_owned(), bytes.clone())]),
+    );
+    let derived = Vfs::new(vec![cache_pack]);
+    assert!(HlodPlacementCache::read(&derived, KEY, bytes.len() as u64 - 1).is_err());
+    let reopened = HlodPlacementCache::read(&derived, KEY, bytes.len() as u64).unwrap();
+
+    let new_owner = request(1);
+    let pages =
+        PlacementPages::read(&Vfs::new(vec![original.clone()]), world.clone(), SPACE).unwrap();
+    let mut zero = HlodReadBudget::new(0);
+    let HlodPageProgress::Complete(warm) = reopened
+        .ingest(&pages, scope, new_owner, 1 << 20, fingerprint)
+        .unwrap()
+        .advance(&mut zero)
+        .unwrap()
+    else {
+        panic!("exact current packed receipts need no placement body reads");
+    };
+    assert!(warm.changes().is_empty());
+    assert_eq!(warm.decoded_pages(), 0);
+    assert_eq!(zero.used_bytes(), 0);
+    assert_eq!(warm.predecessor(), None);
+    let current = warm.accept(new_owner, None).unwrap();
+    assert_eq!(
+        HlodPlacementCache::encode(&current, bytes.len() as u64).unwrap(),
+        bytes
+    );
+    assert!(HlodPlacementCache::encode(&current, bytes.len() as u64 - 1).is_err());
+
+    let changed = records(
+        &world,
+        scene(vec![placement("moved", "rock", 24.0), keeper]),
+    );
+    let delta = pack(
+        temp.path(),
+        "move",
+        changed
+            .iter()
+            .filter(|(key, value)| initial.get(*key) != Some(*value)),
+    );
+    let pages =
+        PlacementPages::read(&Vfs::new(vec![original, delta]), world.clone(), SPACE).unwrap();
+    let current_request = HlodRequest {
+        source_generation: 2,
+        sequence: 1,
+    };
+    let body = pages
+        .pages()
+        .iter()
+        .find(|page| page.id.cell == [0, 0])
+        .unwrap();
+    let mut page_budget = HlodReadBudget::new(body.byte_len());
+    let HlodPageProgress::Complete(moved) = reopened
+        .ingest(&pages, scope, current_request, body.byte_len(), fingerprint)
+        .unwrap()
+        .advance(&mut page_budget)
+        .unwrap()
+    else {
+        panic!("only the changed page requires a payload read");
+    };
+    assert_eq!(moved.decoded_pages(), 1);
+    assert_eq!(page_budget.used_bytes(), body.byte_len());
+    assert_eq!(moved.predecessor(), None);
+    assert_eq!(moved.changes()[0].id.cell, Cell([-1, 0]));
+    assert_eq!(moved.changes()[0].fingerprint, None);
+    assert!(
+        moved
+            .changes()
+            .iter()
+            .any(|change| change.id.cell == Parent([-1, 0]) && change.fingerprint.is_none())
+    );
+    let current = moved.accept(current_request, None).unwrap();
+    let group = |cell| HlodGroupId {
+        world: world.id.clone(),
+        space: SPACE.to_owned(),
+        cell,
+    };
+    assert_eq!(current.group_fingerprint(&group(Cell([-1, 0]))), None);
+    assert!(current.group_fingerprint(&group(Cell([0, 0]))).is_some());
+}
+
+#[test]
+fn persisted_cache_rejects_outdated_versions_corruption_and_stale_page_winners() {
+    use cache::HlodPlacementCache;
+
+    let temp = tempfile::tempdir().unwrap();
+    let world = world();
+    let rows = records(&world, scene(vec![placement("rock", "rock", 24.0)]));
+    let base = pack(temp.path(), "world", &rows);
+    let mut budget = HlodReadBudget::new(1 << 20);
+    let snapshot = plan(&world, vec![base.clone()], None, 1, &mut budget)
+        .unwrap()
+        .accept(request(1), None)
+        .unwrap();
+    let bytes = HlodPlacementCache::encode(&snapshot, 1 << 20).unwrap();
+    let mut stale_version = bytes.clone();
+    stale_version[8..12].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        HlodPlacementCache::decode(&stale_version, 1 << 20),
+        Err(WorldError::Version {
+            found: 0,
+            expected: 1,
+            ..
+        })
+    ));
+    assert!(HlodPlacementCache::decode(&bytes[..bytes.len() - 1], 1 << 20).is_err());
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(HlodPlacementCache::decode(&damaged, 1 << 20).is_err());
+    let mut bad_count = bytes.clone();
+    // Header, two length-prefixed scope IDs, and unbounded-scope flags.
+    let count = 12 + 4 + world.id.len() + 4 + SPACE.len() + 1;
+    bad_count[count..count + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    let end = bad_count.len() - blake3::OUT_LEN;
+    let digest = blake3::hash(&bad_count[..end]);
+    bad_count[end..].copy_from_slice(digest.as_bytes());
+    assert!(matches!(
+        HlodPlacementCache::decode(&bad_count, 1 << 20),
+        Err(WorldError::Invalid(message)) if message.contains("list length")
+    ));
+
+    let cache = HlodPlacementCache::decode(&bytes, 1 << 20).unwrap();
+    let source = Vfs::new(vec![base.clone()]);
+    let pages = PlacementPages::read(&source, world.clone(), SPACE).unwrap();
+    let key = pages.page_key(pages.pages()[0].id);
+    let mut stale_body = rows[&key].clone();
+    stale_body[0] = b' ';
+    let overlay = pack(
+        temp.path(),
+        "stale-body",
+        &BTreeMap::from([(key, stale_body)]),
+    );
+    let pages = PlacementPages::read(&Vfs::new(vec![base, overlay]), world.clone(), SPACE).unwrap();
+    let ingestion = cache
+        .ingest(&pages, HlodScope::all(true), request(2), 1 << 20, |_, _| {
+            Ok([0; 32])
+        })
+        .unwrap();
+    assert!(
+        matches!(ingestion.advance(&mut HlodReadBudget::new(0)), Err(WorldError::Invalid(message))
+        if message.contains("placement body disagrees with its current index"))
+    );
+}
