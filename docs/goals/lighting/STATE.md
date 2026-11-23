@@ -1631,3 +1631,92 @@ pair ledger. Известный отказ двух tile rows требует
 [Retained shadow](../../../artifacts/lighting/shadows/optical-c2c3/retained-phase.md) ·
 [Local spot GI](gi/LOCAL_SPOT.md) ·
 [Mirror depth](MIRROR_SHADOW_RECEIPT.md).
+
+### Нативная серия dbf3749
+
+В `8be5bf6` при объединении функций Bevy изменилась
+сигнатура обхода unbatchable. `7efb1d1` исправил вызов,
+следующая сборка выявила повторное перемещение значения
+ошибки в C2/C3. `02c687b` устранил её без смены
+условий допуска. `bf267ae` проверяет фактический
+bound depth view на совпадение с точным слоем.
+`14847d5` добавляет half VBAO из D32 с сохранением
+обычных геометрических нормалей для других режимов.
+`dbf3749` повторно планирует корректно отклонённую
+плитку после подтверждённого освобождения старого
+GPU lease. При повторе нужны актуальный источник и
+новый Clear в том же ограничении времени и памяти.
+[Сборка с ошибкой](../../../artifacts/lighting/integration-base/release-7efb1d14bb410f04e8287b17d1b2a1cb50798897/build.log) ·
+[Повтор плиток](../../../artifacts/lighting/shadows/optical-c2c3/timing-recovery.md).
+
+Release `dbf3749` собрался за 8:30. Один тестовый
+инициализатор Tag ещё не передавал новый app_frame.
+`b4bdb5a` поправил тестовый вход, обычный код release
+не меняет. Повтор CPU идёт отдельным пином.
+[Build](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/build.log) ·
+[Первый test build](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/tests.log) ·
+[Native exits](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/retention-quality-261123-103208-942/exits.json).
+
+- Обе нативные retained C2/C3 проверки прошли.
+  Каждая зафиксировала 204 Б captured preparation,
+  совпадающий полный D32 и четыре отброшенные команды.
+  Четыре смешанных C3 теста со старым углом и 5°
+  снова прошли. Сохраняются отрицательные tier/range.
+  [C2](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/retention-quality-261123-103208-942/overlay-c2.json) ·
+  [C3](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/retention-quality-261123-103208-942/overlay-c3.json).
+- В Coastal B атлас достиг 79/79. 262 подтверждённые
+  стадии в 193 исходных кадрах, ни одного реального
+  timing miss для нового retry. Наибольшая сумма
+  их собственных inclusive stage timestamps в кадре
+  0,709536 мс, без дополнительных uploads и прочих
+  подсистем. Резерв active stock не подавлялся.
+  Не дошло до вызова atomic replay. 75 переходов
+  диагностики на отсутствие current preparation,
+  66 на превышение C3/устаревание и 11 на C2.
+  Пример frame 415 — 22 678 из 32 964 C3 команд
+  номинированы по mesh bin, 921 308 Б capture и
+  1 401 мкс enclosing stock preparation. Точный
+  raw verifier зарегистрировал кадры по app_frame,
+  но не мог признать нулевое число попыток проверкой
+  атомарного отказа. На очереди сокращение горячего
+  capture и проверка masked current material.
+  [Coastal](../../../artifacts/lighting/shadows/optical-c2c3/B-261123-103345-245/viewer.stderr.log) ·
+  [Физический join](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/retention-quality-261123-103208-942/atomic-overlay/atomic-overlay.json).
+- Mirror retention stage 34: current stock shadow
+  receipt и lit/occluded/scissor контроли прошли,
+  затем 30 unsupported и ни одного qualified.
+  Stock opaque StandardMaterial может привязать bind
+  group в зарегистрированном prepass tuple, даже если
+  физический pipeline не имеет fragment stage.
+  Пилот допускает только данный stock vertex shader.
+  `73f8326` устраняет противоречивый veto, сохраняя
+  точный bind ID в ключе. Требуется повтор с теми же
+  shadow invalidation и image gates.
+  [Mirror](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/retention-quality-261123-103208-942/mirror-retention.log).
+- Vulkan smoke depth-VBAO сформировал native AO и
+  matching guides в кадре 97 при 960 × 720.
+  Проверка 673 654 lit и 4 302 contact-dark дала
+  положительный контроль исполнения шейдера.
+  Полное качество двух разрешений и 0,45 мс ждут
+  следующих native arms.
+  [Smoke](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/retention-quality-261123-103208-942/depth-ao-smoke/smoke.json) ·
+  [AO protocol](../../../artifacts/lighting/ao-contact/DEPTH_NORMALS.md).
+- Нативный authored sun round trip прошёл. Четыре
+  процесса и actual submitted live frames 34,38,42,46.
+  Направление/интенсивность после edit, undo, redo
+  и durable save привязаны к одному light/root и
+  placement revision. Packed и cooked-loose reopen
+  совпали с сохранённым солнцем и отдельным
+  custom quality override. Source hashes сохранены.
+  [Round trip](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/retention-quality-261123-103208-942/editor-proof/comparison.json).
+- Spot GI прошёл 12 процессов ABBA на трёх
+  packed вариантах. Открытый трассируемый донор
+  изменил R в linear HDR на 0,018005–0,018250
+  по восьми DLAA фазам, blocked/off-cone и outside
+  дали точный ноль. После реальных мутаций first
+  qualified 148,8–236,6 мс и восьмая фаза
+  323,7–585,8 мс. Максимум отдельной GPU партии
+  0,026624 мс. Это конечный hard spot одного
+  сцено-владельца. Другие источники, полная
+  стоимость GI и открытая сцена остаются в работе.
+  [Spot report](../../../artifacts/lighting/integration-base/release-dbf37495f16526d23dfbea0e5e1d5fa3453d38a5/retention-quality-261123-103208-942/gi-spot-proof/comparison.json).
