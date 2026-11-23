@@ -50,7 +50,7 @@ The portal route produces native screenshots and a `frames.csv` through the actu
 
 ## Handoff controls
 
-`one-plane-fade.json` uses one charged slot and a 250 ms transition. Open the left fixture with this config and no spawn capture to stay in the scene. At the authored pose, wait for west to reach full weight. Strafe to X = +2.8 with yaw fixed and wait for east. Cross back through the near-tie region and reverse briefly before reaching the other hold. Rotate 180° at a fixed position for the negative case. Repeat with `one-plane.json` and compare the same positions and exposure.
+`one-plane-fade.json` uses one charged slot and a 250 ms transition. Open the left fixture with this config and no spawn capture to stay in the scene. At the authored pose, wait for west to reach full weight. Strafe to X = +2.8 with yaw fixed and wait for east. Cross back through the near-tie region and reverse briefly before reaching the other hold. Rotate 180Â° at a fixed position for the negative case. Repeat with `one-plane.json` and compare the same positions and exposure.
 
 The fade receipt lists light entity, desired state, visibility in [0, 255] and completed physical revision in the app frame. Match the render-world prepared pass for the same entity and frame. On an ordinary handoff, weight on the outgoing entity should decrease while it retains the slot. Its successor must start at zero and increase only after receipt of its own write. When there is no eligible view, the selector must retire the slot immediately. The existing portal route remains the automated room-cut and readmission control. Per-frame receiver readback during a continuous move is separate from these selection receipts.
 
