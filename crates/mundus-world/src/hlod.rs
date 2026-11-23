@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub mod cache;
+pub mod donors;
 
 /// A 256 m placement cell or its 512 m parent. Both use signed world X/Z coordinates.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
