@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mundus_vfs::Vfs;
+use mundus_vfs::{Mount, Vfs};
 use mundus_world::hlod::donors::geometry::codec::{self, ReferencePlan};
 use mundus_world::hlod::donors::geometry::{
     GeometryReads, TerrainAppearance, TerrainDetail, TerrainPolicy,
@@ -14,12 +14,15 @@ use mundus_world::hlod::donors::{
     DonorCoverage, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
 };
 use mundus_world::hlod::service::{
-    HlodBuild, HlodProductService, HlodProductTarget, HlodPublicationGrant, HlodPublished,
+    HlodBuild, HlodProductService, HlodProductTarget, HlodPublicationGrant,
+    HlodPublished,
 };
 use mundus_world::hlod::{
     HlodGroupCell, HlodPageProgress, HlodPlacementIndex, HlodReadBudget, HlodRequest, HlodScope,
 };
-use mundus_world::{PlacementPages, TerrainLod, WORLD_INDEX_KEY, WorldError, WorldIndex};
+use mundus_world::{
+    PlacementPages, PlacementResolveBudget, TerrainLod, WORLD_INDEX_KEY, WorldError, WorldIndex,
+};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 1;
@@ -194,9 +197,60 @@ struct Limits {
     product_bytes: NonZeroU64,
     staged_product_bytes: NonZeroU64,
     write_bytes: NonZeroU64,
+    editor_source: Option<EditorSourceGrant>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorSourceGrant {
+    pub world_bytes: NonZeroU64,
+    pub provenance_bytes: NonZeroU64,
+    pub raw_input_bytes: NonZeroU64,
+    pub asset_resources: NonZeroUsize,
+    pub placement_source_bytes: NonZeroU64,
+    pub placement_metadata_bytes: NonZeroU64,
+    pub placement_staged_bytes: NonZeroU64,
+    pub placement_write_bytes: NonZeroU64,
+    pub placements: NonZeroUsize,
+    pub move_records: NonZeroUsize,
+}
+
+impl EditorSourceGrant {
+    pub fn placement(self) -> PlacementResolveBudget {
+        PlacementResolveBudget {
+            source_bytes: self.placement_source_bytes.get(),
+            metadata_bytes: self.placement_metadata_bytes.get(),
+            staged_bytes: self.placement_staged_bytes.get(),
+            published_bytes: self.placement_write_bytes.get(),
+            max_placements: self.placements.get(),
+            max_override_ids: self.move_records.get(),
+        }
+    }
 }
 
 impl HlodCookRecipe {
+    pub fn editor_source_grant(&self) -> Option<EditorSourceGrant> {
+        self.limits.editor_source
+    }
+
+    /// Resolve the optional loose recipe overlay before the effective authored
+    /// source. An absent record falls back; a broken override is an error.
+    pub fn read_overlay(
+        source: &Vfs,
+        loose_root: Option<&Path>,
+        key: &str,
+    ) -> Result<Self, WorldError> {
+        if let Some(root) = loose_root {
+            let mount = Mount::loose(root).map_err(|source| io(key, source))?;
+            match Self::read(&Vfs::new(vec![mount]), key) {
+                Err(WorldError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+        }
+        Self::read(source, key)
+    }
+
     pub fn read(vfs: &Vfs, key: &str) -> Result<Self, WorldError> {
         #[derive(Deserialize)]
         struct Header {
@@ -281,8 +335,8 @@ impl HlodCookRecipe {
 }
 
 /// Completed native staging awaiting a current request check in the source owner.
-pub struct PreparedHlodCook<'a> {
-    publication: HlodBuild<'a>,
+pub struct PreparedHlodCook {
+    publication: HlodBuild,
     source_metadata_bytes: u64,
     placement_payload_bytes: u64,
     decoded_pages: usize,
@@ -297,15 +351,68 @@ pub struct HlodCookReceipt {
     pub build_reads: GeometryReads,
 }
 
-impl PreparedHlodCook<'_> {
+/// Resolve a writable derived store separately from every authored input root.
+/// A new store can be created beneath an existing parent.
+pub fn dedicated_output<'a>(
+    path: &Path,
+    authored_roots: impl IntoIterator<Item = &'a Path>,
+) -> std::io::Result<PathBuf> {
+    let output = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let name = path.file_name().ok_or(error)?;
+            let parent = path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            parent.canonicalize()?.join(name)
+        }
+        Err(error) => return Err(error),
+    };
+    for input in authored_roots {
+        let input = input.canonicalize()?;
+        if input.starts_with(&output) || output.starts_with(&input) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "HLOD derived pack {} overlaps authored input {}",
+                    output.display(),
+                    input.display()
+                ),
+            ));
+        }
+    }
+    Ok(output)
+}
+
+impl PreparedHlodCook {
     /// Call in the serialized source owner with the currently selected request.
     pub fn publish(
         self,
         live_request: HlodRequest,
         live_index: Option<&HlodPlacementIndex>,
     ) -> Result<HlodCookReceipt, WorldError> {
+        self.publish_with(|publication| publication.publish(live_request, live_index))
+    }
+
+    /// Publish on a worker. Only the live owner may install this receipt.
+    pub fn publish_if_current(
+        self,
+        request: HlodRequest,
+        predecessor: Option<&HlodPlacementIndex>,
+        current: impl Fn() -> bool,
+    ) -> Result<HlodCookReceipt, WorldError> {
+        self.publish_with(|publication| {
+            publication.publish_if_current(request, predecessor, current)
+        })
+    }
+
+    fn publish_with(
+        self,
+        publish: impl FnOnce(HlodBuild) -> Result<HlodPublished, WorldError>,
+    ) -> Result<HlodCookReceipt, WorldError> {
         Ok(HlodCookReceipt {
-            publication: self.publication.publish(live_request, live_index)?,
+            publication: publish(self.publication)?,
             source_metadata_bytes: self.source_metadata_bytes,
             placement_payload_bytes: self.placement_payload_bytes,
             decoded_pages: self.decoded_pages,
@@ -318,13 +425,13 @@ impl PreparedHlodCook<'_> {
 /// effective packed snapshot. Its winning placement index must describe the
 /// winning page bodies after mod reconciliation. The owner's worker can run
 /// this stage before rechecking current authority and publishing.
-pub fn prepare<'a>(
+pub fn prepare(
     source: &Vfs,
     recipe: &HlodCookRecipe,
-    store: &'a HlodProductService,
+    store: &HlodProductService,
     request: HlodRequest,
     previous: Option<&HlodPlacementIndex>,
-) -> Result<PreparedHlodCook<'a>, WorldError> {
+) -> Result<PreparedHlodCook, WorldError> {
     if !source.is_packed_snapshot() || &recipe.target()? != store.target() {
         return Err(invalid(
             "HLOD cook needs the current packed source and its dedicated recipe store",
@@ -347,11 +454,35 @@ pub fn prepare<'a>(
             "HLOD placement index exceeds the source metadata grant",
         ));
     }
-    let pages = PlacementPages::read(source, world.clone(), &recipe.space)?;
+    let pages = PlacementPages::read(source, world, &recipe.space)?;
+    let mut prepared = prepare_pages(&pages, recipe, store, request, previous)?;
+    prepared.source_metadata_bytes = world_len + pages_len;
+    Ok(prepared)
+}
+
+/// Start the same cook with the effective page snapshot supplied by its owner.
+/// This path does not reopen the source world or scene index.
+pub fn prepare_pages(
+    pages: &PlacementPages,
+    recipe: &HlodCookRecipe,
+    store: &HlodProductService,
+    request: HlodRequest,
+    previous: Option<&HlodPlacementIndex>,
+) -> Result<PreparedHlodCook, WorldError> {
+    let (source, world) = pages.source();
+    if !source.is_packed_snapshot()
+        || &recipe.target()? != store.target()
+        || world.id != recipe.world
+        || pages.space().id != recipe.space
+    {
+        return Err(invalid(
+            "HLOD cook requires the verified effective page and recipe owner",
+        ));
+    }
     let scope = recipe.placement_scope()?;
-    let resolver = DonorResolver::new(source, &world);
+    let resolver = DonorResolver::new(source, world);
     let mut ingestion = store.ingest(
-        &pages,
+        pages,
         scope,
         request,
         previous,
@@ -407,11 +538,11 @@ pub fn prepare<'a>(
     let coverage = if let Some(grant) = recipe.limits.terrain_coverage_groups
         && terrain.is_some()
     {
-        recipe.scope.terrain_coverage(&pages, grant.get())?
+        recipe.scope.terrain_coverage(pages, grant.get())?
     } else {
         Vec::new()
     };
-    let reference = |cell| reference_plan(&pages, recipe, terrain, cell);
+    let reference = |cell| reference_plan(pages, recipe, terrain, cell);
     let mut publication = store.prepare_with_coverage(plan, coverage, |id, _| {
         if recipe.scope.tier.includes(id.cell) {
             Ok(Some(reference(id.cell)?.fingerprint()))
@@ -440,7 +571,7 @@ pub fn prepare<'a>(
         decoded_pages,
         placement_payload_bytes,
         build_reads,
-        source_metadata_bytes: world_len + pages_len,
+        source_metadata_bytes: 0,
     })
 }
 
@@ -562,6 +693,22 @@ mod tests {
             HlodCookRecipe::read(&vfs, "recipe.json")
         };
         let baseline = read(&record).unwrap();
+        let package = tempfile::tempdir().unwrap();
+        mundus_vfs::publish(&vfs, package.path()).unwrap();
+        let packed = Vfs::new(vec![Mount::packed(package.path()).unwrap()]);
+        let overlay = tempfile::tempdir().unwrap();
+        assert_eq!(
+            HlodCookRecipe::read_overlay(&packed, Some(overlay.path()), "recipe.json")
+                .unwrap()
+                .target()
+                .unwrap(),
+            baseline.target().unwrap(),
+        );
+        std::fs::write(overlay.path().join("recipe.json"), br#"{"version":0}"#).unwrap();
+        assert!(matches!(
+            HlodCookRecipe::read_overlay(&packed, Some(overlay.path()), "recipe.json"),
+            Err(WorldError::Version { found: 0, .. }),
+        ));
         assert_eq!(baseline.quality.select("boulder").mesh_lod, 0);
         assert_eq!(baseline.quality.select("spruce").mesh_lod, 2);
         record["limits"]["jobs_per_window"] = json!(2);

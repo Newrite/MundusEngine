@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::env;
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
@@ -6,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use mundus_vfs::{Mount, Vfs, publish, validate_key};
+use mundus_cook::source_provenance::{self, AuthoringProvenance};
+use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish, validate_key};
 use mundus_world::{CookOptions, USER_LAYER_KEY};
 
 mod cache;
@@ -50,6 +52,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         return mesh::convert_mesh(source, destination);
     }
     let mut loose = false;
+    let mut capture_source = false;
     let mut options = CookOptions::default();
     let mut cook_args = args.as_slice();
     while let [flag, rest @ ..] = cook_args {
@@ -57,6 +60,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             loose = true;
         } else if flag == Path::new("--placement-pages") {
             options.placement_pages = true;
+        } else if flag == Path::new("--authoring-provenance") {
+            capture_source = true;
         } else {
             break;
         }
@@ -68,6 +73,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         _ => {
             return Err(concat!(
                 "usage: mundus-cook [--placement-pages] <source-loose> <destination-pack> [user-layer]\n",
+                "       mundus-cook --placement-pages --authoring-provenance <source-loose> <editor-base-pack>\n",
                 "       mundus-cook --loose [--placement-pages] <source-loose> <fresh-loose-destination> [user-layer]\n",
                 "       mundus-cook texture <source.png> <destination.rgba8>\n",
                 "       mundus-cook mesh <source.json> <new-output-directory>\n",
@@ -76,6 +82,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             .into());
         }
     };
+    if capture_source && (loose || !options.placement_pages || user_layer.is_some()) {
+        return Err(
+            "--authoring-provenance requires an unedited packed --placement-pages cook".into(),
+        );
+    }
 
     let base = Vfs::new(vec![Mount::loose(source)?]);
     match base.read(USER_LAYER_KEY) {
@@ -102,12 +113,38 @@ fn run() -> Result<(), Box<dyn Error>> {
         .prefix(".cook-")
         .tempdir_in(stage_parent)?;
 
-    let read = |key: &str| match (key, &user) {
-        (USER_LAYER_KEY, Some(user)) => user.read(key),
-        _ => base.read(key),
+    let provenance = capture_source.then(|| RefCell::new(AuthoringProvenance::new()));
+    let read = |key: &str| {
+        let bytes = match (key, &user) {
+            (USER_LAYER_KEY, Some(user)) => user.read(key),
+            _ => base.read(key),
+        }?;
+        if let Some(provenance) = &provenance {
+            provenance.borrow_mut().observe_record(key, &bytes);
+        }
+        Ok(bytes)
     };
     let write = |key: &str, bytes: &[u8]| staged_file(stage.path(), key)?.write_all(bytes);
-    let copy = |key: &str, len| base.copy_exact_to(key, len, &mut staged_file(stage.path(), key)?);
+    let copy = |key: &str, len| {
+        let mut output = staged_file(stage.path(), key)?;
+        if let Some(provenance) = &provenance {
+            let mut writer = SourcePayload {
+                output: &mut output,
+                hash: blake3::Hasher::new(),
+            };
+            base.copy_exact_to(key, len, &mut writer)?;
+            provenance.borrow_mut().observe_asset(
+                key,
+                ResourceFingerprint {
+                    len,
+                    digest: *writer.hash.finalize().as_bytes(),
+                },
+            );
+            Ok(())
+        } else {
+            base.copy_exact_to(key, len, &mut output)
+        }
+    };
     let start = Instant::now();
     if loose {
         options.cook_to(read, write, copy)?;
@@ -122,6 +159,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         options.cook_cached_to(read, write, copy, |product, key, compile| {
             cache.product(product, key, compile)
         })?;
+        if let Some(provenance) = provenance {
+            staged_file(stage.path(), source_provenance::KEY)?
+                .write_all(&provenance.into_inner().to_bytes()?)?;
+        }
         let cook_time = start.elapsed();
 
         let staged = Vfs::new(vec![Mount::loose(stage.path())?]);
@@ -140,6 +181,23 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+struct SourcePayload<'a> {
+    output: &'a mut File,
+    hash: blake3::Hasher,
+}
+
+impl Write for SourcePayload<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let len = self.output.write(bytes)?;
+        self.hash.update(&bytes[..len]);
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
 }
 
 fn require_fresh_destination(destination: &Path) -> io::Result<()> {

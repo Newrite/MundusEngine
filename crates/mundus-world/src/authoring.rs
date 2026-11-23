@@ -6,11 +6,12 @@ use serde::{Deserialize, Serialize};
 use crate::placement_pages;
 use crate::records::{GeometryLookup, present};
 use crate::{
-    BaseGeometry, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Sun, Terrain,
+    BaseGeometry, Placement, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Sun, Terrain,
     TerrainBrush, TerrainLayout, TerrainLod, TerrainSample, TerrainSampleChange, TextureLayout,
     USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError,
     WorldIndex, WorldRepresentation, decode, encode, invalid, resource_io, resource_validation,
 };
+use mundus_vfs::ResourceFingerprint;
 use std::sync::Arc;
 
 /// Emit checked scenes, terrain pages and overview tiles, stage declared payloads,
@@ -273,6 +274,7 @@ pub enum EditorChange {
 /// A checked index and sparse command journal. Only admitted scenes own full authoring arrays.
 pub struct WorldEditor {
     index: Arc<WorldIndex>,
+    world_source: ResourceFingerprint,
     geometry: Arc<GeometryLookup>,
     space_slots: HashMap<String, usize>,
     scenes: BTreeMap<String, ResidentScene>,
@@ -287,6 +289,7 @@ pub struct WorldEditor {
 struct ResidentScene {
     scene: SpaceScene,
     digest: blake3::Hash,
+    raw_bytes: usize,
 }
 
 /// A snapshot of one room's overrides and the shared validation dependencies.
@@ -304,7 +307,14 @@ pub struct LoadedAuthoringScene {
     revision: u64,
     resident: ResidentScene,
     changes: SceneChanges,
-    raw_bytes: usize,
+}
+
+/// Current authored placement inputs for the editor's derived page owner.
+pub struct EditorPlacementSource {
+    pub world: ResourceFingerprint,
+    pub scene: ResourceFingerprint,
+    pub revision: u64,
+    pub moves: Vec<Placement>,
 }
 
 impl LoadedAuthoringScene {
@@ -313,7 +323,7 @@ impl LoadedAuthoringScene {
     }
 
     pub fn raw_bytes(&self) -> usize {
-        self.raw_bytes
+        self.resident.raw_bytes
     }
 
     fn inherited_journal(&self) -> SceneJournal {
@@ -371,9 +381,12 @@ impl AuthoringSceneRequest {
         Ok(LoadedAuthoringScene {
             geometry: self.geometry,
             revision: self.revision,
-            resident: ResidentScene { scene, digest },
+            resident: ResidentScene {
+                scene,
+                digest,
+                raw_bytes: bytes.len(),
+            },
             changes,
-            raw_bytes: bytes.len(),
         })
     }
 }
@@ -393,7 +406,17 @@ impl WorldEditor {
     pub fn open_index(
         mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     ) -> Result<Self, WorldError> {
-        let (mut index, mut edits) = read_header(&mut read)?;
+        let mut world_source = None;
+        let (mut index, mut edits) = read_header(&mut |key| {
+            let bytes = read(key)?;
+            if key == WORLD_INDEX_KEY {
+                world_source = Some(ResourceFingerprint {
+                    len: bytes.len() as u64,
+                    digest: *blake3::hash(&bytes).as_bytes(),
+                });
+            }
+            Ok(bytes)
+        })?;
         let portal_originals = edits
             .apply_portals(&mut index)
             .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
@@ -406,6 +429,7 @@ impl WorldEditor {
                 .collect(),
             geometry: Arc::new(index.geometry_lookup()),
             index: Arc::new(index),
+            world_source: world_source.ok_or_else(|| invalid("editor world source is missing"))?,
             scenes: BTreeMap::new(),
             portal_originals,
             pending: edits
@@ -494,6 +518,56 @@ impl WorldEditor {
 
     pub fn scene(&self, space: &str) -> Option<&SpaceScene> {
         self.scenes.get(space).map(|r| &r.scene)
+    }
+
+    /// Read the already accepted resident baseline and exact sparse current
+    /// pose edits. Terrain edits require their own current cooked product.
+    pub fn placement_source(
+        &self,
+        space: &str,
+        max_moves: usize,
+    ) -> Result<Option<EditorPlacementSource>, WorldError> {
+        let Some(resident) = self.scenes.get(space) else {
+            return Ok(None);
+        };
+        let mut moves = Vec::new();
+        if let Some(journal) = self.journals.get(space) {
+            if journal
+                .samples
+                .values()
+                .any(|sample| !sample.current.same_source(sample.original))
+            {
+                return Err(invalid(
+                    "editor HLOD needs current cooked terrain after a terrain edit",
+                ));
+            }
+            for (id, (slot, pose)) in &journal.placements {
+                if same_pose(pose.original, pose.current) {
+                    continue;
+                }
+                if moves.len() == max_moves {
+                    return Err(invalid("editor HLOD pose edits exceed their source grant"));
+                }
+                let row = resident
+                    .scene
+                    .placements
+                    .get(*slot)
+                    .filter(|row| &row.id == id && same_pose(row.pose, pose.current))
+                    .ok_or_else(|| {
+                        invalid("editor HLOD pose journal differs from the resident scene")
+                    })?;
+                moves.push(row.clone());
+            }
+        }
+        Ok(Some(EditorPlacementSource {
+            world: self.world_source,
+            scene: ResourceFingerprint {
+                len: resident.raw_bytes as u64,
+                digest: *resident.digest.as_bytes(),
+            },
+            revision: self.scene_revision(space),
+            moves,
+        }))
     }
 
     fn require_resident(&self, space: &str) -> Result<&SpaceScene, WorldError> {

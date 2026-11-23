@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mundus_vfs::{
     DeltaPublication, DeltaPublishStats, Mount, ResourceFingerprint, Vfs, publish_delta,
+    publish_delta_if_current,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{TempDir, tempdir};
@@ -137,6 +139,7 @@ impl Record for Manifest {
 
 /// One open, private derived store snapshot. Use a fresh snapshot after a publish
 /// or a CAS rejection. Authored sources are opened separately by the caller.
+#[derive(Clone)]
 pub struct HlodProductService {
     output: PathBuf,
     derived: Vfs,
@@ -146,8 +149,8 @@ pub struct HlodProductService {
     cache_key: String,
     grant: HlodPublicationGrant,
     predecessor: Option<Body>,
-    prior: Option<Manifest>,
-    cache: Option<HlodPlacementCache>,
+    prior: Option<Arc<Manifest>>,
+    cache: Option<Arc<HlodPlacementCache>>,
 }
 
 impl HlodProductService {
@@ -196,9 +199,11 @@ impl HlodProductService {
                         "HLOD manifest placement cache fingerprint mismatch",
                     ));
                 }
-                cache = Some(HlodPlacementCache::read(&derived, &cache_key, remaining)?);
+                cache = Some(Arc::new(HlodPlacementCache::read(
+                    &derived, &cache_key, remaining,
+                )?));
             }
-            prior = Some(manifest);
+            prior = Some(Arc::new(manifest));
         }
         Ok(Self {
             output: output.into(),
@@ -266,7 +271,7 @@ impl HlodProductService {
         &self,
         plan: HlodPlan,
         donors: impl FnMut(&HlodGroupId, [u8; 32]) -> Result<Option<[u8; 32]>, WorldError>,
-    ) -> Result<HlodBuild<'_>, WorldError> {
+    ) -> Result<HlodBuild, WorldError> {
         self.prepare_with_coverage(plan, [], donors)
     }
 
@@ -277,7 +282,7 @@ impl HlodProductService {
         plan: HlodPlan,
         coverage: impl IntoIterator<Item = HlodGroupCell>,
         mut donors: impl FnMut(&HlodGroupId, [u8; 32]) -> Result<Option<[u8; 32]>, WorldError>,
-    ) -> Result<HlodBuild<'_>, WorldError> {
+    ) -> Result<HlodBuild, WorldError> {
         if plan.index.world != self.target.world || plan.index.space != self.target.space {
             return Err(invalid("HLOD build targets a different world or space"));
         }
@@ -323,7 +328,7 @@ impl HlodProductService {
         }
         let reused = products.len();
         Ok(HlodBuild {
-            service: self,
+            service: self.clone(),
             plan,
             jobs,
             products,
@@ -363,8 +368,8 @@ fn retained_body(vfs: &Vfs, key: &str, expected: Body) -> Result<bool, WorldErro
 
 /// A bounded transaction under construction. Candidate storage is private and
 /// remains outside the authoritative pack until the complete transaction commits.
-pub struct HlodBuild<'a> {
-    service: &'a HlodProductService,
+pub struct HlodBuild {
+    service: HlodProductService,
     plan: HlodPlan,
     jobs: VecDeque<HlodProductJob>,
     products: BTreeMap<HlodGroupCell, HlodProduct>,
@@ -374,7 +379,7 @@ pub struct HlodBuild<'a> {
     reused: usize,
 }
 
-impl HlodBuild<'_> {
+impl HlodBuild {
     pub fn pending(&self) -> usize {
         self.jobs.len()
     }
@@ -429,6 +434,29 @@ impl HlodBuild<'_> {
         live_request: HlodRequest,
         live_index: Option<&HlodPlacementIndex>,
     ) -> Result<HlodPublished, WorldError> {
+        self.publish_inner(live_request, live_index, None)
+    }
+
+    /// Publish from a worker for an owner that can revoke the request while
+    /// publication is queued. The receipt still needs live owner acceptance.
+    pub fn publish_if_current(
+        self,
+        request: HlodRequest,
+        predecessor: Option<&HlodPlacementIndex>,
+        current: impl Fn() -> bool,
+    ) -> Result<HlodPublished, WorldError> {
+        self.publish_inner(request, predecessor, Some(&current))
+    }
+
+    fn publish_inner(
+        self,
+        live_request: HlodRequest,
+        live_index: Option<&HlodPlacementIndex>,
+        current: Option<&dyn Fn() -> bool>,
+    ) -> Result<HlodPublished, WorldError> {
+        if current.is_some_and(|current| !current()) {
+            return Err(invalid("HLOD publication request was withdrawn"));
+        }
         if !self.jobs.is_empty() {
             return Err(invalid("HLOD publication has unfinished native builds"));
         }
@@ -483,7 +511,8 @@ impl HlodBuild<'_> {
             products,
         };
         let built = manifest.products.len() - reused;
-        if !changed.is_empty() || !removed.is_empty() || service.prior.as_ref() != Some(&manifest) {
+        if !changed.is_empty() || !removed.is_empty() || service.prior.as_deref() != Some(&manifest)
+        {
             manifest.revision = prior_revision
                 .checked_add(1)
                 .ok_or_else(|| invalid("HLOD manifest revision exhausted"))?;
@@ -511,17 +540,17 @@ impl HlodBuild<'_> {
         };
         let changed: Vec<_> = changed.iter().map(String::as_str).collect();
         let removed: Vec<_> = removed.iter().map(String::as_str).collect();
-        let stats = publish_delta(
-            &staged,
-            &service.output,
-            DeltaPublication {
-                marker: &service.marker,
-                expected_marker: service.predecessor.map(Into::into),
-                changed: &changed,
-                removed: &removed,
-                max_written_bytes: service.grant.write_bytes,
-            },
-        )
+        let delta = DeltaPublication {
+            marker: &service.marker,
+            expected_marker: service.predecessor.map(Into::into),
+            changed: &changed,
+            removed: &removed,
+            max_written_bytes: service.grant.write_bytes,
+        };
+        let stats = match current {
+            Some(current) => publish_delta_if_current(&staged, &service.output, delta, current),
+            None => publish_delta(&staged, &service.output, delta),
+        }
         .map_err(|error| resource_io(&service.marker, error))?;
         Ok(HlodPublished {
             index,

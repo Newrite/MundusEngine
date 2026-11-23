@@ -238,6 +238,8 @@ struct LaunchOptions {
     expect_terrain_edit_hold: bool,
     config_path: Option<PathBuf>,
     hlod_cache: Option<PathBuf>,
+    hlod_editor_base: Option<PathBuf>,
+    hlod_recipe_root: Option<PathBuf>,
     overrides: config::Overrides,
 }
 
@@ -358,6 +360,8 @@ fn parse_args(
             "--flight-west-hold-seconds" => options.flight_west_hold = Some(text()?.parse()?),
             "--config" => options.config_path = Some(PathBuf::from(value)),
             "--hlod-cache" => options.hlod_cache = Some(PathBuf::from(value)),
+            "--hlod-editor-base" => options.hlod_editor_base = Some(PathBuf::from(value)),
+            "--hlod-recipe-root" => options.hlod_recipe_root = Some(PathBuf::from(value)),
             "--resolution" => {
                 options.overrides.window.resolution = Some(config::parse_resolution(text()?)?)
             }
@@ -510,6 +514,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         expect_terrain_edit_hold,
         config_path,
         hlod_cache,
+        hlod_editor_base,
+        hlod_recipe_root,
         overrides,
     }) = parse_args(args)?
     else {
@@ -518,10 +524,21 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             "The packed game reads placement startup policy from settings/packed-placements.json. --hlod-cache DIR overrides its private placement cache location."
         );
         println!(
+            "For editor HLOD file builds, supply --hlod-editor-base PACK and --hlod-cache DIR with --editor. Cook PACK with mundus-cook --placement-pages --authoring-provenance. --hlod-recipe-root DIR supplies a loose recipe overlay."
+        );
+        println!(
             "Use --export-shadow-atlas DIR --shadow-atlas-export-staging-bytes N --shadow-atlas-export-storage-bytes N with a packed world and stock shadow consumers. Add --shadow-atlas-export-resident-layers N for a standalone bounded bake, or --terrain-flight-route to export the whole resident atlas."
         );
         return Ok(AppExit::Success);
     };
+    if hlod_editor_base.is_some() && (user_dir.is_none() || hlod_cache.is_none()) {
+        return Err("--hlod-editor-base requires --editor and --hlod-cache".into());
+    }
+    if hlod_editor_base.is_none()
+        && (hlod_recipe_root.is_some() || user_dir.is_some() && hlod_cache.is_some())
+    {
+        return Err("editor HLOD cache and recipe options require --hlod-editor-base".into());
+    }
     if authoring_evidence.is_some() && user_dir.is_none() {
         return Err("--authoring-residency-route requires --editor".into());
     }
@@ -579,7 +596,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .as_deref()
         .map(spawn_capture::Fixture::read)
         .transpose()?;
-    let (vfs, author) = open_inputs(&sources, user_dir.as_deref())?;
+    let (vfs, mut author) = open_inputs(&sources, user_dir.as_deref())?;
     let texture_retention = config::texture_retention::TextureRetention::open(
         &vfs,
         user_dir.as_deref(),
@@ -604,9 +621,23 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     {
         return Err("--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into());
     }
-    let (index, placements) = if let Some(editor) = &author {
-        if hlod_cache.is_some() {
-            return Err("--hlod-cache is available for packed game placement startup".into());
+    let (index, placements) = if let Some(editor) = &mut author {
+        if let (Some(pack), Some(cache)) = (hlod_editor_base.as_deref(), hlod_cache.as_deref()) {
+            let [Source::Loose(source)] = sources.as_slice() else {
+                return Err("--hlod-editor-base requires one loose authoring source".into());
+            };
+            let authored = [source.as_path(), pack]
+                .into_iter()
+                .chain(user_dir.as_deref())
+                .chain(hlod_recipe_root.as_deref());
+            let output = mundus_cook::hlod::dedicated_output(cache, authored)?;
+            let recipe = mundus_cook::hlod::HlodCookRecipe::read_overlay(
+                &vfs,
+                hlod_recipe_root.as_deref(),
+                "settings/compact-planar-hlod.json",
+            )?;
+            editor.enable_hlod(recipe, output)?;
+            editor.attach_hlod_base(pack, source, vfs.clone())?;
         }
         (Arc::new(editor.world.index().clone()), None)
     } else {
@@ -961,6 +992,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .after(stream::stream_spaces)
                 .before(skin::animate),
         );
+        if hlod_editor_base.is_some() {
+            app.add_systems(Update, editor::poll_hlod.after(stream::stream_spaces));
+        }
         if edit_route.is_none()
             && large_edit_route.is_none()
             && authoring_route.is_none()

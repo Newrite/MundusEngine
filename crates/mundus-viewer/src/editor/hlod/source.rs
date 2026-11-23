@@ -1,0 +1,284 @@
+//! Verified cooked baseline and the editor's current net pose overrides.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use bevy::log::info;
+use mundus_cook::hlod::{self, EditorSourceGrant};
+use mundus_cook::source_provenance::AuthoringProvenance;
+use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
+use mundus_world::hlod::service::HlodProductTarget;
+use mundus_world::placement_overrides::{self, PlacementOverride};
+use mundus_world::{
+    EditorPlacementSource, PackedPlacementSource, ResolvedPlacements, WORLD_INDEX_KEY,
+};
+
+#[derive(Clone)]
+pub(super) struct Source {
+    pack: PathBuf,
+    root: PathBuf,
+    loose: Arc<Vfs>,
+    scene_key: String,
+    scene_file: (PathBuf, FileStamp),
+    grant: EditorSourceGrant,
+}
+
+pub(super) struct Verified {
+    baseline: PackedPlacementSource,
+    unmodified: Vfs,
+    world: ResourceFingerprint,
+    scene: ResourceFingerprint,
+    files: Vec<(PathBuf, FileStamp)>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let canonical = path.canonicalize()?;
+        let metadata = fs::symlink_metadata(&canonical)?;
+        if canonical != path || !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "editor source is no longer a regular canonical resource",
+            ));
+        }
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+        })
+    }
+}
+
+impl Source {
+    pub(super) fn new(
+        pack: &Path,
+        root: &Path,
+        loose: Arc<Vfs>,
+        scene_key: &str,
+        output: &Path,
+        grant: EditorSourceGrant,
+    ) -> Result<Self, String> {
+        hlod::dedicated_output(output, [pack]).map_err(|error| error.to_string())?;
+        let root = root.canonicalize().map_err(|error| error.to_string())?;
+        mundus_vfs::validate_key(scene_key).map_err(|error| error.to_string())?;
+        let scene_path = root.join(scene_key);
+        // This precedes loading the resident scene. Its existing loader hashes
+        // the exact bytes it consumed. The witness covers replacement across
+        // that read without opening the potentially large raw scene again.
+        let scene_file =
+            FileStamp::read(&scene_path).map_err(|error| format!("{scene_key}: {error}"))?;
+        Ok(Self {
+            pack: pack.canonicalize().map_err(|error| error.to_string())?,
+            root,
+            loose,
+            scene_key: scene_key.into(),
+            scene_file: (scene_path, scene_file),
+            grant,
+        })
+    }
+
+    pub(super) fn max_moves(&self) -> usize {
+        self.grant.move_records.get()
+    }
+
+    fn verify(
+        &self,
+        target: &HlodProductTarget,
+        snapshot: &EditorPlacementSource,
+        current: impl Fn() -> bool,
+    ) -> Result<Verified, String> {
+        let pack = Mount::packed(&self.pack).map_err(|error| error.to_string())?;
+        let pack = Vfs::new(vec![pack]);
+        let provenance = AuthoringProvenance::read(&pack, self.grant.provenance_bytes.get())
+            .map_err(|error| error.to_string())?;
+        let baseline = PackedPlacementSource::load(&pack, self.grant.world_bytes.get())
+            .map_err(|error| error.to_string())?;
+        let world = baseline.world();
+        let scene = &world
+            .space(&target.space)
+            .ok_or("ordinary cooked baseline does not contain the editor space")?
+            .scene;
+        if world.id != target.world
+            || scene != &self.scene_key
+            || provenance.record(WORLD_INDEX_KEY) != Some(snapshot.world)
+            || provenance.record(scene) != Some(snapshot.scene)
+            || self.scene_file.1.len != snapshot.scene.len
+            || !file_current(&self.scene_file)
+        {
+            return Err("editor world or scene differs from the ordinary cooked baseline".into());
+        }
+        let override_directory = format!("placement-overrides/{}/{}", target.world, target.space);
+        pack.packed_directory_keys(&override_directory, 0)
+            .map_err(|error| {
+                format!("ordinary cooked baseline contains placement overrides: {error}")
+            })?;
+        let assets: BTreeSet<_> = world
+            .meshes
+            .iter()
+            .map(|mesh| mesh.key.as_str())
+            .chain(world.textures.iter().map(|texture| texture.key.as_str()))
+            .collect();
+        if assets.len() > self.grant.asset_resources.get()
+            || !assets
+                .iter()
+                .copied()
+                .eq(provenance.assets().map(|(key, _)| key))
+        {
+            return Err("editor baseline asset coverage differs or exceeds its grant".into());
+        }
+
+        let mut remaining = self.grant.raw_input_bytes.get();
+        let mut files = Vec::with_capacity(assets.len() + 2);
+        files.push(self.scene_file.clone());
+        let inputs = std::iter::once((WORLD_INDEX_KEY, snapshot.world)).chain(provenance.assets());
+        for (key, expected) in inputs {
+            if !current() {
+                return Err(
+                    "editor placement request changed while verifying cooked inputs".into(),
+                );
+            }
+            if key != WORLD_INDEX_KEY
+                && pack
+                    .resource_fingerprint(key, 0)
+                    .map_err(|error| format!("{key}: {error}"))?
+                    .fingerprint
+                    != expected
+            {
+                return Err(format!(
+                    "cooked editor asset differs from its provenance: {key}"
+                ));
+            }
+            let path = self.root.join(key);
+            let before = FileStamp::read(&path).map_err(|error| format!("{key}: {error}"))?;
+            let read = self
+                .loose
+                .resource_fingerprint(key, remaining)
+                .map_err(|error| format!("{key}: {error}"))?;
+            let after = FileStamp::read(&path).map_err(|error| format!("{key}: {error}"))?;
+            if read.fingerprint != expected || before != after {
+                return Err(format!(
+                    "editor input {key} differs from the ordinary cooked baseline"
+                ));
+            }
+            remaining -= read.payload_bytes_read;
+            files.push((path, after));
+        }
+        info!(
+            assets = assets.len(),
+            raw_input_bytes = self.grant.raw_input_bytes.get() - remaining,
+            resident_scene_bytes = snapshot.scene.len,
+            "editor verified ordinary cooked HLOD baseline"
+        );
+        Ok(Verified {
+            baseline,
+            unmodified: pack,
+            world: snapshot.world,
+            scene: snapshot.scene,
+            files,
+        })
+    }
+
+    pub(super) fn resolve(
+        &self,
+        known: Option<Arc<Verified>>,
+        target: &HlodProductTarget,
+        output: &Path,
+        snapshot: EditorPlacementSource,
+        current: impl Fn() -> bool,
+    ) -> Result<(ResolvedPlacements, Arc<Verified>), String> {
+        let verified = match known {
+            Some(verified) => verified,
+            None => Arc::new(self.verify(target, &snapshot, &current)?),
+        };
+        if verified.world != snapshot.world
+            || verified.scene != snapshot.scene
+            || !verified.current()
+        {
+            return Err("editor raw source changed since the cooked baseline was verified".into());
+        }
+
+        let staged = override_pack(
+            target,
+            snapshot.moves,
+            self.grant.placement_staged_bytes.get(),
+        )?;
+        let overrides = match &staged {
+            Some(directory) => Vfs::new(vec![
+                Mount::packed(&directory.path().join("pack")).map_err(|error| error.to_string())?,
+            ]),
+            None => verified.unmodified.clone(),
+        };
+        let pages = verified
+            .baseline
+            .resolve(
+                &target.space,
+                &overrides,
+                &output.join("editor-placement-source"),
+                self.grant.placement(),
+                || current() && verified.current(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok((pages, verified))
+    }
+}
+
+impl Verified {
+    /// The exact bytes were verified once against their producer receipts.
+    /// Any observed replacement closes this owner until a new session.
+    pub(super) fn current(&self) -> bool {
+        self.files.iter().all(file_current)
+    }
+
+    pub(super) fn file_current(&self, slot: usize) -> Option<bool> {
+        self.files.get(slot).map(file_current)
+    }
+}
+
+fn file_current((path, stamp): &(PathBuf, FileStamp)) -> bool {
+    FileStamp::read(path).is_ok_and(|current| current == *stamp)
+}
+
+fn override_pack(
+    target: &HlodProductTarget,
+    moves: Vec<mundus_world::Placement>,
+    mut remaining: u64,
+) -> Result<Option<tempfile::TempDir>, String> {
+    if moves.is_empty() {
+        return Ok(None);
+    }
+    let stage = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let loose = stage.path().join("loose");
+    for placement in moves {
+        let id = placement.id.clone();
+        let key = placement_overrides::key(&target.world, &target.space, &id)
+            .map_err(|error| error.to_string())?;
+        let bytes = PlacementOverride::Put { placement }
+            .into_bytes(&target.world, &target.space, &id)
+            .map_err(|error| error.to_string())?;
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or("editor pose override pack exceeds its staging grant")?;
+        let path = loose.join(key);
+        fs::create_dir_all(
+            path.parent()
+                .expect("validated override key has a directory"),
+        )
+        .map_err(|error| error.to_string())?;
+        fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    }
+    let staged = Vfs::new(vec![
+        Mount::loose(&loose).map_err(|error| error.to_string())?,
+    ]);
+    mundus_vfs::publish(&staged, &stage.path().join("pack")).map_err(|error| error.to_string())?;
+    Ok(Some(stage))
+}

@@ -10,11 +10,13 @@ use std::{
 use crate::{Pilot, SceneIndex, stream::Stream, terrain::TerrainStream};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
+use mundus_vfs::Vfs;
 use mundus_world::{
     EditorChange, Placement, PlacementMarker, Portal, PortalEndpoint, Pose, Space, Sun,
     TerrainBrush, TerrainEdit, USER_LAYER_KEY, WorldEditor, WorldError,
 };
 
+mod hlod;
 pub(crate) mod lighting;
 pub(crate) mod texture_retention;
 pub(crate) mod viewport_pick;
@@ -151,6 +153,7 @@ struct SunDraft {
 #[derive(Resource)]
 pub struct Editor {
     pub world: WorldEditor,
+    hlod: Option<hlod::Rebuild>,
     directory: PathBuf,
     save: Save,
     selections: HashMap<String, PlacementSelection>,
@@ -180,6 +183,7 @@ impl Editor {
     pub fn new(world: WorldEditor, directory: PathBuf) -> Self {
         Self {
             world,
+            hlod: None,
             directory,
             save: Save::Idle,
             selections: HashMap::new(),
@@ -200,6 +204,56 @@ impl Editor {
 
     pub(crate) fn request_save(&mut self) {
         self.save = Save::Queued;
+    }
+
+    pub(crate) fn enable_hlod(
+        &mut self,
+        recipe: mundus_cook::hlod::HlodCookRecipe,
+        output: PathBuf,
+    ) -> Result<(), WorldError> {
+        if self.hlod.is_some() {
+            return Err(WorldError::Invalid(
+                "editor HLOD source is already configured".into(),
+            ));
+        }
+        let target = recipe.target()?;
+        if self.world.index().id != target.world
+            || self.world.index().space(&target.space).is_none()
+        {
+            return Err(WorldError::Invalid(
+                "editor HLOD recipe targets a different world or space".into(),
+            ));
+        }
+        let revision = self.world.scene_revision(&target.space);
+        self.hlod = Some(hlod::Rebuild::new(recipe, target, output, revision));
+        Ok(())
+    }
+
+    pub(crate) fn attach_hlod_base(
+        &mut self,
+        pack: &Path,
+        root: &Path,
+        loose: Arc<Vfs>,
+    ) -> Result<(), String> {
+        let hlod = self
+            .hlod
+            .as_mut()
+            .ok_or("--hlod-editor-base requires an enabled editor HLOD recipe")?;
+        if self.world.scene(hlod.space()).is_some() {
+            return Err("attach the editor HLOD baseline before loading its source scene".into());
+        }
+        let scene_key = &self
+            .world
+            .index()
+            .space(hlod.space())
+            .ok_or("editor HLOD scene is unavailable")?
+            .scene;
+        hlod.attach_base(pack, root, loose, scene_key)
+    }
+
+    #[cfg(test)]
+    fn published_hlod(&self) -> Option<&mundus_world::hlod::service::HlodPublished> {
+        self.hlod.as_ref()?.published(&self.world)
     }
 
     pub(crate) fn save_queued(&self) -> bool {
@@ -532,13 +586,30 @@ impl Editor {
                         self.portal_draft = None;
                         *index = SceneIndex::new(Arc::new(self.world.index().clone()));
                     }
-                    EditorChange::Placement { space } => stream.placement_changed(&space),
-                    EditorChange::Sun { space, sun } => stream.sun_changed(&space, sun),
+                    EditorChange::Placement { space } => {
+                        if let Some(hlod) = self.hlod.as_mut().filter(|hlod| hlod.space() == space) {
+                            hlod.invalidate(self.world.scene_revision(&space));
+                        }
+                        stream.placement_changed(&space);
+                    }
+                    EditorChange::Sun { space, sun } => {
+                        if let Some(hlod) = self.hlod.as_mut().filter(|hlod| hlod.space() == space)
+                        {
+                            hlod.invalidate(self.world.scene_revision(&space));
+                        }
+                        stream.sun_changed(&space, sun);
+                    }
                     EditorChange::Terrain {
                         space,
                         pages,
                         samples,
-                    } => stream.terrain_changed(space, pages, samples),
+                    } => {
+                        if let Some(hlod) = self.hlod.as_mut().filter(|hlod| hlod.space() == space)
+                        {
+                            hlod.invalidate(self.world.scene_revision(&space));
+                        }
+                        stream.terrain_changed(space, pages, samples);
+                    }
                 }
                 self.message = "Unsaved changes".into();
                 true
@@ -549,6 +620,13 @@ impl Editor {
                 false
             }
         }
+    }
+}
+
+pub(crate) fn poll_hlod(mut editor: ResMut<Editor>) {
+    let editor = &mut *editor;
+    if let Some(hlod) = &mut editor.hlod {
+        hlod.poll(&editor.world);
     }
 }
 
@@ -686,6 +764,9 @@ fn show_panel(
                 ui.label("Save queued until the scene loader is idle");
             } else if !editor.message.is_empty() {
                 ui.label(&editor.message);
+            }
+            if let Some(hlod) = &editor.hlod {
+                ui.label(hlod.status());
             }
         });
 }

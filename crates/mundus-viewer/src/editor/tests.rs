@@ -5,6 +5,107 @@ use crate::{Source, open_inputs};
 use egui::{Event, Pos2, RawInput};
 use mundus_world::USER_LAYER_FORMAT_VERSION;
 
+#[test]
+fn editor_hlod_coalesces_committed_moves_and_waits_for_effective_pages() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let layer = temp.path().join("edits");
+    let (source, editor) = open_inputs(&[Source::Loose(fixture)], Some(&layer)).unwrap();
+    let mut editor = editor.unwrap();
+    let space = "courtyard";
+    let scene = editor
+        .world
+        .begin_scene_load(space)
+        .unwrap()
+        .load(|key| source.read(key))
+        .unwrap();
+    assert!(editor.world.install_scene(scene));
+    let baseline = editor.world.placement_source(space, 0).unwrap().unwrap();
+    let recipe_root = temp.path().join("recipes");
+    fs::create_dir(&recipe_root).unwrap();
+    let recipe_file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../mundus-cook/tests/fixtures/coastal-shore/hlod-recipe.json");
+    let mut recipe: serde_json::Value =
+        serde_json::from_slice(&fs::read(recipe_file).unwrap()).unwrap();
+    recipe["world"] = "portal-lab".into();
+    recipe["space"] = space.into();
+    recipe["scope"]["min_cell"] = serde_json::json!([-1, 0]);
+    recipe["scope"]["max_cell"] = serde_json::json!([0, 0]);
+    recipe["terrain"] = serde_json::Value::Null;
+    fs::write(recipe_root.join("recipe.json"), recipe.to_string()).unwrap();
+    let recipes = mundus_vfs::Vfs::new(vec![mundus_vfs::Mount::loose(&recipe_root).unwrap()]);
+    let recipe = mundus_cook::hlod::HlodCookRecipe::read(&recipes, "recipe.json").unwrap();
+    let output = temp.path().join("derived");
+    editor
+        .enable_hlod(recipe, output.clone())
+        .unwrap();
+    let initial = editor.hlod.as_ref().unwrap().request();
+    let mut index = SceneIndex::new(Arc::new(editor.world.index().clone()));
+    let mut stream = Stream::new(source, Duration::ZERO);
+    let id = "portal-jamb-west";
+    let original = editor
+        .world
+        .scene(space)
+        .unwrap()
+        .placements
+        .iter()
+        .find(|placement| placement.id == id)
+        .unwrap()
+        .clone();
+    for x in [0.4, 1.2] {
+        let mut moved = original.pose;
+        moved.translation[0] = x;
+        let outcome = editor.world.set_placement_pose(space, id, moved);
+        assert!(editor.feedback(outcome, &mut index, &mut stream));
+    }
+    let pending = editor.hlod.as_ref().unwrap();
+    assert_eq!(pending.space(), space);
+    let moved_request = pending.request();
+    assert!(moved_request.sequence > initial.sequence);
+    assert_eq!(
+        moved_request.source_generation,
+        editor.world.scene_revision(space)
+    );
+    assert!(editor.world.placement_source(space, 0).is_err());
+    let moved_source = editor.world.placement_source(space, 1).unwrap().unwrap();
+    assert_eq!(moved_source.world, baseline.world);
+    assert_eq!(moved_source.scene, baseline.scene);
+    assert_eq!(moved_source.revision, moved_request.source_generation);
+    let [moved] = moved_source.moves.as_slice() else {
+        panic!("repeated moves coalesce into one authored row");
+    };
+    assert_eq!(moved.id, original.id);
+    assert_eq!(moved.pose.translation[0], 1.2);
+    use mundus_world::hlod::HlodGroupCell;
+    assert_eq!(HlodGroupCell::for_placement(&original), HlodGroupCell::Cell([-1, 0]));
+    assert_eq!(HlodGroupCell::for_placement(moved), HlodGroupCell::Cell([0, 0]));
+
+    let invalid = editor
+        .world
+        .set_placement_pose(space, "no-such-placement", original.pose);
+    assert!(!editor.feedback(invalid, &mut index, &mut stream));
+    assert_eq!(editor.hlod.as_ref().unwrap().request(), moved_request);
+    {
+        let Editor { world, hlod, .. } = &mut editor;
+        hlod.as_mut().unwrap().poll(world);
+    }
+    assert!(editor.published_hlod().is_none());
+    assert!(!output.exists());
+
+    assert!(editor.undo(&mut index, &mut stream));
+    assert!(editor.undo(&mut index, &mut stream));
+    let restored = editor.world.placement_source(space, 0).unwrap().unwrap();
+    assert!(restored.moves.is_empty());
+    assert_eq!(restored.world, baseline.world);
+    assert_eq!(restored.scene, baseline.scene);
+    let current = editor.hlod.as_ref().unwrap().request();
+    editor.hlod.as_mut().unwrap().invalidate(restored.revision);
+    let newer = editor.hlod.as_ref().unwrap().request();
+    assert!(newer.sequence > current.sequence);
+    assert_eq!(newer.source_generation, current.source_generation);
+    assert!(!output.exists());
+}
+
 #[derive(Debug)]
 struct Label {
     text: String,

@@ -3,7 +3,8 @@ mod catalog;
 mod publish;
 
 pub use publish::{
-    DeltaPublication, DeltaPublishStats, PublishStats, publish, publish_delta, repair_private_delta,
+    DeltaPublication, DeltaPublishStats, PublishStats, publish, publish_delta,
+    publish_delta_if_current, repair_private_delta,
 };
 
 use catalog::{Catalog, Entry};

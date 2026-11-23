@@ -3,10 +3,149 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use mundus_vfs::{Mount, Vfs};
+use mundus_cook::source_provenance::{self, AuthoringProvenance};
+use mundus_vfs::{Mount, Vfs, publish};
+use mundus_world::placement_overrides::{self, PlacementOverride};
 use mundus_world::{
-    Bounds, PlacementPages, SpaceScene, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
+    Bounds, PackedPlacementSource, PlacementPages, PlacementResolveBudget, SpaceScene,
+    USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
 };
+
+#[test]
+fn ordinary_editor_baseline_records_consumed_raw_world_scene_and_assets() {
+    let source = fixture();
+    let scratch = tempfile::tempdir().unwrap();
+    let pack = scratch.path().join("pack");
+    let flags = ["--placement-pages", "--authoring-provenance"];
+    cook(&source, &pack, &flags, None);
+    let raw = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+    let baseline = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+    let cook_world = world(&baseline);
+    let mut editor = WorldEditor::open(|key| raw.read(key)).unwrap();
+    let snapshot = editor.placement_source("courtyard", 0).unwrap().unwrap();
+    let scene = &cook_world.space("courtyard").unwrap().scene;
+    let provenance_bytes = baseline.resource_len(source_provenance::KEY).unwrap();
+    assert!(AuthoringProvenance::read(&baseline, provenance_bytes - 1).is_err());
+    let proof = AuthoringProvenance::read(&baseline, provenance_bytes).unwrap();
+    assert_eq!(proof.record(WORLD_INDEX_KEY), Some(snapshot.world));
+    assert_eq!(proof.record(scene), Some(snapshot.scene));
+    assert_ne!(
+        proof.record(WORLD_INDEX_KEY),
+        Some(
+            baseline
+                .resource_fingerprint(WORLD_INDEX_KEY, 0)
+                .unwrap()
+                .fingerprint
+        )
+    );
+    let assets: Vec<_> = proof.assets().collect();
+    assert!(!assets.is_empty());
+    assert_eq!(
+        assets.len(),
+        cook_world.meshes.len() + cook_world.textures.len()
+    );
+    for (key, stamp) in assets {
+        assert_eq!(
+            raw.resource_fingerprint(key, stamp.len)
+                .unwrap()
+                .fingerprint,
+            stamp
+        );
+    }
+    assert!(cook(&source, &pack, &flags, None).contains("written_entries: 0"));
+
+    let source = PackedPlacementSource::load(&baseline, 1 << 20).unwrap();
+    let budget = PlacementResolveBudget {
+        source_bytes: 1 << 20,
+        metadata_bytes: 1 << 20,
+        staged_bytes: 1 << 20,
+        published_bytes: 1 << 20,
+        max_placements: 512,
+        max_override_ids: 2,
+    };
+    let private = scratch.path().join("effective");
+    let initial = source
+        .resolve("courtyard", &baseline, &private, budget, || true)
+        .unwrap();
+    assert!(initial.reads.canonical_scene_bytes > 0);
+    let id = "sculpture-west";
+    let placement = editor
+        .scene("courtyard")
+        .unwrap()
+        .placements
+        .iter()
+        .find(|placement| placement.id == id)
+        .unwrap()
+        .clone();
+    let mut pose = placement.pose;
+    pose.translation[0] = 0.25;
+    assert!(editor.set_placement_pose("courtyard", id, pose).unwrap());
+    let mut snapshot = editor.placement_source("courtyard", 1).unwrap().unwrap();
+    let loose = scratch.path().join("overrides");
+    let key = placement_overrides::key(&cook_world.id, "courtyard", id).unwrap();
+    let path = loose.join(&key);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let edited = snapshot.moves.pop().unwrap();
+    assert_eq!(edited.pose, pose);
+    fs::write(
+        path,
+        PlacementOverride::Put { placement: edited }
+            .into_bytes(&cook_world.id, "courtyard", id)
+            .unwrap(),
+    )
+    .unwrap();
+    let overlay = scratch.path().join("override-pack");
+    publish(&Vfs::new(vec![Mount::loose(&loose).unwrap()]), &overlay).unwrap();
+    let overlay = Vfs::new(vec![Mount::packed(&overlay).unwrap()]);
+    let moved = source
+        .resolve("courtyard", &overlay, &private, budget, || true)
+        .unwrap();
+    assert_ne!(moved.authority, initial.authority);
+    assert_eq!(moved.reads.canonical_scene_bytes, 0);
+    assert!(moved.reads.override_bytes > 0);
+    let matches: Vec<_> = moved
+        .pages
+        .pages()
+        .iter()
+        .flat_map(|page| {
+            moved
+                .pages
+                .read_page(page.id)
+                .unwrap()
+                .into_iter()
+                .filter_map(|row| (row.id == id).then_some((page.id.cell, row.pose)))
+        })
+        .collect();
+    assert_eq!(matches, [([0, 0], pose)]);
+    assert!(editor.undo());
+    assert!(
+        editor
+            .placement_source("courtyard", 0)
+            .unwrap()
+            .unwrap()
+            .moves
+            .is_empty()
+    );
+    let restored = source
+        .resolve("courtyard", &baseline, &private, budget, || true)
+        .unwrap();
+    assert_eq!(restored.reads.canonical_scene_bytes, 0);
+    assert_eq!(restored.reads.override_bytes, 0);
+    for descriptor in initial.pages.pages() {
+        assert_eq!(
+            initial
+                .pages
+                .page_fingerprint(descriptor.id, 0)
+                .unwrap()
+                .fingerprint,
+            restored
+                .pages
+                .page_fingerprint(descriptor.id, 0)
+                .unwrap()
+                .fingerprint,
+        );
+    }
+}
 
 #[test]
 fn placement_pages_are_opt_in_for_both_mounts() {

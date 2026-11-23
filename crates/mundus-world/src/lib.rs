@@ -23,8 +23,8 @@ mod terrain_pages;
 mod texture;
 
 pub use authoring::{
-    AuthoringSceneRequest, CookOptions, CookProduct, EditorChange, LoadedAuthoringScene, UserLayer,
-    WorldEditor, cook_cached_to, cook_to,
+    AuthoringSceneRequest, CookOptions, CookProduct, EditorChange, EditorPlacementSource,
+    LoadedAuthoringScene, UserLayer, WorldEditor, cook_cached_to, cook_to,
 };
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};

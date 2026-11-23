@@ -5,9 +5,11 @@ use crate::{
 };
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufWriter, Write},
     path::{Component, Path, PathBuf},
+    thread,
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 
@@ -171,7 +173,48 @@ fn destination(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn open_for_publish(source: &Vfs, output: &Path) -> io::Result<(PathBuf, File, Option<Catalog>)> {
+#[derive(Clone, Copy)]
+enum Current<'a> {
+    Unconditional,
+    Request(&'a dyn Fn() -> bool),
+}
+
+impl Current<'_> {
+    fn check(self) -> io::Result<()> {
+        if let Self::Request(current) = self
+            && !current()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "delta source request was withdrawn",
+            ));
+        }
+        Ok(())
+    }
+
+    fn lock(self, file: &File) -> io::Result<()> {
+        if let Self::Unconditional = self {
+            return file.lock();
+        }
+        // This lives on the publisher's worker. A held external lock must
+        // not keep a withdrawn request at the head of that worker's queue.
+        loop {
+            self.check()?;
+            match file.try_lock() {
+                Ok(()) => return self.check(),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+}
+
+fn open_for_publish(
+    source: &Vfs,
+    output: &Path,
+    current: Current<'_>,
+) -> io::Result<(PathBuf, File, Option<Catalog>)> {
+    current.check()?;
     let output = destination(output)?;
     if source
         .mounts
@@ -182,7 +225,7 @@ fn open_for_publish(source: &Vfs, output: &Path) -> io::Result<(PathBuf, File, O
     }
     fs::create_dir_all(&output)?;
     let lock = lock_file(&output.join("publish.lock"))?;
-    lock.lock()?;
+    current.lock(&lock)?;
     let active = output.join(catalog::ACTIVE);
     let previous = match fs::symlink_metadata(&active) {
         Ok(meta) => {
@@ -195,12 +238,13 @@ fn open_for_publish(source: &Vfs, output: &Path) -> io::Result<(PathBuf, File, O
     Ok((output, lock, previous))
 }
 
-fn replace_catalog(output: &Path, temp: NamedTempFile) -> io::Result<()> {
+fn replace_catalog(output: &Path, temp: NamedTempFile, current: Current<'_>) -> io::Result<()> {
     temp.as_file().sync_all()?;
     let gate = lock_file(&output.join(catalog::LOCK))?;
-    gate.lock()?;
+    current.lock(&gate)?;
     sync_dir(output)?;
     let active = output.join(catalog::ACTIVE);
+    current.check()?;
     temp.persist(&active).map_err(|e| {
         io::Error::new(
             e.error.kind(),
@@ -244,7 +288,7 @@ fn append_candidate(
 /// Publishes the complete resolved source namespace. Publishers to one output
 /// serialize. Open packed mounts retain their original immutable shards.
 pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
-    let (output, _lock, previous) = open_for_publish(source, output)?;
+    let (output, _lock, previous) = open_for_publish(source, output, Current::Unconditional)?;
     let mut changed = previous.is_none();
     let mut previous = previous.unwrap_or_default();
     let mut next = Catalog::new();
@@ -281,7 +325,7 @@ pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
     if changed || !previous.is_empty() {
         let temp = NamedTempFile::new_in(&output)?;
         catalog::write(&next, temp.as_file())?;
-        replace_catalog(&output, temp)?;
+        replace_catalog(&output, temp, Current::Unconditional)?;
     }
     Ok(stats)
 }
@@ -347,7 +391,38 @@ pub fn publish_delta(
     output: &Path,
     delta: DeltaPublication<'_>,
 ) -> io::Result<DeltaPublishStats> {
-    write_delta(staged, output, delta, Publication::Strict)
+    write_delta(
+        staged,
+        output,
+        delta,
+        Publication::Strict,
+        Current::Unconditional,
+    )
+}
+
+/// A disk transaction whose owner may withdraw its source request while the
+/// publisher waits. Run this operation off the owner thread. The predicate
+/// must remain false once revoked and must be cheap enough to poll while
+/// either file lock is held by another writer.
+///
+/// The exact disk predecessor is checked under the publisher lock. The
+/// predicate is checked under both locks just before atomic catalog
+/// replacement. An edit that races that replacement can leave a valid
+/// historical disk snapshot. The owner must check the receipt's request
+/// again before selecting it as live.
+pub fn publish_delta_if_current(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+    current: impl Fn() -> bool,
+) -> io::Result<DeltaPublishStats> {
+    write_delta(
+        staged,
+        output,
+        delta,
+        Publication::Strict,
+        Current::Request(&current),
+    )
 }
 
 /// Rebuild a private derived pack from independently authenticated inputs. The observed
@@ -358,7 +433,13 @@ pub fn repair_private_delta(
     output: &Path,
     delta: DeltaPublication<'_>,
 ) -> io::Result<DeltaPublishStats> {
-    write_delta(staged, output, delta, Publication::PrivateRepair)
+    write_delta(
+        staged,
+        output,
+        delta,
+        Publication::PrivateRepair,
+        Current::Unconditional,
+    )
 }
 
 fn write_delta(
@@ -366,6 +447,7 @@ fn write_delta(
     output: &Path,
     delta: DeltaPublication<'_>,
     mode: Publication,
+    current: Current<'_>,
 ) -> io::Result<DeltaPublishStats> {
     validate_key(delta.marker)?;
     let mut keys = BTreeSet::new();
@@ -378,7 +460,8 @@ fn write_delta(
     if !keys.is_empty() && !delta.changed.contains(&delta.marker) {
         return Err(argument("a delta must replace its manifest marker"));
     }
-    let (output, _lock, previous) = open_for_publish(staged, output)?;
+    let (output, _lock, previous) = open_for_publish(staged, output, current)?;
+    current.check()?;
     let mut next = previous.unwrap_or_default();
     if next.get(delta.marker).map(entry_fingerprint) != delta.expected_marker {
         return Err(io::Error::new(
@@ -388,6 +471,7 @@ fn write_delta(
     }
     let mut stats = DeltaPublishStats::default();
     if keys.is_empty() {
+        current.check()?;
         stats.entries.reused_entries = next.len();
         return Ok(stats);
     }
@@ -416,6 +500,7 @@ fn write_delta(
     }
     let mut pending = None;
     for key in keys {
+        current.check()?;
         let mut input = staged.locate(key)?;
         if input.len > delta.max_written_bytes - stats.entries.written_bytes {
             return Err(delta_limit());
@@ -446,6 +531,100 @@ fn write_delta(
     };
     catalog::write(&next, &mut writer)?;
     stats.catalog_bytes = budget - writer.remaining;
-    replace_catalog(&output, temp)?;
+    current.check()?;
+    replace_catalog(&output, temp, current)?;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::Instant;
+
+    use super::*;
+    use crate::Mount;
+
+    #[test]
+    fn withdrawn_delta_waiting_for_catalog_gate_preserves_active_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        fs::create_dir(&source).unwrap();
+        let marker = "manifest.json";
+        fs::write(source.join(marker), "previous").unwrap();
+        let staged = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+        publish(&staged, &output).unwrap();
+        let original = fs::read(output.join(catalog::ACTIVE)).unwrap();
+        let expected_marker = Vfs::new(vec![Mount::packed(&output).unwrap()])
+            .resource_fingerprint(marker, 0)
+            .unwrap()
+            .fingerprint;
+        fs::write(source.join(marker), "candidate").unwrap();
+        let gate = lock_file(&output.join(catalog::LOCK)).unwrap();
+        gate.lock().unwrap();
+        let publish_gate = lock_file(&output.join("publish.lock")).unwrap();
+        let current = AtomicBool::new(true);
+        let checks = AtomicUsize::new(0);
+
+        thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            let (staged_inputs, destination, request, attempts) =
+                (&staged, &output, &current, &checks);
+            let job = scope.spawn(move || {
+                let result = publish_delta_if_current(
+                    staged_inputs,
+                    destination,
+                    DeltaPublication {
+                        marker,
+                        expected_marker: Some(expected_marker),
+                        changed: &[marker],
+                        removed: &[],
+                        max_written_bytes: 1 << 20,
+                    },
+                    || {
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                        request.load(Ordering::Acquire)
+                    },
+                );
+                sender.send(result).unwrap();
+            });
+            let until = Instant::now() + Duration::from_secs(5);
+            let acquired = loop {
+                match publish_gate.try_lock() {
+                    Err(TryLockError::WouldBlock) => break true,
+                    Ok(()) => publish_gate.unlock().unwrap(),
+                    Err(error) => panic!("could not inspect publisher lock: {error}"),
+                }
+                if Instant::now() >= until {
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            // Once the publisher holds its first lock, repeated checks prove
+            // it has reached the wait on the independently held catalog lock.
+            let initial_checks = checks.load(Ordering::Relaxed);
+            let until = Instant::now() + Duration::from_secs(5);
+            while checks.load(Ordering::Relaxed) < initial_checks + 8 && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let waiting = checks.load(Ordering::Relaxed) >= initial_checks + 8;
+            current.store(false, Ordering::Release);
+            let result = receiver.recv_timeout(Duration::from_secs(5));
+            // Drop the external gate before joining even if the publisher
+            // failed to observe cancellation.
+            drop(gate);
+            job.join().unwrap();
+            assert!(acquired, "worker did not acquire the publisher lock");
+            assert!(waiting, "worker did not wait for the catalog gate");
+            assert_eq!(
+                result.unwrap().unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+        });
+
+        assert_eq!(fs::read(output.join(catalog::ACTIVE)).unwrap(), original);
+    }
 }

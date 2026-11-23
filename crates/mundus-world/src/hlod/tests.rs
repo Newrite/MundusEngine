@@ -1032,12 +1032,12 @@ fn placement_only_product_inputs(
     Ok(Some(*blake3::hash(b"placement-only-fixture").as_bytes()))
 }
 
-fn prepare_instance_build<'a>(
-    service: &'a service::HlodProductService,
+fn prepare_instance_build(
+    service: &service::HlodProductService,
     pages: &PlacementPages,
     request: HlodRequest,
     budget: &mut HlodReadBudget,
-) -> service::HlodBuild<'a> {
+) -> service::HlodBuild {
     let plan = reconcile_products(service, pages, request, budget);
     service
         .prepare(plan, placement_only_product_inputs)

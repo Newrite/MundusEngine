@@ -4052,6 +4052,7 @@ dependencies = [
  "blake3",
  "image",
  "mimalloc",
+ "mundus-cook",
  "mundus-vfs",
  "mundus-world",
  "serde",

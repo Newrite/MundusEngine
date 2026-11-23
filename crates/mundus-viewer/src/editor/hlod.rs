@@ -1,0 +1,366 @@
+//! Editor ownership of staged HLOD work from current effective pages.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bevy::prelude::*;
+use bevy::tasks::{AsyncComputeTaskPool, IoTaskPool, Task, block_on, poll_once};
+use mundus_cook::hlod::{self, HlodCookReceipt, HlodCookRecipe, PreparedHlodCook};
+use mundus_vfs::Vfs;
+use mundus_world::hlod::HlodRequest;
+use mundus_world::hlod::service::HlodProductTarget;
+#[cfg(test)]
+use mundus_world::hlod::service::HlodPublished;
+use mundus_world::{PlacementPages, ResolvedPlacements, WorldEditor};
+
+mod source;
+#[cfg(test)]
+mod tests;
+
+enum Worker {
+    Source(Task<Result<(ResolvedPlacements, Arc<source::Verified>), String>>),
+    Cook(Task<Result<PreparedHlodCook, String>>),
+    Publish(Task<Result<HlodCookReceipt, String>>),
+}
+
+enum Completed {
+    Source(ResolvedPlacements, Arc<source::Verified>),
+    Cook(PreparedHlodCook),
+    Publish(HlodCookReceipt),
+}
+
+impl Worker {
+    fn poll(&mut self) -> Option<Result<Completed, String>> {
+        match self {
+            Self::Source(task) => block_on(poll_once(task))
+                .map(|result| result.map(|(pages, proof)| Completed::Source(pages, proof))),
+            Self::Cook(task) => block_on(poll_once(task)).map(|result| result.map(Completed::Cook)),
+            Self::Publish(task) => {
+                block_on(poll_once(task)).map(|result| result.map(Completed::Publish))
+            }
+        }
+    }
+}
+
+pub(super) struct Rebuild {
+    recipe: Arc<HlodCookRecipe>,
+    target: HlodProductTarget,
+    output: PathBuf,
+    request: Option<HlodRequest>,
+    pages: Option<Arc<PlacementPages>>,
+    issued: bool,
+    worker: Option<(HlodRequest, Worker)>,
+    sequence: Arc<AtomicU64>,
+    source: Option<source::Source>,
+    verified: Option<Arc<source::Verified>>,
+    source_issued: bool,
+    source_invalidated: bool,
+    next_source_file: usize,
+    #[cfg(test)]
+    published: Option<HlodPublished>,
+    status: String,
+}
+
+impl Drop for Rebuild {
+    fn drop(&mut self) {
+        self.sequence.store(0, Ordering::Release);
+    }
+}
+
+impl Rebuild {
+    pub(super) fn new(
+        recipe: HlodCookRecipe,
+        target: HlodProductTarget,
+        output: PathBuf,
+        revision: u64,
+    ) -> Self {
+        Self {
+            recipe: Arc::new(recipe),
+            target,
+            output,
+            request: Some(HlodRequest {
+                source_generation: revision,
+                sequence: 1,
+            }),
+            pages: None,
+            issued: false,
+            worker: None,
+            sequence: Arc::new(AtomicU64::new(1)),
+            source: None,
+            verified: None,
+            source_issued: false,
+            source_invalidated: false,
+            next_source_file: 0,
+            #[cfg(test)]
+            published: None,
+            status: "HLOD is awaiting current effective placement pages".into(),
+        }
+    }
+
+    pub(super) fn space(&self) -> &str {
+        &self.target.space
+    }
+
+    pub(super) fn status(&self) -> &str {
+        &self.status
+    }
+
+    #[cfg(test)]
+    pub(super) fn request(&self) -> HlodRequest {
+        self.request.expect("live test request")
+    }
+
+    pub(super) fn attach_base(
+        &mut self,
+        pack: &Path,
+        root: &Path,
+        loose: Arc<Vfs>,
+        scene_key: &str,
+    ) -> Result<(), String> {
+        let grant = self
+            .recipe
+            .editor_source_grant()
+            .ok_or("the HLOD recipe requires limits.editor_source to verify an editor baseline")?;
+        self.source = Some(source::Source::new(
+            pack,
+            root,
+            loose,
+            scene_key,
+            &self.output,
+            grant,
+        )?);
+        Ok(())
+    }
+
+    /// The effective source owner must already have proved the current editor
+    /// records, and both the terrain and assets that belong to this request.
+    fn accept_source(
+        &mut self,
+        request: HlodRequest,
+        pages: Arc<PlacementPages>,
+        world: &WorldEditor,
+    ) -> bool {
+        let (assets, index) = pages.source();
+        if self.request != Some(request)
+            || request.source_generation != world.scene_revision(self.space())
+            || world.scene(self.space()).is_none()
+            || pages.space().id != self.target.space
+            || index.id != self.target.world
+            || !assets.is_packed_snapshot()
+            || self
+                .pages
+                .as_ref()
+                .is_some_and(|current| !Arc::ptr_eq(current, &pages))
+        {
+            return false;
+        }
+        self.pages = Some(pages);
+        true
+    }
+
+    pub(super) fn invalidate(&mut self, revision: u64) {
+        self.request = self.request.and_then(|old| {
+            Some(HlodRequest {
+                source_generation: revision,
+                sequence: old.sequence.checked_add(1)?,
+            })
+        });
+        self.sequence.store(
+            self.request.map_or(0, |request| request.sequence),
+            Ordering::Release,
+        );
+        self.pages = None;
+        self.issued = false;
+        self.source_issued = false;
+        #[cfg(test)]
+        self.published = None;
+        self.status = if self.source_invalidated {
+            "Editor source changed. Reopen with a current ordinary cooked baseline".into()
+        } else if self.request.is_some() {
+            "HLOD is awaiting current effective placement pages".into()
+        } else {
+            "HLOD request sequence exhausted".into()
+        };
+    }
+
+    #[cfg(test)]
+    pub(super) fn published(&self, world: &WorldEditor) -> Option<&HlodPublished> {
+        if world.scene(self.space()).is_none()
+            || self.request?.source_generation != world.scene_revision(self.space())
+            || self.verified.as_ref().is_some_and(|proof| !proof.current())
+        {
+            return None;
+        }
+        self.published.as_ref()
+    }
+
+    pub(super) fn poll(&mut self, world: &WorldEditor) {
+        let revision = world.scene_revision(self.space());
+        let resident = world.scene(self.space()).is_some();
+        if self
+            .request
+            .is_some_and(|request| request.source_generation != revision)
+            || ((self.pages.is_some() || self.source_issued) && !resident)
+        {
+            self.invalidate(revision);
+        }
+        if let Some(proof) = &self.verified {
+            let observed = match proof.file_current(self.next_source_file) {
+                Some(observed) => {
+                    self.next_source_file += 1;
+                    observed
+                }
+                None => {
+                    self.next_source_file = 1;
+                    proof.file_current(0).unwrap_or(false)
+                }
+            };
+            if !observed {
+                self.source_invalidated = true;
+                self.verified = None;
+                self.invalidate(revision);
+            }
+        }
+        if let Some((issued, worker)) = &mut self.worker {
+            let Some(result) = worker.poll() else {
+                return;
+            };
+            let issued = *issued;
+            self.worker = None;
+            if self.request == Some(issued) && issued.source_generation == revision && resident {
+                let current = match &result {
+                    Ok(Completed::Source(_, proof)) => proof.current(),
+                    _ => self.verified.as_ref().is_none_or(|proof| proof.current()),
+                };
+                if !current {
+                    self.source_invalidated = true;
+                    self.verified = None;
+                    self.invalidate(revision);
+                    return;
+                }
+                match result {
+                    Ok(Completed::Source(resolved, proof)) => {
+                        if self.accept_source(issued, resolved.pages, world) {
+                            info!(
+                                space = %self.target.space,
+                                request = ?issued,
+                                authority = ?resolved.authority,
+                                reads = ?resolved.reads,
+                                writes = ?resolved.publication,
+                                "editor accepted current effective HLOD placement pages"
+                            );
+                            self.verified = Some(proof);
+                            self.next_source_file = 0;
+                        }
+                    }
+                    Ok(Completed::Cook(work)) if self.pages.is_some() => {
+                        self.start_publish(issued, work);
+                    }
+                    Ok(Completed::Publish(receipt)) if self.pages.is_some() => {
+                        self.accept_publication(issued, receipt);
+                    }
+                    Ok(Completed::Cook(_) | Completed::Publish(_)) => {}
+                    Err(error) => {
+                        self.status = format!("HLOD cache update unavailable: {error}");
+                    }
+                }
+            }
+            return;
+        }
+        let Some(request) = self.request else {
+            return;
+        };
+        let Some(pages) = &self.pages else {
+            self.start_source(world, request);
+            return;
+        };
+        if self.issued {
+            return;
+        }
+        let pages = pages.clone();
+        let recipe = self.recipe.clone();
+        let output = self.output.clone();
+        self.issued = true;
+        self.status = "Preparing current HLOD changes".into();
+        self.worker = Some((
+            request,
+            Worker::Cook(AsyncComputeTaskPool::get().spawn(async move {
+                let store = recipe
+                    .open_store(&output)
+                    .map_err(|error| error.to_string())?;
+                hlod::prepare_pages(&pages, &recipe, &store, request, None)
+                    .map_err(|error| error.to_string())
+            })),
+        ));
+    }
+
+    fn start_source(&mut self, world: &WorldEditor, request: HlodRequest) {
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        if self.source_issued || self.source_invalidated {
+            return;
+        }
+        let snapshot = match world.placement_source(self.space(), source.max_moves()) {
+            Ok(Some(snapshot)) if snapshot.revision == request.source_generation => snapshot,
+            Ok(_) => return,
+            Err(error) => {
+                self.status = format!("HLOD effective source unavailable: {error}");
+                self.source_issued = true;
+                return;
+            }
+        };
+        let target = self.target.clone();
+        let output = self.output.clone();
+        let sequence = self.sequence.clone();
+        let verified = self.verified.clone();
+        self.source_issued = true;
+        self.status = "Resolving current editor HLOD placement pages".into();
+        self.worker = Some((
+            request,
+            Worker::Source(IoTaskPool::get().spawn(async move {
+                source.resolve(verified, &target, &output, snapshot, || {
+                    sequence.load(Ordering::Acquire) == request.sequence
+                })
+            })),
+        ));
+    }
+
+    fn start_publish(&mut self, request: HlodRequest, work: PreparedHlodCook) {
+        let sequence = self.sequence.clone();
+        let proof = self.verified.clone();
+        self.status = "Publishing current HLOD cache changes".into();
+        self.worker = Some((
+            request,
+            Worker::Publish(IoTaskPool::get().spawn(async move {
+                if proof.as_ref().is_some_and(|proof| !proof.current()) {
+                    return Err("editor input changed before HLOD publication".into());
+                }
+                work.publish_if_current(request, None, || {
+                    sequence.load(Ordering::Acquire) == request.sequence
+                })
+                .map_err(|error| error.to_string())
+            })),
+        ));
+    }
+
+    fn accept_publication(&mut self, request: HlodRequest, receipt: HlodCookReceipt) {
+        // A disk snapshot can finish immediately before a new edit. Only a
+        // receipt for the live editor request can be handed to a consumer.
+        let published = receipt.publication;
+        if self.request != Some(request) || published.index.request() != request {
+            return;
+        }
+        self.status = format!(
+            "HLOD cache updated ({} built, {} reused)",
+            published.built, published.reused
+        );
+        info!(space = %self.target.space, ?request, built = published.built,
+            reused = published.reused, removed = published.stats.removed_entries,
+            decoded_pages = receipt.decoded_pages, placement_input_bytes = receipt.placement_payload_bytes,
+            build_reads = ?receipt.build_reads, "editor committed current HLOD products");
+        #[cfg(test)]
+        self.published = Some(published);
+    }
+}

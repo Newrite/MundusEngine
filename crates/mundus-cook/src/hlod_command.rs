@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -19,31 +18,20 @@ pub(super) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     };
     let key = key.to_str().ok_or("HLOD recipe key must be Unicode")?;
-    let output = canonical_destination(output)?;
+    let output = hlod::dedicated_output(
+        output,
+        std::iter::once(source)
+            .chain(overlays)
+            .chain(recipe_root)
+            .map(PathBuf::as_path),
+    )?;
 
     let mounts = std::iter::once(source)
         .chain(overlays)
-        .map(|input| {
-            let input = input.canonicalize()?;
-            require_distinct(&input, &output)?;
-            Mount::packed(&input)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let recipe_vfs = if let Some(root) = recipe_root {
-        let root = root.canonicalize()?;
-        require_distinct(&root, &output)?;
-        Some(Vfs::new(
-            mounts
-                .iter()
-                .cloned()
-                .chain([Mount::loose(&root)?])
-                .collect(),
-        ))
-    } else {
-        None
-    };
+        .map(|input| Mount::packed(input))
+        .collect::<std::io::Result<Vec<_>>>()?;
     let source = Vfs::new(mounts);
-    let recipe = HlodCookRecipe::read(recipe_vfs.as_ref().unwrap_or(&source), key)?;
+    let recipe = HlodCookRecipe::read_overlay(&source, recipe_root.map(PathBuf::as_path), key)?;
     let store = recipe.open_store(&output)?;
     let open = start.elapsed();
     // One immutable packed snapshot and one request belong to this invocation.
@@ -86,34 +74,5 @@ pub(super) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
         prepared.as_secs_f64() * 1000.0,
         commit.elapsed().as_secs_f64() * 1000.0,
     );
-    Ok(())
-}
-
-fn canonical_destination(path: &Path) -> io::Result<PathBuf> {
-    match path.canonicalize() {
-        Ok(path) => Ok(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let name = path.file_name().ok_or(error)?;
-            let parent = path
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            Ok(parent.canonicalize()?.join(name))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn require_distinct(input: &Path, output: &Path) -> io::Result<()> {
-    if input.starts_with(output) || output.starts_with(input) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "HLOD derived pack {} overlaps authored input {}",
-                output.display(),
-                input.display()
-            ),
-        ));
-    }
     Ok(())
 }
