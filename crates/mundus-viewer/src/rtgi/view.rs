@@ -316,7 +316,14 @@ pub(super) fn observe(
     }) else {
         return;
     };
-    let bound = probes.is_some_and(|p| p.binding_index_to_textures.contains(atlas));
+    let bound = probes.is_some_and(|p| {
+        if owner.skin_pose.is_some() {
+            p.active_coverage_probe(MainEntity::from(*probe), *atlas)
+                .is_some()
+        } else {
+            p.binding_index_to_textures.contains(atlas)
+        }
+    });
     let key = keys
         .get(&view.retained_view_entity)
         .is_some_and(|k| k.contains(MeshPipelineKey::IRRADIANCE_VOLUME));

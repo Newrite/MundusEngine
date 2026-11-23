@@ -43,15 +43,21 @@ def compare(root):
                 else:
                     held_job, _, _ = receipt(path, "crossing", "pack", physical["primary_rays"], posed=True,
                                              gate="ray_irradiance skin_pose_proof_held ")
+                    bound_at, bound = one(log, "skin_pose_raster_bound")
                     revoked_at, revoked = one(log, "skin_pose_withdraw")
                     dropped_at, dropped = one(log, "skin_pose_raster_drop")
                     moving_at, moving = one(log, "skin_pose_proof_motion")
-                    need(held_job["generation"] == held["generation"] == revoked["generation"] == dropped["generation"] == moving["previous"]
-                         and moving["generation"] == job["generation"] and revoked_at < dropped_at < moving_at
+                    identity = "eye probe atlas texture view"
+                    need(held_job["generation"] == held["generation"] == bound["generation"] == revoked["generation"] == dropped["generation"] == moving["previous"]
+                         and moving["generation"] == job["generation"] and bound_at < revoked_at < dropped_at < moving_at
                          and int(moving["generation"]) > int(moving["previous"])
-                         and int(dropped["views"]) > 0,
+                         and signature(bound, identity) == signature(dropped, identity)
+                         and int(bound["render_frame"]) <= int(dropped["last_bound_frame"]) < int(revoked["app_frame"])
+                         and revoked["app_frame"] == dropped["app_frame"] == dropped["prepared_frame"] == dropped["render_frame"]
+                         and dropped["active"] == "0" and int(dropped["views"]) > 0
+                         and not any("skin_pose_raster_audit_failed" in line for line in log),
                          f"{path}: prior exact atlas was not physically suppressed before conservative recovery")
-                    observed["revocation"] = {"old": revoked, "suppressed": dropped, "current": moving}
+                    observed["revocation"] = {"bound": bound, "old": revoked, "suppressed": dropped, "current": moving}
             else:
                 _, envelope = one(log, "skin_pose_proof_envelope")
                 need(job["generation"] == envelope["generation"], f"{path}: envelope capture used the wrong generation")
