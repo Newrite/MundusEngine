@@ -3226,13 +3226,11 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if let Err(err) = &result {
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
-    if let Some(span) = pass_span {
-        span.end(&mut render_pass);
-    }
+    pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
+    drop(render_pass);
     if let (Some((producer, depth_load, ticket)), Some(items), Some(commands)) =
         (observation, observed_items, counts)
     {
-        drop(render_pass);
         let raster_rect = match footprint {
             Footprint::Full => Some([0, 0, producer.size[0], producer.size[1]]),
             Footprint::ClearOnly => None,

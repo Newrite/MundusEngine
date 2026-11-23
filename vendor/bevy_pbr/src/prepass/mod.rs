@@ -972,7 +972,7 @@ fn prepass_draw_function(
         mesh_key.contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO) && !depth_clip_control_supported;
     let deferred = mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS);
     let depth_only = !deferred
-        && properties.render_phase_type == RenderPhaseType::Opaque
+        && matches!(properties.render_phase_type, RenderPhaseType::Opaque)
         && is_depth_only_opaque_prepass(mesh_key)
         && !emulated_clip;
     let draw = match properties.render_phase_type {

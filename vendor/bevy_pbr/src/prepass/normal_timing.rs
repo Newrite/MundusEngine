@@ -371,7 +371,7 @@ fn record_pair<P: ReplayItem, A: ReplayItem>(
         return;
     };
     let can_seed =
-        |texture: &Texture, loads| !loads || texture.usage().contains(TextureUsages::COPY_SRC);
+        |texture: &Texture, loads: bool| !loads || texture.usage().contains(TextureUsages::COPY_SRC);
     if depth_desc.stencil_ops.is_some()
         || !can_seed(depth.texture(), depth_ops.load == LoadOp::Load)
     {
