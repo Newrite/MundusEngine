@@ -401,12 +401,23 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub retain_ready_tiers: bool,
     pub paired_mask_indices: Option<PairedMaskIndices>,
-    /// Certify the exact paired LOD0 index ranges for up to two main C2 masks.
+    /// Certify exact paired LOD0 index ranges for main C2 masks from these mesh IDs.
     #[serde(default)]
     pub paired_mask_c2_mesh_ids: Vec<String>,
+    /// Certify exact paired index ranges at the resident tiers used by main C3.
+    #[serde(default)]
+    pub paired_mask_c3_mesh_ids: Vec<String>,
     #[serde(default)]
     pub paired_mask_pipeline_at_draw: bool,
     pub cooked_upload: Option<CookedShadowUpload>,
+}
+
+impl StaticShadowLod {
+    pub(crate) fn has_paired_mask(&self) -> bool {
+        self.paired_mask_indices.is_some()
+            || !self.paired_mask_c2_mesh_ids.is_empty()
+            || !self.paired_mask_c3_mesh_ids.is_empty()
+    }
 }
 
 /// Opt-in warm-up of the immutable cooked rigid caster arena.
@@ -871,18 +882,27 @@ impl Overrides {
                 );
             }
             if let Some(card) = &lod.paired_mask_indices
-                && !lod.mesh_ids.contains(&card.mesh_id)
+                && !ids.contains(&card.mesh_id)
             {
                 return Err(
                     "static_shadow_lod.paired_mask_indices.mesh_id must be in mesh_ids".into(),
                 );
             }
-            if lod.paired_mask_c2_mesh_ids.len() > 2
-                || lod.paired_mask_c2_mesh_ids.iter().enumerate().any(|(i, id)| {
-                    !lod.mesh_ids.contains(id) || lod.paired_mask_c2_mesh_ids[..i].contains(id)
-                })
-            {
-                return Err("static_shadow_lod.paired_mask_c2_mesh_ids requires up to two distinct IDs from mesh_ids".into());
+            let mut paired_ids = std::collections::HashSet::new();
+            for (field, mesh_ids) in [
+                ("paired_mask_c2_mesh_ids", &lod.paired_mask_c2_mesh_ids),
+                ("paired_mask_c3_mesh_ids", &lod.paired_mask_c3_mesh_ids),
+            ] {
+                paired_ids.clear();
+                if mesh_ids
+                    .iter()
+                    .any(|id| !ids.contains(id) || !paired_ids.insert(id))
+                {
+                    return Err(format!(
+                        "static_shadow_lod.{field} requires distinct IDs from mesh_ids"
+                    )
+                    .into());
+                }
             }
         }
         if let Some(shadows) = settings.exterior_view.shadows {
@@ -1276,9 +1296,14 @@ mod tests {
         assert!(!policy.retain_ready_tiers);
         assert!(policy.paired_mask_indices.is_none());
         assert!(policy.paired_mask_c2_mesh_ids.is_empty());
+        assert!(policy.paired_mask_c3_mesh_ids.is_empty());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak","spruce"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak","spruce"]}}"#).is_ok());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak","spruce","birch","alder","fir","snag"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak","spruce","birch","alder","fir","snag"]}}"#).is_ok());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak","oak"]}}"#).is_err());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["spruce"]}}"#).is_err());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak","spruce","fir"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak"],"paired_mask_c3_mesh_ids":["oak","spruce","fir"]}}"#).is_ok());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_c3_mesh_ids":["oak","oak"]}}"#).is_err());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_c3_mesh_ids":["spruce"]}}"#).is_err());
         assert!(!policy.paired_mask_pipeline_at_draw);
         assert!(policy.cooked_upload.is_none());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_pipeline_at_draw":true}}"#).is_err());
