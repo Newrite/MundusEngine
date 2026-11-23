@@ -282,8 +282,26 @@ pub struct ExteriorWater {
     /// Space-local elevation of the horizontal water to capture, shared by all coplanar patches.
     pub planar_height_meters: Option<f32>,
     pub planar_surface_shadows: bool,
+    /// Incremental copy work and private D32 residency for certified mirror shadow draws.
+    pub planar_shadow_retention: Option<MirrorShadowRetention>,
+    pub planar_shadow_census: Option<MirrorShadowCensus>,
     /// Time for conservative bounds of this plane's current opaque donors.
     pub planar_donor_bounds_us: Option<std::num::NonZeroU32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorShadowRetention {
+    pub max_bytes: std::num::NonZeroU64,
+    pub max_copy_us: std::num::NonZeroU32,
+    pub estimated_copy_ns_per_kib: std::num::NonZeroU32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorShadowCensus {
+    pub delay_ms: u64,
+    pub max_cpu_us: std::num::NonZeroU32,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -302,6 +320,8 @@ impl Default for ExteriorWater {
             screen_history: None,
             planar_height_meters: None,
             planar_surface_shadows: false,
+            planar_shadow_retention: None,
+            planar_shadow_census: None,
             planar_donor_bounds_us: None,
         }
     }
@@ -742,6 +762,20 @@ impl Overrides {
             && (!water.screen_reflections || budget.estimated_ns_per_pixel == 0)
         {
             return Err("exterior_water.screen_history requires screen_reflections and a positive estimated_ns_per_pixel".into());
+        }
+        if settings.exterior_view.water.is_some_and(|water| {
+            water.planar_shadow_census.is_some() && water.planar_shadow_retention.is_none()
+        }) {
+            return Err(
+                "exterior_water.planar_shadow_census requires planar_shadow_retention".into(),
+            );
+        }
+        if settings.exterior_view.water.is_some_and(|water| {
+            water.planar_shadow_retention.is_some() && water.planar_height_meters.is_none()
+        }) {
+            return Err(
+                "exterior_water.planar_shadow_retention requires planar_height_meters".into(),
+            );
         }
         if settings.exterior_view.water.is_some_and(|water| {
             water.planar_donor_bounds_us.is_some() && !water.planar_surface_shadows
@@ -1385,6 +1419,8 @@ mod tests {
             r#"{"exterior_water":{"screen_reflections":true}}"#,
             r#"{"exterior_water":{"planar_height_meters":0.0}}"#,
             r#"{"exterior_water":{"planar_surface_shadows":true}}"#,
+            r#"{"exterior_water":{"planar_shadow_retention":{"max_bytes":0,"max_copy_us":300,"estimated_copy_ns_per_kib":8}}}"#,
+            r#"{"exterior_water":{"planar_shadow_retention":{"max_bytes":1024,"max_copy_us":300,"estimated_copy_ns_per_kib":8}}}"#,
             r#"{"exterior_water":{"planar_donor_bounds_us":0}}"#,
             r#"{"exterior_water":{"planar_donor_bounds_us":50}}"#,
             r#"{"exterior_shadows":null}"#,

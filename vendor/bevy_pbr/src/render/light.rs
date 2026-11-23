@@ -1082,6 +1082,7 @@ pub fn prepare_lights(
             Option<&RenderLayers>,
             Has<NoIndirectDrawing>,
             Option<&AmbientLight>,
+            Has<PlanarDepthRetention>,
         ),
         With<Camera3d>,
     >,
@@ -1444,6 +1445,7 @@ pub fn prepare_lights(
         }
     }
 
+    let mut retain_mirror_depth = false;
     // iterate the views once to find the maximum number of cascade shadowmaps we will need
     let mut num_directional_cascades_enabled = 0usize;
     for (
@@ -1454,11 +1456,13 @@ pub fn prepare_lights(
         maybe_layers,
         _no_indirect_drawing,
         _maybe_ambient_override,
+        retain_depth,
     ) in sorted_cameras
         .0
         .iter()
         .filter_map(|sorted_camera| views.get(sorted_camera.entity).ok())
     {
+        retain_mirror_depth |= retain_depth;
         let mut num_directional_cascades_for_this_view = 0usize;
         let render_layers = maybe_layers.unwrap_or_default();
 
@@ -1553,7 +1557,13 @@ pub fn prepare_lights(
             dimension: TextureDimension::D2,
             format: CORE_3D_SHADOW_MAP_FORMAT,
             label: Some("mundus.lighting/shadow/stock_directional_spot_depth"),
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | if retain_mirror_depth {
+                    TextureUsages::COPY_SRC | TextureUsages::COPY_DST
+                } else {
+                    TextureUsages::empty()
+                },
             view_formats: &[],
         },
     );
@@ -1731,6 +1741,7 @@ pub fn prepare_lights(
         maybe_layers,
         no_indirect_drawing,
         maybe_ambient_override,
+        _retain_depth,
     ) in sorted_cameras
         .0
         .iter()
@@ -3012,6 +3023,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         world,
         &shadow_render_phases,
         diagnostics.as_deref(),
+        None,
         &mut ctx,
     );
 }
@@ -3021,7 +3033,17 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
 /// At present, these consist of the directional light shadows.
 pub fn per_view_shadow_pass<const IS_LATE: bool>(
     world: &World,
-    view: ViewQuery<&ViewLightEntities>,
+    view: ViewQuery<(
+        &ViewLightEntities,
+        Option<(
+            &PlanarWaterCapture,
+            &PlanarDepthRetention,
+            &ViewShadowBindings,
+            &ExtractedView,
+            &bevy_render::camera::ExtractedCamera,
+            Option<&RenderLayers>,
+        )>,
+    )>,
     view_light_query: Query<(
         &ShadowView,
         &ExtractedView,
@@ -3038,7 +3060,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     build_indirect_parameters_metadata: Option<Res<BuildIndirectParametersMetadata>>,
     mut ctx: RenderContext,
 ) {
-    let view_lights = view.into_inner();
+    let (view_lights, mirror) = view.into_inner();
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -3111,6 +3133,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             world,
             &shadow_render_phases,
             per_shadow,
+            mirror,
             &mut ctx,
         );
     }
@@ -3133,6 +3156,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     world: &World,
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
     diagnostics: Option<&DiagnosticsRecorder>,
+    mirror: Option<super::mirror_depth::MirrorView<'_>>,
     ctx: &mut RenderContext,
 ) {
     if IS_LATE && !occlusion_culling {
@@ -3147,7 +3171,35 @@ fn view_shadow_pass<const IS_LATE: bool>(
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
+    use crate::opaque_snapshot::{PlanarShadowFootprints, planar_shadow_bounds::Footprint};
+    let footprint = world
+        .get_resource::<PlanarShadowFootprints>()
+        .map_or(Footprint::Full, |regions| regions.get(view_light_entity));
+
     let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
+    let clear = depth_stencil_attachment
+        .as_ref()
+        .and_then(|d| d.depth_ops)
+        .is_some_and(|ops| matches!(ops.load, LoadOp::Clear(value) if value == 0.0));
+    let retention = mirror
+        .filter(|_| clear && !IS_LATE && !occlusion_culling)
+        .and_then(|view| {
+            super::mirror_depth::candidate(world, view_light_entity, view, shadow_phase, footprint)
+        });
+    if let Some(candidate) = &retention
+        && !world.contains_resource::<ShadowLayerDrawProbe>()
+        && !world
+            .get_resource::<ShadowPassTimeProbe>()
+            .is_some_and(|probe| {
+                probe
+                    .0
+                    .as_ref()
+                    .is_some_and(|(view, _)| *view == view_light_entity)
+            })
+        && candidate.restore(ctx)
+    {
+        return;
+    }
 
     let observation = world
         .get_resource::<ShadowLayerDrawProbe>()
@@ -3171,9 +3223,6 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
-    use crate::opaque_snapshot::{PlanarShadowFootprints, planar_shadow_bounds::Footprint};
-    let footprint = world.get_resource::<PlanarShadowFootprints>()
-        .map_or(Footprint::Full, |regions| regions.get(view_light_entity));
     let pass_span = diagnostics.map(|recorder| {
         let name = match footprint {
             Footprint::Full => view_light.pass_name.clone(),
@@ -3191,10 +3240,13 @@ fn view_shadow_pass<const IS_LATE: bool>(
         }
         Footprint::Scissor(rect) => render_pass.set_scissor_rect(rect.x, rect.y, rect.z, rect.w),
     }
-    let census = !IS_LATE && world.get_resource::<ShadowPassTimeProbe>()
-        .and_then(|probe| probe.0.as_ref())
-        .is_some_and(|(view, _)| *view == view_light_entity);
-    if census || observation.is_some() {
+    let census = !IS_LATE
+        && world
+            .get_resource::<ShadowPassTimeProbe>()
+            .and_then(|probe| probe.0.as_ref())
+            .is_some_and(|(view, _)| *view == view_light_entity);
+    let measure_commands = census || observation.is_some() || retention.is_some();
+    if measure_commands {
         render_pass.start_draw_census();
     }
     let defer_pipeline = !IS_LATE
@@ -3205,7 +3257,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if defer_pipeline {
         render_pass.start_pipeline_deferral();
     }
-    let mut observed_items = observation.as_ref().map(|_| Default::default());
+    let mut observed_items = (observation.is_some() || retention.is_some()).then(Default::default);
     let result = match observed_items.as_mut() {
         Some(_) if matches!(footprint, Footprint::ClearOnly) => Ok(()),
         Some(items) => {
@@ -3216,7 +3268,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if defer_pipeline {
         render_pass.end_pipeline_deferral();
     }
-    let counts = (census || observation.is_some())
+    let counts = measure_commands
         .then(|| render_pass.end_draw_census())
         .flatten();
     if census && let Some(counts) = counts.as_ref() {
@@ -3228,6 +3280,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     pass_span.into_iter().for_each(|span| span.end(&mut render_pass));
     drop(render_pass);
+    if let (Some(candidate), Some(items), Some(commands)) = (retention, &observed_items, &counts) {
+        candidate.capture(ctx, result.is_ok(), items, commands);
+    }
     if let (Some((producer, depth_load, ticket)), Some(items), Some(commands)) =
         (observation, observed_items, counts)
     {

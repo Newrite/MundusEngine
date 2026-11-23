@@ -101,6 +101,7 @@ impl Plugin for OpaqueSnapshotPlugin {
             ExtractComponentPlugin::<PlanarWaterCapture>::default(),
             ExtractComponentPlugin::<PlanarSurfaceShadows>::default(),
             ExtractComponentPlugin::<PlanarDonorBudget>::default(),
+            ExtractComponentPlugin::<crate::PlanarDepthRetention>::default(),
         ));
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render
@@ -342,7 +343,7 @@ fn snapshot_texture(device: &RenderDevice, size: Extent3d, label: &'static str) 
     })
 }
 
-fn eye_target(camera: &ExtractedCamera) -> Option<WaterEyeTarget> {
+pub(crate) fn eye_target(camera: &ExtractedCamera) -> Option<WaterEyeTarget> {
     match &camera.target {
         Some(NormalizedRenderTarget::Image(image)) => {
             Some(WaterEyeTarget::Image(image.handle.id()))

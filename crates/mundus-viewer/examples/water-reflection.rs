@@ -44,6 +44,9 @@ use std::{
 struct Proof {
     history: Option<HistoryWitness>,
     shadow_draws: Option<shadow_draw_receipt::Witness>,
+    retained: Option<bevy::pbr::PlanarDepthRetention>,
+    prior_depth: bevy::pbr::MirrorDepthCounts,
+    depth_mesh: Option<Handle<Mesh>>,
     shadow_footprint: bool,
     donor_bounds: bool,
     lit: [f32; 3],
@@ -90,7 +93,7 @@ struct Scene {
 #[derive(Clone, Default, Resource)]
 struct ReducedMaps(Arc<Mutex<(usize, usize, bevy::pbr::PlanarDonorReport)>>);
 
-const STAGES: [&str; 34] = [
+const STAGES: [&str; 44] = [
     "ibl",
     "hit",
     "occluded",
@@ -125,6 +128,16 @@ const STAGES: [&str; 34] = [
     "mirror-donor-bounds-lit",
     "mirror-no-donors",
     "mirror-unknown-donor-shadowed",
+    "mirror-private-c2-blocked",
+    "mirror-private-c2-new-model-rows",
+    "mirror-private-c2-restored-model",
+    "mirror-private-c2-mesh-overwrite",
+    "mirror-private-c2-restored-mesh",
+    "mirror-private-c2-new-source",
+    "mirror-private-c2-new-camera",
+    "mirror-private-c2-unsupported-alpha",
+    "mirror-private-c2-restored-opaque",
+    "mirror-private-c2-new-sun",
 ];
 const SIZE: (u32, u32) = (512, 384);
 const DONOR: Vec3 = Vec3::new(1.4, 6., -7.);
@@ -151,6 +164,9 @@ fn project(pose: Transform, projection: &PerspectiveProjection, point: Vec3) -> 
 
 fn moving_eye(stage: usize) -> Transform {
     let mut eye = eye_pose();
+    if (40..=43).contains(&stage) {
+        eye.translation.x = -0.12;
+    }
     if stage == 19 {
         eye.translation.x = -0.6;
     }
@@ -198,6 +214,10 @@ fn main() -> AppExit {
         .skip(2)
         .any(|arg| arg == "--shadow-draw-receipt")
         .then(shadow_draw_receipt::Witness::default);
+    let retained = std::env::args()
+        .skip(2)
+        .any(|arg| arg == "--shadow-retention")
+        .then(|| bevy::pbr::PlanarDepthRetention::new(64 * 1024 * 1024, 2000, 8));
     let mut app = App::new();
     app.add_plugins((
         plugins,
@@ -212,9 +232,13 @@ fn main() -> AppExit {
             .any(|flag| flag == "--history")
             .then(HistoryWitness::default),
         donor_bounds,
+        retained: retained.clone(),
+        prior_depth: default(),
+        depth_mesh: None,
         shadow_draws: shadow_draws.clone(),
         shadow_footprint: donor_bounds
             || shadow_draws.is_some()
+            || retained.is_some()
             || std::env::args()
                 .skip(2)
                 .any(|arg| arg == "--shadow-footprint"),
@@ -478,8 +502,10 @@ fn capture(
     mut waters: ResMut<Assets<StandardWaterMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
     coverage: Res<ReducedMaps>,
     mut cameras: Query<&mut Camera>,
+    suns: Query<Entity, With<DirectionalLight>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if proof.start.elapsed() > Duration::from_secs(120) {
@@ -552,6 +578,25 @@ fn capture(
             31 => no_donors > 0 && close(main, proof.lit) && other[2] > 12.,
             32 => no_donors > 0 && no_donors == reduced && close(main, other) && other[2] > 12.,
             33 => no_donors == 0 && close(main, proof.shadowed) && other[2] > 12.,
+            34..=43 => {
+                let counts = proof.retained.as_ref().unwrap().counts();
+                println!("mirror retention stage={} {counts:?}", proof.stage);
+                let old = proof.prior_depth;
+                proof.prior_depth = counts;
+                let expected = if matches!(proof.stage, 35 | 37 | 41 | 43) {
+                    proof.lit
+                } else {
+                    proof.shadowed
+                };
+                let receipt = if proof.stage == 41 {
+                    counts.unsupported > old.unsupported
+                } else {
+                    counts.captures[0] > old.captures[0]
+                        && counts.restores[0] > old.restores[0]
+                        && counts.last_restore[0].is_some_and(|(before, after)| before < after)
+                };
+                receipt && close(main, expected) && other[2] > 12.
+            }
             8..=20 | 22..=23 => {
                 let side = proof.opposite;
                 println!("opposite water ROI main {:?} other {:?}", side[0], side[1]);
@@ -576,6 +621,9 @@ fn capture(
             return;
         }
         proof.stage += 1;
+        if proof.retained.is_some() && proof.stage == 30 && !proof.donor_bounds {
+            proof.stage = 34;
+        }
         match proof.stage {
             1 => {
                 if let Some(witness) = &proof.history {
@@ -824,7 +872,7 @@ fn capture(
                     .entity(scene.marker)
                     .insert((MeshMaterial3d(lit), RenderLayers::layer(2)));
                 let to_light = Vec3::new(2.5, 0.4, 1.6);
-                commands.spawn((
+                let mut sun = commands.spawn((
                     DirectionalLight {
                         illuminance: 25.,
                         shadow_maps_enabled: true,
@@ -834,6 +882,14 @@ fn capture(
                     Transform::IDENTITY.looking_to(-to_light, Vec3::Y),
                     RenderLayers::layer(2),
                 ));
+                if proof.retained.is_some() {
+                    // The offscreen receiver is in C2 at its actual reflected eye depth.
+                    sun.insert(bevy::light::CascadeShadowConfig {
+                        bounds: vec![1., 4., 25., 100.],
+                        overlap_proportion: 0.,
+                        minimum_distance: 0.1,
+                    });
+                }
                 // Displace the caster laterally so it only occludes the light, never the mirror ray.
                 commands.entity(scene.blocker).insert((
                     Transform::from_translation(DONOR + to_light).with_scale(Vec3::splat(1.55)),
@@ -878,6 +934,94 @@ fn capture(
                     bevy::camera::visibility::NoFrustumCulling,
                 ));
                 commands.entity(scene.blocker).insert(Visibility::Visible);
+            }
+            34 if proof.retained.is_some() => {
+                let retention = proof.retained.as_ref().unwrap().clone();
+                proof.prior_depth = retention.counts();
+                commands
+                    .entity(scene.link.mirror)
+                    .remove::<(
+                        bevy::pbr::PlanarSurfaceShadows,
+                        bevy::pbr::PlanarDonorBudget,
+                    )>()
+                    .insert(retention);
+                commands
+                    .entity(scene.marker)
+                    .insert(bevy::light::NotShadowCaster);
+                let mesh = meshes.add(Rectangle::new(1.8, 1.4));
+                proof.depth_mesh = Some(mesh.clone());
+                commands.entity(scene.blocker).insert((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(materials.add(StandardMaterial::default())),
+                    bevy::pbr::StaticMeshInstances::new(Arc::from([
+                        bevy::math::Affine3A::IDENTITY,
+                    ]))
+                    .unwrap(),
+                    bevy::camera::visibility::NoFrustumCulling,
+                    Visibility::Visible,
+                ));
+            }
+            35 | 36 => {
+                let offset = if proof.stage == 35 {
+                    Vec3::X * 12.
+                } else {
+                    Vec3::ZERO
+                };
+                commands.entity(scene.blocker).insert(
+                    bevy::pbr::StaticMeshInstances::new(Arc::from([
+                        bevy::math::Affine3A::from_translation(offset),
+                    ]))
+                    .unwrap(),
+                );
+            }
+            37 => {
+                meshes
+                    .get_mut(proof.depth_mesh.as_ref().unwrap())
+                    .unwrap()
+                    .translate_by(Vec3::X * 12.);
+            }
+            38 => {
+                meshes
+                    .get_mut(proof.depth_mesh.as_ref().unwrap())
+                    .unwrap()
+                    .translate_by(Vec3::NEG_X * 12.);
+            }
+            39 => {
+                let link = PlanarWaterLink {
+                    revision: 3,
+                    ..scene.link
+                };
+                commands
+                    .entity(scene.link.mirror)
+                    .insert(PlanarWaterCapture(link));
+                commands
+                    .entity(scene.link.eye)
+                    .insert(PlanarWaterReceiver(link));
+            }
+            40 => {
+                let pose = moving_eye(40);
+                let (mirror, projection) =
+                    bevy_water::horizontal_mirror(pose, &fixture_projection(), 0.).unwrap();
+                commands.entity(scene.link.eye).insert(pose);
+                commands
+                    .entity(scene.link.mirror)
+                    .insert((mirror, Projection::Perspective(projection)));
+            }
+            41 => {
+                commands
+                    .entity(scene.blocker)
+                    .insert(MeshMaterial3d(materials.add(StandardMaterial {
+                        base_color: Color::linear_rgba(1., 1., 1., 0.),
+                        alpha_mode: AlphaMode::Mask(0.5),
+                        ..default()
+                    })));
+            }
+            42 => {
+                commands.entity(scene.blocker).insert(MeshMaterial3d(materials.add(StandardMaterial::default())));
+            }
+            43 => {
+                let sun = suns.single().expect("fixture sun");
+                commands.entity(sun).insert(Transform::IDENTITY.looking_to(-Vec3::new(-2.5, 0.4, 1.6), Vec3::Y));
             }
             _ => {
                 exit.write(AppExit::Success);

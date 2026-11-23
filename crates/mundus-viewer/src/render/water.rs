@@ -63,6 +63,11 @@ struct ScreenOwner {
 pub(crate) struct Mirror {
     pub demand: Option<TextureView>,
     producer: Option<(Entity, Handle<Image>, UVec2)>,
+    depth: Option<(
+        crate::config::MirrorShadowRetention,
+        Option<crate::config::MirrorShadowCensus>,
+        bevy::pbr::PlanarDepthRetention,
+    )>,
     // An Entity includes its generation. The room root changes on readmission,
     // even if the new space occupies exactly the same coordinates.
     owner: Option<(Entity, u64, u32)>,
@@ -202,6 +207,9 @@ fn update(
     };
     let Some((root, pose, clipped, height)) = visible() else {
         state.demand = None;
+        if let Some((_, _, depth)) = &state.depth {
+            depth.retire();
+        }
         if state.owner.take().is_some() {
             commands.entity(eye).remove::<PlanarWaterReceiver>();
             if let Some((entity, _, _)) = &state.producer {
@@ -260,20 +268,47 @@ fn update(
         state.producer = Some((camera.id(), target, size));
     }
     let (mirror, target, _) = state.producer.as_ref().expect("installed mirror target");
+    let mirror = *mirror;
     let link = PlanarWaterLink {
         eye,
-        mirror: *mirror,
+        mirror,
         eye_target: WaterEyeTarget::Window(window),
         mirror_target: target.id(),
         revision: state.generation,
         plane_height: height,
     };
-    let mut capture = commands.entity(*mirror);
+    let mut capture = commands.entity(mirror);
     if resize || exterior.is_changed() {
         if exterior.water.is_some_and(|w| w.planar_surface_shadows) {
             capture.insert(bevy::pbr::PlanarSurfaceShadows);
         } else {
             capture.remove::<bevy::pbr::PlanarSurfaceShadows>();
+        }
+        if let Some(budget) = exterior.water.and_then(|w| w.planar_shadow_retention) {
+            let census = exterior.water.and_then(|w| w.planar_shadow_census);
+            if state
+                .depth
+                .as_ref()
+                .is_none_or(|(old, old_census, _)| (*old, *old_census) != (budget, census))
+            {
+                let limit = budget.max_bytes.get();
+                let us = budget.max_copy_us.get();
+                let ns = budget.estimated_copy_ns_per_kib.get();
+                let mut depth = match &state.depth {
+                    Some((_, _, old)) => old.rebudget(limit, us, ns),
+                    None => bevy::pbr::PlanarDepthRetention::new(limit, us, ns),
+                };
+                if let Some(census) = census {
+                    depth = depth.with_census(
+                        std::time::Duration::from_millis(census.delay_ms),
+                        std::time::Duration::from_micros(u64::from(census.max_cpu_us.get())),
+                    );
+                }
+                state.depth = Some((budget, census, depth));
+            }
+            capture.insert(state.depth.as_ref().unwrap().2.clone());
+        } else {
+            capture.remove::<bevy::pbr::PlanarDepthRetention>();
         }
         if let Some(limit) = exterior.water.and_then(|w| w.planar_donor_bounds_us) {
             capture.insert(bevy::pbr::PlanarDonorBudget {
@@ -282,6 +317,13 @@ fn update(
         } else {
             capture.remove::<bevy::pbr::PlanarDonorBudget>();
         }
+    }
+    if exterior
+        .water
+        .is_none_or(|w| w.planar_shadow_retention.is_none())
+        && let Some((_, _, depth)) = &state.depth
+    {
+        depth.retire();
     }
     if generation_changed || transform.is_changed() || projection.is_changed() {
         capture.insert((pose, Projection::Perspective(clipped), layers));
