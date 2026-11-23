@@ -10,6 +10,7 @@ use mundus_vfs::{Mount, Vfs, publish, validate_key};
 use mundus_world::{CookOptions, USER_LAYER_KEY};
 
 mod cache;
+mod hlod_command;
 mod mesh;
 mod sun_horizon;
 mod texture;
@@ -28,6 +29,9 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
     if let [command, rest @ ..] = args.as_slice() {
+        if command == Path::new("hlod") {
+            return hlod_command::run(rest);
+        }
         if command == Path::new("sun-horizon") {
             return sun_horizon::run(rest, false);
         }
@@ -66,7 +70,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "usage: mundus-cook [--placement-pages] <source-loose> <destination-pack> [user-layer]\n",
                 "       mundus-cook --loose [--placement-pages] <source-loose> <fresh-loose-destination> [user-layer]\n",
                 "       mundus-cook texture <source.png> <destination.rgba8>\n",
-                "       mundus-cook mesh <source.json> <new-output-directory>",
+                "       mundus-cook mesh <source.json> <new-output-directory>\n",
+                "       mundus-cook hlod [--recipe-root <loose-dir>] <derived-pack> <recipe-key> <source-pack> [overlay-pack ...]",
             )
             .into());
         }

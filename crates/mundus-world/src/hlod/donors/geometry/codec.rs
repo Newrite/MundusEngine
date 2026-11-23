@@ -7,6 +7,8 @@ use crate::hlod::donors::{ResolvedDonors, recipe_fingerprint};
 use crate::placement_pages::placement_cell;
 use crate::{Record, decode, validate_id};
 
+pub const FORMAT_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Fingerprint {
@@ -93,7 +95,7 @@ struct ReferenceView<'a> {
 }
 
 impl Record for Reference {
-    const CURRENT_VERSION: u32 = 1;
+    const CURRENT_VERSION: u32 = FORMAT_VERSION;
     const NAME: &'static str = "compact planar donor reference";
 
     fn version(&self) -> u32 {
@@ -253,8 +255,10 @@ pub fn plan<'a>(
         environment,
         terrain_appearance,
     };
-    let fingerprint =
-        recipe_fingerprint("mundus-world:compact-donor-reference-inputs:v1", &inputs)?;
+    let fingerprint = recipe_fingerprint(
+        "mundus-world:compact-donor-reference-inputs:v1",
+        &(FORMAT_VERSION, &inputs),
+    )?;
     Ok(Some(ReferencePlan {
         pages,
         recipe,

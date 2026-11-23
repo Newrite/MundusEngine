@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "world": "coastal-highlands",
+  "space": "coastal-highlands",
+  "profile": "coastal-shore",
+  "scope": {
+    "min_cell": [37, 19],
+    "max_cell": [37, 19],
+    "tier": "cell"
+  },
+  "quality": {
+    "default": {"mesh_lod": 2, "texture_first_mip": 3}
+  },
+  "terrain": {
+    "detail": {"overview": 1},
+    "colors_linear": {
+      "0": [0.0432336368, 0.112804793, 0.0153252035],
+      "1": [0.132868335, 0.112804793, 0.0331047624],
+      "2": [0.0946296379, 0.0946296379, 0.0946296379],
+      "3": [0.0219809469, 0.0396819152, 0.0153252035],
+      "4": [0.242866799, 0.204901814, 0.100481518],
+      "5": [0.100481518, 0.106539242, 0.0549717285],
+      "6": [0.587016404, 0.638283253, 0.692071199]
+    },
+    "grass_halo_meters": 16.0
+  },
+  "limits": {
+    "source_metadata_bytes": 1048576,
+    "placement_window_bytes": 524288,
+    "active_cell_input_bytes": 8388608,
+    "build_input_bytes": 33554432,
+    "build_buffer_bytes": 100663296,
+    "jobs_per_window": 1,
+    "terrain_coverage_groups": 1,
+    "metadata_bytes": 4194304,
+    "product_bytes": 4194304,
+    "staged_product_bytes": 4194304,
+    "write_bytes": 16777216
+  }
+}

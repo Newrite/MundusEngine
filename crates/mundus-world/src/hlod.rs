@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
 
-use crate::placement_pages::placement_cell;
+use crate::placement_pages::{CELL_METERS, placement_cell};
 use crate::records::GeometryLookup;
 use crate::{
     BaseGeometry, Bounds, Placement, PlacementMarker, PlacementPageId, PlacementPages, SpaceScene,
@@ -32,6 +32,23 @@ pub enum HlodGroupCell {
 impl HlodGroupCell {
     pub fn for_placement(placement: &Placement) -> Self {
         Self::Cell(placement_cell(placement))
+    }
+
+    /// Return this group's horizontal footprint within the current space.
+    pub fn bounds(self, mut space: Bounds) -> Option<Bounds> {
+        let (cell, width) = match self {
+            Self::Cell(cell) => (cell, CELL_METERS),
+            Self::Parent(cell) => (cell, CELL_METERS * 2.0),
+        };
+        for (axis, coordinate) in [0, 2].into_iter().zip(cell) {
+            let start = coordinate as f64 * width;
+            space.min[axis] = f64::from(space.min[axis]).max(start) as f32;
+            space.max[axis] = f64::from(space.max[axis]).min(start + width) as f32;
+            if !(space.min[axis] < space.max[axis]) {
+                return None;
+            }
+        }
+        Some(space)
     }
 }
 
@@ -75,6 +92,17 @@ impl HlodScope {
 
     fn contains(self, cell: [i128; 2]) -> bool {
         let position = if self.parents { parent(cell) } else { cell };
+        self.contains_position(position)
+    }
+
+    fn includes_group(self, group: HlodGroupCell) -> bool {
+        match group {
+            HlodGroupCell::Cell(cell) => self.contains(cell),
+            HlodGroupCell::Parent(cell) => self.parents && self.contains_position(cell),
+        }
+    }
+
+    fn contains_position(self, position: [i128; 2]) -> bool {
         self.rectangle.is_none_or(|[min, max]| {
             (0..2).all(|axis| (min[axis]..=max[axis]).contains(&position[axis]))
         })

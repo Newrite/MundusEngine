@@ -214,6 +214,10 @@ impl HlodProductService {
         })
     }
 
+    pub fn target(&self) -> &HlodProductTarget {
+        &self.target
+    }
+
     pub fn product_key(&self, cell: HlodGroupCell) -> String {
         let (tier, [x, z]) = match cell {
             HlodGroupCell::Cell(coord) => ("cell", coord),
@@ -261,14 +265,35 @@ impl HlodProductService {
     pub fn prepare(
         &self,
         plan: HlodPlan,
+        donors: impl FnMut(&HlodGroupId, [u8; 32]) -> Result<Option<[u8; 32]>, WorldError>,
+    ) -> Result<HlodBuild<'_>, WorldError> {
+        self.prepare_with_coverage(plan, [], donors)
+    }
+
+    /// Explicitly owned groups can also depend on terrain when their placement
+    /// membership is empty. The caller still supplies the full donor proof.
+    pub fn prepare_with_coverage(
+        &self,
+        plan: HlodPlan,
+        coverage: impl IntoIterator<Item = HlodGroupCell>,
         mut donors: impl FnMut(&HlodGroupId, [u8; 32]) -> Result<Option<[u8; 32]>, WorldError>,
     ) -> Result<HlodBuild<'_>, WorldError> {
         if plan.index.world != self.target.world || plan.index.space != self.target.space {
             return Err(invalid("HLOD build targets a different world or space"));
         }
+        let mut groups = plan.index.groups.clone();
+        let empty = blake3::derive_key("mundus-world:hlod-empty-placement-coverage:v1", b"");
+        for group in coverage {
+            if !plan.index.scope.includes_group(group) {
+                return Err(invalid(
+                    "HLOD explicit coverage group is outside the current scope",
+                ));
+            }
+            groups.entry(group).or_insert(empty);
+        }
         let mut products = BTreeMap::new();
         let mut jobs = VecDeque::new();
-        for (&cell, &placements) in &plan.index.groups {
+        for (cell, placements) in groups {
             let id = HlodGroupId {
                 world: self.target.world.clone(),
                 space: self.target.space.clone(),

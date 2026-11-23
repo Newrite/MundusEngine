@@ -1,0 +1,604 @@
+//! File-backed compact reference cook for current authoritative packed placements.
+
+use std::collections::BTreeMap;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::Path;
+use std::sync::Arc;
+
+use mundus_vfs::Vfs;
+use mundus_world::hlod::donors::geometry::codec::{self, ReferencePlan};
+use mundus_world::hlod::donors::geometry::{
+    GeometryReads, TerrainAppearance, TerrainDetail, TerrainPolicy,
+};
+use mundus_world::hlod::donors::{
+    DonorCoverage, DonorReadGrant, DonorRecipe, DonorResolver, DonorSelection,
+};
+use mundus_world::hlod::service::{
+    HlodBuild, HlodProductService, HlodProductTarget, HlodPublicationGrant, HlodPublished,
+};
+use mundus_world::hlod::{
+    HlodGroupCell, HlodPageProgress, HlodPlacementIndex, HlodReadBudget, HlodRequest, HlodScope,
+};
+use mundus_world::{PlacementPages, TerrainLod, WORLD_INDEX_KEY, WorldError, WorldIndex};
+use serde::{Deserialize, Serialize};
+
+const VERSION: u32 = 1;
+const RECIPE_NAME: &str = "compact-reference";
+const RECIPE_RECORD_BYTES: u64 = 64 << 10;
+
+/// A recipe reconciles the full scope owned by its profile. Scope changes
+/// withdraw products outside the current scope. Work windows preserve that
+/// ownership while staging bounded batches.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HlodCookRecipe {
+    version: u32,
+    world: String,
+    space: String,
+    profile: String,
+    scope: Scope,
+    quality: Quality,
+    terrain: Option<Terrain>,
+    limits: Limits,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    min_cell: [i128; 2],
+    max_cell: [i128; 2],
+    tier: Tier,
+}
+
+impl Scope {
+    fn terrain_coverage(
+        &self,
+        pages: &PlacementPages,
+        grant: usize,
+    ) -> Result<Vec<HlodGroupCell>, WorldError> {
+        let Some(layout) = pages.terrain_layout() else {
+            return Ok(Vec::new());
+        };
+        let axis_cells = |cells: [i128; 2]| {
+            if self.tier.parents() {
+                cells.map(|cell| cell.div_euclid(2))
+            } else {
+                cells
+            }
+        };
+        let min = axis_cells(self.min_cell);
+        let max = axis_cells(self.max_cell);
+        let count = (0..2)
+            .try_fold(1usize, |product, axis| {
+                let extent = max[axis].checked_sub(min[axis])?.checked_add(1)?;
+                product.checked_mul(usize::try_from(extent).ok()?)
+            })
+            .filter(|&count| count <= grant)
+            .ok_or_else(|| {
+                invalid("HLOD terrain scope exceeds the declared coverage group grant")
+            })?;
+        let origin = layout.origin.map(f64::from);
+        let end: [f64; 2] = std::array::from_fn(|axis| {
+            origin[axis] + f64::from(layout.dimensions[axis] - 1) * f64::from(layout.spacing)
+        });
+        let mut groups = Vec::with_capacity(count);
+        for x in min[0]..=max[0] {
+            for z in min[1]..=max[1] {
+                let group = match self.tier {
+                    Tier::Cell => HlodGroupCell::Cell([x, z]),
+                    Tier::Parent => HlodGroupCell::Parent([x, z]),
+                };
+                if let Some(bounds) = group.bounds(pages.space().bounds)
+                    && [0, 2].into_iter().enumerate().all(|(grid, world)| {
+                        f64::from(bounds.min[world]) < end[grid]
+                            && f64::from(bounds.max[world]) > origin[grid]
+                    })
+                {
+                    groups.push(group);
+                }
+            }
+        }
+        Ok(groups)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Tier {
+    Cell,
+    Parent,
+}
+
+impl Tier {
+    fn includes(self, group: HlodGroupCell) -> bool {
+        matches!(
+            (self, group),
+            (Self::Cell, HlodGroupCell::Cell(_)) | (Self::Parent, HlodGroupCell::Parent(_))
+        )
+    }
+
+    fn parents(self) -> bool {
+        matches!(self, Self::Parent)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    mesh_lod: usize,
+    texture_first_mip: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Quality {
+    default: Selection,
+    #[serde(default)]
+    base_overrides: BTreeMap<String, Selection>,
+}
+
+impl Quality {
+    fn select(&self, base: &str) -> Selection {
+        self.base_overrides
+            .get(base)
+            .copied()
+            .unwrap_or(self.default)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Terrain {
+    detail: TerrainResolution,
+    colors_linear: BTreeMap<u16, [f32; 3]>,
+    grass_halo_meters: f32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TerrainResolution {
+    Coarse,
+    Fine,
+    Overview(u8),
+}
+
+impl Terrain {
+    fn policy(&self) -> Result<TerrainPolicy<'_>, WorldError> {
+        let detail = match self.detail {
+            TerrainResolution::Coarse => TerrainDetail::Pages(TerrainLod::Coarse),
+            TerrainResolution::Fine => TerrainDetail::Pages(TerrainLod::Fine),
+            TerrainResolution::Overview(level) => TerrainDetail::Overview(level),
+        };
+        Ok(TerrainPolicy {
+            detail,
+            appearance: TerrainAppearance {
+                colors_linear: &self.colors_linear,
+                grass_halo_meters: self.grass_halo_meters,
+                source_fingerprint: keyed("mundus-cook:hlod-terrain-appearance:v1", self)?,
+            },
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    source_metadata_bytes: NonZeroU64,
+    placement_window_bytes: NonZeroU64,
+    active_cell_input_bytes: NonZeroU64,
+    build_input_bytes: NonZeroU64,
+    build_buffer_bytes: NonZeroU64,
+    jobs_per_window: NonZeroUsize,
+    terrain_coverage_groups: Option<NonZeroUsize>,
+    metadata_bytes: NonZeroU64,
+    product_bytes: NonZeroU64,
+    staged_product_bytes: NonZeroU64,
+    write_bytes: NonZeroU64,
+}
+
+impl HlodCookRecipe {
+    pub fn read(vfs: &Vfs, key: &str) -> Result<Self, WorldError> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
+        }
+        let bytes = read_record(vfs, key, RECIPE_RECORD_BYTES)?;
+        let header: Header =
+            serde_json::from_slice(&bytes).map_err(|source| json("HLOD cook recipe", source))?;
+        if header.version != VERSION {
+            return Err(WorldError::Version {
+                record: "HLOD cook recipe",
+                found: header.version,
+                expected: VERSION,
+            });
+        }
+        let recipe: Self =
+            serde_json::from_slice(&bytes).map_err(|source| json("HLOD cook recipe", source))?;
+        recipe.placement_scope()?;
+        if let Some(terrain) = &recipe.terrain
+            && (!terrain.grass_halo_meters.is_finite()
+                || terrain.grass_halo_meters < 0.0
+                || terrain.colors_linear.is_empty()
+                || recipe.limits.terrain_coverage_groups.is_none()
+                || terrain
+                    .colors_linear
+                    .values()
+                    .flatten()
+                    .any(|&value| !(0.0..=1.0).contains(&value)))
+        {
+            return Err(invalid("invalid HLOD terrain appearance"));
+        }
+        Ok(recipe)
+    }
+
+    fn placement_scope(&self) -> Result<HlodScope, WorldError> {
+        HlodScope::rectangle(
+            self.scope.min_cell,
+            self.scope.max_cell,
+            self.scope.tier.parents(),
+        )
+    }
+
+    pub fn target(&self) -> Result<HlodProductTarget, WorldError> {
+        Ok(HlodProductTarget {
+            world: self.world.clone(),
+            space: self.space.clone(),
+            profile: self.profile.clone(),
+            recipe: keyed(
+                "mundus-cook:hlod-compact-reference:v1",
+                &(
+                    codec::FORMAT_VERSION,
+                    self.version,
+                    self.scope.tier,
+                    &self.quality,
+                    &self.terrain,
+                ),
+            )?,
+        })
+    }
+
+    pub fn open_store(&self, output: &Path) -> Result<HlodProductService, WorldError> {
+        HlodProductService::open(
+            output,
+            self.target()?,
+            HlodPublicationGrant {
+                metadata_bytes: self.limits.metadata_bytes.get(),
+                product_bytes: self.limits.product_bytes.get(),
+                staged_product_bytes: self.limits.staged_product_bytes.get(),
+                write_bytes: self.limits.write_bytes.get(),
+            },
+        )
+    }
+
+    fn donors(&self) -> DonorRecipe<'_> {
+        DonorRecipe {
+            name: RECIPE_NAME,
+            version: VERSION,
+            profile: &self.profile,
+            tier: u32::from(self.scope.tier.parents()),
+        }
+    }
+}
+
+/// Completed native staging awaiting a current request check in the source owner.
+pub struct PreparedHlodCook<'a> {
+    publication: HlodBuild<'a>,
+    source_metadata_bytes: u64,
+    placement_payload_bytes: u64,
+    decoded_pages: usize,
+    build_reads: GeometryReads,
+}
+
+pub struct HlodCookReceipt {
+    pub publication: HlodPublished,
+    pub source_metadata_bytes: u64,
+    pub placement_payload_bytes: u64,
+    pub decoded_pages: usize,
+    pub build_reads: GeometryReads,
+}
+
+impl PreparedHlodCook<'_> {
+    /// Call in the serialized source owner with the currently selected request.
+    pub fn publish(
+        self,
+        live_request: HlodRequest,
+        live_index: Option<&HlodPlacementIndex>,
+    ) -> Result<HlodCookReceipt, WorldError> {
+        Ok(HlodCookReceipt {
+            publication: self.publication.publish(live_request, live_index)?,
+            source_metadata_bytes: self.source_metadata_bytes,
+            placement_payload_bytes: self.placement_payload_bytes,
+            decoded_pages: self.decoded_pages,
+            build_reads: self.build_reads,
+        })
+    }
+}
+
+/// Build only missing or dirty compact reference products from an immutable
+/// effective packed snapshot. Its winning placement index must describe the
+/// winning page bodies after mod reconciliation. The owner's worker can run
+/// this stage before rechecking current authority and publishing.
+pub fn prepare<'a>(
+    source: &Vfs,
+    recipe: &HlodCookRecipe,
+    store: &'a HlodProductService,
+    request: HlodRequest,
+    previous: Option<&HlodPlacementIndex>,
+) -> Result<PreparedHlodCook<'a>, WorldError> {
+    if !source.is_packed_snapshot() || &recipe.target()? != store.target() {
+        return Err(invalid(
+            "HLOD cook needs the current packed source and its dedicated recipe store",
+        ));
+    }
+    let metadata_limit = recipe.limits.source_metadata_bytes.get();
+    let world_bytes = read_record(source, WORLD_INDEX_KEY, metadata_limit)?;
+    let world_len = world_bytes.len() as u64;
+    let world = Arc::new(WorldIndex::from_bytes(&world_bytes)?);
+    drop(world_bytes);
+    if world.id != recipe.world {
+        return Err(invalid("HLOD cook recipe targets a different world"));
+    }
+    let pages_key = PlacementPages::index_key(&recipe.world, &recipe.space);
+    let pages_len = source
+        .resource_len(&pages_key)
+        .map_err(|source| io(&pages_key, source))?;
+    if pages_len > metadata_limit - world_len {
+        return Err(invalid(
+            "HLOD placement index exceeds the source metadata grant",
+        ));
+    }
+    let pages = PlacementPages::read(source, world.clone(), &recipe.space)?;
+    let scope = recipe.placement_scope()?;
+    let resolver = DonorResolver::new(source, &world);
+    let mut ingestion = store.ingest(
+        &pages,
+        scope,
+        request,
+        previous,
+        recipe.limits.active_cell_input_bytes.get(),
+        |base, budget| {
+            let Selection {
+                mesh_lod,
+                texture_first_mip,
+            } = recipe.quality.select(base);
+            let resolved = resolver.resolve(
+                recipe.donors(),
+                [DonorSelection {
+                    base,
+                    mesh_lod,
+                    texture_first_mip,
+                }],
+                budget,
+            )?;
+            match resolved {
+                DonorCoverage::Resolved(roster) => Ok(roster.inputs()[0].build_fingerprint()),
+                DonorCoverage::Uncovered(gaps) => {
+                    Err(invalid(format!("incomplete HLOD source: {gaps:?}")))
+                }
+            }
+        },
+    )?;
+    let mut placement_payload_bytes = 0;
+    let plan = loop {
+        let mut budget = HlodReadBudget::new(recipe.limits.placement_window_bytes.get());
+        let outcome = ingestion.advance(&mut budget)?;
+        add(&mut placement_payload_bytes, budget.used_bytes())?;
+        match outcome {
+            HlodPageProgress::Complete(plan) => break plan,
+            HlodPageProgress::Deferred {
+                ingestion: next,
+                key,
+                required_bytes,
+                exceeds_window,
+            } => {
+                if exceeds_window || budget.used_bytes() == 0 {
+                    return Err(WorldError::ReadGrant {
+                        key,
+                        required_bytes,
+                        available_bytes: recipe.limits.placement_window_bytes.get(),
+                    });
+                }
+                ingestion = next;
+            }
+        }
+    };
+    let decoded_pages = plan.decoded_pages();
+    let terrain = recipe.terrain.as_ref().map(Terrain::policy).transpose()?;
+    let coverage = if let Some(grant) = recipe.limits.terrain_coverage_groups
+        && terrain.is_some()
+    {
+        recipe.scope.terrain_coverage(&pages, grant.get())?
+    } else {
+        Vec::new()
+    };
+    let reference = |cell| reference_plan(&pages, recipe, terrain, cell);
+    let mut publication = store.prepare_with_coverage(plan, coverage, |id, _| {
+        if recipe.scope.tier.includes(id.cell) {
+            Ok(Some(reference(id.cell)?.fingerprint()))
+        } else {
+            Ok(None)
+        }
+    })?;
+
+    let mut build_reads = GeometryReads::default();
+    while publication.pending() != 0 {
+        publication.advance(recipe.limits.jobs_per_window.get(), |job, writer| {
+            let plan = reference(job.id.cell)?;
+            if plan.fingerprint() != job.donors {
+                return Err(invalid("HLOD donor dependencies changed before building"));
+            }
+            let product = plan.build(DonorReadGrant {
+                max_payload_bytes: recipe.limits.build_input_bytes.get(),
+                max_buffer_bytes: recipe.limits.build_buffer_bytes.get(),
+            })?;
+            add_reads(&mut build_reads, product.reads())?;
+            plan.write_reference(&product, writer, job.byte_grant)
+        })?;
+    }
+    Ok(PreparedHlodCook {
+        publication,
+        decoded_pages,
+        placement_payload_bytes,
+        build_reads,
+        source_metadata_bytes: world_len + pages_len,
+    })
+}
+
+fn reference_plan<'a>(
+    pages: &'a PlacementPages,
+    recipe: &'a HlodCookRecipe,
+    terrain: Option<TerrainPolicy<'a>>,
+    cell: HlodGroupCell,
+) -> Result<ReferencePlan<'a>, WorldError> {
+    let bounds = cell.bounds(pages.space().bounds).ok_or_else(|| {
+        invalid(format!(
+            "HLOD group {cell:?} has no bounds inside its space"
+        ))
+    })?;
+    codec::plan(
+        pages,
+        bounds,
+        recipe.donors(),
+        |base| {
+            let Selection {
+                mesh_lod,
+                texture_first_mip,
+            } = recipe.quality.select(base);
+            Some((mesh_lod, texture_first_mip))
+        },
+        terrain,
+        &mut HlodReadBudget::new(0),
+    )?
+    .ok_or_else(|| {
+        invalid(format!(
+            "incomplete CompactGeometry donor closure for {cell:?}"
+        ))
+    })
+}
+
+fn read_record(vfs: &Vfs, key: &str, grant: u64) -> Result<Vec<u8>, WorldError> {
+    let len = vfs.resource_len(key).map_err(|source| io(key, source))?;
+    if len > grant {
+        return Err(WorldError::ReadGrant {
+            key: key.to_owned(),
+            required_bytes: len,
+            available_bytes: grant,
+        });
+    }
+    vfs.read_range_exact_measured(key, 0..len, len)
+        .map(|read| read.bytes)
+        .map_err(|source| io(key, source))
+}
+
+fn keyed(domain: &'static str, data: &impl Serialize) -> Result<[u8; 32], WorldError> {
+    let bytes = serde_json::to_vec(data).map_err(|source| json(domain, source))?;
+    Ok(blake3::derive_key(domain, &bytes))
+}
+
+fn add(total: &mut u64, bytes: u64) -> Result<(), WorldError> {
+    *total = total
+        .checked_add(bytes)
+        .ok_or_else(|| invalid("HLOD read accounting overflow"))?;
+    Ok(())
+}
+
+fn add_reads(total: &mut GeometryReads, job: &GeometryReads) -> Result<(), WorldError> {
+    add(&mut total.placement_bytes, job.placement_bytes)?;
+    add(&mut total.mesh_bytes, job.mesh_bytes)?;
+    add(&mut total.texture_bytes, job.texture_bytes)?;
+    add(&mut total.terrain_bytes, job.terrain_bytes)?;
+    add(&mut total.environment_bytes, job.environment_bytes)?;
+    total.buffer_bound_bytes = total.buffer_bound_bytes.max(job.buffer_bound_bytes);
+    Ok(())
+}
+
+fn invalid(message: impl Into<String>) -> WorldError {
+    WorldError::Invalid(message.into())
+}
+
+fn io(key: &str, source: std::io::Error) -> WorldError {
+    WorldError::Io {
+        key: key.to_owned(),
+        source,
+    }
+}
+
+fn json(record: &'static str, source: serde_json::Error) -> WorldError {
+    WorldError::Json { record, source }
+}
+
+#[cfg(test)]
+mod tests {
+    use mundus_vfs::Mount;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn recipe_is_current_and_budget_changes_do_not_invalidate_products() {
+        let root = tempfile::tempdir().unwrap();
+        let vfs = Vfs::new(vec![Mount::loose(root.path()).unwrap()]);
+        let mut record = json!({
+            "version": 1,
+            "world": "coastal",
+            "space": "outside",
+            "profile": "compact-test",
+            "scope": { "min_cell": [-1, 1], "max_cell": [0, 2], "tier": "parent" },
+            "quality": {
+                "default": { "mesh_lod": 2, "texture_first_mip": 1 },
+                "base_overrides": { "boulder": { "mesh_lod": 0, "texture_first_mip": 2 } }
+            },
+            "terrain": { "detail": { "overview": 0 }, "colors_linear": { "7": [0.1, 0.2, 0.3] }, "grass_halo_meters": 4 },
+            "limits": {
+                "source_metadata_bytes": 1048576, "placement_window_bytes": 1048576,
+                "active_cell_input_bytes": 4194304, "build_input_bytes": 16777216,
+                "build_buffer_bytes": 33554432, "jobs_per_window": 1, "terrain_coverage_groups": 16,
+                "metadata_bytes": 1048576, "product_bytes": 268435456,
+                "staged_product_bytes": 268435456, "write_bytes": 536870912
+            }
+        });
+        let read = |record: &serde_json::Value| {
+            std::fs::write(root.path().join("recipe.json"), record.to_string()).unwrap();
+            HlodCookRecipe::read(&vfs, "recipe.json")
+        };
+        let baseline = read(&record).unwrap();
+        assert_eq!(baseline.quality.select("boulder").mesh_lod, 0);
+        assert_eq!(baseline.quality.select("spruce").mesh_lod, 2);
+        record["limits"]["jobs_per_window"] = json!(2);
+        record["scope"]["max_cell"] = json!([8, 4]);
+        assert_eq!(
+            read(&record).unwrap().target().unwrap(),
+            baseline.target().unwrap()
+        );
+        record["quality"]["default"]["mesh_lod"] = json!(1);
+        assert_ne!(
+            read(&record).unwrap().target().unwrap(),
+            baseline.target().unwrap()
+        );
+        record["version"] = json!(0);
+        assert!(matches!(
+            read(&record),
+            Err(WorldError::Version {
+                found: 0,
+                expected: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn signed_parent_scope_uses_source_cell_footprint_and_clips_space_edges() {
+        let space = mundus_world::Bounds {
+            min: [-480.0, -100.0, 1000.0],
+            max: [800.0, 320.0, 1400.0],
+        };
+        assert_eq!(
+            HlodGroupCell::Parent([-1, 2]).bounds(space),
+            Some(mundus_world::Bounds {
+                min: [-480.0, -100.0, 1024.0],
+                max: [0.0, 320.0, 1400.0],
+            }),
+        );
+        assert_eq!(HlodGroupCell::Parent([-3, 2]).bounds(space), None);
+    }
+}

@@ -14,7 +14,7 @@ use crate::{
 
 const PREFIX: &str = "placement-pages/";
 const VERSION: u32 = 1;
-const CELL_METERS: f64 = 256.0;
+pub(crate) const CELL_METERS: f64 = 256.0;
 const PAGE_ROWS: usize = 1024;
 
 /// A storage address. Placement identity is the space ID and the placement's own ID.
