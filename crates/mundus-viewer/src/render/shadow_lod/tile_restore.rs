@@ -304,11 +304,11 @@ impl Restore {
         self.proof(&working.plan.caster, working.atlas.texture_id())
     }
 
-    fn proof(
+    fn proof<'a>(
         &self,
-        caster: &RestoredCasterSource,
+        caster: &'a RestoredCasterSource,
         texture: TextureId,
-    ) -> Option<RestoredProof<'_>> {
+    ) -> Option<RestoredProof<'a>> {
         let owner = self.owner.as_ref()?;
         Arc::ptr_eq(caster.source.placements(), &owner.placements).then_some(RestoredProof {
             eye: owner.eye,
