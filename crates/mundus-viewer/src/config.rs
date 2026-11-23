@@ -456,6 +456,10 @@ pub struct CookedShadowRaster {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CookedShadowReceiver {
+    /// Use the completed whole authored exterior C3 atlas before shadow queue.
+    /// Authored LOD0 and alpha sampling are an approximate reference profile.
+    #[serde(default)]
+    pub early_complete_c3: bool,
     pub overlay_bytes: NonZeroU32,
     pub table_bytes: NonZeroU32,
     pub membership_budget_us: NonZeroU32,

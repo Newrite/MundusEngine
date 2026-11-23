@@ -1,6 +1,7 @@
 //! Conservative receiver demand and caster invalidation for a fixed directional tile grid.
 //! A footprint is a geometric bound. It carries no proof of resident or current depth.
 
+use bevy::math::{DVec3, Mat4};
 use std::{error::Error, fmt};
 
 type Point = [f64; 3];
@@ -175,6 +176,86 @@ impl TileGrid {
             tiles: self.cover(&receiver).ok()?,
             bounds: receiver,
         })
+    }
+
+    /// Match the physical C3 light-grid sample centers. Cached blocker depth
+    /// spans the authored world, so differences in stock clip planes, raster LOD,
+    /// and alpha mip selection remain part of the approximate profile.
+    pub(super) fn stock_layer_footprint(
+        &self,
+        clip_from_world: Mat4,
+        size: [u32; 2],
+        world: WorldBounds,
+    ) -> Option<(ReceiverFootprint<'_>, Mat4)> {
+        let [width, height] = size.map(f64::from);
+        let w = [
+            clip_from_world.x_axis.w,
+            clip_from_world.y_axis.w,
+            clip_from_world.z_axis.w,
+            clip_from_world.w_axis.w,
+        ];
+        if width == 0. || height == 0. || !clip_from_world.is_finite() || w != [0., 0., 0., 1.] {
+            return None;
+        }
+        let inverse = clip_from_world.as_dmat4().inverse();
+        let world_from_clip = inverse.as_mat4();
+        if !world_from_clip.is_finite() {
+            return None;
+        }
+        let texel = self.texel_meters();
+        let axes = self.axes.map(DVec3::from_array);
+        let grid = |point: DVec3| axes.map(|axis| axis.dot(point) / texel);
+        let x = grid(inverse.x_axis.truncate() * (2. / width));
+        let y = grid(inverse.y_axis.truncate() * (-2. / height));
+        let z = grid(inverse.z_axis.truncate());
+        let world_scale = [
+            inverse.x_axis,
+            inverse.y_axis,
+            inverse.z_axis,
+            inverse.w_axis,
+        ]
+        .into_iter()
+        .map(|column| column.truncate().abs().max_element())
+        .sum::<f64>();
+        let shader_roundoff = world_scale * (16. * f64::from(f32::EPSILON)) / texel;
+        let first =
+            grid(inverse.transform_point3(DVec3::new(-1. + 1. / width, 1. - 1. / height, 0.5)));
+        let step = |vector: [f64; 3]| [vector[0].round(), vector[1].round()];
+        let x_step = step(x);
+        let y_step = step(y);
+        if x_step[0].abs() + x_step[1].abs() != 1.
+            || y_step[0].abs() + y_step[1].abs() != 1.
+            || x_step[0] * y_step[0] + x_step[1] * y_step[1] != 0.
+            || z[2] <= 0.
+        {
+            return None;
+        }
+        for axis in 0..2 {
+            let offset = first[axis] - 0.5;
+            let error = (offset - offset.round()).abs()
+                + (x[axis] - x_step[axis]).abs() * width
+                + (y[axis] - y_step[axis]).abs() * height
+                + z[axis].abs()
+                + shader_roundoff;
+            if error >= 0.125 {
+                return None;
+            }
+        }
+        if x[2].abs() * width + y[2].abs() * height >= 0.125 {
+            return None;
+        }
+        let corners: [Point; 8] = std::array::from_fn(|i| {
+            let clip = DVec3::new(
+                if i & 1 == 0 { -1. } else { 1. },
+                if i & 2 == 0 { -1. } else { 1. },
+                (i >> 2) as f64,
+            );
+            inverse.transform_point3(clip).to_array()
+        });
+        Some((
+            self.bounded_receiver_footprint(&corners, texel, world)?,
+            world_from_clip,
+        ))
     }
 
     /// Tiles a caster publication can change. Invalidate both the previous and
@@ -370,3 +451,18 @@ fn cross(a: Point, b: Point) -> Point {
 #[cfg(test)]
 #[path = "tile_coverage/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn complete_stock_footprint_requires_current_texel_lattice() {
+    use bevy::math::Vec3;
+    let grid = TileGrid::new([0., 0., -1.], 1., 128, 64).unwrap();
+    let world = WorldBounds::new([-128., -128., -1.], [128., 128., 256.]).unwrap();
+    let size = [128, 128];
+    let clip = Mat4::from_scale(Vec3::new(2. / 128., 2. / 128., 1. / 200.));
+    assert!(grid.stock_layer_footprint(clip, size, world).is_some());
+    let snapped = Mat4::from_translation(Vec3::new(2. / 128., 0., 0.)) * clip;
+    let between = Mat4::from_translation(Vec3::new(1. / 128., 0., 0.)) * clip;
+    assert!(grid.stock_layer_footprint(snapped, size, world).is_some());
+    assert!(grid.stock_layer_footprint(between, size, world).is_none());
+}

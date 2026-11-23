@@ -3368,7 +3368,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
             .and_then(|probe| probe.0.as_ref())
             .is_some_and(|(view, _)| *view == view_light_entity);
     let observe_items = observed_view.is_some() || retention.is_some();
-    let measure_commands = census || observe_items || static_depth.is_some();
+    let measure_static_residual = static_depth.is_some()
+        && world.contains_resource::<RawGpuPassSpans>()
+        && tracing::enabled!(tracing::Level::DEBUG);
+    let measure_commands = census || observe_items || measure_static_residual;
     if measure_commands {
         render_pass.start_draw_census();
     }

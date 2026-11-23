@@ -31,6 +31,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "tile_runtime_early.rs"]
+mod early;
 #[path = "tile_runtime_optics.rs"]
 mod optics;
 
@@ -68,7 +70,11 @@ pub(super) fn install(app: &mut App, settings: CookedShadowUpload) {
             .add_systems(Core3d, private_raster.before(Core3dSystems::MainPass));
     }
     if let Some(receiver) = settings.raster.and_then(|raster| raster.receiver) {
-        optics::install(app.sub_app_mut(RenderApp), receiver);
+        if receiver.early_complete_c3 {
+            early::install(app.sub_app_mut(RenderApp), receiver);
+        } else {
+            optics::install(app.sub_app_mut(RenderApp), receiver);
+        }
     }
 }
 
@@ -122,6 +128,7 @@ struct Job {
 
 fn prepare_scene(
     surface: Option<Res<Surface>>,
+    editor: Option<Res<crate::editor::Editor>>,
     pilot: Res<Pilot>,
     stream: Res<Stream>,
     transforms: Query<&GlobalTransform>,
@@ -131,6 +138,15 @@ fn prepare_scene(
     let sun = stream.exterior_sun(&pilot.space);
     build.sun = sun;
     let selected = (|| -> Result<Scene, &'static str> {
+        if editor.is_some()
+            && build
+                .settings
+                .raster
+                .and_then(|raster| raster.receiver)
+                .is_some_and(|receiver| receiver.early_complete_c3)
+        {
+            return Err("the complete authored C3 atlas is unavailable in an editing session");
+        }
         let (room, placements) = stream
             .placement_page_source(&pilot.space)
             .ok_or("no cooked placement snapshot")?;

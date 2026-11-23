@@ -207,6 +207,10 @@ impl PackedTileProducer {
         Some((depth.clone(), table))
     }
 
+    pub(super) fn complete(&self) -> bool {
+        self.reported && self.denied == 0
+    }
+
     pub fn acknowledge_reader(&mut self, submission: u64) {
         self.atlas.acknowledge_readers_after_submit(submission);
     }
@@ -319,6 +323,8 @@ impl PackedTileProducer {
         {
             self.reported = true;
             info!(
+                frame,
+                app_frame = capture.as_ref().map(|capture| capture.app_frame),
                 published,
                 unavailable = self.denied,
                 timing_misses = self.timing_misses,

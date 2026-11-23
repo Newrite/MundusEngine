@@ -5,6 +5,7 @@ use crate::{
     ShadowMaskBypass, ShadowOverlayView, SpecializedShadowMaterialPipelineCache, ViewLightEntities,
     ViewShadowBindings,
 };
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
 use bevy_math::Vec3;
 use bevy_platform::collections::HashMap;
@@ -91,6 +92,7 @@ impl StaticShadowSeed {
 pub struct StaticShadowPlans {
     pending: Option<PlanSet>,
     queued: Option<PlanSet>,
+    committed_frame: Option<u32>,
 }
 
 struct PlanSet {
@@ -115,6 +117,9 @@ pub fn offer_static_shadow_depth(
     primary: StaticShadowSeed,
     mirror: Option<(Entity, StaticShadowSeed)>,
 ) -> bool {
+    if !withdraw_static_shadow_depth(world) {
+        return false;
+    }
     let frame = primary.view.frame;
     let valid_primary = primary.matches_view(world, primary_camera, generation.rays)
         && world.get::<PlanarWaterCapture>(primary_camera).is_none()
@@ -150,19 +155,7 @@ pub fn offer_static_shadow_depth(
     if !valid_primary || !valid_mirror {
         return false;
     }
-    world.init_resource::<StaticShadowPlans>();
     let mut plans = world.resource_mut::<StaticShadowPlans>();
-    if plans
-        .queued
-        .as_ref()
-        .is_some_and(|plans| plans.frame == frame)
-        || plans
-            .pending
-            .as_ref()
-            .is_some_and(|plans| plans.frame == frame)
-    {
-        return false;
-    }
     let mut views = HashMap::new();
     views.insert(primary.view.view, primary);
     if let Some((_, mirror)) = mirror {
@@ -173,6 +166,21 @@ pub fn offer_static_shadow_depth(
         generation,
         views,
     });
+    true
+}
+
+/// Clear the current pre-queue offer, including when its producer has revoked
+/// a generation. Once QueueMeshes commits, the queued source is immutable.
+pub fn withdraw_static_shadow_depth(world: &mut World) -> bool {
+    let Some(frame) = world.get_resource::<FrameCount>().map(|frame| frame.0) else {
+        return false;
+    };
+    world.init_resource::<StaticShadowPlans>();
+    let mut plans = world.resource_mut::<StaticShadowPlans>();
+    if plans.committed_frame == Some(frame) {
+        return false;
+    }
+    plans.pending = None;
     true
 }
 
@@ -244,7 +252,10 @@ pub(super) fn covered(
 }
 
 pub(super) fn begin_queue(plans: &mut StaticShadowPlans, frame: u32) {
-    plans.queued = plans.pending.take().filter(|plans| plans.frame == frame);
+    if plans.committed_frame != Some(frame) {
+        plans.queued = plans.pending.take().filter(|plans| plans.frame == frame);
+        plans.committed_frame = Some(frame);
+    }
 }
 
 /// Whether QueueMeshes already committed this view to static depth plus its residual.
@@ -290,9 +301,14 @@ mod tests {
         begin_queue(&mut plans, 9);
         assert!(plans.pending.is_none() && plans.queued.is_none());
         plans.pending = Some(offer(9));
-        begin_queue(&mut plans, 9);
-        assert_eq!(plans.queued.as_ref().unwrap().generation, generation);
         begin_queue(&mut plans, 10);
+        assert!(plans.queued.is_none());
+        plans.pending = Some(offer(11));
+        begin_queue(&mut plans, 11);
+        assert_eq!(plans.queued.as_ref().unwrap().generation, generation);
+        begin_queue(&mut plans, 11);
+        assert_eq!(plans.queued.as_ref().unwrap().generation, generation);
+        begin_queue(&mut plans, 12);
         assert!(plans.queued.is_none());
     }
 
