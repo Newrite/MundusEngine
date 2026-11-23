@@ -18,6 +18,8 @@ mod scene;
 mod spot;
 pub(crate) mod timing;
 mod view;
+
+pub(crate) use scene::MountedSkinScene;
 pub(crate) use view::Published;
 
 use crate::{Pilot, SceneIndex, render::MainEye, stream::Stream};
@@ -100,9 +102,10 @@ impl Settings {
             return Err("ray_irradiance local_spot_id must name an authored light");
         }
         if self.spot_source_probe
-            && (self.local_spot_id.is_none() || !self.receiver.is_some_and(|r| {
-                r.hdr_deferred_probe && r.hdr_capture_phase_count.is_some_and(|n| n.get() == 8)
-            }))
+            && (self.local_spot_id.is_none()
+                || !self.receiver.is_some_and(|r| {
+                    r.hdr_deferred_probe && r.hdr_capture_phase_count.is_some_and(|n| n.get() == 8)
+                }))
         {
             return Err("spot source proof needs a selected light and eight deferred HDR phases");
         }
@@ -193,6 +196,7 @@ fn verify_device(
 
 #[derive(Clone, Debug)]
 struct Owner {
+    mounted_skin_root: Option<Entity>,
     spot: Option<spot::Sample>,
     draws: Option<crate::stream::RayPageSet>,
     albedo: Option<albedo::Binding>,
@@ -348,6 +352,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     );
     app.sub_app_mut(RenderApp)
         .add_systems(RenderStartup, gpu::init)
+        .add_systems(bevy::render::ExtractSchedule, verify_mounted_skin)
         .add_systems(
             Render,
             (albedo::suppress_stale_volume, atlas::suppress_replaced)
@@ -358,6 +363,39 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
         )
         .add_systems(RenderGraph, gpu::update.before(camera_driver))
         .add_systems(RenderGraph, view::observe.after(camera_driver));
+}
+
+fn verify_mounted_skin(
+    rt: bevy::render::Extract<Res<Runtime>>,
+    pilot: bevy::render::Extract<Res<Pilot>>,
+    stream: bevy::render::Extract<Res<Stream>>,
+    published: bevy::render::Extract<Res<view::Published>>,
+    eye: bevy::render::Extract<Query<(Entity, &RenderLayers), With<MainEye>>>,
+    sun: bevy::render::Extract<exterior::RasterSun>,
+) {
+    let Some(owner) = rt.owner.as_ref().filter(|o| o.mounted_skin_root.is_some()) else {
+        return;
+    };
+    let current = pilot.space == owner.space
+        && pilot.crossings == owner.crossing
+        && eye
+            .single()
+            .is_ok_and(|(eye, layers)| eye == owner.eye && layers.intersects(&owner.layers))
+        && stream
+            .mounted_skin_scene(&owner.space, owner.eye)
+            .is_some_and(|(root, source)| {
+                Some(root) == owner.mounted_skin_root
+                    && stream.room_revision(&owner.space) == owner.revision
+                    && sun.current(
+                        root,
+                        source.sun,
+                        stream.room_sun(&owner.space),
+                        &owner.layers,
+                    )
+            });
+    if !current {
+        published.reject(rt.serial);
+    }
 }
 
 #[expect(
@@ -379,10 +417,20 @@ fn drive(
     textures: Res<crate::texture::TextureStream>,
     materials: Res<Assets<StandardMaterial>>,
     mut raster: Option<ResMut<albedo::Raster>>,
+    sun: exterior::RasterSun,
 ) {
     // Compare the inexpensive stable fields without allocating an owner every frame.
     let layers = stream.layers(&pilot.space);
     let paged = stream.placement_page_source(&pilot.space).is_some();
+    let needs_skin = authored.is_none() && !paged && stream.mounted_has_skin(&pilot.space);
+    let main_eye = eye.single().ok();
+    let skin = main_eye
+        .filter(|_| needs_skin)
+        .and_then(|(eye, _)| stream.mounted_skin_scene(&pilot.space, eye))
+        .filter(|(root, source)| {
+            sun.current(*root, source.sun, stream.room_sun(&pilot.space), &layers)
+        });
+    let mounted_skin_root = skin.map(|(root, _)| root);
     let admitted = if let Some(state) = &authored {
         state
             .ready
@@ -390,6 +438,8 @@ fn drive(
             .is_some_and(|input| input.uses_index(&index.0))
     } else if paged {
         exterior.ready.as_ref().is_some_and(|p| p.draws.current())
+    } else if needs_skin {
+        skin.is_some()
     } else {
         stream.ready(&pilot.space)
     };
@@ -400,6 +450,7 @@ fn drive(
         match (&authored, paged) {
             (Some(state), _) => state.ready.clone().map(LoadSource::Authored),
             (None, true) => exterior.ready.clone().map(LoadSource::Paged),
+            (None, false) if needs_skin => skin.map(|(_, s)| LoadSource::MountedSkin(s.clone())),
             (None, false) => Some(LoadSource::Mounted),
         }
         .expect("only an admitted current owner can start a ray load")
@@ -409,9 +460,7 @@ fn drive(
     // Private assembly may start before raster confirmation. An active or
     // dispatchable job loses its owner immediately if readiness is withdrawn.
     let private = dispatch.0.is_none() && rt.published.is_none();
-    let camera = eye
-        .single()
-        .ok()
+    let camera = main_eye
         .filter(|(_, l)| {
             l.intersects(&layers) && spot_available && admitted && (draw_ready || private)
         })
@@ -436,6 +485,7 @@ fn drive(
         (Some(o), Some(e)) => {
             o.eye == e
                 && !published.rejected(rt.serial)
+                && o.mounted_skin_root == mounted_skin_root
                 && o.spot == spot
                 && o.albedo == albedo
                 && o.uncertain_caster == uncertain_caster
@@ -468,6 +518,7 @@ fn drive(
         if let Some(e) = camera {
             published.expected = Some(rt.serial);
             rt.owner = Some(Owner {
+                mounted_skin_root,
                 spot,
                 draws: paged.then(|| {
                     exterior
@@ -654,6 +705,7 @@ fn drive(
 }
 
 enum LoadSource {
+    MountedSkin(Arc<MountedSkinScene>),
     Mounted,
     Paged(Arc<exterior::Input>),
     Authored(Arc<authored::Input>),
@@ -697,6 +749,9 @@ fn start_load(rt: &mut Runtime, index: &SceneIndex, name: String, source: LoadSo
                         material,
                     },
                 ),
+                LoadSource::MountedSkin(source) => {
+                    scene::mounted_skin(&vfs, &world, &slots, &space, settings, &source)
+                }
                 LoadSource::Mounted => scene::load(&vfs, &world, &slots, &space, settings),
             }
         }),

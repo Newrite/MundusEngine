@@ -78,29 +78,12 @@ impl PreparedPlacements {
         context: Arc<crate::rtgi::authored::Context>,
         slots: &ModelSlots,
     ) -> Option<Arc<crate::rtgi::authored::Manifest>> {
-        use crate::rtgi::authored::{Manifest, Placed};
+        use crate::rtgi::authored::Manifest;
         if self.records.len() != context.count {
             return None;
         }
-        let placements = self
-            .records
-            .iter()
-            .enumerate()
-            .map(|(ordinal, p)| {
-                let [lo, hi] = self.index.subject(ordinal).bounds.world_bounds();
-                let bounds = Bounds {
-                    min: lo.to_array(),
-                    max: hi.to_array(),
-                };
-                Placed {
-                    base: slots.bases[&p.base],
-                    pose: p.pose,
-                    bounds: Some(bounds),
-                }
-            })
-            .collect();
         Some(Arc::new(Manifest {
-            placements,
+            placements: self.ray_placements(slots),
             context,
         }))
     }

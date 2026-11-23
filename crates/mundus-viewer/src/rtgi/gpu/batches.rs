@@ -490,6 +490,7 @@ mod tests {
         Job {
             id: 1,
             owner: Owner {
+                mounted_skin_root: None,
                 spot: None,
                 draws: None,
                 albedo: None,
