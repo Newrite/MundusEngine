@@ -16,6 +16,19 @@ pub fn compact_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
 }
 
 pub fn depth_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+    depth_pipeline_with_primitive(
+        device,
+        wgpu::PrimitiveState {
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+    )
+}
+
+pub(super) fn depth_pipeline_with_primitive(
+    device: &wgpu::Device,
+    primitive: wgpu::PrimitiveState,
+) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("packed shadow depth raster"),
         source: wgpu::ShaderSource::Wgsl(include_str!("tile_raster.wgsl").into()),
@@ -34,10 +47,7 @@ pub fn depth_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
                 attributes: &attributes,
             })],
         },
-        primitive: wgpu::PrimitiveState {
-            cull_mode: Some(wgpu::Face::Back),
-            ..Default::default()
-        },
+        primitive,
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: Some(true),

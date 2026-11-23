@@ -40,8 +40,15 @@ pub(super) fn install(app: &mut App, path: PathBuf) {
             ExtractSchedule,
             extract_standing.after(super::super::extract),
         );
-    if let Some(path) = std::env::var_os("MUNDUS_C3_MASK_RECEIPTS") {
-        masks::install(app.sub_app_mut(RenderApp), path.into());
+    let receipt = std::env::var_os("MUNDUS_C3_MASK_RECEIPTS").map(PathBuf::from);
+    let depth = std::env::var_os("MUNDUS_C3_MASK_D32").map(PathBuf::from);
+    if depth.is_some()
+        && std::env::var_os("MUNDUS_C3_MASK_D32_FIVE_DEGREES").as_deref() == Some("1".as_ref())
+    {
+        app.add_systems(Update, masks::five_degrees);
+    }
+    if receipt.is_some() || depth.is_some() {
+        masks::install(app.sub_app_mut(RenderApp), receipt, depth);
     }
 }
 
@@ -175,9 +182,11 @@ fn extract_standing(
             row,
             mesh_frame,
             owner,
-            main.resource::<crate::texture::TextureStream>(),
-            meshes,
+            &main,
             c.paired.clone(),
+            groups
+                .iter()
+                .filter_map(|(entity, _, group, _, mesh, _)| Some((entity, group?, mesh.id()))),
         );
     }
     info!(
