@@ -17,7 +17,7 @@ use bevy_ecs::{
     reflect::ReflectComponent,
     resource::Resource,
     schedule::IntoScheduleConfigs,
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_image::ToExtents;
@@ -45,7 +45,7 @@ use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
 use bevy_utils::prelude::default;
 use core::mem;
 use std::sync::OnceLock;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 /// Plugin for screen space ambient occlusion.
 pub struct ScreenSpaceAmbientOcclusionPlugin;
@@ -979,6 +979,7 @@ fn prepare_ssao_bind_groups(
     view_uniforms: Res<ViewUniforms>,
     global_uniforms: Res<GlobalsBuffer>,
     pipeline_cache: Res<PipelineCache>,
+    mut reported_geometry: Local<Option<(Entity, bool)>>,
     views: Query<(
         Entity,
         &ScreenSpaceAmbientOcclusionResources,
@@ -999,6 +1000,14 @@ fn prepare_ssao_bind_groups(
         };
         let geometry = usize::from(settings.depth_normals);
         let geometry_view = if settings.depth_normals {
+            let normal_attachment = prepass_textures.normal.is_some();
+            if *reported_geometry != Some((entity, normal_attachment)) {
+                info!(
+                    ?entity,
+                    normal_attachment, "VBAO geometry bound from native depth"
+                );
+                *reported_geometry = Some((entity, normal_attachment));
+            }
             depth_view
         } else {
             let Some(normals) = prepass_textures.normal_view() else {
