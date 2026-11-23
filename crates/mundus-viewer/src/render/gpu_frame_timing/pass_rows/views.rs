@@ -295,6 +295,7 @@ mod tests {
         let mut tag = Tag {
             row: 1,
             serial: 4,
+            app_frame: 9,
             environment_actions: ["reused"; 2],
             rtgi: Default::default(),
             luts: Default::default(),
