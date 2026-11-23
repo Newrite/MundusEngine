@@ -21,6 +21,7 @@ mod tile_pipeline;
 mod tile_producer;
 #[allow(dead_code, reason = "the complete live overlay owns receiver-table activation")]
 mod tile_receiver;
+pub(crate) mod tile_restore;
 mod tile_runtime;
 mod tile_timing;
 mod tile_transfer;
@@ -88,7 +89,7 @@ pub(super) struct PrepareShadowLods;
 
 pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
     depth_probe::install(app);
-    if let Some(upload) = policy.cooked_upload {
+    if let Some(upload) = policy.cooked_upload && policy.cooked_restore.is_none() {
         tile_runtime::install(app, upload);
     }
     crate::geometry::shadow::install(app, &policy);

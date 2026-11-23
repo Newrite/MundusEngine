@@ -388,6 +388,10 @@ impl ShadowAtlas {
         self.catalog.tiles.get(index)
     }
 
+    pub fn tile_count(&self) -> usize {
+        self.catalog.tiles.len()
+    }
+
     /// Read one whole packed layer, charging the caller's remaining byte grant
     /// before I/O. An absent catalog entry reads nothing and proves nothing.
     pub fn read_tile(

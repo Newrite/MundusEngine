@@ -600,6 +600,14 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             "offline shadow atlas export requires a flight route, both byte grants and cooked raster with no receiver override".into()
         ),
     };
+    let cooked_restore = settings.static_shadow_lod.as_ref().and_then(|policy| {
+        policy.cooked_restore.clone().zip(policy.cooked_upload)
+    });
+    if cooked_restore.is_some()
+        && (flight_evidence.is_none() || author.is_some() || shadow_atlas_export.is_some())
+    {
+        return Err("offline shadow atlas restore requires a packed flight route without export or editing".into());
+    }
     let edit_route = edit_evidence
         .as_deref()
         .map(|dir| route::TerrainEditRoute::new(dir, &index, expect_terrain_edit_hold))
@@ -843,6 +851,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some(policy) = settings.static_shadow_lod {
         render::shadow_lod::install(&mut app, policy);
     }
+    let restored_atlas = cooked_restore
+        .map(|(config, upload)| {
+            let index = app.world().resource::<SceneIndex>().0.clone();
+            render::shadow_lod::tile_restore::install(&mut app, config, upload, &vfs, &index)
+        })
+        .transpose()?;
     let shadow_atlas_export = shadow_atlas_export
         .map(|request| {
             let index = app.world().resource::<SceneIndex>().0.clone();
@@ -1044,7 +1058,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         proof.save()?;
     }
     if let Some(export) = shadow_atlas_export {
-        export.finish()?;
+        export.finish("viewer exited before publishing the shadow atlas export")?;
+    }
+    if let Some(restore) = restored_atlas {
+        restore.finish("viewer exited before publishing the restored shadow atlas")?;
     }
     Ok(exit)
 }

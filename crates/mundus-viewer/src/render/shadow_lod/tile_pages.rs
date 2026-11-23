@@ -47,6 +47,12 @@ enum CatalogState {
     Invalidated,
 }
 
+#[derive(Clone, Copy)]
+enum CoverageAuthority {
+    Draws,
+    PackedDepth { staging_bytes: u64 },
+}
+
 #[derive(Clone, Debug)]
 pub struct PageRequest<Id> {
     id: Id,
@@ -67,6 +73,7 @@ pub struct TilePages<Id> {
     revision: u64,
     descriptor_revision: u64,
     grid: Option<(Arc<TileGrid>, u32)>,
+    authority: CoverageAuthority,
     pages: BTreeMap<Id, Page>,
     columns: BTreeMap<TileCoord, Column<Id>>,
 }
@@ -81,6 +88,7 @@ impl<Id: Copy + Ord> TilePages<Id> {
             revision: 0,
             descriptor_revision: 0,
             grid: None,
+            authority: CoverageAuthority::Draws,
             pages: BTreeMap::new(),
             columns: BTreeMap::new(),
         }
@@ -95,6 +103,21 @@ impl<Id: Copy + Ord> TilePages<Id> {
         Self {
             grid: Some((grid, apron)),
             ..Self::new(expected, link_limit)
+        }
+    }
+
+    /// The caller owns the exact immutable packed-source and derived catalog
+    /// comparison. Depth restore reserves staging without claiming live draws.
+    pub(super) fn for_packed_depth(
+        expected: usize,
+        link_limit: u64,
+        grid: Arc<TileGrid>,
+        apron: u32,
+        staging_bytes: u64,
+    ) -> Self {
+        Self {
+            authority: CoverageAuthority::PackedDepth { staging_bytes },
+            ..Self::with_grid(expected, link_limit, grid, apron)
         }
     }
 
@@ -270,6 +293,9 @@ impl<Id: Copy + Ord> TilePages<Id> {
 
     /// Capture a ticket for preparing the current source and material inputs.
     pub fn request_page(&self, id: Id) -> Option<PageRequest<Id>> {
+        if !matches!(self.authority, CoverageAuthority::Draws) {
+            return None;
+        }
         Some(PageRequest {
             id,
             generation: Arc::clone(&self.generation),
@@ -360,7 +386,9 @@ impl<Id: Copy + Ord> TilePages<Id> {
             return None;
         }
         let column = self.columns.get(&tile);
-        if column.is_some_and(|column| column.pending != 0) {
+        if matches!(self.authority, CoverageAuthority::Draws)
+            && column.is_some_and(|column| column.pending != 0)
+        {
             return None;
         }
         let revision = column.map_or(self.descriptor_revision, |column| column.revision);
@@ -460,22 +488,33 @@ impl TileAdmission {
         if self.in_flight.contains_key(&tile) {
             return Err(Pending::InFlight);
         }
-        let cost = cost
-            .filter(|cost| !cost.gpu_upper_bound.is_zero() && cost.staging_bytes != 0)
-            .ok_or(Pending::Calibration)?;
-        let remaining = remaining_gpu
-            .checked_sub(cost.gpu_upper_bound)
-            .ok_or(Pending::FrameTime)?;
+        let (staging_bytes, remaining) = match catalog.authority {
+            CoverageAuthority::Draws => {
+                let cost = cost
+                    .filter(|cost| !cost.gpu_upper_bound.is_zero() && cost.staging_bytes != 0)
+                    .ok_or(Pending::Calibration)?;
+                let remaining = remaining_gpu
+                    .checked_sub(cost.gpu_upper_bound)
+                    .ok_or(Pending::FrameTime)?;
+                (cost.staging_bytes, remaining)
+            }
+            CoverageAuthority::PackedDepth { staging_bytes }
+                if cost.is_none() && staging_bytes > 0 =>
+            {
+                (staging_bytes, *remaining_gpu)
+            }
+            CoverageAuthority::PackedDepth { .. } => return Err(Pending::Calibration),
+        };
         let bytes = self
             .staging_bytes
-            .checked_add(cost.staging_bytes)
+            .checked_add(staging_bytes)
             .filter(|&total| total <= self.staging_limit)
             .ok_or(Pending::StagingMemory)?;
         let work = TileWork {
             tile,
             token: Arc::new(()),
             stamp,
-            bytes: cost.staging_bytes,
+            bytes: staging_bytes,
         };
         self.staging_bytes = bytes;
         *remaining_gpu = remaining;

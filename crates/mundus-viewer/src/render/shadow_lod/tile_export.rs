@@ -43,12 +43,16 @@ pub(crate) struct Request {
 pub(crate) struct Outcome(Arc<Mutex<Option<Result<(), String>>>>);
 
 impl Outcome {
-    pub(crate) fn finish(&self) -> Result<(), String> {
+    pub(crate) fn finish(&self, incomplete: &str) -> Result<(), String> {
         self.0
             .lock()
             .expect("shadow atlas export outcome")
             .take()
-            .ok_or_else(|| "viewer exited before publishing the shadow atlas export".to_owned())?
+            .ok_or_else(|| incomplete.to_owned())?
+    }
+
+    pub(super) fn complete(&self, result: Result<(), String>) {
+        *self.0.lock().expect("shadow atlas outcome") = Some(result);
     }
 }
 
@@ -111,8 +115,8 @@ impl Export {
         }
         self.finished = true;
         self.capture = None;
-        *self.outcome.0.lock().expect("shadow atlas export outcome") =
-            Some(result.map_err(|error| error.to_string()));
+        self.outcome
+            .complete(result.map_err(|error| error.to_string()));
     }
 
     pub(super) fn step(
@@ -360,7 +364,7 @@ impl Capture {
     }
 }
 
-struct Readback {
+pub(super) struct Readback {
     side: u32,
     layer_bytes: u64,
     pipeline: wgpu::ComputePipeline,
@@ -371,7 +375,12 @@ struct Readback {
 }
 
 impl Readback {
-    fn new(ctx: &RenderContext, side: u32, layer_bytes: u64, grant: NonZeroU64) -> Status<Self> {
+    pub(super) fn new(
+        ctx: &RenderContext,
+        side: u32,
+        layer_bytes: u64,
+        grant: NonZeroU64,
+    ) -> Status<Self> {
         let limits = ctx.render_device().limits();
         check_staging(layer_bytes, grant)?;
         if layer_bytes
@@ -420,7 +429,7 @@ impl Readback {
         })
     }
 
-    fn copy(&mut self, ctx: &mut RenderContext, view: &wgpu::TextureView) {
+    pub(super) fn copy(&mut self, ctx: &mut RenderContext, view: &wgpu::TextureView) {
         let device = ctx.render_device().wgpu_device();
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("offline shadow tile D32 readback"),
@@ -454,7 +463,11 @@ impl Readback {
         self.pending = true;
     }
 
-    fn consume<T>(&mut self, read: impl FnOnce(&[u8]) -> Status<T>) -> Status<T> {
+    pub(super) fn result(&self) -> Option<Result<(), wgpu::BufferAsyncError>> {
+        self.signal.lock().expect("shadow atlas map status").take()
+    }
+
+    pub(super) fn consume<T>(&mut self, read: impl FnOnce(&[u8]) -> Status<T>) -> Status<T> {
         let view = self.mapped.slice(..).get_mapped_range()?;
         let result = read(&view);
         drop(view);
@@ -531,7 +544,7 @@ fn light_bias(light: &ExtractedDirectionalLight) -> [u32; 2] {
     ]
 }
 
-fn raster_policy(light: &ExtractedDirectionalLight) -> RasterPolicy {
+pub(super) fn raster_policy(light: &ExtractedDirectionalLight) -> RasterPolicy {
     fn hash(domain: &str, inputs: &[&[u8]]) -> [u8; 32] {
         let mut hash = blake3::Hasher::new_derive_key(domain);
         for bytes in inputs {
@@ -544,30 +557,31 @@ fn raster_policy(light: &ExtractedDirectionalLight) -> RasterPolicy {
         caster_lod: hash(
             "mundus.shadow-atlas/whole-static-caster-lod0/v1",
             &[
-                include_bytes!("tile_payload.rs"),
-                include_bytes!("tile_arena.rs"),
+                policy_source(include_str!("tile_payload.rs")).as_bytes(),
+                policy_source(include_str!("tile_arena.rs")).as_bytes(),
             ],
         ),
         alpha_sampling: hash(
             "mundus.shadow-atlas/full-alpha-chain-linear-sampler/v1",
             &[
-                include_bytes!("tile_upload.rs"),
-                include_bytes!("tile_producer.rs"),
-                include_bytes!("tile_raster.wgsl"),
+                policy_source(include_str!("tile_upload.rs")).as_bytes(),
+                policy_source(include_str!("tile_producer.rs")).as_bytes(),
+                policy_source(include_str!("tile_raster.wgsl")).as_bytes(),
             ],
         ),
         raster_and_receiver: hash(
             "mundus.shadow-atlas/native-reverse-z-raster-and-receiver/v1",
             &[
-                include_bytes!("tile_pipeline.rs"),
-                include_bytes!("tile_raster.wgsl"),
-                include_bytes!("tile_compact.wgsl"),
-                include_bytes!("tile_atlas_gpu.rs"),
-                include_bytes!("tile_receiver.rs"),
-                include_bytes!(concat!(
+                policy_source(include_str!("tile_pipeline.rs")).as_bytes(),
+                policy_source(include_str!("tile_raster.wgsl")).as_bytes(),
+                policy_source(include_str!("tile_compact.wgsl")).as_bytes(),
+                policy_source(include_str!("tile_atlas_gpu.rs")).as_bytes(),
+                policy_source(include_str!("tile_receiver.rs")).as_bytes(),
+                policy_source(include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../vendor/bevy_pbr/src/render/static_sun_tiles.wesl"
-                )),
+                )))
+                .as_bytes(),
                 &light.shadow_depth_bias.to_bits().to_le_bytes(),
                 &light.shadow_normal_bias.to_bits().to_le_bytes(),
             ],
@@ -575,9 +589,24 @@ fn raster_policy(light: &ExtractedDirectionalLight) -> RasterPolicy {
     }
 }
 
+// The compiled text recipe uses LF independently of Git checkout settings.
+// Authored asset digests and every other input still use the exact bytes.
+fn policy_source(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_recipe_bytes_match_across_checkout_line_endings() {
+        let lf = "input\nshader\n";
+        let crlf = "input\r\nshader\r\n";
+        assert_eq!(policy_source(crlf), lf);
+        assert_eq!(policy_source(lf), lf);
+        assert_eq!(policy_source("bare\rcharacter\r\n"), "bare\rcharacter\n");
+    }
 
     #[test]
     fn storage_and_readback_grants_are_independent_and_checked_for_overflow() {
