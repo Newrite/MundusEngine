@@ -239,6 +239,7 @@ pub(crate) struct ResidentSun {
 }
 
 struct Resident {
+    ray_spot: Option<Entity>,
     terrain: Option<Arc<crate::terrain::PageSource>>,
     terrain_draws: BTreeMap<Entity, RenderDrawAsset>,
     water_draws: Vec<RenderDrawAsset>,
@@ -452,6 +453,7 @@ enum LoadedRoom {
 #[derive(Resource)]
 pub struct Stream {
     pub(crate) ray_draw_allowance: Duration,
+    pub(crate) ray_spot_id: Option<String>,
     pub(crate) ray_environment: Option<crate::rtgi::environment::EnvironmentBudget>,
     author_trace: Option<authoring::Trace>,
     vfs: Arc<Vfs>,
@@ -518,6 +520,11 @@ impl Stream {
         })
     }
 
+    pub(crate) fn room_ray_spot(&self, space: &str) -> Option<(Entity, Entity)> {
+        let room = self.resident.get(space)?;
+        Some((room.root, room.ray_spot?))
+    }
+
     pub(crate) fn room_sun(&self, space: &str) -> Option<Entity> {
         self.resident.get(space)?.sun
     }
@@ -550,6 +557,7 @@ impl Stream {
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
             ray_environment: None,
+            ray_spot_id: None,
             ray_draw_allowance: Duration::ZERO,
             author_trace: None,
             vfs,
@@ -1221,6 +1229,7 @@ impl Stream {
                 terrain_draws: default(),
                 water_draws: default(),
                 coverage_ready: false,
+                ray_spot: None,
                 sun: None,
                 root,
                 layer: 1,
@@ -1949,6 +1958,7 @@ pub fn stream_spaces(
                         event = "install";
                         let mut water_draws = Vec::with_capacity(room.water.len());
                         let mut sun_entity = None;
+                        let mut ray_spot = None;
                         let root = commands
                             .spawn((Transform::default(), Visibility::default()))
                             .with_children(|parent| {
@@ -1967,6 +1977,9 @@ pub fn stream_spaces(
                                         environment::spotlight(spot),
                                         layers.clone(),
                                     ));
+                                    if stream.ray_spot_id.as_deref() == Some(spot.id.as_str()) {
+                                        ray_spot = Some(light.id());
+                                    }
                                     if spot.volumetric {
                                         light.insert(environment::AuthoredVolumetricSpot);
                                     }
@@ -2035,6 +2048,7 @@ pub fn stream_spaces(
                             water_draws,
                             coverage_ready: false,
                             sun: sun_entity,
+                            ray_spot,
                             root,
                             layer,
                             revision: load.revision,
@@ -2826,6 +2840,7 @@ mod tests {
             stream.resident.insert(
                 next.clone(),
                 Resident {
+                    ray_spot: None,
                     sun: None,
                     terrain: None,
                     terrain_draws: default(),

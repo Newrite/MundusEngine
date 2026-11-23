@@ -129,7 +129,7 @@ pub(super) fn suppress_replaced(
     let Some(v) = &published.volume else {
         return;
     };
-    if v.physical.matches(images.get(v.atlas)) {
+    if !published.rejected(v.generation) && v.physical.matches(images.get(v.atlas)) {
         return;
     }
     published.reject(v.generation);

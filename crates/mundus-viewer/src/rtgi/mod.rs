@@ -15,6 +15,7 @@ mod raster_binding;
 mod receiver;
 mod retire;
 mod scene;
+mod spot;
 pub(crate) mod timing;
 mod view;
 pub(crate) use view::Published;
@@ -63,6 +64,8 @@ pub(crate) struct Settings {
     rigid_albedo_material: Option<String>,
     receiver: Option<receiver::Settings>,
     direct_sun: Option<direct_sun::Settings>,
+    local_spot_id: Option<String>,
+    spot_source_probe: bool,
 }
 
 impl Default for Settings {
@@ -85,12 +88,24 @@ impl Default for Settings {
             rigid_albedo_material: None,
             receiver: None,
             direct_sun: None,
+            local_spot_id: None,
+            spot_source_probe: false,
         }
     }
 }
 
 impl Settings {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
+        if self.local_spot_id.as_ref().is_some_and(String::is_empty) {
+            return Err("ray_irradiance local_spot_id must name an authored light");
+        }
+        if self.spot_source_probe
+            && (self.local_spot_id.is_none() || !self.receiver.is_some_and(|r| {
+                r.hdr_deferred_probe && r.hdr_capture_phase_count.is_some_and(|n| n.get() == 8)
+            }))
+        {
+            return Err("spot source proof needs a selected light and eight deferred HDR phases");
+        }
         if self.direct_sun.is_some_and(|s| s.bytes().is_none()) {
             return Err("invalid ray_irradiance direct_sun receiver region or output byte budget");
         }
@@ -178,6 +193,7 @@ fn verify_device(
 
 #[derive(Clone, Debug)]
 struct Owner {
+    spot: Option<spot::Sample>,
     draws: Option<crate::stream::RayPageSet>,
     albedo: Option<albedo::Binding>,
     uncertain_caster: Option<usize>,
@@ -226,6 +242,7 @@ enum Coverage {
 
 #[derive(Resource)]
 struct Runtime {
+    spot: spot::State,
     material: Option<albedo::Selection>,
     vfs: Arc<Vfs>,
     packed_stamp: Arc<OnceLock<Option<[u8; 32]>>>,
@@ -246,6 +263,15 @@ pub(super) fn capture_phase_count(app: &App) -> Option<std::num::NonZeroUsize> {
 }
 
 pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
+    if let Some(id) = &settings.local_spot_id {
+        app.world_mut().resource_mut::<Stream>().ray_spot_id = Some(id.clone());
+        app.add_systems(PostUpdate, spot::track.before(drive));
+        app.sub_app_mut(RenderApp)
+            .add_systems(bevy::render::ExtractSchedule, spot::verify_extracted);
+    }
+    if settings.spot_source_probe {
+        spot::install_probe(app, &settings);
+    }
     if let Some(config) = settings.direct_sun {
         direct_sun::install(app, config);
     }
@@ -297,6 +323,7 @@ pub(super) fn install(app: &mut App, vfs: Arc<Vfs>, settings: Settings) {
     ))
     .init_resource::<exterior::Exterior>()
     .insert_resource(Runtime {
+        spot: spot::State::Absent,
         material,
         vfs,
         packed_stamp: Arc::default(),
@@ -377,6 +404,7 @@ fn drive(
         }
         .expect("only an admitted current owner can start a ray load")
     };
+    let (spot_available, spot) = rt.spot.selection();
     let draw_ready = authored.as_deref().is_none_or(|s| s.draw_ready);
     // Private assembly may start before raster confirmation. An active or
     // dispatchable job loses its owner immediately if readiness is withdrawn.
@@ -384,7 +412,9 @@ fn drive(
     let camera = eye
         .single()
         .ok()
-        .filter(|(_, l)| l.intersects(&layers) && admitted && (draw_ready || private))
+        .filter(|(_, l)| {
+            l.intersects(&layers) && spot_available && admitted && (draw_ready || private)
+        })
         .map(|(e, _)| e);
     let revision = stream.room_revision(&pilot.space);
     let page_material = exterior.ready.as_ref().and_then(|p| p.material);
@@ -406,6 +436,7 @@ fn drive(
         (Some(o), Some(e)) => {
             o.eye == e
                 && !published.rejected(rt.serial)
+                && o.spot == spot
                 && o.albedo == albedo
                 && o.uncertain_caster == uncertain_caster
                 && o.exterior_revision == exterior_revision
@@ -437,6 +468,7 @@ fn drive(
         if let Some(e) = camera {
             published.expected = Some(rt.serial);
             rt.owner = Some(Owner {
+                spot,
                 draws: paged.then(|| {
                     exterior
                         .ready

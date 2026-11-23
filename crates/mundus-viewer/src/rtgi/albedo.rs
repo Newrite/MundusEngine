@@ -507,6 +507,7 @@ mod tests {
             let probe = world.spawn_empty().id();
             let eye = world.spawn_empty().id();
             let owner = Owner {
+                spot: None,
                 draws: None,
                 albedo: Some(expected),
                 uncertain_caster: None,
