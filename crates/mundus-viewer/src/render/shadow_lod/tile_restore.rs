@@ -385,7 +385,7 @@ impl Restore {
             source: &proof.caster.source,
             identity: &working.plan.identity,
             grid: &working.plan.grid,
-            layers: working.atlas.settled_resident_count()?,
+            layers: working.required_layers(),
             atlas_bytes: working.plan.layout.bytes(),
         })
     }

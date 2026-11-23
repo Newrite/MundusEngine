@@ -15,7 +15,10 @@ use bevy::{
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use mundus_vfs::Vfs;
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 
 #[derive(SystemSet, Clone, Debug, Eq, Hash, PartialEq)]
 pub(in super::super) struct C2AtlasDemand;
@@ -89,7 +92,10 @@ pub(super) struct WorkingSet {
     write: DepthWrite,
     projection: Option<Projection>,
     wanted: Option<BTreeSet<TileCoord>>,
-    resident: BTreeSet<TileCoord>,
+    // Completion belongs to this atlas and source. The stamp ranks only
+    // off-demand victims and never grants receiver access.
+    resident: BTreeMap<TileCoord, NonZeroU64>,
+    retiring: Option<TileCoord>,
     revision: NonZeroU64,
     ready: bool,
     body: Option<Body>,
@@ -97,6 +103,10 @@ pub(super) struct WorkingSet {
     last_issue: Option<u32>,
     rejected: Option<&'static str>,
     reported_read_limit: bool,
+    body_reads: u64,
+    discarded_bodies: u64,
+    pressure_evictions: u64,
+    reader_wait_frames: u64,
     uploads: u64,
 }
 
@@ -119,6 +129,7 @@ impl Body {
 
 struct Write {
     tile: TileCoord,
+    demand_revision: NonZeroU64,
     app_frame: u32,
     job_id: Option<u64>,
     // The command must be moved to the native queue fence before publication.
@@ -145,7 +156,8 @@ impl WorkingSet {
             write,
             projection: None,
             wanted: None,
-            resident: BTreeSet::new(),
+            resident: BTreeMap::new(),
+            retiring: None,
             revision: NonZeroU64::MIN,
             ready: false,
             body: None,
@@ -153,12 +165,20 @@ impl WorkingSet {
             last_issue: None,
             rejected: None,
             reported_read_limit: false,
+            body_reads: 0,
+            discarded_bodies: 0,
+            pressure_evictions: 0,
+            reader_wait_frames: 0,
             uploads: 0,
         })
     }
 
     pub(super) fn current_revision(&self, view: View) -> Option<NonZeroU64> {
         (self.ready && self.projection == Some(view.projection)).then_some(self.revision)
+    }
+
+    pub(super) fn required_layers(&self) -> usize {
+        self.wanted.as_ref().map_or(0, BTreeSet::len)
     }
 
     pub(super) fn acknowledge_after_submit(&mut self) {
@@ -195,12 +215,17 @@ impl WorkingSet {
             || self
                 .wanted
                 .as_ref()
-                .is_some_and(|wanted| wanted.is_subset(&self.resident));
+                .is_some_and(|wanted| wanted.iter().all(|tile| self.resident.contains_key(tile)));
         let published = now_ready && !self.ready;
         self.ready = now_ready;
         if published {
             info!(texture = ?self.atlas.texture_id(), revision = self.revision.get(),
-                app_frame, occupied = self.resident.len(), capacity = self.plan.layout.layers(),
+                app_frame, occupied = self.required_layers(), resident_layers = self.resident.len(),
+                retained_layers = self.resident.len() - self.required_layers(),
+                capacity = self.plan.layout.layers(), body_reads = self.body_reads,
+                body_read_bytes = self.body_reads * self.plan.layer_bytes,
+                discarded_bodies = self.discarded_bodies, pressure_evictions = self.pressure_evictions,
+                reader_wait_frames = self.reader_wait_frames,
                 total_uploads = self.uploads, uploaded_bytes = self.uploads * self.plan.layer_bytes,
                 caster_raster_jobs = 0, bitwise_readbacks = 0,
                 "C2 packed shadow working set published");
@@ -248,20 +273,19 @@ impl WorkingSet {
             .checked_add(1)
             .ok_or("C2 atlas revision exhausted")?;
         self.ready = false;
-        if let Some(wanted) = &wanted {
-            let atlas = &mut self.atlas;
-            self.resident.retain(|tile| {
-                if wanted.contains(tile) {
-                    true
-                } else {
-                    atlas.retire(*tile);
-                    false
-                }
-            });
-        }
+        let (active, reused) = refresh_active(
+            &mut self.resident,
+            self.wanted.as_ref(),
+            wanted.as_ref(),
+            self.revision,
+        );
         info!(texture = ?self.atlas.texture_id(), revision = self.revision.get(),
             app_frame, demand_layers = ?wanted.as_ref().map(BTreeSet::len),
             resident_layers = self.resident.len(), capacity = self.plan.layout.layers(),
+            active_layers = active, retained_layers = self.resident.len() - active,
+            reused_layers = reused, missing_layers = wanted.as_ref().map_or(0, BTreeSet::len) - active,
+            body_reads = self.body_reads, body_read_bytes = self.body_reads * self.plan.layer_bytes,
+            pressure_evictions = self.pressure_evictions, reader_wait_frames = self.reader_wait_frames,
             "C2 packed shadow working set demand");
         self.wanted = wanted;
         Ok(())
@@ -276,6 +300,14 @@ impl WorkingSet {
         if rejected {
             return Err("C2 restored tile lost current coverage before its fence".into());
         }
+        if let Some(retired) = self.retiring
+            && self.atlas.has_free_layer()
+        {
+            self.retiring = None;
+            info!(texture = ?self.atlas.texture_id(), app_frame,
+                victim_x = retired.x, victim_y = retired.y,
+                "C2 packed shadow pressure retirement fence released");
+        }
         let Some(write) = self.pending.as_ref() else {
             return Ok(());
         };
@@ -283,18 +315,21 @@ impl WorkingSet {
             return Ok(());
         };
         let write = self.pending.take().expect("published C2 write");
-        let retained = self
+        let active = self
             .wanted
             .as_ref()
-            .is_none_or(|wanted| wanted.contains(&write.tile));
-        if retained {
-            self.resident.insert(write.tile);
+            .is_some_and(|wanted| wanted.contains(&write.tile));
+        let last_use = if active {
+            self.revision
         } else {
-            self.atlas.retire(write.tile);
-        }
+            write.demand_revision
+        };
+        self.resident.insert(write.tile, last_use);
         info!(texture = ?self.atlas.texture_id(), tile_x = write.tile.x, tile_y = write.tile.y,
             layer = layer.layer, issued_frame = write.app_frame, fence_frame = app_frame,
-            job_id = ?write.job_id, retained, "C2 packed shadow layer completed");
+            job_id = ?write.job_id, retained = true, active, resident_layers = self.resident.len(),
+            issued_revision = write.demand_revision.get(), demand_revision = self.revision.get(),
+            "C2 packed shadow layer completed");
         Ok(())
     }
 
@@ -302,7 +337,7 @@ impl WorkingSet {
         if self.pending.is_some() || self.last_issue == Some(app_frame) {
             return Ok(());
         }
-        let Some(Body::Buffered(tile, bytes)) = self.body.as_ref() else {
+        let Some(Body::Buffered(tile, _)) = self.body.as_ref() else {
             return Ok(());
         };
         if self
@@ -311,9 +346,16 @@ impl WorkingSet {
             .is_none_or(|wanted| !wanted.contains(tile))
         {
             self.body = None;
+            self.discarded_bodies += 1;
             return Ok(());
         }
         let tile = *tile;
+        if !self.make_room(tile, app_frame) {
+            return Ok(());
+        }
+        let Some(Body::Buffered(_, bytes)) = self.body.as_ref() else {
+            unreachable!("admission does not change the buffered body");
+        };
         let job_id = next_restore_job(capture);
         let Some(encoded) = encode_native(
             &self.plan,
@@ -330,6 +372,7 @@ impl WorkingSet {
         self.body = None;
         self.pending = Some(Write {
             tile,
+            demand_revision: self.revision,
             app_frame,
             job_id,
             encoded: Some(encoded),
@@ -338,17 +381,48 @@ impl WorkingSet {
         self.uploads += 1;
         info!(texture = ?self.atlas.texture_id(), tile_x = tile.x, tile_y = tile.y, app_frame,
             job_id = ?job_id, upload_bytes = self.plan.layer_bytes,
+            in_flight = 1, resident_layers = self.resident.len(),
             depth_pixels = self.plan.layer_bytes / 4, "C2 packed shadow layer encoded");
         Ok(())
+    }
+
+    fn make_room(&mut self, tile: TileCoord, app_frame: u32) -> bool {
+        if self.atlas.has_free_layer() {
+            return true;
+        }
+        if self.retiring.is_some() {
+            self.reader_wait_frames += 1;
+            return false;
+        }
+        let wanted = self
+            .wanted
+            .as_ref()
+            .expect("a current body needs an accepted demand");
+        let Some(victim) = pressure_victim(&self.resident, wanted) else {
+            return false;
+        };
+        self.atlas.retire(victim);
+        self.resident.remove(&victim);
+        self.pressure_evictions += 1;
+        let waiting_for_reader = !self.atlas.has_free_layer();
+        if waiting_for_reader {
+            self.retiring = Some(victim);
+            self.reader_wait_frames += 1;
+        }
+        info!(texture = ?self.atlas.texture_id(), app_frame,
+            tile_x = tile.x, tile_y = tile.y, victim_x = victim.x, victim_y = victim.y,
+            resident_layers = self.resident.len(), waiting_for_reader,
+            "C2 packed shadow layer evicted under pressure");
+        !waiting_for_reader
     }
 
     fn start_read(&mut self, derived: &Vfs, app_frame: u32) {
         let queued = self.pending.as_ref().map(|write| write.tile);
         let Some(tile) = self.wanted.as_ref().and_then(|wanted| {
             wanted
-                .difference(&self.resident)
+                .iter()
                 .copied()
-                .find(|tile| Some(*tile) != queued)
+                .find(|tile| Some(*tile) != queued && !self.resident.contains_key(tile))
         }) else {
             return;
         };
@@ -365,6 +439,7 @@ impl WorkingSet {
         // Charge before initiating I/O. A turn may discard the result, but it
         // may already have been read and is never refunded.
         self.plan.remaining_read = remaining;
+        self.body_reads += 1;
         let record = self.plan.atlas_record.clone();
         let vfs = derived.clone();
         let task = IoTaskPool::get().spawn(async move {
@@ -376,6 +451,37 @@ impl WorkingSet {
         });
         self.body = Some(Body::Reading(tile, task));
     }
+}
+
+fn refresh_active(
+    resident: &mut BTreeMap<TileCoord, NonZeroU64>,
+    previous: Option<&BTreeSet<TileCoord>>,
+    wanted: Option<&BTreeSet<TileCoord>>,
+    revision: NonZeroU64,
+) -> (usize, usize) {
+    let mut active = 0;
+    let mut reused = 0;
+    for tile in wanted.into_iter().flatten() {
+        if let Some(last_used) = resident.get_mut(tile) {
+            *last_used = revision;
+            active += 1;
+            reused += usize::from(previous.is_none_or(|previous| !previous.contains(tile)));
+        }
+    }
+    (active, reused)
+}
+
+fn pressure_victim(
+    resident: &BTreeMap<TileCoord, NonZeroU64>,
+    wanted: &BTreeSet<TileCoord>,
+) -> Option<TileCoord> {
+    // This visits at most the admitted physical slot count. Ties are resolved
+    // in world tile order, independently of completion or hash order.
+    resident
+        .iter()
+        .filter(|(tile, _)| !wanted.contains(*tile))
+        .min_by_key(|(_, last_used)| **last_used)
+        .map(|(&tile, _)| tile)
 }
 
 fn occupied<Id: Copy + Ord>(
@@ -403,8 +509,11 @@ fn occupied<Id: Copy + Ord>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::shadow_lod::tile_coverage::{TileGrid, WorldBounds};
-    use std::sync::Arc;
+    use crate::render::shadow_lod::{
+        tile_atlas::{AtlasLayout, LightDepthRange, StageUnavailable, TileAtlas},
+        tile_coverage::{TileGrid, WorldBounds},
+    };
+    use std::{sync::Arc, time::Duration};
 
     #[test]
     fn working_set_counts_only_certified_occupied_rows_and_never_truncates() {
@@ -434,5 +543,98 @@ mod tests {
         assert_eq!(occupied(&footprint, &coverage, 1), None);
         coverage.invalidate_source();
         assert_eq!(occupied(&footprint, &coverage, 3), None);
+    }
+
+    #[test]
+    fn warm_coastal_turn_reuses_off_demand_layers_and_replaces_only_pressure_deficit() {
+        let tiles = |range: std::ops::Range<i32>| range.map(|x| TileCoord { x, y: 0 });
+        let west: BTreeSet<_> = tiles(0..216).collect();
+        let east: BTreeSet<_> = tiles(161..271).collect();
+        let old = NonZeroU64::MIN;
+        let east_revision = old.checked_add(1).unwrap();
+        let west_again = east_revision.checked_add(1).unwrap();
+        let mut resident: BTreeMap<_, _> = west.iter().map(|&tile| (tile, old)).collect();
+
+        assert_eq!(
+            refresh_active(&mut resident, Some(&west), Some(&east), east_revision),
+            (55, 0),
+        );
+        assert_eq!(resident.len(), 216);
+
+        let mut replaced = 0;
+        for tile in east.difference(&west).copied() {
+            if resident.len() == 256 {
+                let victim = pressure_victim(&resident, &east).unwrap();
+                assert!(!east.contains(&victim));
+                resident.remove(&victim);
+                replaced += 1;
+            }
+            resident.insert(tile, east_revision);
+        }
+        assert_eq!(replaced, 15);
+        assert_eq!(resident.len(), 256);
+        assert_eq!(
+            refresh_active(&mut resident, Some(&east), Some(&west), west_again),
+            (201, 146),
+        );
+        assert!(east.iter().all(|tile| resident.contains_key(tile)));
+    }
+
+    #[test]
+    fn pressure_uses_an_off_demand_slot_only_after_its_reader_retires() {
+        let grid = Arc::new(TileGrid::new([0., 0., -1.], 1., 16, 64).unwrap());
+        let mut coverage = TilePages::for_packed_depth(3, 64, grid.clone(), 3, 512);
+        let [old, shared, next] = [0, 1, 2].map(|x| TileCoord { x, y: 0 });
+        for (id, tile) in [old, shared, next].into_iter().enumerate() {
+            let x = 8. + 16. * f64::from(tile.x);
+            coverage
+                .set_bounded_page(
+                    id,
+                    WorldBounds::new([x, 8., -1.], [x + 1., 9., 1.]).unwrap(),
+                    false,
+                )
+                .unwrap();
+        }
+        coverage.finish_catalog().unwrap();
+        let layout = AtlasLayout::new(16, 3, 2, 1 << 20).unwrap();
+        let mut atlas = TileAtlas::new(grid.clone(), layout, 512).unwrap();
+        let reserve = |atlas: &mut TileAtlas, tile| {
+            let mut remaining = Duration::ZERO;
+            atlas.reserve(
+                tile,
+                LightDepthRange::new(-20., 20.).unwrap(),
+                &coverage,
+                None,
+                &mut remaining,
+            )
+        };
+        let shared_stage = reserve(&mut atlas, shared).unwrap();
+        assert!(atlas.acknowledge(shared_stage, &coverage, true));
+        let old_stage = reserve(&mut atlas, old).unwrap();
+        let old_layer = old_stage.layer();
+        let current = grid.receiver_footprint(&[[24., 8., 0.]], 1.).unwrap();
+        // A completed current footprint remains readable while an unrelated
+        // upload from the previous view still owns its own slot.
+        assert!(atlas.receiver_table(&current, 3, &coverage, 8).is_some());
+        assert!(atlas.acknowledge(old_stage, &coverage, true));
+        let old_view = grid.receiver_footprint(&[[8., 8., 0.]], 1.).unwrap();
+        assert!(atlas.receiver_table(&old_view, 3, &coverage, 9).is_some());
+
+        let epoch = NonZeroU64::MIN;
+        let resident = BTreeMap::from([(old, epoch), (shared, epoch)]);
+        let wanted = BTreeSet::from([shared, next]);
+        assert_eq!(pressure_victim(&resident, &wanted), Some(old));
+        atlas.retire(old);
+        assert!(!atlas.has_free_layer());
+        atlas.retire_completed(8);
+        assert!(matches!(
+            reserve(&mut atlas, next),
+            Err(StageUnavailable::AtlasFull)
+        ));
+        atlas.retire_completed(9);
+        let load = reserve(&mut atlas, next).unwrap();
+        assert_eq!(load.layer(), old_layer);
+        assert!(atlas.receiver_table(&current, 3, &coverage, 10).is_some());
+        assert!(atlas.receiver_table(&old_view, 3, &coverage, 10).is_none());
     }
 }
