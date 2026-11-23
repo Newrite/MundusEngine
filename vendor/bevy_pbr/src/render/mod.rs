@@ -13,9 +13,9 @@ mod spot_shadow_fade;
 pub(crate) mod skin;
 
 pub use directional_shadow_source::{
-    offer_static_shadow_depth, static_shadow_depth_queued, withdraw_static_shadow_depth,
-    CoveredShadowCasters,
-    StaticShadowDepthGeneration, StaticShadowSeed,
+    offer_static_shadow_depth, offer_static_shadow_depths, static_shadow_depth_queued,
+    withdraw_static_shadow_depth, CoveredShadowCasters, StaticShadowDepthGeneration, StaticShadowSeed,
+    StaticShadowViewOffer,
 };
 pub use fog::*;
 pub use gpu_preprocess::*;

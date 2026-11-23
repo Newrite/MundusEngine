@@ -8,7 +8,7 @@ use crate::{
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
 use bevy_math::Vec3;
-use bevy_platform::collections::HashMap;
+use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     camera::ExtractedCamera,
     render_phase::{TrackedRenderPass, ViewBinnedRenderPhases},
@@ -32,7 +32,7 @@ pub struct StaticShadowDepthGeneration {
     pub rays: [u32; 3],
 }
 
-/// A ready seed for one exact direct C3 attachment. Its bind group must
+/// A ready seed for one exact direct C2 or C3 attachment. Its bind group must
 /// retain the completed source and immutable per-view resolve data.
 /// The seed pipeline writes reverse-Z depth with no color output.
 pub struct StaticShadowSeed {
@@ -48,7 +48,8 @@ impl StaticShadowSeed {
         let Some(eye) = world.get::<ExtractedView>(camera) else {
             return false;
         };
-        self.view.retained.subview_index == 3
+        let cascade = self.view.retained.subview_index;
+        matches!(cascade, 2 | 3)
             && !self.covered.is_empty()
             && self.view.retained.auxiliary_entity == Some(eye.retained_view_entity.main_entity)
             && eye.retained_view_entity.auxiliary_entity.is_none()
@@ -73,8 +74,9 @@ impl StaticShadowSeed {
             && ShadowOverlayView::current(world, self.view.view).as_ref() == Some(&self.view)
             && matches!(
                 world.get::<LightEntity>(self.view.view),
-                Some(LightEntity::Directional { light_entity, cascade_index: 3 })
-                    if world.get::<ExtractedDirectionalLight>(*light_entity)
+                Some(LightEntity::Directional { light_entity, cascade_index })
+                    if *cascade_index == cascade as usize
+                        && world.get::<ExtractedDirectionalLight>(*light_entity)
                         .is_some_and(|light| light.shadow_maps_enabled
                             && light.soft_shadow_size.unwrap_or_default() == 0.
                             && (light.transform.rotation() * Vec3::NEG_Z).to_array().map(f32::to_bits) == rays)
@@ -97,19 +99,100 @@ pub struct StaticShadowPlans {
 
 struct PlanSet {
     frame: u32,
-    generation: StaticShadowDepthGeneration,
-    views: HashMap<Entity, StaticShadowSeed>,
+    views: HashMap<Entity, (StaticShadowSeed, StaticShadowDepthGeneration)>,
 }
 
-/// Offer a complete source before QueueMeshes, normally from PrepareViews.
-/// The primary and optional linked planar C3 consume the same completed
-/// atlas generation. Finish buffer updates and approval before this call.
-/// An absent or rejected offer queues stock coverage.
+/// The completed depth generation and resolve for one physical shadow view.
+pub struct StaticShadowViewOffer {
+    pub camera: Entity,
+    pub generation: StaticShadowDepthGeneration,
+    pub seed: StaticShadowSeed,
+}
+
+impl StaticShadowViewOffer {
+    fn matches(&self, world: &World, primary_camera: Entity, frame: u32) -> bool {
+        self.seed.view.frame == frame
+            && self.generation.atlas != self.seed.view.stock_texture
+            && self
+                .seed
+                .matches_view(world, self.camera, self.generation.rays)
+            && (self.camera == primary_camera
+                || linked_planar_camera(world, primary_camera, self.camera))
+    }
+}
+
+fn linked_planar_camera(world: &World, primary: Entity, mirror: Entity) -> bool {
+    let Some(link) = world
+        .get::<PlanarWaterReceiver>(primary)
+        .map(|receiver| receiver.0)
+    else {
+        return false;
+    };
+    let target = |camera| {
+        world
+            .get::<ExtractedCamera>(camera)
+            .and_then(crate::opaque_snapshot::eye_target)
+    };
+    let owner = |camera| {
+        let view = world.get::<ExtractedView>(camera)?.retained_view_entity;
+        view.auxiliary_entity
+            .is_none()
+            .then_some(view.main_entity.id())
+    };
+    mirror != primary
+        && world
+            .get::<PlanarWaterCapture>(mirror)
+            .is_some_and(|capture| capture.0 == link)
+        && link.plane_height.is_finite()
+        && link.eye != link.mirror
+        && owner(primary) == Some(link.eye)
+        && owner(mirror) == Some(link.mirror)
+        && target(primary) == Some(link.eye_target)
+        && target(mirror) == Some(crate::WaterEyeTarget::Image(link.mirror_target))
+}
+
+/// Offer the complete C2 and C3 sources for a primary camera and its linked
+/// planar camera in one call before QueueMeshes. Each physical view owns its
+/// own generation. A missing, rejected or conflicting view queues stock.
+/// The producer owns mesh/material freshness and completed generation lifetime
+/// through recording. Returns the admitted physical shadow views for this frame.
+pub fn offer_static_shadow_depths(
+    world: &mut World,
+    primary_camera: Entity,
+    offers: impl IntoIterator<Item = StaticShadowViewOffer>,
+) -> Vec<Entity> {
+    let Some(frame) = replace_offer(world, primary_camera) else {
+        return Vec::new();
+    };
+    let views = collect_view_offers(offers.into_iter().filter_map(|offer| {
+        offer
+            .matches(world, primary_camera, frame)
+            .then_some((offer.seed.view.view, (offer.seed, offer.generation)))
+    }));
+    let mut accepted: Vec<_> = views.keys().copied().collect();
+    accepted.sort_unstable();
+    publish_offer(world, frame, views);
+    accepted
+}
+
+fn collect_view_offers<T>(offers: impl Iterator<Item = (Entity, T)>) -> HashMap<Entity, T> {
+    let mut views = HashMap::new();
+    let mut conflicting = HashSet::new();
+    for (view, offer) in offers {
+        if !conflicting.contains(&view) && views.insert(view, offer).is_some() {
+            views.remove(&view);
+            conflicting.insert(view);
+        }
+    }
+    views
+}
+
+/// Offer a single C3 source for the primary and optionally its linked planar
+/// camera. The pair shares a generation and is admitted or rejected together.
 ///
 /// The producer owns mesh/material freshness, complete fallback for every
 /// omitted caster, and content/texture generations until recording.
-/// queue_shadows alone moves this request into the renderable plan, so a
-/// newer request cannot alter the depth source of an already filtered phase.
+/// QueueMeshes commits the whole frame's offer before filtering any phase.
 pub fn offer_static_shadow_depth(
     world: &mut World,
     generation: StaticShadowDepthGeneration,
@@ -117,56 +200,54 @@ pub fn offer_static_shadow_depth(
     primary: StaticShadowSeed,
     mirror: Option<(Entity, StaticShadowSeed)>,
 ) -> bool {
-    if !withdraw_static_shadow_depth(world) {
+    let Some(frame) = replace_offer(world, primary_camera) else {
+        return false;
+    };
+    if primary.view.retained.subview_index != 3
+        || mirror.as_ref().is_some_and(|(camera, seed)| {
+            *camera == primary_camera
+                || seed.view.retained.subview_index != 3
+                || seed.view.retained.main_entity != primary.view.retained.main_entity
+                || seed.view.view == primary.view.view
+        })
+    {
         return false;
     }
-    let frame = primary.view.frame;
-    let valid_primary = primary.matches_view(world, primary_camera, generation.rays)
-        && world.get::<PlanarWaterCapture>(primary_camera).is_none()
-        && generation.atlas != primary.view.stock_texture;
-    let valid_mirror = mirror.as_ref().is_none_or(|(camera, seed)| {
-        let target = |camera| {
-            world
-                .get::<ExtractedCamera>(camera)
-                .and_then(crate::opaque_snapshot::eye_target)
-        };
-        let link = world
-            .get::<PlanarWaterReceiver>(primary_camera)
-            .map(|receiver| receiver.0);
-        let capture = world
-            .get::<PlanarWaterCapture>(*camera)
-            .map(|capture| capture.0);
-        *camera != primary_camera
-            && link.is_some_and(|link| {
-                capture == Some(link)
-                    && link.plane_height.is_finite()
-                    && link.eye != link.mirror
-                    && target(primary_camera) == Some(link.eye_target)
-                    && target(*camera) == Some(crate::WaterEyeTarget::Image(link.mirror_target))
-                    && primary.view.retained.auxiliary_entity.map(|eye| eye.id()) == Some(link.eye)
-                    && seed.view.retained.auxiliary_entity.map(|eye| eye.id()) == Some(link.mirror)
-            })
-            && seed.view.retained.main_entity == primary.view.retained.main_entity
-            && seed.view.frame == frame
-            && seed.view.view != primary.view.view
-            && generation.atlas != seed.view.stock_texture
-            && seed.matches_view(world, *camera, generation.rays)
-    });
-    if !valid_primary || !valid_mirror {
-        return false;
-    }
-    let mut plans = world.resource_mut::<StaticShadowPlans>();
     let mut views = HashMap::new();
-    views.insert(primary.view.view, primary);
-    if let Some((_, mirror)) = mirror {
-        views.insert(mirror.view.view, mirror);
+    for (camera, seed) in [Some((primary_camera, primary)), mirror]
+        .into_iter()
+        .flatten()
+    {
+        let offer = StaticShadowViewOffer {
+            camera,
+            generation,
+            seed,
+        };
+        if !offer.matches(world, primary_camera, frame) {
+            return false;
+        }
+        views.insert(offer.seed.view.view, (offer.seed, offer.generation));
     }
-    plans.pending = Some(PlanSet {
-        frame,
-        generation,
-        views,
-    });
+    publish_offer(world, frame, views);
     true
+}
+
+fn replace_offer(world: &mut World, primary_camera: Entity) -> Option<u32> {
+    if !withdraw_static_shadow_depth(world)
+        || world.get::<PlanarWaterCapture>(primary_camera).is_some()
+    {
+        return None;
+    }
+    Some(world.resource::<FrameCount>().0)
+}
+
+fn publish_offer(
+    world: &mut World,
+    frame: u32,
+    views: HashMap<Entity, (StaticShadowSeed, StaticShadowDepthGeneration)>,
+) {
+    world.resource_mut::<StaticShadowPlans>().pending =
+        (!views.is_empty()).then_some(PlanSet { frame, views });
 }
 
 /// Clear the current pre-queue offer, including when its producer has revoked
@@ -277,7 +358,8 @@ pub(super) fn queued_seed(
         .queued
         .as_ref()
         .filter(|plans| plans.frame == frame)?;
-    Some((queued.views.get(&view)?, queued.generation))
+    let (seed, generation) = queued.views.get(&view)?;
+    Some((seed, *generation))
 }
 
 #[cfg(test)]
@@ -287,14 +369,8 @@ mod tests {
     #[test]
     fn static_shadow_queue_never_reuses_a_previous_frame_offer() {
         let mut plans = StaticShadowPlans::default();
-        let generation = StaticShadowDepthGeneration {
-            revision: NonZeroU64::MIN,
-            atlas: TextureId::new(),
-            rays: [0; 3],
-        };
         let offer = |frame| PlanSet {
             frame,
-            generation,
             views: HashMap::new(),
         };
         plans.pending = Some(offer(8));
@@ -305,11 +381,35 @@ mod tests {
         assert!(plans.queued.is_none());
         plans.pending = Some(offer(11));
         begin_queue(&mut plans, 11);
-        assert_eq!(plans.queued.as_ref().unwrap().generation, generation);
+        assert_eq!(plans.queued.as_ref().unwrap().frame, 11);
         begin_queue(&mut plans, 11);
-        assert_eq!(plans.queued.as_ref().unwrap().generation, generation);
+        assert_eq!(plans.queued.as_ref().unwrap().frame, 11);
         begin_queue(&mut plans, 12);
         assert!(plans.queued.is_none());
+    }
+
+    #[test]
+    fn conflicting_c2_offers_keep_the_independent_c3_generation() {
+        let mut world = World::new();
+        let c2 = world.spawn_empty().id();
+        let c3 = world.spawn_empty().id();
+        let generation = |revision| StaticShadowDepthGeneration {
+            revision: NonZeroU64::new(revision).unwrap(),
+            atlas: TextureId::new(),
+            rays: [0; 3],
+        };
+        let c3_generation = generation(3);
+        let views = collect_view_offers(
+            [
+                (c2, generation(1)),
+                (c3, c3_generation),
+                (c2, generation(2)),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(views.len(), 1);
+        assert_eq!(views.get(&c3), Some(&c3_generation));
+        assert!(!views.contains_key(&c2));
     }
 
     #[test]

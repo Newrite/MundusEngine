@@ -2957,10 +2957,11 @@ pub fn queue_shadows(
             }
         }
         if ready.is_some() || restored_visible != 0 {
+            let cascade = extracted_view_light.retained_view_entity.subview_index;
             tracing::debug!(frame = frame.0, view = ?view_entity,
                 retained = ?extracted_view_light.retained_view_entity,
                 generation = ?ready.map(|(_, generation)| generation.revision),
-                removed_binned, skipped, restored_visible, "directional C3 source queue");
+                removed_binned, skipped, restored_visible, "directional C{cascade} source queue");
         }
     }
     static_coverage.finish();
@@ -3403,10 +3404,11 @@ fn view_shadow_pass<const IS_LATE: bool>(
             counts.draws, counts.raw_accesses, result.is_ok(), counts.pipeline_sets, counts.direct_draws, counts.direct_order);
     }
     if let Some((seed, generation)) = static_depth {
+        let cascade = seed.view.retained.subview_index;
         tracing::debug!(frame = seed.view.frame, view = ?view_light_entity, layer = seed.view.layer,
             ?generation, tiles = seed.tiles.get(), coverage_groups = seed.covered.len(),
             residual_draws = ?counts.as_ref().map(|counts| counts.draws), complete = result.is_ok(),
-            "recorded static depth and directional C3 residual");
+            "recorded static depth and directional C{cascade} residual");
     }
     if let Err(err) = &result {
         error!("Error encountered while rendering the shadow phase {err:?}");
