@@ -1,11 +1,13 @@
 """Check same-frame spot admission, D32 backing and receiver pixels for matched native holds."""
 
 import argparse
+from itertools import groupby
 import json
 import math
 import re
 from pathlib import Path
 from statistics import median
+from typing import NamedTuple
 
 from PIL import Image
 
@@ -16,6 +18,9 @@ CONTROLS = {"west_lit": -5.65, "west_blocked": -4, "off_cone": 0,
             "east_blocked": 4, "east_lit": 5.65}
 ENTITY = r"\d+v\d+"
 SELECTED_LIGHT = re.compile(r'\("room-a", (' + ENTITY + r'), (' + ENTITY + r'), "(west|east)"\)')
+FADE = re.compile(
+    r"\((" + ENTITY + r"), (true|false), (\d+), (?:None|Some\((\d+)\))\)"
+)
 PREPARED_LIGHT = re.compile(r"\blight=Some\(MainEntity\((" + ENTITY + r")\)\)")
 ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -151,12 +156,101 @@ def validate(directory):
     return report
 
 
+class FadeSample(NamedTuple):
+    frame: int
+    root: str | None
+    entity: str | None
+    name: str | None
+    desired: bool
+    weight: int
+    completed: int | None
+    has_view: bool
+
+
+def validate_fade(log):
+    lines = ESCAPES.sub("", log.read_text(encoding="utf-8-sig")).splitlines()
+    states = []
+    prepared = {}
+    backing_frames = set()
+    for line in lines:
+        if "authored spot stock shadow backing" in line:
+            backing_frames.add(integer(line, "frame"))
+        elif "authored spot stock shadow prepared pass" in line:
+            frame = integer(line, "frame")
+            light = PREPARED_LIGHT.search(line)
+            require(light, f"{log}: prepared pass has no light at frame {frame}")
+            prepared.setdefault(frame, []).append(light[1])
+        elif "authored spot shadow selection" in line:
+            frame = integer(line, "frame")
+            owners = SELECTED_LIGHT.findall(line)
+            fades = FADE.findall(line)
+            has_view = "view_receipt=[]" not in line
+            require(len(owners) == len(fades) <= 1,
+                    f"{log}: expected one or zero fading maps in frame {frame}")
+            require(integer(line, "active_plane_bytes") == PLANE_BYTES * len(owners),
+                    f"{log}: fading map lost its depth charge in frame {frame}")
+            if not fades:
+                states.append(FadeSample(frame, None, None, None, False, 0, None, has_view))
+                continue
+            root, entity, name = owners[0]
+            actor, desired, weight, completed = fades[0]
+            require(actor == entity and 0 <= int(weight) <= 255,
+                    f"{log}: detached fade state in frame {frame}")
+            states.append(FadeSample(frame, root, entity, name, desired == "true", int(weight),
+                                     int(completed) if completed else None, has_view))
+
+    groups = [list(samples) for _, samples in groupby(states, key=lambda state: state.entity)]
+    for former, latter in zip(groups, groups[1:]):
+        old, new = former[0], latter[0]
+        if (old.name, new.name, new.root, new.weight, new.completed) != (
+            "west", "east", old.root, 0, None
+        ):
+            continue
+        retiring = [state for state in former if not state.desired]
+        if not any(state.desired and state.weight == 255 for state in former):
+            continue
+        if not any(0 < state.weight < 255 for state in retiring):
+            continue
+        full = next((i for i, state in enumerate(latter) if state.weight == 255), None)
+        if full is None:
+            continue
+        incoming = latter[:full + 1]
+        if not any(0 < state.weight < 255 for state in incoming):
+            continue
+        down = [state.weight for state in retiring]
+        up = [state.weight for state in incoming]
+        require(down == sorted(down, reverse=True) and up == sorted(up),
+                f"{log}: visible weight reversed during the measured handoff")
+        require(all(state.desired and (state.weight == 0 or state.completed is not None)
+                    for state in incoming),
+                f"{log}: pending or retiring shadow gained visibility")
+        require(all(prepared.get(state.frame) == [state.entity] for state in retiring + incoming),
+                f"{log}: handoff lacks a matching per-frame prepared pass")
+        negative = next((state.frame for state in states if state.frame > incoming[-1].frame
+                         and state.entity is None and state.has_view
+                         and state.frame in backing_frames and state.frame not in prepared), None)
+        require(negative is not None, f"{log}: missing a later rendered view with zero spot maps")
+        return {
+            "outgoing": {"light": old.entity, "weights": down},
+            "incoming": {"light": new.entity, "weights": up},
+            "room_root": old.root,
+            "handoff_frame": new.frame,
+            "later_empty_view_frame": negative,
+        }
+    raise ValueError(f"{log}: no complete same-room west-to-east fade and empty-view control")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path,
+    parser.add_argument("directory", type=Path, nargs="?",
                         help="same-build captures named {left,right}-{zero,one,two}.{png,log}")
+    parser.add_argument("--fade-log", type=Path,
+                        help="single-room west-to-east run followed by the backwards control")
     args = parser.parse_args()
+    if (args.directory is None) == (args.fade_log is None):
+        parser.error("provide a capture directory or --fade-log")
     try:
-        print(json.dumps(validate(args.directory), indent=2))
+        result = validate_fade(args.fade_log) if args.fade_log else validate(args.directory)
+        print(json.dumps(result, indent=2))
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
