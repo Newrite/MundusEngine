@@ -31,7 +31,7 @@ def ulp16(x):
     return y-x
 
 
-def samples(path, gain, expected, generation=None, accepted=None):
+def samples(path, gain, expected, generation=None, accepted=None, unknown_boxes=0):
     jobs, published, ready, hdr, probe = {}, set(), set(), {}, {}
     fields_seen = set()
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -41,7 +41,8 @@ def samples(path, gain, expected, generation=None, accepted=None):
         if "ray_irradiance receiver_region " in line:
             fields_seen.add((tuple(json.loads(f["field_min"])), tuple(json.loads(f["field_max"]))))
         elif "ray_irradiance gpu " in line and (
-            f["space"] == "wall" and f["unknown_boxes"] == f["grass_boxes"] == f["terrain_hits"] == "0"
+            f["space"] == "wall" and f["unknown_boxes"] == str(unknown_boxes)
+            and f["grass_boxes"] == f["terrain_hits"] == "0"
             and min(int(f[k]) for k in ("rigid_known", "sun_visible", "sun_occluded", "covered_lobes")) > 0
             and int(f["primary_rays"]) == expected["primary_rays"] and float(f["trace_us"]) > 0
         ):
@@ -116,8 +117,9 @@ def samples(path, gain, expected, generation=None, accepted=None):
     return {k: next(iter(s)) for k,s in phases.items()}
 
 
-def series(directory, physical):
-    a,b,bb,aa = [samples(directory/f"{arm}.log",gain,physical) for arm,gain in zip(ARMS,(0,1,1,0))]
+def series(directory, physical, unknown_boxes=0):
+    a,b,bb,aa = [samples(directory/f"{arm}.log",gain,physical,unknown_boxes=unknown_boxes)
+                 for arm,gain in zip(ARMS,(0,1,1,0))]
     need(a == aa and b == bb and a.keys()==b.keys(), f"{directory}: repeats or registered phases differ")
     result = {}
     for key,(job,r,o) in a.items():

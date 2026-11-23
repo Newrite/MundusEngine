@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import shutil
+import struct
 
 from wall_geometry import CONFIG, ROOT, SOURCE, add, intersect, linear, lobe_samples, normalize, scene_boxes
 
@@ -14,7 +15,30 @@ BRANCH_DIGEST = "90c86a855d9151d84657079b4f54775e2812aa275885676fa06f6ea5a78085b
 PLACEMENTS = {"clear": [12.4, 4, 4], "crossing": [26, 4, 12.25]}
 
 
-def predict(index, scene, config, field, actor):
+def f32(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def outward(value, upward):
+    rounded = f32(value)
+    if rounded == 0:
+        bits = 1 if upward else 0x80000001
+    else:
+        bits, = struct.unpack("<I", struct.pack("<f", rounded))
+        bits += 1 if (rounded > 0) == upward else -1
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def padded_actor(mesh, pose):
+    if pose["rotation"] != [0, 0, 0, 1]:
+        raise ValueError("native wall control expects an axis-aligned actor")
+    position = list(map(f32, pose["translation"]))
+    pad = 64 * mesh["skin"]["joint_count"] * (2**-23 * math.hypot(*position) + 2**-126)
+    return [[f32(o + outward(f32(lo) - pad, False)), f32(o + outward(f32(hi) + pad, True))]
+            for o, lo, hi in zip(position, mesh["bounds"]["min"], mesh["bounds"]["max"])]
+
+
+def predict(index, scene, config, world, field, actor):
     bases, boxes = scene_boxes(index, scene)
     sun = normalize([-x for x in scene["sun"]["direction"]])
 
@@ -26,10 +50,18 @@ def predict(index, scene, config, field, actor):
     def intersects_segment(origin, ray, distance):
         if actor is None:
             return False
-        if all(low <= value <= high for value, (low, high) in zip(origin, actor)):
-            return True
-        hit = intersect(origin, ray, actor)
-        return hit is not None and hit[0] <= distance
+        near, far = 0, distance
+        for o, d, (lo, hi) in zip(origin, ray, actor):
+            if d == 0:
+                if not lo <= o <= hi:
+                    return False
+            else:
+                a, b = sorted(((lo - o) / d, (hi - o) / d))
+                near, far = max(near, a), min(far, b)
+        return near <= far
+
+    def exit_at(origin, ray, region):
+        return min((bounds[d > 0] - p) / d for p, d, bounds in zip(origin, ray, region) if d != 0)
 
     known = unknown = term = 0
     for origin, ray, weight in lobe_samples([18.5, 3, 4], field, config["grid"], config["rays_per_probe"]):
@@ -39,7 +71,9 @@ def predict(index, scene, config, field, actor):
         point = add(add(origin, ray, hit[0]), [-1, 0, 0], 0.002)
         if first(point, sun) is not None:
             continue
-        limit = min((bounds[d > 0] - p) / d for p, d, bounds in zip(point, sun, field))
+        limit = exit_at(point, sun, field)
+        if limit + 1e-6 < exit_at(point, sun, world):
+            continue
         if intersects_segment(origin, ray, hit[0]) or intersects_segment(point, sun, limit):
             unknown += 1
         else:
@@ -70,9 +104,9 @@ def main():
     for variant, position in [("original", None), *PLACEMENTS.items()]:
         output = args.output / variant / "source"
         shutil.copytree(ROOT / "data/rtgi-wall", output)
-        actor = ([(o + lo - 0.0005, o + hi + 0.0005) for o, lo, hi in
-                  zip(position, mesh["bounds"]["min"], mesh["bounds"]["max"])] if position else None)
-        values = {name: predict(index, scene, config["ray_irradiance"], field, actor)
+        pose = {"translation": position, "rotation": [0, 0, 0, 1]}
+        actor = padded_actor(mesh, pose) if position else None
+        values = {name: predict(index, scene, config["ray_irradiance"], world, field, actor)
                   for name, field in [("whole_room", world), ("paged", paged)]}
         receipt["variants"][variant] = values
         if position is None:
@@ -80,7 +114,7 @@ def main():
         if not all(a <= lo < hi <= b for (a, b), (lo, hi) in zip(world, actor)):
             raise ValueError("actor envelope extends outside room")
         base = {"id": "animated-branch", "geometry": {"kind": "mesh", "mesh": mesh["id"]}, "color": [0.94, 0.52, 0.19]}
-        placement = {"id": base["id"], "base": base["id"], "pose": {"translation": position, "rotation": [0, 0, 0, 1]}}
+        placement = {"id": base["id"], "base": base["id"], "pose": pose}
         variant_index = {**index, "meshes": [*index["meshes"], mesh], "base_objects": [*index["base_objects"], base]}
         variant_scene = {**scene, "placements": [*scene["placements"], placement]}
         (output / mesh["key"]).write_bytes(branch)
