@@ -3,6 +3,14 @@ use std::{path::Path, time::Duration};
 use super::*;
 use crate::{Source, open_inputs};
 use egui::{Event, Pos2, RawInput};
+use mundus_world::USER_LAYER_FORMAT_VERSION;
+
+#[derive(Debug)]
+struct Label {
+    text: String,
+    center: Pos2,
+    clip: egui::Rect,
+}
 
 struct Panel {
     ctx: egui::Context,
@@ -10,7 +18,7 @@ struct Panel {
     index: SceneIndex,
     stream: Stream,
     space: &'static str,
-    labels: Vec<(String, Pos2)>,
+    labels: Vec<Label>,
 }
 
 impl Panel {
@@ -39,23 +47,44 @@ impl Panel {
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) => Some((
-                    t.galley.text().to_owned(),
-                    t.visual_bounding_rect().center(),
-                )),
+                egui::Shape::Text(t) => Some(Label {
+                    text: t.galley.text().to_owned(),
+                    center: t.visual_bounding_rect().center(),
+                    clip: s.clip_rect,
+                }),
                 _ => None,
             })
             .collect();
     }
-    fn point(&self, prefix: &str) -> Pos2 {
+    fn label(&self, prefix: &str) -> &Label {
         self.labels
             .iter()
-            .find(|(text, _)| text.starts_with(prefix))
+            .find(|label| label.text.starts_with(prefix))
             .unwrap_or_else(|| panic!("missing {prefix:?} in {:?}", self.labels))
-            .1
     }
+
+    fn point(&self, prefix: &str) -> Pos2 {
+        self.label(prefix).center
+    }
+
     fn gesture(&mut self, label: &str, dx: f32) {
-        self.gesture_at(self.point(label), dx);
+        let target = self.label(label);
+        if !target.clip.contains(target.center) {
+            // Egui can paint a partially visible button even when its label's
+            // center is outside the scroll clip and cannot receive the click.
+            let inset = 8.0_f32.min(target.clip.height() / 2.0);
+            let visible_y = target
+                .center
+                .y
+                .clamp(target.clip.top() + inset, target.clip.bottom() - inset);
+            self.scroll_at(target.clip.center(), visible_y - target.center.y);
+        }
+        let target = self.label(label);
+        assert!(
+            target.clip.contains(target.center),
+            "clipped control {target:?}"
+        );
+        self.gesture_at(target.center, dx);
     }
     fn gesture_at(&mut self, at: Pos2, dx: f32) {
         let button = |pos, pressed| Event::PointerButton {
@@ -105,8 +134,8 @@ impl Panel {
 
     fn select_mesh(&mut self, current: &str, placement: &str) {
         self.click(current);
-        if !self.labels.iter().any(|(label, _)| label == placement) {
-            self.scroll_down_at(self.labels.last().unwrap().1);
+        if !self.labels.iter().any(|label| label.text == placement) {
+            self.scroll_down_at(self.labels.last().unwrap().center);
         }
         self.click(placement);
     }
@@ -324,9 +353,9 @@ fn editor_widgets_save_reopen() {
     let side_b_x = panel
         .labels
         .iter()
-        .find(|(text, pos)| pos.y > side_b.y && text.starts_with("X "))
+        .find(|label| label.center.y > side_b.y && label.text.starts_with("X "))
         .expect("observatory endpoint X control")
-        .1;
+        .center;
     panel.gesture_at(side_b_x, 0.);
     panel.frame(vec![Event::Text(
         expected_portal.b.pose.translation[0].to_string(),
@@ -349,13 +378,12 @@ fn editor_widgets_save_reopen() {
     check_portal(&panel.editor.world.index().portals[0]);
     assert_eq!(panel.stream.revision, revision);
 
-    let save = panel.point("Save edits");
-    assert!(panel.ctx.content_rect().contains(save));
-    panel.gesture_at(save, 0.);
+    panel.click("Save edits");
     let layer_path = dir.path().join(USER_LAYER_KEY);
     assert!(layer_path.is_file(), "{}", panel.editor.message);
     let layer: serde_json::Value = serde_json::from_slice(&fs::read(layer_path).unwrap()).unwrap();
-    assert_eq!(layer["version"], 7);
+    assert_eq!(layer["version"], USER_LAYER_FORMAT_VERSION);
+    assert_eq!(layer["suns"], serde_json::json!([]));
     let portals = layer["portals"].as_array().unwrap();
     assert_eq!(portals.len(), 1);
     assert_eq!(portals[0]["id"], expected_portal.id);
@@ -421,10 +449,10 @@ fn editor_widgets_apply_portal_sides_and_opening_as_one_edit() {
         panel
             .labels
             .iter()
-            .filter(|(text, pos)| pos.y > top && text.starts_with(label))
-            .min_by(|a, b| a.1.y.total_cmp(&b.1.y))
+            .filter(|control| control.center.y > top && control.text.starts_with(label))
+            .min_by(|a, b| a.center.y.total_cmp(&b.center.y))
             .unwrap_or_else(|| panic!("missing {label:?} below {heading:?} in {:?}", panel.labels))
-            .1
+            .center
     };
     panel.click("Link sides");
     for _ in 0..12 {
@@ -486,7 +514,8 @@ fn editor_widgets_apply_portal_sides_and_opening_as_one_edit() {
     panel.click("Save edits");
     let saved = fs::read(layer.path().join(USER_LAYER_KEY)).unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    assert_eq!(saved["version"], 7);
+    assert_eq!(saved["version"], USER_LAYER_FORMAT_VERSION);
+    assert_eq!(saved["suns"], serde_json::json!([]));
     assert_eq!(saved["portals"].as_array().unwrap().len(), 1);
     let saved = &saved["portals"][0];
     assert_eq!(saved["id"], original.id);
