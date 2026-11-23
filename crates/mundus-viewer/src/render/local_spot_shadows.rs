@@ -14,14 +14,16 @@ use bevy::{
     light::{DirectionalLightShadowMap, SimulationLightSystems},
     pbr::{
         CORE_3D_SHADOW_MAP_FORMAT, LightEntity, MAX_CASCADES_PER_LIGHT, MAX_DIRECTIONAL_LIGHTS,
-        PointAndSpotLightViewEntities, ShadowView, SpotShadowFade, SpotShadowFades,
+        PointAndSpotLightViewEntities, Shadow, ShadowView, SpotShadowFade, SpotShadowFades,
         SunVolumetricFog, ViewShadowBindings,
     },
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems,
+        render_phase::ViewBinnedRenderPhases,
         renderer::{RenderAdapter, RenderDevice},
         sync_world::MainEntity,
+        view::ExtractedView,
     },
 };
 
@@ -835,7 +837,8 @@ fn choose(
 fn observe_prepared(
     frame: Res<FrameCount>,
     views: Query<&ViewShadowBindings>,
-    shadows: Query<(&LightEntity, &ShadowView)>,
+    phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    shadows: Query<(&LightEntity, &ShadowView, &ExtractedView)>,
     lights: Query<(Entity, &MainEntity, &PointAndSpotLightViewEntities)>,
 ) {
     let mut backing = BTreeSet::new();
@@ -854,8 +857,9 @@ fn observe_prepared(
     }
     for (owner, light, children) in &lights {
         for &shadow in children.iter() {
-            if let Ok((LightEntity::Spot { light_entity }, pass)) = shadows.get(shadow)
+            if let Ok((LightEntity::Spot { light_entity }, pass, view)) = shadows.get(shadow)
                 && *light_entity == owner
+                && phases.contains_key(&view.retained_view_entity)
             {
                 info!(
                     frame = frame.0, light = ?Some(light), ?shadow, pass = %pass.pass_name,
