@@ -18,15 +18,23 @@ struct Measurement {
     ns: AtomicU64,
 }
 
-/// Frame-local selection backed by one immutable, source-identified GPU index buffer.
+struct Variant {
+    cached: CachedRenderPipelineId,
+    accepts_uv0: bool,
+}
+
+/// Frame-local selections backed by immutable, source-identified GPU index buffers.
 #[derive(Resource, Default)]
 pub struct PairedShadowCards {
     bind_at_draw: bool,
-    active: Option<(Entity, AssetId<Mesh>)>,
-    index: Option<(AssetId<Mesh>, Buffer, u32)>,
-    variants: HashMap<CachedRenderPipelineId, CachedRenderPipelineId>,
+    primary: Option<(Entity, AssetId<Mesh>)>,
+    c2_view: Option<Entity>,
+    c2_sources: [Option<AssetId<Mesh>>; 2],
+    indices: HashMap<AssetId<Mesh>, (Buffer, u32)>,
+    variants: HashMap<CachedRenderPipelineId, Variant>,
     measure: Option<u64>,
     counts: Measurement,
+    c2_counts: [Measurement; 2],
 }
 
 fn qualifies(desc: &RenderPipelineDescriptor) -> bool {
@@ -66,7 +74,7 @@ fn qualifies(desc: &RenderPipelineDescriptor) -> bool {
 impl PairedShadowCards {
     /// Cached alternate used by the paired card draw when it is ready.
     pub fn cached_variant(&self, stock: CachedRenderPipelineId) -> Option<CachedRenderPipelineId> {
-        self.variants.get(&stock).copied()
+        Some(self.variants.get(&stock)?.cached)
     }
 
     pub(crate) fn stock_mask_pipeline(descriptor: &RenderPipelineDescriptor) -> bool {
@@ -81,18 +89,25 @@ impl PairedShadowCards {
     }
 
     pub(crate) fn defers_pipeline(&self, view: Entity) -> bool {
-        self.bind_at_draw && self.active.is_some_and(|(owner, _)| owner == view)
+        self.bind_at_draw && self.primary.is_some_and(|(owner, _)| owner == view)
     }
 
     /// Revoke the old selection on every frame. An absent source retires its allocation.
-    pub fn begin(&mut self, source: Option<AssetId<Mesh>>, frame: Option<u64>) {
-        self.active = None;
-        if self.index.as_ref().is_some_and(|i| Some(i.0) != source) {
-            self.index = None;
-        }
+    pub fn begin(
+        &mut self,
+        source: Option<AssetId<Mesh>>,
+        c2: [Option<AssetId<Mesh>>; 2],
+        frame: Option<u64>,
+    ) {
+        self.primary = None;
+        self.c2_view = None;
+        self.c2_sources = [None; 2];
+        self.indices
+            .retain(|id, _| source == Some(*id) || c2.contains(&Some(*id)));
         self.measure = frame;
         if frame.is_some() {
             self.counts = Measurement::default();
+            self.c2_counts = Default::default();
         }
     }
 
@@ -107,24 +122,63 @@ impl PairedShadowCards {
         cache: &PipelineCache,
         device: &RenderDevice,
     ) {
-        if indices.is_empty() {
-            return;
+        if self.prepare_indices(source, indices, device) {
+            self.primary = Some((view, source));
+            self.prepare_variants(pipelines, cache, self.measure);
         }
-        if self.index.is_none() {
-            let Ok(count) = u32::try_from(indices.len()) else {
-                return;
-            };
+    }
+
+    /// Admit exact LOD0 certificates for the current direct main C2 view.
+    pub fn prepare_c2(
+        &mut self,
+        view: Entity,
+        sources: [Option<(AssetId<Mesh>, &[u32])>; 2],
+        pipelines: impl Iterator<Item = CachedRenderPipelineId>,
+        cache: &PipelineCache,
+        device: &RenderDevice,
+    ) {
+        self.c2_sources = sources.map(|source| {
+            let (id, indices) = source?;
+            self.prepare_indices(id, indices, device).then_some(id)
+        });
+        if self.c2_sources.iter().any(Option::is_some) {
+            self.c2_view = Some(view);
+            self.prepare_variants(pipelines, cache, None);
+        }
+    }
+
+    fn prepare_indices(
+        &mut self,
+        source: AssetId<Mesh>,
+        indices: &[u32],
+        device: &RenderDevice,
+    ) -> bool {
+        let Ok(count) = u32::try_from(indices.len()) else {
+            return false;
+        };
+        if count == 0 || u64::from(count) * 4 > device.limits().max_buffer_size {
+            return false;
+        }
+        let (_, stored_count) = self.indices.entry(source).or_insert_with(|| {
             let buffer = device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("paired rigid shadow card indices"),
                 contents: bytemuck::cast_slice(indices),
                 usage: BufferUsages::INDEX,
             });
-            self.index = Some((source, buffer, count));
-        }
-        self.active = Some((view, source));
+            (buffer, count)
+        });
+        *stored_count == count
+    }
+
+    fn prepare_variants(
+        &mut self,
+        pipelines: impl Iterator<Item = CachedRenderPipelineId>,
+        cache: &PipelineCache,
+        primary_frame: Option<u64>,
+    ) {
         let mut logged = HashSet::<CachedRenderPipelineId>::default();
         for id in pipelines {
-            if let Some(frame) = self.measure
+            if let Some(frame) = primary_frame
                 && logged.insert(id)
             {
                 if cache.get_render_pipeline(id).is_none() {
@@ -138,7 +192,7 @@ impl PairedShadowCards {
                     qualifies(desc),
                     self.variants
                         .get(&id)
-                        .is_some_and(|&v| cache.get_render_pipeline(v).is_some()),
+                        .is_some_and(|v| cache.get_render_pipeline(v.cached).is_some()),
                     desc.vertex.shader.path(),
                     desc.fragment.as_ref().and_then(|f| f.shader.path()),
                     desc.primitive.cull_mode,
@@ -157,8 +211,19 @@ impl PairedShadowCards {
             let mut variant = original.clone();
             variant.primitive.cull_mode = None;
             variant.label = Some("paired_mask_shadow_pipeline".into());
-            self.variants
-                .insert(id, cache.queue_render_pipeline(variant));
+            let accepts_uv0 = original.fragment.as_ref().is_some_and(|fragment| {
+                fragment.shader_defs.contains(&"VERTEX_UVS_A".into())
+                    && !fragment
+                        .shader_defs
+                        .contains(&"STANDARD_MATERIAL_BASE_COLOR_UV_B".into())
+            });
+            self.variants.insert(
+                id,
+                Variant {
+                    cached: cache.queue_render_pipeline(variant),
+                    accepts_uv0,
+                },
+            );
         }
     }
 
@@ -173,6 +238,25 @@ impl PairedShadowCards {
         ))
     }
 
+    /// Physical indexed commands issued for each selected C2 source on the capture frame.
+    pub fn c2_measurements(
+        &self,
+    ) -> impl Iterator<Item = (u64, Entity, AssetId<Mesh>, u64, u64, u64)> + '_ {
+        self.c2_sources
+            .iter()
+            .zip(&self.c2_counts)
+            .filter_map(|(source, counts)| {
+                Some((
+                    self.measure?,
+                    self.c2_view?,
+                    (*source)?,
+                    counts.draws.load(Ordering::Relaxed),
+                    counts.triangles.load(Ordering::Relaxed),
+                    counts.ns.load(Ordering::Relaxed),
+                ))
+            })
+    }
+
     pub(super) fn draw<'w>(
         &'w self,
         view: Entity,
@@ -182,35 +266,48 @@ impl PairedShadowCards {
         prepared: &ErasedRenderAssets<PreparedMaterial>,
         cache: &'w PipelineCache,
     ) -> Option<CardDraw<'w>> {
-        if self.active != Some((view, effective))
-            || !matches!(
-                item.extra_index(),
-                PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)
-            )
-        {
+        let (counts, strict) = if self.primary == Some((view, effective)) {
+            (&self.counts, false)
+        } else if self.c2_view == Some(view) {
+            let slot = self
+                .c2_sources
+                .iter()
+                .position(|source| *source == Some(effective))?;
+            (&self.c2_counts[slot], true)
+        } else {
+            return None;
+        };
+        if !matches!(
+            item.extra_index(),
+            PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_)
+        ) {
             return None;
         }
         let material = materials.mesh_material(item.main_entity())?;
-        if material.type_id() != TypeId::of::<StandardMaterial>()
-            || !matches!(
-                prepared.get(material)?.properties.render_phase_type,
-                RenderPhaseType::AlphaMask
-            )
+        if material.type_id() != TypeId::of::<StandardMaterial>() {
+            return None;
+        }
+        let prepared = prepared.get(material)?;
+        let variant = self.variants.get(&item.batch_set_key.pipeline)?;
+        if !matches!(
+            prepared.properties.render_phase_type,
+            RenderPhaseType::AlphaMask
+        ) || (strict
+            && (!variant.accepts_uv0
+                || prepared.standard_shadow_mask().is_none()
+                || item.batch_set_key.material_bind_group_index != Some(prepared.binding.group.0)))
         {
             return None;
         }
-        let (id, indices, count) = self.index.as_ref()?;
-        if *id != effective {
-            return None;
-        }
-        let cached = self.cached_variant(item.batch_set_key.pipeline)?;
+        let (indices, count) = self.indices.get(&effective)?;
+        let cached = variant.cached;
         Some(CardDraw {
             indices,
             count: *count,
             stock: item.batch_set_key.pipeline,
             cached,
             pipeline: cache.get_render_pipeline(cached)?,
-            measure: self.measure.map(|_| &self.counts),
+            measure: self.measure.map(|_| counts),
         })
     }
 }
@@ -243,5 +340,27 @@ impl<'a> CardDraw<'a> {
                 .ns
                 .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c2_selections_keep_stock_pipeline_binding_and_reset_each_frame() {
+        let mut world = World::new();
+        let primary = world.spawn_empty().id();
+        let c2 = world.spawn_empty().id();
+        let source = AssetId::default();
+        let mut cards = PairedShadowCards::new(true);
+        cards.primary = Some((primary, source));
+        cards.c2_view = Some(c2);
+        cards.c2_sources = [Some(source), None];
+        assert!(cards.defers_pipeline(primary));
+        assert!(!cards.defers_pipeline(c2));
+        cards.begin(Some(source), [Some(source), None], Some(1));
+        assert!(!cards.defers_pipeline(primary));
+        assert_eq!(cards.c2_measurements().count(), 0);
     }
 }

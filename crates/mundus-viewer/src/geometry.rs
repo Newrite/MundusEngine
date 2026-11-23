@@ -729,9 +729,12 @@ impl MeshStream {
                     };
                     let handle = meshes.add(decoded.mesh);
                     let id = handle.id();
-                    if self.shadow.paired_tier == Some(tier) {
-                        self.shadow.paired_indices =
-                            decoded.paired_indices.map(|indices| (id, indices));
+                    if self.shadow.certifies_pair(tier) {
+                        if let Some(indices) = decoded.paired_indices {
+                            self.shadow.paired_indices.insert(tier, (id, indices));
+                        } else {
+                            self.shadow.paired_indices.remove(&tier);
+                        }
                     }
                     job.stage = Stage::Uploading {
                         mesh: handle,
@@ -979,7 +982,7 @@ impl MeshStream {
         let vfs = self.vfs.clone();
         let index = self.index.clone();
         let delay = self.delay;
-        let certify = self.shadow.paired_tier == Some(tier);
+        let certify = self.shadow.certifies_pair(tier);
         let task = IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);

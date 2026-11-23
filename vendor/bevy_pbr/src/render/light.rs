@@ -3331,7 +3331,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .then(|| render_pass.end_draw_census())
         .flatten();
     if census && let Some(counts) = counts.as_ref() {
-        tracing::info!("c3_still_physical view={view_light_entity:?} draws={} private=0 raw={} completed={} pipeline_sets={} direct={} order={:016x}",
+        let cascade = extracted_light_view.retained_view_entity.subview_index;
+        tracing::info!("c{cascade}_still_physical view={view_light_entity:?} draws={} private=0 raw={} completed={} pipeline_sets={} direct={} order={:016x}",
             counts.draws, counts.raw_accesses, result.is_ok(), counts.pipeline_sets, counts.direct_draws, counts.direct_order);
     }
     if let Err(err) = &result {

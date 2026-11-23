@@ -42,7 +42,8 @@ pub(super) struct ShadowAllocation {
 #[derive(Default)]
 pub(super) struct Prefetch {
     pub(super) paired_tier: Option<Tier>,
-    pub(super) paired_indices: Option<(AssetId<Mesh>, Arc<[u32]>)>,
+    paired_c2: [Option<Tier>; 2],
+    pub(super) paired_indices: BTreeMap<Tier, PairedIndices>,
     pub(super) budget: u64,
     error_texels: f32,
     slots: Vec<usize>,
@@ -55,16 +56,23 @@ pub(super) struct Prefetch {
     pub(super) admit: bool,
 }
 
+pub(crate) type PairedIndices = (AssetId<Mesh>, Arc<[u32]>);
+
 pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
-    if let Some(card) = &policy.paired_mask_indices {
+    if policy.paired_mask_indices.is_some() || !policy.paired_mask_c2_mesh_ids.is_empty() {
         let mut meshes = app.world_mut().resource_mut::<MeshStream>();
-        meshes.shadow.paired_tier = meshes.slots.get(&card.mesh_id).copied().and_then(|slot| {
+        let tier = |id: &str, level: usize| {
+            let slot = *meshes.slots.get(id)?;
             let asset = &meshes.index.meshes[slot];
-            (asset.skin.is_none() && card.level < asset.lods.len()).then_some(Tier {
-                slot,
-                level: card.level,
-            })
-        });
+            (asset.skin.is_none() && level < asset.lods.len()).then_some(Tier { slot, level })
+        };
+        let paired_tier = policy
+            .paired_mask_indices
+            .as_ref()
+            .and_then(|card| tier(&card.mesh_id, card.level));
+        let paired_c2 = core::array::from_fn(|i| tier(policy.paired_mask_c2_mesh_ids.get(i)?, 0));
+        meshes.shadow.paired_tier = paired_tier;
+        meshes.shadow.paired_c2 = paired_c2;
         app.add_systems(
             PostUpdate,
             invalidate_modified_card_mesh.after(bevy::asset::AssetEventSystems),
@@ -99,22 +107,28 @@ fn invalidate_modified_card_mesh(
     mut meshes: ResMut<MeshStream>,
 ) {
     for event in events.read() {
-        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event
-            && meshes
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
+            meshes
                 .shadow
                 .paired_indices
-                .as_ref()
-                .is_some_and(|(current, _)| *current == id)
-        {
-            meshes.shadow.paired_indices = None;
+                .retain(|_, (source, _)| *source != id);
         }
     }
 }
 
 impl MeshStream {
-    pub(crate) fn paired_shadow_indices(&self) -> Option<(AssetId<Mesh>, Arc<[u32]>)> {
-        let tier = self.shadow.paired_tier?;
-        let (id, indices) = self.shadow.paired_indices.as_ref()?;
+    pub(crate) fn paired_shadow_indices(&self) -> Option<PairedIndices> {
+        self.paired_indices_for(self.shadow.paired_tier?)
+    }
+
+    pub(crate) fn paired_c2_shadow_indices(&self) -> [Option<PairedIndices>; 2] {
+        self.shadow
+            .paired_c2
+            .map(|tier| self.paired_indices_for(tier?))
+    }
+
+    fn paired_indices_for(&self, tier: Tier) -> Option<PairedIndices> {
+        let (id, indices) = self.shadow.paired_indices.get(&tier)?;
         let live = self.rigid_shadow_levels(&self.index.meshes[tier.slot].id)?;
         live.iter()
             .flatten()
@@ -202,6 +216,10 @@ fn update_view(
 }
 
 impl Prefetch {
+    pub(super) fn certifies_pair(&self, tier: Tier) -> bool {
+        self.paired_tier == Some(tier) || self.paired_c2.contains(&Some(tier))
+    }
+
     fn set_target(&mut self, slot: usize, target: Option<usize>, main_draw: bool) {
         if let Some(level) = target {
             self.wanted.insert(slot, level);
@@ -455,9 +473,15 @@ mod tests {
             .unwrap()
             .0;
         stream.shadow.paired_tier = Some(tier);
-        stream.shadow.paired_indices = Some((id, Arc::from([0, 1, 2])));
+        stream
+            .shadow
+            .paired_indices
+            .insert(tier, (id, Arc::from([0, 1, 2])));
         assert_eq!(stream.paired_shadow_indices().unwrap().0, id);
-        stream.shadow.paired_indices = Some((AssetId::default(), Arc::from([0, 1, 2])));
+        stream
+            .shadow
+            .paired_indices
+            .insert(tier, (AssetId::default(), Arc::from([0, 1, 2])));
         assert!(stream.paired_shadow_indices().is_none());
         let mut app = App::new();
         app.insert_resource(stream)
@@ -467,7 +491,8 @@ mod tests {
             app.world_mut()
                 .resource_mut::<MeshStream>()
                 .shadow
-                .paired_indices = Some((id, Arc::from([0, 1, 2])));
+                .paired_indices
+                .insert(tier, (id, Arc::from([0, 1, 2])));
             app.world_mut().write_message(event);
             app.update();
             assert!(

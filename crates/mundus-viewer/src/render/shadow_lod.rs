@@ -29,7 +29,7 @@ use super::Surface;
 use crate::{
     Pilot,
     config::StaticShadowLod,
-    geometry::{MeshStream, RigidShadowLevels},
+    geometry::{MeshStream, RigidShadowLevels, shadow::PairedIndices},
     stream::Stream,
 };
 use bevy::{
@@ -42,7 +42,7 @@ use bevy::{
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
-        camera::ExtractedCamera,
+        camera::{ExtractedCamera, MipBias},
         mesh::{RenderMesh, allocator::MeshAllocator},
         occlusion_culling::OcclusionCulling,
         render_asset::RenderAssets,
@@ -57,7 +57,7 @@ use bevy::{
         renderer::RenderDevice,
     },
 };
-use std::{any::TypeId, sync::Arc};
+use std::any::TypeId;
 
 #[derive(Resource)]
 struct Candidates {
@@ -65,7 +65,8 @@ struct Candidates {
     camera_sun: Option<(Entity, Entity)>,
     assets: Vec<(usize, RigidShadowLevels)>,
     capture_frame: Option<u64>,
-    paired: Option<(AssetId<Mesh>, Arc<[u32]>)>,
+    paired: Option<PairedIndices>,
+    paired_c2: [Option<PairedIndices>; 2],
 }
 
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
@@ -86,7 +87,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
                 .before(RenderSystems::Render),
         );
     }
-    if policy.paired_mask_indices.is_some() {
+    if policy.paired_mask_indices.is_some() || !policy.paired_mask_c2_mesh_ids.is_empty() {
         app.sub_app_mut(RenderApp)
             .insert_resource(PairedShadowCards::new(policy.paired_mask_pipeline_at_draw))
             .add_systems(
@@ -102,6 +103,14 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
                     .before(RenderSystems::Cleanup),
             );
     }
+    if !policy.paired_mask_c2_mesh_ids.is_empty() {
+        app.sub_app_mut(RenderApp).add_systems(
+            Render,
+            prepare_paired_c2
+                .after(prepare_paired)
+                .before(RenderSystems::Render),
+        );
+    }
     app.sub_app_mut(RenderApp)
         .insert_resource(Candidates {
             assets: Vec::with_capacity(policy.mesh_ids.len()),
@@ -109,6 +118,7 @@ pub(crate) fn install(app: &mut App, policy: StaticShadowLod) {
             camera_sun: None,
             capture_frame: None,
             paired: None,
+            paired_c2: [None, None],
         })
         .init_resource::<StaticMeshShadowLods>()
         .add_systems(ExtractSchedule, extract)
@@ -143,6 +153,11 @@ fn extract(
     } else {
         None
     };
+    c.paired_c2 = if c.camera_sun.is_some() {
+        meshes.paired_c2_shadow_indices()
+    } else {
+        [None, None]
+    };
     if c.camera_sun.is_some() {
         c.assets.extend(
             c.policy
@@ -163,7 +178,13 @@ fn prepare_paired(
     (cache, device): (Res<PipelineCache>, Res<RenderDevice>),
     meshes: Res<RenderAssets<RenderMesh>>,
 ) {
-    cards.begin(c.paired.as_ref().map(|pair| pair.0), c.capture_frame);
+    cards.begin(
+        c.paired.as_ref().map(|pair| pair.0),
+        c.paired_c2
+            .each_ref()
+            .map(|pair| pair.as_ref().map(|pair| pair.0)),
+        c.capture_frame,
+    );
     if let Some(frame) = c.capture_frame {
         info!(
             "c3_card_source frame={frame} owner={:?} view={:?} source_indices={:?}",
@@ -184,15 +205,7 @@ fn prepare_paired(
     let Some(phase) = phases.get(&view.retained_view_entity) else {
         return;
     };
-    let Some(mesh) = meshes.get(*source) else {
-        return;
-    };
-    if mesh.has_morph_targets()
-        || mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
-        || mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
-        || !mesh.layout.0.get_attribute_compression().is_empty()
-        || !matches!(mesh.buffer_info, bevy::render::mesh::RenderMeshBufferInfo::Indexed{count,index_format:bevy::render::render_resource::IndexFormat::Uint32} if u64::from(count)==indices.len() as u64*2)
-    {
+    if !paired_render_mesh(meshes.get(*source), indices.len()) {
         return;
     }
     let pipelines = phase.unbatchable_meshes.keys().filter_map(|(batch, bin)| {
@@ -203,10 +216,81 @@ fn prepare_paired(
     cards.prepare(entity, *source, indices, pipelines, &cache, &device);
 }
 
+fn paired_render_mesh(mesh: Option<&RenderMesh>, index_count: usize) -> bool {
+    mesh.is_some_and(|mesh| {
+        !mesh.has_morph_targets()
+            && !mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+            && !mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
+            && mesh.layout.0.get_attribute_compression().is_empty()
+            && matches!(mesh.buffer_info, bevy::render::mesh::RenderMeshBufferInfo::Indexed{count,index_format:bevy::render::render_resource::IndexFormat::Uint32} if u64::from(count)==index_count as u64*2)
+    })
+}
+
+fn prepare_paired_c2(
+    world: &mut World,
+    cameras: &mut QueryState<ShadowCamera<'static>, With<ExtractedCamera>>,
+) {
+    world.resource_scope(|world, mut cards: Mut<PairedShadowCards>| {
+        let c = world.resource::<Candidates>();
+        let (Some((main, sun)), true) = (c.camera_sun, c.paired_c2.iter().any(Option::is_some))
+        else {
+            return;
+        };
+        let Some(camera) = cameras
+            .iter(world)
+            .find(|(_, view, _, _)| owns_camera(view.retained_view_entity, main))
+        else {
+            return;
+        };
+        let Some((entity, _)) = far_cascades(world, camera, sun, 2..=2).next() else {
+            return;
+        };
+        if world
+            .get::<MipBias>(entity)
+            .is_some_and(|bias| bias.0 != 0.)
+        {
+            return;
+        }
+        let Some(view) = world.get::<ExtractedView>(entity) else {
+            return;
+        };
+        let phases = world.resource::<ViewBinnedRenderPhases<Shadow>>();
+        let Some(phase) = phases.get(&view.retained_view_entity) else {
+            return;
+        };
+        let meshes = world.resource::<RenderAssets<RenderMesh>>();
+        let sources = c.paired_c2.each_ref().map(|source| {
+            let (id, indices) = source.as_ref()?;
+            paired_render_mesh(meshes.get(*id), indices.len()).then_some((*id, indices.as_ref()))
+        });
+        let pipelines = phase.unbatchable_meshes.keys().filter_map(|(batch, bin)| {
+            sources
+                .iter()
+                .flatten()
+                .any(|(id, _)| bin.asset_id == id.untyped())
+                .then_some(batch.pipeline)
+        });
+        cards.prepare_c2(
+            entity,
+            sources,
+            pipelines,
+            world.resource::<PipelineCache>(),
+            world.resource::<RenderDevice>(),
+        );
+    });
+}
+
 fn report_paired(c: Res<PairedShadowCards>) {
     if let Some((frame, draws, triangles, ns)) = c.measurement() {
         info!(
             "paired_mask_shadow mesh_frame={frame} draws={draws} alternate_pipeline_sets={draws} indexed_triangles={triangles} eliminated_indices={} command_encode_ns={ns}",
+            triangles * 3
+        );
+    }
+    for (frame, view, source, draws, triangles, ns) in c.c2_measurements() {
+        info!(
+            "c2_paired_mask_shadow mesh_frame={frame} view={view:?} source={} draws={draws} indexed_triangles={triangles} eliminated_indices={} command_encode_ns={ns}",
+            crate::geometry::handle_text(source),
             triangles * 3
         );
     }

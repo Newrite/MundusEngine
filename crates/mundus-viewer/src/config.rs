@@ -401,6 +401,9 @@ pub struct StaticShadowLod {
     #[serde(default)]
     pub retain_ready_tiers: bool,
     pub paired_mask_indices: Option<PairedMaskIndices>,
+    /// Certify the exact paired LOD0 index ranges for up to two main C2 masks.
+    #[serde(default)]
+    pub paired_mask_c2_mesh_ids: Vec<String>,
     #[serde(default)]
     pub paired_mask_pipeline_at_draw: bool,
     pub cooked_upload: Option<CookedShadowUpload>,
@@ -874,6 +877,13 @@ impl Overrides {
                     "static_shadow_lod.paired_mask_indices.mesh_id must be in mesh_ids".into(),
                 );
             }
+            if lod.paired_mask_c2_mesh_ids.len() > 2
+                || lod.paired_mask_c2_mesh_ids.iter().enumerate().any(|(i, id)| {
+                    !lod.mesh_ids.contains(id) || lod.paired_mask_c2_mesh_ids[..i].contains(id)
+                })
+            {
+                return Err("static_shadow_lod.paired_mask_c2_mesh_ids requires up to two distinct IDs from mesh_ids".into());
+            }
         }
         if let Some(shadows) = settings.exterior_view.shadows {
             let max_cascades = bevy::pbr::MAX_CASCADES_PER_LIGHT;
@@ -1265,6 +1275,10 @@ mod tests {
         assert_eq!(policy.prefetch_gpu_bytes, 0);
         assert!(!policy.retain_ready_tiers);
         assert!(policy.paired_mask_indices.is_none());
+        assert!(policy.paired_mask_c2_mesh_ids.is_empty());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak","spruce"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak","spruce"]}}"#).is_ok());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["oak","oak"]}}"#).is_err());
+        assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_c2_mesh_ids":["spruce"]}}"#).is_err());
         assert!(!policy.paired_mask_pipeline_at_draw);
         assert!(policy.cooked_upload.is_none());
         assert!(parse(r#"{"static_shadow_lod":{"mesh_ids":["oak"],"max_error_texels":0.5,"paired_mask_pipeline_at_draw":true}}"#).is_err());
