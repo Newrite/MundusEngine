@@ -194,7 +194,11 @@ impl PackedPlacementSource {
             return Err(invalid("placement source generation changed"));
         }
         let space = self.world.require_space(space)?;
-        let source = [self.stamp, stamp(&self.assets, &space.scene)?];
+        let scene = self
+            .assets
+            .resource_fingerprint(&space.scene, 0)
+            .map_err(|e| resource_io(&space.scene, e))?;
+        let source = [self.stamp, scene.fingerprint.into()];
         let prefix = space_prefix(&self.world.id, &space.id);
         let mut hash = blake3::Hasher::new_derive_key("mundus.persistent-placement-namespace/v1");
         hash.update(prefix.as_bytes());
@@ -221,6 +225,7 @@ impl PackedPlacementSource {
             owner: self,
             space,
             source,
+            scene_mount: scene.mount_index,
             prefix,
             directory,
             mounts,
@@ -248,6 +253,7 @@ struct Resolution<'a> {
     owner: &'a PackedPlacementSource,
     space: &'a Space,
     source: [Stamp; 2],
+    scene_mount: usize,
     prefix: String,
     directory: PathBuf,
     mounts: &'a Vfs,
@@ -259,19 +265,61 @@ struct Resolution<'a> {
 }
 
 impl Resolution<'_> {
-    fn check_environment(&self, canonical: Option<ResourceFingerprint>) -> Result<(), WorldError> {
+    fn check_environment(
+        &mut self,
+        canonical: Option<ResourceFingerprint>,
+        base_index: Stamp,
+    ) -> Result<(), WorldError> {
         let optional = |key: &str| match self.owner.assets.resource_fingerprint(key, 0) {
-            Ok(read) => Ok(Some(read.fingerprint)),
+            Ok(read) => Ok(Some(read)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(resource_io(key, e)),
         };
-        let authored = optional(&environment_key(&self.prefix))?;
-        if (authored.is_some() || optional(&index_key(&self.prefix))?.is_some())
-            && authored != canonical
+        let error =
+            || invalid("current packed placement environment disagrees with the canonical scene");
+        let body = optional(&environment_key(&self.prefix))?;
+        if body
+            .as_ref()
+            .is_some_and(|b| b.mount_index >= self.scene_mount && Some(b.fingerprint) != canonical)
         {
-            return Err(invalid(
-                "current packed placement environment disagrees with the canonical scene",
-            ));
+            return Err(error());
+        }
+        let key = index_key(&self.prefix);
+        let Some(index) = optional(&key)?.filter(|i| i.mount_index >= self.scene_mount) else {
+            return Ok(());
+        };
+        if index.fingerprint != base_index.into() {
+            let bytes = read_checked(
+                &self.owner.assets,
+                &key,
+                index.fingerprint.into(),
+                &mut self.metadata,
+            )?;
+            let parsed: PageIndex = decode(&bytes)?;
+            if parsed.world != self.owner.world.id || parsed.scene.space != self.space.id {
+                return Err(error());
+            }
+            let declared = parsed
+                .environment
+                .map(|p| {
+                    if !p.is_valid() {
+                        return Err(error());
+                    }
+                    let digest = blake3::Hash::from_hex(&p.digest).map_err(|_| error())?;
+                    Ok(ResourceFingerprint {
+                        len: p.byte_len,
+                        digest: *digest.as_bytes(),
+                    })
+                })
+                .transpose()?;
+            if declared != canonical {
+                return Err(error());
+            }
+        }
+        // An index at this priority explicitly references the effective body. A lower
+        // body can satisfy that reference, including when a mod publishes just the index.
+        if canonical.is_some() && body.map(|b| b.fingerprint) != canonical {
+            return Err(error());
         }
         Ok(())
     }
@@ -294,7 +342,6 @@ impl Resolution<'_> {
         for p in pages.pages() {
             pages.page_fingerprint(p.id, 0)?;
         }
-        self.check_environment(pages.environment_fingerprint()?)?;
         Ok(Arc::new(pages))
     }
 
@@ -453,7 +500,6 @@ impl Resolution<'_> {
                 },
             )?;
         }
-        self.check_environment(environment)?;
         let state = PersistentState {
             version: 1,
             world: world.id.clone(),
@@ -464,11 +510,12 @@ impl Resolution<'_> {
             buckets: stamps,
             winners,
         };
+        self.check_environment(environment, state.base_index)?;
         let key = state_key(&self.prefix);
         let bytes = encode(&state)?;
         if (bytes.len() as u64)
             .checked_add(state.index.len)
-            .is_none_or(|n| n > self.budget.metadata_bytes)
+            .is_none_or(|n| n > self.metadata)
         {
             return Err(invalid(
                 "persistent state and page index exceed metadata grant",
@@ -525,6 +572,7 @@ impl Resolution<'_> {
             placement_overrides::key(&state.world, &state.space, id)?;
         }
         let pages = self.pages(&pack, state.index)?;
+        self.check_environment(pages.environment_fingerprint()?, state.base_index)?;
         let ids: BTreeSet<String> = self
             .inputs
             .keys()

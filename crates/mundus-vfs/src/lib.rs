@@ -240,6 +240,8 @@ pub struct ResourceFingerprint {
 #[derive(Debug)]
 pub struct FingerprintRead {
     pub fingerprint: ResourceFingerprint,
+    /// Position of the winning mount in this VFS. Later mounts have higher priority.
+    pub mount_index: usize,
     /// Payload bytes read by the fingerprint operation. A packed winner uses its catalog entry.
     pub payload_bytes_read: u64,
 }
@@ -285,18 +287,18 @@ impl Vfs {
         Self { mounts }
     }
 
-    fn resolve(&self, key: &str) -> io::Result<ResourceLocation<'_>> {
+    fn resolve(&self, key: &str) -> io::Result<(usize, ResourceLocation<'_>)> {
         validate_key(key)?;
-        for mount in self.mounts.iter().rev() {
+        for (index, mount) in self.mounts.iter().enumerate().rev() {
             if let Some(resource) = mount.resolve(key)? {
-                return Ok(resource);
+                return Ok((index, resource));
             }
         }
         Err(io::Error::new(io::ErrorKind::NotFound, key.to_owned()))
     }
 
     fn locate(&self, key: &str) -> io::Result<Resource<'_>> {
-        match self.resolve(key)? {
+        match self.resolve(key)?.1 {
             ResourceLocation::Packed { root, entry } => Resource::packed(root, key, entry),
             ResourceLocation::Loose(resource) => Ok(resource),
         }
@@ -409,7 +411,8 @@ impl Vfs {
         key: &str,
         max_payload_bytes: u64,
     ) -> io::Result<FingerprintRead> {
-        let (fingerprint, payload_bytes_read) = match self.resolve(key)? {
+        let (mount_index, resource) = self.resolve(key)?;
+        let (fingerprint, payload_bytes_read) = match resource {
             ResourceLocation::Packed { entry, .. } => (
                 ResourceFingerprint {
                     len: entry.len,
@@ -438,6 +441,7 @@ impl Vfs {
         };
         Ok(FingerprintRead {
             fingerprint,
+            mount_index,
             payload_bytes_read,
         })
     }

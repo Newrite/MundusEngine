@@ -332,6 +332,105 @@ fn mod_mount(root: &Path, id: &str, action: PlacementOverride) -> Mount {
     Mount::packed(&pack).unwrap()
 }
 
+fn layer(root: &Path, entries: &[(&str, Vec<u8>)]) -> Mount {
+    let src = root.join("loose");
+    for (key, bytes) in entries {
+        let path = src.join(key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let out = root.join("pack");
+    mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&src).unwrap()]), &out).unwrap();
+    Mount::packed(&out).unwrap()
+}
+
+#[test]
+fn persistent_pages_new_scene_supersedes_lower_environment_and_honors_explicit_environment() {
+    let temp = tempfile::tempdir().unwrap();
+    let (world, mut scene) = records();
+    scene.placements.truncate(2);
+    scene.water_surfaces.push(WaterSurface {
+        id: "pool".into(),
+        vertices: vec![[0., 0., 0.], [0., 0., 1.], [1., 0., 0.]],
+        triangles: vec![[0, 1, 2]],
+        color: [0.4; 3],
+        opacity: 0.5,
+        flow: [0., 0.],
+        wave_scale: 1.,
+    });
+    let (base, _) = seed(temp.path(), &world, &scene);
+    let low = Mount::packed(&temp.path().join("assets")).unwrap();
+    let prefix = space_prefix(&world.id, &scene.space);
+    let index = index_key(&prefix);
+    let environment = environment_key(&prefix);
+    let path = &world.spaces[0].scene;
+    scene.water_surfaces.clear();
+    let top = layer(
+        &temp.path().join("scene-only"),
+        &[(path, encode(&scene).unwrap())],
+    );
+    let src = Vfs::new(vec![low.clone(), top.clone()]);
+    let cache = temp.path().join("cache");
+    for bytes in [1 << 20, 0] {
+        let run = PackedPlacementSource::load(&src, 1 << 20)
+            .unwrap()
+            .resolve("coast", &src, &cache, limits(bytes), || true)
+            .unwrap();
+        assert!(run.pages.read_metadata().unwrap().water_surfaces.is_empty());
+        assert_eq!(run.publication.is_none(), bytes == 0);
+    }
+    for (name, resource) in [("explicit-index", &index), ("explicit-body", &environment)] {
+        let bad = layer(
+            &temp.path().join(name),
+            &[(resource, base.read(resource).unwrap())],
+        );
+        let mounts = Vfs::new(vec![low.clone(), top.clone(), bad]);
+        let loaded = PackedPlacementSource::load(&mounts, 1 << 20).unwrap();
+        for directory in [cache.clone(), temp.path().join(format!("cold-{name}"))] {
+            assert!(
+                loaded
+                    .resolve("coast", &mounts, &directory, limits(1 << 20), || true)
+                    .is_err()
+            );
+        }
+    }
+    // A current index that declares no environment does not reference the inherited body.
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&base.read(&index).unwrap()).unwrap();
+    metadata["environment"] = serde_json::Value::Null;
+    let high = layer(
+        &temp.path().join("current-index"),
+        &[(&index, serde_json::to_vec_pretty(&metadata).unwrap())],
+    );
+    let mounts = Vfs::new(vec![low.clone(), top, high]);
+    let current = PackedPlacementSource::load(&mounts, 1 << 20)
+        .unwrap()
+        .resolve("coast", &mounts, &cache, limits(0), || true)
+        .unwrap();
+    assert!(
+        current
+            .pages
+            .read_metadata()
+            .unwrap()
+            .water_surfaces
+            .is_empty()
+    );
+    let same = layer(
+        &temp.path().join("same-layer"),
+        &[
+            (path, encode(&scene).unwrap()),
+            (&environment, base.read(&environment).unwrap()),
+        ],
+    );
+    let mounts = Vfs::new(vec![low, same]);
+    assert!(
+        PackedPlacementSource::load(&mounts, 1 << 20)
+            .unwrap()
+            .resolve("coast", &mounts, &cache, limits(0), || true)
+            .is_err()
+    );
+}
+
 fn limits(bytes: u64) -> PlacementResolveBudget {
     PlacementResolveBudget {
         source_bytes: bytes,
