@@ -494,16 +494,19 @@ impl TextureStream {
                 gone.push(slot);
             }
         }
-        for slot in idle.slots.iter().copied() {
-            if !self.idle_shadow_tails.slots.contains(&slot) {
-                let tail = &self.resident[&slot];
-                self.note(
-                    "shadow_tail_hold",
-                    slot,
-                    Some(tail.tier.mip),
-                    0,
-                    Some(tail.gpu),
-                );
+        if self.trace.is_some() {
+            for slot in idle.slots.iter().copied() {
+                // Resident slots are traversed in BTreeMap order.
+                if self.idle_shadow_tails.slots.binary_search(&slot).is_err() {
+                    let tail = &self.resident[&slot];
+                    self.note(
+                        "shadow_tail_hold",
+                        slot,
+                        Some(tail.tier.mip),
+                        0,
+                        Some(tail.gpu),
+                    );
+                }
             }
         }
         self.idle_shadow_tails = idle;

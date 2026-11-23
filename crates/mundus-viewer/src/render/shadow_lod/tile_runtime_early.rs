@@ -96,12 +96,7 @@ pub(super) fn install(
         );
     let certificate = (authority::check, collect).chain();
     if restored {
-        render.add_systems(
-            ExtractSchedule,
-            (certificate, request_shadow_tails)
-                .chain()
-                .after(RestoreOwnerExtract),
-        );
+        render.add_systems(ExtractSchedule, certificate.after(RestoreOwnerExtract));
         render.add_systems(
             Render,
             acknowledge_restored
@@ -111,6 +106,10 @@ pub(super) fn install(
     } else {
         render.add_systems(ExtractSchedule, certificate.after(super::extract));
     }
+}
+
+pub(super) fn install_shadow_tail_requests(render: &mut SubApp) {
+    render.add_systems(ExtractSchedule, request_shadow_tails.after(collect));
 }
 
 fn request_shadow_tails(restore: Res<Restore>, early: Res<Early>, mut main: ResMut<MainWorld>) {
