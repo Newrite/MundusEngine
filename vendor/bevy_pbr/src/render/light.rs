@@ -3179,16 +3179,25 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .map_or(Footprint::Full, |regions| regions.get(view_light_entity));
 
     let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
-    let clear = depth_stencil_attachment
+    let depth_load = depth_stencil_attachment
         .as_ref()
-        .and_then(|d| d.depth_ops)
-        .is_some_and(|ops| matches!(ops.load, LoadOp::Clear(value) if value == 0.0));
-    let retention = mirror
-        .filter(|_| clear && !IS_LATE && !occlusion_culling)
-        .and_then(|view| {
-            super::mirror_depth::candidate(world, view_light_entity, view, shadow_phase, footprint)
-        });
+        .and_then(|d| d.depth_ops.map(|ops| ops.load));
+    let clear = matches!(depth_load, Some(LoadOp::Clear(value)) if value == 0.0);
+    let mirror = mirror.filter(|_| clear && !IS_LATE && !occlusion_culling);
+    let stock_observation = mirror.and_then(|view| {
+        super::mirror_depth::observe_stock(
+            world,
+            view_light_entity,
+            view,
+            extracted_light_view.retained_view_entity.subview_index,
+            shadow_phase,
+        )
+    });
+    let retention = mirror.and_then(|view| {
+        super::mirror_depth::candidate(world, view_light_entity, view, shadow_phase, footprint)
+    });
     if let Some(candidate) = &retention
+        && stock_observation.is_none()
         && !world.contains_resource::<ShadowLayerDrawProbe>()
         && !world
             .get_resource::<ShadowPassTimeProbe>()
@@ -3208,9 +3217,12 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .filter(|_| !IS_LATE)
         .and_then(|probe| {
             let current = probe.claim(world, view_light_entity)?;
-            let load = depth_stencil_attachment.as_ref()?.depth_ops?.load;
-            Some((current, load, probe.receipt()))
+            Some((current, probe.receipt()))
         });
+    let observed_view = observation
+        .as_ref()
+        .map(|(view, _)| view)
+        .or(stock_observation.as_ref().map(|(view, _)| view));
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(&view_light.pass_name),
         color_attachments: &[],
@@ -3235,7 +3247,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     });
     match footprint {
         Footprint::Full => {}
-        Footprint::ClearOnly if observation.is_some() => {}
+        Footprint::ClearOnly if observed_view.is_some() => {}
         Footprint::ClearOnly => {
             if let Some(span) = pass_span { span.end(&mut render_pass); }
             return;
@@ -3247,7 +3259,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
             .get_resource::<ShadowPassTimeProbe>()
             .and_then(|probe| probe.0.as_ref())
             .is_some_and(|(view, _)| *view == view_light_entity);
-    let measure_commands = census || observation.is_some() || retention.is_some();
+    let observe_items = observed_view.is_some() || retention.is_some();
+    let measure_commands = census || observe_items;
     if measure_commands {
         render_pass.start_draw_census();
     }
@@ -3259,7 +3272,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if defer_pipeline {
         render_pass.start_pipeline_deferral();
     }
-    let mut observed_items = (observation.is_some() || retention.is_some()).then(Default::default);
+    let mut observed_items = observe_items.then(Default::default);
     let result = match observed_items.as_mut() {
         Some(_) if matches!(footprint, Footprint::ClearOnly) => Ok(()),
         Some(items) => {
@@ -3285,8 +3298,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if let (Some(candidate), Some(items), Some(commands)) = (retention, &observed_items, &counts) {
         candidate.capture(ctx, result.is_ok(), items, commands);
     }
-    if let (Some((producer, depth_load, ticket)), Some(items), Some(commands)) =
-        (observation, observed_items, counts)
+    if let (Some(producer), Some(depth_load), Some(items), Some(commands)) =
+        (observed_view, depth_load, observed_items, counts)
     {
         let raster_rect = match footprint {
             Footprint::Full => Some([0, 0, producer.size[0], producer.size[1]]),
@@ -3294,15 +3307,32 @@ fn view_shadow_pass<const IS_LATE: bool>(
             Footprint::Scissor(rect) => Some(rect.to_array()),
         };
         let receipt = ShadowLayerDrawReceipt {
-            producer,
+            producer: producer.clone(),
             depth_load,
             raster_rect,
             phase_ok: result.is_ok(),
             items,
             commands,
         };
+        let stock_revision = stock_observation.map(|(_, revision)| revision);
+        let ticket = observation.map(|(_, ticket)| ticket);
         ctx.command_encoder().on_submitted_work_done(move || {
-            let _ = ticket.set(receipt);
+            if let Some(revision) = stock_revision
+                && let Some(camera) = receipt.producer.retained.auxiliary_entity
+            {
+                tracing::info!(
+                    frame = receipt.producer.frame,
+                    shadow_view = receipt.producer.view.to_bits(),
+                    camera = (*camera).to_bits(),
+                    cascade = receipt.producer.retained.subview_index,
+                    revision,
+                    ?receipt,
+                    "mirror_stock_shadow_receipt"
+                );
+            }
+            if let Some(ticket) = ticket {
+                let _ = ticket.set(receipt);
+            }
         });
     }
 }

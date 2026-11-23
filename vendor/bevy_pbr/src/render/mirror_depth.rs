@@ -30,6 +30,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 mod census;
+pub(super) use census::observe_stock;
 
 pub(crate) type MirrorView<'a> = (
     Entity,
@@ -226,7 +227,6 @@ pub(super) fn candidate<'a>(
     let frame = view.frame;
     let slot = view.retained.subview_index.checked_sub(2)? as usize;
     let stock = &bindings.directional_light_depth_texture;
-    census::observe(world, owner, slot, &view, phase, capture.0.revision);
     let stamp = (|| {
         let link = capture.0;
         let retained = camera.retained_view_entity;
