@@ -237,6 +237,26 @@ impl PackedPlacementSource {
         )
     }
 
+    /// Resolve on a worker whose owner may withdraw the request. The cheap,
+    /// sticky predicate is also polled during private catalog lock waits.
+    pub fn resolve_if_current(
+        &self,
+        space: &str,
+        mounts: &Vfs,
+        cache_root: &Path,
+        budget: PlacementResolveBudget,
+        current: impl Fn() -> bool,
+    ) -> Result<ResolvedPlacements, WorldError> {
+        self.resolve_current(
+            space,
+            mounts,
+            cache_root,
+            budget,
+            &BTreeSet::new(),
+            SourceRequest::Withdrawable(&current),
+        )
+    }
+
     /// Verify explicitly mounted cooked placement candidates against canonical
     /// output before publishing or handing off the effective room. Per-ID mods
     /// remain a separate authority and never validate against their own output.
@@ -249,7 +269,26 @@ impl PackedPlacementSource {
         cooked: &BTreeSet<String>,
         current: impl Fn() -> bool,
     ) -> Result<ResolvedPlacements, WorldError> {
-        if !current() {
+        self.resolve_current(
+            space,
+            mounts,
+            cache_root,
+            budget,
+            cooked,
+            SourceRequest::Fenced(&current),
+        )
+    }
+
+    fn resolve_current(
+        &self,
+        space: &str,
+        mounts: &Vfs,
+        cache_root: &Path,
+        budget: PlacementResolveBudget,
+        cooked: &BTreeSet<String>,
+        current: SourceRequest<'_>,
+    ) -> Result<ResolvedPlacements, WorldError> {
+        if !current.is_current() {
             return Err(invalid("placement source generation changed"));
         }
         let space = self.world.require_space(space)?;
@@ -295,12 +334,12 @@ impl PackedPlacementSource {
             data: budget.source_bytes,
             reads: Default::default(),
         };
-        let result = match Mount::packed_if_current(&ctx.directory, &current) {
-            Ok(m) => ctx.restore(Vfs::new(vec![m]), &current),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => ctx.cold(&current, None),
+        let result = match current.mount(&ctx.directory) {
+            Ok(m) => ctx.restore(Vfs::new(vec![m]), current),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ctx.cold(current, None),
             Err(e) => Err(resource_io("placement cache catalog", e)),
         }?;
-        if !current() {
+        if !current.is_current() {
             return Err(invalid(
                 "placement source generation changed before handoff",
             ));
@@ -500,7 +539,7 @@ impl Resolution<'_> {
 
     fn cold(
         &mut self,
-        current: &impl Fn() -> bool,
+        current: SourceRequest<'_>,
         repair: Option<Repair>,
     ) -> Result<ResolvedPlacements, WorldError> {
         let bytes = read_checked(
@@ -700,13 +739,16 @@ impl Resolution<'_> {
             removed: &removed,
             max_written_bytes: self.budget.published_bytes,
         };
+        if !current.is_current() {
+            return Err(invalid("placement source changed before bootstrap"));
+        }
         let stats = if repair.is_some() {
-            mundus_vfs::repair_private_delta_if_current(&staged, &self.directory, delta, current)
+            current.repair(&staged, &self.directory, delta)
         } else {
-            publish_delta_if_current(&staged, &self.directory, delta, current)
+            current.publish(&staged, &self.directory, delta)
         }
         .map_err(|e| resource_io(&key, e))?;
-        let packed = packed_if_current(&self.directory, current)?;
+        let packed = current.packed(&self.directory)?;
         if stamp(&packed, &key)? != expected {
             return Err(invalid("placement seed superseded before handoff"));
         }
@@ -718,7 +760,7 @@ impl Resolution<'_> {
     fn restore(
         &mut self,
         pack: Vfs,
-        current: &impl Fn() -> bool,
+        current: SourceRequest<'_>,
     ) -> Result<ResolvedPlacements, WorldError> {
         let key = state_key(&self.prefix);
         let saved = match pack.resource_fingerprint(&key, 0) {
@@ -733,7 +775,7 @@ impl Resolution<'_> {
                 Err(_) => (),
             }
         }
-        if !current() {
+        if !current.is_current() {
             return Err(invalid("placement source changed before private repair"));
         }
         self.cold(
@@ -749,7 +791,7 @@ impl Resolution<'_> {
         &mut self,
         pack: &Vfs,
         saved: Stamp,
-        current: &impl Fn() -> bool,
+        current: SourceRequest<'_>,
     ) -> Result<ResolvedPlacements, AttemptError> {
         let key = state_key(&self.prefix);
         let bytes = read_checked(pack, &key, saved, &mut self.metadata).map_err(private)?;
@@ -789,7 +831,7 @@ impl Resolution<'_> {
             .cloned()
             .collect();
         if ids.is_empty() {
-            if stamp(&packed_if_current(&self.directory, current)?, &key)? != saved {
+            if stamp(&current.packed(&self.directory)?, &key)? != saved {
                 return Err(
                     invalid("placement state was superseded during warm validation").into(),
                 );

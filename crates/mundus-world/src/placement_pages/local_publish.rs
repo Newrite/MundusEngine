@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mundus_vfs::{DeltaPublication, DeltaPublishStats, Mount, publish_delta_if_current};
+use mundus_vfs::{
+    DeltaPublication, DeltaPublishStats, Mount, publish_delta, publish_delta_if_current,
+    repair_private_delta, repair_private_delta_if_current,
+};
 
 use super::*;
 use crate::placement_overrides::{
@@ -11,6 +14,61 @@ use crate::placement_overrides::{
 };
 
 pub(super) mod persistent;
+
+// Fenced owners are checked at transaction boundaries. Only a withdrawable
+// worker's predicate can run repeatedly while a VFS lock is held.
+#[derive(Clone, Copy)]
+enum SourceRequest<'a> {
+    Fenced(&'a dyn Fn() -> bool),
+    Withdrawable(&'a dyn Fn() -> bool),
+}
+
+impl SourceRequest<'_> {
+    fn is_current(self) -> bool {
+        match self {
+            Self::Fenced(current) | Self::Withdrawable(current) => current(),
+        }
+    }
+
+    fn mount(self, directory: &Path) -> io::Result<Mount> {
+        match self {
+            Self::Fenced(_) => Mount::packed(directory),
+            Self::Withdrawable(current) => Mount::packed_if_current(directory, current),
+        }
+    }
+
+    fn packed(self, directory: &Path) -> Result<Vfs, WorldError> {
+        pack_vfs(self.mount(directory))
+    }
+
+    fn publish(
+        self,
+        staged: &Vfs,
+        directory: &Path,
+        delta: DeltaPublication<'_>,
+    ) -> io::Result<DeltaPublishStats> {
+        match self {
+            Self::Fenced(_) => publish_delta(staged, directory, delta),
+            Self::Withdrawable(current) => {
+                publish_delta_if_current(staged, directory, delta, current)
+            }
+        }
+    }
+
+    fn repair(
+        self,
+        staged: &Vfs,
+        directory: &Path,
+        delta: DeltaPublication<'_>,
+    ) -> io::Result<DeltaPublishStats> {
+        match self {
+            Self::Fenced(_) => repair_private_delta(staged, directory, delta),
+            Self::Withdrawable(current) => {
+                repair_private_delta_if_current(staged, directory, delta, current)
+            }
+        }
+    }
+}
 
 /// Separate limits for existing placement bodies, temporary staged payloads and final
 /// immutable pack writes (which include the catalog). Index metadata is read separately.
@@ -158,7 +216,7 @@ impl<'a> PlacementPagePublisher<'a> {
             self.store.publish(
                 edits,
                 budget,
-                || current_source() == live,
+                SourceRequest::Fenced(&|| current_source() == live),
                 BTreeMap::new(),
                 &owner,
                 |index| {
@@ -177,7 +235,7 @@ impl Store {
         &mut self,
         edits: &PlacementChanges,
         budget: PlacementPublishBudget,
-        current: impl Fn() -> bool,
+        current: SourceRequest<'_>,
         mut loaded: BTreeMap<[i128; 2], BTreeMap<String, Placement>>,
         owner: &str,
         owner_bytes: impl FnOnce(ResourceFingerprint) -> Result<Vec<u8>, WorldError>,
@@ -299,24 +357,24 @@ impl Store {
         let staged = Vfs::new(vec![
             Mount::loose(stage.path()).map_err(|e| resource_io(&marker, e))?,
         ]);
-        if !current() {
+        if !current.is_current() {
             return Err(invalid("placement source changed before page publication"));
         }
-        let stats = publish_delta_if_current(
-            &staged,
-            &self.directory,
-            DeltaPublication {
-                marker: &owner,
-                expected_marker: self.marker,
-                changed: &changed.iter().map(String::as_str).collect::<Vec<_>>(),
-                removed: &removed.iter().map(String::as_str).collect::<Vec<_>>(),
-                max_written_bytes: budget.published_bytes,
-            },
-            &current,
-        )
-        .map_err(|e| resource_io(&marker, e))?;
+        let stats = current
+            .publish(
+                &staged,
+                &self.directory,
+                DeltaPublication {
+                    marker: &owner,
+                    expected_marker: self.marker,
+                    changed: &changed.iter().map(String::as_str).collect::<Vec<_>>(),
+                    removed: &removed.iter().map(String::as_str).collect::<Vec<_>>(),
+                    max_written_bytes: budget.published_bytes,
+                },
+            )
+            .map_err(|e| resource_io(&marker, e))?;
         if Some(next_owner) != self.marker {
-            let bodies = packed_if_current(&self.directory, current)?;
+            let bodies = current.packed(&self.directory)?;
             let published = bodies
                 .resource_fingerprint(&owner, 0)
                 .map_err(|e| resource_io(&owner, e))?
@@ -425,13 +483,11 @@ fn asset(
 }
 
 fn packed(directory: &Path) -> Result<Vfs, WorldError> {
-    Mount::packed(directory)
-        .map(|m| Vfs::new(vec![m]))
-        .map_err(|e| resource_io("placement page pack", e))
+    pack_vfs(Mount::packed(directory))
 }
 
-fn packed_if_current(directory: &Path, current: impl Fn() -> bool) -> Result<Vfs, WorldError> {
-    Mount::packed_if_current(directory, current)
+fn pack_vfs(mount: io::Result<Mount>) -> Result<Vfs, WorldError> {
+    mount
         .map(|m| Vfs::new(vec![m]))
         .map_err(|e| resource_io("placement page pack", e))
 }

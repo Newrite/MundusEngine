@@ -222,7 +222,7 @@ impl Source {
         };
         let pages = verified
             .baseline
-            .resolve(
+            .resolve_if_current(
                 &target.space,
                 &overrides,
                 &output.join("editor-placement-source"),
