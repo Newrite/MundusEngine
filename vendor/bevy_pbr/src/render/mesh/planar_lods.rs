@@ -1,5 +1,6 @@
 use super::*;
 use bevy_math::{Affine3A, Mat4, UVec2, Vec4Swizzles};
+use bevy_render::RenderApp;
 use bevy_render::sync_world::{MainEntity, MainEntityHashMap};
 use std::sync::Weak;
 
@@ -14,6 +15,7 @@ pub(crate) struct PlanarChoice {
 
 /// A ready authored mesh alternative for the direct main-eye static draw.
 #[derive(Component, Clone, bevy_render::extract_component::ExtractComponent)]
+#[extract_app(RenderApp)]
 pub struct MainViewMeshLod(pub(super) PlanarChoice);
 
 impl MainViewMeshLod {
@@ -35,11 +37,12 @@ impl MainViewMeshLod {
 
 /// Mark only the game's main color view, never a shadow or secondary eye.
 #[derive(Component, Clone, Copy, bevy_render::extract_component::ExtractComponent)]
+#[extract_app(RenderApp)]
 pub struct MainViewMeshLodCamera;
 
 pub fn install_main_view_mesh_lods(app: &mut bevy_app::App) {
     use bevy_render::{
-        ExtractSchedule, RenderApp, extract_component::ExtractComponentPlugin,
+        ExtractSchedule, extract_component::ExtractComponentPlugin,
         sync_component::SyncComponentPlugin,
     };
     app.add_plugins((
