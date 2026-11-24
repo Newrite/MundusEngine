@@ -711,13 +711,13 @@ pub fn extract_lights(
             ));
         }
 
-        // `outer_angle` must be <π/2.
+        // `outer_angle` must be <ПЂ/2.
         let (inner_angle, outer_angle) = {
             let mut outer_angle = spot_light.outer_angle;
             if outer_angle >= core::f32::consts::FRAC_PI_2 {
                 warn_once!(
-                    "A `SpotLight` has `outer_angle` {} >= π/2 (~1.57079), clamping it to just below π/2. \
-                     Spot lights require `outer_angle < π/2`",
+                    "A `SpotLight` has `outer_angle` {} >= ПЂ/2 (~1.57079), clamping it to just below ПЂ/2. \
+                     Spot lights require `outer_angle < ПЂ/2`",
                     outer_angle
                 );
                 outer_angle = core::f32::consts::FRAC_PI_2 - 1e-4;
@@ -2784,6 +2784,71 @@ pub(crate) fn specialize_shadows(
         .retain(|view, _| all_shadow_views.contains(view));
 }
 
+/// Stock inputs shared by incremental shadow queueing and keyed draw inspection.
+pub(super) struct StockShadowQueue<'a> {
+    pub meshes: &'a RenderMeshInstances,
+    pub materials: &'a ErasedRenderAssets<PreparedMaterial>,
+    pub material_instances: &'a RenderMaterialInstances,
+    pub allocator: &'a MeshAllocator,
+    pub preprocessing: &'a GpuPreprocessingSupport,
+}
+
+pub(super) enum StockShadowQueueResult {
+    Pending,
+    Ineligible,
+    Ready(ShadowBatchSetKey, ShadowBinKey, InputUniformIndex, BinnedRenderPhaseType),
+}
+
+impl StockShadowQueue<'_> {
+    #[inline]
+    pub(super) fn classify(
+        &self,
+        main: MainEntity,
+        specialized: &SpecializedShadowMaterialViewPipelineCache,
+        layers: &RenderLayers,
+    ) -> StockShadowQueueResult {
+        use StockShadowQueueResult::{Ineligible, Pending, Ready};
+        let Some(&(pipeline, draw_function, depth_only)) = specialized.get(&main) else {
+            return Ineligible;
+        };
+        let Some(mesh) = self.meshes.render_mesh_queue_data(main) else {
+            return Pending;
+        };
+        if !mesh.flags().contains(RenderMeshInstanceFlags::SHADOW_CASTER)
+            || !layers.intersects(mesh.render_layers.as_ref().unwrap_or_default())
+        {
+            return Ineligible;
+        }
+        let material_bind_group_index = if depth_only {
+            None
+        } else {
+            let Some(instance) = self.material_instances.instances.get(&main) else {
+                return Ineligible;
+            };
+            let Some(material) = self.materials.get(instance.asset_id) else {
+                return Pending;
+            };
+            Some(material.binding.group.0)
+        };
+        let Some(slabs) = self.allocator.mesh_slabs(&mesh.mesh_asset_id()) else {
+            return Ineligible;
+        };
+        Ready(
+            ShadowBatchSetKey {
+                pipeline,
+                draw_function,
+                material_bind_group_index,
+                slabs,
+            },
+            ShadowBinKey {
+                asset_id: mesh.mesh_asset_id().into(),
+            },
+            mesh.current_uniform_index,
+            BinnedRenderPhaseType::mesh(mesh.should_batch(), self.preprocessing),
+        )
+    }
+}
+
 /// For each shadow cascade, iterates over all the meshes "visible" from it and
 /// adds them to [`BinnedRenderPhase`]s or [`SortedRenderPhase`]s as
 /// appropriate.
@@ -2805,6 +2870,13 @@ pub fn queue_shadows(
     mut static_coverage: Local<ShadowQueueCoverage>,
     mut restored: Local<MainEntityHashMap<Entity>>,
 ) {
+    let queue_inputs = StockShadowQueue {
+        meshes: &render_mesh_instances,
+        materials: &render_materials,
+        material_instances: &render_material_instances,
+        allocator: &mesh_allocator,
+        preprocessing: &gpu_preprocessing_support,
+    };
     if let Some(plans) = static_depth.as_deref_mut() {
         directional_shadow_source::begin_queue(plans, frame.0);
     }
@@ -2870,72 +2942,19 @@ pub fn queue_shadows(
                 skipped += 1;
                 return;
             }
-            let Some(&(pipeline_id, draw_function, is_depth_only_opaque)) =
-                view_specialized_material_pipeline_cache.get(&main_entity)
-            else {
-                return;
-            };
-
-            let Some(mesh_instance) = render_mesh_instances.render_mesh_queue_data(main_entity)
-            else {
-                // We couldn't fetch the mesh, probably because it hasn't
-                // loaded yet. Add the entity to the list of pending shadows
-                // and bail.
-                pending.insert((render_entity, main_entity));
-                return;
-            };
-            if !mesh_instance
-                .flags()
-                .contains(RenderMeshInstanceFlags::SHADOW_CASTER)
-            {
-                return;
-            }
-
-            let mesh_layers = mesh_instance.render_layers.as_ref().unwrap_or_default();
-            if !view_light_render_layers.intersects(mesh_layers) {
-                return;
-            }
-
-            let material_bind_group_index = if is_depth_only_opaque {
-                None
-            } else {
-                let Some(material_instance) = render_material_instances.instances.get(&main_entity)
-                else {
-                    return;
-                };
-                let Some(material) = render_materials.get(material_instance.asset_id) else {
-                    // We couldn't fetch the material, probably because the
-                    // material hasn't been loaded yet. Add the entity to the
-                    // list of pending shadows and bail.
+            match queue_inputs.classify(
+                main_entity,
+                view_specialized_material_pipeline_cache,
+                view_light_render_layers,
+            ) {
+                StockShadowQueueResult::Ready(batch, bin, uniform, kind) => {
+                    shadow_phase.add(batch, bin, (render_entity, main_entity), uniform, kind);
+                }
+                StockShadowQueueResult::Pending => {
                     pending.insert((render_entity, main_entity));
-                    return;
-                };
-                Some(material.binding.group.0)
-            };
-
-            let Some(mesh_slabs) = mesh_allocator.mesh_slabs(&mesh_instance.mesh_asset_id()) else {
-                return;
-            };
-
-            let batch_set_key = ShadowBatchSetKey {
-                pipeline: pipeline_id,
-                draw_function,
-                material_bind_group_index,
-                slabs: mesh_slabs,
-            };
-
-            shadow_phase.add(
-                batch_set_key,
-                ShadowBinKey {
-                    asset_id: mesh_instance.mesh_asset_id().into(),
-                },
-                (render_entity, main_entity),
-                mesh_instance.current_uniform_index,
-                BinnedRenderPhaseType::mesh(
-                    mesh_instance.should_batch(),
-                    &gpu_preprocessing_support,
-                ),
-            );
+                }
+                StockShadowQueueResult::Ineligible => {}
+            }
         };
 
         // Normal visibility and material deltas still drive the stock phase.

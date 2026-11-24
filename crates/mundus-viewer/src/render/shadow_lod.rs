@@ -454,6 +454,7 @@ type DirectShadow = (
 
 fn prepare(
     c: Res<Candidates>,
+    frame: Res<bevy::diagnostic::FrameCount>,
     mut choices: ResMut<StaticMeshShadowLods>,
     cameras: Query<(Entity, &MainEntity, &ViewLightEntities)>,
     views: Query<(&LightEntity, &ExtractedView), DirectShadow>,
@@ -461,7 +462,7 @@ fn prepare(
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
 ) {
-    choices.begin(None);
+    choices.begin(frame.0, None);
     let Some((main, sun)) = c.camera_sun else {
         return;
     };
@@ -493,7 +494,7 @@ fn prepare(
         else {
             continue;
         };
-        choices.begin(Some(entity));
+        choices.begin(frame.0, Some(entity));
         select_view(&c, &mut choices, entity, texel, &meshes, &allocator);
         break;
     }
