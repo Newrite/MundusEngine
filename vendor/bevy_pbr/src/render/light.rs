@@ -3132,6 +3132,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         &shadow_render_phases,
         diagnostics.as_deref(),
         None,
+        None,
         &mut ctx,
     );
     if recorded
@@ -3176,6 +3177,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     build_indirect_parameters_metadata: Option<Res<BuildIndirectParametersMetadata>>,
     mut ctx: RenderContext,
 ) {
+    let camera = view.entity();
     let (view_lights, mirror) = view.into_inner();
 
     let diagnostics = ctx.diagnostic_recorder();
@@ -3241,6 +3243,11 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         }
 
         // Draw the shadow map.
+        let lattice = if !IS_LATE && extracted_light_view.retained_view_entity.subview_index == 2 {
+            super::shadow_c2_probe::current(world, camera, view_light_entity)
+        } else {
+            None
+        };
         view_shadow_pass::<IS_LATE>(
             view_light_entity,
             view_light,
@@ -3250,6 +3257,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             &shadow_render_phases,
             per_shadow,
             mirror,
+            lattice,
             &mut ctx,
         );
     }
@@ -3307,6 +3315,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
     diagnostics: Option<&DiagnosticsRecorder>,
     mirror: Option<super::mirror_depth::MirrorView<'_>>,
+    lattice: Option<&super::shadow_c2_probe::Stamp>,
     ctx: &mut RenderContext,
 ) -> bool {
     if IS_LATE && !occlusion_culling {
@@ -3425,7 +3434,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let measure_static_residual = static_depth.is_some()
         && world.contains_resource::<RawGpuPassSpans>()
         && tracing::enabled!(tracing::Level::DEBUG);
-    let measure_commands = census || observe_items || measure_static_residual;
+    let lattice = lattice.filter(|_| clear && !occlusion_culling);
+    let measure_commands = census || observe_items || measure_static_residual || lattice.is_some();
     if measure_commands {
         render_pass.start_draw_census();
     }
@@ -3543,6 +3553,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let counts = measure_commands
         .then(|| render_pass.end_draw_census())
         .flatten();
+    if result.is_ok() && let (Some(stamp), Some(counts)) = (lattice, counts.as_ref()) {
+        super::shadow_c2_probe::record(stamp, footprint, static_depth, counts);
+    }
     if census && let Some(counts) = counts.as_ref() {
         let cascade = extracted_light_view.retained_view_entity.subview_index;
         tracing::info!("c{cascade}_still_physical view={view_light_entity:?} draws={} private=0 raw={} completed={} pipeline_sets={} direct={} order={:016x}",

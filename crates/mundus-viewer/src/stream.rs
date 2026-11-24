@@ -64,6 +64,7 @@ pub(crate) use authoring::tests::{test_app as test_editor_app, until as wait_for
 mod batches;
 mod deferred;
 mod draw_lod;
+pub(crate) mod forest_source;
 #[cfg(test)]
 pub(crate) mod placement_page_tests;
 mod placement_pages;
