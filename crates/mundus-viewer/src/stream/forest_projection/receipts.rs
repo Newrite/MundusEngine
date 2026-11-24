@@ -143,12 +143,16 @@ impl Page {
 
     pub(in crate::stream) fn binding(
         &self,
+        original_draws: usize,
+        selected_draws: usize,
         before: ForestProjectionVisits,
         after: ForestProjectionVisits,
     ) {
         emit(Binding {
             stage: "binding",
             page: self,
+            original_draws,
+            selected_draws,
             original_binding_draws: after.main_original_binding_draws
                 - before.main_original_binding_draws,
             residual_binding_draws: after.main_residual_binding_draws
@@ -179,6 +183,8 @@ struct Binding<'a> {
     stage: &'static str,
     #[serde(flatten)]
     page: &'a Page,
+    original_draws: usize,
+    selected_draws: usize,
     original_binding_draws: usize,
     residual_binding_draws: usize,
     original_color_draws: usize,

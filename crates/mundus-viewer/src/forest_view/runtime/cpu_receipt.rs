@@ -1,20 +1,102 @@
 //! Renderer-side work for a positively submitted scoped forest cut.
 
+use std::num::NonZeroU64;
+
 use bevy::{
-    pbr::{StaticMeshPrimaryPacket, StaticMeshPrimaryWork},
+    camera::visibility::{
+        CpuVisibilityScopeSection, CpuVisibilityScopeStats, CpuVisibilitySelectionStats,
+        VisibilitySystems,
+    },
+    pbr::{PlanarWaterCapture, StaticMeshPrimaryPacket, StaticMeshPrimaryWork},
     prelude::*,
 };
 use serde::Serialize;
 
 use crate::{
     forest_view::frontier::{ForestFrontierEntry, ForestFrontierKind},
+    render::MainEye,
     stream::forest_projection::receipts::{self, Node},
 };
 
 use super::PreparedCut;
 
+pub(super) fn install(app: &mut App) {
+    if receipts::requested().is_some() {
+        app.add_systems(
+            PostUpdate,
+            enable_scope_stats.before(VisibilitySystems::CheckVisibility),
+        );
+    }
+}
+
+fn enable_scope_stats(
+    unmeasured: Query<
+        Entity,
+        (
+            Or<(With<MainEye>, With<PlanarWaterCapture>)>,
+            Without<CpuVisibilityScopeStats>,
+        ),
+    >,
+    mut commands: Commands,
+) {
+    for camera in &unmeasured {
+        commands
+            .entity(camera)
+            .insert(CpuVisibilityScopeStats::default());
+    }
+}
+
 #[derive(Serialize)]
-struct Render {
+struct Counts {
+    requested: usize,
+    source_visits: usize,
+    representative_visits: usize,
+    denied: usize,
+}
+
+impl From<CpuVisibilitySelectionStats> for Counts {
+    fn from(stats: CpuVisibilitySelectionStats) -> Self {
+        Self {
+            requested: stats.requested,
+            source_visits: stats.source_visits,
+            representative_visits: stats.list_only_visits,
+            denied: stats.denied(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Cull {
+    scope_key: u64,
+    selected: Option<Counts>,
+    residual: Option<Counts>,
+    staged: Option<Counts>,
+    unclaimed_for_camera: Option<Counts>,
+}
+
+/// Borrow the real app visibility check that supplied this extraction.
+pub(super) fn visibility(stats: Option<&CpuVisibilityScopeStats>, key: NonZeroU64) -> Option<Cull> {
+    let stats = stats?;
+    let mut sample = Cull {
+        scope_key: key.get(),
+        selected: None,
+        residual: None,
+        staged: None,
+        unclaimed_for_camera: stats.unclaimed().map(Counts::from),
+    };
+    for record in stats.sections().iter().filter(|record| record.key == key) {
+        let section = match record.section {
+            CpuVisibilityScopeSection::Selected => &mut sample.selected,
+            CpuVisibilityScopeSection::Residual => &mut sample.residual,
+            CpuVisibilityScopeSection::Staged => &mut sample.staged,
+        };
+        *section = Some(record.stats.into());
+    }
+    sample.selected.is_some().then_some(sample)
+}
+
+#[derive(Serialize)]
+struct Render<'a> {
     stage: &'static str,
     app_frame: u32,
     camera: u64,
@@ -30,9 +112,14 @@ struct Render {
     stage_source_inputs: usize,
     recovery_candidates: usize,
     full_eye_recheck: bool,
+    visibility: Option<&'a Cull>,
 }
 
 /// Call after the renderer proves this exact packet's full submitted range.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the exact submitted packet and observed scope work"
+)]
 pub(super) fn observe(
     cut: &PreparedCut,
     packet: &StaticMeshPrimaryPacket,
@@ -41,6 +128,7 @@ pub(super) fn observe(
     reflected: bool,
     extracted_source_inputs: usize,
     work: StaticMeshPrimaryWork,
+    visibility: Option<&Cull>,
 ) {
     let Some(footprint) = receipts::requested() else {
         return;
@@ -80,5 +168,6 @@ pub(super) fn observe(
         stage_source_inputs: work.stage_source_inputs,
         recovery_candidates: work.recovery_candidates,
         full_eye_recheck: work.full_eye_recheck,
+        visibility,
     });
 }

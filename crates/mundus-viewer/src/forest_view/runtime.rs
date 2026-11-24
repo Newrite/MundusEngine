@@ -60,6 +60,7 @@ pub(crate) fn install(app: &mut App) {
         });
         driver::install(app, trace);
         projection::install(app);
+        cpu_receipt::install(app);
     }
 }
 

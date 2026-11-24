@@ -183,6 +183,30 @@ impl CpuVisibilityScopes {
             .chain(self.residual.values())
             .chain(self.staged.values())
     }
+
+    pub(super) fn keyed_sections(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            NonZeroU64,
+            CpuVisibilityScopeSection,
+            &CpuVisibilitySelection,
+        ),
+    > {
+        self.selected
+            .iter()
+            .map(|(&key, list)| (key, CpuVisibilityScopeSection::Selected, list))
+            .chain(
+                self.residual
+                    .iter()
+                    .map(|(&key, list)| (key, CpuVisibilityScopeSection::Residual, list)),
+            )
+            .chain(
+                self.staged
+                    .iter()
+                    .map(|(&key, list)| (key, CpuVisibilityScopeSection::Staged, list)),
+            )
+    }
     /// Hand the section back to the ordinary managed remainder.
     pub fn remove(&mut self, key: NonZeroU64) {
         self.set_additional_footprint(key, None);
@@ -561,6 +585,55 @@ pub struct CpuVisibilitySelectionStats {
     pub list_only_visits: usize,
 }
 
+impl CpuVisibilitySelectionStats {
+    pub(super) fn add(&mut self, other: Self) {
+        self.requested += other.requested;
+        self.source_visits += other.source_visits;
+        self.list_only_visits += other.list_only_visits;
+    }
+
+    /// Requested IDs that did not resolve to a current CPU-managed candidate.
+    pub fn denied(self) -> usize {
+        self.requested
+            .saturating_sub(self.source_visits.saturating_add(self.list_only_visits))
+    }
+}
+
+/// Each list has its own work even when a camera owns several lists or roots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CpuVisibilityScopeSection {
+    Selected,
+    Residual,
+    Staged,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CpuVisibilityScopeVisit {
+    pub key: NonZeroU64,
+    pub section: CpuVisibilityScopeSection,
+    pub stats: CpuVisibilitySelectionStats,
+}
+
+/// Opt-in breakdown of the actual direct candidate check for one camera.
+/// Stock-parallel reconciliation outside the selected lists has separate
+/// ownership and is not included. Read before a later explicit recovery pass.
+#[derive(Component, Default)]
+pub struct CpuVisibilityScopeStats {
+    pub(super) sections: Vec<CpuVisibilityScopeVisit>,
+    pub(super) unclaimed: Option<CpuVisibilitySelectionStats>,
+}
+
+impl CpuVisibilityScopeStats {
+    pub fn sections(&self) -> &[CpuVisibilityScopeVisit] {
+        &self.sections
+    }
+
+    /// Managed IDs outside every owner's declared footprint.
+    pub fn unclaimed(&self) -> Option<CpuVisibilitySelectionStats> {
+        self.unclaimed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,6 +719,64 @@ mod tests {
                 .chain(),
         );
         schedule
+    }
+
+    #[test]
+    fn measured_scope_keeps_selected_residual_staged_denied_and_unclaimed_distinct() {
+        let mut world = World::new();
+        world.init_resource::<CpuVisibilityScopeStock>();
+        let eye = camera(&mut world);
+        let source = candidate(&mut world, ManagedVisibilityCandidate);
+        let residual = candidate(&mut world, ManagedVisibilityCandidate);
+        let unclaimed = candidate(&mut world, ManagedVisibilityCandidate);
+        let alias = candidate(&mut world, ListedVisibilityCandidate);
+        let staged = candidate(&mut world, ListedVisibilityCandidate);
+        let key = NonZeroU64::MIN;
+        let mut scopes = CpuVisibilityScopes::default();
+        scopes.set_footprint(key, &CpuVisibilitySelection::new([source, residual]));
+        scopes.set(
+            key,
+            CpuVisibilitySelection::new([alias, Entity::PLACEHOLDER]),
+        );
+        scopes.set_residual(key, CpuVisibilitySelection::new([residual]));
+        scopes.set_staged(key, Some(&CpuVisibilitySelection::new([staged])));
+        world
+            .entity_mut(eye)
+            .insert((scopes, CpuVisibilityScopeStats::default()));
+        let mut schedule = schedule();
+        schedule
+            .add_systems(update_cpu_visibility_scope_stock.before(check_visibility_cpu_culling));
+        schedule.run(&mut world);
+        visible(&world, eye, vec![alias, residual, staged, unclaimed]);
+        let measured = world.get::<CpuVisibilityScopeStats>(eye).unwrap();
+        let [selected, residual_work, staged_work] = measured.sections() else {
+            panic!("expected three distinct lists");
+        };
+        assert_eq!(selected.section, CpuVisibilityScopeSection::Selected);
+        assert_eq!(selected.stats.denied(), 1);
+        assert_eq!(selected.stats.list_only_visits, 1);
+        assert_eq!(residual_work.section, CpuVisibilityScopeSection::Residual);
+        assert_eq!(residual_work.stats.source_visits, 1);
+        assert_eq!(staged_work.section, CpuVisibilityScopeSection::Staged);
+        assert_eq!(staged_work.stats.list_only_visits, 1);
+        assert_eq!(measured.unclaimed().unwrap().source_visits, 1);
+        let aggregate = *world.get::<CpuVisibilitySelectionStats>(eye).unwrap();
+        assert_eq!(
+            (
+                aggregate.requested,
+                aggregate.source_visits,
+                aggregate.list_only_visits
+            ),
+            (5, 2, 2)
+        );
+
+        world.entity_mut(eye).remove::<CpuVisibilityScopeStats>();
+        schedule.run(&mut world);
+        visible(&world, eye, vec![alias, residual, staged, unclaimed]);
+        assert_eq!(
+            *world.get::<CpuVisibilitySelectionStats>(eye).unwrap(),
+            aggregate
+        );
     }
 
     #[test]

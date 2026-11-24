@@ -82,6 +82,17 @@ class NestedCapture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sample this exact reflected submission"):
             verifier.cross_views(spec)
 
+    def test_cpu_log_uses_the_exact_typed_message(self):
+        path = self.path / "viewer.stderr.log"
+        path.write_text(
+            "INFO unrelated room update frame=39\n"
+            "\x1b[32mINFO\x1b[0m viewer: forest footprint CPU receipt "
+            'json={"stage":"demand","app_frame":40,"selected_subjects":7}\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(list(verifier.cpu_receipts(path)),
+                         [{"stage": "demand", "app_frame": 40, "selected_subjects": 7}])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1451,7 +1451,8 @@ impl Stream {
                             forest.as_ref().filter(|_| residual.is_some()),
                         )
                     {
-                        receipt.binding(before, visits);
+                        let original = page.draws.assets.len();
+                        receipt.binding(original, residual.map_or(original, |page| page.draws.len()), before, visits);
                     }
                 }
             }
