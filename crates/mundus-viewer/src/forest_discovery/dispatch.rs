@@ -151,6 +151,16 @@ impl View {
         }
         self.frustum.intersects_obb_identity(&aabb)
     }
+
+    fn grazing(self, bounds: Bounds) -> bool {
+        // Whole color cuts can be harder to acquire across the frustum edge.
+        // Directional casters still rank by distance in their open-near prism.
+        if matches!(self.eye, Eye::Directional { .. }) {
+            return false;
+        }
+        let aabb = Aabb::from_min_max(Vec3::from_array(bounds.min), Vec3::from_array(bounds.max));
+        !self.frustum.contains_aabb_identity(&aabb)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -531,6 +541,7 @@ struct Candidate {
     request: ForestTierRequest,
     intent: ForestDiscoveryIntent,
     distance: HlodDistance,
+    grazing: bool,
 }
 
 #[derive(Debug)]
@@ -590,6 +601,7 @@ impl Scan {
                     },
                     intent: candidate.intent,
                     distance: candidate.distance,
+                    grazing: view.grazing(candidate.bounds),
                 });
                 true
             },
@@ -748,7 +760,11 @@ fn extend_views(
                             candidate.intent == intent && candidate.request.node.level() == level
                         })
                         .collect::<Vec<_>>();
-                    ordered.sort_unstable_by(|left, right| distance_order(left, right));
+                    ordered.sort_unstable_by(|left, right| {
+                        left.grazing
+                            .cmp(&right.grazing)
+                            .then_with(|| distance_order(left, right))
+                    });
                     ordered.into_iter()
                 })
             })
@@ -807,6 +823,7 @@ mod tests {
             },
             intent,
             distance: HlodDistance::from_meters(distance).unwrap(),
+            grazing: false,
         }
     }
 
@@ -876,6 +893,61 @@ mod tests {
                 .all(|leaf| leaf.node.parent() != Some(offers[1].node))
         );
         assert_ne!(offers[1].node.parent(), Some(offers[0].node));
+    }
+
+    #[test]
+    fn contained_color_node_precedes_closer_grazing_node_in_the_same_band() {
+        let band = HlodDistanceBand::new(4000.0, 3700.0, 3850.0, 3850.0).unwrap();
+        let grazing_page = [6, -16];
+        let contained_page = [0, -21];
+        let index = ForestDiscovery::from_shards(
+            ResourceFingerprint {
+                len: 0,
+                digest: [0; 32],
+            },
+            [1; 32],
+            HlodRequest {
+                source_generation: 1,
+                sequence: 1,
+            },
+            HlodDistanceBands::new([band; 4]).unwrap(),
+            [
+                (grazing_page, [1650., -5., -4095.], [1790., 5., -3950.]),
+                (contained_page, [0., -5., -5300.], [100., 5., -5200.]),
+            ]
+            .map(|(cell, min, max)| {
+                (
+                    PlacementPageId { cell, shard: 0 },
+                    Bounds { min, max },
+                    1,
+                    1,
+                )
+            }),
+        )
+        .unwrap();
+        let eye = Eye::Main {
+            camera: Entity::from_raw_u32(1).unwrap(),
+            window: Entity::from_raw_u32(2).unwrap(),
+        };
+        let camera = GlobalTransform::IDENTITY;
+        let projection = PerspectiveProjection {
+            far: 10_000.,
+            ..default()
+        };
+        let view = View::new(eye, &camera, &projection.compute_frustum(&camera));
+        let mut scan = Scan::default();
+        scan.advance(&index, view, &BTreeSet::new(), 32).unwrap();
+        let grazing = HlodNode::new(Cell1024, [1, -4]).unwrap();
+        let contained = HlodNode::new(Cell1024, [0, -6]).unwrap();
+        let scans = [scan];
+        let offered = |retained| {
+            union_views(&scans, retained, 2)
+                .into_iter()
+                .map(|request| request.node)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offered(&[]), [contained, grazing]);
+        assert_eq!(offered(&[grazing]), [grazing, contained]);
     }
 
     #[test]
