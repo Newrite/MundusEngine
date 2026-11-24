@@ -608,7 +608,16 @@ fn refresh_eye(
         let refused = grazing
             .filter(|proof| proof.rejected())
             .map(|proof| proof.view);
-        let clip_is_current = grazing.is_none_or(|proof| view.raster == Some(proof.view));
+        let motion = grazing
+            .and_then(grazing::Proof::motion_support)
+            .filter(|support| {
+                grazing
+                    .zip(view.raster)
+                    .is_some_and(|(proof, raster)| proof.view.same_extent(raster))
+                    && support.proves(&view.frustum)
+            });
+        let clip_is_current =
+            motion.is_some() || grazing.is_none_or(|proof| view.raster == Some(proof.view));
         if refused.is_some()
             || !clip_is_current
             || !installed.pending.cut().current(bindings.stream)
@@ -650,6 +659,10 @@ fn refresh_eye(
             }
         }
         let request = view.intent(&installed.pending.packet, frame);
+        let request = match motion {
+            Some(support) => request.with_stock_motion_support(support),
+            None => request,
+        };
         let cut = view.cut.as_mut().unwrap();
         cut.request(root.key, Some(request));
         if let Some(preview) = root.preview.as_ref() {
@@ -839,7 +852,7 @@ fn install_one(
             let Some(raster) = view.raster.filter(|_| view.stationary) else {
                 continue;
             };
-            Some(grazing::Proof::new(raster))
+            Some(grazing::Proof::new(raster, view.frustum))
         } else {
             None
         };
@@ -1032,6 +1045,7 @@ struct Extracted {
     targets: Vec<RenderTargetCut>,
     previews: Vec<RenderPreview>,
     mirror: Option<RenderMirror>,
+    stock_support_bounds: BTreeMap<Entity, Aabb>,
     application_frame: u32,
     trace_frames: bool,
 }
@@ -1061,6 +1075,7 @@ struct RenderTargetCut {
     attachment: Arc<Attachment>,
     source: Vec<ForestSourceDraw>,
     reflected: bool,
+    raster: Option<grazing::CameraStamp>,
 }
 
 fn extract(
@@ -1072,12 +1087,14 @@ fn extract(
     stream: Extract<Res<Stream>>,
     eyes: Extract<Query<&RenderEntity, Or<(With<MainEye>, With<PlanarWaterCapture>)>>>,
     application_frame: Extract<Res<FrameCount>>,
+    stock_bounds: Extract<Query<(&Aabb, &GlobalTransform)>>,
     queue: Res<RenderQueue>,
 ) {
     frame.probes = driver.models.probes(&geometry, &textures, &materials);
     frame.targets.clear();
     frame.previews.clear();
     frame.mirror = None;
+    frame.stock_support_bounds.clear();
     frame.application_frame = application_frame.0;
     frame.trace_frames = driver.trace_frames;
     let retired = std::mem::take(&mut *driver.retired.lock().unwrap());
@@ -1127,12 +1144,27 @@ fn extract(
             } else {
                 candidate.source_inputs(&stream).unwrap_or_default()
             };
+            if attachment
+                .grazing
+                .as_ref()
+                .is_some_and(|proof| proof.motion_support().is_none())
+            {
+                for draw in &source {
+                    if !frame.stock_support_bounds.contains_key(&draw.entity)
+                        && let Ok((local, transform)) = stock_bounds.get(draw.entity)
+                        && let Some(bounds) = grazing::source_world_bounds(local, transform)
+                    {
+                        frame.stock_support_bounds.insert(draw.entity, bounds);
+                    }
+                }
+            }
             frame.targets.push(RenderTargetCut {
                 camera,
                 eye,
                 attachment: attachment.clone(),
                 source,
                 reflected,
+                raster: state.raster,
             });
         }
     }
@@ -1201,8 +1233,10 @@ fn publish(
         let attachment = &target.attachment;
         let packet = &attachment.pending.packet;
         let eye = target.eye;
-        if let Some(grazing) = &attachment.grazing
-            && !views.get(eye).is_ok_and(|view| grazing.view.matches(view))
+        if attachment.grazing.is_some()
+            && !target
+                .raster
+                .is_some_and(|raster| views.get(eye).is_ok_and(|view| raster.matches(view)))
         {
             attachment.exclusive.store(false, Ordering::Release);
             attachment.report_stock_gate(StockGate::GrazingViewChanged);
@@ -1216,7 +1250,13 @@ fn publish(
                         && steady.confirm_planar(eye, packet, current.optics.link, binding)
                 }));
         let exclusive = ready && steady.is_exclusive(eye, packet);
-        attachment.exclusive.store(exclusive, Ordering::Release);
+        let was_exclusive = attachment.exclusive.swap(exclusive, Ordering::AcqRel);
+        if !exclusive
+            && was_exclusive
+            && let Some(proof) = &attachment.grazing
+        {
+            proof.invalidate_motion();
+        }
         if exclusive {
             attachment.report_stock_gate(StockGate::Exclusive);
             continue;
@@ -1248,17 +1288,22 @@ fn publish(
             continue;
         }
         if let Some(grazing) = &attachment.grazing {
-            let Some(stock) = phases.prepared_deferred_source_work(eye, packet, &rows, inputs())
+            let mut work = Vec::new();
+            let Some(stock) =
+                phases.prepared_deferred_source_work(eye, packet, &rows, inputs(), &mut work)
             else {
                 attachment.report_stock_gate(StockGate::StockPhasePending);
                 continue;
             };
+            let frontier = StaticMeshRangeFrontier::Parent;
+            let epoch = steady.stock_support_epoch(eye, packet, frontier);
             match grazing.check(
                 frame.application_frame,
                 stock,
                 attachment.pending.cut().color_cost(),
             ) {
                 grazing::Decision::NeedStock => {
+                    grazing.sample_motion(frame.application_frame, epoch, work);
                     attachment.report_stock_gate(StockGate::GrazingStockSample);
                     continue;
                 }
@@ -1266,7 +1311,27 @@ fn publish(
                     attachment.report_stock_gate(StockGate::GrazingStockRejected);
                     continue;
                 }
-                grazing::Decision::Admit => {}
+                grazing::Decision::Admit => {
+                    if let Some(epoch) = epoch {
+                        grazing.certify_motion(
+                            packet,
+                            &work,
+                            &frame.stock_support_bounds,
+                            attachment.pending.cut().color_cost(),
+                            epoch,
+                        );
+                    }
+                    if let Some(support) = grazing.motion_support()
+                        && !steady.using_stock_motion_support(eye, packet, frontier, &support)
+                    {
+                        if epoch.is_none() {
+                            grazing.invalidate_motion();
+                        }
+                        // Wait for the renderer's main-world guard to see the
+                        // exact same support before publishing an offer.
+                        continue;
+                    }
+                }
             }
         } else if phases.source_ready(eye, packet, &rows, inputs()).is_none() {
             attachment.report_stock_gate(StockGate::StockPhasePending);
@@ -1348,12 +1413,17 @@ fn observe(
                 .grazing
                 .as_ref()
                 .and_then(grazing::Proof::verified_stock);
+            let grazing_motion = attached
+                .grazing
+                .as_ref()
+                .and_then(grazing::Proof::motion_support)
+                .is_some();
             info!(app_frame = frame.application_frame, camera = target.camera.to_bits(),
                 eye = target.eye.to_bits(), reflected = target.reflected,
                 receiver = ?link.map(|link| link.eye.to_bits()), link_generation = ?link.map(|link| link.revision),
                 root = ?applied.scope().root, packet = attached.pending.packet.generation().get(),
                 phase_cost = ?proof.phase_cost, source_inputs = target.source.len(), ?owners,
-                ?grazing_stock,
+                ?grazing_stock, grazing_motion,
                 "forest runtime scoped color submitted");
         }
         if !acknowledged {

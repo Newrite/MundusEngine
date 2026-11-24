@@ -1,8 +1,22 @@
 //! A short stock-only comparison for a complete grazing color cut.
 
-use std::sync::Mutex;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
-use bevy::{pbr::StaticMeshSourceReceipt, prelude::*, render::view::ExtractedView};
+use bevy::{
+    camera::primitives::{Aabb, Frustum},
+    math::Vec3A,
+    pbr::{
+        StaticMeshDeferredWork, StaticMeshPrimaryPacket, StaticMeshSourceReceipt,
+        StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch,
+        StaticMeshStockWorkItem,
+    },
+    prelude::*,
+    render::view::ExtractedView,
+};
+use mundus_world::hlod::HlodLevel;
 
 use super::PhaseCost;
 
@@ -31,11 +45,17 @@ impl CameraStamp {
             && self.clip == view.clip_from_view
             && self.viewport == view.viewport
     }
+
+    pub(super) fn same_extent(self, other: Self) -> bool {
+        self.viewport == other.viewport
+    }
 }
 
 pub(super) struct Proof {
     pub(super) view: CameraStamp,
+    frustum: Frustum,
     probe: Mutex<Probe>,
+    motion: Mutex<Motion>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -47,8 +67,22 @@ enum Probe {
         expected: StaticMeshSourceReceipt,
     },
     Missed(StaticMeshSourceReceipt),
-    Observed(StaticMeshSourceReceipt),
+    Observed {
+        frame: u32,
+        stock: StaticMeshSourceReceipt,
+    },
     Rejected,
+}
+
+#[derive(Default)]
+struct Motion {
+    sampled: Option<(
+        u32,
+        StaticMeshStockSupportEpoch,
+        Vec<StaticMeshStockWorkItem>,
+    )>,
+    attempted: Option<StaticMeshStockSupportEpoch>,
+    support: Option<Arc<StaticMeshStockMotionSupport>>,
 }
 
 pub(super) enum Decision {
@@ -58,10 +92,12 @@ pub(super) enum Decision {
 }
 
 impl Proof {
-    pub(super) fn new(view: CameraStamp) -> Self {
+    pub(super) fn new(view: CameraStamp, frustum: Frustum) -> Self {
         Self {
             view,
+            frustum,
             probe: Mutex::default(),
+            motion: Mutex::default(),
         }
     }
 
@@ -81,7 +117,7 @@ impl Proof {
             *probe = Probe::Rejected;
             return Decision::KeepStock;
         }
-        if let Probe::Observed(stock) = *probe
+        if let Probe::Observed { stock, .. } = *probe
             && stock == prepared
         {
             if cheaper(candidate, stock) {
@@ -106,7 +142,10 @@ impl Proof {
             && sampled == frame
         {
             *probe = if stock == Some(expected) {
-                Probe::Observed(expected)
+                Probe::Observed {
+                    frame,
+                    stock: expected,
+                }
             } else {
                 Probe::Missed(expected)
             };
@@ -115,7 +154,7 @@ impl Proof {
 
     pub(super) fn verified_stock(&self) -> Option<StaticMeshSourceReceipt> {
         match *self.probe.lock().ok()? {
-            Probe::Observed(stock) => Some(stock),
+            Probe::Observed { stock, .. } => Some(stock),
             _ => None,
         }
     }
@@ -125,6 +164,110 @@ impl Proof {
             .lock()
             .map_or(true, |probe| matches!(*probe, Probe::Rejected))
     }
+
+    pub(super) fn motion_support(&self) -> Option<Arc<StaticMeshStockMotionSupport>> {
+        self.motion.lock().ok()?.support.clone()
+    }
+
+    pub(super) fn invalidate_motion(&self) {
+        if let Ok(mut motion) = self.motion.lock() {
+            *motion = Motion::default();
+        }
+        if let Ok(mut probe) = self.probe.lock() {
+            *probe = Probe::Empty;
+        }
+    }
+
+    pub(super) fn sample_motion(
+        &self,
+        frame: u32,
+        epoch: Option<StaticMeshStockSupportEpoch>,
+        work: Vec<StaticMeshStockWorkItem>,
+    ) {
+        if let Ok(mut motion) = self.motion.lock() {
+            motion.sampled = epoch.map(|epoch| (frame, epoch, work));
+        }
+    }
+
+    pub(super) fn certify_motion(
+        &self,
+        packet: &StaticMeshPrimaryPacket,
+        work: &[StaticMeshStockWorkItem],
+        bounds: &BTreeMap<Entity, Aabb>,
+        proxy: [PhaseCost; 2],
+        epoch: StaticMeshStockSupportEpoch,
+    ) {
+        let observed = self.probe.lock().ok().and_then(|probe| match *probe {
+            Probe::Observed { frame, .. } => Some(frame),
+            _ => None,
+        });
+        let Ok(mut motion) = self.motion.lock() else {
+            return;
+        };
+        if motion.support.is_some() || motion.attempted == Some(epoch) {
+            return;
+        }
+        // The actual stock submission and this frame's current preparation
+        // must carry the very same ordered per-draw costs and source epoch.
+        if !motion
+            .sampled
+            .as_ref()
+            .is_some_and(|(frame, sampled, captured)| {
+                Some(*frame) == observed && *sampled == epoch && captured == work
+            })
+        {
+            return;
+        }
+        motion.sampled = None;
+        motion.attempted = Some(epoch);
+        let mut cells = BTreeMap::<[i64; 2], StaticMeshStockSupportBlock>::new();
+        let width = HlodLevel::Cell128.width_meters() as f32;
+        for draw in work {
+            let Some(&bound) = bounds.get(&draw.entity.id()) else {
+                continue;
+            };
+            let key = [bound.center.x, bound.center.z].map(|x| (x / width).floor() as i64);
+            let cell = cells.entry(key).or_insert(StaticMeshStockSupportBlock {
+                bounds: bound,
+                work: [StaticMeshDeferredWork::default(); 2],
+            });
+            cell.bounds = Aabb::from_min_max(
+                Vec3::from(cell.bounds.min().min(bound.min())),
+                Vec3::from(cell.bounds.max().max(bound.max())),
+            );
+            let Some(cost) = cell.work.get_mut(draw.phase) else {
+                return;
+            };
+            cost.commands = cost.commands.saturating_add(1);
+            cost.indices = cost.indices.saturating_add(draw.indices);
+        }
+        let candidate = StaticMeshStockMotionSupport::new(
+            packet,
+            cells.into_values().collect(),
+            proxy.map(|cost| StaticMeshDeferredWork {
+                commands: u64::from(cost.commands),
+                indices: cost.indices,
+            }),
+            epoch,
+        );
+        motion.support = candidate
+            .filter(|support| support.proves(&self.frustum))
+            .map(Arc::new);
+    }
+}
+
+pub(super) fn source_world_bounds(local: &Aabb, transform: &GlobalTransform) -> Option<Aabb> {
+    let transform = transform.affine();
+    let center = transform.transform_point3a(local.center);
+    let half = transform.matrix3.abs() * local.half_extents;
+    if !center.is_finite() || !half.is_finite() || half.min_element() < 0. {
+        return None;
+    }
+    let half_extents = half + (center.abs() + half + Vec3A::ONE) * (16. * f32::EPSILON);
+    Some(Aabb {
+        center,
+        half_extents,
+    })
 }
 
 fn cheaper(proxy: [PhaseCost; 2], stock: StaticMeshSourceReceipt) -> bool {
@@ -141,11 +284,14 @@ mod tests {
     use super::*;
 
     fn proof() -> Proof {
-        Proof::new(CameraStamp {
-            world: Mat4::IDENTITY,
-            clip: Mat4::IDENTITY,
-            viewport: UVec4::ONE,
-        })
+        Proof::new(
+            CameraStamp {
+                world: Mat4::IDENTITY,
+                clip: Mat4::IDENTITY,
+                viewport: UVec4::ONE,
+            },
+            Frustum::default(),
+        )
     }
 
     fn stock() -> StaticMeshSourceReceipt {

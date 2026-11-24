@@ -30,6 +30,7 @@ pub struct StaticMeshPrimaryIntent {
     frame: u32,
     frontier: StaticMeshRangeFrontier,
     planar: Option<PlanarRequest>,
+    motion_support: Option<Arc<StaticMeshStockMotionSupport>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +55,7 @@ impl StaticMeshPrimaryIntent {
             frame,
             frontier,
             planar: None,
+            motion_support: None,
         }
     }
 
@@ -76,7 +78,17 @@ impl StaticMeshPrimaryIntent {
                 clip_from_view,
                 size,
             }),
+            motion_support: None,
         }
+    }
+
+    /// Permit the exact packet to keep using hardware clipping while its
+    /// bounded ordinary work support still pays each deferred phase.
+    pub fn with_stock_motion_support(mut self, support: Arc<StaticMeshStockMotionSupport>) -> Self {
+        if support.owns(&self.packet) {
+            self.motion_support = Some(support);
+        }
+        self
     }
 }
 
@@ -163,7 +175,8 @@ struct PhysicalInputs {
     clip_from_view: Mat4,
     // A whole grazing color range uses hardware clip only. Reusing its
     // measured stock cost requires the same physical camera and viewport.
-    forced_clip_camera: Option<(Mat4, UVec2)>,
+    forced_clip_camera: Option<(Option<Mat4>, UVec2)>,
+    motion_support: Option<Arc<StaticMeshStockMotionSupport>>,
     planar: Option<PlanarOptics>,
     scope: AssetScope,
     assets: [usize; 5],
@@ -210,6 +223,7 @@ impl PhysicalInputs {
         source: &SourceRoster,
         clock: &mut ScopeClock,
         planar: Option<PlanarRequest>,
+        motion_support: Option<&Arc<StaticMeshStockMotionSupport>>,
     ) -> Option<Self> {
         let eye = world.get_entity(main).ok()?;
         let camera = eye.get::<Camera>()?;
@@ -273,6 +287,32 @@ impl PhysicalInputs {
             .collect::<Option<_>>()?;
         scope.finish(world)?;
         let [mesh, image, material] = clock.sample(world, &scope)?;
+        let assets = [
+            mesh, image, material, event_watermark::<Shader>(world)?,
+            event_watermark::<bevy_render::storage::ShaderBuffer>(world)?,
+        ];
+        let motion_support = motion_support.filter(|_| forced_clip);
+        if let Some(support) = motion_support
+            && (!support.current(StaticMeshStockSupportEpoch { source: source_epoch, assets })
+                || !support.proves(eye.get::<bevy_camera::primitives::Frustum>()?))
+        {
+            return None;
+        }
+        let clip_from_view = if motion_support.is_some() {
+            optics.as_ref().map_or(camera.clip_from_view(), |o| o.receiver_clip)
+        } else {
+            camera.clip_from_view()
+        };
+        let optics = optics.map(|mut optics| {
+            if motion_support.is_some() {
+                // Actual current reflected optics were checked above. The
+                // receiver lens and exact link stay fixed across motion.
+                optics.request.world_from_view = Mat4::IDENTITY;
+                optics.request.clip_from_view = optics.receiver_clip;
+                optics.receiver_pose = Mat4::IDENTITY;
+            }
+            optics
+        });
         Some(Self {
             scope,
             main,
@@ -287,20 +327,18 @@ impl PhysicalInputs {
                 tick::<DeferredPrepass>(&eye),
                 tick::<RenderLayers>(&eye),
             ],
-            clip_from_view: camera.clip_from_view(),
+            clip_from_view,
             forced_clip_camera: if forced_clip {
-                Some((eye.get::<GlobalTransform>()?.to_matrix(), camera.physical_viewport_rect()?.min))
+                let pose = if motion_support.is_some() { None } else {
+                    Some(eye.get::<GlobalTransform>()?.to_matrix())
+                };
+                Some((pose, camera.physical_viewport_rect()?.min))
             } else {
                 None
             },
+            motion_support: motion_support.cloned(),
             planar: optics,
-            assets: [
-                mesh,
-                image,
-                material,
-                event_watermark::<Shader>(world)?,
-                event_watermark::<bevy_render::storage::ShaderBuffer>(world)?,
-            ],
+            assets,
             source_epoch,
             representatives,
         })
@@ -829,6 +867,7 @@ fn guard_eye(
                     source,
                     &mut state.clocks[tier.slot()],
                     intent.planar,
+                    intent.motion_support.as_ref(),
                 )
                 .map(Arc::new);
             }
@@ -1385,6 +1424,37 @@ pub struct StaticMeshPrimaryWork {
 }
 
 impl StaticMeshPrimarySteady {
+    pub fn stock_support_epoch(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        frontier: StaticMeshRangeFrontier,
+    ) -> Option<StaticMeshStockSupportEpoch> {
+        let (_, sampled, inputs, _) = self.eyes.get(&packet.address(eye))?.sample.as_ref()?;
+        if !Arc::ptr_eq(&sampled.0, &packet.0) {
+            return None;
+        }
+        let input = inputs[frontier.slot()].as_ref()?;
+        Some(StaticMeshStockSupportEpoch { source: input.source_epoch, assets: input.assets })
+    }
+
+    pub fn using_stock_motion_support(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        frontier: StaticMeshRangeFrontier,
+        support: &Arc<StaticMeshStockMotionSupport>,
+    ) -> bool {
+        self.eyes.get(&packet.address(eye))
+            .and_then(|current| current.sample.as_ref())
+            .is_some_and(|(_, sampled, inputs, _)| {
+                Arc::ptr_eq(&sampled.0, &packet.0)
+                    && inputs[frontier.slot()].as_ref()
+                        .and_then(|input| input.motion_support.as_ref())
+                        .is_some_and(|current| Arc::ptr_eq(current, support))
+            })
+    }
+
     fn drop_routes(&mut self, eye: Entity, proof: &Published) {
         for b in &proof.buckets {
             let id = (eye, b.main);

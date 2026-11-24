@@ -243,6 +243,7 @@ pub(super) fn guard(
                 &roster,
                 &mut promotion.clock,
                 intent.planar,
+                None,
             )
             .ok_or("new assets or target unavailable")?,
         );
