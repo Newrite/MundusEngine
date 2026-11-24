@@ -184,6 +184,10 @@ impl ForestSpatialIndex {
         Ok(Some(Self { bands, footprints }))
     }
 
+    pub(crate) fn distance_bands(&self) -> HlodDistanceBands {
+        self.bands
+    }
+
     pub(crate) fn current<'a>(
         &'a self,
         scope: ForestTierScope,

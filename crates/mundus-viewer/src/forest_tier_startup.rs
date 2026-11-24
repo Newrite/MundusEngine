@@ -23,6 +23,12 @@ use crate::forest_spatial::{ForestSpatialIndex, ForestSpatialTiers, ForestTierSc
 use crate::forest_startup::ForestStartup;
 use crate::stream::{self, Stream};
 
+mod requests;
+use requests::Requests;
+pub(crate) use requests::{
+    ForestTierIntent, ForestTierRequest, ForestTierRequestScope, ForestTierWindow,
+};
+
 #[derive(Resource)]
 pub(crate) struct ForestTierStartup {
     space: String,
@@ -31,7 +37,9 @@ pub(crate) struct ForestTierStartup {
     authority: [u8; 32],
     request: HlodRequest,
     current: Arc<AtomicBool>,
+    job: Arc<TierJob>,
     state: TierState,
+    requests: Requests,
     started: Instant,
     announced: bool,
 }
@@ -43,7 +51,7 @@ struct TierJob {
 }
 
 enum TierState {
-    Pending(TierJob),
+    Pending,
     Working(Task<Result<Option<ReadyTiers>, String>>),
     Ready(ReadyTiers),
     Unavailable,
@@ -102,40 +110,43 @@ impl ForestTierStartup {
         let TierState::Ready(ready) = &self.state else {
             return None;
         };
-        let (room, mounted) = stream.placement_page_source(&self.space)?;
-        if !self.current.load(Ordering::Acquire)
-            || !self.selected_source_is_current(stream)
-            || !Arc::ptr_eq(&self.pages, mounted)
-            || ready.request != self.request
-        {
-            return None;
-        }
-        Some(visit(CurrentForestTiers {
-            space: &self.space,
-            room,
-            source: &self.pages,
-            bases: ready.lower.placement_bases(),
-            max_rows: ready.lower.node_packet_read_grant().max_rows as usize,
-            authority: self.authority,
-            request: self.request,
-            vfs: &self.vfs,
-            world: self.pages.source().1,
-            geometry_manifest: ready.geometry_manifest,
-            spatial: ready.spatial.as_ref().map(|index| {
+        let scope = self.request_scope(stream)?;
+        (ready.request == scope.request).then(|| visit(ready.view(&scope, &self.vfs)))
+    }
+}
+
+impl ReadyTiers {
+    fn view<'a>(
+        &'a self,
+        scope: &'a ForestTierRequestScope,
+        vfs: &'a Arc<Vfs>,
+    ) -> CurrentForestTiers<'a> {
+        CurrentForestTiers {
+            space: &scope.source.space().id,
+            room: scope.room,
+            source: &scope.source,
+            bases: self.lower.placement_bases(),
+            max_rows: self.lower.node_packet_read_grant().max_rows as usize,
+            authority: scope.authority,
+            request: scope.request,
+            vfs,
+            world: scope.source.source().1,
+            geometry_manifest: self.geometry_manifest,
+            spatial: self.spatial.as_ref().map(|index| {
                 index.current(
                     ForestTierScope {
-                        room,
-                        authority: self.authority,
-                        request: self.request,
-                        geometry_manifest: ready.geometry_manifest,
+                        room: scope.room,
+                        authority: scope.authority,
+                        request: scope.request,
+                        geometry_manifest: self.geometry_manifest,
                     },
-                    &ready.plans,
+                    &self.plans,
                 )
             }),
-            plans: &ready.plans,
-            slabs: &ready.slabs,
-            slab_working_bytes: ready.slab_working_bytes,
-        }))
+            plans: &self.plans,
+            slabs: &self.slabs,
+            slab_working_bytes: self.slab_working_bytes,
+        }
     }
 }
 
@@ -168,11 +179,13 @@ pub(crate) fn install(
             sequence: 1,
         },
         current: Arc::new(AtomicBool::new(true)),
-        state: TierState::Pending(TierJob {
+        job: Arc::new(TierJob {
             policy,
             lower,
             output,
         }),
+        state: TierState::Pending,
+        requests: Requests::default(),
         started: Instant::now(),
         announced: false,
     })
@@ -185,48 +198,69 @@ fn poll(
     lower: Option<Res<ForestStartup>>,
     mut owner: ResMut<ForestTierStartup>,
 ) {
-    if matches!(owner.state, TierState::Unavailable) {
-        return;
-    }
     if !owner.selected_source_is_current(&stream) {
         owner.current.store(false, Ordering::Release);
-        owner.state = TierState::Unavailable;
-        return;
+        if !matches!(owner.state, TierState::Working(_)) {
+            owner.state = TierState::Unavailable;
+        }
     }
 
-    if matches!(owner.state, TierState::Pending(_)) {
+    if matches!(owner.state, TierState::Pending) {
         // The ordinary startup may be writing canonical slabs to this same store.
         if lower.as_ref().is_some_and(|owner| owner.worker_pending()) {
             return;
         }
-        if let TierState::Pending(job) = std::mem::replace(&mut owner.state, TierState::Unavailable)
-        {
-            let pages = owner.pages.clone();
-            let request = owner.request;
-            let current = owner.current.clone();
-            let shared = lower
-                .and_then(|lower| lower.shared_slab(&pages, owner.authority, request).cloned());
-            owner.state = TierState::Working(AsyncComputeTaskPool::get().spawn(async move {
-                prepare_tiers(&pages, &job, request, shared.as_ref(), || {
-                    current.load(Ordering::Acquire)
-                })
-                .map_err(|error| error.to_string())
-            }));
-        }
+        let pages = owner.pages.clone();
+        let request = owner.request;
+        let job = owner.job.clone();
+        let current = owner.current.clone();
+        let shared = lower
+            .as_ref()
+            .and_then(|lower| lower.shared_slab(&pages, owner.authority, request))
+            .map(|slab| (slab.packet().parent(), slab.clone()))
+            .into_iter()
+            .collect();
+        owner.state = TierState::Working(AsyncComputeTaskPool::get().spawn(async move {
+            prepare_tiers(
+                &pages,
+                &job,
+                request,
+                job.policy.startup_nodes(),
+                &shared,
+                || current.load(Ordering::Acquire),
+            )
+            .and_then(|ready| {
+                if ready.is_none() && current.load(Ordering::Acquire) {
+                    Err(invalid("forest tier geometry manifest is unavailable"))
+                } else {
+                    Ok(ready)
+                }
+            })
+            .map_err(|error| error.to_string())
+        }));
     }
 
     if let TierState::Working(worker) = &mut owner.state
         && let Some(result) = block_on(poll_once(worker))
     {
-        owner.state = match result {
-            Ok(Some(ready)) => TierState::Ready(ready),
-            Ok(None) => TierState::Unavailable,
-            Err(error) => {
-                warn!(space = %owner.space, %error, "forest CPU tiers unavailable");
-                TierState::Unavailable
+        owner.state = if owner.current.load(Ordering::Acquire) {
+            match result {
+                Ok(Some(ready)) => TierState::Ready(ready),
+                Ok(None) => TierState::Unavailable,
+                Err(error) => {
+                    warn!(space = %owner.space, %error, "forest CPU tiers unavailable");
+                    TierState::Unavailable
+                }
             }
+        } else {
+            TierState::Unavailable
         };
     }
+
+    if matches!(owner.state, TierState::Working(_)) {
+        return;
+    }
+    owner.poll_requests(&stream, lower.as_deref());
 
     if owner.announced {
         return;
@@ -267,7 +301,8 @@ fn prepare_tiers(
     pages: &PlacementPages,
     job: &TierJob,
     request: HlodRequest,
-    shared: Option<&Arc<NodeTierSlab>>,
+    roots: &[HlodNode],
+    shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<ReadyTiers>, WorldError> {
     if !current() {
@@ -280,14 +315,10 @@ fn prepare_tiers(
         resolver: &resolver,
         recipe: job.lower.node_packet_recipe(),
     };
-    let Some(mut work) = ForestTierWork::start(
-        &job.policy,
-        source,
-        job.policy.startup_nodes().iter().copied(),
-        request,
-    )?
+    let Some(mut work) =
+        ForestTierWork::start(&job.policy, source, roots.iter().copied(), request)?
     else {
-        return Err(invalid("forest tier geometry manifest is unavailable"));
+        return Ok(None);
     };
     let Some(slabs) = open_slabs(
         source,
@@ -360,7 +391,7 @@ fn open_slabs(
     nodes: &[HlodNode],
     output: &Path,
     request: HlodRequest,
-    shared: Option<&Arc<NodeTierSlab>>,
+    shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<Slabs>, WorldError> {
     let read = lower.node_packet_read_grant();
@@ -389,7 +420,7 @@ fn open_slabs(
         if !current() {
             return Ok(None);
         }
-        if let Some(shared) = shared.filter(|slab| slab.packet().parent() == node)
+        if let Some(shared) = shared.get(&node)
             && store.retained_tier_slab_is_current(source, shared, request)?
         {
             slabs.by_node.insert(node, shared.clone());
@@ -416,6 +447,9 @@ fn open_slabs(
                     .source_placement_bytes
                     .checked_add(report.placement_payload_bytes)
                     .ok_or_else(|| invalid("forest source-read accounting overflow"))?;
+                if !current() {
+                    return Ok(None);
+                }
                 store = open()?;
                 store
                     .reopen_tier_slab(source, node, request, read, select)?

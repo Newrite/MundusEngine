@@ -170,6 +170,18 @@ impl ForestTierPolicy {
         &self.startup_nodes
     }
 
+    pub fn max_nodes(&self) -> usize {
+        self.limits.max_nodes.get()
+    }
+
+    /// Ordered, deduplicated roots and local dependencies within the authored grant.
+    pub fn dependency_window(
+        &self,
+        roots: impl IntoIterator<Item = HlodNode>,
+    ) -> Result<Vec<HlodNode>, WorldError> {
+        local_closure(roots, self.max_nodes())
+    }
+
     /// Use the canonical packet target and cache. Tier receipt metadata and
     /// publication have authored grants of their own.
     pub fn publication_grant(&self, lower: HlodPublicationGrant) -> HlodPublicationGrant {
@@ -230,7 +242,7 @@ impl<'source> ForestTierWork<'source> {
         requested: impl IntoIterator<Item = HlodNode>,
         request: HlodRequest,
     ) -> Result<Option<Self>, WorldError> {
-        let ordered = local_closure(requested, policy.limits.max_nodes.get())?;
+        let ordered = policy.dependency_window(requested)?;
         let lower_count = ordered.partition_point(|node| node.level() == HlodLevel::Cell256);
         let (vfs, world) = source.pages.source();
         if policy.world != world.id || policy.space != source.pages.space().id {
