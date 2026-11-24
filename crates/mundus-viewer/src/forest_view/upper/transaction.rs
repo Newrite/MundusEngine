@@ -40,6 +40,7 @@ use super::{
 
 #[derive(Resource, Default)]
 pub(super) struct UpperCut {
+    control: bool,
     scope: Option<(Entity, ForestTierScope)>,
     last_generation: u64,
     slabs: SlabPartitions,
@@ -115,7 +116,12 @@ impl Cut {
 }
 
 pub(super) fn install(app: &mut App) {
-    app.init_resource::<UpperCut>().add_systems(
+    let control = std::env::var("MUNDUS_FOREST_UPPER_CONTROL").as_deref() == Ok("1");
+    app.insert_resource(UpperCut {
+        control,
+        ..Default::default()
+    })
+    .add_systems(
         PostUpdate,
         update
             .after(models::stage)
@@ -288,6 +294,8 @@ struct RenderCut {
     last: Option<Arc<Cut>>,
     target: Option<(Entity, CpuVisibilitySelectionStats)>,
     app_frame: u32,
+    control: bool,
+    eye_position: [f32; 3],
     wants_proxy: bool,
     source: Vec<ForestSourceDraw>,
     source_ready: Option<(usize, usize)>,
@@ -298,7 +306,16 @@ fn extract(
     mut frame: ResMut<RenderCut>,
     owner: Extract<Res<UpperCut>>,
     stream: Extract<Res<Stream>>,
-    cameras: Extract<Query<(&RenderEntity, &CpuVisibilitySelectionStats), With<MainEye>>>,
+    cameras: Extract<
+        Query<
+            (
+                &RenderEntity,
+                &CpuVisibilitySelectionStats,
+                &GlobalTransform,
+            ),
+            With<MainEye>,
+        >,
+    >,
     app_frame: Extract<Res<FrameCount>>,
     queue: Res<RenderQueue>,
 ) {
@@ -307,6 +324,7 @@ fn extract(
     frame.source_ready = None;
     frame.selected_proxy = false;
     frame.app_frame = app_frame.0;
+    frame.control = owner.control;
     frame.wants_proxy = owner.wants_proxy;
     let same = match (&frame.last, &owner.installed) {
         (Some(old), Some(current)) => Arc::ptr_eq(old, current),
@@ -322,7 +340,7 @@ fn extract(
     let Some(cut) = owner.installed.as_ref() else {
         return;
     };
-    let Ok((eye, visits)) = cameras.get(cut.camera) else {
+    let Ok((eye, visits, transform)) = cameras.get(cut.camera) else {
         return;
     };
     if !cut.source.current(&stream, cut.scope.request) {
@@ -336,6 +354,7 @@ fn extract(
         frame.source = source;
     }
     frame.target = Some((eye.id(), *visits));
+    frame.eye_position = transform.translation().to_array();
 }
 
 fn publish(
@@ -363,7 +382,8 @@ fn publish(
     } else {
         None
     };
-    let selected = (frame.wants_proxy || (previous && source_ready.is_none()))
+    let selected = !frame.control
+        && (frame.wants_proxy || (previous && source_ready.is_none()))
         && view.geometry_view_ready(eye, cut.camera)
         && view.view_ready(cut.camera, &pipeline) == Ok(true)
         && models.ready_for(eye, cut.node, &cut.aliases)
@@ -387,6 +407,7 @@ fn observe(frame: Res<RenderCut>, rows: Res<StaticMeshInstanceBuffers>) {
     if complete || previous || frame.selected_proxy || recorded {
         info!(
             node = ?cut.node, scope = ?cut.scope, eye = ?eye, app_frame = frame.app_frame,
+            control = frame.control, eye_position = ?frame.eye_position,
             ?previous, wants_proxy = frame.wants_proxy, selected_proxy = frame.selected_proxy,
             applied_proxy = complete,
             ?visits, source_ready = ?frame.source_ready, ?source, ?receipt,

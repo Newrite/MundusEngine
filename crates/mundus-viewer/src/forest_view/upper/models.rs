@@ -243,6 +243,7 @@ pub(super) fn stage(
                 storage = ?model.storage,
                 rows = model.rows,
                 cpu_pose_bytes = model.pose_bytes,
+                temporary_pose_bytes = model.pose_bytes,
                 gpu_model_bytes = model.gpu_bytes,
                 "forest upper model range staged"
             );
@@ -475,6 +476,7 @@ struct ModelProof {
     bound_rows: u64,
     gpu_bytes: u64,
     cpu_pose_bytes: u64,
+    temporary_pose_bytes_peak: u64,
     opaque_indices_if_drawn: u64,
     mask_indices_if_drawn: u64,
 }
@@ -546,6 +548,7 @@ fn model_proof(
         proof.bound_rows += u64::from(model.rows);
         proof.gpu_bytes += bytes;
         proof.cpu_pose_bytes += model.pose_bytes;
+        proof.temporary_pose_bytes_peak = proof.temporary_pose_bytes_peak.max(model.pose_bytes);
         let references = u64::from(model.rows) * u64::from(count);
         if model.recipe.alpha.is_opaque() {
             proof.opaque_indices_if_drawn += references;
