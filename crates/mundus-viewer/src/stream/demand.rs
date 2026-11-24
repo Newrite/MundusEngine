@@ -1,5 +1,5 @@
 use super::forest_projection::{
-    ForestProjectionCache, ForestProjectionVisits, ForestResidualProjection,
+    ForestProjectionCache, ForestProjectionPass, ForestProjectionVisits, ForestResidualProjection,
 };
 use super::{PlacementIndex, Stream};
 use crate::{Pilot, render::Surface, texture::TextureView, transform};
@@ -55,9 +55,11 @@ pub(crate) struct PlacementDemand {
     pub meshes: HashMap<usize, ViewPixels>,
     pub spatial_meshes: HashSet<usize>,
     previous: DemandInputs,
-    pub(super) forest: Option<ForestResidualProjection>,
+    forest: [Option<ForestResidualProjection>; 2],
     pub(super) visits: ForestProjectionVisits,
     pub(super) application_frame: u32,
+    // Shared Mesh3d bindings and stock reflected nominations retain their
+    // original projection during a mirror-color cut-only transition.
     pub(crate) revision: u64,
     pub(super) main_revision: u64,
     main_volume: Option<crate::texture::CullingVolume>,
@@ -110,6 +112,10 @@ impl DemandInputs {
 }
 
 impl PlacementDemand {
+    pub(super) fn forest(&self, pass: ForestProjectionPass) -> Option<&ForestResidualProjection> {
+        self.forest[pass.index()].as_ref()
+    }
+
     pub(super) fn is_main_space(&self, space: &str) -> bool {
         self.previous.main.is_some() && self.previous.main_space == space
     }
@@ -231,12 +237,12 @@ impl PlacementDemand {
         active: bool,
         mirror: Option<&TextureView>,
     ) -> bool {
-        self.collect_scoped(stream, main_space, main, portal, active, mirror, None)
+        self.collect_scoped(stream, main_space, main, portal, active, mirror, [None; 2])
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "the existing views plus an optional owned primary cut"
+        reason = "the existing views and their independently owned forest cuts"
     )]
     pub(super) fn collect_scoped(
         &mut self,
@@ -246,16 +252,20 @@ impl PlacementDemand {
         portal: Option<(&str, &TextureView)>,
         active: bool,
         mirror: Option<&TextureView>,
-        forest: Option<&ForestResidualProjection>,
+        forest: [Option<&ForestResidualProjection>; 2],
     ) -> bool {
         self.visits = ForestProjectionVisits::default();
-        let forest = forest.filter(|cut| cut.applies(stream));
-        let forest_changed = match (&self.forest, forest) {
-            (None, None) => false,
-            (Some(old), Some(new)) => !old.same_coverage(new),
-            _ => true,
-        };
-        let main_changed = forest_changed
+        let [main_forest, reflected_forest] =
+            forest.map(|cut| cut.filter(|cut| cut.applies(stream)));
+        let reflected_forest = reflected_forest.filter(|_| mirror.is_some());
+        let forest = [main_forest, reflected_forest];
+        let [main_cut_changed, reflected_cut_changed] =
+            ForestProjectionPass::ALL.map(|pass| match (self.forest(pass), forest[pass.index()]) {
+                (None, None) => false,
+                (Some(old), Some(new)) => !old.same_coverage(new),
+                _ => true,
+            });
+        let main_changed = main_cut_changed
             || self.previous.main_space != main_space
             || self.previous.main.as_ref() != Some(main);
         let input_changed = self.previous.update(
@@ -268,8 +278,8 @@ impl PlacementDemand {
         );
         // Keep the current renderer receipt even when the projection cut itself
         // is identical, e.g. while adding an unused tier to the same cover.
-        self.forest = forest.cloned();
-        if !input_changed && !forest_changed {
+        self.forest = forest.map(|cut| cut.cloned());
+        if !input_changed && !main_cut_changed && !reflected_cut_changed {
             return false;
         }
         #[cfg(feature = "tracy")]
@@ -277,14 +287,14 @@ impl PlacementDemand {
         self.textures.clear();
         self.meshes.clear();
         self.spatial_meshes.clear();
-        self.revision += 1;
+        self.revision += u64::from(input_changed || main_cut_changed);
         self.main_revision += u64::from(main_changed);
         if stream.static_mesh_batch_spatial_lod {
             self.main_volume = main.culling_volume();
             self.mirror_volume = mirror.and_then(TextureView::culling_volume);
             self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
         }
-        if let Some(forest) = forest {
+        if let Some(forest) = main_forest {
             self.visits.main_sparse_projection_rebuilds += 1;
             for slot in forest.coarse_meshes() {
                 self.meshes
@@ -293,6 +303,7 @@ impl PlacementDemand {
                     .add(DemandView::Main, 0);
             }
         }
+        self.visits.reflected_sparse_projection_rebuilds = usize::from(reflected_forest.is_some());
         for (space, room) in &stream.resident {
             let is_main = space == main_space;
             let owner = if is_main {
@@ -313,7 +324,7 @@ impl PlacementDemand {
                     }
                 }
                 if is_main {
-                    let residual = page.and_then(|id| forest?.page(id, draws.root));
+                    let residual = page.and_then(|id| main_forest?.page(id, draws.root));
                     let projection = residual.map_or(&draws.index, |page| &page.index);
                     let visits = self.project(projection, main, DemandView::Main, true);
                     if residual.is_some() {
@@ -327,8 +338,17 @@ impl PlacementDemand {
                         } else {
                             DemandView::Main
                         };
-                        let visits = self.project(&draws.index, view, owner, true);
+                        let residual = page.and_then(|id| reflected_forest?.page(id, draws.root));
+                        let projection = residual.map_or(&draws.index, |page| &page.index);
+                        let visits = self.project(projection, view, owner, true);
                         self.visits.reflected_demand_subjects += visits;
+                        if let Some(residual) = residual {
+                            self.visits.reflected_residual_demand_subjects += visits;
+                            self.visits.reflected_covered_demand_rows +=
+                                draws.index.len() - residual.index.len();
+                        } else {
+                            self.visits.reflected_original_demand_subjects += visits;
+                        }
                     }
                 }
                 if let Some((target, view)) = portal
@@ -356,8 +376,11 @@ impl PlacementDemand {
         true
     }
 
-    pub(crate) fn restore_forest_source(&mut self, stream: &Stream) {
-        if self.forest.is_none() {
+    pub(crate) fn restore_forest_sources(&mut self, stream: &Stream, revoked: [bool; 2]) {
+        if !ForestProjectionPass::ALL
+            .into_iter()
+            .any(|pass| revoked[pass.index()] && self.forest(pass).is_some())
+        {
             return;
         }
         let Some(main) = self.previous.main.clone() else {
@@ -368,6 +391,11 @@ impl PlacementDemand {
         let portal = self.previous.portal.clone();
         let mirror = self.previous.mirror.clone();
         let earlier = self.visits;
+        let remaining = ForestProjectionPass::ALL.map(|pass| {
+            self.forest(pass)
+                .filter(|_| !revoked[pass.index()])
+                .cloned()
+        });
         self.collect_scoped(
             stream,
             &main_space,
@@ -375,13 +403,21 @@ impl PlacementDemand {
             portal.as_ref().map(|view| (portal_space.as_str(), view)),
             self.previous.active,
             mirror.as_ref(),
-            None,
+            remaining.each_ref().map(Option::as_ref),
         );
         self.visits.main_original_demand_subjects += earlier.main_original_demand_subjects;
         self.visits.main_residual_demand_subjects += earlier.main_residual_demand_subjects;
         self.visits.main_retained_texture_slots = earlier.main_retained_texture_slots;
         self.visits.main_sparse_projection_rebuilds += earlier.main_sparse_projection_rebuilds;
         self.visits.reflected_demand_subjects += earlier.reflected_demand_subjects;
+        self.visits.reflected_original_demand_subjects +=
+            earlier.reflected_original_demand_subjects;
+        self.visits.reflected_residual_demand_subjects +=
+            earlier.reflected_residual_demand_subjects;
+        self.visits.reflected_covered_demand_rows += earlier.reflected_covered_demand_rows;
+        self.visits.reflected_retained_texture_slots = earlier.reflected_retained_texture_slots;
+        self.visits.reflected_sparse_projection_rebuilds +=
+            earlier.reflected_sparse_projection_rebuilds;
         self.visits.portal_demand_subjects += earlier.portal_demand_subjects;
     }
 
@@ -389,16 +425,15 @@ impl PlacementDemand {
         &mut self,
         stream: &Stream,
         geometry: &crate::geometry::MeshStream,
-    ) -> bool {
-        if self
-            .forest
-            .as_ref()
-            .is_some_and(|cut| !cut.mesh_backing_is_current(stream, geometry))
-        {
-            self.restore_forest_source(stream);
-            return true;
+    ) -> [bool; 2] {
+        let revoked = ForestProjectionPass::ALL.map(|pass| {
+            self.forest(pass)
+                .is_some_and(|cut| !cut.mesh_backing_is_current(stream, geometry))
+        });
+        if revoked.contains(&true) {
+            self.restore_forest_sources(stream, revoked);
         }
-        false
+        revoked
     }
 }
 
@@ -434,12 +469,16 @@ pub(crate) fn update_placement_demand(
         mirror
             .as_deref()
             .and_then(crate::render::water::Mirror::demand),
-        forest.as_ref().and_then(|cache| cache.current.as_ref()),
+        ForestProjectionPass::ALL.map(|pass| forest.as_ref().and_then(|cache| cache.current(pass))),
     );
-    demand.visits.main_retained_texture_slots = forest
-        .as_deref()
-        .and_then(ForestProjectionCache::retained_texture_pixels)
-        .map_or(0, |floors| floors.len());
+    let [main, reflected] = ForestProjectionPass::ALL.map(|pass| {
+        forest
+            .as_deref()
+            .and_then(|cache| cache.retained_texture_pixels(pass))
+            .map_or(0, |floors| floors.len())
+    });
+    demand.visits.main_retained_texture_slots = main;
+    demand.visits.reflected_retained_texture_slots = reflected;
 }
 
 #[cfg(test)]

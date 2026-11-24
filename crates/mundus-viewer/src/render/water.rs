@@ -56,6 +56,9 @@ struct WaterMirror;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PreparePlanarCamera;
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PreparePlanarDemand;
+
 #[derive(Default)]
 struct ScreenOwner {
     room: Option<((Entity, u64, u64), u32, bool)>,
@@ -119,6 +122,27 @@ impl Mirror {
             projection,
         })
     }
+
+    /// Recheck the inputs which can withdraw or replace the current camera at
+    /// its later Update. An old target or link is never sufficient for demand.
+    pub(crate) fn forest_capture_for_demand(
+        &self,
+        stream: &Stream,
+        terrain: &crate::terrain::TerrainStream,
+        pilot: &Pilot,
+    ) -> Option<ForestCapture> {
+        let capture = self.forest_capture()?;
+        let owner = self.owner.as_ref()?;
+        (owner.crossing == pilot.crossings
+            && owner.plane == capture.link.plane_height.to_bits()
+            && stream.planar_source_room(
+                &pilot.space,
+                capture.link.eye,
+                terrain,
+                capture.pose.translation,
+            )? == owner.room)
+            .then_some(capture)
+    }
 }
 
 struct ReflectedView {
@@ -159,6 +183,7 @@ pub(crate) fn install(app: &mut App, water: ExteriorWater) {
             Update,
             update_demand
                 .after(super::update_views)
+                .in_set(PreparePlanarDemand)
                 .before(crate::stream::update_placement_demand),
         );
         if let Some(policy) = water.compact_planar {

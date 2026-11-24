@@ -1388,7 +1388,9 @@ impl Stream {
             trace.release(geometry.frame())?;
         }
         geometry.begin_main_detail_demand();
-        let forest = projected.forest.as_ref().filter(|cut| cut.applies(self));
+        let forest = projected
+            .forest(forest_projection::ForestProjectionPass::Main)
+            .filter(|cut| cut.applies(self));
         let trace_visits = demand::trace_forest_visits();
         let mut visits = projected.visits;
         for (name, room) in &mut self.resident {
@@ -1428,11 +1430,15 @@ impl Stream {
             trace.flush()?;
         }
         if trace_visits {
+            let reflected_sparse = projected
+                .forest(forest_projection::ForestProjectionPass::Reflected)
+                .is_some_and(|cut| cut.applies(self));
             info!(
                 frame = projected.application_frame,
                 geometry_frame = geometry.frame(),
                 sparse = forest.is_some(),
                 ?visits,
+                reflected_sparse,
                 "forest main Update visits"
             );
         }

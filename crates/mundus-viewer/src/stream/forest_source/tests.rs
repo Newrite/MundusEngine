@@ -367,7 +367,7 @@ fn checked_primary_source_uses_only_residual_rows_and_exact_current_roots() {
 #[test]
 fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
     use crate::stream::PlacementDemand;
-    use crate::stream::forest_projection::ForestResidualProjection;
+    use crate::stream::forest_projection::{ForestProjectionPass, ForestResidualProjection};
     use crate::texture::TextureView;
 
     let mut fixture = Fixture::new();
@@ -389,13 +389,55 @@ fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
     let mut demand = PlacementDemand::default();
     assert!(demand.collect(stream, space, &main, None, false, None));
     let original = demand.main_revision;
-    assert!(demand.collect_scoped(stream, space, &main, None, false, None, Some(&projection)));
+    assert!(demand.collect_scoped(
+        stream,
+        space,
+        &main,
+        None,
+        false,
+        None,
+        [Some(&projection), None]
+    ));
     assert_eq!(demand.main_revision, original + 1);
-    assert!(!demand.collect_scoped(stream, space, &main, None, false, None, Some(&projection)));
+    assert!(!demand.collect_scoped(
+        stream,
+        space,
+        &main,
+        None,
+        false,
+        None,
+        [Some(&projection), None]
+    ));
     assert_eq!(demand.main_revision, original + 1);
-    demand.restore_forest_source(stream);
+    demand.restore_forest_sources(stream, [true, false]);
     assert_eq!(demand.main_revision, original + 2);
-    assert!(demand.forest.is_none());
+    assert!(demand.forest(ForestProjectionPass::Main).is_none());
+
+    let mirror = TextureView::reflected(
+        Transform::from_xyz(20., -1., 30.),
+        UVec2::new(450, 300),
+        1.,
+        0.,
+    );
+    assert!(demand.collect(stream, space, &main, None, false, Some(&mirror)));
+    let main_revision = demand.main_revision;
+    let binding_revision = demand.revision;
+    let reflected = [None, Some(&projection)];
+    assert!(demand.collect_scoped(stream, space, &main, None, false, Some(&mirror), reflected));
+    assert_eq!(demand.main_revision, main_revision);
+    assert_eq!(demand.revision, binding_revision);
+    assert_eq!(demand.visits.reflected_sparse_projection_rebuilds, 1);
+    assert_eq!(demand.visits.reflected_covered_demand_rows, 3);
+    let both = [Some(&projection), Some(&projection)];
+    assert!(demand.collect_scoped(stream, space, &main, None, false, Some(&mirror), both));
+    assert!(!demand.collect_scoped(stream, space, &main, None, false, Some(&mirror), both));
+    demand.restore_forest_sources(stream, [false, true]);
+    assert!(demand.forest(ForestProjectionPass::Main).is_some());
+    assert!(demand.forest(ForestProjectionPass::Reflected).is_none());
+    assert_eq!(demand.main_revision, main_revision + 1);
+    assert_eq!(demand.revision, binding_revision + 1);
+    assert_eq!(demand.visits.main_sparse_projection_rebuilds, 1);
+    assert_eq!(demand.visits.reflected_sparse_projection_rebuilds, 0);
 }
 
 #[test]

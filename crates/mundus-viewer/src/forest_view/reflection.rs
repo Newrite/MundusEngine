@@ -1,7 +1,10 @@
 //! Independent reflected color selection over the live forest's shared model owners.
 
 use super::*;
-use crate::render::water::{ForestCapture, Mirror};
+use crate::{
+    render::water::{ForestCapture, Mirror},
+    stream::forest_projection::ForestViewCut,
+};
 use bevy::{
     camera::{CameraProjection, CameraUpdateSystems, Hdr},
     core_pipeline::prepass::DepthPrepass,
@@ -59,6 +62,82 @@ struct MirrorPacket {
 }
 
 impl View {
+    pub(super) fn sparse_cut<'a>(
+        &'a self,
+        node: &'a Node,
+        capture: ForestCapture,
+        frame: u32,
+        input: &'a str,
+        camera: (
+            &Camera,
+            &GlobalTransform,
+            &PlanarWaterCapture,
+            &RenderTarget,
+        ),
+        receiver: (&Camera, &PlanarWaterReceiver, &RenderTarget),
+    ) -> Option<(ForestViewCut<'a>, bool)> {
+        let request = self.request?;
+        let installed = self.installed.as_ref()?;
+        let (camera, transform, marker, target) = camera;
+        let (receiver_camera, receiver, receiver_target) = receiver;
+        if capture.root != node.root
+            || capture.link.eye != node.eye
+            || capture.link != request.link
+            || installed.link != request.link
+            || capture.size != request.size
+            || GlobalTransform::from(capture.pose).to_matrix() != request.world_from_view
+            || capture.projection.get_clip_from_view() != request.clip_from_view
+            || !matches!(target, RenderTarget::Image(image) if image.handle.id() == request.link.mirror_target)
+            || !matches!(receiver_target, RenderTarget::Window(WindowRef::Primary))
+            || !request.camera_matches(camera, transform, marker, receiver_camera, receiver)
+        {
+            return None;
+        }
+        let coverage = match request.wanted {
+            Coverage::Parent => ForestSourceCoverage::Parent,
+            Coverage::Children => ForestSourceCoverage::Children([true; 4]),
+            Coverage::Source => return None,
+        };
+        let frontier = request.wanted.frontier()?;
+        let ready = Coverage::load(&installed.applied) == request.wanted
+            && installed
+                .packet
+                .completed_frontier()
+                .is_some_and(|(completed_frame, completed)| {
+                    frame.wrapping_sub(completed_frame) == 1 && frontier == completed
+                });
+        Some((
+            ForestViewCut {
+                source_eye: node.eye,
+                room: node.root,
+                space: input,
+                packet: &node.packet,
+                coverage,
+                renderer_packet: &installed.packet,
+                renderer_frontier: frontier,
+            },
+            ready,
+        ))
+    }
+
+    pub(super) fn tier_is_ready(
+        &self,
+        wanted: StaticMeshRangeFrontier,
+        node: &NodePacket,
+        geometry: &MeshStream,
+        textures: &TextureStream,
+        materials: &Assets<StandardMaterial>,
+    ) -> bool {
+        let Some(installed) = &self.installed else {
+            return false;
+        };
+        let coverage = match wanted {
+            StaticMeshRangeFrontier::Children => Coverage::Children,
+            StaticMeshRangeFrontier::Parent => Coverage::Parent,
+        };
+        tier_is_ready(installed, coverage, node, geometry, textures, materials)
+    }
+
     pub(super) fn update_request(
         &mut self,
         capture: Option<ForestCapture>,
@@ -370,23 +449,16 @@ fn issue_intent(
     {
         return;
     }
-    let ready =
-        |coverage| {
-            packet
-                .shared
-                .slot(coverage)
-                .and_then(|slot| packet.shared.tiers()[slot])
-                .is_some_and(|tier| {
-                    tier.bindings.len() == node.packet.buckets().len()
-                        && tier.bindings.iter().zip(node.packet.buckets()).all(
-                            |(binding, bucket)| {
-                                binding
-                                    .image(bucket, &geometry, &textures, &materials)
-                                    .is_some()
-                            },
-                        )
-                })
-        };
+    let ready = |coverage| {
+        tier_is_ready(
+            packet,
+            coverage,
+            &node.packet,
+            &geometry,
+            &textures,
+            &materials,
+        )
+    };
     let previous = Coverage::load(&packet.applied);
     let Some(frontier) = intended_frontier(request.wanted, previous, ready) else {
         return;
@@ -402,6 +474,32 @@ fn issue_intent(
             request.clip_from_view,
             request.size,
         ));
+}
+
+fn tier_is_ready(
+    installed: &MirrorPacket,
+    coverage: Coverage,
+    node: &NodePacket,
+    geometry: &MeshStream,
+    textures: &TextureStream,
+    materials: &Assets<StandardMaterial>,
+) -> bool {
+    installed
+        .shared
+        .slot(coverage)
+        .and_then(|slot| installed.shared.tiers()[slot])
+        .is_some_and(|tier| {
+            tier.bindings.len() == node.buckets().len()
+                && tier
+                    .bindings
+                    .iter()
+                    .zip(node.buckets())
+                    .all(|(binding, bucket)| {
+                        binding
+                            .image(bucket, geometry, textures, materials)
+                            .is_some()
+                    })
+        })
 }
 
 fn current_source(

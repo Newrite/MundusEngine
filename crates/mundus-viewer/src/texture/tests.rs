@@ -162,12 +162,18 @@ fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
     let current = textures.confirmed_tail(0);
     let floors = BTreeMap::from([(0, 2)]); // A 4-pixel-wide texture's current mip 1.
     let mut projected = PlacementDemand::default();
-    for source_pixels in [None, Some(1), None, Some(1)] {
+    let coarser = BTreeMap::from([(0, 1)]);
+    for (source_pixels, preferred) in [
+        (None, [Some(&floors), None]),
+        (Some(1), [Some(&coarser), Some(&floors)]),
+        (None, [None, Some(&floors)]),
+        (Some(1), [Some(&floors), Some(&coarser)]),
+    ] {
         projected.textures.clear();
         if let Some(pixels) = source_pixels {
             projected.textures.entry(0).or_default().main = Some(pixels);
         }
-        textures.update_demand(&projected, Some(&floors));
+        textures.update_demand(&projected, preferred);
         textures.evict_unrequested(None, None);
         textures.schedule();
         assert_eq!(textures.demands[&0].requested(), Some(1));
@@ -175,11 +181,11 @@ fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
         assert!(textures.settled());
     }
     projected.textures.entry(0).or_default().portal = Some(4);
-    textures.update_demand(&projected, Some(&floors));
+    textures.update_demand(&projected, [None, Some(&floors)]);
     assert_eq!(textures.demands[&0].requested(), Some(0));
 
     projected.textures.entry(0).or_default().portal = None;
-    textures.update_demand(&projected, None);
+    textures.update_demand(&projected, [None; 2]);
     assert_eq!(textures.demands[&0].requested(), Some(2));
 }
 

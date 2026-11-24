@@ -501,7 +501,9 @@ pub(crate) fn install(app: &mut App, steady_deferred: bool) {
     }
     if steady_deferred && lease {
         app.add_systems(PostUpdate, issue_steady_intent.in_set(RequestStaticMeshPrimary));
-        sparse::install(app);
+    }
+    if lease {
+        sparse::install(app, steady_deferred, use_reflection);
     }
     app.insert_resource(ForestView {
         node: None,

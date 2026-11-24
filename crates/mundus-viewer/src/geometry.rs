@@ -1442,9 +1442,14 @@ pub fn update(
         return;
     }
     geometry.schedule_with_budget(&mut budget);
-    if projected.restore_if_forest_meshes_revoked(&stream, &geometry) {
+    let revoked = projected.restore_if_forest_meshes_revoked(&stream, &geometry);
+    if revoked.contains(&true) {
         if let Some(cache) = &mut forest {
-            cache.revoke_current();
+            for pass in crate::stream::forest_projection::ForestProjectionPass::ALL {
+                if revoked[pass.index()] {
+                    cache.revoke_current(pass);
+                }
+            }
         }
         if let Err(err) = geometry.collect(&projected) {
             error!("mesh streaming: {err}");

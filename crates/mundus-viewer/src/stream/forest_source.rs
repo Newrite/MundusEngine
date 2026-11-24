@@ -522,7 +522,7 @@ struct PagePartition {
     residual: ForestPageResidual,
 }
 
-/// Primary-only draw indices and the original placement ordinals of this compact index.
+/// Residual draw indices and placement ordinals for any view with current coverage.
 pub(crate) struct ForestPageResidual {
     pub ordinals: Box<[usize]>,
     pub draws: Box<[usize]>,

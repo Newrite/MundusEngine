@@ -1,4 +1,4 @@
-//! Main-eye demand and the source fallback retained while its packet is selected.
+//! Per-view demand cuts and the authored source retained while a packet is selected.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,9 +18,25 @@ use super::forest_source::{
     CurrentForestSource, ForestPageResidual, ForestSourceCoverage, ForestSourcePartition,
 };
 
-/// The current desired primary scope, obtained from the current view owner.
-pub(crate) struct ForestMainCut<'a> {
-    pub eye: Entity,
+#[repr(usize)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ForestProjectionPass {
+    Main,
+    Reflected,
+}
+
+impl ForestProjectionPass {
+    pub(crate) const ALL: [Self; 2] = [Self::Main, Self::Reflected];
+
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A view's desired authored cut and its independently completed packet.
+pub(crate) struct ForestViewCut<'a> {
+    /// The eye which published the ordinary page bindings for the shared source.
+    pub source_eye: Entity,
     pub room: Entity,
     pub space: &'a str,
     pub packet: &'a Arc<NodePacket>,
@@ -29,6 +45,7 @@ pub(crate) struct ForestMainCut<'a> {
     pub renderer_frontier: StaticMeshRangeFrontier,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForestStandbyGrant {
     pub max_source_draws: usize,
     pub max_retained_bytes: u64,
@@ -65,6 +82,7 @@ struct ForestSourceStandby {
 pub(crate) struct ForestResidualProjection {
     partition: Arc<ForestSourcePartition>,
     standby: Arc<ForestSourceStandby>,
+    coverage: ForestSourceCoverage,
     placement_revision: u64,
     completion: ForestProjectionCompletion,
 }
@@ -78,8 +96,15 @@ enum ForestProjectionCompletion {
 
 #[derive(Default, Resource)]
 pub(crate) struct ForestProjectionCache {
+    passes: [ProjectionState; 2],
+    // Both views select from the one current authored root. They share its
+    // source owners and reserve, while keeping distinct completion receipts.
     attempted: Option<StandbyAttempt>,
-    pub(crate) current: Option<ForestResidualProjection>,
+}
+
+#[derive(Default)]
+struct ProjectionState {
+    current: Option<ForestResidualProjection>,
     texture_scope: Option<ForestTextureScope>,
 }
 
@@ -108,13 +133,23 @@ struct StandbyAttempt {
     coverage: ForestSourceCoverage,
     bindings: Vec<(Entity, u64)>,
     assets: Vec<AssetStamp>,
+    grant: ForestStandbyGrant,
     reusable: Option<Arc<ForestSourceStandby>>,
 }
 
 impl ForestProjectionCache {
+    pub(crate) fn current(&self, pass: ForestProjectionPass) -> Option<&ForestResidualProjection> {
+        self.passes[pass.index()].current.as_ref()
+    }
+
+    pub(crate) fn clear_current(&mut self, pass: ForestProjectionPass) {
+        self.passes[pass.index()].current = None;
+    }
+
     pub(crate) fn retain_texture_scope(
         &mut self,
-        cut: &ForestMainCut<'_>,
+        pass: ForestProjectionPass,
+        cut: &ForestViewCut<'_>,
         partition: &Arc<ForestSourcePartition>,
         stream: &Stream,
     ) -> Option<()> {
@@ -122,14 +157,22 @@ impl ForestProjectionCache {
             return None;
         }
         partition.current(stream, cut.packet, cut.room, cut.space)?;
-        if !self.texture_scope.as_ref().is_some_and(|scope| {
+        if self.attempted.as_ref().is_some_and(|attempt| {
+            !Arc::ptr_eq(&attempt.partition, partition)
+                || attempt.eye != cut.source_eye
+                || attempt.room != cut.room
+        }) {
+            self.attempted = None;
+        }
+        let state = &mut self.passes[pass.index()];
+        if !state.texture_scope.as_ref().is_some_and(|scope| {
             Arc::ptr_eq(&scope.partition, partition)
-                && scope.eye == cut.eye
+                && scope.eye == cut.source_eye
                 && scope.room == cut.room
         }) {
-            self.texture_scope = Some(ForestTextureScope {
+            state.texture_scope = Some(ForestTextureScope {
                 partition: partition.clone(),
-                eye: cut.eye,
+                eye: cut.source_eye,
                 room: cut.room,
                 pixels: BTreeMap::new(),
             });
@@ -137,15 +180,19 @@ impl ForestProjectionCache {
         Some(())
     }
 
-    pub(crate) fn retained_texture_pixels(&self) -> Option<&BTreeMap<usize, u32>> {
-        Some(&self.texture_scope.as_ref()?.pixels)
+    pub(crate) fn retained_texture_pixels(
+        &self,
+        pass: ForestProjectionPass,
+    ) -> Option<&BTreeMap<usize, u32>> {
+        Some(&self.passes[pass.index()].texture_scope.as_ref()?.pixels)
     }
 
-    /// Called by the active primary owner only after checking the current authored
+    /// Called by the physical view owner only after checking the current authored
     /// cut and its exact previously completed renderer packet.
     pub(crate) fn select(
         &mut self,
-        cut: &ForestMainCut<'_>,
+        pass: ForestProjectionPass,
+        cut: &ForestViewCut<'_>,
         partition: &Arc<ForestSourcePartition>,
         stream: &Stream,
         geometry: &MeshStream,
@@ -158,7 +205,7 @@ impl ForestProjectionCache {
             return None;
         }
         let source = partition.current(stream, cut.packet, cut.room, cut.space)?;
-        let bindings = source.binding_revisions(stream, cut.eye)?;
+        let bindings = source.binding_revisions(stream, cut.source_eye)?;
         let assets = cut
             .packet
             .buckets()
@@ -181,14 +228,16 @@ impl ForestProjectionCache {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        if !self.attempted.as_ref().is_some_and(|attempt| {
+        let matches = |attempt: &StandbyAttempt| {
             Arc::ptr_eq(&attempt.partition, partition)
-                && attempt.eye == cut.eye
+                && attempt.eye == cut.source_eye
                 && attempt.room == cut.room
-                && attempt.coverage == cut.coverage
+                && attempt.coverage.same_members(cut.coverage)
                 && attempt.bindings == bindings
                 && attempt.assets == assets
-        }) {
+                && attempt.grant == grant
+        };
+        if !self.attempted.as_ref().is_some_and(matches) {
             let reusable = ForestSourceStandby::prepare(
                 cut, source, stream, geometry, textures, materials, slots, grant,
             )
@@ -203,6 +252,7 @@ impl ForestProjectionCache {
                 info!(
                     scope = ?partition.parent,
                     coverage = ?cut.coverage,
+                    ?pass,
                     ready = reusable.is_some(),
                     finer_allocations,
                     retained_bytes = reusable.as_ref().map(|hold| hold.retained_bytes),
@@ -211,14 +261,16 @@ impl ForestProjectionCache {
             }
             self.attempted = Some(StandbyAttempt {
                 partition: partition.clone(),
-                eye: cut.eye,
+                eye: cut.source_eye,
                 room: cut.room,
                 coverage: cut.coverage,
                 bindings,
                 assets,
+                grant,
                 reusable,
             });
         }
+        let state = &mut self.passes[pass.index()];
         let attempt = self.attempted.as_mut()?;
         let standby = attempt.reusable.as_ref()?;
         if !standby.is_current(stream, geometry, textures, materials) {
@@ -227,7 +279,7 @@ impl ForestProjectionCache {
             attempt.reusable = None;
             return None;
         }
-        if let Some(scope) = &mut self.texture_scope {
+        if let Some(scope) = &mut state.texture_scope {
             for (&slot, tail) in &standby.textures {
                 scope
                     .pixels
@@ -236,9 +288,10 @@ impl ForestProjectionCache {
                     .or_insert(tail.pixels);
             }
         }
-        self.current = Some(ForestResidualProjection {
+        state.current = Some(ForestResidualProjection {
             partition: partition.clone(),
             standby: standby.clone(),
+            coverage: cut.coverage,
             placement_revision: stream.placement_revision,
             completion: ForestProjectionCompletion::Renderer(
                 cut.renderer_packet.clone(),
@@ -248,14 +301,20 @@ impl ForestProjectionCache {
         Some(())
     }
 
-    pub(crate) fn withdraw(&mut self) {
-        self.current = None;
-        self.attempted = None;
-        self.texture_scope = None;
+    pub(crate) fn withdraw(&mut self, pass: ForestProjectionPass) {
+        self.passes[pass.index()] = ProjectionState::default();
+        if self
+            .passes
+            .iter()
+            .all(|state| state.texture_scope.is_none())
+        {
+            self.attempted = None;
+        }
     }
 
-    pub(crate) fn revoke_current(&mut self) {
-        self.current = None;
+    pub(crate) fn revoke_current(&mut self, pass: ForestProjectionPass) {
+        let state = &mut self.passes[pass.index()];
+        state.current = None;
         if let Some(attempt) = &mut self.attempted {
             attempt.reusable = None;
         }
@@ -275,6 +334,11 @@ pub(crate) struct ForestProjectionVisits {
     pub main_original_color_draws: usize,
     pub main_residual_color_draws: usize,
     pub reflected_demand_subjects: usize,
+    pub reflected_original_demand_subjects: usize,
+    pub reflected_residual_demand_subjects: usize,
+    pub reflected_covered_demand_rows: usize,
+    pub reflected_sparse_projection_rebuilds: usize,
+    pub reflected_retained_texture_slots: usize,
     pub portal_demand_subjects: usize,
     pub shared_binding_draws: usize,
     pub shadow_shared_binding_draws: usize,
@@ -285,7 +349,7 @@ impl ForestSourceStandby {
     /// its confirmed authored mesh and exact current material tail.
     /// Independent renderer readiness still decides when to select the packet.
     fn prepare(
-        cut: &ForestMainCut<'_>,
+        cut: &ForestViewCut<'_>,
         source: CurrentForestSource<'_>,
         stream: &Stream,
         geometry: &MeshStream,
@@ -433,6 +497,7 @@ impl ForestResidualProjection {
     #[cfg(test)]
     pub(super) fn test_partition(partition: Arc<ForestSourcePartition>, stream: &Stream) -> Self {
         Self {
+            coverage: partition.coverage,
             partition,
             standby: Arc::new(ForestSourceStandby {
                 meshes: BTreeMap::new(),
@@ -457,7 +522,9 @@ impl ForestResidualProjection {
     }
 
     pub(super) fn same_coverage(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.partition, &other.partition) && Arc::ptr_eq(&self.standby, &other.standby)
+        self.coverage == other.coverage
+            && Arc::ptr_eq(&self.partition, &other.partition)
+            && Arc::ptr_eq(&self.standby, &other.standby)
     }
 
     pub(crate) fn backing_is_current(
@@ -477,8 +544,7 @@ impl ForestResidualProjection {
         self.applies(stream) && self.standby.meshes_are_current(stream, geometry)
     }
 
-    /// Only main-eye code uses this result. The stock full index/draw list
-    /// remains available for other consumers and for pages outside the scope.
+    /// The full page remains available independently for any other consumer.
     pub(crate) fn page(&self, id: PlacementPageId, root: Entity) -> Option<&ForestPageResidual> {
         self.partition.page_at(id, root)
     }

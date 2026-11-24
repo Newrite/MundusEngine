@@ -1,28 +1,46 @@
-//! Admission of the primary Update cut and its ordinary fallback.
+//! Admission of each color view's Update cut and ordinary fallback.
 
 use super::*;
-use crate::stream::PlacementDemand;
-use crate::stream::forest_projection::{ForestMainCut, ForestProjectionCache, ForestStandbyGrant};
+use crate::stream::forest_projection::{
+    ForestProjectionCache, ForestProjectionPass, ForestStandbyGrant, ForestViewCut,
+};
+use crate::{render::water, stream::PlacementDemand};
+use bevy::{
+    camera::Hdr,
+    core_pipeline::prepass::DepthPrepass,
+    pbr::{PlanarWaterCapture, PlanarWaterReceiver},
+};
 
-pub(super) fn install(app: &mut App) {
+pub(super) fn install(app: &mut App, main: bool, reflected: bool) {
     app.init_resource::<ForestProjectionCache>().add_systems(
         Update,
-        (
-            select
+        restore_if_revoked
+            .after(crate::texture::update)
+            .before(crate::geometry::update),
+    );
+    if main {
+        app.add_systems(
+            Update,
+            select_main
                 .after(crate::render::update_views)
                 .before(crate::stream::update_placement_demand),
-            restore_if_revoked
-                .after(crate::texture::update)
-                .before(crate::geometry::update),
-        ),
-    );
+        );
+    }
+    if reflected {
+        app.add_systems(
+            Update,
+            select_reflected
+                .after(water::PreparePlanarDemand)
+                .before(crate::stream::update_placement_demand),
+        );
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "the exact live packet and standby asset owners"
 )]
-fn select(
+fn select_main(
     mut cache: ResMut<ForestProjectionCache>,
     owner: Res<ForestView>,
     startup: Res<ForestStartup>,
@@ -42,7 +60,8 @@ fn select(
     textures: Res<TextureStream>,
     materials: Res<Assets<StandardMaterial>>,
 ) {
-    cache.current = None;
+    let pass = ForestProjectionPass::Main;
+    cache.clear_current(pass);
     let eligible = (|| {
         let node = owner.node.as_ref()?;
         let installed = node.installed.as_ref()?;
@@ -76,8 +95,8 @@ fn select(
                     Coverage::Children => ForestSourceCoverage::Children([true; 4]),
                     Coverage::Source => return None,
                 };
-                let cut = ForestMainCut {
-                    eye,
+                let cut = ForestViewCut {
+                    source_eye: eye,
                     room: node.root,
                     space: input.space,
                     packet: input.packet,
@@ -88,7 +107,7 @@ fn select(
                 // Texture floors belong to the wanted authored cut. Material or
                 // visibility recovery can temporarily restore stock projection
                 // without turning this same cut's shared tail demand off.
-                cache.retain_texture_scope(&cut, proof, &stream)?;
+                cache.retain_texture_scope(pass, &cut, proof, &stream)?;
                 let Some((completed_frame, completed)) = installed.packet.completed_frontier()
                 else {
                     return Some(());
@@ -119,6 +138,7 @@ fn select(
                     return Some(());
                 }
                 let _ = cache.select(
+                    pass,
                     &cut,
                     proof,
                     &stream,
@@ -136,7 +156,97 @@ fn select(
             .flatten()
     })();
     if eligible.is_none() {
-        cache.withdraw();
+        cache.withdraw(pass);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the exact reflected view and source owners"
+)]
+fn select_reflected(
+    mut cache: ResMut<ForestProjectionCache>,
+    owner: Res<ForestView>,
+    startup: Res<ForestStartup>,
+    stream: Res<Stream>,
+    pilot: Res<Pilot>,
+    frame: Res<FrameCount>,
+    mirror: Option<Res<water::Mirror>>,
+    terrain: Res<crate::terrain::TerrainStream>,
+    eyes: Query<
+        (
+            &Camera,
+            &GlobalTransform,
+            &PlanarWaterCapture,
+            &RenderTarget,
+        ),
+        (
+            With<Hdr>,
+            With<DeferredPrepass>,
+            With<DepthPrepass>,
+            With<NoIndirectDrawing>,
+        ),
+    >,
+    receivers: Query<(&Camera, &PlanarWaterReceiver, &RenderTarget), (With<MainEye>, With<Hdr>)>,
+    index: Res<SceneIndex>,
+    geometry: Res<MeshStream>,
+    textures: Res<TextureStream>,
+    materials: Res<Assets<StandardMaterial>>,
+) {
+    let pass = ForestProjectionPass::Reflected;
+    cache.clear_current(pass);
+    let eligible = (|| {
+        let capture = mirror?.forest_capture_for_demand(&stream, &terrain, &pilot)?;
+        let camera = eyes.get(capture.link.mirror).ok()?;
+        let receiver = receivers.get(capture.link.eye).ok()?;
+        let node = owner.node.as_ref()?;
+        let Partition::Ready { proof, .. } = &node.source else {
+            return None;
+        };
+        startup
+            .with_current_main_packet(&stream, |input| {
+                if input.space != pilot.space || !Arc::ptr_eq(input.packet, &node.packet) {
+                    return None;
+                }
+                let (cut, completed) = node.reflection.sparse_cut(
+                    node,
+                    capture,
+                    frame.0,
+                    input.space,
+                    camera,
+                    receiver,
+                )?;
+                cache.retain_texture_scope(pass, &cut, proof, &stream)?;
+                if completed
+                    && node.reflection.tier_is_ready(
+                        cut.renderer_frontier,
+                        &node.packet,
+                        &geometry,
+                        &textures,
+                        &materials,
+                    )
+                {
+                    let _ = cache.select(
+                        pass,
+                        &cut,
+                        proof,
+                        &stream,
+                        &geometry,
+                        &textures,
+                        &materials,
+                        &index.2,
+                        ForestStandbyGrant {
+                            max_source_draws: input.max_rows,
+                            max_retained_bytes: stream.static_mesh_batch_gpu_bytes,
+                        },
+                    );
+                }
+                Some(())
+            })
+            .flatten()
+    })();
+    if eligible.is_none() {
+        cache.withdraw(pass);
     }
 }
 
@@ -148,12 +258,16 @@ fn restore_if_revoked(
     textures: Res<TextureStream>,
     materials: Res<Assets<StandardMaterial>>,
 ) {
-    if cache
-        .current
-        .as_ref()
-        .is_some_and(|cut| !cut.backing_is_current(&stream, &geometry, &textures, &materials))
-    {
-        cache.revoke_current();
-        demand.restore_forest_source(&stream);
+    let revoked = ForestProjectionPass::ALL.map(|pass| {
+        let rejected = cache
+            .current(pass)
+            .is_some_and(|cut| !cut.backing_is_current(&stream, &geometry, &textures, &materials));
+        if rejected {
+            cache.revoke_current(pass);
+        }
+        rejected
+    });
+    if revoked.contains(&true) {
+        demand.restore_forest_sources(&stream, revoked);
     }
 }

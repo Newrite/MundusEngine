@@ -36,7 +36,10 @@ pub use crate::residency::Budgets;
 use crate::{
     Pilot,
     config::texture_retention::TextureRetention,
-    stream::{PlacementDemand, Stream, forest_projection::ForestProjectionCache},
+    stream::{
+        PlacementDemand, Stream,
+        forest_projection::{ForestProjectionCache, ForestProjectionPass},
+    },
 };
 use retention::{HeldTextures, Hold, RetentionFrame, RoomTextures};
 pub(crate) use tail::ResidentShadowTail;
@@ -472,15 +475,23 @@ impl TextureStream {
     fn update_demand(
         &mut self,
         projected: &PlacementDemand,
-        forest_floors: Option<&BTreeMap<usize, u32>>,
+        forest_floors: [Option<&BTreeMap<usize, u32>>; 2],
     ) {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.demand").entered();
         let mut changes = Vec::new();
-        let floor = |slot: usize| forest_floors.and_then(|floors| floors.get(&slot)).copied();
-        let extra = forest_floors
+        let [main_floor, reflected_floor] = forest_floors;
+        let floor = |slot: usize| {
+            main_floor.and_then(|floors| floors.get(&slot)).copied()
+                .max(reflected_floor.and_then(|floors| floors.get(&slot)).copied())
+        };
+        let extra = main_floor
             .into_iter()
             .flat_map(|floors| floors.keys())
+            .chain(
+                reflected_floor.into_iter().flat_map(|floors| floors.keys())
+                    .filter(|&slot| main_floor.is_none_or(|floors| !floors.contains_key(slot))),
+            )
             .filter(|&slot| !projected.textures.contains_key(slot));
         for &slot in projected.textures.keys().chain(extra) {
             let (main_pixels, portal_pixels) = projected
@@ -997,9 +1008,9 @@ pub fn update(
     );
     textures.update_demand(
         &projected,
-        forest
-            .as_deref()
-            .and_then(ForestProjectionCache::retained_texture_pixels),
+        ForestProjectionPass::ALL.map(|pass| {
+            forest.as_deref().and_then(|cache| cache.retained_texture_pixels(pass))
+        }),
     );
     let mask_slots = textures.shadow_tail_retention.as_ref().and_then(|request| {
         let (room, placements) = stream.placement_page_source(&pilot.space)?;
