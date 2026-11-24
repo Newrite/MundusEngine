@@ -1,14 +1,16 @@
-//! Main and reciprocal planar views share one forest preparation window.
+//! Color eyes and their directional cascades share one forest preparation window.
 
 use std::collections::BTreeSet;
 
 use bevy::{
     camera::{
         CameraProjection, CameraUpdateSystems, NormalizedRenderTarget, RenderTarget,
-        primitives::{Aabb, Frustum},
-        visibility::VisibilitySystems,
+        primitives::{Aabb, CascadesFrusta, Frustum},
+        visibility::{ViewVisibility, VisibilitySystems},
     },
     ecs::system::SystemParam,
+    light::{Cascades, update_directional_light_frusta},
+    math::Affine3A,
     pbr::{PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver, WaterEyeTarget},
     prelude::*,
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
@@ -25,9 +27,11 @@ use mundus_world::{
 use super::{ForestDiscovery, ForestDiscoveryBudget, ForestDiscoveryCursor, ForestDiscoveryIntent};
 use crate::{
     Pilot,
+    environment::AuthoredShadows,
     forest_tier_startup::{
         ForestTierIntent, ForestTierRequest, ForestTierRequestScope, ForestTierStartup,
     },
+    forest_view::runtime::ForestRuntime,
     render::{MainEye, water::Mirror},
     stream::Stream,
 };
@@ -36,13 +40,17 @@ use crate::{
 // moving view gets a fresh snapshot after this sweep completes or reaches its cap.
 const UPDATES_PER_SWEEP: usize = 4;
 const VISITS_PER_NODE_PER_UPDATE: usize = 4;
+const FAR_CASCADES: [usize; 2] = [2, 3];
+const COLOR_VIEWS: usize = 2;
+const VIEW_COUNT: usize = COLOR_VIEWS + COLOR_VIEWS * FAR_CASCADES.len();
 
 pub(crate) fn install(app: &mut App) {
     app.add_systems(
         PostUpdate,
         dispatch
             .after(CameraUpdateSystems)
-            .after(VisibilitySystems::UpdateFrusta),
+            .after(VisibilitySystems::UpdateFrusta)
+            .after(update_directional_light_frusta),
     );
 }
 
@@ -52,7 +60,7 @@ struct Dispatch {
     index: Index,
     sampled: Option<Views>,
     sweep: Option<Sweep>,
-    previous: [BTreeSet<HlodNode>; 2],
+    previous: [BTreeSet<HlodNode>; VIEW_COUNT],
     staged: Option<Sweep>,
     submitted: Vec<ForestTierRequest>,
 }
@@ -68,8 +76,26 @@ enum Index {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Eye {
-    Main { camera: Entity, window: Entity },
+    Main {
+        camera: Entity,
+        window: Entity,
+    },
     Mirror(PlanarWaterLink),
+    Directional {
+        camera: Entity,
+        light: Entity,
+        cascade: usize,
+        link: Option<PlanarWaterLink>,
+    },
+}
+
+impl Eye {
+    fn camera(self) -> Entity {
+        match self {
+            Self::Main { camera, .. } | Self::Directional { camera, .. } => camera,
+            Self::Mirror(link) => link.mirror,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -102,15 +128,20 @@ impl View {
     }
 
     fn visible(self, bounds: Bounds) -> bool {
+        let aabb = Aabb::from_min_max(Vec3::from_array(bounds.min), Vec3::from_array(bounds.max));
+        if matches!(self.eye, Eye::Directional { .. }) {
+            // Match the stock directional caster prism. Sunward casters can
+            // shadow receivers even when they lie in front of its near plane.
+            return self
+                .frustum
+                .intersects_obb(&aabb, &Affine3A::IDENTITY, false, true);
+        }
         if let Eye::Mirror(link) = self.eye
             && bounds.max[1] < link.plane_height
         {
             return false;
         }
-        self.frustum.intersects_obb_identity(&Aabb::from_min_max(
-            Vec3::from_array(bounds.min),
-            Vec3::from_array(bounds.max),
-        ))
+        self.frustum.intersects_obb_identity(&aabb)
     }
 }
 
@@ -118,6 +149,21 @@ impl View {
 struct Views {
     main: View,
     mirror: Option<View>,
+    directional: [Option<View>; VIEW_COUNT - COLOR_VIEWS],
+}
+
+impl Views {
+    fn slots(self) -> [Option<View>; VIEW_COUNT] {
+        let [main_c2, main_c3, mirror_c2, mirror_c3] = self.directional;
+        [
+            Some(self.main),
+            self.mirror,
+            main_c2,
+            main_c3,
+            mirror_c2,
+            mirror_c3,
+        ]
+    }
 }
 
 type CameraView<'a> = (
@@ -141,10 +187,28 @@ struct Cameras<'w, 's> {
         With<MainEye>,
     >,
     captures: Query<'w, 's, (CameraView<'static>, &'static PlanarWaterCapture), Without<MainEye>>,
+    suns: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static ChildOf,
+            &'static DirectionalLight,
+            &'static ViewVisibility,
+            &'static Cascades,
+            &'static CascadesFrusta,
+        ),
+        With<AuthoredShadows>,
+    >,
 }
 
 impl Cameras<'_, '_> {
-    fn current(&self, mirror: Option<&Mirror>, scope: &ForestTierRequestScope) -> Option<Views> {
+    fn current(
+        &self,
+        mirror: Option<&Mirror>,
+        scope: &ForestTierRequestScope,
+        directional: bool,
+    ) -> Option<Views> {
         let window = self.window.single().ok()?;
         let (eye, (camera, target, pose, frustum), receiver) = self.main.single().ok()?;
         if !camera.is_active
@@ -186,7 +250,55 @@ impl Cameras<'_, '_> {
             }
             Some(View::new(Eye::Mirror(link), pose, frustum))
         })();
-        Some(Views { main, mirror })
+        let directional = if directional {
+            self.directional(scope.room, [Some(main), mirror])
+        } else {
+            [None; VIEW_COUNT - COLOR_VIEWS]
+        };
+        Some(Views {
+            main,
+            mirror,
+            directional,
+        })
+    }
+
+    fn directional(
+        &self,
+        room: Entity,
+        views: [Option<View>; COLOR_VIEWS],
+    ) -> [Option<View>; VIEW_COUNT - COLOR_VIEWS] {
+        let mut suns = self.suns.iter().filter(|(_, parent, light, visible, ..)| {
+            parent.parent() == room && light.shadow_maps_enabled && visible.get()
+        });
+        let (Some((light, _, _, _, cascades, frusta)), None) = (suns.next(), suns.next()) else {
+            return [None; VIEW_COUNT - COLOR_VIEWS];
+        };
+        std::array::from_fn(|index| {
+            let view = views[index / FAR_CASCADES.len()]?;
+            let cascade = FAR_CASCADES[index % FAR_CASCADES.len()];
+            let camera = view.eye.camera();
+            let cascade_input = cascades.cascades.get(&camera)?.get(cascade)?;
+            if !cascade_input.clip_from_world.is_finite()
+                || !cascade_input.texel_size.is_finite()
+                || cascade_input.texel_size <= 0.0
+            {
+                return None;
+            }
+            let eye = Eye::Directional {
+                camera,
+                light,
+                cascade,
+                link: match view.eye {
+                    Eye::Mirror(link) => Some(link),
+                    _ => None,
+                },
+            };
+            Some(View {
+                eye,
+                position: view.position,
+                frustum: *frusta.frusta.get(&camera)?.get(cascade)?,
+            })
+        })
     }
 }
 
@@ -195,6 +307,7 @@ fn dispatch(
     stream: Res<Stream>,
     pilot: Res<Pilot>,
     mirror: Option<Res<Mirror>>,
+    runtime: Option<Res<ForestRuntime>>,
     cameras: Cameras,
     mut local: Local<Dispatch>,
 ) {
@@ -210,7 +323,7 @@ fn dispatch(
         };
     }
     let views = (scope.source.space().id == pilot.space)
-        .then(|| cameras.current(mirror.as_deref(), &scope))
+        .then(|| cameras.current(mirror.as_deref(), &scope, runtime.is_some()))
         .flatten();
     let Some(views) = views else {
         state.sampled = None;
@@ -283,7 +396,7 @@ fn dispatch(
     let Some(mut staged) = state.staged.take() else {
         return;
     };
-    staged.retain_mirror(views);
+    staged.retain_views(views);
     let retained = owner.current_window(&stream);
     let requests = union_views(
         &staged.scans,
@@ -294,10 +407,12 @@ fn dispatch(
         return;
     }
     if let Some(admitted) = owner.set_requests(&stream, &scope, requests.iter().copied()) {
-        let [main, mirror] = &staged.scans;
+        let [main, mirror, directional @ ..] = &staged.scans;
         debug!(room = ?scope.room,
             main_visits = main.visits, main_candidates = main.candidates.len(), main_cap = ?main.cap,
             mirror_visits = mirror.visits, mirror_candidates = mirror.candidates.len(), mirror_cap = ?mirror.cap,
+            directional_visits = directional.iter().map(|scan| scan.visits).sum::<usize>(),
+            directional_candidates = directional.iter().map(|scan| scan.candidates.len()).sum::<usize>(),
             offered = requests.len(), admitted, node_grant = grant,
             "forest discovery submitted shared view requests");
         state.submitted = requests;
@@ -390,26 +505,25 @@ impl Scan {
 
 struct Sweep {
     views: Views,
-    scans: [Scan; 2],
+    scans: [Scan; VIEW_COUNT],
 }
 
 impl Sweep {
-    fn retain_mirror(&mut self, live: Views) -> Option<View> {
-        let mirror = self
-            .views
-            .mirror
-            .filter(|frozen| live.mirror.is_some_and(|current| frozen.eye == current.eye));
-        if mirror.is_none() && self.views.mirror.take().is_some() {
-            self.scans[1] = Scan::default();
+    fn retain_views(&mut self, live: Views) {
+        let frozen = std::iter::once(&mut self.views.mirror).chain(&mut self.views.directional);
+        for ((frozen, current), scan) in frozen.zip(&live.slots()[1..]).zip(&mut self.scans[1..]) {
+            if frozen.is_some_and(|old| current.is_none_or(|new| new.eye != old.eye)) {
+                *frozen = None;
+                *scan = Scan::default();
+            }
         }
-        mirror
     }
 }
 
 fn advance(
     sampled: &mut Option<Views>,
     sweep: &mut Option<Sweep>,
-    previous: &mut [BTreeSet<HlodNode>; 2],
+    previous: &mut [BTreeSet<HlodNode>; VIEW_COUNT],
     staged: &mut Option<Sweep>,
     index: &ForestDiscovery,
     views: Views,
@@ -428,26 +542,21 @@ fn advance(
         views,
         scans: default(),
     });
-    let mirror = active.retain_mirror(views);
-    let old_main = sampled.is_some_and(|old| old.main.eye == active.views.main.eye);
-    let old_mirror =
-        sampled.and_then(|old| old.mirror).map(|view| view.eye) == mirror.map(|view| view.eye);
+    active.retain_views(views);
+    let prior = sampled.map_or([None; VIEW_COUNT], Views::slots);
     let empty = BTreeSet::new();
-    active.scans[0].advance(
-        index,
-        active.views.main,
-        if old_main { &previous[0] } else { &empty },
-        grant,
-    )?;
-    if let Some(mirror) = mirror {
-        active.scans[1].advance(
-            index,
-            mirror,
-            if old_mirror { &previous[1] } else { &empty },
-            grant,
-        )?;
+    let slots = active.views.slots();
+    let mut done = true;
+    for (slot, view) in slots.into_iter().enumerate() {
+        let Some(view) = view else { continue };
+        let previous = prior[slot]
+            .filter(|old| old.eye == view.eye)
+            .map_or(&empty, |_| &previous[slot]);
+        let scan = &mut active.scans[slot];
+        scan.advance(index, view, previous, grant)?;
+        done &= scan.done;
     }
-    if active.scans[0].done && (mirror.is_none() || active.scans[1].done) {
+    if done {
         let result = sweep.take().expect("active discovery sweep");
         // Hold CPU preparation intent through its authored exit band. The draw
         // consumer still relies on its independently applied coverage history.
@@ -464,7 +573,7 @@ fn advance(
     Ok(())
 }
 
-fn union_views(scans: &[Scan; 2], retained: &[HlodNode], grant: usize) -> Vec<ForestTierRequest> {
+fn union_views(scans: &[Scan], retained: &[HlodNode], grant: usize) -> Vec<ForestTierRequest> {
     use ForestDiscoveryIntent::{Current, Near, Prefetch};
     use HlodLevel::{Cell256, Cell512, Cell1024};
 
@@ -649,6 +758,48 @@ mod tests {
     }
 
     #[test]
+    fn directional_scan_keeps_casters_before_the_light_near_plane() {
+        let light = GlobalTransform::from(
+            Transform::IDENTITY.looking_to(Vec3::new(0.0, -0.087, -1.0), Vec3::Y),
+        );
+        let projection = OrthographicProjection {
+            near: 1.0,
+            far: 100.0,
+            ..OrthographicProjection::default_3d()
+        };
+        let frustum = projection.compute_frustum(&light);
+        let camera = Entity::from_raw_u32(1).unwrap();
+        let color = View::new(
+            Eye::Main {
+                camera,
+                window: Entity::from_raw_u32(2).unwrap(),
+            },
+            &light,
+            &frustum,
+        );
+        let shadow = View::new(
+            Eye::Directional {
+                camera,
+                light: Entity::from_raw_u32(3).unwrap(),
+                cascade: 3,
+                link: None,
+            },
+            &light,
+            &frustum,
+        );
+        let bounds_at = |z| {
+            let center = light.affine().transform_point3(Vec3::new(0.0, 0.0, z));
+            Bounds {
+                min: (center - Vec3::splat(0.02)).to_array(),
+                max: (center + Vec3::splat(0.02)).to_array(),
+            }
+        };
+        assert!(!color.visible(bounds_at(5.0)));
+        assert!(shadow.visible(bounds_at(5.0)));
+        assert!(!shadow.visible(bounds_at(-105.0)));
+    }
+
+    #[test]
     fn continuously_moving_eye_finishes_the_bounded_frozen_sweep() {
         let band = HlodDistanceBand::new(600.0, 500.0, 550.0, 550.0).unwrap();
         let bands = HlodDistanceBands::new([band; 4]).unwrap();
@@ -694,6 +845,7 @@ mod tests {
             Views {
                 main: View::new(eye, &camera, &projection.compute_frustum(&camera)),
                 mirror: None,
+                directional: [None; VIEW_COUNT - COLOR_VIEWS],
             }
         };
         let mut state = Dispatch::default();
