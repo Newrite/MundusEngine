@@ -1076,6 +1076,25 @@ impl CameraMainTextureUsages {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn target_window_matches_current_primary_or_explicit_entity() {
+        use bevy_ecs::world::World;
+        use bevy_window::{PrimaryWindow, Window};
+        let mut world = World::new();
+        let main = world.spawn((Window::default(), PrimaryWindow)).id();
+        let other = world.spawn(Window::default()).id();
+        let primary = super::RenderTarget::Window(WindowRef::Primary);
+        let explicit = super::RenderTarget::Window(WindowRef::Entity(other));
+        assert!(primary.targets_window(&world.entity(main)));
+        assert!(!primary.targets_window(&world.entity(other)));
+        assert!(explicit.targets_window(&world.entity(other)));
+        world.entity_mut(main).remove::<PrimaryWindow>();
+        world.entity_mut(other).insert(PrimaryWindow);
+        assert!(!primary.targets_window(&world.entity(main)));
+        assert!(primary.targets_window(&world.entity(other)));
+    }
+
+
     use bevy_math::{Vec2, Vec3};
     use bevy_scene::bsn;
     use bevy_transform::components::GlobalTransform;

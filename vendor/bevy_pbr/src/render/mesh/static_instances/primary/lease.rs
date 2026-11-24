@@ -1130,10 +1130,10 @@ impl StaticMeshPrimarySteady {
     pub(in crate::render::mesh) fn planar_source_packet(
         &self,
         eye: Entity,
+        link: crate::PlanarWaterLink,
     ) -> Option<&StaticMeshPrimaryPacket> {
         let f = self.active(eye)?;
-        f.proof.sample.planar.as_ref()?;
-        Some(&f.proof.packet)
+        (f.proof.sample.planar.as_ref()?.request.link == link).then_some(&f.proof.packet)
     }
 
     fn active(&self, eye: Entity) -> Option<&FrameDraws> {
