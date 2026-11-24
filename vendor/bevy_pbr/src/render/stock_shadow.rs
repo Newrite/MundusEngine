@@ -61,6 +61,7 @@ struct Generations<T> {
     order: BTreeMap<u64, (Role, Layout)>,
     sequence: u64,
     denied: [Option<(Layout, u64)>; 2],
+    last_bound: [Option<Layout>; 2],
 }
 
 impl<T> Default for Generations<T> {
@@ -71,6 +72,7 @@ impl<T> Default for Generations<T> {
             order: Default::default(),
             sequence: 0,
             denied: [None, None],
+            last_bound: [None, None],
         }
     }
 }
@@ -80,15 +82,33 @@ impl<T> Generations<T> {
         if let Some(charge) = &mut next.charge {
             charge.set_pinned(true);
         }
-        if let Some(mut previous) = self.active[role as usize].replace(next)
+        self.withdraw(role);
+        self.active[role as usize] = Some(next);
+    }
+
+    fn withdraw(&mut self, role: Role) {
+        let slot = role as usize;
+        self.denied[slot] = None;
+        if let Some(mut previous) = self.active[slot].take()
             && let Some(charge) = &mut previous.charge
         {
             charge.set_pinned(false);
             self.sequence += 1;
             let key = (role, previous.layout);
+            self.last_bound[slot] = Some(previous.layout);
             self.order.insert(self.sequence, key);
             self.inactive.insert(key, (self.sequence, previous));
         }
+    }
+
+    fn reuse(&mut self, role: Role, layout: Layout) -> bool {
+        let Some((age, generation)) = self.inactive.remove(&(role, layout)) else {
+            return false;
+        };
+        self.order.remove(&age);
+        tracing::debug!(target:"mundus::stock_shadow", ?role, ?layout, "reused inactive stock shadow backing");
+        self.activate(role, generation);
+        true
     }
 
     fn evict_oldest(&mut self) -> u64 {
@@ -131,10 +151,7 @@ impl<T> Generations<T> {
             if active == Some(candidate) {
                 break;
             }
-            if let Some((age, generation)) = self.inactive.remove(&(role, candidate)) {
-                self.order.remove(&age);
-                tracing::debug!(target:"mundus::stock_shadow", ?role, ?candidate, "reused inactive stock shadow backing");
-                self.activate(role, generation);
+            if self.reuse(role, candidate) {
                 break;
             }
             if candidate != request && active.is_some_and(|g| g.covers(candidate)) {
@@ -296,6 +313,14 @@ pub struct StockShadowTargets {
 }
 
 impl StockShadowTargets {
+    pub(super) fn withdraw_bindings(&mut self) -> bool {
+        let had_bindings = self.generations.active.iter().any(Option::is_some);
+        for role in [Role::Point, Role::DirectionalSpot] {
+            self.generations.withdraw(role);
+        }
+        had_bindings
+    }
+
     pub(super) fn clear_requests(&mut self) {
         self.generations.denied = [None, None];
     }
@@ -337,7 +362,11 @@ impl StockShadowTargets {
         device: &RenderDevice,
     ) -> bool {
         for role in [Role::Point, Role::DirectionalSpot] {
-            if self.generations.active[role as usize].is_none()
+            if self.generations.active[role as usize].is_some() {
+                continue;
+            }
+            if !self.generations.last_bound[role as usize]
+                .is_some_and(|layout| self.generations.reuse(role, layout))
                 && self.prepare(budget, device, role, 1, 0, false).is_none()
             {
                 return false;
@@ -429,6 +458,12 @@ mod tests {
             || 0,
             |_| panic!("exact dormant backing must be reused"),
         );
+        assert_eq!(stock.active[role as usize].as_ref().unwrap().image, 1);
+        // The final camera can withdraw both bindings before the queue fence.
+        stock.withdraw(role);
+        assert!(stock.active[role as usize].is_none());
+        let prior = stock.last_bound[role as usize].unwrap();
+        assert!(stock.reuse(role, prior));
         assert_eq!(stock.active[role as usize].as_ref().unwrap().image, 1);
         assert_eq!(allocated, 2);
         assert_eq!(stock.evict_oldest(), role.bytes(high));

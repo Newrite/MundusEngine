@@ -711,13 +711,13 @@ pub fn extract_lights(
             ));
         }
 
-        // `outer_angle` must be <Р В Р’В Р вЂ™Р’В Р В Р Р‹Р РЋРЎСџР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ/2.
+        // `outer_angle` must be <ПЂ/2.
         let (inner_angle, outer_angle) = {
             let mut outer_angle = spot_light.outer_angle;
             if outer_angle >= core::f32::consts::FRAC_PI_2 {
                 warn_once!(
-                    "A `SpotLight` has `outer_angle` {} >= Р В Р’В Р вЂ™Р’В Р В Р Р‹Р РЋРЎСџР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ/2 (~1.57079), clamping it to just below Р В Р’В Р вЂ™Р’В Р В Р Р‹Р РЋРЎСџР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ/2. \
-                     Spot lights require `outer_angle < Р В Р’В Р вЂ™Р’В Р В Р Р‹Р РЋРЎСџР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ/2`",
+                    "A `SpotLight` has `outer_angle` {} >= ПЂ/2 (~1.57079), clamping it to just below ПЂ/2. \
+                     Spot lights require `outer_angle < ПЂ/2`",
                     outer_angle
                 );
                 outer_angle = core::f32::consts::FRAC_PI_2 - 1e-4;
@@ -1204,6 +1204,35 @@ pub fn prepare_lights(
         ResMut<SpecializedShadowMaterialPipelineCache>,
     ),
 ) {
+    if !sorted_cameras
+        .0
+        .iter()
+        .any(|camera| views.contains(camera.entity))
+    {
+        // Local shadows are independent root views. Withdraw them, and all sampled
+        // bindings, before allowing the shared owner to retire these textures.
+        if stock.withdraw_bindings() {
+            for (_, _, _, mut owner, _, _) in &mut point_lights {
+                owner.clear(&mut commands);
+            }
+            for mut owner in &mut directional_light_view_entities {
+                for (_, entities) in owner.drain() {
+                    despawn_entities(&mut commands, entities);
+                }
+            }
+            for (entity, ..) in &views {
+                commands.entity(entity).remove::<(
+                    ViewShadowBindings,
+                    ViewLightEntities,
+                    ViewLightsUniformOffset,
+                )>();
+            }
+            shadow_render_phases.clear();
+            light_key_cache.clear();
+            specialized_shadow_material_pipeline_cache.clear();
+        }
+        return;
+    }
     let views_iter = views.iter();
     let views_count = views_iter.len();
     let Some(mut view_gpu_lights_writer) =
