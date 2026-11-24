@@ -12,7 +12,7 @@ use bevy_core_pipeline::{
     deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
     prepass::{OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey},
 };
-use bevy_ecs::system::SystemParam;
+use bevy_ecs::{entity::EntityHashMap, system::SystemParam};
 use bevy_material::{OpaqueRendererMethod, RenderPhaseType};
 use bevy_render::render_phase::ViewBinnedRenderPhases;
 use bevy_render::render_phase::{BinnedPhaseItem, BinnedRenderPhase};
@@ -274,17 +274,96 @@ struct Current {
     eye: Entity,
     packet: StaticMeshPrimaryPacket,
     overlap: bool,
+    state: EyeState,
+}
+
+#[derive(Default)]
+struct EyeState {
+    selected: Option<StaticMeshRangeFrontier>,
+    leased: Option<StaticMeshRangeFrontier>,
+    draws: [core::sync::atomic::AtomicU32; 6],
+    instances: [AtomicU64; 6],
+    indices: [AtomicU64; 6],
 }
 
 #[derive(Default)]
 pub(super) struct PrimaryFrame {
-    current: Option<Current>,
+    eyes: EntityHashMap<Current>,
+    views: HashMap<RetainedViewEntity, Entity>,
     changed: HashMap<RetainedViewEntity, MainEntityHashSet>,
-    selected: Option<StaticMeshRangeFrontier>,
-    leased_last: Option<StaticMeshRangeFrontier>,
-    draws: [core::sync::atomic::AtomicU32; 6],
-    instances: [AtomicU64; 6],
-    indices: [AtomicU64; 6],
+}
+
+impl PrimaryFrame {
+    fn begin(&mut self) {
+        self.views.clear();
+        self.changed.clear();
+    }
+
+    fn update(&mut self, current: Current) {
+        let eye = current.eye;
+        let view = current.view;
+        let old = self.eyes.insert(eye, current);
+        let new = &self.eyes[&eye];
+        self.views.insert(view, eye);
+        if let Some(old) = &old
+            && old.view != view
+        {
+            Self::changed_members(self.changed.entry(old.view).or_default(), &old.packet, None);
+        }
+        let previous = old.as_ref().filter(|c| c.view == view);
+        if !previous.is_some_and(|c| Arc::ptr_eq(&c.packet.0, &new.packet.0)) {
+            let ids = self.changed.entry(view).or_default();
+            if let Some(previous) = previous {
+                Self::changed_members(ids, &previous.packet, Some(&new.packet));
+            }
+            Self::changed_members(ids, &new.packet, previous.map(|old| &old.packet));
+        }
+        let before = previous.and_then(|c| c.state.leased);
+        let now = new.state.leased;
+        if before.is_some() != now.is_some()
+            || (before != now && new.packet.0.tier_aliases.is_some())
+        {
+            self.changed
+                .entry(view)
+                .or_default()
+                .extend(new.packet.0.aliases.iter().copied());
+        }
+    }
+
+    fn changed_members(
+        ids: &mut MainEntityHashSet,
+        from: &StaticMeshPrimaryPacket,
+        other: Option<&StaticMeshPrimaryPacket>,
+    ) {
+        ids.extend(
+            from.0
+                .sources
+                .iter()
+                .filter(|id| other.is_none_or(|p| !p.0.sources.contains(*id)))
+                .copied(),
+        );
+        ids.extend(
+            from.0
+                .aliases
+                .iter()
+                .filter(|id| other.is_none_or(|p| p.0.aliases.binary_search(id).is_err()))
+                .copied(),
+        );
+    }
+
+    fn finish(&mut self) {
+        self.eyes.retain(|eye, old| {
+            let present = self.views.get(&old.view) == Some(eye);
+            if !present {
+                Self::changed_members(self.changed.entry(old.view).or_default(), &old.packet, None);
+            }
+            present
+        });
+    }
+
+    fn for_view(&self, view: RetainedViewEntity) -> Option<&Current> {
+        self.eyes.get(self.views.get(&view)?)
+    }
 }
 
 pub(in crate::render::mesh) fn extract_primary(
@@ -303,101 +382,27 @@ pub(in crate::render::mesh) fn extract_primary(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
     steady: Option<Res<StaticMeshPrimarySteady>>,
 ) {
-    let mut cameras = cameras
-        .iter()
-        .filter(|(_, _, camera, _, _)| camera.is_active);
-    let current = cameras
-        .next()
-        .and_then(|(main, eye, _, packet, selection)| {
-            cameras.next().is_none().then(|| Current {
-                view: RetainedViewEntity::new(main.into(), None, 0),
-                eye,
-                packet: packet.clone(),
-                overlap: selection.is_some_and(|s| s.same_selection(&packet.0.overlap)),
-            })
-        });
-    if current.is_none() && buffers.primary.current.is_none() && buffers.primary.changed.is_empty()
-    {
+    if cameras.is_empty() && buffers.primary.eyes.is_empty() && buffers.primary.changed.is_empty() {
         return;
     }
     let frame = &mut buffers.primary;
-    frame.changed.clear();
-    let same = current
-        .as_ref()
-        .zip(frame.current.as_ref())
-        .is_some_and(|(a, b)| {
-            a.view == b.view && a.eye == b.eye && Arc::ptr_eq(&a.packet.0, &b.packet.0)
+    frame.begin();
+    for (main, eye, camera, packet, selection) in cameras.iter() {
+        if !camera.is_active {
+            continue;
+        }
+        frame.update(Current {
+            eye,
+            view: RetainedViewEntity::new(main.into(), None, 0),
+            packet: packet.clone(),
+            overlap: selection.is_some_and(|s| s.same_selection(&packet.0.overlap)),
+            state: EyeState {
+                leased: steady.as_deref().and_then(|s| s.frontier(eye, packet)),
+                ..default()
+            },
         });
-    if !same {
-        if let Some(old) = frame.current.as_ref() {
-            let next = current.as_ref().filter(|next| next.view == old.view);
-            let ids = frame.changed.entry(old.view).or_default();
-            ids.extend(
-                old.packet
-                    .0
-                    .sources
-                    .iter()
-                    .filter(|id| next.is_none_or(|next| !next.packet.0.sources.contains(*id)))
-                    .copied(),
-            );
-            ids.extend(
-                old.packet
-                    .0
-                    .aliases
-                    .iter()
-                    .filter(|id| {
-                        next.is_none_or(|next| next.packet.0.aliases.binary_search(id).is_err())
-                    })
-                    .copied(),
-            );
-        }
-        if let Some(new) = &current {
-            let previous = frame.current.as_ref().filter(|old| old.view == new.view);
-            let ids = frame.changed.entry(new.view).or_default();
-            ids.extend(
-                new.packet
-                    .0
-                    .sources
-                    .iter()
-                    .filter(|id| previous.is_none_or(|prev| !prev.packet.0.sources.contains(*id)))
-                    .copied(),
-            );
-            ids.extend(
-                new.packet
-                    .0
-                    .aliases
-                    .iter()
-                    .filter(|id| {
-                        previous.is_none_or(|prev| prev.packet.0.aliases.binary_search(id).is_err())
-                    })
-                    .copied(),
-            );
-        }
     }
-    let leased = current
-        .as_ref()
-        .and_then(|c| steady.as_ref()?.frontier(c.eye, &c.packet));
-    if (leased.is_some() != frame.leased_last.is_some()
-        || (leased != frame.leased_last
-            && current
-                .as_ref()
-                .is_some_and(|c| c.packet.0.tier_aliases.is_some())))
-        && let Some(c) = &current
-    {
-        frame
-            .changed
-            .entry(c.view)
-            .or_default()
-            .extend(c.packet.0.aliases.iter().copied());
-    }
-    frame.leased_last = leased;
-    frame.current = current;
-    frame.selected = None;
-    for i in 0..6 {
-        *frame.draws[i].get_mut() = 0;
-        *frame.instances[i].get_mut() = 0;
-        *frame.indices[i].get_mut() = 0;
-    }
+    frame.finish();
 }
 
 /// Current direct primary deferred phase proof for the initial opaque/masked packet lane.
@@ -452,8 +457,8 @@ impl StaticMeshPacketPhases<'_, '_> {
             ),
         >,
     ) -> Option<StaticMeshSourceRecipes> {
-        let current = rows.primary.current.as_ref()?;
-        if current.eye != eye || !current.overlap || !Arc::ptr_eq(&packet.0, &current.packet.0) {
+        let current = rows.primary.eyes.get(&eye)?;
+        if !current.overlap || !Arc::ptr_eq(&packet.0, &current.packet.0) {
             return None;
         }
         let mut seen = MainEntityHashSet::default();
@@ -542,8 +547,8 @@ impl StaticMeshPacketPhases<'_, '_> {
             ),
         >,
     ) -> Option<(usize, usize)> {
-        let current = rows.primary.current.as_ref()?;
-        if current.eye != eye || !current.overlap || !Arc::ptr_eq(&current.packet.0, &packet.0) {
+        let current = rows.primary.eyes.get(&eye)?;
+        if !current.overlap || !Arc::ptr_eq(&current.packet.0, &packet.0) {
             return None;
         }
         let visible = self.visible.get(eye).ok()?.get::<Mesh3d>()?;
@@ -724,7 +729,7 @@ impl StaticMeshPacketPhases<'_, '_> {
 
 impl StaticMeshInstanceBuffers {
     pub(super) fn reserves_primary_ranges(&self, eye: Entity, ids: &[MainEntity]) -> bool {
-        self.primary.current.as_ref().is_some_and(|s| {
+        self.primary.eyes.get(&eye).is_some_and(|s| {
             s.eye == eye
                 && ids
                     .iter()
@@ -734,9 +739,8 @@ impl StaticMeshInstanceBuffers {
 
     pub(crate) fn primary_source(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
         self.primary
-            .current
-            .as_ref()
-            .is_some_and(|s| s.view == view && s.packet.0.sources.contains(&id))
+            .for_view(view)
+            .is_some_and(|s| s.packet.0.sources.contains(&id))
     }
 
     /// A named deferred alias supplies all model rows itself. Its phase item
@@ -744,9 +748,8 @@ impl StaticMeshInstanceBuffers {
     /// preprocessing output, including for other entities sharing its bin.
     pub(crate) fn primary_alias(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
         self.primary
-            .current
-            .as_ref()
-            .is_some_and(|s| s.view == view && s.packet.0.aliases.binary_search(&id).is_ok())
+            .for_view(view)
+            .is_some_and(|s| s.packet.0.aliases.binary_search(&id).is_ok())
     }
 
     pub(in crate::render::mesh) fn admitted_deferred_alias<P: PhaseItem>(
@@ -757,13 +760,11 @@ impl StaticMeshInstanceBuffers {
         let Some(eye) = eye else {
             return false;
         };
-        self.primary.selected.is_some_and(|frontier| {
-            self.primary.current.as_ref().is_some_and(|s| {
-                s.eye == eye
-                    && s.packet
-                        .frontier_aliases(frontier)
-                        .is_some_and(|aliases| aliases.binary_search(&id).is_ok())
-            })
+        self.primary.eyes.get(&eye).is_some_and(|s| {
+            s.state
+                .selected
+                .and_then(|f| s.packet.frontier_aliases(f))
+                .is_some_and(|aliases| aliases.binary_search(&id).is_ok())
         }) && matches!(stock_planar_lods::static_color_phase::<P>(), Some(2 | 3))
             && self
                 .ranges
@@ -817,37 +818,35 @@ impl StaticMeshInstanceBuffers {
         let Some(aliases) = packet.frontier_aliases(frontier) else {
             return false;
         };
-        if self.primary.selected.is_some()
-            || !self.primary.current.as_ref().is_some_and(|s| {
-                s.eye == eye
-                    && s.overlap
-                    && Arc::ptr_eq(&s.packet.0, &packet.0)
-                    && aliases.iter().all(|id| phases.prepared_alias(s, self, *id))
-            })
-        {
+        if !self.primary.eyes.get(&eye).is_some_and(|s| {
+            s.state.selected.is_none()
+                && s.overlap
+                && Arc::ptr_eq(&s.packet.0, &packet.0)
+                && aliases.iter().all(|id| phases.prepared_alias(s, self, *id))
+        }) {
             return false;
         }
         if !self.set_range_frontier(eye, aliases, frontier) {
             return false;
         }
-        self.primary.selected = Some(frontier);
+        self.primary.eyes.get_mut(&eye).unwrap().state.selected = Some(frontier);
         true
     }
 
     pub(super) fn primary_blocks<P: PhaseItem>(&self, eye: Option<Entity>, id: MainEntity) -> bool {
-        let Some(current) = &self.primary.current else {
+        let Some(current) = eye.and_then(|eye| self.primary.eyes.get(&eye)) else {
             return false;
         };
-        if Some(current.eye) != eye || stock_planar_lods::static_color_phase::<P>().is_none() {
+        if stock_planar_lods::static_color_phase::<P>().is_none() {
             return false;
         }
-        if self.primary.leased_last.is_some() {
+        if current.state.leased.is_some() {
             // The leased phase item uses its own verified draw callback. A
             // stale ordinary stock item cannot double-emit this footprint.
             return current.packet.0.sources.contains(&id)
                 || current.packet.0.aliases.binary_search(&id).is_ok();
         }
-        let Some(frontier) = self.primary.selected else {
+        let Some(frontier) = current.state.selected else {
             return current.packet.0.aliases.binary_search(&id).is_ok();
         };
         current.packet.0.sources.contains(&id)
@@ -866,18 +865,18 @@ impl StaticMeshInstanceBuffers {
         count: u32,
         instances: u32,
     ) {
-        let Some(current) = &self.primary.current else {
+        let Some(current) = eye.and_then(|eye| self.primary.eyes.get(&eye)) else {
             return;
         };
-        if Some(current.eye) != eye || !current.packet.0.sources.contains(&id) {
+        if !current.packet.0.sources.contains(&id) {
             return;
         }
         let Some(i) = stock_planar_lods::static_color_phase::<P>() else {
             return;
         };
-        self.primary.draws[i].fetch_add(1, Ordering::Relaxed);
-        self.primary.instances[i].fetch_add(instances.into(), Ordering::Relaxed);
-        self.primary.indices[i]
+        current.state.draws[i].fetch_add(1, Ordering::Relaxed);
+        current.state.instances[i].fetch_add(instances.into(), Ordering::Relaxed);
+        current.state.indices[i]
             .fetch_add(u64::from(count) * u64::from(instances), Ordering::Relaxed);
     }
 
@@ -886,12 +885,12 @@ impl StaticMeshInstanceBuffers {
         eye: Entity,
         packet: &StaticMeshPrimaryPacket,
     ) -> Option<StaticMeshSourceReceipt> {
-        let c = self.primary.current.as_ref()?;
-        (c.eye == eye && Arc::ptr_eq(&c.packet.0, &packet.0)).then(|| StaticMeshSourceReceipt {
-            draws: core::array::from_fn(|i| self.primary.draws[i].load(Ordering::Relaxed)),
-            instances: core::array::from_fn(|i| self.primary.instances[i].load(Ordering::Relaxed)),
+        let current = self.primary.eyes.get(&eye)?;
+        Arc::ptr_eq(&current.packet.0, &packet.0).then(|| StaticMeshSourceReceipt {
+            draws: core::array::from_fn(|i| current.state.draws[i].load(Ordering::Relaxed)),
+            instances: core::array::from_fn(|i| current.state.instances[i].load(Ordering::Relaxed)),
             index_references: core::array::from_fn(|i| {
-                self.primary.indices[i].load(Ordering::Relaxed)
+                current.state.indices[i].load(Ordering::Relaxed)
             }),
         })
     }
@@ -972,7 +971,8 @@ mod tests {
         warm.withdraw_steady();
         assert!(warm.completed_frontier().is_none());
         let mut buffers = StaticMeshInstanceBuffers::default();
-        buffers.primary.current = Some(Current {
+        buffers.primary.update(Current {
+            state: default(),
             view: RetainedViewEntity::new(eye.into(), None, 0),
             eye,
             packet: warm,
@@ -981,14 +981,65 @@ mod tests {
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), children));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
-        buffers.primary.selected = Some(Children);
+        buffers.primary.eyes.get_mut(&eye).unwrap().state.selected = Some(Children);
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), children));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
-        buffers.primary.selected = Some(Parent);
+        buffers.primary.eyes.get_mut(&eye).unwrap().state.selected = Some(Parent);
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), children));
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), parent));
+    }
+
+    #[test]
+    fn two_direct_eyes_choose_and_release_a_shared_source_independently() {
+        let mut world = World::new();
+        let [main, mirror, source, a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+        let source = MainEntity::from(source);
+        let packet = |alias: Entity| {
+            StaticMeshPrimaryPacket::new(NonZeroU64::MIN, [source], [alias.into()]).unwrap()
+        };
+        let (m, r) = (packet(a), packet(b));
+        let current = |eye: Entity, p: &StaticMeshPrimaryPacket| Current {
+            view: RetainedViewEntity::new(eye.into(), None, 0),
+            eye,
+            packet: p.clone(),
+            overlap: true,
+            state: default(),
+        };
+        let mut rows = StaticMeshInstanceBuffers::default();
+        rows.primary.update(current(main, &m));
+        rows.primary.update(current(mirror, &r));
+        rows.primary.finish();
+        rows.primary.eyes.get_mut(&main).unwrap().state.selected =
+            Some(StaticMeshRangeFrontier::Parent);
+        assert!(rows.primary_blocks::<Opaque3d>(Some(main), source));
+        assert!(!rows.primary_blocks::<Opaque3d>(Some(mirror), source));
+        assert!(rows.primary_blocks::<Opaque3d>(Some(mirror), b.into()));
+        assert!(!rows.primary_blocks::<Shadow>(Some(main), source));
+        rows.observe_primary::<Opaque3d>(Some(mirror), source, 13, 2);
+        assert_eq!(
+            rows.primary_source_receipt(mirror, &r)
+                .unwrap()
+                .index_references[4],
+            26
+        );
+        assert_eq!(
+            rows.primary_source_receipt(main, &m)
+                .unwrap()
+                .index_references[4],
+            0
+        );
+        assert!(rows.primary_source_receipt(mirror, &m).is_none());
+        let main_view = RetainedViewEntity::new(main.into(), None, 0);
+        let mirror_view = RetainedViewEntity::new(mirror.into(), None, 0);
+        rows.primary.begin();
+        rows.primary.update(current(main, &m));
+        rows.primary.finish();
+        assert!(rows.primary_source(main_view, source));
+        assert!(!rows.primary_source(mirror_view, source));
+        assert!(rows.primary_rebin_contains(mirror_view, &source));
+        assert!(!rows.primary_rebin_contains(main_view, &source));
     }
 
     #[test]
@@ -1014,7 +1065,8 @@ mod tests {
                 .same_selection(&invalid.overlap_selection())
         );
         let mut buffers = StaticMeshInstanceBuffers::default();
-        buffers.primary.current = Some(Current {
+        buffers.primary.update(Current {
+            state: default(),
             eye,
             view: RetainedViewEntity::new(eye.into(), None, 0),
             packet: packet.clone(),
@@ -1022,7 +1074,8 @@ mod tests {
         });
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), alias));
-        buffers.primary.selected = Some(StaticMeshRangeFrontier::Children);
+        buffers.primary.eyes.get_mut(&eye).unwrap().state.selected =
+            Some(StaticMeshRangeFrontier::Children);
         assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), alias));
         assert!(!buffers.primary_blocks::<Opaque3d>(Some(other), source));

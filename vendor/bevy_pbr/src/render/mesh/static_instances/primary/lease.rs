@@ -179,7 +179,13 @@ fn propose(
     trial.omitted = false;
     let single = eyes
         .iter()
-        .filter(|(_, camera, direct, packet, _, _)| camera.is_active && *direct && packet.is_some())
+        .filter(|(_, camera, direct, packet, intent, _)| {
+            camera.is_active
+                && *direct
+                && packet.is_some_and(|p| {
+                    intent.is_some_and(|i| i.frame == frame.0 && Arc::ptr_eq(&p.0, &i.packet.0))
+                })
+        })
         .count()
         == 1;
     for (eye, camera, direct, packet, intent, mut selection) in &mut eyes {
@@ -232,7 +238,12 @@ fn completed(
         }
         active.frontier
     } else {
-        let Some(old) = rows.primary.selected else {
+        let Some(old) = rows
+            .primary
+            .eyes
+            .get(&offer.eye)
+            .and_then(|c| c.state.selected)
+        else {
             return false;
         };
         old
@@ -433,13 +444,23 @@ fn same_model_cover<K: PartialEq>(a: &[(K, ModelProperties)], b: &[(K, ModelProp
 #[cfg(test)]
 #[test]
 fn tier_successor_requires_identical_world_model_inputs() {
-    let model = ModelProperties { transform: Affine3A::IDENTITY, flags: 0, tag: None };
+    let model = ModelProperties {
+        transform: Affine3A::IDENTITY,
+        flags: 0,
+        tag: None,
+    };
     let rows = [(0..8, model)];
     assert!(same_model_cover(&rows, &rows));
     for changed in [
-        ModelProperties {transform: Affine3A::from_translation(Vec3::X), ..model},
-        ModelProperties {flags: 1, ..model},
-        ModelProperties {tag: Some(1), ..model},
+        ModelProperties {
+            transform: Affine3A::from_translation(Vec3::X),
+            ..model
+        },
+        ModelProperties { flags: 1, ..model },
+        ModelProperties {
+            tag: Some(1),
+            ..model
+        },
     ] {
         assert!(!same_model_cover(&rows, &[(0..8, changed)]));
     }
@@ -651,10 +672,21 @@ impl Published {
     // Matching a count alone cannot distinguish two equally-sized forests.
     fn same_cover(&self, other: &Self) -> bool {
         let cover = |p: &Self| {
-            let mut spans: Vec<_> = p.buckets.iter().map(|b| {
-                ((b.poses.as_ptr() as usize, b.material_id, b.relative.start, b.relative.end),
-                 b.model_space)
-            }).collect();
+            let mut spans: Vec<_> = p
+                .buckets
+                .iter()
+                .map(|b| {
+                    (
+                        (
+                            b.poses.as_ptr() as usize,
+                            b.material_id,
+                            b.relative.start,
+                            b.relative.end,
+                        ),
+                        b.model_space,
+                    )
+                })
+                .collect();
             spans.sort_unstable_by_key(|(span, _)| *span);
             spans
         };
@@ -882,7 +914,7 @@ impl StaticMeshPrimarySteady {
         let Some(input) = inputs[wanted.slot()].as_ref() else {
             return false;
         };
-        let Some(current) = rows.primary.current.as_ref() else {
+        let Some(current) = rows.primary.eyes.get(&eye) else {
             return false;
         };
         self.target_reason = "incoming stock material, pipeline or model binding pending";
@@ -915,7 +947,10 @@ impl StaticMeshPrimarySteady {
             .is_some_and(|f| f.proof.eye == eye && Arc::ptr_eq(&f.proof.packet.0, &packet.0))
     }
     pub fn submitted_current(
-        &self, eye: Entity, packet: &StaticMeshPrimaryPacket, rows: &StaticMeshInstanceBuffers,
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        rows: &StaticMeshInstanceBuffers,
     ) -> bool {
         self.active.as_ref().is_some_and(|active| {
             self.is_exclusive(eye, packet) && completed(Some(active), &active.proof, rows)
@@ -949,12 +984,12 @@ impl StaticMeshPrimarySteady {
         let Some((main, sampled, input, roster)) = self.sample.as_ref() else {
             return false;
         };
-        let Some(current) = rows.primary.current.as_ref() else {
+        let Some(current) = rows.primary.eyes.get(&eye) else {
             return false;
         };
         if packet.0.withdrawn.load(Ordering::Acquire)
             || self.active.is_some()
-            || rows.primary.selected.is_none()
+            || current.state.selected.is_none()
             || *main != current.view.main_entity.id()
             || !Arc::ptr_eq(&sampled.0, &packet.0)
         {
@@ -984,7 +1019,7 @@ impl StaticMeshPrimarySteady {
         {
             return false;
         }
-        let tier = rows.primary.selected.unwrap();
+        let tier = current.state.selected.unwrap();
         let inputs = input;
         let Some(input) = inputs[tier.slot()].as_ref() else {
             return false;
@@ -1241,7 +1276,9 @@ pub fn install_static_mesh_primary_steady(app: &mut App) -> bool {
         .init_resource::<SourceWatch>()
         .add_systems(
             PostUpdate,
-            propose.after(RequestStaticMeshPrimary).before(VisibilitySystems::CheckVisibility),
+            propose
+                .after(RequestStaticMeshPrimary)
+                .before(VisibilitySystems::CheckVisibility),
         );
     true
 }
