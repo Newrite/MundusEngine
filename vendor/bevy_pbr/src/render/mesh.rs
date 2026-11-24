@@ -13,7 +13,7 @@ pub use paired_cards::{PairedShadowCards, PairedShadowView};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
-    StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshUploadStats, StaticMeshPrimaryPacket, StaticMeshPacketPhases, StaticMeshSourceRecipes, StaticMeshSourceReceipt, StaticMeshPrimaryIntent, StaticMeshPrimaryWork, StaticMeshPrimarySteady, install_static_mesh_primary_steady,
+    StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshUploadStats, StaticMeshPrimaryPacket, StaticMeshPacketPhases, StaticMeshSourceRecipes, StaticMeshSourceReceipt, StaticMeshPrimaryIntent, StaticMeshPrimaryWork, StaticMeshPrimarySteady, install_static_mesh_primary_steady, leased_deferred_mask_material,
 };
 
 use crate::contact_shadows::ContactShadows;

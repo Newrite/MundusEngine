@@ -81,7 +81,7 @@ impl PhysicalInputs {
     fn sample(
         world: &World,
         main: Entity,
-        packet: &StaticMeshPrimaryPacket,
+        aliases: &[MainEntity],
         source_epoch: u64,
     ) -> Option<Self> {
         let eye = world.get_entity(main).ok()?;
@@ -95,9 +95,7 @@ impl PhysicalInputs {
             return None;
         }
         let selected = eye.get::<VisibleEntities>()?.get(TypeId::of::<Mesh3d>());
-        let representatives = packet
-            .0
-            .aliases
+        let representatives = aliases
             .iter()
             .map(|id| {
                 if selected.binary_search(&id.id()).is_err() {
@@ -181,7 +179,7 @@ fn propose(
     for (eye, camera, direct, packet, intent, mut selection) in &mut eyes {
         if let Some((old_eye, old)) = &previous
             && *old_eye == eye
-            && selection.same_selection(&old.packet.0.proxy_only)
+            && old.packet.steady_recovery(&selection).is_some()
             && packet.is_none_or(|p| !Arc::ptr_eq(&p.0, &old.packet.0))
         {
             *selection = old.packet.0.overlap.clone();
@@ -190,7 +188,7 @@ fn propose(
             continue;
         };
         if !selection.same_selection(&packet.0.overlap)
-            && !selection.same_selection(&packet.0.proxy_only)
+            && packet.steady_recovery(&selection).is_none()
         {
             continue;
         }
@@ -202,17 +200,17 @@ fn propose(
                 && i.frame == frame.0
                 && Arc::ptr_eq(&i.packet.0, &packet.0)
         });
-        let desired = if intent.is_some() && packet.0.offer_hint.load(Ordering::Acquire) {
-            &packet.0.proxy_only
-        } else {
-            &packet.0.overlap
+        let hint = StaticMeshRangeFrontier::from_hint(packet.0.offer_hint.load(Ordering::Acquire));
+        let desired = match (intent, hint) {
+            (Some(intent), Some(active)) => packet.steady_selection(active, intent.frontier),
+            _ => &packet.0.overlap,
         };
         if !selection.same_selection(desired) {
             *selection = desired.clone();
         }
         if let Some(intent) = intent {
             trial.current = Some((eye, intent.clone()));
-            trial.omitted = selection.same_selection(&packet.0.proxy_only);
+            trial.omitted = packet.steady_recovery(&selection).is_some();
         }
     }
 }
@@ -291,102 +289,83 @@ fn guard(main: &mut World, render: &mut World) {
             ..default()
         };
         let prior = state.active.take();
-        let offer = state.offer.take();
+        let old = state.offer.take();
+        let incoming = state.next.take();
         state.sample = None;
         let Some((eye, intent)) = trial else {
-            if let Some(p) = offer {
-                p.packet.0.offer_hint.store(false, Ordering::Release);
+            if let Some(p) = old {
+                p.packet.0.offer_hint.store(0, Ordering::Release);
+                p.packet.0.completed.store(0, Ordering::Release);
             }
             state.last_reason = "source selected";
             return;
         };
         let packet = &intent.packet;
-        let inputs = roster
-            .as_ref()
-            .and_then(|(epoch, _)| PhysicalInputs::sample(main, eye, packet, *epoch))
-            .map(Arc::new);
-        let selected = main.get::<CpuVisibilitySelection>(eye);
-        let exclusive = selected.is_some_and(|s| s.same_selection(&packet.0.proxy_only));
+        let selection = main.get::<CpuVisibilitySelection>(eye);
+        let recovery = selection.and_then(|s| packet.steady_recovery(s)).cloned();
+        let overlap = selection.is_some_and(|s| s.same_selection(&packet.0.overlap));
         let current = main
             .get::<StaticMeshPrimaryPacket>(eye)
             .is_some_and(|p| Arc::ptr_eq(&p.0, &packet.0))
-            && selected.is_some_and(|s| exclusive || s.same_selection(&packet.0.overlap))
+            && (overlap || recovery.is_some())
             && main.get::<StaticMeshPrimaryIntent>(eye).is_some_and(|i| {
                 i.frame == intent.frame
                     && i.frontier == intent.frontier
                     && Arc::ptr_eq(&i.packet.0, &packet.0)
             });
-        let reason = if !current || packet.0.withdrawn.load(Ordering::Acquire) {
-            "changed source request"
-        } else if roster.is_none() {
-            "unsupported source entities"
-        } else if inputs.is_none() {
-            "view or aliases not fully covered"
-        } else if !exclusive {
-            "overlap warmup"
-        } else if let Some(pending) = pending(render) {
-            pending
-        } else if let Some(proof) = &offer {
-            if !Arc::ptr_eq(&proof.packet.0, &packet.0) || proof.sample.main != eye {
-                "changed packet"
-            } else if proof.sample.assets != inputs.as_ref().unwrap().assets {
-                let i = proof
-                    .sample
-                    .assets
-                    .iter()
-                    .zip(&inputs.as_ref().unwrap().assets)
-                    .position(|(old, new)| old != new)
-                    .unwrap();
-                [
-                    "mesh asset events",
-                    "image asset events",
-                    "material asset events",
-                    "shader asset events",
-                    "shader buffer asset events",
-                ][i]
-            } else if proof.sample.as_ref() != inputs.as_ref().unwrap().as_ref() {
-                "changed bindings or view layout"
-            } else if render
-                .get_resource::<MeshAllocator>()
-                .and_then(MeshAllocator::content_generation)
-                != Some(proof.allocator_generation)
-            {
-                "mesh allocator changed"
-            } else if proof.bindings_current(render).is_none() {
-                "current GPU bindings changed"
-            } else if !render
-                .get_resource::<StaticMeshInstanceBuffers>()
-                .is_some_and(|r| completed(prior.as_ref(), proof, r))
-            {
-                "prior physical output incomplete"
-            } else {
-                ""
+        let mut inputs: [Option<Arc<PhysicalInputs>>; 2] = [None, None];
+        if current && let Some((epoch, _)) = &roster {
+            for tier in [
+                StaticMeshRangeFrontier::Children,
+                StaticMeshRangeFrontier::Parent,
+            ] {
+                if packet.0.tier_aliases.is_none() && tier == StaticMeshRangeFrontier::Parent {
+                    inputs[1] = inputs[0].clone();
+                    continue;
+                }
+                let allowed = overlap
+                    || selection.is_some_and(|s| {
+                        s.same_selection(&packet.0.proxy_only)
+                            || packet
+                                .0
+                                .tier_visibility
+                                .as_ref()
+                                .is_some_and(|ts| s.same_selection(&ts[tier.slot()].0))
+                    });
+                if allowed && let Some(ids) = packet.frontier_aliases(tier) {
+                    inputs[tier.slot()] =
+                        PhysicalInputs::sample(main, eye, ids, *epoch).map(Arc::new);
+                }
             }
+        }
+        let reason = if !current || packet.0.withdrawn.load(Ordering::Acquire) {
+            Some("changed source request")
+        } else if roster.is_none() {
+            Some("unsupported source entities")
+        } else if recovery.is_none() {
+            Some("overlap warmup")
+        } else if let Some(reason) = pending(render) {
+            Some(reason)
+        } else if let Some(proof) = &old {
+            proof
+                .rejection(render, packet, inputs[proof.tier.slot()].as_ref())
+                .or_else(|| {
+                    (!render
+                        .get_resource::<StaticMeshInstanceBuffers>()
+                        .is_some_and(|rows| completed(prior.as_ref(), proof, rows)))
+                    .then_some("prior physical output incomplete")
+                })
         } else {
-            "warming deferred bindings"
+            Some("warming deferred bindings")
         };
-        if reason.is_empty() {
-            let proof = offer.unwrap();
-            let receipts = (0..proof.buckets.len())
-                .map(|_| DrawCount::default())
-                .collect();
-            state.active = Some(FrameDraws {
-                proof: proof.clone(),
-                frontier: intent.frontier,
-                receipts,
-            });
-            state.offer = Some(proof);
-            state.last_reason = "exclusive deferred";
-        } else {
+        if let Some(reason) = reason {
+            packet.0.completed.store(0, Ordering::Release);
             state.last_reason = reason;
             if reason != "overlap warmup" {
-                packet.0.offer_hint.store(false, Ordering::Release);
+                packet.0.offer_hint.store(0, Ordering::Release);
             }
-            if main
-                .get::<CpuVisibilitySelection>(eye)
-                .is_some_and(|s| s.same_selection(&packet.0.proxy_only))
-            {
-                if let Some(checked) = packet.0.recovery.restore(main, eye) {
+            if let Some(recovery) = recovery {
+                if let Some(checked) = recovery.restore(main, eye) {
                     state.work.recovery_candidates = checked.requested;
                 } else {
                     state.work.full_eye_recheck = true;
@@ -399,15 +378,50 @@ fn guard(main: &mut World, render: &mut World) {
                 state.work.full_eye_recheck = true;
                 bevy_camera::visibility::CpuVisibilityRecovery::restore_current(main, eye);
             }
+        } else {
+            let old = old.unwrap();
+            let proof = incoming
+                .filter(|p| {
+                    p.tier == intent.frontier
+                        && p.rejection(render, packet, inputs[p.tier.slot()].as_ref())
+                            .is_none()
+                })
+                .unwrap_or(old);
+            let frontier = if packet.0.tier_aliases.is_some() {
+                proof.tier
+            } else {
+                intent.frontier
+            };
+            let receipts = (0..proof.buckets.len())
+                .map(|_| DrawCount::default())
+                .collect();
+            packet
+                .0
+                .offer_hint
+                .store(frontier.hint(), Ordering::Release);
+            state.active = Some(FrameDraws {
+                application_frame: intent.frame,
+                proof: proof.clone(),
+                frontier,
+                receipts,
+            });
+            state.offer = Some(proof);
+            state.last_reason = if frontier == intent.frontier {
+                "exclusive deferred"
+            } else {
+                "warming requested tier"
+            };
         }
-        if current && let Some(input) = inputs {
-            state.sample = Some((eye, packet.clone(), input, roster.unwrap().1));
+        if current && let Some((_, roster)) = roster {
+            state.sample = Some((eye, packet.clone(), inputs, roster));
         }
     });
 }
 
 #[derive(Clone)]
 struct Bucket {
+    poses: Arc<[Affine3A]>,
+    relative: Range<u32>,
     main: MainEntity,
     owner: MainEntity,
     model_generation: Arc<()>,
@@ -497,9 +511,15 @@ impl StaticMeshPacketPhases<'_, '_> {
                 .entities
                 .get(&id)?
         };
-        let receipt = rows.partition_receipt(id, current.eye)?;
+        let (model_buffer, model_writes, model_bytes_written) =
+            rows.range_model_binding(id, current.eye)?;
+        let parent = c.ready.clone()?;
+        let relative = parent.start.checked_sub(group.range.start)?
+            ..parent.end.checked_sub(group.range.start)?;
         Some(Bucket {
             main: id,
+            poses: group.poses.clone(),
+            relative,
             owner: c.owner,
             model_generation: rows.depth_generation(c.owner)?,
             mesh_id,
@@ -519,14 +539,15 @@ impl StaticMeshPacketPhases<'_, '_> {
             indices: index.range.start..end,
             parent: c.ready.clone()?,
             children: c.partition_rows()?,
-            model_buffer: receipt.model_buffer,
-            model_writes: receipt.model_writes,
-            model_bytes_written: receipt.model_bytes_written,
+            model_buffer,
+            model_writes,
+            model_bytes_written,
         })
     }
 }
 
 struct Published {
+    tier: StaticMeshRangeFrontier,
     packet: StaticMeshPrimaryPacket,
     view: RetainedViewEntity,
     eye: Entity,
@@ -536,12 +557,157 @@ struct Published {
 }
 
 struct FrameDraws {
+    application_frame: u32,
     proof: Arc<Published>,
     frontier: StaticMeshRangeFrontier,
     receipts: Box<[DrawCount]>,
 }
 
 impl Published {
+    fn capture(
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        tier: StaticMeshRangeFrontier,
+        input: &Arc<PhysicalInputs>,
+        current: &Current,
+        rows: &StaticMeshInstanceBuffers,
+        phases: &StaticMeshPacketPhases,
+    ) -> Option<Self> {
+        if current.eye != eye || !Arc::ptr_eq(&current.packet.0, &packet.0) {
+            return None;
+        }
+        let buckets = packet
+            .frontier_aliases(tier)?
+            .iter()
+            .map(|id| phases.lease_bucket(current, rows, *id))
+            .collect::<Option<Box<[_]>>>()?;
+        Some(Self {
+            tier,
+            packet: packet.clone(),
+            view: current.view,
+            eye,
+            sample: input.clone(),
+            buckets,
+            allocator_generation: phases.allocator.content_generation()?,
+        })
+    }
+
+    fn rows(&self) -> Option<u64> {
+        self.buckets.iter().try_fold(0u64, |n, b| {
+            n.checked_add(u64::from(b.parent.end - b.parent.start))
+        })
+    }
+
+    fn cost(&self) -> Option<(usize, u64)> {
+        self.buckets
+            .iter()
+            .try_fold((0usize, 0u64), |(draws, indices), b| {
+                let commands = match self.tier {
+                    StaticMeshRangeFrontier::Children => {
+                        b.children.iter().filter(|r| !r.is_empty()).count()
+                    }
+                    StaticMeshRangeFrontier::Parent => 1,
+                };
+                Some((
+                    draws.checked_add(commands)?,
+                    indices.checked_add(
+                        u64::from(b.indices.end - b.indices.start)
+                            * u64::from(b.parent.end - b.parent.start),
+                    )?,
+                ))
+            })
+    }
+
+    // Both real model allocations must represent the same authored CPU rows.
+    // Matching a count alone cannot distinguish two equally-sized forests.
+    fn same_cover(&self, other: &Self) -> bool {
+        let cover = |p: &Self| {
+            let mut spans: Vec<_> = p
+                .buckets
+                .iter()
+                .map(|b| {
+                    (
+                        b.poses.as_ptr() as usize,
+                        b.material_id,
+                        b.relative.start,
+                        b.relative.end,
+                    )
+                })
+                .collect();
+            spans.sort_unstable();
+            spans
+        };
+        let a = cover(self);
+        !a.windows(2)
+            .any(|s| s[0].0 == s[1].0 && s[0].1 == s[1].1 && s[0].3 > s[1].2)
+            && a == cover(other)
+    }
+
+    fn valid_successor(&self, other: &Self) -> bool {
+        if !Arc::ptr_eq(&self.packet.0, &other.packet.0)
+            || self.eye != other.eye
+            || self.view != other.view
+            || self.tier == other.tier
+            || !self.same_cover(other)
+        {
+            return false;
+        }
+        let (child, parent) = if self.tier == StaticMeshRangeFrontier::Children {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        child
+            .cost()
+            .zip(parent.cost())
+            .is_some_and(|(c, p)| p.0 < c.0 && p.1 < c.1)
+    }
+
+    fn rejection(
+        &self,
+        render: &World,
+        packet: &StaticMeshPrimaryPacket,
+        input: Option<&Arc<PhysicalInputs>>,
+    ) -> Option<&'static str> {
+        let Some(input) = input else {
+            return Some("view or selected aliases incomplete");
+        };
+        if !Arc::ptr_eq(&self.packet.0, &packet.0) || self.sample.main != input.main {
+            return Some("changed packet");
+        }
+        if let Some(i) = self
+            .sample
+            .assets
+            .iter()
+            .zip(&input.assets)
+            .position(|(old, new)| old != new)
+        {
+            return Some(
+                [
+                    "mesh asset events",
+                    "image asset events",
+                    "material asset events",
+                    "shader asset events",
+                    "shader buffer asset events",
+                ][i],
+            );
+        }
+        if self.sample.as_ref() != input.as_ref() {
+            return Some("changed bindings or view layout");
+        }
+        if render
+            .get_resource::<MeshAllocator>()
+            .and_then(MeshAllocator::content_generation)
+            != Some(self.allocator_generation)
+        {
+            return Some("mesh allocator changed");
+        }
+        if self.bindings_current(render).is_none() {
+            return Some("current GPU bindings changed");
+        }
+        None
+    }
+
     fn bindings_current(&self, world: &World) -> Option<()> {
         let rows = world.get_resource::<StaticMeshInstanceBuffers>()?;
         let allocator = world.get_resource::<MeshAllocator>()?;
@@ -629,12 +795,14 @@ pub struct StaticMeshPrimarySteady {
     sample: Option<(
         Entity,
         StaticMeshPrimaryPacket,
-        Arc<PhysicalInputs>,
+        [Option<Arc<PhysicalInputs>>; 2],
         SourceBindings,
     )>,
     offer: Option<Arc<Published>>,
+    next: Option<Arc<Published>>,
     active: Option<FrameDraws>,
     last_reason: &'static str,
+    target_reason: &'static str,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -646,6 +814,71 @@ pub struct StaticMeshPrimaryWork {
 }
 
 impl StaticMeshPrimarySteady {
+    /// The representation actually emitting this frame (a pending requested
+    /// tier can differ while its independent bindings are being prepared).
+    pub fn frontier(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+    ) -> Option<StaticMeshRangeFrontier> {
+        let active = self.active.as_ref()?;
+        (active.proof.eye == eye && Arc::ptr_eq(&active.proof.packet.0, &packet.0))
+            .then_some(active.frontier)
+    }
+
+    /// Prewarm a distinct target without admitting any original draw. Invoke
+    /// after the owner's positive current authored texture and geometry checks
+    /// and PrepareStaticMeshInstances. A failed attempt leaves the outgoing
+    /// lease intact. The next extraction rechecks both complete sets.
+    pub fn stage_target(
+        &mut self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        wanted: StaticMeshRangeFrontier,
+        rows: &StaticMeshInstanceBuffers,
+        phases: &StaticMeshPacketPhases,
+    ) -> bool {
+        self.target_reason = "no active deferred lease";
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        self.target_reason = "different eye, source or requested tier";
+        if packet.0.tier_aliases.is_none()
+            || active.frontier == wanted
+            || self.frontier(eye, packet).is_none()
+            || packet.0.withdrawn.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.target_reason = "incoming physical camera sample pending";
+        let Some((_, sampled, inputs, _)) = &self.sample else {
+            return false;
+        };
+        if !Arc::ptr_eq(&sampled.0, &packet.0) {
+            return false;
+        }
+        let Some(input) = inputs[wanted.slot()].as_ref() else {
+            return false;
+        };
+        let Some(current) = rows.primary.current.as_ref() else {
+            return false;
+        };
+        self.target_reason = "incoming stock material, pipeline or model binding pending";
+        let Some(next) = Published::capture(eye, packet, wanted, input, current, rows, phases)
+        else {
+            return false;
+        };
+        self.target_reason = "incoming authored row cover or strictly cheaper parent failed";
+        if !active.proof.valid_successor(&next) {
+            return false;
+        }
+        self.next = Some(Arc::new(next));
+        self.target_reason = "complete target staged";
+        true
+    }
+    pub fn target_reason(&self) -> &'static str {
+        self.target_reason
+    }
     /// Work performed by the active guard; normal camera stats capture the scheduled cull.
     pub fn work(&self) -> StaticMeshPrimaryWork {
         self.work
@@ -701,6 +934,12 @@ impl StaticMeshPrimarySteady {
             .into_iter()
             .take(roster.len().saturating_add(1))
             .collect();
+        let Some(source_rows) = sources
+            .iter()
+            .try_fold(0u64, |n, (_, _, _, count)| n.checked_add(u64::from(*count)))
+        else {
+            return false;
+        };
         self.work.stage_source_inputs += sources.len();
         if sources.len() != roster.len()
             || sources.iter().any(|&(id, mesh, mat, _)| {
@@ -715,27 +954,32 @@ impl StaticMeshPrimarySteady {
         {
             return false;
         }
-        let Some(allocator_generation) = phases.allocator.content_generation() else {
+        let tier = rows.primary.selected.unwrap();
+        let inputs = input;
+        let Some(input) = inputs[tier.slot()].as_ref() else {
             return false;
         };
-        let Some(buckets) = packet
-            .0
-            .aliases
-            .iter()
-            .map(|id| phases.lease_bucket(current, rows, *id))
-            .collect::<Option<Box<[_]>>>()
+        let Some(proof) = Published::capture(eye, packet, tier, input, current, rows, phases)
         else {
             return false;
         };
-        packet.0.offer_hint.store(true, Ordering::Release);
-        self.offer = Some(Arc::new(Published {
-            packet: packet.clone(),
-            view: current.view,
-            eye,
-            sample: input.clone(),
-            buckets,
-            allocator_generation,
-        }));
+        if proof.rows() != Some(source_rows) {
+            return false;
+        }
+        if packet.0.tier_aliases.is_some() && tier == StaticMeshRangeFrontier::Parent {
+            let children = StaticMeshRangeFrontier::Children;
+            let Some(child) = inputs[children.slot()]
+                .as_ref()
+                .and_then(|i| Published::capture(eye, packet, children, i, current, rows, phases))
+            else {
+                return false;
+            };
+            if !child.valid_successor(&proof) {
+                return false;
+            }
+        }
+        packet.0.offer_hint.store(tier.hint(), Ordering::Release);
+        self.offer = Some(Arc::new(proof));
         true
     }
 }
@@ -817,6 +1061,48 @@ type DrawLease = (
     DrawLeaseRows,
 );
 
+fn record_submitted_frontier(
+    state: Res<StaticMeshPrimarySteady>,
+    rows: Res<StaticMeshInstanceBuffers>,
+) {
+    let Some(f) = &state.active else {
+        return;
+    };
+    let valid =
+        !f.proof.packet.0.withdrawn.load(Ordering::Acquire) && completed(Some(f), &f.proof, &rows);
+    let value = if valid {
+        (u64::from(f.application_frame) << 2) | u64::from(f.frontier.hint())
+    } else {
+        0
+    };
+    f.proof.packet.0.completed.store(value, Ordering::Release);
+}
+
+/// Returns the actual bound standard material of a current leased masked
+/// deferred command. A similarly named entity or unrecognized draw callback
+/// cannot qualify stand-alone phase coverage instrumentation.
+pub fn leased_deferred_mask_material(
+    world: &World,
+    eye: Entity,
+    item: &AlphaMask3dDeferred,
+) -> Option<AssetId<StandardMaterial>> {
+    let f = world
+        .get_resource::<StaticMeshPrimarySteady>()?
+        .active
+        .as_ref()?;
+    let id = world
+        .get_resource::<DrawFunctions<AlphaMask3dDeferred>>()?
+        .read()
+        .get_id::<DrawLease>()?;
+    let (bucket, _) = f.lookup(eye, item.main_entity())?;
+    (bucket.masked
+        && item.draw_function() == id
+        && item.entity() == bucket.render
+        && item.batch_set_key.pipeline == bucket.batch.pipeline
+        && item.bin_key == bucket.bin)
+        .then_some(bucket.material_id)
+}
+
 fn queue_lease(
     state: Res<StaticMeshPrimarySteady>,
     mut opaque: ResMut<ViewBinnedRenderPhases<Opaque3dDeferred>>,
@@ -889,6 +1175,10 @@ pub fn install_static_mesh_primary_steady(app: &mut App) -> bool {
         .add_systems(
             bevy_render::RenderStartup,
             |mut state: ResMut<StaticMeshPrimarySteady>| *state = default(),
+        )
+        .add_systems(
+            Render,
+            record_submitted_frontier.in_set(RenderSystems::Cleanup),
         )
         .add_render_command::<Opaque3dDeferred, DrawLease>()
         .add_render_command::<AlphaMask3dDeferred, DrawLease>()

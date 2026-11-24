@@ -24,7 +24,7 @@ mod lease;
 mod source_watch;
 pub use lease::{
     StaticMeshPrimaryIntent, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
-    install_static_mesh_primary_steady,
+    install_static_mesh_primary_steady, leased_deferred_mask_material,
 };
 
 /// Immutable membership for one authored footprint in one primary direct eye.
@@ -40,15 +40,41 @@ struct Membership {
     proxy_only: CpuVisibilitySelection,
     recovery: bevy_camera::visibility::CpuVisibilityRecovery,
     // A proposal hint only. The cross-world guard authenticates current inputs.
-    offer_hint: core::sync::atomic::AtomicBool,
+    offer_hint: core::sync::atomic::AtomicU8,
+    completed: AtomicU64,
     withdrawn: core::sync::atomic::AtomicBool,
     aliases: Box<[MainEntity]>,
     tier_aliases: Option<TierAliases>,
+    tier_visibility: Option<
+        [(
+            CpuVisibilitySelection,
+            bevy_camera::visibility::CpuVisibilityRecovery,
+        ); 2],
+    >,
 }
 
 struct TierAliases {
     children: Box<[MainEntity]>,
     parent: Box<[MainEntity]>,
+}
+
+impl StaticMeshRangeFrontier {
+    fn slot(self) -> usize {
+        match self {
+            Self::Children => 0,
+            Self::Parent => 1,
+        }
+    }
+    fn hint(self) -> u8 {
+        self.slot() as u8 + 1
+    }
+    fn from_hint(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Children),
+            2 => Some(Self::Parent),
+            _ => None,
+        }
+    }
 }
 
 impl StaticMeshPrimaryPacket {
@@ -113,16 +139,31 @@ impl StaticMeshPrimaryPacket {
             proxy_only.clone(),
             overlap.clone(),
         )?;
+        let tier_visibility = if let Some(tiers) = &tier_aliases {
+            let make = |ids: &[MainEntity]| {
+                let selection = CpuVisibilitySelection::new(ids.iter().map(|e| e.id()));
+                let recovery = bevy_camera::visibility::CpuVisibilityRecovery::new(
+                    selection.clone(),
+                    overlap.clone(),
+                )?;
+                Some((selection, recovery))
+            };
+            Some([make(&tiers.children)?, make(&tiers.parent)?])
+        } else {
+            None
+        };
         Some(Self(Arc::new(Membership {
             generation,
             overlap,
             proxy_only,
             recovery,
             offer_hint: Default::default(),
+            completed: Default::default(),
             withdrawn: Default::default(),
             sources: members,
             aliases: aliases.into_boxed_slice(),
             tier_aliases,
+            tier_visibility,
         })))
     }
 
@@ -133,6 +174,34 @@ impl StaticMeshPrimaryPacket {
             (Some(tiers), StaticMeshRangeFrontier::Parent) => &tiers.parent,
         };
         (!aliases.is_empty()).then_some(aliases)
+    }
+
+    fn steady_selection(
+        &self,
+        active: StaticMeshRangeFrontier,
+        requested: StaticMeshRangeFrontier,
+    ) -> &CpuVisibilitySelection {
+        if let Some(tiers) = &self.0.tier_visibility
+            && (active == requested || self.frontier_aliases(requested).is_none())
+        {
+            &tiers[active.slot()].0
+        } else {
+            &self.0.proxy_only
+        }
+    }
+
+    fn steady_recovery(
+        &self,
+        sel: &CpuVisibilitySelection,
+    ) -> Option<&bevy_camera::visibility::CpuVisibilityRecovery> {
+        if sel.same_selection(&self.0.proxy_only) {
+            return Some(&self.0.recovery);
+        }
+        self.0
+            .tier_visibility
+            .as_ref()?
+            .iter()
+            .find_map(|(s, r)| sel.same_selection(s).then_some(r))
     }
 
     /// Complete admission list used when both outgoing and incoming representations
@@ -151,7 +220,22 @@ impl StaticMeshPrimaryPacket {
     /// original snapshot through submission.
     pub fn withdraw_steady(&self) {
         self.0.withdrawn.store(true, Ordering::Release);
-        self.0.offer_hint.store(false, Ordering::Release);
+        self.0.offer_hint.store(0, Ordering::Release);
+        self.0.completed.store(0, Ordering::Release);
+    }
+
+    /// Advisory submitted frame for this exact packet, encoded only after all
+    /// of its selected geometry really emitted. Update owners must still
+    /// validate current scope and retain a complete fallback residency grant.
+    pub fn completed_frontier(&self) -> Option<(u32, StaticMeshRangeFrontier)> {
+        if self.0.withdrawn.load(Ordering::Acquire) {
+            return None;
+        }
+        let v = self.0.completed.load(Ordering::Acquire);
+        Some((
+            (v >> 2) as u32,
+            StaticMeshRangeFrontier::from_hint((v & 3) as u8)?,
+        ))
     }
 }
 
@@ -197,7 +281,7 @@ pub(super) struct PrimaryFrame {
     current: Option<Current>,
     changed: HashMap<RetainedViewEntity, MainEntityHashSet>,
     selected: Option<StaticMeshRangeFrontier>,
-    leased_last: bool,
+    leased_last: Option<StaticMeshRangeFrontier>,
     draws: [core::sync::atomic::AtomicU32; 6],
     instances: [AtomicU64; 6],
     indices: [AtomicU64; 6],
@@ -290,12 +374,14 @@ pub(in crate::render::mesh) fn extract_primary(
             );
         }
     }
-    let leased = current.as_ref().is_some_and(|c| {
-        steady
-            .as_ref()
-            .is_some_and(|s| s.is_exclusive(c.eye, &c.packet))
-    });
-    if leased != frame.leased_last
+    let leased = current
+        .as_ref()
+        .and_then(|c| steady.as_ref()?.frontier(c.eye, &c.packet));
+    if (leased.is_some() != frame.leased_last.is_some()
+        || (leased != frame.leased_last
+            && current
+                .as_ref()
+                .is_some_and(|c| c.packet.0.tier_aliases.is_some())))
         && let Some(c) = &current
     {
         frame
@@ -755,7 +841,7 @@ impl StaticMeshInstanceBuffers {
         if Some(current.eye) != eye || stock_planar_lods::static_color_phase::<P>().is_none() {
             return false;
         }
-        if self.primary.leased_last {
+        if self.primary.leased_last.is_some() {
             // The leased phase item uses its own verified draw callback. A
             // stale ordinary stock item cannot double-emit this footprint.
             return current.packet.0.sources.contains(&id)
@@ -848,6 +934,10 @@ mod tests {
             .unwrap();
         assert_eq!(cold.frontier_aliases(Children), Some([children].as_slice()));
         assert_eq!(cold.frontier_aliases(Parent), None);
+        assert_eq!(
+            cold.steady_selection(Children, Parent).candidates(),
+            &[children.id()]
+        );
         assert!(
             StaticMeshPrimaryPacket::with_tier_aliases(
                 generation,
@@ -860,6 +950,27 @@ mod tests {
         let warm =
             StaticMeshPrimaryPacket::with_tier_aliases(generation, [source], [children], [parent])
                 .unwrap();
+        assert_eq!(
+            warm.steady_selection(Children, Children).candidates(),
+            &[children.id()]
+        );
+        assert_eq!(
+            warm.steady_selection(Parent, Parent).candidates(),
+            &[parent.id()]
+        );
+        let prep = warm.steady_selection(Children, Parent);
+        assert!(
+            prep.candidates().contains(&parent.id()) && prep.candidates().contains(&children.id())
+        );
+        assert!(!prep.candidates().contains(&source.id()));
+        assert!(warm.steady_recovery(prep).is_some());
+        assert!(warm.completed_frontier().is_none());
+        warm.0
+            .completed
+            .store((42 << 2) | u64::from(Parent.hint()), Ordering::Release);
+        assert_eq!(warm.completed_frontier(), Some((42, Parent)));
+        warm.withdraw_steady();
+        assert!(warm.completed_frontier().is_none());
         let mut buffers = StaticMeshInstanceBuffers::default();
         buffers.primary.current = Some(Current {
             view: RetainedViewEntity::new(eye.into(), None, 0),

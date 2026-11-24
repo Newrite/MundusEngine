@@ -235,6 +235,16 @@ impl StaticMeshInstanceBuffers {
         })
     }
 
+    /// Physical writer identity is available for a completely prepared incoming
+    /// group before it has emitted its first draw.
+    pub(super) fn range_model_binding(&self,id:MainEntity,eye:Entity)->Option<(BufferId,u64,u64)> {
+        let c=self.ranges.get(&id)?.as_ref()?;
+        if c.eye!=eye || c.ready.is_none() {return None;}
+        let p=&c.partition.as_ref()?.source;
+        let g=self.groups.get(&c.owner)?;
+        Some((self.pages.get(&g.page)?.buffer.as_ref()?.id(),p.writes.load(Ordering::Relaxed),p.written.load(Ordering::Relaxed)))
+    }
+
     /// A successful indexed forward or deferred draw in the current render frame.
     pub fn submitted_color_range(&self, entity: MainEntity, eye: Entity) -> Option<Range<u32>> {
         let candidate = self.ranges.get(&entity)?.as_ref()?;
