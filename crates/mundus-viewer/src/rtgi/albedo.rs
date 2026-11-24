@@ -1,5 +1,5 @@
 //! One opted-in cooked material. Ray shading borrows the raster mip tail.
-use crate::{SceneIndex, texture::TextureStream};
+use crate::{SceneIndex, stream::material_textures::MaterialTextures, texture::TextureStream};
 use bevy::{
     math::Affine2,
     mesh::UvChannel,

@@ -48,7 +48,6 @@ use crate::{
         PlacementDemand, Stream,
         forest_projection::{ForestProjectionCache, ForestProjectionPass},
         material_textures::{MaterialTextures, bind_material_image, material_image},
-        forest_projection::{ForestProjectionCache, ForestProjectionPass},
     },
 };
 use pressure::{PressureReplacement, PressureScan};

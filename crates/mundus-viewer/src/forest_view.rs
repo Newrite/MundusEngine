@@ -70,6 +70,7 @@ use crate::{
             ForestSourceCoverage, ForestSourceDraw, ForestSourceInput, ForestSourcePartition,
             ForestSourcePartitionBuild, ForestSourceStep,
         },
+        material_textures::MaterialTextures,
     },
     texture::TextureStream,
     transform,
