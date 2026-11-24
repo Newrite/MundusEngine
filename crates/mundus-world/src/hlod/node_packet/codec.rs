@@ -5,17 +5,19 @@
 //! Byte length is 56 + (8 + ID bytes) per base + (16 + 24 per occupied child) per bucket
 //! + (36 + ID bytes) per row. The signed address implies the four children.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 
 use serde::{Deserialize, Serialize};
 
+use super::super::donors::recipe_fingerprint;
 use super::super::hash_string;
 use super::super::placement_contributions::leaf_membership_fingerprint;
 use super::{
     Bounds, DonorResolver, HlodLevel, HlodNode, HlodRequest, NodeChildMembership, NodeChildReceipt,
     NodePacket, NodePacketBase, NodePacketBucket, NodePacketMember, NodePacketRecipe, NodeRowSpan,
     NonZeroU32, PlacementPages, PlacementShardProvenance, Pose, ResourceFingerprint, WorldError,
-    children_of, invalid, resolve_bindings, shards_are_current, union,
+    children_of, invalid, parent_pages, resolve_bindings, shards_are_current, union,
 };
 use crate::{resource_io, validate_id};
 
@@ -46,6 +48,7 @@ pub struct NodePacketSource<'a> {
 pub struct NodePacketProof<'a> {
     pub parent: HlodNode,
     pub shards: &'a [PlacementShardProvenance],
+    pub selection: [u8; 32],
     pub identity: NodePacketIdentity,
     pub body: ResourceFingerprint,
 }
@@ -146,10 +149,27 @@ pub fn write(
     Ok(())
 }
 
-pub(crate) fn placements_are_current(
+/// Includes every locally authored candidate, including bases absent from the
+/// packet rows. The current effective roster can widen without a shard edit.
+pub fn selection_identity(
+    source: NodePacketSource<'_>,
+    parent: HlodNode,
+) -> Result<[u8; 32], WorldError> {
+    let selected: BTreeSet<_> = parent_pages(source.pages, parent)
+        .flat_map(|page| &page.bases)
+        .filter(|base| source.recipe.bases.contains(base))
+        .collect();
+    recipe_fingerprint(
+        "mundus-world:hlod-node-selection:v1",
+        &(source.recipe.donor, selected),
+    )
+}
+
+pub(crate) fn placement_inputs_are_current(
     source: NodePacketSource<'_>,
     parent: HlodNode,
     shards: &[PlacementShardProvenance],
+    selection: [u8; 32],
 ) -> Result<bool, WorldError> {
     children_of(parent)?;
     if !source.resolver.matches_packed_placements(source.pages) {
@@ -157,7 +177,8 @@ pub(crate) fn placements_are_current(
             "HLOD packet reopen requires the current packed source",
         ));
     }
-    shards_are_current(source.pages, parent, shards)
+    Ok(shards_are_current(source.pages, parent, shards)?
+        && selection_identity(source, parent)? == selection)
 }
 
 /// Open a packet named by a receipt from a private derived store. A current source
@@ -170,7 +191,7 @@ pub fn reopen(
     request: HlodRequest,
     select_lod: impl FnMut(&str) -> Option<usize>,
 ) -> Result<Option<NodePacket>, WorldError> {
-    if !placements_are_current(source, proof.parent, proof.shards)? {
+    if !placement_inputs_are_current(source, proof.parent, proof.shards, proof.selection)? {
         return Ok(None);
     }
     reopen_current(source, proof, bytes, grant, request, select_lod)

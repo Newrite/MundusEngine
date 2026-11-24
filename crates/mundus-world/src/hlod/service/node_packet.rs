@@ -28,6 +28,7 @@ struct NodeManifest {
     version: u32,
     target: HlodProductTarget,
     parent: [i128; 2],
+    selection: [u8; 32],
     identity: NodePacketIdentity,
     shards: Vec<Shard>,
     body: Body,
@@ -137,7 +138,7 @@ impl NodePacketStore {
                 body: shard.body.into(),
             })
             .collect();
-        if !codec::placements_are_current(source, parent, &shards)? {
+        if !codec::placement_inputs_are_current(source, parent, &shards, manifest.selection)? {
             return Ok(None);
         }
         grant.product_bytes = grant.product_bytes.min(self.grant.product_bytes);
@@ -152,6 +153,7 @@ impl NodePacketStore {
             NodePacketProof {
                 parent,
                 shards: &shards,
+                selection: manifest.selection,
                 identity: manifest.identity,
                 body: manifest.body.into(),
             },
@@ -224,6 +226,7 @@ impl NodePacketStore {
             version: NodeManifest::CURRENT_VERSION,
             target: self.target.clone(),
             parent: parent.xz(),
+            selection: codec::selection_identity(source, parent)?,
             identity,
             shards: packet
                 .shards()

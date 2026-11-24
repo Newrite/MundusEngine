@@ -528,6 +528,7 @@ fn forest_node_packet_shares_parent_rows_and_authenticates_empty_children() {
     let proof = |body: &[u8]| NodePacketProof {
         parent,
         shards: packet.shards(),
+        selection: codec::selection_identity(source, parent).unwrap(),
         identity: codec::identity(&packet),
         body: ResourceFingerprint {
             len: body.len() as u64,
@@ -790,6 +791,35 @@ fn forest_node_packet_store_publishes_local_receipts_and_preserves_unchanged_row
     assert!(west_reopened.matches_request(request(3)));
     assert_eq!(west_reopened.members(), west_packet.members());
     assert_eq!(west_reopened.children(), west_packet.children());
+
+    // A wider authored roster changes only parents containing the new candidate.
+    let wider_bases = forest_bases(&["tree", "rock"]);
+    let (vfs, world) = baseline.source();
+    let wider_resolver = DonorResolver::new(vfs, world);
+    let wider = NodePacketSource {
+        pages: &baseline,
+        resolver: &wider_resolver,
+        recipe: NodePacketRecipe {
+            bases: &wider_bases,
+            ..recipe
+        },
+    };
+    let reopen_wider = |parent| {
+        warm.reopen(
+            wider,
+            parent,
+            request(4),
+            NodePacketReadGrant {
+                product_bytes: 16 << 10,
+                max_rows: 8,
+                working_bytes: 32 << 10,
+            },
+            select_lod,
+        )
+        .unwrap()
+    };
+    assert!(reopen_wider(west).is_none());
+    assert!(reopen_wider(east).is_some());
 
     let mut edit = rows.clone();
     edit[2].pose.translation[0] = 40.0;
