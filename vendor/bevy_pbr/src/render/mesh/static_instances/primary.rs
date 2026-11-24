@@ -1,0 +1,585 @@
+use super::*;
+use crate::{
+    MainPassAlphaMaskDrawFunction, MainPassOpaqueDrawFunction, MaterialPropertiesExt,
+    PrepassOpaqueDepthOnlyDrawFunction, SpecializedMaterialPipelineCache,
+    SpecializedPrepassMaterialPipelineCache,
+};
+use bevy_camera::{Camera, visibility::CpuVisibilitySelection};
+use bevy_core_pipeline::{
+    core_3d::{AlphaMask3d, Opaque3d, Opaque3dBatchSetKey, Opaque3dBinKey},
+    prepass::{AlphaMask3dPrepass, Opaque3dPrepass},
+};
+use bevy_core_pipeline::{
+    deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
+    prepass::{OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey},
+};
+use bevy_ecs::system::SystemParam;
+use bevy_material::{OpaqueRendererMethod, RenderPhaseType};
+use bevy_render::render_phase::ViewBinnedRenderPhases;
+use bevy_render::render_phase::{BinnedPhaseItem, BinnedRenderPhase};
+use bevy_render::sync_world::RenderEntity;
+use bevy_render::view::RenderVisibleEntities;
+use bevy_render::view::{NoIndirectDrawing, RenderVisibleEntitiesClass, RetainedViewEntity};
+use core::num::NonZeroU64;
+
+/// Immutable membership for one authored footprint in one primary direct eye.
+/// Original sources are individually binned in this eye, including singleton meshes.
+/// Replace the whole component on changes to the effective source or placement coverage.
+#[derive(Clone, Component)]
+pub struct StaticMeshPrimaryPacket(Arc<Membership>);
+
+struct Membership {
+    generation: NonZeroU64,
+    sources: MainEntityHashSet,
+    overlap: CpuVisibilitySelection,
+    aliases: Box<[MainEntity]>,
+}
+
+impl StaticMeshPrimaryPacket {
+    /// Source and alias entity IDs must be unique, disjoint and nonempty.
+    pub fn new(
+        generation: NonZeroU64,
+        sources: impl IntoIterator<Item = MainEntity>,
+        aliases: impl IntoIterator<Item = MainEntity>,
+    ) -> Option<Self> {
+        let mut members = MainEntityHashSet::default();
+        for entity in sources {
+            if !members.insert(entity) {
+                return None;
+            }
+        }
+        let mut aliases = Vec::from_iter(aliases);
+        aliases.sort_unstable();
+        if members.is_empty()
+            || aliases.is_empty()
+            || aliases.windows(2).any(|p| p[0] == p[1])
+            || aliases.iter().any(|id| members.contains(id))
+        {
+            return None;
+        }
+        Some(Self(Arc::new(Membership {
+            generation,
+            overlap: CpuVisibilitySelection::new(
+                members.iter().chain(aliases.iter()).map(|e| e.id()),
+            ),
+            sources: members,
+            aliases: aliases.into_boxed_slice(),
+        })))
+    }
+
+    /// Complete admission list used when both outgoing and incoming representations
+    /// must be available in the primary phases. The draw transaction chooses the emitter.
+    pub fn overlap_selection(&self) -> CpuVisibilitySelection {
+        self.0.overlap.clone()
+    }
+
+    pub fn generation(&self) -> NonZeroU64 {
+        self.0.generation
+    }
+}
+
+/// Scoped physical counters for stock indexed source commands in the current frame.
+/// The six positions are opaque/mask prepass, deferred, and forward respectively.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StaticMeshSourceReceipt {
+    pub draws: [u32; 6],
+    pub instances: [u64; 6],
+    pub index_references: [u64; 6],
+}
+
+struct Current {
+    view: RetainedViewEntity,
+    eye: Entity,
+    packet: StaticMeshPrimaryPacket,
+    overlap: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PrimaryFrame {
+    current: Option<Current>,
+    changed: HashMap<RetainedViewEntity, MainEntityHashSet>,
+    selected: Option<StaticMeshRangeFrontier>,
+    draws: [core::sync::atomic::AtomicU32; 6],
+    instances: [AtomicU64; 6],
+    indices: [AtomicU64; 6],
+}
+
+pub(in crate::render::mesh) fn extract_primary(
+    cameras: Extract<
+        Query<
+            (
+                Entity,
+                RenderEntity,
+                &Camera,
+                &StaticMeshPrimaryPacket,
+                Option<&CpuVisibilitySelection>,
+            ),
+            With<NoIndirectDrawing>,
+        >,
+    >,
+    mut buffers: ResMut<StaticMeshInstanceBuffers>,
+) {
+    let mut cameras = cameras
+        .iter()
+        .filter(|(_, _, camera, _, _)| camera.is_active);
+    let current = cameras
+        .next()
+        .and_then(|(main, eye, _, packet, selection)| {
+            cameras.next().is_none().then(|| Current {
+                view: RetainedViewEntity::new(main.into(), None, 0),
+                eye,
+                packet: packet.clone(),
+                overlap: selection.is_some_and(|s| s.same_selection(&packet.0.overlap)),
+            })
+        });
+    let frame = &mut buffers.primary;
+    frame.changed.clear();
+    let same = current
+        .as_ref()
+        .zip(frame.current.as_ref())
+        .is_some_and(|(a, b)| {
+            a.view == b.view && a.eye == b.eye && Arc::ptr_eq(&a.packet.0, &b.packet.0)
+        });
+    if !same {
+        if let Some(old) = frame.current.as_ref() {
+            let next = current.as_ref().filter(|next| next.view == old.view);
+            let ids = frame.changed.entry(old.view).or_default();
+            ids.extend(
+                old.packet
+                    .0
+                    .sources
+                    .iter()
+                    .filter(|id| next.is_none_or(|next| !next.packet.0.sources.contains(*id)))
+                    .copied(),
+            );
+        }
+        if let Some(new) = &current {
+            let previous = frame.current.as_ref().filter(|old| old.view == new.view);
+            let ids = frame.changed.entry(new.view).or_default();
+            ids.extend(
+                new.packet
+                    .0
+                    .sources
+                    .iter()
+                    .filter(|id| previous.is_none_or(|prev| !prev.packet.0.sources.contains(*id)))
+                    .copied(),
+            );
+        }
+    }
+    frame.current = current;
+    frame.selected = None;
+    for i in 0..6 {
+        *frame.draws[i].get_mut() = 0;
+        *frame.instances[i].get_mut() = 0;
+        *frame.indices[i].get_mut() = 0;
+    }
+}
+
+/// Current direct primary deferred phase proof for the initial opaque/masked packet lane.
+/// Use it in the same pre-render system as the asset authority and real image checks.
+#[derive(SystemParam)]
+pub struct StaticMeshPacketPhases<'w, 's> {
+    visible: Query<'w, 's, &'static RenderVisibleEntities, With<NoIndirectDrawing>>,
+    forward_specialized: Res<'w, SpecializedMaterialPipelineCache>,
+    forward_opaque: Res<'w, ViewBinnedRenderPhases<Opaque3d>>,
+    forward_mask: Res<'w, ViewBinnedRenderPhases<AlphaMask3d>>,
+    depth_opaque: Res<'w, ViewBinnedRenderPhases<Opaque3dPrepass>>,
+    depth_mask: Res<'w, ViewBinnedRenderPhases<AlphaMask3dPrepass>>,
+    meshes: Res<'w, RenderAssets<RenderMesh>>,
+    bindings: Res<'w, bevy_render::material_bind_groups::MaterialBindGroupAllocators>,
+    specialized: Res<'w, SpecializedPrepassMaterialPipelineCache>,
+    opaque: Res<'w, ViewBinnedRenderPhases<Opaque3dDeferred>>,
+    masked: Res<'w, ViewBinnedRenderPhases<AlphaMask3dDeferred>>,
+    pipelines: Res<'w, PipelineCache>,
+    allocator: Res<'w, MeshAllocator>,
+    material_instances: Res<'w, RenderMaterialInstances>,
+    materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
+    mesh_instances: Res<'w, RenderMeshInstances>,
+}
+
+fn prepared_direct<P: BinnedPhaseItem>(
+    phase: &BinnedRenderPhase<P>,
+    batch: P::BatchSetKey,
+    bin: P::BinKey,
+    id: MainEntity,
+) -> Option<()> {
+    let render = *phase
+        .unbatchable_meshes
+        .get(&(batch.clone(), bin.clone()))?
+        .entities
+        .get(&id)?;
+    phase.prepared_direct_unbatchable(batch, bin, id, render)?;
+    Some(())
+}
+
+impl StaticMeshPacketPhases<'_, '_> {
+    /// Revalidate the complete source partition on an inward transition. Culled
+    /// sources are counted separately. They must belong to the full CPU overlap
+    /// selection; only CPU-visible sources need current stock direct items.
+    /// Returns (visible sources, culled sources).
+    pub fn source_ready(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        rows: &StaticMeshInstanceBuffers,
+        sources: impl IntoIterator<
+            Item = (
+                MainEntity,
+                Option<AssetId<Mesh>>,
+                AssetId<StandardMaterial>,
+                u32,
+            ),
+        >,
+    ) -> Option<(usize, usize)> {
+        let current = rows.primary.current.as_ref()?;
+        if current.eye != eye || !current.overlap || !Arc::ptr_eq(&current.packet.0, &packet.0) {
+            return None;
+        }
+        let visible = self.visible.get(eye).ok()?.get::<Mesh3d>()?;
+        let mut seen = MainEntityHashSet::default();
+        let mut count = 0;
+        for (id, mesh, material, instances) in sources {
+            if visible.entities_gpu_culling.contains_key(&id) {
+                return None;
+            }
+            if instances == 0 || !packet.0.sources.contains(&id) || !seen.insert(id) {
+                return None;
+            }
+            if visible
+                .entities_cpu_culling
+                .binary_search_by_key(&id, |(_, main)| *main)
+                .is_err()
+            {
+                continue;
+            }
+            let mesh = mesh?;
+            if self.mesh_instances.mesh_asset_id(id)? != mesh
+                || self.material_instances.mesh_material(id)? != material.untyped()
+            {
+                return None;
+            }
+            let physical = ShadowDrawGeometry::get(mesh, &self.meshes, &self.allocator)?;
+            let RenderMeshBufferInfo::Indexed { count: indices, .. } = physical.mesh.buffer_info
+            else {
+                return None;
+            };
+            let index = physical.index?;
+            if indices == 0 || index.range.start.checked_add(indices)? > index.range.end {
+                return None;
+            }
+            if rows.contains_group(id) {
+                if rows.instance_count(id, mesh)? != instances {
+                    return None;
+                }
+            } else if instances != 1 {
+                return None;
+            }
+            let mat = self.materials.get(material.untyped())?;
+            self.material_instances
+                .bind_group(id, &self.materials, &self.bindings)?;
+            let view = current.view;
+            let slabs = self.allocator.mesh_slabs(&mesh)?;
+            let bin = OpaqueNoLightmap3dBinKey {
+                asset_id: mesh.untyped(),
+            };
+            let opaque = matches!(mat.properties.render_phase_type, RenderPhaseType::Opaque);
+            if !opaque && !matches!(mat.properties.render_phase_type, RenderPhaseType::AlphaMask) {
+                return None;
+            }
+            let deferred = mat.properties.render_method == OpaqueRendererMethod::Deferred;
+            if !deferred {
+                let pipeline = *self.forward_specialized.get(&view)?.get(&id)?;
+                self.pipelines.get_render_pipeline(pipeline)?;
+                if opaque {
+                    let batch = Opaque3dBatchSetKey {
+                        pipeline,
+                        draw_function: mat
+                            .properties
+                            .get_draw_function(MainPassOpaqueDrawFunction)?,
+                        slabs: slabs.clone(),
+                        material_bind_group_index: Some(mat.binding.group.0),
+                        lightmap_slab: None,
+                    };
+                    prepared_direct(
+                        self.forward_opaque.get(&view)?,
+                        batch,
+                        Opaque3dBinKey {
+                            asset_id: mesh.untyped(),
+                        },
+                        id,
+                    )?;
+                } else {
+                    let batch = OpaqueNoLightmap3dBatchSetKey {
+                        pipeline,
+                        draw_function: mat
+                            .properties
+                            .get_draw_function(MainPassAlphaMaskDrawFunction)?,
+                        slabs: slabs.clone(),
+                        material_bind_group_index: Some(mat.binding.group.0),
+                    };
+                    prepared_direct(self.forward_mask.get(&view)?, batch, bin.clone(), id)?;
+                }
+            }
+            if deferred
+                || (opaque && self.depth_opaque.contains_key(&view))
+                || (!opaque && self.depth_mask.contains_key(&view))
+            {
+                let (_, pipeline, draw_function) = *self.specialized.get(&view)?.get(&id)?;
+                self.pipelines.get_render_pipeline(pipeline)?;
+                let depth_only = !deferred
+                    && opaque
+                    && Some(draw_function)
+                        == mat
+                            .properties
+                            .get_draw_function(PrepassOpaqueDepthOnlyDrawFunction);
+                let batch = OpaqueNoLightmap3dBatchSetKey {
+                    pipeline,
+                    draw_function,
+                    slabs,
+                    material_bind_group_index: (!depth_only).then_some(mat.binding.group.0),
+                };
+                match (deferred, opaque) {
+                    (true, true) => prepared_direct(self.opaque.get(&view)?, batch, bin, id)?,
+                    (true, false) => prepared_direct(self.masked.get(&view)?, batch, bin, id)?,
+                    (false, true) => {
+                        prepared_direct(self.depth_opaque.get(&view)?, batch, bin, id)?
+                    }
+                    (false, false) => prepared_direct(self.depth_mask.get(&view)?, batch, bin, id)?,
+                }
+            }
+            count += 1;
+        }
+        (seen.len() == packet.0.sources.len()).then(|| (count, seen.len() - count))
+    }
+
+    fn prepared_alias(
+        &self,
+        current: &Current,
+        buffers: &StaticMeshInstanceBuffers,
+        id: MainEntity,
+    ) -> bool {
+        (|| {
+            let candidate = buffers.ranges.get(&id)?.as_ref()?;
+            if candidate.eye != current.eye || !candidate.is_partition() {
+                return None;
+            }
+            let mesh = candidate.source.mesh?;
+            if self.mesh_instances.mesh_asset_id(id) != Some(mesh) {
+                return None;
+            }
+            let material_id = candidate.source.material?.untyped();
+            if self.material_instances.mesh_material(id)? != material_id {
+                return None;
+            }
+            let mat = self.materials.get(material_id)?;
+            if mat.properties.render_method != OpaqueRendererMethod::Deferred {
+                return None;
+            }
+            let (_, pipeline, draw_function) = *self.specialized.get(&current.view)?.get(&id)?;
+            self.pipelines.get_render_pipeline(pipeline)?;
+            let batch = OpaqueNoLightmap3dBatchSetKey {
+                draw_function,
+                pipeline,
+                material_bind_group_index: Some(mat.binding.group.0),
+                slabs: self.allocator.mesh_slabs(&mesh)?,
+            };
+            let bin = OpaqueNoLightmap3dBinKey {
+                asset_id: mesh.untyped(),
+            };
+            match mat.properties.render_phase_type {
+                RenderPhaseType::Opaque => {
+                    prepared_direct(self.opaque.get(&current.view)?, batch, bin, id)?
+                }
+                RenderPhaseType::AlphaMask => {
+                    prepared_direct(self.masked.get(&current.view)?, batch, bin, id)?
+                }
+                _ => return None,
+            }
+            Some(())
+        })()
+        .is_some()
+    }
+}
+
+impl StaticMeshInstanceBuffers {
+    pub(super) fn reserves_primary_ranges(&self, eye: Entity, ids: &[MainEntity]) -> bool {
+        self.primary.current.as_ref().is_some_and(|s| {
+            s.eye == eye
+                && ids
+                    .iter()
+                    .any(|id| s.packet.0.aliases.binary_search(id).is_ok())
+        })
+    }
+
+    pub(crate) fn primary_source(&self, view: RetainedViewEntity, id: MainEntity) -> bool {
+        self.primary
+            .current
+            .as_ref()
+            .is_some_and(|s| s.view == view && s.packet.0.sources.contains(&id))
+    }
+
+    pub(crate) fn primary_rebin(
+        &self,
+        view: RetainedViewEntity,
+    ) -> impl Iterator<Item = &MainEntity> {
+        self.primary.changed.get(&view).into_iter().flatten()
+    }
+
+    pub(crate) fn primary_requeue<'a>(
+        &'a self,
+        view: RetainedViewEntity,
+        visible: &'a RenderVisibleEntitiesClass,
+    ) -> impl Iterator<Item = (&'a Entity, &'a MainEntity)> {
+        self.primary_rebin(view).filter_map(move |id| {
+            let index = visible
+                .entities_cpu_culling
+                .binary_search_by_key(id, |(_, entity)| *entity)
+                .ok()?;
+            let (render, main) = &visible.entities_cpu_culling[index];
+            Some((render, main))
+        })
+    }
+
+    pub(crate) fn primary_rebin_contains(&self, view: RetainedViewEntity, id: &MainEntity) -> bool {
+        self.primary
+            .changed
+            .get(&view)
+            .is_some_and(|ids| ids.contains(id))
+    }
+
+    /// Called after PrepareStaticMeshInstances and the view owner's current phase,
+    /// texture, material and source checks. Source is the default on every extraction.
+    /// An exact cloned membership authenticates this transaction across world handoff.
+    /// A failed or duplicate commit cannot partially activate a packet.
+    pub fn commit_primary_ranges(
+        &mut self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+        frontier: StaticMeshRangeFrontier,
+        phases: &StaticMeshPacketPhases,
+    ) -> bool {
+        if self.primary.selected.is_some()
+            || !self.primary.current.as_ref().is_some_and(|s| {
+                s.eye == eye
+                    && s.overlap
+                    && Arc::ptr_eq(&s.packet.0, &packet.0)
+                    && packet
+                        .0
+                        .aliases
+                        .iter()
+                        .all(|id| phases.prepared_alias(s, self, *id))
+            })
+        {
+            return false;
+        }
+        if !self.set_range_frontier(eye, &packet.0.aliases, frontier) {
+            return false;
+        }
+        self.primary.selected = Some(frontier);
+        true
+    }
+
+    pub(super) fn primary_blocks<P: PhaseItem>(&self, eye: Option<Entity>, id: MainEntity) -> bool {
+        let Some(current) = &self.primary.current else {
+            return false;
+        };
+        if Some(current.eye) != eye || stock_planar_lods::static_color_phase::<P>().is_none() {
+            return false;
+        }
+        if self.primary.selected.is_some() {
+            current.packet.0.sources.contains(&id)
+        } else {
+            current.packet.0.aliases.binary_search(&id).is_ok()
+        }
+    }
+
+    pub(in crate::render::mesh) fn observe_primary<P: PhaseItem>(
+        &self,
+        eye: Option<Entity>,
+        id: MainEntity,
+        count: u32,
+        instances: u32,
+    ) {
+        let Some(current) = &self.primary.current else {
+            return;
+        };
+        if Some(current.eye) != eye || !current.packet.0.sources.contains(&id) {
+            return;
+        }
+        let Some(i) = stock_planar_lods::static_color_phase::<P>() else {
+            return;
+        };
+        self.primary.draws[i].fetch_add(1, Ordering::Relaxed);
+        self.primary.instances[i].fetch_add(instances.into(), Ordering::Relaxed);
+        self.primary.indices[i]
+            .fetch_add(u64::from(count) * u64::from(instances), Ordering::Relaxed);
+    }
+
+    pub fn primary_source_receipt(
+        &self,
+        eye: Entity,
+        packet: &StaticMeshPrimaryPacket,
+    ) -> Option<StaticMeshSourceReceipt> {
+        let c = self.primary.current.as_ref()?;
+        (c.eye == eye && Arc::ptr_eq(&c.packet.0, &packet.0)).then(|| StaticMeshSourceReceipt {
+            draws: core::array::from_fn(|i| self.primary.draws[i].load(Ordering::Relaxed)),
+            instances: core::array::from_fn(|i| self.primary.instances[i].load(Ordering::Relaxed)),
+            index_references: core::array::from_fn(|i| {
+                self.primary.indices[i].load(Ordering::Relaxed)
+            }),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Shadow;
+    use bevy_core_pipeline::core_3d::Opaque3d;
+
+    #[test]
+    fn one_eye_switches_sources_and_aliases_without_gating_shadow_commands() {
+        let mut world = World::new();
+        let eye = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let source = MainEntity::from(world.spawn_empty().id());
+        let alias = MainEntity::from(world.spawn_empty().id());
+        let generation = NonZeroU64::new(1).unwrap();
+        assert!(StaticMeshPrimaryPacket::new(generation, [source, source], [alias]).is_none());
+        assert!(StaticMeshPrimaryPacket::new(generation, [source], [source]).is_none());
+        let packet = StaticMeshPrimaryPacket::new(generation, [source], [alias]).unwrap();
+        let invalid = StaticMeshPrimaryPacket::new(generation, [source], [alias]).unwrap();
+        assert!(
+            packet
+                .overlap_selection()
+                .same_selection(&packet.overlap_selection())
+        );
+        assert!(
+            !packet
+                .overlap_selection()
+                .same_selection(&invalid.overlap_selection())
+        );
+        let mut buffers = StaticMeshInstanceBuffers::default();
+        buffers.primary.current = Some(Current {
+            eye,
+            view: RetainedViewEntity::new(eye.into(), None, 0),
+            packet: packet.clone(),
+            overlap: true,
+        });
+        assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), source));
+        assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), alias));
+        buffers.primary.selected = Some(StaticMeshRangeFrontier::Children);
+        assert!(buffers.primary_blocks::<Opaque3d>(Some(eye), source));
+        assert!(!buffers.primary_blocks::<Opaque3d>(Some(eye), alias));
+        assert!(!buffers.primary_blocks::<Opaque3d>(Some(other), source));
+        assert!(!buffers.primary_blocks::<Shadow>(Some(eye), source));
+        assert!(buffers.primary_source_receipt(eye, &invalid).is_none());
+        buffers.observe_primary::<Opaque3d>(Some(eye), source, 7, 3);
+        buffers.observe_primary::<Opaque3d>(Some(other), source, 9, 4);
+        buffers.observe_primary::<Shadow>(Some(eye), source, 10, 2);
+        let receipt = buffers.primary_source_receipt(eye, &packet).unwrap();
+        assert_eq!(receipt.draws, [0, 0, 0, 0, 1, 0]);
+        assert_eq!(receipt.instances[4], 3);
+        assert_eq!(receipt.index_references[4], 21);
+    }
+}

@@ -1245,7 +1245,7 @@ pub fn queue_material_meshes(
     render_material_instances: Res<RenderMaterialInstances>,
     mesh_assets: Res<RenderAssets<RenderMesh>>,
     mesh_allocator: Res<MeshAllocator>,
-    gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
+    (gpu_preprocessing_support, packet_buffers): (Res<GpuPreprocessingSupport>, Res<crate::StaticMeshInstanceBuffers>),
     maybe_batched_instance_buffers: Option<
         Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     >,
@@ -1291,7 +1291,7 @@ pub fn queue_material_meshes(
 
         // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
         for &main_entity in dirty_specializations
-            .iter_to_dequeue(view.retained_view_entity, render_visible_mesh_entities)
+            .iter_to_dequeue(view.retained_view_entity, render_visible_mesh_entities).chain(packet_buffers.primary_rebin(view.retained_view_entity))
         {
             opaque_phase.remove(main_entity);
             alpha_mask_phase.remove(main_entity);
@@ -1313,7 +1313,13 @@ pub fn queue_material_meshes(
             render_visible_mesh_entities,
             &view_pending_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
-        ) {
+        )
+        .filter(|(render, id)| {
+            !packet_buffers.primary_rebin_contains(view.retained_view_entity, id)
+                && (!packet_buffers.primary_source(view.retained_view_entity, **id)
+                    || render_visible_mesh_entities.entity_pair_is_visible(**render, **id))
+        })
+        .chain(packet_buffers.primary_requeue(view.retained_view_entity, render_visible_mesh_entities)) {
             let Some(pipeline_id) = view_specialized_material_pipeline_cache
                 .get(visible_entity)
                 .copied()
@@ -1433,7 +1439,7 @@ pub fn queue_material_meshes(
                         (Entity::PLACEHOLDER, *visible_entity),
                         mesh_instance.current_uniform_index,
                         BinnedRenderPhaseType::mesh(
-                            mesh_instance.should_batch(),
+                            mesh_instance.should_batch() && !packet_buffers.primary_source(view.retained_view_entity, *visible_entity),
                             &gpu_preprocessing_support,
                         ),
                     );
@@ -1469,7 +1475,7 @@ pub fn queue_material_meshes(
                         (Entity::PLACEHOLDER, *visible_entity),
                         mesh_instance.current_uniform_index,
                         BinnedRenderPhaseType::mesh(
-                            mesh_instance.should_batch(),
+                            mesh_instance.should_batch() && !packet_buffers.primary_source(view.retained_view_entity, *visible_entity),
                             &gpu_preprocessing_support,
                         ),
                     );

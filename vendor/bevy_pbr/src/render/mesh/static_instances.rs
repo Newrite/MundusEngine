@@ -5,6 +5,9 @@
 //! same rows. The selected assets must resolve on every frame. A change to the
 //! material slot or metadata index rewrites the rows. Changing only the
 //! metadata buffer needs a new bind group.
+mod primary;
+pub use primary::{StaticMeshPrimaryPacket, StaticMeshPacketPhases, StaticMeshSourceReceipt};
+pub(super) use primary::extract_primary;
 mod ranges;
 pub use ranges::{StaticMeshInstanceRange, StaticMeshRangeFrontier, StaticMeshRangeReceipt};
 pub(super) use ranges::{extract_ranges, prepare_ranges};
@@ -291,6 +294,7 @@ pub struct StaticMeshInstanceBuffers {
     pages: HashMap<PageKey, Page>,
     ranges: MainEntityHashMap<Option<ranges::Candidate>>,
     retired: ranges::RetiredPages,
+    primary: primary::PrimaryFrame,
     partition_writes: MainEntityHashMap<Arc<ranges::Partition>>,
     bytes: u64,
 }
@@ -432,6 +436,7 @@ impl StaticMeshInstanceBuffers {
         mesh: Option<AssetId<Mesh>>,
         eye: Option<Entity>,
     ) -> Draw<'_> {
+        if self.primary_blocks::<P>(eye, item.main_entity()) { return Draw::Pending; }
         if let Some(candidate) = self.ranges.get(&item.main_entity()) {
             let Some(candidate) = candidate else { return Draw::Pending };
             if candidate.admitted() && eye == Some(candidate.eye)

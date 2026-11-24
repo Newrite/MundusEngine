@@ -1,6 +1,7 @@
 //! Per-camera CPU visibility candidates for renderer-owned static representations.
 
 use bevy_ecs::prelude::*;
+use std::sync::Arc;
 
 /// A CPU candidate whose visibility in a camera with a selection is decided by
 /// that camera's retained list. Cameras without a selection still check this source.
@@ -22,9 +23,9 @@ pub struct ListedVisibilityCandidate;
 /// admits no managed candidates. Removing the component restores source
 /// enumeration. Missing entities, unmanaged entities and GPU-only candidates
 /// are ignored. The caller must use current world entity identifiers.
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub struct CpuVisibilitySelection {
-    candidates: Box<[Entity]>,
+    candidates: Arc<[Entity]>,
 }
 
 impl CpuVisibilitySelection {
@@ -34,8 +35,13 @@ impl CpuVisibilitySelection {
         candidates.sort_unstable();
         candidates.dedup();
         Self {
-            candidates: candidates.into_boxed_slice(),
+            candidates: candidates.into(),
         }
+    }
+
+    /// Whether two components share the same retained candidate allocation.
+    pub fn same_selection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.candidates, &other.candidates)
     }
 
     /// The unique managed candidate IDs requested by this camera's owner.

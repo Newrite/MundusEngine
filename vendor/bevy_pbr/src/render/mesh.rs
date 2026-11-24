@@ -13,7 +13,7 @@ pub use paired_cards::{PairedShadowCards, PairedShadowView};
 pub use shadow_lods::{ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{
-    StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshUploadStats,
+    StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshUploadStats, StaticMeshPrimaryPacket, StaticMeshPacketPhases, StaticMeshSourceReceipt,
 };
 
 use crate::contact_shadows::ContactShadows;
@@ -229,6 +229,7 @@ impl Plugin for MeshRenderPlugin {
                         extract_morphs,
                         static_instances::extract,
                         static_instances::extract_ranges.after(static_instances::extract),
+                        static_instances::extract_primary,
                         gpu_preprocessing::clear_batched_gpu_instance_buffers::<MeshPipeline>
                             .before(MeshExtractionSystems),
                     ),
@@ -5083,6 +5084,7 @@ impl DrawMesh {
             && geometry.draw_ready_indexed(pass, instances.clone(), |_| {})
         {
             if let RenderMeshBufferInfo::Indexed { count, .. } = geometry.mesh.buffer_info {
+                static_instances.observe_primary::<P>(range_eye, item.main_entity(), count, instances.end - instances.start);
                 static_instances.record_range_draw::<P>(item.main_entity());
                 if tracing::enabled!(target: "mundus_static_ranges", tracing::Level::DEBUG)
                     && static_instances.is_range(item.main_entity())
@@ -5133,6 +5135,7 @@ impl DrawMesh {
                             vertices.start as i32,
                             batch_range.clone(),
                         );
+                        static_instances.observe_primary::<P>(range_eye, item.main_entity(), *count, batch_range.end - batch_range.start);
                     }
                     PhaseItemExtraIndex::IndirectParametersIndex {
                         range: indirect_parameters_range,

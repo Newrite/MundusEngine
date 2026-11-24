@@ -119,6 +119,8 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    pub(super) fn is_partition(&self) -> bool { self.partition.is_some() }
+
     pub(super) fn admitted(&self) -> bool {
         self.partition.as_ref().is_none_or(|p| p.choice.is_some())
     }
@@ -141,6 +143,16 @@ impl StaticMeshInstanceBuffers {
     /// Authorize a single frontier after checking every expected representative
     /// of this packet and eye. Extraction starts each frame withdrawn.
     pub fn publish_range_frontier(
+        &mut self,
+        eye: Entity,
+        members: &[MainEntity],
+        frontier: StaticMeshRangeFrontier,
+    ) -> bool {
+        if self.reserves_primary_ranges(eye, members) { return false; }
+        self.set_range_frontier(eye, members, frontier)
+    }
+
+    pub(super) fn set_range_frontier(
         &mut self,
         eye: Entity,
         members: &[MainEntity],
