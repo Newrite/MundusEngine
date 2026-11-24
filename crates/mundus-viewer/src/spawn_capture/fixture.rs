@@ -148,21 +148,7 @@ impl Run {
             self.pair += 1;
             return Ok(false);
         }
-        let rect = camera
-            .physical_viewport_rect()
-            .ok_or("no physical viewport")?;
-        let project = |world| {
-            let ndc: Vec3 = camera.world_to_ndc(pose, Vec3::from_array(world))?;
-            let uv = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            (uv.cmpge(Vec2::ZERO).all()
-                && uv.cmplt(Vec2::ONE).all()
-                && (0.0..=1.0).contains(&ndc.z))
-            .then_some(uv)
-        };
-        let receiver = project(points[0]).ok_or("HDR receiver outside the viewport")?;
-        let control = project(points[1]).ok_or("HDR control outside the viewport")?;
-        let control = rect.min + (control * rect.size().as_vec2()).as_uvec2();
-        self.readback = Some(viewport.submit_viewport(entity, receiver, Some(control), None));
+        self.readback = Some(viewport.submit_world_pair(entity, camera, pose, *points)?);
         Ok(false)
     }
 }

@@ -21,6 +21,7 @@ pub use static_instances::{
     StaticMeshCoverageSlab, StaticMeshCoverageBasis, StaticMeshCanonicalRun, StaticMeshCanonicalRows,
     StaticMeshStockRoster, StaticMeshStockCoverage, StaticMeshSubmittedCover, StaticMeshPromotionCoverage, StaticMeshPromotionCandidate, StaticMeshPromotionPreparation, StaticMeshPrimarySteady, StaticMeshPrimaryWork,
     StaticMeshRangeFrontier, StaticMeshRangeReceipt, StaticMeshSourceReceipt, StaticMeshSourceRecipes,
+    StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch, StaticMeshStockWorkItem,
     StaticMeshUploadStats, StaticShadowCasterScales, install_static_mesh_primary_steady,
     leased_deferred_mask_material, leased_deferred_opaque_material,
 };

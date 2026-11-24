@@ -1,6 +1,7 @@
 """Qualify matched Coastal West directional shadow captures from native receipts."""
 
 import argparse
+import ast
 from collections import Counter, defaultdict
 import csv
 import json
@@ -178,12 +179,25 @@ def capture(root):
                 "refinement receipt missed the physical app frame or shadow view")
         receipt = dict(status=status, nominated=int(nominated), fitting=int(fitting),
                        proved=int(proved), admitted=int(admitted), added_index_references=int(indices))
+    mirror_draws = None
+    if launch.get("receiver_fixture_sha256"):
+        phases, tiers = one((
+            (phases, tiers) for app, camera, eye, phases, tiers in re.findall(
+                r"stock planar static indexed draws recorded app_frame=(\d+) camera=(\d+) eye=(\d+)"
+                r".*? phases=(\[.*\]) tiers=(\[.*\])", log,
+            ) if (int(app), camera, eye) == (app_frame, views["other_c3"]["camera"], views["main_c3"]["camera"])
+        ), "same-frame physical planar color tier receipt")
+        mirror_draws = {"phases": ast.literal_eval(phases), "substituted_tiers": sorted(ast.literal_eval(tiers))}
+        require(any(counts[0] > 0 for _, counts in mirror_draws["phases"]),
+                "same-frame planar receipt recorded no static indexed draws")
     summary = dict(
         pin=[binary["source"], binary["tree"], binary["viewer"]["sha256"], binary["dll"]["sha256"]],
         category=[launch["category_index_sha256"], launch["category_payload_sha256"]],
         flight_row=frame, mesh_frame=int(mesh_frame), app_frame=app_frame, shadow_view=shadow_view,
         pose=pose, clip=clip, sun_elevation_degrees=elevation, epoch=epoch,
         counts=counts, refinement=receipt, bound_groups=sum(bound.values()),
+        main_camera=views["main_c3"]["camera"], mirror_camera=views["other_c3"]["camera"],
+        physical_planar_color=mirror_draws, fixture_sha256=launch.get("receiver_fixture_sha256"),
         split_far_m=[float(views[scope]["far_bound"]) for scope in ("main_c2", "main_c3")],
     )
     return dict(config=config, launch=launch, summary=summary,
@@ -199,7 +213,7 @@ def depth_changes(a, b):
 
 
 def shared_inputs(a, b):
-    for field in ("pin", "category", "pose", "clip", "split_far_m"):
+    for field in ("pin", "category", "pose", "clip", "split_far_m", "fixture_sha256"):
         require(a["summary"][field] == b["summary"][field], f"arms mismatch on {field}")
     # Compare launch arguments and mode keys, ignoring the per-arm output destinations.
     def inputs(launch):
@@ -207,7 +221,8 @@ def shared_inputs(a, b):
         require(len(args) % 2 == 0, "expected named launch arguments with values")
         commands = [(key, value) for key, value in zip(args[::2], args[1::2])
                     if key not in ("--config", "--terrain-flight-route")]
-        writes = {"MUNDUS_C3_DEPTH_PROBE", "MUNDUS_C3_VALLEY_STILL_PNG", "MUNDUS_C3_MASK_D32"}
+        writes = {"MUNDUS_C3_DEPTH_PROBE", "MUNDUS_C3_VALLEY_STILL_PNG", "MUNDUS_C3_MASK_D32",
+                  "MUNDUS_C3_RECEIVER_FIXTURE"}
         return commands, {name: value for name, value in launch["environment"].items() if name not in writes}
     require(inputs(a["launch"]) == inputs(b["launch"]), "arms differ in launch inputs")
 
@@ -238,6 +253,8 @@ def compare(data, mode, report):
     require(a["direct_batches"] == b["direct_batches"] == repeat["direct_batches"],
             "main C3 batchable stock submission changed")
     require(a["bound"] == b["bound"], "stock color source tier histogram changed")
+    require(aa["physical_planar_color"] == bb["physical_planar_color"] == rr["physical_planar_color"],
+            "physical planar color counts or authored tier substitutions changed")
     require(a["roster"].keys() == b["roster"].keys(), "physical primary C3 caster membership changed")
     changed = [key for key, old in a["roster"].items() if old != b["roster"][key]]
     report["changed_casters"] = len(changed)

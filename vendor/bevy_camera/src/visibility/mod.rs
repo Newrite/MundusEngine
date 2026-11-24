@@ -859,6 +859,7 @@ pub fn check_visibility_cpu_culling(
         Option<&CpuVisibilitySelection>,
         Option<&CpuVisibilityScopes>,
         Option<&mut CpuVisibilitySelectionStats>,
+        Option<&mut CpuVisibilityScopeStats>,
     )>,
     mut candidates: ParamSet<(
         Query<CpuVisibilityItem, (Without<NoCpuCulling>, Without<ListedVisibilityCandidate>)>,
@@ -889,9 +890,14 @@ pub fn check_visibility_cpu_culling(
         selection,
         scopes,
         mut stats,
+        mut scope_stats,
     ) in &mut view_query
     {
         let mut visits = CpuVisibilitySelectionStats::default();
+        if let Some(scope_stats) = &mut scope_stats {
+            scope_stats.sections.clear();
+            scope_stats.unclaimed = None;
+        }
         if !camera.is_active {
             if let Some(stats) = stats.as_mut() {
                 stats.set_if_neq(visits);
@@ -909,23 +915,44 @@ pub fn check_visibility_cpu_culling(
             );
             let mut managed = candidates.p2();
             let mut queue = thread_queues.borrow_local_mut();
-            let sections = scopes.into_iter().flat_map(CpuVisibilityScopes::sections)
-                .chain(selection.filter(|_| scopes.is_none()));
-            let ids = sections.flat_map(CpuVisibilitySelection::candidates)
-                .chain(scopes.into_iter().flat_map(CpuVisibilityScopes::unclaimed));
-            for &entity in ids {
-                if stats.is_some() {
-                    visits.requested += 1;
-                }
-                if let Ok((item, listed_only)) = managed.get_mut(entity) {
-                    if stats.is_some() {
-                        if listed_only {
-                            visits.list_only_visits += 1;
+            let mut visit = |entity, tracked: Option<&mut CpuVisibilitySelectionStats>| {
+                let item = managed.get_mut(entity);
+                if let Some(tracked) = tracked {
+                    tracked.requested += 1;
+                    if let Ok((_, listed_only)) = &item {
+                        if *listed_only {
+                            tracked.list_only_visits += 1;
                         } else {
-                            visits.source_visits += 1;
+                            tracked.source_visits += 1;
                         }
                     }
+                }
+                if let Ok((item, _)) = item {
                     check.check(&mut queue, item);
+                }
+            };
+            if let (Some(scopes), Some(measured)) = (scopes, scope_stats.as_deref_mut()) {
+                for (key, section, selection) in scopes.keyed_sections() {
+                    let mut stats = CpuVisibilitySelectionStats::default();
+                    for &entity in selection.candidates() {
+                        visit(entity, Some(&mut stats));
+                    }
+                    visits.add(stats);
+                    measured.sections.push(CpuVisibilityScopeVisit { key, section, stats });
+                }
+                let mut unclaimed = CpuVisibilitySelectionStats::default();
+                for &entity in scopes.unclaimed() {
+                    visit(entity, Some(&mut unclaimed));
+                }
+                visits.add(unclaimed);
+                measured.unclaimed = Some(unclaimed);
+            } else {
+                let sections = scopes.into_iter().flat_map(CpuVisibilityScopes::sections)
+                    .chain(selection.filter(|_| scopes.is_none()));
+                let ids = sections.flat_map(CpuVisibilitySelection::candidates)
+                    .chain(scopes.into_iter().flat_map(CpuVisibilityScopes::unclaimed));
+                for &entity in ids {
+                    visit(entity, stats.is_some().then_some(&mut visits));
                 }
             }
         } else {

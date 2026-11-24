@@ -362,16 +362,16 @@ mod tests {
         stream.max_buffer_size = Some(u64::MAX);
         IoTaskPool::get_or_init(TaskPool::default);
         let (key, variant) = stream
-            .forest_geometry_variant("valley-oak-crown", HlodLevel::Cell256)
+            .forest_geometry_variant("valley-oak-trunk", HlodLevel::Cell128)
             .unwrap();
         let ordinary = stream.slots[&variant.asset.source_mesh];
         assert_eq!(stream.coarse(ordinary), 2);
         let same_key = stream
-            .forest_geometry_variant("valley-oak-crown", HlodLevel::Cell256)
+            .forest_geometry_variant("valley-oak-trunk", HlodLevel::Cell128)
             .unwrap()
             .0;
         let coarser_key = stream
-            .forest_geometry_variant("valley-oak-crown", HlodLevel::Cell512)
+            .forest_geometry_variant("valley-oak-trunk", HlodLevel::Cell256)
             .unwrap()
             .0;
         assert_eq!(key, same_key);

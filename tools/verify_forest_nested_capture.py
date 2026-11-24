@@ -310,6 +310,22 @@ def inventory(path):
             "physical": dict(sorted(physical.items()))}
 
 
+def cpu_receipts(path):
+    marker = "forest footprint CPU receipt json="
+    with path.open(encoding="utf-8-sig") as stream:
+        for line_number, line in enumerate(stream, 1):
+            _, found, payload = ANSI.sub("", line).partition(marker)
+            if found:
+                try:
+                    row = json.loads(payload)
+                    uint(row["app_frame"])
+                    require(row["stage"] in {"update", "demand", "binding", "render_admission", "visibility", "scoped_stock"},
+                            f"unexpected CPU stage: {row['stage']!r}")
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ValueError(f"{path}:{line_number}: {error}") from error
+                yield row
+
+
 def station_route(path, arm):
     with path.open(encoding="utf-8-sig") as stream:
         station = json.load(stream)
@@ -339,7 +355,7 @@ def station_route(path, arm):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("inventory", "compare", "cross", "route"))
+    parser.add_argument("operation", choices=("inventory", "compare", "cross", "route", "cpu"))
     parser.add_argument("input", type=Path)
     parser.add_argument("--arm", choices=("A", "B", "A2"))
     arguments = parser.parse_args()
@@ -350,6 +366,10 @@ def main():
             result = station_route(arguments.input, arguments.arm)
         else:
             require(arguments.arm is None, "--arm is only for route generation")
+            if arguments.operation == "cpu":
+                for row in cpu_receipts(arguments.input):
+                    print(json.dumps(row, separators=(",", ":"), sort_keys=True))
+                return
             result = commands[arguments.operation](arguments.input)
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))

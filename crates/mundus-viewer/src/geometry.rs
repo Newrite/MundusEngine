@@ -212,6 +212,7 @@ pub struct MeshStream {
     frame: u64,
     generation: u64,
     full_detail_revision: u64,
+    authored_stock_revision: u64,
     trace: Option<MeshTrace>,
     trace_error: Option<io::Error>,
 }
@@ -271,6 +272,7 @@ impl MeshStream {
             frame: 0,
             generation: 0,
             full_detail_revision: 0,
+            authored_stock_revision: 0,
             trace,
             trace_error: None,
         })
@@ -512,6 +514,41 @@ impl MeshStream {
             })
     }
 
+    /// Smallest authored index count that ordinary cross-view or direct
+    /// color selection may bind for each current stock mesh family.
+    pub(crate) fn authored_stock_index_floors(&self) -> BTreeMap<AssetId<Mesh>, u32> {
+        let loaded = || {
+            self.live
+                .values()
+                .chain(self.retained.values().map(|detail| &detail.loaded))
+                .chain(self.shadow.loaded.values().map(|shadow| &shadow.loaded))
+        };
+        let mut floors = BTreeMap::new();
+        for lease in loaded() {
+            let slot = lease.allocation.tier.slot;
+            let count = floors.entry(slot).or_insert_with(|| {
+                let asset = self.index.meshes.get(slot)?;
+                if asset.skin.is_some() {
+                    return None;
+                }
+                asset.lods.iter().map(|lod| lod.indices).min()
+            });
+            if !lease.allocation.authored_bytes_current {
+                *count = None;
+            }
+        }
+        loaded()
+            .filter_map(|lease| {
+                let count = floors.get(&lease.allocation.tier.slot).copied().flatten()?;
+                (count > 0).then_some((lease.mesh.id(), count))
+            })
+            .collect()
+    }
+
+    pub(crate) fn authored_stock_revision(&self) -> u64 {
+        self.authored_stock_revision
+    }
+
     pub(crate) fn shadow_mesh_bytes_tainted(&self, slot: usize) -> bool {
         self.live
             .range(
@@ -532,10 +569,11 @@ impl MeshStream {
     }
 
     fn taint_authored_mesh(&mut self, id: AssetId<Mesh>) {
+        let mut changed = false;
         if let Some(job) = &mut self.job
             && matches!(&job.stage, Stage::Uploading { mesh, .. } if mesh.id() == id)
         {
-            job.allocation.authored_bytes_current = false;
+            changed |= std::mem::take(&mut job.allocation.authored_bytes_current);
         }
         for loaded in self
             .live
@@ -554,8 +592,14 @@ impl MeshStream {
             )
         {
             if loaded.mesh.id() == id {
-                loaded.allocation.authored_bytes_current = false;
+                changed |= std::mem::take(&mut loaded.allocation.authored_bytes_current);
             }
+        }
+        if changed {
+            self.authored_stock_revision = self
+                .authored_stock_revision
+                .checked_add(1)
+                .expect("authored mesh change revision");
         }
     }
 
@@ -1518,7 +1562,19 @@ fn restore_scoped_mesh_demand(
     true
 }
 
-/// Keep the packed allocation proof current even outside an active shadow scene.
+#[derive(Resource)]
+struct AuthoredMeshTracking;
+
+pub(crate) fn install_authored_mesh_tracking(app: &mut App) {
+    if !app.world().contains_resource::<AuthoredMeshTracking>() {
+        app.insert_resource(AuthoredMeshTracking).add_systems(
+            PostUpdate,
+            track_authored_mesh_changes.after(bevy::asset::AssetEventSystems),
+        );
+    }
+}
+
+/// Keep the packed allocation proof current for both color and shadow scopes.
 pub(crate) fn track_authored_mesh_changes(
     mut events: MessageReader<AssetEvent<Mesh>>,
     mut meshes: ResMut<MeshStream>,

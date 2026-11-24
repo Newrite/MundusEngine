@@ -1409,6 +1409,8 @@ impl Stream {
         let forest =
             projected.forest_for_binding(forest_projection::ForestProjectionPass::Main, self);
         let trace_visits = demand::trace_forest_visits();
+        let footprint_trace = projected.trace_footprint_enabled();
+        let trace_counts = trace_visits || footprint_trace;
         let mut visits = projected.visits;
         for (name, room) in &mut self.resident {
             bind_draw_geometry(
@@ -1420,7 +1422,7 @@ impl Stream {
                 commands,
                 &mut self.draw_lod_trace,
                 None,
-                trace_visits,
+                trace_counts,
                 &mut visits,
             )?;
             if let Some(pages) = &mut room.pages {
@@ -1429,6 +1431,7 @@ impl Stream {
                         .as_ref()
                         .filter(|_| projected.is_main_space(name))
                         .and_then(|cut| cut.page(id, page.draws.root));
+                    let before = footprint_trace.then(|| visits);
                     bind_draw_geometry(
                         name,
                         &mut page.draws,
@@ -1438,9 +1441,19 @@ impl Stream {
                         commands,
                         &mut self.draw_lod_trace,
                         residual,
-                        trace_visits,
+                        trace_counts,
                         &mut visits,
                     )?;
+                    if let Some(before) = before
+                        && projected.is_main_space(name)
+                        && let Some(receipt) = projected.trace_page(
+                            forest_projection::ForestProjectionPass::Main, id, page.draws.root,
+                            forest.as_ref().filter(|_| residual.is_some()),
+                        )
+                    {
+                        let original = page.draws.assets.len();
+                        receipt.binding(original, residual.map_or(original, |page| page.draws.len()), before, visits);
+                    }
                 }
             }
         }

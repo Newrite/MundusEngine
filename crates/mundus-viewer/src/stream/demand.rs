@@ -1,6 +1,6 @@
 use super::forest_projection::{
     ForestProjectionCache, ForestProjectionPass, ForestProjectionVisits, ForestResidualProjection,
-    scoped::ScopedForestProjection,
+    receipts, scoped::ScopedForestProjection,
 };
 use super::forest_source::ForestPageResidual;
 use super::{PlacementIndex, Stream};
@@ -41,6 +41,17 @@ impl ForestDemandCut {
         match self {
             Self::Legacy(cut) => cut.page(id, root),
             Self::Scoped(view) => view.page(id, root),
+        }
+    }
+
+    fn cpu_receipt(
+        &self,
+        id: mundus_world::PlacementPageId,
+        camera: Option<Entity>,
+    ) -> Option<receipts::Applied> {
+        match self {
+            Self::Legacy(cut) => cut.cpu_receipt(camera),
+            Self::Scoped(view) => view.cpu_receipt(id),
         }
     }
 
@@ -101,6 +112,7 @@ pub(crate) struct PlacementDemand {
     forest: [Option<ForestDemandCut>; 2],
     pub(super) visits: ForestProjectionVisits,
     pub(super) application_frame: u32,
+    trace_eyes: [Option<Entity>; 2],
     // Shared Mesh3d bindings and stock reflected nominations retain their
     // original projection during a mirror-color cut-only transition.
     pub(crate) revision: u64,
@@ -155,6 +167,37 @@ impl DemandInputs {
 }
 
 impl PlacementDemand {
+    pub(super) fn trace_footprint_enabled(&self) -> bool {
+        self.trace_eyes[ForestProjectionPass::Main.index()].is_some()
+    }
+
+    pub(crate) fn footprint_update_frame(&self) -> Option<u32> {
+        self.trace_footprint_enabled()
+            .then_some(self.application_frame)
+    }
+
+    pub(super) fn trace_page(
+        &self,
+        pass: ForestProjectionPass,
+        id: mundus_world::PlacementPageId,
+        page_root: Entity,
+        cut: Option<&ForestDemandCut>,
+    ) -> Option<receipts::Page> {
+        if !self.trace_footprint_enabled() {
+            return None;
+        }
+        let camera = self.trace_eyes[pass.index()];
+        receipts::Page::new(
+            self.application_frame,
+            self.revision,
+            pass,
+            camera,
+            id,
+            page_root,
+            || cut?.cpu_receipt(id, camera),
+        )
+    }
+
     pub(super) fn forest(&self, pass: ForestProjectionPass) -> Option<&ForestResidualProjection> {
         match self.forest[pass.index()].as_ref()? {
             ForestDemandCut::Legacy(cut) => Some(cut),
@@ -265,7 +308,7 @@ impl PlacementDemand {
         owner: DemandView,
         meshes: bool,
     ) -> usize {
-        let trace = trace_forest_visits();
+        let trace = self.trace_footprint_enabled() || trace_forest_visits();
         let mut visits = 0;
         let volume = view.culling_volume();
         for group in &index.groups {
@@ -399,6 +442,7 @@ impl PlacementDemand {
             });
         }
         self.visits.reflected_sparse_projection_rebuilds = usize::from(reflected_forest.is_some());
+        let footprint_trace = self.trace_footprint_enabled();
         for (space, room) in &stream.resident {
             let is_main = space == main_space;
             let owner = if is_main {
@@ -422,6 +466,18 @@ impl PlacementDemand {
                     let residual = page.and_then(|id| main_forest?.page(id, draws.root));
                     let projection = residual.map_or(&draws.index, |page| &page.index);
                     let visits = self.project(projection, main, DemandView::Main, true);
+                    if footprint_trace
+                        && let Some(receipt) = page.and_then(|id| {
+                            self.trace_page(
+                                ForestProjectionPass::Main,
+                                id,
+                                draws.root,
+                                main_forest.filter(|_| residual.is_some()),
+                            )
+                        })
+                    {
+                        receipt.demand(draws.index.len(), projection.len(), visits);
+                    }
                     if residual.is_some() {
                         self.visits.main_residual_demand_subjects += visits;
                     } else {
@@ -436,6 +492,18 @@ impl PlacementDemand {
                         let residual = page.and_then(|id| reflected_forest?.page(id, draws.root));
                         let projection = residual.map_or(&draws.index, |page| &page.index);
                         let visits = self.project(projection, view, owner, true);
+                        if footprint_trace
+                            && let Some(receipt) = page.and_then(|id| {
+                                self.trace_page(
+                                    ForestProjectionPass::Reflected,
+                                    id,
+                                    draws.root,
+                                    reflected_forest.filter(|_| residual.is_some()),
+                                )
+                            })
+                        {
+                            receipt.demand(draws.index.len(), projection.len(), visits);
+                        }
                         self.visits.reflected_demand_subjects += visits;
                         if let Some(residual) = residual {
                             self.visits.reflected_residual_demand_subjects += visits;
@@ -589,7 +657,16 @@ pub(crate) fn update_placement_demand(
         .as_ref()
         .map(|(name, view)| (name.as_str(), view));
     demand.application_frame = frame.0;
-    demand.collect_projected(
+    if receipts::requested().is_some() {
+        demand.trace_eyes = [
+            Some(surface.main_camera),
+            mirror
+                .as_deref()
+                .and_then(crate::render::water::Mirror::forest_capture)
+                .map(|capture| capture.link.mirror),
+        ];
+    }
+    let rebuilt = demand.collect_projected(
         &stream,
         &pilot.space,
         &main,
@@ -600,6 +677,9 @@ pub(crate) fn update_placement_demand(
             .and_then(crate::render::water::Mirror::demand),
         current_forest(forest.as_deref()),
     );
+    if demand.trace_footprint_enabled() {
+        receipts::update_frame(frame.0, surface.main_camera, demand.revision, rebuilt);
+    }
     demand.record_retained_texture_slots(forest.as_deref());
 }
 

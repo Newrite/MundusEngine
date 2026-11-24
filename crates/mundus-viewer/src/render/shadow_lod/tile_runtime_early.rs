@@ -25,7 +25,7 @@ use bevy::{
     pbr::{
         CoveredShadowCasters, ExtractedDirectionalLight, LightEntity, PlanarWaterCapture,
         PlanarWaterReceiver, ShadowOverlayView, StaticShadowDepthGeneration, StaticShadowSeed,
-        ViewLightEntities, offer_static_shadow_depth, withdraw_static_shadow_depth,
+        ViewLightEntities, linked_planar_shadow_camera, withdraw_static_shadow_depth,
     },
     prelude::*,
     render::{
@@ -153,7 +153,7 @@ struct Early {
     stock_wait: Option<&'static str>,
     member_wait: Option<&'static str>,
     asset_wait: Option<&'static str>,
-    last_result: Option<Result<bool, &'static str>>,
+    last_result: Option<Result<C3Recipients, &'static str>>,
     restored_submission: u64,
     restored_reader: Option<(RestoredAtlasKey, u64)>,
     c2_reader: Option<(RestoredAtlasKey, u64)>,
@@ -282,6 +282,28 @@ impl Membership {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_mirror_can_resolve_after_a_primary_coverage_miss() {
+        let camera = World::new().spawn_empty().id();
+        for primary in [None, Some(false)] {
+            let resolve = |_: usize, covered: bool| covered.then_some(());
+            assert_eq!(
+                resolve_c3_views(true, primary, Some((camera, true)), resolve),
+                (None, Some((camera, ())))
+            );
+            assert_eq!(
+                resolve_c3_views(false, primary, Some((camera, true)), resolve),
+                (None, None)
+            );
+        }
+        let mut remaining = 1usize;
+        let result = resolve_c3_views(true, Some(()), Some((camera, ())), |_, ()| {
+            remaining = remaining.checked_sub(1)?;
+            Some(())
+        });
+        assert_eq!(result, (Some(()), None));
+    }
 
     #[test]
     fn page_owner_delta_preserves_other_current_writers_and_view_revisions() {
@@ -705,31 +727,20 @@ fn choose(world: &mut World) {
         }
     });
     let selected = selected_start.map(|started| selected::offer(world, started));
-    let result = if selected.is_some()
-        || world.contains_resource::<C2Restore>()
-        || world.contains_resource::<bevy::pbr::StaticShadowCasterScales>()
-    {
-        c2::offer(world, outcome, selected)
-    } else {
-        match outcome {
-            Ok((generation, camera, seed, mirror)) => {
-                let linked = mirror.is_some();
-                if offer_static_shadow_depth(world, generation, camera, seed, mirror) {
-                    Ok(linked)
-                } else {
-                    Err("current physical shadow owner refused the atlas")
-                }
-            }
-            Err(reason) => Err(reason),
-        }
-    };
+    let result = c2::offer(world, outcome, selected);
     let mut early = world.resource_mut::<Early>();
     if early.last_result != Some(result) {
         match result {
-            Ok(mirror) => info!(
+            Ok(C3Recipients {
+                primary: true,
+                mirror,
+            }) => info!(
                 mirror,
                 "selected approximate complete authored C3 depth before queue"
             ),
+            Ok(_) => {
+                info!("selected restored mirror C3 depth before queue; primary retained stock")
+            }
             Err(reason) => info!(reason, "complete authored C3 retained stock before queue"),
         }
         early.last_result = Some(result);
@@ -794,12 +805,27 @@ fn cascade(
     matching.next().is_none().then_some(view)
 }
 
-type Offer = (
-    StaticShadowDepthGeneration,
-    Entity,
-    StaticShadowSeed,
-    Option<(Entity, StaticShadowSeed)>,
-);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct C3Recipients {
+    primary: bool,
+    mirror: bool,
+}
+
+struct Offer {
+    generation: StaticShadowDepthGeneration,
+    camera: Entity,
+    views: C3Views,
+}
+enum C3Views {
+    Live {
+        main: StaticShadowSeed,
+        mirror: Option<(Entity, StaticShadowSeed)>,
+    },
+    Restored {
+        main: Option<StaticShadowSeed>,
+        mirror: Option<(Entity, StaticShadowSeed)>,
+    },
+}
 
 enum DepthSource<'a> {
     Live(&'a mut Upload),
@@ -914,16 +940,32 @@ fn prepare(
     }
     let covered = early.casters.clone();
     let camera = camera(world, owner).ok_or("current primary camera is unavailable")?;
-    let primary =
-        c3(world, camera, sun, &early.room_layers).ok_or("current primary C3 is unavailable")?;
-    let mut mirror = world
-        .get::<PlanarWaterReceiver>(camera)
-        .map(|receiver| receiver.0)
-        .and_then(|link| {
-            let camera = self::camera(world, link.mirror)?;
-            (world.get::<PlanarWaterCapture>(camera)?.0 == link).then_some(camera)
-        })
+    let restored = matches!(source, DepthSource::Restored(_));
+    let primary = c3(world, camera, sun, &early.room_layers);
+    if !restored && primary.is_none() {
+        return Err("current primary C3 is unavailable");
+    }
+    let linked_camera = if restored {
+        linked_planar_shadow_camera(world, camera)
+    } else {
+        world
+            .get::<PlanarWaterReceiver>(camera)
+            .map(|receiver| receiver.0)
+            .and_then(|link| {
+                let mirror = self::camera(world, link.mirror)?;
+                (world.get::<PlanarWaterCapture>(mirror)?.0 == link).then_some(mirror)
+            })
+    };
+    let mut mirror = linked_camera
         .and_then(|camera| Some((camera, c3(world, camera, sun, &early.room_layers)?)));
+    if restored {
+        mirror = mirror.filter(|(camera, view)| {
+            world.get::<RenderLayers>(*camera) == Some(&early.room_layers)
+                && world.get::<RenderLayers>(view.view).is_some_and(|layers| {
+                    layers.intersection(&early.room_layers) == early.room_layers
+                })
+        });
+    }
     let bounds = placements.space().bounds;
     let bounds = WorldBounds::new(bounds.min.map(f64::from), bounds.max.map(f64::from))
         .ok_or("cooked world bounds are invalid")?;
@@ -958,8 +1000,12 @@ fn prepare(
             )
         }
         DepthSource::Restored(restore) => {
+            let witness = primary
+                .as_ref()
+                .or_else(|| mirror.as_ref().map(|(_, v)| v))
+                .ok_or("no current primary or reciprocal C3 shadow view")?;
             let Some(LightEntity::Directional { light_entity, .. }) =
-                world.get::<LightEntity>(primary.view)
+                world.get::<LightEntity>(witness.view)
             else {
                 return Err("restored C3 has no current physical sun");
             };
@@ -1040,18 +1086,42 @@ fn prepare(
             tiles,
         })
     };
-    let [primary_buffers, mirror_buffers] = &mut early.resolve;
-    let main = seed(primary, primary_buffers);
-    let mirror = main
-        .as_ref()
-        .and(mirror)
-        .and_then(|(camera, view)| Some((camera, seed(view, mirror_buffers)?)));
+    let (main, mirror) = resolve_c3_views(restored, primary, mirror, |slot, view| {
+        seed(view, &mut early.resolve[slot])
+    });
     if requested && let DepthReceiver::Restored { key, .. } = receiver {
         // A table attempt may have reserved readers even when the view falls back.
         early.restored_reader = Some((key, submission));
     }
-    let main = main.ok_or("whole atlas did not cover the current primary C3 within budget")?;
-    Ok((generation, camera, main, mirror))
+    let views = if restored {
+        if main.is_none() && mirror.is_none() {
+            return Err("whole atlas did not cover either current C3 within budget");
+        }
+        C3Views::Restored { main, mirror }
+    } else {
+        C3Views::Live {
+            main: main.ok_or("whole atlas did not cover the current primary C3 within budget")?,
+            mirror,
+        }
+    };
+    Ok(Offer {
+        generation,
+        camera,
+        views,
+    })
+}
+
+fn resolve_c3_views<V, S>(
+    independent_mirror: bool,
+    primary: Option<V>,
+    mirror: Option<(Entity, V)>,
+    mut resolve: impl FnMut(usize, V) -> Option<S>,
+) -> (Option<S>, Option<(Entity, S)>) {
+    let main = primary.and_then(|view| resolve(0, view));
+    let mirror = mirror
+        .filter(|_| independent_mirror || main.is_some())
+        .and_then(|(camera, view)| Some((camera, resolve(1, view)?)));
+    (main, mirror)
 }
 
 struct Resolve {

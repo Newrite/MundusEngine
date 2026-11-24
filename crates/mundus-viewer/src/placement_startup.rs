@@ -10,7 +10,7 @@ use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 use mundus_world::{
     PackedPlacementSource, PackedPlacementStartup, PlacementPages, PlacementStartupBudget,
     WORLD_INDEX_KEY, WorldError, WorldIndex,
-    hlod::forest_geometry::{FOREST_RECIPE_BYTES, ForestGeometryRecipe},
+    hlod::forest_geometry::{FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, ForestGeometryRecipe},
     placement_overrides,
 };
 use std::{
@@ -267,7 +267,10 @@ fn prepare_forest_geometry(
     if recipe.world != expected_world || recipe.profile != profile {
         return Err("forest geometry recipe and tier policy select different profiles".into());
     }
-    let geometry = cache_directory(&namespace.join("forest-geometry"), authored)?;
+    let geometry = cache_directory(
+        &namespace.join(format!("forest-geometry-v{FOREST_GEOMETRY_VERSION}")),
+        authored,
+    )?;
     let world_cache = cache_directory(&geometry.join(expected_world), authored)?;
     let output =
         mundus_cook::hlod::dedicated_output(&world_cache.join(profile), authored.iter().copied())?;

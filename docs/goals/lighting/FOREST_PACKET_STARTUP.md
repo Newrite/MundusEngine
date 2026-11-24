@@ -62,7 +62,7 @@ The packed CPU integration case takes the existing Coastal inputs and the curren
 
 ```powershell
 $env:MUNDUS_COASTAL_INPUTS = 'F:/MundusEngine'
-$env:MUNDUS_FOREST_FAR_PACK = 'F:/MundusEngine/artifacts/lighting/recovery/coastal-forest-far-lods-native-v1/final-pack'
+$env:MUNDUS_FOREST_FAR_PACK = 'F:/MundusEngine/artifacts/coastal-forest-geometry-v2/far-pack'
 cargo test --locked -p mundus-cook --lib coastal_tiers_cook_once_and_reopen_from_the_canonical_store -- --ignored --nocapture
 ```
 

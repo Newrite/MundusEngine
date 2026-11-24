@@ -1,6 +1,7 @@
 //! Compose current forest model and stock-range proofs into one eye's whole cut.
 
 mod canonical;
+mod cpu_receipt;
 mod driver;
 mod grazing;
 mod mirror;
@@ -59,6 +60,7 @@ pub(crate) fn install(app: &mut App) {
         });
         driver::install(app, trace);
         projection::install(app);
+        cpu_receipt::install(app);
     }
 }
 

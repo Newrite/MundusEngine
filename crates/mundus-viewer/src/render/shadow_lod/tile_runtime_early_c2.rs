@@ -1,6 +1,9 @@
 //! Compose independent current C2 recipients with the existing C3 receiver plans.
 
-use super::{C2Restore, Early, Offer, Restore, SourceGeneration, WorldBounds, camera, cascade};
+use super::{
+    C2Restore, C3Recipients, C3Views, Early, Offer, Restore, SourceGeneration, WorldBounds, camera,
+    cascade,
+};
 use crate::render::shadow_lod::tile_restore::{C2Eye, C2View};
 use bevy::{
     camera::visibility::RenderLayers,
@@ -24,7 +27,7 @@ pub(super) fn offer(
     world: &mut World,
     c3: Result<Offer, &'static str>,
     selected: Option<Result<StaticShadowViewOffer, &'static str>>,
-) -> Result<bool, &'static str> {
+) -> Result<C3Recipients, &'static str> {
     let c2 = world.contains_resource::<C2Restore>().then(|| {
         world.resource_scope(|world, mut early: Mut<Early>| {
             world.resource_scope(|world, mut c2: Mut<C2Restore>| {
@@ -39,38 +42,76 @@ pub(super) fn offer(
     });
     let mut views = Vec::with_capacity(4);
     let mut primary = None;
-    let mut c3_status = c3.and_then(|(generation, camera, seed, mirror)| {
-        if !validate_static_shadow_c3_pair(world, generation, camera, &seed, mirror.as_ref()) {
-            return Err("current physical shadow owner refused the atlas");
-        }
-        primary = Some(camera);
-        let main_view = seed.view.view;
-        let proof = world.resource::<Early>();
-        let mirror =
-            mirror.filter(|(_, seed)| super::whole_geometry_current(world, proof, &seed.view));
-        let mirror_view = mirror.as_ref().map(|(_, seed)| seed.view.view);
-        let main = (selected.is_none() && super::whole_geometry_current(world, proof, &seed.view))
-            .then_some((camera, seed));
-        for (camera, seed) in [main, mirror].into_iter().flatten() {
-            views.push(StaticShadowViewOffer {
-                camera,
-                generation,
-                seed,
-            });
-        }
-        Ok((main_view, mirror_view))
-    });
+    let restored = c3
+        .as_ref()
+        .is_ok_and(|offer| matches!(offer.views, C3Views::Restored { .. }));
+    let mut c3_status = c3.and_then(
+        |Offer {
+             generation,
+             camera,
+             views: sources,
+         }| {
+            let (main, mirror, check_geometry) = match sources {
+                C3Views::Live { main, mirror } => {
+                    if !validate_static_shadow_c3_pair(
+                        world,
+                        generation,
+                        camera,
+                        &main,
+                        mirror.as_ref(),
+                    ) {
+                        return Err("current physical shadow owner refused the atlas");
+                    }
+                    (
+                        Some(main),
+                        mirror,
+                        selected.is_some()
+                            || c2.is_some()
+                            || world.contains_resource::<bevy::pbr::StaticShadowCasterScales>(),
+                    )
+                }
+                C3Views::Restored { main, mirror } => (main, mirror, true),
+            };
+            primary = Some(camera);
+            let proof = world.resource::<Early>();
+            let geometry = |seed: &StaticShadowSeed| {
+                !check_geometry || super::whole_geometry_current(world, proof, &seed.view)
+            };
+            let mirror = mirror.filter(|(_, seed)| geometry(seed));
+            let mirror_view = mirror.as_ref().map(|(_, seed)| seed.view.view);
+            let main = main.filter(|seed| selected.is_none() && geometry(seed));
+            let main_view = main.as_ref().map(|seed| seed.view.view);
+            for (camera, seed) in [main.map(|seed| (camera, seed)), mirror]
+                .into_iter()
+                .flatten()
+            {
+                views.push(StaticShadowViewOffer {
+                    camera,
+                    generation,
+                    seed,
+                });
+            }
+            Ok((main_view, mirror_view))
+        },
+    );
     if let Some(selected) = selected {
         let mirror = c3_status.as_ref().ok().and_then(|(_, mirror)| *mirror);
-        c3_status = selected.and_then(|candidate| {
-            if primary.is_some_and(|camera| camera != candidate.camera) {
-                return Err("selected and restored C3 eyes disagree");
-            }
-            primary = Some(candidate.camera);
-            let view = candidate.seed.view.view;
-            views.push(candidate);
-            Ok((view, mirror))
-        });
+        c3_status = selected
+            .and_then(|candidate| {
+                if primary.is_some_and(|camera| camera != candidate.camera) {
+                    return Err("selected and restored C3 eyes disagree");
+                }
+                primary = Some(candidate.camera);
+                let view = candidate.seed.view.view;
+                views.push(candidate);
+                Ok((Some(view), mirror))
+            })
+            .or_else(|reason| {
+                mirror
+                    .filter(|_| restored)
+                    .map(|v| (None, Some(v)))
+                    .ok_or(reason)
+            });
     }
     let c2_status = c2.map(|candidates| {
         candidates.map(|candidate| {
@@ -105,10 +146,41 @@ pub(super) fn offer(
     }
     super::selected::record_admission(world, &accepted);
     c3_status.and_then(|(main, mirror)| {
-        (accepted.contains(&main) && mirror.is_none_or(|mirror| accepted.contains(&mirror)))
-            .then_some(mirror.is_some())
+        c3_recipients(main, mirror, &accepted)
+            .filter(|status| restored || status.primary)
             .ok_or("current physical shadow owner refused the atlas")
     })
+}
+
+fn c3_recipients(
+    main: Option<Entity>,
+    mirror: Option<Entity>,
+    accepted: &[Entity],
+) -> Option<C3Recipients> {
+    let primary = main.is_some_and(|v| accepted.contains(&v));
+    let mirror = mirror.is_some_and(|v| accepted.contains(&v));
+    (primary || mirror).then_some(C3Recipients { primary, mirror })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_c3_receipts_count_only_exact_accepted_shadow_views() {
+        let mut world = World::new();
+        let primary = world.spawn_empty().id();
+        let mirror = world.spawn_empty().id();
+        let c2 = world.spawn_empty().id();
+        let recipients = |accepted: &[Entity]| {
+            c3_recipients(Some(primary), Some(mirror), accepted)
+                .map(|status| (status.primary, status.mirror))
+        };
+        assert_eq!(recipients(&[c2]), None);
+        assert_eq!(recipients(&[c2, mirror]), Some((false, true)));
+        assert_eq!(recipients(&[primary]), Some((true, false)));
+        assert_eq!(recipients(&[primary, c2, mirror]), Some((true, true)));
+    }
 }
 
 fn prepare(

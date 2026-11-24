@@ -132,7 +132,7 @@ impl Models {
             .filter(|(node, _)| !self.nodes.contains_key(node))
             .find_map(|(node, basis)| {
                 let layout = if node.level() == HlodLevel::Cell128 {
-                    Layout::leaf(tiers, node, index)?
+                    Layout::leaf(tiers, node, geometry, index)?
                 } else {
                     Layout::current(tiers, tiers.plans.get(&node)?, geometry, index)?
                 };

@@ -16,7 +16,7 @@ use crate::{
     invalid, resource_io, validate_id,
 };
 
-pub const FOREST_GEOMETRY_VERSION: u32 = 1;
+pub const FOREST_GEOMETRY_VERSION: u32 = 2;
 pub const FOREST_SOURCE_LOD: usize = 2;
 pub const FOREST_RECIPE_BYTES: u64 = 1 << 20;
 pub const FAR_FOREST_LEVELS: [HlodLevel; 3] =
@@ -45,8 +45,28 @@ pub struct ForestGeometryRecipe {
 #[serde(deny_unknown_fields)]
 pub struct ForestGeometrySelection {
     pub base: String,
-    /// Nested whole component counts in order of increasing cell width.
+    /// A Cell128 derivative of the same LOD2 donor, only for opaque materials.
+    pub opaque_128_components: Option<NonZeroUsize>,
+    /// Nested whole component counts for Cell256, Cell512, and Cell1024.
     pub components: [NonZeroUsize; 3],
+}
+
+impl ForestGeometrySelection {
+    /// Spatial cell, authored LOD, and retained component count in fine-to-coarse order.
+    pub fn levels(&self) -> impl Iterator<Item = (HlodLevel, usize, usize)> {
+        self.opaque_128_components
+            .into_iter()
+            .map(|count| (HlodLevel::Cell128, FOREST_SOURCE_LOD, count.get()))
+            .chain(
+                FAR_FOREST_LEVELS
+                    .into_iter()
+                    .zip(self.components)
+                    .enumerate()
+                    .map(|(index, (level, count))| {
+                        (level, FOREST_SOURCE_LOD + 1 + index, count.get())
+                    }),
+            )
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,6 +104,9 @@ impl ForestGeometryRecipe {
             if !bases.insert(&selection.base)
                 || fine.get() > recipe.limits.max_components_per_asset.get()
                 || !(fine > mid && mid > coarse)
+                || selection.opaque_128_components.is_some_and(|near| {
+                    near <= fine || near.get() > recipe.limits.max_components_per_asset.get()
+                })
             {
                 return Err(invalid(format!(
                     "invalid forest geometry selection for {}",
@@ -134,7 +157,7 @@ pub struct ForestGeometryAsset {
     pub texture: Option<ForestGeometryTexture>,
     pub mesh: MeshAsset,
     pub mesh_body: ForestGeometryFingerprint,
-    pub levels: [ForestGeometryLevel; 3],
+    pub levels: Vec<ForestGeometryLevel>,
 }
 
 impl ForestGeometryAsset {
@@ -167,6 +190,8 @@ impl ForestGeometryAsset {
     ) -> Result<(), WorldError> {
         if self.base != selection.base
             || self.source_triangles > recipe.limits.max_triangles_per_asset.get()
+            || (selection.opaque_128_components.is_some()
+                && !matches!(donor.base().alpha, BaseAlpha::Opaque {}))
         {
             return Err(invalid(format!(
                 "forest geometry donor {} exceeds or differs from its selection",
@@ -174,13 +199,7 @@ impl ForestGeometryAsset {
             )));
         }
         let namespace = format!("forest-geometry/{}/{}", recipe.world, recipe.profile);
-        validate_asset(
-            self,
-            donor,
-            &namespace,
-            &recipe.profile,
-            selection.components,
-        )
+        validate_asset(self, donor, &namespace, &recipe.profile, selection)
     }
 
     /// Reuse the packet's placements and existing material only when both name
@@ -376,18 +395,19 @@ impl ForestGeometry {
     }
 
     pub fn variant(&self, base: &str, level: HlodLevel) -> Option<ForestGeometryVariant<'_>> {
-        let tier = FAR_FOREST_LEVELS
-            .iter()
-            .position(|&candidate| candidate == level)?;
         let ordinal = self
             .assets
             .binary_search_by(|asset| asset.base.as_str().cmp(base))
             .ok()?;
         let asset = &self.assets[ordinal];
+        let level = asset
+            .levels
+            .iter()
+            .find(|tier| tier.cell_meters == level.width_meters())?;
         Some(ForestGeometryVariant {
             ordinal,
             asset,
-            level: &asset.levels[tier],
+            level,
         })
     }
 }
@@ -436,6 +456,13 @@ mod tests {
                 .variant("valley-oak-crown", HlodLevel::Cell128)
                 .is_none()
         );
+        let near_trunk = geometry
+            .variant("valley-oak-trunk", HlodLevel::Cell128)
+            .unwrap();
+        assert_eq!(near_trunk.asset.source_lod, 2);
+        assert_eq!(near_trunk.level.authored_lod, 2);
+        assert_eq!(near_trunk.level.triangles, 114);
+        assert_eq!(near_trunk.asset.alpha, BaseAlpha::Opaque {});
         for (level, expected) in FAR_FOREST_LEVELS.into_iter().zip([252, 156, 84]) {
             let crown = geometry.variant("valley-oak-crown", level).unwrap();
             assert!(matches!(crown.asset.alpha, BaseAlpha::Mask { .. }));
@@ -446,6 +473,8 @@ mod tests {
             assert_eq!(crown.asset.mesh.bounds, crown.asset.source_bounds);
             let trunk = geometry.variant("valley-oak-trunk", level).unwrap();
             assert_eq!(trunk.asset.alpha, BaseAlpha::Opaque {});
+            assert_eq!(trunk.level.authored_lod, crown.level.authored_lod);
+            assert_eq!(trunk.level.variant_lod, crown.level.variant_lod + 1);
         }
         assert!(
             open(Arc::new(Vfs::new(mounts[..4].to_vec())), grant)
@@ -484,8 +513,8 @@ mod tests {
         }
         let changed = vfs.read(manifest).unwrap();
         let mut text = String::from_utf8(changed).unwrap();
-        assert!(text.contains(r#""version": 1"#));
-        text = text.replacen(r#""version": 1"#, r#""version": 0"#, 1);
+        assert!(text.contains(r#""version": 2"#));
+        text = text.replacen(r#""version": 2"#, r#""version": 1"#, 1);
         assert!(matches!(
             stale(manifest, text.into_bytes()),
             Err(WorldError::Version { .. })
@@ -498,7 +527,7 @@ fn validate_asset(
     donor: &ResolvedDonor<'_>,
     namespace: &str,
     profile: &str,
-    components: [NonZeroUsize; 3],
+    selection: &ForestGeometrySelection,
 ) -> Result<(), WorldError> {
     let source = donor.mesh();
     let base = donor.base();
@@ -530,7 +559,8 @@ fn validate_asset(
         || mesh.key != format!("{namespace}/{}.mesh", asset.base)
         || mesh.skin.is_some()
         || mesh.bounds != asset.source_bounds
-        || mesh.lods.len() != FAR_FOREST_LEVELS.len()
+        || mesh.lods.len() != selection.levels().count()
+        || asset.levels.len() != mesh.lods.len()
         || mesh.byte_len() != Some(asset.mesh_body.len)
     {
         return Err(invalid(format!(
@@ -540,13 +570,15 @@ fn validate_asset(
     }
     let mut previous_indices = source.lod.indices;
     let mut previous_error = source.lod.error;
-    for (i, level) in asset.levels.iter().enumerate() {
+    for (i, (level, (cell, authored_lod, components))) in
+        asset.levels.iter().zip(selection.levels()).enumerate()
+    {
         let lod = mesh.lods[i];
         let coverage = &level.coverage;
-        if level.cell_meters != FAR_FOREST_LEVELS[i].width_meters()
-            || level.authored_lod != FOREST_SOURCE_LOD + 1 + i
+        if level.cell_meters != cell.width_meters()
+            || level.authored_lod != authored_lod
             || level.variant_lod != i
-            || level.components != components[i].get()
+            || level.components != components
             || lod.indices >= previous_indices
             || level.triangles != (lod.indices / 3) as usize
             || !level.source_error_m.is_finite()

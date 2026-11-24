@@ -18,6 +18,7 @@ struct Original {
 pub struct ForestShadowStandby {
     roster: Arc<ForestShadowRoster>,
     originals: Vec<Original>,
+    meshes: Vec<AssetId<Mesh>>,
 }
 
 impl ForestShadowStandby {
@@ -103,10 +104,14 @@ impl ForestShadowStandby {
                 index: index.buffer.clone(),
             });
         }
+        let mut meshes: Vec<_> = roster.members.iter().map(|m| m.source.mesh).collect();
+        meshes.sort_unstable();
+        meshes.dedup();
         *gate = ("complete original stock bins captured", None);
         Some(Self {
             roster: roster.clone(),
             originals,
+            meshes,
         })
     }
 
@@ -133,6 +138,7 @@ impl ForestShadowStandby {
             view: view.clone(),
             binds,
             originals: &self.originals,
+            meshes: &self.meshes,
             covered: &self.roster.others,
         })
     }
@@ -144,6 +150,7 @@ pub struct ForestShadowRestore<'w> {
     view: ShadowOverlayView,
     binds: RigidShadowReplay<'w>,
     originals: &'w [Original],
+    meshes: &'w [AssetId<Mesh>],
     covered: &'w Arc<CoveredShadowCasters>,
 }
 
@@ -237,6 +244,115 @@ impl ForestShadowHeld {
         self.completed.load(Ordering::Acquire)
     }
 
+    /// Reuse a physically completed packet after an independent restore has
+    /// checked every original. Resolve the single target afresh; repeating
+    /// stock specialization/classification for the same originals is unnecessary.
+    pub fn prepare_from_restore(
+        &self,
+        world: &World,
+        restore: &ForestShadowRestore<'_>,
+        storage: MainEntity,
+        target: OpaqueShadowSource,
+        poses: &Weak<[Affine3A]>,
+        relative_ranges: &[Range<u32>],
+    ) -> Option<ForestShadowPacket> {
+        let old = &self.issued;
+        let view = &restore.view;
+        if !self.completed()
+            || !(1..=i32::MAX as u32).contains(&view.frame.wrapping_sub(old.view.frame))
+            || !old.view.same_layout(view)
+            || old.storage != storage
+            || old.target != target
+            || !Arc::ptr_eq(&old.covered, restore.covered)
+            || world
+                .get_resource::<crate::ShadowMaskBypass>()
+                .is_some_and(|b| b.view == Some(view.retained))
+        {
+            return None;
+        }
+        let carrier = restore.originals.first()?.warm.observed_draw();
+        if carrier.entity != old.carrier
+            || carrier.cached_pipeline != old.cached
+            || carrier.pipeline != self.inputs.pipeline.id()
+        {
+            return None;
+        }
+        let inputs = Inputs::read(world, old)?;
+        if !inputs.matches(&self.inputs) {
+            return None;
+        }
+        let models = world.get_resource::<StaticMeshInstanceBuffers>()?;
+        let (model, owner) = models.opaque_packet_rows(storage, poses, target)?;
+        let ranges = packet_ranges(owner, relative_ranges)?;
+        if model.id() != old.model.id() || ranges != old.ranges {
+            return None;
+        }
+        if carrier.material_binding.is_some() {
+            let material = world
+                .get_resource::<ErasedRenderAssets<PreparedMaterial>>()?
+                .get(target.material.untyped())?;
+            if target.material != carrier.material
+                || models.bound_material_slot(storage) != Some(material.binding.slot)
+            {
+                return None;
+            }
+        }
+        let meshes = world.get_resource::<RenderAssets<RenderMesh>>()?;
+        let geometry = ShadowDrawGeometry::get(target.mesh, meshes, world.get_resource()?)?;
+        let (mesh, vertex, index) = geometry.stock_indexed()?;
+        if !restore.meshes.iter().all(|id| {
+            meshes
+                .get(*id)
+                .is_some_and(|source| crate::render::mesh::compatible_static_layout(source, mesh))
+        }) {
+            return None;
+        }
+        let RenderMeshBufferInfo::Indexed {
+            count,
+            index_format,
+        } = mesh.buffer_info
+        else {
+            return None;
+        };
+        let end = index.range.start.checked_add(count)?;
+        let offset =
+            u64::from(vertex.range.start).checked_mul(mesh.layout.0.layout().array_stride)?;
+        let pipeline = world
+            .get_resource::<PipelineCache>()?
+            .get_render_pipeline_descriptor(old.cached);
+        if end > index.range.end
+            || (index.range.start..end) != old.indices
+            || index_format != old.format
+            || vertex.buffer.id() != old.vertex.id()
+            || index.buffer.id() != old.index.id()
+            || offset != old.offset
+            || !uses_cooked_positions(pipeline, &mesh.layout.0)
+        {
+            return None;
+        }
+        Some(ForestShadowPacket {
+            draw: Some(Arc::new(Draw {
+                view: view.clone(),
+                storage,
+                target,
+                carrier: old.carrier,
+                cached: old.cached,
+                covered: old.covered.clone(),
+                model,
+                vertex: vertex.buffer.clone(),
+                offset,
+                index: index.buffer.clone(),
+                format: index_format,
+                indices: index.range.start..end,
+                ranges,
+                issued: Default::default(),
+                completed_pass: Default::default(),
+            })),
+            committed: false,
+            held_inputs: Some(inputs),
+        })
+    }
+
     /// Both the complete current stock restore and a new, fully resolved packet
     /// are mandatory. The previous layout/physical command is an input, never
     /// permission to queue or cull on a later frame by itself.
@@ -253,6 +369,7 @@ impl ForestShadowHeld {
             && now.view == restore.view
             && old.view.same_layout(&now.view)
             && old.storage == now.storage
+            && old.target == now.target
             && old.carrier == now.carrier
             && Arc::ptr_eq(&old.covered, &now.covered)
             && Arc::ptr_eq(&now.covered, restore.covered)

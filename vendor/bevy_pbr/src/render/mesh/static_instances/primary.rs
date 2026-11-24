@@ -34,6 +34,8 @@ pub use cut::{StaticMeshCutScope, StaticMeshPrimaryCut};
 type Address = (Entity, Option<StaticMeshCutScope>);
 mod lease;
 mod source_watch;
+mod stock_support;
+pub use stock_support::{StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch};
 pub use lease::{
     RequestStaticMeshPrimary, StaticMeshPrimaryIntent, StaticMeshPrimarySteady,
     StaticMeshPrimaryWork, StaticMeshPromotionStatus, install_static_mesh_primary_steady,
@@ -351,6 +353,15 @@ pub struct StaticMeshSourceReceipt {
     pub draws: [u32; 6],
     pub instances: [u64; 6],
     pub index_references: [u64; 6],
+}
+
+/// One physically prepared unbatchable stock command under the exact source.
+/// The aggregate source receipt still verifies the stock-only submission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StaticMeshStockWorkItem {
+    pub entity: MainEntity,
+    pub phase: usize,
+    pub indices: u64,
 }
 
 /// Classification of the complete authored source roster, including culled
@@ -874,13 +885,14 @@ impl StaticMeshPacketPhases<'_, '_> {
         sources: impl IntoIterator<Item = (
             MainEntity, Option<AssetId<Mesh>>, AssetId<StandardMaterial>, u32,
         )>,
+        work_items: &mut Vec<StaticMeshStockWorkItem>,
     ) -> Option<StaticMeshSourceReceipt> {
         let current = rows.primary.eyes.get(&packet.address(eye))?;
         if !current.overlap || !Arc::ptr_eq(&packet.0, &current.packet.0) {
             return None;
         }
         let mut work = StaticMeshSourceReceipt::default();
-        self.ready_for(current, rows, &packet.0.sources, sources, Some(&mut work))?;
+        self.ready_for(current, rows, &packet.0.sources, sources, Some((&mut work, work_items)))?;
         Some(work)
     }
 
@@ -897,7 +909,7 @@ impl StaticMeshPacketPhases<'_, '_> {
                 u32,
             ),
         >,
-        mut deferred_work: Option<&mut StaticMeshSourceReceipt>,
+        mut deferred_work: Option<(&mut StaticMeshSourceReceipt, &mut Vec<StaticMeshStockWorkItem>)>,
     ) -> Option<(usize, usize)> {
         let eye = current.eye;
         let visible = self.visible.get(eye).ok()?.get::<Mesh3d>()?;
@@ -1011,7 +1023,7 @@ impl StaticMeshPacketPhases<'_, '_> {
                     (false, false) => prepared_direct(self.depth_mask.get(&view)?, batch, bin, id)?,
                 }
             }
-            if let Some(work) = deferred_work.as_deref_mut() {
+            if let Some((work, items)) = &mut deferred_work {
                 if !deferred {
                     return None;
                 }
@@ -1025,10 +1037,11 @@ impl StaticMeshPacketPhases<'_, '_> {
                     effective_indices = count;
                 }
                 let phase = if opaque { 2 } else { 3 };
+                let indexed = u64::from(instances) * u64::from(effective_indices);
                 work.draws[phase] = work.draws[phase].checked_add(1)?;
                 work.instances[phase] = work.instances[phase].checked_add(u64::from(instances))?;
-                work.index_references[phase] = work.index_references[phase]
-                    .checked_add(u64::from(instances) * u64::from(effective_indices))?;
+                work.index_references[phase] = work.index_references[phase].checked_add(indexed)?;
+                items.push(StaticMeshStockWorkItem { entity: id, phase: phase - 2, indices: indexed });
             }
             count += 1;
         }

@@ -19,6 +19,7 @@ use super::forest_source::{
     CurrentForestSource, ForestPageResidual, ForestSourceCoverage, ForestSourcePartition,
 };
 
+pub(crate) mod receipts;
 pub(crate) mod scoped;
 
 #[repr(usize)]
@@ -507,6 +508,23 @@ fn charge(current: u64, bytes: u64, limit: u64) -> Option<u64> {
 }
 
 impl ForestResidualProjection {
+    pub(super) fn cpu_receipt(&self, camera: Option<Entity>) -> Option<receipts::Applied> {
+        let packet = match &self.completion {
+            ForestProjectionCompletion::Renderer(packet, _) => packet,
+            ForestProjectionCompletion::Reflected(_) => return None,
+            #[cfg(test)]
+            ForestProjectionCompletion::Test => return None,
+        };
+        let (frame, _) = packet.completed_frontier()?;
+        Some(receipts::Applied::new(
+            self.partition.parent,
+            camera?,
+            packet.generation().get(),
+            frame,
+            self.coverage,
+        ))
+    }
+
     #[cfg(test)]
     pub(super) fn test_partition(partition: Arc<ForestSourcePartition>, stream: &Stream) -> Self {
         Self {
