@@ -1,6 +1,6 @@
 //! Main and reciprocal planar views share one forest preparation window.
 
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::collections::BTreeSet;
 
 use bevy::{
     camera::{
@@ -17,7 +17,7 @@ use bevy::{
 use mundus_world::{
     Bounds, WorldError,
     hlod::{
-        HlodNode,
+        HlodLevel, HlodNode,
         selection::{HlodCoverage, HlodDistance},
     },
 };
@@ -465,6 +465,9 @@ fn advance(
 }
 
 fn union_views(scans: &[Scan; 2], retained: &[HlodNode], grant: usize) -> Vec<ForestTierRequest> {
+    use ForestDiscoveryIntent::{Current, Near, Prefetch};
+    use HlodLevel::{Cell256, Cell512, Cell1024};
+
     let mut offers = Vec::new();
     let mut seen = BTreeSet::new();
     let mut offer = |candidate: &Candidate| {
@@ -489,28 +492,42 @@ fn union_views(scans: &[Scan; 2], retained: &[HlodNode], grant: usize) -> Vec<Fo
             offer(candidate);
         }
     }
-    for intent in [
-        ForestDiscoveryIntent::Current,
-        ForestDiscoveryIntent::Near,
-        ForestDiscoveryIntent::Prefetch,
-    ] {
-        let [mut main, mut mirror] = scans.each_ref().map(|scan| {
-            let mut ordered = scan
-                .candidates
-                .iter()
-                .filter(|candidate| candidate.intent == intent)
-                .collect::<Vec<_>>();
-            ordered.sort_unstable_by(|left, right| {
-                Reverse(left.request.node.level())
-                    .cmp(&Reverse(right.request.node.level()))
-                    .then_with(|| distance_order(left, right))
-            });
-            ordered.into_iter()
-        });
+    // The worker only examines one grant-sized prefix. Interleave levels so
+    // an unaffordable second wide closure does not crowd finer work out of it.
+    let current = [
+        (Current, Cell1024),
+        (Current, Cell512),
+        (Current, Cell256),
+        (Near, Cell256),
+    ];
+    let prefetch = [
+        (Prefetch, Cell1024),
+        (Prefetch, Cell512),
+        (Prefetch, Cell256),
+    ];
+    for bands in [&current[..], &prefetch[..]] {
+        let mut ranked = bands
+            .iter()
+            .flat_map(|&(intent, level)| {
+                scans.iter().map(move |scan| {
+                    let mut ordered = scan
+                        .candidates
+                        .iter()
+                        .filter(|candidate| {
+                            candidate.intent == intent && candidate.request.node.level() == level
+                        })
+                        .collect::<Vec<_>>();
+                    ordered.sort_unstable_by(|left, right| distance_order(left, right));
+                    ordered.into_iter()
+                })
+            })
+            .collect::<Vec<_>>();
         loop {
-            let main_advanced = main.any(&mut offer);
-            let mirror_advanced = mirror.any(&mut offer);
-            if !main_advanced && !mirror_advanced {
+            let mut advanced = false;
+            for band in &mut ranked {
+                advanced |= band.any(&mut offer);
+            }
+            if !advanced {
                 break;
             }
         }
@@ -533,7 +550,7 @@ mod tests {
     use mundus_world::{
         PlacementPageId,
         hlod::{
-            HlodLevel::{self, Cell256, Cell512, Cell1024},
+            HlodLevel::{Cell256, Cell512, Cell1024},
             HlodRequest,
             selection::{HlodDistanceBand, HlodDistanceBands},
         },
@@ -594,6 +611,41 @@ mod tests {
                 prefetch.request
             ]
         );
+    }
+
+    #[test]
+    fn dense_far_station_offers_all_affordable_current_widths() {
+        let far = (0..46).map(|i| candidate(Cell1024, 30 + i, Current, 4100. + i as f64));
+        let middle = (0..32).map(|i| candidate(Cell512, 22 + i, Current, 1600. + i as f64));
+        let local = (0..40).map(|i| candidate(Cell256, 2 + i, Current, 700. + i as f64));
+        let near = (0..7).map(|i| candidate(Cell256, -i, Near, 250. + i as f64));
+        let scans = [
+            Scan {
+                candidates: far.chain(middle).chain(local).chain(near).collect(),
+                ..default()
+            },
+            Scan::default(),
+        ];
+
+        let offers = union_views(&scans, &[], 32);
+        assert_eq!(offers.len(), 32);
+        assert_eq!(
+            &offers[..4],
+            &[
+                candidate(Cell1024, 30, Current, 4100.).request,
+                candidate(Cell512, 22, Current, 1600.).request,
+                candidate(Cell256, 2, Current, 700.).request,
+                candidate(Cell256, 0, Near, 250.).request,
+            ],
+        );
+        // These disjoint footprints need 21 + 5 + 1 + 1 dependencies,
+        // leaving four slots under the same grant for other affordable work.
+        assert!(
+            offers[2..4]
+                .iter()
+                .all(|leaf| leaf.node.parent() != Some(offers[1].node))
+        );
+        assert_ne!(offers[1].node.parent(), Some(offers[0].node));
     }
 
     #[test]
