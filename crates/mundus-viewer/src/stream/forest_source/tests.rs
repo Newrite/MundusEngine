@@ -365,6 +365,40 @@ fn checked_primary_source_uses_only_residual_rows_and_exact_current_roots() {
 }
 
 #[test]
+fn held_pose_rebuilds_primary_demand_when_residual_is_admitted_or_withdrawn() {
+    use crate::stream::PlacementDemand;
+    use crate::stream::forest_projection::ForestResidualProjection;
+    use crate::texture::TextureView;
+
+    let mut fixture = Fixture::new();
+    fixture.publish();
+    let packet = fixture.packet(&fixture.bases);
+    let mut build = fixture
+        .begin(packet, ForestSourceCoverage::Parent, 4)
+        .unwrap();
+    build.advance(fixture.stream(), REQUEST, 4).unwrap();
+    let partition = build
+        .finish(fixture.stream(), REQUEST)
+        .unwrap()
+        .partition
+        .unwrap();
+    let stream = fixture.stream();
+    let projection = ForestResidualProjection::test_partition(Arc::new(partition), stream);
+    let space = fixture.source.space().id.as_str();
+    let main = TextureView::main(Transform::from_xyz(20., 1., 30.), UVec2::new(900, 600));
+    let mut demand = PlacementDemand::default();
+    assert!(demand.collect(stream, space, &main, None, false, None));
+    let original = demand.main_revision;
+    assert!(demand.collect_scoped(stream, space, &main, None, false, None, Some(&projection)));
+    assert_eq!(demand.main_revision, original + 1);
+    assert!(!demand.collect_scoped(stream, space, &main, None, false, None, Some(&projection)));
+    assert_eq!(demand.main_revision, original + 1);
+    demand.restore_forest_source(stream);
+    assert_eq!(demand.main_revision, original + 2);
+    assert!(demand.forest.is_none());
+}
+
+#[test]
 fn mixed_child_batch_blocks_the_whole_frontier_and_eviction_revokes_it() {
     let mut fixture = Fixture::new();
     fixture.publish();

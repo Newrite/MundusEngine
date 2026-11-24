@@ -349,7 +349,6 @@ impl ForestSourcePartitionBuild {
         let plan = ForestSourcePartition {
             owner: self.owner,
             packet: Arc::downgrade(&self.packet),
-            generation: Arc::new(()),
             parent: self.packet.parent(),
             identity: identity(&self.packet),
             coverage: self.coverage,
@@ -535,7 +534,6 @@ impl ForestResidualGroup {
 pub(crate) struct ForestSourcePartition {
     owner: ForestSourceOwner,
     packet: Weak<NodePacket>,
-    generation: Arc<()>,
     pub parent: HlodNode,
     pub identity: NodePacketIdentity,
     pub coverage: ForestSourceCoverage,
@@ -543,10 +541,6 @@ pub(crate) struct ForestSourcePartition {
 }
 
 impl ForestSourcePartition {
-    pub(super) fn generation(&self) -> &Arc<()> {
-        &self.generation
-    }
-
     /// Revalidate page-generation anchors without visiting placement rows or draws.
     pub(crate) fn is_current(&self, stream: &Stream, current: HlodRequest) -> bool {
         self.published(stream, current).is_some()
@@ -618,6 +612,15 @@ impl ForestSourcePartition {
         Some(&self.pages[slot].partition.as_ref()?.residual)
     }
 
+    pub(super) fn page_at(&self, id: PlacementPageId, root: Entity) -> Option<&ForestPageResidual> {
+        let slot = self.pages.binary_search_by_key(&id, |page| page.id).ok()?;
+        let page = &self.pages[slot];
+        if page.root != root {
+            return None;
+        }
+        Some(&page.partition.as_ref()?.residual)
+    }
+
     /// Check the owning room and all published page roots once for this Update.
     pub(super) fn current<'a>(
         &'a self,
@@ -669,6 +672,22 @@ pub(super) struct CurrentForestSource<'a> {
 }
 
 impl<'a> CurrentForestSource<'a> {
+    pub(super) fn binding_revisions(&self, stream: &Stream) -> Option<Vec<(Entity, u64)>> {
+        if !self.applies(stream) {
+            return None;
+        }
+        let room = stream.resident.get(&self.partition.owner.space)?;
+        let pages = room.pages.as_ref()?;
+        self.partition
+            .pages
+            .iter()
+            .filter(|page| page.partition.is_some())
+            .map(|page| {
+                let draws = &pages.resident.get(&page.id)?.draws;
+                (draws.root == page.root).then_some((page.root, draws.mesh_binding_revision))
+            })
+            .collect()
+    }
     pub(super) fn applies(&self, stream: &Stream) -> bool {
         self.placement_revision == stream.placement_revision
     }
@@ -686,15 +705,6 @@ impl<'a> CurrentForestSource<'a> {
 
     /// Only replacement pages under the exact checked stock root expose a residual index.
     pub(super) fn page(&self, id: PlacementPageId, root: Entity) -> Option<&'a ForestPageResidual> {
-        let slot = self
-            .partition
-            .pages
-            .binary_search_by_key(&id, |page| page.id)
-            .ok()?;
-        let page = &self.partition.pages[slot];
-        if page.root != root {
-            return None;
-        }
-        Some(&page.partition.as_ref()?.residual)
+        self.partition.page_at(id, root)
     }
 }

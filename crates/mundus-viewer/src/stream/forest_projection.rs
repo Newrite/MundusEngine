@@ -1,8 +1,9 @@
 //! Main-eye demand and the source fallback retained while its packet is selected.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
+use bevy::pbr::{StaticMeshPrimaryPacket, StaticMeshRangeFrontier};
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureId;
 use mundus_world::hlod::node_packet::NodePacket;
@@ -24,9 +25,8 @@ pub(crate) struct ForestMainCut<'a> {
     pub space: &'a str,
     pub packet: &'a Arc<NodePacket>,
     pub coverage: ForestSourceCoverage,
-    /// Revision of the actual published source bindings, owned by the binding
-    /// system. It must change when any covered Mesh3d binding changes.
-    pub source_binding_revision: u64,
+    pub renderer_packet: &'a StaticMeshPrimaryPacket,
+    pub renderer_frontier: StaticMeshRangeFrontier,
 }
 
 pub(crate) struct ForestStandbyGrant {
@@ -54,12 +54,7 @@ struct MaterialStandby {
 
 /// Exact source bindings certified at handover. Strong handles keep the
 /// admitted allocations alive until the owner releases the scope.
-pub(crate) struct ForestSourceStandby {
-    partition: Weak<()>,
-    eye: Entity,
-    room: Entity,
-    coverage: ForestSourceCoverage,
-    source_binding_revision: u64,
+struct ForestSourceStandby {
     meshes: BTreeMap<usize, MeshStandby>,
     textures: BTreeMap<usize, TextureStandby>,
     materials: BTreeMap<AssetId<StandardMaterial>, MaterialStandby>,
@@ -67,37 +62,173 @@ pub(crate) struct ForestSourceStandby {
     retained_bytes: u64,
 }
 
-pub(crate) enum ForestMainProjection<'a> {
-    Source,
-    Residual(ForestResidualProjection<'a>),
+#[derive(Clone)]
+pub(crate) struct ForestResidualProjection {
+    partition: Arc<ForestSourcePartition>,
+    standby: Arc<ForestSourceStandby>,
+    placement_revision: u64,
+    completion: ForestProjectionCompletion,
 }
 
-pub(crate) struct ForestResidualProjection<'a> {
-    source: CurrentForestSource<'a>,
-    standby: &'a ForestSourceStandby,
+#[derive(Clone)]
+enum ForestProjectionCompletion {
+    Renderer(StaticMeshPrimaryPacket, StaticMeshRangeFrontier),
+    #[cfg(test)]
+    Test,
+}
+
+#[derive(Default, Resource)]
+pub(crate) struct ForestProjectionCache {
+    attempted: Option<StandbyAttempt>,
+    pub(crate) current: Option<ForestResidualProjection>,
+}
+
+type TextureStamp = (AssetId<Image>, TextureId, u32);
+
+#[derive(PartialEq, Eq)]
+struct AssetStamp {
+    mesh: Option<AssetId<Mesh>>,
+    mesh_tainted: bool,
+    texture: Option<(Option<TextureStamp>, bool)>,
+}
+
+struct StandbyAttempt {
+    partition: Arc<ForestSourcePartition>,
+    eye: Entity,
+    room: Entity,
+    coverage: ForestSourceCoverage,
+    bindings: Vec<(Entity, u64)>,
+    assets: Vec<AssetStamp>,
+    reusable: Option<Arc<ForestSourceStandby>>,
+}
+
+impl ForestProjectionCache {
+    /// Called by the active primary owner only after checking the current authored
+    /// cut and its exact previously completed renderer packet.
+    pub(crate) fn select(
+        &mut self,
+        cut: &ForestMainCut<'_>,
+        partition: &Arc<ForestSourcePartition>,
+        stream: &Stream,
+        geometry: &MeshStream,
+        textures: &TextureStream,
+        materials: &Assets<StandardMaterial>,
+        slots: &ModelSlots,
+        grant: ForestStandbyGrant,
+    ) -> Option<()> {
+        if !partition.coverage.same_members(cut.coverage) {
+            return None;
+        }
+        let source = partition.current(stream, cut.packet, cut.room, cut.space)?;
+        let bindings = source.binding_revisions(stream)?;
+        let assets = cut
+            .packet
+            .buckets()
+            .iter()
+            .map(|bucket| {
+                let mesh = *slots.meshes.get(&bucket.mesh.id)?;
+                let texture = if let Some((texture, _)) = &bucket.texture {
+                    let slot = *slots.textures.get(&texture.id)?;
+                    Some((
+                        textures.confirmed_tail(slot),
+                        textures.shadow_tail_bytes_tainted(slot),
+                    ))
+                } else {
+                    None
+                };
+                Some(AssetStamp {
+                    mesh: geometry.handle(&bucket.mesh.id, geometry.coarse(mesh)),
+                    mesh_tainted: geometry.shadow_mesh_bytes_tainted(mesh),
+                    texture,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if !self.attempted.as_ref().is_some_and(|attempt| {
+            Arc::ptr_eq(&attempt.partition, partition)
+                && attempt.eye == cut.eye
+                && attempt.room == cut.room
+                && attempt.coverage == cut.coverage
+                && attempt.bindings == bindings
+                && attempt.assets == assets
+        }) {
+            let reusable = ForestSourceStandby::prepare(
+                cut, source, stream, geometry, textures, materials, slots, grant,
+            )
+            .map(Arc::new);
+            debug!(
+                scope = ?partition.parent,
+                coverage = ?cut.coverage,
+                ready = reusable.is_some(),
+                retained_bytes = reusable.as_ref().map(|hold| hold.retained_bytes),
+                "forest source standby"
+            );
+            self.attempted = Some(StandbyAttempt {
+                partition: partition.clone(),
+                eye: cut.eye,
+                room: cut.room,
+                coverage: cut.coverage,
+                bindings,
+                assets,
+                reusable,
+            });
+        }
+        let attempt = self.attempted.as_mut()?;
+        let standby = attempt.reusable.as_ref()?;
+        if !standby.is_current(geometry, textures, materials) {
+            // Retain the rejected generation key. It must not rescan the
+            // covered draws until the published bindings or asset identity moves.
+            attempt.reusable = None;
+            return None;
+        }
+        self.current = Some(ForestResidualProjection {
+            partition: partition.clone(),
+            standby: standby.clone(),
+            placement_revision: stream.placement_revision,
+            completion: ForestProjectionCompletion::Renderer(
+                cut.renderer_packet.clone(),
+                cut.renderer_frontier,
+            ),
+        });
+        Some(())
+    }
+
+    pub(crate) fn withdraw(&mut self) {
+        self.current = None;
+        self.attempted = None;
+    }
+
+    pub(crate) fn revoke_current(&mut self) {
+        self.current = None;
+        if let Some(attempt) = &mut self.attempted {
+            attempt.reusable = None;
+        }
+    }
 }
 
 /// Visits of the actual selected iterators, including each proxy texture bound.
 /// The caller owns reporting and keeps secondary consumers in their own fields.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ForestProjectionVisits {
-    pub main_demand_subjects: usize,
+    pub main_original_demand_subjects: usize,
+    pub main_residual_demand_subjects: usize,
     pub main_proxy_texture_bounds: usize,
-    pub main_binding_draws: usize,
-    pub main_color_draws: usize,
+    pub main_original_binding_draws: usize,
+    pub main_residual_binding_draws: usize,
+    pub main_original_color_draws: usize,
+    pub main_residual_color_draws: usize,
     pub reflected_demand_subjects: usize,
     pub portal_demand_subjects: usize,
     pub shared_binding_draws: usize,
-    pub shadow_draws: usize,
+    pub shadow_shared_binding_draws: usize,
 }
 
 impl ForestSourceStandby {
     /// Amortized handover work. Every covered source draw must already have
     /// its confirmed ordinary coarse mesh and exact current material tail.
     /// Independent renderer readiness still decides when to select the packet.
-    pub(crate) fn prepare(
+    fn prepare(
         cut: &ForestMainCut<'_>,
-        partition: &ForestSourcePartition,
+        source: CurrentForestSource<'_>,
         stream: &Stream,
         geometry: &MeshStream,
         textures: &TextureStream,
@@ -105,16 +236,7 @@ impl ForestSourceStandby {
         slots: &ModelSlots,
         grant: ForestStandbyGrant,
     ) -> Option<Self> {
-        if !partition.coverage.same_members(cut.coverage) {
-            return None;
-        }
-        let source = partition.current(stream, cut.packet, cut.room, cut.space)?;
         let mut out = Self {
-            partition: Arc::downgrade(partition.generation()),
-            eye: cut.eye,
-            room: cut.room,
-            coverage: cut.coverage,
-            source_binding_revision: cut.source_binding_revision,
             meshes: BTreeMap::new(),
             textures: BTreeMap::new(),
             materials: BTreeMap::new(),
@@ -133,6 +255,19 @@ impl ForestSourceStandby {
             }
             let mesh = geometry.confirmed_asset(&bucket.mesh.id, level)?;
             if draw.mesh != Some(mesh.id()) {
+                let bound_lod = draw.mesh.and_then(|id| {
+                    (0..level)
+                        .find(|&candidate| geometry.handle(&bucket.mesh.id, candidate) == Some(id))
+                });
+                if super::demand::trace_forest_visits() {
+                    info!(
+                        asset = %bucket.mesh.id,
+                        ?draw.entity,
+                        ?bound_lod,
+                        coarse_lod = level,
+                        "forest standby requires a confirmed coarse source binding"
+                    );
+                }
                 return None;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = out.meshes.entry(mesh_slot) {
@@ -230,68 +365,30 @@ impl ForestSourceStandby {
         Some(out)
     }
 
-    pub(crate) fn retained_bytes(&self) -> u64 {
-        self.retained_bytes
-    }
-
     fn is_current(
         &self,
-        cut: &ForestMainCut<'_>,
         geometry: &MeshStream,
         textures: &TextureStream,
         materials: &Assets<StandardMaterial>,
     ) -> bool {
-        self.eye == cut.eye
-            && self.room == cut.room
-            && self.coverage == cut.coverage
-            && self.source_binding_revision == cut.source_binding_revision
-            && self.meshes.iter().all(|(&slot, mesh)| {
-                !geometry.shadow_mesh_bytes_tainted(slot)
-                    && geometry
-                        .confirmed_asset(geometry.asset_name(slot), mesh.level)
-                        .is_some_and(|handle| handle.id() == mesh.handle.id())
+        self.meshes.iter().all(|(&slot, mesh)| {
+            !geometry.shadow_mesh_bytes_tainted(slot)
+                && geometry
+                    .confirmed_asset(geometry.asset_name(slot), mesh.level)
+                    .is_some_and(|handle| handle.id() == mesh.handle.id())
+        }) && self.textures.iter().all(|(&slot, texture)| {
+            !textures.shadow_tail_bytes_tainted(slot)
+                && textures.confirmed_tail(slot)
+                    == Some((texture.handle.id(), texture.physical, texture.mip))
+        }) && self.materials.iter().all(|(&id, expected)| {
+            materials.get(id).is_some_and(|material| {
+                material.alpha_mode == expected.alpha
+                    && material.base_color_texture.as_ref().map(Handle::id)
+                        == expected
+                            .texture
+                            .map(|slot| self.textures[&slot].handle.id())
             })
-            && self.textures.iter().all(|(&slot, texture)| {
-                !textures.shadow_tail_bytes_tainted(slot)
-                    && textures.confirmed_tail(slot)
-                        == Some((texture.handle.id(), texture.physical, texture.mip))
-            })
-            && self.materials.iter().all(|(&id, expected)| {
-                materials.get(id).is_some_and(|material| {
-                    material.alpha_mode == expected.alpha
-                        && material.base_color_texture.as_ref().map(Handle::id)
-                            == expected
-                                .texture
-                                .map(|slot| self.textures[&slot].handle.id())
-                })
-            })
-    }
-
-    /// The caller first checks the current packet/eye selection and current renderer
-    /// admission. A completed earlier frontier is advisory. Source readiness must
-    /// survive an immediate paint back to stock independently of that receipt.
-    pub(crate) fn projection<'a>(
-        &'a self,
-        cut: &ForestMainCut<'_>,
-        partition: &'a ForestSourcePartition,
-        stream: &Stream,
-        geometry: &MeshStream,
-        textures: &TextureStream,
-        materials: &Assets<StandardMaterial>,
-    ) -> ForestMainProjection<'a> {
-        if self.partition.as_ptr() != Arc::as_ptr(partition.generation())
-            || !self.is_current(cut, geometry, textures, materials)
-            || !partition.coverage.same_members(cut.coverage)
-        {
-            return ForestMainProjection::Source;
-        }
-        match partition.current(stream, cut.packet, cut.room, cut.space) {
-            Some(source) => ForestMainProjection::Residual(ForestResidualProjection {
-                source,
-                standby: self,
-            }),
-            None => ForestMainProjection::Source,
-        }
+        })
     }
 }
 
@@ -299,15 +396,52 @@ fn charge(current: u64, bytes: u64, limit: u64) -> Option<u64> {
     current.checked_add(bytes).filter(|&next| next <= limit)
 }
 
-impl ForestResidualProjection<'_> {
+impl ForestResidualProjection {
+    #[cfg(test)]
+    pub(super) fn test_partition(partition: Arc<ForestSourcePartition>, stream: &Stream) -> Self {
+        Self {
+            partition,
+            standby: Arc::new(ForestSourceStandby {
+                meshes: BTreeMap::new(),
+                textures: BTreeMap::new(),
+                materials: BTreeMap::new(),
+                proxy_textures: Vec::new(),
+                retained_bytes: 0,
+            }),
+            placement_revision: stream.placement_revision,
+            completion: ForestProjectionCompletion::Test,
+        }
+    }
+
     pub(crate) fn applies(&self, stream: &Stream) -> bool {
-        self.source.applies(stream)
+        self.placement_revision == stream.placement_revision
+            && match &self.completion {
+                ForestProjectionCompletion::Renderer(packet, frontier) => packet
+                    .completed_frontier()
+                    .is_some_and(|(_, completed)| completed == *frontier),
+                #[cfg(test)]
+                ForestProjectionCompletion::Test => true,
+            }
+    }
+
+    pub(super) fn same_coverage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.partition, &other.partition) && Arc::ptr_eq(&self.standby, &other.standby)
+    }
+
+    pub(crate) fn backing_is_current(
+        &self,
+        stream: &Stream,
+        geometry: &MeshStream,
+        textures: &TextureStream,
+        materials: &Assets<StandardMaterial>,
+    ) -> bool {
+        self.applies(stream) && self.standby.is_current(geometry, textures, materials)
     }
 
     /// Only main-eye code uses this result. The stock full index/draw list
     /// remains available for other consumers and for pages outside the scope.
     pub(crate) fn page(&self, id: PlacementPageId, root: Entity) -> Option<&ForestPageResidual> {
-        self.source.page(id, root)
+        self.partition.page_at(id, root)
     }
 
     /// Merge these slots into the existing main coarse-presence floor.

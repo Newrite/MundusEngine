@@ -1,6 +1,7 @@
 //! One normal player-eye forest frontier backed by the current packed placement source.
 
 mod reflection;
+mod sparse;
 mod upper;
 
 use std::{
@@ -241,7 +242,7 @@ enum Partition {
     Idle,
     Building(ForestSourcePartitionBuild),
     Ready {
-        proof: ForestSourcePartition,
+        proof: Arc<ForestSourcePartition>,
         entities: Box<[Entity]>,
     },
     Blocked,
@@ -313,7 +314,7 @@ impl Node {
                                 .replaced_draws(stream, input.request)
                                 .map(|draws| draws.map(|draw| draw.entity).collect())
                         {
-                            self.source = Partition::Ready { proof, entities };
+                            self.source = Partition::Ready { proof: Arc::new(proof), entities };
                         }
                     }
                     Err(error) => {
@@ -488,6 +489,7 @@ pub(crate) fn install(app: &mut App, steady_deferred: bool) {
     if steady_deferred {
         if install_static_mesh_primary_steady(app) {
             app.add_systems(PostUpdate, issue_steady_intent.in_set(RequestStaticMeshPrimary));
+            sparse::install(app);
         } else {
             warn!("forest primary deferred lease unavailable, using overlap");
         }

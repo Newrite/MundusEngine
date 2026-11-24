@@ -1,8 +1,13 @@
+use super::forest_projection::{
+    ForestProjectionCache, ForestProjectionVisits, ForestResidualProjection,
+};
 use super::{PlacementIndex, Stream};
 use crate::{Pilot, render::Surface, texture::TextureView, transform};
+use bevy::diagnostic::FrameCount;
 use bevy::{prelude::*, window::PrimaryWindow};
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 /// One high-water mark per view. Mesh presence at zero pixels pins the room's coarse tier.
 #[derive(Default)]
@@ -50,6 +55,9 @@ pub(crate) struct PlacementDemand {
     pub meshes: HashMap<usize, ViewPixels>,
     pub spatial_meshes: HashSet<usize>,
     previous: DemandInputs,
+    pub(super) forest: Option<ForestResidualProjection>,
+    pub(super) visits: ForestProjectionVisits,
+    pub(super) application_frame: u32,
     pub(crate) revision: u64,
     pub(super) main_revision: u64,
     main_volume: Option<crate::texture::CullingVolume>,
@@ -112,6 +120,18 @@ impl PlacementDemand {
             .map(crate::texture::CullingVolume::eye_position)
     }
 
+    pub(super) fn uses_secondary_geometry(&self, space: &str, shadows: bool) -> bool {
+        shadows
+            || (self.previous.main_space == space && self.previous.mirror.is_some())
+            || (self.previous.active
+                && self.previous.portal_space == space
+                && self
+                    .previous
+                    .portal
+                    .as_ref()
+                    .is_some_and(|view| !view.prefetch))
+    }
+
     pub(super) fn draw_pixels(
         &self,
         space: &str,
@@ -171,7 +191,9 @@ impl PlacementDemand {
         view: &TextureView,
         owner: DemandView,
         meshes: bool,
-    ) {
+    ) -> usize {
+        let trace = trace_forest_visits();
+        let mut visits = 0;
         let volume = view.culling_volume();
         for group in &index.groups {
             let mesh = group.mesh.filter(|_| meshes);
@@ -182,7 +204,10 @@ impl PlacementDemand {
             let Some(floor) = texture_floor.into_iter().chain(mesh_floor).min() else {
                 continue;
             };
-            let pixels = index.maximum(group, volume.as_ref(), floor, |bounds| view.pixels(bounds));
+            let pixels = index.maximum(group, volume.as_ref(), floor, |bounds| {
+                visits += usize::from(trace);
+                view.pixels(bounds)
+            });
             if pixels == floor {
                 continue;
             }
@@ -193,8 +218,10 @@ impl PlacementDemand {
                 self.meshes.entry(slot).or_default().add(owner, pixels);
             }
         }
+        visits
     }
 
+    #[cfg(test)]
     pub(super) fn collect(
         &mut self,
         stream: &Stream,
@@ -204,16 +231,45 @@ impl PlacementDemand {
         active: bool,
         mirror: Option<&TextureView>,
     ) -> bool {
-        let main_changed =
-            self.previous.main_space != main_space || self.previous.main.as_ref() != Some(main);
-        if !self.previous.update(
+        self.collect_scoped(stream, main_space, main, portal, active, mirror, None)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the existing views plus an optional owned primary cut"
+    )]
+    pub(super) fn collect_scoped(
+        &mut self,
+        stream: &Stream,
+        main_space: &str,
+        main: &TextureView,
+        portal: Option<(&str, &TextureView)>,
+        active: bool,
+        mirror: Option<&TextureView>,
+        forest: Option<&ForestResidualProjection>,
+    ) -> bool {
+        self.visits = ForestProjectionVisits::default();
+        let forest = forest.filter(|cut| cut.applies(stream));
+        let forest_changed = match (&self.forest, forest) {
+            (None, None) => false,
+            (Some(old), Some(new)) => !old.same_coverage(new),
+            _ => true,
+        };
+        let main_changed = forest_changed
+            || self.previous.main_space != main_space
+            || self.previous.main.as_ref() != Some(main);
+        let input_changed = self.previous.update(
             stream.placement_revision,
             main_space,
             main,
             portal,
             active,
             mirror,
-        ) {
+        );
+        // Keep the current renderer receipt even when the projection cut itself
+        // is identical, e.g. while adding an unused tier to the same cover.
+        self.forest = forest.cloned();
+        if !input_changed && !forest_changed {
             return false;
         }
         #[cfg(feature = "tracy")]
@@ -228,6 +284,20 @@ impl PlacementDemand {
             self.mirror_volume = mirror.and_then(TextureView::culling_volume);
             self.portal_volume = portal.and_then(|(_, view)| view.culling_volume());
         }
+        if let Some(forest) = forest {
+            for slot in forest.coarse_meshes() {
+                self.meshes
+                    .entry(slot)
+                    .or_default()
+                    .add(DemandView::Main, 0);
+            }
+            forest.project_textures(main, &mut self.visits, |slot, pixels| {
+                self.textures
+                    .entry(slot)
+                    .or_default()
+                    .add(DemandView::Main, pixels);
+            });
+        }
         for (space, room) in &stream.resident {
             let is_main = space == main_space;
             let owner = if is_main {
@@ -235,7 +305,12 @@ impl PlacementDemand {
             } else {
                 DemandView::Portal
             };
-            for draws in room.draw_sets() {
+            let pages = room
+                .pages
+                .iter()
+                .flat_map(|p| p.resident.iter())
+                .map(|(&id, page)| (Some(id), &page.draws));
+            for (page, draws) in std::iter::once((None, &room.placements)).chain(pages) {
                 for (&slot, group) in &draws.mesh_groups {
                     self.meshes.entry(slot).or_default().add(owner, 0);
                     if group.spatial_count > 0 {
@@ -243,14 +318,22 @@ impl PlacementDemand {
                     }
                 }
                 if is_main {
-                    self.project(&draws.index, main, DemandView::Main, true);
+                    let residual = page.and_then(|id| forest?.page(id, draws.root));
+                    let projection = residual.map_or(&draws.index, |page| &page.index);
+                    let visits = self.project(projection, main, DemandView::Main, true);
+                    if residual.is_some() {
+                        self.visits.main_residual_demand_subjects += visits;
+                    } else {
+                        self.visits.main_original_demand_subjects += visits;
+                    }
                     if let Some(view) = mirror {
                         let owner = if stream.planar_lods {
                             DemandView::Reflected
                         } else {
                             DemandView::Main
                         };
-                        self.project(&draws.index, view, owner, true);
+                        let visits = self.project(&draws.index, view, owner, true);
+                        self.visits.reflected_demand_subjects += visits;
                     }
                 }
                 if let Some((target, view)) = portal
@@ -264,13 +347,52 @@ impl PlacementDemand {
                                 .add(DemandView::Portal, 1);
                         }
                     } else {
-                        self.project(&draws.index, view, DemandView::Portal, active && !is_main);
+                        let visits = self.project(
+                            &draws.index,
+                            view,
+                            DemandView::Portal,
+                            active && !is_main,
+                        );
+                        self.visits.portal_demand_subjects += visits;
                     }
                 }
             }
         }
         true
     }
+
+    pub(crate) fn restore_forest_source(&mut self, stream: &Stream) {
+        if self.forest.is_none() {
+            return;
+        }
+        let Some(main) = self.previous.main.clone() else {
+            return;
+        };
+        let main_space = self.previous.main_space.clone();
+        let portal_space = self.previous.portal_space.clone();
+        let portal = self.previous.portal.clone();
+        let mirror = self.previous.mirror.clone();
+        let earlier = self.visits;
+        self.collect_scoped(
+            stream,
+            &main_space,
+            &main,
+            portal.as_ref().map(|view| (portal_space.as_str(), view)),
+            self.previous.active,
+            mirror.as_ref(),
+            None,
+        );
+        self.visits.main_original_demand_subjects += earlier.main_original_demand_subjects;
+        self.visits.main_residual_demand_subjects += earlier.main_residual_demand_subjects;
+        self.visits.main_proxy_texture_bounds += earlier.main_proxy_texture_bounds;
+        self.visits.reflected_demand_subjects += earlier.reflected_demand_subjects;
+        self.visits.portal_demand_subjects += earlier.portal_demand_subjects;
+    }
+}
+
+pub(super) fn trace_forest_visits() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MUNDUS_FOREST_MAIN_RECEIPTS").as_deref() == Ok("1"))
 }
 
 pub(crate) fn update_placement_demand(
@@ -279,6 +401,8 @@ pub(crate) fn update_placement_demand(
     surface: Res<Surface>,
     window: Single<&Window, With<PrimaryWindow>>,
     mirror: Option<Res<crate::render::water::Mirror>>,
+    forest: Option<Res<ForestProjectionCache>>,
+    frame: Res<FrameCount>,
     mut demand: ResMut<PlacementDemand>,
 ) {
     #[cfg(feature = "tracy")]
@@ -288,7 +412,8 @@ pub(crate) fn update_placement_demand(
         .texture_view
         .as_ref()
         .map(|(name, view)| (name.as_str(), view));
-    demand.collect(
+    demand.application_frame = frame.0;
+    demand.collect_scoped(
         &stream,
         &pilot.space,
         &main,
@@ -297,6 +422,7 @@ pub(crate) fn update_placement_demand(
         mirror
             .as_deref()
             .and_then(crate::render::water::Mirror::demand),
+        forest.as_ref().and_then(|cache| cache.current.as_ref()),
     );
 }
 
