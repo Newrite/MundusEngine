@@ -1097,7 +1097,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let restored_atlas = match cooked_restore
         .map(|(config, upload, c2)| {
             let index = app.world().resource::<SceneIndex>().0.clone();
-            render::shadow_lod::tile_restore::install(&mut app, config, upload, c2, &vfs, &index)
+            render::shadow_lod::tile_restore::install(
+                &mut app, config, upload, c2, &vfs, &index, !verify_restored_atlas,
+            )
         })
         .transpose()
     {

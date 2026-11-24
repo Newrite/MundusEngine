@@ -1,12 +1,25 @@
 use std::{
     io,
     num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
 };
 
 use mundus_vfs::Vfs;
 use serde::{Deserialize, Serialize};
 
 use crate::{PlacementResolveBudget, Record, WorldError, decode, invalid, resource_validation};
+
+impl super::PlacementPages {
+    /// A reopened reader of the same immutable authored and effective page data.
+    pub fn shares_packed_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.world, &other.world)
+            && self.space_slot == other.space_slot
+            && self.index_fingerprint == other.index_fingerprint
+            && self.private_environment == other.private_environment
+            && self.assets.shares_packed_snapshot(&other.assets)
+            && self.bodies.shares_packed_snapshot(&other.bodies)
+    }
+}
 
 /// Authored limits for resolving immutable packed placement authority.
 #[derive(Debug, Deserialize, Serialize)]

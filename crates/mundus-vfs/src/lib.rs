@@ -272,6 +272,18 @@ impl Vfs {
                 .all(|mount| matches!(mount.backend.as_ref(), Backend::Packed(_)))
     }
 
+    /// Both readers use the same immutable catalogs, including private overlays and precedence.
+    pub fn shares_packed_snapshot(&self, other: &Self) -> bool {
+        self.authored_mounts == other.authored_mounts
+            && self.mounts.len() == other.mounts.len()
+            && self.is_packed_snapshot()
+            && self
+                .mounts
+                .iter()
+                .zip(&other.mounts)
+                .all(|(a, b)| Arc::ptr_eq(&a.backend, &b.backend))
+    }
+
     /// Binds derived data to the authored packed catalogs in mount order.
     /// Certified private mounts and entries under `derived_prefix` add no
     /// source identity. Mutable loose mounts have no stamp.
