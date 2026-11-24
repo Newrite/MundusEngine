@@ -75,7 +75,7 @@ pub(crate) mod placement_page_tests;
 mod placement_pages;
 pub(crate) mod ray_draws;
 mod spatial;
-use draw_lod::{DrawLodTrace, SpatialDraw};
+use draw_lod::{DrawLodTrace, ForestSingletonLods, SpatialDraw};
 pub(crate) use placement_pages::{
     CertifiedPackedShadowDraw, CookedShadowLease, CookedShadowMember, CookedShadowPages,
     PackedShadowProofBudget, RayPageSet,
@@ -437,6 +437,7 @@ struct MeshGroup {
     main_visual: Option<MainVisualLods>,
     main_view_revision: Option<u64>,
     forest_residual_only: bool,
+    forest_singletons: Option<Box<ForestSingletonLods>>,
     // Placements using the shared handle. Each spatial batch owns its member list.
     members: Vec<usize>,
     bound: Option<AssetId<Mesh>>,
@@ -1809,6 +1810,47 @@ fn bind_draw_geometry(
         let shared_scope_changed = group.forest_residual_only != residual_only;
         group.forest_residual_only = residual_only;
         let id = mesh.id();
+        if let Some(bands) = geometry.forest_distance_bands(slot) {
+            if group.bound.is_none() && group.forest_singletons.is_none() {
+                group.forest_singletons =
+                    ForestSingletonLods::new(group.members.iter().filter_map(|&index| {
+                        let member = &room.mesh_placements[index];
+                        let is_batch = member
+                            .draw
+                            .checked_sub(room.static_draws.start)
+                            .is_some_and(|index| index < room.static_draws.counts.len());
+                        if is_batch || !geometry.allows_forest_singleton(&member.record) {
+                            return None;
+                        }
+                        commands
+                            .entity(room.assets[member.draw].0)
+                            .insert(bevy::pbr::MainViewSingletonLod);
+                        Some((member.draw, member.ordinal))
+                    }));
+            }
+            if let Some(singletons) = &mut group.forest_singletons {
+                let visited = singletons.bind(
+                    slot,
+                    tier,
+                    id,
+                    bands,
+                    main_space,
+                    residual.map(|_| remaining.map_or(&[][..], |group| group.nonspatial())),
+                    &room.assets,
+                    &room.index,
+                    geometry,
+                    projected,
+                    commands,
+                );
+                if trace_visits {
+                    if residual.is_some() {
+                        visits.main_residual_color_draws += visited;
+                    } else {
+                        visits.main_original_color_draws += visited;
+                    }
+                }
+            }
+        }
         let choices = (group.spatial_count > 0).then(|| geometry.spatial_lods(slot));
         if let Some(choices) = choices {
             let available = choices.handles();

@@ -289,8 +289,12 @@ impl PlacementDemand {
     }
 
     pub(super) fn main_draw_pixels(&self, draw: &super::SpatialDraw) -> u32 {
+        self.main_bounds_pixels(draw.bounds, draw.widths, draw.diameter)
+    }
+
+    pub(super) fn main_bounds_pixels(&self, bounds: [Vec3; 2], widths: Vec3, diameter: f64) -> u32 {
         self.main_volume.as_ref().map_or(u32::MAX, |volume| {
-            volume.color_draw_pixels(draw.bounds, draw.widths, draw.diameter)
+            volume.color_draw_pixels(bounds, widths, diameter)
         })
     }
 

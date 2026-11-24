@@ -1,10 +1,136 @@
-use crate::geometry::{MeshStream, handle_text};
+use crate::geometry::{
+    ForestDistanceBands, MainDetailLod, MainVisualLods, MeshStream, Tier, handle_text,
+};
 use bevy::{camera::primitives::Aabb, prelude::*};
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
     path::Path,
 };
+
+use super::{DrawAsset, PlacementDemand, PlacementIndex};
+
+pub(super) struct ForestSingletonLods {
+    draws: Box<[ForestSingleton]>,
+    previous: Option<ForestSingletonBinding>,
+    savings: u64,
+}
+
+struct ForestSingleton {
+    draw: usize,
+    ordinal: usize,
+    alternative: Option<(AssetId<Mesh>, AssetId<Mesh>)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ForestSingletonBinding {
+    source: Tier,
+    mesh: AssetId<Mesh>,
+    visual: Option<MainVisualLods>,
+    middle: Option<MainDetailLod>,
+    main_revision: Option<u64>,
+}
+
+impl ForestSingletonLods {
+    pub(super) fn new(draws: impl Iterator<Item = (usize, usize)>) -> Option<Box<Self>> {
+        let mut draws: Vec<_> = draws
+            .map(|(draw, ordinal)| ForestSingleton {
+                draw,
+                ordinal,
+                alternative: None,
+            })
+            .collect();
+        if draws.is_empty() {
+            return None;
+        }
+        draws.sort_unstable_by_key(|singleton| singleton.draw);
+        Some(Box::new(Self {
+            draws: draws.into_boxed_slice(),
+            previous: None,
+            savings: 0,
+        }))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared page draw and view bindings"
+    )]
+    pub(super) fn bind(
+        &mut self,
+        slot: usize,
+        source: Tier,
+        mesh: AssetId<Mesh>,
+        bands: ForestDistanceBands,
+        main: bool,
+        remaining: Option<&[usize]>,
+        assets: &[DrawAsset],
+        index: &PlacementIndex,
+        geometry: &mut MeshStream,
+        projected: &PlacementDemand,
+        commands: &mut Commands,
+    ) -> usize {
+        let choices = geometry.spatial_lods(slot);
+        let middle = main.then(|| geometry.main_detail_lod(slot)).flatten();
+        let visual = main.then(|| geometry.main_visual_lods(&choices)).flatten();
+        let binding = ForestSingletonBinding {
+            source,
+            mesh,
+            visual,
+            middle,
+            main_revision: main.then_some(projected.main_revision),
+        };
+        let mut visits = 0;
+        if self.previous.as_ref() != Some(&binding) {
+            let mut savings = 0u64;
+            let eye = main.then(|| projected.main_eye_position()).flatten();
+            let mut select = |singleton: &mut ForestSingleton| {
+                visits += usize::from(main);
+                let (entity, _, material) = assets[singleton.draw];
+                let bounds = index.subject(singleton.ordinal).bounds.world_bounds();
+                let widths = bounds[1] - bounds[0];
+                let (replacement, work) = visual.zip(eye).map_or((None, 0), |(visual, eye)| {
+                    if projected.main_bounds_pixels(bounds, widths, widths.as_dvec3().length()) == 0
+                    {
+                        return (None, 0);
+                    }
+                    let level = bands.level(eye, bounds);
+                    geometry.main_forest_choice(visual, &choices, middle, source, level, 1)
+                });
+                savings = savings.saturating_add(work);
+                let next = replacement.map(|target| (mesh, target));
+                if next != singleton.alternative {
+                    let mut commands = commands.entity(entity);
+                    if let Some((source, target)) = next {
+                        commands.insert(bevy::pbr::MainViewMeshLod::for_singleton(
+                            source, target, material,
+                        ));
+                    } else {
+                        commands.remove::<bevy::pbr::MainViewMeshLod>();
+                    }
+                    singleton.alternative = next;
+                }
+            };
+            if let Some(remaining) = remaining {
+                for &draw in remaining {
+                    if let Ok(index) = self.draws.binary_search_by_key(&draw, |single| single.draw)
+                    {
+                        select(&mut self.draws[index]);
+                    }
+                }
+            } else {
+                for singleton in self.draws.iter_mut() {
+                    select(singleton);
+                }
+            }
+            self.previous = Some(binding);
+            self.savings = savings;
+        }
+        if let Some(middle) = middle {
+            geometry.request_main_detail(middle.tier, self.savings);
+        }
+        visits
+    }
+}
 
 pub(super) struct SpatialDraw {
     pub bounds: [Vec3; 2],

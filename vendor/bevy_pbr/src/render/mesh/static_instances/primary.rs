@@ -1032,16 +1032,28 @@ impl StaticMeshPacketPhases<'_, '_> {
                     return None;
                 }
                 let mut effective = (mesh, indices);
-                if static_group {
-                    let main = if self.main_lod_views.contains(eye) {
+                let main = self
+                    .main_lod_views
+                    .contains(eye)
+                    .then(|| {
                         self.main_lods
                             .get(visible.entities_cpu_culling[visible_index].0)
                             .ok()
-                            .filter(|lod| lod.0.current(id, mesh, rows))
-                    } else {
-                        None
-                    };
-                    let planar = self.planar_lods.as_deref()
+                            .filter(|lod| {
+                                if static_group {
+                                    lod.0.current(id, mesh, rows)
+                                } else {
+                                    self.mesh_instances
+                                        .render_mesh_queue_data(id)
+                                        .is_some_and(|mesh| mesh.main_view_singleton_lod())
+                                        && lod.singleton_current(mesh, Some(material.untyped()))
+                                }
+                            })
+                    })
+                    .flatten();
+                let planar = if static_group {
+                    self.planar_lods
+                        .as_deref()
                         .and_then(|planar| {
                             if opaque {
                                 planar.phase::<Opaque3dDeferred>(eye)
@@ -1049,12 +1061,18 @@ impl StaticMeshPacketPhases<'_, '_> {
                                 planar.phase::<AlphaMask3dDeferred>(eye)
                             }
                         })
-                        .and_then(|phase| phase.choice(id));
-                    if let Some(alternate) = DrawMesh::color_geometry_override(
-                        mesh, main, planar, &self.meshes, &self.allocator,
-                    ) {
-                        effective = (alternate.id, checked_index_count(&alternate)?);
-                    }
+                        .and_then(|phase| phase.choice(id))
+                } else {
+                    None
+                };
+                if let Some(alternate) = DrawMesh::color_geometry_override(
+                    mesh,
+                    main,
+                    planar,
+                    &self.meshes,
+                    &self.allocator,
+                ) {
+                    effective = (alternate.id, checked_index_count(&alternate)?);
                 }
                 let (effective_mesh, effective_indices) = effective;
                 let phase = if opaque { 2 } else { 3 };

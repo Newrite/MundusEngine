@@ -1345,13 +1345,18 @@ pub fn queue_prepass_material_meshes(
     mut alpha_mask_prepass_render_phases: ResMut<ViewBinnedRenderPhases<AlphaMask3dPrepass>>,
     mut opaque_deferred_render_phases: ResMut<ViewBinnedRenderPhases<Opaque3dDeferred>>,
     mut alpha_mask_deferred_render_phases: ResMut<ViewBinnedRenderPhases<AlphaMask3dDeferred>>,
-    views: Query<(&ExtractedView, &RenderVisibleEntities)>,
+    views: Query<(
+        &ExtractedView,
+        &RenderVisibleEntities,
+        Has<crate::MainViewMeshLodCamera>,
+        Has<bevy_render::view::NoIndirectDrawing>,
+    )>,
     specialized_material_pipeline_cache: Res<SpecializedPrepassMaterialPipelineCache>,
     mut pending_prepass_mesh_material_queues: ResMut<PendingPrepassMeshMaterialQueues>,
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
-    for (extracted_view, visible_entities) in &views {
+    for (extracted_view, visible_entities, main_lod, direct) in &views {
         let (
             mut opaque_phase,
             mut alpha_mask_phase,
@@ -1468,7 +1473,9 @@ pub fn queue_prepass_material_meshes(
                 BinnedRenderPhaseType::NonMesh
             } else {
                 BinnedRenderPhaseType::mesh(
-                    mesh_instance.should_batch() && !packet_buffers.primary_source(view, *visible_entity),
+                    mesh_instance.should_batch()
+                        && !packet_buffers.primary_source(view, *visible_entity)
+                        && !(main_lod && direct && mesh_instance.main_view_singleton_lod()),
                     &gpu_preprocessing_support,
                 )
             };
