@@ -1361,6 +1361,34 @@ where
         result.map(|_| (removed, verified && seed.peek().is_none()))
     }
 
+    /// Resolve a prepared unbatchable item in its stock direct bin. Sparse direct bins
+    /// assign consecutive GPU outputs in entity iteration order.
+    pub fn prepared_direct_unbatchable(
+        &self,
+        batch: BPI::BatchSetKey,
+        bin: BPI::BinKey,
+        main: MainEntity,
+        render: Entity,
+    ) -> Option<BPI> {
+        let group = self.unbatchable_meshes.get(&(batch.clone(), bin.clone()))?;
+        if group.entities.get(&main) != Some(&render) {
+            return None;
+        }
+        let UnbatchableBinnedEntityIndexSet::Sparse {
+            instance_range,
+            first_indirect_parameters_index: None,
+        } = &group.buffer_indices else {
+            return None;
+        };
+        let index = group.entities.keys().position(|&key| key == main)?;
+        let start = instance_range
+            .start
+            .checked_add(u32::try_from(index).ok()?)?;
+        let end = start.checked_add(1)?;
+        (end <= instance_range.end)
+            .then(|| BPI::new(batch, bin, (render, main), start..end, PhaseItemExtraIndex::None))
+    }
+
     /// A complete phase consisting of one individually prepared item. Refuses
     /// mixed, batched and custom phases without walking their contents.
     pub fn sole_unbatchable_item(&self) -> Option<BPI> {

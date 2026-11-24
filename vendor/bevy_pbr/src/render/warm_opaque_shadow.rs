@@ -78,6 +78,22 @@ impl RowInputs {
 }
 
 impl WarmOpaqueShadowDraw {
+    /// Observe only the requested stock item's prepared direct bin during warm-up.
+    pub fn capture_entity(
+        world: &World,
+        view: &ShadowOverlayView,
+        main: MainEntity,
+        render: Entity,
+        poses: Weak<[Affine3A]>,
+    ) -> Option<Self> {
+        let (batch, bin, _) = queue_item(world, view, main, render)?;
+        let item = world
+            .get_resource::<ViewBinnedRenderPhases<Shadow>>()?
+            .get(&view.retained)?
+            .prepared_direct_unbatchable(batch, bin, main, render)?;
+        Self::capture(world, view, &item, PreparedBinnedItemKind::Unbatchable, poses)
+    }
+
     /// Capture after stock preparation from an actual item in the supplied physical view.
     pub fn capture(
         world: &World,
