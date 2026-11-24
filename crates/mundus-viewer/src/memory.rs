@@ -142,7 +142,7 @@ pub(crate) fn install(app: &mut App, settings: Settings) -> (Account, Account) {
     accounts
 }
 
-pub(crate) fn install_mesh_slab_probe(app: &mut App) {
+pub(crate) fn install_mesh_budget(app: &mut App) {
     let pool = app.world().resource::<Memory>().pool.clone();
     app.sub_app_mut(RenderApp)
         .insert_resource(ManagedMeshUpload::new(Arc::new(pool)));
@@ -218,6 +218,15 @@ pub(crate) fn install_pressure_route(
         .resource::<Memory>()
         .pool
         .observe_host_activity();
+    let mut mesh_growth_boot_probe =
+        std::env::var("MUNDUS_MEMORY_MESH_GROWTH_BOOT_PROBE").as_deref() == Ok("1");
+    if mesh_growth_boot_probe {
+        app.world()
+            .resource::<Memory>()
+            .pool
+            .set_test_mesh_growth_limit(Some(0));
+        info!("memory mesh growth boot probe armed");
+    }
     let mode = if editor { "editor" } else { "game" };
     app.insert_resource(route).add_systems(
         Update,
@@ -227,6 +236,13 @@ pub(crate) fn install_pressure_route(
                stream: Res<crate::stream::Stream>,
                cameras: Query<&Camera, With<crate::render::MainEye>>,
                mut exit: MessageWriter<AppExit>| {
+            if mesh_growth_boot_probe
+                && let Some(additional_buffer_bytes) = memory.pool.test_mesh_growth_denial()
+            {
+                memory.pool.set_test_mesh_growth_limit(None);
+                mesh_growth_boot_probe = false;
+                info!(additional_buffer_bytes, "memory mesh growth boot probe opened");
+            }
             let ready = stream.ready(&pilot.space)
                 && memory.sample.is_some()
                 && cameras.iter().any(|camera| camera.is_active);

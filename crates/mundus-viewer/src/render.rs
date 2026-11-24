@@ -75,7 +75,7 @@ impl Plugin for PortalRenderer {
         embedded_asset!(app, "aperture.wesl");
         app.add_plugins(MaterialPlugin::<Aperture>::default())
             .add_systems(Startup, setup);
-        crate::memory::install_mesh_slab_probe(app);
+        crate::memory::install_mesh_budget(app);
         let render_app = app.sub_app_mut(RenderApp);
         render_app.insert_resource(bevy::pbr::ReuseStandardMaterialSpecializations);
         render_app.insert_resource(SkipUnusedSkinnedMeshBindGroups);
