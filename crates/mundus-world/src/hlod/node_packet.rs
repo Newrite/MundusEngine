@@ -387,7 +387,7 @@ fn donors_are_current<'a>(
     resolver: &DonorResolver<'_>,
     recipe: DonorRecipe<'_>,
     roster: &[DonorSelection<'a>],
-    expected: impl Iterator<Item = (&'a str, [u8; 32])>,
+    mut expected: impl Iterator<Item = (&'a str, [u8; 32])>,
 ) -> Result<bool, WorldError> {
     if roster.is_empty() {
         return Ok(true);
@@ -397,11 +397,12 @@ fn donors_are_current<'a>(
     else {
         return Ok(false);
     };
-    Ok(donors
-        .inputs()
-        .iter()
-        .map(|donor| (donor.base().id.as_str(), donor.build_fingerprint()))
-        .eq(expected))
+    let mut resolved = donors.inputs().iter();
+    Ok(expected.all(|(base, fingerprint)| {
+        resolved.next().is_some_and(|donor| {
+            donor.base().id == base && donor.build_fingerprint() == fingerprint
+        })
+    }) && resolved.next().is_none())
 }
 
 fn resolve_bindings<'a>(

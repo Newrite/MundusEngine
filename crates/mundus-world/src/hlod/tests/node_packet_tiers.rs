@@ -5,8 +5,7 @@ use super::*;
 use crate::hlod::donors::{DonorRecipe, DonorResolver};
 use crate::hlod::node_packet::codec::{NodePacketReadGrant, NodePacketSource};
 use crate::hlod::node_packet::tier::{
-    NodeTierBinding, NodeTierGrant, NodeTierInputs, NodeTierPayload, NodeTierPlan, NodeTierSlab,
-    NodeTierVariant,
+    NodeTierBinding, NodeTierGrant, NodeTierInputs, NodeTierPayload, NodeTierPlan, NodeTierVariant,
 };
 use crate::hlod::node_packet::{
     NodeChildMembership, NodePacket, NodePacketGrant, NodePacketRecipe,
