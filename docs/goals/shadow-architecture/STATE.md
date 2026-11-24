@@ -25,6 +25,15 @@ The original C3 replaced 279,897 instances and streamed five intermediate shadow
 
 The native repeat of `622628a5` confirmed that removing the readiness barrier alone leaves the expanded result unchanged. C3 took 28.299 ms p95, issued the same 210,161,940 ready static triangles and still published no shadow tier in the hold. Color refinements can fill the remaining ordinary preparation slots before the shadow scheduler runs. Move the existing bounded shadow admission after cold coverage and ahead of covered color detail. [Repeated native trace](../../../artifacts/shadow-architecture/covered-caster-prefetch/expanded/)
 
+On `83f1f75a`, both packages published five shadow LOD1 streams in the ordinary release path. Expanded published its last tier at frame 430. From frame 432 through the end of the hold, C3 issued 85,116,004 ready static triangles, including 44,820,560 under the standard alpha mask. The prior expanded pass issued 210,161,940 and 136,694,800 respectively. This reduces submitted C3 triangles by 59.5%, and masked triangles by 67.2%.
+
+| World | C2 hold p95 | C3 hold p50 | C3 hold p95 | C3 settled p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 6.517 ms | 12.709 ms | 13.554 ms | 13.528 ms |
+| Expanded | 8.465 ms | 14.170 ms | 23.031 ms | 15.362 ms |
+
+The full holds have 198 and 37 confirmed spans per cascade. The settled expanded tail has 28 confirmed spans and four workload samples. Original geometry and replaced instance counts stayed identical. C2 grew in this repeat and still needs a matched cost investigation. The change establishes that shadow admission was the expanded C3 bottleneck for the existing five tiers. It leaves the cost of distant geometry, masked fragments and cold coverage to be reduced separately. [Matched hold and settled reducer](../../../artifacts/shadow-architecture/caster-admission/comparison.json)
+
 Ordinary Bevy directional visibility scans eligible casters for each camera/sun pair. Point and spot lights walk eligible meshes for each shared light map. The page BVH already accounts for off-screen caster influence during streaming. The ordinary shadow visibility lists still assemble separately. Existing forest replacement publications and cooked C2/C3 restore authenticate distinct ownership and must remain compatible with an ordinary caster hierarchy. [Visibility dispatch](../../../vendor/bevy_light/src/lib.rs) · [Page hierarchy](../../../crates/mundus-viewer/src/stream/placement_pages/coverage.rs)
 
 Cooked C2/C3 D32 restore validates the packed caster input, sun direction, raster policy and cascade grid. Its allocation uses the current device's negotiated array-layer limit and the shared shadow account. The historical 256-layer cases remain capacity tests. The 216-layer validation used a specific resident cut and adapter grant. Dynamic geometry products need their own identity without projection or sun fields. [Atlas identity](../../../crates/mundus-world/src/shadow_atlas.rs) · [Restore admission](../../../crates/mundus-viewer/src/render/shadow_lod/tile_restore.rs)
@@ -38,4 +47,10 @@ Cooked C2/C3 D32 restore validates the packed caster input, sun direction, raste
 
 ## Next integration
 
-Repeat the expanded west hold with shadow scheduling ahead of optional color refinements. Finish the typed point/spot influence and wire the existing placement BVH to the new sparse directional consumer. Connect the automatic rigid depth products to ordinary game/editor runtime selection and native draws.
+The viewer now publishes per-eye directional cuts from the existing placement BVH. The CPU suite passed 17 targeted tests. A cooked three-page fixture matched stock C0–C3 visibility in both eyes, visited two main-eye and one reflected-eye members, skipped rejected members and retained the off-screen caster. Editor move, undo and redo withdraw stale page membership. The initial coverage is verified fixed-AABB rigid batches. [Page producer](../../../crates/mundus-viewer/src/stream/placement_pages/shadow_visibility.rs)
+
+The sun motion owner changes the actual light after its pending caster pages are ready. The current camera still advances using its active coverage. Thirteen focused CPU tests passed, including a case with pending off-screen casters. The automated flight records requested, applied and observed directions. [Flight motion witness](../../../crates/mundus-viewer/src/route/terrain_flight/sun.rs)
+
+The ordinary game and editor now request compact opaque and masked rigid streams from actual direct shadow demand. The producer certifies the streamed source tier, reuses a packed product when available and otherwise prepares the same compiler product on a worker. GPU backing is shared across physical views and charged against the existing shadow memory account. It retains existing triangle order and alpha UV0, so exact streams alone do not remove triangles. Indirect, custom and deformed shadow draws retain their existing representation. [Runtime producer](../../../crates/mundus-viewer/src/render/shadow_lod/products.rs)
+
+Run the integrated release on both Coastal packages, confirm actual compact submissions and repeat with the moving sun. Exercise the native point/spot motion fixture in game and editor. Extend hierarchical group rejection to point/spot and select coarser regional caster representations to reduce submitted triangles and masked work across the far cascades.
