@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 
 #[derive(Clone)]
@@ -8,7 +8,7 @@ pub(super) struct Pool(Arc<Ledger>);
 
 #[derive(Default)]
 struct Ledger {
-    observations: Mutex<()>,
+    observations: Mutex<Coverage>,
     limit: AtomicU64,
     hard_limit: AtomicU64,
     reserved: AtomicU64,
@@ -19,8 +19,6 @@ struct Ledger {
     replacements: AtomicU64,
     streams: [AtomicU64; 2],
     confirmed: [AtomicU64; 2],
-    coverage_needs: [AtomicU64; 2],
-    last_coverage: AtomicUsize,
     host_limit: AtomicU64,
     unified: AtomicBool,
     unified_limit: AtomicU64,
@@ -30,6 +28,18 @@ struct Ledger {
     host_retained: AtomicU64,
     host_retiring: AtomicU64,
     host_committed: AtomicU64,
+}
+
+#[derive(Default)]
+struct Coverage {
+    needs: [CoverageNeed; 2],
+    last: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CoverageNeed {
+    gpu: u64,
+    host: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -200,7 +210,7 @@ impl Pool {
 
     pub(super) fn snapshot(&self) -> PoolSnapshot {
         let state = &self.0;
-        let _observation = state.observations.lock().unwrap();
+        let coverage = state.observations.lock().unwrap();
         let texture_confirmed = state.confirmed[0].load(Relaxed);
         let mesh_confirmed = state.confirmed[1].load(Relaxed);
         PoolSnapshot {
@@ -213,25 +223,45 @@ impl Pool {
             replacements: state.replacements.load(Relaxed),
             texture: state.streams[0].load(Relaxed),
             mesh: state.streams[1].load(Relaxed),
-            texture_coverage_need: state.coverage_needs[0].load(Relaxed),
-            mesh_coverage_need: state.coverage_needs[1].load(Relaxed),
+            texture_coverage_need: coverage.needs[0].gpu,
+            mesh_coverage_need: coverage.needs[1].gpu,
             confirmed: texture_confirmed.saturating_add(mesh_confirmed),
             texture_confirmed,
             mesh_confirmed,
         }
     }
 
-    fn coverage_claim(&self) -> Option<(usize, u64)> {
-        let limit = self.limit().min(
-            self.0
-                .active_unified_limit(&self.0.unified_limit)
-                .unwrap_or(u64::MAX),
-        );
-        let last = self.0.last_coverage.load(Relaxed);
+    fn coverage_claim(&self, coverage: &Coverage) -> Option<(usize, CoverageNeed)> {
+        let last = coverage.last;
         [1 - last, last].into_iter().find_map(|owner| {
-            let bytes = self.0.coverage_needs[owner].load(Relaxed);
-            (bytes != 0 && bytes <= limit).then_some((owner, bytes))
+            let need = coverage.needs[owner];
+            self.can_request_coverage(need).then_some((owner, need))
         })
+    }
+
+    fn can_request_coverage(&self, need: CoverageNeed) -> bool {
+        let state = &self.0;
+        if need.gpu == 0 || need.gpu > self.limit() {
+            return false;
+        }
+        // Coverage may wait for the admitted worker and upload buffers to
+        // drain. Live sidecars still count toward independent host capacity.
+        let live = state
+            .host_retained
+            .load(Relaxed)
+            .saturating_sub(state.host_retiring.load(Relaxed));
+        state
+            .host_limit
+            .load(Relaxed)
+            .checked_sub(live)
+            .is_some_and(|free| need.host <= free)
+            && state
+                .active_unified_limit(&state.unified_limit)
+                .is_none_or(|limit| {
+                    need.gpu
+                        .checked_add(need.host)
+                        .is_some_and(|bytes| bytes <= limit)
+                })
     }
 }
 
@@ -249,27 +279,45 @@ impl Ledger {
 
 impl Account {
     pub(crate) fn free(&self) -> u64 {
-        self.available(self.pool.coverage_claim().map_or(0, |(_, bytes)| bytes))
+        let coverage = self.pool.0.observations.lock().unwrap();
+        self.available(
+            self.pool
+                .coverage_claim(&coverage)
+                .map_or_else(CoverageNeed::default, |(_, need)| need),
+        )
     }
 
     pub(crate) fn coverage_free(&self) -> u64 {
-        self.available(self.coverage_protection())
+        let coverage = self.pool.0.observations.lock().unwrap();
+        self.available(self.coverage_protection(self.pool.coverage_claim(&coverage)))
     }
 
-    fn available(&self, protected: u64) -> u64 {
+    fn available(&self, protected: CoverageNeed) -> u64 {
         let state = &self.pool.0;
+        let Some(host) = state
+            .host_reserved
+            .load(Relaxed)
+            .checked_add(protected.host)
+        else {
+            return 0;
+        };
+        if host > state.host_limit.load(Relaxed) {
+            return 0;
+        }
+        let unified = state
+            .active_unified_limit(&state.unified_limit)
+            .map_or(u64::MAX, |limit| limit.saturating_sub(host));
         self.pool
             .limit()
-            .min(state.unified_gpu_limit(&state.unified_limit))
-            .saturating_sub(protected)
+            .min(unified)
+            .saturating_sub(protected.gpu)
             .saturating_sub(self.pool.reserved())
     }
 
-    fn coverage_protection(&self) -> u64 {
-        self.pool
-            .coverage_claim()
+    fn coverage_protection(&self, claim: Option<(usize, CoverageNeed)>) -> CoverageNeed {
+        claim
             .filter(|&(owner, _)| owner != self.consumer as usize)
-            .map_or(0, |(_, bytes)| bytes)
+            .map_or_else(CoverageNeed::default, |(_, need)| need)
     }
 
     pub(crate) fn budget(&self) -> u64 {
@@ -301,7 +349,20 @@ impl Account {
     }
 
     pub(crate) fn set_coverage_need(&self, bytes: Option<u64>) {
-        self.pool.0.coverage_needs[self.consumer as usize].store(bytes.unwrap_or(0), Relaxed);
+        self.set_staged_coverage_need(bytes.map(|bytes| (bytes, 0)));
+    }
+
+    /// Publish the smallest essential candidate's (GPU, peak host) charge.
+    pub(crate) fn set_staged_coverage_need(&self, request: Option<(u64, u64)>) {
+        let (gpu, host) = request.unwrap_or_default();
+        self.pool.0.observations.lock().unwrap().needs[self.consumer as usize] =
+            CoverageNeed { gpu, host };
+    }
+
+    /// Check whether a candidate can request reclaim, including GPU bytes
+    /// that may become available on UMA. Final admission checks live charges.
+    pub(crate) fn can_request_coverage(&self, gpu: u64, host: u64) -> bool {
+        self.pool.can_request_coverage(CoverageNeed { gpu, host })
     }
 
     pub(crate) fn allowance(&self) -> u64 {
@@ -311,15 +372,17 @@ impl Account {
     }
 
     pub(crate) fn pressure(&self) -> u64 {
+        let coverage = self.pool.0.observations.lock().unwrap();
+        self.pressure_for(self.pool.coverage_claim(&coverage))
+    }
+
+    fn pressure_for(&self, claim: Option<(usize, CoverageNeed)>) -> u64 {
         let state = &self.pool.0;
-        let need = self.pool.coverage_claim().map_or(0, |(_, bytes)| bytes);
-        let demand = self.pool.reserved().saturating_add(need);
-        let retiring = state.retiring.load(Relaxed);
-        let replacing = state.replacement_source.load(Relaxed);
-        let gpu = demand
-            .saturating_sub(self.pool.limit())
-            .saturating_sub(retiring)
-            .saturating_sub(replacing);
+        let need = claim.map_or_else(CoverageNeed::default, |(_, need)| need);
+        let gpu_demand = u128::from(self.pool.reserved()) + u128::from(need.gpu);
+        let gpu_relief = u128::from(state.retiring.load(Relaxed))
+            + u128::from(state.replacement_source.load(Relaxed));
+        let gpu = gpu_demand.saturating_sub(u128::from(self.pool.limit()) + gpu_relief);
         // Worker and queue buffers will release on their own. Reclaim only
         // resident GPU and host demand when a unified limit is cut.
         let retained = state.host_retained.load(Relaxed);
@@ -327,18 +390,20 @@ impl Account {
         let unified = state
             .active_unified_limit(&state.unified_limit)
             .map_or(0, |limit| {
-                let demand = u128::from(demand) + u128::from(retained);
-                let relief = u128::from(limit)
-                    + u128::from(retiring)
-                    + u128::from(retiring_host)
-                    + u128::from(replacing);
-                u64::try_from(demand.saturating_sub(relief)).unwrap_or(u64::MAX)
+                let demand = gpu_demand + u128::from(retained) + u128::from(need.host);
+                let relief = u128::from(limit) + gpu_relief + u128::from(retiring_host);
+                demand.saturating_sub(relief)
             });
-        gpu.max(unified)
+        u64::try_from(gpu.max(unified)).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn allows_growth(&self) -> bool {
-        self.pool.0.replacement_source.load(Relaxed) == 0 && self.free() > 0 && self.pressure() == 0
+        let state = &self.pool.0;
+        let coverage = state.observations.lock().unwrap();
+        let claim = self.pool.coverage_claim(&coverage);
+        state.replacement_source.load(Relaxed) == 0
+            && self.available(claim.map_or_else(CoverageNeed::default, |(_, need)| need)) > 0
+            && self.pressure_for(claim) == 0
     }
 
     pub(crate) fn reserve(&self, bytes: u64) -> Option<Lease> {
@@ -364,7 +429,10 @@ impl Account {
 
     pub(crate) fn replacement_headroom(&self) -> u64 {
         let state = &self.pool.0;
-        if self.pressure() == 0 || state.replacement_source.load(Relaxed) != 0 {
+        let coverage = state.observations.lock().unwrap();
+        if self.pressure_for(self.pool.coverage_claim(&coverage)) == 0
+            || state.replacement_source.load(Relaxed) != 0
+        {
             return 0;
         }
         state
@@ -397,10 +465,14 @@ impl Account {
     ) -> Option<Lease> {
         let pool = &self.pool;
         let state = &pool.0;
-        let _observation = state.observations.lock().unwrap();
+        let mut coverage = state.observations.lock().unwrap();
+        let claim = pool.coverage_claim(&coverage);
         let (protected, replacement_source) = match admission {
-            Admission::Ordinary => (pool.coverage_claim().map_or(0, |(_, bytes)| bytes), 0),
-            Admission::Coverage => (self.coverage_protection(), 0),
+            Admission::Ordinary => (
+                claim.map_or_else(CoverageNeed::default, |(_, need)| need),
+                0,
+            ),
+            Admission::Coverage => (self.coverage_protection(claim), 0),
             Admission::Replacement(incumbent) => {
                 if bytes == 0
                     || bytes >= incumbent.bytes
@@ -408,11 +480,12 @@ impl Account {
                     || incumbent.replacement
                     || incumbent.account.consumer as usize != self.consumer as usize
                     || !Arc::ptr_eq(&incumbent.account.pool.0, state)
-                    || bytes > self.replacement_headroom()
+                    || state.replacement_source.load(Relaxed) != 0
+                    || self.pressure_for(claim) == 0
                 {
                     return None;
                 }
-                (0, incumbent.bytes)
+                (CoverageNeed::default(), incumbent.bytes)
             }
         };
         let (limit, unified_limit) = if replacement_source == 0 {
@@ -422,13 +495,14 @@ impl Account {
         };
         let next = pool.reserved().checked_add(bytes)?;
         let host = state.host_reserved.load(Relaxed).checked_add(host_peak)?;
+        let host_with_coverage = host.checked_add(protected.host)?;
         let unified_limit = match state.active_unified_limit(unified_limit) {
-            Some(limit) => limit.checked_sub(host)?,
+            Some(limit) => limit.checked_sub(host_with_coverage)?,
             None => u64::MAX,
         };
         if upload > host_peak
-            || host > state.host_limit.load(Relaxed)
-            || next.checked_add(protected)? > limit.min(unified_limit)
+            || host_with_coverage > state.host_limit.load(Relaxed)
+            || next.checked_add(protected.gpu)? > limit.min(unified_limit)
         {
             return None;
         }
@@ -442,8 +516,9 @@ impl Account {
         state.streams[self.consumer as usize].fetch_add(bytes, Relaxed);
         state.pending.fetch_add(bytes, Relaxed);
         if matches!(admission, Admission::Coverage) {
-            state.last_coverage.store(self.consumer as usize, Relaxed);
-            self.set_coverage_need(None);
+            let owner = self.consumer as usize;
+            coverage.last = owner;
+            coverage.needs[owner] = CoverageNeed::default();
         }
         Some(Lease {
             account: self.clone(),
@@ -741,6 +816,44 @@ mod tests {
         pool.set_memory_limits(u64::MAX, u64::MAX, u64::MAX, Some((u64::MAX, u64::MAX)));
         assert!(texture.reserve_staged(u64::MAX, 1, 0).is_none());
         assert_eq!(pool.host_snapshot().unified_limit, Some(u64::MAX));
+    }
+
+    #[test]
+    fn full_unified_cap_requests_reclaim_but_independent_host_limit_does_not() {
+        let pool = Pool::new(100);
+        let texture = pool.account(Consumer::Texture);
+        let mesh = pool.account(Consumer::Mesh);
+        let mut detail = texture.reserve_staged(90, 10, 10).unwrap();
+        let upload = detail.confirm_upload(0, 0).unwrap();
+        pool.set_memory_limits(100, 100, 20, Some((100, 100)));
+        assert_eq!((pool.reserved(), pool.host_snapshot().reserved), (90, 10));
+        assert_eq!(texture.pressure(), 0);
+        assert_eq!(mesh.host_headroom(5, false), 0);
+        assert!(mesh.can_request_coverage(5, 10));
+        mesh.set_staged_coverage_need(Some((5, 10)));
+        assert_eq!(texture.pressure(), 5); // Upload completion supplies the other ten.
+        assert_eq!(texture.free(), 0);
+        assert!(mesh.reserve_coverage_staged(5, 10, 2).is_none());
+        drop(upload);
+        assert_eq!(texture.pressure(), 5);
+
+        pool.set_memory_limits(100, 100, 9, None);
+        assert!(!mesh.can_request_coverage(5, 10));
+        assert_eq!(texture.pressure(), 0);
+        pool.set_memory_limits(100, 100, 20, None);
+        assert_eq!(texture.pressure(), 0);
+        assert_eq!(texture.free(), 5);
+        assert!(texture.reserve_staged(4, 11, 0).is_none()); // Host protection.
+        assert!(texture.reserve_staged(6, 1, 0).is_none()); // GPU protection.
+        assert!(texture.reserve_staged(5, 10, 10).is_some());
+
+        pool.set_memory_limits(100, 100, 20, Some((100, 100)));
+        detail.retire();
+        assert_eq!(texture.pressure(), 0);
+        assert!(mesh.reserve_coverage_staged(5, 10, 2).is_none());
+        drop(detail);
+        assert!(mesh.reserve_coverage_staged(5, 10, 2).is_some());
+        assert_eq!(pool.snapshot().mesh_coverage_need, 0);
     }
 
     #[test]
