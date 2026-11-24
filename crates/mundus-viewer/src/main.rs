@@ -816,10 +816,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         let (c3, upload) = policy.cooked_restore.clone().zip(policy.restore_upload())?;
         Some((c3, upload, policy.cooked_c2_restore.clone()))
     });
+    let verify_restored_atlas = flight_evidence.is_some();
     if cooked_restore.is_some()
-        && (flight_evidence.is_none() || author.is_some() || shadow_atlas_export.is_some())
+        && (!vfs.is_packed_snapshot() || author.is_some() || shadow_atlas_export.is_some())
     {
-        return Err("offline shadow atlas restore requires a packed flight route without export or editing".into());
+        return Err("shadow atlas restore requires an immutable packed world without export or editing".into());
     }
     let edit_route = edit_evidence
         .as_deref()
@@ -1093,15 +1094,29 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         settings.terrain_detail_radius_meters,
         output.is_some() || capture_spawn.is_some(),
     );
-    if let Some(policy) = settings.static_shadow_lod {
-        render::shadow_lod::install(&mut app, policy, terrain_omission, cull_receivers);
-    }
-    let restored_atlas = cooked_restore
+    let restored_atlas = match cooked_restore
         .map(|(config, upload, c2)| {
             let index = app.world().resource::<SceneIndex>().0.clone();
             render::shadow_lod::tile_restore::install(&mut app, config, upload, c2, &vfs, &index)
         })
-        .transpose()?;
+        .transpose()
+    {
+        Ok(atlas) => atlas,
+        Err(error) if !verify_restored_atlas => {
+            // Installation checks both sidecars before registering either producer.
+            warn!(%error, "packed shadow restore unavailable; using ordinary shadow casters");
+            if let Some(policy) = &mut settings.static_shadow_lod {
+                policy.cooked_restore = None;
+                policy.cooked_c2_restore = None;
+                policy.cooked_upload = None;
+            }
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(policy) = settings.static_shadow_lod {
+        render::shadow_lod::install(&mut app, policy, terrain_omission, cull_receivers);
+    }
     let shadow_atlas_export = shadow_atlas_export
         .map(|request| {
             let index = app.world().resource::<SceneIndex>().0.clone();
@@ -1321,7 +1336,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some(export) = shadow_atlas_export {
         export.finish("viewer exited before publishing the shadow atlas export")?;
     }
-    if let Some((primary, c2)) = restored_atlas {
+    if verify_restored_atlas && let Some((primary, c2)) = restored_atlas {
         primary.finish("viewer exited before publishing the restored shadow atlas")?;
         if let Some(c2) = c2 {
             c2.finish("viewer exited before publishing the restored primary C2 atlas")?;
